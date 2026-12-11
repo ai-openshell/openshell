@@ -144,11 +144,13 @@ mod session {
         }
     }
 
-    /// The only component authorized by either sandbox-session token profile.
+    /// Component authorized by a supervisor session or Join token.
     #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
     pub enum SessionComponent {
         #[serde(rename = "openshell-supervisor")]
         OpenShellSupervisor,
+        #[serde(rename = "openshell-sandbox")]
+        OpenShellSandbox,
     }
 
     /// Exact token profile. The profile chooses both the JOSE `typ` and JWT `aud`.
@@ -156,6 +158,8 @@ mod session {
     pub enum SessionTokenProfile {
         Gateway,
         Sandbox,
+        Join,
+        Runtime,
     }
 
     impl SessionTokenProfile {
@@ -164,6 +168,8 @@ mod session {
             match self {
                 Self::Gateway => GATEWAY_SESSION_JWT_TYPE,
                 Self::Sandbox => SANDBOX_SESSION_JWT_TYPE,
+                Self::Join => "openshell-join+jwt",
+                Self::Runtime => "openshell-runtime-session+jwt",
             }
         }
 
@@ -171,6 +177,8 @@ mod session {
             match self {
                 Self::Gateway => issuer,
                 Self::Sandbox => SANDBOX_SESSION_AUDIENCE,
+                Self::Join => "openshell-join",
+                Self::Runtime => "openshell-runtime-session",
             }
         }
     }
@@ -813,7 +821,7 @@ mod session {
         }
     }
 
-    /// Gateway-side issuer shared by both token profiles.
+    /// Issuer shared by session, supervisor, and Join token profiles.
     pub struct SessionJwtIssuer {
         encoding_key: EncodingKey,
         key_id: String,
@@ -834,6 +842,32 @@ mod session {
     }
 
     impl SessionJwtIssuer {
+        /// Mint a Join capability with a bounded 15-minute lifetime.
+        pub fn mint_join_token(
+            &self,
+            identity: &SandboxRuntimeIdentity,
+        ) -> Result<MintedSessionToken, SessionJwtError> {
+            self.mint(
+                SessionTokenProfile::Join,
+                identity,
+                Uuid::new_v4(),
+                self.clock.now_unix_seconds(),
+            )
+        }
+
+        /// Mint a renewable runtime-to-supervisor control credential.
+        pub fn mint_runtime_session(
+            &self,
+            identity: &SandboxRuntimeIdentity,
+        ) -> Result<MintedSessionToken, SessionJwtError> {
+            self.mint(
+                SessionTokenProfile::Runtime,
+                identity,
+                Uuid::new_v4(),
+                self.clock.now_unix_seconds(),
+            )
+        }
+
         pub fn from_ed25519_pem(
             signing_key_pem: &[u8],
             key_id: impl Into<String>,
@@ -1040,7 +1074,14 @@ mod session {
             issued_at: i64,
             resource_binding: BTreeMap<String, String>,
         ) -> Result<MintedSessionToken, SessionJwtError> {
-            let expires_at = self.ttl.map_or(0, |ttl| {
+            let ttl = if profile == SessionTokenProfile::Join {
+                Some(Duration::from_mins(15))
+            } else if profile == SessionTokenProfile::Runtime {
+                Some(MAX_SESSION_TOKEN_TTL)
+            } else {
+                self.ttl
+            };
+            let expires_at = ttl.map_or(0, |ttl| {
                 issued_at.saturating_add(i64::try_from(ttl.as_secs()).unwrap_or(i64::MAX))
             });
             let claims = SessionClaims {
@@ -1053,7 +1094,14 @@ mod session {
                 sandbox_id: identity.sandbox_id.clone(),
                 runtime_generation: identity.runtime_generation.clone(),
                 auth_epoch: identity.auth_epoch,
-                component: SessionComponent::OpenShellSupervisor,
+                component: if matches!(
+                    profile,
+                    SessionTokenProfile::Join | SessionTokenProfile::Runtime
+                ) {
+                    SessionComponent::OpenShellSandbox
+                } else {
+                    SessionComponent::OpenShellSupervisor
+                },
                 resource_binding,
             };
             let mut header = Header::new(Algorithm::EdDSA);
@@ -1077,7 +1125,7 @@ mod session {
         pub public_key_pem: Vec<u8>,
     }
 
-    /// Strict verifier used by either the gateway or the Sandbox Protocol.
+    /// Strict verifier for gateway sessions, Sandbox Protocol sessions, and Join.
     pub struct SessionJwtVerifier {
         keys: BTreeMap<String, DecodingKey>,
         issuer: String,
@@ -1195,6 +1243,23 @@ mod session {
             }
             if claims.aud != self.profile.audience(&self.issuer) {
                 return Err(SessionJwtError::WrongAudience);
+            }
+            let component = match self.profile {
+                SessionTokenProfile::Join | SessionTokenProfile::Runtime => {
+                    let maximum = if self.profile == SessionTokenProfile::Join {
+                        900
+                    } else {
+                        3600
+                    };
+                    if claims.exp == 0 || claims.exp.saturating_sub(claims.iat) > maximum {
+                        return Err(SessionJwtError::InvalidLifetime);
+                    }
+                    SessionComponent::OpenShellSandbox
+                }
+                _ => SessionComponent::OpenShellSupervisor,
+            };
+            if claims.component != component {
+                return Err(SessionJwtError::InvalidRuntimeIdentity);
             }
             if claims.sub != format!("{SANDBOX_SUBJECT_PREFIX}{}", claims.sandbox_id) {
                 return Err(SessionJwtError::SubjectMismatch);

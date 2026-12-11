@@ -399,6 +399,7 @@ impl compute_driver_server::ComputeDriver for DriverService {
             if current.sandbox.id == sandbox.id {
                 return Ok(Response::new(CreateSandboxResponse {
                     runtime_identity: sandbox.id,
+                    shared_supervision: None,
                 }));
             }
             return Err(Status::resource_exhausted(
@@ -410,6 +411,7 @@ impl compute_driver_server::ComputeDriver for DriverService {
         *entry = Some(created);
         Ok(Response::new(CreateSandboxResponse {
             runtime_identity: identity,
+            shared_supervision: None,
         }))
     }
 
@@ -495,6 +497,7 @@ impl compute_driver_server::ComputeDriver for DriverService {
         {
             return Ok(Response::new(StartSandboxResponse {
                 runtime_identity: q.sandbox_id,
+                shared_supervision: None,
             }));
         }
         self.stop_entry(current).await?;
@@ -506,6 +509,7 @@ impl compute_driver_server::ComputeDriver for DriverService {
         *entry = Some(launched);
         Ok(Response::new(StartSandboxResponse {
             runtime_identity: q.sandbox_id,
+            shared_supervision: None,
         }))
     }
     type WatchSandboxesStream = std::pin::Pin<

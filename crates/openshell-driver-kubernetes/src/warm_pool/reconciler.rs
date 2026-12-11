@@ -377,15 +377,14 @@ impl KubernetesComputeDriver {
                     .map(|r| r.session_id),
             )
             .collect();
-        let recovering = self
-            .recover_pending_warm_claims(
-                &pool.workspace,
-                fallback_namespace,
-                &inventory,
-                operator_revoked,
-                claims,
-            )
-            .await?;
+        let recovering = Box::pin(self.recover_pending_warm_claims(
+            &pool.workspace,
+            fallback_namespace,
+            &inventory,
+            operator_revoked,
+            claims,
+        ))
+        .await?;
         let inventory: Vec<_> = inventory
             .into_iter()
             .filter(|resource| {

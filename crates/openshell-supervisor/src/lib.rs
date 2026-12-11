@@ -2491,6 +2491,19 @@ mod baseline_tests {
     }
 
     #[test]
+    fn baseline_read_only_omits_cgroup() {
+        let (ro, rw) = proxy_baseline_paths();
+        assert!(
+            !ro.contains(&"/sys/fs/cgroup".to_string()),
+            "baseline read_only must not implicitly add /sys/fs/cgroup"
+        );
+        assert!(
+            !rw.contains(&"/sys/fs/cgroup".to_string()),
+            "baseline read_write must not include /sys/fs/cgroup"
+        );
+    }
+
+    #[test]
     fn no_duplicate_paths_in_baseline() {
         let (ro, rw) = proxy_baseline_paths();
         // No path should appear in both lists.
@@ -8316,3 +8329,27 @@ permit (principal, action == Sandbox::Action::"NetworkConnect",
 
 #[cfg(test)]
 mod legacy_startup_regression_tests;
+
+/// Durable redemption shared by dedicated and pooled runtime control listeners.
+pub struct JoinTokenRedemption {
+    pub gateway: openshell_core::grpc_client::GatewayEndpoint,
+    pub generation: String,
+}
+impl openshell_sandbox_backend::bootstrap::Redemption for JoinTokenRedemption {
+    fn redeem(&self) -> Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send + '_>> {
+        Box::pin(async move {
+            let channel = openshell_core::grpc_client::connect_channel_pub(&self.gateway)
+                .await
+                .map_err(|error| error.to_string())?;
+            let mut client =
+                openshell_core::proto::open_shell_client::OpenShellClient::new(channel);
+            client
+                .redeem_join_token(openshell_core::proto::RedeemJoinTokenRequest {
+                    generation: self.generation.clone(),
+                })
+                .await
+                .map_err(|status| status.message().to_string())?;
+            Ok(())
+        })
+    }
+}

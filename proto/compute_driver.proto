@@ -77,12 +77,11 @@ service ComputeDriver {
 // Experimental: optional application-endpoint resolution on the same driver endpoint.
 // Drivers without this service return UNIMPLEMENTED; the baseline trait is unchanged.
 service ComputeDriverAppEndpoints {
-  // Resolve the current supervisor application listener independently of sandbox
-  // observation. Unsupported drivers return UNIMPLEMENTED. An absent endpoint
-  // means no safe endpoint is currently available, not a sandbox lookup failure.
+  // Establish a shared supervisor's listener independently of workload placement.
+  // The gateway binds the trusted address to the authenticated host process.
+  // Unsupported drivers return UNIMPLEMENTED; an absent endpoint prevents registration.
   rpc ResolveSupervisorAppEndpoint(ResolveSupervisorAppEndpointRequest)
       returns (ResolveSupervisorAppEndpointResponse);
-
 }
 
 // Optional stopped-sandbox configuration update extension on the same endpoint.
@@ -276,6 +275,36 @@ message DriverSandboxSpec {
   // public sandbox spec or workload environment. Omitted for the built-in
   // runtime. Requires openshell.compute.isolation-backend.
   IsolationBackendRegistration isolation_backend = 17;
+  // Gateway-owned shared supervision parameters. Present whenever the gateway
+  // has connected shared supervisors. Drivers that do not use shared
+  // supervision ignore this field and omit shared_supervision on responses.
+  SharedSupervisionLaunch shared_supervision = 18;
+}
+
+// Gateway-owned shared supervision parameters supplied to an external compute
+// driver. Workload configuration and TLS private keys stay with the supervisor;
+// the driver passes only these workload-facing values to the runtime.
+message SharedSupervisionLaunch {
+  // Shared supervisor addresses the workload may dial (host:port).
+  repeated string supervisor_endpoints = 1;
+  // Single-use versioned Join token (OSJOIN1.<payload>) carrying the supervisor
+  // CA digest, shared-supervisor route, and generation-scoped bearer JWT.
+  string join_token = 2 [(openshell.options.v1.secret) = true];
+  // Public proxy CA certificate PEM trusted inside the workload.
+  string proxy_ca_certificate_pem = 3;
+}
+
+// Workload-side runtime metadata returned by an external compute driver for
+// gateway-owned shared supervision.
+message SharedSupervisionRuntime {
+  // Exact immutable workload identity applied to the sandbox.
+  ResolvedWorkloadIdentity resolved_identity = 1;
+  // Backend-neutral outer network fence evidence (JSON-encoded ProvisioningEvidence).
+  bytes provisioning_evidence = 2;
+  // Driver-specific immutable resource coordinates bound at attach.
+  map<string, string> resource_claims = 3;
+  // Optional supervisor pool member affinity hint (for example a node name).
+  string preferred_member = 4;
 }
 
 // Trusted operator registration delivered to the compute driver on every
@@ -482,27 +511,26 @@ message GetSandboxResponse {
 }
 
 message ResolveSupervisorAppEndpointRequest {
-  string sandbox_id = 1;
-  string name = 2;
+  reserved 1, 2;
+  reserved "sandbox_id", "name";
+  string member_id = 3;
+  string runtime_address = 4;
 }
 
 message ResolveSupervisorAppEndpointResponse {
-  // Immutable identity echoed for gateway response-binding validation.
-  string sandbox_id = 1;
-  // Trusted, generation-bound endpoint; absent when not safely resolvable.
-  SupervisorAppEndpoint supervisor_app_endpoint = 2;
+  reserved 1, 2;
+  reserved "sandbox_id", "supervisor_app_endpoint";
+  string member_id = 3;
+  string runtime_address = 4;
+  SupervisorAppEndpoint endpoint = 5;
 }
 
 // Experimental: driver-owned app endpoint; absent when unsupported or not safely resolvable.
 message SupervisorAppEndpoint {
   string host = 1;
   uint32 port = 2;
-  string runtime_identity = 3;
-  // Shared supervisors only: the pool route and acknowledged ownership term
-  // used to resolve this member-specific endpoint. Empty/zero for dedicated
-  // supervisors. The gateway revalidates these against durable pool authority.
-  string pool_route = 4;
-  uint64 ownership_epoch = 5;
+  reserved 3, 4, 5;
+  reserved "runtime_identity", "pool_route", "ownership_epoch";
 }
 
 message ListSandboxesRequest {}
@@ -521,6 +549,8 @@ message CreateSandboxResponse {
   // Opaque, stable identity of the compute resource created for the sandbox.
   // Required when the driver advertises sandbox authentication support.
   string runtime_identity = 1;
+  // Workload runtime metadata for gateway-owned shared supervision.
+  SharedSupervisionRuntime shared_supervision = 2;
 }
 
 message SandboxUpdatePreconditions {
@@ -588,6 +618,8 @@ message StartSandboxRequest {
   // output. Older gateways omit the field, preserving the original start
   // contract on the wire.
   optional DriverSandbox sandbox = 9;
+  // Gateway-owned shared supervision parameters for this new generation.
+  SharedSupervisionLaunch shared_supervision = 10;
 }
 
 message SuspendSandboxRequest {
@@ -602,6 +634,8 @@ message StartSandboxResponse {
   // Updated opaque runtime identity after a successful start. Required when
   // the driver advertises sandbox authentication support.
   string runtime_identity = 1;
+  // Workload runtime metadata for gateway-owned shared supervision.
+  SharedSupervisionRuntime shared_supervision = 2;
 }
 
 message DeleteSandboxRequest {

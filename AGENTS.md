@@ -65,10 +65,10 @@ Do not rely on this file for a full inventory. The detailed public and contribut
 | `crates/openshell-sandboxd-vm-init/` | Node VM guest init | Static Linux guest PID 1 binary for VM-backed node runtimes |
 | `crates/openshell-sandboxd/` | Node host daemon | Linux host daemon (`openshell-sandboxd`) managing OCI image cache, TAP + nftables fence, durable state, and pluggable runtime backends |
 | `crates/openshell-sandboxd-scheduler/` | Node scheduler engine | Kubernetes-free mTLS `NodePool`, cache-aware/fair-share/tight-fit scheduler, and in-process `ComputeDriver` over `SharedSupervision` + `SandboxPlacementStore` |
-| `crates/openshell-container-runtime/` | Container runtime helpers | Code used only by the desktop compute drivers (Docker, Podman, VM), starting with Podman socket discovery; moves with the drivers |
-| `crates/openshell-driver-docker/` | Docker compute driver | Gateway-launched `ComputeDriver` subprocess for local Docker sandbox containers |
-| `crates/openshell-driver-podman/` | Podman compute driver | Gateway-launched `ComputeDriver` subprocess for local Podman sandbox containers |
-| `crates/openshell-driver-vm/` | VM compute driver | Standalone libkrun-backed `ComputeDriver` subprocess (embeds its own rootfs + runtime) |
+| [`crates/openshell-driver-docker/`](https://github.com/ai-openshell/desktop/tree/main/crates/openshell-driver-docker) (`desktop` repository) | Docker compute driver | Gateway-launched `ComputeDriver` subprocess for local Docker sandbox containers |
+| [`crates/openshell-driver-podman/`](https://github.com/ai-openshell/desktop/tree/main/crates/openshell-driver-podman) (`desktop` repository) | Podman compute driver | Gateway-launched `ComputeDriver` subprocess for local Podman sandbox containers |
+| [`crates/openshell-driver-vm/`](https://github.com/ai-openshell/desktop/tree/main/crates/openshell-driver-vm) (`desktop` repository) | VM compute driver | Standalone libkrun-backed `ComputeDriver` subprocess |
+| [`crates/openshell-container-runtime/`](https://github.com/ai-openshell/desktop/tree/main/crates/openshell-container-runtime) (`desktop` repository) | Container runtime helpers | Code used only by the desktop compute drivers (Docker, Podman, VM), starting with Podman socket discovery |
 | [`crates/openshell-driver-mxc/`](https://github.com/ai-openshell/openshell/tree/windows/crates/openshell-driver-mxc) (`windows` branch) | Microsoft MXC compute driver | Native Windows ProcessContainer backend; see the Windows branch for the maintained implementation |
 | [`crates/openshell-mxc-boundary/`](https://github.com/ai-openshell/openshell/tree/windows/crates/openshell-mxc-boundary) (`windows` branch) | Windows sandbox boundary | Dedicated Windows workload boundary paired with the host supervisor |
 | `crates/openshell-prover/` | Policy prover | Policy verification and proof generation |

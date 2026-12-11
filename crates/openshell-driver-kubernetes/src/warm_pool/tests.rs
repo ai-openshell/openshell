@@ -2094,21 +2094,21 @@ async fn recovery_cancels_a_lost_pod_or_stale_policy_then_collects_the_reserved_
             }
         }
         for _ in 0..2 {
-            driver
-                .recover_pending_warm_claims(
-                    &request.workspace,
-                    &prepared.resource.namespace,
-                    std::slice::from_ref(&prepared.resource),
-                    false,
-                    driver
-                        .warm_supervision()
-                        .unwrap()
-                        .pool_claim_inventory(&request.workspace, &request.pool_id, None)
-                        .await
-                        .unwrap(),
-                )
+            let claims = driver
+                .warm_supervision()
+                .unwrap()
+                .pool_claim_inventory(&request.workspace, &request.pool_id, None)
                 .await
                 .unwrap();
+            Box::pin(driver.recover_pending_warm_claims(
+                &request.workspace,
+                &prepared.resource.namespace,
+                std::slice::from_ref(&prepared.resource),
+                false,
+                claims,
+            ))
+            .await
+            .unwrap();
         }
         let state = state.lock().unwrap();
         assert!(state.activated.is_empty());

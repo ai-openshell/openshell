@@ -65,7 +65,7 @@ const MAX_PENDING_HANDSHAKES: usize = 64;
 /// listener for every other sandbox instance.
 const MAX_PENDING_HANDSHAKES_PER_ROUTE: usize = 4;
 /// Bound on reading the preface and completing TLS for one socket.
-const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 /// How long a runtime waits on one supervisor address to connect, send its
 /// preface, and read the reply.
 pub const ROUTE_HOP_TIMEOUT: Duration = Duration::from_secs(2);
@@ -249,6 +249,7 @@ struct Route {
     /// Distinguishes a re-registered handle from the registration it replaced.
     id: u64,
     tls: SandboxTlsClientConfig,
+    bootstrap: Option<Arc<crate::bootstrap::Exchange>>,
     spares: std::sync::Weak<SpareQueue>,
     parked: Arc<AtomicUsize>,
     pending: Arc<Semaphore>,
@@ -284,6 +285,7 @@ struct Routes {
 /// as `own`.
 struct LocalRoute {
     tls: SandboxTlsClientConfig,
+    bootstrap: Option<Arc<crate::bootstrap::Exchange>>,
     spares: std::sync::Weak<SpareQueue>,
     parked: Arc<AtomicUsize>,
     pending: Arc<Semaphore>,
@@ -311,6 +313,7 @@ impl Routes {
     fn destination(&self, handle: &str, follows_redirects: bool) -> Destination {
         let local = self.by_handle.get(handle).map(|route| LocalRoute {
             tls: route.tls.clone(),
+            bootstrap: route.bootstrap.clone(),
             spares: route.spares.clone(),
             parked: route.parked.clone(),
             pending: route.pending.clone(),
@@ -404,6 +407,7 @@ impl RuntimeRouter {
             Route {
                 id,
                 tls: tls.clone(),
+                bootstrap: crate::bootstrap::lookup_tls(tls),
                 spares: Arc::downgrade(&spares),
                 parked: parked.clone(),
                 pending: Arc::new(Semaphore::new(MAX_PENDING_HANDSHAKES_PER_ROUTE)),
@@ -631,6 +635,7 @@ async fn route_connection(
     };
     let Some(LocalRoute {
         tls,
+        bootstrap,
         spares,
         parked,
         pending: route_pending,
@@ -655,10 +660,16 @@ async fn route_connection(
         .await?;
     }
     let stream: BoundaryDuplexStream = Box::new(stream);
-    let authenticated = tokio::time::timeout_at(
-        deadline,
-        crate::runtime::authenticate_boundary_stream(&tls, stream),
-    )
+    let authenticated = tokio::time::timeout_at(deadline, async move {
+        if let Some(bootstrap) = bootstrap {
+            bootstrap
+                .authenticate(stream)
+                .await
+                .map_err(BackendError::Denied)
+        } else {
+            crate::runtime::authenticate_boundary_stream(&tls, stream).await
+        }
+    })
     .await
     .map_err(|_| "runtime TLS handshake timed out".to_string())?
     .map_err(|error| error.to_string())?;

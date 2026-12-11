@@ -173,9 +173,10 @@ Service. It preserves unknown annotations, so the mode marker is accepted only
 for its recorded generation. Do not replace an individual generation's
 supervisor or runtime binary with one that cannot read its descriptor.
 
-Each sandbox generation uses two immutable bootstrap Secrets. A trusted init
-container stages the sandbox bootstrap into memory, and the sandbox removes it
-before starting untrusted code. The other Secret is mounted only by the
+Each sandbox generation uses two immutable Secrets. A trusted init container
+stages only the runtime binary. The sandbox receives a Join token and supervisor
+address through Secret-backed environment variables, which never reach workload
+children. The other Secret is mounted only by the
 supervisor; when `proxy_ca_bundle` is configured it also carries the operator's
 corporate proxy CA bundle, which the gateway reads from its own filesystem so
 the anchor stays in the gateway's trust domain rather than the sandbox
@@ -187,6 +188,26 @@ Pod before releasing a new workload Pod. It also renders the trusted init
 container again from gateway config, so a sandbox created by an older gateway
 starts with the current sandbox runtime image. The shared network fence
 remains for the lifetime of the namespace.
+
+### Join tokens
+
+Every new or restarted generation receives a 15-minute Join token containing
+its supervisor trust digest, route, and generation-bound bearer. The sandbox
+verifies the supervisor's TLS certificate chain against that digest before
+sending the bearer. It receives configuration and a reconnect credential over
+the existing runtime-initiated control connection, then uses that same TLS
+stream for the Sandbox Protocol. No separate bootstrap port, Service, or
+NetworkPolicy is created. The sandbox receives no TLS private key or workload
+configuration file. Deploy matching gateway, supervisor, and sandbox images.
+
+The supervisor atomically redeems the generation at the gateway before
+releasing configuration. Reuse remains rejected across supervisor restart and
+pool failover. If the response is lost after redemption, start a fresh sandbox
+generation. Reconnects use a runtime-only JWT, scoped to this generation and
+renewed on connection; they do not redeem the Join token again.
+
+The common `join_token` E2E test checks creation, configuration-file absence,
+workload environment, and stop/start parity for all first-party drivers.
 
 Kubernetes policies are additive, and the API does not attest that the CNI
 enforces them. Keep sandbox namespaces administrative: untrusted principals
@@ -384,6 +405,18 @@ e2e/with-kube-gateway.sh cargo test -p openshell-driver-kubernetes --lib \
 ```
 
 ### Shared supervisor topology
+
+Application-listener registration validates the shared supervisor Pod and its
+configured Service once per host process through
+`ComputeDriverAppEndpoints.ResolveSupervisorAppEndpoint`. The request names a
+member and its runtime address; the response contains the trusted listener's
+host and port. Registration does not read
+Sandbox resources. The gateway binds this listener to authenticated host
+membership, then uses its assignments and supervisor attachment reports to
+validate installations. Application discovery uses shared-host registration.
+If validation is unavailable, the host still accepts sandbox assignments while
+the gateway retries listener registration. Application publication waits for a
+verified endpoint.
 
 With `supervisor_topology = "gateway"`, each new runtime
 generation becomes a sandbox instance on one supervisor process that Helm

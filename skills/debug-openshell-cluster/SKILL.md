@@ -373,9 +373,7 @@ Common findings:
   explicitly to use the bridge network. Bridge mode uses `host.docker.internal`
   for the Desktop host and requires a bridge-reachable listener on native Linux. Explicit
   `grpc_endpoint` values must be reachable in the selected mode, including any
-  remapped published port, with matching TLS certificate names. The local
-  `gateway:docker` task discovers its endpoint unless `OPENSHELL_GRPC_ENDPOINT`
-  supplies an override. The OTLP collector endpoint must also be reachable
+  remapped published port, with matching TLS certificate names. The OTLP collector endpoint must also be reachable
   from the supervisor's selected network. Mode selection does not bypass
   Landlock/seccomp qualification. Bridge mode and `host.docker.internal`
   gateway endpoints discover Docker's host address once at driver startup.
@@ -1307,7 +1305,7 @@ Pod before releasing either Pod. The supervisor Pod runs
 same resolved non-root identity, request no capabilities, drop `ALL`, disable
 privilege escalation, and use `RuntimeDefault` seccomp. The supervisor and
 sandbox talk over per-sandbox TLS with server-certificate verification plus
-bootstrap-token client authentication; the supervisor owns gateway policy,
+Join token client authentication; the supervisor owns gateway policy,
 provider credentials, DNS, and mediated upstream connections.
 
 Each sandbox records which side opens that connection in the Sandbox annotation
@@ -1349,6 +1347,17 @@ gateway ServiceAccount with `kubectl auth can-i create services --namespace
 Do not edit the annotation, Service selector, or `os-control-<id>` policy:
 reconciliation suspends a sandbox whose Service or control policy no longer
 matches its recorded mode.
+
+New and restarted generations join their supervisor on the existing control
+listener using `OPENSHELL_JOIN_TOKEN` and `OPENSHELL_SUPERVISOR_ADDRESS` from
+the workload Secret. Check `os-supervisor-<id>` and `os-control-<id>` for a
+dedicated supervisor, or the existing runtime route and instance assignment
+for shared supervisors. The Secret contains `join-token` and
+`supervisor-address`; inspect key names only. No `boundary.json`, sandbox TLS
+private key, or separate bootstrap endpoint is needed. The Join token includes
+the server trust digest. Redemption is single-use across supervisor restart
+and failover; a response lost after redemption requires a fresh generation.
+Deploy matching gateway, supervisor, and sandbox images together.
 
 The supervisor loads its startup configuration through the polling RPCs and
 opens `ConnectSupervisor` once the workload runs. When the gateway runs with
@@ -1969,6 +1978,15 @@ error; the last installed route set remains until explicit invalidation or
 attachment shutdown.
 
 Both discovery RPCs return `FAILED_PRECONDITION` while the app listener is disabled.
+
+Experimental service discovery supports only shared supervisors
+(`supervisor_topology = "gateway"`); dedicated-topology discovery is unsupported.
+When upgrading from per-sandbox endpoint resolution, recreate existing sandboxes:
+restarting gateways or supervisors does not add the required assignment lookups.
+During an HA rolling upgrade, sandboxes created by old gateway replicas also lack
+those lookups. Finish upgrading every gateway replica, then recreate affected
+sandboxes before diagnosing missing routes as listener-registration failures.
+
 Use `openshell.v1.ServiceDiscovery` with `sandbox:read` and an explicit workspace
 or reader grant. Successful responses are complete replacements. Remove absent
 routes, preserve the hostname as TLS SNI/HTTP authority, and choose cache retention
@@ -1982,6 +2000,18 @@ records referenced by its installations. An edit to one service does not
 withdraw unrelated services. For shared pools, check assignment generation,
 owner epoch and the acknowledged ready report against the returned Pod IP/app
 port. A missing member/session heartbeat alone does not withdraw the location.
+Shared hosts register their app endpoint against the supervisor Pod and Service
+through `ResolveSupervisorAppEndpoint(member_id, runtime_address)` when a new
+process attaches. Reconnects of that process reuse its persisted
+registration. Installation reports then validate against gateway assignment and
+attachment records without looking up individual Kubernetes Sandbox resources.
+The gateway selects the assignment through a durable lookup by immutable sandbox
+ID and runtime generation; the supervisor report supplies no assignment handle.
+For a host missing application discovery, check the Pod's app port, listener environment,
+runtime address and configured Service selector. Kubernetes API availability is
+required to register a new process's listener, not to attach the host or accept
+sandbox assignments. The gateway retries listener registration in the background;
+the endpoint becomes publishable after verification.
 A confirmed takeover fences previous-owner boundary connections; sockets are not
 migrated. Verify unchanged workload identity and successful reconnection.
 

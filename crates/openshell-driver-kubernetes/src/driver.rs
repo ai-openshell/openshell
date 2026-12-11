@@ -15,10 +15,10 @@ use crate::isolation::{
 };
 use crate::lifecycle::LifecycleGates;
 use crate::sandbox_runtime::{
-    BOUNDARY_CERTIFICATE_PATH, BOUNDARY_CONFIG_PATH, BOUNDARY_PRIVATE_KEY_PATH, ClientTlsMaterial,
-    SHARED_INSTANCE_KEY, SUPERVISOR_TERMINATION_GRACE_PERIOD_SECONDS, SandboxRuntimeNames,
-    SupervisorClientTls, boundary_service, boundary_service_matches_mode, control_policy,
-    generate_proxy_ca_material, image_pull_secret_copy, sandbox_bootstrap_secret,
+    BOUNDARY_CERTIFICATE_PATH, BOUNDARY_PRIVATE_KEY_PATH, ClientTlsMaterial, SHARED_INSTANCE_KEY,
+    SUPERVISOR_TERMINATION_GRACE_PERIOD_SECONDS, SandboxRuntimeNames, SupervisorClientTls,
+    boundary_service, boundary_service_matches_mode, control_policy, generate_proxy_ca_material,
+    image_pull_secret_copy, sandbox_bootstrap_secret,
     sandbox_owner_reference as sandbox_runtime_sandbox_owner_reference, shared_control_policy,
     shared_instance_secret, supervisor_bootstrap_secret, supervisor_pod, workload_fence,
 };
@@ -464,6 +464,7 @@ struct PreparedGeneration {
     launch_authentication: openshell_core::jwt::SandboxLaunchAuthentication,
     staged: StagedBootstrapMaterial,
     runtime_descriptor: openshell_sandbox_backend::boundary_protocol::SandboxRuntimeDescriptor,
+    bootstrap_server: openshell_sandbox_backend::bootstrap::JoinServerConfig,
     proxy_ca: crate::sandbox_runtime::ProxyCaMaterial,
     target: GenerationLaunchTarget,
     admission_object: DynamicObject,
@@ -1151,6 +1152,15 @@ const WORKSPACE_VOLUME_NAME: &str = "workspace";
 /// contents into the PVC before the agent starts.
 const WORKSPACE_MOUNT_PATH: &str = "/sandbox";
 
+/// Directory on the workspace PVC that the agent container mounts at
+/// `/sandbox`.  The provisioner decides the owner and mode of the PVC root
+/// (local-path creates it root-owned with mode `0777`), and the non-root
+/// init container cannot change them, so the init container creates this
+/// directory owned by the sandbox identity with mode `0700`, as the Docker
+/// and Podman drivers create `/sandbox`.  `openshell-sandbox
+/// seed-private-workspace` uses the same name.
+const WORKSPACE_SUB_PATH: &str = "sandbox";
+
 /// Mount path for the workspace PVC in the **init** container.  A temporary
 /// path so the init container can see the image's original `/sandbox` and
 /// copy it into the PVC.
@@ -1186,7 +1196,7 @@ pub struct KubernetesComputeDriver {
     watch_client: Client,
     sandbox_api_version: Arc<OnceCell<&'static str>>,
     lifecycle_gates: Arc<LifecycleGates>,
-    app_endpoint_index: crate::app_endpoint_index::AppEndpointIndex,
+
     config: KubernetesComputeConfig,
     /// Gateway-normalized destination trust available only to this in-process
     /// driver. The external driver protocol deliberately has no transport for
@@ -1236,7 +1246,7 @@ impl KubernetesComputeDriver {
             watch_client: client,
             sandbox_api_version: Arc::new(OnceCell::new()),
             lifecycle_gates: Arc::default(),
-            app_endpoint_index: crate::app_endpoint_index::AppEndpointIndex::default(),
+
             config,
             network_trust_bundle: None,
             operator_allowlist: None,
@@ -1428,7 +1438,7 @@ impl KubernetesComputeDriver {
             watch_client,
             sandbox_api_version: Arc::new(OnceCell::new()),
             lifecycle_gates: Arc::default(),
-            app_endpoint_index: crate::app_endpoint_index::AppEndpointIndex::default(),
+
             config,
             network_trust_bundle,
             operator_allowlist,
@@ -1438,30 +1448,6 @@ impl KubernetesComputeDriver {
 
         if driver.workspace_mode() == WorkspaceMode::Shared {
             driver.backfill_gateway_id_labels().await?;
-        }
-
-        if driver.config.sandbox_runtime.app_listener.common.enabled {
-            let api = driver
-                .supported_sandbox_api_for_lookup(driver.watch_client.clone())
-                .await
-                .map_err(KubernetesDriverError::Message)?;
-            let metadata_api = if driver.config.is_multi_namespace() {
-                Api::<kube::core::PartialObjectMeta<DynamicObject>>::all_with(
-                    driver.watch_client.clone(),
-                    &api.resource,
-                )
-            } else {
-                Api::<kube::core::PartialObjectMeta<DynamicObject>>::namespaced_with(
-                    driver.watch_client.clone(),
-                    &driver.config.namespace,
-                    &api.resource,
-                )
-            };
-            driver.app_endpoint_index.start(
-                metadata_api,
-                driver.openshell_sandbox_selector(),
-                shutdown_rx.clone(),
-            );
         }
 
         driver.spawn_warm_pool_reconciler(shutdown_rx);
@@ -2429,40 +2415,10 @@ impl KubernetesComputeDriver {
         Ok(())
     }
 
-    async fn app_endpoint_sandbox(
-        &self,
-        sandbox_id: &str,
-    ) -> Result<Option<DynamicObject>, KubernetesDriverError> {
-        let Some(locator) = self.app_endpoint_index.lookup(sandbox_id) else {
-            return Ok(None);
-        };
-        let api = self
-            .supported_agent_sandbox_api(self.client.clone(), &locator.namespace)
-            .await
-            .map_err(KubernetesDriverError::Message)?;
-        let Some(object) = api
-            .api
-            .get_opt(&locator.name)
-            .await
-            .map_err(KubernetesDriverError::from_kube)?
-        else {
-            return Ok(None);
-        };
-        // The watch provides a locator only. A fresh GET and the original UID
-        // pin are required on every resolution; never cache serving authority.
-        if !locator.matches(&object.metadata, sandbox_id, &self.config.gateway_id)
-            || self.app_endpoint_index.lookup(sandbox_id).as_ref() != Some(&locator)
-        {
-            return Ok(None);
-        }
-        Ok(Some(object))
-    }
-
-    /// Resolve only a unique, live driver-owned supervisor. Multi-member pool
-    /// resolution must use the HA assignment/member API rather than guess.
     pub async fn supervisor_app_endpoint(
         &self,
-        sandbox_id: &str,
+        member_id: &str,
+        runtime_address: &str,
     ) -> Result<
         Option<openshell_core::proto::compute::v1::SupervisorAppEndpoint>,
         KubernetesDriverError,
@@ -2470,111 +2426,47 @@ impl KubernetesComputeDriver {
         if !self.config.sandbox_runtime.app_listener.common.enabled {
             return Ok(None);
         }
-        let Some(object) = self.app_endpoint_sandbox(sandbox_id).await? else {
+        let Some(shared) = &self.shared_supervisor else {
             return Ok(None);
         };
-        let namespace = object.metadata.namespace.as_deref().ok_or_else(|| {
-            KubernetesDriverError::Precondition("sandbox namespace missing".into())
-        })?;
-        let uid = object
-            .metadata
-            .uid
-            .as_deref()
-            .ok_or_else(|| KubernetesDriverError::Precondition("sandbox UID missing".into()))?;
-        let placement = supervisor_placement(&object)?;
-        let mut pool_route = String::new();
-        let mut ownership_epoch = 0;
-        let mut member_address = None;
-        let pods = if let SupervisorPlacement::Shared { route } = &placement {
-            let Some(shared) = &self.shared_supervisor else {
-                return Ok(None);
-            };
-            let controller = shared.supervision().controller();
-            let Some(view) = controller.pool_view() else {
-                return Ok(None);
-            };
-            let Some(owner) = view
-                .owners
-                .get(route)
-                .filter(|_| view.desired.contains(route))
-            else {
-                return Ok(None);
-            };
-            let Some(member) = view.members.iter().find(|member| {
-                member.member_id == owner.member_id
-                    && member.process_id == owner.process_id
-                    && !member.leaving
-            }) else {
-                return Ok(None);
-            };
-            if !matches!(controller.observed(route),
-                openshell_supervisor_control::ObservedInstance::Reported(status)
-                    if status.sandbox_id == sandbox_id && status.ready
-                        && status.phase == openshell_supervisor_control::proto::SandboxInstancePhase::Supervising as i32)
-            {
-                return Ok(None);
-            }
-            let address = member
-                .runtime_address
-                .parse::<std::net::SocketAddr>()
-                .map_err(|_| {
-                    KubernetesDriverError::Precondition(
-                        "pool member runtime address is not an IP endpoint".into(),
-                    )
-                })?;
-            let pod =
-                Api::<Pod>::namespaced(self.client.clone(), &shared.config().service_namespace)
-                    .get_opt(&owner.member_id)
-                    .await
-                    .map_err(KubernetesDriverError::from_kube)?;
-            let Some(pod) = pod else {
-                return Ok(None);
-            };
-            let service =
-                Api::<Service>::namespaced(self.client.clone(), &shared.config().service_namespace)
-                    .get(&shared.config().service_name)
-                    .await
-                    .map_err(KubernetesDriverError::from_kube)?;
-            let Some(selector) = service
-                .spec
-                .as_ref()
-                .and_then(|spec| spec.selector.as_ref())
-                .filter(|selector| !selector.is_empty())
-            else {
-                return Ok(None);
-            };
-            if !selector.iter().all(|(key, value)| {
-                pod.metadata
-                    .labels
-                    .as_ref()
-                    .and_then(|labels| labels.get(key))
-                    == Some(value)
-            }) {
-                return Ok(None);
-            }
-            pool_route = route.clone();
-            ownership_epoch = owner.auth_epoch;
-            member_address = Some(address.ip());
-            vec![pod]
-        } else {
-            let selector =
-                format!("openshell.ai/sandbox-id={sandbox_id},openshell.ai/component=supervisor");
-            Api::<Pod>::namespaced(self.client.clone(), namespace)
-                .list(&ListParams::default().labels(&selector))
+        let runtime_address = runtime_address
+            .parse::<std::net::SocketAddr>()
+            .map_err(|_| {
+                KubernetesDriverError::Precondition("invalid supervisor runtime address".into())
+            })?;
+        let Some(pod) =
+            Api::<Pod>::namespaced(self.client.clone(), &shared.config().service_namespace)
+                .get_opt(member_id)
                 .await
                 .map_err(KubernetesDriverError::from_kube)?
-                .items
+        else {
+            return Ok(None);
         };
-        // Includes terminating members in the ambiguity check; never guess a
-        // replacement's ownership during a rollout.
-        let [pod]: [Pod; 1] = match pods.try_into() {
-            Ok(pods) => pods,
-            Err(_) => return Ok(None),
+        let service =
+            Api::<Service>::namespaced(self.client.clone(), &shared.config().service_namespace)
+                .get(&shared.config().service_name)
+                .await
+                .map_err(KubernetesDriverError::from_kube)?;
+        let Some(selector) = service
+            .spec
+            .as_ref()
+            .and_then(|spec| spec.selector.as_ref())
+            .filter(|selector| !selector.is_empty())
+        else {
+            return Ok(None);
         };
-        if pod.metadata.deletion_timestamp.is_some() {
+        if !selector.iter().all(|(key, value)| {
+            pod.metadata
+                .labels
+                .as_ref()
+                .and_then(|labels| labels.get(key))
+                == Some(value)
+        }) || pod.metadata.deletion_timestamp.is_some()
+            || pod.metadata.uid.is_none()
+        {
             return Ok(None);
         }
-        let app_port = i32::from(self.config.sandbox_runtime.app_listener.common.port);
+        let app_port = u32::from(self.config.sandbox_runtime.app_listener.common.port);
         if !pod
             .spec
             .as_ref()
@@ -2586,7 +2478,8 @@ impl KubernetesComputeDriver {
             .is_some_and(|container| {
                 container.ports.as_ref().is_some_and(|ports| {
                     ports.iter().any(|port| {
-                        port.name.as_deref() == Some("app") && port.container_port == app_port
+                        port.name.as_deref() == Some("app")
+                            && u32::try_from(port.container_port).ok() == Some(app_port)
                     })
                 }) && container.env.as_ref().is_some_and(|env| {
                     env.iter().any(|entry| {
@@ -2598,46 +2491,22 @@ impl KubernetesComputeDriver {
         {
             return Ok(None);
         }
-        let Some(pod_uid) = pod.metadata.uid.as_deref() else {
-            return Ok(None);
-        };
-        if matches!(placement, SupervisorPlacement::Dedicated)
-            && !pod
-                .metadata
-                .owner_references
-                .as_ref()
-                .is_some_and(|owners| owners.iter().any(|o| o.uid == uid && o.kind == "Sandbox"))
-        {
-            return Ok(None);
-        }
-        let Some(status) = pod.status else {
-            return Ok(None);
-        };
-        if status.phase.as_deref() != Some("Running") {
-            return Ok(None);
-        }
-        let Some(host) = status
-            .pod_ip
-            .filter(|ip| ip.parse::<std::net::IpAddr>().is_ok())
+        let Some(status) = pod
+            .status
+            .filter(|status| status.phase.as_deref() == Some("Running"))
         else {
             return Ok(None);
         };
-        if member_address
-            .is_some_and(|address| host.parse::<std::net::IpAddr>().ok() != Some(address))
-        {
+        let Some(host) = status
+            .pod_ip
+            .filter(|host| host.parse::<std::net::IpAddr>().ok() == Some(runtime_address.ip()))
+        else {
             return Ok(None);
-        }
-        let component = match placement {
-            SupervisorPlacement::Dedicated => pod_uid.to_string(),
-            SupervisorPlacement::Shared { route } => route,
         };
         Ok(Some(
             openshell_core::proto::compute::v1::SupervisorAppEndpoint {
                 host,
-                port: u32::from(self.config.sandbox_runtime.app_listener.common.port),
-                runtime_identity: kubernetes_runtime_identity(namespace, uid, &component),
-                pool_route,
-                ownership_epoch,
+                port: app_port,
             },
         ))
     }
@@ -3509,37 +3378,22 @@ impl KubernetesComputeDriver {
             .find(|container| container.name == SANDBOX_BOOTSTRAP_CONTAINER_NAME)
             .ok_or_else(|| fail("trusted bootstrap init container missing"))?;
         check_container(bootstrap, "bootstrap init container")?;
-        let mounts_volume = |container: &k8s_openapi::api::core::v1::Container,
-                             volume_name: &str| {
-            container
-                .volume_mounts
-                .as_deref()
-                .unwrap_or_default()
-                .iter()
-                .any(|mount| mount.name == volume_name)
-        };
-        if mounts_volume(agent, SANDBOX_BOOTSTRAP_VOLUME_NAME)
-            || !mounts_volume(bootstrap, SANDBOX_BOOTSTRAP_VOLUME_NAME)
-        {
-            return Err(fail(
-                "bootstrap Secret must be mounted only by the trusted init container",
-            ));
-        }
-        let secret_matches = spec
-            .volumes
-            .as_deref()
-            .unwrap_or_default()
-            .iter()
-            .any(|volume| {
-                volume.name == SANDBOX_BOOTSTRAP_VOLUME_NAME
-                    && volume
-                        .secret
+        for (name, key) in openshell_sandbox_backend::bootstrap::ENV_KEYS {
+            let matches = agent.env.as_deref().unwrap_or_default().iter().any(|env| {
+                env.name == name
+                    && env
+                        .value_from
                         .as_ref()
-                        .and_then(|secret| secret.secret_name.as_deref())
-                        == Some(sandbox_secret_name)
+                        .and_then(|source| source.secret_key_ref.as_ref())
+                        .is_some_and(|reference| {
+                            reference.name == sandbox_secret_name
+                                && reference.key == key
+                                && reference.optional != Some(true)
+                        })
             });
-        if !secret_matches {
-            return Err(fail("generation-specific sandbox Secret changed"));
+            if !matches {
+                return Err(fail("generation-specific Join token reference changed"));
+            }
         }
         Ok(())
     }
@@ -3811,6 +3665,17 @@ impl KubernetesComputeDriver {
             ),
             &self.config.supervisor_runtime_class_name,
         );
+        pod.spec.as_mut().unwrap().containers[0]
+            .env
+            .get_or_insert_default()
+            .push(k8s_openapi::api::core::v1::EnvVar {
+                name: openshell_sandbox_backend::bootstrap::SERVER_ENV.into(),
+                value: Some(format!(
+                    "/.openshell/supervisor/{}",
+                    openshell_sandbox_backend::bootstrap::SERVER_FILE
+                )),
+                ..Default::default()
+            });
         if warm {
             warm_pool::configure_dedicated_pod(
                 &mut pod,
@@ -4185,6 +4050,7 @@ impl KubernetesComputeDriver {
                 pod_uid,
                 service_ip,
                 control_policy,
+                ..
             } => (
                 KubernetesSupervisorClaim::Pod(pod_uid.clone()),
                 self.sandbox_runtime_control_path(
@@ -4245,19 +4111,23 @@ impl KubernetesComputeDriver {
         .provision()
         .map_err(|error| KubernetesDriverError::Message(error.to_string()))?;
         let workload_owner = runtime_pod_owner(&workload_pod_name, &workload_pod_uid);
-        let sandbox_secret = sandbox_bootstrap_secret(
-            namespace,
-            names,
-            sandbox_id,
-            provisioned
-                .boundary_config
-                .encode()
-                .map_err(|error| KubernetesDriverError::Message(error.to_string()))?,
-            tls.certificate_chain_pem.into_bytes(),
-            tls.private_key_pem.into_bytes(),
-            workload_owner.clone(),
-        );
-        Api::<Secret>::namespaced(self.client.clone(), namespace)
+        let mut sandbox_secret =
+            sandbox_bootstrap_secret(namespace, names, sandbox_id, workload_owner.clone());
+        let (bootstrap_address, bootstrap_route) = match &target {
+            GenerationLaunchTarget::Dedicated { service_ip, .. } => (
+                std::net::SocketAddr::new(*service_ip, self.config.sandbox_runtime.boundary_port),
+                String::new(),
+            ),
+            GenerationLaunchTarget::Shared { target, route, .. } => (target.address, route.clone()),
+        };
+        let bootstrap_server = prepare_wire_bootstrap(
+            &mut sandbox_secret,
+            provisioned.boundary_config,
+            bootstrap_address,
+            &bootstrap_route,
+        )?;
+        let secrets = Api::<Secret>::namespaced(self.client.clone(), namespace);
+        secrets
             .create(&PostParams::default(), &sandbox_secret)
             .await
             .map_err(KubernetesDriverError::from_kube)?;
@@ -4281,6 +4151,7 @@ impl KubernetesComputeDriver {
             launch_authentication: launch_authentication.clone(),
             staged,
             runtime_descriptor: provisioned.runtime_descriptor,
+            bootstrap_server,
             proxy_ca,
             target,
             admission_object,
@@ -4461,6 +4332,7 @@ impl KubernetesComputeDriver {
             launch_authentication,
             staged,
             runtime_descriptor,
+            bootstrap_server,
             proxy_ca,
             target,
             admission_object,
@@ -4509,7 +4381,7 @@ impl KubernetesComputeDriver {
                     .backend_descriptor()
                     .map_err(|error| KubernetesDriverError::Message(error.to_string()))?;
                 let supervisor_owner = runtime_pod_owner(&names.supervisor_pod, pod_uid);
-                let supervisor_secret = supervisor_bootstrap_secret(
+                let mut supervisor_secret = supervisor_bootstrap_secret(
                     namespace,
                     names,
                     sandbox_id,
@@ -4524,6 +4396,16 @@ impl KubernetesComputeDriver {
                     staged.upstream_proxy_ca_bundle,
                     staged.client_tls,
                     supervisor_owner.clone(),
+                );
+                supervisor_secret.data.as_mut().unwrap().insert(
+                    openshell_sandbox_backend::bootstrap::SERVER_FILE.into(),
+                    k8s_openapi::ByteString(serde_json::to_vec(&bootstrap_server).map_err(
+                        |_| {
+                            KubernetesDriverError::Message(
+                                "encode supervisor bootstrap input".into(),
+                            )
+                        },
+                    )?),
                 );
                 secrets
                     .create(&PostParams::default(), &supervisor_secret)
@@ -4545,7 +4427,7 @@ impl KubernetesComputeDriver {
                 remove_scheduling_gates(&pods, &names.supervisor_pod).await?;
             }
             GenerationLaunchTarget::Shared { shared, route, .. } => {
-                let registration = shared_instance_registration(
+                let mut registration = shared_instance_registration(
                     &admission_object,
                     route,
                     sandbox_id,
@@ -4553,6 +4435,7 @@ impl KubernetesComputeDriver {
                     launch_authentication,
                     proxy_ca,
                 )?;
+                registration.bootstrap = Some(bootstrap_server);
                 // The coordinator persists the launch material with the
                 // generation before it assigns the instance, so a restarted
                 // gateway rebuilds the host's assignments from the
@@ -5004,19 +4887,7 @@ impl KubernetesComputeDriver {
                     "Sandbox pod template has no volume list".to_string(),
                 )
             })?;
-        let sandbox_secret = volumes
-            .iter_mut()
-            .find(|volume| {
-                volume.get("name").and_then(serde_json::Value::as_str)
-                    == Some(SANDBOX_BOOTSTRAP_VOLUME_NAME)
-            })
-            .and_then(|volume| volume.get_mut("secret"))
-            .ok_or_else(|| {
-                KubernetesDriverError::Precondition(
-                    "Sandbox pod template is missing its bootstrap Secret volume".to_string(),
-                )
-            })?;
-        sandbox_secret["secretName"] = serde_json::json!(names.sandbox_secret);
+        volumes.retain(|volume| volume["name"] != SANDBOX_BOOTSTRAP_VOLUME_NAME);
         let image_pull_secrets = self.generation_image_pull_secret_names(&names);
         let restart = async {
             // Only the lease holder reconciles, and its lifecycle gate does
@@ -5094,6 +4965,12 @@ impl KubernetesComputeDriver {
                     // cold generation uses the logical Sandbox's new fences.
                     running_patch["spec"]["podTemplate"]["metadata"]["labels"][BOUNDARY_PAIR_LABEL] =
                         crate::sandbox_runtime::pair_label_value(sandbox_id).into();
+                    running_patch["spec"]["podTemplate"]["spec"]["containers"] =
+                        object.data["spec"]["podTemplate"]["spec"]["containers"].clone();
+                    configure_bootstrap_container(
+                        &mut running_patch["spec"]["podTemplate"]["spec"]["containers"],
+                        &names.sandbox_secret,
+                    );
                     running_patch
                 },
             )
@@ -6657,6 +6534,7 @@ fn shared_instance_registration(
             )
         })?,
         runtime_descriptor,
+        bootstrap: None,
         auth: launch_authentication.supervisor.clone(),
         main_process_spec: required_sandbox_annotation(
             object,
@@ -8306,13 +8184,76 @@ fn sandbox_runtime_awaits_launch(
             == Some(workload_pod_uid)
 }
 
+fn configure_bootstrap_container(containers: &mut serde_json::Value, secret: &str) {
+    use openshell_sandbox_backend::bootstrap;
+    let Some(containers) = containers.as_array_mut() else {
+        return;
+    };
+    let Some(agent) = containers
+        .iter_mut()
+        .find(|container| container["name"] == "agent")
+    else {
+        return;
+    };
+    agent["command"] = serde_json::json!([
+        format!("{SANDBOX_RUNTIME_MOUNT_PATH}/openshell-sandbox"),
+        "--join"
+    ]);
+    let env = agent
+        .as_object_mut()
+        .unwrap()
+        .entry("env")
+        .or_insert_with(|| serde_json::json!([]))
+        .as_array_mut()
+        .unwrap();
+    let inputs = bootstrap::ENV_KEYS;
+    env.retain(|entry| !inputs.iter().any(|(name, _)| entry["name"] == *name));
+    for (name, key) in inputs {
+        env.push(serde_json::json!({"name": name, "valueFrom": {"secretKeyRef": {"name": secret, "key": key}}}));
+    }
+}
+
+fn prepare_wire_bootstrap(
+    secret: &mut Secret,
+    config: openshell_sandbox_backend::boundary_protocol::BoundaryConfig,
+    address: std::net::SocketAddr,
+    route: &str,
+) -> Result<openshell_sandbox_backend::bootstrap::JoinServerConfig, KubernetesDriverError> {
+    let (credentials, server) =
+        openshell_sandbox_backend::bootstrap::provision(config, address.to_string(), route.into())
+            .map_err(KubernetesDriverError::Message)?;
+    let data = secret
+        .data
+        .as_mut()
+        .ok_or_else(|| KubernetesDriverError::Message("missing bootstrap Secret data".into()))?;
+    for (key, value) in [
+        ("join-token", credentials.join_token),
+        ("supervisor-address", credentials.address),
+    ] {
+        data.insert(key.into(), k8s_openapi::ByteString(value.into_bytes()));
+    }
+    Ok(server)
+}
+
 fn sandbox_bootstrap_secret_name(spec: &serde_json::Value) -> Option<&str> {
-    spec["volumes"]
-        .as_array()?
-        .iter()
-        .find(|volume| volume["name"] == SANDBOX_BOOTSTRAP_VOLUME_NAME)?["secret"]["secretName"]
-        .as_str()
-        .filter(|name| !name.is_empty())
+    let token = spec["containers"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|container| container["name"] == "agent")
+        .and_then(|agent| agent["env"].as_array())
+        .and_then(|env| {
+            env.iter()
+                .find(|entry| entry["name"] == openshell_sandbox_backend::bootstrap::TOKEN_ENV)
+        })
+        .and_then(|entry| entry["valueFrom"]["secretKeyRef"]["name"].as_str());
+    token.or_else(|| {
+        spec["volumes"]
+            .as_array()?
+            .iter()
+            .find(|volume| volume["name"] == SANDBOX_BOOTSTRAP_VOLUME_NAME)?["secret"]["secretName"]
+            .as_str()
+    })
 }
 
 /// Render the trusted init container that stages the sandbox runtime binary.
@@ -8335,7 +8276,6 @@ fn sandbox_bootstrap_init_container(
             "capabilities": {"drop": ["ALL"]}
         },
         "volumeMounts": [
-            {"name": SANDBOX_BOOTSTRAP_VOLUME_NAME, "mountPath": crate::sandbox_runtime::SANDBOX_BOOTSTRAP_INPUT_PATH, "readOnly": true},
             {"name": SANDBOX_RUNTIME_VOLUME_NAME, "mountPath": SANDBOX_RUNTIME_MOUNT_PATH},
             {"name": SANDBOX_STATE_VOLUME_NAME, "mountPath": SANDBOX_STATE_MOUNT_PATH}
         ]
@@ -8445,10 +8385,6 @@ fn apply_supervisor_sandbox_runtime_boundary(
         serde_json::json!({"name": SANDBOX_RUNTIME_VOLUME_NAME, "emptyDir": {"medium": "Memory"}}),
         serde_json::json!({"name": SANDBOX_STATE_VOLUME_NAME, "emptyDir": {"medium": "Memory"}}),
         serde_json::json!({
-            "name": SANDBOX_BOOTSTRAP_VOLUME_NAME,
-            "secret": {"secretName": params.sandbox_secret_name, "defaultMode": 0o440}
-        }),
-        serde_json::json!({
             "name": SANDBOX_POD_IDENTITY_VOLUME_NAME,
             "downwardAPI": {
                 "items": [{"path": "uid", "fieldRef": {"fieldPath": "metadata.uid"}}]
@@ -8489,8 +8425,7 @@ fn apply_supervisor_sandbox_runtime_boundary(
         "command".to_string(),
         serde_json::json!([
             format!("{SANDBOX_RUNTIME_MOUNT_PATH}/openshell-sandbox"),
-            "--bootstrap",
-            BOUNDARY_CONFIG_PATH,
+            "--join",
         ]),
     );
     container.insert(
@@ -8558,7 +8493,9 @@ fn apply_supervisor_sandbox_runtime_boundary(
 /// Apply workspace persistence transforms to an already-built pod template.
 ///
 /// This injects:
-///   1. A volume mount on the agent container at `/sandbox`.
+///   1. A volume mount on the agent container at `/sandbox`.  With a
+///      `workspace_owner`, it mounts the PVC's `WORKSPACE_SUB_PATH`
+///      directory rather than the PVC root.
 ///   2. An init container (same image) that seeds the PVC with the image's
 ///      original `/sandbox` contents on first use.
 ///
@@ -8611,10 +8548,14 @@ fn apply_workspace_persistence(
                 .or_insert_with(|| serde_json::json!([]))
                 .as_array_mut();
             if let Some(volume_mounts) = volume_mounts {
-                volume_mounts.push(serde_json::json!({
+                let mut mount = serde_json::json!({
                     "name": WORKSPACE_VOLUME_NAME,
                     "mountPath": WORKSPACE_MOUNT_PATH
-                }));
+                });
+                if workspace_owner.is_some() {
+                    mount["subPath"] = serde_json::json!(WORKSPACE_SUB_PATH);
+                }
+                volume_mounts.push(mount);
             }
         }
     }
@@ -8659,7 +8600,7 @@ fn apply_workspace_persistence(
             serde_json::json!({
                 "name": WORKSPACE_INIT_CONTAINER_NAME,
                 "image": image,
-                "command": [format!("{SANDBOX_RUNTIME_MOUNT_PATH}/openshell-sandbox"), "seed-workspace"],
+                "command": [format!("{SANDBOX_RUNTIME_MOUNT_PATH}/openshell-sandbox"), "seed-private-workspace"],
                 "securityContext": {
                     "runAsUser": uid,
                     "runAsGroup": gid,
@@ -9120,6 +9061,10 @@ fn sandbox_template_to_k8s_with_validated_config(
     let mut result = serde_json::Value::Object(template_value);
 
     apply_supervisor_sandbox_runtime_boundary(&mut result, params);
+    configure_bootstrap_container(
+        &mut result["spec"]["containers"],
+        params.sandbox_secret_name,
+    );
 
     // Inject workspace persistence (init container + PVC volume mount) so
     // that /sandbox data survives pod rescheduling. Skipped when the user
@@ -10145,6 +10090,7 @@ fn spawn_namespace_file_watcher(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sandbox_runtime::BOUNDARY_CONFIG_PATH;
 
     /// Serve Pod GETs over one reusable HTTP/1 connection per client,
     /// delaying a request for Pod `slow-<millis>` by that many milliseconds.
@@ -10479,7 +10425,7 @@ mod tests {
             watch_client: client,
             sandbox_api_version: Arc::new(OnceCell::new()),
             lifecycle_gates: Arc::default(),
-            app_endpoint_index: crate::app_endpoint_index::AppEndpointIndex::default(),
+
             config: KubernetesComputeConfig::default(),
             network_trust_bundle: None,
             operator_allowlist: None,
@@ -10882,6 +10828,12 @@ mod tests {
         }
         .provision()
         .unwrap();
+        let (_, bootstrap_server) = openshell_sandbox_backend::bootstrap::provision(
+            provisioned.boundary_config,
+            target.address.to_string(),
+            route.clone(),
+        )
+        .unwrap();
         let shared = driver
             .shared_supervisor
             .clone()
@@ -10900,6 +10852,7 @@ mod tests {
                 client_tls: None,
             },
             runtime_descriptor: provisioned.runtime_descriptor,
+            bootstrap_server,
             proxy_ca: generate_proxy_ca_material().unwrap(),
             target: GenerationLaunchTarget::Shared {
                 shared,
@@ -12567,7 +12520,7 @@ mod tests {
             watch_client: client,
             sandbox_api_version: Arc::new(OnceCell::new()),
             lifecycle_gates: Arc::default(),
-            app_endpoint_index: crate::app_endpoint_index::AppEndpointIndex::default(),
+
             config: KubernetesComputeConfig::default(),
             operator_allowlist: None,
             shared_supervisor: None,
@@ -12662,7 +12615,7 @@ mod tests {
             watch_client: client,
             sandbox_api_version: Arc::new(OnceCell::new()),
             lifecycle_gates: Arc::default(),
-            app_endpoint_index: crate::app_endpoint_index::AppEndpointIndex::default(),
+
             config: KubernetesComputeConfig::default(),
             operator_allowlist: None,
             shared_supervisor: None,
@@ -13849,8 +13802,7 @@ mod tests {
             agent["command"],
             serde_json::json!([
                 format!("{SANDBOX_RUNTIME_MOUNT_PATH}/openshell-sandbox"),
-                "--bootstrap",
-                BOUNDARY_CONFIG_PATH
+                "--join"
             ])
         );
         assert_eq!(agent["securityContext"]["runAsUser"], 1500);
@@ -13893,11 +13845,23 @@ mod tests {
             workspace_init["command"],
             serde_json::json!([
                 format!("{SANDBOX_RUNTIME_MOUNT_PATH}/openshell-sandbox"),
-                "seed-workspace"
+                "seed-private-workspace"
             ])
         );
         assert_eq!(workspace_init["securityContext"]["runAsUser"], 1500);
         assert_eq!(workspace_init["imagePullPolicy"], "Always");
+        let workspace_mount = agent["volumeMounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|mount| mount["name"] == WORKSPACE_VOLUME_NAME)
+            .unwrap();
+        assert_eq!(workspace_mount["mountPath"], WORKSPACE_MOUNT_PATH);
+        assert_eq!(workspace_mount["subPath"], WORKSPACE_SUB_PATH);
+        assert_eq!(
+            workspace_init["volumeMounts"][0],
+            serde_json::json!({"name": WORKSPACE_VOLUME_NAME, "mountPath": WORKSPACE_INIT_MOUNT_PATH})
+        );
         assert_eq!(
             workspace_init["securityContext"]["capabilities"],
             serde_json::json!({"drop": ["ALL"]})
@@ -15498,7 +15462,7 @@ mod tests {
             watch_client: client,
             sandbox_api_version: Arc::new(OnceCell::new()),
             lifecycle_gates: Arc::default(),
-            app_endpoint_index: crate::app_endpoint_index::AppEndpointIndex::default(),
+
             config,
             network_trust_bundle: None,
             operator_allowlist: None,
@@ -15806,7 +15770,7 @@ mod tests {
                 watch_client: client,
                 sandbox_api_version: Arc::new(OnceCell::new()),
                 lifecycle_gates: Arc::default(),
-                app_endpoint_index: crate::app_endpoint_index::AppEndpointIndex::default(),
+
                 config: managed_config(&[]),
                 network_trust_bundle: None,
                 operator_allowlist: None,
