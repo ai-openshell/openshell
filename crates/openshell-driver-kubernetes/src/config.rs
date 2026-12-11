@@ -170,8 +170,9 @@ impl FromStr for WorkspaceVolume {
 /// Supports bare integers (bytes), IEC binary suffixes (`Ki Mi Gi Ti Pi Ei`),
 /// and SI decimal suffixes (`k M G T P E`, plus the `m` milli suffix which
 /// rounds up to at least one byte). This is deliberately a small subset of the
-/// full quantity grammar — enough to bound a workspace size — and does not
-/// accept exponent (`e`) notation.
+/// full quantity grammar — enough to bound a workspace size. The number must be
+/// plain decimal digits with an optional fraction: no sign, no exponent (`e`)
+/// notation. Zero is rejected because a zero-sized workspace evicts the pod.
 #[allow(
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss,
@@ -189,19 +190,27 @@ pub(crate) fn parse_quantity_bytes(quantity: &str) -> Result<u64, String> {
         return Err(format!("invalid quantity '{quantity}': missing number"));
     }
 
+    let plain_decimal = number.chars().all(|c| c.is_ascii_digit() || c == '.')
+        && number.chars().filter(|c| *c == '.').count() <= 1
+        && number.chars().any(|c| c.is_ascii_digit());
+    if !plain_decimal {
+        return Err(format!(
+            "invalid quantity '{quantity}': '{number}' is not a plain decimal number"
+        ));
+    }
     let value: f64 = number
         .parse()
         .map_err(|_| format!("invalid quantity '{quantity}': '{number}' is not a number"))?;
-    if value < 0.0 {
-        return Err(format!(
-            "invalid quantity '{quantity}': must not be negative"
-        ));
-    }
 
     // Round up so a fractional or milli quantity never resolves to zero bytes.
     let bytes = (value * multiplier).ceil();
     if !bytes.is_finite() || bytes > u64::MAX as f64 {
         return Err(format!("invalid quantity '{quantity}': out of range"));
+    }
+    if bytes == 0.0 {
+        return Err(format!(
+            "invalid quantity '{quantity}': must be greater than zero"
+        ));
     }
     Ok(bytes as u64)
 }
@@ -946,10 +955,10 @@ impl KubernetesComputeConfig {
         let default_bytes = parse_quantity_bytes(default_size)
             .map_err(|err| format!("workspace_default_storage_size: {err}"))?;
 
-        if self.workspace_max_storage_size.is_empty() {
+        let max_size = self.workspace_max_storage_size.trim();
+        if max_size.is_empty() {
             return Ok(());
         }
-        let max_size = &self.workspace_max_storage_size;
         let max_bytes = parse_quantity_bytes(max_size)
             .map_err(|err| format!("workspace_max_storage_size: {err}"))?;
 
@@ -962,11 +971,15 @@ impl KubernetesComputeConfig {
         Ok(())
     }
 
-    fn effective_workspace_default_storage_size(&self) -> &str {
-        if self.workspace_default_storage_size.is_empty() {
+    /// The gateway default workspace size, trimmed, with the empty-string
+    /// sentinel resolved to the built-in default.
+    #[must_use]
+    pub fn effective_workspace_default_storage_size(&self) -> &str {
+        let size = self.workspace_default_storage_size.trim();
+        if size.is_empty() {
             DEFAULT_WORKSPACE_STORAGE_SIZE
         } else {
-            &self.workspace_default_storage_size
+            size
         }
     }
 
@@ -975,8 +988,9 @@ impl KubernetesComputeConfig {
     /// larger, so gateways configured before the maximum existed keep starting.
     #[must_use]
     pub fn effective_workspace_max_storage_size(&self) -> &str {
-        if !self.workspace_max_storage_size.is_empty() {
-            return &self.workspace_max_storage_size;
+        let max_size = self.workspace_max_storage_size.trim();
+        if !max_size.is_empty() {
+            return max_size;
         }
         let default_size = self.effective_workspace_default_storage_size();
         match (
@@ -1923,6 +1937,48 @@ mod tests {
         assert!(parse_quantity_bytes("").is_err());
         assert!(parse_quantity_bytes("abc").is_err());
         assert!(parse_quantity_bytes("-5Gi").is_err());
+        assert!(parse_quantity_bytes("+5Gi").is_err());
+        assert!(parse_quantity_bytes(".").is_err());
+        assert!(parse_quantity_bytes("1.2.3Gi").is_err());
+        assert!(parse_quantity_bytes("inf").is_err());
+        assert!(parse_quantity_bytes("NaN").is_err());
+    }
+
+    #[test]
+    fn parse_quantity_bytes_rejects_zero() {
+        for zero in ["0", "0Gi", "0.0Mi", "0m"] {
+            assert!(
+                parse_quantity_bytes(zero).is_err(),
+                "{zero} must be rejected"
+            );
+        }
+        assert_eq!(parse_quantity_bytes("1m").unwrap(), 1);
+    }
+
+    #[test]
+    fn parse_quantity_bytes_rejects_exponent_notation() {
+        for exponent in ["1e3", "1E3", "2e9Mi", "1.5e3"] {
+            assert!(
+                parse_quantity_bytes(exponent).is_err(),
+                "{exponent} must be rejected"
+            );
+        }
+        assert_eq!(
+            parse_quantity_bytes("1E").unwrap(),
+            1_000_000_000_000_000_000
+        );
+    }
+
+    #[test]
+    fn workspace_sizes_are_trimmed() {
+        let cfg = KubernetesComputeConfig {
+            workspace_default_storage_size: " 20Gi ".to_string(),
+            workspace_max_storage_size: " 30Gi ".to_string(),
+            ..KubernetesComputeConfig::default()
+        };
+        cfg.validate_workspace_sizes().unwrap();
+        assert_eq!(cfg.effective_workspace_default_storage_size(), "20Gi");
+        assert_eq!(cfg.effective_workspace_max_storage_size(), "30Gi");
     }
 
     #[test]

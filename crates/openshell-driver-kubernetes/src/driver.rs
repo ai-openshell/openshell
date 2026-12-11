@@ -2373,7 +2373,7 @@ impl KubernetesComputeDriver {
             image_pull_secrets: &self.config.image_pull_secrets,
             default_runtime_class_name: &self.config.default_runtime_class_name,
             service_account_name: &self.config.service_account_name,
-            workspace_default_storage_size: &self.config.workspace_default_storage_size,
+            workspace_default_storage_size: self.config.effective_workspace_default_storage_size(),
             workspace_volume: self.config.workspace_volume,
             workspace_max_storage_size: self.config.effective_workspace_max_storage_size(),
             workspace_request_ephemeral_storage: self.config.workspace_request_ephemeral_storage,
@@ -2768,7 +2768,7 @@ impl KubernetesComputeDriver {
             service_account_name: &self.config.service_account_name,
             sandbox_id: &sandbox.id,
             enable_user_namespaces: self.config.enable_user_namespaces,
-            workspace_default_storage_size: &self.config.workspace_default_storage_size,
+            workspace_default_storage_size: self.config.effective_workspace_default_storage_size(),
             workspace_volume: self.config.workspace_volume,
             workspace_max_storage_size: self.config.effective_workspace_max_storage_size(),
             workspace_request_ephemeral_storage: self.config.workspace_request_ephemeral_storage,
@@ -8677,7 +8677,11 @@ fn resolve_workspace(
         params.workspace_default_storage_size
     };
 
-    let size = match driver_config.workspace_storage_size.as_deref() {
+    let size = match driver_config
+        .workspace_storage_size
+        .as_deref()
+        .map(str::trim)
+    {
         Some(requested) => {
             let requested_bytes = parse_quantity_bytes(requested)
                 .map_err(|err| format!("workspace_storage_size: {err}"))?;
@@ -14709,6 +14713,35 @@ mod tests {
             .as_array()
             .expect("PVC mode must emit volumeClaimTemplates");
         assert_eq!(vcts[0]["spec"]["resources"]["requests"]["storage"], "7Gi");
+    }
+
+    #[test]
+    fn per_sandbox_storage_size_is_trimmed_and_zero_is_rejected() {
+        let spec_with = |size: &str| SandboxSpec {
+            template: Some(SandboxTemplate {
+                driver_config: Some(json_struct(serde_json::json!({
+                    "workspace_volume": "empty_dir",
+                    "workspace_storage_size": size
+                }))),
+                ..SandboxTemplate::default()
+            }),
+            ..SandboxSpec::default()
+        };
+        let cr = sandbox_to_k8s_spec_for_test(Some(&spec_with(" 5Gi ")), &empty_dir_params());
+        let volume = cr["spec"]["podTemplate"]["spec"]["volumes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|v| v["name"] == WORKSPACE_VOLUME_NAME)
+            .unwrap()
+            .clone();
+        assert_eq!(volume["emptyDir"]["sizeLimit"], "5Gi");
+
+        for invalid in ["0", "1e3"] {
+            let err = sandbox_to_k8s_spec(Some(&spec_with(invalid)), &empty_dir_params())
+                .expect_err("invalid workspace size must be rejected");
+            assert!(err.contains("workspace_storage_size"), "{err}");
+        }
     }
 
     #[tokio::test]

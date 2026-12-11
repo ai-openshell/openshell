@@ -404,7 +404,7 @@ openshell sandbox create \
 | Field | Description |
 |---|---|
 | `workspace_volume` | `persistent_volume_claim` or `empty_dir`. Overrides the gateway default for this sandbox. |
-| `workspace_storage_size` | Workspace size: the `emptyDir` size limit or the PVC request. Rejected when it exceeds the gateway `workspace_max_storage_size`. |
+| `workspace_storage_size` | Workspace size: the `emptyDir` size limit or the PVC request, as a positive decimal quantity such as `5Gi` or `500M`. Exponent notation is not accepted. Rejected when it exceeds the gateway `workspace_max_storage_size`. |
 
 ## Sandbox User Identity
 

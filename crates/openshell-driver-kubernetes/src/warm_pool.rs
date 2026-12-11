@@ -178,7 +178,9 @@ impl KubernetesComputeDriver {
                 service_account_name: &self.config.service_account_name,
                 sandbox_id: physical_id,
                 enable_user_namespaces: self.config.enable_user_namespaces,
-                workspace_default_storage_size: &self.config.workspace_default_storage_size,
+                workspace_default_storage_size: self
+                    .config
+                    .effective_workspace_default_storage_size(),
                 workspace_volume: self.config.workspace_volume,
                 workspace_max_storage_size: self.config.effective_workspace_max_storage_size(),
                 workspace_request_ephemeral_storage: self
