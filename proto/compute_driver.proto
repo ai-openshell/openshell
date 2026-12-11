@@ -92,6 +92,47 @@ service ComputeDriverConfigurationUpdates {
       returns (UpdateSandboxConfigurationResponse);
 }
 
+// Optional private service, advertised with openshell.compute.workload-reference.
+// Only the gateway may ask its configured driver to identify a live workload.
+service ComputeDriverWorkloadReferences {
+  // Resolve from trusted engine state. Absent or stale generations fail closed.
+  rpc ResolveWorkloadReference(ResolveWorkloadReferenceRequest)
+      returns (ResolveWorkloadReferenceResponse);
+}
+
+message ResolveWorkloadReferenceRequest {
+  // Gateway-assigned immutable sandbox ID.
+  string sandbox_id = 1;
+  // Engine lookup hint. A name alone never establishes ownership.
+  string name = 2;
+  // Gateway generation that the driver must independently match against the runtime.
+  string generation_id = 3;
+}
+
+message ResolveWorkloadReferenceResponse {
+  // Binding observed by the driver, checked against the request by the gateway.
+  string sandbox_id = 1;
+  string generation_id = 2;
+  // Present only for a live workload identified on this driver host.
+  LocalWorkloadProcess process = 3;
+}
+
+// Local Linux process evidence for the workload, scoped to the engine host.
+// Resolve again across attestation and on cache reuse. Never forward a PID to
+// a broker on another host or in a different PID numbering namespace.
+message LocalWorkloadProcess {
+  // Immutable engine object that owns this process, such as a full container ID.
+  string runtime_identity = 1;
+  // Workload process ID as seen by the driver and its node-local broker.
+  uint32 pid = 2;
+  // Field 22 of /proc/<pid>/stat in kernel clock ticks since boot.
+  uint64 start_time_ticks = 3;
+  // Linux kernel boot ID for the host on which the evidence was collected.
+  string boot_id = 4;
+  // Inode of the PID namespace in which the PID above was resolved.
+  uint64 pid_namespace_inode = 5;
+}
+
 message UpdateSandboxConfigurationRequest {
   // Shared lifecycle, image, revision and runtime identity preconditions.
   SandboxUpdatePreconditions preconditions = 1;
