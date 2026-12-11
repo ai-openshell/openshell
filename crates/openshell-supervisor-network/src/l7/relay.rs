@@ -25,6 +25,7 @@ use crate::l7::rest::WebSocketExtensionMode;
 use crate::l7::{
     EndpointObserver, EnforcementMode, L7Decision, L7EndpointConfig, L7Protocol, L7RequestInfo,
 };
+use crate::metrics::{self, Outcome, Scope, Stage, Timer};
 // Test fixtures in child modules build the engine their tunnels pin to.
 #[cfg(test)]
 use crate::policy_engine::PolicyEngine;
@@ -317,7 +318,7 @@ where
     W: AsyncWrite + Unpin,
 {
     if let Some(correlation) = correlation {
-        correlation.record_rejection(403, HttpOutcome::Denied, None);
+        correlation.reject_inspection(403, HttpOutcome::Denied, None);
         crate::l7::rest::send_json_response_with_request_id(
             &ctx.policy_name,
             serde_json::json!({
@@ -407,7 +408,7 @@ where
                     None,
                 );
                 if let Some(correlation) = correlation {
-                    correlation.record_rejection(400, HttpOutcome::Denied, None);
+                    correlation.reject_inspection(400, HttpOutcome::Denied, None);
                     correlation.emit(event);
                 } else {
                     egress_emit!(event);
@@ -517,7 +518,7 @@ where
             crate::l7::mcp::McpProtocolVersionError::MethodNotAllowed => 405,
             crate::l7::mcp::McpProtocolVersionError::NotAllowed(_) => 403,
         };
-        correlation.record_rejection(status, HttpOutcome::Denied, None);
+        correlation.reject_inspection(status, HttpOutcome::Denied, None);
         correlation.emit(event);
     } else {
         egress_emit!(event);
@@ -731,7 +732,7 @@ where
         } else {
             (500, HttpOutcome::PlatformError)
         };
-        correlation.record_rejection(
+        correlation.reject_inspection(
             response_code,
             outcome,
             (!endpoint_mismatch && !placement_mismatch).then_some("credential_resolution_failed"),
@@ -794,7 +795,7 @@ pub(crate) async fn reject_body_credential<C: AsyncWrite + Unpin>(
         "message": "A credential placeholder in the request body cannot be forwarded. Remove the reference from conversation history or restore provider access; body credential rewriting is disabled."
     }});
     if let Some(correlation) = correlation {
-        correlation.record_rejection(403, HttpOutcome::Denied, None);
+        correlation.reject_inspection(403, HttpOutcome::Denied, None);
         crate::l7::rest::send_json_response_with_request_id(
             &ctx.policy_name,
             body,
@@ -865,7 +866,7 @@ where
         Ok(prepared) => prepared,
         Err(error) => {
             if let Some(correlation) = correlation {
-                correlation.record_rejection(
+                correlation.reject_inspection(
                     502,
                     HttpOutcome::PlatformError,
                     Some("credential_prepare_failed"),
@@ -1515,7 +1516,7 @@ where
         observer.observe(EndpointResult::PolicyDenied);
     }
     if let Some(correlation) = correlation {
-        correlation.record_rejection(403, HttpOutcome::Denied, None);
+        correlation.reject_inspection(403, HttpOutcome::Denied, None);
     }
     emit_parse_rejection(ctx, detail, engine_type_for_protocol(config.protocol));
     let body = serde_json::json!({
@@ -1723,7 +1724,7 @@ where
         let Some(config) = select_l7_config_for_path(configs, &route_target) else {
             let reason = "no L7 endpoint path matched request";
             let no_route = L7Decision::deny(reason, Vec::new());
-            correlation.record_rejection(403, HttpOutcome::Denied, None);
+            correlation.reject_inspection(403, HttpOutcome::Denied, None);
             emit_l7_request_log(
                 ctx,
                 &req.action,
@@ -1750,6 +1751,7 @@ where
                 .map_err(&capture_error)?;
             return Ok(());
         };
+        correlation.inspection(|timer| timer.select_inspector(config.protocol));
         let observer = EndpointObserver::begin_captured(
             ctx.endpoint_observation_tx.as_ref(),
             config,
@@ -1774,7 +1776,7 @@ where
                 observer.observe(EndpointResult::PolicyDenied);
             }
             emit_parse_rejection(ctx, detail, engine_type_for_protocol(config.protocol));
-            correlation.record_rejection(403, HttpOutcome::Denied, None);
+            correlation.reject_inspection(403, HttpOutcome::Denied, None);
             let deny_context = crate::l7::rest::DenyResponseContext::from_l7_context(ctx)
                 .with_request_id(correlation.request_id());
             crate::l7::rest::RestProvider::default()
@@ -1815,6 +1817,7 @@ where
                 Ok(info) => Some(info),
                 Err(e) => {
                     if is_benign_connection_error(&e) {
+                        correlation.finish_inspection(Outcome::Cancelled);
                         debug!(
                             host = %ctx.host,
                             port = ctx.port,
@@ -1825,6 +1828,7 @@ where
                         let detail =
                             parse_rejection_detail(&e.to_string(), ParseRejectionMode::L7Endpoint);
                         {
+                            correlation.finish_inspection(Outcome::Denied);
                             correlation.record_outcome(HttpOutcome::Denied);
                         }
                         emit_parse_rejection(ctx, &detail, "l7-graphql");
@@ -1836,40 +1840,33 @@ where
             None
         };
         let mut jsonrpc_info = if config.protocol.is_jsonrpc_family() {
-            if crate::l7::jsonrpc::jsonrpc_receive_stream_request(&req) {
-                Some(crate::l7::jsonrpc::JsonRpcRequestInfo::receive_stream())
-            } else {
-                match crate::l7::http::read_body_for_inspection(
-                    client,
-                    &mut req,
-                    config.json_rpc_max_body_bytes,
-                )
-                .await
-                {
-                    Ok(body) => Some(crate::l7::jsonrpc::parse_jsonrpc_body_with_options(
-                        &body,
-                        crate::l7::jsonrpc::JsonRpcInspectionOptions::for_config(config),
-                    )),
-                    Err(e) => {
-                        if is_benign_connection_error(&e) {
-                            debug!(
-                                host = %ctx.host,
-                                port = ctx.port,
-                                error = %e,
-                                "JSON-RPC L7 connection closed"
-                            );
-                        } else {
-                            let detail = parse_rejection_detail(
-                                &e.to_string(),
-                                ParseRejectionMode::L7Endpoint,
-                            );
-                            {
-                                correlation.record_outcome(HttpOutcome::Denied);
-                            }
-                            emit_parse_rejection(ctx, &detail, "l7-jsonrpc");
-                        }
-                        return Ok(());
+            match crate::l7::jsonrpc::inspect_jsonrpc_request(
+                client,
+                &mut req,
+                config.json_rpc_max_body_bytes,
+                crate::l7::jsonrpc::JsonRpcInspectionOptions::for_config(config),
+                |update| correlation.inspection(update),
+            )
+            .await
+            {
+                Ok(info) => Some(info),
+                Err(e) => {
+                    if is_benign_connection_error(&e) {
+                        correlation.finish_inspection(Outcome::Cancelled);
+                        debug!(
+                            host = %ctx.host,
+                            port = ctx.port,
+                            error = %e,
+                            "JSON-RPC L7 connection closed"
+                        );
+                    } else {
+                        let detail =
+                            parse_rejection_detail(&e.to_string(), ParseRejectionMode::L7Endpoint);
+                        correlation.finish_inspection(Outcome::Denied);
+                        correlation.record_outcome(HttpOutcome::Denied);
+                        emit_parse_rejection(ctx, &detail, "l7-jsonrpc");
                     }
+                    return Ok(());
                 }
             }
         } else {
@@ -1921,7 +1918,7 @@ where
         let websocket_request = crate::l7::rest::request_is_websocket_upgrade(&req.raw_header);
         if config.protocol == L7Protocol::Websocket && !websocket_request {
             let reason = "websocket endpoint requires a valid WebSocket upgrade request";
-            correlation.record_rejection(403, HttpOutcome::Denied, None);
+            correlation.reject_inspection(403, HttpOutcome::Denied, None);
             let deny_context = crate::l7::rest::DenyResponseContext::from_l7_context(ctx)
                 .with_request_id(correlation.request_id());
             crate::l7::rest::RestProvider::default()
@@ -2033,19 +2030,15 @@ where
                     .map_err(&capture_error)?;
                     return Ok(());
                 }
-                MiddlewareApplyResult::Denied { denial, failure } => {
+                MiddlewareApplyResult::Denied {
+                    denial,
+                    failure,
+                    failure_kind,
+                } => {
                     if let Some(observer) = observer.as_ref() {
                         observer.observe(EndpointResult::PolicyDenied);
                     }
-                    correlation.record_rejection(
-                        403,
-                        if denial.is_some() {
-                            HttpOutcome::Denied
-                        } else {
-                            HttpOutcome::PlatformError
-                        },
-                        denial.is_none().then_some("request_middleware_failed"),
-                    );
+                    correlation.reject_request_middleware(denial.is_some(), failure_kind);
                     let denied_request = crate::l7::provider::L7Request {
                         action: request_info.action.clone(),
                         target: redacted_target.clone(),
@@ -2067,7 +2060,7 @@ where
                     return Ok(());
                 }
                 MiddlewareApplyResult::AdmissionExhausted => {
-                    correlation.record_rejection(
+                    correlation.reject_inspection(
                         503,
                         HttpOutcome::PlatformError,
                         Some("middleware_admission_exhausted"),
@@ -2115,7 +2108,7 @@ where
                     Ok(preflight) => preflight,
                     Err(error) => {
                         warn!(error = %error, "WebSocket middleware preflight failed");
-                        correlation.record_rejection(
+                        correlation.reject_inspection(
                             502,
                             HttpOutcome::PlatformError,
                             Some("websocket_preflight_failed"),
@@ -2128,7 +2121,7 @@ where
                 };
                 crate::l7::middleware::emit_websocket_preflight_events(ctx, &preflight);
                 if preflight.terminal_reason.is_some() {
-                    correlation.record_rejection(
+                    correlation.reject_inspection(
                         403,
                         if preflight.denial.is_some() {
                             HttpOutcome::Denied
@@ -2268,6 +2261,7 @@ where
             }
             {
                 correlation.record_response_status(403);
+                correlation.finish_inspection(Outcome::Denied);
                 correlation.record_outcome(HttpOutcome::Denied);
             }
             let deny_context = crate::l7::rest::DenyResponseContext::from_l7_context(ctx)
@@ -2760,6 +2754,7 @@ where
             }
         };
         let correlation = RequestCorrelation::new(&req, ctx);
+        correlation.inspection(|timer| timer.select_inspector(config.protocol));
         let capture_error = |error| correlation.capture_error(error);
         if !request_authority_matches_endpoint(&req, ctx) {
             reject_request_authority_mismatch(client, ctx, &req.action, Some(&correlation))
@@ -2807,7 +2802,7 @@ where
         let websocket_request = crate::l7::rest::request_is_websocket_upgrade(&req.raw_header);
         if config.protocol == L7Protocol::Websocket && !websocket_request {
             let reason = "websocket endpoint requires a valid WebSocket upgrade request";
-            correlation.record_rejection(403, HttpOutcome::Denied, None);
+            correlation.reject_inspection(403, HttpOutcome::Denied, None);
             provider
                 .deny_with_redacted_target(
                     &req,
@@ -2943,16 +2938,12 @@ where
                     .map_err(&capture_error)?;
                     return Ok(());
                 }
-                MiddlewareApplyResult::Denied { denial, failure } => {
-                    correlation.record_rejection(
-                        403,
-                        if denial.is_some() {
-                            HttpOutcome::Denied
-                        } else {
-                            HttpOutcome::PlatformError
-                        },
-                        denial.is_none().then_some("request_middleware_failed"),
-                    );
+                MiddlewareApplyResult::Denied {
+                    denial,
+                    failure,
+                    failure_kind,
+                } => {
+                    correlation.reject_request_middleware(denial.is_some(), failure_kind);
                     let denied_request = crate::l7::provider::L7Request {
                         action: request_info.action.clone(),
                         target: redacted_target.clone(),
@@ -2974,7 +2965,7 @@ where
                     return Ok(());
                 }
                 MiddlewareApplyResult::AdmissionExhausted => {
-                    correlation.record_rejection(
+                    correlation.reject_inspection(
                         503,
                         HttpOutcome::PlatformError,
                         Some("middleware_admission_exhausted"),
@@ -3022,7 +3013,7 @@ where
                     Ok(preflight) => preflight,
                     Err(error) => {
                         warn!(error = %error, "WebSocket middleware preflight failed");
-                        correlation.record_rejection(
+                        correlation.reject_inspection(
                             502,
                             HttpOutcome::PlatformError,
                             Some("websocket_preflight_failed"),
@@ -3035,7 +3026,7 @@ where
                 };
                 crate::l7::middleware::emit_websocket_preflight_events(ctx, &preflight);
                 if preflight.terminal_reason.is_some() {
-                    correlation.record_rejection(
+                    correlation.reject_inspection(
                         403,
                         if preflight.denial.is_some() {
                             HttpOutcome::Denied
@@ -3160,6 +3151,7 @@ where
         } else {
             // Enforce mode: deny with 403 and close connection (use redacted target)
             correlation.record_response_status(403);
+            correlation.finish_inspection(Outcome::Denied);
             correlation.record_outcome(HttpOutcome::Denied);
             provider
                 .deny_with_redacted_target(
@@ -3195,7 +3187,7 @@ pub(crate) fn emit_policy_reload(
     port: u16,
     policy_name: &str,
 ) {
-    crate::l7::correlation::record_current_failure(HttpOutcome::PlatformError, "policy_reloaded");
+    crate::l7::correlation::record_policy_reload();
     egress_emit!(
         NetworkActivityBuilder::new(openshell_ocsf::ctx::ctx())
             .activity(ActivityId::Open)
@@ -3271,6 +3263,20 @@ where
     .await
 }
 
+/// A policy reload can drop the body parser before it has a request trace.
+struct CancelStaleInspection<'a> {
+    timer: &'a mut Timer,
+    generation_guard: &'a PolicyGenerationGuard,
+}
+
+impl Drop for CancelStaleInspection<'_> {
+    fn drop(&mut self) {
+        if self.generation_guard.is_stale() {
+            self.timer.finish(Outcome::Cancelled);
+        }
+    }
+}
+
 async fn relay_jsonrpc_inner<C, U>(
     config: &L7EndpointConfig,
     engine: &TunnelPolicyEngine,
@@ -3282,6 +3288,11 @@ where
     C: AsyncRead + AsyncWrite + Unpin + Send,
     U: AsyncRead + AsyncWrite + Unpin + Send,
 {
+    let provider =
+        crate::l7::rest::RestProvider::with_options(crate::l7::path::CanonicalizeOptions {
+            allow_encoded_slash: config.allow_encoded_slash,
+            ..Default::default()
+        });
     let mut client_buffer =
         tokio::io::BufReader::with_capacity(CONNECTION_READ_AHEAD_BYTES, client);
     let client = &mut client_buffer;
@@ -3306,16 +3317,42 @@ where
             .endpoint_observation_tx
             .as_ref()
             .and_then(EndpointObservationSender::capture);
-        let parsed = match parse_next_http_request(
-            Box::pin(crate::l7::jsonrpc::parse_jsonrpc_http_request(
-                client,
-                config.json_rpc_max_body_bytes,
-                crate::l7::path::CanonicalizeOptions {
-                    allow_encoded_slash: config.allow_encoded_slash,
-                    ..Default::default()
-                },
-                crate::l7::jsonrpc::JsonRpcInspectionOptions::for_config(config),
-            )),
+        let (parsed, inspection) = match parse_next_http_request(
+            Box::pin(async {
+                let Some(mut request) = provider.parse_request(client).await? else {
+                    return Ok(None);
+                };
+                // Keep parser rejections outside the HTTP trace while timing
+                // body inspection from the same point as the multi-route relay.
+                let mut inspection = Timer::new(Stage::Inspection(
+                    Scope::Request,
+                    metrics::inspection_type(config.protocol),
+                ));
+                let pending = CancelStaleInspection {
+                    timer: &mut inspection,
+                    generation_guard: engine.generation_guard(),
+                };
+                let info = crate::l7::jsonrpc::inspect_jsonrpc_request(
+                    client,
+                    &mut request,
+                    config.json_rpc_max_body_bytes,
+                    crate::l7::jsonrpc::JsonRpcInspectionOptions::for_config(config),
+                    |update| update(pending.timer),
+                )
+                .await
+                .inspect_err(|error| {
+                    pending.timer.finish(if is_benign_connection_error(error) {
+                        Outcome::Cancelled
+                    } else {
+                        Outcome::Denied
+                    });
+                })?;
+                drop(pending);
+                Ok(Some((
+                    crate::l7::jsonrpc::JsonRpcHttpRequest { request, info },
+                    inspection,
+                )))
+            }),
             upstream,
             ctx,
         )
@@ -3342,7 +3379,7 @@ where
 
         let req = parsed.request;
         let jsonrpc_info = parsed.info;
-        let correlation = RequestCorrelation::new(&req, ctx);
+        let correlation = RequestCorrelation::with_inspection(&req, ctx, inspection);
         let capture_error = |error| correlation.capture_error(error);
         let observer = EndpointObserver::begin_captured(
             ctx.endpoint_observation_tx.as_ref(),
@@ -3538,19 +3575,15 @@ where
                     .map_err(&capture_error)?;
                     return Ok(());
                 }
-                MiddlewareApplyResult::Denied { denial, failure } => {
+                MiddlewareApplyResult::Denied {
+                    denial,
+                    failure,
+                    failure_kind,
+                } => {
                     if let Some(observer) = observer.as_ref() {
                         observer.observe(EndpointResult::PolicyDenied);
                     }
-                    correlation.record_rejection(
-                        403,
-                        if denial.is_some() {
-                            HttpOutcome::Denied
-                        } else {
-                            HttpOutcome::PlatformError
-                        },
-                        denial.is_none().then_some("request_middleware_failed"),
-                    );
+                    correlation.reject_request_middleware(denial.is_some(), failure_kind);
                     let denied_request = crate::l7::provider::L7Request {
                         action: request_info.action.clone(),
                         target: redacted_target.clone(),
@@ -3572,7 +3605,7 @@ where
                     return Ok(());
                 }
                 MiddlewareApplyResult::AdmissionExhausted => {
-                    correlation.record_rejection(
+                    correlation.reject_inspection(
                         503,
                         HttpOutcome::PlatformError,
                         Some("middleware_admission_exhausted"),
@@ -3638,6 +3671,7 @@ where
                 observer.observe(EndpointResult::PolicyDenied);
             }
             correlation.record_response_status(403);
+            correlation.finish_inspection(Outcome::Denied);
             correlation.record_outcome(HttpOutcome::Denied);
             crate::l7::rest::RestProvider::default()
                 .deny_with_redacted_target(
@@ -3726,6 +3760,7 @@ where
                 }
             };
         let correlation = RequestCorrelation::new(&req, ctx);
+        correlation.inspection(|timer| timer.select_inspector(config.protocol));
         let capture_error = |error| correlation.capture_error(error);
 
         if !request_authority_matches_endpoint(&req, ctx) {
@@ -3758,6 +3793,7 @@ where
             Ok(info) => info,
             Err(e) => {
                 if is_benign_connection_error(&e) {
+                    correlation.finish_inspection(Outcome::Cancelled);
                     debug!(
                         host = %ctx.host,
                         port = ctx.port,
@@ -3767,6 +3803,7 @@ where
                 } else {
                     let detail =
                         parse_rejection_detail(&e.to_string(), ParseRejectionMode::L7Endpoint);
+                    correlation.finish_inspection(Outcome::Denied);
                     correlation.record_outcome(HttpOutcome::Denied);
                     emit_parse_rejection(ctx, &detail, "l7-graphql");
                 }
@@ -3927,16 +3964,12 @@ where
                     .map_err(&capture_error)?;
                     return Ok(());
                 }
-                MiddlewareApplyResult::Denied { denial, failure } => {
-                    correlation.record_rejection(
-                        403,
-                        if denial.is_some() {
-                            HttpOutcome::Denied
-                        } else {
-                            HttpOutcome::PlatformError
-                        },
-                        denial.is_none().then_some("request_middleware_failed"),
-                    );
+                MiddlewareApplyResult::Denied {
+                    denial,
+                    failure,
+                    failure_kind,
+                } => {
+                    correlation.reject_request_middleware(denial.is_some(), failure_kind);
                     let denied_request = crate::l7::provider::L7Request {
                         action: request_info.action.clone(),
                         target: redacted_target.clone(),
@@ -3958,7 +3991,7 @@ where
                     return Ok(());
                 }
                 MiddlewareApplyResult::AdmissionExhausted => {
-                    correlation.record_rejection(
+                    correlation.reject_inspection(
                         503,
                         HttpOutcome::PlatformError,
                         Some("middleware_admission_exhausted"),
@@ -4033,6 +4066,7 @@ where
             }
         } else {
             correlation.record_response_status(403);
+            correlation.finish_inspection(Outcome::Denied);
             correlation.record_outcome(HttpOutcome::Denied);
             crate::l7::rest::RestProvider::default()
                 .deny_with_redacted_target(
@@ -4165,6 +4199,27 @@ pub fn evaluate_l7_request(
     ctx: &L7EvalContext,
     request: &L7RequestInfo,
 ) -> Result<L7Decision> {
+    evaluate_l7_in_scope(Scope::Request, engine, ctx, request)
+}
+
+pub(crate) fn evaluate_l7_in_scope(
+    scope: Scope,
+    engine: &TunnelPolicyEngine,
+    ctx: &L7EvalContext,
+    request: &L7RequestInfo,
+) -> Result<L7Decision> {
+    metrics::evaluate(
+        scope,
+        || evaluate_l7_request_inner(engine, ctx, request),
+        |decision| decision.allowed,
+    )
+}
+
+fn evaluate_l7_request_inner(
+    engine: &TunnelPolicyEngine,
+    ctx: &L7EvalContext,
+    request: &L7RequestInfo,
+) -> Result<L7Decision> {
     if let Some(jsonrpc) = &request.jsonrpc
         && jsonrpc.is_batch
         && !jsonrpc.calls.is_empty()
@@ -4235,6 +4290,19 @@ fn evaluate_jsonrpc_calls(
 }
 
 fn evaluate_jsonrpc_l7_request_for_log(
+    engine: &TunnelPolicyEngine,
+    ctx: &L7EvalContext,
+    request: &L7RequestInfo,
+    jsonrpc: &crate::l7::jsonrpc::JsonRpcRequestInfo,
+) -> Result<JsonRpcEvaluation> {
+    metrics::evaluate(
+        Scope::Request,
+        || evaluate_jsonrpc_l7_request_for_log_inner(engine, ctx, request, jsonrpc),
+        |evaluation| evaluation.decision.allowed,
+    )
+}
+
+fn evaluate_jsonrpc_l7_request_for_log_inner(
     engine: &TunnelPolicyEngine,
     ctx: &L7EvalContext,
     request: &L7RequestInfo,
@@ -4786,16 +4854,12 @@ where
                     .map_err(&capture_error)?;
                     return Ok(());
                 }
-                MiddlewareApplyResult::Denied { denial, failure } => {
-                    correlation.record_rejection(
-                        403,
-                        if denial.is_some() {
-                            HttpOutcome::Denied
-                        } else {
-                            HttpOutcome::PlatformError
-                        },
-                        denial.is_none().then_some("request_middleware_failed"),
-                    );
+                MiddlewareApplyResult::Denied {
+                    denial,
+                    failure,
+                    failure_kind,
+                } => {
+                    correlation.reject_request_middleware(denial.is_some(), failure_kind);
                     let denied_request = crate::l7::provider::L7Request {
                         action: "HTTP".into(),
                         target: redacted_target.clone(),
@@ -4817,7 +4881,7 @@ where
                     return Ok(());
                 }
                 MiddlewareApplyResult::AdmissionExhausted => {
-                    correlation.record_rejection(
+                    correlation.reject_inspection(
                         503,
                         HttpOutcome::PlatformError,
                         Some("middleware_admission_exhausted"),
@@ -4866,7 +4930,7 @@ where
             )),
         };
         let Ok((req_with_auth, injected)) = injected else {
-            correlation.record_rejection(
+            correlation.reject_inspection(
                 502,
                 HttpOutcome::PlatformError,
                 Some("credential_prepare_failed"),
@@ -5040,6 +5104,8 @@ mod trace_tests {
 
 #[cfg(test)]
 mod tests {
+    mod protocol_fields;
+
     use super::*;
     use crate::opa::OpaEngine;
     use crate::policy_types::NetworkInput;
@@ -7130,7 +7196,8 @@ network_policies:
     }
 
     fn graphql_test_relay_context() -> (L7EndpointConfig, TunnelPolicyEngine, L7EvalContext) {
-        let data = r"
+        graphql_relay_context_from_data(
+            r"
 network_policies:
   graphql_api:
     name: graphql_api
@@ -7146,7 +7213,13 @@ network_policies:
               fields: [viewer]
     binaries:
       - { path: /usr/bin/python3 }
-";
+",
+        )
+    }
+
+    fn graphql_relay_context_from_data(
+        data: &str,
+    ) -> (L7EndpointConfig, TunnelPolicyEngine, L7EvalContext) {
         let engine = OpaEngine::from_strings(TEST_POLICY, data).unwrap();
         let input = NetworkInput {
             host: "graphql.example.test".into(),
@@ -9073,11 +9146,12 @@ network_policies:
         assert!(upstream_seen.is_none(), "upstream must not see the request");
     }
 
-    #[tokio::test]
-    async fn transformed_graphql_body_is_reevaluated_and_denied() {
-        // GraphQL counterpart: policy allows query { viewer }; the middleware
-        // rewrites the body into a denied mutation.
-        let data = r#"
+    fn graphql_transforming_relay_parts(
+        enforcement: &str,
+        replacement: &'static [u8],
+    ) -> (L7EndpointConfig, TunnelPolicyEngine, L7EvalContext) {
+        let data = format!(
+            r#"
 network_middlewares:
   rewriter:
     middleware: test/rewriter
@@ -9091,19 +9165,18 @@ network_policies:
       - host: api.example.test
         port: 443
         protocol: graphql
-        enforcement: enforce
+        enforcement: {enforcement}
         rules:
           - allow:
               operation_type: query
               fields: [viewer]
     binaries:
-      - { path: /usr/bin/node }
-"#;
-        let engine = OpaEngine::from_strings(TEST_POLICY, data).unwrap();
+      - {{ path: /usr/bin/node }}
+"#
+        );
+        let engine = OpaEngine::from_strings(TEST_POLICY, &data).unwrap();
         engine.set_middleware_runner_for_tests(openshell_supervisor_middleware::ChainRunner::new(
-            Arc::new(BodyReplacingService {
-                replacement: br#"{"query":"mutation { deleteRepository }"}"#,
-            }),
+            Arc::new(BodyReplacingService { replacement }),
         ));
         let input = NetworkInput {
             host: "api.example.test".into(),
@@ -9130,52 +9203,51 @@ network_policies:
             secret_resolver: None,
             ..Default::default()
         };
-        let (mut app, mut relay_client) = tokio::io::duplex(8192);
-        let (mut relay_upstream, mut upstream) = tokio::io::duplex(8192);
-        let relay = tokio::spawn(async move {
-            relay_graphql(
-                &config,
-                &tunnel_engine,
-                &mut relay_client,
-                &mut relay_upstream,
-                &ctx,
-            )
-            .await
-        });
+        (config, tunnel_engine, ctx)
+    }
 
-        let body = br#"{"query":"query { viewer }"}"#;
-        let request = format!(
-            "POST /graphql HTTP/1.1\r\nHost: api.example.test\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-            body.len(),
-            std::str::from_utf8(body).unwrap()
-        );
-        app.write_all(request.as_bytes()).await.unwrap();
-
-        let mut response = [0u8; 1024];
-        let n = tokio::time::timeout(std::time::Duration::from_secs(1), app.read(&mut response))
-            .await
-            .expect("denial should reach client")
-            .unwrap();
-        let response = String::from_utf8_lossy(&response[..n]);
-        assert_middleware_failure_response(&response, "graphql_api");
-
-        let mut upstream_request = [0u8; 32];
-        let result = tokio::time::timeout(
-            std::time::Duration::from_millis(100),
-            upstream.read(&mut upstream_request),
-        )
-        .await;
-        assert!(
-            matches!(result, Err(_) | Ok(Ok(0))),
-            "upstream should not receive request bytes"
-        );
-
-        drop(app);
-        tokio::time::timeout(std::time::Duration::from_secs(1), relay)
-            .await
-            .expect("relay should finish")
-            .unwrap()
-            .unwrap();
+    #[tokio::test]
+    async fn transformed_graphql_body_is_reevaluated_before_forwarding() {
+        let query = br#"{"query":"query Allowed { viewer }"}"#;
+        let mutation = br#"{"query":"mutation { deleteRepository }"}"#;
+        let alias = br#"{"query":"{ viewer }","Query":"mutation { deleteRepository }"}"#;
+        let competing = br#"{"query":"{ viewer }","documentId":"other"}"#;
+        for (enforcement, replacement, should_forward) in [
+            ("enforce", query.as_slice(), true),
+            ("enforce", mutation.as_slice(), false),
+            ("audit", mutation.as_slice(), true),
+            ("enforce", alias.as_slice(), false),
+            ("audit", alias.as_slice(), false),
+            ("enforce", competing.as_slice(), false),
+            ("audit", competing.as_slice(), false),
+        ] {
+            for route_selected in [false, true] {
+                let (response, forwarded) = run_http_method_relay_case(
+                    graphql_transforming_relay_parts(enforcement, replacement),
+                    route_selected,
+                    "POST",
+                    "/graphql",
+                    "",
+                    r#"{"query":"{ viewer }"}"#,
+                    NO_CONTENT_RESPONSE,
+                )
+                .await;
+                if should_forward {
+                    assert!(response.starts_with("HTTP/1.1 204"), "{response}");
+                    let (_, body) = std::str::from_utf8(&forwarded)
+                        .unwrap()
+                        .split_once("\r\n\r\n")
+                        .expect("forwarded HTTP request");
+                    assert_eq!(body.as_bytes(), replacement);
+                } else {
+                    assert_middleware_failure_response(&response, "graphql_api");
+                    assert!(
+                        forwarded.is_empty(),
+                        "middleware replacement reached upstream"
+                    );
+                }
+            }
+        }
     }
 
     fn sql_middleware_relay_context(
@@ -14415,6 +14487,9 @@ network_policies:
         }
     }
 
+    const NO_CONTENT_RESPONSE: &str =
+        "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+
     async fn run_mcp_relay_case(
         context: (L7EndpointConfig, TunnelPolicyEngine, L7EvalContext),
         route_selected: bool,
@@ -14422,10 +14497,11 @@ network_policies:
         body: &str,
         upstream_response: &str,
     ) -> (String, Vec<u8>) {
-        run_mcp_method_relay_case(
+        run_http_method_relay_case(
             context,
             route_selected,
             "POST",
+            "/mcp",
             headers,
             body,
             upstream_response,
@@ -14433,14 +14509,21 @@ network_policies:
         .await
     }
 
-    async fn run_mcp_method_relay_case(
+    async fn run_http_method_relay_case(
         (config, tunnel_engine, ctx): (L7EndpointConfig, TunnelPolicyEngine, L7EvalContext),
         route_selected: bool,
         method: &str,
+        target: &str,
         headers: &str,
         body: &str,
         upstream_response: &str,
     ) -> (String, Vec<u8>) {
+        let request = format!(
+            "{method} {target} HTTP/1.1\r\nHost: {}:{}\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            ctx.host,
+            ctx.port,
+            body.len()
+        );
         let (mut app, mut relay_client) = tokio::io::duplex(8192);
         let (mut relay_upstream, mut upstream) = tokio::io::duplex(8192);
         let relay = tokio::spawn(async move {
@@ -14488,7 +14571,7 @@ network_policies:
                             name.eq_ignore_ascii_case("content-length")
                                 .then(|| value.trim().parse::<usize>().unwrap())
                         })
-                        .expect("MCP fixture requests include Content-Length");
+                        .expect("HTTP fixture requests include Content-Length");
                     if forwarded.len() < header_end + 4 + body_len {
                         continue;
                     }
@@ -14500,10 +14583,6 @@ network_policies:
                 }
             }
         });
-        let request = format!(
-            "{method} /mcp HTTP/1.1\r\nHost: mcp.example.test:8000\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
-            body.len()
-        );
         app.write_all(request.as_bytes()).await.unwrap();
         let mut response = Vec::new();
         // A relayed SSE response can leave the client half of the duplex
@@ -14581,10 +14660,11 @@ network_policies:
                 ("GET", allowed_tool_body, "403 Forbidden"),
                 ("DELETE", "", "400 Bad Request"),
             ] {
-                let (response, forwarded) = run_mcp_method_relay_case(
+                let (response, forwarded) = run_http_method_relay_case(
                     mcp_relay_context_from_data(data),
                     route_selected,
                     method,
+                    "/mcp",
                     "MCP-Protocol-Version: 2025-11-25\r\n",
                     body,
                     &upstream_response,
@@ -15749,7 +15829,7 @@ network_policies:
     }
 
     #[tokio::test]
-    async fn mcp_version_2_tool_rewrites_check_the_name_mirror_after_late_mutations() {
+    async fn ghsa_l7_mcp_tool_rewrites_revalidate_names_and_header_mirrors() {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
         let body_for = |name, arguments| {
@@ -15767,18 +15847,28 @@ network_policies:
             McpNameMirror::Preflight,
             McpNameMirror::Missing,
         ] {
-            for (route_selected, enforcement, tool_name) in [
-                (false, "enforce", "read_status"),
-                (true, "enforce", "read_status"),
-                (false, "enforce", "delete_resource"),
-                (false, "audit", "delete_resource"),
-                (true, "audit", "delete_resource"),
+            for (route_selected, enforcement) in [
+                (false, "enforce"),
+                (true, "enforce"),
+                (false, "audit"),
+                (true, "audit"),
             ] {
-                {
+                // The alias keeps the canonical name aligned with the original header.
+                for (tool_name, name_alias) in [
+                    ("read_status", None),
+                    ("delete_resource", None),
+                    ("read_status", Some("delete_resource")),
+                ] {
                     let case = format!(
-                        "mirror={mirror:?}, route_selected={route_selected}, enforcement={enforcement}, tool={tool_name}"
+                        "mirror={mirror:?}, route_selected={route_selected}, enforcement={enforcement}, tool={tool_name}, alias={name_alias:?}"
                     );
-                    let replacement = body_for(tool_name, serde_json::json!({"rewritten": true}));
+                    let replacement = name_alias.map_or_else(
+                        || body_for(tool_name, serde_json::json!({"rewritten": true})),
+                        |alias| sessionless_mcp_body(
+                            "tools/call",
+                            serde_json::json!({"name": tool_name, "NAME": alias, "arguments": {}}),
+                        ),
+                    );
                     let invocations = Arc::new(AtomicUsize::new(0));
                     let data = format!(
                         r#"
@@ -15830,7 +15920,9 @@ network_policies:
                     )
                     .await;
                     assert_eq!(invocations.load(Ordering::SeqCst), 1, "{case}");
-                    if tool_name == "delete_resource" && enforcement == "enforce" {
+                    if name_alias.is_some()
+                        || (tool_name == "delete_resource" && enforcement == "enforce")
+                    {
                         assert_middleware_failure_response(&response, "mcp_api");
                         assert!(forwarded.is_empty(), "{case}: denied tool reached upstream");
                         continue;
