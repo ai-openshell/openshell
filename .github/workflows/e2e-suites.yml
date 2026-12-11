@@ -179,9 +179,8 @@ jobs:
             runner=openshell-test-runner-prebuilt
           fi
           nix build --no-link ".#${runner}" || nix build --no-link ".#${runner}"
-          # Only this environment's disk, kernel and inputs disk, which the
-          # Build tmachine job pushed to Cachix; the runner builds the same
-          # attribute and reuses this result.
+          # Only this environment's base image, layers and inputs disk; the
+          # runner builds the same attribute and reuses this result.
           nix build --no-link ".#tmachine-envs.${ENVIRONMENT}" || nix build --no-link ".#tmachine-envs.${ENVIRONMENT}"
           # The row in the matrix file sets the family, package, disruption,
           # test threads and test timeout. A prebuilt program replaces the

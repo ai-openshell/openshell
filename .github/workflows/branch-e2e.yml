@@ -293,8 +293,8 @@ jobs:
       image-tag: ${{ needs.pr_metadata.outputs.sha }}
       push-images: false
 
-  # Build tmachine, the runner and the environment disks once and push them to
-  # Cachix, so the matrix jobs download them instead of each building them.
+  # Build tmachine and the runner once and push them to Cachix, so the matrix
+  # jobs substitute them instead of each compiling them from source.
   build-tmachine:
     name: Build tmachine
     needs: [pr_metadata]
@@ -308,16 +308,6 @@ jobs:
         with:
           persist-credentials: false
           ref: ${{ needs.pr_metadata.outputs.sha }}
-      # Extracting a changed distro base boots its cloud image (images.nix).
-      # Enable KVM before installing Nix, which detects it then.
-      - name: Enable KVM access
-        run: |
-          set -euo pipefail
-          if [[ ! -c /dev/kvm ]]; then
-            echo "::error::The runner did not expose /dev/kvm"
-            exit 1
-          fi
-          sudo chmod 0666 /dev/kvm
       - uses: ./.github/actions/setup-nix
         with:
           cachix-auth-token: ${{ secrets.CACHIX_AUTH_TOKEN }}
@@ -325,24 +315,6 @@ jobs:
         run: |
           nix build --no-link .#tmachine-unwrapped .#openshell-test-runner-prebuilt \
             || nix build --no-link .#tmachine-unwrapped .#openshell-test-runner-prebuilt
-      - name: Build the environment disks
-        run: |
-          set -euo pipefail
-          # The environments the matrix uses. Build only the disks Cachix
-          # doesn't have yet (setup-nix pushes each as it is built): a plain
-          # build would download the rest.
-          nix build --no-link .#openshell-test-matrix || nix build --no-link .#openshell-test-matrix
-          envs=$(nix run .#openshell-test-matrix -- matrix --file tests/suites/ci-matrix.yaml \
-            | jq -r '[.include[].environment] | unique | join(" ")')
-          attrs=()
-          for env in ${envs}; do attrs+=(".#tmachine-envs.${env}"); done
-          mapfile -t missing < <(nix build --dry-run "${attrs[@]}" 2>&1 \
-            | grep -o '/nix/store/[^ ]*-tmachine-env-[^ ]*\.drv' | sort -u)
-          echo "Building ${#missing[@]} environment disks"
-          if (( ${#missing[@]} )); then
-            nix build --no-link "${missing[@]/%/^*}" || nix build --no-link "${missing[@]/%/^*}"
-          fi
-          df -h /
 
   # Built here, in parallel with the other builds, instead of in
   # prepare-integration.

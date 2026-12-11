@@ -149,7 +149,7 @@ let
   # An environment's boot files: its setup disk, assembled from the distro
   # base and its layers (assemble.nix), plus links to the kernel, initrd and
   # inputs disk. tmachine builds `tmachine-envs.<name>` when it starts the
-  # environment, so a job fetches only this environment's disk, kernel and
+  # environment, so a job fetches only this environment's base, layers and
   # inputs disk. The disk doesn't depend on tmachine itself, so tmachine
   # changes don't rebuild disks or invalidate install disks.
   environmentDisk =

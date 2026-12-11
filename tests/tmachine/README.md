@@ -8,7 +8,7 @@ A test VM is a stack of three qcow2 disks, each an overlay on the one below and 
 
 | Disk | What's on it | Built by | Cached where |
 |---|---|---|---|
-| **Setup** | Distro, container runtime, test fixtures | Nix, without a VM | Cachix (pieces and, for `x86_64-linux`, finished disks) and the local Nix store |
+| **Setup** | Distro, container runtime, test fixtures | Nix, without a VM | Pieces in Cachix; the assembled disk in the local Nix store |
 | **Install** | OpenShell from the commit under test (binaries, or the Helm chart on k3s) | Ansible in a booted VM | `~/.cache/tmachine/disks/install/` |
 | **Session** | Whatever the tests write | The test run | Nowhere: discarded after each run |
 
@@ -27,7 +27,7 @@ An environment is a base plus a list of layers, such as `fedora-podman-rootless-
 2. converts the image to a zstd-compressed `rootfs.qcow2`, which holds only the used blocks (0.4-0.8 GB); VMs only read it, writing to an overlay;
 3. links in the kernel, initrd and inputs disk.
 
-The derivation doesn't depend on tmachine itself, so editing tmachine doesn't rebuild disks or invalidate install disks. Like any Nix build, it is downloaded from Cachix when Cachix has it; otherwise Nix fetches that environment's base, layers and inputs disk and assembles the disk locally in 10-30 seconds.
+The derivation doesn't depend on tmachine itself, so editing tmachine doesn't rebuild disks or invalidate install disks. Building it fetches only that environment's base, layers and inputs disk. The disk itself is quick to assemble (10-30 seconds), so it is built locally (`allowSubstitutes = false`) and never pushed to Cachix (the `setup-nix` action's `pushFilter`): the shared Cachix plan has room for the pieces, not for a finished disk per environment.
 
 ### 3. Running an environment
 
@@ -55,7 +55,7 @@ After SSH comes up, tmachine runs `sudo systemctl start tmachine-ready.target` (
 
 ### 5. CI
 
-A `Build tmachine` job compiles `tmachine` and `openshell-test-runner-prebuilt` (the runner without the Rust toolchains) once, and builds each `x86_64-linux` environment disk the CI matrix uses that Cachix doesn't have yet (`nix build --dry-run` picks them, so it never downloads the others); `setup-nix` pushes everything a job builds to Cachix. Each matrix job then downloads `openshell-test-runner-prebuilt` and its finished `tmachine-envs.<environment>` and runs `openshell-test-runner run --bundle ...`. tmachine uses nixpkgs' headless `qemu_test`, about half the download of the default QEMU.
+A `Build tmachine` job compiles `tmachine` and `openshell-test-runner-prebuilt` (the runner without the Rust toolchains) once and pushes them to Cachix. Each matrix job then runs `nix build .#openshell-test-runner-prebuilt`, `nix build .#tmachine-envs.<environment>` (only that environment's pieces, plus a local assembly) and `openshell-test-runner run --bundle ...`. `setup-nix` pushes everything a job builds to Cachix except the `tmachine-env-` disks. tmachine uses nixpkgs' headless `qemu_test`, about half the download of the default QEMU.
 
 ## Design notes
 

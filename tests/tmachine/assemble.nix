@@ -19,8 +19,9 @@ let
   #  4. qemu-img converts the image to a zstd-compressed qcow2, which holds
   #     only the used blocks, compressed (0.4-0.8 GB instead of 1-2 GB). VMs
   #     only read it: their writes go to an overlay.
-  # CI builds every environment disk once and pushes it to Cachix (the Build
-  # tmachine job in branch-e2e.yml), so test jobs download a finished disk.
+  # The disk is quick to assemble, so it is built locally and never
+  # substituted (and the setup-nix action keeps tmachine-env-* out of Cachix,
+  # whose storage the bases, layers and inputs disks need).
   mkDisk =
     {
       name,
@@ -30,6 +31,8 @@ let
     }:
     pkgs.runCommand name
       {
+        preferLocalBuild = true;
+        allowSubstitutes = false;
         nativeBuildInputs = [
           qemu
           pkgs.e2fsprogs
