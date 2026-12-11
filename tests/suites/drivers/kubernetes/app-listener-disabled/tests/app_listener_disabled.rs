@@ -38,7 +38,10 @@ const APP_TARGET: &str = "8080";
 const APP_PORT: u16 = 9443;
 const TOPOLOGY_ENV: &str = "OPENSHELL_TEST_APP_LISTENER_TOPOLOGY";
 const SUPERVISOR_CONTAINER: &str = "supervisor";
-const TIMEOUT: Duration = Duration::from_mins(2);
+/// Bound on the gateway serving the application, and on the supervisor Pods
+/// running. With sandbox startup, both fit the suite's 300-second
+/// `test_timeout` in tests/suites/ci-matrix.yaml with time to report.
+const TIMEOUT: Duration = Duration::from_secs(90);
 const POLL_INTERVAL: Duration = Duration::from_secs(1);
 
 /// With the listener disabled, the gateway serves a sandbox's exposed service

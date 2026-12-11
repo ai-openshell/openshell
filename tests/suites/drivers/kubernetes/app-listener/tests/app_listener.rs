@@ -60,8 +60,11 @@ const TOPOLOGY_ENV: &str = "OPENSHELL_TEST_APP_LISTENER_TOPOLOGY";
 const METRICS_PORT: u16 = 9090;
 /// The container that runs the supervisor, in dedicated and shared Pods.
 const SUPERVISOR_CONTAINER: &str = "supervisor";
-/// How long a new or changed route may take to be served.
-const ROUTE_TIMEOUT: Duration = Duration::from_mins(2);
+/// How long a new or changed route may take to be served. The withdrawal
+/// test waits for routes up to four times besides its quiet and close
+/// periods, which together fit the suite's 420-second `test_timeout` in
+/// tests/suites/ci-matrix.yaml.
+const ROUTE_TIMEOUT: Duration = Duration::from_secs(60);
 const POLL_INTERVAL: Duration = Duration::from_secs(1);
 /// Longer than the 30 seconds a quiet stream could be mistaken for idle.
 const QUIET: Duration = Duration::from_secs(35);
