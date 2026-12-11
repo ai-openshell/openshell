@@ -32,6 +32,7 @@ installers:
   k3s-spire-node-local:       {}
   k3s-warm-pool:              {}
   k3s-warm-pool-shared-supervisor: {}
+  k3s-session-migration:      {}
   k3s-workspace-empty-dir:    {}
   k3s-workspace-managed:      {}
   k3s-workspace-operator:     {}
@@ -59,6 +60,7 @@ suites:
   features/corporate-proxy:           { family: features, package: corporate-proxy }
   features/driver-config:             { family: features, package: driver-config }
   features/gateway-mtls:              { family: features, package: gateway-mtls }
+  features/gateway-session-migration: { family: features, package: gateway-session-migration, test_threads: 1, test_timeout: 900 }
   features/host-gateway:              { family: features, package: host-gateway }
   features/keycloak-provider-refresh: { family: features, package: keycloak-provider-refresh }
   features/middleware-http-hooks:     { family: features, package: middleware-http-hooks }
@@ -106,6 +108,7 @@ rows:
   - { suite: destructive/kubernetes-spire-node-local, environment: ubuntu-k3s,                             installer: k3s-spire-node-local }
   - { suite: destructive/kubernetes-warm-pool,   environment: ubuntu-k3s,                                  installer: k3s-warm-pool }
   - { suite: destructive/kubernetes-warm-pool,   environment: ubuntu-k3s,                                  installer: k3s-warm-pool-shared-supervisor }
+  - { suite: features/gateway-session-migration, environment: ubuntu-k3s,                                  installer: k3s-session-migration }
   - { suite: drivers/kubernetes/workspace-empty-dir, environment: ubuntu-k3s,                              installer: k3s-workspace-empty-dir }
   - { suite: drivers/kubernetes/workspace-managed, environment: ubuntu-k3s,                                installer: k3s-workspace-managed }
   - { suite: drivers/kubernetes/workspace-operator, environment: ubuntu-k3s,                               installer: k3s-workspace-operator }

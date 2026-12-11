@@ -79,7 +79,10 @@ four shared hosts, scales gateways from one to two to three, and verifies that
 each gateway receives established sessions. It rolls the gateway Deployment
 with active local and peer relays, checks that terminating gateways wait for
 those streams, and verifies unchanged workload PIDs and data-plane Pod UIDs.
-The wrapper owns its release and uses an external PostgreSQL fixture.
+The wrapper owns its release and uses an external PostgreSQL fixture. The
+assertions run through nextest and `#[testkit::test]` in
+`tests/suites/features/gateway-session-migration`; the same package runs in
+the E2E matrix with the `k3s-session-migration` tmachine installer.
 
 ### Gateway metrics
 
