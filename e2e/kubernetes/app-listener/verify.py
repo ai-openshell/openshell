@@ -287,12 +287,13 @@ def main():
         )
 
     def identity(name):
-        obj = json.loads(
-            run([*k, "get", "sandbox", "default--" + name, "-o", "json"]).stdout
-        )
-        pod = json.loads(
-            run([*k, "get", "pod", "default--" + name, "-o", "json"]).stdout
-        )
+        selector = f"openshell.ai/sandbox-workspace=default,openshell.ai/sandbox-name={name}"
+        (obj,) = json.loads(
+            run([*k, "get", "sandbox", "-l", selector, "-o", "json"]).stdout
+        )["items"]
+        metadata = obj["metadata"]
+        pod_name = metadata["annotations"].get("agents.x-k8s.io/pod-name", metadata["name"])
+        pod = json.loads(run([*k, "get", "pod", pod_name, "-o", "json"]).stdout)
         return (
             obj["metadata"]["uid"],
             pod["metadata"]["uid"],
