@@ -3,7 +3,7 @@
 {{- $state := .Values.node.hostStatePath -}}
 {{- if ne .Values.node.backend "firecracker" -}}
 {{- fail (printf "node.backend %q is not implemented; only \"firecracker\" is currently supported" .Values.node.backend) -}}
-{{- end -}}
+{{- end }}
 apiVersion: v1
 kind: ConfigMap
 metadata:

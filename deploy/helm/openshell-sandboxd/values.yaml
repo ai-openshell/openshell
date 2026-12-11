@@ -112,6 +112,12 @@ openshell:
   agentSandbox:
     preflight:
       enabled: false
+  # Firecracker microVMs masquerade through the host node IP rather than a
+  # Pod labeled openshell.ai/boundary-role=workload, so the subchart's
+  # pod-only supervisor NetworkPolicy would drop guest traffic to port 5500.
+  # Guest egress isolation is enforced by openshell-sandboxd's nftables fence.
+  networkPolicy:
+    enabled: false
   supervisor:
     replicas: 2
     service:

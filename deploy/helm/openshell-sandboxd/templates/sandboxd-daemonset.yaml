@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 {{- $name := include "openshell-sandboxd.fullname" . -}}
-{{- $state := .Values.node.hostStatePath -}}
+{{- $state := .Values.node.hostStatePath }}
 apiVersion: apps/v1
 kind: DaemonSet
 metadata:

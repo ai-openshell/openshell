@@ -10,10 +10,10 @@ use openshell_core::sandbox_placement::SandboxPlacementStore;
 use openshell_sandboxd_proto::tls_reload::ReloadingTls;
 use openshell_sandboxd_scheduler::driver::{NodeSchedulerDriver, NodeSchedulerService};
 use openshell_sandboxd_scheduler::nodes::NodePool;
-use openshell_supervisor_control::SharedSupervision;
+use openshell_supervisor_control::{HostAccount, SharedSupervision};
 use tokio::sync::watch;
 
-use crate::config::{KubernetesComputeConfig, KubernetesScheduler};
+use crate::config::{KubernetesComputeConfig, KubernetesScheduler, SupervisorTopology};
 use crate::driver::KubernetesDriverError;
 use crate::sandboxd_discovery::spawn_endpoint_slice_watcher;
 use crate::shared_supervisor::SharedSupervisor;
@@ -71,6 +71,20 @@ pub async fn build_sandboxd_scheduler_service(
 
     // Keep the shared supervisor Pod's token Secret current with gateway rotations.
     let shared = SharedSupervisor::new(shared_cfg, supervision.clone());
+    let node_topology = config.supervisor_topology == Some(SupervisorTopology::Node);
+    if let Some(service_account) = shared.config().service_account_name.clone() {
+        shared
+            .supervision()
+            .controller()
+            .require_host_identity(HostAccount {
+                namespace: shared.config().service_namespace.clone(),
+                service_account,
+                identity_required: shared.config().require_identity_token || node_topology,
+            });
+    }
+    if node_topology {
+        shared.supervision().controller().bind_members_to_nodes();
+    }
     shared.spawn_token_secret_writer(client, shutdown_rx.clone());
 
     let admission = openshell_core::resource_admission::DriverAdmissionConfig {
