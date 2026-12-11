@@ -396,7 +396,7 @@ describe the bounded forwarding transport, which holds no sandbox history.
 
 `kind` is `log`, `event`, or `other`. `code` is the gRPC status name.
 `outcome="sent"` means the owning gateway accepted the record into its supervisor
-control-stream queue. It does not confirm supervisor receipt or storage. Records
+control-stream queue or its deprecated gateway history. Local compatibility writes use `stage="legacy_buffer"`; remote owner handoffs use `stage="peer"`. It does not confirm supervisor receipt or storage. Records
 use the existing authenticated stream without a per-record acknowledgment or
 reverse relay. A remote owner is reached through an authenticated gateway-peer
 request; its response confirms queue admission only.
@@ -409,7 +409,7 @@ handoffs with supervisor receipt, stored-record, and drop counters; do not add
 these overlapping counters as unique lost records.
 
 `stage` identifies `invalid_record`, `owner_lookup`, `peer`, `control_stream`,
-`no_owner`, `shutdown`, `oversize`, `not_started`, `queue_full`, `queue_closed`,
+`legacy_buffer`, `no_owner`, `shutdown`, `oversize`, `not_started`, `queue_full`, `queue_closed`,
 `forward_timeout`, or `cancelled`. The compatibility drop counter's `reason`
 uses the same stage value for rejected and unconfirmed outcomes.
 
@@ -458,3 +458,7 @@ enabled record its queue and exporter:
   [High Availability](/kubernetes/high-availability#monitor-capacity).
 - To configure the metrics listener in `gateway.toml`, refer to
   [Gateway Configuration](/how-it-works/gateways/configuration).
+
+### Deprecated gateway history
+
+Only `PushSandboxLogs` ingestion creates compatibility buffers. `openshell_gateway_legacy_log_sandboxes` counts retained sandbox histories and `openshell_gateway_legacy_log_buffer_bytes` reports their encoded record bytes, excluding container and broadcast overhead. `openshell_gateway_legacy_log_records_total{kind}` counts retained log/event appends, and `openshell_gateway_legacy_log_reads_total{operation}` counts history/watch reads. `openshell_gateway_legacy_log_push_streams_total` counts opened ingestion streams. `openshell_gateway_legacy_log_dropped_total{reason}` counts oversize records and batch truncation; `openshell_gateway_legacy_log_evictions_total{reason}` counts whole histories evicted for `capacity` or retired on `upgrade`. These counters have no sandbox labels. Gateway buffers are memory-only; supervisor logging metrics describe the separate supervisor-owned path.

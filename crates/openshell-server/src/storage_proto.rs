@@ -253,10 +253,12 @@ mod tests {
     // endpoint records omit it and continue to use HTTP/1.1.
     // Installation acknowledgements, peer discovery invalidation, and log
     // relays extend control protocols without changing durable schemas.
+    // Deprecated PushSandboxLogs restores two public-only message roots;
+    // peer forwarding can identify legacy ingestion without changing storage.
     // The unused legacy lease message and envelope field are deprecated.
     // Peer discovery notifications carry an explicit workspace selector.
     const PUBLIC_RPC_SCHEMA_SHA256: &str =
-        "a6d156c53e53817cf2d3e54e97b8ca95e3690eb32d8ecedac56d236820e877a0";
+        "d352af38cfca16ff2d0b9788c6bb9c4ad4509236bc658d03eb1df128a1bc5d5b";
     // The storage.v2 refresh root adds retired handles and the first mint's
     // provider revision. All fields from the prior root retain their wire tags.
     const DURABLE_SCHEMA_SHA256: &str =
@@ -754,7 +756,7 @@ mod tests {
         }
         assert_eq!(
             compiled_method_count,
-            124 + PROVIDER_READINESS_RPC_SIGNATURES.len()
+            125 + PROVIDER_READINESS_RPC_SIGNATURES.len()
                 + PEER_OWNER_RPC_SIGNATURES.len()
                 + PEER_NOTIFICATION_RPC_SIGNATURES.len()
                 + isolation_methods.len()
@@ -764,7 +766,7 @@ mod tests {
         );
         assert_eq!(
             methods.len(),
-            91 + PROVIDER_READINESS_RPC_SIGNATURES.len()
+            92 + PROVIDER_READINESS_RPC_SIGNATURES.len()
                 + PEER_OWNER_RPC_SIGNATURES.len()
                 + PEER_NOTIFICATION_RPC_SIGNATURES.len(),
             "inventory every public gateway RPC"
@@ -774,7 +776,7 @@ mod tests {
                 .iter()
                 .filter(|method| method.starts_with("openshell.v1.OpenShell/"))
                 .count(),
-            88 + PROVIDER_READINESS_RPC_SIGNATURES.len()
+            89 + PROVIDER_READINESS_RPC_SIGNATURES.len()
                 + PEER_OWNER_RPC_SIGNATURES.len()
                 + PEER_NOTIFICATION_RPC_SIGNATURES.len()
         );
@@ -825,7 +827,7 @@ mod tests {
                 overlap_hash.as_str(),
             ),
             (
-                (372, 33),
+                (374, 33),
                 (104, 23),
                 (88, 23),
                 PUBLIC_RPC_SCHEMA_SHA256,

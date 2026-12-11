@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Bounded forwarding of gateway records; no per-sandbox history or cursors.
+//! Bounded forwarding of gateway records, with deprecated ingestion compatibility.
 
 use openshell_core::proto::{SandboxLogLine, SandboxStreamEvent};
 use openshell_ocsf::OCSF_TARGET;
@@ -20,7 +20,7 @@ pub(crate) fn describe_metrics() {
     metrics::describe_counter!(
         "openshell_log_forward_records_total",
         metrics::Unit::Count,
-        "Records handed to a control stream or rejected; sent does not confirm supervisor receipt or storage."
+        "Records handed to a control stream, retained in legacy history, or rejected; sent does not confirm supervisor receipt or storage."
     );
     metrics::describe_counter!(
         "openshell_log_forward_submitted_bytes_total",
@@ -114,7 +114,7 @@ pub(crate) async fn forward_record(
     state: &Arc<crate::ServerState>,
     id: &str,
     mut event: SandboxStreamEvent,
-) -> Result<(), ForwardError> {
+) -> Result<&'static str, ForwardError> {
     validate_record(id, &event).map_err(|status| ForwardError {
         stage: "invalid_record",
         status,
@@ -133,6 +133,7 @@ pub(crate) async fn forward_record(
             openshell_core::proto::PeerForwardSandboxRecordRequest {
                 sandbox_id: id.into(),
                 record: Some(event),
+                legacy_ingestion: false,
             },
         )
         .await
@@ -145,11 +146,24 @@ pub(crate) async fn forward_record(
             // a delivery whose peer response was lost.
             state.peer_routes.evict_owner(id);
         }
-        return result;
+        return result.map(|()| "peer");
+    }
+    if state.supervisor_sessions.legacy_logs.contains(id)
+        && state
+            .supervisor_sessions
+            .legacy_logs
+            .append(id, event.clone(), false)
+            .map_err(|status| ForwardError {
+                stage: "legacy_buffer",
+                status,
+            })?
+    {
+        return Ok("legacy_buffer");
     }
     state
         .supervisor_sessions
         .try_forward_record(id, event)
+        .map(|()| "control_stream")
         .map_err(|status| ForwardError {
             stage: if state.supervisor_sessions.has_session(id) {
                 "control_stream"
@@ -181,6 +195,20 @@ pub(crate) fn handle_peer_record(
         .ok_or_else(|| tonic::Status::invalid_argument("missing forwarded record"))?;
     validate_record(&request.sandbox_id, &record)?;
     record.cursor.clear();
+    let legacy = &state.supervisor_sessions.legacy_logs;
+    if request.legacy_ingestion {
+        legacy.append(&request.sandbox_id, record, true)?;
+        return Ok(tonic::Response::new(
+            openshell_core::proto::PeerForwardSandboxRecordResponse {},
+        ));
+    }
+    if legacy.contains(&request.sandbox_id)
+        && legacy.append(&request.sandbox_id, record.clone(), false)?
+    {
+        return Ok(tonic::Response::new(
+            openshell_core::proto::PeerForwardSandboxRecordResponse {},
+        ));
+    }
     // The authenticated peer may have used a stale route. A missing, closed or
     // superseded local session rejects delivery without another database read.
     state
@@ -249,6 +277,7 @@ impl SandboxRecordForwarder {
         }
         let (tx, mut rx) = mpsc::channel::<Delivery>(64);
         *destination = Some(tx);
+        crate::legacy_logs::spawn_cleanup(state);
         let state = Arc::downgrade(state);
         tokio::spawn(async move {
             let mut tasks = tokio::task::JoinSet::new();
@@ -268,12 +297,12 @@ impl SandboxRecordForwarder {
                         tasks.spawn(async move {
                             let outcome = tokio::time::timeout(std::time::Duration::from_secs(6), forward_record(&state, &id, event)).await;
                             let (outcome, failure_stage, code) = match outcome {
-                                Ok(Ok(())) => ("sent", "control_stream", tonic::Code::Ok),
+                                Ok(Ok(destination_kind)) => ("sent", destination_kind, tonic::Code::Ok),
                                 Ok(Err(error)) => (if error.stage == "peer" { "unconfirmed" } else { "rejected" }, error.stage, error.status.code()),
                                 Err(_) => ("unconfirmed", "forward_timeout", tonic::Code::DeadlineExceeded),
                             };
                             attempt.finish(outcome, failure_stage, code);
-                            if outcome == "sent" {
+                            if outcome == "sent" && failure_stage != "legacy_buffer" {
                                 metrics::counter!("openshell_log_forward_sent_bytes_total", "kind" => kind).increment(bytes);
                             }
                         });
@@ -656,6 +685,7 @@ mod tests {
                         )),
                         cursor: "untrusted-cursor".into(),
                     }),
+                    legacy_ingestion: false,
                 });
             request
                 .extensions_mut()
@@ -682,6 +712,68 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn legacy_peer_ingestion_and_read_relay_work_without_a_supervisor_session() {
+        use openshell_core::proto::{
+            PeerForwardSandboxRecordRequest, SupervisorLogRequest,
+            supervisor_log_request::Operation,
+        };
+        let state = crate::grpc::test_support::test_server_state().await;
+        let mut request = tonic::Request::new(PeerForwardSandboxRecordRequest {
+            sandbox_id: "legacy-sandbox".into(),
+            record: Some(SandboxStreamEvent {
+                payload: Some(openshell_core::proto::sandbox_stream_event::Payload::Log(
+                    SandboxLogLine {
+                        sandbox_id: "legacy-sandbox".into(),
+                        message: "from a legacy peer".into(),
+                        ..Default::default()
+                    },
+                )),
+                cursor: "untrusted".into(),
+            }),
+            legacy_ingestion: true,
+        });
+        request
+            .extensions_mut()
+            .insert(crate::auth::principal::Principal::Peer(
+                crate::auth::principal::PeerPrincipal {
+                    replica_id: "peer".into(),
+                    pod_uid: "peer-pod".into(),
+                },
+            ));
+        handle_peer_record(&state, request).unwrap();
+        let (_, ready) = state
+            .supervisor_sessions
+            .open_relay_with_target(
+                "legacy-sandbox",
+                openshell_core::proto::relay_open::Target::Logs(SupervisorLogRequest {
+                    operation: Some(Operation::History(
+                        openshell_core::proto::GetSandboxLogsRequest::default(),
+                    )),
+                }),
+                String::new(),
+                std::time::Duration::from_secs(1),
+            )
+            .await
+            .unwrap();
+        let mut stream = ready.await.unwrap().unwrap();
+        let record = openshell_core::supervisor_logs::read_reply(&mut stream)
+            .await
+            .unwrap()
+            .event
+            .unwrap();
+        assert!(
+            matches!(record.payload, Some(openshell_core::proto::sandbox_stream_event::Payload::Log(line)) if line.message == "from a legacy peer")
+        );
+        assert!(
+            openshell_core::supervisor_logs::read_reply(&mut stream)
+                .await
+                .unwrap()
+                .end
+        );
+        assert!(!state.supervisor_sessions.has_session("legacy-sandbox"));
+    }
+
+    #[tokio::test]
     async fn peer_forwarding_requires_peer_identity_and_matching_sandbox() {
         use openshell_core::proto::PeerForwardSandboxRecordRequest;
         let state = crate::grpc::test_support::test_server_state().await;
@@ -696,6 +788,7 @@ mod tests {
                 )),
                 cursor: String::new(),
             }),
+            legacy_ingestion: false,
         };
         assert_eq!(
             handle_peer_record(&state, tonic::Request::new(body.clone()))

@@ -394,6 +394,7 @@ type RelayStreamSender = oneshot::Sender<Result<RelayStream, Status>>;
 pub struct SupervisorSessionRegistry {
     relay_activity: Arc<crate::supervisor_drain::RelayActivity>,
     last_handoff: Mutex<Option<Instant>>,
+    pub(crate) legacy_logs: crate::legacy_logs::LegacyLogs,
     /// `sandbox_id` -> live session handle.
     sessions: Mutex<HashMap<String, LiveSession>>,
     /// `channel_id` -> oneshot sender for the reverse CONNECT stream.
@@ -436,6 +437,14 @@ impl std::fmt::Debug for SupervisorSessionRegistry {
 }
 
 impl SupervisorSessionRegistry {
+    pub(crate) fn track_relay_stream(
+        &self,
+        sandbox_id: &str,
+        stream: tokio::io::DuplexStream,
+    ) -> RelayStream {
+        TrackedRelay::new(stream, self.relay_activity.track(sandbox_id))
+    }
+
     pub(crate) async fn drain_relays(&self, timeout: Duration) -> bool {
         self.relay_activity.drain(timeout).await
     }
@@ -1053,6 +1062,24 @@ impl SupervisorSessionRegistry {
         if relay_open.channel_id.is_empty() {
             return Err(Status::invalid_argument("relay channel_id is required"));
         }
+        if let Some(relay_open::Target::Logs(request)) = &relay_open.target
+            && let Some(stream) = self.legacy_logs.open(sandbox_id, request.clone())?
+        {
+            let (tx, rx) = oneshot::channel();
+            let _ = tx.send(Ok(self.track_relay_stream(sandbox_id, stream)));
+            return Ok((relay_open.channel_id, rx));
+        }
+        if let Some(relay_open::Target::Logs(request)) = &relay_open.target
+            && let Some(openshell_core::proto::supervisor_log_request::Operation::Watch(req)) =
+                &request.operation
+            && req.resume_after_cursor.starts_with("v1:")
+        {
+            crate::watch_cursor::WatchCursor::parse(&req.resume_after_cursor)
+                .map_err(|e| Status::invalid_argument(e.to_string()))?;
+            return Err(Status::out_of_range(
+                "legacy gateway history is unavailable; restart with an empty cursor",
+            ));
+        }
         tokio::time::timeout_at(deadline, async {
             let channel_id = relay_open.channel_id.clone();
 
@@ -1138,6 +1165,18 @@ impl SupervisorSessionRegistry {
         })
         .await
         .map_err(|_| Status::deadline_exceeded("supervisor relay setup timed out"))?
+    }
+
+    /// Only a fully accepted, still-current session can retire gateway history.
+    pub(crate) fn accept_log_owner(&self, sandbox_id: &str, session_id: &str) {
+        let sessions = self.sessions.lock().unwrap();
+        if let Some(session) = sessions
+            .get(sandbox_id)
+            .filter(|s| s.session_id == session_id)
+        {
+            self.legacy_logs
+                .set_supervisor_owned(sandbox_id, session.supports_log_retrieval);
+        }
     }
 
     pub(crate) fn set_log_retrieval(&self, sandbox_id: &str, session_id: &str, enabled: bool) {
@@ -1252,6 +1291,7 @@ impl SupervisorSessionRegistry {
 
     /// Clean up all state for a sandbox (session + pending relays).
     pub fn cleanup_sandbox(&self, sandbox_id: &str) {
+        self.legacy_logs.close(sandbox_id);
         self.remove(sandbox_id);
     }
 
@@ -1919,6 +1959,8 @@ pub async fn open_routed_relay_with_message(
                 .await
                 {
                     Ok(relay) => return Ok(relay),
+                    Err(status) if matches!(relay_open.target, Some(relay_open::Target::Logs(_)))
+                        && matches!(status.code(), tonic::Code::OutOfRange | tonic::Code::InvalidArgument | tonic::Code::ResourceExhausted | tonic::Code::Unimplemented) => return Err(status),
                     Err(status) => {
                         warn!(
                             sandbox_id,
@@ -2120,6 +2162,7 @@ async fn connect_peer_relay(
     if state.gateway_shutting_down.load(Ordering::Acquire) {
         return Err(Status::unavailable("gateway is shutting down"));
     }
+    let is_log_read = matches!(relay_open.target, Some(relay_open::Target::Logs(_)));
     let mut timer = RoutedRequestTimer::relay(relay_kind(&relay_open), RelayRoute::Peer);
     let token = state
         .peer_routes
@@ -2157,6 +2200,17 @@ async fn connect_peer_relay(
     // Record the owner's code before the remap below hides it as `unavailable`.
     timer.finish(&result);
     let response = result.map_err(|err| {
+        if is_log_read
+            && matches!(
+                err.code(),
+                tonic::Code::OutOfRange
+                    | tonic::Code::InvalidArgument
+                    | tonic::Code::ResourceExhausted
+                    | tonic::Code::Unimplemented
+            )
+        {
+            return err;
+        }
         state.peer_routes.evict_channel(owner_peer_endpoint);
         Status::unavailable(format!("gateway peer relay RPC failed: {err}"))
     })?;
@@ -2645,6 +2699,10 @@ async fn accept_supervisor_session(setup: SessionSetup) -> Result<(), Status> {
         abandon_session_setup(&state, &owner_index, &owner_guard, "accept send").await;
         return Err(Status::internal("failed to send session accepted"));
     }
+    state
+        .supervisor_sessions
+        .accept_log_owner(&sandbox_id, &session_id);
+
     info!(
         sandbox_id = %sandbox_id,
         session_id = %session_id,
@@ -5585,6 +5643,34 @@ mod tests {
             channel_id: channel_id.to_string(),
             target: Some(relay_open::Target::Ssh(SshRelayTarget {})),
             service_id: String::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn peer_log_reads_preserve_terminal_cursor_and_reader_errors() {
+        let state = crate::grpc::test_support::test_server_state().await;
+        seed_peer_token(&state);
+        for code in [
+            tonic::Code::OutOfRange,
+            tonic::Code::InvalidArgument,
+            tonic::Code::ResourceExhausted,
+            tonic::Code::Unimplemented,
+        ] {
+            let endpoint = spawn_fake_peer(FakePeerReply::Status(code)).await;
+            let open = RelayOpen {
+                channel_id: Uuid::new_v4().to_string(),
+                target: Some(relay_open::Target::Logs(
+                    openshell_core::proto::SupervisorLogRequest::default(),
+                )),
+                service_id: String::new(),
+            };
+            assert_eq!(
+                connect_peer_relay(&state, &endpoint, "sbx-a", open)
+                    .await
+                    .unwrap_err()
+                    .code(),
+                code
+            );
         }
     }
 

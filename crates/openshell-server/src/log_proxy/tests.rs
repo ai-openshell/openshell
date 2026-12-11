@@ -73,6 +73,9 @@ fn owner_relay(state: &Arc<ServerState>, runtime: LogRuntime) -> tokio::task::Jo
     state
         .supervisor_sessions
         .set_log_retrieval("sb-a", "log-session", true);
+    state
+        .supervisor_sessions
+        .accept_log_owner("sb-a", "log-session");
     let registry = state.supervisor_sessions.clone();
     tokio::spawn(async move {
         let mut readers = tokio::task::JoinSet::new();
@@ -94,6 +97,68 @@ fn owner_relay(state: &Arc<ServerState>, runtime: LogRuntime) -> tokio::task::Jo
             }
         }
     })
+}
+
+#[tokio::test]
+async fn legacy_log_streams_hold_drain_activity_until_the_reader_drops() {
+    for routed in [false, true] {
+        let state = test_server_state().await;
+        state
+            .supervisor_sessions
+            .legacy_logs
+            .append(
+                "sb-a",
+                SandboxStreamEvent {
+                    payload: Some(Payload::Log(SandboxLogLine {
+                        sandbox_id: "sb-a".into(),
+                        message: "legacy history".into(),
+                        ..Default::default()
+                    })),
+                    ..Default::default()
+                },
+                true,
+            )
+            .unwrap();
+        let request = WatchSandboxRequest {
+            follow_logs: true,
+            log_tail_lines: 1,
+            ..Default::default()
+        };
+        let mut stream = if routed {
+            let (_, receiver) = state
+                .supervisor_sessions
+                .open_relay_with_message(
+                    "sb-a",
+                    openshell_core::proto::RelayOpen {
+                        channel_id: "legacy-follow".into(),
+                        target: Some(relay_open::Target::Logs(SupervisorLogRequest {
+                            operation: Some(Operation::Watch(request)),
+                        })),
+                        ..Default::default()
+                    },
+                    Duration::ZERO,
+                )
+                .await
+                .unwrap();
+            receiver.await.unwrap().unwrap()
+        } else {
+            watch(&state, "sb-a", request).await.unwrap()
+        };
+        assert!(read_reply(&mut stream).await.unwrap().event.is_some());
+        assert!(
+            !state
+                .supervisor_sessions
+                .drain_relays(Duration::from_millis(10))
+                .await
+        );
+        drop(stream);
+        assert!(
+            state
+                .supervisor_sessions
+                .drain_relays(Duration::from_secs(1))
+                .await
+        );
+    }
 }
 
 #[tokio::test]
@@ -271,7 +336,7 @@ async fn history_follow_and_append_cross_a_real_gateway_peer_relay() {
 }
 
 #[tokio::test]
-async fn missing_and_incompatible_owners_never_fall_back_to_gateway_history() {
+async fn missing_and_incompatible_owners_without_gateway_history_return_errors() {
     let state = test_server_state().await;
     seed(&state).await;
     let service = OpenShellService::new(state.clone());
@@ -487,4 +552,299 @@ async fn combined_watch_reconnects_logs_after_the_last_delivered_cursor() {
         panic!("expected resumed logs");
     };
     assert_eq!(line.message, "after reconnect");
+}
+
+#[allow(deprecated)]
+async fn legacy_push(state: &Arc<ServerState>, id: &str, marker: &str) -> Result<(), Status> {
+    use crate::auth::principal::{Principal, SandboxIdentitySource, SandboxPrincipal};
+    let principal = Principal::Sandbox(SandboxPrincipal {
+        sandbox_id: id.into(),
+        source: SandboxIdentitySource::BootstrapJwt {
+            issuer: "test".into(),
+            auth_epoch: None,
+        },
+        trust_domain: None,
+    });
+    crate::legacy_logs::ingest(
+        state,
+        principal,
+        tokio_stream::iter([Ok(openshell_core::proto::PushSandboxLogsRequest {
+            sandbox_id: "sb-a".into(),
+            logs: vec![SandboxLogLine {
+                sandbox_id: "untrusted".into(),
+                source: "gateway".into(),
+                level: "INFO".into(),
+                message: marker.into(),
+                ..Default::default()
+            }],
+        })]),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn legacy_push_history_precedes_a_live_supervisor_and_filters_do_not_change_owner() {
+    let state = test_server_state().await;
+    seed(&state).await;
+    let root = tempfile::tempdir().unwrap();
+    let owner = owner(&state, root.path());
+    owner.sink.capture(SandboxLogLine {
+        sandbox_id: "sb-a".into(),
+        source: "sandbox".into(),
+        level: "ERROR".into(),
+        message: "supervisor only".into(),
+        ..Default::default()
+    });
+    let mut supervisor_watch = watch(
+        &state,
+        "sb-a",
+        WatchSandboxRequest {
+            follow_logs: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let supervisor_cursor = read_reply(&mut supervisor_watch)
+        .await
+        .unwrap()
+        .event
+        .unwrap()
+        .cursor;
+    drop(supervisor_watch);
+    legacy_push(&state, "sb-a", "legacy only").await.unwrap();
+    assert_eq!(
+        watch(
+            &state,
+            "sb-a",
+            WatchSandboxRequest {
+                follow_logs: true,
+                resume_after_cursor: supervisor_cursor,
+                ..Default::default()
+            }
+        )
+        .await
+        .unwrap_err()
+        .code(),
+        tonic::Code::OutOfRange
+    );
+    let service = OpenShellService::new(state.clone());
+    let response = service
+        .get_sandbox_logs(authed_request(history_request()))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(response.logs.len(), 1);
+    assert_eq!(response.logs[0].message, "legacy only");
+    assert_eq!(response.logs[0].source, "sandbox");
+    assert_eq!(response.logs[0].sandbox_id, "sb-a");
+    let mut filtered = history_request();
+    filtered.min_level = "ERROR".into();
+    assert!(
+        service
+            .get_sandbox_logs(authed_request(filtered))
+            .await
+            .unwrap()
+            .into_inner()
+            .logs
+            .is_empty(),
+        "an empty filtered gateway response must not expose supervisor records"
+    );
+    state.supervisor_sessions.legacy_logs.remove("sb-a");
+    assert_eq!(
+        service
+            .get_sandbox_logs(authed_request(history_request()))
+            .await
+            .unwrap()
+            .into_inner()
+            .logs[0]
+            .message,
+        "supervisor only"
+    );
+    assert!(!state.supervisor_sessions.legacy_logs.contains("sb-a"));
+}
+
+#[tokio::test]
+async fn legacy_push_without_supervisor_supports_history_follow_and_resume() {
+    let state = test_server_state().await;
+    seed(&state).await;
+    legacy_push(&state, "sb-a", "legacy first").await.unwrap();
+    let service = OpenShellService::new(state.clone());
+    let mut stream = service
+        .watch_sandbox(authed_request(WatchSandboxRequest {
+            sandbox: "demo".into(),
+            workspace_scope: history_request().workspace_scope,
+            follow_logs: true,
+            follow_events: true,
+            event_tail: 50,
+            ..Default::default()
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(matches!(
+        stream.next().await.unwrap().unwrap().payload,
+        Some(Payload::Sandbox(_))
+    ));
+    let first = stream.next().await.unwrap().unwrap();
+    assert!(matches!(&first.payload, Some(Payload::Log(line)) if line.message == "legacy first"));
+    legacy_push(&state, "sb-a", "legacy second").await.unwrap();
+    let next = tokio::time::timeout(Duration::from_secs(1), stream.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(next.cursor > first.cursor);
+    let mut resumed = watch(
+        &state,
+        "sb-a",
+        WatchSandboxRequest {
+            follow_logs: true,
+            resume_after_cursor: first.cursor,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(read_reply(&mut resumed).await.unwrap().event.unwrap(), next);
+    crate::record_forwarder::forward_record(
+        &state,
+        "sb-a",
+        SandboxStreamEvent {
+            payload: Some(Payload::Event(openshell_core::proto::PlatformEvent {
+                reason: "LegacyDriverEvent".into(),
+                ..Default::default()
+            })),
+            cursor: String::new(),
+        },
+    )
+    .await
+    .unwrap();
+    let event = tokio::time::timeout(Duration::from_secs(1), stream.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(event.cursor > next.cursor);
+    assert!(matches!(event.payload, Some(Payload::Event(_))));
+    assert_eq!(
+        service
+            .get_sandbox_logs(authed_request(history_request()))
+            .await
+            .unwrap()
+            .into_inner()
+            .logs
+            .len(),
+        2
+    );
+}
+
+#[tokio::test]
+async fn legacy_ingestion_cannot_cross_sandboxes_or_recreate_deleted_buffers() {
+    let state = test_server_state().await;
+    seed(&state).await;
+    assert_eq!(
+        legacy_push(&state, "different-sandbox", "forged")
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::PermissionDenied
+    );
+    assert!(!state.supervisor_sessions.legacy_logs.contains("sb-a"));
+    legacy_push(&state, "sb-a", "valid").await.unwrap();
+    state.supervisor_sessions.cleanup_sandbox("sb-a");
+    assert_eq!(
+        legacy_push(&state, "sb-a", "late")
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::NotFound
+    );
+    assert!(!state.supervisor_sessions.legacy_logs.contains("sb-a"));
+}
+
+#[tokio::test]
+async fn upgrading_a_legacy_owner_retires_history_and_fences_late_pushes_until_rollback() {
+    let state = test_server_state().await;
+    seed(&state).await;
+    legacy_push(&state, "sb-a", "old history").await.unwrap();
+    let mut old = watch(
+        &state,
+        "sb-a",
+        WatchSandboxRequest {
+            follow_logs: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let old_cursor = read_reply(&mut old).await.unwrap().event.unwrap().cursor;
+    let root = tempfile::tempdir().unwrap();
+    let owner = owner(&state, root.path());
+    owner.sink.capture(SandboxLogLine {
+        sandbox_id: "sb-a".into(),
+        source: "sandbox".into(),
+        message: "new history".into(),
+        ..Default::default()
+    });
+    assert!(!state.supervisor_sessions.legacy_logs.contains("sb-a"));
+    assert_eq!(
+        read_reply(&mut old).await.unwrap_err().code(),
+        tonic::Code::OutOfRange
+    );
+    assert_eq!(
+        legacy_push(&state, "sb-a", "late old push")
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::FailedPrecondition
+    );
+    assert_eq!(
+        history(&state, "sb-a", history_request())
+            .await
+            .unwrap()
+            .logs[0]
+            .message,
+        "new history"
+    );
+    assert_eq!(
+        watch(
+            &state,
+            "sb-a",
+            WatchSandboxRequest {
+                follow_logs: true,
+                resume_after_cursor: old_cursor,
+                ..Default::default()
+            }
+        )
+        .await
+        .unwrap_err()
+        .code(),
+        tonic::Code::OutOfRange
+    );
+    state
+        .supervisor_sessions
+        .accept_log_owner("sb-a", "superseded-session");
+    assert_eq!(
+        legacy_push(&state, "sb-a", "stale owner")
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::FailedPrecondition
+    );
+    state
+        .supervisor_sessions
+        .set_log_retrieval("sb-a", "log-session", false);
+    state
+        .supervisor_sessions
+        .accept_log_owner("sb-a", "log-session");
+    legacy_push(&state, "sb-a", "rollback").await.unwrap();
+    assert_eq!(
+        history(&state, "sb-a", history_request())
+            .await
+            .unwrap()
+            .logs[0]
+            .message,
+        "rollback"
+    );
 }

@@ -7,7 +7,6 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-#[cfg(test)]
 use openshell_core::proto::SandboxStreamWarning;
 use tokio::sync::{broadcast, watch};
 
@@ -139,7 +138,6 @@ pub fn spawn_store_poller(
 /// Broadcast lag is recoverable: the receiver skips ahead to the oldest
 /// surviving message, so the stream continues after surfacing this warning
 /// instead of terminating.
-#[cfg(test)]
 pub fn lag_warning(n: u64) -> SandboxStreamWarning {
     SandboxStreamWarning {
         message: format!("watch stream lagged; dropped {n} messages"),
@@ -147,7 +145,6 @@ pub fn lag_warning(n: u64) -> SandboxStreamWarning {
 }
 
 /// Wrap [`lag_warning`] in a `SandboxStreamEvent` ready to send on the stream.
-#[cfg(test)]
 pub fn lag_warning_event(n: u64) -> openshell_core::proto::SandboxStreamEvent {
     use openshell_core::proto::sandbox_stream_event::Payload;
     openshell_core::proto::SandboxStreamEvent {
