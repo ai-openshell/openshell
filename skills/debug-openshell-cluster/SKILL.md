@@ -978,7 +978,7 @@ Port-forward a shared supervisor Pod to inspect its
 `openshell_supervisor_app_listener_*` and `openshell_supervisor_service_discovery_*`
 series. A registered count above the advertised count indicates the supervisor
 is waiting for acknowledgement of its current installation report. See
-[Supervisor Metrics](https://docs.nvidia.com/openshell/latest/observability/supervisor-metrics).
+[Shared Supervisor Metrics](https://docs.nvidia.com/openshell/latest/observability/metrics#shared-supervisor-metrics).
 
 Check required Helm deployment secrets:
 

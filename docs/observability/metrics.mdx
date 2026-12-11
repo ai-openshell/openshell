@@ -1,0 +1,104 @@
+---
+# SPDX-License-Identifier: Apache-2.0
+title: "Metrics"
+sidebar-title: "Metrics"
+description: "Collect OpenShell gateway and shared supervisor metrics with Prometheus or OpenTelemetry."
+keywords: "Observability, Metrics, Prometheus, OpenTelemetry, OTLP"
+position: 3
+---
+
+Use gateway metrics to monitor API traffic, readiness, and capacity. Use shared supervisor metrics to track egress latency and service discovery. Each process can serve Prometheus metrics, push metrics to an OTLP collector, or do both.
+
+## Scrape with Prometheus
+
+The gateway and shared supervisors serve `GET /metrics` on dedicated listeners.
+
+| Component | Helm | Standalone |
+|---|---|---|
+| Gateway | Enabled by default on `service.metricsPort` (`9090`). Set `metrics.enabled: false` to disable it. | Set `metrics_bind_address` under `[openshell.gateway]` in `gateway.toml`, for example `"127.0.0.1:9090"`. |
+| Shared supervisor | Set `supervisor.metrics.enabled: true` for a release with `supervisor_topology` set to `gateway` or `node`. Set `supervisor.metrics.port` to change the default port (`9090`). | Launch with `--mode=shared` and set `--metrics-bind-address` (or `OPENSHELL_METRICS_BIND_ADDRESS`). You can also set `--metrics-port` to use the IP from `--runtime-listen`. |
+
+<Warning>
+Scrape endpoints use unauthenticated HTTP by default. Restrict access to your monitoring system. The Helm chart includes the metrics port on the gateway Service, so keep the Service internal or restrict access to that port. The gateway also supports [TLS and mTLS for scraping](/how-it-works/gateways/configuration#metrics-listener-tls).
+</Warning>
+
+On Kubernetes, use a PodMonitor or Prometheus pod discovery to scrape the named `metrics` port on each gateway and shared supervisor pod. Scraping a Service can switch between replicas and break per-process counters. Keep labels that identify the installation and pod, and allow your scraper to reach the metrics port in NetworkPolicy. The default supervisor NetworkPolicy requires an additional rule for metrics ingress.
+
+To inspect one pod, forward its metrics port and query it from a second terminal.
+
+```shell
+kubectl -n openshell port-forward pod/<pod> 9090:9090
+```
+
+```shell
+curl --fail http://localhost:9090/metrics
+```
+
+## Export with OpenTelemetry
+
+For the gateway, set `enabled = true` in `[openshell.gateway.otlp.metrics]`. The metrics exporter uses the shared collector settings unless you configure a separate endpoint. See [OTLP Metrics](/how-it-works/gateways/configuration#otlp-metrics).
+
+For shared supervisors, set `OPENSHELL_OTLP_METRICS_ENDPOINT` in the supervisor process environment. The default protocol is `grpc`. For OTLP/HTTP in Helm, set these values.
+
+```yaml
+supervisor:
+  extraEnv:
+    - name: OPENSHELL_OTLP_METRICS_ENDPOINT
+      value: http://otel-collector.monitoring.svc:4318
+    - name: OPENSHELL_OTLP_METRICS_PROTOCOL
+      value: http/protobuf
+```
+
+For collector authentication, set `OPENSHELL_OTLP_METRICS_HEADERS` to comma-separated `key=value` pairs. In Helm, use `valueFrom` to read them from a Secret. HTTPS uses system trust by default. For a private CA, set `OPENSHELL_OTLP_METRICS_CA_FILE`. For mTLS, set both `OPENSHELL_OTLP_METRICS_CERT_FILE` and `OPENSHELL_OTLP_METRICS_KEY_FILE`. Mount the PEM files in the supervisor container when using Helm.
+
+Shared supervisors export as `service.name=openshell-supervisor`. Helm uses the pod UID for `service.instance.id`. For standalone launches, set `OPENSHELL_OTLP_METRICS_INSTANCE_ID` if the default identity would collide with another supervisor.
+
+## Gateway Metrics
+
+Use the `/metrics` output to find available Prometheus series and labels.
+
+| Signal | Metrics |
+|---|---|
+| API requests | `openshell_server_grpc_requests_total` and `openshell_server_http_requests_total`, with corresponding request duration metrics. gRPC duration measures time to response headers. |
+| Database readiness | `openshell_server_readiness_database_healthy` reports the latest background probe result as `1` or `0`. |
+| Replica capacity | Supervisor sessions, pending relays, routing, and mutation locks. See [Monitor Capacity](/kubernetes/high-availability#monitor-capacity) for metric names and alerting guidance. |
+| Configuration delivery | `openshell_supervisor_config_*` and `openshell_supervisor_policy_apply_results_total` report builds, deliveries, and policy apply results from the gateway. |
+| Gateway interceptors | `openshell_gateway_interceptor_*` covers evaluations, latency, and failures. |
+| OCSF logs | `openshell_ocsf_log_*` monitors JSONL writes, and `openshell_ocsf_otlp_*` monitors collector export. |
+
+Use `histogram_quantile` on histogram buckets for percentiles across replicas. Prometheus summary quantiles, such as those from gateway API request durations, apply to individual replicas.
+
+### Database Metrics
+
+Use database operation counts and latency to compare persistence work across PostgreSQL and SQLite. PostgreSQL also reports connection checkout counts and latency for the `data` and `mutation_lock` pools.
+
+| Metrics | Measures |
+|---|---|
+| `openshell_server_database_info` | The configured database backend. |
+| `openshell_server_database_operations_total`, `openshell_server_database_operation_duration_seconds` | Logical persistence calls and their end-to-end duration, including pool checkout, by backend, operation, object type, and outcome. |
+| `openshell_server_database_pool_acquires_total`, `openshell_server_database_pool_acquire_duration_seconds` | PostgreSQL connection checkout attempts and duration by pool and outcome. |
+
+Operation labels use fixed names and object types. Each backend call counts once, including each page of a paginated read. A `cancelled` outcome means the caller stopped waiting and leaves the transaction outcome unknown.
+
+### Warm Pool Metrics
+
+For [template warm capacity](/how-it-works/sandboxes/templates#request-warm-capacity), use `openshell_warm_pool_claims_total` to compare warm and cold claims and `openshell_warm_pool_claim_duration_seconds` to measure claim latency. Use `openshell_warm_pool_suspended_pools` to spot pools that a replica cannot refill. Each gateway observes the same pools, so use `max` across replicas for `openshell_warm_pool_spares` by state and `sum` across replicas for claim rates.
+
+## Shared Supervisor Metrics
+
+Each shared supervisor reports metrics across its assigned sandboxes.
+
+| Metric | Measures |
+|---|---|
+| `openshell_supervisor_policy_evaluation_duration_seconds` | Time to evaluate connection, request, or message policy. |
+| `openshell_supervisor_request_inspection_duration_seconds` | Time to inspect HTTP requests and WebSocket text messages, including middleware and credential preparation. |
+| `openshell_supervisor_upstream_connect_duration_seconds` | Time to establish a new direct or proxied upstream connection. |
+| `openshell_supervisor_app_listener_services_registered` | Locally installed services. |
+| `openshell_supervisor_app_listener_services_advertised` | Locally installed services whose current report the gateway acknowledged. |
+| `openshell_supervisor_service_discovery_reports_total` | Service discovery report attempts by operation, outcome, and reason. |
+
+Compare registered and advertised services per supervisor to spot configurations waiting for acknowledgement. Use `reason="ack_timeout"` to track missed acknowledgements. The gateway's `openshell_server_service_discovery_report_failures_total` tracks gateway rejections and processing timeouts. The same report attempt can contribute to both counters.
+
+## Next Steps
+
+See the [OpenShell Grafana dashboards](https://github.com/ai-openshell/openshell/tree/main/deploy/openshell-mixin) for collection requirements and queries.
