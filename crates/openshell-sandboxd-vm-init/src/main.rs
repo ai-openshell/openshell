@@ -239,6 +239,18 @@ mod linux {
             MsFlags::MS_NOSUID,
             Some("mode=0755"),
         )?;
+        for (link, target) in [
+            ("fd", "/proc/self/fd"),
+            ("stdin", "/proc/self/fd/0"),
+            ("stdout", "/proc/self/fd/1"),
+            ("stderr", "/proc/self/fd/2"),
+        ] {
+            let path = format!("{NEW_ROOT}/dev/{link}");
+            if fs::symlink_metadata(&path).is_err() {
+                std::os::unix::fs::symlink(target, &path)
+                    .map_err(|err| format!("symlink {path} -> {target}: {err}"))?;
+            }
+        }
         mount_fs(
             "devpts",
             &format!("{NEW_ROOT}/dev/pts"),
