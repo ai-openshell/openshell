@@ -1422,6 +1422,16 @@ pub(crate) async fn run_server(
     // The poller and sweeper exist to observe writes made by other replicas.
     // Single-replica backends have none, so they would only add load.
     if !store.is_single_replica() {
+        if config.service_routing.enabled
+            && config.service_routing.service_hostname_format
+                == openshell_core::config::ServiceHostnameFormat::Readable
+        {
+            state.service_route_index.spawn_replica_refresh(
+                store.clone(),
+                service_routing::SERVICE_ROUTE_REBUILD_DEBOUNCE,
+                shutdown_rx.clone(),
+            );
+        }
         sandbox_watch::spawn_store_poller(
             store.clone(),
             state.sandbox_watch_bus.clone(),

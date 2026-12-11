@@ -10,7 +10,8 @@ use axum::{
 use http::{HeaderMap, HeaderValue, Method, Request, Response, StatusCode, header};
 use hyper_util::rt::TokioIo;
 use openshell_core::app_listener::ServiceHostname;
-pub use openshell_core::app_listener::service_route_hash_label;
+#[cfg(test)]
+pub(crate) use openshell_core::app_listener::service_route_hash_label;
 use openshell_core::config::{ServiceHostnameFormat, ServiceRoutingConfig};
 use openshell_core::proto::{
     Sandbox, SandboxPhase, ServiceAuthorizationMode, ServiceBackendHttpVersion, ServiceEndpoint,
@@ -266,6 +267,7 @@ pub struct ServiceRouteIndex {
     /// first miss may trigger one immediately.
     last_rebuild: RwLock<Option<Instant>>,
     rebuild_debounce: Duration,
+    mutations: tokio::sync::RwLock<()>,
 }
 
 impl ServiceRouteIndex {
@@ -276,6 +278,7 @@ impl ServiceRouteIndex {
             entries: Arc::new(RwLock::new(HashMap::new())),
             last_rebuild: RwLock::new(None),
             rebuild_debounce: SERVICE_ROUTE_REBUILD_DEBOUNCE,
+            mutations: tokio::sync::RwLock::default(),
         }
     }
 
@@ -348,6 +351,38 @@ impl ServiceRouteIndex {
         self.entries.write().unwrap().insert(label, target);
     }
 
+    /// Keep a local durable endpoint write and its index update together.
+    pub(crate) async fn begin_mutation(&self) -> tokio::sync::RwLockReadGuard<'_, ()> {
+        self.mutations.read().await
+    }
+
+    /// Reconcile routes written by other replicas independently of HTTP traffic.
+    pub(crate) fn spawn_replica_refresh(
+        self: &Arc<Self>,
+        store: Arc<Store>,
+        cadence: Duration,
+        mut shutdown: tokio::sync::watch::Receiver<bool>,
+    ) -> tokio::task::JoinHandle<()> {
+        let index = self.clone();
+        tokio::spawn(async move {
+            let mut interval =
+                tokio::time::interval_at(tokio::time::Instant::now() + cadence, cadence);
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            while !*shutdown.borrow() {
+                tokio::select! {
+                    result = shutdown.changed() => {
+                        if result.is_err() { break; }
+                    }
+                    _ = interval.tick() => {
+                        if let Err(error) = index.rebuild(&store).await {
+                            warn!(%error, "failed to reconcile service routing index");
+                        }
+                    }
+                }
+            }
+        })
+    }
+
     /// Rebuild from durable state unconditionally. Startup hydration and
     /// explicit refresh paths use this; the request path uses
     /// [`Self::rebuild_if_stale`].
@@ -372,6 +407,7 @@ impl ServiceRouteIndex {
     }
 
     async fn rebuild_inner(&self, store: &Store) -> Result<(), CollisionError> {
+        let _mutations = self.mutations.write().await;
         let endpoints = store
             .collect_messages::<ServiceEndpoint>(ObjectListQuery::AllWorkspaces)
             .await
@@ -453,6 +489,11 @@ pub async fn resolve_service_host(state: &ServerState, host: &str) -> Option<Ser
     }
     if let Some(target) = state.service_route_index.lookup(label) {
         return Some(target);
+    }
+
+    // Readable mode reconciles fallback hashes off the request path.
+    if state.config.service_routing.service_hostname_format == ServiceHostnameFormat::Readable {
+        return None;
     }
 
     // A gateway can begin receiving traffic before an endpoint is exposed on
@@ -1226,10 +1267,7 @@ pub fn emit_cross_origin_service_http_rejection(state: &ServerState, req: &Reque
 /// Recover the sandbox/service identity of a hashed service host for
 /// cross-origin rejection events.
 ///
-/// Mirrors the hashed-host half of `resolve_service_host`, but consults only
-/// the in-memory route index: this emitter runs on the request path, and
-/// `resolve_service_host` rebuilds the index from durable state on a miss —
-/// a step a hostile client must not be able to trigger per rejected request.
+/// Consults the in-memory index without initiating a durable refresh.
 fn hashed_host_event_identity(state: &ServerState, host: &str) -> Option<(String, String)> {
     let label = service_host_label(host, &state.config.service_routing)?;
     if !is_hash_label(label) {
@@ -2412,6 +2450,76 @@ mod tests {
             resolve_service_host(&state, &host).await,
             Some(ServiceRouteTarget::new(&workspace, &sandbox, &service)),
         );
+    }
+
+    #[tokio::test]
+    async fn readable_hash_misses_never_rebuild_on_request() {
+        let state = crate::grpc::test_support::test_server_state().await;
+        let host = format!(
+            "aaaaaaaaaaaaaaaa.{}",
+            state.config.service_routing.base_domains[0]
+        );
+        assert!(resolve_service_host(&state, &host).await.is_none());
+        assert!(
+            state
+                .service_route_index
+                .last_rebuild
+                .read()
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn readable_fallback_route_from_peer_is_discovered_in_background() {
+        use prost::Message as _;
+
+        let state = crate::grpc::test_support::test_server_state().await;
+        let mut endpoint = endpoint();
+        endpoint.sandbox = "s".repeat(63);
+        let workspace = endpoint.object_workspace();
+        let target = ServiceRouteTarget::new(workspace, &endpoint.sandbox, &endpoint.name);
+        let hash =
+            state
+                .config
+                .service_hostname()
+                .label(workspace, &endpoint.sandbox, &endpoint.name);
+        let host = format!("{hash}.{}", state.config.service_routing.base_domains[0]);
+
+        state
+            .store
+            .put_if(
+                ServiceEndpoint::object_type(),
+                endpoint.object_id(),
+                &endpoint_key(&endpoint.sandbox, &endpoint.name),
+                workspace,
+                &endpoint.encode_to_vec(),
+                None,
+                crate::persistence::WriteCondition::MustCreate,
+            )
+            .await
+            .unwrap();
+        assert!(resolve_service_host(&state, &host).await.is_none());
+
+        let (shutdown, shutdown_rx) = tokio::sync::watch::channel(false);
+        let refresh = state.service_route_index.spawn_replica_refresh(
+            state.store.clone(),
+            Duration::from_millis(10),
+            shutdown_rx,
+        );
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(found) = resolve_service_host(&state, &host).await {
+                    assert_eq!(found, target);
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("replica refresh should publish the persisted route");
+        shutdown.send(true).unwrap();
+        refresh.await.unwrap();
     }
 
     #[test]
