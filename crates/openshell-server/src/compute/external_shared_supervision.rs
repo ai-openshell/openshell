@@ -2,21 +2,19 @@
 
 //! Gateway-owned shared supervision for external compute drivers.
 //!
-//! Whenever gateway TLS and launch signing are enabled, the gateway advertises
-//! `openshell.compute.shared-supervision` to remote compute drivers. If the
-//! driver negotiates it, the gateway owns supervisor selection, launch
-//! material, and lifecycle automatically:
+//! Whenever gateway TLS and launch signing are enabled, the gateway attaches
+//! `SharedSupervisionLaunch` to `CreateSandbox` / `StartSandbox` requests when
+//! at least one shared supervisor replica is connected:
 //!
-//! - Before `CreateSandbox` / `StartSandbox`, the gateway reads live
-//!   supervisor endpoints from the connected pool members and mints the route,
-//!   per-generation TLS identity, proxy CA, and workload-only auth bundle.
-//!   Supervisor bearer tokens and the proxy CA private key stay on the gateway.
-//! - After the driver provisions the workload and returns its resolved
-//!   identity and outer-fence evidence, the gateway builds
-//!   [`SandboxInstanceRegistration`] in-process and publishes it to the shared
-//!   supervisor pool.
-//! - On stop, suspend, delete, or restart, the gateway withdraws the sandbox's
-//!   routes directly.
+//! - Drivers that run dedicated supervisors ignore the field and return
+//!   `shared_supervision: None`.
+//! - Drivers that use shared supervision pass the route, endpoints, TLS, and
+//!   public proxy CA to the workload and return `SharedSupervisionRuntime`
+//!   (`resolved_identity`, `provisioning_evidence`, `resource_claims`, and
+//!   optional `preferred_member`).
+//! - The gateway builds [`SandboxInstanceRegistration`] in-process, persists
+//!   and places it on the shared supervisor pool, and withdraws routes
+//!   directly on stop, suspend, delete, or restart.
 
 use std::collections::BTreeSet;
 
@@ -89,9 +87,8 @@ impl ExternalSharedSupervision {
         self.supervision.controller()
     }
 
-    fn live_supervisor_endpoints(&self) -> Result<Vec<String>, Status> {
-        let endpoints: Vec<String> = self
-            .supervision
+    fn live_supervisor_endpoints(&self) -> Vec<String> {
+        self.supervision
             .controller()
             .connected_members()
             .into_iter()
@@ -99,31 +96,29 @@ impl ExternalSharedSupervision {
             .filter(|address| !address.trim().is_empty())
             .collect::<BTreeSet<_>>()
             .into_iter()
-            .collect();
-        if endpoints.is_empty() {
-            return Err(Status::unavailable(
-                "no shared supervisor replica is attached to the gateway",
-            ));
-        }
-        Ok(endpoints)
+            .collect()
     }
 
     /// Mint the route, TLS material, proxy CA, and workload-only auth inputs
-    /// for one launch. Supervisor bearer tokens and the proxy CA private key
-    /// remain inside the returned [`PreparedSharedLaunch`].
+    /// for one launch when at least one shared supervisor is connected.
+    /// Returns `Ok(None)` when no shared supervisor is attached.
     pub(crate) fn prepare_launch(
         &self,
         sandbox: &Sandbox,
         driver_sandbox: &DriverSandbox,
         authentication: SandboxLaunchAuthentication,
-    ) -> Result<PreparedSharedLaunch, Status> {
-        let supervisor_endpoints = self.live_supervisor_endpoints()?;
+    ) -> Result<Option<PreparedSharedLaunch>, Status> {
+        let supervisor_endpoints = self.live_supervisor_endpoints();
+        if supervisor_endpoints.is_empty() {
+            return Ok(None);
+        }
         Self::prepare_launch_with_endpoints(
             sandbox,
             driver_sandbox,
             authentication,
             supervisor_endpoints,
         )
+        .map(Some)
     }
 
     fn prepare_launch_with_endpoints(
@@ -253,12 +248,9 @@ impl ExternalSharedSupervision {
         // `SupervisorPool::place_launch` persists the sealed launch material
         // in the gateway's own store, so no external persistence callback is needed.
         self.supervision
-            .launch(
-                &registration,
-                preferred_member,
-                None,
-                |_| async { Ok::<(), std::convert::Infallible>(()) },
-            )
+            .launch(&registration, preferred_member, None, |_| async {
+                Ok::<(), std::convert::Infallible>(())
+            })
             .await
             .map_err(|error| match error {
                 LaunchError::Persist(never) => match never {},
@@ -355,7 +347,8 @@ mod tests {
         fn activate_runtime(
             &self,
             _request: ActivationRequest,
-        ) -> PlacementFuture<openshell_supervisor_control::proto::SandboxInstanceAssignment> {
+        ) -> PlacementFuture<openshell_supervisor_control::proto::SandboxInstanceAssignment>
+        {
             Box::pin(async { Err("unused".into()) })
         }
         fn recorded(&self) -> PlacementFuture<BTreeMap<String, i64>> {
@@ -398,7 +391,9 @@ mod tests {
             recovery_timeout_secs: None,
         });
         let placement = Arc::new(StubPlacement::default());
-        supervision.controller().install_placement(placement.clone());
+        supervision
+            .controller()
+            .install_placement(placement.clone());
 
         let sandbox = Sandbox {
             metadata: Some(ObjectMeta {
@@ -424,9 +419,8 @@ mod tests {
 
         let no_member = supervision
             .prepare_launch(&sandbox, &driver_sandbox, auth.clone())
-            .err()
-            .expect("launch requires an attached supervisor");
-        assert_eq!(no_member.code(), tonic::Code::Unavailable);
+            .unwrap();
+        assert!(no_member.is_none());
 
         let prepared = ExternalSharedSupervision::prepare_launch_with_endpoints(
             &sandbox,
@@ -445,15 +439,16 @@ mod tests {
         assert_eq!(proto.gateway_id, "gw-test");
         assert!(!proto.verification_keys.is_empty());
 
-        let evidence = ProvisioningEvidence::from_enforcement_evidence(&generation, b"fence-proof")
-            .unwrap();
+        let evidence =
+            ProvisioningEvidence::from_enforcement_evidence(&generation, b"fence-proof").unwrap();
         let runtime = SharedSupervisionRuntime {
             resolved_identity: Some(ProtoWorkloadIdentity {
                 uid: 1000,
                 gid: 1000,
                 supplementary_gids: Vec::new(),
                 source: "image".into(),
-                resource_digest: "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".into(),
+                resource_digest:
+                    "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".into(),
             }),
             provisioning_evidence: serde_json::to_vec(&evidence).unwrap(),
             resource_claims: HashMap::from([("vm_id".into(), "vm-42".into())]),
