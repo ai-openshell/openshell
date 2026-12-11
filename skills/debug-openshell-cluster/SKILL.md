@@ -2153,3 +2153,22 @@ an authenticated replacement watch; rejected replacements keep the old watch
 until the gateway closes it or it expires. Missing or malformed files cannot
 extend certificate validity. Mount Secret directories without `subPath` to
 receive rotations.
+
+The Helm chart's `proxy.enabled` option deploys the Envoy application proxy;
+it requires an enabled shared-supervisor app listener, HTTPS `base_url`, and
+application TLS Secret. `proxy.credentials.mode=auto` uses cert-manager when
+the chart's `certManager.enabled` is true, otherwise built-in issuance. Both
+managed modes use separate bootstrap/renewal workloads and a public grants/CA
+Secret. In `existing` mode those workloads are absent. Verify the proxy's
+ServiceAccount has no API token or credential-maintenance RoleBinding.
+
+For `proxy.gateway`, check the application Gateway's TLS passthrough listener,
+the wildcard TLSRoute's Accepted/ResolvedRefs status, its backend proxy Service,
+and wildcard DNS matching `app_listener.base_url`. Forward the application
+Gateway's data-plane Service when verifying this full path locally. Check the
+proxy readiness port separately from Envoy's loopback admin port. Supervisor
+NetworkPolicy must permit the proxy labels on the configured app port.
+`proxy.autoscaling` controls only the proxy; it needs CPU requests and Metrics
+Server. Disabling the proxy restores the original gateway client-CA mount and
+removes its grant configuration. Generated credential Secrets remain until an
+operator deliberately removes them.

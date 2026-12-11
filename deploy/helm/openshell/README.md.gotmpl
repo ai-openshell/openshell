@@ -272,6 +272,107 @@ The core runtime continues to default gateway routing to enabled, preserving
 Docker, Podman, and VM deployments outside this chart. Gateway service
 authentication remains independently opt-in.
 
+### Envoy application proxy
+
+Enable the discovery-driven proxy alongside the shared supervisor application
+listener. The gateway, supervisor, sandbox, and proxy images must use matching
+versions. Provision the application TLS Secret with a wildcard certificate for
+the `base_url` domain before installing:
+
+```yaml
+gatewayConfig:
+  openshell.drivers.kubernetes:
+    supervisor_topology: gateway
+  openshell.supervisor.app_listener:
+    enabled: true
+    port: 9443
+    base_url: https://services.example.com
+  openshell.drivers.kubernetes.sandbox_runtime.app_listener:
+    tls_secret_name: openshell-app-tls
+proxy:
+  enabled: true
+  discovery:
+    workspaces: [default]
+  gateway:
+    enabled: true
+    create: true
+    className: envoy
+```
+
+Install a Gateway API implementation with TLS passthrough and the TLSRoute CRD,
+and set `className` to its GatewayClass. The chart creates a separate application
+Gateway and a wildcard TLSRoute pointing to one proxy Service. To attach to an
+existing Gateway, set `create: false`, `name`, optional `namespace`, and
+`sectionName` to its TLS passthrough listener. That Gateway must allow routes from
+the release namespace. Configure `*.services.example.com` DNS to its public
+address. The chart does not install a Gateway controller or create DNS records.
+
+```mermaid
+flowchart LR
+    Client[Application client] --> Gateway[Kubernetes Gateway: TLS passthrough]
+    Gateway -->|TLSRoute| Proxy[Envoy discovery proxy Service]
+    Proxy -->|Application TLS| Supervisor[Owning supervisor app listener]
+    Supervisor --> App[Sandbox service]
+    Control[OpenShell gateway] -. Authenticated discovery .-> Proxy
+```
+
+Application TLS terminates on supervisors; the proxy uses exact discovery SNI
+hostnames and does not process application HTTP. Application or ingress-provider
+authentication remains the operator's responsibility. Gateway-mediated routing
+keeps its independent chart default of disabled. The NetworkPolicies allow proxy
+discovery and supervisor app-port access. Restrict `proxy.networkPolicy.ingressFrom`
+to your Gateway implementation's data-plane pods when needed; its default accepts
+application traffic from cluster namespaces. Use `extraEgress` for a custom
+discovery endpoint or collector outside the chart's gateway/supervisor Pods.
+
+`proxy.discovery.workspaces` selects one or several workspaces. Set it to `[]`
+with `allWorkspaces: true` to include all current and future workspaces. The
+proxy's discovery certificate has exactly that authority and no general gateway
+user, operator, or application authority. Each replica uses one watch per selected
+workspace, or one all-workspaces watch. Budget additional watches while rotating
+credentials with `gatewayConfig.openshell.gateway.auth.discovery` limits.
+
+Credential modes:
+
+- `auto` uses cert-manager when `certManager.enabled=true`, otherwise built-in PKI.
+- `builtin` creates a private discovery CA and renews leaf certificates and keys
+  through a separate bootstrap Job and renewal CronJob. The default leaf lifetime
+  is seven days, renewed two days early. The issuer key is never mounted into
+  serving gateways or proxies.
+- `cert-manager` creates a dedicated CA, Issuer, and discovery client Certificate.
+  A separate publisher Job/CronJob follows renewed certificates and updates the
+  fingerprint grants. It cannot read the CA signing Secret.
+- `existing` uses `existingSecretName` (`tls.crt`, `tls.key`) and
+  `existingGrantsSecretName` (`grants.json`, `ca.crt`) without issuer workloads.
+  Supply an `OU=discovery` client-authentication certificate, matching restricted
+  grants, and a public CA bundle preserving existing gateway client trust.
+
+Managed modes publish overlapping fingerprints. The built-in issuer publishes
+authorization before replacing its private credential; cert-manager publication
+follows the externally renewed Secret. The proxy checks mounted files every five seconds and authenticates
+a replacement watch before switching, preserving application connections during
+projection delays. It retains at most two accepted identities for HA reconnects;
+expiry and revocation still apply. Mount directories rather than `subPath` files.
+The maintenance ServiceAccount is trusted control-plane machinery; it has named
+Secret read/update access and namespace-level Secret creation, which Kubernetes
+cannot restrict by name. To revoke managed credentials, suspend reconciliation
+before removing their grants. Disabling the proxy removes its grant configuration
+and extra client trust from gateways; generated Secrets remain for deliberate
+cleanup or re-enablement.
+
+Set `proxy.autoscaling.enabled=true` to enable the CPU HPA (requires Metrics
+Server), then size its bounds, CPU target, and `proxy.resources` together. Proxy
+replicas have independent discovery caches. `proxy.routing` bounds routes and
+per-host connections; `proxy.maxConnections` bounds total connections per replica.
+`retainStaleRoutes: true` keeps accepted installations during transient discovery
+outages; explicit withdrawal and active authorization failures still revoke them.
+
+For custom Envoy listeners, metrics, or operational settings, provide a ConfigMap
+with an `envoy.yaml` key through `proxy.bootstrapConfigMapName`. Preserve the
+configured application/readiness ports and the credential paths shown in the
+generated bootstrap. Envoy's default admin port stays on loopback and is not
+published by the Service.
+
 ### Additional destination CAs
 
 Create an operator-owned ConfigMap with a `ca.crt` key when sandboxes must reach

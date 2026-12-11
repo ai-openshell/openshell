@@ -273,6 +273,24 @@ withdrawal and sandbox-attachment ownership changes independently of control-ses
 liveness. Do not claim seamless socket migration or infer external ingress readiness
 from an advertisement.
 
+For the chart-managed Envoy proxy, layer `ci/values-proxy.yaml` with your local
+image and authentication overlays, supply its application TLS Secret, and use
+the installed GatewayClass in `proxy.gateway.className`. It deploys the proxy,
+a separate application Gateway/TLSRoute, and isolated credential maintenance.
+Test built-in mode without cert-manager, then `proxy.credentials.mode=cert-manager`
+with its CRDs/controller installed. Keep a separate test release and kubeconfig.
+Do not reuse another worktree's issuer or credential Secrets.
+
+Verify the bootstrap Job finishes, the private CA is not mounted into gateway
+or proxy Pods, the public grant scopes match proxy subscriptions, and proxy
+readiness succeeds. Trigger a renewal Job from its CronJob while probing the
+application through the Kubernetes Gateway's data-plane Service. A rotation
+must change the client fingerprint/key without changing public service URLs or
+restarting proxies. Check discovery-only credentials cannot call ordinary user
+RPCs. Proxy CPU autoscaling is separate from gateway and supervisor autoscaling;
+it requires Metrics Server and CPU requests. Existing-credential mode should
+render no issuer Jobs, signing-key access, or certificate resources.
+
 ### 2. Deploy OpenShell
 
 **Iterative dev** (rebuilds on file changes, recommended during active development):

@@ -1007,3 +1007,127 @@ openshiftRoute:
   host: ""
   # -- Extra annotations on the Route (e.g. haproxy.router.openshift.io/*).
   annotations: {}
+# Opt-in discovery-driven application data plane. Application TLS terminates
+# on supervisors, independently of the OpenShell gateway API.
+proxy:
+  # -- Deploy the Envoy discovery proxy. Requires shared supervisors and an enabled application listener with HTTPS base_url and TLS Secret.
+  enabled: false
+  # -- Proxy replicas when autoscaling is disabled.
+  replicas: 2
+  image:
+    # -- Image registry override; defaults to global.image.registry.
+    registry: ""
+    # -- Release-matched multi-architecture Envoy/module image.
+    repository: ai-openshell/envoy-proxy
+    # -- Image tag override; defaults to global.image.tag or Chart.appVersion.
+    tag: ""
+    # -- Immutable image digest override.
+    digest: ""
+    # -- Image pull policy override.
+    pullPolicy: ""
+  # -- Unprivileged application TLS listen port.
+  listenPort: 18443
+  # -- Private discovery-readiness HTTP port.
+  readinessPort: 19091
+  # -- Envoy worker threads; size alongside the CPU limit.
+  concurrency: 2
+  # -- Global concurrent downstream connection limit per proxy replica.
+  maxConnections: 16384
+  service:
+    # -- ClusterIP Service port forwarding to the proxy TLS listener.
+    port: 443
+  discovery:
+    # -- Selected workspaces. Set [] when allWorkspaces is true.
+    workspaces: [default]
+    # -- Watch all current and future workspaces; requires workspaces=[].
+    allWorkspaces: false
+    # -- Gateway HTTPS endpoint override; defaults to the in-cluster gateway Service.
+    gatewayEndpoint: ""
+    # -- Public gateway trust Secret override; defaults to server.tls.certSecretName. Only the selected public CA key is mounted.
+    gatewayCaSecretName: ""
+    # -- Public gateway CA bundle key in that Secret.
+    gatewayCaSecretKey: ca.crt
+  credentials:
+    # -- auto selects cert-manager when certManager.enabled, otherwise builtin. Also accepts cert-manager, builtin, or existing.
+    mode: auto
+    # -- Existing proxy TLS Secret (tls.crt/tls.key), required in existing mode.
+    existingSecretName: ""
+    # -- Existing public Secret (grants.json/ca.crt), required in existing mode. ca.crt must preserve existing gateway client trust.
+    existingGrantsSecretName: ""
+    # -- Discovery leaf lifetime in seconds (1h–30d).
+    certificateDurationSecs: 604800
+    # -- Renew this many seconds before expiry (at least 300, below the lifetime).
+    renewBeforeSecs: 172800
+    # -- Credential/grant reconciliation schedule for managed modes.
+    schedule: "*/5 * * * *"
+  routing:
+    # -- Retain accepted routes during transient discovery outages. Explicit withdrawals and authorization failures still revoke routes.
+    retainStaleRoutes: true
+    # -- Maximum combined discovered routes per replica.
+    maxRoutes: 4096
+    # -- Maximum concurrent application connections per hostname.
+    maxConnectionsPerHost: 64
+    # -- Local upper bound for fresh discovery expiry hints, in seconds.
+    maxLeaseSecs: 15
+  # -- Existing bootstrap ConfigMap with envoy.yaml, using the chart's ports and mounted credential paths. Empty generates the bootstrap.
+  bootstrapConfigMapName: ""
+  resources:
+    requests:
+      cpu: 500m
+      memory: 256Mi
+    limits:
+      cpu: "2"
+      memory: 1Gi
+  autoscaling:
+    # -- Enable CPU-based proxy HPA (requires metrics-server).
+    enabled: false
+    minReplicas: 2
+    maxReplicas: 10
+    targetCPUUtilizationPercentage: 70
+  # -- Proxy pod annotations.
+  podAnnotations: {}
+  # -- Additional proxy pod labels; selectors remain chart-owned.
+  podLabels: {}
+  # -- Proxy pod security context. The image defaults to a non-root UID and also permits OpenShift-assigned UIDs.
+  podSecurityContext:
+    runAsNonRoot: true
+    seccompProfile:
+      type: RuntimeDefault
+  # -- Proxy container security context.
+  securityContext:
+    allowPrivilegeEscalation: false
+    readOnlyRootFilesystem: true
+    capabilities:
+      drop: [ALL]
+  # -- Proxy node placement.
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+  topologySpreadConstraints: []
+  # -- Additional proxy environment variables for a custom Envoy bootstrap.
+  extraEnv: []
+  networkPolicy:
+    # -- Create proxy policies when networkPolicy.enabled is also true.
+    enabled: true
+    # -- Application ingress peers. Default accepts traffic from cluster namespaces; restrict to the Gateway implementation's data-plane pods as needed.
+    ingressFrom:
+      - namespaceSelector: {}
+    # -- Additional egress rules, for example a collector used by a custom bootstrap.
+    extraEgress: []
+  gateway:
+    # -- Create a wildcard TLSRoute to an existing or chart-created application Gateway. Requires Gateway API TLSRoute support.
+    enabled: false
+    # -- Create a separate application Gateway with a TLS passthrough listener.
+    create: false
+    # -- Parent Gateway name; required when create=false, otherwise defaults to `<fullname>-apps`.
+    name: ""
+    # -- Existing Gateway namespace; defaults to the release namespace.
+    namespace: ""
+    # -- TLS passthrough listener section name.
+    sectionName: apps
+    # -- GatewayClass for a chart-created Gateway.
+    className: envoy
+    # -- Application Gateway TLS listener port.
+    port: 443
+    # -- Annotations on a chart-created Gateway.
+    annotations: {}

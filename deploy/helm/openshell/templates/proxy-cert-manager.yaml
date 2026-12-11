@@ -1,0 +1,68 @@
+# SPDX-License-Identifier: Apache-2.0
+{{- if and (include "openshell.proxyEnabled" .) (eq (include "openshell.proxyCredentialMode" .) "cert-manager") }}
+apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata:
+  name: {{ include "openshell.proxyName" . }}-selfsigned
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "openshell.proxyLabels" . | nindent 4 }}
+spec:
+  selfSigned: {}
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: {{ include "openshell.proxyCaSecret" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "openshell.proxyLabels" . | nindent 4 }}
+spec:
+  isCA: true
+  commonName: openshell-discovery-ca
+  secretName: {{ include "openshell.proxyCaSecret" . }}
+  duration: 87600h
+  renewBefore: 720h
+  privateKey:
+    algorithm: ECDSA
+    size: 256
+    rotationPolicy: Always
+  usages: [cert sign, crl sign]
+  issuerRef:
+    name: {{ include "openshell.proxyName" . }}-selfsigned
+    kind: Issuer
+---
+apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata:
+  name: {{ include "openshell.proxyName" . }}-ca
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "openshell.proxyLabels" . | nindent 4 }}
+spec:
+  ca:
+    secretName: {{ include "openshell.proxyCaSecret" . }}
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: {{ include "openshell.proxyCredentialSecret" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "openshell.proxyLabels" . | nindent 4 }}
+spec:
+  secretName: {{ include "openshell.proxyCredentialSecret" . }}
+  commonName: openshell-discovery-proxy
+  subject:
+    organizationalUnits: [discovery]
+  duration: {{ printf "%ds" (int .Values.proxy.credentials.certificateDurationSecs) | quote }}
+  renewBefore: {{ printf "%ds" (int .Values.proxy.credentials.renewBeforeSecs) | quote }}
+  privateKey:
+    algorithm: ECDSA
+    size: 256
+    rotationPolicy: Always
+  usages: [client auth, digital signature]
+  issuerRef:
+    name: {{ include "openshell.proxyName" . }}-ca
+    kind: Issuer
+{{- end }}

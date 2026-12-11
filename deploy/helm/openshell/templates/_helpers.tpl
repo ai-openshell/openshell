@@ -1022,6 +1022,7 @@ Validate chart values that Helm would otherwise accept silently.
 {{- if and (eq $workloadKind "statefulset") $dataStorageSize (not (regexMatch "^[0-9]+(\\.[0-9]+)?([KMGTPE]i|[kMGTPE])$" (toString $dataStorageSize))) -}}
 {{- fail "server.dataStorageSize must be a Kubernetes quantity with a unit, such as 20Gi" -}}
 {{- end -}}
+{{- include "openshell.validateProxy" . -}}
 {{- end }}
 
 {{/* Common app settings are separate from driver-owned TLS/Service details. */}}

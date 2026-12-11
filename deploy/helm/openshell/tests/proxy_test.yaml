@@ -1,0 +1,206 @@
+# SPDX-License-Identifier: Apache-2.0
+suite: discovery proxy deployment
+templates:
+  - templates/proxy-deployment.yaml
+  - templates/proxy-config.yaml
+  - templates/proxy-credentials.yaml
+  - templates/proxy-cert-manager.yaml
+  - templates/proxy-gateway.yaml
+  - templates/proxy-hpa.yaml
+  - templates/gateway-config.yaml
+  - templates/statefulset.yaml
+release:
+  name: openshell
+  namespace: gateway
+tests:
+  - it: creates no proxy workloads or credentials by default
+    template: templates/proxy-deployment.yaml
+    asserts:
+      - hasDocuments:
+          count: 0
+  - it: isolates proxy pod selectors and mounts only client credentials and public gateway trust
+    template: templates/proxy-deployment.yaml
+    values: [../ci/values-proxy.yaml]
+    documentIndex: 1
+    asserts:
+      - equal:
+          path: spec.selector.matchLabels
+          value:
+            app.kubernetes.io/name: openshell-proxy
+            app.kubernetes.io/instance: openshell
+            app.kubernetes.io/component: proxy
+      - equal:
+          path: spec.template.spec.automountServiceAccountToken
+          value: false
+      - equal:
+          path: spec.template.spec.volumes[1].secret
+          value:
+            secretName: openshell-proxy-client
+            items:
+              - key: tls.crt
+                path: tls.crt
+              - key: tls.key
+                path: tls.key
+      - equal:
+          path: spec.template.spec.volumes[2].secret
+          value:
+            secretName: openshell-server-tls
+            items:
+              - key: ca.crt
+                path: ca.crt
+      - equal:
+          path: spec.strategy.rollingUpdate.maxUnavailable
+          value: 0
+  - it: publishes chart-managed grants and client trust without mounting an issuer key
+    template: templates/statefulset.yaml
+    values: [../ci/values-proxy.yaml]
+    asserts:
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: proxy-discovery-grants
+            secret:
+              secretName: openshell-proxy-grants
+              items:
+                - key: grants.json
+                  path: grants.json
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: tls-client-ca
+            secret:
+              secretName: openshell-proxy-grants
+              items:
+                - key: ca.crt
+                  path: ca.crt
+  - it: configures discovery with the exact scopes and preserves independent routing defaults
+    template: templates/gateway-config.yaml
+    values: [../ci/values-proxy.yaml]
+    asserts:
+      - matchRegex:
+          path: data['gateway.toml']
+          pattern: 'discovery_grants_file = "/etc/openshell-discovery/grants.json"'
+      - matchRegex:
+          path: data['gateway.toml']
+          pattern: 'enable_gateway_service_routing = false'
+  - it: keeps private issuer access out of cert-manager publisher permissions
+    template: templates/proxy-credentials.yaml
+    values: [../ci/values-proxy.yaml]
+    set:
+      proxy.credentials.mode: cert-manager
+    documentIndex: 1
+    asserts:
+      - equal:
+          path: rules[0].resourceNames
+          value: [openshell-server-tls, openshell-proxy-client, openshell-proxy-grants]
+      - equal:
+          path: rules[1].resourceNames
+          value: [openshell-proxy-grants]
+      - equal:
+          path: rules[0].verbs
+          value: [get]
+  - it: creates an ordinary bootstrap Job and a nonoverlapping renewal CronJob
+    template: templates/proxy-credentials.yaml
+    values: [../ci/values-proxy.yaml]
+    asserts:
+      - isKind:
+          of: Job
+        documentIndex: 3
+      - notExists:
+          path: metadata.annotations['helm.sh/hook']
+        documentIndex: 3
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --issuer-secret-name=openshell-proxy-ca
+        documentIndex: 3
+      - equal:
+          path: spec.concurrencyPolicy
+          value: Forbid
+        documentIndex: 4
+      - equal:
+          path: spec.jobTemplate.spec.template.spec.serviceAccountName
+          value: openshell-proxy-issuer
+        documentIndex: 4
+  - it: skips issuer Jobs and RBAC for supplied credentials
+    template: templates/proxy-credentials.yaml
+    values: [../ci/values-proxy.yaml]
+    set:
+      proxy.credentials.mode: existing
+      proxy.credentials.existingSecretName: supplied-proxy-client
+      proxy.credentials.existingGrantsSecretName: supplied-proxy-grants
+    asserts:
+      - hasDocuments:
+          count: 0
+  - it: issues discovery-only cert-manager leaves with rotated private keys
+    template: templates/proxy-cert-manager.yaml
+    values: [../ci/values-proxy.yaml]
+    set:
+      proxy.credentials.mode: cert-manager
+    documentIndex: 3
+    asserts:
+      - equal:
+          path: spec.subject.organizationalUnits
+          value: [discovery]
+      - equal:
+          path: spec.usages
+          value: [client auth, digital signature]
+      - equal:
+          path: spec.privateKey.rotationPolicy
+          value: Always
+  - it: routes the wildcard application namespace through a passthrough Gateway and TLSRoute
+    template: templates/proxy-gateway.yaml
+    values: [../ci/values-proxy.yaml]
+    asserts:
+      - isKind:
+          of: Gateway
+        documentIndex: 0
+      - equal:
+          path: spec.listeners[0].tls.mode
+          value: Passthrough
+        documentIndex: 0
+      - isKind:
+          of: TLSRoute
+        documentIndex: 1
+      - equal:
+          path: spec.hostnames
+          value: ['*.services.example.com']
+        documentIndex: 1
+      - equal:
+          path: spec.rules[0].backendRefs
+          value:
+            - name: openshell-proxy
+              port: 443
+        documentIndex: 1
+  - it: supports an existing Gateway in another namespace
+    template: templates/proxy-gateway.yaml
+    values: [../ci/values-proxy.yaml]
+    set:
+      proxy.gateway.create: false
+      proxy.gateway.name: shared-apps
+      proxy.gateway.namespace: ingress-system
+    asserts:
+      - hasDocuments:
+          count: 1
+      - equal:
+          path: spec.parentRefs[0]
+          value:
+            name: shared-apps
+            namespace: ingress-system
+            sectionName: apps
+  - it: exposes CPU-based autoscaling independently of gateway autoscaling
+    template: templates/proxy-hpa.yaml
+    values: [../ci/values-proxy.yaml]
+    set:
+      proxy.autoscaling.enabled: true
+      proxy.autoscaling.minReplicas: 3
+      proxy.autoscaling.maxReplicas: 8
+    asserts:
+      - equal:
+          path: spec.scaleTargetRef.name
+          value: openshell-proxy
+      - equal:
+          path: spec.minReplicas
+          value: 3
+      - equal:
+          path: spec.metrics[0].resource.target.averageUtilization
+          value: 70

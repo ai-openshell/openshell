@@ -1,0 +1,48 @@
+# SPDX-License-Identifier: Apache-2.0
+{{- if and (include "openshell.proxyEnabled" .) .Values.proxy.gateway.enabled }}
+{{- include "openshell.validateProxy" . }}
+{{- if .Values.proxy.gateway.create }}
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: {{ include "openshell.proxyGatewayName" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "openshell.proxyLabels" . | nindent 4 }}
+  {{- with .Values.proxy.gateway.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  gatewayClassName: {{ .Values.proxy.gateway.className | quote }}
+  listeners:
+    - name: {{ .Values.proxy.gateway.sectionName | quote }}
+      hostname: {{ printf "*.%s" (include "openshell.proxyDomain" .) | quote }}
+      port: {{ .Values.proxy.gateway.port }}
+      protocol: TLS
+      tls:
+        mode: Passthrough
+      allowedRoutes:
+        namespaces:
+          from: Same
+---
+{{- end }}
+apiVersion: gateway.networking.k8s.io/v1alpha2
+kind: TLSRoute
+metadata:
+  name: {{ include "openshell.proxyName" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "openshell.proxyLabels" . | nindent 4 }}
+spec:
+  parentRefs:
+    - name: {{ include "openshell.proxyGatewayName" . }}
+      namespace: {{ .Values.proxy.gateway.namespace | default .Release.Namespace }}
+      sectionName: {{ .Values.proxy.gateway.sectionName | quote }}
+  hostnames:
+    - {{ printf "*.%s" (include "openshell.proxyDomain" .) | quote }}
+  rules:
+    - backendRefs:
+        - name: {{ include "openshell.proxyName" . }}
+          port: {{ .Values.proxy.service.port }}
+{{- end }}
