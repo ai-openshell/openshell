@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: Apache-2.0
+
+# cargo-fips-check configuration
+# https://github.com/praxis-proxy/cargo-fips-check
+#
+# Reports whether the shipped gateway does its cryptography through the system
+# OpenSSL FIPS module: no crate from the scanner's denied-crypto list in the
+# shipped package's normal and build graph for the exact feature set that
+# ships, no bundled backend in the binary, and an auditable manifest that
+# lists no denied crate. The denylist mirrors openshift/check-payload (Rust
+# support, PR 360), so a clean report predicts a clean payload scan.
+#
+# Run the graph-only report with `mise run rust:fips-check`; the full binary
+# report belongs to the FIPS gateway image build. See
+# crates/openshell-crypto/CRYPTO.md#fips-readiness-check.
+
+# The package that ships and the features it ships with (no defaults). The
+# `crypto-openssl` backend selection is staged in #6224; until it lands on
+# main, this feature set only resolves on the branch that carries it, so the
+# workflow runs manually (workflow_dispatch) instead of gating every pull
+# request.
+package = "openshell-gateway"
+features = "telemetry,in-tree-compute-drivers,crypto-openssl"
