@@ -256,7 +256,7 @@ mod tests {
     // The unused legacy lease message and envelope field are deprecated.
     // Peer discovery notifications now carry an explicit workspace selector.
     const PUBLIC_RPC_SCHEMA_SHA256: &str =
-        "2f980a92c00081b0166a8f157d859256f0d98777cc17d14cba93f40006c0d065";
+        "88e17b3647791c8d418742421d88bf0a29db186ddac16c2e23f5c4a7f21b5e0e";
     // The storage.v2 refresh root adds retired handles and the first mint's
     // provider revision. All fields from the prior root retain their wire tags.
     const DURABLE_SCHEMA_SHA256: &str =
@@ -824,7 +824,7 @@ mod tests {
                 overlap_hash.as_str(),
             ),
             (
-                (371, 32),
+                (373, 32),
                 (104, 23),
                 (88, 23),
                 PUBLIC_RPC_SCHEMA_SHA256,

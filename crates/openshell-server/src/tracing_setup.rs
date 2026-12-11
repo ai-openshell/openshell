@@ -270,6 +270,7 @@ mod tests {
             proxy_ip: "127.0.0.1".parse().unwrap(),
             proxy_port: 0,
             origin: openshell_ocsf::EventOrigin::Supervisor,
+            container_tags: openshell_ocsf::SandboxTags::default(),
         };
         tracing::subscriber::with_default(subscriber, || {
             emit_ocsf_event_routed("portable-audit", AppLifecycleBuilder::new(&ctx).build());
@@ -326,6 +327,7 @@ mod tests {
             proxy_ip: "127.0.0.1".parse().unwrap(),
             proxy_port: 0,
             origin: openshell_ocsf::EventOrigin::Supervisor,
+            container_tags: openshell_ocsf::SandboxTags::default(),
         };
 
         tracing::subscriber::with_default(subscriber, || {
