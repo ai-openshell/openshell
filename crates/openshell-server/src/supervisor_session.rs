@@ -301,8 +301,16 @@ impl PeerRouteCache {
 // Session registry
 // ---------------------------------------------------------------------------
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HandoffState {
+    Unsupported,
+    Available,
+    InProgress,
+}
+
 /// A live supervisor session handle.
 struct LiveSession {
+    handoff: HandoffState,
     #[allow(dead_code)]
     sandbox_id: String,
     /// Uniquely identifies this session instance. Used by cleanup to avoid
@@ -375,6 +383,8 @@ type RelayStreamSender = oneshot::Sender<Result<tokio::io::DuplexStream, Status>
 /// Registry of active supervisor sessions and pending relay channels.
 #[derive(Default)]
 pub struct SupervisorSessionRegistry {
+    relay_activity: Arc<crate::supervisor_drain::RelayActivity>,
+    last_handoff: Mutex<Option<Instant>>,
     /// `sandbox_id` -> live session handle.
     sessions: Mutex<HashMap<String, LiveSession>>,
     /// `channel_id` -> oneshot sender for the reverse CONNECT stream.
@@ -387,6 +397,7 @@ pub struct SupervisorSessionRegistry {
 }
 
 struct PendingRelay {
+    activity: Arc<crate::supervisor_drain::RelayLease>,
     sender: RelayStreamSender,
     sandbox_id: String,
     relay_open: RelayOpen,
@@ -401,6 +412,7 @@ struct PendingRelay {
 pub struct ClaimedRelay {
     pub stream: tokio::io::DuplexStream,
     pub sandbox_id: String,
+    activity: Arc<crate::supervisor_drain::RelayLease>,
 }
 
 impl std::fmt::Debug for SupervisorSessionRegistry {
@@ -415,6 +427,57 @@ impl std::fmt::Debug for SupervisorSessionRegistry {
 }
 
 impl SupervisorSessionRegistry {
+    pub(crate) async fn drain_relays(&self, timeout: Duration) -> bool {
+        self.relay_activity.drain(timeout).await
+    }
+
+    /// Reserve an idle group for handoff under the same lock as relay and
+    /// configuration admission. A shared host and all its sessions move together.
+    pub(crate) fn handoff_idle(
+        &self,
+        sandbox_ids: &[String],
+        redirect: SessionRedirect,
+        interval: Duration,
+    ) -> bool {
+        let mut last_handoff = self.last_handoff.lock().unwrap();
+        if last_handoff.is_some_and(|at| at.elapsed() < interval) {
+            return false;
+        }
+        let mut sessions = self.sessions.lock().unwrap();
+        if sandbox_ids.iter().any(|id| {
+            !self.relay_activity.idle(id)
+                || sessions.get(id).is_none_or(|session| {
+                    session.handoff != HandoffState::Available
+                        || session.tx.capacity() != session.tx.max_capacity()
+                        || session
+                            .config
+                            .as_ref()
+                            .is_some_and(|config| !config.is_idle())
+                })
+        }) {
+            return false;
+        }
+        // Reserve every queue before sending any redirect, so a full/closed
+        // queue cannot leave half the group fenced against new requests.
+        let permits = sandbox_ids
+            .iter()
+            .map(|id| sessions[id].tx.clone().try_reserve_owned())
+            .collect::<Result<Vec<_>, _>>();
+        let Ok(permits) = permits else { return false };
+        for (id, permit) in sandbox_ids.iter().zip(permits) {
+            let session = sessions.get_mut(id).unwrap();
+            session.handoff = HandoffState::InProgress;
+            permit.send(GatewayMessage {
+                payload: Some(gateway_message::Payload::SessionRedirect(redirect.clone())),
+            });
+            if let Some(shutdown) = session.shutdown.take() {
+                let _ = shutdown.send(());
+            }
+        }
+        *last_handoff = Some(Instant::now());
+        true
+    }
+
     pub fn new() -> Self {
         Self::default()
     }
@@ -514,6 +577,7 @@ impl SupervisorSessionRegistry {
         sessions.insert(
             sandbox_id.clone(),
             LiveSession {
+                handoff: HandoffState::Unsupported,
                 sandbox_id,
                 session_id,
                 auth_epoch,
@@ -613,6 +677,7 @@ impl SupervisorSessionRegistry {
                 .lock()
                 .unwrap()
                 .get(sandbox_id)
+                .filter(|session| session.handoff != HandoffState::InProgress)
                 .map(|session| (session.session_id.clone(), session.tx.clone()));
             if let Some(session) = session {
                 return Ok(session);
@@ -665,9 +730,9 @@ impl SupervisorSessionRegistry {
         update: impl FnOnce(Option<&mut ConfigSessionState>) -> T,
     ) -> Option<T> {
         let mut sessions = self.sessions.lock().unwrap();
-        let session = sessions
-            .get_mut(sandbox_id)
-            .filter(|session| session.session_id == session_id)?;
+        let session = sessions.get_mut(sandbox_id).filter(|session| {
+            session.session_id == session_id && session.handoff != HandoffState::InProgress
+        })?;
         Some(update(session.config.as_mut()))
     }
 
@@ -999,7 +1064,7 @@ impl SupervisorSessionRegistry {
                     let sessions = self.sessions.lock().unwrap();
                     if sessions
                         .get(sandbox_id)
-                        .is_some_and(|session| session.session_id == session_id)
+                        .is_some_and(|session| session.session_id == session_id && session.handoff != HandoffState::InProgress)
                     {
                         let mut pending = self.pending_relays.lock().unwrap();
                         if pending.len() >= MAX_PENDING_RELAYS {
@@ -1021,6 +1086,7 @@ impl SupervisorSessionRegistry {
                         pending.insert(
                             channel_id.clone(),
                             PendingRelay {
+                                activity: self.relay_activity.track(sandbox_id),
                                 sender: relay_tx.take().unwrap(),
                                 sandbox_id: sandbox_id.to_string(),
                                 relay_open: relay_open.clone(),
@@ -1075,7 +1141,7 @@ impl SupervisorSessionRegistry {
         channel_id: &str,
         principal: Option<&Principal>,
     ) -> Result<ClaimedRelay, Status> {
-        let (sender, sandbox_id) = {
+        let (sender, sandbox_id, activity) = {
             let mut map = self.pending_relays.lock().unwrap();
             let pending = map
                 .get(channel_id)
@@ -1106,11 +1172,14 @@ impl SupervisorSessionRegistry {
             // The rest of the entry, including its gauge slot, drops at the end of this
             // statement while the lock is still held, so `relay_pending` never exceeds capacity.
             let PendingRelay {
-                sender, sandbox_id, ..
+                sender,
+                sandbox_id,
+                activity,
+                ..
             } = map
                 .remove(channel_id)
                 .expect("pending relay existed before removal");
-            (sender, sandbox_id)
+            (sender, sandbox_id, activity)
         };
 
         // Create a duplex stream pair: one end for the gateway bridge, one for
@@ -1125,6 +1194,7 @@ impl SupervisorSessionRegistry {
         Ok(ClaimedRelay {
             stream: supervisor_stream,
             sandbox_id,
+            activity,
         })
     }
 
@@ -1288,6 +1358,8 @@ async fn handle_relay_stream_inner(
 
     // Claim the pending relay. Consumes the entry — it cannot be reused.
     let claimed = registry.claim_relay(&channel_id, principal.as_ref())?;
+    let inbound_activity = claimed.activity.clone();
+    let outbound_activity = claimed.activity;
     let sandbox_id = claimed.sandbox_id;
     let supervisor_side = claimed.stream;
     info!(channel_id = %channel_id, sandbox_id = %sandbox_id, "relay stream: claimed pending relay, bridging");
@@ -1299,6 +1371,7 @@ async fn handle_relay_stream_inner(
     let sandbox_id_in = sandbox_id;
     let state_in = state.clone();
     tokio::spawn(async move {
+        let _activity = inbound_activity;
         loop {
             match inbound.message().await {
                 Ok(Some(frame)) => {
@@ -1349,6 +1422,7 @@ async fn handle_relay_stream_inner(
     let (out_tx, out_rx) = mpsc::channel::<Result<RelayFrame, Status>>(16);
     let channel_id_out = channel_id;
     tokio::spawn(async move {
+        let _activity = outbound_activity;
         let mut buf = vec![0u8; RELAY_STREAM_CHUNK_SIZE];
         loop {
             match tokio::io::AsyncReadExt::read(&mut read_half, &mut buf).await {
@@ -1980,6 +2054,7 @@ async fn connect_peer_relay(
     sandbox_id: &str,
     relay_open: RelayOpen,
 ) -> Result<tokio::io::DuplexStream, Status> {
+    let activity = state.supervisor_sessions.relay_activity.track(sandbox_id);
     let mut timer = RoutedRequestTimer::relay(relay_kind(&relay_open), RelayRoute::Peer);
     let token = state
         .peer_routes
@@ -2017,7 +2092,13 @@ async fn connect_peer_relay(
     })?;
     let inbound = response.into_inner();
     let (gateway_stream, bridge_stream) = tokio::io::duplex(64 * 1024);
-    spawn_peer_bridge(bridge_stream, inbound, out_tx, sandbox_id.to_string());
+    spawn_peer_bridge(
+        bridge_stream,
+        inbound,
+        out_tx,
+        sandbox_id.to_string(),
+        activity,
+    );
     Ok(gateway_stream)
 }
 
@@ -2101,10 +2182,13 @@ fn spawn_peer_bridge(
     mut inbound: tonic::Streaming<PeerRelayFrame>,
     out_tx: mpsc::Sender<PeerRelayFrame>,
     sandbox_id: String,
+    activity: Arc<crate::supervisor_drain::RelayLease>,
 ) {
     let (mut read_half, mut write_half) = tokio::io::split(bridge_stream);
     let sandbox_id_in = sandbox_id.clone();
+    let activity_in = activity.clone();
     tokio::spawn(async move {
+        let _activity = activity_in;
         loop {
             match inbound.message().await {
                 Ok(Some(frame)) => {
@@ -2133,6 +2217,7 @@ fn spawn_peer_bridge(
     });
 
     tokio::spawn(async move {
+        let _activity = activity;
         let mut buf = vec![0u8; RELAY_STREAM_CHUNK_SIZE];
         loop {
             match tokio::io::AsyncReadExt::read(&mut read_half, &mut buf).await {
@@ -2525,6 +2610,20 @@ async fn accept_supervisor_session(setup: SessionSetup) -> Result<(), Status> {
         );
     }
 
+    if let Some(live) = state
+        .supervisor_sessions
+        .sessions
+        .lock()
+        .unwrap()
+        .get_mut(&sandbox_id)
+        .filter(|live| live.session_id == session_id)
+    {
+        live.handoff = if supports_session_redirect {
+            HandoffState::Available
+        } else {
+            HandoffState::Unsupported
+        };
+    }
     let session = AcceptedSession {
         state: Arc::clone(&state),
         sandbox_id: sandbox_id.clone(),
@@ -2833,9 +2932,9 @@ async fn abandon_session_setup(
 /// Why a supervisor session loop ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SessionLoopExit {
-    /// This gateway is shutting down. `redirected` records whether a
-    /// `SessionRedirect` was queued for the supervisor.
-    GatewayShutdown { redirected: bool },
+    /// Planned transfer during shutdown or idle rebalancing. `redirected`
+    /// records whether a `SessionRedirect` was queued for the supervisor.
+    Handoff { redirected: bool },
     /// The session ended for any other reason.
     Other,
 }
@@ -2849,6 +2948,21 @@ async fn finish_supervisor_session(
     exit: SessionLoopExit,
     owner_guard: &OwnerGuard,
 ) {
+    // EOF can race the handoff signal after the supervisor follows its new
+    // home. Preserve planned-handoff cleanup whichever select branch won.
+    let exit = if state
+        .supervisor_sessions
+        .sessions
+        .lock()
+        .unwrap()
+        .get(sandbox_id)
+        .is_some_and(|session| {
+            session.session_id == session_id && session.handoff == HandoffState::InProgress
+        }) {
+        SessionLoopExit::Handoff { redirected: true }
+    } else {
+        exit
+    };
     let terminal_finalized = state
         .supervisor_sessions
         .remove_if_current(sandbox_id, session_id);
@@ -2859,7 +2973,7 @@ async fn finish_supervisor_session(
     // owner and the sandbox stays Ready through the handoff. Without a
     // redirect the supervisor reconnects with backoff through the Service, so
     // waiting would only delay the demotion.
-    if exit == (SessionLoopExit::GatewayShutdown { redirected: true })
+    if exit == (SessionLoopExit::Handoff { redirected: true })
         && terminal_finalized == Some(false)
         && sandbox_may_be_ready(state, sandbox_id).await
         && wait_for_replacement_owner(
@@ -3033,18 +3147,39 @@ async fn run_session_loop(
     let bootstrap_timeout = tokio::time::sleep(Duration::from_mins(2));
     tokio::pin!(bootstrap_timeout);
     let mut bootstrap_complete = !session.pushes_config;
+    let mut rebalance_tick = tokio::time::interval(state.supervisor_session_config.interval());
+    let mut placement_ring = state.gateway_ring.read().unwrap().clone();
+    let mut placement_changed = tokio::time::Instant::now();
     let mut last_installation: Option<openshell_core::proto::SupervisorServiceAdvertisement> = None;
 
     loop {
         tokio::select! {
+            _ = rebalance_tick.tick(), if state.supervisor_session_config.rebalance_enabled
+                && state.compute.supervisor_host().is_none() && *supports_session_redirect => {
+                let ring = state.gateway_ring.read().unwrap().clone();
+                if ring != placement_ring {
+                    placement_ring = ring;
+                    placement_changed = tokio::time::Instant::now();
+                } else if placement_changed.elapsed() >= state.supervisor_session_config.interval()
+                    && let Some(redirect) = preferred_peer_redirect(state, sandbox_id)
+                    && state.supervisor_sessions.handoff_idle(std::slice::from_ref(sandbox_id), redirect, state.supervisor_session_config.interval())
+                {
+                    return SessionLoopExit::Handoff { redirected: true };
+                }
+            }
             () = async { let _ = gateway_shutdown.wait_for(|shutdown| *shutdown).await; } => {
                 info!(sandbox_id = %sandbox_id, session_id = %session_id, "supervisor session: gateway shutting down");
                 let redirected = queue_shutdown_redirect(tx, *supports_session_redirect, || {
                     preferred_peer_redirect(state, sandbox_id)
                 });
-                return SessionLoopExit::GatewayShutdown { redirected };
+                return SessionLoopExit::Handoff { redirected };
             }
             _ = &mut shutdown_rx => {
+                if state.supervisor_sessions.sessions.lock().unwrap()
+                    .get(sandbox_id).is_some_and(|session| session.session_id == *session_id && session.handoff == HandoffState::InProgress)
+                {
+                    return SessionLoopExit::Handoff { redirected: true };
+                }
                 info!(sandbox_id = %sandbox_id, session_id = %session_id, "supervisor session: superseded or closed by the gateway, shutting down");
                 break;
             }
@@ -3256,6 +3391,34 @@ async fn handle_supervisor_message(
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn idle_handoff_fences_new_relays_and_leaves_busy_sessions_alone() {
+        let registry = SupervisorSessionRegistry::new();
+        let (tx, mut rx) = mpsc::channel(8);
+        registry.register("sandbox".into(), "session".into(), tx, make_shutdown());
+        registry
+            .sessions
+            .lock()
+            .unwrap()
+            .get_mut("sandbox")
+            .unwrap()
+            .handoff = HandoffState::Available;
+        let ids = vec!["sandbox".to_string()];
+        let active = registry.relay_activity.track("sandbox");
+        assert!(!registry.handoff_idle(&ids, test_redirect(), Duration::ZERO));
+        drop(active);
+        assert!(registry.handoff_idle(&ids, test_redirect(), Duration::ZERO));
+        assert!(matches!(
+            rx.recv().await.unwrap().payload,
+            Some(gateway_message::Payload::SessionRedirect(_))
+        ));
+        let error = registry
+            .open_relay("sandbox", Duration::from_millis(1))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), tonic::Code::Unavailable);
+    }
+
     use super::*;
     use crate::auth::identity::{Identity, IdentityProvider};
     use crate::auth::principal::{SandboxIdentitySource, SandboxPrincipal, UserPrincipal};
@@ -3531,7 +3694,7 @@ mod tests {
         )
         .await;
 
-        assert_eq!(exit, SessionLoopExit::GatewayShutdown { redirected: false });
+        assert_eq!(exit, SessionLoopExit::Handoff { redirected: false });
         assert!(rx.try_recv().is_err(), "no redirect should be queued");
     }
 
@@ -3548,7 +3711,7 @@ mod tests {
                 "default",
                 "sb-unredirected",
                 "session-unredirected",
-                SessionLoopExit::GatewayShutdown { redirected: false },
+                SessionLoopExit::Handoff { redirected: false },
                 &owner_guard,
             ),
         )
@@ -3574,7 +3737,7 @@ mod tests {
                 "default",
                 "sb-redirected",
                 "session-redirected",
-                SessionLoopExit::GatewayShutdown { redirected: true },
+                SessionLoopExit::Handoff { redirected: true },
                 &owner_guard,
             )
             .await;
@@ -3647,7 +3810,7 @@ mod tests {
                 "default",
                 "sb-not-ready",
                 "session-not-ready",
-                SessionLoopExit::GatewayShutdown { redirected: true },
+                SessionLoopExit::Handoff { redirected: true },
                 &owner_guard,
             ),
         )
@@ -3962,6 +4125,7 @@ mod tests {
         created_at: Instant,
     ) -> PendingRelay {
         PendingRelay {
+            activity: Arc::new(crate::supervisor_drain::RelayActivity::default()).track(sandbox_id),
             sender: relay_tx,
             sandbox_id: sandbox_id.to_string(),
             relay_open: RelayOpen {

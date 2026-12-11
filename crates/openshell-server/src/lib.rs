@@ -52,6 +52,7 @@ mod spiffe_broker;
 mod ssh_identity;
 mod ssh_sessions;
 mod storage_proto;
+mod supervisor_drain;
 mod supervisor_owner;
 mod supervisor_pool;
 pub mod supervisor_session;
@@ -408,6 +409,7 @@ pub struct ServerState {
 
     /// Which gateway replica serves each shared supervisor, for placing them.
     pub supervisor_spread: Arc<supervisor_spread::SupervisorSpread>,
+    pub(crate) supervisor_session_config: supervisor_drain::SupervisorSessionsConfig,
 
     /// Validated built-in and operator-registered supervisor middleware.
     pub middleware_registry: Arc<MiddlewareRegistry>,
@@ -724,6 +726,7 @@ impl ServerState {
             gateway_ring: Arc::new(std::sync::RwLock::new(gateway_ring::GatewayRing::default())),
             gateway_peers: Arc::new(std::sync::RwLock::new(HashMap::new())),
             supervisor_spread: Arc::default(),
+            supervisor_session_config: supervisor_drain::SupervisorSessionsConfig::default(),
             discovery,
             discovery_watches,
             extension_mint_limiter: auth::extension_mint_limit::ExtensionMintLimiter::default(),
@@ -1040,6 +1043,10 @@ pub(crate) async fn run_server(
         credentials,
     )?;
     state.middleware_registry = middleware_registry;
+    state.supervisor_session_config = config_file
+        .as_ref()
+        .and_then(|file| file.openshell.gateway.supervisor_sessions)
+        .unwrap_or_default();
     state.gateway_interceptors = gateway_interceptors;
     state.provider_profile_sources = provider_profile_sources;
     state.extension_jwt_issuer = extension_jwt_issuer.clone();
@@ -1300,7 +1307,7 @@ pub(crate) async fn run_server(
     // Create the multiplexed service
     let service = MultiplexService::new(state.clone());
 
-    health_listener.serve(store.clone()).await?;
+    health_listener.bind().await?;
 
     // Bind the Prometheus metrics endpoint on a dedicated port when configured.
     if let Some((metrics_bind_address, prometheus_handle)) = metrics_endpoint {
@@ -1438,6 +1445,9 @@ pub(crate) async fn run_server(
         gateway_members::MEMBER_REFRESH_INTERVAL,
         shutdown_rx.clone(),
     );
+    health_listener
+        .serve(store.clone(), Some(state.clone()))
+        .await?;
     ssh_sessions::spawn_session_reaper(store.clone(), Duration::from_hours(1));
     supervisor_session::spawn_relay_reaper(state.clone(), Duration::from_secs(30));
     grpc::service_advertisement::spawn_cleanup(state.clone(), shutdown_rx.clone());
@@ -1474,6 +1484,17 @@ pub(crate) async fn run_server(
         .await;
     if let Err(err) = &session_cleanup {
         warn!(error = %err, "Gateway supervisor session cleanup incomplete");
+    }
+    // Relays own their transport independently of the control session. Keep
+    // this runtime alive while the old streams finish on the departing pod.
+    if !state
+        .supervisor_sessions
+        .drain_relays(Duration::from_secs(u64::from(
+            state.supervisor_session_config.drain_timeout_secs,
+        )))
+        .await
+    {
+        warn!("Gateway relay drain deadline expired; closing remaining streams");
     }
     compute_cleanup
         .map_err(|err| Error::execution(format!("gateway shutdown cleanup failed: {err}")))?;
@@ -1806,13 +1827,15 @@ async fn connect_store(
 struct HealthListener {
     address: Option<SocketAddr>,
     state: Option<watch::Sender<readiness::HealthState>>,
+    ready: watch::Sender<bool>,
 }
 
 impl HealthListener {
-    const fn new(address: Option<SocketAddr>) -> Self {
+    fn new(address: Option<SocketAddr>) -> Self {
         Self {
             address,
             state: None,
+            ready: watch::Sender::new(false),
         }
     }
 
@@ -1830,7 +1853,7 @@ impl HealthListener {
             .map_err(|e| Error::transport(format!("failed to bind health port {address}: {e}")))?;
         info!(address = %address, "Health server listening");
         let (sender, receiver) = watch::channel(readiness::HealthState::Initializing);
-        let router = http::health_router_from_receiver(receiver);
+        let router = http::health_router_with_readiness(receiver, Some(self.ready.subscribe()));
         tokio::spawn(async move {
             if let Err(e) = axum::serve(listener, router.into_make_service()).await {
                 error!("Health server error: {e}");
@@ -1841,10 +1864,30 @@ impl HealthListener {
     }
 
     /// Bind if not yet serving and publish `store`'s health from now on.
-    async fn serve(mut self, store: Arc<Store>) -> Result<()> {
+    async fn serve(mut self, store: Arc<Store>, gateway: Option<Arc<ServerState>>) -> Result<()> {
         self.bind().await?;
         if let Some(sender) = self.state {
             readiness::DatabaseHealthMonitor::spawn_into(store, sender);
+            self.ready.send_replace(gateway.is_none());
+            if let Some(gateway) = gateway {
+                tokio::spawn(async move {
+                    let mut tick = tokio::time::interval(Duration::from_millis(100));
+                    loop {
+                        let stopping = gateway.gateway_shutting_down.load(Ordering::Acquire);
+                        let member_ready = gateway.store.is_single_replica()
+                            || gateway.peer_endpoint.is_none()
+                            || gateway
+                                .gateway_ring
+                                .read()
+                                .is_ok_and(|ring| ring.contains(&gateway.replica_id));
+                        self.ready.send_replace(!stopping && member_ready);
+                        if stopping {
+                            break;
+                        }
+                        tick.tick().await;
+                    }
+                });
+            }
         } else {
             info!("Health server disabled");
         }
@@ -5152,7 +5195,7 @@ mod tests {
         store.ping().await.expect("ping the connected store");
 
         health
-            .serve(Arc::new(store))
+            .serve(Arc::new(store), None)
             .await
             .expect("keep serving the bound health listener");
         wait_for_http_status(health_address, "/readyz", 200).await;
