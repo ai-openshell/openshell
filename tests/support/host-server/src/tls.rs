@@ -13,6 +13,8 @@
 //!   (`openshell.supervisor.network.additional_ca_bundle`). The environment
 //!   publishes the paths of its PEM certificate and key in
 //!   `OPENSHELL_TEST_ADDITIONAL_CA_CERT` and `OPENSHELL_TEST_ADDITIONAL_CA_KEY`.
+//!   tmachine environments do that
+//!   (`tests/tmachine/ansible/playbooks/additional-ca.yaml`).
 
 use std::path::Path;
 use std::sync::Arc;

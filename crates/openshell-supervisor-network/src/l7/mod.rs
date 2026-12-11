@@ -12,6 +12,7 @@ pub(crate) mod correlation;
 pub(crate) mod credential_preparation;
 pub mod graphql;
 pub(crate) mod http;
+mod json_keys;
 pub mod jsonrpc;
 pub(crate) mod mcp;
 pub(crate) mod middleware;
@@ -53,6 +54,26 @@ use std::sync::{Arc, Mutex};
 #[cfg(test)]
 use crate::policy_types::EndpointConfig;
 use crate::policy_types::PolicyGenerationGuard;
+
+/// Firewall rule naming the policy that decided a request, or `-` when none or
+/// several did. Add the generation with
+/// [`openshell_ocsf::FirewallRule::with_policy_generation`] for a policy
+/// decision; a rejection made before policy evaluation omits it.
+pub(crate) fn request_rule(decision: &L7Decision, rule_type: &str) -> openshell_ocsf::FirewallRule {
+    openshell_ocsf::FirewallRule::new(decision.rule_name(), rule_type)
+}
+
+/// Records the policies that decided a request. `rule` comes from
+/// [`request_rule`].
+pub(crate) fn with_request_decision<'a, C>(
+    builder: openshell_ocsf::HttpActivityBuilder<'a, C>,
+    decision: &L7Decision,
+    rule: openshell_ocsf::FirewallRule,
+) -> openshell_ocsf::HttpActivityBuilder<'a, C> {
+    builder
+        .firewall_rule_value(rule)
+        .unmapped("matched_policies", decision.matched_policies.clone())
+}
 
 pub(crate) fn build_credential_endpoint_mismatch_finding(
     policy_name: &str,

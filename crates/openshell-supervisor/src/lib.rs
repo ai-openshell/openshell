@@ -24,6 +24,7 @@ mod config_runtime;
 mod denial_aggregator;
 mod endpoint_status;
 mod mechanistic_mapper;
+pub mod metrics;
 mod otlp_relay;
 mod policy_runtime;
 mod process_activity;
@@ -1033,8 +1034,8 @@ pub struct SandboxInstanceControls {
     /// Completes when the owner asks the instance to stop its workload. It is
     /// first polled once the workload has started.
     pub shutdown: Pin<Box<dyn Future<Output = ()> + Send>>,
-    /// True when `shutdown` also ends this process, so its boundary may be
-    /// stopping too and a lost connection is not worth recovering.
+    /// True when `shutdown` also ends this process, so the whole stop must
+    /// finish within the process shutdown deadline.
     pub shutdown_ends_process: bool,
     /// Requests to suspend only this instance. A failed suspension can be
     /// retried by sending another request. Closing the stream disables it.
@@ -1730,6 +1731,7 @@ pub async fn run_sandbox_instance(
                 return;
             }
             if let Err(e) = Box::pin(run_policy_poll_loop(poll_ctx)).await {
+                tracing::error!(error = %e, "Configuration task stopped");
                 ocsf_emit!(
                     AppLifecycleBuilder::new(ocsf_ctx())
                         .activity(ActivityId::Fail)
@@ -1848,9 +1850,11 @@ pub async fn run_sandbox_instance(
                     ));
                 }
                 () = &mut shutdown_requested => {
+                    // A workload that is already gone must not hold the stop
+                    // until a reconnect to it times out.
+                    running.begin_stop();
                     if shutdown_ends_process {
                         shutdown_deadline = Some(tokio::time::Instant::now() + SHUTDOWN_TIMEOUT);
-                        running.begin_stop();
                     }
                     let wait = async {
                         let _ = agent
@@ -2484,6 +2488,19 @@ mod baseline_tests {
         assert!(rw.contains(&"/tmp".to_string()));
         assert!(rw.contains(&"/dev/null".to_string()));
         assert!(!rw.contains(&"/sandbox".to_string()));
+    }
+
+    #[test]
+    fn baseline_read_only_omits_cgroup() {
+        let (ro, rw) = proxy_baseline_paths();
+        assert!(
+            !ro.contains(&"/sys/fs/cgroup".to_string()),
+            "baseline read_only must not implicitly add /sys/fs/cgroup"
+        );
+        assert!(
+            !rw.contains(&"/sys/fs/cgroup".to_string()),
+            "baseline read_write must not include /sys/fs/cgroup"
+        );
     }
 
     #[test]
@@ -3908,18 +3925,27 @@ struct PolicyStatusUpdate {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum PolicyStatusSuccessEvent {
-    InitialAcknowledgement { policy_hash: String },
-    UnchangedAcknowledgement { policy_hash: String },
+    /// `active_generation` is the policy engine generation pinned when startup
+    /// installed the acknowledged policy. Decision events carry the same value
+    /// in `firewall_rule.version`.
+    InitialAcknowledgement {
+        policy_hash: String,
+        active_generation: u64,
+    },
+    UnchangedAcknowledgement {
+        policy_hash: String,
+    },
 }
 
 impl PolicyStatusUpdate {
-    fn initial_loaded(ack: &InitialPolicyAck) -> Self {
+    fn initial_loaded(ack: &InitialPolicyAck, active_generation: u64) -> Self {
         Self {
             version: ack.version,
             loaded: true,
             error: String::new(),
             success_event: Some(PolicyStatusSuccessEvent::InitialAcknowledgement {
                 policy_hash: ack.policy_hash.clone(),
+                active_generation,
             }),
         }
     }
@@ -4310,34 +4336,41 @@ async fn run_policy_status_reporter<C: PolicyGatewayClient>(
         }
 
         if let Some(event) = update.success_event {
-            let (policy_hash, message) = match event {
-                PolicyStatusSuccessEvent::InitialAcknowledgement { policy_hash } => (
-                    policy_hash,
-                    format!(
-                        "Acknowledged initial policy revision as loaded [version:{}]",
-                        update.version
-                    ),
-                ),
-                PolicyStatusSuccessEvent::UnchangedAcknowledgement { policy_hash } => (
-                    policy_hash,
-                    format!(
-                        "Acknowledged unchanged policy revision as loaded [version:{}]",
-                        update.version
-                    ),
-                ),
-            };
-            ocsf_emit!(
-                ConfigStateChangeBuilder::new(ocsf_ctx())
-                    .severity(SeverityId::Informational)
-                    .status(StatusId::Success)
-                    .state(StateId::Enabled, "loaded")
-                    .unmapped("version", serde_json::json!(update.version))
-                    .unmapped("policy_hash", serde_json::json!(policy_hash))
-                    .message(message)
-                    .build()
-            );
+            ocsf_emit!(policy_status_success_event(update.version, event));
         }
     }
+}
+
+/// Build the CONFIG event recorded when the gateway acknowledges a policy
+/// revision as loaded. The initial acknowledgement also records the policy
+/// engine generation that startup installed, so decision events can be joined
+/// to this policy hash by `firewall_rule.version`.
+fn policy_status_success_event(version: u32, event: PolicyStatusSuccessEvent) -> OcsfEvent {
+    let (policy_hash, active_generation, message) = match event {
+        PolicyStatusSuccessEvent::InitialAcknowledgement {
+            policy_hash,
+            active_generation,
+        } => (
+            policy_hash,
+            Some(active_generation),
+            format!("Acknowledged initial policy revision as loaded [version:{version}]"),
+        ),
+        PolicyStatusSuccessEvent::UnchangedAcknowledgement { policy_hash } => (
+            policy_hash,
+            None,
+            format!("Acknowledged unchanged policy revision as loaded [version:{version}]"),
+        ),
+    };
+    let mut builder = ConfigStateChangeBuilder::new(ocsf_ctx())
+        .severity(SeverityId::Informational)
+        .status(StatusId::Success)
+        .state(StateId::Enabled, "loaded")
+        .unmapped("version", serde_json::json!(version))
+        .unmapped("policy_hash", serde_json::json!(policy_hash));
+    if let Some(active_generation) = active_generation {
+        builder = builder.unmapped("active_generation", serde_json::json!(active_generation));
+    }
+    builder.message(message).build()
 }
 
 fn enqueue_policy_status(sender: &UnboundedSender<PolicyStatusUpdate>, update: PolicyStatusUpdate) {
@@ -4496,7 +4529,7 @@ async fn install_builtin_middleware_registry(engine: &PolicyEngine) -> Result<()
         Vec::new(),
     )
     .await?;
-    engine.replace_middleware_registry(registry)
+    engine.replace_middleware_registry(registry).map(|_| ())
 }
 
 /// Wait the configured poll interval, but never past the point at which an
@@ -4542,6 +4575,26 @@ struct MiddlewareRegistryReconciliation<'a> {
     status: &'a mut MiddlewareRegistryStatus,
 }
 
+/// Build the CONFIG event recorded when a new middleware registry is
+/// installed. It records the policy generation in force afterwards; engines
+/// that advance the generation on a registry swap (OPA) record the generation
+/// the swap activated, and Cedar records its unchanged generation.
+fn middleware_registry_reloaded_event(service_count: usize, active_generation: u64) -> OcsfEvent {
+    ConfigStateChangeBuilder::new(ocsf_ctx())
+        .severity(SeverityId::Informational)
+        .status(StatusId::Success)
+        .state(StateId::Enabled, "loaded")
+        .unmapped(
+            "supervisor_middleware_service_count",
+            serde_json::json!(service_count),
+        )
+        .unmapped("active_generation", serde_json::json!(active_generation))
+        .message(format!(
+            "Supervisor middleware registry reloaded [service_count:{service_count}]"
+        ))
+        .build()
+}
+
 async fn reconcile_middleware_registry(
     engine: &PolicyEngine,
     middleware_connector: &MiddlewareConnector,
@@ -4558,7 +4611,7 @@ async fn reconcile_middleware_registry(
     .await
     .and_then(|registry| engine.replace_middleware_registry(registry))
     {
-        Ok(()) => {
+        Ok(active_generation) => {
             retain_extension_credentials(
                 reconciliation.extension_credentials,
                 reconciliation.desired_services,
@@ -4569,21 +4622,10 @@ async fn reconcile_middleware_registry(
                 .current_services
                 .extend_from_slice(reconciliation.desired_services);
             *reconciliation.status = MiddlewareRegistryStatus::Synchronized;
-            ocsf_emit!(
-                ConfigStateChangeBuilder::new(ocsf_ctx())
-                    .severity(SeverityId::Informational)
-                    .status(StatusId::Success)
-                    .state(StateId::Enabled, "loaded")
-                    .unmapped(
-                        "supervisor_middleware_service_count",
-                        serde_json::json!(reconciliation.current_services.len())
-                    )
-                    .message(format!(
-                        "Supervisor middleware registry reloaded [service_count:{}]",
-                        reconciliation.current_services.len()
-                    ))
-                    .build()
-            );
+            ocsf_emit!(middleware_registry_reloaded_event(
+                reconciliation.current_services.len(),
+                active_generation,
+            ));
         }
         Err(error) => {
             // Emit only on the transition into the failed state to avoid
@@ -7145,7 +7187,7 @@ network_policies:
             tunnel
                 .evaluate_request(&ctx, &request)
                 .expect("public scope")
-                .0
+                .allowed
         );
         request
             .query_params
@@ -7154,7 +7196,7 @@ network_policies:
             !tunnel
                 .evaluate_request(&ctx, &request)
                 .expect("private scope")
-                .0
+                .allowed
         );
         input.binary_path = "/usr/bin/unlisted".into();
         assert!(matches!(
@@ -8236,6 +8278,51 @@ permit (principal, action == Sandbox::Action::"NetworkConnect",
                 .as_str()
                 .unwrap()
                 .contains("previous policy IS active")
+        );
+    }
+
+    #[test]
+    fn initial_policy_acknowledgement_records_active_generation() {
+        let ack = InitialPolicyAck {
+            version: 4,
+            policy_hash: "sha256:initial".to_string(),
+            config_revision: 11,
+        };
+        let update = PolicyStatusUpdate::initial_loaded(&ack, 3);
+        let event = policy_status_success_event(
+            update.version,
+            update.success_event.expect("initial acknowledgement event"),
+        );
+        let json = event.to_json().unwrap();
+        assert_eq!(json["unmapped"]["policy_hash"], "sha256:initial");
+        assert_eq!(json["unmapped"]["version"], 4);
+        assert_eq!(json["unmapped"]["active_generation"], 3);
+    }
+
+    #[test]
+    fn unchanged_policy_acknowledgement_omits_active_generation() {
+        let update = PolicyStatusUpdate::unchanged_loaded(5, "sha256:same".to_string());
+        let event = policy_status_success_event(
+            update.version,
+            update
+                .success_event
+                .expect("unchanged acknowledgement event"),
+        );
+        let json = event.to_json().unwrap();
+        assert_eq!(json["unmapped"]["policy_hash"], "sha256:same");
+        assert!(json["unmapped"].get("active_generation").is_none());
+    }
+
+    #[test]
+    fn middleware_registry_reload_records_active_generation() {
+        let json = middleware_registry_reloaded_event(2, 7).to_json().unwrap();
+        assert_eq!(json["unmapped"]["supervisor_middleware_service_count"], 2);
+        assert_eq!(json["unmapped"]["active_generation"], 7);
+        assert!(
+            json["message"]
+                .as_str()
+                .unwrap()
+                .contains("Supervisor middleware registry reloaded [service_count:2]")
         );
     }
 }

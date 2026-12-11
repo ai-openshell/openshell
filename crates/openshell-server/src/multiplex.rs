@@ -275,7 +275,30 @@ impl MultiplexService {
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
-        let operator = if self.state.config.mtls_auth.operator_enabled {
+        self.serve_with_certificate_expiry(stream, peer_identity, certificate_sha256, None, source)
+            .await
+    }
+
+    /// TLS validity must come from the same verified leaf as the identity.
+    pub async fn serve_with_certificate_expiry<S>(
+        &self,
+        stream: S,
+        peer_identity: Option<Identity>,
+        certificate_sha256: Option<String>,
+        certificate_expires_at_ms: Option<i64>,
+        source: ConnectionSource,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        let discovery = peer_identity
+            .as_ref()
+            .filter(|identity| crate::auth::discovery::is_certificate(identity))
+            .map(|_| crate::auth::principal::DiscoveryPrincipal {
+                certificate_sha256: certificate_sha256.clone().unwrap_or_default(),
+                expires_at_ms: certificate_expires_at_ms.unwrap_or(0),
+            });
+        let operator = if discovery.is_none() && self.state.config.mtls_auth.operator_enabled {
             peer_identity
                 .as_ref()
                 .filter(|identity| {
@@ -321,10 +344,11 @@ impl MultiplexService {
             self.state.gateway_interceptors.clone(),
             Some(self.state.clone()),
         );
-        let discovery = ServiceDiscoveryServer::new(OpenShellService::new(self.state.clone()))
-            .max_decoding_message_size(MAX_GRPC_DECODE_SIZE);
-        let discovery = GatewayInterceptorGrpcService::new(
-            discovery,
+        let discovery_service =
+            ServiceDiscoveryServer::new(OpenShellService::new(self.state.clone()))
+                .max_decoding_message_size(MAX_GRPC_DECODE_SIZE);
+        let discovery_service = GatewayInterceptorGrpcService::new(
+            discovery_service,
             self.state.gateway_interceptors.clone(),
             Some(self.state.clone()),
         );
@@ -333,26 +357,38 @@ impl MultiplexService {
         let grpc_service = AuthGrpcRouter::with_peer_identity(
             GrpcRouter::new(openshell, reflection)
                 .with_sandbox_updates(sandbox_updates)
-                .with_discovery(discovery),
+                .with_discovery(discovery_service),
             authenticator_chain,
             authz_policy,
             self.state
                 .config
                 .mtls_auth
                 .enabled
-                .then_some(peer_identity)
+                .then_some(peer_identity.clone())
                 .flatten(),
             self.state.config.mtls_auth.enabled,
             self.state.config.auth.allow_unauthenticated_users,
         )
-        .with_peer_certificate(certificate_sha256)
+        .with_peer_certificate(certificate_sha256.clone())
         .with_operator(operator)
+        .with_discovery(
+            discovery,
+            self.state.config.auth.discovery_grants_file.clone(),
+        )
         .with_connection_source(source)
         .with_logons(self.state.logons.clone());
         let mut grpc_service =
             GrpcRateLimitService::new(grpc_service, self.state.grpc_rate_limiter.clone());
         grpc_service.provider_token_limiter = self.state.provider_token_rate_limiter.clone();
-        let http_service = http_router(self.state.clone());
+        let http_service = http_router(self.state.clone()).layer(axum::Extension(
+            crate::auth::service_access::ServicePeer {
+                secure: self.state.config.tls.is_some(),
+                identity: peer_identity,
+                certificate_sha256,
+                certificate_expires_at_ms,
+                source: Some(source),
+            },
+        ));
 
         let grpc_service = request_id_middleware!(grpc_service);
         let http_service = request_id_middleware!(http_service);
@@ -846,6 +882,13 @@ fn gateway_principal_fields(principal: &Principal) -> BTreeMap<String, String> {
             fields.insert("subject".to_string(), supervisor.identity.subject.clone());
             fields.insert("token_id".to_string(), supervisor.identity.token_id.clone());
         }
+        Principal::Discovery(reader) => {
+            fields.insert("kind".to_string(), "discovery".to_string());
+            fields.insert(
+                "certificate_sha256".to_string(),
+                reader.certificate_sha256.clone(),
+            );
+        }
         Principal::Anonymous => {
             fields.insert("kind".to_string(), "anonymous".to_string());
         }
@@ -1148,7 +1191,7 @@ where
 ///
 /// When no bearer authenticators are configured, the chain is left as `None`.
 /// The router still requires an mTLS principal or the explicit development opt-in.
-fn build_authenticator_chain(state: &ServerState) -> Option<AuthenticatorChain> {
+pub fn build_authenticator_chain(state: &ServerState) -> Option<AuthenticatorChain> {
     let mut authenticators: Vec<Arc<dyn crate::auth::authenticator::Authenticator>> = Vec::new();
     if let Some(peer) = state.peer_authenticator.clone() {
         authenticators.push(peer);
@@ -1157,9 +1200,11 @@ fn build_authenticator_chain(state: &ServerState) -> Option<AuthenticatorChain> 
         authenticators.push(driver);
     }
     if let Some(authority) = state.sandbox_session_jwt_authority.clone() {
-        authenticators.push(Arc::new(
-            crate::auth::supervisor_token::SupervisorTokenAuthenticator::new(authority.clone()),
-        ));
+        authenticators.push(state.supervisor_authenticator.clone().unwrap_or_else(|| {
+            Arc::new(
+                crate::auth::supervisor_token::SupervisorTokenAuthenticator::new(authority.clone()),
+            )
+        }));
         authenticators.push(Arc::new(
             crate::auth::sandbox_jwt::SandboxSessionJwtAuthenticator::new(
                 authority,
@@ -1200,6 +1245,8 @@ pub struct AuthGrpcRouter<S> {
     mtls_auth_enabled: bool,
     allow_unauthenticated_users: bool,
     operator: Option<OperatorPrincipal>,
+    discovery: Option<crate::auth::principal::DiscoveryPrincipal>,
+    discovery_grants_file: Option<std::path::PathBuf>,
     connection_source: Option<ConnectionSource>,
     logons: audit::Logons,
 }
@@ -1231,9 +1278,21 @@ impl<S> AuthGrpcRouter<S> {
             mtls_auth_enabled,
             allow_unauthenticated_users,
             operator: None,
+            discovery: None,
+            discovery_grants_file: None,
             connection_source: None,
             logons: audit::Logons::default(),
         }
+    }
+
+    fn with_discovery(
+        mut self,
+        discovery: Option<crate::auth::principal::DiscoveryPrincipal>,
+        path: Option<std::path::PathBuf>,
+    ) -> Self {
+        self.discovery = discovery;
+        self.discovery_grants_file = path;
+        self
     }
 
     fn with_operator(mut self, operator: Option<OperatorPrincipal>) -> Self {
@@ -1260,7 +1319,7 @@ impl<S> AuthGrpcRouter<S> {
     }
 }
 
-fn unauthenticated_dev_user_principal() -> Principal {
+pub fn unauthenticated_dev_user_principal() -> Principal {
     Principal::User(UserPrincipal {
         identity: Identity {
             subject: "unauthenticated-local-dev".to_string(),
@@ -1298,6 +1357,8 @@ where
         let mtls_auth_enabled = self.mtls_auth_enabled;
         let allow_unauthenticated_users = self.allow_unauthenticated_users;
         let operator = self.operator.clone();
+        let discovery = self.discovery.clone();
+        let discovery_grants_file = self.discovery_grants_file.clone();
         let connection_source = self.connection_source;
         let logons = self.logons.clone();
         let peer_certificate_sha256 = self.peer_certificate_sha256.clone();
@@ -1317,7 +1378,32 @@ where
                 return inner.ready().await?.call(req).await;
             }
 
-            let principal = if let Some(operator) = operator {
+            let principal = if let Some(reader) = discovery {
+                if req.headers().contains_key(http::header::AUTHORIZATION)
+                    || !crate::auth::discovery::is_method(&path)
+                {
+                    audit::emit_authorization_denial_for(
+                        &path,
+                        &origin(req.headers()),
+                        &Principal::Discovery(reader),
+                        AuthzDenial::MethodNotPermitted,
+                    );
+                    return Ok(status_response(tonic::Status::permission_denied(
+                        "discovery certificates may call only discovery methods without bearer credentials",
+                    )));
+                }
+                if let Err(status) =
+                    crate::auth::discovery::grant(discovery_grants_file.as_deref(), &reader).await
+                {
+                    let principal = Principal::Discovery(reader);
+                    let status = audit::with_request(path.clone(), origin(req.headers()), async {
+                        crate::auth::discovery::audit_failure(&principal, status)
+                    })
+                    .await;
+                    return Ok(status_response(status));
+                }
+                Principal::Discovery(reader)
+            } else if let Some(operator) = operator {
                 if req.headers().contains_key(http::header::AUTHORIZATION) {
                     audit::emit_authentication_failure(
                         &path,
@@ -1409,6 +1495,9 @@ where
                 Some((denial, tonic::Status::permission_denied(message)))
             };
             let denial = match principal {
+                Principal::Discovery(_) if !crate::auth::discovery::is_method(&path) => {
+                    method_denied("discovery method required")
+                }
                 Principal::Operator(_)
                     if !crate::auth::method_authz::is_operator_callable(&path) =>
                 {
@@ -1446,7 +1535,8 @@ where
                         "anonymous callers may not call authenticated methods",
                     )));
                 }
-                Principal::Operator(_)
+                Principal::Discovery(_)
+                | Principal::Operator(_)
                 | Principal::Sandbox(_)
                 | Principal::Peer(_)
                 | Principal::Supervisor(_)
@@ -1666,6 +1756,17 @@ where
         scopes: Vec::new(),
         provider: IdentityProvider::Mtls,
     })
+}
+
+/// Validity metadata parsed from the TLS-verified leaf certificate. X.509
+/// decoding is dependency-owned parsing; verification remains in the TLS backend.
+pub fn extract_peer_certificate_expiry<S>(
+    stream: &tokio_rustls::server::TlsStream<S>,
+) -> Option<i64> {
+    use x509_parser::prelude::*;
+    let leaf = stream.get_ref().1.peer_certificates()?.first()?;
+    let (_, cert) = X509Certificate::from_der(leaf.as_ref()).ok()?;
+    cert.validity().not_after.timestamp().checked_mul(1000)
 }
 
 /// Fingerprint of the leaf certificate verified during the TLS handshake.
@@ -3896,6 +3997,7 @@ mod tests {
                     subject: "openshell-supervisor:test".to_string(),
                     token_id: "token".to_string(),
                     expires_at: i64::MAX,
+                    node: None,
                 },
             });
             let supervisor_chain = || {
