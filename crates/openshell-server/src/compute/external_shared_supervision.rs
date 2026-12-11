@@ -55,6 +55,7 @@ const PLACEHOLDER_TLS_KEY_PATH: &str = "/.openshell/state/bootstrap/tls.key";
 pub struct ExternalSharedSupervisionOptions {
     pub(crate) pool_limits: PoolLimits,
     pub(crate) recovery_timeout_secs: Option<u32>,
+    pub(crate) supervision: Option<SharedSupervision>,
 }
 
 /// Gateway-side shared supervision coordinator for an external compute driver.
@@ -88,7 +89,7 @@ impl PreparedSharedLaunch {
 
 impl ExternalSharedSupervision {
     pub(crate) fn new(options: ExternalSharedSupervisionOptions) -> Self {
-        let supervision = SharedSupervision::new();
+        let supervision = options.supervision.unwrap_or_default();
         supervision.set_pool_limits(options.pool_limits);
         if let Some(timeout) = options.recovery_timeout_secs {
             supervision.set_recovery_timeout_secs(timeout);
@@ -470,6 +471,7 @@ mod tests {
         let supervision = ExternalSharedSupervision::new(ExternalSharedSupervisionOptions {
             pool_limits: PoolLimits::default(),
             recovery_timeout_secs: None,
+            supervision: None,
         });
         let placement = Arc::new(StubPlacement::default());
         supervision
