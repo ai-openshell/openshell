@@ -429,6 +429,10 @@ pub struct ServerState {
     /// Optional K8s `ServiceAccount` authenticator for gateway peer RPCs.
     pub peer_authenticator: Option<Arc<auth::peer::PeerServiceAccountAuthenticator>>,
 
+    /// Authenticates the shared supervisor's tokens. Without it every
+    /// supervisor token is refused.
+    pub supervisor_authenticator: Option<Arc<auth::supervisor_token::SupervisorTokenAuthenticator>>,
+
     /// Credentials that have recently logged on, so each records one
     /// authentication success rather than one per request.
     pub(crate) logons: auth::audit::Logons,
@@ -730,6 +734,7 @@ impl ServerState {
             compute_driver_authenticator: None,
             dedicated_warm_pool: None,
             peer_authenticator: None,
+            supervisor_authenticator: None,
             logons: auth::audit::Logons::default(),
             grpc_rate_limiter,
             provider_token_rate_limiter,
@@ -1077,6 +1082,40 @@ pub(crate) async fn run_server(
             validate_peer_endpoint_scheme(&state.config, peer_endpoint)?;
         }
         controller.set_peer_endpoint(state.peer_endpoint.clone().unwrap_or_default());
+        if let Some(account) = controller.host_account() {
+            let client = kube::Client::try_default().await.map_err(|error| {
+                Error::config(format!(
+                    "shared supervisors prove their Pod with Kubernetes TokenReview, but the \
+                     in-cluster client failed: {error}"
+                ))
+            })?;
+            let resolver = Arc::new(auth::peer::LiveGatewayPeerResolver::new(
+                client,
+                &account.namespace,
+                openshell_supervisor_control::SUPERVISOR_IDENTITY_TOKEN_AUDIENCE.to_string(),
+                account.service_account.clone(),
+                Vec::new(),
+            ));
+            let resolver = Arc::new(auth::peer::CachingGatewayPeerResolver::new(
+                resolver,
+                auth::peer::peer_token_cache_ttl_from_env(),
+            ));
+            state.supervisor_authenticator = Some(Arc::new(
+                auth::supervisor_token::SupervisorTokenAuthenticator::new(authority.clone())
+                    .with_identity_resolver(resolver, account.identity_required),
+            ));
+            info!(
+                namespace = %account.namespace,
+                service_account = %account.service_account,
+                required = account.identity_required,
+                "supervisor identity verification enabled"
+            );
+        } else if controller.members_bound_to_nodes() {
+            return Err(Error::config(
+                "the node supervisor topology proves each supervisor's node with its pod-bound \
+                 token, but the compute driver registered no ServiceAccount for shared supervisors",
+            ));
+        }
         supervisor_pool::SupervisorPool::new(
             state.store.clone(),
             controller.clone(),
@@ -1084,6 +1123,10 @@ pub(crate) async fn run_server(
             state.credentials.clone(),
             state.replica_id.clone(),
             state.supervisor_spread.clone(),
+            config
+                .supervisor_app_listener
+                .enabled
+                .then_some(config.supervisor_app_listener.port),
         )
         .start(shutdown_rx.clone());
         spawn_supervisor_token_refresh(authority, ttl, controller.clone(), shutdown_rx.clone());
@@ -1216,6 +1259,7 @@ pub(crate) async fn run_server(
         config.metrics_bind_address.is_some(),
         metrics_recorder,
         supervisor_session::RELAY_CAPACITY,
+        store.backend_name(),
         store.mutation_lock_connections(),
     )
     .map_err(|e| Error::config(format!("failed to install metrics recorder: {e}")))?;

@@ -104,8 +104,8 @@ fails. A killed test process skips cleanup, so names are unique to the run.
   `OPENSHELL_TEST_BASE_IMAGE`, or OpenShell's default sandbox image.
 - `testkit::python_image()` for sandboxes that run `python3`, curl, git, or
   openssl: `OPENSHELL_TEST_PYTHON_IMAGE`, or `openshell/e2e-python:dev`
-  (`e2e/workload/Dockerfile`). The tmachine installers load it into
-  every environment; `mise run e2e:python-image:build` builds it locally. An
+  (`tests/workload/Dockerfile`). The tmachine installers load it into
+  every environment; `tasks/scripts/e2e-build-workload.sh` builds it locally. An
   override image must run `python3` from one of `testkit::PYTHON_BINARIES`.
 - `cx.cli([...])` to run the installed CLI against the same gateway, with
   the same `success()`, `failure()` and `expect_stdout()` as exec output,
@@ -154,7 +154,8 @@ fails. A killed test process skips cleanup, so names are unique to the run.
   to set provider config. Build the profile with `testkit::Profile` and
   `testkit::Credential`, whose setters are named after the profile YAML
   fields; `policy::Endpoint` configures its endpoints. `profile.to_yaml()`
-  renders it for these calls.
+  renders it for these calls. `cx.provider_refresh(provider, key)` runs
+  `provider refresh configure`, `rotate` and `status` for one credential.
 - `testkit::YamlFile` for YAML a CLI command reads from a file.
 - `cx.service_get(service_url, headers)` to request an exposed sandbox
   service. It connects to the gateway's endpoint and sends the service URL's
@@ -228,11 +229,6 @@ cargo nextest run --manifest-path <suite>/Cargo.toml --test-threads 1
 `testkit-ready [TIMEOUT_SECS]` exits non-zero if the gateway is not healthy in
 time or the CLI does not report it connected.
 
-`e2e/with-docker-gateway.sh` and `e2e/with-podman-gateway.sh` start an
-ephemeral gateway and export `OPENSHELL_GATEWAY` and `OPENSHELL_BIN`, so a
-suite runs under them unchanged.
-
-`mise run e2e:testkit` does this for the suites in `tests/suites/conformance`.
 In a tmachine VM, the test runner (`tests/runner/`) does the same: it sets
 `OPENSHELL_GATEWAY` to the gateway the installer registered and
 `OPENSHELL_BIN` to the installed CLI, then runs the suites with nextest. See

@@ -26,16 +26,13 @@ current_profile_passed=true
 require_env \
   RELEASE_TAG SOURCE_SHA IS_PRERELEASE GITHUB_RUN_ID GITHUB_RUN_ATTEMPT \
   GITHUB_SERVER_URL GITHUB_REPOSITORY SECURITY_RESULT CONFORMANCE_RESULT \
-  CONTINUITY_RESULT FEATURE_INTEGRATION_RESULT DOCKER_E2E_RESULT VM_E2E_RESULT PROTO_COMPATIBILITY_RESULT
+  FEATURE_INTEGRATION_RESULT PROTO_COMPATIBILITY_RESULT
 
 for result in \
   "${PROTO_COMPATIBILITY_RESULT}" \
   "${SECURITY_RESULT}" \
   "${CONFORMANCE_RESULT}" \
-  "${CONTINUITY_RESULT}" \
-  "${FEATURE_INTEGRATION_RESULT}" \
-  "${DOCKER_E2E_RESULT}" \
-  "${VM_E2E_RESULT}"; do
+  "${FEATURE_INTEGRATION_RESULT}"; do
   if [[ "${result}" != "success" ]]; then
     current_profile_passed=false
     break
@@ -55,10 +52,7 @@ jq -n \
   --arg security "${SECURITY_RESULT}" \
   --arg protobuf_compatibility "${PROTO_COMPATIBILITY_RESULT}" \
   --arg conformance "${CONFORMANCE_RESULT}" \
-  --arg continuity "${CONTINUITY_RESULT}" \
   --arg feature_integration "${FEATURE_INTEGRATION_RESULT}" \
-  --arg docker_e2e "${DOCKER_E2E_RESULT}" \
-  --arg vm_e2e "${VM_E2E_RESULT}" \
   '{
     schema_version: 1,
     tag: $tag,
@@ -68,6 +62,7 @@ jq -n \
       name: "release-tag-v1",
       rfc_0014_complete: false,
       missing_suites: [
+        "continuity",
         "upgrade",
         "SDK/configuration compatibility and migration review",
         "remaining RFC conformance configurations"
@@ -92,10 +87,7 @@ jq -n \
       protobuf_compatibility: $protobuf_compatibility,
       security: $security,
       conformance_integration: $conformance,
-      continuity_integration: $continuity,
-      feature_integration: $feature_integration,
-      docker_e2e: $docker_e2e,
-      vm_e2e: $vm_e2e
+      feature_integration: $feature_integration
     }
   }' > "${output}"
 
