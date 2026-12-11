@@ -537,6 +537,12 @@ pub const OTEL_EXPORTER_OTLP_PROTOCOL: &str = "OTEL_EXPORTER_OTLP_PROTOCOL";
 /// has chosen where traces go, so the relay default is left out.
 pub const OTEL_EXPORTER_OTLP_TRACES_ENDPOINT: &str = "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT";
 
+/// Logs-specific endpoint variable. Never injected; handled like the traces one.
+pub const OTEL_EXPORTER_OTLP_LOGS_ENDPOINT: &str = "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT";
+
+/// Metrics-specific endpoint variable. Never injected; handled like the traces one.
+pub const OTEL_EXPORTER_OTLP_METRICS_ENDPOINT: &str = "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT";
+
 /// Standard OpenTelemetry environment variable for OTLP exporter compression.
 ///
 /// Set to `none` alongside [`OTEL_EXPORTER_OTLP_ENDPOINT`], because the
@@ -550,6 +556,12 @@ pub const OTEL_EXPORTER_OTLP_COMPRESSION: &str = "OTEL_EXPORTER_OTLP_COMPRESSION
 /// from the image or the creation request would otherwise still compress
 /// every trace export.
 pub const OTEL_EXPORTER_OTLP_TRACES_COMPRESSION: &str = "OTEL_EXPORTER_OTLP_TRACES_COMPRESSION";
+
+/// Logs-specific compression variable, set to `none` like the traces one.
+pub const OTEL_EXPORTER_OTLP_LOGS_COMPRESSION: &str = "OTEL_EXPORTER_OTLP_LOGS_COMPRESSION";
+
+/// Metrics-specific compression variable, set to `none` like the traces one.
+pub const OTEL_EXPORTER_OTLP_METRICS_COMPRESSION: &str = "OTEL_EXPORTER_OTLP_METRICS_COMPRESSION";
 
 /// Reserved destination agent processes export OTLP to.
 ///
