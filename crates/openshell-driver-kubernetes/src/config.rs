@@ -1182,7 +1182,6 @@ impl KubernetesComputeConfig {
                 {
                     return Err("dedicated supervisors reserve port 5501 for readiness; choose another sandbox_runtime.boundary_port".into());
                 }
-                Ok(())
             }
             Some(
                 topology @ (SupervisorTopology::Gateway
@@ -1267,9 +1266,9 @@ impl KubernetesComputeConfig {
                         "supervisor_topology={topology_name} does not support upstream proxy settings"
                     ));
                 }
-                Ok(())
             }
         }
+        Ok(())
     }
 
     pub fn validate_allowed_pod_annotations(&self) -> Result<(), String> {
