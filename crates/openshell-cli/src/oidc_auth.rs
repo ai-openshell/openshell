@@ -212,6 +212,7 @@ pub async fn oidc_browser_auth_flow(
         build_scopes(scopes),
         insecure,
         interactive_authorization_params(audience, force_fresh_login),
+        BrowserAuthCommand::GatewayLogin,
     )
     .await?;
     Ok(bundle_from_oauth2_response(&tokens, issuer, client_id))
@@ -249,6 +250,7 @@ pub(crate) async fn provider_browser_auth(
         scopes.iter().cloned().map(Scope::new).collect(),
         false,
         Vec::new(),
+        BrowserAuthCommand::ProviderRefreshAuthorize,
     )
     .await?;
     tokens.refresh_token()
@@ -257,12 +259,34 @@ pub(crate) async fn provider_browser_auth(
         .ok_or_else(|| miette::miette!("the issuer returned no refresh token. Check the client's scopes and consent settings and authorize again"))
 }
 
+enum BrowserAuthCommand {
+    GatewayLogin,
+    ProviderRefreshAuthorize,
+}
+
+impl BrowserAuthCommand {
+    fn timeout_error(&self) -> miette::Report {
+        let seconds = AUTH_TIMEOUT.as_secs();
+        match self {
+            Self::GatewayLogin => miette::miette!(
+                "OIDC authentication timed out after {seconds} seconds.\n\
+                 Try again with: openshell gateway login"
+            ),
+            Self::ProviderRefreshAuthorize => miette::miette!(
+                "Browser authorization timed out after {seconds} seconds.\n\
+                 Run 'openshell provider refresh authorize' again with the same arguments."
+            ),
+        }
+    }
+}
+
 async fn browser_auth(
     discovery: OidcDiscovery,
     client_id: &str,
     scopes: Vec<Scope>,
     insecure: bool,
     params: Vec<(&str, String)>,
+    command: BrowserAuthCommand,
 ) -> Result<BasicTokenResponse> {
     let listener = crate::callback::bind_callback_listener().await?;
     let redirect_uri = callback_redirect_uri(&listener)?;
@@ -312,16 +336,9 @@ async fn browser_auth(
 
     let result = tokio::time::timeout(AUTH_TIMEOUT, rx).await;
     server_handle.abort();
-    let code = result
-        .map_err(|_| {
-            miette::miette!(
-                "Browser authorization timed out after {} seconds",
-                AUTH_TIMEOUT.as_secs()
-            )
-        })?
-        .map_err(|_| {
-            miette::miette!("Browser authorization was cancelled or the callback was invalid")
-        })??;
+    let code = result.map_err(|_| command.timeout_error())?.map_err(|_| {
+        miette::miette!("Browser authorization was cancelled or the callback was invalid")
+    })??;
 
     let http = http_client(insecure);
     client
@@ -841,6 +858,20 @@ mod tests {
     use super::*;
     use wiremock::matchers::{body_string_contains, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    #[test]
+    fn browser_timeout_messages_include_command_specific_retry_hints() {
+        assert_eq!(
+            BrowserAuthCommand::GatewayLogin.timeout_error().to_string(),
+            "OIDC authentication timed out after 120 seconds.\nTry again with: openshell gateway login"
+        );
+        assert_eq!(
+            BrowserAuthCommand::ProviderRefreshAuthorize
+                .timeout_error()
+                .to_string(),
+            "Browser authorization timed out after 120 seconds.\nRun 'openshell provider refresh authorize' again with the same arguments."
+        );
+    }
 
     #[tokio::test]
     async fn callback_reports_provider_error_only_after_state_matches() {
