@@ -541,12 +541,18 @@ impl PostgresStore {
     }
 
     async fn migrate_legacy_time_payloads(&self) -> PersistenceResult<()> {
+        if self.legacy_time_migrated(&self.pool).await? {
+            return Ok(());
+        }
         let mut transaction = self.pool.begin().await.map_err(|e| map_startup_error(&e))?;
         // Serialize this application-level data migration across gateway replicas.
         sqlx::query("SELECT pg_advisory_xact_lock(3052)")
             .execute(&mut *transaction)
             .await
             .map_err(|e| map_startup_error(&e))?;
+        if self.legacy_time_migrated(&mut *transaction).await? {
+            return Ok(());
+        }
         let rows =
             sqlx::query("SELECT id, object_type, payload FROM objects ORDER BY id FOR UPDATE")
                 .fetch_all(&mut *transaction)
@@ -557,13 +563,7 @@ impl PostgresStore {
             let id: String = row.try_get("id").map_err(|e| map_db_error(&e))?;
             let object_type: String = row.try_get("object_type").map_err(|e| map_db_error(&e))?;
             let payload: Vec<u8> = row.try_get("payload").map_err(|e| map_db_error(&e))?;
-            let migrated =
-                super::legacy_time_wire::migrate(&object_type, &payload).map_err(|error| {
-                    PersistenceError::Migration(format!(
-                        "failed to migrate {object_type} record {id}: {error}"
-                    ))
-                })?;
-            if migrated != payload {
+            if let Some(migrated) = super::rewrite_legacy_record(&id, &object_type, &payload)? {
                 sqlx::query("UPDATE objects SET payload = $1 WHERE id = $2")
                     .bind(migrated)
                     .bind(id)
@@ -573,9 +573,30 @@ impl PostgresStore {
             }
         }
 
+        sqlx::query(
+            "INSERT INTO data_migrations (name, completed_at_ms) VALUES ($1, $2) \
+             ON CONFLICT (name) DO NOTHING",
+        )
+        .bind(super::LEGACY_TIME_MIGRATION)
+        .bind(current_time_ms())
+        .execute(&mut *transaction)
+        .await
+        .map_err(|e| map_startup_error(&e))?;
         transaction
             .commit()
             .await
+            .map_err(|e| map_startup_error(&e))
+    }
+
+    async fn legacy_time_migrated<'e>(
+        &self,
+        executor: impl sqlx::PgExecutor<'e>,
+    ) -> PersistenceResult<bool> {
+        sqlx::query_scalar::<_, i32>("SELECT 1 FROM data_migrations WHERE name = $1")
+            .bind(super::LEGACY_TIME_MIGRATION)
+            .fetch_optional(executor)
+            .await
+            .map(|row| row.is_some())
             .map_err(|e| map_startup_error(&e))
     }
 
