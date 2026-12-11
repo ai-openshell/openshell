@@ -18,8 +18,14 @@ workflow families:
 | Nix and `tmachine` validation | Release Dev builds exact-revision artifacts and test archives, then runs the suites in disposable guests |
 | Windows compatibility | Opt-in Windows MSVC x64 and ARM64 jobs; main and manual runs also build release binaries |
 | Integrated revision validation | Required statuses on merge-group SHAs before `main` advances |
-| Published artifact validation | Release workflows |
+| Published artifact validation | `Verify Published Release`, after each Release Dev, Pre-release and Release publication |
 | Security analysis | Required dependency and deployment gates plus informational reports described below |
+
+The workflows check code in three tiers:
+
+1. Source: is the code at this commit good? `Branch Checks`, `Helm Lint` and pre-commit.
+2. Candidate: do the artifacts built in this run work together? `Branch E2E Checks`, Release Dev's integration suites and Pre-release qualification. They install a chart packaged in the same run with that run's images side-loaded, and never touch Quay or GitHub release assets.
+3. Published: can a user install what shipped, from the public channels? `Verify Published Release`, the last step of Release Dev, Pre-release and Release.
 
 This is not yet the full target state. The project is migrating integration and
 Linux installation testing from `mise` tasks and workflow-local shell harnesses
@@ -786,6 +792,7 @@ CI builds push SHA-tagged images to the private CI registry, `ghcr.io/<owner>/op
 | `.github/workflows/release-publish.yml` | Shared artifact assembly, OCI image tags and Helm chart publication, and package publication. Stable releases also publish release-labeled public schemas to Buf (`BUF_TOKEN` required) and GitHub Releases, and call the npm publisher. The Python SDK is released from [ai-openshell/sdk-python](https://github.com/ai-openshell/sdk-python), so no GitHub Release carries a wheel. |
 | `.github/workflows/release-notes.yml` | Shared prompt-driven release notes generation through Inference Hub, used by prerelease previews, notes-only previews, and stable releases. Stable releases reuse the promoted prerelease's preview when available. |
 | `.github/workflows/release-qualification.yml` | Reusable qualification suites and result aggregation. Runs security scans, conformance, feature integration, and protobuf compatibility. Both Codex review jobs are temporarily skipped pending fixes. |
+| `.github/workflows/verify-published.yml` | Checks a published release from its public channels, never from workflow artifacts: GitHub release tarballs against their checksum files and embedded versions, that each Quay image tag covers amd64 and arm64 and was built from the release commit, and that each Quay chart renders and references existing images. Prereleases have no GitHub release assets. A failure fails Release; Release Dev and Pre-release report it without failing. Dispatch it, or run `tasks/scripts/verify-published.sh all --channel stable --tag v0.1.12`, to check an existing release. |
 
 ## Required status contexts
 

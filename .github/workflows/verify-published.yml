@@ -1,0 +1,92 @@
+# SPDX-License-Identifier: Apache-2.0
+
+name: Verify Published Release
+
+# Checks what a release published, fetched from the public channels a user
+# installs from: GitHub release assets, Quay images and Quay Helm charts. It
+# never reads workflow artifacts. Release Dev, Pre-release and Release call it
+# after publishing; dispatch it to check an existing release.
+
+on:
+  workflow_call:
+    inputs:
+      channel:
+        description: dev, prerelease or stable
+        required: true
+        type: string
+      release-tag:
+        description: dev, or the published Git tag (v0.1.2-pre.3, v0.1.2)
+        required: true
+        type: string
+      source-sha:
+        description: Commit the release was built from; defaults to the tag's commit
+        required: false
+        default: ""
+        type: string
+      advisory:
+        description: Report failures without failing the calling run
+        required: false
+        default: false
+        type: boolean
+  workflow_dispatch:
+    inputs:
+      channel:
+        description: Release channel
+        required: true
+        type: choice
+        options: [dev, prerelease, stable]
+      release-tag:
+        description: dev, or the published Git tag (v0.1.2-pre.3, v0.1.2)
+        required: true
+        type: string
+      source-sha:
+        description: Commit the release was built from; defaults to the tag's commit
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Verify Published ${{ matrix.check }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    # Advisory callers see the failed job and its annotations, but their run
+    # still succeeds.
+    continue-on-error: ${{ inputs.advisory == true }}
+    strategy:
+      fail-fast: false
+      matrix:
+        check: [assets, images, charts]
+    steps:
+      # The checks and the expected asset list come from this workflow's commit.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ github.workflow_sha }}
+          sparse-checkout: |
+            tasks/scripts/verify-published.sh
+            .github/workflows/release-publish.yml
+          sparse-checkout-cone-mode: false
+
+      - name: Install Helm
+        if: matrix.check == 'charts'
+        uses: azure/setup-helm@9bc31f4ebc9c6b171d7bfbaa5d006ae7abdb4310 # v5.0.1
+        with:
+          version: v4.3.2
+
+      - name: Verify published ${{ matrix.check }}
+        env:
+          CHECK: ${{ matrix.check }}
+          CHANNEL: ${{ inputs.channel }}
+          RELEASE_TAG: ${{ inputs.release-tag }}
+          SOURCE_SHA: ${{ inputs.source-sha }}
+        run: |
+          set -euo pipefail
+          args=(--channel "${CHANNEL}" --tag "${RELEASE_TAG}" --repository "${GITHUB_REPOSITORY}")
+          if [[ -n "${SOURCE_SHA}" ]]; then
+            args+=(--source-sha "${SOURCE_SHA}")
+          fi
+          tasks/scripts/verify-published.sh "${CHECK}" "${args[@]}"

@@ -126,6 +126,21 @@ jobs:
       semver: ${{ needs.build.outputs.semver }}
       is-prerelease: true
 
+  # Advisory, and outside the notifications' needs: Release promotes only
+  # candidates whose whole Pre-release run succeeded, so a failure here must not
+  # fail the run.
+  verify-published:
+    name: Verify Published Prerelease
+    needs: [resolve, build, publish]
+    permissions:
+      contents: read
+    uses: ./.github/workflows/verify-published.yml
+    with:
+      channel: prerelease
+      release-tag: ${{ needs.resolve.outputs.tag }}
+      source-sha: ${{ needs.build.outputs.source_sha }}
+      advisory: true
+
   qualify:
     name: Qualify
     needs: [resolve, build]
