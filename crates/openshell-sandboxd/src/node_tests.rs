@@ -441,9 +441,7 @@ async fn prepare_binds_one_generation_with_verified_fence_evidence() {
         gid: 1234,
         workdir: "/sandbox".into(),
         log_level: "info".into(),
-        boundary_config: "{}".into(),
-        tls_certificate_chain_pem: "cert".into(),
-        tls_private_key_pem: "key".into(),
+        join_credentials: "{}".into(),
         runtime_env: BTreeMap::new(),
         privileged: false,
     };
@@ -765,9 +763,7 @@ fn boot_request(
         gid: identity.gid,
         workdir: "/sandbox".into(),
         log_level: "info".into(),
-        boundary_config: "{}".into(),
-        tls_certificate_chain_pem: "cert".into(),
-        tls_private_key_pem: "key".into(),
+        join_credentials: "{}".into(),
         runtime_env: BTreeMap::new(),
         privileged: false,
     };

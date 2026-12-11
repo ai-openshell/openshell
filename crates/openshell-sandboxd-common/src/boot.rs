@@ -4,9 +4,8 @@
 //!
 //! For VM backends, `openshell-sandboxd` writes one bundle per sandbox generation
 //! into a small raw file attached as a read-only block device. Guest init reads
-//! the raw device once before any workload code runs, stages the boundary
-//! configuration and TLS identity on a private tmpfs, and never mounts the
-//! device. The bundle carries the sandbox-side half of the launch material
+//! the raw device once before any workload code runs, stages the Join
+//! credentials on a private tmpfs, and never mounts the device. The bundle carries the sandbox-side half of the launch material
 //! only; supervisor credentials never enter the guest.
 
 use std::collections::BTreeMap;
@@ -19,7 +18,7 @@ pub const CONFIG_DRIVE_MAGIC: &[u8; 8] = b"OSNDBT01";
 pub const MAX_BUNDLE_BYTES: usize = 1024 * 1024;
 /// Config drives are padded to a multiple of this size.
 pub const CONFIG_DRIVE_ALIGNMENT: usize = 4096;
-/// Guest path of the boundary configuration `openshell-sandbox` consumes.
+/// Guest path of the Join credentials `openshell-sandbox` consumes.
 pub const GUEST_BOUNDARY_CONFIG_PATH: &str = "/.openshell/state/bootstrap.json";
 /// Guest path of the generation's TLS server certificate chain.
 pub const GUEST_TLS_CERTIFICATE_PATH: &str = "/.openshell/state/sandbox.crt";
@@ -29,11 +28,8 @@ pub const GUEST_TLS_PRIVATE_KEY_PATH: &str = "/.openshell/state/sandbox.key";
 /// it out of the workload's mount namespace and its BPF LSM seal guards it
 /// from guest root.
 pub const PRIVILEGED_RUNTIME_DIR: &str = "/run/openshell";
-/// Privileged-guest counterparts of the boundary configuration and TLS
-/// identity paths above.
+/// Privileged-guest counterpart of the Join credentials path above.
 pub const PRIVILEGED_BOUNDARY_CONFIG_PATH: &str = "/run/openshell/bootstrap/bootstrap.json";
-pub const PRIVILEGED_TLS_CERTIFICATE_PATH: &str = "/run/openshell/bootstrap/sandbox.crt";
-pub const PRIVILEGED_TLS_PRIVATE_KEY_PATH: &str = "/run/openshell/bootstrap/sandbox.key";
 /// Guest path of the static sandbox runtime binary.
 pub const GUEST_SANDBOX_BINARY: &str = "/opt/openshell/bin/openshell-sandbox";
 /// Memory-backed parent of the supervisor's interception CA material inside
@@ -91,10 +87,10 @@ pub struct BootBundle {
     pub workdir: String,
     /// `openshell-sandbox` log level.
     pub log_level: String,
-    /// JSON-encoded `openshell_sandbox_backend::boundary_protocol::BoundaryConfig`.
-    pub boundary_config: String,
-    pub tls_certificate_chain_pem: String,
-    pub tls_private_key_pem: String,
+    /// JSON-encoded `openshell_sandbox_backend::bootstrap::Credentials`. The
+    /// guest redeems the Join token with the shared supervisor, which serves
+    /// the boundary configuration.
+    pub join_credentials: String,
     /// Extra environment for `openshell-sandbox` itself (never the workload;
     /// workload environment travels inside the boundary configuration).
     #[serde(default)]
@@ -159,12 +155,8 @@ impl BootBundle {
                 "only a sandbox guest can run privileged",
             ));
         }
-        if self.mode == GuestMode::Sandbox
-            && (self.boundary_config.is_empty()
-                || self.tls_certificate_chain_pem.is_empty()
-                || self.tls_private_key_pem.is_empty())
-        {
-            return Err(ConfigDriveError::Incomplete("boundary configuration"));
+        if self.mode == GuestMode::Sandbox && self.join_credentials.is_empty() {
+            return Err(ConfigDriveError::Incomplete("Join credentials"));
         }
         Ok(())
     }
@@ -222,9 +214,7 @@ mod tests {
             gid: 1000,
             workdir: "/sandbox".into(),
             log_level: "info".into(),
-            boundary_config: "{}".into(),
-            tls_certificate_chain_pem: "certificate".into(),
-            tls_private_key_pem: "secret-key".into(),
+            join_credentials: "secret-key".into(),
             runtime_env: BTreeMap::new(),
             privileged: false,
         }
@@ -252,7 +242,7 @@ mod tests {
         assert_eq!(drive.len() % CONFIG_DRIVE_ALIGNMENT, 0);
         let decoded = BootBundle::decode_config_drive(&drive).unwrap();
         assert_eq!(decoded.sandbox_id, "sandbox-1");
-        assert_eq!(decoded.tls_private_key_pem, "secret-key");
+        assert_eq!(decoded.join_credentials, "secret-key");
     }
 
     #[test]
@@ -279,7 +269,7 @@ mod tests {
         root.uid = 0;
         assert!(root.encode_config_drive().is_err());
         let mut missing = bundle();
-        missing.boundary_config.clear();
+        missing.join_credentials.clear();
         assert!(missing.encode_config_drive().is_err());
         let mut probe = missing;
         probe.mode = GuestMode::CapabilityProbe;

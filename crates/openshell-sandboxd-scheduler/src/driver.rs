@@ -665,6 +665,12 @@ impl NodeSchedulerDriver {
         }
         .provision()
         .map_err(|error| Status::internal(error.to_string()))?;
+        let (join_credentials, bootstrap) = openshell_sandbox_backend::bootstrap::provision(
+            provisioned.boundary_config,
+            self.config.supervisor.endpoints[0].to_string(),
+            route.clone(),
+        )
+        .map_err(Status::internal)?;
 
         let proxy_ca = crate::pki::generate_proxy_ca().map_err(Status::internal)?;
         let registration = SandboxInstanceRegistration {
@@ -672,6 +678,7 @@ impl NodeSchedulerDriver {
             sandbox_id: record.sandbox_id.clone(),
             sandbox_name: record.name.clone(),
             runtime_descriptor: provisioned.runtime_descriptor,
+            bootstrap: Some(bootstrap),
             auth: authentication.supervisor.clone(),
             main_process_spec: openshell_core::sandbox_env::MainProcessConfig::encode_driver_spec(
                 spec,
@@ -736,15 +743,8 @@ impl NodeSchedulerDriver {
                 sandbox,
                 &self.config.sandbox_log_level,
             ),
-            boundary_config: String::from_utf8(
-                provisioned
-                    .boundary_config
-                    .encode()
-                    .map_err(|error| Status::internal(error.to_string()))?,
-            )
-            .map_err(|_| Status::internal("boundary configuration is not UTF-8"))?,
-            tls_certificate_chain_pem: tls.certificate_chain_pem,
-            tls_private_key_pem: tls.private_key_pem,
+            join_credentials: serde_json::to_string(&join_credentials)
+                .map_err(|_| Status::internal("encode Join credentials"))?,
             runtime_env: std::collections::BTreeMap::new(),
             privileged: false,
         };
@@ -1414,6 +1414,7 @@ impl ComputeDriver for NodeSchedulerService {
                         record.node.as_deref().unwrap_or_default(),
                         &sandbox.id,
                     ),
+                    shared_supervision: None,
                 }));
             }
             Some(record) => {
@@ -1442,7 +1443,10 @@ impl ComputeDriver for NodeSchedulerService {
         let runtime_identity = self
             .launch(record, &sandbox, authentication, pinned)
             .await?;
-        Ok(Response::new(CreateSandboxResponse { runtime_identity }))
+        Ok(Response::new(CreateSandboxResponse {
+            runtime_identity,
+            shared_supervision: None,
+        }))
     }
 
     async fn suspend_sandbox(
@@ -1508,6 +1512,7 @@ impl ComputeDriver for NodeSchedulerService {
                     record.node.as_deref().unwrap_or_default(),
                     &record.sandbox_id,
                 ),
+                shared_supervision: None,
             }));
         }
         if record.phase == PlacementPhase::Deleting {
@@ -1531,7 +1536,10 @@ impl ComputeDriver for NodeSchedulerService {
         let runtime_identity = self
             .launch(record, &sandbox, authentication, pinned)
             .await?;
-        Ok(Response::new(StartSandboxResponse { runtime_identity }))
+        Ok(Response::new(StartSandboxResponse {
+            runtime_identity,
+            shared_supervision: None,
+        }))
     }
 
     async fn delete_sandbox(

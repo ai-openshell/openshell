@@ -32,9 +32,8 @@ mod linux {
     use openshell_sandboxd_common::boot::{
         BootBundle, CONTROL_FLUSHED_REPLY, CONTROL_SHUTDOWN_REQUEST, GUEST_BOUNDARY_CONFIG_PATH,
         GUEST_CONTROL_VSOCK_PORT, GUEST_SANDBOX_BINARY, GUEST_STOP_GRACE_SECONDS,
-        GUEST_SUPERVISOR_CA_ROOT, GUEST_TLS_CERTIFICATE_PATH, GUEST_TLS_PRIVATE_KEY_PATH,
-        GuestMode, MAX_BUNDLE_BYTES, PRIVILEGED_BOUNDARY_CONFIG_PATH, PRIVILEGED_RUNTIME_DIR,
-        PRIVILEGED_TLS_CERTIFICATE_PATH, PRIVILEGED_TLS_PRIVATE_KEY_PATH,
+        GUEST_SUPERVISOR_CA_ROOT, GuestMode, MAX_BUNDLE_BYTES, PRIVILEGED_BOUNDARY_CONFIG_PATH,
+        PRIVILEGED_RUNTIME_DIR,
     };
 
     const NEW_ROOT: &str = "/run/root";
@@ -328,19 +327,7 @@ mod linux {
         if bundle.mode == GuestMode::Sandbox {
             write_private(
                 &guest(GUEST_BOUNDARY_CONFIG_PATH),
-                bundle.boundary_config.as_bytes(),
-                bundle.uid,
-                bundle.gid,
-            )?;
-            write_private(
-                &guest(GUEST_TLS_CERTIFICATE_PATH),
-                bundle.tls_certificate_chain_pem.as_bytes(),
-                bundle.uid,
-                bundle.gid,
-            )?;
-            write_private(
-                &guest(GUEST_TLS_PRIVATE_KEY_PATH),
-                bundle.tls_private_key_pem.as_bytes(),
+                bundle.join_credentials.as_bytes(),
                 bundle.uid,
                 bundle.gid,
             )?;
@@ -368,23 +355,7 @@ mod linux {
             .map_err(|error| format!("create bootstrap directory: {error}"))?;
         fs::set_permissions(bootstrap, fs::Permissions::from_mode(0o700))
             .map_err(|error| format!("chmod bootstrap directory: {error}"))?;
-        for (path, contents) in [
-            (
-                PRIVILEGED_BOUNDARY_CONFIG_PATH,
-                bundle.boundary_config.as_bytes(),
-            ),
-            (
-                PRIVILEGED_TLS_CERTIFICATE_PATH,
-                bundle.tls_certificate_chain_pem.as_bytes(),
-            ),
-            (
-                PRIVILEGED_TLS_PRIVATE_KEY_PATH,
-                bundle.tls_private_key_pem.as_bytes(),
-            ),
-        ] {
-            write_private(&guest(path), contents, 0, 0)?;
-        }
-        Ok(())
+        write_private(&config, bundle.join_credentials.as_bytes(), 0, 0)
     }
 
     fn replace_file(path: &Path, contents: &str) -> InitResult<()> {
@@ -509,7 +480,7 @@ mod linux {
         let arguments: Vec<String> = match bundle.mode {
             GuestMode::Sandbox if bundle.privileged => vec![
                 GUEST_SANDBOX_BINARY.to_string(),
-                "--bootstrap".to_string(),
+                "--join-file".to_string(),
                 PRIVILEGED_BOUNDARY_CONFIG_PATH.to_string(),
                 "--privileged".to_string(),
                 "--workload-root".to_string(),

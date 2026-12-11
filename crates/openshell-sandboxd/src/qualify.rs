@@ -74,9 +74,7 @@ pub async fn qualify(request: QualifyRequest) -> anyhow::Result<QualifyReport> {
         gid: identity.gid,
         workdir: "/sandbox".into(),
         log_level: "info".into(),
-        boundary_config: String::new(),
-        tls_certificate_chain_pem: String::new(),
-        tls_private_key_pem: String::new(),
+        join_credentials: String::new(),
         runtime_env: std::collections::BTreeMap::new(),
         privileged: false,
     };
