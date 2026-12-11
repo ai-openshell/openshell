@@ -17,7 +17,7 @@ target (`harness = false`), so `openshell-conformance run`,
 | `attach` | `sandbox connect` to the main process: one input owner, read-only viewers, history replay on reconnect, stop and start while attached, a main exit of 255 |
 | `ssh` | The SSH host key: the same in get, list, and `ssh`; kept across stop and start; new for a recreated sandbox |
 | `persistent-workspace` | Files in `/sandbox` survive stop and start; `/sandbox` belongs to the sandbox user and no other user can write to it |
-| `policy-advisor` | `policy.local` accepts a proposed rule; a denied address or hostname yields one draft rule |
+| `policy-advisor` | `policy.local` proposals; the draft rule a denial produces; approve or reject wakes `/wait`, and approval hot-reloads; auto approval on an existing REST endpoint (#2821) |
 | `policy-dns` | A client that keeps a policy DNS address can open new connections to it after the lookup |
 | `file-transfer` | `sandbox upload` and `download`: round trips, file modes and symlinks outside the workspace, `.gitignore` filtering, workspace-escape and option-looking names, a large upload |
 | `create-upload` | `sandbox create --upload`: directory basename and nested files, multiple uploads, a single file |
@@ -49,9 +49,8 @@ tmachine environment on CI. The other suites are ports of the old
 tests, so a test environment needs it installed
 (`tests/tmachine/ansible/playbooks/test-tools.yaml` does that for the tmachine
 environments). `credential-gating`, `network`, `network-l7`, `network-egress`,
-and `provider-credentials` start servers (`tests/support/host-server`) on the machine
-that runs the tests and
-reaches them from sandboxes created from `testkit::python_image()` through
+`policy-advisor` and `provider-credentials` start servers
+(`tests/support/host-server`) on the machine that runs the tests and reaches them from sandboxes created from `testkit::python_image()` through
 `host.openshell.internal`. `ssh` runs `ssh` and `ssh-keygen` there and needs a named
 gateway, which `sandbox ssh-config` writes into its `ProxyCommand`.
 

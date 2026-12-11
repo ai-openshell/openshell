@@ -454,6 +454,25 @@ nix run .#openshell-test-runner -- run \
   --family continuity --disruption gateway-restart
 ```
 
+### Destructive suites (`tests/suites/destructive/`)
+
+A destructive test changes the gateway for every sandbox: it sets global
+settings, scales or restarts the gateway or supervisors, upgrades the Helm
+release, or reconfigures SPIRE. If the runner applies the change between test
+phases instead, the test is a continuity scenario.
+
+Each test calls `testkit::require_disposable_gateway()` first. It fails unless
+`OPENSHELL_TEST_DISPOSABLE_GATEWAY=1`, which every tmachine environment sets, so
+a destructive test never runs against a shared gateway. Restore anything the
+test changes, even when it fails, with `cx.on_cleanup`. Each package is its own
+suite in `tests/suites/ci-matrix.yaml` with `test_threads: 1`, so its tests
+never overlap:
+
+```shell
+nix run .#openshell-test-runner -- run --matrix tests/suites/ci-matrix.yaml \
+  --suite destructive/kubernetes-ha --environment ubuntu-k3s --installer k3s-ha
+```
+
 ### E2E Python image (`tests/workload/`)
 
 `tasks/scripts/e2e-build-workload.sh` builds `openshell/e2e-python:dev` from
@@ -481,6 +500,7 @@ against published core gateways.
 | A service or fixed gateway setting | `tests/suites/features/<name>`; add a tmachine add-on if the setup is missing (see [Adding a feature suite](#adding-a-feature-suite)) |
 | Driver-specific behavior | `tests/suites/drivers/<driver>` in `ai-openshell/desktop`. |
 | State that must survive a restart or upgrade | [Continuity suites](#continuity-suites-testssuitescontinuity) if the runner can apply the disruption between test phases. |
+| To change the gateway for every sandbox: global settings, scaling, restarts, upgrades | [Destructive suites](#destructive-suites-testssuitesdestructive) |
 
 If your test needs an environment or suite that doesn't exist yet, ask a
 maintainer where to add it.
@@ -582,14 +602,14 @@ sandbox. Each of its packages needs one way of installing the chart: `runtime`
 runs on the `k3s` and `k3s-ha` installers, `workspace-managed` and
 `workspace-operator` on `k3s-workspace-managed` and `k3s-workspace-operator`,
 `credential-drivers` on `k3s-credentials-secrets` and
-`k3s-credentials-vault`, and `app-listener` on `k3s-app-listener` (dedicated
-supervisors) and `k3s-app-listener-shared` (a shared supervisor pool).
-Conformance doesn't run on these installers. `k3s-external-driver` runs
-conformance against the standalone Kubernetes driver, run on the node as the
-gateway's external compute driver. Its rows run only when the caller passes
-`--kubernetes-driver`, as Branch E2E does, since other callers don't build the
-driver. Every k3s installer publishes the cluster's kubeconfig and the release namespace for
-`tests/support/kube`.
+`k3s-credentials-vault`, `spire` on `k3s-spire`, and `app-listener` on
+`k3s-app-listener` (dedicated supervisors) and `k3s-app-listener-shared` (a
+shared supervisor pool). Conformance doesn't run on these installers.
+`k3s-external-driver` runs conformance against the standalone Kubernetes
+driver, run on the node as the gateway's external compute driver. Its rows run
+only when the caller passes `--kubernetes-driver`, as Branch E2E does, since
+other callers don't build the driver. Every k3s installer publishes the
+cluster's kubeconfig and the release namespace for `tests/support/kube`.
 
 A k3s installer is a `k3sInstaller` in `tests/tmachine/config.nix`: fixture
 playbooks (`ansible/playbooks/k3s-<fixture>.yaml`) that stage what the gateway
@@ -854,9 +874,6 @@ Available task variants:
 | `e2e:kubernetes:sidecar` | Supervisor sidecar topology overlay |
 | `e2e:kubernetes:v1alpha1` | Agent Sandbox v1alpha1 compatibility |
 | `e2e:kubernetes:shared-supervisor` | One-member shared supervisor pool for the gateway's sandboxes (gateway TLS through the port-forward) |
-| `e2e:kubernetes:shared-supervisor-ha` | Two-replica shared supervisor pool behind two gateway replicas on PostgreSQL: kills the member that owns a sandbox and checks the sandbox is adopted, not restarted; crashes and restarts gateways and checks each sandbox's session stays on its supervisor's gateway |
-| `e2e:kubernetes:shared-supervisor-scaling` | One-member shared supervisor pool: scales it to two members and back with `helm upgrade`, checking sandboxes stay running and the removed member hands its sandboxes off |
-| `e2e:kubernetes:shared-supervisor-node` | One shared supervisor per node on two schedulable nodes: checks each sandbox runs under its node's supervisor, a replaced supervisor re-adopts its node's sandboxes, and a supervisor claiming another node is refused |
 | `e2e:kubernetes:tracing` | Deploys a Jaeger collector, exports gateway traces to it, and fails unless Jaeger receives gateway and Kubernetes compute-driver spans for a new sandbox. The only Kubernetes lane that exports traces |
 
 Kubernetes e2e environment variables:

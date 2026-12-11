@@ -31,15 +31,31 @@ installers:
   k3s-credentials-vault:      {}
   k3s-external-driver:        { kubernetes_driver: true }
   k3s-ha:                     {}
+  k3s-shared-supervisor-ha:   {}
+  k3s-shared-supervisor-node: {}
+  k3s-shared-supervisor-scaling: {}
+  k3s-spire:                  {}
+  k3s-spire-node-local:       {}
+  k3s-warm-pool:              {}
+  k3s-warm-pool-shared-supervisor: {}
   k3s-workspace-managed:      {}
   k3s-workspace-operator:     {}
 
 suites:
   conformance:                        { family: conformance, test_threads: 4 }
   continuity/gateway-restart:         { family: continuity, disruption: gateway-restart }
+  destructive/global-settings:        { family: destructive, package: global-settings, test_threads: 1 }
+  destructive/kubernetes-ha:          { family: destructive, package: kubernetes-ha, test_threads: 1, test_timeout: 300 }
+  destructive/kubernetes-shared-supervisor: { family: destructive, package: kubernetes-shared-supervisor, test_threads: 1, test_timeout: 300 }
+  destructive/kubernetes-shared-supervisor-node: { family: destructive, package: kubernetes-shared-supervisor-node, test_threads: 1, test_timeout: 720 }
+  destructive/kubernetes-shared-supervisor-scaling: { family: destructive, package: kubernetes-shared-supervisor-scaling, test_threads: 1, test_timeout: 300 }
+  destructive/kubernetes-spire:       { family: destructive, package: kubernetes-spire, test_threads: 1, test_timeout: 300 }
+  destructive/kubernetes-spire-node-local: { family: destructive, package: kubernetes-spire-node-local, test_threads: 1, test_timeout: 300 }
+  destructive/kubernetes-warm-pool:   { family: destructive, package: kubernetes-warm-pool, test_threads: 1, test_timeout: 300 }
   drivers/kubernetes/app-listener:    { family: drivers/kubernetes, package: app-listener, test_threads: 1 }
   drivers/kubernetes/credential-drivers: { family: drivers/kubernetes, package: credential-drivers }
   drivers/kubernetes/runtime:         { family: drivers/kubernetes, package: runtime }
+  drivers/kubernetes/spire:           { family: drivers/kubernetes, package: spire, test_timeout: 300 }
   drivers/kubernetes/workspace-managed: { family: drivers/kubernetes, package: workspace-managed }
   drivers/kubernetes/workspace-operator: { family: drivers/kubernetes, package: workspace-operator }
   features/additional-ca:             { family: features, package: additional-ca }
@@ -69,6 +85,7 @@ rows:
   # Kubernetes (k3s).
   - { suite: conformance,                        environment: ubuntu-k3s,                                  installer: k3s }
   - { suite: continuity/gateway-restart,         environment: ubuntu-k3s,                                  installer: k3s }
+  - { suite: destructive/global-settings,        environment: ubuntu-k3s,                                  installer: k3s }
   - { suite: drivers/kubernetes/runtime,         environment: ubuntu-k3s,                                  installer: k3s }
   - { suite: features/host-gateway,              environment: ubuntu-k3s,                                  installer: k3s }
   - { suite: features/resource-limits,           environment: ubuntu-k3s,                                  installer: k3s }
@@ -80,9 +97,23 @@ rows:
   - { suite: conformance,                        environment: ubuntu-k3s,                                  installer: k3s-external-driver }
   - { suite: conformance,                        environment: ubuntu-k3s,                                  installer: k3s-ha }
   - { suite: continuity/gateway-restart,         environment: ubuntu-k3s,                                  installer: k3s-ha }
+  - { suite: destructive/kubernetes-ha,          environment: ubuntu-k3s,                                  installer: k3s-ha }
   - { suite: drivers/kubernetes/runtime,         environment: ubuntu-k3s,                                  installer: k3s-ha }
   - { suite: features/host-gateway,              environment: ubuntu-k3s,                                  installer: k3s-ha }
   - { suite: features/routable-host-ip,          environment: ubuntu-k3s,                                  installer: k3s-ha }
+  - { suite: destructive/kubernetes-shared-supervisor, environment: ubuntu-k3s,                            installer: k3s-shared-supervisor-ha }
+  # The k3s-shared-supervisor-node, k3s-spire-node-local, k3s-warm-pool and
+  # k3s-warm-pool-shared-supervisor rows run no tests until #6249 (several
+  # nodes), #6324 and #6502 are fixed, because unsupported.yaml skips their
+  # tests. They stay so each installer still has to come up, and fixing an
+  # issue only means dropping its skips.
+  - { suite: destructive/kubernetes-shared-supervisor-node, environment: ubuntu-k3s,                       installer: k3s-shared-supervisor-node }
+  - { suite: destructive/kubernetes-shared-supervisor-scaling, environment: ubuntu-k3s,                    installer: k3s-shared-supervisor-scaling }
+  - { suite: destructive/kubernetes-spire,       environment: ubuntu-k3s,                                  installer: k3s-spire }
+  - { suite: drivers/kubernetes/spire,           environment: ubuntu-k3s,                                  installer: k3s-spire }
+  - { suite: destructive/kubernetes-spire-node-local, environment: ubuntu-k3s,                             installer: k3s-spire-node-local }
+  - { suite: destructive/kubernetes-warm-pool,   environment: ubuntu-k3s,                                  installer: k3s-warm-pool }
+  - { suite: destructive/kubernetes-warm-pool,   environment: ubuntu-k3s,                                  installer: k3s-warm-pool-shared-supervisor }
   - { suite: drivers/kubernetes/workspace-managed, environment: ubuntu-k3s,                                installer: k3s-workspace-managed }
   - { suite: drivers/kubernetes/workspace-operator, environment: ubuntu-k3s,                               installer: k3s-workspace-operator }
   - { suite: conformance,                        environment: ubuntu-k3s-ipv6,                             installer: k3s-ha }

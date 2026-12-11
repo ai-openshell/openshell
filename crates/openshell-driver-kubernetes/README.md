@@ -353,22 +353,17 @@ before upgrading. New gateways store launch decisions under
 `internal.openshell.ai/warm-claim-intent` and treat the earlier annotation as
 caller metadata. Legacy Secret-backed claims require the gateway that wrote them.
 
-The focused gateway-backed claim E2E uses fresh branch images and checks physical
-Pod reuse, gateway restart recovery before and after claiming, refill, exec,
-stop/start with a new identity, and draining without workspace Secret reads:
+The destructive `kubernetes-warm-pool` suite checks physical Pod reuse, gateway
+restart recovery before and after claiming, refill, exec, stop/start with a new
+identity, and draining without workspace Secret reads. The
+`k3s-warm-pool-shared-supervisor` installer runs it with shared supervisors and
+`k3s-warm-pool` with dedicated ones:
 
 ```shell
-OPENSHELL_E2E_KUBE_TLS=1 \
-OPENSHELL_E2E_KUBE_EXTRA_VALUES=deploy/helm/openshell/ci/values-supervisor.yaml:deploy/helm/openshell/ci/values-tls-port-forward.yaml:e2e/kubernetes/values-warm-pool.yaml \
-e2e/with-kube-gateway.sh cargo test --manifest-path e2e/rust/Cargo.toml \
-  --features e2e-kubernetes-shared-supervisor --test kubernetes_warm_pool -- --ignored --nocapture
+nix run .#openshell-test-runner -- run --matrix tests/suites/ci-matrix.yaml \
+  --suite destructive/kubernetes-warm-pool \
+  --environment ubuntu-k3s --installer k3s-warm-pool-shared-supervisor
 ```
-
-Add `ci/values-workspace-managed.yaml` to the values list to exercise managed
-namespaces and generation image-pull copies. For operator workspaces, add
-`ci/values-workspace-operator.yaml` and set `OPENSHELL_E2E_WARM_OPERATOR=1`; the
-test installs the workspace chart in the test cluster's default namespace.
-Omit `ci/values-supervisor.yaml` to test dedicated supervisors.
 
 The Kubernetes API integration test exercises real Sandbox CRD defaulting, Pod
 creation, Secret ownership, gate release, journal recovery and conditional
