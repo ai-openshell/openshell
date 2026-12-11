@@ -3,6 +3,7 @@
 
 pub mod cache;
 pub mod config;
+mod credentials;
 pub mod discovery;
 pub mod filter;
 

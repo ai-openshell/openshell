@@ -12,8 +12,15 @@ Select one `workspace`, a finite `workspaces` array, or `all_workspaces: true`.
 The finite array opens one watch per workspace and combines the views. Each
 snapshot replaces only its workspace's routes; all-workspaces mode uses one watch.
 Use HTTPS with `gateway_ca` and either `discovery_client_cert` /
-`discovery_client_key` or `discovery_token_file`. Credential files are reread when
-the watch reconnects. The watch begins with a complete snapshot, so initialization
+`discovery_client_key` or `discovery_token_file`. The proxy checks mounted credentials
+and trust every five seconds. It authenticates a replacement watch and receives
+its initial snapshot before retiring the old watch. Invalid or partially projected
+replacements keep the existing authenticated watch; gateway revocation and expiry
+checks still apply. Across reconnects, it retains at most two previously accepted
+identities to bridge gateway replicas with delayed Secret projections. Each
+identity must authenticate again; this does not extend certificate or token
+validity. Mount Secret directories rather than `subPath` files so that
+Kubernetes can project updates. The watch begins with a complete snapshot, so initialization
 does not perform a separate snapshot RPC.
 See the [gateway configuration guide](https://docs.nvidia.com/openshell/latest/how-it-works/gateways/configuration#supervisor-application-listener)
 for listener setup and discovery authentication.
@@ -57,6 +64,7 @@ Keep this endpoint private. Envoy's admin listener is loopback-only.
 
 Size the gateway's `openshell.gateway.auth.discovery.max_watches` and
 `max_watches_per_principal` budgets for all proxy replicas and workspace watches.
+Allow one additional watch per subscription while a replacement authenticates.
 
 Size Envoy's global downstream resource monitor, network connection limit, and
 upstream circuit breaker along with the module's per-host limit. Operators can

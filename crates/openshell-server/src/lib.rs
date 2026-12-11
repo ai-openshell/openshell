@@ -24,6 +24,7 @@ mod config_update_operation;
 mod credential_store;
 mod credentials;
 mod defaults;
+pub mod discovery_credentials;
 mod gateway_listener;
 mod gateway_members;
 mod gateway_metrics;

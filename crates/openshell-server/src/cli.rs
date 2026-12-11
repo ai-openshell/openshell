@@ -43,6 +43,8 @@ struct Cli {
 enum Commands {
     /// Generate mTLS PKI and write Kubernetes Secrets (Helm pre-install hook).
     GenerateCerts(certgen::CertgenArgs),
+    /// Reconcile restricted discovery credentials and overlapping reader grants.
+    ReconcileDiscoveryCredentials(crate::discovery_credentials::Args),
     /// Inspect gateway configuration without starting the service.
     Config(ConfigArgs),
 }
@@ -421,6 +423,9 @@ pub async fn run_cli_with_compute_drivers(compute_drivers: ComputeDriverRegistry
 
     match cli.command {
         Some(Commands::GenerateCerts(args)) => certgen::run(args).await,
+        Some(Commands::ReconcileDiscoveryCredentials(args)) => {
+            crate::discovery_credentials::run(args).await
+        }
         Some(Commands::Config(args)) => match args.command {
             ConfigCommand::Preflight(args) => {
                 let driver =
