@@ -28,12 +28,15 @@ never served to another.
 
 A dedicated supervisor uses `SpiffeTokenGrantResolver` with its SPIFFE Workload
 API socket. That resolver owns the instance's token cache and HTTP client and
-uses the gateway only for the intermediate exchange of RFC 8693 grants.
+uses the gateway only for the intermediate exchange of RFC 8693 grants. The
+cache drops expired tokens and holds at most 1024, since a grant whose RFC 8707
+`resource` is `upstream` caches one token per upstream host.
 Without a socket, its grants fail closed. Shared sandbox instances use
 `GatewayTokenGrantResolver`, which holds only the instance's authenticated
 gateway channel, connected on the first grant and reused. Each admitted
-operation forwards a configured dynamic credential key and request ID; the
-gateway derives the sandbox identity,
+operation forwards a configured dynamic credential key and request ID, plus
+the upstream origin when known; the gateway uses it only for a grant whose
+`resource` is `upstream`, and derives the sandbox identity,
 validates current authorization, resolves grant parameters, and obtains the
 final access token, which the resolver validates. No SPIRE client, SVID,
 intermediate token, or grant cache is used in the shared supervisor.

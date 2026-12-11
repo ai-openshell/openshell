@@ -1313,6 +1313,7 @@ fn assert_cache_acquisitions(resolver: &CachedTokenGrantResolver, expected: &[(&
         .map(|(provider_key, audience)| CacheAcquisition {
             provider_key: (*provider_key).to_owned(),
             audience: (*audience).to_owned(),
+            resource: None,
         })
         .collect::<Vec<_>>();
     assert_eq!(resolver.acquisitions(), expected, "actual cache misses");

@@ -2554,11 +2554,17 @@ message ProviderCredentialTokenGrantAudienceOverride {
   // Optional: endpoint path selector. If omitted, inherits the profile endpoint path.
   string path = 3;
 
-  // Resource audience to request for matching endpoints.
+  // Optional: resource audience to request for matching endpoints. If omitted,
+  // inherits the token grant audience.
   string audience = 4;
 
   // Optional: OAuth2 scopes to request. If omitted, inherits the token grant scopes.
   repeated string scopes = 5;
+
+  // Optional: RFC 8707 resource indicator for matching endpoints. Same values
+  // as ProviderCredentialTokenGrant.resource. If omitted, inherits the token
+  // grant resource.
+  string resource = 6;
 }
 
 // Provider credential token grant configuration.
@@ -2618,6 +2624,12 @@ message ProviderCredentialTokenGrant {
   // OAuth2 requested_token_type. If omitted for token_exchange, OpenShell uses
   // urn:ietf:params:oauth:token-type:access_token.
   string requested_token_type = 10;
+
+  // Optional: RFC 8707 resource indicator sent on the final token_exchange
+  // request. Omitted sends none. "upstream" sends the origin of the upstream
+  // being called, and an absolute URI without query or fragment is sent as
+  // given. Valid only for token_exchange grants.
+  string resource = 11;
 }
 
 // Provider credential declaration.
@@ -3210,6 +3222,15 @@ message GetSandboxProviderAccessTokenRequest {
   // configuration. Echo the configured key without supervisor-local revision
   // or installation decorations. Callers must not construct or parse it.
   string credential_key = 1;
+
+  // Canonical origin (scheme, host, and non-default port, serialized as the
+  // WHATWG URL standard does) of the upstream request that needs the token,
+  // such as "https://api.greendale.edu". The supervisor sends it with every
+  // request when it knows it. The gateway uses it only for a token_exchange
+  // grant whose resource is "upstream", accepts it only within the credential
+  // key's endpoint selector, sends it as the RFC 8707 resource, and refuses an
+  // "upstream" grant without it.
+  string upstream_origin = 2;
 }
 
 message GetSandboxProviderAccessTokenResponse {

@@ -24,6 +24,7 @@
 //! - `jwt_svid_audience` — SPIRE JWT-SVID audience override (optional)
 //! - `client_assertion_type` — `OAuth2` client assertion type (optional)
 //! - `audience` — Resource audience to request from the token service
+//! - `resource` — RFC 8707 resource indicator for token exchange grants
 //! - `scopes` — `OAuth2` scopes to request (optional)
 //! - `cache_ttl` — Optional exact cache override; zero disables caching
 //!
@@ -67,7 +68,12 @@ struct CachedToken {
     expires_at_ms: i64,
 }
 
-/// Thread-safe token cache keyed by provider name.
+/// Most tokens one sandbox instance caches. Keys are per credential, grant
+/// parameters, and effective `resource`, so a wildcard endpoint whose grant
+/// sends the upstream origin adds one entry per host it calls.
+const MAX_TOKEN_CACHE_ENTRIES: usize = 1024;
+
+/// Thread-safe token cache keyed by [`token_cache_key`].
 struct TokenCache {
     tokens: Arc<RwLock<HashMap<String, CachedToken>>>,
 }
@@ -80,10 +86,10 @@ impl TokenCache {
     }
 
     /// Get a cached token if it exists and is not expired.
-    fn get(&self, provider_name: &str) -> Option<String> {
+    fn get(&self, key: &str) -> Option<String> {
         let now_ms = current_time_ms();
         let tokens = self.tokens.read().ok()?;
-        let cached = tokens.get(provider_name)?;
+        let cached = tokens.get(key)?;
         if cached.expires_at_ms > now_ms {
             Some(cached.access_token.clone())
         } else {
@@ -92,10 +98,24 @@ impl TokenCache {
     }
 
     /// Store a token with expiration time.
-    fn set(&self, provider_name: String, access_token: String, expires_at_ms: i64) {
+    ///
+    /// Expired entries are dropped first. A full cache then gives up the entry
+    /// that expires soonest, so it never grows past [`MAX_TOKEN_CACHE_ENTRIES`].
+    fn set(&self, key: String, access_token: String, expires_at_ms: i64) {
         if let Ok(mut tokens) = self.tokens.write() {
+            let now_ms = current_time_ms();
+            tokens.retain(|_, cached| cached.expires_at_ms > now_ms);
+            if tokens.len() >= MAX_TOKEN_CACHE_ENTRIES
+                && !tokens.contains_key(&key)
+                && let Some(evict) = tokens
+                    .iter()
+                    .min_by_key(|(_, cached)| cached.expires_at_ms)
+                    .map(|(key, _)| key.clone())
+            {
+                tokens.remove(&evict);
+            }
             tokens.insert(
-                provider_name,
+                key,
                 CachedToken {
                     access_token,
                     expires_at_ms,
@@ -186,6 +206,7 @@ impl SpiffeTokenGrantResolver {
         &self,
         request: TokenGrantRequest<'_>,
     ) -> Result<String, TokenGrantFailure> {
+        let resource = request.resource()?;
         let grant_type = ProviderCredentialTokenGrantType::try_from(request.grant_type)
             .map_err(|_| configuration_failure())?;
         let token = obtain_provider_token_with_grant(
@@ -196,6 +217,7 @@ impl SpiffeTokenGrantResolver {
                 jwt_svid_audience: request.jwt_svid_audience,
                 client_assertion_type: request.client_assertion_type,
                 audience: request.audience,
+                resource,
                 scopes: request.scopes,
                 cache_ttl_override: request.cache_ttl,
                 grant_type,
@@ -261,6 +283,7 @@ impl SpiffeTokenGrantResolver {
                                 subject_token: &intermediate.access_token,
                                 subject_token_type: ACCESS_TOKEN_TYPE,
                                 audience: request.audience,
+                                resource,
                                 scopes: request.scopes,
                                 requested_token_type: request.requested_token_type,
                             },
@@ -289,8 +312,10 @@ impl TokenGrantResolver for SpiffeTokenGrantResolver {
 /// Final provider access tokens from the gateway, for a sandbox instance whose
 /// supervisor holds no workload identity of its own.
 ///
-/// It forwards only the credential key and request ID over the instance's
-/// reused authenticated gateway connection and validates the returned token.
+/// It forwards only the credential key, request ID, and the upstream origin
+/// (when known) over the instance's reused authenticated gateway connection,
+/// and validates the returned token. The gateway alone decides from its
+/// current profile whether the origin is used.
 /// The gateway authorizes, acquires, exchanges, and caches on every request;
 /// this resolver holds no cache, SVID, intermediate token, or HTTP client.
 pub struct GatewayTokenGrantResolver {
@@ -314,7 +339,11 @@ impl TokenGrantResolver for GatewayTokenGrantResolver {
         Box::pin(async move {
             let token = self
                 .gateway
-                .get_access_token(request.provider_key, Some(request.request_id))
+                .get_access_token(
+                    request.provider_key,
+                    request.upstream_origin,
+                    Some(request.request_id),
+                )
                 .await?;
             validate_access_token(&token.access_token)?;
             Ok(token.access_token)
@@ -329,6 +358,7 @@ struct ObtainProviderTokenInput<'a> {
     jwt_svid_audience: &'a str,
     client_assertion_type: &'a str,
     audience: &'a str,
+    resource: Option<&'a str>,
     scopes: &'a [String],
     cache_ttl_override: Option<Duration>,
     grant_type: ProviderCredentialTokenGrantType,
@@ -350,6 +380,7 @@ where
         jwt_svid_audience: &jwt_audience,
         client_assertion_type: effective_client_assertion_type(input.client_assertion_type),
         audience: input.audience,
+        resource: input.resource,
         scopes: input.scopes,
         grant_type: input.grant_type,
         requested_token_type: effective_token_type(input.requested_token_type),
@@ -518,6 +549,7 @@ struct TokenCacheKeyInput<'a> {
     jwt_svid_audience: &'a str,
     client_assertion_type: &'a str,
     audience: &'a str,
+    resource: Option<&'a str>,
     scopes: &'a [String],
     grant_type: ProviderCredentialTokenGrantType,
     requested_token_type: &'a str,
@@ -525,12 +557,13 @@ struct TokenCacheKeyInput<'a> {
 
 fn token_cache_key(input: TokenCacheKeyInput<'_>) -> String {
     format!(
-        "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+        "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
         input.provider_name,
         input.token_endpoint,
         input.jwt_svid_audience,
         input.client_assertion_type,
         input.audience,
+        input.resource.unwrap_or_default(),
         input.scopes.join(" "),
         input.grant_type as i32,
         input.requested_token_type
@@ -563,6 +596,7 @@ pub mod test_support {
     pub struct CacheAcquisition {
         pub(crate) provider_key: String,
         pub(crate) audience: String,
+        pub(crate) resource: Option<String>,
     }
 
     struct RecordedAcquisition {
@@ -635,6 +669,7 @@ pub mod test_support {
             request: TokenGrantRequest<'a>,
         ) -> Pin<Box<dyn Future<Output = Result<String, TokenGrantFailure>> + Send + 'a>> {
             Box::pin(async move {
+                let resource = request.resource()?;
                 let grant_type = ProviderCredentialTokenGrantType::try_from(request.grant_type)
                     .map_err(|_| configuration_failure())?;
                 obtain_provider_token_with_grant(
@@ -645,6 +680,7 @@ pub mod test_support {
                         jwt_svid_audience: request.jwt_svid_audience,
                         client_assertion_type: request.client_assertion_type,
                         audience: request.audience,
+                        resource,
                         scopes: request.scopes,
                         cache_ttl_override: request.cache_ttl,
                         grant_type,
@@ -659,6 +695,7 @@ pub mod test_support {
                                 request.client_assertion_type,
                             ),
                             audience: request.audience,
+                            resource,
                             scopes: request.scopes,
                             grant_type,
                             requested_token_type: effective_token_type(
@@ -674,6 +711,7 @@ pub mod test_support {
                             request: CacheAcquisition {
                                 provider_key: request.provider_key.to_owned(),
                                 audience: request.audience.to_owned(),
+                                resource: resource.map(str::to_owned),
                             },
                             cache_key,
                         });
@@ -917,6 +955,7 @@ mod tests {
                 jwt_svid_audience: input.jwt_svid_audience,
                 client_assertion_type: DEFAULT_CLIENT_ASSERTION_TYPE,
                 audience: input.audience,
+                resource: None,
                 scopes: input.scopes,
                 cache_ttl_override: input.cache_ttl_override,
                 grant_type: ProviderCredentialTokenGrantType::ClientCredentials,
@@ -954,6 +993,7 @@ mod tests {
                 jwt_svid_audience,
                 client_assertion_type: DEFAULT_CLIENT_ASSERTION_TYPE,
                 audience,
+                resource: None,
                 scopes,
                 cache_ttl_override,
                 grant_type: ProviderCredentialTokenGrantType::ClientCredentials,
@@ -1047,6 +1087,27 @@ mod tests {
     }
 
     #[test]
+    fn token_cache_drops_expired_entries_and_stays_bounded() {
+        let cache = TokenCache::new();
+        let now = current_time_ms();
+        cache.set("expired".into(), "old-token".into(), now - 1);
+        cache.set("greendale".into(), "fresh-token".into(), now + 60_000);
+        assert!(!cache.tokens.read().unwrap().contains_key("expired"));
+
+        let host = |index: usize| format!("https://host-{index}.greendale.edu");
+        for index in 0..MAX_TOKEN_CACHE_ENTRIES {
+            let expires_at_ms = now + 120_000 + i64::try_from(index).unwrap();
+            cache.set(host(index), "host-token".into(), expires_at_ms);
+        }
+
+        let tokens = cache.tokens.read().unwrap();
+        assert_eq!(tokens.len(), MAX_TOKEN_CACHE_ENTRIES);
+        // The entry that expired soonest made room for the last insert.
+        assert!(!tokens.contains_key("greendale"));
+        assert!(tokens.contains_key(&host(MAX_TOKEN_CACHE_ENTRIES - 1)));
+    }
+
+    #[test]
     fn token_cache_key_varies_by_resource_audience_and_scopes() {
         let provider_name = "alpha.default.svc.cluster.local\t80\t\tprovider:access_token";
         let token_endpoint =
@@ -1060,6 +1121,7 @@ mod tests {
             jwt_svid_audience,
             client_assertion_type: DEFAULT_CLIENT_ASSERTION_TYPE,
             audience: "alpha",
+            resource: None,
             scopes: &alpha_scopes,
             grant_type: ProviderCredentialTokenGrantType::ClientCredentials,
             requested_token_type: ACCESS_TOKEN_TYPE,
@@ -1070,6 +1132,7 @@ mod tests {
             jwt_svid_audience,
             client_assertion_type: DEFAULT_CLIENT_ASSERTION_TYPE,
             audience: "delta",
+            resource: None,
             scopes: &alpha_scopes,
             grant_type: ProviderCredentialTokenGrantType::ClientCredentials,
             requested_token_type: ACCESS_TOKEN_TYPE,
@@ -1080,6 +1143,7 @@ mod tests {
             jwt_svid_audience,
             client_assertion_type: DEFAULT_CLIENT_ASSERTION_TYPE,
             audience: "alpha",
+            resource: None,
             scopes: &delta_scopes,
             grant_type: ProviderCredentialTokenGrantType::ClientCredentials,
             requested_token_type: ACCESS_TOKEN_TYPE,
@@ -1090,6 +1154,19 @@ mod tests {
             jwt_svid_audience,
             client_assertion_type: "urn:ietf:params:oauth:client-assertion-type:jwt-spiffe",
             audience: "alpha",
+            resource: None,
+            scopes: &alpha_scopes,
+            grant_type: ProviderCredentialTokenGrantType::ClientCredentials,
+            requested_token_type: ACCESS_TOKEN_TYPE,
+        });
+
+        let different_resource = token_cache_key(TokenCacheKeyInput {
+            provider_name,
+            token_endpoint,
+            jwt_svid_audience,
+            client_assertion_type: DEFAULT_CLIENT_ASSERTION_TYPE,
+            audience: "alpha",
+            resource: Some("https://api.greendale.edu"),
             scopes: &alpha_scopes,
             grant_type: ProviderCredentialTokenGrantType::ClientCredentials,
             requested_token_type: ACCESS_TOKEN_TYPE,
@@ -1098,6 +1175,7 @@ mod tests {
         assert_ne!(base, different_audience);
         assert_ne!(base, different_scopes);
         assert_ne!(base, different_assertion_type);
+        assert_ne!(base, different_resource);
     }
 
     #[test]
@@ -1112,6 +1190,7 @@ mod tests {
             jwt_svid_audience,
             client_assertion_type: DEFAULT_CLIENT_ASSERTION_TYPE,
             audience: "alpha",
+            resource: None,
             scopes: &scopes,
             grant_type: ProviderCredentialTokenGrantType::TokenExchange,
             requested_token_type: ACCESS_TOKEN_TYPE,
@@ -1122,6 +1201,7 @@ mod tests {
             jwt_svid_audience,
             client_assertion_type: DEFAULT_CLIENT_ASSERTION_TYPE,
             audience: "alpha",
+            resource: None,
             scopes: &scopes,
             grant_type: ProviderCredentialTokenGrantType::TokenExchange,
             requested_token_type: ACCESS_TOKEN_TYPE,
@@ -1221,6 +1301,7 @@ mod tests {
             jwt_svid_audience: "https://auth.example.com",
             client_assertion_type: DEFAULT_CLIENT_ASSERTION_TYPE,
             audience: "api://resource",
+            resource: None,
             scopes: &scopes,
             grant_type: ProviderCredentialTokenGrantType::ClientCredentials,
             requested_token_type: ACCESS_TOKEN_TYPE,
@@ -1345,6 +1426,60 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn obtain_provider_token_separates_cache_by_resource() {
+        let cache = TokenCache::new();
+        let grant_calls = Arc::new(AtomicUsize::new(0));
+        let obtain = |resource: Option<&'static str>| {
+            let cache = &cache;
+            let grant_calls = grant_calls.clone();
+            async move {
+                obtain_provider_token_with_grant(
+                    ObtainProviderTokenInput {
+                        cache,
+                        provider_name: "*.greendale.edu\t443\t\tprovider:access_token",
+                        token_endpoint: "https://auth.example.com/token",
+                        jwt_svid_audience: "https://auth.example.com",
+                        client_assertion_type: DEFAULT_CLIENT_ASSERTION_TYPE,
+                        audience: "api://resource",
+                        resource,
+                        scopes: &[],
+                        cache_ttl_override: None,
+                        grant_type: ProviderCredentialTokenGrantType::TokenExchange,
+                        requested_token_type: "",
+                    },
+                    move |_| async move {
+                        let call = grant_calls.fetch_add(1, Ordering::SeqCst) + 1;
+                        Ok(OAuthTokenResponse {
+                            access_token: format!("token-{call}"),
+                            token_type: "Bearer".to_string(),
+                            expires_in: 60,
+                        })
+                    },
+                )
+                .await
+                .expect("grant should succeed")
+            }
+        };
+
+        let annie = obtain(Some("https://annie.greendale.edu")).await;
+        let britta = obtain(Some("https://britta.greendale.edu")).await;
+        let unscoped = obtain(None).await;
+        // Each effective resource caches independently and never serves another.
+        let annie_again = obtain(Some("https://annie.greendale.edu")).await;
+        let britta_again = obtain(Some("https://britta.greendale.edu")).await;
+        let unscoped_again = obtain(None).await;
+
+        assert_eq!(
+            [annie.as_str(), britta.as_str(), unscoped.as_str()],
+            ["token-1", "token-2", "token-3"]
+        );
+        assert_eq!(annie_again, annie);
+        assert_eq!(britta_again, britta);
+        assert_eq!(unscoped_again, unscoped);
+        assert_eq!(grant_calls.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
     async fn obtain_provider_token_regrants_after_expired_cache_entry() {
         let cache = TokenCache::new();
         let grant_calls = Arc::new(AtomicUsize::new(0));
@@ -1360,6 +1495,7 @@ mod tests {
             jwt_svid_audience,
             client_assertion_type: DEFAULT_CLIENT_ASSERTION_TYPE,
             audience,
+            resource: None,
             scopes: &scopes,
             grant_type: ProviderCredentialTokenGrantType::ClientCredentials,
             requested_token_type: ACCESS_TOKEN_TYPE,

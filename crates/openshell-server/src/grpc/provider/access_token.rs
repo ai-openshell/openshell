@@ -2,7 +2,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Gateway-owned sandbox identity and provider-token acquisition.
-//! The caller selects an attached configured credential, never grant parameters.
+//! The caller selects an attached configured credential, never grant
+//! parameters. For a grant whose RFC 8707 `resource` is `upstream`, the
+//! caller also reports the upstream origin it is calling, which the gateway
+//! accepts only within the credential's own endpoint selector.
 use super::{
     Arc, HashMap, IntermediateTokenCache, LazyLock, Message, ObjectId, ObjectWorkspace, Principal,
     Provider, ProviderCredentialTokenGrantType, Request, Response, Sandbox, ServerState, Status,
@@ -19,6 +22,7 @@ use openshell_core::proto::{
     GetSandboxProviderAccessTokenRequest, GetSandboxProviderAccessTokenResponse,
     ProviderCredentialTokenGrant,
 };
+use openshell_core::resource_indicator::{Resource, origin_within_selector};
 use openshell_core::sandbox_identity::SandboxIdentityProvider;
 use openshell_core::token_grant_failure::BROKERED_TOKEN_GATEWAY_DEADLINE;
 use std::time::Duration;
@@ -151,15 +155,128 @@ async fn grant_configuration(
     })
 }
 
+/// The RFC 8707 `resource` for the final exchange of a configured grant.
+///
+/// Only a grant whose `resource` is `upstream` reads the supervisor-reported
+/// `upstream_origin`, and only an origin within the credential key's endpoint
+/// selector is accepted, so the caller can never choose an arbitrary resource
+/// or fail a grant that does not use one. `correlation` identifies the request
+/// in the log of a refusal.
+fn final_resource(
+    configured: &ConfiguredGrant,
+    upstream_origin: &str,
+    correlation: Correlation<'_>,
+) -> Result<Option<String>, Status> {
+    let Ok(resource) = Resource::of(&configured.grant) else {
+        return Err(refuse_resource(
+            ResourceRefusal::SettingInvalid,
+            correlation,
+        ));
+    };
+    match resource {
+        Resource::Absent => Ok(None),
+        Resource::Uri(uri) => Ok(Some(uri.to_owned())),
+        Resource::UpstreamOrigin => covered_origin(&configured.key, upstream_origin, correlation)
+            .map(|origin| Some(origin.to_owned())),
+    }
+}
+
+/// Which request a refusal belongs to.
+#[derive(Clone, Copy)]
+struct Correlation<'a> {
+    sandbox_id: &'a str,
+    request_id: Option<&'a str>,
+}
+
+/// Why a grant's `resource` could not be resolved.
+#[derive(Clone, Copy)]
+enum ResourceRefusal {
+    SettingInvalid,
+    UpstreamOriginMissing,
+    UpstreamOriginOutsideSelector,
+}
+
+impl ResourceRefusal {
+    fn reason(self) -> &'static str {
+        match self {
+            Self::SettingInvalid => "resource_setting_invalid",
+            Self::UpstreamOriginMissing => "upstream_origin_missing",
+            Self::UpstreamOriginOutsideSelector => "upstream_origin_outside_selector",
+        }
+    }
+
+    fn code(self) -> tonic::Code {
+        match self {
+            Self::SettingInvalid | Self::UpstreamOriginMissing => tonic::Code::FailedPrecondition,
+            Self::UpstreamOriginOutsideSelector => tonic::Code::InvalidArgument,
+        }
+    }
+
+    fn hint(self) -> Option<&'static str> {
+        match self {
+            Self::SettingInvalid => Some("run openshell profile lint on the provider profile"),
+            Self::UpstreamOriginMissing => Some(
+                "supervisor reported no upstream origin (supervisor older than the gateway, or a host that forms no http(s) origin)",
+            ),
+            Self::UpstreamOriginOutsideSelector => None,
+        }
+    }
+}
+
+/// The reported `upstream_origin`, which must be a canonical origin within the
+/// endpoint selector of the credential `key`.
+fn covered_origin<'a>(
+    key: &str,
+    upstream_origin: &'a str,
+    correlation: Correlation<'_>,
+) -> Result<&'a str, Status> {
+    if upstream_origin.is_empty() {
+        return Err(refuse_resource(
+            ResourceRefusal::UpstreamOriginMissing,
+            correlation,
+        ));
+    }
+    let covered = openshell_core::dynamic_credential_key::endpoint_selector(key)
+        .is_some_and(|selector| origin_within_selector(upstream_origin, &selector));
+    if !covered {
+        return Err(refuse_resource(
+            ResourceRefusal::UpstreamOriginOutsideSelector,
+            correlation,
+        ));
+    }
+    Ok(upstream_origin)
+}
+
+/// Log and build the refusal of a `resource`. The reported origin is
+/// supervisor-supplied and unbounded, so only the reason is logged. The gateway
+/// log stream keeps only an event's message and `sandbox_id`, so the reason and
+/// request ID go into the message.
+fn refuse_resource(refusal: ResourceRefusal, correlation: Correlation<'_>) -> Status {
+    let hint = refusal
+        .hint()
+        .map(|hint| format!(" hint={hint}"))
+        .unwrap_or_default();
+    tracing::warn!(
+        sandbox_id = %correlation.sandbox_id,
+        "token grant refused request_id={} reason={}{hint}",
+        correlation.request_id.unwrap_or("none"),
+        refusal.reason(),
+    );
+    token_grant_configuration_status(refusal.code())
+}
+
 /// Bind a cached token to its runtime, configured credential, and subject.
 ///
 /// Include the provider revision and resolved subject token, so an in-place
 /// rotation of a handle-backed subject never serves a token minted from the
-/// previous one. The digest is an in-memory map key and is never exposed.
+/// previous one. Include the effective `resource`, because a grant that sends
+/// the upstream origin yields a different token per upstream host. The digest
+/// is an in-memory map key and is never exposed.
 fn cache_key(
     session: &AuthenticatedSandboxSession,
     configured: &ConfiguredGrant,
     subject: Option<&str>,
+    resource: Option<&str>,
     gateway_id: &str,
 ) -> Result<String, Status> {
     let resource_version = configured
@@ -167,7 +284,7 @@ fn cache_key(
         .metadata
         .as_ref()
         .map_or(0, |metadata| metadata.resource_version);
-    let fields: [&[u8]; 11] = [
+    let fields: [&[u8]; 13] = [
         b"openshell-provider-access-token-v1",
         gateway_id.as_bytes(),
         session.sandbox_id.as_str().as_bytes(),
@@ -179,6 +296,8 @@ fn cache_key(
         &Message::encode_to_vec(&configured.grant),
         &[u8::from(subject.is_some())],
         subject.map_or(&[], str::as_bytes),
+        &[u8::from(resource.is_some())],
+        resource.map_or(&[], str::as_bytes),
     ];
     digest_fields(&fields)
         .map(hex::encode)
@@ -261,6 +380,13 @@ async fn obtain(
     }
     let grant_type = ProviderCredentialTokenGrantType::try_from(grant.grant_type)
         .map_err(|_| token_grant_configuration_status(tonic::Code::FailedPrecondition))?;
+    // A refused origin never reads the stored subject token.
+    let correlation = Correlation {
+        sandbox_id: session.sandbox_id.as_str(),
+        request_id,
+    };
+    let upstream_origin = request.get_ref().upstream_origin.as_str();
+    let resource = final_resource(&configured, upstream_origin, correlation)?;
     // Resolve the subject before any cache lookup, so its revocation or
     // expiry also denies cached tokens.
     let subject = if grant_type == ProviderCredentialTokenGrantType::TokenExchange {
@@ -286,7 +412,13 @@ async fn obtain(
         None
     };
     let subject_value = subject.as_ref().map(|subject| subject.value.as_str());
-    let fingerprint = cache_key(&session, &configured, subject_value, gateway_id)?;
+    let fingerprint = cache_key(
+        &session,
+        &configured,
+        subject_value,
+        resource.as_deref(),
+        gateway_id,
+    )?;
     // A zero override disables caching, and with it shared acquisition.
     let caching = ttl_override != Some(Duration::ZERO);
     let mut refresh = false;
@@ -323,6 +455,7 @@ async fn obtain(
                     gateway_id,
                     grant,
                     subject.as_ref(),
+                    resource.as_deref(),
                     ttl_override,
                     request_id,
                 )
@@ -338,7 +471,15 @@ async fn obtain(
         // Re-read attachment, provider revision, and profile, then the session,
         // before serving or caching any token.
         let current = grant_configuration(state, session.sandbox_id.as_str(), key).await?;
-        if cache_key(&session, &current, subject_value, gateway_id)? != fingerprint {
+        let current_resource = final_resource(&current, upstream_origin, correlation)?;
+        if cache_key(
+            &session,
+            &current,
+            subject_value,
+            current_resource.as_deref(),
+            gateway_id,
+        )? != fingerprint
+        {
             return Err(token_grant_configuration_status(
                 tonic::Code::FailedPrecondition,
             ));
@@ -361,7 +502,12 @@ async fn obtain(
             .to_status());
         }
         if acquired && caching {
-            ACCESS_TOKENS.set(fingerprint, &response, serve_until_ms);
+            ACCESS_TOKENS.set(
+                Some(session.sandbox_id.as_str()),
+                fingerprint,
+                &response,
+                serve_until_ms,
+            );
         }
         drop(turn);
         return Ok(Response::new(GetSandboxProviderAccessTokenResponse {
@@ -386,6 +532,7 @@ async fn acquire(
     gateway_id: &str,
     grant: &ProviderCredentialTokenGrant,
     subject: Option<&Subject>,
+    resource: Option<&str>,
     ttl_override: Option<Duration>,
     request_id: Option<&str>,
 ) -> Result<(oauth::OAuthTokenResponse, i64), Status> {
@@ -436,6 +583,7 @@ async fn acquire(
                 subject_token: &subject.value,
                 subject_token_type: &subject.token_type,
                 audience: &assertion.identity,
+                resource: None,
                 scopes: &[],
                 requested_token_type: &grant.requested_token_type,
             },
@@ -452,6 +600,7 @@ async fn acquire(
                 subject_token: &intermediate.access_token,
                 subject_token_type: oauth::ACCESS_TOKEN_TYPE,
                 audience: &grant.audience,
+                resource,
                 scopes: &grant.scopes,
                 requested_token_type: &grant.requested_token_type,
             },
@@ -651,6 +800,77 @@ struct AcquisitionTurn<'a> {
 mod tests {
     use super::*;
     use crate::auth::principal::{SandboxIdentitySource, SandboxPrincipal};
+    use crate::grpc::provider::{
+        MAX_ACCESS_TOKENS_PER_SANDBOX, MAX_INTERMEDIATE_TOKEN_CACHE_ENTRIES,
+    };
+
+    #[test]
+    fn origin_refusal_message_carries_reason_and_request_id() {
+        #[derive(Clone)]
+        struct Capture(Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Capture {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let tests = [
+            (
+                "",
+                "upstream",
+                "upstream_origin_missing",
+                tonic::Code::FailedPrecondition,
+                true,
+            ),
+            (
+                "https://dean-pelton.example",
+                "upstream",
+                "upstream_origin_outside_selector",
+                tonic::Code::InvalidArgument,
+                false,
+            ),
+            (
+                "https://dean-pelton.example",
+                "troy-barnes",
+                "resource_setting_invalid",
+                tonic::Code::FailedPrecondition,
+                true,
+            ),
+        ];
+        for (origin, setting, reason, code, want_hint) in tests {
+            let buffer = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let writer = buffer.clone();
+            let subscriber = tracing_subscriber::fmt()
+                .without_time()
+                .with_ansi(false)
+                .with_writer(move || Capture(writer.clone()))
+                .finish();
+            let _guard = tracing::subscriber::set_default(subscriber);
+            let correlation = Correlation {
+                sandbox_id: "troy-barnes",
+                request_id: Some("req-greendale"),
+            };
+            let configured = ConfiguredGrant {
+                provider: Provider::default(),
+                grant: ProviderCredentialTokenGrant {
+                    grant_type: ProviderCredentialTokenGrantType::TokenExchange as i32,
+                    resource: setting.to_string(),
+                    ..Default::default()
+                },
+                key: "*.greendale.edu\t443\t\towner\tprovider:access".to_string(),
+            };
+            let status = final_resource(&configured, origin, correlation).unwrap_err();
+            let output = String::from_utf8(buffer.lock().unwrap().clone()).unwrap();
+            assert_eq!(status.code(), code, "{reason}");
+            assert!(output.contains(&format!("reason={reason}")), "{output}");
+            assert!(output.contains("request_id=req-greendale"), "{output}");
+            assert_eq!(output.contains("hint="), want_hint, "{output}");
+            assert!(!output.contains("dean-pelton"), "{output}");
+        }
+    }
 
     #[test]
     fn admission_is_bounded_per_sandbox_and_releases_cancelled_work() {
@@ -688,6 +908,7 @@ mod tests {
         ] {
             let mut request = Request::new(GetSandboxProviderAccessTokenRequest {
                 credential_key: "untrusted".into(),
+                upstream_origin: String::new(),
             });
             request.extensions_mut().insert(principal);
             let error = handle(&state, request).await.unwrap_err();
@@ -720,7 +941,7 @@ mod tests {
         };
         let owned = "api.example.com\t443\t/v1/**\towner\tprovider:access";
         let fingerprint = |session, key, subject| {
-            cache_key(session, &configured(key), subject, "gateway").unwrap()
+            cache_key(session, &configured(key), subject, None, "gateway").unwrap()
         };
         let base = fingerprint(&session, owned, Some("subject-a"));
         // A renewed session token of the same runtime shares cached tokens.
@@ -743,6 +964,21 @@ mod tests {
             fingerprint(&session, owned, None),
             fingerprint(&session, owned, Some(""))
         );
+        // Each effective resource gets its own token.
+        let with_resource = |resource| {
+            cache_key(
+                &session,
+                &configured(owned),
+                Some("subject-a"),
+                resource,
+                "gateway",
+            )
+            .unwrap()
+        };
+        let annie = with_resource(Some("https://annie.greendale.edu"));
+        assert_ne!(annie, base);
+        assert_ne!(annie, with_resource(Some("https://abed.greendale.edu")));
+        assert_ne!(with_resource(Some("")), base);
     }
 
     #[test]
@@ -869,5 +1105,233 @@ mod tests {
         assert!(acquisitions.lock().is_empty());
         drop(acquisitions.turn("grant").await.unwrap());
         assert!(acquisitions.lock().is_empty());
+    }
+
+    const WILDCARD_KEY: &str = "*.greendale.edu\t443\t\towner\tprovider:access";
+
+    fn exchange_grant(resource: &str) -> ConfiguredGrant {
+        ConfiguredGrant {
+            provider: Provider::default(),
+            grant: ProviderCredentialTokenGrant {
+                grant_type: ProviderCredentialTokenGrantType::TokenExchange as i32,
+                resource: resource.to_string(),
+                ..Default::default()
+            },
+            key: WILDCARD_KEY.to_string(),
+        }
+    }
+
+    /// `final_resource` for a fixed request.
+    fn resource_for(
+        configured: &ConfiguredGrant,
+        upstream_origin: &str,
+    ) -> Result<Option<String>, Status> {
+        final_resource(
+            configured,
+            upstream_origin,
+            Correlation {
+                sandbox_id: "sandbox-troy",
+                request_id: None,
+            },
+        )
+    }
+
+    #[test]
+    fn final_resource_resolves_each_setting() {
+        const ANNIE: &str = "https://annie.greendale.edu";
+        const MCP: &str = "https://mcp.greendale.edu/mcp";
+        let tests = [
+            ("omitted sends nothing", "", ANNIE, None),
+            ("omitted ignores no origin", "", "", None),
+            (
+                "upstream sends the reported origin",
+                "upstream",
+                ANNIE,
+                Some(ANNIE),
+            ),
+            ("an absolute URI is sent as given", MCP, ANNIE, Some(MCP)),
+            ("an absolute URI needs no origin", MCP, "", Some(MCP)),
+        ];
+
+        for (name, setting, upstream_origin, want) in tests {
+            assert_eq!(
+                resource_for(&exchange_grant(setting), upstream_origin)
+                    .unwrap()
+                    .as_deref(),
+                want,
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn final_resource_accepts_only_origins_the_endpoint_covers() {
+        let tests = [
+            (
+                "a host outside the selector",
+                "https://api.air-conditioning-repair.edu",
+            ),
+            ("another port", "https://annie.greendale.edu:8443"),
+            ("a path", "https://annie.greendale.edu/mcp"),
+            ("a non-canonical origin", "https://Annie.greendale.edu"),
+            ("not a URL", "annie.greendale.edu"),
+        ];
+        for (name, upstream_origin) in tests {
+            let status =
+                resource_for(&exchange_grant("upstream"), upstream_origin).expect_err(name);
+            assert_eq!(status.code(), tonic::Code::InvalidArgument, "{name}");
+        }
+    }
+
+    #[test]
+    fn final_resource_ignores_the_origin_unless_the_grant_uses_it() {
+        const MCP: &str = "https://mcp.greendale.edu/mcp";
+        let outside = "https://api.air-conditioning-repair.edu";
+        assert_eq!(resource_for(&exchange_grant(""), outside).unwrap(), None);
+        assert_eq!(
+            resource_for(&exchange_grant(MCP), outside)
+                .unwrap()
+                .as_deref(),
+            Some(MCP)
+        );
+    }
+
+    #[test]
+    fn final_resource_refuses_upstream_without_an_origin() {
+        let status = resource_for(&exchange_grant("upstream"), "").unwrap_err();
+
+        assert_eq!(status.code(), tonic::Code::FailedPrecondition);
+        assert_eq!(
+            TokenGrantFailure::from_status(&status).kind(),
+            TokenGrantFailureKind::Configuration
+        );
+    }
+
+    #[test]
+    fn final_resource_is_only_for_token_exchange_grants() {
+        let mut configured = exchange_grant("upstream");
+        configured.grant.grant_type = ProviderCredentialTokenGrantType::ClientCredentials as i32;
+
+        assert_eq!(
+            resource_for(&configured, "https://annie.greendale.edu").unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn final_resource_rejects_an_invalid_setting() {
+        for setting in ["troy-barnes", "none"] {
+            let status = resource_for(&exchange_grant(setting), "").unwrap_err();
+
+            assert_eq!(status.code(), tonic::Code::FailedPrecondition, "{setting}");
+        }
+    }
+
+    #[test]
+    fn one_sandbox_holds_a_bounded_share_of_access_tokens() {
+        let cache = IntermediateTokenCache::new();
+        let token = oauth::OAuthTokenResponse {
+            access_token: "troy".to_string(),
+            token_type: "Bearer".to_string(),
+            expires_in: 3600,
+        };
+        let later = crate::persistence::current_time_ms() + 3_600_000;
+        cache.set(Some("sandbox-abed"), "abed".to_string(), &token, later);
+        for index in 0..=MAX_ACCESS_TOKENS_PER_SANDBOX + 10 {
+            cache.set(Some("sandbox-troy"), format!("troy-{index}"), &token, later);
+        }
+
+        let tokens = cache.tokens.read().unwrap();
+        let held = tokens
+            .values()
+            .filter(|cached| cached.partition.as_deref() == Some("sandbox-troy"))
+            .count();
+        assert_eq!(held, MAX_ACCESS_TOKENS_PER_SANDBOX);
+        assert!(tokens.contains_key("abed"));
+    }
+
+    #[test]
+    fn replacing_a_key_at_the_sandbox_cap_evicts_nothing() {
+        let cache = IntermediateTokenCache::new();
+        let token = oauth::OAuthTokenResponse {
+            access_token: "annie".to_string(),
+            token_type: "Bearer".to_string(),
+            expires_in: 3600,
+        };
+        let later = crate::persistence::current_time_ms() + 3_600_000;
+        for index in 0..MAX_ACCESS_TOKENS_PER_SANDBOX {
+            let expires_at_ms = later + i64::try_from(index).unwrap();
+            cache.set(
+                Some("sandbox-annie"),
+                format!("annie-{index}"),
+                &token,
+                expires_at_ms,
+            );
+        }
+
+        // annie-0 expires soonest, so a new key would evict it. Refreshing
+        // another existing key must not.
+        cache.set(
+            Some("sandbox-annie"),
+            "annie-5".to_string(),
+            &token,
+            later + 7_200_000,
+        );
+
+        let tokens = cache.tokens.read().unwrap();
+        assert_eq!(tokens.len(), MAX_ACCESS_TOKENS_PER_SANDBOX);
+        for index in 0..MAX_ACCESS_TOKENS_PER_SANDBOX {
+            assert!(
+                tokens.contains_key(&format!("annie-{index}")),
+                "annie-{index}"
+            );
+        }
+        assert_eq!(tokens["annie-5"].expires_at_ms, later + 7_200_000);
+    }
+
+    #[test]
+    fn a_full_cache_evicts_the_soonest_expiring_entry_of_any_sandbox() {
+        let cache = IntermediateTokenCache::new();
+        let token = oauth::OAuthTokenResponse {
+            access_token: "britta".to_string(),
+            token_type: "Bearer".to_string(),
+            expires_in: 3600,
+        };
+        let later = crate::persistence::current_time_ms() + 3_600_000;
+        // Fill the cache without any sandbox reaching its own cap, so only the
+        // global bound applies. Shirley's entry expires soonest.
+        let per_sandbox = MAX_ACCESS_TOKENS_PER_SANDBOX / 2;
+        for index in 0..MAX_INTERMEDIATE_TOKEN_CACHE_ENTRIES {
+            let partition = format!("sandbox-{}", index / per_sandbox);
+            let expires_at_ms = later + 1000 + i64::try_from(index).unwrap();
+            cache.set(
+                Some(&partition),
+                format!("study-group-{index}"),
+                &token,
+                expires_at_ms,
+            );
+        }
+        cache.set(
+            Some("sandbox-shirley"),
+            "shirley".to_string(),
+            &token,
+            later,
+        );
+        assert_eq!(
+            cache.tokens.read().unwrap().len(),
+            MAX_INTERMEDIATE_TOKEN_CACHE_ENTRIES
+        );
+
+        cache.set(
+            Some("sandbox-britta"),
+            "britta".to_string(),
+            &token,
+            later + 7_200_000,
+        );
+
+        let tokens = cache.tokens.read().unwrap();
+        assert_eq!(tokens.len(), MAX_INTERMEDIATE_TOKEN_CACHE_ENTRIES);
+        assert!(!tokens.contains_key("shirley"));
+        assert!(tokens.contains_key("britta"));
     }
 }

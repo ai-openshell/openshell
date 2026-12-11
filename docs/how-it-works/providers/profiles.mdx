@@ -457,6 +457,8 @@ credentials:
       grant_type: token_exchange
       token_endpoint: https://login.example.com/realms/custom/protocol/openid-connect/token
       audience: api://custom-api
+      # Optional RFC 8707 resource indicator: upstream or an absolute URI.
+      resource: upstream
       jwt_svid_audience: https://login.example.com/realms/custom
       client_assertion_type: urn:ietf:params:oauth:client-assertion-type:jwt-spiffe
       scopes: [api.read, api.write]
@@ -472,6 +474,9 @@ credentials:
           path: /v1/projects/**
           audience: api://custom-projects
           scopes: [projects.read]
+        - host: api.example.com
+          path: /v1/mcp/**
+          resource: https://api.example.com/v1/mcp
 
 discovery:
   credentials: [api_token]
@@ -859,16 +864,33 @@ Token grant fields:
 | `client_assertion_type` | No | OAuth2 `client_assertion_type` form value. Defaults to RFC 7523 `urn:ietf:params:oauth:client-assertion-type:jwt-bearer`. Set `urn:ietf:params:oauth:client-assertion-type:jwt-spiffe` when the token issuer expects the SPIFFE assertion type. |
 | `scopes` | No | OAuth2 scopes sent as a space-separated `scope` parameter. |
 | `cache_ttl` | No | Protobuf-duration cache override, such as `300s`. Omission uses the token response expiry; `0s` disables caching. Shared supervisor grants require a positive override to be at least `1s` and cap it at the issuer and identity expiries. The legacy `cache_ttl_seconds` input remains accepted. |
+| `resource` | No | `token_exchange` only. [RFC 8707](https://www.rfc-editor.org/rfc/rfc8707.html) `resource` parameter sent on the final exchange: `upstream` or an absolute ASCII URI without a query, fragment, or userinfo. Omission sends none. See [Resource Indicators](#resource-indicators). |
 | `requested_token_type` | No | RFC 8693 `requested_token_type` sent during token exchange. Defaults to `urn:ietf:params:oauth:token-type:access_token`. |
 | `subject_token` | Required for `token_exchange` | Subject-token source used for the gateway-brokered intermediate exchange. Phase one supports `source: provider_credential`, where `credential` names another credential declared in the same profile. That referenced credential is broker-only and cannot declare workload injection metadata such as env vars, static placement, refresh, or token grant metadata. |
 | `subject_token.subject_token_type` | No | RFC 8693 `subject_token_type` for the stored subject token. Defaults to `urn:ietf:params:oauth:token-type:access_token`. |
-| `audience_overrides` | No | Endpoint-specific final-exchange `audience` and `scopes` overrides selected by host, port, and path. These overrides do not affect the gateway intermediate exchange. |
+| `audience_overrides` | No | Endpoint-specific final-exchange `audience`, `scopes`, and `resource` overrides selected by host, port, and path. Each entry must set at least one of `audience`, `scopes`, or `resource`; it inherits the others from the grant. These overrides do not affect the gateway intermediate exchange. |
 
 Dedicated supervisors use a local SPIFFE Workload API socket for the exchanges above. Shared supervisors use the gateway's [SPIFFE Broker API integration](/how-it-works/gateways/configuration#sandbox-identity-through-the-spiffe-broker-api): the gateway obtains the stable sandbox JWT-SVID and performs both exchanges, then returns only the final access token. The intermediate audience is the stable sandbox SPIFFE ID. Only the gateway mounts the Workload API socket, including for its own JWT-SVID in `token_exchange`.
 
 Token grants apply to HTTP traffic that the proxy can inspect. Token-grant profiles reject endpoints with `protocol: sql` or `tls: skip`, including when `allow_uninspected_credentials` is enabled, because those modes cannot inject the required HTTP credential. The token service must return a token value that is safe for HTTP header placement; malformed values are rejected before caching or header injection.
 
 The gateway authorizes the sandbox session and provider attachment on every request. In the dedicated path it also verifies the supervisor JWT-SVID issuer, audience, signature, and SPIFFE trust domain. In the shared path it resolves the configured credential itself and rechecks authorization before returning even a cached token.
+
+### Resource Indicators
+
+Authorization servers that implement RFC 8707, including servers that follow the MCP authorization specification, choose or restrict the target API by the `resource` parameter. Set `resource` on a `token_exchange` grant to send it on the final exchange for the upstream request:
+
+| `resource` | Sent to the token endpoint |
+|---|---|
+| Omitted | Nothing. |
+| `upstream` | The origin of the upstream the sandbox called, such as `https://api.example.com`. The port appears only when it is not the scheme default. |
+| Absolute URI | That URI. |
+
+With `upstream`, a wildcard endpoint host such as `*.example.com` sends the host the sandbox called and requests one token per host. For shared supervisors, each sandbox caches at most 64 access tokens on the gateway across all its grants, so many hosts can evict each other's tokens. Set `resource` on an `audience_overrides` entry to use a different value for one host or path. An entry without `resource` inherits the grant's, so to send `resource` for only some hosts, set it on those entries instead of on the grant. OpenShell sends the parameter only on the final exchange; the gateway's intermediate exchange never carries `resource`. Profile validation rejects a value that is not `upstream` or an absolute ASCII URI, or that contains a query, fragment, or userinfo, and rejects `resource` on `client_credentials` grants.
+
+Shared supervisors report the origin they call with each token request. The gateway accepts it only within the credential's endpoint host and port.
+
+Upgrade the gateway before supervisors, as for other grant changes. An older gateway or CLI drops `resource`, so the grant sends none: apply profiles that set it with a CLI at least as new as the gateway, re-apply profiles applied to an older gateway after you upgrade it, and check the result with `openshell profile export`. Until a supervisor is upgraded, a dedicated supervisor sends no `resource`, and a shared supervisor's `upstream` grants fail with `configuration_error`. A profile loaded from a profile source is not checked for `resource` on load, so an invalid value fails that credential's grants with `configuration_error`; check source files with `openshell profile lint`.
 
 ### Token Grant Failures
 
@@ -885,7 +907,7 @@ Each failure has a code, a stage identifying the failed step, and a recovery act
 | `unavailable` | A service or connection was unavailable. | `retry` |
 | `unclassified` | No more specific cause is established. | `investigate` |
 
-Without a recognized error extension, HTTP 429, 5xx, and connection failures, including TLS verification failures, are `unavailable`; timeouts are `timeout`. Other failures are `unclassified`, including response bodies over 64 KiB and successful responses without a valid `access_token`. A generic 401 never implies reauthorization.
+Without a recognized error extension, HTTP 429, 5xx, and connection failures, including TLS verification failures, are `unavailable`; timeouts are `timeout`. A standard OAuth `invalid_target` error with HTTP 400 over verified HTTPS is a `configuration_error`: the token service rejected the requested target (`audience` or `resource`). Other failures are `unclassified`, including response bodies over 64 KiB and successful responses without a valid `access_token`. A generic 401 never implies reauthorization.
 
 A token service can report a specific cause using the `openshell.token-grant.v1` extension. For example, return HTTP 409 with:
 

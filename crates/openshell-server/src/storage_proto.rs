@@ -255,14 +255,21 @@ mod tests {
     // control protocols without changing durable schemas or discovery fields.
     // The unused legacy lease message and envelope field are deprecated.
     // Peer discovery notifications now carry an explicit workspace selector.
+    // Token-grant resource indicators add `resource` to the grant and its
+    // endpoint overrides, and the upstream origin to the shared supervisor's
+    // access token request.
     const PUBLIC_RPC_SCHEMA_SHA256: &str =
-        "2f980a92c00081b0166a8f157d859256f0d98777cc17d14cba93f40006c0d065";
+        "4a3e0e061f2b458cad1d6d0dc2d5a4c150cc865a0a5e8caeba9d565ce822db03";
     // The storage.v2 refresh root adds retired handles and the first mint's
     // provider revision. All fields from the prior root retain their wire tags.
+    // Stored provider profiles reach the token-grant `resource` fields; legacy
+    // payloads decode them empty, which sends no resource.
     const DURABLE_SCHEMA_SHA256: &str =
-        "ca31950286327bc385fae933bbb9e34d3c9191214f9b549c558bba40957fcc65";
+        "92fdee3d11efc1c5e7b982b611121889c6377f8bbb203ab7b693d06f91501148";
     const PUBLIC_DURABLE_OVERLAP_SHA256: &str =
         "d0eead2cd403f6f52ecd9b7df73ca7db15e84dd847e11bc9d50469970204e589";
+    // Encoded with the schema that omitted the token-grant resource fields.
+    const LEGACY_TOKEN_EXCHANGE_PROFILE: &str = "127f0a156c65676163792d746f6b656e2d65786368616e67652a660a0c6163636573735f746f6b656e52560a1f68747470733a2f2f6964702e677265656e64616c652e6564752f746f6b656e120d677265656e64616c652d6170692a220a116d63702e677265656e64616c652e656475220d677265656e64616c652d6d63704002";
     // Encoded with the schema that omitted stable_placeholder. Keep these
     // bytes fixed so the current encoder cannot hide a compatibility change.
     const LEGACY_STATIC_PROFILE: &str = "0a240a116c65676163792d70726f66696c652d6964120d6c65676163792d737461746963280712510a0d6c65676163792d73746174696312184c6567616379207374617469632063726564656e7469616c2a260a076170695f6b65791a1153594e5448455449435f4150495f4b455920012a06626561726572";
@@ -898,6 +905,25 @@ mod tests {
 
     fn legacy_bytes(encoded: &str) -> Vec<u8> {
         hex::decode(encoded).expect("checked-in legacy fixture must be valid hex")
+    }
+
+    #[test]
+    fn legacy_token_grant_profile_decodes_without_resource_indicators() {
+        use openshell_core::proto::ProviderCredentialTokenGrantType;
+        let bytes = legacy_bytes(LEGACY_TOKEN_EXCHANGE_PROFILE);
+        let stored = StoredProviderProfile::decode(bytes.as_slice())
+            .expect("legacy token exchange profile must decode");
+        assert_eq!(stored.encode_to_vec(), bytes);
+        let profile = stored.profile.expect("profile");
+        let grant = profile.credentials[0].token_grant.as_ref().expect("grant");
+        assert_eq!(
+            grant.grant_type,
+            ProviderCredentialTokenGrantType::TokenExchange as i32
+        );
+        assert_eq!(grant.audience, "greendale-api");
+        assert_eq!(grant.resource, "");
+        assert_eq!(grant.audience_overrides[0].audience, "greendale-mcp");
+        assert_eq!(grant.audience_overrides[0].resource, "");
     }
 
     #[test]

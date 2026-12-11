@@ -204,6 +204,8 @@ pub struct TokenGrantProfile {
     pub subject_token: Option<TokenGrantSubjectTokenProfile>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub requested_token_type: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub resource: String,
 }
 
 impl PartialEq for TokenGrantProfile {
@@ -218,6 +220,7 @@ impl PartialEq for TokenGrantProfile {
             && self.audience_overrides == other.audience_overrides
             && self.subject_token == other.subject_token
             && self.requested_token_type == other.requested_token_type
+            && self.resource == other.resource
     }
 }
 
@@ -239,9 +242,12 @@ pub struct TokenGrantAudienceOverrideProfile {
     pub port: u32,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub path: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub audience: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub scopes: Vec<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub resource: String,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -1565,6 +1571,7 @@ fn token_grant_from_proto(
             .as_ref()
             .map(token_grant_subject_token_from_proto),
         requested_token_type: token_grant.requested_token_type.clone(),
+        resource: token_grant.resource.clone(),
     }
 }
 
@@ -1592,6 +1599,7 @@ fn token_grant_to_proto(
             .as_ref()
             .map(token_grant_subject_token_to_proto),
         requested_token_type: token_grant.requested_token_type.clone(),
+        resource: token_grant.resource.clone(),
     }
 }
 
@@ -1624,6 +1632,7 @@ fn token_grant_audience_override_from_proto(
         path: override_config.path.clone(),
         audience: override_config.audience.clone(),
         scopes: override_config.scopes.clone(),
+        resource: override_config.resource.clone(),
     }
 }
 
@@ -1636,6 +1645,7 @@ fn token_grant_audience_override_to_proto(
         path: override_config.path.clone(),
         audience: override_config.audience.clone(),
         scopes: override_config.scopes.clone(),
+        resource: override_config.resource.clone(),
     }
 }
 
@@ -2155,6 +2165,11 @@ pub fn validate_profile_set(
     let mut diagnostics = validate_catalog_profiles(profiles);
     for (source, profile) in profiles {
         for credential in &profile.credentials {
+            diagnostics.extend(validate_token_grant_settings(
+                source,
+                &profile.id,
+                credential,
+            ));
             let refresh = credential
                 .refresh
                 .as_ref()
@@ -3485,6 +3500,63 @@ fn credential_has_workload_injection_metadata(credential: &CredentialProfile) ->
         || !credential.path_template.trim().is_empty()
         || credential.refresh.is_some()
         || credential.token_grant.is_some()
+}
+
+/// Reject `resource` settings that cannot be sent as an RFC 8707 indicator and
+/// audience overrides that set nothing.
+fn validate_token_grant_settings(
+    source: &str,
+    profile_id: &str,
+    credential: &CredentialProfile,
+) -> Vec<ProfileValidationDiagnostic> {
+    let Some(token_grant) = credential.token_grant.as_ref() else {
+        return Vec::new();
+    };
+    let token_exchange = effective_token_grant_type(token_grant.grant_type)
+        == ProviderCredentialTokenGrantType::TokenExchange;
+    let settings = std::iter::once((
+        "credentials.token_grant.resource".to_string(),
+        token_grant.resource.as_str(),
+    ))
+    .chain(token_grant.audience_overrides.iter().enumerate().map(
+        |(index, override_config)| {
+            (
+                format!("credentials.token_grant.audience_overrides[{index}].resource"),
+                override_config.resource.as_str(),
+            )
+        },
+    ));
+
+    let mut diagnostics = Vec::new();
+    for (index, override_config) in token_grant.audience_overrides.iter().enumerate() {
+        if override_config.audience.trim().is_empty()
+            && override_config.scopes.is_empty()
+            && override_config.resource.trim().is_empty()
+        {
+            diagnostics.push(ProfileValidationDiagnostic::error(
+                source,
+                profile_id,
+                format!("credentials.token_grant.audience_overrides[{index}]"),
+                "token_grant audience override must set audience, scopes, or resource",
+            ));
+        }
+    }
+    for (field, value) in settings {
+        if let Some(error) = token_grant_resource_error(token_exchange, value) {
+            diagnostics.push(ProfileValidationDiagnostic::error(
+                source, profile_id, field, error,
+            ));
+        }
+    }
+    diagnostics
+}
+
+fn token_grant_resource_error(token_exchange: bool, value: &str) -> Option<&'static str> {
+    match value {
+        "" => None,
+        _ if !token_exchange => Some("resource is only valid for token_exchange grants"),
+        _ => openshell_core::resource_indicator::validate_setting(value).err(),
+    }
 }
 
 fn validate_token_grant_audience_overrides(
@@ -5571,6 +5643,280 @@ credentials:
         );
     }
 
+    fn resource_profile_yaml(grant_type: &str, resource: &str, override_resource: &str) -> String {
+        format!(
+            r"
+id: greendale-resource
+display_name: Greendale Resource
+credentials:
+  - name: HUMAN_BEING_TOKEN
+    required: true
+  - name: access_token
+    auth_style: bearer
+    header_name: Authorization
+    token_grant:
+      grant_type: {grant_type}
+      token_endpoint: https://idp.greendale.edu/realms/greendale/protocol/openid-connect/token
+      audience: greendale-api
+      resource: '{resource}'
+      subject_token:
+        source: provider_credential
+        credential: HUMAN_BEING_TOKEN
+      audience_overrides:
+        - host: mcp.greendale.edu
+          path: /mcp/**
+          resource: '{override_resource}'
+endpoints:
+  - host: '*.greendale.edu'
+    port: 443
+    protocol: rest
+    access: full
+"
+        )
+    }
+
+    #[test]
+    fn token_exchange_resource_round_trips_through_proto_and_yaml() {
+        let profile = parse_profile_yaml(
+            r"
+id: greendale-resource
+display_name: Greendale Resource
+credentials:
+  - name: HUMAN_BEING_TOKEN
+    required: true
+  - name: access_token
+    auth_style: bearer
+    header_name: Authorization
+    token_grant:
+      grant_type: token_exchange
+      token_endpoint: https://idp.greendale.edu/realms/greendale/protocol/openid-connect/token
+      audience: greendale-api
+      resource: upstream
+      subject_token:
+        source: provider_credential
+        credential: HUMAN_BEING_TOKEN
+      audience_overrides:
+        - host: mcp.greendale.edu
+          path: /mcp/**
+          resource: https://mcp.greendale.edu/mcp
+        - host: legacy.greendale.edu
+          audience: greendale-legacy
+endpoints:
+  - host: '*.greendale.edu'
+    port: 443
+    protocol: rest
+    access: full
+",
+        )
+        .expect("profile should parse");
+        let diagnostics =
+            validate_profile_set(&[("greendale-resource.yaml".to_string(), profile.clone())]);
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+
+        let token_grant = profile.credentials[1].token_grant.as_ref().unwrap();
+        assert_eq!(token_grant.resource, "upstream");
+        assert_eq!(
+            token_grant.audience_overrides[0].resource,
+            "https://mcp.greendale.edu/mcp"
+        );
+        // An override without `resource` inherits the grant's.
+        assert!(token_grant.audience_overrides[1].resource.is_empty());
+        assert!(token_grant.audience_overrides[0].audience.is_empty());
+
+        let proto = profile.to_proto();
+        let proto_grant = proto.credentials[1].token_grant.as_ref().unwrap();
+        assert_eq!(proto_grant.resource, "upstream");
+        assert_eq!(
+            proto_grant.audience_overrides[0].resource,
+            "https://mcp.greendale.edu/mcp"
+        );
+
+        let from_proto = ProviderTypeProfile::from_proto(&proto);
+        assert_eq!(
+            from_proto.credentials[1].token_grant,
+            profile.credentials[1].token_grant
+        );
+        let exported = profile_to_yaml(&from_proto).expect("yaml");
+        let reparsed = parse_profile_yaml(&exported).expect("re-parse");
+        assert_eq!(
+            reparsed.credentials[1].token_grant,
+            profile.credentials[1].token_grant
+        );
+    }
+
+    #[test]
+    fn omitted_resource_stays_omitted_through_export() {
+        let profile =
+            parse_profile_yaml(&resource_profile_yaml("token_exchange", "", "")).expect("parse");
+        let exported =
+            profile_to_yaml(&ProviderTypeProfile::from_proto(&profile.to_proto())).expect("yaml");
+        assert!(!exported.contains("resource:"), "{exported}");
+    }
+
+    #[test]
+    fn validate_profile_set_accepts_resource_settings() {
+        for (resource, override_resource) in [
+            ("", "upstream"),
+            ("upstream", "https://mcp.greendale.edu/mcp"),
+            ("https://api.greendale.edu", "upstream"),
+        ] {
+            let profile = parse_profile_yaml(&resource_profile_yaml(
+                "token_exchange",
+                resource,
+                override_resource,
+            ))
+            .expect("profile should parse");
+            let diagnostics = validate_profile_set(&[("resource.yaml".to_string(), profile)]);
+            assert!(
+                diagnostics.is_empty(),
+                "{resource} {override_resource}: {diagnostics:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_profile_set_checks_audience_overrides_set_something() {
+        let tests = [
+            ("empty", "", "", "", true),
+            ("audience", "api://greendale", "", "", false),
+            ("scopes", "", "[greendale.read]", "", false),
+            ("resource", "", "", "https://mcp.greendale.edu", false),
+        ];
+        for (name, audience, scopes, resource, want_error) in tests {
+            let profile = parse_profile_yaml(&format!(
+                r"
+id: greendale-override
+display_name: Greendale Override
+credentials:
+  - name: HUMAN_BEING_TOKEN
+    required: true
+  - name: access_token
+    auth_style: bearer
+    header_name: Authorization
+    token_grant:
+      grant_type: token_exchange
+      token_endpoint: https://idp.greendale.edu/token
+      audience: greendale-api
+      subject_token:
+        source: provider_credential
+        credential: HUMAN_BEING_TOKEN
+      audience_overrides:
+        - host: mcp.greendale.edu
+          audience: '{audience}'
+          scopes: {}
+          resource: '{resource}'
+endpoints:
+  - host: '*.greendale.edu'
+    port: 443
+    protocol: rest
+    access: full
+",
+                if scopes.is_empty() { "[]" } else { scopes },
+            ))
+            .expect("profile should parse");
+            let diagnostics = validate_profile_set(&[("override.yaml".to_string(), profile)]);
+            let found = diagnostics.iter().any(|diagnostic| {
+                diagnostic.field == "credentials.token_grant.audience_overrides[0]"
+                    && diagnostic
+                        .message
+                        .contains("must set audience, scopes, or resource")
+            });
+            assert_eq!(found, want_error, "{name}: {diagnostics:?}");
+        }
+    }
+
+    #[test]
+    fn validate_profile_set_rejects_invalid_resources_with_field_errors() {
+        let tests = [
+            ("none", "absolute URI"),
+            ("api.greendale.edu", "absolute URI"),
+            ("/mcp", "absolute URI"),
+            ("https://api.greendale.edu/#frag", "fragment"),
+            ("https://api.greendale.edu/?tenant=greendale", "query"),
+            ("https://api.greendale.edu/ mcp", "whitespace"),
+            ("https://troy@api.greendale.edu", "userinfo"),
+        ];
+        for (invalid, want) in tests {
+            let in_grant = parse_profile_yaml(&resource_profile_yaml(
+                "token_exchange",
+                invalid,
+                "upstream",
+            ))
+            .expect("profile should parse");
+            let in_override =
+                parse_profile_yaml(&resource_profile_yaml("token_exchange", "", invalid))
+                    .expect("profile should parse");
+            for (profile, field) in [
+                (in_grant, "credentials.token_grant.resource"),
+                (
+                    in_override,
+                    "credentials.token_grant.audience_overrides[0].resource",
+                ),
+            ] {
+                let diagnostics = validate_profile_set(&[("resource.yaml".to_string(), profile)]);
+                let diagnostic = diagnostics
+                    .iter()
+                    .find(|diagnostic| diagnostic.field == field)
+                    .unwrap_or_else(|| panic!("{invalid}: no {field} diagnostic: {diagnostics:?}"));
+                assert!(diagnostic.message.contains(want), "{diagnostic:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn catalog_validation_loads_a_previously_ignored_resource_that_set_validation_rejects() {
+        let mut profile = parse_profile_yaml(&resource_profile_yaml(
+            "client_credentials",
+            "troy-barnes",
+            "none",
+        ))
+        .expect("profile should parse");
+        profile.credentials[1]
+            .token_grant
+            .as_mut()
+            .unwrap()
+            .subject_token = None;
+        let profiles = [("resource.yaml".to_string(), profile)];
+
+        assert!(crate::validate_catalog_profiles(&profiles).is_empty());
+        let diagnostics = validate_profile_set(&profiles);
+        assert!(
+            diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.field == "credentials.token_grant.resource"),
+            "{diagnostics:?}"
+        );
+    }
+
+    #[test]
+    fn validate_profile_set_rejects_resource_on_client_credentials_grants() {
+        let mut profile = parse_profile_yaml(&resource_profile_yaml(
+            "client_credentials",
+            "upstream",
+            "https://mcp.greendale.edu/mcp",
+        ))
+        .expect("profile should parse");
+        profile.credentials[1]
+            .token_grant
+            .as_mut()
+            .unwrap()
+            .subject_token = None;
+        let diagnostics = validate_profile_set(&[("resource.yaml".to_string(), profile)]);
+        for field in [
+            "credentials.token_grant.resource",
+            "credentials.token_grant.audience_overrides[0].resource",
+        ] {
+            let diagnostic = diagnostics
+                .iter()
+                .find(|diagnostic| diagnostic.field == field)
+                .unwrap_or_else(|| panic!("no {field} diagnostic: {diagnostics:?}"));
+            assert_eq!(
+                diagnostic.message,
+                "resource is only valid for token_exchange grants"
+            );
+        }
+    }
+
     #[test]
     fn validate_profile_set_rejects_token_exchange_without_subject_token() {
         let profile = parse_profile_yaml(
@@ -5839,8 +6185,9 @@ endpoints:
                         String::new()
                     },
                     port: 0,
-                    audience: String::new(),
+                    audience: "api://greendale".into(),
                     scopes: Vec::new(),
+                    resource: String::new(),
                 });
             let diagnostics = validate_profile_set(&[("profile.yaml".into(), profile)]);
             assert!(
