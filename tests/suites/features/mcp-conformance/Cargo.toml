@@ -16,11 +16,11 @@ path = "tests/mcp_conformance.rs"
 harness = false
 
 [dependencies]
-container-engine-support = { path = "../../../support/container-engine" }
 host-server-support = { path = "../../../support/host-server" }
 http-body-util = "0.1"
 hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 openshell-testkit = { path = "../../../testkit/testkit" }
 serde_json = "1"
-tokio = { version = "1", features = ["macros", "net", "rt", "sync", "time"] }
+tempfile = "3"
+tokio = { version = "1", features = ["macros", "net", "process", "rt", "sync", "time"] }

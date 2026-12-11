@@ -100,6 +100,8 @@ rec {
       pkgs.coreutils
       pkgs.docker-client
       pkgs.git
+      pkgs.gnutar
+      pkgs.gzip
     ];
     text = ''
       root=$(git rev-parse --show-toplevel)
@@ -124,6 +126,19 @@ rec {
       docker save \
         --output artifacts/images/openshell-e2e-mcp-conformance-dev.tar \
         openshell/e2e-mcp-conformance:dev
+
+      # The mcp-conformance suite runs the upstream runner on the test host:
+      # pack the image's Node and the built runner for it.
+      runner=$(mktemp -d)
+      container=$(docker create openshell/e2e-mcp-conformance:dev)
+      mkdir -p "$runner/bin"
+      docker cp "$container:/usr/local/bin/node" "$runner/bin/node"
+      docker cp "$container:/opt/mcp-conformance" "$runner/conformance"
+      docker cp "$container:/opt/openshell" "$runner/openshell"
+      docker rm "$container"
+      mkdir -p artifacts/test-fixtures
+      tar -C "$runner" -czf artifacts/test-fixtures/mcp-conformance-runner.tar.gz .
+      rm -rf "$runner"
     '';
   };
 

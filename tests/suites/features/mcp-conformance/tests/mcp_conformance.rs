@@ -4,25 +4,25 @@
 //! reference client in a sandbox, so its MCP traffic crosses the sandbox's
 //! MCP proxy.
 //!
-//! Each test runs one scenario. The upstream runner runs in a container from
-//! the conformance image on the host network, starts its MCP test server on
-//! a random port, and runs `runner-shim.mjs` as its client command. The shim
-//! posts the server URL to a bridge this test serves on loopback. The bridge
-//! sets the sandbox's policy to allow that server, runs the reference client
-//! in the sandbox against it at `host.openshell.internal`, and returns the
-//! client's output, which the runner then checks. The runner never gets
-//! gateway credentials.
+//! Each test runs one scenario. The upstream runner runs on the test host,
+//! starts its MCP test server on a random port, and runs `runner-shim.mjs` as
+//! its client command. The shim posts the server URL to a bridge this test
+//! serves on loopback. The bridge sets the sandbox's policy to allow that
+//! server, runs the reference client in the sandbox against it at
+//! `host.openshell.internal`, and returns the client's output, which the
+//! runner then checks. The runner gets a clean environment, without gateway
+//! configuration or credentials.
 //!
 //! The environment publishes the conformance image, built from `image/`, as
-//! [`IMAGE_ENV`], and the gateway's container engine as
-//! `OPENSHELL_TEST_CONTAINER_ENGINE` (see `container-engine-support`).
+//! [`IMAGE_ENV`], and the runner unpacked from it as [`RUNNER_ENV`].
 
 use std::collections::HashMap;
 use std::convert::Infallible;
 use std::net::Ipv4Addr;
+use std::path::PathBuf;
+use std::process::Stdio;
 use std::time::Duration;
 
-use container_engine_support::Engine;
 use host_server_support::TEST_HOST;
 use http_body_util::{BodyExt as _, Full, Limited};
 use hyper::body::{Bytes, Incoming};
@@ -34,11 +34,15 @@ use serde_json::{Value, json};
 use testkit::sdk::ExecOptions;
 use testkit::{Context, Error, Result, ResultExt as _, policy};
 use tokio::net::TcpListener;
+use tokio::process::Command;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 
-/// The conformance image built from `image/Dockerfile`.
+/// The conformance image built from `image/Dockerfile`, for the sandbox.
 const IMAGE_ENV: &str = "OPENSHELL_TEST_MCP_CONFORMANCE_IMAGE";
+/// A directory on the test host with the image's Node (`bin/node`), the
+/// built runner (`conformance`) and the suite's files (`openshell`).
+const RUNNER_ENV: &str = "OPENSHELL_TEST_MCP_CONFORMANCE_RUNNER";
 /// The MCP revision the scenarios run under.
 const SPEC_VERSION: &str = "2025-11-25";
 /// How long the runner waits for one client run.
@@ -83,7 +87,10 @@ async fn run_scenario(cx: &Context, scenario: &str) -> Result {
         IMAGE_ENV,
         "the MCP conformance image built from tests/suites/features/mcp-conformance/image",
     )?;
-    let engine = Engine::from_env()?;
+    let runner = PathBuf::from(testkit::required_env(
+        RUNNER_ENV,
+        "the directory with the upstream MCP conformance runner and its Node",
+    )?);
 
     // The server's port is known only once the runner starts it, so the
     // sandbox starts without network access and the bridge sets its policy.
@@ -98,68 +105,53 @@ async fn run_scenario(cx: &Context, scenario: &str) -> Result {
     let (jobs_tx, mut jobs) = mpsc::channel(1);
     let bridge = Bridge::start(jobs_tx).await?;
 
-    let runner = cx.name("runner");
-    engine
-        .output([
-            "run",
-            "--detach",
-            "--rm",
-            "--network",
-            "host",
-            "--name",
-            &runner,
-            &image,
-            "sleep",
-            "infinity",
-        ])
-        .await
-        .context("start the conformance runner container")?;
-    let cleanup_engine = engine.clone();
-    let cleanup_runner = runner.clone();
-    cx.on_cleanup(format!("remove container {runner}"), async move || {
-        cleanup_engine
-            .output(["rm", "--force", &cleanup_runner])
-            .await
-            .map(drop)
-    });
-
-    let bridge_url = format!(
-        "MCP_CONFORMANCE_BRIDGE_URL=http://127.0.0.1:{}/run",
-        bridge.port
+    // The runner gets a clean environment and its own home, so it sees no
+    // gateway configuration or credentials.
+    let home = tempfile::tempdir().context("create the runner's home")?;
+    let node = runner.join("bin/node");
+    let shim = format!(
+        "{} {}",
+        node.display(),
+        runner.join("openshell/runner-shim.mjs").display()
     );
-    let timeout_ms = CLIENT_TIMEOUT.as_millis().to_string();
-    let args: Vec<String> = [
-        "exec",
-        "--env",
-        &bridge_url,
-        "--workdir",
-        CONFORMANCE_DIR,
-        &runner,
-        "node",
-        "dist/index.js",
-        "client",
-        "--command",
-        "node /opt/openshell/runner-shim.mjs",
-        "--scenario",
-        scenario,
-        "--spec-version",
-        SPEC_VERSION,
-        "--expected-failures",
-        "/opt/openshell/expected-failures.yml",
-        "--timeout",
-        &timeout_ms,
-    ]
-    .map(String::from)
-    .to_vec();
-    let mut conformance = tokio::spawn(async move { engine.output(args).await });
+    let child = Command::new(&node)
+        .arg(runner.join("conformance/dist/index.js"))
+        .args(["client", "--command", &shim, "--scenario", scenario])
+        .args(["--spec-version", SPEC_VERSION, "--expected-failures"])
+        .arg(runner.join("openshell/expected-failures.yml"))
+        .args(["--timeout", &CLIENT_TIMEOUT.as_millis().to_string()])
+        .current_dir(home.path())
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", home.path())
+        .env(
+            "MCP_CONFORMANCE_BRIDGE_URL",
+            format!("http://127.0.0.1:{}/run", bridge.port),
+        )
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .context(format!("start the conformance runner {}", node.display()))?;
+    // A task reads the runner's output while the loop below serves its
+    // client runs.
+    let mut conformance = tokio::spawn(child.wait_with_output());
 
     loop {
         tokio::select! {
             finished = &mut conformance => {
                 let output = finished
                     .map_err(|error| Error::msg(format!("the runner task failed: {error}")))?
-                    .context(format!("MCP conformance scenario {scenario}"))?;
-                println!("{output}");
+                    .context("wait for the conformance runner")?;
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                testkit::ensure!(
+                    output.status.success(),
+                    "MCP conformance scenario {scenario} failed ({}):\n{stdout}{}",
+                    output.status,
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                println!("{stdout}");
                 return Ok(());
             }
             Some(job) = jobs.recv() => {

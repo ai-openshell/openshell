@@ -2,8 +2,9 @@
 
 # The MCP conformance image: the upstream modelcontextprotocol/conformance
 # runner and its TypeScript reference clients. The mcp-conformance suite runs
-# the runner in a container from it, and the client in a sandbox from it.
-# tests/tmachine/artifacts.nix builds it with this directory as the context.
+# the client in a sandbox from it, and the runner on the test host from files
+# tests/tmachine/artifacts.nix copies out of it. artifacts.nix builds it with
+# this directory as the context.
 
 FROM public.ecr.aws/docker/library/node:22-bookworm-slim
 
