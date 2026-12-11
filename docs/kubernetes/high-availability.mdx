@@ -195,7 +195,8 @@ A sandbox on a shared supervisor keeps its session on the gateway replica that
 serves its supervisor, and reconnects there when the supervisor moves to
 another replica.
 
-Shared supervisors spread across gateway replicas, weighted by their assigned
+Idle session rebalancing is enabled by default. Shared supervisors spread
+across gateway replicas, weighted by their assigned
 sandbox counts. After membership stabilizes, each gateway gradually transfers
 idle hosts to improve the distribution. A host is eligible when its sandbox
 sessions have no pending or active relays or unacknowledged configuration.
