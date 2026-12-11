@@ -376,6 +376,7 @@ mod linux {
             BoundaryListenerConfig::Unix { .. }
             | BoundaryListenerConfig::Vsock { .. }
             | BoundaryListenerConfig::RuntimeInitiatedUnix { .. }
+            | BoundaryListenerConfig::RuntimeInitiatedRoutedUnix { .. }
             | BoundaryListenerConfig::RuntimeInitiatedVsock { .. } => None,
         };
         let network_broker = NetworkBroker::start(listener, protected_control_port)
@@ -497,9 +498,14 @@ mod linux {
         match &config.listener {
             BoundaryListenerConfig::Unix { socket_path, tls }
             | BoundaryListenerConfig::RuntimeInitiatedUnix { socket_path, tls }
-                if !socket_path.is_absolute() || !tls_paths_are_absolute(tls) =>
-            {
+            | BoundaryListenerConfig::RuntimeInitiatedRoutedUnix {
+                socket_path, tls, ..
+            } if !socket_path.is_absolute() || !tls_paths_are_absolute(tls) => {
                 return Err("boundary Unix socket path must be absolute".to_string());
+            }
+            BoundaryListenerConfig::RuntimeInitiatedRoutedUnix { route, .. } => {
+                openshell_sandbox_backend::runtime_routed::validate_route_handle(route)
+                    .map_err(|error| error.to_string())?;
             }
             BoundaryListenerConfig::TlsTcp { address, tls }
                 if address.port() == 0 || !tls_paths_are_absolute(tls) =>
@@ -768,6 +774,7 @@ mod linux {
         let dial_tls = match config {
             BoundaryListenerConfig::RuntimeInitiatedTlsTcp { tls, .. }
             | BoundaryListenerConfig::RuntimeInitiatedUnix { tls, .. }
+            | BoundaryListenerConfig::RuntimeInitiatedRoutedUnix { tls, .. }
             | BoundaryListenerConfig::RuntimeInitiatedVsock { tls, .. } => Some(tls),
             _ => None,
         };
@@ -1007,11 +1014,20 @@ mod linux {
                 Ok(PlainControlStream::Tcp(stream.into_std()?))
             }
             BoundaryListenerConfig::RuntimeInitiatedUnix { socket_path, .. } => {
-                Ok(PlainControlStream::Unix(
-                    tokio::net::UnixStream::connect(socket_path)
-                        .await?
-                        .into_std()?,
-                ))
+                let stream = tokio::net::UnixStream::connect(socket_path).await?;
+                Ok(PlainControlStream::Unix(stream.into_std()?))
+            }
+            BoundaryListenerConfig::RuntimeInitiatedRoutedUnix {
+                socket_path, route, ..
+            } => {
+                let mut stream = tokio::net::UnixStream::connect(socket_path).await?;
+                let preface =
+                    openshell_sandbox_backend::runtime_routed::encode_route_preface(route)
+                        .map_err(|error| {
+                            io::Error::new(io::ErrorKind::InvalidInput, error.to_string())
+                        })?;
+                stream.write_all(&preface).await?;
+                Ok(PlainControlStream::Unix(stream.into_std()?))
             }
             BoundaryListenerConfig::RuntimeInitiatedVsock { host_port, .. } => {
                 let socket =
@@ -2673,7 +2689,8 @@ mod linux {
                 BoundaryListenerConfig::Unix { .. }
                 | BoundaryListenerConfig::TlsTcp { .. }
                 | BoundaryListenerConfig::RuntimeInitiatedTlsTcp { .. }
-                | BoundaryListenerConfig::RuntimeInitiatedUnix { .. } => None,
+                | BoundaryListenerConfig::RuntimeInitiatedUnix { .. }
+                | BoundaryListenerConfig::RuntimeInitiatedRoutedUnix { .. } => None,
             }
         }
     }
@@ -5076,6 +5093,7 @@ mod linux {
                 }
                 BoundaryListenerConfig::RuntimeInitiatedTlsTcp { .. }
                 | BoundaryListenerConfig::RuntimeInitiatedUnix { .. }
+                | BoundaryListenerConfig::RuntimeInitiatedRoutedUnix { .. }
                 | BoundaryListenerConfig::RuntimeInitiatedVsock { .. } => Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
                     "runtime-initiated control dials the supervisor and binds no listener",
@@ -7375,24 +7393,20 @@ mod linux {
             let route = new_route_handle();
             // Pool members share the configured port on different addresses.
             let member = RuntimeRouter::bind("127.0.0.1:0".parse().unwrap()).expect("bind member");
+            let member_addr = member.local_addr().unwrap();
             let owner = RuntimeRouter::bind(std::net::SocketAddr::new(
                 "127.0.0.2".parse().unwrap(),
-                member.local_addr().port(),
+                member_addr.port(),
             ))
             .expect("bind owner");
+            let owner_addr = owner.local_addr().unwrap();
             let registration = owner.register(&route, &client_tls).expect("register route");
             let directory_naming = |owner_address: std::net::SocketAddr| {
                 std::collections::HashMap::from([(route.clone(), owner_address)])
             };
-            member.set_directory(
-                Some(member.local_addr()),
-                directory_naming(owner.local_addr()),
-            );
-            owner.set_directory(
-                Some(owner.local_addr()),
-                directory_naming(owner.local_addr()),
-            );
-            let configured = [member.local_addr()];
+            member.set_directory(Some(member_addr), directory_naming(owner_addr));
+            owner.set_directory(Some(owner_addr), directory_naming(owner_addr));
+            let configured = [member_addr];
 
             // The configured member redirects to the owner, which names
             // itself and completes the pinned handshake.
@@ -7400,42 +7414,29 @@ mod linux {
                 dial_and_serve_tls(&configured, &route, None, &server_config)
                     .await
                     .expect("dial through redirect"),
-                (owner.local_addr(), true)
+                (owner_addr, true)
             );
 
             // A preferred member is dialed directly, even once the
             // configured member no longer knows the route.
-            member.set_directory(Some(member.local_addr()), std::collections::HashMap::new());
+            member.set_directory(Some(member_addr), std::collections::HashMap::new());
             assert_eq!(
-                dial_and_serve_tls(
-                    &configured,
-                    &route,
-                    Some(owner.local_addr()),
-                    &server_config
-                )
-                .await
-                .expect("dial preferred member"),
-                (owner.local_addr(), false)
+                dial_and_serve_tls(&configured, &route, Some(owner_addr), &server_config)
+                    .await
+                    .expect("dial preferred member"),
+                (owner_addr, false)
             );
 
             // A preferred member that no longer hosts the route is passed
             // over for the configured addresses.
             drop(registration);
             let _registration = member.register(&route, &client_tls).expect("move route");
-            member.set_directory(
-                Some(member.local_addr()),
-                directory_naming(member.local_addr()),
-            );
+            member.set_directory(Some(member_addr), directory_naming(member_addr));
             assert_eq!(
-                dial_and_serve_tls(
-                    &configured,
-                    &route,
-                    Some(owner.local_addr()),
-                    &server_config
-                )
-                .await
-                .expect("dial configured member"),
-                (member.local_addr(), false)
+                dial_and_serve_tls(&configured, &route, Some(owner_addr), &server_config)
+                    .await
+                    .expect("dial configured member"),
+                (member_addr, false)
             );
         }
 
@@ -7490,7 +7491,7 @@ mod linux {
             let router = RuntimeRouter::bind("127.0.0.1:0".parse().expect("router address"))
                 .expect("router");
             let unknown = new_route_handle();
-            let (_stream, reply) = negotiate_route_at(router.local_addr(), &unknown)
+            let (_stream, reply) = negotiate_route_at(router.local_addr().unwrap(), &unknown)
                 .await
                 .expect("negotiated");
             assert_eq!(
@@ -7503,14 +7504,15 @@ mod linux {
         async fn runtime_refuses_route_redirects_off_the_supervisor_port_or_past_two_hops() {
             let route = new_route_handle();
             let member = RuntimeRouter::bind("127.0.0.1:0".parse().unwrap()).expect("bind member");
-            let configured = [member.local_addr()];
+            let member_addr = member.local_addr().unwrap();
+            let configured = [member_addr];
 
             // A redirect to another port is refused before it is dialed.
             let elsewhere = tokio::net::TcpListener::bind("127.0.0.1:0")
                 .await
                 .expect("bind other listener");
             member.set_directory(
-                Some(member.local_addr()),
+                Some(member_addr),
                 std::collections::HashMap::from([(
                     route.clone(),
                     elsewhere.local_addr().expect("other listener address"),
@@ -7531,16 +7533,17 @@ mod linux {
             // redirects.
             let peer = RuntimeRouter::bind(std::net::SocketAddr::new(
                 "127.0.0.2".parse().unwrap(),
-                member.local_addr().port(),
+                member_addr.port(),
             ))
             .expect("bind peer");
+            let peer_addr = peer.local_addr().unwrap();
             member.set_directory(
-                Some(member.local_addr()),
-                std::collections::HashMap::from([(route.clone(), peer.local_addr())]),
+                Some(member_addr),
+                std::collections::HashMap::from([(route.clone(), peer_addr)]),
             );
             peer.set_directory(
-                Some(peer.local_addr()),
-                std::collections::HashMap::from([(route.clone(), member.local_addr())]),
+                Some(peer_addr),
+                std::collections::HashMap::from([(route.clone(), member_addr)]),
             );
             let error = dial_route_owner(&configured, &route, None)
                 .await
@@ -7576,13 +7579,14 @@ mod linux {
                 let route = new_route_handle();
                 let supervisor =
                     RuntimeRouter::bind("127.0.0.1:0".parse().unwrap()).expect("bind supervisor");
+                let supervisor_addr = supervisor.local_addr().unwrap();
                 let registration = supervisor
                     .register(&route, &client_tls)
                     .expect("supervisor hosts route");
                 if pooled {
                     supervisor.set_directory(
-                        Some(supervisor.local_addr()),
-                        std::collections::HashMap::from([(route.clone(), supervisor.local_addr())]),
+                        Some(supervisor_addr),
+                        std::collections::HashMap::from([(route.clone(), supervisor_addr)]),
                     );
                 }
                 // The configured address counts every connection the runtime
@@ -7590,13 +7594,12 @@ mod linux {
                 let service = process_runtime
                     .block_on(tokio::net::TcpListener::bind((
                         "127.0.0.3",
-                        supervisor.local_addr().port(),
+                        supervisor_addr.port(),
                     )))
                     .expect("bind service");
                 let service_address = service.local_addr().expect("service address");
                 let dialed = Arc::new(AtomicUsize::new(0));
-                let (service_target, current_target) =
-                    tokio::sync::watch::channel(supervisor.local_addr());
+                let (service_target, current_target) = tokio::sync::watch::channel(supervisor_addr);
                 let counter = dialed.clone();
                 let forwarding = process_runtime.spawn(async move {
                     while let Ok((mut inbound, _)) = service.accept().await {
@@ -7628,17 +7631,16 @@ mod linux {
                     let replacement = RuntimeRouter::bind(
                         (
                             "127.0.0.2".parse::<std::net::IpAddr>().unwrap(),
-                            supervisor.local_addr().port(),
+                            supervisor_addr.port(),
                         )
                             .into(),
                     )
                     .unwrap();
-                    replacement.set_directory(
-                        Some(replacement.local_addr()),
-                        std::collections::HashMap::new(),
-                    );
+                    let replacement_addr = replacement.local_addr().unwrap();
+                    replacement
+                        .set_directory(Some(replacement_addr), std::collections::HashMap::new());
                     let next = replacement.register(&route, &client_tls).unwrap();
-                    service_target.send_replace(replacement.local_addr());
+                    service_target.send_replace(replacement_addr);
                     process_runtime.block_on(async {
                         tokio::time::timeout(Duration::from_secs(5), async {
                             while !next.has_parked_connection() {
@@ -7685,15 +7687,13 @@ mod linux {
                 let server_config = Arc::new(load_tls_server_config(&server_tls).unwrap());
                 let route = new_route_handle();
                 let supervisor = RuntimeRouter::bind("127.0.0.1:0".parse().unwrap()).unwrap();
-                supervisor.set_directory(
-                    Some(supervisor.local_addr()),
-                    std::collections::HashMap::new(),
-                );
+                let supervisor_addr = supervisor.local_addr().unwrap();
+                supervisor.set_directory(Some(supervisor_addr), std::collections::HashMap::new());
                 let prepared = supervisor.register(&route, &client_tls).unwrap();
                 let active = Arc::new(AtomicUsize::new(0));
                 let control_task = tokio::spawn(run_routed_runtime_control(
                     SupervisorRoute {
-                        addresses: vec![supervisor.local_addr()],
+                        addresses: vec![supervisor_addr],
                         route,
                     },
                     Some(server_config),
@@ -7836,13 +7836,14 @@ mod linux {
             // Two pool members and the pool's Service, which spreads
             // connections over them in turn, all on the runtime port.
             let member_a = RuntimeRouter::bind("127.0.0.1:0".parse().unwrap()).expect("bind A");
-            let port = member_a.local_addr().port();
+            let a = member_a.local_addr().unwrap();
+            let port = a.port();
             let member_b = RuntimeRouter::bind(std::net::SocketAddr::new(
                 "127.0.0.2".parse().unwrap(),
                 port,
             ))
             .expect("bind B");
-            let (a, b) = (member_a.local_addr(), member_b.local_addr());
+            let b = member_b.local_addr().unwrap();
             let service = process_runtime
                 .block_on(tokio::net::TcpListener::bind(("127.0.0.3", port)))
                 .expect("bind service");

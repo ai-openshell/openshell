@@ -55,6 +55,7 @@ const PLACEHOLDER_TLS_KEY_PATH: &str = "/.openshell/state/bootstrap/tls.key";
 pub struct ExternalSharedSupervisionOptions {
     pub(crate) pool_limits: PoolLimits,
     pub(crate) recovery_timeout_secs: Option<u32>,
+    pub(crate) supervision: Option<SharedSupervision>,
 }
 
 /// Gateway-side shared supervision coordinator for an external compute driver.
@@ -88,7 +89,7 @@ impl PreparedSharedLaunch {
 
 impl ExternalSharedSupervision {
     pub(crate) fn new(options: ExternalSharedSupervisionOptions) -> Self {
-        let supervision = SharedSupervision::new();
+        let supervision = options.supervision.unwrap_or_default();
         supervision.set_pool_limits(options.pool_limits);
         if let Some(timeout) = options.recovery_timeout_secs {
             supervision.set_recovery_timeout_secs(timeout);
@@ -256,6 +257,30 @@ impl ExternalSharedSupervision {
             .collect::<Result<Vec<_>, Status>>()?;
         let session_rotation = SessionRotation::new(1)
             .map_err(|error| Status::internal(format!("invalid session rotation: {error}")))?;
+        let tls_config = SandboxTlsServerConfig {
+            certificate_chain_path: PathBuf::from(PLACEHOLDER_TLS_CERT_PATH),
+            private_key_path: PathBuf::from(PLACEHOLDER_TLS_KEY_PATH),
+        };
+        let listener = if runtime.runtime_unix_socket.trim().is_empty() {
+            BoundaryListener::RuntimeInitiatedTlsTcp {
+                authority: SUPERVISOR_AUTHORITY.to_string(),
+                addresses: prepared.supervisor_addrs,
+                tls: tls_config,
+                route: Some(prepared.route.clone()),
+            }
+        } else {
+            let socket_path = PathBuf::from(runtime.runtime_unix_socket.trim());
+            if !socket_path.is_absolute() {
+                return Err(Status::invalid_argument(
+                    "compute driver runtime_unix_socket must be an absolute path",
+                ));
+            }
+            BoundaryListener::RuntimeInitiatedRoutedUnix {
+                socket_path,
+                route: prepared.route.clone(),
+                tls: tls_config,
+            }
+        };
         let boundary_config = BoundaryConfig {
             boundary_id: prepared.sandbox_id.clone(),
             generation: prepared.generation.clone(),
@@ -264,15 +289,7 @@ impl ExternalSharedSupervision {
             auth_epoch: prepared.auth.auth_epoch,
             gateway_id: prepared.gateway_id,
             verification_keys,
-            listener: BoundaryListener::RuntimeInitiatedTlsTcp {
-                authority: SUPERVISOR_AUTHORITY.to_string(),
-                addresses: prepared.supervisor_addrs,
-                tls: SandboxTlsServerConfig {
-                    certificate_chain_path: PathBuf::from(PLACEHOLDER_TLS_CERT_PATH),
-                    private_key_path: PathBuf::from(PLACEHOLDER_TLS_KEY_PATH),
-                },
-                route: Some(prepared.route.clone()),
-            },
+            listener,
             resource_claims: resource_claims.clone(),
             resource_claim_files: BTreeMap::new(),
             workload_identity: workload_identity.clone(),
@@ -454,6 +471,7 @@ mod tests {
         let supervision = ExternalSharedSupervision::new(ExternalSharedSupervisionOptions {
             pool_limits: PoolLimits::default(),
             recovery_timeout_secs: None,
+            supervision: None,
         });
         let placement = Arc::new(StubPlacement::default());
         supervision
@@ -487,6 +505,7 @@ mod tests {
             .unwrap();
         assert!(no_member.is_none());
 
+        let auth_clone = auth.clone();
         let prepared = ExternalSharedSupervision::prepare_launch_with_endpoints(
             &sandbox,
             &driver_sandbox,
@@ -515,22 +534,70 @@ mod tests {
             provisioning_evidence: serde_json::to_vec(&evidence).unwrap(),
             resource_claims: HashMap::from([("vm_id".into(), "vm-42".into())]),
             preferred_member: "node-a".into(),
+            runtime_unix_socket: String::new(),
         };
 
         supervision.publish_launch(prepared, runtime).await.unwrap();
 
-        let placed = placement.placed.lock().unwrap();
-        assert_eq!(placed.len(), 1);
-        assert_eq!(placed[0].member.as_deref(), Some("node-a"));
-        assert_eq!(placed[0].assignment.sandbox_id, "sb-1");
-        assert_eq!(placed[0].assignment.route, expected_route);
-        let decoded: SandboxInstanceRegistration =
-            serde_json::from_slice(&placed[0].assignment.launch_material).unwrap();
-        assert!(decoded.bootstrap.is_some());
-        drop(placed);
+        {
+            let placed = placement.placed.lock().unwrap();
+            assert_eq!(placed.len(), 1);
+            assert_eq!(placed[0].member.as_deref(), Some("node-a"));
+            assert_eq!(placed[0].assignment.sandbox_id, "sb-1");
+            assert_eq!(placed[0].assignment.route, expected_route);
+            let decoded: SandboxInstanceRegistration =
+                serde_json::from_slice(&placed[0].assignment.launch_material).unwrap();
+            assert!(decoded.bootstrap.is_some());
+        }
 
         assert_eq!(supervision.controller().assignments().len(), 1);
         supervision.withdraw_sandbox("sb-1");
         assert!(supervision.controller().assignments().is_empty());
+
+        // Unix socket mode emits RuntimeInitiatedRoutedUnix and rejects relative paths.
+        let prepared_unix = ExternalSharedSupervision::prepare_launch_with_endpoints(
+            &sandbox,
+            &driver_sandbox,
+            auth_clone,
+            vec!["127.0.0.1:1".into()],
+        )
+        .unwrap();
+        let unix_route = prepared_unix.route.clone();
+        let unix_runtime = SharedSupervisionRuntime {
+            resolved_identity: Some(ProtoWorkloadIdentity {
+                uid: 1000,
+                gid: 1000,
+                supplementary_gids: Vec::new(),
+                source: "image".into(),
+                resource_digest:
+                    "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".into(),
+            }),
+            provisioning_evidence: serde_json::to_vec(&evidence).unwrap(),
+            resource_claims: HashMap::new(),
+            preferred_member: String::new(),
+            runtime_unix_socket: "/.openshell/channel/control/supervisor/control.sock".into(),
+        };
+        supervision
+            .publish_launch(prepared_unix, unix_runtime)
+            .await
+            .unwrap();
+        let placed = placement.placed.lock().unwrap();
+        let decoded_unix: SandboxInstanceRegistration =
+            serde_json::from_slice(&placed[1].assignment.launch_material).unwrap();
+        let bootstrap = decoded_unix.bootstrap.expect("bootstrap present");
+        match bootstrap.config.listener {
+            BoundaryListener::RuntimeInitiatedRoutedUnix {
+                socket_path, route, ..
+            } => {
+                assert_eq!(
+                    socket_path,
+                    PathBuf::from("/.openshell/channel/control/supervisor/control.sock")
+                );
+                assert_eq!(route, unix_route);
+            }
+            other => panic!("expected RuntimeInitiatedRoutedUnix, got {other:?}"),
+        }
+        drop(placed);
+        supervision.withdraw_sandbox("sb-1");
     }
 }

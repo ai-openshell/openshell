@@ -53,7 +53,7 @@ fn host(root: &Path) -> Arc<SharedHost> {
         limits: PoolLimits::default(),
         gateway_endpoint: "https://gateway.invalid".into(),
         instance_root: root.join("instances"),
-        runtime_listen: "127.0.0.1:0".parse().unwrap(),
+        runtime_listen: RuntimeListen::Tcp("127.0.0.1:0".parse().unwrap()),
         removal_grace: Duration::from_secs(1),
         attach_request_timeout: Duration::from_mins(5),
         policy_dns_ipv6_egress: openshell_supervisor_network::run::PolicyDnsIpv6Egress::Auto,

@@ -2703,10 +2703,11 @@ async fn build_compute_runtime(
         .unwrap_or_default();
     let supervisor_recovery_timeout_secs =
         supervisor_pool.and_then(|pool| pool.recovery_timeout_secs);
-    let external_shared_supervision = (config.tls.is_some() && config.gateway_jwt.is_some())
+    let mut external_shared_supervision = (config.tls.is_some() && config.gateway_jwt.is_some())
         .then_some(compute::ExternalSharedSupervisionOptions {
             pool_limits: supervisor_pool_limits,
             recovery_timeout_secs: supervisor_recovery_timeout_secs,
+            supervision: None,
         });
     let runtime = match driver {
         ConfiguredComputeDriver::Registered(registration) => {
@@ -2738,37 +2739,43 @@ async fn build_compute_runtime(
                 .factory
                 .build_with_configuration_updates(build_context)
                 .await?;
-            let supervisor_host = shared_supervision
-                .into_inner()
-                .map(|supervision| supervision.controller().clone());
-            if supervisor_pool.is_some() && supervisor_host.is_none() {
-                return Err(Error::config(SUPERVISOR_POOL_WITHOUT_HOST));
-            }
+            let requested_supervision = shared_supervision.into_inner();
             match instance {
-                ComputeDriverInstance::InProcess(driver) => ComputeRuntime::from_driver(
-                    registration.name,
-                    driver,
-                    None,
-                    store,
-                    sandbox_index,
-                    sandbox_watch_bus,
-                    tracing_log_bus,
-                    supervisor_sessions,
-                )
-                .await
-                .map_err(|error| {
-                    Error::execution(format!("failed to create compute runtime: {error}"))
-                })?
-                .with_dedicated_warm_supervision(dedicated_warm_supervision.into_inner())
-                .with_supervisor_host(supervisor_host)
-                .with_image_update_driver(image_updates)
-                .with_app_endpoint_resolver(app_endpoint_resolver.into_inner()),
-                ComputeDriverInstance::ManagedRemote(_) if supervisor_host.is_some() => {
-                    return Err(Error::config(
-                        "only an in-process compute driver can use the gateway's shared supervision",
-                    ));
+                ComputeDriverInstance::InProcess(driver) => {
+                    let supervisor_host =
+                        requested_supervision.map(|supervision| supervision.controller().clone());
+                    if supervisor_pool.is_some() && supervisor_host.is_none() {
+                        return Err(Error::config(SUPERVISOR_POOL_WITHOUT_HOST));
+                    }
+                    ComputeRuntime::from_driver(
+                        registration.name,
+                        driver,
+                        None,
+                        store,
+                        sandbox_index,
+                        sandbox_watch_bus,
+                        tracing_log_bus,
+                        supervisor_sessions,
+                    )
+                    .await
+                    .map_err(|error| {
+                        Error::execution(format!("failed to create compute runtime: {error}"))
+                    })?
+                    .with_dedicated_warm_supervision(dedicated_warm_supervision.into_inner())
+                    .with_supervisor_host(supervisor_host)
+                    .with_image_update_driver(image_updates)
+                    .with_app_endpoint_resolver(app_endpoint_resolver.into_inner())
                 }
                 ComputeDriverInstance::ManagedRemote(mut endpoint) => {
+                    if let Some(supervision) = requested_supervision {
+                        if let Some(options) = external_shared_supervision.as_mut() {
+                            options.supervision = Some(supervision);
+                        } else {
+                            return Err(Error::config(
+                                "shared supervision requires gateway TLS and gateway_jwt signing material",
+                            ));
+                        }
+                    }
                     endpoint.name = registration.name;
                     ComputeRuntime::new_remote_driver_with_shared_supervision(
                         endpoint,

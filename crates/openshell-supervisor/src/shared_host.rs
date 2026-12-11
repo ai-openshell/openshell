@@ -40,6 +40,7 @@ use openshell_core::proto::supervisor_host::v1::{
 };
 use openshell_extension_core::BearerTokenSlot;
 use openshell_sandbox_backend::BoundaryTakeover;
+pub use openshell_sandbox_backend::runtime_routed::RuntimeListen;
 use openshell_sandbox_backend::runtime_routed::{ResolveRoute, RuntimeRouter};
 use openshell_supervisor_control::{
     PoolLimits, SandboxInstancePhaseReport, SandboxInstanceRegistration,
@@ -243,7 +244,7 @@ pub struct SharedHostConfig {
     /// Private directory for per-instance files (`--session-root`).
     pub instance_root: PathBuf,
     /// Listener for runtime-initiated Sandbox Protocol connections.
-    pub runtime_listen: SocketAddr,
+    pub runtime_listen: RuntimeListen,
     /// Time a withdrawn sandbox instance may take to stop its workload.
     pub removal_grace: Duration,
     /// Initial boundary attachment and image-policy discovery budget.
@@ -391,7 +392,7 @@ impl SharedHost {
             .transpose()?
             .map(crate::app_listener::BoundListener::start);
         let host = SandboxInstanceHost::new(config.instance_root)?;
-        let router = RuntimeRouter::bind(config.runtime_listen)
+        let router = RuntimeRouter::bind_listen(&config.runtime_listen)
             .map_err(|error| miette::miette!("{error}"))?;
         let route_lookups = Arc::new(RouteLookups::default());
         router.set_resolver(route_lookups.clone());
@@ -487,9 +488,15 @@ impl SharedHost {
         self.host.relinquish_all().await;
     }
 
-    /// Address of the routed runtime listener.
+    /// Listener endpoint of the routed runtime listener.
     #[must_use]
-    pub fn runtime_addr(&self) -> SocketAddr {
+    pub fn runtime_endpoint(&self) -> &RuntimeListen {
+        self.router.endpoint()
+    }
+
+    /// TCP address of the routed runtime listener, when bound to TCP.
+    #[must_use]
+    pub fn runtime_addr(&self) -> Option<SocketAddr> {
         self.router.local_addr()
     }
 
@@ -2021,7 +2028,7 @@ mod tests {
         let host = SharedHost::start(SharedHostConfig {
             gateway_endpoint: "https://gateway.invalid".to_string(),
             instance_root: root.path().join("instances"),
-            runtime_listen: "127.0.0.1:0".parse().unwrap(),
+            runtime_listen: RuntimeListen::Tcp("127.0.0.1:0".parse().unwrap()),
             removal_grace: Duration::from_secs(10),
             attach_request_timeout: Duration::from_mins(5),
             pool: PoolIdentity {
@@ -2065,7 +2072,7 @@ mod tests {
             let host = SharedHost::start(SharedHostConfig {
                 gateway_endpoint: "https://gateway.invalid".to_string(),
                 instance_root: root.path().join("instances"),
-                runtime_listen: "127.0.0.1:0".parse().unwrap(),
+                runtime_listen: RuntimeListen::Tcp("127.0.0.1:0".parse().unwrap()),
                 removal_grace: Duration::from_secs(10),
                 attach_request_timeout: Duration::from_mins(5),
                 pool: PoolIdentity {
@@ -2088,7 +2095,7 @@ mod tests {
         let host = SharedHost::start(SharedHostConfig {
             gateway_endpoint: "https://gateway.invalid".to_string(),
             instance_root: root.path().join("instances"),
-            runtime_listen: "127.0.0.1:0".parse().unwrap(),
+            runtime_listen: RuntimeListen::Tcp("127.0.0.1:0".parse().unwrap()),
             removal_grace: Duration::from_secs(10),
             attach_request_timeout: Duration::from_mins(5),
             pool: PoolIdentity {
@@ -2213,7 +2220,7 @@ mod tests {
         let host = SharedHost::start(SharedHostConfig {
             gateway_endpoint: "https://gateway.invalid".to_string(),
             instance_root: root.path().join("instances"),
-            runtime_listen: "127.0.0.1:0".parse().unwrap(),
+            runtime_listen: RuntimeListen::Tcp("127.0.0.1:0".parse().unwrap()),
             removal_grace: Duration::from_secs(10),
             attach_request_timeout: Duration::from_mins(5),
             pool: PoolIdentity {
@@ -2313,7 +2320,7 @@ mod tests {
         let host = SharedHost::start(SharedHostConfig {
             gateway_endpoint: "https://gateway.invalid".to_string(),
             instance_root: root.path().join("instances"),
-            runtime_listen: "127.0.0.1:0".parse().unwrap(),
+            runtime_listen: RuntimeListen::Tcp("127.0.0.1:0".parse().unwrap()),
             removal_grace: Duration::from_secs(10),
             attach_request_timeout: Duration::from_mins(5),
             pool: PoolIdentity {
@@ -2402,7 +2409,7 @@ mod tests {
         );
         assert!(kept_stops.try_recv().is_err());
         let mut stream =
-            openshell_core::net::connect_tcp_nodelay_best_effort(host.router.local_addr())
+            openshell_core::net::connect_tcp_nodelay_best_effort(host.router.local_addr().unwrap())
                 .await
                 .unwrap();
         assert_eq!(
@@ -2609,7 +2616,7 @@ mod tests {
         let host = SharedHost::start(SharedHostConfig {
             gateway_endpoint: "https://gateway.invalid".to_string(),
             instance_root: root.path().join("instances"),
-            runtime_listen: "127.0.0.1:0".parse().unwrap(),
+            runtime_listen: RuntimeListen::Tcp("127.0.0.1:0".parse().unwrap()),
             removal_grace: Duration::from_secs(10),
             attach_request_timeout: Duration::from_mins(5),
             pool: PoolIdentity {
@@ -3090,7 +3097,7 @@ mod tests {
         let host = SharedHost::start(SharedHostConfig {
             gateway_endpoint: "https://gateway.invalid".to_string(),
             instance_root: root.path().join("instances"),
-            runtime_listen: "127.0.0.1:0".parse().unwrap(),
+            runtime_listen: RuntimeListen::Tcp("127.0.0.1:0".parse().unwrap()),
             removal_grace: Duration::from_secs(10),
             attach_request_timeout: Duration::from_mins(5),
             pool: PoolIdentity {
