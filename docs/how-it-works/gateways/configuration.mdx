@@ -2789,9 +2789,23 @@ closed; consumers choose cache retention during discovery errors.
 Certificates are also checked against their handshake-derived expiry.
 
 For rotation, add the replacement fingerprint, project the new certificate/key
-to the consumer, then remove the old fingerprint. The proxy reloads mounted
-identity and trust files on reconnect. No certificate issuance or renewal is
-performed by the gateway.
+to the consumer, then remove the old fingerprint. The Envoy proxy checks mounted
+identity and trust files every five seconds. It authenticates the replacement
+watch and receives its first snapshot before retiring the previous watch. A
+partially projected or not-yet-authorized replacement leaves the existing
+authenticated watch in place; server-side expiry and revocation still apply.
+Mount Secret directories rather than `subPath` files to receive Kubernetes updates.
+
+The gateway image also provides the one-shot
+`reconcile-discovery-credentials` maintenance command. Run it from a separate,
+restricted issuer Job and schedule periodic reconciliation to renew credentials.
+Built-in mode keeps a dedicated discovery CA in an issuer Secret, rotates leaf
+certificates and keys before expiry, and publishes overlapping fingerprint grants.
+External-certificate mode publishes grants for an identity renewed by cert-manager
+or another issuer. Both modes publish a public client CA bundle preserving the
+gateway's existing client trust. The serving gateway and data-plane proxy do not
+receive the CA private key. See the [gateway maintenance guide](https://github.com/ai-openshell/openshell/tree/main/crates/openshell-server#discovery-credential-maintenance) for command flags and
+Secret ownership requirements.
 
 Snapshot and watch requests reserve caller/global capacity before workspace
 lookups. Setup and each watch refresh have a ten-second deadline covering

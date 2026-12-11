@@ -2142,3 +2142,14 @@ mounted Envoy bootstrap and keep application certificates on supervisors. Match
 the loaded dynamic module ABI to the pinned Envoy image. Discovery
 readiness and the Envoy admin listener serve different purposes; keep both
 private and check an advertised application after rollout.
+
+For deployments using `reconcile-discovery-credentials`, inspect the separate
+issuer Job/CronJob and the ownership annotation on its named Secrets. The grants
+Secret contains only public certificates, the combined client CA bundle, and
+fingerprint mappings. Check both the current and previous reader fingerprints
+and their workspace scopes. Private issuer keys belong only to the maintenance
+workload. The proxy checks projected credentials every five seconds and warms
+an authenticated replacement watch; rejected replacements keep the old watch
+until the gateway closes it or it expires. Missing or malformed files cannot
+extend certificate validity. Mount Secret directories without `subPath` to
+receive rotations.

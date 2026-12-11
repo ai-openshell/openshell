@@ -20,6 +20,8 @@ crate-type = ["cdylib", "rlib"]
 envoy-proxy-dynamic-modules-rust-sdk = { git = "https://github.com/envoyproxy/envoy", rev = "9e5580933739775e8bce696a57a2e1bc99368f23" }
 openshell-core = { path = "../openshell-core" }
 openshell-sdk = { path = "../openshell-sdk" }
+openshell-crypto = { workspace = true }
+rustls = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 tokio = { workspace = true }
@@ -28,8 +30,6 @@ url = { workspace = true }
 
 [dev-dependencies]
 envoy-proxy-dynamic-modules-rust-sdk = { git = "https://github.com/envoyproxy/envoy", rev = "9e5580933739775e8bce696a57a2e1bc99368f23", features = ["mock"] }
-openshell-crypto = { workspace = true }
-rustls = { workspace = true }
 tempfile = "3"
 tokio-stream = { workspace = true, features = ["net", "sync"] }
 

@@ -657,8 +657,9 @@ principals. Certificate expiry and grant removal are rechecked on active watches
 
 `gateway.auth.discovery.max_watches` (128) and `max_watches_per_principal` (64)
 bound concurrent watches per gateway process. Size these for the number of
-consumer replicas times their workspace subscriptions. Unary and per-workspace
-admission budgets remain independent.
+consumer replicas times their workspace subscriptions, plus replacement watches
+during credential rotation. Unary and per-workspace admission budgets remain
+independent.
 
 All-workspaces collection includes future active workspaces and omits terminating
 ones, without a fixed workspace-count ceiling. Active workspace metadata is
@@ -671,3 +672,49 @@ Each refresh has the same ten-second deadline. Each workspace scan retains its
 4-MiB installation payload bound. Overflow and storage failures are errors, never
 partial successful views. A workspace-set change during collection requires a
 retry; this is not a cross-resource transactional snapshot.
+
+### Discovery credential maintenance
+
+The gateway image includes a one-shot maintenance command for a separate
+issuer Job and renewal CronJob:
+
+```shell
+openshell-gateway reconcile-discovery-credentials \
+  --namespace openshell \
+  --issuer-secret-name proxy-discovery-ca \
+  --credential-secret-name proxy-discovery-client \
+  --grants-secret-name proxy-discovery-grants \
+  --client-ca-source-secret openshell-server-tls \
+  --workspace default
+```
+
+Built-in mode creates a dedicated CA Secret and issues a client-authentication
+leaf with only `OU=discovery`. The default leaf lifetime is seven days, with
+renewal two days before expiry; each renewal generates a new private key. The
+CA is renewed before it can no longer cover two leaf lifetimes, preserving
+its previous public certificate during the transition. The original gateway
+client CA remains trusted.
+
+Use `--external-certificate` instead of `--issuer-secret-name` when cert-manager
+or another issuer owns the leaf Secret. Both modes publish a separate public
+Secret containing `grants.json`, a combined client `ca.crt`, and the current and
+previous public leaf certificates. At most two still-valid fingerprints are
+granted, with the configured workspace restrictions applied to both. Use repeated
+`--workspace` flags or `--all-workspaces` to select authority. To revoke the
+managed identity, stop its reconciliation before removing its grant.
+
+Managed Secrets carry an ownership annotation. The command refuses to overwrite
+unmanaged Secrets and uses resource-version preconditions on updates. Give its
+ServiceAccount read access only to the named issuer, credential, grants, and
+source-CA Secrets, plus the create/update permissions needed for managed Secrets.
+Mount only the public grants/CA files into serving gateways, and only leaf
+credentials and gateway trust into proxies. The issuer private key belongs
+exclusively to the maintenance workload.
+
+Secret projections can arrive independently. The proxy authenticates a new watch
+and receives a full snapshot before retiring the old watch. A replacement that
+is not yet authorized keeps the existing authenticated watch alive; certificate
+expiry and explicit revocation continue to be enforced by the gateway.
+The proxy keeps at most two accepted identities in memory across reconnects to
+accommodate HA replicas with lagging Secret projections. Every reconnect still
+authenticates against that replica; no credential lifetime is extended.

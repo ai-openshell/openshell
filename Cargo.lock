@@ -5412,6 +5412,7 @@ dependencies = [
  "openshell-supervisor-middleware-builtins",
  "opentelemetry",
  "opentelemetry_sdk",
+ "pem 3.0.6",
  "petname",
  "pin-project-lite",
  "prost",

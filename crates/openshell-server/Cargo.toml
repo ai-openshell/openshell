@@ -116,6 +116,8 @@ ipnet = "2"
 tempfile = "3"
 rustix = { workspace = true }
 x509-parser = "0.16"
+rcgen = { workspace = true }
+pem = "3"
 arc-swap = "1"
 notify = "8"
 
@@ -153,7 +155,6 @@ openshell-ocsf = { path = "../openshell-ocsf", features = ["test-support"] }
 openshell-ocsf-validate = { path = "../openshell-ocsf-validate" }
 base64 = { workspace = true }
 hyper-rustls = { version = "0.27", default-features = false, features = ["native-tokio", "http1", "tls12", "logging"] }
-rcgen = { workspace = true }
 rsa = "0.10"
 tokio-tungstenite = { workspace = true }
 futures-util = "0.3"
