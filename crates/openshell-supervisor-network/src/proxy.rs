@@ -21,11 +21,11 @@ use crate::l7::tls::ProxyTlsState;
 use crate::metrics::{self, Outcome, Route, Timer};
 #[cfg(any(test, feature = "test-support"))]
 use crate::policy_dns::ResolvedEndpointStore;
-#[cfg(any(test, feature = "test-support"))]
-use crate::policy_dns::SocketTrustedResolver;
 use crate::policy_dns::{
     ConnectLookupError, MappingLookup, MappingLookupError, PolicyDnsService, TrustedResolver,
 };
+#[cfg(any(test, feature = "test-support"))]
+use crate::policy_dns::{RuntimeResolver, SocketTrustedResolver};
 use crate::policy_engine::PolicyEngine;
 use crate::policy_local::{POLICY_LOCAL_HOST, PolicyLocalContext};
 use crate::policy_types::{NetworkAction, PolicyGenerationGuard};
@@ -1024,7 +1024,7 @@ pub(crate) async fn stage_transparent_open_for_test(
     };
     let policy_dns = Arc::new(PolicyDnsService::new(
         engine.clone(),
-        SocketTrustedResolver::new("127.0.0.1:9".parse().unwrap()),
+        RuntimeResolver::Socket(SocketTrustedResolver::new("127.0.0.1:9".parse().unwrap())),
         Arc::clone(store),
         None,
     ));
@@ -8602,7 +8602,7 @@ process: { run_as_user: sandbox, run_as_group: sandbox }
     ) -> Arc<PolicyDnsService> {
         Arc::new(PolicyDnsService::new(
             engine.clone(),
-            SocketTrustedResolver::new("127.0.0.1:9".parse().unwrap()),
+            RuntimeResolver::Socket(SocketTrustedResolver::new("127.0.0.1:9".parse().unwrap())),
             store.clone(),
             None,
         ))
@@ -8919,7 +8919,8 @@ process: { run_as_user: sandbox, run_as_group: sandbox }
         let cache = Arc::new(BinaryIdentityCache::new());
         let store = policy_dns_test_store();
         let dns_socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let resolver = SocketTrustedResolver::new(dns_socket.local_addr().unwrap());
+        let resolver =
+            RuntimeResolver::Socket(SocketTrustedResolver::new(dns_socket.local_addr().unwrap()));
         let dns_task = tokio::spawn(async move {
             for _ in 0..2 {
                 let mut wire = [0; 8192];
