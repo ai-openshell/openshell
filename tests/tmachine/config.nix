@@ -279,6 +279,66 @@ let
         values = [ "ansible/playbooks/files/k3s-values-ha.yaml" ];
         tls = true;
       })
+      # A six-member shared supervisor pool behind the HA gateway. The shared
+      # supervisor requires gateway TLS.
+      (k3sInstaller {
+        name = "k3s-shared-supervisor-ha";
+        fixtures = [ "postgres" ];
+        values = [
+          "ansible/playbooks/files/k3s-values-ha.yaml"
+          (chartValues "values-supervisor-ha.yaml")
+          "ansible/playbooks/files/k3s-values-supervisor-spread.yaml"
+        ];
+        tls = true;
+      })
+      # A one-member shared supervisor pool that tests scale with Helm.
+      (k3sInstaller {
+        name = "k3s-shared-supervisor-scaling";
+        values = [ (chartValues "values-supervisor-ha-scaling.yaml") ];
+        tls = true;
+      })
+      # One shared supervisor per node. Its tests need two nodes or more.
+      (k3sInstaller {
+        name = "k3s-shared-supervisor-node";
+        values = [ (chartValues "values-supervisor-node.yaml") ];
+        tls = true;
+      })
+      # Warm pools, with dedicated and with shared supervisors.
+      (k3sInstaller {
+        name = "k3s-warm-pool";
+        values = [ (chartValues "values-warm-pool.yaml") ];
+        tls = true;
+      })
+      (k3sInstaller {
+        name = "k3s-warm-pool-shared-supervisor";
+        values = [
+          (chartValues "values-supervisor.yaml")
+          (chartValues "values-warm-pool.yaml")
+        ];
+        tls = true;
+      })
+      # SPIRE serving the SPIFFE Broker API to a gateway with two shared
+      # supervisors, through a Service in front of every agent or, for
+      # node-local, through the agent on the gateway's node.
+      (k3sInstaller {
+        name = "k3s-spire";
+        fixtures = [ "spire" ];
+        values = [ (chartValues "values-supervisor-spiffe.yaml") ];
+        tls = true;
+      })
+      (k3sInstaller {
+        name = "k3s-spire-node-local";
+        fixtures = [
+          "postgres"
+          "spire"
+        ];
+        values = [
+          (chartValues "values-supervisor-spiffe-node-local.yaml")
+          "ansible/playbooks/files/k3s-values-spire-node-local.yaml"
+        ];
+        tls = true;
+        inputs.spire_node_local = "true";
+      })
       (k3sInstaller {
         name = "k3s-workspace-managed";
         fixtures = [ "regcred" ];

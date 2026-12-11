@@ -9,6 +9,7 @@
 //! | `OPENSHELL_TEST_KUBECONFIG` | A kubeconfig file whose current context is the cluster the gateway runs in |
 //! | `OPENSHELL_TEST_KUBE_NAMESPACE` | The namespace of the gateway's Helm release, where it creates sandboxes |
 //! | `OPENSHELL_TEST_KUBE_RELEASE` | The gateway's Helm release name |
+//! | `OPENSHELL_TEST_KUBE_CHART` | The Helm chart the release was installed from, for tests that upgrade it |
 //!
 //! Under `openshell-test-runner`, the tmachine `k3s` and `k3s-ha` installers
 //! publish them (`tests/tmachine/ansible/playbooks/openshell-k3s.yaml`). The
@@ -23,12 +24,20 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
-use k8s_openapi::api::core::v1::Namespace;
+use k8s_openapi::api::core::v1::{Namespace, Pod};
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
 use kube::api::{ApiResource, DeleteParams, DynamicObject, ListParams, PostParams};
 use kube::config::{KubeConfigOptions, Kubeconfig};
 use kube::{Api, Client, Config};
 use testkit::{Error, Result};
+
+mod steps;
+mod workload;
+
+pub use steps::Steps;
+pub use workload::{
+    GATEWAY_CONTAINER, GatewayWorkload, ROLLOUT_TIMEOUT, WorkloadKind, wait_until_serving,
+};
 
 pub use k8s_openapi;
 pub use kube;
@@ -36,6 +45,7 @@ pub use kube;
 pub const KUBECONFIG_ENV: &str = "OPENSHELL_TEST_KUBECONFIG";
 pub const NAMESPACE_ENV: &str = "OPENSHELL_TEST_KUBE_NAMESPACE";
 pub const RELEASE_ENV: &str = "OPENSHELL_TEST_KUBE_RELEASE";
+pub const CHART_ENV: &str = "OPENSHELL_TEST_KUBE_CHART";
 
 /// The Agent Sandbox API group the Kubernetes driver stores sandboxes in.
 pub const SANDBOX_GROUP: &str = "agents.x-k8s.io";
@@ -52,6 +62,18 @@ pub trait KubeResultExt<T> {
 impl<T> KubeResultExt<T> for kube::Result<T> {
     fn kube_context(self, context: impl fmt::Display) -> Result<T> {
         self.map_err(|error| Error::from_error(&error).context(context))
+    }
+}
+
+/// Delete `name` through `api`, succeeding if it is already gone.
+pub async fn delete_ignoring_missing<K>(api: &Api<K>, name: &str) -> Result
+where
+    K: Clone + serde::de::DeserializeOwned + fmt::Debug,
+{
+    match api.delete(name, &DeleteParams::default()).await {
+        Ok(_) => Ok(()),
+        Err(kube::Error::Api(status)) if status.code == 404 => Ok(()),
+        Err(error) => Err(error).kube_context(format!("delete {name}")),
     }
 }
 
@@ -248,13 +270,8 @@ impl Cluster {
     pub fn delete_namespace_on_cleanup(&self, cx: &testkit::Context, name: &str) {
         let api = self.cluster_api::<Namespace>();
         let owned = name.to_string();
-        cx.on_cleanup(format!("delete namespace {name}"), async move || match api
-            .delete(&owned, &DeleteParams::default())
-            .await
-        {
-            Ok(_) => Ok(()),
-            Err(kube::Error::Api(status)) if status.code == 404 => Ok(()),
-            Err(error) => Err(error).kube_context(format!("delete namespace {owned}")),
+        cx.on_cleanup(format!("delete namespace {name}"), async move || {
+            delete_ignoring_missing(&api, &owned).await
         });
     }
 
@@ -347,4 +364,55 @@ pub fn sandbox_id(object: &DynamicObject) -> Result<&str> {
         .and_then(|labels| labels.get(SANDBOX_ID_LABEL))
         .map(String::as_str)
         .ok_or_else(|| Error::msg(format!("Sandbox object has no {SANDBOX_ID_LABEL} label")))
+}
+
+/// Whether `pod` has passed its readiness checks.
+pub fn is_ready(pod: &Pod) -> bool {
+    pod.status
+        .as_ref()
+        .and_then(|status| status.conditions.as_ref())
+        .into_iter()
+        .flatten()
+        .any(|condition| condition.type_ == "Ready" && condition.status == "True")
+}
+
+/// Whether `pod` is in the `Running` phase.
+pub fn is_running(pod: &Pod) -> bool {
+    pod.status
+        .as_ref()
+        .and_then(|status| status.phase.as_deref())
+        == Some("Running")
+}
+
+/// The number of `container`'s port named `name` in `pod`.
+pub fn container_port(pod: &Pod, container: &str, name: &str) -> Option<i32> {
+    pod.spec
+        .iter()
+        .flat_map(|spec| &spec.containers)
+        .filter(|candidate| candidate.name == container)
+        .flat_map(|candidate| candidate.ports.iter().flatten())
+        .find(|port| port.name.as_deref() == Some(name))
+        .map(|port| port.container_port)
+}
+
+/// `text` without ANSI escape sequences, such as the gateway's console
+/// styling.
+pub fn strip_ansi(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            if chars.peek() == Some(&'[') {
+                chars.next();
+                for c in chars.by_ref() {
+                    if c.is_ascii_alphabetic() {
+                        break;
+                    }
+                }
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }

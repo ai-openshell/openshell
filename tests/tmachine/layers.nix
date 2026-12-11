@@ -296,6 +296,9 @@ let
         zstd -T0 -3 -q -c "${guestInputs.agentSandboxImage}" > staging/k3s-airgap-images/agent-sandbox.tar.zst
         zstd -T0 -3 -q -c "${guestInputs.postgresImage}" > staging/k3s-airgap-images/postgres.tar.zst
         zstd -T0 -3 -q -c "${guestInputs.openbaoImage}" > staging/k3s-airgap-images/openbao.tar.zst
+        ${lib.concatMapStrings (image: ''
+          zstd -T0 -3 -q -c "${image}" > staging/k3s-airgap-images/${image.name}.zst
+        '') guestInputs.spireImages}
         chmod 0644 staging/k3s-airgap-images/*.tar.zst
       '';
     };
@@ -357,6 +360,11 @@ let
           src = "extracted/cargo-nextest";
           mode = "0755";
         }
+        # Every guest is thrown away after its run, so destructive tests may
+        # change its gateway; see testkit::require_disposable_gateway.
+        (testEnvFile "disposable" {
+          OPENSHELL_TEST_DISPOSABLE_GATEWAY = "1";
+        })
       ];
     };
     units = [
@@ -712,6 +720,7 @@ let
     nativeBuildInputs = [
       pkgs.gnutar
       pkgs.gzip
+      pkgs.yq-go
     ];
     extraBuild = ''
       mkdir -p extracted
@@ -720,6 +729,10 @@ let
       # the multi-arch manifest-list index digest; strip the index digest here so
       # kubelet resolves the pre-imported image offline.
       sed -E 's/@sha256:[0-9a-f]+//g' "${../support/kube/fixtures/postgres.yaml}" > postgres.yaml
+      # The same for the SPIRE chart's chainguard/bash, which guest-inputs.nix
+      # (spireImages) saves as :latest.
+      yq '."spire-agent".fsGroupFix.image.tag = "latest" | ."spire-agent".socketAlternate.image.tag = "latest"' \
+        "${../../deploy/helm/openshell/ci/values-spire-broker-stack.yaml}" > spire-values.yaml
     '';
     spec = {
       dirs = map (path: { inherit path; }) [
@@ -752,6 +765,18 @@ let
         {
           path = "var/lib/openshell/k3s/postgres.yaml";
           src = "postgres.yaml";
+        }
+        {
+          path = "var/lib/openshell/k3s/spire.tgz";
+          src = "${guestInputs.spireChart}";
+        }
+        {
+          path = "var/lib/openshell/k3s/spire-crds.tgz";
+          src = "${guestInputs.spireCrdsChart}";
+        }
+        {
+          path = "var/lib/openshell/k3s/spire-values.yaml";
+          src = "spire-values.yaml";
         }
       ];
       symlinks = [

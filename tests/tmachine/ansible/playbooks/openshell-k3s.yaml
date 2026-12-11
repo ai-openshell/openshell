@@ -251,6 +251,16 @@
         group: root
         mode: "0755"
 
+    # Destructive tests SIGKILL a container through an executable here,
+    # the way the runner's continuity disruptions change the environment.
+    - name: Stage the kill-container disruption
+      ansible.builtin.copy:
+        src: files/k3s-kill-container.sh
+        dest: /var/lib/openshell-qualification/disruptions/kill-container
+        owner: root
+        group: root
+        mode: "0755"
+
     # The Kubernetes driver suite inspects the objects the driver keeps for
     # its sandboxes. See tests/support/kube. test-env.yaml creates
     # /etc/openshell-test, so publish before copying the kubeconfig there.
@@ -262,6 +272,19 @@
           OPENSHELL_TEST_KUBECONFIG: /etc/openshell-test/kubeconfig
           OPENSHELL_TEST_KUBE_NAMESPACE: openshell
           OPENSHELL_TEST_KUBE_RELEASE: openshell
+          OPENSHELL_TEST_KILL_CONTAINER: /var/lib/openshell-qualification/disruptions/kill-container
+          OPENSHELL_TEST_KUBE_CHART: /etc/openshell-test/openshell.tgz
+
+    # Destructive tests upgrade the release with the chart it was installed
+    # from.
+    - name: Give tests the installed chart
+      ansible.builtin.copy:
+        src: /var/lib/openshell/artifacts/helm-chart.tgz
+        remote_src: true
+        dest: /etc/openshell-test/openshell.tgz
+        owner: tmachine
+        group: tmachine
+        mode: "0644"
 
     - name: Publish the installer's test variables
       ansible.builtin.include_tasks: test-env.yaml
