@@ -49,6 +49,9 @@ jq -e '.current_profile_passed == true and .suites.continuity_integration == "su
 CONTINUITY_RESULT=failure "${GENERATOR}" "${TEST_DIR}/continuity-failed-summary.json" >/dev/null
 jq -e '.current_profile_passed == false' "${TEST_DIR}/continuity-failed-summary.json" >/dev/null
 
+FEATURE_INTEGRATION_RESULT=failure "${GENERATOR}" "${TEST_DIR}/feature-failed-summary.json" >/dev/null
+jq -e '.current_profile_passed == false' "${TEST_DIR}/feature-failed-summary.json" >/dev/null
+
 jq -e '
   (.suites | has("compatibility") | not)
   and (.profile.missing_suites | index("SDK/configuration compatibility and migration review") != null)

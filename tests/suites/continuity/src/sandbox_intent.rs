@@ -36,8 +36,9 @@ async fn seed(cx: &mut Context) -> testkit::Result {
     Ok(())
 }
 
-/// The running sandbox has a new PID 1 (the same one on Kubernetes), it kept
-/// its host key, and the stopped sandbox is still stopped.
+/// The running sandbox has a new PID 1, except on Kubernetes where it keeps
+/// the same one. It kept its host key, and the stopped sandbox is still
+/// stopped.
 #[testkit::test]
 async fn verify(cx: &mut Context) -> testkit::Result {
     // Adopting tracks the sandboxes, so cleanup deletes them after this test.
@@ -56,15 +57,16 @@ async fn verify(cx: &mut Context) -> testkit::Result {
     let observed =
         Probe::parse(&probe.stdout).context(format!("read the probe output {:?}", probe.stdout))?;
     let driver = cx.compute_driver().await?;
-    let keeps_running = driver == "kubernetes";
+    // Sandbox pods outlive the gateway pod, so only the other drivers restart.
+    let expect_restart = driver != "kubernetes";
     testkit::ensure!(
-        observed.restarted() != keeps_running,
+        observed.restarted() == expect_restart,
         "sandbox {} PID 1 {} across the disruption on the {driver} driver: {observed:?}",
         running.name(),
-        if keeps_running {
-            "restarted"
-        } else {
+        if expect_restart {
             "did not restart"
+        } else {
+            "restarted"
         }
     );
     let fingerprint = host_key(&ready)?;
