@@ -709,6 +709,7 @@ pub async fn run_network_proxy(
         sandbox_name: "network-proxy".to_string(),
         container_image: String::new(),
         container_image_uid: None,
+        device_uid: None,
         hostname,
         product_version: openshell_core::VERSION.to_string(),
         proxy_ip: listen.ip(),
@@ -892,6 +893,7 @@ pub fn sandbox_instance_event_context(
         sandbox_name: sandbox.unwrap_or_default().to_string(),
         container_image,
         container_image_uid: None,
+        device_uid: None,
         hostname,
         product_version: openshell_core::VERSION.to_string(),
         proxy_ip: std::net::IpAddr::from([127, 0, 0, 1]),
@@ -935,6 +937,9 @@ pub struct SandboxInstanceConfig {
     pub container_image: String,
     /// Immutable workload image ID resolved by the driver, when available.
     pub container_image_uid: Option<String>,
+    /// Stable id of the isolation instance (VM, container, or pod) hosting this
+    /// sandbox, resolved by the driver. Surfaced as OCSF `device.uid`.
+    pub device_uid: Option<String>,
     pub openshell_endpoint: Option<String>,
     /// Peer endpoint of the gateway replica serving the shared host, which
     /// the session dials instead of `openshell_endpoint` when set and
@@ -986,6 +991,7 @@ impl SandboxInstanceConfig {
         context
             .container_image_uid
             .clone_from(&self.container_image_uid);
+        context.device_uid.clone_from(&self.device_uid);
         context
     }
 }
@@ -1118,6 +1124,7 @@ pub async fn run_sandbox_instance(
         sandbox,
         container_image: _,
         container_image_uid: _,
+        device_uid: _,
         openshell_endpoint,
         gateway_home,
         policy_rules,
@@ -4891,6 +4898,7 @@ mod tests {
             sandbox: None,
             container_image: "registry.example/agent:latest".into(),
             container_image_uid: Some("sha256:workload".into()),
+            device_uid: None,
             openshell_endpoint: None,
             gateway_home: None,
             policy_rules: None,

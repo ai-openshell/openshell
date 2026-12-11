@@ -6529,6 +6529,7 @@ fn shared_instance_registration(
             .and_then(serde_json::Value::as_str)
             .unwrap_or_default()
             .to_string(),
+        isolation_instance_uid: None,
         proxy_ca: openshell_supervisor_control::ProxyCaMaterial {
             certificate_pem: proxy_ca.certificate_pem,
             private_key_pem: openshell_supervisor_control::SecretPem::new(proxy_ca.private_key_pem),

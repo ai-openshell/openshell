@@ -101,6 +101,7 @@ fn activation(prepared: &PreparedRuntimeRegistration) -> SandboxInstanceRegistra
         .unwrap(),
         workdir: None,
         container_image: String::new(),
+        isolation_instance_uid: None,
         proxy_ca: openshell_supervisor_control::ProxyCaMaterial {
             certificate_pem: tls.certificate_chain_pem,
             private_key_pem: openshell_supervisor_control::SecretPem::new(tls.private_key_pem),
@@ -275,6 +276,43 @@ async fn activation_retains_the_prepared_route_and_rejects_changed_coordinates()
             .register(&prepared.route, &prepared.runtime_descriptor.tls)
             .is_ok()
     );
+}
+
+#[tokio::test]
+async fn registration_isolation_instance_uid_becomes_the_instance_device_uid() {
+    let root = tempfile::tempdir().unwrap();
+    let host = host(root.path());
+    let prepared = prepared("rt-prepared-0123456789");
+    host.reconcile(&snapshot(vec![prepared.to_assignment().unwrap()]))
+        .await
+        .unwrap();
+    for (index, (uid, expected)) in [
+        (Some("instance-7f3a"), Some("instance-7f3a")),
+        (None, None),
+        (Some("  "), None),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut registration = activation(&prepared);
+        registration.isolation_instance_uid = uid.map(str::to_string);
+        // The id travels in persisted launch material, so it must survive
+        // the assignment encoding the coordinator stores and replays.
+        let assignment = registration.to_assignment().unwrap();
+        let decoded =
+            SandboxInstanceRegistration::from_launch_material(&assignment.launch_material).unwrap();
+        assert_eq!(decoded.isolation_instance_uid.as_deref(), uid);
+        let instance_dir = root.path().join(format!("instance-{index}"));
+        std::fs::create_dir(&instance_dir).unwrap();
+        let (bindings, body) = host.instance_launch(decoded, None, &instance_dir).unwrap();
+        assert_eq!(bindings.event_context.device_uid.as_deref(), expected);
+        drop(body);
+    }
+    // Material written before the field existed still decodes, unset.
+    let legacy = serde_json::to_value(activation(&prepared)).unwrap();
+    assert!(legacy.get("isolation_instance_uid").is_none());
+    let decoded: SandboxInstanceRegistration = serde_json::from_value(legacy).unwrap();
+    assert!(decoded.isolation_instance_uid.is_none());
 }
 
 #[tokio::test]
