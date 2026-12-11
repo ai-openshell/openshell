@@ -320,13 +320,11 @@ built by `nix run .#build-artifacts` or downloaded by CI.
 
 #### Docker and Podman environments
 
-Core builds no Docker or Podman compute driver. The `binaries` installer
-installs the driver for the environment's engine from
-`artifacts/drivers/<target>/openshell-driver-docker` or
-`openshell-driver-podman` (for example `x86_64-unknown-linux-gnu`) and fails if
-it is missing, so to run a suite in a Docker or Podman environment, put a
-driver built in `ai-openshell/desktop` there first. Core's own CI rows use only
-the k3s environments.
+Core's gateway has no compute drivers compiled in, so core's own CI rows use
+only the k3s environments. The `binaries` installer runs the gateway at
+`artifacts/binaries/<target>/openshell-gateway` on the environment's Docker or
+Podman engine. To run a suite in a Docker or Podman environment, put a gateway
+with the drivers compiled in, built in `ai-openshell/desktop`, at that path.
 
 A flaky or broken test is marked `#[ignore = "<issue link>"]`, which takes it
 out of every environment until it's fixed.
