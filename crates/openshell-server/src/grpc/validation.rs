@@ -206,6 +206,7 @@ pub(super) fn validate_sandbox_spec(name: &str, spec: &SandboxSpec) -> Result<()
     if !spec.command.is_empty() {
         validate_main_process_command(&spec.command)?;
     }
+    validate_launch_workload_size(spec)?;
     validate_restart_policy(spec)?;
 
     // --- spec.policy serialized size ---
@@ -275,6 +276,46 @@ fn validate_sandbox_policy_size(spec: &SandboxSpec) -> Result<(), Status> {
         }
     }
 
+    Ok(())
+}
+
+/// Reject a merged environment and command that would not fit in a shared
+/// supervisor launch record once encoded. The per-field limits alone allow
+/// combinations, or escape-heavy values, that exceed it.
+fn validate_launch_workload_size(spec: &SandboxSpec) -> Result<(), Status> {
+    use openshell_core::sandbox_env::{
+        MAX_LAUNCH_WORKLOAD_BYTES, MainProcessConfig, launch_workload_encoded_size,
+        merged_workload_environment,
+    };
+    let no_template_environment = std::collections::HashMap::new();
+    let environment = merged_workload_environment(
+        spec.template
+            .as_ref()
+            .map_or(&no_template_environment, |template| &template.environment),
+        &spec.environment,
+    );
+    let main_process = if spec.command.is_empty() {
+        MainProcessConfig::scratch()
+    } else {
+        MainProcessConfig {
+            version: MainProcessConfig::VERSION,
+            command: spec.command.clone(),
+            tty: spec.tty,
+            // The driver may set this; `false` is the longer encoding.
+            await_main_process_attachment: false,
+        }
+    };
+    let size = launch_workload_encoded_size(&environment, &main_process)
+        .map_err(|_| Status::internal("encode sandbox launch input"))?;
+    if size > MAX_LAUNCH_WORKLOAD_BYTES {
+        return Err(invalid_argument(
+            "spec",
+            format!(
+                "sandbox environment and command exceed the {MAX_LAUNCH_WORKLOAD_BYTES} byte \
+                 launch limit once encoded ({size} bytes)"
+            ),
+        ));
+    }
     Ok(())
 }
 
@@ -1462,6 +1503,64 @@ mod tests {
         let err = validate_sandbox_spec("ok", &spec).unwrap_err();
         assert_eq!(err.code(), Code::InvalidArgument);
         assert!(err.message().contains("value"));
+    }
+
+    /// `count` entries of `value_len` bytes each, all `fill`, named `{prefix}{i}`.
+    fn env_map(
+        prefix: &str,
+        count: usize,
+        value_len: usize,
+        fill: char,
+    ) -> HashMap<String, String> {
+        (0..count)
+            .map(|i| (format!("{prefix}{i}"), fill.to_string().repeat(value_len)))
+            .collect()
+    }
+
+    #[test]
+    fn validate_sandbox_spec_accepts_plain_template_and_request_environments_at_their_limits() {
+        let spec = SandboxSpec {
+            environment: env_map("REQ_", 32, 8000, 'a'),
+            template: Some(SandboxTemplate {
+                environment: env_map("TPL_", 32, 8000, 'b'),
+                ..Default::default()
+            }),
+            command: vec!["/bin/sh".to_string(), "c".repeat(MAX_EXEC_ARG_LEN)],
+            ..Default::default()
+        };
+        assert!(validate_sandbox_spec("ok", &spec).is_ok());
+    }
+
+    #[test]
+    fn validate_sandbox_spec_rejects_environment_that_exceeds_launch_limit_once_encoded() {
+        // Each map passes its own size limit, but JSON escapes every control
+        // character to six bytes in the shared supervisor launch record.
+        let spec = SandboxSpec {
+            environment: env_map("REQ_", 16, 8000, '\u{1}'),
+            template: Some(SandboxTemplate {
+                environment: env_map("TPL_", 16, 8000, '\u{1}'),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let err = validate_sandbox_spec("ok", &spec).unwrap_err();
+        assert_eq!(err.code(), Code::InvalidArgument);
+        assert!(err.message().contains("launch limit"), "{}", err.message());
+    }
+
+    #[test]
+    fn validate_sandbox_spec_counts_request_overrides_once() {
+        // Request entries replace template entries with the same key.
+        let shared = env_map("SAME_", 12, 8000, '\u{1}');
+        let spec = SandboxSpec {
+            environment: shared.clone(),
+            template: Some(SandboxTemplate {
+                environment: shared,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(validate_sandbox_spec("ok", &spec).is_ok());
     }
 
     #[test]

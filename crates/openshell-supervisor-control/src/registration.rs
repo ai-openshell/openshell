@@ -22,11 +22,18 @@ use crate::proto::SandboxInstanceAssignment;
 
 /// Largest launch material one assignment may carry.
 ///
-/// Budgets for an admitted `BoundaryConfig` (up to 256 KiB workload
-/// environment + 256 KiB main-process argv, JSON-encoded), `JoinServerConfig`,
-/// and gateway/proxy credentials while staying within Kubernetes' 1 MiB Secret
-/// decoded-value limit and `bootstrap::MAX_CONFIG_BYTES`.
+/// The gateway admits at most `sandbox_env::MAX_LAUNCH_WORKLOAD_BYTES` of
+/// encoded environment and main-process spec; the remainder holds the
+/// boundary configuration, Join material, and credentials (up to 256 KiB of
+/// collector TLS files and headers). Matches Kubernetes' 1 MiB Secret limit
+/// and `bootstrap::MAX_CONFIG_BYTES`.
 pub const MAX_LAUNCH_MATERIAL_BYTES: usize = 1024 * 1024;
+/// Room reserved outside the workload input for everything else in the record.
+const LAUNCH_MATERIAL_NON_WORKLOAD_BYTES: usize = 384 * 1024;
+const _: () = assert!(
+    openshell_core::sandbox_env::MAX_LAUNCH_WORKLOAD_BYTES + LAUNCH_MATERIAL_NON_WORKLOAD_BYTES
+        <= MAX_LAUNCH_MATERIAL_BYTES
+);
 /// Time a shared supervisor gives a withdrawn sandbox instance's workload to
 /// stop before cancelling the instance.
 pub const INSTANCE_REMOVAL_GRACE: Duration = Duration::from_secs(20);
@@ -372,7 +379,14 @@ mod tests {
     }
 
     #[test]
-    fn shared_assignment_accepts_large_workload_environment_with_join_bootstrap() {
+    /// The largest workload input the gateway admits must fit in a shared
+    /// assignment alongside the Join bootstrap and credentials, and survive
+    /// the round trip. Control characters are the worst case: JSON escapes
+    /// each as six bytes, and seven inside the doubly encoded process spec.
+    fn shared_assignment_accepts_largest_admitted_workload_with_join_bootstrap() {
+        use openshell_core::sandbox_env::{
+            MAX_LAUNCH_WORKLOAD_BYTES, MainProcessConfig, launch_workload_encoded_size,
+        };
         use openshell_sandbox_backend::boundary_protocol::{
             BoundaryConfig, BoundaryListener, GatewayVerificationKey, SandboxTlsClientConfig,
             SandboxTlsServerConfig,
@@ -398,8 +412,21 @@ mod tests {
             "evidence_digest": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
         }))
         .unwrap();
-        let mut child_env = HashMap::new();
-        child_env.insert("BIG_PAYLOAD".to_string(), "a".repeat(255 * 1024));
+        let main_process = MainProcessConfig {
+            version: MainProcessConfig::VERSION,
+            command: vec!["/bin/sh".to_string(), "\u{1}".repeat(32 * 1024)],
+            tty: false,
+            await_main_process_attachment: false,
+        };
+        let mut child_env = HashMap::from([("BIG_PAYLOAD".to_string(), String::new())]);
+        let unpadded = launch_workload_encoded_size(&child_env, &main_process).unwrap();
+        child_env.insert(
+            "BIG_PAYLOAD".to_string(),
+            "\u{1}".repeat((MAX_LAUNCH_WORKLOAD_BYTES - unpadded) / 6),
+        );
+        let workload_size = launch_workload_encoded_size(&child_env, &main_process).unwrap();
+        assert!(workload_size <= MAX_LAUNCH_WORKLOAD_BYTES);
+        assert!(workload_size > MAX_LAUNCH_WORKLOAD_BYTES - 6);
         let boundary_config = BoundaryConfig {
             boundary_id: "sandbox-large-env".to_string(),
             generation: generation.clone(),
@@ -470,10 +497,7 @@ mod tests {
                 "sandbox_expires_at": 0
             }))
             .unwrap(),
-            main_process_spec: serde_json::to_string(
-                &openshell_core::sandbox_env::MainProcessConfig::scratch(),
-            )
-            .unwrap(),
+            main_process_spec: serde_json::to_string(&main_process).unwrap(),
             workdir: None,
             container_image: "sandbox:latest".to_string(),
             proxy_ca: ProxyCaMaterial {
@@ -484,11 +508,12 @@ mod tests {
         };
 
         let assignment = registration.to_assignment().unwrap();
-        assert!(
-            assignment.launch_material.len() > 256 * 1024,
-            "regression case must exceed the former 256 KiB cap"
-        );
+        assert!(assignment.launch_material.len() <= MAX_LAUNCH_MATERIAL_BYTES);
         let decoded = SandboxInstanceRegistration::from_assignment(&assignment).unwrap();
+        assert_eq!(
+            MainProcessConfig::decode(&decoded.main_process_spec).unwrap(),
+            main_process
+        );
         assert_eq!(decoded.bootstrap.unwrap().config.child_env, child_env);
     }
 }
