@@ -40,9 +40,7 @@ ALIGNED_WORKSPACES = (
     "tests/suites/conformance",
     "tests/suites/continuity",
     "tests/suites/destructive",
-    "tests/suites/drivers/docker",
     "tests/suites/drivers/kubernetes",
-    "tests/suites/drivers/podman",
     "tests/suites/features",
 )
 

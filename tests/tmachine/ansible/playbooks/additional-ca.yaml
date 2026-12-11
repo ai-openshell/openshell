@@ -2,8 +2,8 @@
 
 # Create a CA (additional-ca-certificate.yaml) and configure the gateway to
 # trust it for sandbox egress (`additional_ca_bundle`). The settings go to the
-# gateway overrides (the gateway_overrides role), which the binaries, deb and
-# rpm installers apply.
+# gateway overrides (the gateway_overrides role), which the binaries installer
+# applies.
 ---
 - name: Additional destination CA for tests
   hosts: all
