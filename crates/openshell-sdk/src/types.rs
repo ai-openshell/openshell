@@ -422,6 +422,10 @@ pub struct SandboxRef {
     pub labels: HashMap<String, String>,
     pub resource_version: u64,
     pub exit_code: Option<i32>,
+    /// Latest user-facing conditions reported by the gateway or its compute driver.
+    pub conditions: Vec<SandboxCondition>,
+    /// Provisioning attempt details, when reported by the gateway.
+    pub provisioning: Option<SandboxProvisioning>,
     /// Public OpenSSH SHA256 host identity; absent on older gateways.
     pub host_key_fingerprint: Option<String>,
     pub created_from_workload_template: Option<SandboxWorkloadTemplateProvenance>,
@@ -435,6 +439,78 @@ pub struct SandboxRef {
     pub restart_count: u32,
     pub next_restart_at_ms: Option<i64>,
     pub main_process_started_at_ms: Option<i64>,
+}
+
+/// A user-facing readiness or lifecycle observation.
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub struct SandboxCondition {
+    /// Condition class, as reported by the gateway or platform.
+    pub kind: String,
+    /// Reported state, such as `True`, `False`, or `Unknown`.
+    pub status: String,
+    /// Short machine-readable reason, when supplied.
+    pub reason: String,
+    /// Human-readable context, when supplied.
+    pub message: String,
+    /// Unix time in milliseconds of the last transition, when reported.
+    pub transition_at_ms: Option<i64>,
+}
+
+impl From<proto::SandboxCondition> for SandboxCondition {
+    fn from(condition: proto::SandboxCondition) -> Self {
+        Self {
+            kind: condition.r#type,
+            status: condition.status,
+            reason: condition.reason,
+            message: condition.message,
+            transition_at_ms: condition
+                .transition_time
+                .as_ref()
+                .and_then(|time| openshell_core::time::timestamp_to_millis(time).ok()),
+        }
+    }
+}
+
+/// Gateway-reported timing and outcome for the current provisioning attempt.
+///
+/// Timestamps are Unix milliseconds. A missing value means the gateway has
+/// not reported that milestone.
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub struct SandboxProvisioning {
+    pub attempt_id: String,
+    /// Absolute deadline for initial image preparation and supervisor startup.
+    pub preparation_deadline_ms: Option<i64>,
+    /// First authenticated supervisor configuration report for this attempt.
+    pub admission_started_at_ms: Option<i64>,
+    /// Current preparation or admission-repair deadline.
+    pub deadline_ms: Option<i64>,
+    /// Time the gateway declared the attempt timed out.
+    pub timed_out_at_ms: Option<i64>,
+    /// Time the gateway finished reclaiming the failed attempt's compute.
+    pub cleanup_completed_at_ms: Option<i64>,
+    /// Safe gateway-authored cleanup diagnostic, when available.
+    pub cleanup_error: Option<String>,
+}
+
+impl From<proto::SandboxProvisioning> for SandboxProvisioning {
+    fn from(provisioning: proto::SandboxProvisioning) -> Self {
+        let millis = |time: Option<_>| {
+            time.as_ref()
+                .and_then(|time| openshell_core::time::timestamp_to_millis(time).ok())
+        };
+        Self {
+            attempt_id: provisioning.attempt_id,
+            preparation_deadline_ms: millis(provisioning.preparation_deadline),
+            admission_started_at_ms: millis(provisioning.admission_start_time),
+            deadline_ms: millis(provisioning.deadline),
+            timed_out_at_ms: millis(provisioning.timeout_time),
+            cleanup_completed_at_ms: millis(provisioning.cleanup_completed_time),
+            cleanup_error: (!provisioning.cleanup_error.is_empty())
+                .then_some(provisioning.cleanup_error),
+        }
+    }
 }
 
 /// Reusable workload template revision used to create a sandbox.
@@ -455,23 +531,7 @@ impl SandboxRef {
                     name: p.name,
                     resource_version: p.resource_version,
                 });
-        let (exit_code, restart_count, next_restart_at_ms, main_process_started_at_ms) = sandbox
-            .status
-            .as_ref()
-            .map_or((None, 0, None, None), |status| {
-                (
-                    status.exit_code,
-                    status.restart_count,
-                    status
-                        .next_restart_time
-                        .as_ref()
-                        .and_then(|time| openshell_core::time::timestamp_to_millis(time).ok()),
-                    status
-                        .main_process_started_time
-                        .as_ref()
-                        .and_then(|time| openshell_core::time::timestamp_to_millis(time).ok()),
-                )
-            });
+        let status = sandbox.status.unwrap_or_default();
         let meta = sandbox.metadata.unwrap_or_default();
         Self {
             id: meta.id,
@@ -480,16 +540,24 @@ impl SandboxRef {
             phase,
             labels: meta.labels,
             resource_version: meta.resource_version,
-            exit_code,
+            exit_code: status.exit_code,
+            conditions: status.conditions.into_iter().map(Into::into).collect(),
+            provisioning: status.provisioning.map(Into::into),
             host_key_fingerprint: (!sandbox.host_key_fingerprint.is_empty())
                 .then_some(sandbox.host_key_fingerprint),
             created_from_workload_template,
             service_urls: HashMap::new(),
             application_service_urls: HashMap::new(),
             gateway_service_urls: HashMap::new(),
-            restart_count,
-            next_restart_at_ms,
-            main_process_started_at_ms,
+            restart_count: status.restart_count,
+            next_restart_at_ms: status
+                .next_restart_time
+                .as_ref()
+                .and_then(|time| openshell_core::time::timestamp_to_millis(time).ok()),
+            main_process_started_at_ms: status
+                .main_process_started_time
+                .as_ref()
+                .and_then(|time| openshell_core::time::timestamp_to_millis(time).ok()),
         }
     }
 }
