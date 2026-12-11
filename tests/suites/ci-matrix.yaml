@@ -92,10 +92,11 @@ rows:
   - { suite: features/host-gateway,              environment: ubuntu-k3s,                                  installer: k3s-ha }
   - { suite: features/routable-host-ip,          environment: ubuntu-k3s,                                  installer: k3s-ha }
   - { suite: destructive/kubernetes-shared-supervisor, environment: ubuntu-k3s,                            installer: k3s-shared-supervisor-ha }
-  # The k3s-shared-supervisor-node, k3s-spire-node-local and k3s-warm-pool
-  # rows run no tests until #6249 (several nodes) and #6324 are fixed, because
-  # unsupported.yaml skips their tests. They stay so each installer still has
-  # to come up, and fixing an issue only means dropping its skips.
+  # The k3s-shared-supervisor-node, k3s-spire-node-local, k3s-warm-pool and
+  # k3s-warm-pool-shared-supervisor rows run no tests until #6249 (several
+  # nodes), #6324 and #6502 are fixed, because unsupported.yaml skips their
+  # tests. They stay so each installer still has to come up, and fixing an
+  # issue only means dropping its skips.
   - { suite: destructive/kubernetes-shared-supervisor-node, environment: ubuntu-k3s,                       installer: k3s-shared-supervisor-node }
   - { suite: destructive/kubernetes-shared-supervisor-scaling, environment: ubuntu-k3s,                    installer: k3s-shared-supervisor-scaling }
   - { suite: destructive/kubernetes-spire,       environment: ubuntu-k3s,                                  installer: k3s-spire }
