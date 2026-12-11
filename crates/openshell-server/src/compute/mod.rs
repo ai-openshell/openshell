@@ -1395,31 +1395,6 @@ enum SupervisorSessionStateUpdate<'a> {
 
 impl ComputeRuntime {
     #[allow(clippy::too_many_arguments)]
-    pub(crate) async fn from_driver(
-        driver_name: String,
-        driver: SharedComputeDriver,
-        driver_process: Option<Arc<ManagedDriverProcess>>,
-        store: Arc<Store>,
-        sandbox_index: SandboxIndex,
-        sandbox_watch_bus: SandboxWatchBus,
-        tracing_log_bus: TracingLogBus,
-        supervisor_sessions: Arc<SupervisorSessionRegistry>,
-    ) -> Result<Self, ComputeError> {
-        Self::from_driver_with_external_shared_supervision(
-            driver_name,
-            driver,
-            driver_process,
-            store,
-            sandbox_index,
-            sandbox_watch_bus,
-            tracing_log_bus,
-            supervisor_sessions,
-            None,
-        )
-        .await
-    }
-
-    #[allow(clippy::too_many_arguments)]
     #[tracing::instrument(
         name = "driver.initialize",
         skip_all,
@@ -1429,7 +1404,7 @@ impl ComputeRuntime {
             driver.name = %driver_name,
         )
     )]
-    async fn from_driver_with_external_shared_supervision(
+    pub(crate) async fn from_driver(
         driver_name: String,
         driver: SharedComputeDriver,
         driver_process: Option<Arc<ManagedDriverProcess>>,
@@ -1438,7 +1413,6 @@ impl ComputeRuntime {
         sandbox_watch_bus: SandboxWatchBus,
         tracing_log_bus: TracingLogBus,
         supervisor_sessions: Arc<SupervisorSessionRegistry>,
-        external_shared_supervision: Option<ExternalSharedSupervisionOptions>,
     ) -> Result<Self, ComputeError> {
         let gateway = gateway_metadata(ExtensionFamily::Compute);
         let capabilities = driver
@@ -1458,11 +1432,6 @@ impl ComputeRuntime {
             capabilities.extension.clone(),
         )
         .map_err(|error| ComputeError::Message(error.to_string()))?;
-        let external_shared_supervision = external_shared_supervision
-            .map(external_shared_supervision::ExternalSharedSupervision::new);
-        let supervisor_host = external_shared_supervision
-            .as_ref()
-            .map(|supervision| supervision.controller().clone());
         info!(
             configured_driver = %driver_name,
             advertised_driver = %capabilities.driver_name,
@@ -1516,9 +1485,9 @@ impl ComputeRuntime {
             ssh_identities: Arc::new(OnceLock::new()),
             supervisor_otlp_headers: Arc::new(OnceLock::new()),
             supervisor_otlp_tls: Arc::new(OnceLock::new()),
-            supervisor_host,
+            supervisor_host: None,
             dedicated_warm_supervision: None,
-            external_shared_supervision,
+            external_shared_supervision: None,
             service_route_index: Arc::new(OnceLock::new()),
             lifecycle_changed: Arc::new(OnceLock::new()),
             #[cfg(test)]
@@ -1535,6 +1504,19 @@ impl ComputeRuntime {
         supervisor_host: Option<openshell_supervisor_control::SupervisorHostController>,
     ) -> Self {
         self.supervisor_host = supervisor_host;
+        self
+    }
+
+    /// Serve gateway-owned shared supervision for an external compute driver.
+    pub(crate) fn with_external_shared_supervision(
+        mut self,
+        options: Option<ExternalSharedSupervisionOptions>,
+    ) -> Self {
+        let supervision = options.map(external_shared_supervision::ExternalSharedSupervision::new);
+        self.supervisor_host = supervision
+            .as_ref()
+            .map(|supervision| supervision.controller().clone());
+        self.external_shared_supervision = supervision;
         self
     }
 
@@ -1693,7 +1675,6 @@ impl ComputeRuntime {
         self.lifecycle_gates.entry_count()
     }
 
-    #[cfg(test)]
     pub(crate) async fn new_remote_driver(
         endpoint: AcquiredRemoteDriverEndpoint,
         store: Arc<Store>,
@@ -1702,30 +1683,8 @@ impl ComputeRuntime {
         tracing_log_bus: TracingLogBus,
         supervisor_sessions: Arc<SupervisorSessionRegistry>,
     ) -> Result<Self, ComputeError> {
-        Self::new_remote_driver_with_shared_supervision(
-            endpoint,
-            store,
-            sandbox_index,
-            sandbox_watch_bus,
-            tracing_log_bus,
-            supervisor_sessions,
-            None,
-        )
-        .await
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) async fn new_remote_driver_with_shared_supervision(
-        endpoint: AcquiredRemoteDriverEndpoint,
-        store: Arc<Store>,
-        sandbox_index: SandboxIndex,
-        sandbox_watch_bus: SandboxWatchBus,
-        tracing_log_bus: TracingLogBus,
-        supervisor_sessions: Arc<SupervisorSessionRegistry>,
-        external_shared_supervision: Option<ExternalSharedSupervisionOptions>,
-    ) -> Result<Self, ComputeError> {
         let driver = Arc::new(RemoteComputeDriver::new(endpoint.channel));
-        Self::from_driver_with_external_shared_supervision(
+        Self::from_driver(
             endpoint.name,
             driver.clone(),
             endpoint.driver_process,
@@ -1734,7 +1693,6 @@ impl ComputeRuntime {
             sandbox_watch_bus,
             tracing_log_bus,
             supervisor_sessions,
-            external_shared_supervision,
         )
         .await
         .map(|runtime| {
@@ -1855,14 +1813,12 @@ impl ComputeRuntime {
     }
 
     /// Attach gateway-owned shared supervision bootstrap to a `StartSandboxRequest`
-    /// (and optional recreate `DriverSandbox`). When `superseded_generation` is
-    /// provided and differs from the launch generation, retires only that
-    /// superseded generation; otherwise durably retires older generations while
-    /// preserving an already-published assignment for this generation.
+    /// (and optional recreate `DriverSandbox`), durably retiring older
+    /// generations while preserving an already-published assignment for this
+    /// generation.
     async fn prepare_shared_start_launch(
         &self,
         sandbox: &Sandbox,
-        superseded_generation: Option<&str>,
         request: &mut StartSandboxRequest,
         recreate: Option<&mut DriverSandbox>,
     ) -> Result<Option<Box<external_shared_supervision::PreparedSharedLaunch>>, Status> {
@@ -1876,24 +1832,12 @@ impl ComputeRuntime {
             serde_json::from_slice(&request.launch_authentication)
                 .map_err(|_| Status::internal("invalid sandbox launch authentication"))?;
         let generation = authentication.supervisor.runtime_generation.to_string();
-        let retirement = match superseded_generation {
-            Some(previous) if previous != generation => Some(
-                openshell_supervisor_control::SandboxAssignmentRetirement::MatchingGeneration(
-                    previous.to_string(),
-                ),
-            ),
-            Some(_) => None,
-            None => Some(
-                openshell_supervisor_control::SandboxAssignmentRetirement::ExceptGeneration(
-                    generation,
-                ),
-            ),
-        };
-        if let Some(scope) = retirement {
-            ext.retire_sandbox(sandbox.object_id(), scope)
-                .await
-                .map_err(Status::internal)?;
-        }
+        ext.retire_sandbox(
+            sandbox.object_id(),
+            openshell_supervisor_control::SandboxAssignmentRetirement::ExceptGeneration(generation),
+        )
+        .await
+        .map_err(Status::internal)?;
         let driver_sandbox = request
             .sandbox
             .as_ref()
@@ -3388,17 +3332,17 @@ impl ComputeRuntime {
         // provisioning input from mutable runtime inspection output.
         let mut request =
             self.driver_start_request(&starting, launch_authentication, expected_runtime_identity)?;
-        let superseded_generation = sandbox_runtime_generation(&previous)
-            .ok()
-            .map(openshell_core::sandbox_generation::SandboxGenerationId::into_string);
-        let prepared_shared_launch = self
-            .prepare_shared_start_launch(
-                &starting,
-                superseded_generation.as_deref(),
-                &mut request,
-                recreate.as_mut(),
-            )
-            .await?;
+        let prepared_shared_launch = match self
+            .prepare_shared_start_launch(&starting, &mut request, recreate.as_mut())
+            .await
+        {
+            Ok(prepared) => prepared,
+            Err(status) => {
+                let _sandbox_guard = self.lock_sandbox_for_lifecycle(&lifecycle_guard).await;
+                let _ = self.restore_lifecycle_snapshot(&starting, &previous).await;
+                return Err(status);
+            }
+        };
         let driver = self.driver.clone();
         let operation_id = sandbox_id.clone();
         let result = Box::pin(self.await_provisioning_operation(&starting, async move {
@@ -3742,6 +3686,23 @@ impl ComputeRuntime {
         if self.restore_lifecycle_snapshot(&settled, &rollback).await {
             if resuming && let Err(error) = self.cleanup_stopped_sandbox_sessions(&rollback).await {
                 warn!(sandbox_id, %error, "Failed to clean up stopped sandbox after start compensation");
+            } else if !resuming
+                && let Some(ext) = self.external_shared_supervision.as_ref()
+                && let Ok(generation) = sandbox_runtime_generation(&settled)
+                && let Err(error) = ext
+                    .retire_sandbox(
+                        &sandbox_id,
+                        openshell_supervisor_control::SandboxAssignmentRetirement::MatchingGeneration(
+                            generation.into_string(),
+                        ),
+                    )
+                    .await
+            {
+                warn!(
+                    sandbox_id,
+                    %error,
+                    "Failed to retire shared supervision assignment after start compensation"
+                );
             }
             original
         } else {
@@ -4987,6 +4948,21 @@ impl ComputeRuntime {
                     .await
                 {
                     Ok(_) => {
+                        if let Some(ext) = self.external_shared_supervision.as_ref()
+                            && let Err(err) = ext
+                                .retire_sandbox(
+                                    &sandbox_id,
+                                    openshell_supervisor_control::SandboxAssignmentRetirement::All,
+                                )
+                                .await
+                        {
+                            warn!(
+                                sandbox_id,
+                                sandbox_name,
+                                error = %err,
+                                "Failed to retire shared supervision assignments during gateway shutdown"
+                            );
+                        }
                         info!(
                             sandbox_id,
                             sandbox_name,
@@ -5186,7 +5162,7 @@ impl ComputeRuntime {
                 }
             };
             let prepared_shared_launch = match self
-                .prepare_shared_start_launch(&sandbox, None, &mut request, None)
+                .prepare_shared_start_launch(&sandbox, &mut request, None)
                 .await
             {
                 Ok(prepared) => prepared,
@@ -5478,7 +5454,7 @@ impl ComputeRuntime {
                         }
                     };
                     let prepared_shared_launch = match self
-                        .prepare_shared_start_launch(&sandbox, None, &mut request, None)
+                        .prepare_shared_start_launch(&sandbox, &mut request, None)
                         .await
                     {
                         Ok(prepared) => prepared,
@@ -6022,9 +5998,6 @@ impl ComputeRuntime {
         let operation_id = sandbox_id.to_string();
         let operation_name = sandbox_name.clone();
         let expected_runtime_identity = sandbox_compute_runtime_identity(&current);
-        let superseded_generation = sandbox_runtime_generation(&current)
-            .ok()
-            .map(openshell_core::sandbox_generation::SandboxGenerationId::into_string);
         // One detached worker owns STOP and START. Caller cancellation cannot
         // strand a raw START, and the monitor may release the local gate while
         // the durable pending flag still protects the unresolved operation.
@@ -6071,12 +6044,7 @@ impl ComputeRuntime {
                     expected_runtime_identity,
                 )?;
                 let prepared_shared_launch = runtime
-                    .prepare_shared_start_launch(
-                        &armed,
-                        superseded_generation.as_deref(),
-                        &mut request,
-                        None,
-                    )
+                    .prepare_shared_start_launch(&armed, &mut request, None)
                     .await?;
                 let start =
                     runtime
@@ -6100,7 +6068,34 @@ impl ComputeRuntime {
                             .await
                         {
                             Ok(()) => RestartOutcome::Started(start_response),
-                            Err(status) => RestartOutcome::DriverError("start", status),
+                            Err(status) => {
+                                let stop_id = operation_id.clone();
+                                let stop_name = operation_name.clone();
+                                if let Err(stop_err) = runtime
+                                    .driver
+                                    .call_owned(
+                                        openshell_otel::rpc::STOP_SANDBOX,
+                                        Some(&operation_id),
+                                        move |driver| async move {
+                                            driver
+                                                .stop_sandbox(Request::new(StopSandboxRequest {
+                                                    sandbox_id: stop_id,
+                                                    name: stop_name,
+                                                }))
+                                                .await
+                                        },
+                                    )
+                                    .await
+                                    && stop_err.code() != Code::NotFound
+                                {
+                                    warn!(
+                                        sandbox_id = %operation_id,
+                                        error = %stop_err,
+                                        "Failed to stop restarted compute after shared supervision publication failure"
+                                    );
+                                }
+                                RestartOutcome::DriverError("start", status)
+                            }
                         }
                     }
                     Err(status) => RestartOutcome::DriverError("start", status),
@@ -24331,18 +24326,16 @@ endpoint = { kind = "unix", socket_path = "/run/agent-substrate/isolation.sock" 
             preferred_member: String::new(),
         });
 
-        let mut runtime =
-            test_runtime_with_gateway_managed_lifecycle(driver.clone(), "docker").await;
-        let ext = external_shared_supervision::ExternalSharedSupervision::new(
-            ExternalSharedSupervisionOptions {
+        let runtime = test_runtime_with_gateway_managed_lifecycle(driver.clone(), "docker")
+            .await
+            .with_external_shared_supervision(Some(ExternalSharedSupervisionOptions {
                 pool_limits: PoolLimits::default(),
                 recovery_timeout_secs: None,
-            },
-        );
-        ext.controller()
+            }));
+        runtime
+            .supervisor_host()
+            .expect("external shared supervision installs supervisor_host")
             .install_placement(Arc::new(CapacityRefusingPlacement));
-        runtime.supervisor_host = Some(ext.controller().clone());
-        runtime.external_shared_supervision = Some(ext);
 
         let material = openshell_bootstrap::jwt::generate_jwt_key().unwrap();
         let authority = Arc::new(
@@ -24440,5 +24433,34 @@ endpoint = { kind = "unix", socket_path = "/run/agent-substrate/isolation.sock" 
                 .iter()
                 .any(|c| c.reason == "SharedSupervisionPublicationFailed")
         );
+
+        // Branch 3: automatic restart stops the restarted compute when shared
+        // supervision publication fails instead of leaving an orphan running.
+        let mut restart_sb =
+            sandbox_record("sb-rec-restart", "rec-restart", SandboxPhase::Starting);
+        restart_sb.spec = Some(SandboxSpec {
+            restart_policy: SandboxRestartPolicy::OnFailure as i32,
+            ..Default::default()
+        });
+        restart_sb.status = Some(SandboxStatus {
+            phase: SandboxPhase::Starting as i32,
+            main_process_instance_id: "instance-1".into(),
+            exit_code: Some(9),
+            restart_count: 1,
+            next_restart_time: restart_timestamp(openshell_core::time::now_ms() - 1),
+            ..Default::default()
+        });
+        runtime.store.put_message(&restart_sb).await.unwrap();
+        let restart_err = runtime
+            .restart_sandbox_runtime("sb-rec-restart")
+            .await
+            .unwrap_err();
+        assert!(
+            restart_err.contains("start") || restart_err.contains("supervisor pool"),
+            "unexpected restart error: {restart_err}"
+        );
+        assert_eq!(driver.start_calls(), 3);
+        // One pre-restart stop + one compensation stop after failed publish.
+        assert_eq!(driver.stop_calls(), 4);
     }
 }

@@ -1764,20 +1764,32 @@ impl SupervisorPool {
         material: &[u8],
         slot: Option<CredentialHandle>,
     ) -> Result<CredentialHandle, String> {
+        self.write_material_entries(payload, object_id, material, None, slot)
+            .await
+            .map(|(launch_handle, _)| launch_handle)
+    }
+
+    async fn write_material_entries(
+        &self,
+        payload: &AssignmentPayload,
+        object_id: &str,
+        material: &[u8],
+        retry_join_token: Option<&str>,
+        slot: Option<CredentialHandle>,
+    ) -> Result<(CredentialHandle, Option<CredentialHandle>), String> {
         let existing = slot
             .into_iter()
             .map(|handle| (LAUNCH_MATERIAL_KEY.to_string(), handle))
             .collect();
         let value = std::str::from_utf8(material)
             .map_err(|_| "sandbox instance launch material is not UTF-8".to_string())?;
+        let mut secrets = HashMap::from([(LAUNCH_MATERIAL_KEY.to_string(), value.to_string())]);
+        if let Some(token) = retry_join_token {
+            secrets.insert(RETRY_JOIN_TOKEN_KEY.to_string(), token.to_string());
+        }
         let handles = self
             .credentials
-            .store_secrets_with_object_id(
-                material_owner(payload),
-                object_id,
-                &HashMap::from([(LAUNCH_MATERIAL_KEY.to_string(), value.to_string())]),
-                &existing,
-            )
+            .store_secrets_with_object_id(material_owner(payload), object_id, &secrets, &existing)
             .await
             .map_err(|status| {
                 format!(
@@ -1785,10 +1797,21 @@ impl SupervisorPool {
                     status.message()
                 )
             })?;
-        handles
+        let launch_handle = handles
             .get(LAUNCH_MATERIAL_KEY)
             .cloned()
-            .ok_or_else(|| "the credential store kept no launch material".to_string())
+            .ok_or_else(|| "the credential store kept no launch material".to_string())?;
+        let retry_handle = if retry_join_token.is_some() {
+            Some(
+                handles
+                    .get(RETRY_JOIN_TOKEN_KEY)
+                    .cloned()
+                    .ok_or_else(|| "the credential store kept no retry Join token".to_string())?,
+            )
+        } else {
+            None
+        };
+        Ok((launch_handle, retry_handle))
     }
 
     async fn load_material(&self, payload: &AssignmentPayload) -> Result<Vec<u8>, String> {
@@ -1841,42 +1864,14 @@ impl SupervisorPool {
         material: &[u8],
         retry_join_token: Option<&str>,
     ) -> Result<(CredentialHandle, Option<CredentialHandle>), String> {
-        let value = std::str::from_utf8(material)
-            .map_err(|_| "sandbox instance launch material is not UTF-8".to_string())?;
-        let mut secrets = HashMap::from([(LAUNCH_MATERIAL_KEY.to_string(), value.to_string())]);
-        if let Some(token) = retry_join_token {
-            secrets.insert(RETRY_JOIN_TOKEN_KEY.to_string(), token.to_string());
-        }
-        let handles = self
-            .credentials
-            .store_secrets_with_object_id(
-                material_owner(payload),
-                &Uuid::new_v4().to_string(),
-                &secrets,
-                &HashMap::new(),
-            )
-            .await
-            .map_err(|status| {
-                format!(
-                    "store sandbox instance launch material: {}",
-                    status.message()
-                )
-            })?;
-        let launch_handle = handles
-            .get(LAUNCH_MATERIAL_KEY)
-            .cloned()
-            .ok_or_else(|| "the credential store kept no launch material".to_string())?;
-        let retry_handle = if retry_join_token.is_some() {
-            Some(
-                handles
-                    .get(RETRY_JOIN_TOKEN_KEY)
-                    .cloned()
-                    .ok_or_else(|| "the credential store kept no retry Join token".to_string())?,
-            )
-        } else {
-            None
-        };
-        Ok((launch_handle, retry_handle))
+        self.write_material_entries(
+            payload,
+            &Uuid::new_v4().to_string(),
+            material,
+            retry_join_token,
+            None,
+        )
+        .await
     }
 
     async fn load_retry_join_token(
@@ -2425,31 +2420,76 @@ impl SupervisorPool {
         Ok(addresses.into_iter().collect())
     }
 
+    /// Delete or retire `record` atomically with any `extra_writes` (such as a
+    /// lifecycle `CheckVersion` fence). Returns `Ok(true)` when deleted/retired
+    /// or already retired, and `Ok(false)` on a version conflict.
+    async fn try_delete_assignment(
+        &self,
+        record: &AssignmentRecord,
+        mut extra_writes: Vec<AtomicWrite>,
+    ) -> Result<bool, String> {
+        if record.payload.phase == RecordPhase::Retired {
+            return Ok(true);
+        }
+        if record.payload.phase == RecordPhase::Published {
+            return self.commit_retirement(record, extra_writes).await;
+        }
+        let id = assignment_object_id(&record.payload.route, &record.payload.writer);
+        let result = if extra_writes.is_empty() {
+            self.store
+                .delete_if(ASSIGNMENT_OBJECT_TYPE, &id, record.resource_version)
+                .await
+                .map(|_| ())
+        } else {
+            extra_writes.push(AtomicWrite::Delete {
+                object_type: ASSIGNMENT_OBJECT_TYPE.into(),
+                id,
+                expected_version: record.resource_version,
+            });
+            self.store.write_atomically(&extra_writes).await.map(|_| ())
+        };
+        match result {
+            Ok(()) => {
+                lock(&self.materials).remove(&record.payload.route);
+                Ok(true)
+            }
+            Err(PersistenceError::Conflict { .. }) => Ok(false),
+            Err(error) => Err(format!("remove supervisor pool instance: {error}")),
+        }
+    }
+
     /// Durably retire matching non-prepared assignments for `sandbox_id`
     /// (including `Reserved` and `Admitting` records) and remove their owner
     /// records so capacity is released immediately.
     ///
-    /// For [`SandboxAssignmentRetirement::ExceptGeneration`], verifies against
-    /// durable lifecycle state that `keep` is still the sandbox's active
-    /// generation before retiring anything so a stale rollover snapshot can
-    /// never retire a newer generation's assignment.
+    /// For [`SandboxAssignmentRetirement::ExceptGeneration`], fences every
+    /// retirement write against the durable `Sandbox` resource version so a
+    /// stale rollover snapshot can never retire a newer generation's
+    /// assignment.
     async fn retire_sandbox_assignments(
         &self,
         sandbox_id: &str,
         scope: &openshell_supervisor_control::SandboxAssignmentRetirement,
     ) -> Result<(), String> {
-        if let openshell_supervisor_control::SandboxAssignmentRetirement::ExceptGeneration(keep) =
-            scope
-        {
-            let sandbox = self
-                .store
-                .get_message::<Sandbox>(sandbox_id)
-                .await
-                .map_err(|error| format!("read sandbox lifecycle state: {error}"))?;
-            if !generation_runs(sandbox.as_ref(), keep) {
-                return Ok(());
+        let mut expected_sandbox_version = match scope {
+            openshell_supervisor_control::SandboxAssignmentRetirement::ExceptGeneration(keep) => {
+                let sandbox = self
+                    .store
+                    .get_message::<Sandbox>(sandbox_id)
+                    .await
+                    .map_err(|error| format!("read sandbox lifecycle state: {error}"))?;
+                if !generation_runs(sandbox.as_ref(), keep) {
+                    return Ok(());
+                }
+                Some(
+                    sandbox
+                        .as_ref()
+                        .and_then(|sandbox| sandbox.metadata.as_ref())
+                        .map_or(0, |metadata| metadata.resource_version),
+                )
             }
-        }
+            _ => None,
+        };
         let assignments = self
             .all_assignments()
             .await
@@ -2458,16 +2498,75 @@ impl SupervisorPool {
             .owners()
             .await
             .map_err(|error| format!("list supervisor instance owners: {error}"))?;
-        for record in assignments.values() {
-            if record.payload.prepared
-                || record.payload.sandbox_id != sandbox_id
-                || !scope.matches(&record.payload.generation)
+        for initial in assignments.values() {
+            if initial.payload.prepared
+                || initial.payload.sandbox_id != sandbox_id
+                || !scope.matches(&initial.payload.generation)
             {
                 continue;
             }
-            self.delete_assignment(record).await?;
-            self.controller.unassign(&record.payload.route);
-            if let Some(owner) = owners.get(&record.payload.route) {
+            let route = initial.payload.route.clone();
+            let mut current = initial.clone();
+            let mut retired = false;
+            for _ in 0..3 {
+                let extra_writes = expected_sandbox_version
+                    .map(|expected_version| AtomicWrite::CheckVersion {
+                        object_type: <Sandbox as crate::persistence::ObjectType>::object_type()
+                            .to_string(),
+                        id: sandbox_id.to_string(),
+                        expected_version,
+                    })
+                    .into_iter()
+                    .collect();
+                if self.try_delete_assignment(&current, extra_writes).await? {
+                    retired = true;
+                    break;
+                }
+                if let openshell_supervisor_control::SandboxAssignmentRetirement::ExceptGeneration(
+                    keep,
+                ) = scope
+                {
+                    let sandbox = self
+                        .store
+                        .get_message::<Sandbox>(sandbox_id)
+                        .await
+                        .map_err(|error| format!("read sandbox lifecycle state: {error}"))?;
+                    if !generation_runs(sandbox.as_ref(), keep) {
+                        return Ok(());
+                    }
+                    expected_sandbox_version = Some(
+                        sandbox
+                            .as_ref()
+                            .and_then(|sandbox| sandbox.metadata.as_ref())
+                            .map_or(0, |metadata| metadata.resource_version),
+                    );
+                }
+                let latest = self
+                    .assignment(&route)
+                    .await
+                    .map_err(|error| format!("read supervisor pool instance: {error}"))?;
+                match latest {
+                    None => {
+                        retired = true;
+                        break;
+                    }
+                    Some(record)
+                        if record.payload.phase == RecordPhase::Retired
+                            || record.payload.prepared
+                            || record.payload.sandbox_id != sandbox_id
+                            || !scope.matches(&record.payload.generation) =>
+                    {
+                        retired = true;
+                        break;
+                    }
+                    Some(record) => current = record,
+                }
+            }
+            if !retired {
+                return Err("the runtime assignment changed during withdrawal".into());
+            }
+            self.controller.unassign(&route);
+            if let Some(owner) = owners.get(&route) {
                 self.remove_owner(owner)
                     .await
                     .map_err(|error| format!("remove supervisor instance owner: {error}"))?;
@@ -7385,6 +7484,12 @@ mod tests {
         // AssignmentPayload and launch_material, and a stale rollover
         // (`ExceptGeneration` for an older generation) preserves the current one.
         fixture
+            .sandbox("sandbox-roll", "generation-1", SandboxPhase::Ready)
+            .await;
+        gw_a.place_launch(launch("rt-roll-0001", "sandbox-roll", "generation-1"))
+            .await
+            .unwrap();
+        fixture
             .sandbox("sandbox-roll", "generation-2", SandboxPhase::Ready)
             .await;
         let mut req = launch("rt-roll-0002", "sandbox-roll", "generation-2");
@@ -7418,5 +7523,28 @@ mod tests {
         assert!(gw_b.assignment("rt-roll-0002").await.unwrap().is_some());
         assert!(fixture.owner("rt-roll-0002").await.is_some());
         assert!(fixture.charged("m1").await.contains("rt-roll-0002"));
+
+        // `ExceptGeneration` for the active generation retires older generations
+        // under a `Sandbox` CheckVersion fence while keeping the active one, and
+        // repeating retirement after completion is idempotent.
+        gw_b.retire_sandbox_assignments(
+            "sandbox-roll",
+            &openshell_supervisor_control::SandboxAssignmentRetirement::ExceptGeneration(
+                "generation-2".to_string(),
+            ),
+        )
+        .await
+        .unwrap();
+        assert!(gw_b.assignment("rt-roll-0001").await.unwrap().is_none());
+        assert!(gw_b.assignment("rt-roll-0002").await.unwrap().is_some());
+        gw_b.retire_sandbox_assignments(
+            "sandbox-roll",
+            &openshell_supervisor_control::SandboxAssignmentRetirement::ExceptGeneration(
+                "generation-2".to_string(),
+            ),
+        )
+        .await
+        .unwrap();
+        assert!(gw_b.assignment("rt-roll-0002").await.unwrap().is_some());
     }
 }

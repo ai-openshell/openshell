@@ -1518,7 +1518,7 @@ impl SupervisorPool {
         self.commit_retirement(record, Vec::new()).await
     }
 
-    async fn commit_retirement(
+    pub(super) async fn commit_retirement(
         &self,
         record: &AssignmentRecord,
         mut writes: Vec<AtomicWrite>,

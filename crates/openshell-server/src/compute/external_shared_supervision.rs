@@ -141,8 +141,10 @@ impl ExternalSharedSupervision {
         sandbox_id: &str,
         generation: &str,
     ) -> Result<Option<(SandboxInstanceRegistration, Option<String>)>, Status> {
-        let published = if let Some(placement) = self.supervision.controller().placement() {
-            placement
+        let (assignment, retry_join_token) = if let Some(placement) =
+            self.supervision.controller().placement()
+        {
+            let Some(published) = placement
                 .sandbox_generation_assignment(sandbox_id.to_string(), generation.to_string())
                 .await
                 .map_err(|error| {
@@ -150,10 +152,9 @@ impl ExternalSharedSupervision {
                         "read existing shared supervision assignment: {error}"
                     ))
                 })?
-        } else {
-            None
-        };
-        let (assignment, retry_join_token) = if let Some(published) = published {
+            else {
+                return Ok(None);
+            };
             (published.assignment, published.retry_join_token)
         } else if let Some(assignment) = self
             .supervision
@@ -180,7 +181,8 @@ impl ExternalSharedSupervision {
     /// Mint the route, single-use Join token, supervisor join material, and
     /// proxy CA for one launch when at least one shared supervisor is
     /// connected (across any gateway replica). Reuses an already-published
-    /// registration for `(sandbox_id, generation)` on idempotent retries.
+    /// registration for `(sandbox_id, generation)` on idempotent retries when
+    /// it matches the launch session and retains its retry Join token.
     /// Returns `Ok(None)` when no shared supervisor is attached.
     pub(crate) async fn prepare_launch(
         &self,
@@ -194,28 +196,55 @@ impl ExternalSharedSupervision {
             .existing_generation_registration(sandbox_id, &generation)
             .await?
         {
-            let mut supervisor_endpoints = existing
-                .bootstrap
+            let now = openshell_core::time::now_ms() / 1000;
+            let join_redeemed = sandbox
+                .metadata
                 .as_ref()
-                .map(|bootstrap| match &bootstrap.config.listener {
-                    BoundaryListener::RuntimeInitiatedTlsTcp { addresses, .. } => addresses
-                        .iter()
-                        .map(ToString::to_string)
-                        .collect::<Vec<_>>(),
-                    _ => Vec::new(),
+                .and_then(|meta| {
+                    meta.annotations
+                        .get(crate::auth::sandbox_session::REDEEMED_JOIN_GENERATION_ANNOTATION)
                 })
-                .unwrap_or_default();
-            if supervisor_endpoints.is_empty() {
-                supervisor_endpoints = self.live_supervisor_endpoints().await?;
+                .is_some_and(|redeemed| redeemed == &generation);
+            if !join_redeemed
+                && existing.auth.session_id == authentication.supervisor.session_id
+                && existing.auth.auth_epoch == authentication.supervisor.auth_epoch
+                && existing.auth.gateway_expires_at > now
+                && existing.auth.sandbox_expires_at > now
+                && let Some(join_token) =
+                    retry_join_token.filter(|token| join_token_unexpired(token, now))
+            {
+                let mut supervisor_endpoints = existing
+                    .bootstrap
+                    .as_ref()
+                    .map(|bootstrap| match &bootstrap.config.listener {
+                        BoundaryListener::RuntimeInitiatedTlsTcp { addresses, .. } => addresses
+                            .iter()
+                            .map(ToString::to_string)
+                            .collect::<Vec<_>>(),
+                        _ => Vec::new(),
+                    })
+                    .unwrap_or_default();
+                if supervisor_endpoints.is_empty() {
+                    supervisor_endpoints = self.live_supervisor_endpoints().await?;
+                }
+                return Ok(Some(PreparedSharedLaunch {
+                    proto: SharedSupervisionLaunch {
+                        supervisor_endpoints,
+                        join_token,
+                        proxy_ca_certificate_pem: existing.proxy_ca.certificate_pem,
+                    },
+                    state: PreparedSharedLaunchState::Existing,
+                }));
             }
-            return Ok(Some(PreparedSharedLaunch {
-                proto: SharedSupervisionLaunch {
-                    supervisor_endpoints,
-                    join_token: retry_join_token.unwrap_or_default(),
-                    proxy_ca_certificate_pem: existing.proxy_ca.certificate_pem,
-                },
-                state: PreparedSharedLaunchState::Existing,
-            }));
+            // Spent/expired Join tokens, rotated credentials, or records
+            // without a retry Join token cannot reuse the prior registration;
+            // retire it and mint a clean Join launch.
+            self.retire_sandbox(
+                sandbox_id,
+                SandboxAssignmentRetirement::MatchingGeneration(generation.clone()),
+            )
+            .await
+            .map_err(Status::internal)?;
         }
 
         let supervisor_endpoints = self.live_supervisor_endpoints().await?;
@@ -318,7 +347,11 @@ impl ExternalSharedSupervision {
         prepared: PreparedSharedLaunch,
         runtime: SharedSupervisionRuntime,
     ) -> Result<(), Status> {
-        let PreparedSharedLaunchState::Fresh(prepared) = prepared.state else {
+        let PreparedSharedLaunch {
+            proto,
+            state: PreparedSharedLaunchState::Fresh(prepared),
+        } = prepared
+        else {
             return Ok(());
         };
         let identity = runtime.resolved_identity.ok_or_else(|| {
@@ -385,7 +418,7 @@ impl ExternalSharedSupervision {
             child_env: prepared.child_env,
         };
         let tls = prepared.pending_bootstrap.client_tls.clone();
-        let retry_join_token = prepared.pending_bootstrap.join_token.clone();
+        let retry_join_token = proto.join_token;
         let bootstrap = prepared.pending_bootstrap.finish(boundary_config);
 
         let runtime_descriptor = SandboxRuntimeDescriptor {
@@ -462,6 +495,22 @@ impl ExternalSharedSupervision {
         }
         Ok(())
     }
+}
+
+fn join_token_unexpired(token: &str, now_secs: i64) -> bool {
+    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+    #[derive(serde::Deserialize)]
+    struct JoinTokenExpiry {
+        expires_at: i64,
+    }
+    let Some(encoded) = token.strip_prefix("OSJOIN1.") else {
+        return false;
+    };
+    let Ok(bytes) = URL_SAFE_NO_PAD.decode(encoded) else {
+        return false;
+    };
+    serde_json::from_slice::<JoinTokenExpiry>(&bytes)
+        .is_ok_and(|envelope| envelope.expires_at > now_secs)
 }
 
 fn build_child_env(spec: Option<&DriverSandboxSpec>) -> HashMap<String, String> {
@@ -602,6 +651,10 @@ mod tests {
                     }
                 }
             }
+            self.placed.lock().unwrap().retain(|req| {
+                !(req.assignment.sandbox_id == sandbox_id
+                    && scope.matches(&req.assignment.generation))
+            });
             self.retired.lock().unwrap().push((sandbox_id, scope));
             Box::pin(async { Ok(()) })
         }
@@ -794,16 +847,89 @@ mod tests {
             );
         }
 
-        // Same-generation retry preserves the existing route and original Join token.
+        // Same-generation retry with the same session preserves the existing
+        // route and original Join token.
         let retry = supervision
-            .prepare_launch(&sandbox, &driver_sandbox, auth)
+            .prepare_launch(&sandbox, &driver_sandbox, auth.clone())
             .await
             .unwrap()
             .expect("same-generation retry should reuse existing launch");
         assert_eq!(retry.proto().join_token, proto.join_token);
-        supervision.publish_launch(retry, runtime).await.unwrap();
+        supervision
+            .publish_launch(retry, runtime.clone())
+            .await
+            .unwrap();
         assert_eq!(placement.placed.lock().unwrap().len(), 1);
         assert_eq!(supervision.controller().assignments().len(), 1);
+
+        // Rotated credentials on the same generation (new auth_epoch) retire
+        // the prior registration and mint a fresh Join token instead of
+        // replaying stale credentials.
+        let rotated_auth = authority
+            .mint_launch(
+                "sb-1",
+                openshell_core::sandbox_generation::SandboxGenerationId::from_start_resource_version(
+                    1,
+                ),
+                openshell_core::jwt::CredentialEpoch::new(2).unwrap(),
+                uuid::Uuid::new_v4(),
+            )
+            .unwrap();
+        let rotated = supervision
+            .prepare_launch(&sandbox, &driver_sandbox, rotated_auth.clone())
+            .await
+            .unwrap()
+            .expect("rotated auth_epoch on same generation should mint new launch");
+        assert_ne!(rotated.proto().join_token, proto.join_token);
+        assert!(rotated.proto().join_token.starts_with("OSJOIN1."));
+        assert!(placement.retired.lock().unwrap().iter().any(|(id, scope)| {
+            id == "sb-1"
+                && *scope == SandboxAssignmentRetirement::MatchingGeneration(generation.clone())
+        }));
+
+        // An already-redeemed Join generation (e.g., crash recovery of a Ready
+        // sandbox) also retires and mints a fresh Join token instead of
+        // replaying the spent single-use token.
+        supervision
+            .publish_launch(rotated, runtime.clone())
+            .await
+            .unwrap();
+        let mut redeemed_sandbox = sandbox.clone();
+        redeemed_sandbox
+            .metadata
+            .as_mut()
+            .unwrap()
+            .annotations
+            .insert(
+                crate::auth::sandbox_session::REDEEMED_JOIN_GENERATION_ANNOTATION.into(),
+                generation.clone(),
+            );
+        let after_redeem = supervision
+            .prepare_launch(&redeemed_sandbox, &driver_sandbox, rotated_auth)
+            .await
+            .unwrap()
+            .expect("already-redeemed generation should mint a fresh Join launch");
+        assert!(after_redeem.proto().join_token.starts_with("OSJOIN1."));
+
+        // When durable placement returns None, prepare_launch must not fall back
+        // to a stale local controller cache entry (which lacks a retry token).
+        supervision
+            .publish_launch(after_redeem, runtime)
+            .await
+            .unwrap();
+        placement.placed.lock().unwrap().clear();
+        assert!(!supervision.controller().assignments().is_empty());
+        let after_remote_retire = supervision
+            .prepare_launch(&sandbox, &driver_sandbox, auth)
+            .await
+            .unwrap()
+            .expect("absent durable assignment should mint a fresh launch");
+        assert!(
+            after_remote_retire
+                .proto()
+                .join_token
+                .starts_with("OSJOIN1.")
+        );
 
         // Generation-scoped retirement preserves a different generation and retires matching ones.
         supervision

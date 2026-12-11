@@ -2741,9 +2741,6 @@ async fn build_compute_runtime(
             let supervisor_host = shared_supervision
                 .into_inner()
                 .map(|supervision| supervision.controller().clone());
-            if supervisor_pool.is_some() && supervisor_host.is_none() {
-                return Err(Error::config(SUPERVISOR_POOL_WITHOUT_HOST));
-            }
             match instance {
                 ComputeDriverInstance::InProcess(driver) => ComputeRuntime::from_driver(
                     registration.name,
@@ -2770,19 +2767,19 @@ async fn build_compute_runtime(
                 }
                 ComputeDriverInstance::ManagedRemote(mut endpoint) => {
                     endpoint.name = registration.name;
-                    ComputeRuntime::new_remote_driver_with_shared_supervision(
+                    ComputeRuntime::new_remote_driver(
                         endpoint,
                         store,
                         sandbox_index,
                         sandbox_watch_bus,
                         tracing_log_bus,
                         supervisor_sessions,
-                        external_shared_supervision,
                     )
                     .await
                     .map_err(|error| {
                         Error::execution(format!("failed to create compute runtime: {error}"))
                     })?
+                    .with_external_shared_supervision(external_shared_supervision)
                 }
             }
         }
@@ -2797,17 +2794,17 @@ async fn build_compute_runtime(
             let endpoint = compute::connect_remote_compute_driver(name, &remote_config.socket_path)
                 .await
                 .map_err(|e| Error::execution(format!("failed to create compute runtime: {e}")))?;
-            ComputeRuntime::new_remote_driver_with_shared_supervision(
+            ComputeRuntime::new_remote_driver(
                 endpoint,
                 store,
                 sandbox_index,
                 sandbox_watch_bus,
                 tracing_log_bus,
                 supervisor_sessions,
-                external_shared_supervision,
             )
             .await
             .map_err(|e| Error::execution(format!("failed to create compute runtime: {e}")))?
+            .with_external_shared_supervision(external_shared_supervision)
         }
     };
     if supervisor_pool.is_some() && runtime.supervisor_host().is_none() {

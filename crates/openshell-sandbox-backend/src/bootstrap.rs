@@ -78,7 +78,6 @@ pub struct PendingJoinServer {
     pub certificate_pem: String,
     pub private_key_pem: String,
     pub client_tls: crate::boundary_protocol::SandboxTlsClientConfig,
-    pub join_token: String,
 }
 
 impl PendingJoinServer {
@@ -159,7 +158,7 @@ pub fn provision_pending(
     Ok((
         Credentials {
             address,
-            join_token: join_token.clone(),
+            join_token,
         },
         PendingJoinServer {
             verification_key,
@@ -171,7 +170,6 @@ pub fn provision_pending(
                 server_name: tls.server_name,
                 trust_anchor_pem: tls.trust_anchor_pem,
             },
-            join_token,
         },
     ))
 }
