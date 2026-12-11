@@ -20,6 +20,48 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  envoy-proxy:
+    name: Envoy proxy image (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-nix
+        with:
+          prepare-shell: "true"
+          cachix-auth-token: ${{ secrets.CACHIX_AUTH_TOKEN }}
+      - uses: ./.github/actions/setup-rust
+        with:
+          cache-key: envoy-proxy-${{ matrix.arch }}
+      - uses: ./.github/actions/build-envoy-proxy
+        with:
+          arch: ${{ matrix.arch }}
+      - uses: ./.github/actions/setup-buildx
+      - name: Build image
+        shell: nix develop -c bash -euo pipefail {0}
+        env:
+          CONTAINER_ENGINE: docker
+          DOCKER_BUILDER: openshell
+          DOCKER_PLATFORM: linux/${{ matrix.arch }}
+          PREBUILT_AUTO_STAGE: "0"
+          IMAGE_TAG: ci
+        run: mise run build:docker:envoy-proxy
+      - name: Test real Envoy image
+        shell: nix develop -c bash -euo pipefail {0}
+        env:
+          OPENSHELL_ENVOY_PROXY_TEST_IMAGE: openshell/envoy-proxy:ci
+        run: cargo test --locked -p openshell-envoy-proxy --test envoy -- --ignored --nocapture
+
   reviewer-roster:
     name: Reviewer Roster
     runs-on: ubuntu-latest

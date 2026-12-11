@@ -92,11 +92,12 @@ fn async_stream_watch(
     let first = tokio_stream::once(Ok(WatchServiceRoutesResponse {
         snapshot: Some(initial),
     }));
-    let updates = BroadcastStream::new(rx).filter_map(|item| match item {
-        Ok(snapshot) => Some(Ok(WatchServiceRoutesResponse {
-            snapshot: Some(snapshot),
-        })),
-        Err(_) => None,
+    let updates = BroadcastStream::new(rx).filter_map(|item| {
+        item.ok().map(|snapshot| {
+            Ok(WatchServiceRoutesResponse {
+                snapshot: Some(snapshot),
+            })
+        })
     });
     Box::pin(first.chain(updates))
 }
@@ -156,24 +157,20 @@ async fn assert_closed(stream: &mut tokio::net::TcpStream, context: &str) {
     }
 }
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let (envoy_image, mounted_so) = if args.first().map(String::as_str) == Some("--image") {
-        let img = args
-            .get(1)
-            .cloned()
-            .ok_or("usage: openshell-envoy-proxy-e2e [--image <image> | <path-to-.so>]")?;
-        (img, None)
-    } else {
-        let so_path = args
-            .first()
-            .cloned()
-            .unwrap_or_else(|| "target/release/libopenshell_envoy_proxy.so".to_string());
-        let so_abs = std::fs::canonicalize(&so_path)
-            .map_err(|e| format!("cannot find dynamic module at {so_path}: {e}"))?;
-        (ENVOY_IMAGE.to_string(), Some(so_abs))
-    };
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires Docker and a Linux module or OPENSHELL_ENVOY_PROXY_TEST_IMAGE"]
+async fn envoy_tls_passthrough() -> Result<(), Box<dyn std::error::Error>> {
+    let (envoy_image, mounted_so) =
+        if let Ok(image) = std::env::var("OPENSHELL_ENVOY_PROXY_TEST_IMAGE") {
+            (image, None)
+        } else {
+            let so_path = std::env::var("OPENSHELL_ENVOY_PROXY_TEST_MODULE").map_err(
+                |_| "set OPENSHELL_ENVOY_PROXY_TEST_IMAGE or OPENSHELL_ENVOY_PROXY_TEST_MODULE",
+            )?;
+            let so_abs = std::fs::canonicalize(&so_path)
+                .map_err(|e| format!("cannot find dynamic module at {so_path}: {e}"))?;
+            (ENVOY_IMAGE.to_string(), Some(so_abs))
+        };
 
     // 1. Bind two mock supervisor backends (owner-1 and owner-2).
     let backend1 = TcpListener::bind("127.0.0.1:0").await?;
@@ -222,6 +219,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let l = TcpListener::bind("127.0.0.1:0").await?;
         l.local_addr()?.port()
     };
+    let readiness_port = {
+        let l = TcpListener::bind("127.0.0.1:0").await?;
+        l.local_addr()?.port()
+    };
     let envoy_yaml = format!(
         r#"admin:
   address:
@@ -251,7 +252,7 @@ static_resources:
                 filter_name: sandbox_sni_router
                 filter_config:
                   "@type": type.googleapis.com/google.protobuf.StringValue
-                  value: '{{"gateway_endpoint":"http://{discovery_addr}","workspace":"default","allow_insecure_gateway":true}}'
+                  value: '{{"gateway_endpoint":"http://{discovery_addr}","workspace":"default","allow_insecure_gateway":true,"readiness_address":"127.0.0.1:{readiness_port}"}}'
             - name: envoy.filters.network.tcp_proxy
               typed_config:
                 "@type": type.googleapis.com/envoy.extensions.filters.network.tcp_proxy.v3.TcpProxy
@@ -318,19 +319,28 @@ static_resources:
         _bootstrap_dir: bootstrap_dir,
     };
 
-    // Wait for Envoy listener to accept connections + initial discovery snapshot.
+    // Readiness requires the initial discovery snapshot, not just a bound listener.
     let envoy_addr: SocketAddr = format!("127.0.0.1:{envoy_port}").parse()?;
-    let admin_addr: SocketAddr = format!("127.0.0.1:{admin_port}").parse()?;
-    for _ in 0..50 {
-        if openshell_core::net::connect_tcp_nodelay_best_effort(admin_addr)
-            .await
-            .is_ok()
-        {
-            break;
+    let readiness_addr: SocketAddr = format!("127.0.0.1:{readiness_port}").parse()?;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Ok(mut stream) =
+                openshell_core::net::connect_tcp_nodelay_best_effort(readiness_addr).await
+            {
+                stream
+                    .write_all(b"GET /ready HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                    .await?;
+                let mut response = Vec::new();
+                stream.read_to_end(&mut response).await?;
+                if response.starts_with(b"HTTP/1.1 200 ") {
+                    return Ok::<(), std::io::Error>(());
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    tokio::time::sleep(Duration::from_millis(400)).await;
+    })
+    .await
+    .map_err(|_| "Envoy did not receive its initial discovery snapshot")??;
 
     // Test 1: Unknown SNI is rejected without dialing backend.
     println!("[1/4] Testing unknown SNI rejection...");

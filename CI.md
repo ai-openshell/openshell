@@ -773,11 +773,11 @@ These workflows run after merge to publish dev/tagged artifacts and verify them.
 
 Each step that publishes to an external registry, store, or site lives in its own workflow with both `workflow_call` and `workflow_dispatch`. Release calls it, and a maintainer can dispatch it to finish one missing publication for an existing release without rerunning Release. Dispatch inputs identify an already-published release, such as its tag and source commit; the workflow verifies them before publishing and should skip what is already published. Keep the manual trigger when changing or moving a publisher.
 
-CI builds push SHA-tagged images to the private CI registry, `ghcr.io/<owner>/openshell/<component>:<sha>`. Releases promote them to the public release registry: images to `quay.io/ai-openshell/{gateway,sandbox,supervisor}` and charts to `oci://quay.io/ai-openshell/charts/{openshell,openshell-workspace}`. Jobs that write to Quay run in the `release` environment and log in as the robot `ai-openshell+openshell_release` with the job's OIDC token through `ai-openshell/workflows/quay-login`; there is no stored registry secret. `ghcr.io/nvidia/openshell` is frozen and receives no new releases.
+CI builds push SHA-tagged images to the private CI registry, `ghcr.io/<owner>/openshell/<component>:<sha>`. Releases promote them to the public release registry: images to `quay.io/ai-openshell/{gateway,sandbox,supervisor,envoy-proxy}` and charts to `oci://quay.io/ai-openshell/charts/{openshell,openshell-workspace}`. Jobs that write to Quay run in the `release` environment and log in as the robot `ai-openshell+openshell_release` with the job's OIDC token through `ai-openshell/workflows/quay-login`; there is no stored registry secret. `ghcr.io/nvidia/openshell` is frozen and receives no new releases.
 
 | File | Role |
 |---|---|
-| `.github/workflows/release-dev.yml` | Publishes the rolling `dev` build on every push to `main`. Builds gateway, sandbox, and supervisor images and binaries and packages, promotes the images to `quay.io/ai-openshell/<component>` as `:dev` and `:<sha>`, and pushes the Helm chart as `oci://quay.io/ai-openshell/charts/openshell:0.0.0-dev` (plus an immutable `0.0.0-dev.<sha>` pin). Also dispatchable manually. |
+| `.github/workflows/release-dev.yml` | Publishes the rolling `dev` build on every push to `main`. Builds gateway, sandbox, supervisor, and Envoy proxy images and the release binaries and packages, promotes the images to `quay.io/ai-openshell/<component>` as `:dev` and `:<sha>`, and pushes the Helm chart as `oci://quay.io/ai-openshell/charts/openshell:0.0.0-dev` (plus an immutable `0.0.0-dev.<sha>` pin). Also dispatchable manually. |
 | `.github/workflows/release.yml` | Manually promote the latest qualified prerelease for a version and branch, create its stable tag, then rebuild and publish. Support releases preserve shared latest channels. Publishes the prerelease's notes preview, retagged, or generates notes when it is unavailable. The notes-only mode generates a release notes preview artifact. Published artifacts are never overwritten: a rerun fills in what is missing, and a bad published artifact is fixed by releasing a new patch version. |
 | `.github/workflows/release-auto-tag.yml` | Weekdays at 14:00 Europe/Zurich, tags the next `-pre.N` on `main` when commits landed since the latest one, then dispatches Pre-release. It skips when the train has no `-pre.1` or its version is already stable, so push each train's `-pre.1` tag by hand. |
 | `.github/workflows/release-prerelease.yml` | Pre-release orchestrator, triggered by prerelease tag pushes or dispatched by Release Auto-Tag or manually. A tagless dispatch creates the next candidate on its branch; explicit tags select existing candidates. Builds, then publishes and qualifies in parallel. Qualification failure fails the run and sends the failure notification; published artifacts remain available. |
@@ -827,3 +827,11 @@ the app once. The artifact and protobuf-check apps expose matching package
 outputs for this preparation. Runtime failures from tests, artifact generation,
 and compatibility checks are not retried. Downloads initiated inside an app
 are outside this preparation retry.
+
+### Envoy discovery proxy images
+
+Branch Checks builds the `openshell-envoy-proxy` dynamic module and runs its real-Envoy
+component test on native amd64 and arm64 runners. These tests run without a live
+gateway or cluster. The module carries cargo-auditable metadata and uses the
+pinned Envoy image ABI and glibc 2.35 floor. The regular image pipeline publishes
+and signs `envoy-proxy` alongside the gateway, sandbox, and supervisor images.

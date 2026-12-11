@@ -39,6 +39,7 @@ jobs:
           persist-credentials: false
 
       - uses: ./.github/actions/build-docker-image
+        if: env.COMPONENT != 'envoy-proxy' || hashFiles('crates/openshell-envoy-proxy/Cargo.toml') != ''
         with:
           component: ${{ env.COMPONENT }}
           binary: ${{ env.BINARY }}
@@ -60,6 +61,15 @@ jobs:
     env:
       COMPONENT: supervisor
       BINARY: openshell-supervisor
+      TARGET_SUFFIX: unknown-linux-gnu
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps: *build_steps
+
+  envoy-proxy:
+    env:
+      COMPONENT: envoy-proxy
+      BINARY: libopenshell_envoy_proxy.so
       TARGET_SUFFIX: unknown-linux-gnu
     runs-on: ubuntu-24.04
     timeout-minutes: 20

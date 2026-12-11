@@ -20,7 +20,7 @@ use crate::cache::{REVOKE_EVENT_ID, RouteRegistry};
 use crate::config::ProxyConfig;
 use crate::discovery;
 
-/// Dynamic metadata namespace + key consumed by Envoy's ORIGINAL_DST cluster.
+/// Dynamic metadata namespace + key consumed by Envoy's `ORIGINAL_DST` cluster.
 pub const ORIGINAL_DST_METADATA_NAMESPACE: &str = "openshell.sandbox_proxy";
 pub const ORIGINAL_DST_METADATA_KEY: &str = "upstream";
 
@@ -91,7 +91,7 @@ impl<ENF: EnvoyNetworkFilter> NetworkFilterConfig<ENF> for SandboxProxyConfig {
             revoked: self.revoked,
             active: self.active,
             registered_conn_id: None,
-            _permit: None,
+            permit: None,
         })
     }
 }
@@ -103,22 +103,22 @@ pub struct SandboxProxyFilter {
     revoked: Option<EnvoyCounterId>,
     active: Option<EnvoyGaugeId>,
     registered_conn_id: Option<u64>,
-    _permit: Option<OwnedSemaphorePermit>,
+    permit: Option<OwnedSemaphorePermit>,
 }
 
 impl SandboxProxyFilter {
-    fn cleanup<ENF: EnvoyNetworkFilter>(&mut self, envoy_filter: &mut ENF) {
+    fn cleanup<ENF: EnvoyNetworkFilter>(&mut self, envoy_filter: &ENF) {
         if let Some(conn_id) = self.registered_conn_id.take() {
             self.registry.unregister(conn_id);
             if let Some(gauge) = self.active {
                 let _ = envoy_filter.decrease_gauge(gauge, 1);
             }
         }
-        self._permit = None;
+        self.permit = None;
     }
 
     fn deny<ENF: EnvoyNetworkFilter>(
-        &mut self,
+        &self,
         envoy_filter: &mut ENF,
         reason: &str,
     ) -> envoy_dynamic_module_type_on_network_filter_data_status {
@@ -164,7 +164,7 @@ impl<ENF: EnvoyNetworkFilter> NetworkFilter<ENF> for SandboxProxyFilter {
         );
 
         self.registered_conn_id = Some(conn_id);
-        self._permit = Some(checkout.permit);
+        self.permit = Some(checkout.permit);
         if let Some(counter) = self.accepted {
             let _ = envoy_filter.increment_counter(counter, 1);
         }

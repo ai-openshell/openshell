@@ -1,0 +1,51 @@
+# SPDX-License-Identifier: Apache-2.0
+
+name: Build Envoy proxy module
+description: Build and verify the Linux dynamic module for the pinned Envoy runtime
+inputs:
+  arch:
+    description: Linux architecture (amd64 or arm64)
+    required: true
+  cargo-version:
+    description: Cargo package version embedded in the module
+    default: "0.0.0"
+runs:
+  using: composite
+  steps:
+    - name: Build auditable module
+      shell: nix develop -c bash -euo pipefail {0}
+      env:
+        PREBUILT_ARCH: ${{ inputs.arch }}
+        OPENSHELL_CARGO_VERSION: ${{ inputs.cargo-version }}
+        OPENSHELL_AUDITABLE: "1"
+      run: tasks/scripts/stage-prebuilt-binaries.sh envoy-proxy
+
+    - name: Verify Rust dependency metadata
+      shell: nix develop -c bash -euo pipefail {0}
+      env:
+        MODULE_ARCH: ${{ inputs.arch }}
+      run: |
+        SYFT_CHECK_FOR_APP_UPDATE=false syft \
+          "file:deploy/docker/.build/prebuilt-binaries/${MODULE_ARCH}/libopenshell_envoy_proxy.so" \
+          -o cyclonedx-json > module-sbom.json
+        grep -q 'pkg:cargo/openshell-envoy-proxy' module-sbom.json
+
+    - name: Resolve module target
+      id: target
+      shell: bash
+      env:
+        MODULE_ARCH: ${{ inputs.arch }}
+      run: |
+        case "$MODULE_ARCH" in
+          amd64) echo "triple=x86_64-unknown-linux-gnu" >> "$GITHUB_OUTPUT" ;;
+          arm64) echo "triple=aarch64-unknown-linux-gnu" >> "$GITHUB_OUTPUT" ;;
+          *) exit 1 ;;
+        esac
+
+    - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+      with:
+        name: libopenshell_envoy_proxy.so-${{ steps.target.outputs.triple }}
+        path: deploy/docker/.build/prebuilt-binaries/${{ inputs.arch }}/libopenshell_envoy_proxy.so
+        compression-level: 0
+        retention-days: 5
+        if-no-files-found: error

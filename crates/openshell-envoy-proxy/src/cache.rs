@@ -232,18 +232,17 @@ impl RouteRegistry {
                     .and_then(|v| openshell_core::time::timestamp_to_millis(v).ok())
                     .ok_or("invalid installation expiry")?;
                 let socket_addr = SocketAddr::new(host, port);
-                let deadline = match self.deadline(expiry, now_ms, now)? {
-                    Some(deadline) => deadline,
-                    None => {
-                        let Some(previous) = state.routes.get(&route.hostname).filter(|prev| {
-                            self.retain_stale_routes
-                                && prev.version == route.installation_version
-                                && prev.endpoint == socket_addr
-                        }) else {
-                            continue;
-                        };
-                        previous.deadline
-                    }
+                let deadline = if let Some(deadline) = self.deadline(expiry, now_ms, now)? {
+                    deadline
+                } else {
+                    let Some(previous) = state.routes.get(&route.hostname).filter(|prev| {
+                        self.retain_stale_routes
+                            && prev.version == route.installation_version
+                            && prev.endpoint == socket_addr
+                    }) else {
+                        continue;
+                    };
+                    previous.deadline
                 };
                 let lease_epoch = state
                     .routes

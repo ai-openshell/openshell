@@ -12,7 +12,7 @@ ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 source "${SCRIPT_DIR}/build-env.sh"
 
 usage() {
-  echo "Usage: stage-prebuilt-binaries.sh <gateway|sandbox|supervisor|supervisor-output|all>" >&2
+  echo "Usage: stage-prebuilt-binaries.sh <gateway|sandbox|supervisor|supervisor-output|envoy-proxy|all>" >&2
 }
 
 normalize_arch() {
@@ -93,8 +93,11 @@ components_for_target() {
     supervisor|supervisor-output)
       echo "supervisor"
       ;;
+    envoy-proxy)
+      echo "envoy-proxy"
+      ;;
     all)
-      echo "gateway sandbox supervisor"
+      echo "gateway sandbox supervisor envoy-proxy"
       ;;
     *)
       usage
@@ -104,6 +107,8 @@ components_for_target() {
 }
 
 resolve_component() {
+  artifact_kind=bin
+  glibc_floor=2.28
   case "$1" in
     gateway)
       crate=openshell-gateway
@@ -119,6 +124,13 @@ resolve_component() {
       crate=openshell-supervisor
       binary=openshell-supervisor
       target_libc=gnu
+      ;;
+    envoy-proxy)
+      crate=openshell-envoy-proxy
+      binary=libopenshell_envoy_proxy.so
+      artifact_kind=lib
+      target_libc=gnu
+      glibc_floor=2.35
       ;;
     *)
       echo "unsupported binary component: $1" >&2
@@ -181,9 +193,9 @@ build_component_for_arch() {
   if [[ "$target_libc" == "gnu" ]]; then
     if has_cargo_zigbuild; then
       cargo_subcommand=(cargo zigbuild)
-      build_target="${target}.2.28"
+      build_target="${target}.${glibc_floor}"
     else
-      echo "Error: cargo-zigbuild + zig are required to build ${binary} with the glibc 2.28 floor." >&2
+      echo "Error: cargo-zigbuild + zig are required to build ${binary} with the glibc ${glibc_floor} floor." >&2
       exit 1
     fi
   elif [[ "$target_libc" == "musl" ]] && has_cargo_zigbuild; then
@@ -213,8 +225,12 @@ build_component_for_arch() {
     --release
     --target "$build_target"
     -p "$crate"
-    --bin "$binary"
   )
+  if [[ "$artifact_kind" == lib ]]; then
+    args+=(--lib)
+  else
+    args+=(--bin "$binary")
+  fi
   if [[ -n "$features" ]]; then
     args+=(--features "$features")
   fi
@@ -236,7 +252,7 @@ build_component_for_arch() {
   cargo_output_dir="$(cd "$ROOT" && mise x -- cargo metadata --format-version=1 --no-deps | jq -er '.target_directory')"
   binary_path="${cargo_output_dir}/${target}/release/${binary}"
   if [[ "$target_libc" == "gnu" ]]; then
-    "$SCRIPT_DIR/verify-glibc-symbols.sh" 2.28 "$binary_path"
+    "$SCRIPT_DIR/verify-glibc-symbols.sh" "$glibc_floor" "$binary_path"
   else
     "$SCRIPT_DIR/verify-static-binary.sh" "$binary_path"
   fi
