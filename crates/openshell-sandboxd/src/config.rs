@@ -119,6 +119,70 @@ pub struct NetworkConfig {
     /// the supervisor endpoint to answer; `off` skips it.
     #[serde(default)]
     pub startup_selftest: StartupSelfTest,
+    /// Attributed OCSF events for traffic the fence drops.
+    #[serde(default)]
+    pub drop_events: DropEventConfig,
+}
+
+/// OCSF events for fence drops, written as JSON lines to standard output on
+/// every fence verification that finds new drops.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct DropEventConfig {
+    pub enabled: bool,
+    /// Reports one instance may make back to back.
+    pub burst: u32,
+    /// Seconds for an instance to earn one more report once its burst is
+    /// spent.
+    pub refill_seconds: u64,
+    /// An instance raises at most one egress-bypass finding per this many
+    /// seconds. Spoofed-source drops raise a finding with every report.
+    pub finding_window_seconds: u64,
+    /// Events one verification may emit across the node; reports over it
+    /// are deferred behind one summary event.
+    pub node_ceiling: usize,
+}
+
+/// Default fence drop event limits, shared with the reporter's defaults.
+pub const DEFAULT_DROP_BURST: u32 = 5;
+pub const DEFAULT_DROP_REFILL_SECONDS: u64 = 60;
+pub const DEFAULT_DROP_FINDING_WINDOW_SECONDS: u64 = 600;
+pub const DEFAULT_DROP_NODE_CEILING: usize = 256;
+
+impl Default for DropEventConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            burst: DEFAULT_DROP_BURST,
+            refill_seconds: DEFAULT_DROP_REFILL_SECONDS,
+            finding_window_seconds: DEFAULT_DROP_FINDING_WINDOW_SECONDS,
+            node_ceiling: DEFAULT_DROP_NODE_CEILING,
+        }
+    }
+}
+
+impl DropEventConfig {
+    #[cfg(target_os = "linux")]
+    #[must_use]
+    pub fn limits(&self) -> crate::fence_drops::DropReportLimits {
+        let millis = |seconds: u64| i64::try_from(seconds.saturating_mul(1000)).unwrap_or(i64::MAX);
+        crate::fence_drops::DropReportLimits {
+            burst: self.burst,
+            refill_ms: millis(self.refill_seconds),
+            finding_window_ms: millis(self.finding_window_seconds),
+            node_ceiling: self.node_ceiling,
+        }
+    }
+
+    fn validate(&self) -> anyhow::Result<()> {
+        if self.enabled {
+            anyhow::ensure!(
+                self.burst > 0 && self.refill_seconds > 0 && self.node_ceiling > 0,
+                "network.drop_events burst, refill_seconds, and node_ceiling must be positive"
+            );
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Default)]
@@ -238,6 +302,7 @@ impl NodeConfig {
                 .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_'),
             "network.nft_table must be an identifier"
         );
+        self.network.drop_events.validate()?;
         anyhow::ensure!(
             self.capacity.max_instances > 0,
             "capacity.max_instances must be positive"
@@ -290,6 +355,32 @@ max_instances = 4
         let config: NodeConfig = toml::from_str(text)?;
         config.validate()?;
         Ok(config)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn drop_events_default_on_and_are_tunable_and_validated() {
+        let config = parse(&format!("{BASE}{FIRECRACKER_TABLE}")).unwrap();
+        let events = config.network.drop_events;
+        assert!(events.enabled);
+        assert_eq!(
+            events.limits(),
+            crate::fence_drops::DropReportLimits::default()
+        );
+        let with = |table: &str| {
+            format!("{BASE}{FIRECRACKER_TABLE}").replace(
+                "[capacity]",
+                &format!("[network.drop_events]\n{table}\n[capacity]"),
+            )
+        };
+        let tuned = parse(&with("burst = 2\nrefill_seconds = 30\nnode_ceiling = 10")).unwrap();
+        let limits = tuned.network.drop_events.limits();
+        assert_eq!((limits.burst, limits.refill_ms), (2, 30_000));
+        assert_eq!(limits.node_ceiling, 10);
+        assert_eq!(limits.finding_window_ms, 600_000);
+        assert!(parse(&with("burst = 0")).is_err());
+        assert!(parse(&with("enabled = false\nburst = 0")).is_ok());
+        assert!(parse(&with("bogus = 1")).is_err());
     }
 
     #[test]

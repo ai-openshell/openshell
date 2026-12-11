@@ -49,11 +49,12 @@ pub struct DropReportLimits {
 
 impl Default for DropReportLimits {
     fn default() -> Self {
+        let millis = |seconds: u64| i64::try_from(seconds * 1000).unwrap_or(i64::MAX);
         Self {
-            burst: 5,
-            refill_ms: 60_000,
-            finding_window_ms: 600_000,
-            node_ceiling: 256,
+            burst: crate::config::DEFAULT_DROP_BURST,
+            refill_ms: millis(crate::config::DEFAULT_DROP_REFILL_SECONDS),
+            finding_window_ms: millis(crate::config::DEFAULT_DROP_FINDING_WINDOW_SECONDS),
+            node_ceiling: crate::config::DEFAULT_DROP_NODE_CEILING,
         }
     }
 }

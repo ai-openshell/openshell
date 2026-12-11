@@ -185,6 +185,7 @@ pub fn test_config(state_dir: &std::path::Path) -> NodeConfig {
             masquerade: true,
             verify_interval_seconds: 1,
             startup_selftest: crate::config::StartupSelfTest::Off,
+            drop_events: crate::config::DropEventConfig::default(),
         },
         capacity: CapacityConfig {
             vcpus: 4,
@@ -510,6 +511,75 @@ async fn prepare_binds_one_generation_with_verified_fence_evidence() {
     assert!(!disk.exists());
     assert!(network.bindings.lock().unwrap().is_empty());
     assert!(manager.status().await.instances.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn fence_drops_are_reported_against_the_instance_without_breaking_the_fence() {
+    if !tools_available() {
+        return;
+    }
+    let directory = tempfile::tempdir().unwrap();
+    let layout = directory.path().join("layout");
+    let image = write_layout(&layout);
+    let network = Arc::new(RecordingNetwork::default());
+    let manager = manager(&directory.path().join("state"), network.clone()).await;
+    manager
+        .reserve(reserve_request("sandbox-a", "gen-1", 512))
+        .await
+        .unwrap();
+    let prepared = manager
+        .prepare_instance(prepare_request("sandbox-a", "gen-1", &image))
+        .await
+        .unwrap();
+    let tap = instance_record(&manager, "sandbox-a").await.link.tap_device;
+
+    // The first verification is a baseline.
+    assert!(!manager.verify_fence().await);
+    assert!(manager.fence_events.lock().unwrap().is_empty());
+
+    *network.drops.lock().unwrap() = BTreeMap::from([
+        (
+            (DropClass::Spoofed, tap.clone()),
+            DropCount {
+                packets: 2,
+                bytes: 120,
+            },
+        ),
+        // A TAP no instance holds is not attributable.
+        (
+            (DropClass::Egress, "osnd9999999999".to_string()),
+            DropCount {
+                packets: 7,
+                bytes: 420,
+            },
+        ),
+    ]);
+    assert!(!manager.verify_fence().await);
+    let events = manager
+        .fence_events
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|event| event.to_json().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(events.len(), 2, "{events:#?}");
+    for event in &events {
+        openshell_ocsf_validate::validate_event(event).unwrap();
+        assert_eq!(event["device"]["uid"], prepared.instance_id.as_str());
+        assert_eq!(event["device"]["container"]["uid"], "sandbox-a");
+        let details = &event["unmapped"]["fence_drop"];
+        assert_eq!(details["drop_class"], "spoofed");
+        assert_eq!(details["packets"], 2);
+        assert_eq!(details["generation"], "gen-1");
+        assert_eq!(details["tap_device"], tap.as_str());
+        assert_eq!(details["node_name"], "node-a");
+    }
+    assert_eq!(events[0]["class_uid"], 4001);
+    assert_eq!(events[1]["class_uid"], 2004);
+    // Counting drops is not drift: the instance keeps its fence.
+    let instance = instance_record(&manager, "sandbox-a").await;
+    assert!(instance.fence_intact);
+    assert_eq!(instance.phase, InstancePhaseRecord::Prepared);
 }
 
 #[tokio::test(flavor = "multi_thread")]
