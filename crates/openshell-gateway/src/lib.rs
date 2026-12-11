@@ -242,7 +242,9 @@ impl openshell_server::ComputeDriverFactory for KubernetesFactory {
         &self,
         context: openshell_server::ComputeDriverConfigContext<'_>,
     ) -> openshell_core::Result<Option<bool>> {
-        Ok(Some(kubernetes_config(context)?.shared_supervisor.is_some()))
+        Ok(Some(
+            kubernetes_config(context)?.shared_supervisor.is_some(),
+        ))
     }
 
     async fn build(

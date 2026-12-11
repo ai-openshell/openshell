@@ -275,15 +275,15 @@ message DriverSandboxSpec {
   // public sandbox spec or workload environment. Omitted for the built-in
   // runtime. Requires openshell.compute.isolation-backend.
   IsolationBackendRegistration isolation_backend = 17;
-  // Gateway-owned shared supervision parameters. Present only when
-  // openshell.compute.shared-supervision is negotiated; when set,
-  // launch_authentication is omitted so supervisor secrets stay on the gateway.
+  // Gateway-owned shared supervision parameters. Present whenever the gateway
+  // has connected shared supervisors. Drivers that do not use shared
+  // supervision ignore this field and omit shared_supervision on responses.
   SharedSupervisionLaunch shared_supervision = 18;
 }
 
 // Gateway-owned shared supervision parameters supplied to an external compute
-// driver. The gateway keeps the proxy CA private key and supervisor bearer
-// tokens; the driver passes only these workload-facing values to the runtime.
+// driver. The gateway keeps the proxy CA private key; the driver passes only
+// these workload-facing values to the runtime.
 message SharedSupervisionLaunch {
   // Opaque route handle the workload presents to the shared supervisor.
   string route = 1;
