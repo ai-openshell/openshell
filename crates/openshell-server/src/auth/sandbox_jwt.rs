@@ -346,6 +346,16 @@ impl SandboxSessionJwtAuthority {
         self.issuer.mint_supervisor_token(ttl)
     }
 
+    /// Mint a shared supervisor token scoped to one workspace under
+    /// `supervisor_topology = "workspace"`.
+    pub fn mint_workspace_supervisor_token(
+        &self,
+        workspace: &str,
+        ttl: Duration,
+    ) -> Result<MintedSessionToken, SessionJwtError> {
+        self.issuer.mint_workspace_supervisor_token(workspace, ttl)
+    }
+
     /// Mint the takeover grant of one supervisor term of a shared pool
     /// instance. The caller has already advanced the sandbox's persisted
     /// credential epoch to the grant's.
