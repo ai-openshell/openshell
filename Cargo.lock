@@ -5666,6 +5666,7 @@ name = "openshell-sandboxd"
 version = "0.0.0"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "clap",
  "flate2",
  "futures",
@@ -5679,6 +5680,7 @@ dependencies = [
  "openshell-sandboxd-common",
  "openshell-sandboxd-proto",
  "prost",
+ "reqwest 0.12.28",
  "serde",
  "serde_json",
  "tar",

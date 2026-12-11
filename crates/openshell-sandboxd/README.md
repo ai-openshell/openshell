@@ -157,6 +157,39 @@ type = "firecracker"
 - See [`docs/how-it-works/gateways/configuration.mdx`](../../docs/how-it-works/gateways/configuration.mdx)
   for the full gateway configuration reference.
 
+## OCI registry authentication
+
+When pulling guest images from private registries, `openshell-sandboxd`
+resolves credentials per image reference in the following order:
+
+1. **Docker `config.json`** — read from `[images].docker_config` in
+   `sandboxd.toml`, or `$DOCKER_CONFIG` when unset. Accepts either a file path
+   or a directory containing `config.json` or `.dockerconfigjson` (re-read on
+   each cold pull so rotated Kubernetes Secret mounts take effect without
+   restarting):
+   - `auths` (base64 `username:password`, explicit `username`/`password`,
+     `registrytoken`, or `identitytoken`), matching registry hosts with
+     `https://` prefixes, Docker Hub aliases, and optional repository prefixes.
+   - `credHelpers` (`docker-credential-<helper> get` in `PATH`; an empty helper
+     value disables `credsStore` for that registry).
+   - `credsStore` (`docker-credential-<store> get` in `PATH`).
+2. **Ambient cloud metadata** — enabled by default (`[images].cloud_metadata_auth = true`).
+   For GCP Artifact Registry and Container Registry (`*.pkg.dev`, `gcr.io`,
+   `*.gcr.io`), fetches an `oauth2accesstoken` from the GCE/GKE metadata server
+   when no explicit Docker config entry matched.
+3. **Anonymous** — falls back to anonymous pulls if no credentials match or
+   metadata is unreachable.
+
+To mount a Kubernetes `kubernetes.io/dockerconfigjson` Secret into the
+DaemonSet with the umbrella Helm chart:
+
+```yaml
+node:
+  images:
+    authSecretName: "regcred"
+    # cloudMetadataAuth: true
+```
+
 ## Scheduling
 
 Placement runs in memory over the scheduler's live node view

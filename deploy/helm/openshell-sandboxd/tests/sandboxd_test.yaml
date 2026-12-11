@@ -73,3 +73,52 @@ tests:
         matchRegex:
           path: data["gateway.toml"]
           pattern: 'service_name = "openshell-sandboxd"'
+      - template: templates/sandboxd-configmap.yaml
+        matchRegex:
+          path: data["sandboxd.toml"]
+          pattern: 'cloud_metadata_auth = true'
+      - template: templates/sandboxd-configmap.yaml
+        notMatchRegex:
+          path: data["sandboxd.toml"]
+          pattern: 'docker_config ='
+      - template: templates/sandboxd-daemonset.yaml
+        documentIndex: 0
+        notContains:
+          path: spec.template.spec.volumes
+          content:
+            name: registry-auth
+          any: true
+
+  - it: mounts the registry auth Secret and wires docker_config when node.images.authSecretName is set
+    release:
+      name: openshell
+      namespace: openshell
+    set:
+      node.images.authSecretName: regcred
+      node.images.cloudMetadataAuth: false
+    asserts:
+      - template: templates/sandboxd-configmap.yaml
+        matchRegex:
+          path: data["sandboxd.toml"]
+          pattern: 'docker_config = "/etc/openshell-sandboxd/registry-auth"'
+      - template: templates/sandboxd-configmap.yaml
+        matchRegex:
+          path: data["sandboxd.toml"]
+          pattern: 'cloud_metadata_auth = false'
+      - template: templates/sandboxd-daemonset.yaml
+        documentIndex: 0
+        contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content:
+            name: registry-auth
+            mountPath: /etc/openshell-sandboxd/registry-auth
+            readOnly: true
+      - template: templates/sandboxd-daemonset.yaml
+        documentIndex: 0
+        contains:
+          path: spec.template.spec.volumes
+          content:
+            name: registry-auth
+            secret:
+              secretName: regcred
+              defaultMode: 256
