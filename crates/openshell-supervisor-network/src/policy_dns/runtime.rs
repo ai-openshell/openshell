@@ -6,12 +6,12 @@
 #[cfg(test)]
 use openshell_sandbox_backend::test_support as rpc_test;
 
-use crate::policy_dns::resolver::MAX_DNS_MESSAGE_BYTES;
+use crate::policy_dns::resolver::{MAX_DNS_MESSAGE_BYTES, is_usable_resolver_ip};
 use crate::policy_dns::store::{ResolvedEndpointStore, StoreConfig, SyntheticPools};
 use crate::policy_dns::{POLICY_LOCAL_ADDRESS, PolicyDnsService, SocketTrustedResolver, wire};
 use crate::policy_engine::PolicyEngine;
 use futures::{FutureExt as _, StreamExt as _, stream::FuturesUnordered};
-use miette::{IntoDiagnostic, Result, WrapErr};
+use miette::{IntoDiagnostic, Result};
 use openshell_core::net::set_tcp_nodelay_best_effort;
 use openshell_isolation_interface::contract::{DnsTransport, PendingDnsQuery};
 use openshell_ocsf::{ConfigStateChangeBuilder, SeverityId, StateId, StatusId};
@@ -44,13 +44,30 @@ async fn accept_mediated_dns(source: Arc<NetworkMediationSource>) -> PendingDnsQ
     }
 }
 
+#[cfg(test)]
+#[derive(Debug, Clone)]
+enum TestResolverOverride {
+    Single(SocketAddr),
+    Servers {
+        servers: Vec<SocketAddr>,
+        exchange_timeout: std::time::Duration,
+        lookup_timeout: std::time::Duration,
+    },
+    ResolvConf {
+        path: std::path::PathBuf,
+        exchange_timeout: std::time::Duration,
+        lookup_timeout: Option<std::time::Duration>,
+    },
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct PolicyDnsRuntimeConfig {
     pub(crate) ipv4_cidr: ipnet::Ipv4Net,
     pub(crate) ipv6_cidr: ipnet::Ipv6Net,
     pools: SyntheticPools,
     ipv6_egress: bool,
-    trusted_resolver: Option<SocketAddr>,
+    #[cfg(test)]
+    trusted_resolver: Option<TestResolverOverride>,
 }
 
 impl PolicyDnsRuntimeConfig {
@@ -85,6 +102,7 @@ impl PolicyDnsRuntimeConfig {
             ipv6_cidr,
             pools,
             ipv6_egress: false,
+            #[cfg(test)]
             trusted_resolver: None,
         })
     }
@@ -100,12 +118,100 @@ impl PolicyDnsRuntimeConfig {
     /// Use `server` instead of the resolver chosen by [`trusted_resolver`].
     #[cfg(test)]
     pub(crate) fn with_trusted_resolver(mut self, server: SocketAddr) -> Self {
-        self.trusted_resolver = Some(server);
+        self.trusted_resolver = Some(TestResolverOverride::Single(server));
         self
     }
 
-    fn upstream(&self) -> Result<SocketAddr> {
-        self.trusted_resolver.map_or_else(trusted_resolver, Ok)
+    /// Track a test `resolv.conf` file with socket addresses and a custom exchange timeout.
+    #[cfg(test)]
+    pub(crate) fn with_test_resolv_conf(
+        mut self,
+        path: std::path::PathBuf,
+        exchange_timeout: std::time::Duration,
+    ) -> Self {
+        self.trusted_resolver = Some(TestResolverOverride::ResolvConf {
+            path,
+            exchange_timeout,
+            lookup_timeout: None,
+        });
+        self
+    }
+
+    /// Track a test `resolv.conf` file with explicit exchange and lookup timeouts.
+    #[cfg(test)]
+    pub(crate) fn with_test_resolv_conf_timeouts(
+        mut self,
+        path: std::path::PathBuf,
+        exchange_timeout: std::time::Duration,
+        lookup_timeout: std::time::Duration,
+    ) -> Self {
+        self.trusted_resolver = Some(TestResolverOverride::ResolvConf {
+            path,
+            exchange_timeout,
+            lookup_timeout: Some(lookup_timeout),
+        });
+        self
+    }
+
+    /// Use an explicit upstream server list with custom exchange and lookup timeouts.
+    #[cfg(test)]
+    pub(crate) fn with_test_servers(
+        mut self,
+        servers: Vec<SocketAddr>,
+        exchange_timeout: std::time::Duration,
+        lookup_timeout: std::time::Duration,
+    ) -> Self {
+        self.trusted_resolver = Some(TestResolverOverride::Servers {
+            servers,
+            exchange_timeout,
+            lookup_timeout,
+        });
+        self
+    }
+
+    fn into_parts(self) -> Result<(SocketTrustedResolver, SyntheticPools, bool)> {
+        let resolver = {
+            #[cfg(test)]
+            {
+                match self.trusted_resolver {
+                    Some(TestResolverOverride::Single(server)) => {
+                        Ok(SocketTrustedResolver::new(server))
+                    }
+                    Some(TestResolverOverride::Servers {
+                        servers,
+                        exchange_timeout,
+                        lookup_timeout,
+                    }) => Ok(SocketTrustedResolver::with_servers_and_timeouts(
+                        servers,
+                        exchange_timeout,
+                        lookup_timeout,
+                    )),
+                    Some(TestResolverOverride::ResolvConf {
+                        path,
+                        exchange_timeout,
+                        lookup_timeout: Some(lookup_timeout),
+                    }) => SocketTrustedResolver::from_resolv_conf_with_socket_addrs_and_timeouts(
+                        path,
+                        exchange_timeout,
+                        lookup_timeout,
+                    ),
+                    Some(TestResolverOverride::ResolvConf {
+                        path,
+                        exchange_timeout,
+                        lookup_timeout: None,
+                    }) => SocketTrustedResolver::from_resolv_conf_with_socket_addrs(
+                        path,
+                        exchange_timeout,
+                    ),
+                    None => trusted_resolver(),
+                }
+            }
+            #[cfg(not(test))]
+            {
+                trusted_resolver()
+            }
+        }?;
+        Ok((resolver, self.pools, self.ipv6_egress))
     }
 }
 
@@ -124,15 +230,19 @@ impl PolicyDnsRuntime {
         config: PolicyDnsRuntimeConfig,
         mut engine_ready: tokio::sync::watch::Receiver<bool>,
     ) -> Result<Self> {
-        let upstream = config.upstream()?;
-        let ipv6_egress = config.ipv6_egress;
+        let (resolver, pools, ipv6_egress) = config.into_parts()?;
+        let upstream_servers = resolver
+            .servers_snapshot()
+            .into_iter()
+            .map(|server| server.to_string())
+            .collect::<Vec<_>>();
         let store = Arc::new(ResolvedEndpointStore::new(
-            StoreConfig::new(config.pools, MAX_MAPPINGS)
+            StoreConfig::new(pools, MAX_MAPPINGS)
                 .map_err(|error| miette::miette!(error.to_string()))?,
         ));
         let service = Arc::new(PolicyDnsService::new(
             policy,
-            SocketTrustedResolver::new(upstream),
+            resolver,
             store.clone(),
             trusted_host_gateway,
         ));
@@ -202,9 +312,11 @@ impl PolicyDnsRuntime {
                 .status(StatusId::Success)
                 .state(StateId::Enabled, "ready")
                 .unmapped("ipv6_egress", ipv6_egress)
+                .unmapped("upstream_servers", serde_json::json!(upstream_servers))
                 .message(format!(
-                    "Policy DNS connected to isolation boundary (IPv6 egress {})",
-                    if ipv6_egress { "enabled" } else { "disabled" }
+                    "Policy DNS connected to isolation boundary (IPv6 egress {}, upstream {})",
+                    if ipv6_egress { "enabled" } else { "disabled" },
+                    upstream_servers.join(", "),
                 ))
                 .build()
         );
@@ -222,15 +334,19 @@ impl PolicyDnsRuntime {
         config: PolicyDnsRuntimeConfig,
         engine_ready: tokio::sync::watch::Receiver<bool>,
     ) -> Result<Self> {
-        let upstream = config.upstream()?;
-        let ipv6_egress = config.ipv6_egress;
+        let (resolver, pools, ipv6_egress) = config.into_parts()?;
+        let upstream_servers = resolver
+            .servers_snapshot()
+            .into_iter()
+            .map(|server| server.to_string())
+            .collect::<Vec<_>>();
         let store = Arc::new(ResolvedEndpointStore::new(
-            StoreConfig::new(config.pools, MAX_MAPPINGS)
+            StoreConfig::new(pools, MAX_MAPPINGS)
                 .map_err(|error| miette::miette!(error.to_string()))?,
         ));
         let service = Arc::new(PolicyDnsService::new(
             policy,
-            SocketTrustedResolver::new(upstream),
+            resolver,
             store.clone(),
             trusted_host_gateway,
         ));
@@ -322,7 +438,11 @@ impl PolicyDnsRuntime {
                 .status(StatusId::Success)
                 .state(StateId::Enabled, "ready")
                 .unmapped("ipv6_egress", ipv6_egress)
-                .message(format!("Policy DNS listening on {address}"))
+                .unmapped("upstream_servers", serde_json::json!(upstream_servers))
+                .message(format!(
+                    "Policy DNS listening on {address} (upstream {})",
+                    upstream_servers.join(", "),
+                ))
                 .build()
         );
         Ok(Self {
@@ -341,8 +461,9 @@ impl Drop for PolicyDnsRuntime {
 }
 
 /// The resolver policy DNS queries upstream. An explicit launcher setting wins;
-/// otherwise the first literal `/etc/resolv.conf` nameserver is used.
-pub(crate) fn trusted_resolver() -> Result<SocketAddr> {
+/// otherwise `/etc/resolv.conf` is tracked dynamically so host DNS changes take
+/// effect without restarting the supervisor.
+pub(crate) fn trusted_resolver() -> Result<SocketTrustedResolver> {
     resolve_trusted_resolver(
         std::env::var_os(openshell_core::sandbox_env::TRUSTED_DNS_SERVER),
         trusted_resolver_from_resolv_conf,
@@ -355,8 +476,8 @@ pub(crate) fn trusted_resolver() -> Result<SocketAddr> {
 /// different resolver; unset the variable to get the `/etc/resolv.conf` behaviour.
 fn resolve_trusted_resolver(
     explicit: Option<std::ffi::OsString>,
-    fallback: impl FnOnce() -> Result<SocketAddr>,
-) -> Result<SocketAddr> {
+    fallback: impl FnOnce() -> Result<SocketTrustedResolver>,
+) -> Result<SocketTrustedResolver> {
     let Some(value) = explicit else {
         return fallback();
     };
@@ -366,7 +487,7 @@ fn resolve_trusted_resolver(
             openshell_core::sandbox_env::TRUSTED_DNS_SERVER
         )
     })?;
-    parse_trusted_resolver(&value)
+    Ok(SocketTrustedResolver::new(parse_trusted_resolver(&value)?))
 }
 
 fn parse_trusted_resolver(value: &str) -> Result<SocketAddr> {
@@ -387,9 +508,7 @@ fn parse_trusted_resolver(value: &str) -> Result<SocketAddr> {
         ip @ IpAddr::V4(_) => SocketAddr::new(ip, address.port()),
         IpAddr::V6(_) => address,
     };
-    let ip = address.ip();
-    let broadcast = matches!(ip, IpAddr::V4(v4) if v4.is_broadcast());
-    if ip.is_unspecified() || ip.is_multicast() || broadcast || address.port() == 0 {
+    if !is_usable_resolver_ip(address.ip()) || address.port() == 0 {
         return Err(miette::miette!(
             "{} must name a usable resolver address (not unspecified, multicast or broadcast, and a non-zero port), got {value:?}",
             openshell_core::sandbox_env::TRUSTED_DNS_SERVER
@@ -398,26 +517,8 @@ fn parse_trusted_resolver(value: &str) -> Result<SocketAddr> {
     Ok(address)
 }
 
-pub(crate) fn trusted_resolver_from_resolv_conf() -> Result<SocketAddr> {
-    let contents = std::fs::read_to_string("/etc/resolv.conf")
-        .into_diagnostic()
-        .wrap_err("failed to read trusted supervisor resolver configuration")?;
-    for line in contents.lines() {
-        let line = line.split('#').next().unwrap_or_default();
-        let mut fields = line.split_whitespace();
-        if fields.next() != Some("nameserver") {
-            continue;
-        }
-        let Some(value) = fields.next() else {
-            continue;
-        };
-        if let Ok(ip) = value.parse::<IpAddr>() {
-            return Ok(SocketAddr::new(ip, 53));
-        }
-    }
-    Err(miette::miette!(
-        "no literal nameserver is configured in supervisor /etc/resolv.conf"
-    ))
+pub(crate) fn trusted_resolver_from_resolv_conf() -> Result<SocketTrustedResolver> {
+    SocketTrustedResolver::from_resolv_conf("/etc/resolv.conf")
 }
 
 #[cfg(test)]
@@ -534,14 +635,18 @@ mod tests {
             panic!("resolv.conf must not be read when a resolver is set")
         })
         .unwrap();
-        assert_eq!(resolved.to_string(), "10.1.2.3:53");
+        assert_eq!(
+            resolved.servers_snapshot(),
+            vec!["10.1.2.3:53".parse::<SocketAddr>().unwrap()]
+        );
     }
 
     #[test]
     fn without_an_explicit_resolver_resolv_conf_is_used() {
+        let expected: SocketAddr = "192.0.2.9:53".parse().unwrap();
         let resolved =
-            resolve_trusted_resolver(None, || Ok("192.0.2.9:53".parse().unwrap())).unwrap();
-        assert_eq!(resolved.to_string(), "192.0.2.9:53");
+            resolve_trusted_resolver(None, || Ok(SocketTrustedResolver::new(expected))).unwrap();
+        assert_eq!(resolved.servers_snapshot(), vec![expected]);
     }
 
     #[test]
@@ -652,5 +757,777 @@ mod tests {
         assert_eq!(ipv4_capacity, 512);
         assert_eq!(ipv6_capacity, 512);
         assert_eq!(MAX_MAPPINGS, ipv4_capacity + ipv6_capacity);
+    }
+
+    #[tokio::test]
+    async fn live_runtime_picks_up_resolv_conf_change_and_logs_upstreams() {
+        use crate::opa::OpaEngine;
+        use hickory_proto::op::{Message, OpCode, Query, ResponseCode};
+        use hickory_proto::rr::rdata::A;
+        use hickory_proto::rr::{Name, RData, Record, RecordType};
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tracing_subscriber::layer::SubscriberExt as _;
+
+        struct OcsfCapture(Arc<Mutex<Vec<openshell_ocsf::OcsfEvent>>>);
+
+        impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for OcsfCapture {
+            fn on_event(
+                &self,
+                _: &tracing::Event<'_>,
+                _: tracing_subscriber::layer::Context<'_, S>,
+            ) {
+                if let Some(event) = openshell_ocsf::tracing_layers::clone_current_event() {
+                    self.0.lock().unwrap().push(event);
+                }
+            }
+        }
+
+        const CHILD: &str = "OPENSHELL_TEST_POLICY_DNS_UPSTREAM_CHILD";
+        // Tracing callsite interest is process-wide; isolate OCSF capture in a
+        // child test process running only this test.
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "policy_dns::runtime::tests::live_runtime_picks_up_resolv_conf_change_and_logs_upstreams",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        tracing::subscriber::set_global_default(
+            tracing_subscriber::registry().with(OcsfCapture(Arc::clone(&captured))),
+        )
+        .unwrap();
+
+        let policy_yaml = r"
+version: 1
+network_policies:
+  allow_test:
+    name: allow_test
+    endpoints:
+      - host: db.example
+        port: 443
+      - host: api.example
+        port: 443
+filesystem_policy:
+  include_workdir: false
+  read_only: []
+  read_write: []
+landlock:
+  compatibility: best_effort
+process:
+  run_as_user: sandbox
+  run_as_group: sandbox
+";
+        let engine = Arc::new(
+            OpaEngine::from_strings(include_str!("../../data/sandbox-policy.rego"), policy_yaml)
+                .unwrap(),
+        );
+
+        let upstream_a = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr_a = upstream_a.local_addr().unwrap();
+        let a_active = Arc::new(AtomicBool::new(true));
+        let a_active_task = Arc::clone(&a_active);
+        let task_a = tokio::spawn(async move {
+            let mut wire = [0_u8; MAX_DNS_MESSAGE_BYTES];
+            while let Ok((length, peer)) = upstream_a.recv_from(&mut wire).await {
+                if !a_active_task.load(Ordering::Acquire) {
+                    continue;
+                }
+                let request = Message::from_vec(&wire[..length]).unwrap();
+                let mut response = Message::response(request.metadata.id, OpCode::Query);
+                response.queries = request.queries.clone();
+                response.add_answer(Record::from_rdata(
+                    request.queries[0].name.clone(),
+                    30,
+                    RData::A(A::new(203, 0, 113, 10)),
+                ));
+                let _ = upstream_a.send_to(&response.to_vec().unwrap(), peer).await;
+            }
+        });
+
+        let upstream_b = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr_b = upstream_b.local_addr().unwrap();
+        let b_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let b_hits_task = Arc::clone(&b_hits);
+        let task_b = tokio::spawn(async move {
+            let mut wire = [0_u8; MAX_DNS_MESSAGE_BYTES];
+            while let Ok((length, peer)) = upstream_b.recv_from(&mut wire).await {
+                b_hits_task.fetch_add(1, Ordering::AcqRel);
+                let request = Message::from_vec(&wire[..length]).unwrap();
+                let mut response = Message::response(request.metadata.id, OpCode::Query);
+                response.queries = request.queries.clone();
+                response.add_answer(Record::from_rdata(
+                    request.queries[0].name.clone(),
+                    30,
+                    RData::A(A::new(203, 0, 113, 20)),
+                ));
+                let _ = upstream_b.send_to(&response.to_vec().unwrap(), peer).await;
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let resolv_path = dir.path().join("resolv.conf");
+        std::fs::write(&resolv_path, format!("nameserver {addr_a}\n")).unwrap();
+
+        let runtime_udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let runtime_addr = runtime_udp.local_addr().unwrap();
+        let runtime_tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (_ready_tx, ready_rx) = tokio::sync::watch::channel(true);
+        let runtime = PolicyDnsRuntime::start(
+            PolicyEngine::from(engine),
+            runtime_udp,
+            runtime_tcp,
+            None,
+            PolicyDnsRuntimeConfig::for_epoch(11)
+                .unwrap()
+                .with_test_resolv_conf(resolv_path.clone(), std::time::Duration::from_millis(25)),
+            ready_rx,
+        )
+        .unwrap();
+
+        let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let ask = |name: &str| {
+            let client = &client;
+            let name = name.to_string();
+            async move {
+                let mut query = Message::query();
+                query.metadata.recursion_desired = true;
+                query.queries.push(Query::query(
+                    Name::from_ascii(&name).unwrap(),
+                    RecordType::A,
+                ));
+                client
+                    .send_to(&query.to_vec().unwrap(), runtime_addr)
+                    .await
+                    .unwrap();
+                let mut buf = [0_u8; MAX_DNS_MESSAGE_BYTES];
+                let (len, _) = tokio::time::timeout(
+                    std::time::Duration::from_secs(2),
+                    client.recv_from(&mut buf),
+                )
+                .await
+                .expect("runtime must answer DNS query")
+                .unwrap();
+                Message::from_vec(&buf[..len]).unwrap()
+            }
+        };
+
+        let first = ask("db.example.").await;
+        assert_eq!(first.metadata.response_code, ResponseCode::NoError);
+        let first_synth = match first.answers[0].data {
+            RData::A(a) => IpAddr::V4(a.0),
+            ref other => panic!("expected synthetic A answer, got {other:?}"),
+        };
+        let first_lookup = runtime
+            .service
+            .store()
+            .lookup_intent(first_synth, 443, std::time::Instant::now())
+            .unwrap();
+        assert_eq!(
+            first_lookup.record.pinned_addresses,
+            vec!["203.0.113.10".parse::<IpAddr>().unwrap()]
+        );
+
+        // Simulate VPN cutover: old server stops answering and resolv.conf now
+        // points to the new server, while the same PolicyDnsRuntime stays alive.
+        a_active.store(false, Ordering::Release);
+        std::fs::write(&resolv_path, format!("nameserver {addr_b}\n")).unwrap();
+
+        let second = ask("api.example.").await;
+        assert_eq!(second.metadata.response_code, ResponseCode::NoError);
+        let second_synth = match second.answers[0].data {
+            RData::A(a) => IpAddr::V4(a.0),
+            ref other => panic!("expected synthetic A answer, got {other:?}"),
+        };
+        let second_lookup = runtime
+            .service
+            .store()
+            .lookup_intent(second_synth, 443, std::time::Instant::now())
+            .unwrap();
+        assert_eq!(
+            second_lookup.record.pinned_addresses,
+            vec!["203.0.113.20".parse::<IpAddr>().unwrap()]
+        );
+
+        // Policy eligibility checks remain enforced after the upstream change:
+        // an unapproved name gets an observation-only mapping without hitting upstream_b.
+        let blocked = ask("blocked.example.").await;
+        assert_eq!(blocked.metadata.response_code, ResponseCode::NoError);
+        let blocked_synth = match blocked.answers[0].data {
+            RData::A(a) => IpAddr::V4(a.0),
+            ref other => panic!("expected synthetic observation A answer, got {other:?}"),
+        };
+        let blocked_lookup = runtime
+            .service
+            .store()
+            .lookup_intent(blocked_synth, 443, std::time::Instant::now())
+            .unwrap();
+        assert!(blocked_lookup.record.is_observation());
+        assert_eq!(blocked_lookup.record.pinned_addresses, Vec::<IpAddr>::new());
+        assert_eq!(b_hits.load(Ordering::Acquire), 1);
+
+        let events = captured.lock().unwrap().clone();
+        let ready = events
+            .iter()
+            .find(|event| {
+                serde_json::to_value(event)
+                    .ok()
+                    .and_then(|v| v["state"].as_str().map(str::to_string))
+                    .as_deref()
+                    == Some("ready")
+            })
+            .expect("startup ready event must be emitted");
+        let ready_json = serde_json::to_value(ready).unwrap();
+        openshell_ocsf_validate::validate_event(&ready_json)
+            .expect("startup ready event must satisfy OCSF schema");
+        assert_eq!(
+            ready_json["unmapped"]["upstream_servers"],
+            serde_json::json!([addr_a.to_string()])
+        );
+        assert!(
+            ready.format_shorthand().contains(&addr_a.to_string()),
+            "{}",
+            ready.format_shorthand()
+        );
+
+        let updated = events
+            .iter()
+            .find(|event| {
+                serde_json::to_value(event)
+                    .ok()
+                    .and_then(|v| v["state"].as_str().map(str::to_string))
+                    .as_deref()
+                    == Some("upstream_updated")
+            })
+            .expect("upstream change event must be emitted");
+        let updated_json = serde_json::to_value(updated).unwrap();
+        openshell_ocsf_validate::validate_event(&updated_json)
+            .expect("upstream change event must satisfy OCSF schema");
+        assert_eq!(
+            updated_json["unmapped"]["previous_upstream_servers"],
+            serde_json::json!([addr_a.to_string()])
+        );
+        assert_eq!(
+            updated_json["unmapped"]["upstream_servers"],
+            serde_json::json!([addr_b.to_string()])
+        );
+
+        drop(runtime);
+        task_a.abort();
+        task_b.abort();
+    }
+
+    struct ChannelMediationSource {
+        dns: tokio::sync::Mutex<tokio::sync::mpsc::UnboundedReceiver<PendingDnsQuery>>,
+    }
+
+    #[async_trait::async_trait]
+    impl rpc_test::NetworkMediationSource for ChannelMediationSource {
+        async fn accept_tcp(
+            &self,
+        ) -> std::result::Result<
+            openshell_isolation_interface::contract::PendingTcpOpen,
+            openshell_isolation_interface::contract::BackendError,
+        > {
+            std::future::pending().await
+        }
+
+        async fn accept_dns(
+            &self,
+        ) -> std::result::Result<
+            PendingDnsQuery,
+            openshell_isolation_interface::contract::BackendError,
+        > {
+            self.dns.lock().await.recv().await.ok_or_else(|| {
+                openshell_isolation_interface::contract::BackendError::Unavailable(
+                    "test mediation source closed".to_string(),
+                )
+            })
+        }
+    }
+
+    fn encode_dns_query(name: &str, record_type: hickory_proto::rr::RecordType) -> Vec<u8> {
+        use hickory_proto::op::{Message, MessageType, OpCode, Query};
+        let mut message = Message::new(0x5252, MessageType::Query, OpCode::Query);
+        message.metadata.recursion_desired = true;
+        message.add_query(Query::query(
+            hickory_proto::rr::Name::from_ascii(name).unwrap(),
+            record_type,
+        ));
+        message.to_vec().unwrap()
+    }
+
+    async fn send_mediated_query(
+        dns_tx: &tokio::sync::mpsc::UnboundedSender<PendingDnsQuery>,
+        name: &str,
+        record_type: hickory_proto::rr::RecordType,
+        transport: DnsTransport,
+        relay_deadline: std::time::Duration,
+    ) -> hickory_proto::op::Message {
+        use openshell_isolation_interface::contract::{
+            MediationTiming, ResolveError as IdentityResolveError,
+        };
+
+        let mut message = encode_dns_query(name, record_type);
+        if transport == DnsTransport::Tcp {
+            let len = u16::try_from(message.len()).unwrap().to_be_bytes();
+            message.splice(0..0, len);
+        }
+        let (response, reply) = tokio::sync::oneshot::channel();
+        dns_tx
+            .send(PendingDnsQuery {
+                message,
+                transport,
+                binary_identity: Err(IdentityResolveError::Failed("test".to_string())),
+                timing: MediationTiming::default(),
+                response,
+            })
+            .unwrap();
+        let raw = tokio::time::timeout(relay_deadline, reply)
+            .await
+            .expect("mediated DNS reply must arrive before relay deadline")
+            .unwrap()
+            .unwrap();
+        let payload = if transport == DnsTransport::Tcp {
+            let declared = usize::from(u16::from_be_bytes([raw[0], raw[1]]));
+            assert_eq!(declared, raw.len() - 2);
+            &raw[2..]
+        } else {
+            &raw
+        };
+        hickory_proto::op::Message::from_vec(payload).unwrap()
+    }
+
+    #[tokio::test]
+    async fn mediated_relay_failover_and_servfail_finish_within_relay_deadline() {
+        use crate::opa::OpaEngine;
+        use hickory_proto::op::{Message, OpCode, ResponseCode};
+        use hickory_proto::rr::rdata::A;
+        use hickory_proto::rr::{RData, Record, RecordType};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // Keep the exact production ratio (exchange 2s : lookup 8s : relay 10s)
+        // scaled down so the test exercises real UDP/TCP mediation quickly.
+        let exchange_timeout = std::time::Duration::from_millis(300);
+        let lookup_timeout = std::time::Duration::from_millis(1200);
+        let relay_deadline = std::time::Duration::from_millis(1500);
+
+        let policy_yaml = r"
+version: 1
+network_policies:
+  allow_test:
+    name: allow_test
+    endpoints:
+      - host: db.example
+        port: 443
+    binaries:
+      - path: /usr/bin/curl
+filesystem_policy:
+  include_workdir: false
+  read_only: []
+  read_write: []
+landlock:
+  compatibility: best_effort
+process:
+  run_as_user: sandbox
+  run_as_group: sandbox
+";
+        let engine = Arc::new(
+            OpaEngine::from_strings(include_str!("../../data/sandbox-policy.rego"), policy_yaml)
+                .unwrap(),
+        );
+
+        let silent_1 = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let silent_1_addr = silent_1.local_addr().unwrap();
+        let silent_2 = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let silent_2_addr = silent_2.local_addr().unwrap();
+
+        // Scenario 1: first two servers are silent, third answers only on retry.
+        let retry_third = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let retry_third_addr = retry_third.local_addr().unwrap();
+        let third_hits = Arc::new(AtomicUsize::new(0));
+        let third_hits_task = Arc::clone(&third_hits);
+        let third_task = tokio::spawn(async move {
+            let mut buf = [0_u8; MAX_DNS_MESSAGE_BYTES];
+            while let Ok((len, peer)) = retry_third.recv_from(&mut buf).await {
+                let hit = third_hits_task.fetch_add(1, Ordering::AcqRel) + 1;
+                if hit % 2 == 1 {
+                    // Drop the first attempt of each query so the reply only
+                    // succeeds on retry.
+                    continue;
+                }
+                let request = Message::from_vec(&buf[..len]).unwrap();
+                let mut response = Message::response(request.metadata.id, OpCode::Query);
+                response.queries = request.queries.clone();
+                response.add_answer(Record::from_rdata(
+                    request.queries[0].name.clone(),
+                    30,
+                    RData::A(A::new(203, 0, 113, 44)),
+                ));
+                let _ = retry_third.send_to(&response.to_vec().unwrap(), peer).await;
+            }
+        });
+
+        let (dns_tx, dns_rx) = tokio::sync::mpsc::unbounded_channel();
+        let source = rpc_test::network(Arc::new(ChannelMediationSource {
+            dns: tokio::sync::Mutex::new(dns_rx),
+        }));
+        let (_ready_tx, ready_rx) = tokio::sync::watch::channel(true);
+        let runtime = PolicyDnsRuntime::start_mediated(
+            PolicyEngine::from(engine.clone()),
+            source,
+            None,
+            PolicyDnsRuntimeConfig::for_epoch(12)
+                .unwrap()
+                .with_test_servers(
+                    vec![silent_1_addr, silent_2_addr, retry_third_addr],
+                    exchange_timeout,
+                    lookup_timeout,
+                ),
+            ready_rx,
+        )
+        .unwrap();
+
+        for transport in [DnsTransport::Udp, DnsTransport::Tcp] {
+            let reply = send_mediated_query(
+                &dns_tx,
+                "db.example.",
+                RecordType::A,
+                transport,
+                relay_deadline,
+            )
+            .await;
+            assert_eq!(
+                reply.metadata.response_code,
+                ResponseCode::NoError,
+                "third-server retry over {transport:?} must answer before relay deadline"
+            );
+            let synth = match reply.answers[0].data {
+                RData::A(a) => IpAddr::V4(a.0),
+                ref other => panic!("expected synthetic A record, got {other:?}"),
+            };
+            let lookup = runtime
+                .service
+                .store()
+                .lookup_intent(synth, 443, std::time::Instant::now())
+                .unwrap();
+            assert_eq!(
+                lookup.record.pinned_addresses,
+                vec!["203.0.113.44".parse::<IpAddr>().unwrap()]
+            );
+        }
+        drop(runtime);
+        third_task.abort();
+
+        // Scenario 2: all three upstreams are silent -> SERVFAIL reaches client before relay deadline.
+        let silent_3 = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let silent_3_addr = silent_3.local_addr().unwrap();
+        let (silent_sender, silent_receiver) = tokio::sync::mpsc::unbounded_channel();
+        let source2 = rpc_test::network(Arc::new(ChannelMediationSource {
+            dns: tokio::sync::Mutex::new(silent_receiver),
+        }));
+        let (_ready_tx2, ready_rx2) = tokio::sync::watch::channel(true);
+        let runtime2 = PolicyDnsRuntime::start_mediated(
+            PolicyEngine::from(engine),
+            source2,
+            None,
+            PolicyDnsRuntimeConfig::for_epoch(13)
+                .unwrap()
+                .with_test_servers(
+                    vec![silent_1_addr, silent_2_addr, silent_3_addr],
+                    exchange_timeout,
+                    lookup_timeout,
+                ),
+            ready_rx2,
+        )
+        .unwrap();
+
+        for transport in [DnsTransport::Udp, DnsTransport::Tcp] {
+            let reply = send_mediated_query(
+                &silent_sender,
+                "db.example.",
+                RecordType::A,
+                transport,
+                relay_deadline,
+            )
+            .await;
+            assert_eq!(
+                reply.metadata.response_code,
+                ResponseCode::ServFail,
+                "three silent upstreams over {transport:?} must return SERVFAIL before relay deadline"
+            );
+            assert_eq!(reply.answers.len(), 0);
+        }
+
+        drop(runtime2);
+        drop((silent_1, silent_2, silent_3));
+    }
+
+    #[tokio::test]
+    async fn mediated_ipv6_dns64_enforces_ipv4_denials_across_reload_and_failover() {
+        use crate::opa::OpaEngine;
+        use hickory_proto::op::{Message, OpCode, ResponseCode};
+        use hickory_proto::rr::rdata::{A, AAAA};
+        use hickory_proto::rr::{RData, Record, RecordType};
+        use openshell_core::net::nat64::{self, Nat64Prefix};
+        use std::sync::Mutex;
+
+        struct Dns64Upstream {
+            active: bool,
+            prefix: Nat64Prefix,
+            fail_discovery: bool,
+        }
+
+        fn embed_v4(prefix: Nat64Prefix, v4: Ipv4Addr) -> Ipv6Addr {
+            let mut octets = prefix.net().network().octets();
+            octets[12..16].copy_from_slice(&v4.octets());
+            Ipv6Addr::from(octets)
+        }
+
+        async fn spawn_dns64(
+            prefix: &str,
+        ) -> (SocketAddr, Arc<Mutex<Dns64Upstream>>, JoinHandle<()>) {
+            let state = Arc::new(Mutex::new(Dns64Upstream {
+                active: true,
+                prefix: prefix.parse().unwrap(),
+                fail_discovery: false,
+            }));
+            let udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let addr = udp.local_addr().unwrap();
+            let task_state = Arc::clone(&state);
+            let task = tokio::spawn(async move {
+                let mut buf = [0_u8; MAX_DNS_MESSAGE_BYTES];
+                while let Ok((len, peer)) = udp.recv_from(&mut buf).await {
+                    let (active, prefix, fail_discovery) = {
+                        let guard = task_state.lock().unwrap();
+                        (guard.active, guard.prefix, guard.fail_discovery)
+                    };
+                    if !active {
+                        continue;
+                    }
+                    let request = Message::from_vec(&buf[..len]).unwrap();
+                    let query = request.queries[0].clone();
+                    let name = query.name.to_ascii().to_ascii_lowercase();
+                    let mut response = Message::response(request.metadata.id, OpCode::Query);
+                    response.queries = request.queries.clone();
+                    if name == "ipv4only.arpa." && query.query_type == RecordType::AAAA {
+                        if fail_discovery {
+                            response.metadata.response_code = ResponseCode::ServFail;
+                        } else {
+                            response.add_answer(Record::from_rdata(
+                                query.name.clone(),
+                                60,
+                                RData::AAAA(AAAA(embed_v4(prefix, Ipv4Addr::new(192, 0, 0, 170)))),
+                            ));
+                        }
+                    } else if query.query_type == RecordType::AAAA {
+                        let v4 = match name.as_str() {
+                            "private.wild.example." => Some(Ipv4Addr::new(10, 0, 0, 5)),
+                            "public.wild.example." => Some(Ipv4Addr::new(104, 16, 132, 229)),
+                            _ => None,
+                        };
+                        if let Some(v4) = v4 {
+                            response.add_answer(Record::from_rdata(
+                                query.name.clone(),
+                                30,
+                                RData::AAAA(AAAA(embed_v4(prefix, v4))),
+                            ));
+                        }
+                    } else if query.query_type == RecordType::A && name == "public.wild.example." {
+                        response.add_answer(Record::from_rdata(
+                            query.name.clone(),
+                            30,
+                            RData::A(A::new(104, 16, 132, 229)),
+                        ));
+                    }
+                    let _ = udp.send_to(&response.to_vec().unwrap(), peer).await;
+                }
+            });
+            (addr, state, task)
+        }
+
+        let policy_yaml = r"
+version: 1
+network_policies:
+  dns64_mediated:
+    name: dns64_mediated
+    endpoints:
+      - host: '*.wild.example'
+        port: 443
+        protocol: tcp
+    binaries:
+      - path: /usr/bin/curl
+filesystem_policy:
+  include_workdir: false
+  read_only: []
+  read_write: []
+landlock:
+  compatibility: best_effort
+process:
+  run_as_user: sandbox
+  run_as_group: sandbox
+";
+        let engine = Arc::new(
+            OpaEngine::from_strings(include_str!("../../data/sandbox-policy.rego"), policy_yaml)
+                .unwrap(),
+        );
+
+        for probe in [
+            "3fff:6410:11::a00:5",
+            "3fff:6410:12::a00:5",
+            "3fff:6410:13::a00:5",
+            "3fff:6410:14::a00:5",
+        ] {
+            assert_eq!(nat64::embedded_ipv4(probe.parse().unwrap()), None);
+        }
+
+        let (addr_a, _state_a, task_a) = spawn_dns64("3fff:6410:11::/96").await;
+        let (addr_b, state_b, task_b) = spawn_dns64("3fff:6410:12::/96").await;
+        let (addr_c, _state_c, task_c) = spawn_dns64("3fff:6410:13::/96").await;
+        let (addr_d, state_d, task_d) = spawn_dns64("3fff:6410:14::/96").await;
+        state_d.lock().unwrap().fail_discovery = true;
+
+        let dir = tempfile::tempdir().unwrap();
+        let resolv_path = dir.path().join("resolv.conf");
+        std::fs::write(&resolv_path, format!("nameserver {addr_a}\n")).unwrap();
+
+        let (dns_tx, dns_rx) = tokio::sync::mpsc::unbounded_channel();
+        let source = rpc_test::network(Arc::new(ChannelMediationSource {
+            dns: tokio::sync::Mutex::new(dns_rx),
+        }));
+        let (_ready_tx, ready_rx) = tokio::sync::watch::channel(true);
+        let runtime = PolicyDnsRuntime::start_mediated(
+            PolicyEngine::from(engine),
+            source,
+            None,
+            PolicyDnsRuntimeConfig::for_epoch(14)
+                .unwrap()
+                .with_ipv6_egress(true)
+                .with_test_resolv_conf_timeouts(
+                    resolv_path.clone(),
+                    std::time::Duration::from_millis(50),
+                    std::time::Duration::from_millis(500),
+                ),
+            ready_rx,
+        )
+        .unwrap();
+        let deadline = std::time::Duration::from_secs(2);
+
+        // Startup (server A), reload (server B), failover (server C).
+        for (phase, expected_public) in [
+            ("startup", "3fff:6410:11::6810:84e5"),
+            ("reload", "3fff:6410:12::6810:84e5"),
+            ("failover", "3fff:6410:13::6810:84e5"),
+        ] {
+            match phase {
+                "reload" => {
+                    std::fs::write(
+                        &resolv_path,
+                        format!("nameserver {addr_b}\nnameserver {addr_c}\n"),
+                    )
+                    .unwrap();
+                }
+                "failover" => {
+                    state_b.lock().unwrap().active = false;
+                }
+                _ => {}
+            }
+            for transport in [DnsTransport::Udp, DnsTransport::Tcp] {
+                let denied = send_mediated_query(
+                    &dns_tx,
+                    "private.wild.example.",
+                    RecordType::AAAA,
+                    transport,
+                    deadline,
+                )
+                .await;
+                assert_eq!(
+                    denied.metadata.response_code,
+                    ResponseCode::ServFail,
+                    "{phase}/{transport:?}: embedded RFC 1918 IPv4 must be denied on wildcard"
+                );
+                assert_eq!(denied.answers.len(), 0);
+
+                let allowed = send_mediated_query(
+                    &dns_tx,
+                    "public.wild.example.",
+                    RecordType::AAAA,
+                    transport,
+                    deadline,
+                )
+                .await;
+                assert_eq!(
+                    allowed.metadata.response_code,
+                    ResponseCode::NoError,
+                    "{phase}/{transport:?}: embedded public IPv4 must be allowed"
+                );
+                let synth = match allowed.answers[0].data {
+                    RData::AAAA(aaaa) => IpAddr::V6(aaaa.0),
+                    ref other => panic!("expected synthetic AAAA answer, got {other:?}"),
+                };
+                let lookup = runtime
+                    .service
+                    .store()
+                    .lookup_intent(synth, 443, std::time::Instant::now())
+                    .unwrap();
+                assert_eq!(
+                    lookup.record.pinned_addresses,
+                    vec![expected_public.parse::<IpAddr>().unwrap()]
+                );
+            }
+        }
+
+        // Reload to server D whose NAT64 discovery fails: IPv6 fails closed while IPv4 continues.
+        std::fs::write(&resolv_path, format!("nameserver {addr_d}\n")).unwrap();
+        for transport in [DnsTransport::Udp, DnsTransport::Tcp] {
+            let v6_failed = send_mediated_query(
+                &dns_tx,
+                "public.wild.example.",
+                RecordType::AAAA,
+                transport,
+                deadline,
+            )
+            .await;
+            assert_eq!(
+                v6_failed.metadata.response_code,
+                ResponseCode::ServFail,
+                "discovery failure over {transport:?} must fail closed for IPv6"
+            );
+            assert_eq!(v6_failed.answers.len(), 0);
+
+            let v4_ok = send_mediated_query(
+                &dns_tx,
+                "public.wild.example.",
+                RecordType::A,
+                transport,
+                deadline,
+            )
+            .await;
+            assert_eq!(
+                v4_ok.metadata.response_code,
+                ResponseCode::NoError,
+                "IPv4 must continue working over {transport:?} when IPv6 NAT64 discovery fails"
+            );
+            assert_eq!(v4_ok.answers.len(), 1);
+        }
+
+        drop(runtime);
+        task_a.abort();
+        task_b.abort();
+        task_c.abort();
+        task_d.abort();
     }
 }
