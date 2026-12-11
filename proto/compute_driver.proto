@@ -305,6 +305,11 @@ message SharedSupervisionRuntime {
   map<string, string> resource_claims = 3;
   // Optional supervisor pool member affinity hint (for example a node name).
   string preferred_member = 4;
+  // Optional absolute in-sandbox Unix domain socket path where the shared
+  // supervisor listener is bind-mounted (for local network_mode=none sandboxes).
+  // When set, the gateway emits BoundaryListener::RuntimeInitiatedRoutedUnix
+  // instead of RuntimeInitiatedTlsTcp.
+  string runtime_unix_socket = 5;
 }
 
 // Trusted operator registration delivered to the compute driver on every
