@@ -911,7 +911,8 @@ On SQLite, writers are serialized regardless of pool size, so a larger ceiling b
 
 ## Supervisor Session Transfers
 
-`[openshell.gateway.supervisor_sessions]` controls idle connection rebalancing
+Idle session rebalancing is enabled by default. Omit
+`[openshell.gateway.supervisor_sessions]` to use these defaults for rebalancing
 and relay draining during planned gateway shutdown:
 
 ```toml
