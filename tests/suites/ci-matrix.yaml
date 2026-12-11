@@ -22,6 +22,8 @@
 installers:
   binaries:                   {}
   k3s:                        {}
+  k3s-agent-sandbox-v1:       {}
+  k3s-agent-sandbox-v1alpha1: {}
   k3s-credentials-secrets:    {}
   k3s-credentials-vault:      {}
   k3s-ha:                     {}
@@ -83,6 +85,12 @@ rows:
   - { suite: features/host-gateway,              environment: ubuntu-k3s,                                  installer: k3s }
   - { suite: features/resource-limits,           environment: ubuntu-k3s,                                  installer: k3s }
   - { suite: features/routable-host-ip,          environment: ubuntu-k3s,                                  installer: k3s }
+  # Agent Sandbox v0.5.0 is the baseline; these rows cover the newest v1
+  # release and the driver's v1alpha1 fallback (v0.4.6).
+  - { suite: conformance,                        environment: ubuntu-k3s,                                  installer: k3s-agent-sandbox-v1 }
+  - { suite: drivers/kubernetes/runtime,         environment: ubuntu-k3s,                                  installer: k3s-agent-sandbox-v1 }
+  - { suite: conformance,                        environment: ubuntu-k3s,                                  installer: k3s-agent-sandbox-v1alpha1 }
+  - { suite: drivers/kubernetes/runtime,         environment: ubuntu-k3s,                                  installer: k3s-agent-sandbox-v1alpha1 }
   - { suite: drivers/kubernetes/credential-drivers, environment: ubuntu-k3s,                               installer: k3s-credentials-secrets }
   - { suite: drivers/kubernetes/credential-drivers, environment: ubuntu-k3s,                               installer: k3s-credentials-vault }
   - { suite: conformance,                        environment: ubuntu-k3s,                                  installer: k3s-ha }
