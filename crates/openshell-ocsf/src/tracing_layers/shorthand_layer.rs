@@ -16,7 +16,7 @@ use crate::tracing_layers::event_bridge::{OCSF_TARGET, clone_current_event};
 /// A tracing `Layer` that intercepts OCSF events and writes shorthand output.
 ///
 /// Events with `target: "ocsf"` are formatted via `format_shorthand()`.
-/// Non-OCSF events are formatted with a simple fallback.
+/// Non-OCSF events render their message followed by their fields.
 ///
 /// Each line is prefixed with a UTC timestamp (`YYYY-MM-DDTHH:MM:SS.mmmZ`)
 /// since this layer writes directly to a file with no outer display layer
@@ -67,11 +67,11 @@ where
             // Fallback: format non-OCSF events with basic format
             let level = meta.level();
             let target = meta.target();
-            // Extract message from the event fields
-            let mut message = String::new();
-            event.record(&mut MessageVisitor(&mut message));
+            let mut fields = FieldVisitor::default();
+            event.record(&mut fields);
+            let body = fields.finish();
             if let Ok(mut w) = self.writer.lock() {
-                let _ = write_record(&mut *w, format!("{ts:.3} {level} {target}: {message}"));
+                let _ = write_record(&mut *w, format!("{ts:.3} {level} {target}: {body}"));
             }
         }
     }
@@ -87,20 +87,39 @@ fn write_record(writer: &mut impl Write, mut line: String) -> std::io::Result<()
     writer.write_all(line.as_bytes())
 }
 
-/// Simple visitor that extracts the message field from tracing events.
-struct MessageVisitor<'a>(&'a mut String);
+/// Collects the message and renders every other field as `name=value`.
+#[derive(Default)]
+struct FieldVisitor {
+    message: String,
+    fields: Vec<String>,
+}
 
-impl tracing::field::Visit for MessageVisitor<'_> {
-    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
-        if field.name() == "message" {
-            *self.0 = format!("{value:?}");
+impl FieldVisitor {
+    fn finish(self) -> String {
+        let mut parts = Vec::with_capacity(self.fields.len() + 1);
+        if !self.message.is_empty() {
+            parts.push(self.message);
         }
+        parts.extend(self.fields);
+        parts.join(" ")
+    }
+
+    fn record_value(&mut self, field: &tracing::field::Field, value: String) {
+        if field.name() == "message" {
+            self.message = value;
+        } else {
+            self.fields.push(format!("{}={value}", field.name()));
+        }
+    }
+}
+
+impl tracing::field::Visit for FieldVisitor {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        self.record_value(field, format!("{value:?}"));
     }
 
     fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
-        if field.name() == "message" {
-            *self.0 = value.to_string();
-        }
+        self.record_value(field, value.to_string());
     }
 }
 
@@ -160,5 +179,42 @@ mod tests {
             line.contains("test message"),
             "Expected message, got: {line}"
         );
+    }
+
+    fn render(emit: impl FnOnce()) -> String {
+        use std::sync::Arc;
+        use tracing_subscriber::layer::SubscriberExt;
+        use tracing_subscriber::util::SubscriberInitExt;
+
+        let buffer = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let layer = OcsfShorthandLayer::new(SyncWriter(buffer.clone()));
+        let _guard = tracing_subscriber::registry().with(layer).set_default();
+        emit();
+        String::from_utf8_lossy(&buffer.lock().unwrap()).into_owned()
+    }
+
+    #[test]
+    fn test_non_ocsf_fallback_includes_fields() {
+        let error = "read control frame: deadline has elapsed";
+        let line = render(|| tracing::warn!(%error, attempt = 2, "Boundary gRPC exchange failed"));
+        assert!(
+            line.trim_end().ends_with(
+                "Boundary gRPC exchange failed error=read control frame: deadline has elapsed attempt=2"
+            ),
+            "got: {line}"
+        );
+    }
+
+    #[test]
+    fn test_non_ocsf_fallback_renders_fields_without_message() {
+        let line = render(|| tracing::info!(id = "abc"));
+        assert!(line.trim_end().ends_with(": id=abc"), "got: {line}");
+    }
+
+    #[test]
+    fn test_non_ocsf_fallback_escapes_newline_in_field() {
+        let line = render(|| tracing::info!(error = "a\nb", "failed"));
+        assert_eq!(line.lines().count(), 1, "got: {line}");
+        assert!(line.contains("error=a\\nb"), "got: {line}");
     }
 }
