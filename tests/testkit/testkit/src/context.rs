@@ -23,6 +23,8 @@ use crate::poll::{Poll, poll_until};
 /// Sandbox creation includes image pulls on a cold environment.
 pub const READY_TIMEOUT: Duration = Duration::from_mins(10);
 pub const DELETE_TIMEOUT: Duration = Duration::from_mins(2);
+/// How long the final get and list checks that a sandbox is gone may take.
+const ABSENT_CHECK_TIMEOUT: Duration = Duration::from_secs(30);
 pub const EXEC_TIMEOUT: Duration = Duration::from_mins(2);
 /// Stopping includes stopping compute, which can take a while on some drivers.
 pub const STOP_TIMEOUT: Duration = Duration::from_mins(5);
@@ -327,6 +329,7 @@ impl Context {
     /// created and has not deleted. Returns the cleanup failures; they are
     /// reported separately from the test result.
     pub(crate) async fn cleanup(&self) -> Vec<String> {
+        crate::budget::release();
         self.handles.cleanup.run(CLEANUP_TIMEOUT).await
     }
 }
@@ -802,12 +805,15 @@ impl Sandbox {
     /// Wait until the sandbox is Ready. A sandbox that completes or fails
     /// instead is an error.
     pub async fn wait_ready(&self) -> Result<SandboxRef> {
-        let snapshot = self
-            .handles
-            .client
-            .wait_ready(&self.name, READY_TIMEOUT)
-            .await
-            .context(format!("wait for sandbox {} to be ready", self.name))?;
+        let what = format!("wait for sandbox {} to be ready", self.name);
+        let snapshot = crate::budget::within(READY_TIMEOUT, &what, async {
+            self.handles
+                .client
+                .wait_ready(&self.name, crate::budget::cap(READY_TIMEOUT))
+                .await
+                .context(&what)
+        })
+        .await?;
         crate::ensure!(
             snapshot.phase == SandboxPhase::Ready,
             "sandbox {} reached phase {:?}; expected Ready",
@@ -968,15 +974,17 @@ impl Sandbox {
         let command: Vec<String> = command.into_iter().map(Into::into).collect();
         let description = format!("exec {command:?} in sandbox {}", self.name);
         let options = ExecOptions {
-            timeout: Some(EXEC_TIMEOUT),
+            timeout: Some(crate::budget::cap(EXEC_TIMEOUT)),
             ..ExecOptions::default()
         };
-        let result = self
-            .handles
-            .client
-            .exec(&self.name, &command, options)
-            .await
-            .context(&description)?;
+        let result = crate::budget::within(EXEC_TIMEOUT, &description, async {
+            self.handles
+                .client
+                .exec(&self.name, &command, options)
+                .await
+                .context(&description)
+        })
+        .await?;
         Ok(ExecOutput {
             description,
             exit_code: result.exit_code,
@@ -1105,6 +1113,11 @@ impl Sandbox {
 
     /// Fail unless the sandbox is gone from both get and list.
     pub async fn expect_absent(&self) -> Result {
+        let what = format!("check sandbox {} is absent", self.name);
+        crate::budget::within(ABSENT_CHECK_TIMEOUT, &what, self.check_absent()).await
+    }
+
+    async fn check_absent(&self) -> Result {
         let name = &self.name;
         match self.handles.client.get_sandbox(name).await {
             Err(SdkError::NotFound { .. }) => {}
@@ -1133,26 +1146,38 @@ impl Sandbox {
     /// for example after a `--no-keep` main command exits, then check it is
     /// gone from both get and list.
     pub async fn wait_absent(&self, timeout: Duration) -> Result {
-        self.handles
-            .client
-            .wait_deleted(&self.name, timeout, Some(&self.id))
-            .await
-            .context(format!("wait for sandbox {} to be removed", self.name))?;
-        self.expect_absent().await
+        let what = format!("wait for sandbox {} to be removed", self.name);
+        crate::budget::within(timeout, &what, async {
+            self.handles
+                .client
+                .wait_deleted(&self.name, crate::budget::cap(timeout), Some(&self.id))
+                .await
+                .context(&what)?;
+            self.check_absent().await
+        })
+        .await
     }
 
     /// Delete the sandbox and wait until it is gone.
     pub async fn delete(&self) -> Result {
-        self.handles
-            .client
-            .delete_sandbox(&self.name, DeleteOptions::default())
-            .await
-            .context(format!("delete sandbox {}", self.name))?;
-        self.handles
-            .client
-            .wait_deleted(&self.name, DELETE_TIMEOUT, Some(&self.id))
-            .await
-            .context(format!("wait for sandbox {} to be deleted", self.name))?;
+        let what = format!("delete sandbox {}", self.name);
+        crate::budget::within(DELETE_TIMEOUT, &what, async {
+            self.handles
+                .client
+                .delete_sandbox(&self.name, DeleteOptions::default())
+                .await
+                .context(&what)?;
+            self.handles
+                .client
+                .wait_deleted(
+                    &self.name,
+                    crate::budget::cap(DELETE_TIMEOUT),
+                    Some(&self.id),
+                )
+                .await
+                .context(format!("wait for sandbox {} to be deleted", self.name))
+        })
+        .await?;
         self.handles
             .cleanup
             .remove(&self.handles.sandbox_key(&self.name));
