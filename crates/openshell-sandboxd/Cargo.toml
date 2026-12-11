@@ -30,6 +30,7 @@ libc = "0.2"
 nix = { workspace = true }
 oci-client = "0.16"
 openshell-crypto = { workspace = true }
+openshell-ocsf = { path = "../openshell-ocsf" }
 openshell-sandboxd-backend-firecracker = { path = "../openshell-sandboxd-backend-firecracker", optional = true }
 openshell-sandboxd-backend-interface = { path = "../openshell-sandboxd-backend-interface" }
 openshell-sandboxd-common = { path = "../openshell-sandboxd-common" }
@@ -49,6 +50,7 @@ uuid = { workspace = true }
 zstd = "0.14"
 
 [dev-dependencies]
+openshell-ocsf-validate = { path = "../openshell-ocsf-validate" }
 tempfile = "3"
 
 [lints]
