@@ -1107,7 +1107,10 @@ impl AcquiredRemoteDriverEndpoint {
         }
     }
 
-    pub(crate) fn unmanaged(name: impl Into<String>, channel: Channel) -> Self {
+    /// Connect to a compute driver over an existing gRPC channel whose
+    /// lifecycle is managed outside `ManagedDriverProcess` (for example, an
+    /// external socket or an in-process tonic channel).
+    pub fn unmanaged(name: impl Into<String>, channel: Channel) -> Self {
         Self {
             name: name.into(),
             channel,
@@ -2317,6 +2320,10 @@ impl ComputeRuntime {
                     Code::FailedPrecondition => {
                         Status::failed_precondition(status.message().to_string())
                     }
+                    Code::ResourceExhausted => Status::resource_exhausted(format!(
+                        "create sandbox failed: {}",
+                        status.message()
+                    )),
                     _ => Status::internal(format!("create sandbox failed: {}", status.message())),
                 };
                 return Err(self
@@ -6973,9 +6980,9 @@ impl ComputeRuntime {
     }
 
     async fn apply_deleted_locked(&self, sandbox_id: &str) -> Result<(), String> {
-        // This event is the only signal that removes the record after a
-        // driver-confirmed delete; the orphan sweep waits out its grace
-        // period. Other replicas keep writing the record until it is gone,
+        // This event removes the record promptly after a driver-confirmed
+        // delete. The reconciliation sweep checks for absence if the event
+        // is missed. Other replicas keep writing the record until it is gone,
         // e.g. the endpoint-status reset when the supervisor session ends, so
         // retry the removal against a fresh snapshot after such a write.
         for attempt in 1..=DELETE_PHASE_CAS_RETRY_LIMIT {
@@ -7418,7 +7425,10 @@ impl ComputeRuntime {
             let age_ms = openshell_core::time::now_ms()
                 .saturating_sub(current_record.created_at_ms)
                 .max(0);
-            if age_ms < grace_ms {
+            // A deletion can finish before the driver watch subscribes at
+            // startup. Check explicit deletes immediately, but still require
+            // a point lookup to confirm the driver no longer has the resource.
+            if age_ms < grace_ms && sandbox.phase() != SandboxPhase::Deleting as i32 {
                 return Ok(());
             }
 
@@ -17257,6 +17267,63 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn sweep_finishes_confirmed_delete_without_watch_event() {
+        let driver = ControlledDriver::new();
+        let runtime = test_runtime(driver.clone()).await;
+        let stopped = sandbox_record("sb-1", "sandbox-a", SandboxPhase::Stopped);
+        let provisioning = sandbox_record("sb-2", "sandbox-b", SandboxPhase::Provisioning);
+        runtime.store.put_message(&stopped).await.unwrap();
+        runtime.store.put_message(&provisioning).await.unwrap();
+
+        let result = runtime
+            .delete_sandbox("default", "sandbox-a")
+            .await
+            .unwrap();
+        assert_eq!(
+            result.outcome,
+            openshell_core::proto::DeletionOutcome::Accepted
+        );
+
+        driver.set_get_outcome(ControlledGetOutcome::Sandbox(Box::new(
+            ready_driver_sandbox("sb-1", "sandbox-a"),
+        )));
+        Box::pin(runtime.reconcile_store_with_backend(ORPHAN_GRACE_PERIOD))
+            .await
+            .unwrap();
+        let stored = runtime
+            .store
+            .get_message::<Sandbox>("sb-1")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.phase(), SandboxPhase::Deleting as i32);
+
+        // A startup delete can complete in the driver before the gateway
+        // subscribes to its watch stream.
+        driver.set_get_outcome(ControlledGetOutcome::Missing);
+        Box::pin(runtime.reconcile_store_with_backend(ORPHAN_GRACE_PERIOD))
+            .await
+            .unwrap();
+
+        assert!(
+            runtime
+                .store
+                .get_message::<Sandbox>("sb-1")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            runtime
+                .store
+                .get_message::<Sandbox>("sb-2")
+                .await
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[tokio::test]
     async fn prune_missing_sandbox_releases_driver_resources() {
         // Regression test for #2352's second reproduction: a sandbox whose
         // container never survived to exist at all (e.g. the gateway was
@@ -22309,6 +22376,36 @@ endpoint = { kind = "unix", socket_path = "/run/agent-substrate/isolation.sock" 
         })
         .await
         .expect("actual rejection cleans the upload");
+    }
+
+    #[tokio::test]
+    async fn create_rejected_for_capacity_keeps_resource_exhausted() {
+        let driver = ControlledDriver::new();
+        *driver.create_error.lock().unwrap() =
+            Some(Status::resource_exhausted("no room for another sandbox"));
+        // Rejection left no compute resource, so DELETE confirms absence.
+        driver.set_delete_outcome(ControlledDeleteOutcome::Ok(false));
+        let runtime = test_runtime(driver).await;
+        let sandbox = sandbox_record("sb-no-room", "no-room", SandboxPhase::Provisioning);
+        let error = runtime
+            .create_sandbox(sandbox, None, false)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), Code::ResourceExhausted);
+        assert_eq!(
+            error.message(),
+            "create sandbox failed: no room for another sandbox"
+        );
+        assert!(
+            runtime
+                .store
+                .get_message::<Sandbox>("sb-no-room")
+                .await
+                .unwrap()
+                .is_none(),
+            "failed-create cleanup did not finish: {}",
+            error.message()
+        );
     }
 
     #[tokio::test]
