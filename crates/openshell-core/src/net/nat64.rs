@@ -45,6 +45,7 @@ const PREFIX_LENGTHS: [u8; 6] = [96, 64, 56, 48, 40, 32];
 const U_OCTET: usize = 8;
 
 static NETWORK_PREFIXES: RwLock<Vec<Nat64Prefix>> = RwLock::new(Vec::new());
+static DISCOVERED_PREFIXES: RwLock<Vec<Nat64Prefix>> = RwLock::new(Vec::new());
 
 /// A NAT64 prefix with an RFC 6052 embedding length.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -149,7 +150,7 @@ pub fn register_network_prefix(prefix: Nat64Prefix) -> bool {
     true
 }
 
-/// Network-specific prefixes registered in this process.
+/// Network-specific prefixes explicitly registered for this process.
 #[must_use]
 pub fn network_prefixes() -> Vec<Nat64Prefix> {
     NETWORK_PREFIXES
@@ -158,8 +159,36 @@ pub fn network_prefixes() -> Vec<Nat64Prefix> {
         .clone()
 }
 
-/// The IPv4 address `addr` translates to under the well-known prefix or any
-/// registered network-specific prefix.
+/// Replace the active network-discovered NAT64 prefixes for this process.
+///
+/// Unlike [`register_network_prefix`] (which preserves explicit operator
+/// configuration), discovered prefixes are replaced on upstream switches so a
+/// retired upstream's prefix cannot shadow the active translator.
+pub fn replace_discovered_prefixes(prefixes: Vec<Nat64Prefix>) {
+    let mut deduplicated = Vec::new();
+    for prefix in prefixes {
+        if prefix != WELL_KNOWN_PREFIX && !deduplicated.contains(&prefix) {
+            deduplicated.push(prefix);
+        }
+    }
+    let mut active = DISCOVERED_PREFIXES
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    *active = deduplicated;
+}
+
+/// Active network-discovered NAT64 prefixes currently registered for this process.
+#[must_use]
+pub fn discovered_prefixes() -> Vec<Nat64Prefix> {
+    DISCOVERED_PREFIXES
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+}
+
+/// The IPv4 address `addr` translates to under the well-known prefix, any
+/// explicitly registered network-specific prefix, or any active discovered
+/// prefix.
 ///
 /// When prefixes overlap, the longest matching prefix wins, as it does for
 /// the route that carries the packet: a `/96` discovered inside a configured
@@ -167,11 +196,15 @@ pub fn network_prefixes() -> Vec<Nat64Prefix> {
 /// were registered in.
 #[must_use]
 pub fn embedded_ipv4(addr: Ipv6Addr) -> Option<Ipv4Addr> {
-    let prefixes = NETWORK_PREFIXES
+    let configured = NETWORK_PREFIXES
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let discovered = DISCOVERED_PREFIXES
         .read()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     std::iter::once(&WELL_KNOWN_PREFIX)
-        .chain(prefixes.iter())
+        .chain(configured.iter())
+        .chain(discovered.iter())
         .filter(|prefix| prefix.0.contains(&addr))
         .max_by_key(|prefix| prefix.0.prefix_len())
         .and_then(|prefix| prefix.embedded_ipv4(addr))
@@ -282,6 +315,42 @@ mod tests {
         // Outside the /96, the /32 still applies.
         assert_eq!(
             embedded_ipv4("3fff:64:a00:5::".parse().unwrap()),
+            Some(Ipv4Addr::new(10, 0, 0, 5))
+        );
+    }
+
+    #[test]
+    fn replacing_discovered_prefixes_drops_retired_entries_and_preserves_configured() {
+        let configured = prefix("3fff:66:1::/96");
+        let broad = prefix("3fff:65::/32");
+        let nested = prefix("3fff:65:a00:500::/96");
+        register_network_prefix(configured);
+
+        replace_discovered_prefixes(vec![nested]);
+        assert_eq!(discovered_prefixes(), vec![nested]);
+        assert_eq!(
+            embedded_ipv4("3fff:65:a00:500::6810:84e5".parse().unwrap()),
+            Some(Ipv4Addr::new(104, 16, 132, 229))
+        );
+
+        // Switching to the broader prefix retires the nested /96 so it cannot
+        // shadow the active translator's /32 classification.
+        replace_discovered_prefixes(vec![broad]);
+        assert_eq!(discovered_prefixes(), vec![broad]);
+        assert_eq!(
+            embedded_ipv4("3fff:65:a00:500::6810:84e5".parse().unwrap()),
+            Some(Ipv4Addr::new(10, 0, 5, 0))
+        );
+        // Configured prefixes stay active across discovered-prefix replacements.
+        assert_eq!(
+            embedded_ipv4("3fff:66:1::a00:5".parse().unwrap()),
+            Some(Ipv4Addr::new(10, 0, 0, 5))
+        );
+
+        replace_discovered_prefixes(Vec::new());
+        assert!(discovered_prefixes().is_empty());
+        assert_eq!(
+            embedded_ipv4("3fff:66:1::a00:5".parse().unwrap()),
             Some(Ipv4Addr::new(10, 0, 0, 5))
         );
     }

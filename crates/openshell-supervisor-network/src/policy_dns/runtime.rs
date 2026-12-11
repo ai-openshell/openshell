@@ -12,8 +12,9 @@ use crate::policy_dns::{POLICY_LOCAL_ADDRESS, PolicyDnsService, SocketTrustedRes
 use crate::policy_engine::PolicyEngine;
 use futures::{FutureExt as _, StreamExt as _, stream::FuturesUnordered};
 use miette::{IntoDiagnostic, Result};
+use openshell_core::net::nat64::Nat64Prefix;
 use openshell_core::net::set_tcp_nodelay_best_effort;
-use openshell_isolation_interface::contract::{DnsTransport, PendingDnsQuery};
+use openshell_isolation_interface::contract::{DnsTransport, MediationTiming, PendingDnsQuery};
 use openshell_ocsf::{ConfigStateChangeBuilder, SeverityId, StateId, StatusId};
 use openshell_sandbox_backend::NetworkMediationSource;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -66,6 +67,8 @@ pub(crate) struct PolicyDnsRuntimeConfig {
     pub(crate) ipv6_cidr: ipnet::Ipv6Net,
     pools: SyntheticPools,
     ipv6_egress: bool,
+    nat64_prefixes: Vec<Nat64Prefix>,
+    sync_process_nat64: bool,
     #[cfg(test)]
     trusted_resolver: Option<TestResolverOverride>,
 }
@@ -102,6 +105,8 @@ impl PolicyDnsRuntimeConfig {
             ipv6_cidr,
             pools,
             ipv6_egress: false,
+            nat64_prefixes: Vec::new(),
+            sync_process_nat64: false,
             #[cfg(test)]
             trusted_resolver: None,
         })
@@ -112,6 +117,22 @@ impl PolicyDnsRuntimeConfig {
     #[must_use]
     pub(crate) fn with_ipv6_egress(mut self, enabled: bool) -> Self {
         self.ipv6_egress = enabled;
+        self
+    }
+
+    /// Attach operator-configured NAT64 prefixes (`--nat64-prefix`) to preserve
+    /// across upstream switches and honor when automatic discovery fails.
+    #[must_use]
+    pub(crate) fn with_nat64_prefixes(mut self, prefixes: Vec<Nat64Prefix>) -> Self {
+        self.nat64_prefixes = prefixes;
+        self
+    }
+
+    /// Mirror discovered NAT64 prefixes into the process-wide `openshell-core`
+    /// registry for the active supervisor process.
+    #[must_use]
+    pub(crate) fn with_process_nat64_sync(mut self, enabled: bool) -> Self {
+        self.sync_process_nat64 = enabled;
         self
     }
 
@@ -210,9 +231,23 @@ impl PolicyDnsRuntimeConfig {
             {
                 trusted_resolver()
             }
-        }?;
+        }?
+        .with_nat64_prefixes(self.nat64_prefixes)
+        .with_process_nat64_sync(self.sync_process_nat64);
         Ok((resolver, self.pools, self.ipv6_egress))
     }
+}
+
+fn mediated_lookup_deadline(
+    lookup_timeout: std::time::Duration,
+    timing: &MediationTiming,
+) -> tokio::time::Instant {
+    let elapsed = timing
+        .sandbox_notification_to_queue
+        .saturating_add(timing.sandbox_queue_wait)
+        .saturating_add(timing.supervisor_received_at.elapsed());
+    let remaining = lookup_timeout.saturating_sub(elapsed);
+    tokio::time::Instant::now() + remaining
 }
 
 pub(crate) struct PolicyDnsRuntime {
@@ -265,14 +300,26 @@ impl PolicyDnsRuntime {
                 let service = dns_service.clone();
                 tokio::spawn(async move {
                     let timing = query.timing.clone();
+                    let lookup_deadline =
+                        mediated_lookup_deadline(service.lookup_timeout(), &timing);
                     let response = match query.transport {
                         DnsTransport::Udp => {
-                            wire::handle_udp_query_with_ipv6(&service, &query.message, ipv6_egress)
-                                .await
+                            wire::handle_udp_query_with_deadline(
+                                &service,
+                                &query.message,
+                                ipv6_egress,
+                                Some(lookup_deadline),
+                            )
+                            .await
                         }
                         DnsTransport::Tcp => {
-                            wire::handle_tcp_query_with_ipv6(&service, &query.message, ipv6_egress)
-                                .await
+                            wire::handle_tcp_query_with_deadline(
+                                &service,
+                                &query.message,
+                                ipv6_egress,
+                                Some(lookup_deadline),
+                            )
+                            .await
                         }
                     }
                     .map_err(|error| {
@@ -1077,9 +1124,26 @@ process:
         transport: DnsTransport,
         relay_deadline: std::time::Duration,
     ) -> hickory_proto::op::Message {
-        use openshell_isolation_interface::contract::{
-            MediationTiming, ResolveError as IdentityResolveError,
-        };
+        send_mediated_query_with_timing(
+            dns_tx,
+            name,
+            record_type,
+            transport,
+            MediationTiming::default(),
+            relay_deadline,
+        )
+        .await
+    }
+
+    async fn send_mediated_query_with_timing(
+        dns_tx: &tokio::sync::mpsc::UnboundedSender<PendingDnsQuery>,
+        name: &str,
+        record_type: hickory_proto::rr::RecordType,
+        transport: DnsTransport,
+        timing: MediationTiming,
+        relay_deadline: std::time::Duration,
+    ) -> hickory_proto::op::Message {
+        use openshell_isolation_interface::contract::ResolveError as IdentityResolveError;
 
         let mut message = encode_dns_query(name, record_type);
         if transport == DnsTransport::Tcp {
@@ -1092,7 +1156,7 @@ process:
                 message,
                 transport,
                 binary_identity: Err(IdentityResolveError::Failed("test".to_string())),
-                timing: MediationTiming::default(),
+                timing,
                 response,
             })
             .unwrap();
@@ -1529,5 +1593,481 @@ process:
         task_b.abort();
         task_c.abort();
         task_d.abort();
+    }
+
+    #[tokio::test]
+    async fn mediated_explicit_nat64_prefix_works_when_discovery_is_refused_over_udp_and_tcp() {
+        use crate::opa::OpaEngine;
+        use crate::proxy::destination::{AddressAuthorization, DestinationValidationPlan};
+        use hickory_proto::op::{Message, OpCode, ResponseCode};
+        use hickory_proto::rr::rdata::AAAA;
+        use hickory_proto::rr::{RData, Record, RecordType};
+
+        let configured_prefix: Nat64Prefix = "3fff:6430:1::/96".parse().unwrap();
+        let permitted_covered: Ipv6Addr = "3fff:6430:1::6810:84e5".parse().unwrap();
+        let private_covered: Ipv6Addr = "3fff:6430:1::a00:5".parse().unwrap();
+        let metadata_covered: Ipv6Addr = "3fff:6430:1::a9fe:a9fe".parse().unwrap();
+        let uncovered_native: Ipv6Addr = "2001:4860:4860::8888".parse().unwrap();
+        let uncovered_other_nsp: Ipv6Addr = "3fff:6430:99::6810:84e5".parse().unwrap();
+        let uncovered_wkp: Ipv6Addr = "64:ff9b::6810:84e5".parse().unwrap();
+
+        let udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = udp.local_addr().unwrap();
+        let upstream_task = tokio::spawn(async move {
+            let mut buf = [0_u8; MAX_DNS_MESSAGE_BYTES];
+            while let Ok((len, peer)) = udp.recv_from(&mut buf).await {
+                let request = Message::from_vec(&buf[..len]).unwrap();
+                let query = request.queries[0].clone();
+                let name = query.name.to_ascii().to_ascii_lowercase();
+                let mut response = Message::response(request.metadata.id, OpCode::Query);
+                response.queries = request.queries.clone();
+                if name == "ipv4only.arpa." && query.query_type == RecordType::AAAA {
+                    response.metadata.response_code = ResponseCode::Refused;
+                } else if query.query_type == RecordType::AAAA {
+                    let addrs: &[Ipv6Addr] = match name.as_str() {
+                        "permitted.wild.example." => &[permitted_covered],
+                        "private.wild.example." | "private.allowed.example." => &[private_covered],
+                        "metadata.example." => &[metadata_covered],
+                        "uncovered.wild.example." => &[uncovered_native],
+                        "other-nsp.wild.example." => &[uncovered_other_nsp],
+                        "wkp.wild.example." => &[uncovered_wkp],
+                        "mixed.wild.example." => &[uncovered_native, permitted_covered],
+                        _ => &[],
+                    };
+                    for &ip in addrs {
+                        response.add_answer(Record::from_rdata(
+                            query.name.clone(),
+                            30,
+                            RData::AAAA(AAAA(ip)),
+                        ));
+                    }
+                }
+                let _ = udp.send_to(&response.to_vec().unwrap(), peer).await;
+            }
+        });
+
+        let policy_yaml = r"
+version: 1
+network_policies:
+  explicit_nat64:
+    name: explicit_nat64
+    endpoints:
+      - host: '*.wild.example'
+        port: 443
+        protocol: tcp
+      - host: metadata.example
+        port: 443
+        protocol: tcp
+      - host: private.allowed.example
+        port: 443
+        protocol: tcp
+        allowed_ips: [10.0.0.0/8]
+    binaries:
+      - path: /usr/bin/curl
+filesystem_policy:
+  include_workdir: false
+  read_only: []
+  read_write: []
+landlock:
+  compatibility: best_effort
+process:
+  run_as_user: sandbox
+  run_as_group: sandbox
+";
+        let engine = Arc::new(
+            OpaEngine::from_strings(include_str!("../../data/sandbox-policy.rego"), policy_yaml)
+                .unwrap(),
+        );
+        let (dns_tx, dns_rx) = tokio::sync::mpsc::unbounded_channel();
+        let source = rpc_test::network(Arc::new(ChannelMediationSource {
+            dns: tokio::sync::Mutex::new(dns_rx),
+        }));
+        let (_ready_tx, ready_rx) = tokio::sync::watch::channel(true);
+        let runtime = PolicyDnsRuntime::start_mediated(
+            PolicyEngine::from(engine),
+            source,
+            None,
+            PolicyDnsRuntimeConfig::for_epoch(15)
+                .unwrap()
+                .with_ipv6_egress(true)
+                .with_nat64_prefixes(vec![configured_prefix])
+                .with_test_servers(
+                    vec![upstream_addr],
+                    std::time::Duration::from_millis(100),
+                    std::time::Duration::from_millis(500),
+                ),
+            ready_rx,
+        )
+        .unwrap();
+
+        let deadline = std::time::Duration::from_secs(2);
+        let wildcard_plan = DestinationValidationPlan {
+            address_authorization: AddressAuthorization::DefaultPublicOnly,
+        };
+
+        for transport in [DnsTransport::Udp, DnsTransport::Tcp] {
+            // 1. Permitted destination inside explicitly configured prefix gets a mapping
+            // and passes live connection recheck even while ipv4only.arpa is refused.
+            let permitted = send_mediated_query(
+                &dns_tx,
+                "permitted.wild.example.",
+                RecordType::AAAA,
+                transport,
+                deadline,
+            )
+            .await;
+            assert_eq!(
+                permitted.metadata.response_code,
+                ResponseCode::NoError,
+                "{transport:?}: permitted destination inside explicit nat64_prefixes must get a mapping"
+            );
+            let synth = match permitted.answers[0].data {
+                RData::AAAA(aaaa) => IpAddr::V6(aaaa.0),
+                ref other => panic!("expected synthetic AAAA, got {other:?}"),
+            };
+            let pinned = runtime
+                .service
+                .lookup_for_pin(synth, 443)
+                .await
+                .expect("live mapping lookup must succeed")
+                .pinned_plan(&wildcard_plan)
+                .expect("permitted destination covered by explicit prefix must pass recheck");
+            assert_eq!(
+                pinned.address_authorization,
+                AddressAuthorization::PinnedResolved(vec![IpAddr::V6(permitted_covered)])
+            );
+
+            // 2. Allowed private destination inside configured prefix is permitted by allowed_ips.
+            let allowed_private = send_mediated_query(
+                &dns_tx,
+                "private.allowed.example.",
+                RecordType::AAAA,
+                transport,
+                deadline,
+            )
+            .await;
+            assert_eq!(
+                allowed_private.metadata.response_code,
+                ResponseCode::NoError,
+                "{transport:?}: allowed_ips private destination inside explicit prefix must succeed"
+            );
+
+            // 3. Denied destinations inside configured prefix (private on wildcard, always-blocked metadata)
+            // are rejected through normal destination filtering.
+            for denied_host in ["private.wild.example.", "metadata.example."] {
+                let denied = send_mediated_query(
+                    &dns_tx,
+                    denied_host,
+                    RecordType::AAAA,
+                    transport,
+                    deadline,
+                )
+                .await;
+                assert_eq!(
+                    denied.metadata.response_code,
+                    ResponseCode::ServFail,
+                    "{transport:?}: {denied_host} must be rejected under explicit nat64_prefixes"
+                );
+                assert_eq!(denied.answers.len(), 0);
+            }
+
+            // 4. Addresses outside trusted coverage fail closed when discovery is refused.
+            for uncovered_host in [
+                "uncovered.wild.example.",
+                "other-nsp.wild.example.",
+                "wkp.wild.example.",
+            ] {
+                let failed = send_mediated_query(
+                    &dns_tx,
+                    uncovered_host,
+                    RecordType::AAAA,
+                    transport,
+                    deadline,
+                )
+                .await;
+                assert_eq!(
+                    failed.metadata.response_code,
+                    ResponseCode::ServFail,
+                    "{transport:?}: {uncovered_host} outside explicit coverage must fail closed"
+                );
+                assert_eq!(failed.answers.len(), 0);
+            }
+
+            // 5. Mixed answer retains only the permitted address inside configured coverage.
+            let mixed = send_mediated_query(
+                &dns_tx,
+                "mixed.wild.example.",
+                RecordType::AAAA,
+                transport,
+                deadline,
+            )
+            .await;
+            assert_eq!(mixed.metadata.response_code, ResponseCode::NoError);
+            let mixed_synth = match mixed.answers[0].data {
+                RData::AAAA(aaaa) => IpAddr::V6(aaaa.0),
+                ref other => panic!("expected synthetic AAAA, got {other:?}"),
+            };
+            let mixed_lookup = runtime
+                .service
+                .store()
+                .lookup_intent(mixed_synth, 443, std::time::Instant::now())
+                .unwrap();
+            assert_eq!(
+                mixed_lookup.record.pinned_addresses,
+                vec![IpAddr::V6(permitted_covered)]
+            );
+        }
+
+        drop(runtime);
+        upstream_task.abort();
+    }
+
+    #[test]
+    fn mediated_lookup_deadline_deducts_sandbox_and_supervisor_elapsed_time() {
+        let lookup_timeout = std::time::Duration::from_millis(1000);
+        let timing = MediationTiming {
+            sandbox_notification_to_queue: std::time::Duration::from_millis(150),
+            sandbox_queue_wait: std::time::Duration::from_millis(450),
+            supervisor_received_at: std::time::Instant::now()
+                .checked_sub(std::time::Duration::from_millis(200))
+                .unwrap(),
+        };
+        let deadline = mediated_lookup_deadline(lookup_timeout, &timing);
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        assert!(
+            remaining <= std::time::Duration::from_millis(210),
+            "remaining budget should deduct all three mediation delays, got {remaining:?}"
+        );
+        assert!(
+            remaining >= std::time::Duration::from_millis(120),
+            "remaining budget should preserve ~200ms headroom, got {remaining:?}"
+        );
+
+        let exhausted = MediationTiming {
+            sandbox_notification_to_queue: std::time::Duration::from_millis(400),
+            sandbox_queue_wait: std::time::Duration::from_millis(500),
+            supervisor_received_at: std::time::Instant::now()
+                .checked_sub(std::time::Duration::from_millis(200))
+                .unwrap(),
+        };
+        let exhausted_deadline = mediated_lookup_deadline(lookup_timeout, &exhausted);
+        assert!(
+            exhausted_deadline <= tokio::time::Instant::now() + std::time::Duration::from_millis(5),
+            "exhausted mediation timing must clamp remaining lookup budget to zero"
+        );
+    }
+
+    #[tokio::test]
+    async fn mediated_lookup_budget_accounts_for_elapsed_mediation_timing() {
+        use crate::opa::OpaEngine;
+        use hickory_proto::op::{Message, OpCode, ResponseCode};
+        use hickory_proto::rr::rdata::A;
+        use hickory_proto::rr::{RData, Record, RecordType};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::{Duration, Instant};
+
+        let exchange_timeout = Duration::from_millis(600);
+        let lookup_timeout = Duration::from_millis(2400);
+        // Pre-elapsed mediation time leaves 800ms of the 2400ms lookup budget,
+        // while keeping a wide scheduling margin strictly below lookup_timeout.
+        let elapsed_notification = Duration::from_millis(200);
+        let elapsed_queue_wait = Duration::from_millis(1400);
+        let remaining_window = Duration::from_millis(1800);
+
+        let policy_yaml = r"
+version: 1
+network_policies:
+  timing_test:
+    name: timing_test
+    endpoints:
+      - host: db.example
+        port: 443
+    binaries:
+      - path: /usr/bin/curl
+filesystem_policy:
+  include_workdir: false
+  read_only: []
+  read_write: []
+landlock:
+  compatibility: best_effort
+process:
+  run_as_user: sandbox
+  run_as_group: sandbox
+";
+        let engine = Arc::new(
+            OpaEngine::from_strings(include_str!("../../data/sandbox-policy.rego"), policy_yaml)
+                .unwrap(),
+        );
+
+        let silent_1 = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let silent_1_addr = silent_1.local_addr().unwrap();
+        let silent_2 = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let silent_2_addr = silent_2.local_addr().unwrap();
+
+        let retry_third = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let retry_third_addr = retry_third.local_addr().unwrap();
+        let third_hits = Arc::new(AtomicUsize::new(0));
+        let third_hits_task = Arc::clone(&third_hits);
+        let third_task = tokio::spawn(async move {
+            let mut buf = [0_u8; MAX_DNS_MESSAGE_BYTES];
+            while let Ok((len, peer)) = retry_third.recv_from(&mut buf).await {
+                let hit = third_hits_task.fetch_add(1, Ordering::AcqRel) + 1;
+                if hit % 2 == 1 {
+                    continue;
+                }
+                let request = Message::from_vec(&buf[..len]).unwrap();
+                let mut response = Message::response(request.metadata.id, OpCode::Query);
+                response.queries = request.queries.clone();
+                response.add_answer(Record::from_rdata(
+                    request.queries[0].name.clone(),
+                    30,
+                    RData::A(A::new(198, 51, 100, 77)),
+                ));
+                let _ = retry_third.send_to(&response.to_vec().unwrap(), peer).await;
+            }
+        });
+
+        // 1. Pre-elapsed timing still reaches third-server retry within remaining budget.
+        let (dns_tx, dns_rx) = tokio::sync::mpsc::unbounded_channel();
+        let source = rpc_test::network(Arc::new(ChannelMediationSource {
+            dns: tokio::sync::Mutex::new(dns_rx),
+        }));
+        let (_ready_tx, ready_rx) = tokio::sync::watch::channel(true);
+        let runtime = PolicyDnsRuntime::start_mediated(
+            PolicyEngine::from(engine.clone()),
+            source,
+            None,
+            PolicyDnsRuntimeConfig::for_epoch(16)
+                .unwrap()
+                .with_test_servers(
+                    vec![silent_1_addr, silent_2_addr, retry_third_addr],
+                    exchange_timeout,
+                    lookup_timeout,
+                ),
+            ready_rx,
+        )
+        .unwrap();
+
+        for transport in [DnsTransport::Udp, DnsTransport::Tcp] {
+            let timing = MediationTiming {
+                sandbox_notification_to_queue: elapsed_notification,
+                sandbox_queue_wait: elapsed_queue_wait,
+                supervisor_received_at: Instant::now(),
+            };
+            let started = Instant::now();
+            let reply = send_mediated_query_with_timing(
+                &dns_tx,
+                "db.example.",
+                RecordType::A,
+                transport,
+                timing,
+                remaining_window,
+            )
+            .await;
+            assert_eq!(
+                reply.metadata.response_code,
+                ResponseCode::NoError,
+                "{transport:?}: third-server retry must complete inside remaining mediation budget"
+            );
+            assert!(
+                started.elapsed() < remaining_window,
+                "{transport:?}: lookup ignored elapsed mediation time: {:?}",
+                started.elapsed()
+            );
+        }
+        drop(runtime);
+        third_task.abort();
+
+        // 2. Three silent servers with pre-elapsed timing return SERVFAIL within remaining budget,
+        // and an exhausted budget fails immediately without hitting any upstream.
+        let silent_3 = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let silent_3_addr = silent_3.local_addr().unwrap();
+        let silent_hits = Arc::new(AtomicUsize::new(0));
+        let silent_hits_task = Arc::clone(&silent_hits);
+        let silent_counter_task = tokio::spawn(async move {
+            let mut buf = [0_u8; MAX_DNS_MESSAGE_BYTES];
+            while silent_3.recv_from(&mut buf).await.is_ok() {
+                silent_hits_task.fetch_add(1, Ordering::AcqRel);
+            }
+        });
+
+        let (silent_tx, silent_rx) = tokio::sync::mpsc::unbounded_channel();
+        let source2 = rpc_test::network(Arc::new(ChannelMediationSource {
+            dns: tokio::sync::Mutex::new(silent_rx),
+        }));
+        let (_ready_tx2, ready_rx2) = tokio::sync::watch::channel(true);
+        let runtime2 = PolicyDnsRuntime::start_mediated(
+            PolicyEngine::from(engine),
+            source2,
+            None,
+            PolicyDnsRuntimeConfig::for_epoch(17)
+                .unwrap()
+                .with_test_servers(
+                    vec![silent_3_addr, silent_1_addr, silent_2_addr],
+                    exchange_timeout,
+                    lookup_timeout,
+                ),
+            ready_rx2,
+        )
+        .unwrap();
+
+        for transport in [DnsTransport::Udp, DnsTransport::Tcp] {
+            let timing = MediationTiming {
+                sandbox_notification_to_queue: elapsed_notification,
+                sandbox_queue_wait: elapsed_queue_wait,
+                supervisor_received_at: Instant::now(),
+            };
+            let started = Instant::now();
+            let reply = send_mediated_query_with_timing(
+                &silent_tx,
+                "db.example.",
+                RecordType::A,
+                transport,
+                timing,
+                remaining_window,
+            )
+            .await;
+            assert_eq!(reply.metadata.response_code, ResponseCode::ServFail);
+            assert!(
+                started.elapsed() < remaining_window,
+                "{transport:?}: silent failover ignored elapsed mediation time: {:?}",
+                started.elapsed()
+            );
+        }
+
+        // Exhausted budget must return SERVFAIL immediately with zero upstream attempts.
+        let hits_before_exhausted = silent_hits.load(Ordering::Acquire);
+        for transport in [DnsTransport::Udp, DnsTransport::Tcp] {
+            let exhausted = MediationTiming {
+                sandbox_notification_to_queue: Duration::from_millis(200),
+                sandbox_queue_wait: lookup_timeout,
+                supervisor_received_at: Instant::now(),
+            };
+            let started = Instant::now();
+            let reply = send_mediated_query_with_timing(
+                &silent_tx,
+                "db.example.",
+                RecordType::A,
+                transport,
+                exhausted,
+                Duration::from_millis(1000),
+            )
+            .await;
+            assert_eq!(reply.metadata.response_code, ResponseCode::ServFail);
+            assert!(
+                started.elapsed() < Duration::from_millis(800),
+                "{transport:?}: exhausted mediation budget should fail immediately, took {:?}",
+                started.elapsed()
+            );
+        }
+        assert_eq!(
+            silent_hits.load(Ordering::Acquire),
+            hits_before_exhausted,
+            "exhausted mediation budget must not send upstream DNS queries"
+        );
+
+        drop(runtime2);
+        silent_counter_task.abort();
+        drop((silent_1, silent_2));
     }
 }

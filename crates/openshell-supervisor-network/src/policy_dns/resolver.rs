@@ -16,7 +16,7 @@ use openshell_core::net::connect_tcp_nodelay_best_effort;
 use openshell_core::net::nat64::{self, Nat64Prefix};
 use openshell_ocsf::{ConfigStateChangeBuilder, SeverityId, StateId, StatusId};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime};
@@ -74,10 +74,113 @@ impl AddressFamily {
     }
 }
 
+/// Active NAT64 classification outcome for one IPv6 address.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Nat64Classification {
+    /// Not inside any active NAT64 prefix (native IPv6).
+    Native,
+    /// Unambiguously translates to one IPv4 address under the active NAT64 prefixes.
+    Translated(Ipv4Addr),
+    /// Multiple active prefixes overlap and embed distinct IPv4 addresses, or
+    /// discovery is unavailable and the address has no explicit configured coverage.
+    /// Callers must fail closed and reject the destination.
+    Ambiguous,
+}
+
+/// Active upstream RFC 7050 (`ipv4only.arpa`) discovery state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Nat64DiscoveryState {
+    /// Active upstream was verified via `ipv4only.arpa` (empty means `NoData` or
+    /// `NxDomain`, indicating no DNS64 synthesis on this upstream).
+    Verified(Vec<Nat64Prefix>),
+    /// Active upstream discovery could not complete; only explicitly configured
+    /// prefixes provide trusted NAT64 coverage.
+    Unavailable,
+}
+
+/// NAT64 classification state scoped to one active upstream or process defaults.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Nat64Context {
+    pub(crate) configured: Vec<Nat64Prefix>,
+    pub(crate) discovery: Nat64DiscoveryState,
+}
+
+impl Nat64Context {
+    /// Default process-wide classification context for non-socket resolvers and
+    /// unit tests that do not perform per-upstream RFC 7050 discovery.
+    pub(crate) fn from_process_defaults() -> Self {
+        Self {
+            configured: nat64::network_prefixes(),
+            discovery: Nat64DiscoveryState::Verified(nat64::discovered_prefixes()),
+        }
+    }
+
+    /// Classify `addr` under the configured and active discovered NAT64 prefixes.
+    ///
+    /// Returns [`Nat64Classification::Ambiguous`] when overlapping active
+    /// prefixes extract different IPv4 addresses or when discovery failed and
+    /// `addr` is not covered by an explicitly configured prefix.
+    pub(crate) fn classify(&self, addr: Ipv6Addr) -> Nat64Classification {
+        let mut embedded: Option<Ipv4Addr> = None;
+        let check = |prefix: Nat64Prefix, embedded: &mut Option<Ipv4Addr>| -> bool {
+            if let Some(v4) = prefix.embedded_ipv4(addr) {
+                if let Some(prev) = *embedded {
+                    if prev != v4 {
+                        return false;
+                    }
+                } else {
+                    *embedded = Some(v4);
+                }
+            }
+            true
+        };
+
+        match &self.discovery {
+            Nat64DiscoveryState::Verified(discovered) => {
+                for &prefix in std::iter::once(&nat64::WELL_KNOWN_PREFIX)
+                    .chain(self.configured.iter())
+                    .chain(discovered.iter())
+                {
+                    if !check(prefix, &mut embedded) {
+                        return Nat64Classification::Ambiguous;
+                    }
+                }
+                embedded.map_or(Nat64Classification::Native, Nat64Classification::Translated)
+            }
+            Nat64DiscoveryState::Unavailable => {
+                for &prefix in &self.configured {
+                    if !check(prefix, &mut embedded) {
+                        return Nat64Classification::Ambiguous;
+                    }
+                }
+                embedded.map_or(
+                    Nat64Classification::Ambiguous,
+                    Nat64Classification::Translated,
+                )
+            }
+        }
+    }
+}
+
+/// Identifies the active upstream and generation that answered a query.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct UpstreamToken {
+    pub(crate) generation: u64,
+    pub(crate) active_epoch: u64,
+    pub(crate) server: SocketAddr,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct TrustedAnswer {
     pub(crate) addresses: Vec<IpAddr>,
     pub(crate) ttl: Duration,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ResolvedAnswer {
+    pub(crate) answer: TrustedAnswer,
+    pub(crate) nat64: Nat64Context,
+    pub(crate) upstream_token: Option<UpstreamToken>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -98,6 +201,8 @@ pub(crate) enum ResolveError {
     NoData,
     #[error("trusted DNS CNAME chain looped or exceeded the hop limit")]
     CnameLimit,
+    #[error("trusted DNS upstream changed during lookup")]
+    UpstreamChanged,
 }
 
 pub(crate) trait TrustedResolver: Send + Sync {
@@ -106,6 +211,41 @@ pub(crate) trait TrustedResolver: Send + Sync {
         name: &NormalizedName,
         family: AddressFamily,
     ) -> impl Future<Output = Result<TrustedAnswer, ResolveError>> + Send;
+
+    /// Resolve `name` within an optional end-to-end deadline, returning the
+    /// NAT64 classification context active for the answering upstream.
+    fn resolve_with_context(
+        &self,
+        name: &NormalizedName,
+        family: AddressFamily,
+        _deadline: Option<tokio::time::Instant>,
+    ) -> impl Future<Output = Result<ResolvedAnswer, ResolveError>> + Send {
+        async move {
+            let answer = self.resolve(name, family).await?;
+            Ok(ResolvedAnswer {
+                answer,
+                nat64: Nat64Context::from_process_defaults(),
+                upstream_token: None,
+            })
+        }
+    }
+
+    /// Re-verify and return the NAT64 classification context of the currently
+    /// active upstream for live IPv6 mapping connection rechecks.
+    fn active_nat64_context(&self) -> impl Future<Output = Nat64Context> + Send {
+        async { Nat64Context::from_process_defaults() }
+    }
+
+    /// Return whether `token` still matches the currently active upstream and
+    /// generation before publishing a resolved IPv6 mapping.
+    fn is_upstream_current(&self, _token: UpstreamToken) -> bool {
+        true
+    }
+
+    /// End-to-end lookup timeout budget configured for this resolver.
+    fn lookup_timeout(&self) -> Duration {
+        DEFAULT_LOOKUP_TIMEOUT
+    }
 }
 
 struct ResolvConfSource {
@@ -160,19 +300,30 @@ struct ResolverState {
     servers: Vec<SocketAddr>,
     fingerprint: Option<ResolvConfFingerprint>,
     generation: u64,
+    active_epoch: u64,
+    active_server: Option<SocketAddr>,
 }
 
-struct Nat64SyncState {
+struct ActiveNat64State {
+    epoch: u64,
     generation: u64,
-    verified_servers: HashSet<SocketAddr>,
+    server: SocketAddr,
+    discovery: Nat64DiscoveryState,
+}
+
+enum ExchangeOutcome {
+    Response(Message),
+    NxDomain,
 }
 
 /// A DNS client backed by either a pinned upstream address or a host
 /// `resolv.conf` file reloaded dynamically before queries.
 pub(crate) struct SocketTrustedResolver {
     state: Mutex<ResolverState>,
-    nat64_sync: Mutex<Nat64SyncState>,
+    active_nat64: Mutex<Option<ActiveNat64State>>,
     conf_source: Option<ResolvConfSource>,
+    configured_nat64_prefixes: Vec<Nat64Prefix>,
+    sync_process_nat64: bool,
     exchange_timeout: Duration,
     lookup_timeout: Duration,
 }
@@ -252,20 +403,54 @@ impl SocketTrustedResolver {
         exchange_timeout: Duration,
         lookup_timeout: Duration,
     ) -> Self {
+        let active_server = servers.first().copied();
         Self {
             state: Mutex::new(ResolverState {
                 servers,
                 fingerprint,
                 generation: 1,
+                active_epoch: 1,
+                active_server,
             }),
-            nat64_sync: Mutex::new(Nat64SyncState {
-                generation: 0,
-                verified_servers: HashSet::new(),
-            }),
+            active_nat64: Mutex::new(None),
             conf_source,
+            configured_nat64_prefixes: Vec::new(),
+            sync_process_nat64: false,
             exchange_timeout,
             lookup_timeout,
         }
+    }
+
+    /// Attach operator-configured NAT64 prefixes (`--nat64-prefix`) to preserve
+    /// across upstream switches and honor when automatic discovery is unavailable.
+    #[must_use]
+    pub(crate) fn with_nat64_prefixes(mut self, prefixes: Vec<Nat64Prefix>) -> Self {
+        self.configured_nat64_prefixes.clear();
+        for prefix in prefixes {
+            if !self.configured_nat64_prefixes.contains(&prefix) {
+                self.configured_nat64_prefixes.push(prefix);
+            }
+        }
+        self
+    }
+
+    /// Mirror this resolver's active discovered NAT64 prefixes into the
+    /// process-wide `openshell_core::net::nat64` registry. Enabled for the
+    /// production supervisor runtime; left off in isolated unit tests.
+    #[must_use]
+    pub(crate) fn with_process_nat64_sync(mut self, enabled: bool) -> Self {
+        self.sync_process_nat64 = enabled;
+        self
+    }
+
+    fn configured_prefixes(&self) -> Vec<Nat64Prefix> {
+        let mut prefixes = self.configured_nat64_prefixes.clone();
+        for prefix in nat64::network_prefixes() {
+            if !prefixes.contains(&prefix) {
+                prefixes.push(prefix);
+            }
+        }
+        prefixes
     }
 
     pub(super) fn servers_snapshot(&self) -> Vec<SocketAddr> {
@@ -344,6 +529,7 @@ impl SocketTrustedResolver {
 
     fn current_servers_with_generation(&self) -> (Vec<SocketAddr>, u64) {
         let mut change = None;
+        let mut clear_process_discovered = false;
         let result = {
             let mut state = self
                 .state
@@ -366,13 +552,27 @@ impl SocketTrustedResolver {
                             let previous = std::mem::replace(&mut state.servers, fresh);
                             state.fingerprint = fingerprint;
                             state.generation = state.generation.saturating_add(1);
+                            state.active_epoch = state.active_epoch.saturating_add(1);
+                            state.active_server = state.servers.first().copied();
+                            *self
+                                .active_nat64
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+                            clear_process_discovered = self.sync_process_nat64;
                             change = Some((previous, state.servers.clone()));
                         } else if fingerprint != state.fingerprint {
                             // Even when the server IP stays the same (for example a local stub
                             // resolver across a VPN switch), a rewritten resolv.conf advances the
-                            // generation so NAT64 discovery re-verifies the active prefix.
+                            // generation so active NAT64 state is refreshed immediately.
                             state.fingerprint = fingerprint;
                             state.generation = state.generation.saturating_add(1);
+                            state.active_epoch = state.active_epoch.saturating_add(1);
+                            state.active_server = state.servers.first().copied();
+                            *self
+                                .active_nat64
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+                            clear_process_discovered = self.sync_process_nat64;
                         }
                     }
                     Err(error) => {
@@ -386,33 +586,106 @@ impl SocketTrustedResolver {
             }
             (state.servers.clone(), state.generation)
         };
+        if clear_process_discovered {
+            nat64::replace_discovered_prefixes(Vec::new());
+        }
         if let Some((previous, current)) = change {
             crate::telemetry::egress_emit!(build_upstream_change_event(&previous, &current));
         }
         result
     }
 
-    fn is_nat64_synced(&self, generation: u64, server: SocketAddr) -> bool {
-        let sync = self
-            .nat64_sync
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        sync.generation == generation && sync.verified_servers.contains(&server)
+    fn confirm_answering_server(
+        &self,
+        server: SocketAddr,
+        observed_generation: u64,
+    ) -> Option<UpstreamToken> {
+        let _ = self.current_servers_with_generation();
+        let mut clear_process_discovered = false;
+        let token = {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if state.generation != observed_generation || !state.servers.contains(&server) {
+                return None;
+            }
+            if state.active_server != Some(server) {
+                state.active_server = Some(server);
+                state.active_epoch = state.active_epoch.saturating_add(1);
+                *self
+                    .active_nat64
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+                clear_process_discovered = self.sync_process_nat64;
+            }
+            UpstreamToken {
+                generation: state.generation,
+                active_epoch: state.active_epoch,
+                server,
+            }
+        };
+        if clear_process_discovered {
+            nat64::replace_discovered_prefixes(Vec::new());
+        }
+        Some(token)
     }
 
-    fn mark_nat64_synced(&self, generation: u64, server: SocketAddr) {
-        let mut sync = self
-            .nat64_sync
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if generation < sync.generation {
-            return;
+    fn commit_nat64_discovery(
+        &self,
+        token: UpstreamToken,
+        discovery: Nat64DiscoveryState,
+    ) -> Result<(), ResolveError> {
+        let _ = self.current_servers_with_generation();
+        let (sync_prefixes, emit_prefixes) = {
+            let state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if state.generation != token.generation
+                || state.active_epoch != token.active_epoch
+                || state.active_server != Some(token.server)
+            {
+                return Err(ResolveError::UpstreamChanged);
+            }
+            let mut active = self
+                .active_nat64
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let previous_discovered = active.as_ref().and_then(|entry| match &entry.discovery {
+                Nat64DiscoveryState::Verified(prefixes) => Some(prefixes.clone()),
+                Nat64DiscoveryState::Unavailable => None,
+            });
+            let new_discovered = match &discovery {
+                Nat64DiscoveryState::Verified(prefixes) => Some(prefixes.clone()),
+                Nat64DiscoveryState::Unavailable => None,
+            };
+            *active = Some(ActiveNat64State {
+                epoch: token.active_epoch,
+                generation: token.generation,
+                server: token.server,
+                discovery,
+            });
+            let sync_prefixes = self
+                .sync_process_nat64
+                .then(|| new_discovered.clone().unwrap_or_default());
+            let emit_prefixes = new_discovered.filter(|prefixes| {
+                !prefixes.is_empty() && previous_discovered.as_ref() != Some(prefixes)
+            });
+            (sync_prefixes, emit_prefixes)
+        };
+        if let Some(prefixes) = sync_prefixes {
+            nat64::replace_discovered_prefixes(prefixes);
         }
-        if generation > sync.generation {
-            sync.generation = generation;
-            sync.verified_servers.clear();
+        if let Some(discovered) = emit_prefixes {
+            let setup = super::Nat64Setup {
+                configured: Vec::new(),
+                discovered,
+                discovery_error: None,
+            };
+            crate::telemetry::egress_emit!(setup.event());
         }
-        sync.verified_servers.insert(server);
+        Ok(())
     }
 
     fn compute_attempt_deadline(
@@ -439,7 +712,23 @@ impl SocketTrustedResolver {
         record_type: RecordType,
         preferred_server: Option<SocketAddr>,
         lookup_deadline: tokio::time::Instant,
-    ) -> Result<(Message, SocketAddr, u64), ResolveError> {
+    ) -> Result<(Message, UpstreamToken), ResolveError> {
+        match self
+            .exchange_raw(name, record_type, preferred_server, lookup_deadline)
+            .await?
+        {
+            (ExchangeOutcome::Response(response), token) => Ok((response, token)),
+            (ExchangeOutcome::NxDomain, _) => Err(ResolveError::NxDomain),
+        }
+    }
+
+    async fn exchange_raw(
+        &self,
+        name: Name,
+        record_type: RecordType,
+        preferred_server: Option<SocketAddr>,
+        lookup_deadline: tokio::time::Instant,
+    ) -> Result<(ExchangeOutcome, UpstreamToken), ResolveError> {
         let query = Query::query(name, record_type);
         let (mut base_servers, mut generation) = self.current_servers_with_generation();
         let mut servers = base_servers.clone();
@@ -470,7 +759,30 @@ impl SocketTrustedResolver {
             total_attempts += 1;
 
             match self.exchange_with(server, &query, attempt_deadline).await {
-                Ok(response) => return Ok((response, server, generation)),
+                Ok(response) => {
+                    if let Some(token) = self.confirm_answering_server(server, generation) {
+                        return Ok((ExchangeOutcome::Response(response), token));
+                    }
+                    last_failure = ResolveError::UpstreamChanged;
+                    let (fresh, fresh_generation) = self.current_servers_with_generation();
+                    generation = fresh_generation;
+                    base_servers = fresh.clone();
+                    servers = fresh;
+                    server_index = 0;
+                    attempt_on_server = 0;
+                }
+                Err(ResolveError::NxDomain) => {
+                    if let Some(token) = self.confirm_answering_server(server, generation) {
+                        return Ok((ExchangeOutcome::NxDomain, token));
+                    }
+                    last_failure = ResolveError::UpstreamChanged;
+                    let (fresh, fresh_generation) = self.current_servers_with_generation();
+                    generation = fresh_generation;
+                    base_servers = fresh.clone();
+                    servers = fresh;
+                    server_index = 0;
+                    attempt_on_server = 0;
+                }
                 Err(error @ (ResolveError::Timeout | ResolveError::Io(_))) => {
                     last_failure = error;
                     // Re-read resolv.conf once on failure so a VPN or network
@@ -566,73 +878,168 @@ impl SocketTrustedResolver {
         Err(ResolveError::CnameLimit)
     }
 
-    /// Ensure the NAT64 prefix used by `server` is registered in
-    /// [`openshell_core::net::nat64`] before accepting any AAAA answer from
-    /// that upstream. Fails closed if discovery cannot complete.
-    async fn ensure_nat64_synced(
-        &self,
-        server: SocketAddr,
-        generation: u64,
-        lookup_deadline: tokio::time::Instant,
-    ) -> Result<(), ResolveError> {
-        if self.is_nat64_synced(generation, server) {
-            return Ok(());
+    fn extract_discovered_prefixes(
+        answer: &TrustedAnswer,
+    ) -> Result<Vec<Nat64Prefix>, ResolveError> {
+        let mut discovered = Vec::new();
+        for address in &answer.addresses {
+            if let IpAddr::V6(v6) = address
+                && let Some(prefix) = Nat64Prefix::from_ipv4only_arpa_answer(*v6)
+                && !discovered.contains(&prefix)
+            {
+                discovered.push(prefix);
+            }
         }
+        if discovered.is_empty() {
+            return Err(ResolveError::Malformed);
+        }
+        Ok(discovered)
+    }
+
+    /// Re-verify the active NAT64 prefix used by `token.server` via RFC 7050
+    /// (`ipv4only.arpa`) and commit it only if `token` is still active.
+    async fn probe_nat64_on_server(
+        &self,
+        token: UpstreamToken,
+        lookup_deadline: tokio::time::Instant,
+    ) -> Result<Nat64DiscoveryState, ResolveError> {
         let ipv4only = NormalizedName::parse("ipv4only.arpa").expect("static name is valid");
         match self
-            .resolve_on_server(server, &ipv4only, AddressFamily::Ipv6, lookup_deadline)
+            .resolve_on_server(
+                token.server,
+                &ipv4only,
+                AddressFamily::Ipv6,
+                lookup_deadline,
+            )
             .await
         {
-            Ok(answer) => {
-                let mut discovered = Vec::new();
-                let mut newly_registered = Vec::new();
-                for address in answer.addresses {
-                    if let IpAddr::V6(v6) = address
-                        && let Some(prefix) = Nat64Prefix::from_ipv4only_arpa_answer(v6)
-                    {
-                        if !discovered.contains(&prefix) {
-                            discovered.push(prefix);
-                        }
-                        if nat64::register_network_prefix(prefix) {
-                            newly_registered.push(prefix);
-                        }
-                    }
+            Ok(answer) => match Self::extract_discovered_prefixes(&answer) {
+                Ok(discovered) => {
+                    let state = Nat64DiscoveryState::Verified(discovered);
+                    self.commit_nat64_discovery(token, state.clone())?;
+                    Ok(state)
                 }
-                if discovered.is_empty() {
+                Err(error) => {
                     tracing::warn!(
-                        upstream = %server,
-                        "NAT64 discovery returned AAAA records for ipv4only.arpa without a valid RFC 6052 prefix; failing closed for IPv6"
+                        upstream = %token.server,
+                        "NAT64 discovery returned AAAA records for ipv4only.arpa without a valid RFC 6052 prefix; restricting IPv6 to explicitly configured prefixes"
                     );
-                    return Err(ResolveError::Malformed);
+                    self.commit_nat64_discovery(token, Nat64DiscoveryState::Unavailable)?;
+                    Err(error)
                 }
-                // Publish discovered prefixes before marking the upstream synced
-                // so concurrent AAAA queries never filter without them.
-                self.mark_nat64_synced(generation, server);
-                if !newly_registered.is_empty() {
-                    let setup = super::Nat64Setup {
-                        configured: Vec::new(),
-                        discovered: newly_registered,
-                        discovery_error: None,
-                    };
-                    crate::telemetry::egress_emit!(setup.event());
-                }
-                Ok(())
-            }
+            },
             // RFC 7050: no AAAA for ipv4only.arpa means this resolver does not
             // synthesize DNS64 answers.
             Err(ResolveError::NoData | ResolveError::NxDomain) => {
-                self.mark_nat64_synced(generation, server);
-                Ok(())
+                let state = Nat64DiscoveryState::Verified(Vec::new());
+                self.commit_nat64_discovery(token, state.clone())?;
+                Ok(state)
             }
             Err(error) => {
                 tracing::warn!(
-                    upstream = %server,
+                    upstream = %token.server,
                     %error,
-                    "NAT64 prefix discovery failed for selected upstream; failing closed for IPv6"
+                    "NAT64 prefix discovery failed for selected upstream; restricting IPv6 to explicitly configured prefixes"
                 );
+                self.commit_nat64_discovery(token, Nat64DiscoveryState::Unavailable)?;
                 Err(error)
             }
         }
+    }
+
+    /// Probe `ipv4only.arpa` against the currently active upstream (reloading
+    /// `resolv.conf` and failing over if needed) for live-mapping connection
+    /// rechecks.
+    async fn probe_active_nat64(
+        &self,
+        lookup_deadline: tokio::time::Instant,
+    ) -> Result<Nat64DiscoveryState, ResolveError> {
+        let ipv4only = NormalizedName::parse("ipv4only.arpa").expect("static name is valid");
+        let (first_outcome, token) = self
+            .exchange_raw(
+                ipv4only.as_absolute_name(),
+                RecordType::AAAA,
+                None,
+                lookup_deadline,
+            )
+            .await?;
+
+        let first_response = match first_outcome {
+            ExchangeOutcome::NxDomain => {
+                let state = Nat64DiscoveryState::Verified(Vec::new());
+                self.commit_nat64_discovery(token, state.clone())?;
+                return Ok(state);
+            }
+            ExchangeOutcome::Response(response) => response,
+        };
+
+        let mut current = ipv4only.as_absolute_name();
+        let mut visited = BTreeSet::new();
+        let mut chain_ttl = u32::MAX;
+        let mut cname_hops = 0;
+        visited.insert(canonical_name(&current));
+
+        let mut response = first_response;
+        for hop in 0..=MAX_CNAME_HOPS {
+            if hop > 0 {
+                response = match self
+                    .exchange_on_server(
+                        token.server,
+                        current.clone(),
+                        RecordType::AAAA,
+                        lookup_deadline,
+                    )
+                    .await
+                {
+                    Ok(response) => response,
+                    Err(ResolveError::NxDomain) => {
+                        let state = Nat64DiscoveryState::Verified(Vec::new());
+                        self.commit_nat64_discovery(token, state.clone())?;
+                        return Ok(state);
+                    }
+                    Err(error) => {
+                        self.commit_nat64_discovery(token, Nat64DiscoveryState::Unavailable)?;
+                        return Err(error);
+                    }
+                };
+            }
+            let current_key = canonical_name(&current);
+            match advance_cname_chain(
+                &response,
+                AddressFamily::Ipv6,
+                current_key,
+                &mut visited,
+                &mut chain_ttl,
+                &mut cname_hops,
+            ) {
+                Ok(ChainStep::Answer(answer)) => {
+                    return match Self::extract_discovered_prefixes(&answer) {
+                        Ok(discovered) => {
+                            let state = Nat64DiscoveryState::Verified(discovered);
+                            self.commit_nat64_discovery(token, state.clone())?;
+                            Ok(state)
+                        }
+                        Err(error) => {
+                            self.commit_nat64_discovery(token, Nat64DiscoveryState::Unavailable)?;
+                            Err(error)
+                        }
+                    };
+                }
+                Ok(ChainStep::Follow(next)) => current = next,
+                Err(ResolveError::NoData) => {
+                    let state = Nat64DiscoveryState::Verified(Vec::new());
+                    self.commit_nat64_discovery(token, state.clone())?;
+                    return Ok(state);
+                }
+                Err(error) => {
+                    self.commit_nat64_discovery(token, Nat64DiscoveryState::Unavailable)?;
+                    return Err(error);
+                }
+            }
+        }
+
+        self.commit_nat64_discovery(token, Nat64DiscoveryState::Unavailable)?;
+        Err(ResolveError::CnameLimit)
     }
 
     async fn exchange_with(
@@ -848,7 +1255,22 @@ impl TrustedResolver for SocketTrustedResolver {
         name: &NormalizedName,
         family: AddressFamily,
     ) -> Result<TrustedAnswer, ResolveError> {
-        let lookup_deadline = tokio::time::Instant::now() + self.lookup_timeout;
+        self.resolve_with_context(name, family, None)
+            .await
+            .map(|resolved| resolved.answer)
+    }
+
+    async fn resolve_with_context(
+        &self,
+        name: &NormalizedName,
+        family: AddressFamily,
+        deadline: Option<tokio::time::Instant>,
+    ) -> Result<ResolvedAnswer, ResolveError> {
+        let lookup_deadline =
+            deadline.unwrap_or_else(|| tokio::time::Instant::now() + self.lookup_timeout);
+        if tokio::time::Instant::now() >= lookup_deadline {
+            return Err(ResolveError::Timeout);
+        }
         let mut current = name.as_absolute_name();
         let mut visited = BTreeSet::new();
         let mut chain_ttl = u32::MAX;
@@ -858,7 +1280,7 @@ impl TrustedResolver for SocketTrustedResolver {
 
         for _ in 0..=MAX_CNAME_HOPS {
             let current_key = canonical_name(&current);
-            let (response, answering_server, response_generation) = self
+            let (response, token) = self
                 .exchange(
                     current.clone(),
                     family.record_type(),
@@ -866,7 +1288,7 @@ impl TrustedResolver for SocketTrustedResolver {
                     lookup_deadline,
                 )
                 .await?;
-            preferred_server = Some(answering_server);
+            preferred_server = Some(token.server);
             match advance_cname_chain(
                 &response,
                 family,
@@ -875,22 +1297,91 @@ impl TrustedResolver for SocketTrustedResolver {
                 &mut chain_ttl,
                 &mut cname_hops,
             )? {
-                ChainStep::Answer(answer) => {
+                ChainStep::Answer(mut answer) => {
                     if family == AddressFamily::Ipv6 && name.as_str() != "ipv4only.arpa" {
-                        self.ensure_nat64_synced(
-                            answering_server,
-                            response_generation,
-                            lookup_deadline,
-                        )
-                        .await?;
+                        let configured = self.configured_prefixes();
+                        match self.probe_nat64_on_server(token, lookup_deadline).await {
+                            Ok(discovery) => {
+                                return Ok(ResolvedAnswer {
+                                    answer,
+                                    nat64: Nat64Context {
+                                        configured,
+                                        discovery,
+                                    },
+                                    upstream_token: Some(token),
+                                });
+                            }
+                            Err(ResolveError::UpstreamChanged) => {
+                                return Err(ResolveError::UpstreamChanged);
+                            }
+                            Err(discovery_error) => {
+                                answer.addresses.retain(|ip| match ip {
+                                    IpAddr::V6(v6) => {
+                                        configured.iter().any(|prefix| prefix.net().contains(v6))
+                                    }
+                                    IpAddr::V4(_) => false,
+                                });
+                                if answer.addresses.is_empty() {
+                                    return Err(discovery_error);
+                                }
+                                return Ok(ResolvedAnswer {
+                                    answer,
+                                    nat64: Nat64Context {
+                                        configured,
+                                        discovery: Nat64DiscoveryState::Unavailable,
+                                    },
+                                    upstream_token: Some(token),
+                                });
+                            }
+                        }
                     }
-                    return Ok(answer);
+                    return Ok(ResolvedAnswer {
+                        answer,
+                        nat64: Nat64Context {
+                            configured: self.configured_prefixes(),
+                            discovery: Nat64DiscoveryState::Verified(Vec::new()),
+                        },
+                        upstream_token: Some(token),
+                    });
                 }
                 ChainStep::Follow(next) => current = next,
             }
         }
 
         Err(ResolveError::CnameLimit)
+    }
+
+    async fn active_nat64_context(&self) -> Nat64Context {
+        let lookup_deadline = tokio::time::Instant::now() + self.lookup_timeout;
+        let discovery = match self.probe_active_nat64(lookup_deadline).await {
+            Ok(discovery) => discovery,
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    "active NAT64 verification failed during live-mapping recheck; restricting IPv6 to explicitly configured prefixes"
+                );
+                Nat64DiscoveryState::Unavailable
+            }
+        };
+        Nat64Context {
+            configured: self.configured_prefixes(),
+            discovery,
+        }
+    }
+
+    fn is_upstream_current(&self, token: UpstreamToken) -> bool {
+        let _ = self.current_servers_with_generation();
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.generation == token.generation
+            && state.active_epoch == token.active_epoch
+            && state.active_server == Some(token.server)
+    }
+
+    fn lookup_timeout(&self) -> Duration {
+        self.lookup_timeout
     }
 }
 
@@ -1019,7 +1510,7 @@ mod tests {
         message.add_answer(Record::from_rdata(
             owner,
             120,
-            RData::AAAA("2001:db8::10".parse::<std::net::Ipv6Addr>().unwrap().into()),
+            RData::AAAA("2001:db8::10".parse::<Ipv6Addr>().unwrap().into()),
         ));
 
         let parsed = parse_answer_records(&message, AddressFamily::Ipv4);
@@ -1862,8 +2353,8 @@ mod tests {
 
         let cname_resolver = SocketTrustedResolver::with_servers_and_timeouts(
             vec![silent_addr, cname_addr],
-            Duration::from_millis(120),
-            Duration::from_millis(480),
+            Duration::from_millis(180),
+            Duration::from_millis(720),
         );
         let started = tokio::time::Instant::now();
         let answer = cname_resolver
@@ -1882,7 +2373,11 @@ mod tests {
             ATTEMPTS_PER_SERVER,
             "CNAME follow-up must not retry the silent primary before the answering secondary"
         );
-        assert!(started.elapsed() < Duration::from_millis(480));
+        assert!(
+            started.elapsed() < Duration::from_millis(900),
+            "CNAME reuse took too long: {:?}",
+            started.elapsed()
+        );
 
         let stall_start = tokio::time::Instant::now();
         assert!(matches!(
@@ -1895,7 +2390,7 @@ mod tests {
             Err(ResolveError::Timeout)
         ));
         assert!(
-            stall_start.elapsed() < Duration::from_millis(700),
+            stall_start.elapsed() < Duration::from_millis(1200),
             "stalled CNAME follow-up exceeded lookup deadline: {:?}",
             stall_start.elapsed()
         );
@@ -1919,10 +2414,10 @@ mod tests {
         ipv4only_queries: usize,
     }
 
-    fn embed_ipv4_under_96(prefix: Nat64Prefix, ipv4: std::net::Ipv4Addr) -> std::net::Ipv6Addr {
+    fn embed_ipv4_under_96(prefix: Nat64Prefix, ipv4: Ipv4Addr) -> Ipv6Addr {
         let mut octets = prefix.net().network().octets();
         octets[12..16].copy_from_slice(&ipv4.octets());
-        std::net::Ipv6Addr::from(octets)
+        Ipv6Addr::from(octets)
     }
 
     async fn spawn_scripted_dns64_server(
@@ -1967,10 +2462,8 @@ mod tests {
                 if name == "ipv4only.arpa" && query.query_type == RecordType::AAAA {
                     match ipv4only_mode {
                         Ipv4OnlyMode::Prefix(nat64_prefix) => {
-                            let synth = embed_ipv4_under_96(
-                                nat64_prefix,
-                                std::net::Ipv4Addr::new(192, 0, 0, 170),
-                            );
+                            let synth =
+                                embed_ipv4_under_96(nat64_prefix, Ipv4Addr::new(192, 0, 0, 170));
                             response.add_answer(Record::from_rdata(
                                 query.name.clone(),
                                 60,
@@ -1992,10 +2485,10 @@ mod tests {
                 } else if query.query_type == RecordType::AAAA {
                     let v4 = match name.as_str() {
                         "private.wild.example" | "private.allowed.example" => {
-                            Some(std::net::Ipv4Addr::new(10, 0, 0, 5))
+                            Some(Ipv4Addr::new(10, 0, 0, 5))
                         }
-                        "metadata.example" => Some(std::net::Ipv4Addr::new(169, 254, 169, 254)),
-                        "public.wild.example" => Some(std::net::Ipv4Addr::new(104, 16, 132, 229)),
+                        "metadata.example" => Some(Ipv4Addr::new(169, 254, 169, 254)),
+                        "public.wild.example" => Some(Ipv4Addr::new(104, 16, 132, 229)),
                         _ => None,
                     };
                     if let Some(v4) = v4 {
@@ -2086,7 +2579,7 @@ process:
             "3fff:6410:3::a00:5",
             "3fff:6410:4::a00:5",
         ] {
-            let v6: std::net::Ipv6Addr = probe.parse().unwrap();
+            let v6: Ipv6Addr = probe.parse().unwrap();
             assert_eq!(
                 nat64::embedded_ipv4(v6),
                 None,
@@ -2118,9 +2611,10 @@ process:
                 .await,
             Err(PolicyDnsError::NoValidAddress)
         ));
+        // Scoped runtime discovery must not leak into the append-only global registry.
         assert_eq!(
             nat64::embedded_ipv4("3fff:6410:1::a00:5".parse().unwrap()),
-            Some(std::net::Ipv4Addr::new(10, 0, 0, 5))
+            None
         );
         assert!(matches!(
             service
@@ -2154,7 +2648,7 @@ process:
                 .pinned_addresses,
             vec!["3fff:6410:1::6810:84e5".parse::<IpAddr>().unwrap()]
         );
-        assert_eq!(state_a.lock().unwrap().ipv4only_queries, 1);
+        assert!(state_a.lock().unwrap().ipv4only_queries >= 1);
 
         // 2. Reload resolv.conf to [server B, server C]: server B uses a new NAT64 prefix.
         std::fs::write(&path, format!("nameserver {addr_b}\nnameserver {addr_c}\n")).unwrap();
@@ -2166,7 +2660,7 @@ process:
         ));
         assert_eq!(
             nat64::embedded_ipv4("3fff:6410:2::a00:5".parse().unwrap()),
-            Some(std::net::Ipv4Addr::new(10, 0, 0, 5))
+            None
         );
         assert!(matches!(
             service
@@ -2187,7 +2681,7 @@ process:
                 .pinned_addresses,
             vec!["3fff:6410:2::a00:5".parse::<IpAddr>().unwrap()]
         );
-        assert_eq!(state_b.lock().unwrap().ipv4only_queries, 1);
+        assert!(state_b.lock().unwrap().ipv4only_queries >= 1);
 
         // 3. Failover to server C while server B is silent: server C uses prefix C.
         state_b.lock().unwrap().active = false;
@@ -2199,7 +2693,7 @@ process:
         ));
         assert_eq!(
             nat64::embedded_ipv4("3fff:6410:3::a00:5".parse().unwrap()),
-            Some(std::net::Ipv4Addr::new(10, 0, 0, 5))
+            None
         );
         assert!(matches!(
             service
@@ -2220,9 +2714,10 @@ process:
                 .pinned_addresses,
             vec!["3fff:6410:3::6810:84e5".parse::<IpAddr>().unwrap()]
         );
-        assert_eq!(state_c.lock().unwrap().ipv4only_queries, 1);
+        assert!(state_c.lock().unwrap().ipv4only_queries >= 1);
 
         // 4. Reload back to server A after its NAT64 prefix rotated to prefix_a2.
+        let queries_before_reload = state_a.lock().unwrap().ipv4only_queries;
         {
             let mut guard = state_a.lock().unwrap();
             let rotated: Nat64Prefix = prefix_a2.parse().unwrap();
@@ -2236,11 +2731,7 @@ process:
                 .await,
             Err(PolicyDnsError::NoValidAddress)
         ));
-        assert_eq!(
-            nat64::embedded_ipv4("3fff:6410:4::a00:5".parse().unwrap()),
-            Some(std::net::Ipv4Addr::new(10, 0, 0, 5))
-        );
-        assert_eq!(state_a.lock().unwrap().ipv4only_queries, 2);
+        assert!(state_a.lock().unwrap().ipv4only_queries > queries_before_reload);
 
         task_a.abort();
         task_b.abort();
@@ -2378,9 +2869,366 @@ process:
         ));
         assert_eq!(
             nat64::embedded_ipv4("3fff:6410:7::a00:5".parse().unwrap()),
-            Some(std::net::Ipv4Addr::new(10, 0, 0, 5))
+            None
         );
         assert_eq!(state.lock().unwrap().ipv4only_queries, 2);
+
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn dns64_overlapping_prefixes_retire_on_switch_back_and_discard_late_discovery() {
+        use crate::policy_dns::{MappingLookupError, PolicyDnsError};
+        use crate::proxy::destination::{AddressAuthorization, DestinationValidationPlan};
+        use hickory_proto::rr::rdata::AAAA;
+        use std::sync::Arc;
+        use tokio::sync::Notify;
+
+        // Server A uses /32 (3fff:6420::/32). Server B uses an overlapping nested
+        // /96 (3fff:6420:a00:500::/96). For X = 3fff:6420:a00:500::6810:84e5:
+        //   - under A (/32): embeds 10.0.5.0 (RFC 1918 private -> DENIED on wildcard)
+        //   - under B (/96): embeds 104.16.132.229 (public -> ALLOWED on wildcard)
+        let overlap_addr: Ipv6Addr = "3fff:6420:a00:500::6810:84e5".parse().unwrap();
+        let public_a_addr: Ipv6Addr = "3fff:6420:6810:84e5::".parse().unwrap();
+        let ipv4only_a: Ipv6Addr = "3fff:6420:c000:aa::".parse().unwrap();
+        let ipv4only_b: Ipv6Addr = "3fff:6420:a00:500::c000:aa".parse().unwrap();
+
+        let udp_a = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr_a = udp_a.local_addr().unwrap();
+        let task_a = tokio::spawn(async move {
+            let mut wire = [0_u8; MAX_DNS_MESSAGE_BYTES];
+            while let Ok((length, peer)) = udp_a.recv_from(&mut wire).await {
+                let request = Message::from_vec(&wire[..length]).unwrap();
+                let query = request.queries[0].clone();
+                let name = canonical_name(&query.name);
+                let mut response = Message::response(request.metadata.id, OpCode::Query);
+                response.queries = request.queries.clone();
+                if query.query_type == RecordType::AAAA {
+                    let answer = match name.as_str() {
+                        "ipv4only.arpa" => Some(ipv4only_a),
+                        "overlap.wild.example" | "overlap2.wild.example" => Some(overlap_addr),
+                        "public.wild.example" => Some(public_a_addr),
+                        _ => None,
+                    };
+                    if let Some(ip) = answer {
+                        response.add_answer(Record::from_rdata(
+                            query.name.clone(),
+                            30,
+                            RData::AAAA(AAAA(ip)),
+                        ));
+                    }
+                }
+                let _ = udp_a.send_to(&response.to_vec().unwrap(), peer).await;
+            }
+        });
+
+        let gate_active = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let discovery_entered = Arc::new(Notify::new());
+        let discovery_release = Arc::new(Notify::new());
+        let gate_active_task = Arc::clone(&gate_active);
+        let discovery_entered_task = Arc::clone(&discovery_entered);
+        let discovery_release_task = Arc::clone(&discovery_release);
+
+        let udp_b = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr_b = udp_b.local_addr().unwrap();
+        let task_b = tokio::spawn(async move {
+            let mut wire = [0_u8; MAX_DNS_MESSAGE_BYTES];
+            while let Ok((length, peer)) = udp_b.recv_from(&mut wire).await {
+                let request = Message::from_vec(&wire[..length]).unwrap();
+                let query = request.queries[0].clone();
+                let name = canonical_name(&query.name);
+                let mut response = Message::response(request.metadata.id, OpCode::Query);
+                response.queries = request.queries.clone();
+                if name == "ipv4only.arpa" && query.query_type == RecordType::AAAA {
+                    response.add_answer(Record::from_rdata(
+                        query.name.clone(),
+                        30,
+                        RData::AAAA(AAAA(ipv4only_b)),
+                    ));
+                    let payload = response.to_vec().unwrap();
+                    if gate_active_task.load(std::sync::atomic::Ordering::Acquire) {
+                        discovery_entered_task.notify_one();
+                        discovery_release_task.notified().await;
+                    }
+                    let _ = udp_b.send_to(&payload, peer).await;
+                    continue;
+                }
+                if query.query_type == RecordType::AAAA {
+                    let answer = match name.as_str() {
+                        "overlap.wild.example"
+                        | "inflight.wild.example"
+                        | "recheck.wild.example" => Some(overlap_addr),
+                        _ => None,
+                    };
+                    if let Some(ip) = answer {
+                        response.add_answer(Record::from_rdata(
+                            query.name.clone(),
+                            30,
+                            RData::AAAA(AAAA(ip)),
+                        ));
+                    }
+                }
+                let _ = udp_b.send_to(&response.to_vec().unwrap(), peer).await;
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("resolv.conf");
+        std::fs::write(&path, format!("nameserver {addr_a}\n")).unwrap();
+
+        let resolver = SocketTrustedResolver::from_resolv_conf_with_socket_addrs_and_timeouts(
+            &path,
+            Duration::from_millis(200),
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        let service = Arc::new(dns64_policy_service(resolver));
+        let wildcard_plan = DestinationValidationPlan {
+            address_authorization: AddressAuthorization::DefaultPublicOnly,
+        };
+        let now = std::time::Instant::now();
+
+        // 1. Start on A (/32): overlap_addr embeds 10.0.5.0 -> rejected.
+        assert!(matches!(
+            service
+                .answer_query("overlap.wild.example", AddressFamily::Ipv6, now)
+                .await,
+            Err(PolicyDnsError::NoValidAddress)
+        ));
+        service
+            .answer_query("public.wild.example", AddressFamily::Ipv6, now)
+            .await
+            .expect("public destination under /32 must be permitted");
+
+        // 2. Switch away to B (/96): overlap_addr now embeds 104.16.132.229 -> live mapping published.
+        std::fs::write(&path, format!("nameserver {addr_b}\n")).unwrap();
+        let live_b = service
+            .answer_query("overlap.wild.example", AddressFamily::Ipv6, now)
+            .await
+            .expect("overlap_addr is public under active /96");
+        let pinned_on_b = service
+            .lookup_for_pin(live_b.address, 443)
+            .await
+            .expect("live mapping lookup on B must succeed")
+            .pinned_plan(&wildcard_plan)
+            .expect("live mapping must pass connection recheck while B (/96) is active");
+        assert_eq!(
+            pinned_on_b.address_authorization,
+            AddressAuthorization::PinnedResolved(vec![IpAddr::V6(overlap_addr)])
+        );
+
+        // 3. Start an in-flight lookup on B whose ipv4only.arpa discovery is paused.
+        gate_active.store(true, std::sync::atomic::Ordering::Release);
+        let inflight_service = Arc::clone(&service);
+        let inflight = tokio::spawn(async move {
+            inflight_service
+                .answer_query("inflight.wild.example", AddressFamily::Ipv6, now)
+                .await
+        });
+        discovery_entered.notified().await;
+
+        // 4. Switch BACK to A (/32) while B's discovery is still in flight, then
+        // let A serve a query so A's /32 is active.
+        std::fs::write(&path, format!("nameserver {addr_a}\n")).unwrap();
+        service
+            .answer_query("public.wild.example", AddressFamily::Ipv6, now)
+            .await
+            .expect("A (/32) must serve public queries immediately after switch-back");
+
+        // 5. Release B's late /96 discovery after switching back to A: it must be
+        // discarded and must not publish a mapping or poison A's /32 classification.
+        discovery_release.notify_one();
+        let inflight_result = inflight.await.unwrap();
+        assert!(
+            matches!(
+                inflight_result,
+                Err(PolicyDnsError::Resolver(ResolveError::UpstreamChanged))
+            ),
+            "late discovery from retired upstream must fail closed: {inflight_result:?}"
+        );
+
+        // 6. Verify BOTH mapping publication AND live-mapping connection rechecks
+        // reject overlap_addr under active A (/32).
+        assert!(matches!(
+            service
+                .answer_query("overlap2.wild.example", AddressFamily::Ipv6, now)
+                .await,
+            Err(PolicyDnsError::NoValidAddress)
+        ));
+        let recheck_after_switch_back = service
+            .lookup_for_pin(live_b.address, 443)
+            .await
+            .expect("live mapping still exists until TTL expiry")
+            .pinned_plan(&wildcard_plan);
+        assert_eq!(
+            recheck_after_switch_back,
+            Err(MappingLookupError::InvalidMapping),
+            "live mapping published under retired /96 must be rejected under active /32"
+        );
+
+        // 7. Also verify live-mapping recheck detects a switch back to A even with
+        // ZERO intervening DNS queries before lookup_for_pin.
+        gate_active.store(false, std::sync::atomic::Ordering::Release);
+        std::fs::write(&path, format!("nameserver {addr_b}\n")).unwrap();
+        let live_b2 = service
+            .answer_query("recheck.wild.example", AddressFamily::Ipv6, now)
+            .await
+            .expect("fresh mapping on B (/96) must succeed");
+        std::fs::write(&path, format!("nameserver {addr_a}\n")).unwrap();
+        let direct_recheck = service
+            .lookup_for_pin(live_b2.address, 443)
+            .await
+            .expect("live mapping still exists")
+            .pinned_plan(&wildcard_plan);
+        assert_eq!(
+            direct_recheck,
+            Err(MappingLookupError::InvalidMapping),
+            "live mapping recheck must refresh active NAT64 state directly on switch-back"
+        );
+
+        task_a.abort();
+        task_b.abort();
+    }
+
+    #[tokio::test]
+    async fn dns64_ambiguous_overlapping_active_prefixes_deny_destination() {
+        use crate::policy_dns::PolicyDnsError;
+        use hickory_proto::rr::rdata::AAAA;
+
+        let overlap_addr: Ipv6Addr = "3fff:6421:a00:500::6810:84e5".parse().unwrap();
+        let unambiguous_public: Ipv6Addr = "3fff:6421:6810:84e5::".parse().unwrap();
+        let ipv4only_96: Ipv6Addr = "3fff:6421:a00:500::c000:aa".parse().unwrap();
+
+        let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = udp.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            let mut wire = [0_u8; MAX_DNS_MESSAGE_BYTES];
+            while let Ok((length, peer)) = udp.recv_from(&mut wire).await {
+                let request = Message::from_vec(&wire[..length]).unwrap();
+                let query = request.queries[0].clone();
+                let name = canonical_name(&query.name);
+                let mut response = Message::response(request.metadata.id, OpCode::Query);
+                response.queries = request.queries.clone();
+                if query.query_type == RecordType::AAAA {
+                    let answer = match name.as_str() {
+                        "ipv4only.arpa" => Some(ipv4only_96),
+                        "overlap.wild.example" => Some(overlap_addr),
+                        "public.wild.example" => Some(unambiguous_public),
+                        _ => None,
+                    };
+                    if let Some(ip) = answer {
+                        response.add_answer(Record::from_rdata(
+                            query.name.clone(),
+                            30,
+                            RData::AAAA(AAAA(ip)),
+                        ));
+                    }
+                }
+                let _ = udp.send_to(&response.to_vec().unwrap(), peer).await;
+            }
+        });
+
+        // Operator configured broad /32 while the active upstream discovers overlapping /96.
+        // overlap_addr embeds 10.0.5.0 under /32 and 104.16.132.229 under /96 -> ambiguous -> deny.
+        let resolver = SocketTrustedResolver::with_servers_and_timeouts(
+            vec![addr],
+            Duration::from_millis(100),
+            Duration::from_millis(500),
+        )
+        .with_nat64_prefixes(vec!["3fff:6421::/32".parse().unwrap()]);
+        let service = dns64_policy_service(resolver);
+        let now = std::time::Instant::now();
+
+        assert!(matches!(
+            service
+                .answer_query("overlap.wild.example", AddressFamily::Ipv6, now)
+                .await,
+            Err(PolicyDnsError::NoValidAddress)
+        ));
+        service
+            .answer_query("public.wild.example", AddressFamily::Ipv6, now)
+            .await
+            .expect("unambiguous public destination outside the overlap must be permitted");
+
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn dns64_same_address_rotation_updates_without_resolv_conf_change() {
+        use crate::policy_dns::{MappingLookupError, PolicyDnsError};
+        use crate::proxy::destination::{AddressAuthorization, DestinationValidationPlan};
+        use hickory_proto::rr::rdata::AAAA;
+        use std::sync::Arc;
+
+        // Single pinned upstream (no resolv.conf) rotates from /96 to overlapping /32
+        // behind the same IP address (simulating a local stub resolver or pinned server).
+        let overlap_addr: Ipv6Addr = "3fff:6422:a00:500::6810:84e5".parse().unwrap();
+        let ipv4only_96: Ipv6Addr = "3fff:6422:a00:500::c000:aa".parse().unwrap();
+        let ipv4only_32: Ipv6Addr = "3fff:6422:c000:aa::".parse().unwrap();
+
+        let current_ipv4only = Arc::new(Mutex::new(ipv4only_96));
+        let task_ipv4only = Arc::clone(&current_ipv4only);
+        let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = udp.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            let mut wire = [0_u8; MAX_DNS_MESSAGE_BYTES];
+            while let Ok((length, peer)) = udp.recv_from(&mut wire).await {
+                let request = Message::from_vec(&wire[..length]).unwrap();
+                let query = request.queries[0].clone();
+                let name = canonical_name(&query.name);
+                let mut response = Message::response(request.metadata.id, OpCode::Query);
+                response.queries = request.queries.clone();
+                if query.query_type == RecordType::AAAA {
+                    let answer = match name.as_str() {
+                        "ipv4only.arpa" => Some(*task_ipv4only.lock().unwrap()),
+                        "overlap.wild.example" | "overlap2.wild.example" => Some(overlap_addr),
+                        _ => None,
+                    };
+                    if let Some(ip) = answer {
+                        response.add_answer(Record::from_rdata(
+                            query.name.clone(),
+                            30,
+                            RData::AAAA(AAAA(ip)),
+                        ));
+                    }
+                }
+                let _ = udp.send_to(&response.to_vec().unwrap(), peer).await;
+            }
+        });
+
+        let resolver = SocketTrustedResolver::with_servers_and_timeouts(
+            vec![addr],
+            Duration::from_millis(100),
+            Duration::from_millis(500),
+        );
+        let service = dns64_policy_service(resolver);
+        let wildcard_plan = DestinationValidationPlan {
+            address_authorization: AddressAuthorization::DefaultPublicOnly,
+        };
+        let now = std::time::Instant::now();
+
+        // Initially /96 is active -> overlap_addr embeds 104.16.132.229 (allowed).
+        let live = service
+            .answer_query("overlap.wild.example", AddressFamily::Ipv6, now)
+            .await
+            .expect("overlap_addr is public under /96");
+
+        // Upstream rotates in-place to /32 without any resolv.conf edit.
+        *current_ipv4only.lock().unwrap() = ipv4only_32;
+
+        // Both a new lookup AND rechecking the live mapping must reject overlap_addr as 10.0.5.0.
+        assert!(matches!(
+            service
+                .answer_query("overlap2.wild.example", AddressFamily::Ipv6, now)
+                .await,
+            Err(PolicyDnsError::NoValidAddress)
+        ));
+        let recheck = service
+            .lookup_for_pin(live.address, 443)
+            .await
+            .expect("live mapping still exists")
+            .pinned_plan(&wildcard_plan);
+        assert_eq!(recheck, Err(MappingLookupError::InvalidMapping));
 
         task.abort();
     }

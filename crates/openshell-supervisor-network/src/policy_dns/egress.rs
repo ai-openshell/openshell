@@ -184,11 +184,13 @@ pub(crate) struct Nat64Setup {
 
 impl Nat64Setup {
     /// Register operator-configured prefixes, then discover the network's
-    /// prefix through `ipv4only.arpa` (RFC 7050) and register it too.
+    /// prefix through `ipv4only.arpa` (RFC 7050) and record it as the active
+    /// discovered prefix set.
     ///
-    /// Registration only ever adds prefixes, so a discovered prefix cannot
-    /// weaken an operator-configured one. A failed discovery leaves the
-    /// well-known prefix and the configured prefixes in effect.
+    /// Operator-configured prefixes remain registered across upstream switches,
+    /// while discovered prefixes can be replaced when the active upstream
+    /// changes. A failed discovery leaves the well-known prefix and the
+    /// configured prefixes in effect.
     pub(crate) async fn apply<R: TrustedResolver>(
         configured: Vec<Nat64Prefix>,
         resolver: &R,
@@ -206,16 +208,22 @@ impl Nat64Setup {
                         && let Some(prefix) = Nat64Prefix::from_ipv4only_arpa_answer(v6)
                         && !discovered.contains(&prefix)
                     {
-                        nat64::register_network_prefix(prefix);
                         discovered.push(prefix);
                     }
                 }
+                nat64::replace_discovered_prefixes(discovered.clone());
                 (discovered, None)
             }
             // No AAAA for ipv4only.arpa: the resolver does not synthesize, so
             // there is no DNS64 on this network.
-            Err(ResolveError::NoData | ResolveError::NxDomain) => (Vec::new(), None),
-            Err(error) => (Vec::new(), Some(error.to_string())),
+            Err(ResolveError::NoData | ResolveError::NxDomain) => {
+                nat64::replace_discovered_prefixes(Vec::new());
+                (Vec::new(), None)
+            }
+            Err(error) => {
+                nat64::replace_discovered_prefixes(Vec::new());
+                (Vec::new(), Some(error.to_string()))
+            }
         };
         Self {
             configured,
@@ -507,8 +515,11 @@ mod tests {
         }
     }
 
+    static NAT64_SETUP_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     #[tokio::test]
     async fn nat64_setup_registers_configured_and_discovered_prefixes() {
+        let _guard = NAT64_SETUP_TEST_LOCK.lock().await;
         let configured: Nat64Prefix = "2001:db8:5001::/48".parse().unwrap();
         let resolver = FakeResolver(Ok(vec![
             "2001:db8:5002:64::c000:aa".parse().unwrap(),
@@ -536,6 +547,7 @@ mod tests {
 
     #[tokio::test]
     async fn nat64_setup_without_dns64_is_not_an_error() {
+        let _guard = NAT64_SETUP_TEST_LOCK.lock().await;
         let setup =
             Nat64Setup::apply(Vec::new(), &FakeResolver(Err(|| ResolveError::NoData))).await;
         assert!(setup.discovered.is_empty());
