@@ -274,6 +274,13 @@ impl OpenShell for TestOpenShell {
         Err(Status::unimplemented("not used by this test server"))
     }
 
+    async fn redeem_join_token(
+        &self,
+        _request: tonic::Request<proto::RedeemJoinTokenRequest>,
+    ) -> Result<Response<proto::RedeemJoinTokenResponse>, Status> {
+        Err(Status::unimplemented("unused by this test"))
+    }
+
     async fn peer_notify_config_update(
         &self,
         _request: tonic::Request<proto::PeerNotifyConfigUpdateRequest>,

@@ -975,6 +975,25 @@ impl SharedHost {
         dir: &Path,
     ) -> Result<(crate::SandboxInstanceBindings, SandboxInstanceBody), ControlError> {
         let failure = |error: miette::Report| ControlError::Unavailable(error.to_string());
+        let bootstrap = registration
+            .bootstrap
+            .map(|config| {
+                let credentials =
+                    openshell_core::grpc_client::GatewayCredentials::from_auth_bundle(
+                        &registration.auth,
+                    )
+                    .map_err(failure)?;
+                let redemption = Arc::new(crate::JoinTokenRedemption {
+                    gateway: openshell_core::grpc_client::GatewayEndpoint::new(
+                        self.gateway_endpoint.as_str(),
+                        credentials,
+                    ),
+                    generation: config.config.generation.clone(),
+                });
+                openshell_sandbox_backend::bootstrap::register(config, redemption)
+                    .map_err(ControlError::Invalid)
+            })
+            .transpose()?;
         let main_process =
             openshell_core::sandbox_env::MainProcessConfig::decode(&registration.main_process_spec)
                 .map_err(ControlError::Invalid)?;
@@ -1065,8 +1084,19 @@ impl SharedHost {
         {
             setup = setup.with_prepared_route(prepared.route.clone());
         }
-        crate::sandbox_instance_host::sandbox_instance_launch(Box::new(setup), config, dir)
-            .map_err(failure)
+        let (bindings, body) =
+            crate::sandbox_instance_host::sandbox_instance_launch(Box::new(setup), config, dir)
+                .map_err(failure)?;
+        Ok((
+            bindings,
+            Box::new(move |controls| {
+                let future = body(controls);
+                Box::pin(async move {
+                    let _bootstrap = bootstrap;
+                    future.await
+                })
+            }),
+        ))
     }
 }
 

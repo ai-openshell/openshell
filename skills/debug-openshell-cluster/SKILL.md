@@ -1305,7 +1305,7 @@ Pod before releasing either Pod. The supervisor Pod runs
 same resolved non-root identity, request no capabilities, drop `ALL`, disable
 privilege escalation, and use `RuntimeDefault` seccomp. The supervisor and
 sandbox talk over per-sandbox TLS with server-certificate verification plus
-bootstrap-token client authentication; the supervisor owns gateway policy,
+Join token client authentication; the supervisor owns gateway policy,
 provider credentials, DNS, and mediated upstream connections.
 
 Each sandbox records which side opens that connection in the Sandbox annotation
@@ -1347,6 +1347,17 @@ gateway ServiceAccount with `kubectl auth can-i create services --namespace
 Do not edit the annotation, Service selector, or `os-control-<id>` policy:
 reconciliation suspends a sandbox whose Service or control policy no longer
 matches its recorded mode.
+
+New and restarted generations join their supervisor on the existing control
+listener using `OPENSHELL_JOIN_TOKEN` and `OPENSHELL_SUPERVISOR_ADDRESS` from
+the workload Secret. Check `os-supervisor-<id>` and `os-control-<id>` for a
+dedicated supervisor, or the existing runtime route and instance assignment
+for shared supervisors. The Secret contains `join-token` and
+`supervisor-address`; inspect key names only. No `boundary.json`, sandbox TLS
+private key, or separate bootstrap endpoint is needed. The Join token includes
+the server trust digest. Redemption is single-use across supervisor restart
+and failover; a response lost after redemption requires a fresh generation.
+Deploy matching gateway, supervisor, and sandbox images together.
 
 The supervisor loads its startup configuration through the polling RPCs and
 opens `ConnectSupervisor` once the workload runs. When the gateway runs with

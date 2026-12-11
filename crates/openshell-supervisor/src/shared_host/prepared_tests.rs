@@ -95,6 +95,7 @@ fn activation(prepared: &PreparedRuntimeRegistration) -> SandboxInstanceRegistra
         }))
         .unwrap(),
         runtime_descriptor: descriptor,
+        bootstrap: None,
         main_process_spec: serde_json::to_string(
             &openshell_core::sandbox_env::MainProcessConfig::scratch(),
         )
