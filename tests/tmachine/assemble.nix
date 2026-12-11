@@ -16,10 +16,11 @@ let
   #     security.capability but no other xattrs.
   #  3. collect-xattrs.py reads the same stream (through tee) and writes
   #     debugfs commands for the rest (security.selinux, POSIX ACLs, ...).
-  #  4. qemu-img converts the image to qcow2, which holds only the used blocks
-  #     (Nix reads every byte of an output to hash and scan it).
-  # The disk is quick to assemble, so it is built locally and never
-  # substituted (and the setup-nix action keeps tmachine-env-* out of Cachix).
+  #  4. qemu-img converts the image to a zstd-compressed qcow2, which holds
+  #     only the used blocks, compressed (0.4-0.8 GB instead of 1-2 GB). VMs
+  #     only read it: their writes go to an overlay.
+  # CI builds every environment disk once and pushes it to Cachix (the Build
+  # tmachine job in branch-e2e.yml), so test jobs download a finished disk.
   mkDisk =
     {
       name,
@@ -29,8 +30,6 @@ let
     }:
     pkgs.runCommand name
       {
-        preferLocalBuild = true;
-        allowSubstitutes = false;
         nativeBuildInputs = [
           qemu
           pkgs.e2fsprogs
@@ -58,7 +57,7 @@ let
           exit 1
         fi
         mkdir "$out"
-        qemu-img convert -O qcow2 rootfs.ext4 "$out/rootfs.qcow2"
+        qemu-img convert -O qcow2 -c -o compression_type=zstd rootfs.ext4 "$out/rootfs.qcow2"
         ${extraCommands}
       '';
 

@@ -356,10 +356,8 @@ jobs:
       rpm-release: ${{ needs.version.outputs.rpm_release }}
       cargo-version: ${{ needs.version.outputs.cargo }}
 
-  # Test inputs don't depend on the packages, so build them while the packages
-  # build instead of in prepare-integration.
-  # Build tmachine and the runner once and push them to Cachix, so the matrix
-  # jobs substitute them instead of each compiling them from source.
+  # Build tmachine, the runner and the environment disks once and push them to
+  # Cachix, so the matrix jobs download them instead of each building them.
   build-tmachine:
     name: Build tmachine
     needs: [pr_metadata]
@@ -373,6 +371,16 @@ jobs:
         with:
           persist-credentials: false
           ref: ${{ needs.pr_metadata.outputs.sha }}
+      # Extracting a changed distro base boots its cloud image (images.nix).
+      # Enable KVM before installing Nix, which detects it then.
+      - name: Enable KVM access
+        run: |
+          set -euo pipefail
+          if [[ ! -c /dev/kvm ]]; then
+            echo "::error::The runner did not expose /dev/kvm"
+            exit 1
+          fi
+          sudo chmod 0666 /dev/kvm
       - uses: ./.github/actions/setup-nix
         with:
           cachix-auth-token: ${{ secrets.CACHIX_AUTH_TOKEN }}
@@ -380,6 +388,24 @@ jobs:
         run: |
           nix build --no-link .#tmachine-unwrapped .#openshell-test-runner-prebuilt \
             || nix build --no-link .#tmachine-unwrapped .#openshell-test-runner-prebuilt
+      - name: Build the environment disks
+        run: |
+          set -euo pipefail
+          # Build only the disks Cachix doesn't have yet (setup-nix pushes
+          # each as it is built): a plain build would download the rest.
+          envs=$(nix eval --raw .#tmachine-envs --apply 'envs: toString (builtins.attrNames envs)')
+          attrs=()
+          for env in ${envs}; do attrs+=(".#tmachine-envs.${env}"); done
+          mapfile -t missing < <(nix build --dry-run "${attrs[@]}" 2>&1 \
+            | grep -o '/nix/store/[^ ]*-tmachine-env-[^ ]*\.drv' | sort -u)
+          echo "Building ${#missing[@]} environment disks"
+          if (( ${#missing[@]} )); then
+            nix build --no-link "${missing[@]/%/^*}" || nix build --no-link "${missing[@]/%/^*}"
+          fi
+          df -h /
+
+  # Test inputs don't depend on the packages, so build them while the packages
+  # build instead of in prepare-integration.
 
   build-tmachine-test-inputs:
     name: Build tmachine test inputs

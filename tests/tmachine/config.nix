@@ -24,7 +24,9 @@ let
   };
   tmachine = pkgs.callPackage ./. { };
   testRunnerUnwrapped = pkgs.callPackage ../runner { };
-  qemu = qemuPkgs.qemu.override { hostCpuOnly = true; };
+  # Headless QEMU (no GUI, audio or USB redirection): about half the
+  # download of the default build, and cached by cache.nixos.org.
+  qemu = qemuPkgs.qemu_test;
   assemble = import ./assemble.nix { inherit pkgs qemu; };
 
   # Every installer loads the sandbox workload image tests run python3 in.
@@ -142,7 +144,7 @@ let
   # An environment's boot files: its setup disk, assembled from the distro
   # base and its layers (assemble.nix), plus links to the kernel, initrd and
   # inputs disk. tmachine builds `tmachine-envs.<name>` when it starts the
-  # environment, so a job fetches only this environment's base, layers and
+  # environment, so a job fetches only this environment's disk, kernel and
   # inputs disk. The disk doesn't depend on tmachine itself, so tmachine
   # changes don't rebuild disks or invalidate install disks.
   environmentDisk =
