@@ -7,7 +7,7 @@
 //! evidence binding, per-sandbox host IDs, backend binding admission, and
 //! durable crash recovery.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Mutex as StdMutex;
 
@@ -23,7 +23,7 @@ use super::*;
 use crate::config::{
     CapacityConfig, GuestConfig, ImageConfig, NetworkConfig, NetworkMode, TlsConfig,
 };
-use crate::network::{FenceError, LiveFence};
+use crate::network::{DropClass, DropCount, FenceError, LiveFence};
 
 /// Records attachments; the "ruleset" is a fixed digest unless tampered.
 #[derive(Default)]
@@ -35,6 +35,8 @@ pub struct RecordingNetwork {
     tampered: StdMutex<bool>,
     /// Read back no TAP devices, as if they vanished.
     hide_taps: StdMutex<bool>,
+    /// Per-TAP drop counters the next read reports.
+    pub(crate) drops: StdMutex<BTreeMap<(DropClass, String), DropCount>>,
 }
 
 impl GuestNetwork for RecordingNetwork {
@@ -86,6 +88,7 @@ impl GuestNetwork for RecordingNetwork {
             taps,
             bindings,
             egress_allow: self.endpoints.lock().unwrap().clone(),
+            drops: self.drops.lock().unwrap().clone(),
         })
     }
     fn table(&self) -> &'static str {
