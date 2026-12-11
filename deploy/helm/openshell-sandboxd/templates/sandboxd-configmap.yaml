@@ -50,7 +50,7 @@ data:
 
     [network]
     guest_pool = {{ .Values.node.network.guestPool | quote }}
-    allowed_supervisor_endpoints = [{{ printf "%s:%v" .Values.supervisor.clusterIP .Values.supervisor.runtimePort | quote }}]
+    allowed_supervisor_endpoints = {{ prepend .Values.supervisor.memberEndpoints (printf "%s:%v" .Values.supervisor.clusterIP .Values.supervisor.runtimePort) | toJson }}
     masquerade = {{ .Values.node.network.masquerade }}
     verify_interval_seconds = {{ .Values.node.network.verifyIntervalSeconds | int64 }}
     startup_selftest = {{ .Values.node.network.startupSelftest | quote }}
