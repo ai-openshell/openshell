@@ -641,8 +641,15 @@ pub struct KubernetesComputeConfig {
     pub workspace_volume: WorkspaceVolume,
     /// Upper bound for a per-sandbox `workspace_storage_size` override. A caller
     /// request above this is rejected. Bounds both the `emptyDir` `sizeLimit`
-    /// and the PVC storage request. Default `10Gi`.
+    /// and the PVC storage request. Empty (default) = `10Gi`, raised to
+    /// `workspace_default_storage_size` when the default is larger.
     pub workspace_max_storage_size: String,
+    /// When `true`, an `empty_dir` workspace also sets the agent container's
+    /// `ephemeral-storage` request to the workspace size, so the scheduler only
+    /// places the sandbox on a node with that much free local disk. Off by
+    /// default because namespaces with an `ephemeral-storage` `ResourceQuota`
+    /// or `LimitRange` may then reject the pod.
+    pub workspace_request_ephemeral_storage: bool,
     /// Kubernetes `StorageClass` name for the default workspace PVC.
     /// Empty string (default) = omit `storageClassName`, using the cluster's
     /// default `StorageClass`. Set this on clusters with no default
@@ -778,7 +785,8 @@ impl Default for KubernetesComputeConfig {
             enable_user_namespaces: false,
             workspace_default_storage_size: DEFAULT_WORKSPACE_STORAGE_SIZE.to_string(),
             workspace_volume: WorkspaceVolume::default(),
-            workspace_max_storage_size: DEFAULT_WORKSPACE_MAX_STORAGE_SIZE.to_string(),
+            workspace_max_storage_size: String::new(),
+            workspace_request_ephemeral_storage: false,
             workspace_storage_class: String::new(),
             default_runtime_class_name: String::new(),
             supervisor_runtime_class_name: String::new(),
@@ -930,23 +938,18 @@ impl KubernetesComputeConfig {
     }
 
     /// Reject workspace size settings that would never admit a sandbox: a
-    /// malformed quantity, or a default size already above the per-sandbox
-    /// maximum. Surfaces operator mistakes at startup instead of at first
-    /// `sandbox create`.
+    /// malformed quantity, or a default size above an explicitly configured
+    /// per-sandbox maximum. Surfaces operator mistakes at startup instead of
+    /// at first `sandbox create`.
     pub fn validate_workspace_sizes(&self) -> Result<(), String> {
-        let default_size = if self.workspace_default_storage_size.is_empty() {
-            DEFAULT_WORKSPACE_STORAGE_SIZE
-        } else {
-            &self.workspace_default_storage_size
-        };
+        let default_size = self.effective_workspace_default_storage_size();
         let default_bytes = parse_quantity_bytes(default_size)
             .map_err(|err| format!("workspace_default_storage_size: {err}"))?;
 
-        let max_size = if self.workspace_max_storage_size.is_empty() {
-            DEFAULT_WORKSPACE_MAX_STORAGE_SIZE
-        } else {
-            &self.workspace_max_storage_size
-        };
+        if self.workspace_max_storage_size.is_empty() {
+            return Ok(());
+        }
+        let max_size = &self.workspace_max_storage_size;
         let max_bytes = parse_quantity_bytes(max_size)
             .map_err(|err| format!("workspace_max_storage_size: {err}"))?;
 
@@ -959,14 +962,29 @@ impl KubernetesComputeConfig {
         Ok(())
     }
 
-    /// The effective per-sandbox maximum workspace size, resolving the
-    /// empty-string sentinel to the built-in default.
+    fn effective_workspace_default_storage_size(&self) -> &str {
+        if self.workspace_default_storage_size.is_empty() {
+            DEFAULT_WORKSPACE_STORAGE_SIZE
+        } else {
+            &self.workspace_default_storage_size
+        }
+    }
+
+    /// The effective per-sandbox maximum workspace size. When unset, this is
+    /// the built-in maximum, raised to the gateway default size if that is
+    /// larger, so gateways configured before the maximum existed keep starting.
     #[must_use]
     pub fn effective_workspace_max_storage_size(&self) -> &str {
-        if self.workspace_max_storage_size.is_empty() {
-            DEFAULT_WORKSPACE_MAX_STORAGE_SIZE
-        } else {
-            &self.workspace_max_storage_size
+        if !self.workspace_max_storage_size.is_empty() {
+            return &self.workspace_max_storage_size;
+        }
+        let default_size = self.effective_workspace_default_storage_size();
+        match (
+            parse_quantity_bytes(default_size),
+            parse_quantity_bytes(DEFAULT_WORKSPACE_MAX_STORAGE_SIZE),
+        ) {
+            (Ok(default_bytes), Ok(max_bytes)) if default_bytes > max_bytes => default_size,
+            _ => DEFAULT_WORKSPACE_MAX_STORAGE_SIZE,
         }
     }
 
@@ -1803,10 +1821,30 @@ mod tests {
     #[test]
     fn default_workspace_max_storage_size_is_10gi() {
         let cfg = KubernetesComputeConfig::default();
+        assert!(cfg.workspace_max_storage_size.is_empty());
         assert_eq!(
-            cfg.workspace_max_storage_size,
+            cfg.effective_workspace_max_storage_size(),
             DEFAULT_WORKSPACE_MAX_STORAGE_SIZE
         );
+    }
+
+    #[test]
+    fn unset_workspace_max_accepts_larger_default_and_follows_it() {
+        let cfg = KubernetesComputeConfig {
+            workspace_default_storage_size: "20Gi".to_string(),
+            ..KubernetesComputeConfig::default()
+        };
+        cfg.validate_workspace_sizes().unwrap();
+        assert_eq!(cfg.effective_workspace_max_storage_size(), "20Gi");
+    }
+
+    #[test]
+    fn explicit_workspace_max_is_used_as_is() {
+        let cfg = KubernetesComputeConfig {
+            workspace_max_storage_size: "50Gi".to_string(),
+            ..KubernetesComputeConfig::default()
+        };
+        assert_eq!(cfg.effective_workspace_max_storage_size(), "50Gi");
     }
 
     #[test]

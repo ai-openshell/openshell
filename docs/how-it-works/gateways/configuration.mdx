@@ -1707,9 +1707,15 @@ enable_user_namespaces         = false
 # workspace_volume             = "empty_dir"
 workspace_default_storage_size = "10Gi"
 # Upper bound for a per-sandbox workspace_storage_size override, bounding both
-# the emptyDir sizeLimit and the PVC request. A request above this is rejected,
-# and startup fails if workspace_default_storage_size exceeds it.
-workspace_max_storage_size     = "10Gi"
+# the emptyDir sizeLimit and the PVC request. A request above this is rejected.
+# Unset (default) = 10Gi, or workspace_default_storage_size when larger. When
+# set, startup fails if workspace_default_storage_size exceeds it.
+# workspace_max_storage_size   = "20Gi"
+# With empty_dir, also request ephemeral-storage equal to the workspace size so
+# the scheduler only places sandboxes on nodes with that much free local disk.
+# Namespaces with an ephemeral-storage ResourceQuota or LimitRange may reject
+# the pod. Default false.
+# workspace_request_ephemeral_storage = true
 # Kubernetes StorageClass for the workspace PVC. Empty (default) omits the
 # field, using the cluster's default StorageClass. Set this on clusters with no
 # default StorageClass, otherwise the workspace PVC stays Pending.

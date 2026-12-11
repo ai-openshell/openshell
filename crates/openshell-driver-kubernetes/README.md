@@ -613,10 +613,21 @@ kubelet reclaims the workspace with the pod, and the init container re-seeds
 `/sandbox` on every start, so stop and start or any other pod replacement
 resets it. `workspace_storage_class` does not apply in this mode.
 
-`workspace_max_storage_size` (default `10Gi`, standalone driver:
+`workspace_max_storage_size` (standalone driver:
 `OPENSHELL_K8S_WORKSPACE_MAX_STORAGE_SIZE`) bounds a per-sandbox workspace size
-so one sandbox cannot claim an unbounded `emptyDir` and starve the node;
-startup validation rejects a default above the maximum. On gateways with
+so one sandbox cannot claim an unbounded `emptyDir` and starve the node. Unset,
+it is `10Gi`, raised to `workspace_default_storage_size` when that is larger, so
+existing gateways with a larger default keep starting. When set explicitly,
+startup validation rejects a default above it.
+
+`workspace_request_ephemeral_storage = true` (standalone driver:
+`OPENSHELL_K8S_WORKSPACE_REQUEST_EPHEMERAL_STORAGE=true`) also sets the agent
+container's `ephemeral-storage` request to the `empty_dir` size, so the
+scheduler reserves that local disk. An explicit per-sandbox request wins. It is
+off by default because an `ephemeral-storage` `ResourceQuota` or `LimitRange`
+may then reject the pod.
+
+On gateways with
 `allow_driver_config = true`, a sandbox overrides the gateway default through
 `driver_config.kubernetes.workspace_volume` and `workspace_storage_size`; a
 requested size above the maximum is rejected.

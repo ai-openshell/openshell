@@ -2761,6 +2761,7 @@ impl KubernetesComputeDriver {
             workspace_default_storage_size: &self.config.workspace_default_storage_size,
             workspace_volume: self.config.workspace_volume,
             workspace_max_storage_size: self.config.effective_workspace_max_storage_size(),
+            workspace_request_ephemeral_storage: self.config.workspace_request_ephemeral_storage,
             workspace_storage_class: &self.config.workspace_storage_class,
             default_runtime_class_name: &self.config.default_runtime_class_name,
             sandbox_uid: resolved_user_id,
@@ -8513,6 +8514,17 @@ fn apply_workspace_persistence(
                 }
                 volume_mounts.push(mount);
             }
+            if workspace.volume == WorkspaceVolume::EmptyDir && workspace.request_ephemeral_storage
+            {
+                let resources = container
+                    .entry("resources")
+                    .or_insert_with(|| serde_json::json!({}));
+                apply_resource_quantity_map(
+                    resources,
+                    "requests",
+                    &BTreeMap::from([("ephemeral-storage".to_string(), workspace.size.clone())]),
+                );
+            }
         }
     }
 
@@ -8632,6 +8644,7 @@ fn default_workspace_volume_claim_templates(
 struct ResolvedWorkspace {
     volume: WorkspaceVolume,
     size: String,
+    request_ephemeral_storage: bool,
 }
 
 /// Resolve the effective workspace backing and size for a sandbox.
@@ -8671,7 +8684,11 @@ fn resolve_workspace(
         None => default_size.to_string(),
     };
 
-    Ok(ResolvedWorkspace { volume, size })
+    Ok(ResolvedWorkspace {
+        volume,
+        size,
+        request_ephemeral_storage: params.workspace_request_ephemeral_storage,
+    })
 }
 
 /// Parameters shared by `sandbox_to_k8s_spec` and `sandbox_template_to_k8s`.
@@ -8691,6 +8708,8 @@ struct SandboxPodParams<'a> {
     workspace_volume: WorkspaceVolume,
     /// Ceiling for a per-sandbox `workspace_storage_size` override.
     workspace_max_storage_size: &'a str,
+    /// Request `ephemeral-storage` equal to an `empty_dir` workspace's size.
+    workspace_request_ephemeral_storage: bool,
     workspace_storage_class: &'a str,
     default_runtime_class_name: &'a str,
     /// Resolved sandbox UID for supervisor `runAsUser` and env var.
@@ -8717,6 +8736,7 @@ impl Default for SandboxPodParams<'_> {
             workspace_default_storage_size: DEFAULT_WORKSPACE_STORAGE_SIZE,
             workspace_volume: WorkspaceVolume::PersistentVolumeClaim,
             workspace_max_storage_size: crate::config::DEFAULT_WORKSPACE_MAX_STORAGE_SIZE,
+            workspace_request_ephemeral_storage: false,
             workspace_storage_class: "",
             default_runtime_class_name: "",
             sandbox_uid: DEFAULT_SANDBOX_UID,
@@ -11733,6 +11753,7 @@ mod tests {
         ResolvedWorkspace {
             volume: WorkspaceVolume::PersistentVolumeClaim,
             size: DEFAULT_WORKSPACE_STORAGE_SIZE.to_string(),
+            request_ephemeral_storage: false,
         }
     }
 
@@ -14577,6 +14598,62 @@ mod tests {
             cr["spec"]["volumeClaimTemplates"].is_array(),
             "per-sandbox persistent_volume_claim must override the gateway empty_dir default"
         );
+    }
+
+    fn agent_ephemeral_storage_request(cr: &serde_json::Value) -> Option<String> {
+        cr["spec"]["podTemplate"]["spec"]["containers"]
+            .as_array()?
+            .iter()
+            .find(|c| c["name"] == "agent")?["resources"]["requests"]["ephemeral-storage"]
+            .as_str()
+            .map(str::to_string)
+    }
+
+    #[test]
+    fn empty_dir_requests_ephemeral_storage_only_when_opted_in() {
+        let spec = SandboxSpec {
+            template: Some(SandboxTemplate::default()),
+            ..SandboxSpec::default()
+        };
+        let cr = sandbox_to_k8s_spec_for_test(Some(&spec), &empty_dir_params());
+        assert_eq!(agent_ephemeral_storage_request(&cr), None);
+
+        let opted_in = SandboxPodParams {
+            workspace_request_ephemeral_storage: true,
+            ..empty_dir_params()
+        };
+        let cr = sandbox_to_k8s_spec_for_test(Some(&spec), &opted_in);
+        assert_eq!(
+            agent_ephemeral_storage_request(&cr).as_deref(),
+            Some(DEFAULT_WORKSPACE_STORAGE_SIZE)
+        );
+
+        let pvc_opted_in = SandboxPodParams {
+            workspace_request_ephemeral_storage: true,
+            ..SandboxPodParams::default()
+        };
+        let cr = sandbox_to_k8s_spec_for_test(Some(&spec), &pvc_opted_in);
+        assert_eq!(agent_ephemeral_storage_request(&cr), None);
+    }
+
+    #[test]
+    fn explicit_agent_ephemeral_storage_request_wins_over_workspace_size() {
+        let template = SandboxTemplate {
+            driver_config: Some(json_struct(serde_json::json!({
+                "containers": {"agent": {"resources": {"requests": {"ephemeral-storage": "1Gi"}}}}
+            }))),
+            ..SandboxTemplate::default()
+        };
+        let spec = SandboxSpec {
+            template: Some(template),
+            ..SandboxSpec::default()
+        };
+        let params = SandboxPodParams {
+            workspace_request_ephemeral_storage: true,
+            ..empty_dir_params()
+        };
+        let cr = sandbox_to_k8s_spec_for_test(Some(&spec), &params);
+        assert_eq!(agent_ephemeral_storage_request(&cr).as_deref(), Some("1Gi"));
     }
 
     #[test]

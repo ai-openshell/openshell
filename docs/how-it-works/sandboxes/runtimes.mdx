@@ -317,7 +317,8 @@ Only the OpenShell gateway and the Agent Sandbox controller should be able to ma
 | `supervisor_image` | `supervisor.image.*` | Override the supervisor image. |
 | `workspace_volume` | `gatewayConfig["openshell.drivers.kubernetes"].workspace_volume` | `persistent_volume_claim` (default) or `empty_dir`. `empty_dir` needs no `StorageClass`. |
 | `workspace_default_storage_size` | `server.workspaceDefaultStorageSize` | Default workspace size: the PVC request, or the `empty_dir` size limit. |
-| `workspace_max_storage_size` | `gatewayConfig["openshell.drivers.kubernetes"].workspace_max_storage_size` | Upper bound (default `10Gi`) for a per-sandbox `workspace_storage_size` override. |
+| `workspace_max_storage_size` | `gatewayConfig["openshell.drivers.kubernetes"].workspace_max_storage_size` | Upper bound for a per-sandbox `workspace_storage_size` override. Defaults to `10Gi`, or to `workspace_default_storage_size` when that is larger. |
+| `workspace_request_ephemeral_storage` | `gatewayConfig["openshell.drivers.kubernetes"].workspace_request_ephemeral_storage` | With `empty_dir`, request `ephemeral-storage` equal to the workspace size so sandboxes only schedule on nodes with that much free disk. Defaults to `false`. |
 | `workspace_storage_class` | `server.workspaceStorageClass` | `StorageClass` for workspace PVCs. Set this if the cluster has no default `StorageClass`. Ignored for `empty_dir`. |
 | `allowed_pod_annotations` | `gatewayConfig["openshell.drivers.kubernetes"].allowed_pod_annotations` | Pod annotation keys that sandbox templates may set, as exact keys or `<domain>/*` wildcards. Empty (default) rejects all template annotations. Keys under `openshell.ai` and `agents.x-k8s.io` are reserved and can't be allowlisted. |
 | `allowed_pod_labels` | `gatewayConfig["openshell.drivers.kubernetes"].allowed_pod_labels` | Pod label keys that sandbox templates may set, in the same format as `allowed_pod_annotations`. Empty (default) rejects all template labels. Labels select pods for NetworkPolicy rules and Services, so only allow keys that no other rule in the sandbox namespace selects on. |
@@ -380,7 +381,11 @@ openshell sandbox create \
 
 ### Ephemeral Workspaces
 
-Set `workspace_volume = "empty_dir"` to back `/sandbox` with a size-capped `emptyDir` instead of a per-sandbox PVC. This runs on clusters with no dynamic provisioning or no default `StorageClass`, and kubelet reclaims the workspace with the pod. The init container still seeds `/sandbox` from the image on every pod start, so an `empty_dir` workspace does not survive a reschedule, stop, or eviction, and exceeding its size limit evicts the pod.
+Set `workspace_volume = "empty_dir"` to back `/sandbox` with a size-capped `emptyDir` instead of a per-sandbox PVC. This runs on clusters with no dynamic provisioning or no default `StorageClass`, and kubelet reclaims the workspace with the pod. The init container still seeds `/sandbox` from the image on every pod start, and exceeding its size limit evicts the pod.
+
+<Warning>
+With `empty_dir`, files in `/sandbox` are deleted when the sandbox stops, restarts, is rescheduled, or is evicted. Store anything you need to keep outside the sandbox.
+</Warning>
 
 On gateways with `allow_driver_config = true`, a sandbox can override the gateway default per creation through `driver_config.kubernetes`:
 
@@ -399,7 +404,7 @@ openshell sandbox create \
 | Field | Description |
 |---|---|
 | `workspace_volume` | `persistent_volume_claim` or `empty_dir`. Overrides the gateway default for this sandbox. |
-| `workspace_storage_size` | Workspace size: the `emptyDir` size limit or the PVC request. Rejected when it exceeds the gateway `workspace_max_storage_size` (default `10Gi`). |
+| `workspace_storage_size` | Workspace size: the `emptyDir` size limit or the PVC request. Rejected when it exceeds the gateway `workspace_max_storage_size`. |
 
 ## Sandbox User Identity
 
