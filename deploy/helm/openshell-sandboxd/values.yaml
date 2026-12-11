@@ -24,6 +24,13 @@ supervisor:
   clusterIP: "10.96.239.10"
   # -- Routed Sandbox Protocol listener port on the shared supervisor Service.
   runtimePort: 5500
+  # -- Pool members' advertised runtime addresses (`IP:port`), allowlisted
+  # after the ClusterIP. A runtime that reaches a non-owner member through the
+  # ClusterIP is redirected to the owner's advertised address; without it in
+  # the fence, the runtime retries until kube-proxy picks the owner. List the
+  # same addresses after the ClusterIP in
+  # `openshell.gatewayConfig."openshell.drivers.kubernetes".sandboxd.supervisor_endpoints`.
+  memberEndpoints: []
 
 node:
   image:
