@@ -1971,16 +1971,27 @@ fn oauth_refresh_target<'a>(
     profile: &'a ProviderProfile,
     key: &'a str,
 ) -> Result<(&'a str, &'a ProviderCredentialRefresh)> {
-    let credential = profile
-        .credentials
-        .iter()
-        .find(|c| c.name == key || c.env_vars.iter().any(|alias| alias == key))
-        .ok_or_else(|| {
+    let resolve = |key: &str| {
+        let mut matches = profile.credentials.iter().filter(|credential| {
+            credential.name == key || credential.env_vars.iter().any(|alias| alias == key)
+        });
+        let credential = matches.next().ok_or_else(|| {
             miette!(
                 "credential '{key}' is missing from profile '{}'",
                 profile.id
             )
         })?;
+        if let Some(other) = matches.next() {
+            return Err(miette!(
+                "ambiguous credential '{key}' matches both '{}' and '{}' in profile '{}'",
+                credential.name,
+                other.name,
+                profile.id
+            ));
+        }
+        Ok(credential)
+    };
+    let credential = resolve(key)?;
     let refresh = credential
         .refresh
         .as_ref()
@@ -2001,7 +2012,11 @@ fn oauth_refresh_target<'a>(
     let key = if credential.name == key && !credential.env_vars.iter().any(|alias| alias == key) {
         match credential.env_vars.as_slice() {
             [] => key,
-            [alias] => alias,
+            [alias] => {
+                // Configure receives the environment key, which can itself match another name.
+                resolve(alias)?;
+                alias
+            }
             aliases => {
                 return Err(miette!(
                     "select a credential environment key with --credential: {}",
@@ -2021,7 +2036,7 @@ pub struct ProviderRefreshAuthorizeArgs {
     #[arg(add = clap_complete::engine::ArgValueCompleter::new(crate::completers::complete_provider_names))]
     name: String,
 
-    /// Profile credential name or environment key.
+    /// Profile credential name or environment key that identifies one credential.
     #[arg(long = "credential", visible_alias = "credential-key")]
     credential: String,
 
@@ -3199,6 +3214,50 @@ mod tests {
         ProviderCredentialRefreshStrategy, ProviderCredentialTokenGrant, ProviderProfile,
         ProviderProfileCredential, datamodel::v1::ObjectMeta,
     };
+
+    #[test]
+    fn oauth_refresh_target_rejects_ambiguous_selectors_and_resolved_keys() {
+        let mut profile = ProviderProfile {
+            credentials: vec![
+                ProviderProfileCredential {
+                    name: "access".into(),
+                    env_vars: vec!["ACCESS_TOKEN".into()],
+                    refresh: Some(ProviderCredentialRefresh {
+                        strategy: ProviderCredentialRefreshStrategy::Oauth2RefreshToken as i32,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                ProviderProfileCredential {
+                    name: "ACCESS_TOKEN".into(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        for _ in 0..2 {
+            for selector in ["ACCESS_TOKEN", "access"] {
+                let error = oauth_refresh_target(&profile, selector)
+                    .unwrap_err()
+                    .to_string();
+                assert!(
+                    error.contains("ambiguous credential 'ACCESS_TOKEN'"),
+                    "{error}"
+                );
+            }
+            profile.credentials.reverse();
+        }
+        profile.credentials.pop();
+        assert_eq!(
+            oauth_refresh_target(&profile, "access").unwrap().0,
+            "ACCESS_TOKEN"
+        );
+        profile.credentials[0].name = "ACCESS_TOKEN".into();
+        assert_eq!(
+            oauth_refresh_target(&profile, "ACCESS_TOKEN").unwrap().0,
+            "ACCESS_TOKEN"
+        );
+    }
 
     #[test]
     fn provider_profile_workspace_scope_omits_platform_scope() {

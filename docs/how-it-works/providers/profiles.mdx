@@ -1104,8 +1104,9 @@ openshell provider refresh configure my-graph \
 
 To populate an existing provider credential through browser sign-in, select a credential
 that declares `oauth2_refresh_token` and a public OAuth client registered for
-loopback redirects. The issuer must publish OIDC discovery metadata whose token
-endpoint matches the profile's `refresh.token_url`.
+loopback redirects. Use a credential name or environment key that identifies a
+single profile credential. Before opening the browser, the CLI checks that the
+issuer's discovered token endpoint matches the credential's `refresh.token_url`.
 
 ```shell
 openshell provider refresh authorize my-services \
