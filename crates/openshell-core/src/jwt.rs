@@ -187,6 +187,32 @@ mod session {
                 Self::Runtime => "openshell-runtime-session",
             }
         }
+
+        const fn component(self) -> SessionComponent {
+            match self {
+                Self::Gateway | Self::Sandbox => SessionComponent::OpenShellSupervisor,
+                Self::Join | Self::Runtime => SessionComponent::OpenShellSandbox,
+            }
+        }
+
+        const fn max_ttl(self) -> Duration {
+            match self {
+                Self::Join => MAX_JOIN_TOKEN_TTL,
+                Self::Gateway | Self::Sandbox | Self::Runtime => MAX_SESSION_TOKEN_TTL,
+            }
+        }
+
+        const fn requires_expiration(self) -> bool {
+            matches!(self, Self::Join | Self::Runtime)
+        }
+
+        const fn default_ttl(self, configured: Option<Duration>) -> Option<Duration> {
+            match self {
+                Self::Join => Some(JOIN_TOKEN_TTL),
+                Self::Runtime => Some(MAX_SESSION_TOKEN_TTL),
+                Self::Gateway | Self::Sandbox => configured,
+            }
+        }
     }
 
     #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -855,7 +881,7 @@ mod session {
             identity: &SandboxRuntimeIdentity,
             ttl: Duration,
         ) -> Result<MintedSessionToken, SessionJwtError> {
-            if ttl.is_zero() || ttl > MAX_JOIN_TOKEN_TTL {
+            if ttl < Duration::from_secs(1) || ttl > MAX_JOIN_TOKEN_TTL {
                 return Err(SessionJwtError::InvalidLifetime);
             }
             self.mint_with_ttl(
@@ -1106,15 +1132,7 @@ mod session {
             resource_binding: BTreeMap<String, String>,
             ttl_override: Option<Duration>,
         ) -> Result<MintedSessionToken, SessionJwtError> {
-            let ttl = if ttl_override.is_some() {
-                ttl_override
-            } else if profile == SessionTokenProfile::Join {
-                Some(JOIN_TOKEN_TTL)
-            } else if profile == SessionTokenProfile::Runtime {
-                Some(MAX_SESSION_TOKEN_TTL)
-            } else {
-                self.ttl
-            };
+            let ttl = ttl_override.or_else(|| profile.default_ttl(self.ttl));
             let expires_at = ttl.map_or(0, |ttl| {
                 issued_at.saturating_add(i64::try_from(ttl.as_secs()).unwrap_or(i64::MAX))
             });
@@ -1128,14 +1146,7 @@ mod session {
                 sandbox_id: identity.sandbox_id.clone(),
                 runtime_generation: identity.runtime_generation.clone(),
                 auth_epoch: identity.auth_epoch,
-                component: if matches!(
-                    profile,
-                    SessionTokenProfile::Join | SessionTokenProfile::Runtime
-                ) {
-                    SessionComponent::OpenShellSandbox
-                } else {
-                    SessionComponent::OpenShellSupervisor
-                },
+                component: profile.component(),
                 resource_binding,
             };
             let mut header = Header::new(Algorithm::EdDSA);
@@ -1283,22 +1294,11 @@ mod session {
             if claims.aud != self.profile.audience(&self.issuer) {
                 return Err(SessionJwtError::WrongAudience);
             }
-            let component = match self.profile {
-                SessionTokenProfile::Join | SessionTokenProfile::Runtime => {
-                    let maximum = if self.profile == SessionTokenProfile::Join {
-                        i64::try_from(MAX_JOIN_TOKEN_TTL.as_secs()).unwrap_or(i64::MAX)
-                    } else {
-                        i64::try_from(MAX_SESSION_TOKEN_TTL.as_secs()).unwrap_or(i64::MAX)
-                    };
-                    if claims.exp == 0 || claims.exp.saturating_sub(claims.iat) > maximum {
-                        return Err(SessionJwtError::InvalidLifetime);
-                    }
-                    SessionComponent::OpenShellSandbox
-                }
-                _ => SessionComponent::OpenShellSupervisor,
-            };
-            if claims.component != component {
+            if claims.component != self.profile.component() {
                 return Err(SessionJwtError::InvalidRuntimeIdentity);
+            }
+            if self.profile.requires_expiration() && claims.exp == 0 {
+                return Err(SessionJwtError::InvalidLifetime);
             }
             if claims.sub != format!("{SANDBOX_SUBJECT_PREFIX}{}", claims.sandbox_id) {
                 return Err(SessionJwtError::SubjectMismatch);
@@ -1306,16 +1306,11 @@ mod session {
             SandboxGenerationId::parse(claims.runtime_generation.to_string())
                 .map_err(|_| SessionJwtError::InvalidRuntimeIdentity)?;
             let token_id = Uuid::parse_str(&claims.jti).map_err(|_| SessionJwtError::InvalidJti)?;
-            let max_ttl = if self.profile == SessionTokenProfile::Join {
-                MAX_JOIN_TOKEN_TTL
-            } else {
-                MAX_SESSION_TOKEN_TTL
-            };
             validate_lifetime(
                 claims.iat,
                 claims.exp,
                 self.clock.now_unix_seconds(),
-                max_ttl,
+                self.profile.max_ttl(),
             )?;
             Ok(AuthenticatedSandboxSession {
                 resource_binding: claims.resource_binding,

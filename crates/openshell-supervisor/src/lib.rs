@@ -4929,7 +4929,7 @@ mod tests {
         assert_eq!(image.uid, "sha256:workload");
         assert_eq!(image.name.as_deref(), Some("registry.example/agent:latest"));
         let error = run_sandbox_with_backend(
-            &backend_setup::OpenShellBackendSetup,
+            &backend_setup::OpenShellBackendSetup::default(),
             config,
             bindings,
             None,
@@ -8332,23 +8332,63 @@ mod legacy_startup_regression_tests;
 
 /// Durable redemption shared by dedicated and pooled runtime control listeners.
 pub struct JoinTokenRedemption {
-    pub gateway: openshell_core::grpc_client::GatewayEndpoint,
-    pub generation: String,
+    gateway: openshell_core::grpc_client::GatewayEndpoint,
+    generation: String,
+    channel: tokio::sync::Mutex<
+        Option<
+            tonic::service::interceptor::InterceptedService<
+                tonic::transport::Channel,
+                openshell_core::grpc_client::AuthInterceptor,
+            >,
+        >,
+    >,
 }
+
+impl JoinTokenRedemption {
+    #[must_use]
+    pub fn new(gateway: openshell_core::grpc_client::GatewayEndpoint, generation: String) -> Self {
+        Self {
+            gateway,
+            generation,
+            channel: tokio::sync::Mutex::new(None),
+        }
+    }
+}
+
 impl openshell_sandbox_backend::bootstrap::Redemption for JoinTokenRedemption {
     fn redeem(&self) -> Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send + '_>> {
         Box::pin(async move {
-            let channel = openshell_core::grpc_client::connect_channel_pub(&self.gateway)
-                .await
-                .map_err(|error| error.to_string())?;
+            let channel = {
+                let mut cached = self.channel.lock().await;
+                if let Some(channel) = cached.as_ref() {
+                    channel.clone()
+                } else {
+                    let channel = openshell_core::grpc_client::connect_channel_pub(&self.gateway)
+                        .await
+                        .map_err(|error| error.to_string())?;
+                    *cached = Some(channel.clone());
+                    channel
+                }
+            };
             let mut client =
                 openshell_core::proto::open_shell_client::OpenShellClient::new(channel);
-            client
+            if let Err(status) = client
                 .redeem_join_token(openshell_core::proto::RedeemJoinTokenRequest {
                     generation: self.generation.clone(),
                 })
                 .await
-                .map_err(|status| status.message().to_string())?;
+            {
+                if matches!(
+                    status.code(),
+                    tonic::Code::Unavailable
+                        | tonic::Code::Unknown
+                        | tonic::Code::DeadlineExceeded
+                        | tonic::Code::Internal
+                ) {
+                    *self.channel.lock().await = None;
+                }
+                return Err(status.message().to_string());
+            }
             Ok(())
         })
     }

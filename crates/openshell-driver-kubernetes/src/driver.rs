@@ -73,8 +73,11 @@ use openshell_core::proto::compute::v1::{
 use openshell_core::proto_struct::{from_struct, value_to_json};
 use openshell_isolation_interface::contract::ResolvedWorkloadIdentity;
 use openshell_sandbox_backend::boundary_protocol::{
-    GatewayVerificationKey, SandboxTlsClientConfig, SandboxTlsServerConfig,
-    generate_sandbox_tls_material,
+    GatewayVerificationKey, SandboxTlsServerConfig,
+};
+#[cfg(test)]
+use openshell_sandbox_backend::boundary_protocol::{
+    SandboxTlsClientConfig, generate_sandbox_tls_material,
 };
 use openshell_supervisor_control::{
     HostAccount, InstanceSupervision, LaunchError, RecoverableInstance, RecoveryBaseline,
@@ -4059,8 +4062,29 @@ impl KubernetesComputeDriver {
         .await?;
 
         let session_id = launch_authentication.supervisor.session_id;
-        let tls = generate_sandbox_tls_material(session_id)
-            .map_err(|error| KubernetesDriverError::Message(error.to_string()))?;
+        let (bootstrap_address, bootstrap_route) = match &target {
+            GenerationLaunchTarget::Dedicated { service_ip, .. } => (
+                std::net::SocketAddr::new(*service_ip, self.config.sandbox_runtime.boundary_port),
+                String::new(),
+            ),
+            GenerationLaunchTarget::Shared { target, route, .. } => (target.address, route.clone()),
+        };
+        let bootstrap_identity = openshell_core::jwt::SandboxRuntimeIdentity {
+            sandbox_id: openshell_core::jwt::SandboxId::parse(sandbox_id)
+                .map_err(|error| KubernetesDriverError::Message(error.to_string()))?,
+            runtime_generation: launch_authentication.supervisor.runtime_generation.clone(),
+            auth_epoch: launch_authentication.supervisor.auth_epoch,
+        };
+        let (bootstrap_credentials, pending_bootstrap) =
+            openshell_sandbox_backend::bootstrap::provision_pending(
+                &bootstrap_identity,
+                session_id,
+                &launch_authentication.gateway_id,
+                bootstrap_address.to_string(),
+                bootstrap_route,
+                join_token_ttl(self.config.runtime_bootstrap_grace_seconds),
+            )
+            .map_err(KubernetesDriverError::Message)?;
         let verification_keys =
             gateway_verification_keys(&launch_authentication.verification_keys)?;
         let proxy_ca = generate_proxy_ca_material().map_err(KubernetesDriverError::Message)?;
@@ -4127,10 +4151,7 @@ impl KubernetesComputeDriver {
                 certificate_chain_path: PathBuf::from(BOUNDARY_CERTIFICATE_PATH),
                 private_key_path: PathBuf::from(BOUNDARY_PRIVATE_KEY_PATH),
             },
-            supervisor_tls: SandboxTlsClientConfig {
-                server_name: tls.server_name.clone(),
-                trust_anchor_pem: tls.trust_anchor_pem.clone(),
-            },
+            supervisor_tls: pending_bootstrap.client_tls.clone(),
             host_gateway_ip: self.config.host_gateway_ip.parse().ok(),
             workload_identity,
             child_env,
@@ -4140,20 +4161,8 @@ impl KubernetesComputeDriver {
         let workload_owner = runtime_pod_owner(&workload_pod_name, &workload_pod_uid);
         let mut sandbox_secret =
             sandbox_bootstrap_secret(namespace, names, sandbox_id, workload_owner.clone());
-        let (bootstrap_address, bootstrap_route) = match &target {
-            GenerationLaunchTarget::Dedicated { service_ip, .. } => (
-                std::net::SocketAddr::new(*service_ip, self.config.sandbox_runtime.boundary_port),
-                String::new(),
-            ),
-            GenerationLaunchTarget::Shared { target, route, .. } => (target.address, route.clone()),
-        };
-        let bootstrap_server = prepare_wire_bootstrap(
-            &mut sandbox_secret,
-            provisioned.boundary_config,
-            bootstrap_address,
-            &bootstrap_route,
-            join_token_ttl(self.config.runtime_bootstrap_grace_seconds),
-        )?;
+        stage_wire_bootstrap_credentials(&mut sandbox_secret, bootstrap_credentials)?;
+        let bootstrap_server = pending_bootstrap.finish(provisioned.boundary_config);
         let secrets = Api::<Secret>::namespaced(self.client.clone(), namespace);
         secrets
             .create(&PostParams::default(), &sandbox_secret)
@@ -8252,31 +8261,21 @@ fn join_token_ttl(runtime_bootstrap_grace_seconds: u64) -> Duration {
         .min(openshell_core::jwt::MAX_JOIN_TOKEN_TTL)
 }
 
-fn prepare_wire_bootstrap(
+fn stage_wire_bootstrap_credentials(
     secret: &mut Secret,
-    config: openshell_sandbox_backend::boundary_protocol::BoundaryConfig,
-    address: std::net::SocketAddr,
-    route: &str,
-    join_ttl: Duration,
-) -> Result<openshell_sandbox_backend::bootstrap::JoinServerConfig, KubernetesDriverError> {
-    let (credentials, server) = openshell_sandbox_backend::bootstrap::provision(
-        config,
-        address.to_string(),
-        route.into(),
-        join_ttl,
-    )
-    .map_err(KubernetesDriverError::Message)?;
+    credentials: openshell_sandbox_backend::bootstrap::Credentials,
+) -> Result<(), KubernetesDriverError> {
     let data = secret
         .data
         .as_mut()
         .ok_or_else(|| KubernetesDriverError::Message("missing bootstrap Secret data".into()))?;
-    for (key, value) in [
-        ("join-token", credentials.join_token),
-        ("supervisor-address", credentials.address),
-    ] {
+    for ((_, key), value) in openshell_sandbox_backend::bootstrap::ENV_KEYS
+        .into_iter()
+        .zip([credentials.join_token, credentials.address])
+    {
         data.insert(key.into(), k8s_openapi::ByteString(value.into_bytes()));
     }
-    Ok(server)
+    Ok(())
 }
 
 fn sandbox_bootstrap_secret_name(spec: &serde_json::Value) -> Option<&str> {
@@ -8453,7 +8452,7 @@ fn apply_supervisor_sandbox_runtime_boundary(
     if matches!(params.launch_mode, SandboxLaunchMode::PreparedFile) {
         volumes.push(serde_json::json!({
             "name": SANDBOX_BOOTSTRAP_VOLUME_NAME,
-            "secret": {"secretName": params.sandbox_secret_name, "defaultMode": 0o400}
+            "secret": {"secretName": params.sandbox_secret_name, "defaultMode": 0o440}
         }));
     }
 

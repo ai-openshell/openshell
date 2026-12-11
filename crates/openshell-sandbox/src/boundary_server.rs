@@ -1557,13 +1557,7 @@ mod linux {
         target: std::net::SocketAddr,
         addresses: &[std::net::SocketAddr],
     ) -> bool {
-        let is_local = |address: std::net::SocketAddr| {
-            let ip = address.ip().to_canonical();
-            ip.is_loopback() || ip.is_unspecified()
-        };
-        addresses.iter().any(|address| {
-            address.port() == target.port() && (!is_local(target) || is_local(*address))
-        })
+        openshell_sandbox_backend::runtime_routed::route_redirect_allowed(target, addresses)
     }
 
     /// Signals once the supervisor sends its first application bytes.

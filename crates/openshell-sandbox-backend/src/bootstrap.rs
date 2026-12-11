@@ -4,11 +4,11 @@
 //! Launch authentication on the existing runtime-initiated control connection.
 //! TLS authenticates the supervisor before either launch credential is sent.
 
-use std::collections::HashMap;
 use std::future::Future;
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -223,16 +223,62 @@ struct Authenticated {
     session_token: String,
 }
 
-pub(crate) struct Exchange {
+/// Server-side TLS + Join/Session authenticator for one sandbox launch.
+pub struct Exchange {
     acceptor: tokio_rustls::TlsAcceptor,
     bootstrap: SessionJwtVerifier,
     session: SessionJwtVerifier,
     issuer: SessionJwtIssuer,
     config: JoinServerConfig,
     redemption: Arc<dyn Redemption>,
+    redeemed: AtomicBool,
 }
 
 impl Exchange {
+    pub fn new(
+        config: JoinServerConfig,
+        redemption: Arc<dyn Redemption>,
+    ) -> Result<Arc<Self>, String> {
+        let verifier = |profile| {
+            SessionJwtVerifier::new(
+                &config.config.gateway_id,
+                profile,
+                [config.verification_key.clone()],
+                Arc::new(SystemJwtClock),
+            )
+            .map_err(|error| error.to_string())
+        };
+        let bootstrap = verifier(SessionTokenProfile::Join)?;
+        let session = verifier(SessionTokenProfile::Runtime)?;
+        let issuer = SessionJwtIssuer::from_ed25519_pem(
+            config.signing_key_pem.as_bytes(),
+            &config.verification_key.key_id,
+            &config.config.gateway_id,
+            None,
+            Arc::new(SystemJwtClock),
+        )
+        .map_err(|error| error.to_string())?;
+        let certs = CertificateDer::pem_slice_iter(config.certificate_pem.as_bytes())
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| "invalid runtime certificate")?;
+        let key = PrivateKeyDer::from_pem_slice(config.private_key_pem.as_bytes())
+            .map_err(|_| "invalid runtime key")?;
+        let tls = openshell_crypto::tls::try_server_builder()
+            .map_err(|_| "runtime TLS unavailable")?
+            .with_no_client_auth()
+            .with_single_cert(certs, key)
+            .map_err(|_| "invalid runtime TLS identity")?;
+        Ok(Arc::new(Self {
+            acceptor: tokio_rustls::TlsAcceptor::from(Arc::new(tls)),
+            bootstrap,
+            session,
+            issuer,
+            config,
+            redemption,
+            redeemed: AtomicBool::new(false),
+        }))
+    }
+
     pub(crate) async fn authenticate(
         &self,
         raw: BoundaryDuplexStream,
@@ -264,7 +310,11 @@ impl Exchange {
                 return Err("runtime credential does not name this launch".into());
             }
             if bootstrap {
+                if self.redeemed.load(Ordering::Acquire) {
+                    return Err("runtime Join token was already redeemed".into());
+                }
                 self.redemption.redeem().await?;
+                self.redeemed.store(true, Ordering::Release);
             }
             let token = self
                 .issuer
@@ -290,99 +340,6 @@ impl Exchange {
             .await
             .map_err(|_| "runtime authentication timed out")?
     }
-}
-
-fn registry() -> &'static Mutex<HashMap<String, Arc<Exchange>>> {
-    static REGISTRY: OnceLock<Mutex<HashMap<String, Arc<Exchange>>>> = OnceLock::new();
-    REGISTRY.get_or_init(Mutex::default)
-}
-
-pub struct Registration {
-    key: String,
-    exchange: Arc<Exchange>,
-}
-impl Drop for Registration {
-    fn drop(&mut self) {
-        let mut entries = registry()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if entries
-            .get(&self.key)
-            .is_some_and(|entry| Arc::ptr_eq(entry, &self.exchange))
-        {
-            entries.remove(&self.key);
-        }
-    }
-}
-
-pub fn register(
-    config: JoinServerConfig,
-    redemption: Arc<dyn Redemption>,
-) -> Result<Registration, String> {
-    let verifier = |profile| {
-        SessionJwtVerifier::new(
-            &config.config.gateway_id,
-            profile,
-            [config.verification_key.clone()],
-            Arc::new(SystemJwtClock),
-        )
-        .map_err(|error| error.to_string())
-    };
-    let bootstrap = verifier(SessionTokenProfile::Join)?;
-    let session = verifier(SessionTokenProfile::Runtime)?;
-    let issuer = SessionJwtIssuer::from_ed25519_pem(
-        config.signing_key_pem.as_bytes(),
-        &config.verification_key.key_id,
-        &config.config.gateway_id,
-        None,
-        Arc::new(SystemJwtClock),
-    )
-    .map_err(|error| error.to_string())?;
-    let certs = CertificateDer::pem_slice_iter(config.certificate_pem.as_bytes())
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|_| "invalid runtime certificate")?;
-    let key = PrivateKeyDer::from_pem_slice(config.private_key_pem.as_bytes())
-        .map_err(|_| "invalid runtime key")?;
-    let tls = openshell_crypto::tls::try_server_builder()
-        .map_err(|_| "runtime TLS unavailable")?
-        .with_no_client_auth()
-        .with_single_cert(certs, key)
-        .map_err(|_| "invalid runtime TLS identity")?;
-    let key = config.config.session_id.to_string();
-    let exchange = Arc::new(Exchange {
-        acceptor: tokio_rustls::TlsAcceptor::from(Arc::new(tls)),
-        bootstrap,
-        session,
-        issuer,
-        config,
-        redemption,
-    });
-    let mut entries = registry()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if entries.contains_key(&key) {
-        return Err("runtime launch is already registered".into());
-    }
-    entries.insert(key.clone(), exchange.clone());
-    Ok(Registration { key, exchange })
-}
-
-pub(crate) fn lookup(session: impl ToString) -> Option<Arc<Exchange>> {
-    registry()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .get(&session.to_string())
-        .cloned()
-}
-
-pub(crate) fn lookup_tls(
-    tls: &crate::boundary_protocol::SandboxTlsClientConfig,
-) -> Option<Arc<Exchange>> {
-    let session = tls
-        .server_name
-        .strip_prefix("sandbox.")?
-        .strip_suffix(".openshell.internal")?;
-    lookup(session)
 }
 
 pub struct Client {
@@ -488,6 +445,14 @@ impl Client {
     /// workload launcher forks. Reattach the same TLS session afterward.
     #[cfg(unix)]
     pub async fn bootstrap(&self) -> Result<(BoundaryConfig, Detached), String> {
+        enum AttemptOutcome {
+            Joined(Box<(BoundaryConfig, Detached)>),
+            Redirect(SocketAddr),
+        }
+
+        const INITIAL_RETRY_BACKOFF: Duration = Duration::from_millis(250);
+        const MAX_RETRY_BACKOFF: Duration = Duration::from_secs(5);
+
         let candidates: Vec<&str> = self
             .address
             .split(',')
@@ -497,10 +462,15 @@ impl Client {
         if candidates.is_empty() {
             return Err("missing runtime supervisor address".into());
         }
+        let configured_addresses: Vec<SocketAddr> = candidates
+            .iter()
+            .filter_map(|candidate| candidate.parse().ok())
+            .collect();
         tokio::time::timeout(self.join_window(), async {
             let mut candidate_index = 0usize;
             let mut target = candidates[candidate_index].to_string();
-            let mut redirects = 0;
+            let mut redirects = 0u8;
+            let mut backoff = INITIAL_RETRY_BACKOFF;
             loop {
                 let attempt = async {
                     let mut socket = Socket::connect(&target)
@@ -508,7 +478,9 @@ impl Client {
                         .map_err(|error| error.to_string())?;
                     let mut member = None;
                     if !self.credentials.route.is_empty() {
-                        use crate::runtime_routed::{RouteReply, negotiate_route};
+                        use crate::runtime_routed::{
+                            RouteReply, negotiate_route, route_redirect_allowed,
+                        };
                         match negotiate_route(&mut socket, &self.credentials.route)
                             .await
                             .map_err(|error| error.to_string())?
@@ -516,10 +488,11 @@ impl Client {
                             RouteReply::Accept(owner) => {
                                 member = owner.or_else(|| target.parse().ok());
                             }
-                            RouteReply::Redirect(owner) if redirects < 8 => {
-                                redirects += 1;
-                                target = owner.to_string();
-                                return Err("redirect".into());
+                            RouteReply::Redirect(owner)
+                                if redirects < 8
+                                    && route_redirect_allowed(owner, &configured_addresses) =>
+                            {
+                                return Ok(AttemptOutcome::Redirect(owner));
                             }
                             _ => return Err("runtime route unavailable".into()),
                         }
@@ -528,18 +501,22 @@ impl Client {
                     let config =
                         config.ok_or("runtime bootstrap response omitted configuration")?;
                     let (socket, connection) = stream.into_inner();
-                    Ok::<_, String>((
+                    Ok::<_, String>(AttemptOutcome::Joined(Box::new((
                         config,
                         Detached {
                             socket: socket.detach().map_err(|error| error.to_string())?,
                             connection,
                             member,
                         },
-                    ))
+                    ))))
                 };
                 match tokio::time::timeout(EXCHANGE_TIMEOUT, attempt).await {
-                    Ok(Ok(result)) => return result,
-                    Ok(Err(error)) if error == "redirect" => continue,
+                    Ok(Ok(AttemptOutcome::Joined(result))) => return *result,
+                    Ok(Ok(AttemptOutcome::Redirect(owner))) => {
+                        redirects += 1;
+                        target = owner.to_string();
+                        continue;
+                    }
                     _ => {
                         candidate_index = (candidate_index + 1) % candidates.len();
                         target = candidates[candidate_index].to_string();
@@ -547,7 +524,8 @@ impl Client {
                     }
                 }
                 if candidate_index == 0 {
-                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    tokio::time::sleep(backoff).await;
+                    backoff = (backoff * 2).min(MAX_RETRY_BACKOFF);
                 }
             }
         })
@@ -630,9 +608,12 @@ impl Socket {
         let address: SocketAddr = address
             .parse()
             .map_err(|_| std::io::Error::other("invalid runtime address"))?;
-        openshell_core::net::connect_tcp_nodelay_best_effort(address)
-            .await
-            .map(Self::Tcp)
+        let stream = openshell_core::net::connect_tcp_nodelay_best_effort(address).await?;
+        let keepalive = socket2::TcpKeepalive::new()
+            .with_time(Duration::from_secs(30))
+            .with_interval(Duration::from_secs(10));
+        let _ = socket2::SockRef::from(&stream).set_tcp_keepalive(&keepalive);
+        Ok(Self::Tcp(stream))
     }
 }
 #[cfg(unix)]
@@ -752,7 +733,7 @@ mod tests {
                 b"evidence",
             )
             .unwrap(),
-            child_env: HashMap::new(),
+            child_env: std::collections::HashMap::new(),
         }
     }
 
@@ -781,12 +762,14 @@ mod tests {
         let server_config = pending.finish(config.clone());
         let client = Client::new(credentials).unwrap();
 
-        let bootstrap_reg = register(server_config, Arc::new(AlwaysRedeem)).unwrap();
+        let exchange = Exchange::new(server_config, Arc::new(AlwaysRedeem)).unwrap();
         let publisher = tokio::spawn({
             let route = route.clone();
             async move {
                 tokio::time::sleep(JOIN_TOKEN_TTL + Duration::from_mins(10)).await;
-                let route_reg = router.register(&route, &client_tls).unwrap();
+                let route_reg = router
+                    .register_with_bootstrap(&route, &client_tls, Some(exchange))
+                    .unwrap();
                 let _accepted = route_reg.accept(&client_tls).await.unwrap();
             }
         });
@@ -794,7 +777,6 @@ mod tests {
         let (received, _detached) = client.bootstrap().await.unwrap();
         assert_eq!(received.boundary_id, config.boundary_id);
         publisher.await.unwrap();
-        drop(bootstrap_reg);
     }
 
     #[tokio::test(start_paused = true)]
@@ -858,10 +840,8 @@ mod tests {
             JOIN_TOKEN_TTL,
         )
         .unwrap();
-        let client_tls = pending.client_tls.clone();
         let server_config = pending.finish(config);
-        let bootstrap_reg = register(server_config, Arc::new(AlwaysRedeem)).unwrap();
-        let exchange = lookup_tls(&client_tls).unwrap();
+        let exchange = Exchange::new(server_config, Arc::new(AlwaysRedeem)).unwrap();
         let client = Client::new(credentials).unwrap();
 
         // Initial join succeeds and installs the session reconnect token.
@@ -892,7 +872,6 @@ mod tests {
         let (_stream, reconnect_config) = client.authenticate(Box::new(client_io)).await.unwrap();
         assert!(reconnect_config.is_none());
         server_task.await.unwrap().unwrap();
-        drop(bootstrap_reg);
     }
 
     #[tokio::test]
@@ -911,10 +890,8 @@ mod tests {
             openshell_core::jwt::MAX_JOIN_TOKEN_TTL,
         )
         .unwrap();
-        let client_tls = pending.client_tls.clone();
         let server_config = pending.finish(config.clone());
-        let bootstrap_reg = register(server_config, Arc::new(AlwaysRedeem)).unwrap();
-        let exchange = lookup_tls(&client_tls).unwrap();
+        let exchange = Exchange::new(server_config, Arc::new(AlwaysRedeem)).unwrap();
         let client = Client::new(credentials).unwrap();
 
         let (client_io, server_io) = tokio::io::duplex(64 * 1024);
@@ -925,6 +902,56 @@ mod tests {
         let (_stream, joined_config) = client.authenticate(Box::new(client_io)).await.unwrap();
         assert_eq!(joined_config.unwrap().boundary_id, config.boundary_id);
         server_task.await.unwrap().unwrap();
-        drop(bootstrap_reg);
+    }
+
+    #[tokio::test]
+    async fn exchange_rejects_local_join_replay_without_calling_redemption_again() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingRedeem(AtomicUsize);
+        impl Redemption for CountingRedeem {
+            fn redeem(&self) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + '_>> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async { Ok(()) })
+            }
+        }
+
+        openshell_crypto::tls::ensure_default_provider();
+        let addr: SocketAddr = "127.0.0.1:5500".parse().unwrap();
+        let route = new_route_handle();
+        let config = sample_config(addr, &route);
+        let runtime_identity = identity(&config).unwrap();
+        let (credentials, pending) = provision_pending(
+            &runtime_identity,
+            config.session_id,
+            &config.gateway_id,
+            addr.to_string(),
+            route,
+            JOIN_TOKEN_TTL,
+        )
+        .unwrap();
+        let redemption = Arc::new(CountingRedeem(AtomicUsize::new(0)));
+        let exchange = Exchange::new(pending.finish(config), redemption.clone()).unwrap();
+
+        let first = Client::new(credentials.clone()).unwrap();
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let server_task = tokio::spawn({
+            let exchange = exchange.clone();
+            async move { exchange.authenticate(Box::new(server_io)).await }
+        });
+        first.authenticate(Box::new(client_io)).await.unwrap();
+        server_task.await.unwrap().unwrap();
+        assert_eq!(redemption.0.load(Ordering::SeqCst), 1);
+
+        let replay = Client::new(credentials).unwrap();
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let server_task = tokio::spawn({
+            let exchange = exchange.clone();
+            async move { exchange.authenticate(Box::new(server_io)).await }
+        });
+        assert!(replay.authenticate(Box::new(client_io)).await.is_err());
+        let err = server_task.await.unwrap().err().unwrap();
+        assert!(err.contains("already redeemed"), "unexpected error: {err}");
+        assert_eq!(redemption.0.load(Ordering::SeqCst), 1);
     }
 }

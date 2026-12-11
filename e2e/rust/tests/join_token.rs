@@ -180,6 +180,13 @@ async fn assert_join_rejected(secret: &str) {
             .unwrap(),
     )
     .unwrap();
+    if envelope["route"]
+        .as_str()
+        .is_some_and(|route| !route.is_empty())
+    {
+        eprintln!("Join direct-TLS probe applies to dedicated supervisors; skipping routed lane");
+        return;
+    }
     let address: std::net::SocketAddr = decode("supervisor-address").parse().unwrap();
     let output = kubectl()
         .args(["get", "services", "-o", "json"])

@@ -3589,6 +3589,13 @@ async fn prepared_warm_pods_use_file_bootstrap_and_dedicated_supervisors_omit_la
                         && mount["readOnly"] == json!(true)
                 })
         );
+        let bootstrap_volume = pod_spec["volumes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|volume| volume["name"] == SANDBOX_BOOTSTRAP_VOLUME_NAME)
+            .expect("prepared bootstrap secret volume");
+        assert_eq!(bootstrap_volume["secret"]["defaultMode"], json!(0o440));
 
         let agent = pod_spec["containers"]
             .as_array()

@@ -40,9 +40,11 @@ pub struct RuntimeInitiatedListener {
 }
 
 impl RuntimeInitiatedListener {
-    /// Bind the descriptor's listen address and start authenticating peers.
-    pub fn bind(
+    /// Bind the descriptor's listen address and authenticate peers through
+    /// `bootstrap` when present, or legacy pinned TLS otherwise.
+    pub fn bind_with_bootstrap(
         descriptor: &SandboxRuntimeDescriptor,
+        bootstrap: Option<std::sync::Arc<crate::bootstrap::Exchange>>,
     ) -> Result<std::sync::Arc<Self>, BackendError> {
         let runtime = tokio::runtime::Handle::try_current().map_err(|_| {
             BackendError::Unavailable("runtime-initiated listener requires a Tokio runtime".into())
@@ -71,11 +73,7 @@ impl RuntimeInitiatedListener {
                 ));
             }
         };
-        Self::start_authenticated(
-            listener,
-            &descriptor.tls,
-            crate::bootstrap::lookup(descriptor.session_id),
-        )
+        Self::start_authenticated(listener, &descriptor.tls, bootstrap)
     }
 
     fn start_authenticated(

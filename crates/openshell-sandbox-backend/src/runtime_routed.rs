@@ -146,6 +146,20 @@ async fn read_route_preface<S: AsyncRead + Unpin>(stream: &mut S) -> std::io::Re
     Ok((version, handle))
 }
 
+/// A redirect may only lead where a configured address could: to the
+/// configured supervisor port, and to a loopback or unspecified address
+/// only when a configured address is one.
+#[must_use]
+pub fn route_redirect_allowed(target: SocketAddr, addresses: &[SocketAddr]) -> bool {
+    let is_local = |address: SocketAddr| {
+        let ip = address.ip().to_canonical();
+        ip.is_loopback() || ip.is_unspecified()
+    };
+    addresses
+        .iter()
+        .any(|address| address.port() == target.port() && (!is_local(target) || is_local(*address)))
+}
+
 /// A supervisor's answer to a version 2 routing preface.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RouteReply {
@@ -390,6 +404,17 @@ impl RuntimeRouter {
         handle: &str,
         tls: &SandboxTlsClientConfig,
     ) -> Result<Arc<RouteRegistration>, BackendError> {
+        self.register_with_bootstrap(handle, tls, None)
+    }
+
+    /// Accept connections for `handle`, authenticated either by an explicit
+    /// Join bootstrap [`crate::bootstrap::Exchange`] or by legacy pinned `tls`.
+    pub fn register_with_bootstrap(
+        &self,
+        handle: &str,
+        tls: &SandboxTlsClientConfig,
+        bootstrap: Option<Arc<crate::bootstrap::Exchange>>,
+    ) -> Result<Arc<RouteRegistration>, BackendError> {
         validate_route_handle(handle)?;
         crate::runtime::validate_client_tls(tls)?;
         let mut routes = lock(&self.routes);
@@ -407,7 +432,7 @@ impl RuntimeRouter {
             Route {
                 id,
                 tls: tls.clone(),
-                bootstrap: crate::bootstrap::lookup_tls(tls),
+                bootstrap,
                 spares: Arc::downgrade(&spares),
                 parked: parked.clone(),
                 pending: Arc::new(Semaphore::new(MAX_PENDING_HANDSHAKES_PER_ROUTE)),
