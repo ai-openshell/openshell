@@ -480,6 +480,19 @@ jobs:
           PUSHED_CHARTS: ${{ needs.release-helm.outputs.pushed }}
         run: tasks/scripts/sign-oci-artifacts.sh
 
+  # Advisory: a failure shows in the run but leaves it green.
+  verify-published:
+    name: Verify Published Dev
+    needs: [release-dev, release-helm, sign-oci-artifacts]
+    permissions:
+      contents: read
+    uses: ./.github/workflows/verify-published.yml
+    with:
+      channel: dev
+      release-tag: dev
+      source-sha: ${{ github.sha }}
+      advisory: true
+
   publish-fern-docs:
     name: Sync and Publish Fern Docs
     needs: [compute-versions, release-dev, release-helm]

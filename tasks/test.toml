@@ -14,6 +14,7 @@ depends = [
   "test:postgres-runner",
   "test:e2e-image-overrides",
   "test:qualification-summary",
+  "test:verify-published",
   "test:codex-security-release-range",
   "test:codex-security-diagnostics",
   "test:docs-website",
@@ -79,6 +80,12 @@ hide = true
 description = "Test release qualification summary generation"
 run = "tasks/scripts/test-qualification-summary.sh"
 run_windows = "echo Skipping test:qualification-summary: the release workflow runs on Unix hosts."
+hide = true
+
+["test:verify-published"]
+description = "Test the published release artifact checks offline"
+run = "tasks/scripts/test-verify-published.sh"
+run_windows = "echo Skipping test:verify-published: the release workflows run on Unix hosts."
 hide = true
 
 ["test:codex-security-release-range"]

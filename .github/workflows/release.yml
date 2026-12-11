@@ -175,15 +175,27 @@ jobs:
     secrets:
       FERN_TOKEN: ${{ secrets.FERN_TOKEN }}
 
+  # Stable rebuilds without requalifying, so a failure here fails the release.
+  verify-published:
+    name: Verify Published Release
+    needs: [promote, build, publish]
+    permissions:
+      contents: read
+    uses: ./.github/workflows/verify-published.yml
+    with:
+      channel: stable
+      release-tag: ${{ needs.promote.outputs.tag }}
+      source-sha: ${{ needs.build.outputs.source_sha }}
+
   check-publication:
     name: Check Stable Publication
-    needs: [promote, build, release-notes, publish, publish-fern-docs]
+    needs: [promote, build, release-notes, publish, publish-fern-docs, verify-published]
     if: ${{ always() && !inputs.notes-only }}
     runs-on: ubuntu-latest
     timeout-minutes: 2
     permissions: {}
     steps:
-      - name: Require every stable publisher to succeed
+      - name: Require every stable publisher and the published-artifact check to succeed
         shell: bash
         env:
           NEEDS: ${{ toJSON(needs) }}
@@ -193,7 +205,7 @@ jobs:
 
   notify-release-failure:
     name: Notify Release Failure
-    needs: [promote, build, release-notes, publish, publish-fern-docs, check-publication]
+    needs: [promote, build, release-notes, publish, publish-fern-docs, verify-published, check-publication]
     if: failure()
     runs-on: ubuntu-latest
     timeout-minutes: 2
