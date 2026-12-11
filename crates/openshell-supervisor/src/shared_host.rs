@@ -1202,16 +1202,24 @@ fn write_private_file(_path: &Path, _contents: &[u8]) -> Result<()> {
     Err(miette::miette!("shared supervision requires a Unix host"))
 }
 
+/// Where [`GatewayLink`] obtains the rotating gateway-minted supervisor token.
+pub enum TokenSource {
+    /// Read from a host or mounted file on each connection attempt.
+    File(PathBuf),
+    /// Read from an in-memory watch channel updated by the caller (for example
+    /// streamed over a private inherited pipe from a parent process).
+    Watch(watch::Receiver<Option<openshell_core::jwt::SecretJwt>>),
+}
+
 /// How the host reaches the gateway's supervisor host service.
 pub struct GatewayLink {
     /// Gateway gRPC endpoint; must be `https`, since the supervisor token is
     /// a bearer. Server-authenticated TLS follows the sandbox instance
     /// conventions (`OPENSHELL_TLS_CA`, `OPENSHELL_GATEWAY_TLS_SERVER_NAME`).
     pub endpoint: String,
-    /// File holding the gateway-minted supervisor token. It is read on every
-    /// connection attempt, so the gateway's renewals take effect at the next
-    /// reconnect without a restart.
-    pub token_file: PathBuf,
+    /// Source of the gateway-minted supervisor token. Read on every connection
+    /// attempt so renewals take effect on reconnect without a restart.
+    pub token_source: TokenSource,
     /// Sizes the stream's message bounds; the host's limits.
     pub limits: PoolLimits,
     /// File holding this Pod's projected `ServiceAccount` token, which proves
@@ -1241,16 +1249,23 @@ impl GatewayLink {
     }
 
     /// Read the current supervisor token. A missing, empty, malformed, or
-    /// already expired token is an error; the gateway keeps the file fresh,
+    /// already expired token is an error; the gateway keeps the source fresh,
     /// so the caller retries later.
     fn read_token(&self) -> Result<BearerTokenSlot> {
         use miette::{IntoDiagnostic as _, WrapErr as _};
 
-        let contents = std::fs::read_to_string(&self.token_file)
-            .into_diagnostic()
-            .wrap_err_with(|| format!("read supervisor token {}", self.token_file.display()))?;
-        let token = openshell_core::jwt::SecretJwt::parse(contents.trim())
-            .map_err(|_| miette::miette!("the supervisor token file holds no token yet"))?;
+        let token = match &self.token_source {
+            TokenSource::File(path) => {
+                let contents = std::fs::read_to_string(path)
+                    .into_diagnostic()
+                    .wrap_err_with(|| format!("read supervisor token {}", path.display()))?;
+                openshell_core::jwt::SecretJwt::parse(contents.trim())
+                    .map_err(|_| miette::miette!("the supervisor token file holds no token yet"))?
+            }
+            TokenSource::Watch(rx) => rx.borrow().clone().ok_or_else(|| {
+                miette::miette!("the supervisor token channel holds no token yet")
+            })?,
+        };
         let expires_at = openshell_core::jwt::parse_exp_secs(token.expose_secret())
             .ok_or_else(|| miette::miette!("the supervisor token is not an expiring JWT"))?;
         let now = SystemTime::now()
@@ -3357,5 +3372,37 @@ mod tests {
                 Err(ControlError::Invalid(_))
             ));
         }
+    }
+
+    #[test]
+    fn watch_token_source_reads_fresh_and_rejects_missing_or_expired() {
+        // {"alg":"EdDSA","typ":"JWT"}
+        const HEADER: &str = "eyJhbGciOiJFZERTQSIsInR5cCI6IkpXVCJ9";
+        // {"exp":1}
+        const EXPIRED_CLAIMS: &str = "eyJleHAiOjF9";
+        // {"exp":9999999999}
+        const FUTURE_EXP: i64 = 9_999_999_999;
+        const FUTURE_CLAIMS: &str = "eyJleHAiOjk5OTk5OTk5OTl9";
+
+        let (tx, rx) = watch::channel(None);
+        let link = GatewayLink {
+            endpoint: "https://127.0.0.1:443".to_string(),
+            token_source: TokenSource::Watch(rx),
+            limits: PoolLimits::new(1, 1).expect("limits"),
+            identity_token_file: None,
+        };
+        assert!(link.read_token().is_err(), "empty watch must be rejected");
+
+        let expired =
+            openshell_core::jwt::SecretJwt::parse(format!("{HEADER}.{EXPIRED_CLAIMS}.sig"))
+                .expect("valid jwt shape");
+        tx.send(Some(expired)).expect("send expired");
+        assert!(link.read_token().is_err(), "expired jwt must be rejected");
+
+        let fresh = openshell_core::jwt::SecretJwt::parse(format!("{HEADER}.{FUTURE_CLAIMS}.sig"))
+            .expect("valid jwt shape");
+        tx.send(Some(fresh)).expect("send fresh");
+        let slot = link.read_token().expect("fresh jwt should be accepted");
+        assert_eq!(slot.expires_at_ms(), Some(FUTURE_EXP.saturating_mul(1000)));
     }
 }

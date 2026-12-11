@@ -156,7 +156,7 @@ from sandbox runtimes)",
         .into_diagnostic()?;
         let link = openshell_supervisor::shared_host::GatewayLink {
             endpoint: gateway_endpoint.clone(),
-            token_file,
+            token_source: openshell_supervisor::shared_host::TokenSource::File(token_file),
             limits,
             identity_token_file,
         };
