@@ -464,13 +464,53 @@ mod tests {
         let tls =
             openshell_sandbox_backend::boundary_protocol::generate_sandbox_tls_material(session_id)
                 .unwrap();
+        let mut auth: openshell_core::jwt::SupervisorAuthBundle =
+            serde_json::from_value(serde_json::json!({
+                "session_id": session_id,
+                "runtime_generation": generation,
+                "session_rotation": 1,
+                "auth_epoch": 1,
+                "gateway_token": "test-gateway-token",
+                "gateway_expires_at": 0,
+                "sandbox_token": "test-bound-sandbox-token",
+                "sandbox_expires_at": 0
+            }))
+            .unwrap();
+        // Include 256 KiB of real OTLP telemetry headers + TLS PEMs alongside
+        // the maximum 640 KiB worst-case workload to verify the full 1 MiB budget.
+        let pem = format!(
+            "-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n",
+            "A".repeat(48 * 1024)
+        );
+        auth.traces_otlp_headers = Some(openshell_core::jwt::SecretOtlpHeaders::new(format!(
+            "authorization={}",
+            "t".repeat(32 * 1024)
+        )));
+        auth.ocsf_otlp_headers = Some(openshell_core::jwt::SecretOtlpHeaders::new(format!(
+            "authorization={}",
+            "o".repeat(32 * 1024)
+        )));
+        auth.agent_otlp_headers = Some(openshell_core::jwt::SecretOtlpHeaders::new(format!(
+            "authorization={}",
+            "a".repeat(32 * 1024)
+        )));
+        auth.otlp_tls = vec![openshell_core::jwt::OtlpTlsMaterial {
+            ca_pem: Some(pem.clone()),
+            client: Some(openshell_core::jwt::OtlpClientIdentity {
+                cert_pem: pem.clone(),
+                key_pem: openshell_core::jwt::SecretPrivateKeyPem::new(pem),
+            }),
+        }];
+        auth.traces_otlp_tls = Some(0);
+        auth.ocsf_otlp_tls = Some(0);
+        auth.agent_otlp_tls = Some(0);
         let registration = SandboxInstanceRegistration {
             route: route.clone(),
             sandbox_id: "sandbox-large-env".to_string(),
             sandbox_name: "large-env".to_string(),
             runtime_descriptor: SandboxRuntimeDescriptor {
                 boundary_id: "sandbox-large-env".to_string(),
-                generation: generation.clone(),
+                generation,
                 session_id,
                 transport: SandboxTransport::RuntimeInitiatedRouted {
                     authority: "openshell-supervisor.internal".to_string(),
@@ -486,17 +526,7 @@ mod tests {
                 provisioning_evidence: join_server.config.provisioning_evidence.clone(),
             },
             bootstrap: Some(join_server),
-            auth: serde_json::from_value(serde_json::json!({
-                "session_id": session_id,
-                "runtime_generation": generation,
-                "session_rotation": 1,
-                "auth_epoch": 1,
-                "gateway_token": "test-gateway-token",
-                "gateway_expires_at": 0,
-                "sandbox_token": "test-bound-sandbox-token",
-                "sandbox_expires_at": 0
-            }))
-            .unwrap(),
+            auth,
             main_process_spec: serde_json::to_string(&main_process).unwrap(),
             workdir: None,
             container_image: "sandbox:latest".to_string(),
@@ -515,5 +545,7 @@ mod tests {
             main_process
         );
         assert_eq!(decoded.bootstrap.unwrap().config.child_env, child_env);
+        assert!(decoded.auth.traces_otlp_headers.is_some());
+        assert_eq!(decoded.auth.otlp_tls.len(), 1);
     }
 }

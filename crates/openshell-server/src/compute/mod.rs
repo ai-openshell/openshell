@@ -1576,6 +1576,26 @@ impl ComputeRuntime {
         let _ = self.supervisor_otlp_tls.set(tls);
     }
 
+    /// JSON-encoded byte size of configured supervisor OTLP telemetry
+    /// credentials (headers and TLS material) included in each launch bundle.
+    pub(crate) fn supervisor_otlp_auth_encoded_bytes(&self) -> usize {
+        let headers = self.supervisor_otlp_headers.get().map_or(0, |headers| {
+            [&headers.traces, &headers.ocsf, &headers.agent]
+                .into_iter()
+                .flatten()
+                .map(|secret| {
+                    serde_json::to_vec(secret.expose_secret()).map_or(0, |bytes| bytes.len())
+                })
+                .sum()
+        });
+        let tls = self
+            .supervisor_otlp_tls
+            .get()
+            .and_then(|tls| serde_json::to_vec(&tls.materials).ok())
+            .map_or(0, |bytes| bytes.len());
+        headers.saturating_add(tls)
+    }
+
     pub(crate) async fn prepare_ssh_identity(
         &self,
         sandbox: &mut Sandbox,

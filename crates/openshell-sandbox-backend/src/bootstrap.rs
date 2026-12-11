@@ -894,4 +894,37 @@ mod tests {
         server_task.await.unwrap().unwrap();
         drop(bootstrap_reg);
     }
+
+    #[tokio::test]
+    async fn fresh_join_succeeds_at_maximum_supported_placement_grace() {
+        openshell_crypto::tls::ensure_default_provider();
+        let addr: SocketAddr = "127.0.0.1:5500".parse().unwrap();
+        let route = new_route_handle();
+        let config = sample_config(addr, &route);
+        let runtime_identity = identity(&config).unwrap();
+        let (credentials, pending) = provision_pending(
+            &runtime_identity,
+            config.session_id,
+            &config.gateway_id,
+            addr.to_string(),
+            route,
+            openshell_core::jwt::MAX_JOIN_TOKEN_TTL,
+        )
+        .unwrap();
+        let client_tls = pending.client_tls.clone();
+        let server_config = pending.finish(config.clone());
+        let bootstrap_reg = register(server_config, Arc::new(AlwaysRedeem)).unwrap();
+        let exchange = lookup_tls(&client_tls).unwrap();
+        let client = Client::new(credentials).unwrap();
+
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let server_task = tokio::spawn({
+            let exchange = exchange.clone();
+            async move { exchange.authenticate(Box::new(server_io)).await }
+        });
+        let (_stream, joined_config) = client.authenticate(Box::new(client_io)).await.unwrap();
+        assert_eq!(joined_config.unwrap().boundary_id, config.boundary_id);
+        server_task.await.unwrap().unwrap();
+        drop(bootstrap_reg);
+    }
 }

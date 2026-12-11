@@ -74,7 +74,7 @@ use super::provider::{
 };
 use super::validation::{
     level_matches, require_gateway_cedar_support, source_matches, validate_and_canonicalize_policy,
-    validate_dns1123_label, validate_exec_request_fields,
+    validate_dns1123_label, validate_exec_request_fields, validate_launch_workload_size,
     validate_no_reserved_provider_policy_keys, validate_policy_safety,
     validate_sandbox_governance_spec, validate_sandbox_spec,
 };
@@ -360,6 +360,12 @@ pub(super) async fn handle_update_sandbox(
     );
     let candidate_spec = candidate.spec.as_ref().expect("spec checked above");
     validate_sandbox_spec(&request.name, candidate_spec)?;
+    if request.command.is_some() || request.environment.is_some() {
+        validate_launch_workload_size(
+            candidate_spec,
+            state.compute.supervisor_otlp_auth_encoded_bytes(),
+        )?;
+    }
 
     let sandbox = Box::pin(
         state
@@ -570,6 +576,11 @@ async fn handle_create_sandbox_inner(
     let workload_template_name = request.workload_template.trim().to_string();
 
     validate_create_sandbox_request_pre_io(&request, &workload_template_name)?;
+    if workload_template_name.is_empty()
+        && let Some(spec) = request.spec.as_ref()
+    {
+        validate_launch_workload_size(spec, state.compute.supervisor_otlp_auth_encoded_bytes())?;
+    }
 
     let authz = authorize_workspace(
         &state.store,
@@ -632,6 +643,7 @@ async fn handle_create_sandbox_inner(
 
     // Validate field sizes before any create-side effects.
     validate_sandbox_spec(&request.name, &spec)?;
+    validate_launch_workload_size(&spec, state.compute.supervisor_otlp_auth_encoded_bytes())?;
 
     // A staging slot may only be redeemed by the caller it was issued to. This
     // is the only point in the create path where the principal is in scope.
@@ -701,6 +713,7 @@ async fn handle_create_sandbox_inner(
     // compute boundary can observe or persist it. The initial check remains
     // above so requests that are already oversized still fail before I/O.
     validate_sandbox_spec(&request.name, &spec)?;
+    validate_launch_workload_size(&spec, state.compute.supervisor_otlp_auth_encoded_bytes())?;
 
     if let Some(ref policy) = spec.policy {
         validate_policy_safety(policy)?;
@@ -1414,6 +1427,7 @@ fn validate_sandbox_workload_template(template: &SandboxWorkloadTemplate) -> Res
     validate_sandbox_workload_template_service_level(template)?;
     let spec = sandbox_spec_from_user_workload_template(template)?;
     validate_sandbox_spec(&name, &spec)?;
+    validate_launch_workload_size(&spec, 0)?;
     Ok(())
 }
 

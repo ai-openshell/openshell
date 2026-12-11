@@ -1254,7 +1254,12 @@ mod session {
             {
                 return Err(SessionJwtError::InvalidLifetime);
             }
-            validate_lifetime(claims.iat, claims.exp, self.clock.now_unix_seconds())?;
+            validate_lifetime(
+                claims.iat,
+                claims.exp,
+                self.clock.now_unix_seconds(),
+                MAX_SESSION_TOKEN_TTL,
+            )?;
             Ok(VerifiedSupervisorTakeover {
                 takeover: SupervisorTakeover {
                     sandbox_id: claims.sandbox_id,
@@ -1301,7 +1306,17 @@ mod session {
             SandboxGenerationId::parse(claims.runtime_generation.to_string())
                 .map_err(|_| SessionJwtError::InvalidRuntimeIdentity)?;
             let token_id = Uuid::parse_str(&claims.jti).map_err(|_| SessionJwtError::InvalidJti)?;
-            validate_lifetime(claims.iat, claims.exp, self.clock.now_unix_seconds())?;
+            let max_ttl = if self.profile == SessionTokenProfile::Join {
+                MAX_JOIN_TOKEN_TTL
+            } else {
+                MAX_SESSION_TOKEN_TTL
+            };
+            validate_lifetime(
+                claims.iat,
+                claims.exp,
+                self.clock.now_unix_seconds(),
+                max_ttl,
+            )?;
             Ok(AuthenticatedSandboxSession {
                 resource_binding: claims.resource_binding,
                 sandbox_id: claims.sandbox_id,
@@ -1380,7 +1395,12 @@ mod session {
             if claims.exp == 0 {
                 return Err(SessionJwtError::InvalidLifetime);
             }
-            validate_lifetime(claims.iat, claims.exp, self.clock.now_unix_seconds())?;
+            validate_lifetime(
+                claims.iat,
+                claims.exp,
+                self.clock.now_unix_seconds(),
+                MAX_SESSION_TOKEN_TTL,
+            )?;
             Ok(AuthenticatedSupervisor {
                 subject: claims.sub,
                 token_id,
@@ -1438,8 +1458,13 @@ mod session {
     }
 
     /// Shared lifetime rules: not issued in the future, and when expiring,
-    /// a positive lifetime within the session bound that has not passed.
-    fn validate_lifetime(issued_at: i64, expires_at: i64, now: i64) -> Result<(), SessionJwtError> {
+    /// a positive lifetime within `max_ttl` that has not passed.
+    fn validate_lifetime(
+        issued_at: i64,
+        expires_at: i64,
+        now: i64,
+        max_ttl: Duration,
+    ) -> Result<(), SessionJwtError> {
         let leeway = i64::try_from(MAX_SESSION_CLOCK_LEEWAY.as_secs()).unwrap_or(30);
         if issued_at > now.saturating_add(leeway) {
             return Err(SessionJwtError::IssuedInFuture);
@@ -1449,7 +1474,7 @@ mod session {
                 return Err(SessionJwtError::InvalidLifetime);
             }
             let lifetime = expires_at.saturating_sub(issued_at);
-            if lifetime > i64::try_from(MAX_SESSION_TOKEN_TTL.as_secs()).unwrap_or(i64::MAX) {
+            if lifetime > i64::try_from(max_ttl.as_secs()).unwrap_or(i64::MAX) {
                 return Err(SessionJwtError::InvalidLifetime);
             }
             if expires_at < now.saturating_sub(leeway) {
@@ -2279,6 +2304,85 @@ mod tests {
             )
             .expect("token");
             assert_eq!(verifier.verify(&token), Err(SessionJwtError::InvalidToken));
+        }
+
+        #[test]
+        fn join_accepts_max_grace_lifetime_while_runtime_stays_capped_at_one_hour() {
+            let key = openshell_crypto::pki::generate_keypair_for(&PKCS_ED25519)
+                .expect("generate Ed25519 key");
+            let clock: Arc<dyn JwtClock> = Arc::new(FixedClock(1_900_000_000));
+            let issuer = SessionJwtIssuer::from_ed25519_pem(
+                key.serialize_pem().unwrap().as_bytes(),
+                "current",
+                "test",
+                None,
+                clock.clone(),
+            )
+            .expect("issuer");
+            let identity = SandboxRuntimeIdentity {
+                sandbox_id: SandboxId::parse("sandbox-a").expect("sandbox id"),
+                runtime_generation: SandboxGenerationId::parse("generation-1").expect("gen"),
+                auth_epoch: CredentialEpoch::new(1).expect("epoch"),
+            };
+
+            let join = issuer
+                .mint_join_token(&identity, MAX_JOIN_TOKEN_TTL)
+                .expect("mint max grace join token");
+            let join_verifier = SessionJwtVerifier::new(
+                "test",
+                SessionTokenProfile::Join,
+                [SessionVerificationKey {
+                    key_id: "current".to_string(),
+                    public_key_pem: key.public_key_pem().into_bytes(),
+                }],
+                clock.clone(),
+            )
+            .expect("join verifier");
+            let verified = join_verifier
+                .verify(join.token.expose_secret())
+                .expect("join token at MAX_JOIN_TOKEN_TTL must verify");
+            assert_eq!(
+                verified.expires_at - verified.issued_at,
+                i64::try_from(MAX_JOIN_TOKEN_TTL.as_secs()).unwrap()
+            );
+
+            // Runtime session tokens must remain capped at MAX_SESSION_TOKEN_TTL (1 hour).
+            let runtime_verifier = SessionJwtVerifier::new(
+                "test",
+                SessionTokenProfile::Runtime,
+                [SessionVerificationKey {
+                    key_id: "current".to_string(),
+                    public_key_pem: key.public_key_pem().into_bytes(),
+                }],
+                clock,
+            )
+            .expect("runtime verifier");
+            let overlong_claims = serde_json::json!({
+                "iss": "openshell-gateway:test",
+                "sub": "spiffe://openshell/sandbox/sandbox-a",
+                "aud": "openshell-runtime-session",
+                "iat": 1_900_000_000_i64,
+                "exp": 1_900_000_000_i64 + i64::try_from(MAX_SESSION_TOKEN_TTL.as_secs()).unwrap() + 60,
+                "jti": uuid::Uuid::new_v4().to_string(),
+                "sandbox_id": identity.sandbox_id,
+                "runtime_generation": identity.runtime_generation,
+                "auth_epoch": identity.auth_epoch,
+                "component": SessionComponent::OpenShellSandbox,
+            });
+            let mut header = Header::new(Algorithm::EdDSA);
+            header.kid = Some("current".to_string());
+            header.typ = Some("openshell-runtime-session+jwt".to_string());
+            let overlong_runtime = encode(
+                &header,
+                &overlong_claims,
+                &EncodingKey::from_ed_pem(key.serialize_pem().unwrap().as_bytes())
+                    .expect("encoding key"),
+            )
+            .expect("encode overlong runtime token");
+            assert_eq!(
+                runtime_verifier.verify(&overlong_runtime),
+                Err(SessionJwtError::InvalidLifetime)
+            );
         }
     }
 }
