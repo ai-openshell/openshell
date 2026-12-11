@@ -18,6 +18,7 @@ use crate::config::{Environment, Installer};
 
 use super::img::QemuImage;
 use super::install::install;
+use super::setup::EnvironmentDisk;
 use super::vm::{QemuVm, ssh_port};
 
 // The port is the QEMU forward in `vm.rs`; `ansible.rs` passes the same port
@@ -78,14 +79,18 @@ pub struct Session {
 }
 
 impl Session {
-    /// Set up and install the environment (reusing cached disks), boot a VM
-    /// from a throwaway overlay, and wait until it accepts SSH and
+    /// Install OpenShell on the environment (reusing a cached install disk),
+    /// boot a VM from a throwaway overlay, and wait until it accepts SSH and
     /// `tmachine-ready.target` is active.
-    pub async fn up(environment: &Environment, installer: &Installer) -> Result<Self> {
-        let (env_disk, install_disk) = install(environment, installer).await?;
+    pub async fn up(
+        env_disk: &EnvironmentDisk,
+        environment: &Environment,
+        installer: &Installer,
+    ) -> Result<Self> {
+        let install_disk = install(env_disk, environment, installer).await?;
         let dir = tempdir().context("create session directory")?;
         let image = QemuImage::create(&install_disk, dir.path().join("session.qcow2")).await?;
-        let mut vm = QemuVm::start(&env_disk, &image).await?;
+        let mut vm = QemuVm::start(env_disk, &image).await?;
         if let Err(err) = wait_for_guest_ready(&mut vm).await {
             vm.kill().await;
             return Err(err);

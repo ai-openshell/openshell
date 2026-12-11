@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use tmachine::config::{Config, Environment, Installer};
-use tmachine::{install, setup, test};
+use tmachine::{EnvironmentDisk, install, test};
 
 #[derive(Parser)]
 #[command(name = "tmachine")]
@@ -20,14 +20,18 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    Setup {
-        environment: String,
-    },
     Install {
+        /// The environment's boot files (`tmachine-envs.<environment>`):
+        /// `rootfs.qcow2`, `vmlinuz`, `initrd` and optional `inputs.ext4`.
+        #[arg(long, value_name = "DIR")]
+        environment_dir: PathBuf,
         environment: String,
         installer: String,
     },
     Test {
+        /// As for `install`.
+        #[arg(long, value_name = "DIR")]
+        environment_dir: PathBuf,
         environment: String,
         installer: String,
         testsuite: String,
@@ -46,23 +50,23 @@ async fn main() -> Result<()> {
 async fn run(cli: Cli) -> Result<()> {
     let config = Config::load(&cli.config)?;
     match cli.command {
-        Command::Setup { environment } => {
-            let disk = setup(&find_environment(&config, &environment)?).await?;
-            println!("{}", disk.path().display());
-        }
         Command::Install {
+            environment_dir,
             environment,
             installer,
         } => {
+            let env_disk = EnvironmentDisk::open(&environment_dir)?;
             let environment = find_environment(&config, &environment)?;
             let installer = find_installer(&config, &installer)?;
-            install(&environment, &installer).await?;
+            install(&env_disk, &environment, &installer).await?;
         }
         Command::Test {
+            environment_dir,
             environment,
             installer,
             testsuite,
         } => {
+            let env_disk = EnvironmentDisk::open(&environment_dir)?;
             let environment = find_environment(&config, &environment)?;
             let installer = find_installer(&config, &installer)?;
             let testsuite = config
@@ -70,7 +74,7 @@ async fn run(cli: Cli) -> Result<()> {
                 .iter()
                 .find(|candidate| candidate.name == testsuite)
                 .with_context(|| format!("testsuite {testsuite:?} is not defined"))?;
-            test(&environment, &installer, testsuite).await?;
+            test(&env_disk, &environment, &installer, testsuite).await?;
         }
     }
 

@@ -6,7 +6,7 @@
 # expectations as scenarios.json.
 {
   pkgs,
-  layers,
+  tmachineLib,
   dockerBases,
   podmanBases,
   ...
@@ -55,7 +55,7 @@ let
 
   layerFor =
     driver:
-    layers.mkLayer {
+    tmachineLib.mkLayer {
       name = "feature-cdi-${driver}";
       spec = {
         dirs = fixtureDirs;
@@ -73,17 +73,17 @@ let
             path = "etc/tmpfiles.d/tmachine-cdi.conf";
             content = "c /dev/tmachine-cdi-null 0666 root root - 1:3\n";
           }
-          (layers.gatewayOverrideFile "cdi" ''
+          (tmachineLib.gatewayOverrideFile "cdi" ''
             [openshell.drivers.${driver}]
             allow_driver_config = true
           '')
-          (layers.testEnvFile "cdi" {
+          (tmachineLib.testEnvFile "cdi" {
             OPENSHELL_TEST_CDI_SCENARIOS = "${fixtureRoot}/scenarios.json";
           })
         ];
       };
       units = [
-        (layers.unit {
+        (tmachineLib.unit {
           name = "openshell-cdi-device.service";
           requiredBy = [ "tmachine-ready.target" ];
           text = ''
@@ -101,7 +101,7 @@ let
             ExecStart=/usr/bin/chcon --type=null_device_t /dev/tmachine-cdi-null
           '';
         })
-        (layers.unit {
+        (tmachineLib.unit {
           name = "openshell-cdi-echo.service";
           wantedBy = [ "multi-user.target" ];
           requiredBy = [ "tmachine-ready.target" ];

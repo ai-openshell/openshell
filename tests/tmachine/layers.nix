@@ -517,74 +517,7 @@ let
     + ",accel="
     + (if pkgs.stdenv.hostPlatform.isDarwin then "hvf" else "kvm");
   vmFeature = if pkgs.stdenv.hostPlatform.isDarwin then "apple-virt" else "kvm";
-  installCommands = {
-    # policy-rc.d tells the packages' scripts not to start services.
-    ubuntu = ''
-      printf '#!/bin/sh\nexit 101\n' > /usr/sbin/policy-rc.d
-      chmod 0755 /usr/sbin/policy-rc.d
-      DEBIAN_FRONTEND=noninteractive dpkg -i /var/tmp/tmachine-packages/*.deb
-      rm -f /usr/sbin/policy-rc.d
-    '';
-    fedora = ''
-      rpm -Uvh /var/tmp/tmachine-packages/*.rpm
-    '';
-  };
-  packageLayerScript =
-    distro:
-    pkgs.writeText "tmachine-package-layer.sh" ''
-      #!/bin/sh
-      set -eux
-      out=/mnt/package-layer
-      mkdir -p "$out"
-      mount /dev/vdb "$out"
-      trap 'sync; umount -R -l /run/package-layer/target 2>/dev/null || true; umount "$out" || true; poweroff -f' EXIT
-      mkdir -p /run/package-layer/lower /run/package-layer/target "$out/upper" "$out/work"
-      mount --bind / /run/package-layer/lower
-      mount -o remount,bind,ro /run/package-layer/lower
-      mount -t overlay overlay \
-        -o "lowerdir=/run/package-layer/lower,upperdir=$out/upper,workdir=$out/work" \
-        /run/package-layer/target
-      for d in proc sys dev; do
-        mount --rbind "/$d" "/run/package-layer/target/$d"
-      done
-      chroot /run/package-layer/target /bin/sh -eux <<'INSTALL'
-      ${installCommands.${distro}}
-      INSTALL
-      # Lazily: SELinux keeps the chroot's /sys/fs/selinux busy.
-      umount -R -l /run/package-layer/target
-      # Deletions show up as whiteouts (0:0 character devices) and opaque
-      # directories, which the assembler can't express. They only delete
-      # something if the path exists below (overlayfs also marks some new
-      # directories opaque).
-      python3 - "$out/upper" /run/package-layer/lower <<'CHECK'
-      import os, stat, sys
-      upper, lower = sys.argv[1], sys.argv[2]
-      bad = []
-      for root, dirs, files in os.walk(upper):
-          for name in dirs + files:
-              path = os.path.join(root, name)
-              below = os.path.join(lower, os.path.relpath(path, upper))
-              st = os.lstat(path)
-              if stat.S_ISCHR(st.st_mode) and st.st_rdev == 0:
-                  if os.path.lexists(below):
-                      bad.append("deleted " + below)
-              elif stat.S_ISDIR(st.st_mode) and any(
-                  a.endswith("overlay.opaque") for a in os.listxattr(path, follow_symlinks=False)
-              ):
-                  if os.path.isdir(below) and os.listdir(below):
-                      bad.append("replaced directory " + below)
-      if bad:
-          sys.exit("the install deleted files, which layers can't express:\n" + "\n".join(bad))
-      CHECK
-      # Archive what's in the upper directory, not the directory itself,
-      # whose mode and SELinux label are the scratch disk's, not the root's.
-      (cd "$out/upper" && find . -mindepth 1 -maxdepth 1 -printf '%P\n' | LC_ALL=C sort) > /run/package-layer/top
-      tar --format=pax --xattrs --xattrs-include='*' --xattrs-exclude='trusted.*' \
-        --numeric-owner --sort=name \
-        --anchored --exclude=tmp --exclude=var/tmp --exclude=var/log --exclude=var/cache --exclude=run \
-        -C "$out/upper" -T /run/package-layer/top -cf "$out/layer.tar"
-      echo ok > "$out/DONE"
-    '';
+  runInVm = import ./run-in-vm.nix { inherit pkgs; };
   mkPackageLayer =
     {
       name,
@@ -600,8 +533,12 @@ let
           files = [
             {
               path = "usr/local/libexec/tmachine-package-layer.sh";
-              src = "${packageLayerScript distro}";
+              src = "${./scripts/package-layer.sh}";
               mode = "0755";
+            }
+            {
+              path = "usr/local/libexec/tmachine-check-no-deletions.py";
+              src = "${./scripts/check-no-deletions.py}";
             }
           ]
           ++ map (p: {
@@ -639,53 +576,60 @@ let
         layers = [ "${images.${distro}}/rootfs.tar.zst" ] ++ bootLayers.${distro} ++ [ builder ];
       };
     in
-    pkgs.runCommand "tmachine-layer-packages-${name}.tar.zst"
-      {
-        nativeBuildInputs = [
-          qemu
-          pkgs.e2fsprogs
-          pkgs.zstd
-        ];
-        requiredSystemFeatures = [ vmFeature ];
-      }
-      ''
-        qemu-img create -f qcow2 -F qcow2 -b ${disk}/rootfs.qcow2 work.qcow2
-        mkfs.ext4 -q -F -L PACKAGE_LAYER out.ext4 4G
-        timeout 1200 ${vmQemu} \
-          -machine ${vmMachine} -cpu host -m 2G -smp 2 \
-          -nodefaults -no-user-config -no-reboot -display none -serial stdio -monitor none \
-          -kernel ${images.${distro}}/vmlinuz -initrd ${images.${distro}}/initrd \
-          -append "root=/dev/vda rw console=${vmConsole}" \
-          -drive id=root,file=work.qcow2,format=qcow2,if=none -device virtio-blk-pci,drive=root \
-          -drive id=out,file=out.ext4,format=raw,if=none -device virtio-blk-pci,drive=out \
-          -nic none
-        debugfs -R "dump /DONE DONE" out.ext4 2>/dev/null || true
-        if [ "$(cat DONE 2>/dev/null)" != ok ]; then
-          echo "installing the packages of ${name} failed; see the console output above" >&2
-          exit 1
-        fi
+    runInVm {
+      name = "tmachine-layer-packages-${name}.tar.zst";
+      inherit qemu;
+      qemuBinary = "timeout 1200 ${vmQemu}";
+      qemuArgs = [
+        "-machine"
+        vmMachine
+        "-cpu"
+        "host"
+        "-m"
+        "2G"
+        "-smp"
+        "2"
+        "-nodefaults"
+        "-no-user-config"
+        "-no-reboot"
+        "-display"
+        "none"
+        "-serial"
+        "stdio"
+        "-monitor"
+        "none"
+        "-kernel"
+        "${images.${distro}}/vmlinuz"
+        "-initrd"
+        "${images.${distro}}/initrd"
+        "-append"
+        "root=/dev/vda rw console=${vmConsole}"
+        "-drive"
+        "id=root,file=work.qcow2,format=qcow2,if=none"
+        "-device"
+        "virtio-blk-pci,drive=root"
+        "-drive"
+        "id=out,file=out.ext4,format=raw,if=none"
+        "-device"
+        "virtio-blk-pci,drive=out"
+        "-nic"
+        "none"
+      ];
+      disk = "${disk}/rootfs.qcow2";
+      outLabel = "PACKAGE_LAYER";
+      failure = "installing the packages of ${name} failed; see the console output above";
+      requiredSystemFeatures = [ vmFeature ];
+      collect = ''
         debugfs -R "dump /layer.tar layer.tar" out.ext4
         zstd -q -T0 -3 layer.tar -o "$out"
       '';
-
-  # Ubuntu with Docker's pinned packages.
-  packagesUbuntuDocker = mkPackageLayer {
-    name = "ubuntu-docker";
-    distro = "ubuntu";
-    packages = guestInputs.dockerDebs;
-  };
-  # Fedora with git (the tests run it) and the SPIFFE feature's libraries.
-  packagesFedora = mkPackageLayer {
-    name = "fedora";
-    distro = "fedora";
-    packages = guestInputs.fedoraGitRpms ++ guestInputs.fedoraSpiffeRpms;
-  };
+    };
 
   # ---------------------------------------------------------------------------
   # Base runtime layers
   # ---------------------------------------------------------------------------
   # Docker's configuration for tests. Its packages come from
-  # packagesUbuntuDocker, whose scripts create the docker group and enable
+  # packages.nix (ubuntuDocker), whose scripts create the docker group and enable
   # containerd, docker.socket and docker.service.
   baseDocker = mkLayer {
     name = "base-docker";
@@ -920,6 +864,7 @@ in
 {
   inherit
     mkLayer
+    mkPackageLayer
     mkInputsDisk
     homeDirs
     podmanFixture
@@ -932,8 +877,6 @@ in
     bootUbuntu
     bootFedora
     bootLayers
-    packagesUbuntuDocker
-    packagesFedora
     baseDocker
     baseK3s
     basePodmanRootful

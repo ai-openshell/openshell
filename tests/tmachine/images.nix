@@ -158,50 +158,38 @@ let
     "virtio-net-pci,netdev=net0"
   ];
 
+  runInVm = import ./run-in-vm.nix { inherit pkgs; };
+
   mkExtractedDistro =
     { name, baseImage }:
-    pkgs.runCommand name
-      {
-        nativeBuildInputs = [
-          qemu
-          pkgs.e2fsprogs
-          pkgs.zstd
-        ];
-        requiredSystemFeatures = [ virtualizationFeature ];
-      }
-      ''
+    runInVm {
+      inherit
+        name
+        qemu
+        qemuBinary
+        qemuArgs
+        ;
+      disk = baseImage;
+      outLabel = "EXTRACT_OUT";
+      failure = "distro extraction did not produce /DONE marker";
+      requiredSystemFeatures = [ virtualizationFeature ];
+      setup = ''
         mkdir -p seed "$out"
         cp ${extractUserData} seed/user-data
         cp ${extractMetaData} seed/meta-data
-
-        qemu-img create \
-          -f qcow2 \
-          -F qcow2 \
-          -b "${baseImage}" \
-          work.qcow2 \
-          16G
-
-        mkfs.ext4 -q -F -L EXTRACT_OUT out.ext4 4G
-
-        ${pkgs.lib.optionalString isAarch64 ''
-          cp ${firmwarePkgs.OVMF.variables} firmware-vars.fd
-          chmod 0600 firmware-vars.fd
-        ''}
-
-        ${qemuBinary} ${pkgs.lib.escapeShellArgs qemuArgs}
-
-        debugfs -R "dump /DONE DONE" out.ext4
-        if [ ! -f DONE ] || [ "$(cat DONE)" != "ok" ]; then
-          echo "ERROR: distro extraction did not produce /DONE marker" >&2
-          exit 1
-        fi
-
+      '';
+      beforeBoot = pkgs.lib.optionalString isAarch64 ''
+        cp ${firmwarePkgs.OVMF.variables} firmware-vars.fd
+        chmod 0600 firmware-vars.fd
+      '';
+      collect = ''
         debugfs -R "dump /vmlinuz $out/vmlinuz" out.ext4
         debugfs -R "dump /initrd $out/initrd" out.ext4
 
         debugfs -R "dump /rootfs.tar rootfs.tar" out.ext4
         zstd -T0 -3 -f rootfs.tar -o "$out/rootfs.tar.zst"
       '';
+    };
 
   ubuntuCloudImage = pkgs.fetchurl {
     name = "ubuntu-24.04-server-cloudimg-${ubuntuArchitecture}.img";

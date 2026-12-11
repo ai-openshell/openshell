@@ -14,6 +14,6 @@ mod vm;
 pub use cleanup::until_signal;
 pub use install::install;
 pub use session::Session;
-pub use setup::{EnvironmentDisk, setup};
+pub use setup::EnvironmentDisk;
 pub use test::test;
 pub use vm::ssh_port;

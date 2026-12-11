@@ -7,13 +7,15 @@ use crate::config::{Environment, Installer, Testsuite};
 
 use super::layer::run_playbooks;
 use super::session::Session;
+use super::setup::EnvironmentDisk;
 
 pub async fn test(
+    env_disk: &EnvironmentDisk,
     environment: &Environment,
     installer: &Installer,
     testsuite: &Testsuite,
 ) -> Result<()> {
-    let session = Session::up(environment, installer).await?;
+    let session = Session::up(env_disk, environment, installer).await?;
     run_playbooks(&testsuite.playbooks, &testsuite.inputs).await?;
 
     if testsuite.interactive {

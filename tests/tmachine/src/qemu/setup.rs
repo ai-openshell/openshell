@@ -2,27 +2,61 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 
 use anyhow::{Context, Result, ensure};
-use tokio::process::Command;
+use blake3::Hasher;
 
-use crate::config::Environment;
+use super::layer::hash_file;
 
-/// An environment's boot files, built by the flake's
-/// `tmachine-envs.<environment>` attribute: the qcow2 setup disk assembled
-/// from its layers, the distro kernel and initrd, and its
-/// read-only inputs disk if it has one.
+/// An environment's boot files, prepared by the caller (the Nix wrappers
+/// build `tmachine-envs.<environment>`): the qcow2 setup disk, the distro
+/// kernel and initrd, and the read-only inputs disk if the environment has
+/// one.
 #[derive(Clone, Debug)]
 pub struct EnvironmentDisk {
     dir: PathBuf,
 }
 
 impl EnvironmentDisk {
-    /// The Nix store path of the environment's boot files. It changes
-    /// whenever the disk's contents would.
+    /// Use the environment directory `dir`, which must hold `rootfs.qcow2`,
+    /// `vmlinuz` and `initrd`, and may hold `inputs.ext4`.
+    pub fn open(dir: impl AsRef<Path>) -> Result<Self> {
+        let dir = dir.as_ref();
+        let dir = dir
+            .canonicalize()
+            .with_context(|| format!("environment directory {}", dir.display()))?;
+        for file in ["rootfs.qcow2", "vmlinuz", "initrd"] {
+            ensure!(
+                dir.join(file).is_file(),
+                "environment directory {} has no {file}",
+                dir.display()
+            );
+        }
+        Ok(Self { dir })
+    }
+
     pub fn path(&self) -> &Path {
         &self.dir
+    }
+
+    /// Identifies the environment's files, for the install cache: the Nix
+    /// store path, which changes whenever they do, or else a hash of the
+    /// files.
+    pub(super) fn identity(&self) -> Result<Vec<u8>> {
+        if self.dir.starts_with("/nix/store") {
+            return Ok(self.dir.as_os_str().as_encoded_bytes().to_vec());
+        }
+        let mut hasher = Hasher::new();
+        let files = [
+            Some(self.rootfs()),
+            Some(self.kernel()),
+            Some(self.initrd()),
+            self.inputs(),
+        ];
+        for file in files.into_iter().flatten() {
+            hash_file(&mut hasher, &file).with_context(|| format!("hash {}", file.display()))?;
+        }
+        Ok(hasher.finalize().as_bytes().to_vec())
     }
 
     pub fn rootfs(&self) -> PathBuf {
@@ -43,37 +77,30 @@ impl EnvironmentDisk {
     }
 }
 
-/// Build (or reuse) the environment's boot files with Nix. Nix fetches only
-/// this environment's base image, layers and inputs disk, and assembles the
-/// setup disk locally.
-pub async fn setup(environment: &Environment) -> Result<EnvironmentDisk> {
-    let root = Command::new("git")
-        .args(["rev-parse", "--show-toplevel"])
-        .stderr(Stdio::inherit())
-        .output()
-        .await
-        .context("find the repository root with git")?;
-    ensure!(
-        root.status.success(),
-        "tmachine must run inside the OpenShell repository"
-    );
-    let root = String::from_utf8(root.stdout).context("repository root is not UTF-8")?;
-    let installable = format!("{}#tmachine-envs.{}", root.trim(), environment.name);
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-    let output = Command::new("nix")
-        .args(["build", "--no-link", "--print-out-paths", &installable])
-        .stdin(Stdio::null())
-        .stderr(Stdio::inherit())
-        .output()
-        .await
-        .context("run nix build")?;
-    ensure!(
-        output.status.success(),
-        "nix build {installable} failed ({})",
-        output.status
-    );
-    let dir = String::from_utf8(output.stdout).context("nix build output is not UTF-8")?;
-    Ok(EnvironmentDisk {
-        dir: PathBuf::from(dir.trim()),
-    })
+    #[test]
+    fn open_requires_the_boot_files() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(EnvironmentDisk::open(dir.path()).is_err());
+        for file in ["rootfs.qcow2", "vmlinuz", "initrd"] {
+            std::fs::write(dir.path().join(file), file).unwrap();
+        }
+        let disk = EnvironmentDisk::open(dir.path()).unwrap();
+        assert!(disk.inputs().is_none());
+    }
+
+    #[test]
+    fn identity_outside_the_store_changes_with_the_files() {
+        let dir = tempfile::tempdir().unwrap();
+        for file in ["rootfs.qcow2", "vmlinuz", "initrd"] {
+            std::fs::write(dir.path().join(file), file).unwrap();
+        }
+        let disk = EnvironmentDisk::open(dir.path()).unwrap();
+        let before = disk.identity().unwrap();
+        std::fs::write(dir.path().join("rootfs.qcow2"), "changed").unwrap();
+        assert_ne!(before, disk.identity().unwrap());
+    }
 }

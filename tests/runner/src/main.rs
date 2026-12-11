@@ -70,6 +70,10 @@ struct RunArgs {
     /// The tmachine environment to boot, e.g. `ubuntu-k3s`.
     #[arg(long)]
     environment: String,
+    /// The environment's boot files (`tmachine-envs.<environment>`). The
+    /// `nix run .#openshell-test-runner` wrapper builds and passes them.
+    #[arg(long, value_name = "DIR")]
+    environment_dir: PathBuf,
     /// The tmachine installer that installs OpenShell, e.g. `k3s`.
     #[arg(long)]
     installer: String,
@@ -207,10 +211,19 @@ fn print_matrix(args: &MatrixArgs) -> Result<ExitCode> {
 /// Check every suite's flags, so a bad value fails before any job starts.
 fn check_suites(matrix: &matrix::Matrix) -> Result<()> {
     for (name, suite) in matrix.suites() {
-        let argv = ["runner", "run", "--environment", "-", "--installer", "-"]
-            .map(String::from)
-            .into_iter()
-            .chain(suite.flags());
+        let argv = [
+            "runner",
+            "run",
+            "--environment",
+            "-",
+            "--environment-dir",
+            "-",
+            "--installer",
+            "-",
+        ]
+        .map(String::from)
+        .into_iter()
+        .chain(suite.flags());
         parse_run(argv).with_context(|| format!("suite {name}"))?;
     }
     Ok(())
@@ -292,6 +305,7 @@ async fn run(args: RunArgs) -> Result<ExitCode> {
         &tmachine,
         &Run {
             environment: &args.environment,
+            environment_dir: &args.environment_dir,
             installer: &args.installer,
             gateway: &args.gateway,
             bundle: &bundle,
@@ -381,6 +395,8 @@ mod tests {
             "run",
             "--environment",
             "ubuntu-k3s",
+            "--environment-dir",
+            "/nix/store/env",
             "--installer",
             "k3s",
             "--family",
@@ -404,6 +420,8 @@ mod tests {
             "run",
             "--environment",
             "ubuntu-k3s",
+            "--environment-dir",
+            "/nix/store/env",
             "--installer",
             "k3s-ha",
             "--family",

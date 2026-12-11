@@ -2,9 +2,9 @@
 # SPDX-License-Identifier: Apache-2.0
 
 # An IPv6-only k3s cluster, for the conformance and policy-dns-ipv6 suites.
-{ layers, ... }:
+{ tmachineLib, ... }:
 let
-  layer = layers.mkLayer {
+  layer = tmachineLib.mkLayer {
     name = "feature-ipv6";
     spec = {
       files = [
@@ -38,7 +38,7 @@ let
       ];
     };
     units = [
-      (layers.unit {
+      (tmachineLib.unit {
         name = "tmachine-k3s-ipv6-config.service";
         requiredBy = [ "k3s.service" ];
         text = ''

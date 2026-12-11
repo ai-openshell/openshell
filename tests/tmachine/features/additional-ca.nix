@@ -6,11 +6,11 @@
   pkgs,
   dockerBases,
   podmanBases,
-  layers,
+  tmachineLib,
   ...
 }:
 let
-  layer = layers.mkLayer {
+  layer = tmachineLib.mkLayer {
     name = "feature-additional-ca";
     nativeBuildInputs = [ pkgs.openssl ];
     extraBuild = ''
@@ -33,11 +33,11 @@ let
           uid = 1000;
           gid = 1000;
         }
-        (layers.gatewayOverrideFile "additional-ca" ''
+        (tmachineLib.gatewayOverrideFile "additional-ca" ''
           [openshell.supervisor.network]
           additional_ca_bundle = "/etc/openshell-test/additional-ca/ca.pem"
         '')
-        (layers.testEnvFile "additional-ca" {
+        (tmachineLib.testEnvFile "additional-ca" {
           OPENSHELL_TEST_ADDITIONAL_CA_CERT = "/etc/openshell-test/additional-ca/ca.pem";
           OPENSHELL_TEST_ADDITIONAL_CA_KEY = "/etc/openshell-test/additional-ca/ca-key.pem";
         })

@@ -12,4 +12,4 @@ pub mod ansible;
 pub mod config;
 mod qemu;
 
-pub use qemu::{EnvironmentDisk, Session, install, setup, ssh_port, test, until_signal};
+pub use qemu::{EnvironmentDisk, Session, install, ssh_port, test, until_signal};

@@ -7,13 +7,13 @@
   pkgs,
   dockerBases,
   podmanBases,
-  layers,
+  tmachineLib,
   ...
 }:
 let
   layerFor =
     driver:
-    layers.mkLayer {
+    tmachineLib.mkLayer {
       name = "feature-corporate-proxy-${driver}";
       nativeBuildInputs = [ pkgs.openssl ];
       extraBuild = ''
@@ -75,14 +75,14 @@ let
             path = "var/log/openshell-test/corporate-proxy.jsonl";
             content = "";
           }
-          (layers.gatewayOverrideFile "corporate-proxy" ''
+          (tmachineLib.gatewayOverrideFile "corporate-proxy" ''
             [openshell.drivers.${driver}]
             https_proxy = "https://host.openshell.internal:3128"
             proxy_auth_file = "/etc/openshell-test/corporate-proxy/auth"
             proxy_ca_bundle = "/etc/openshell-test/corporate-proxy/ca.pem"
             no_proxy = "host.openshell.internal:39443"
           '')
-          (layers.testEnvFile "corporate-proxy" {
+          (tmachineLib.testEnvFile "corporate-proxy" {
             OPENSHELL_TEST_CORPORATE_PROXY_URL = "https://host.openshell.internal:3128";
             OPENSHELL_TEST_CORPORATE_PROXY_CA_CERT = "/etc/openshell-test/corporate-proxy/ca.pem";
             OPENSHELL_TEST_CORPORATE_PROXY_BYPASS_PORT = "39443";
@@ -91,7 +91,7 @@ let
         ];
       };
       units = [
-        (layers.unit {
+        (tmachineLib.unit {
           name = "openshell-corporate-proxy.service";
           wantedBy = [ "multi-user.target" ];
           requiredBy = [ "tmachine-ready.target" ];

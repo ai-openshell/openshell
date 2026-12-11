@@ -15,9 +15,9 @@ A test VM is a stack of three qcow2 disks, each an overlay on the one below and 
 ### 1. The pieces: Nix-built and shared through Cachix
 
 - **Distro bases (`images.nix`).** A Nix build boots the official Ubuntu 24.04 and Fedora 44 cloud images once in QEMU and saves the kernel, an initrd (regenerated with `dracut` on Fedora) and the root filesystem as `rootfs.tar.zst`, unchanged, keeping SELinux labels, file capabilities and an accurate package database. It reruns only when a pinned cloud image changes.
-- **Pinned inputs (`guest-inputs.nix`).** Docker `.deb`s, Fedora RPMs, k3s, Helm, `cargo-nextest` and container images, each pinned by hash.
+- **Pinned inputs.** Everything is pinned by hash. `guest-inputs.nix` holds what core's boot and k3s layers use (`cargo-nextest`, k3s and its images, Helm, the Agent Sandbox, OpenBao and SPIRE fixtures); the Docker debs and Fedora RPMs are in `packages.nix`, and each feature's images are in its own file.
 - **File layers (`layers.nix`, `features/*.nix`).** Small `.tar.zst` archives of files written by `scripts/build-layer.py`: boot layers (`bootCommon`, `bootUbuntu`), one per container runtime's configuration (Docker, k3s, rootful or rootless Podman), and one per feature (CDI, Keycloak, OTLP, SPIFFE, corporate proxy, ...). Every file layer adds a `tmpfiles.d` rule so Fedora relabels its files for SELinux at boot, and each runtime layer writes `/etc/ansible/facts.d/tmachine.fact` naming the container runtime and its socket for the installers.
-- **Package-manager layers (`layers.mkPackageLayer`).** Pinned packages installed by the distro's own package manager, so their scripts run and the package database lists them: `packagesUbuntuDocker` (Docker's debs) and `packagesFedora` (`git-core`, which the tests run, and the SPIFFE feature's Python libraries). A Nix build boots the base and boot layers in QEMU; a oneshot unit chroots into an overlay of the root, runs `dpkg -i` or `rpm -U` offline (with `policy-rc.d` on Ubuntu, so services don't start), and saves the overlay's upper directory, the files the install wrote, as the layer. Package databases don't stack, so an environment has at most one, directly after its boot layers. The build fails if the install deletes a file from below, which layers can't express. It reruns only when the base or the packages change.
+- **Package-manager layers (`layers.mkPackageLayer`, `packages.nix`).** Pinned packages installed by the distro's own package manager, so their scripts run and the package database lists them: `ubuntuDocker` (Docker's debs) and `fedora` (`git-core`, which the tests run, and the SPIFFE feature's Python libraries). A Nix build (`run-in-vm.nix`, shared with base extraction) boots the base and boot layers in QEMU; a oneshot unit (`scripts/package-layer.sh`) chroots into an overlay of the root, runs `dpkg -i` or `rpm -U` offline (with `policy-rc.d` on Ubuntu, so services don't start), and saves the overlay's upper directory, the files the install wrote, as the layer. Package databases don't stack, so an environment has at most one, directly after its boot layers. The build fails if the install deletes a file from below, which layers can't express. It reruns only when the base or the packages change.
 - **Inputs disks.** Large container images (k3s airgap images, Keycloak, OTLP) ship on small read-only ext4 disks rather than in the root filesystem. QEMU attaches one as `/dev/vdb`, and `tmachine-inputs.service` mounts it at `/mnt/tmachine-inputs` (bind-mounting `k3s-airgap-images/` where k3s imports images at startup).
 
 ### 2. One environment, one Nix derivation
@@ -34,7 +34,7 @@ The derivation doesn't depend on tmachine itself, so editing tmachine doesn't re
 
 `nix run .#tmachine -- test <environment> <installer> <testsuite>`:
 
-1. **Setup.** tmachine runs `nix build <repository root>#tmachine-envs.<environment>` (a no-op once built). It builds the current checkout's flake, not the one the tmachine binary came from, just as it finds the Ansible config in the checkout.
+1. **Setup.** The `nix run .#tmachine` wrapper runs `nix build <repository root>#tmachine-envs.<environment>` (a no-op once built) and passes the result to the tmachine binary as `--environment-dir`; the binary makes no git or Nix calls. `openshell-test-runner run` gets the directory the same way from its wrapper.
 2. **Install** (skipped with the `none` installer). Create a qcow2 overlay of the setup disk; boot QEMU straight into the extracted kernel (HVF on macOS, KVM on Linux; no firmware or cloud-init); wait for SSH and `tmachine-ready.target`; run the installer's Ansible, which installs the OpenShell binaries (the gateway role reads the runtime fact) or deploys the Helm chart on k3s; power off. The result is cached, keyed by the environment's store path plus the playbooks and their inputs.
 3. **Session.** Boot a throwaway overlay of the install disk, wait for `tmachine-ready.target`, then run the testsuite or open a shell.
 
@@ -71,30 +71,33 @@ A `Build tmachine` job compiles `tmachine` and `openshell-test-runner-prebuilt` 
 | Path | Purpose |
 |---|---|
 | `images.nix` | One-time upstream Ubuntu 24.04 / Fedora 44 Cloud extraction into `{vmlinuz, initrd, rootfs.tar.zst}` |
-| `guest-inputs.nix` | Pinned guest artifacts (Docker `.deb`s, Fedora `.rpm`s, `k3s`, `helm`, `cargo-nextest`, container tarballs) |
+| `guest-inputs.nix` | Pinned guest artifacts for core's boot and k3s layers (`cargo-nextest`, `k3s`, `helm`, fixture charts and container images) |
+| `packages.nix` | The Docker and Fedora package-manager layers and their pinned packages |
+| `run-in-vm.nix` | Runs a VM inside a Nix build and collects its output (base extraction, package-manager layers) |
 | `layers.nix` | Layer helpers (`mkLayer`, `mkPackageLayer`, `mkInputsDisk`, `unit`, `gatewayOverrideFile`, `testEnvFile`, `homeDirs`, `podmanFixture`, `containerFile`), `boot*`/`packages*`/`base*` layers, and `inputsDisks.k3s` |
 | `config.nix` | Composes base environments, each environment's `tmachine-envs` disk derivation, features, installers, testsuites, and the `tmachine` / `openshell-test-runner` wrappers |
-| `features/*.nix` | Self-contained feature modules (each defines `bases`, `layers = base: [...]`, and optional `inputsDisk` or Layer 2 `install`) |
+| `features/*.nix` | Self-contained feature modules (each defines `bases`, `layers = base: [...]`, and optional `inputsDisk` or Layer 2 `install`), built only with `tmachineLib` and carrying their own pinned images |
 | `assemble.nix` | Assembles an environment's layers into its qcow2 setup disk (`mkDisk`), and the `tmachine-assemble` check |
-| `scripts/` | `build-layer.py` (PAX tar layer builder), `list-dirs.py` (directories below a layer), `collect-xattrs.py` (xattrs for `debugfs`), `assemble-test-layers.py` (the check's layers) |
+| `scripts/` | `build-layer.py` (PAX tar layer builder), `list-dirs.py` (directories below a layer), `collect-xattrs.py` (xattrs for `debugfs`), `assemble-test-layers.py` (the check's layers), `package-layer.sh` and `check-no-deletions.py` (package-manager layers) |
 | `fixtures/` | Static guest helper scripts and specs (`corporate-proxy.py`, `spiffe-workload-api.py`, `cdi-scenarios.nix`, `operator-client-cert.sh`) |
 | `src/` | Rust `tmachine` crate: QEMU lifecycle, `Session` API, and Layer 2/3 Ansible runner |
 | `ansible/` | Layer 2 OpenShell installers (`openshell*.yaml`, `gateway.yaml`, `k3s-*.yaml`, `content-guard.yaml`) and the Layer 3 `shell.yaml` testsuite |
 
 ## Adding a feature environment
 
-1. Add `tests/tmachine/features/<feature>.nix` returning `{ bases, layers = base: [ ... ]; }` (plus optional `inputsDisk` or Layer 2 `install` for hooks built from the commit under test):
-   - Build the `.tar.zst` layer with `layers.mkLayer` and systemd units with `layers.unit`.
-   - Publish `OPENSHELL_TEST_<SERVICE>_*` variables via `layers.testEnvFile "<name>" { ... }` (writes `/etc/openshell-test/env.d/<name>.env`).
-   - Place fixed gateway overrides via `layers.gatewayOverrideFile "<name>" ...` (writes `/etc/openshell-test/gateway-overrides.d/<name>.toml`).
-   - Wire runtime daemons or readiness checks into `tmachine-ready.target` (`requiredBy = [ "tmachine-ready.target" ]`). Make the unit active only once the fixture is usable: `Type=notify` for the repo's own daemons, `layers.podmanFixture` (Podman Quadlet) for containers on Podman bases, or an `ExecStart=`/`ExecStartPost=` with `curl --retry` for HTTP endpoints.
-   - If the feature needs a large static container image, build a read-only ext4 disk with `layers.mkInputsDisk` and return it as `inputsDisk`.
+1. Add `tests/tmachine/features/<feature>.nix`, a function of `{ pkgs, tmachineLib, dockerBases, podmanBases, ... }` returning `{ bases, layers = base: [ ... ]; }` (plus optional `inputsDisk` or Layer 2 `install` for hooks built from the commit under test):
+   - Build the `.tar.zst` layer with `tmachineLib.mkLayer` and systemd units with `tmachineLib.unit`.
+   - Publish `OPENSHELL_TEST_<SERVICE>_*` variables via `tmachineLib.testEnvFile "<name>" { ... }` (writes `/etc/openshell-test/env.d/<name>.env`).
+   - Place fixed gateway overrides via `tmachineLib.gatewayOverrideFile "<name>" ...` (writes `/etc/openshell-test/gateway-overrides.d/<name>.toml`).
+   - Wire runtime daemons or readiness checks into `tmachine-ready.target` (`requiredBy = [ "tmachine-ready.target" ]`). Make the unit active only once the fixture is usable: `Type=notify` for the repo's own daemons, `tmachineLib.podmanFixture` (Podman Quadlet) for containers on Podman bases, or an `ExecStart=`/`ExecStartPost=` with `curl --retry` for HTTP endpoints.
+   - If the feature needs a large static container image, pin it in the feature file with `tmachineLib.image { name; tag; digest; hash.{aarch64,x86_64}; }`, put it on a read-only ext4 disk with `tmachineLib.mkInputsDisk`, and return that as `inputsDisk`.
+   - Use only `tmachineLib` (`mkLayer`, `unit`, `homeDirs`, `testEnvFile`, `gatewayOverrideFile`, `podmanFixture`, `containerFile`, `mkInputsDisk`, `mkPackageLayer`, `image`), so the file can later move to another repository as is.
    - Run `git add` on new files so Nix flakes can see them.
 2. Reference `<base>-<feature>` in `tests/suites/ci-matrix.yaml`.
 
 ## When a layer isn't enough
 
-Distro packages belong in the distro's package-manager layer (`layers.packagesUbuntuDocker`, `layers.packagesFedora`): add the pinned package and the dependencies the base lacks to `guest-inputs.nix`. If a feature needs something else to run, use one of:
+Distro packages belong in the distro's package-manager layer (`packages.nix`): add the pinned package and the dependencies the base lacks there. If a feature needs something else to run, use one of:
 
 1. **Boot-time unit in a layer.** Ship the package or script as a file and run it from a oneshot unit with `requiredBy = [ "tmachine-ready.target" ]`. It runs on every boot (session disks are discarded), so keep it fast and idempotent.
 2. **Environment `install` hook.** Return `install = { playbooks = [ ... ]; inputs = { ... }; }` from the feature, as `features/middleware-http-hooks.nix` does. The playbooks run in a booted VM during the install step and can use `apt`, `dnf` or anything else. The result is cached in the install disk, which is rebuilt whenever the artifacts under test change. There is no cached equivalent for setup layers: work that must run in a VM is redone for each new build under test.

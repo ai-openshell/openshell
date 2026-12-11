@@ -5,19 +5,19 @@
 # (`config_delivery_mode = "push"`), for the conformance family.
 {
   dockerBases,
-  layers,
+  tmachineLib,
   ...
 }:
 let
-  layer = layers.mkLayer {
+  layer = tmachineLib.mkLayer {
     name = "feature-config-push";
     spec = {
       files = [
-        (layers.gatewayOverrideFile "config-push" ''
+        (tmachineLib.gatewayOverrideFile "config-push" ''
           [openshell.gateway]
           config_delivery_mode = "push"
         '')
-        (layers.testEnvFile "config-push" {
+        (tmachineLib.testEnvFile "config-push" {
           OPENSHELL_TEST_CONFIG_DELIVERY_MODE = "push";
         })
       ];

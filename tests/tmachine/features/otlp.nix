@@ -4,16 +4,24 @@
 # An OTLP collector for the gateway and the agent trace relay, for the
 # otlp-relay suite. Its endpoint names Podman's host alias.
 {
-  guestInputs,
   podmanBases,
-  layers,
+  tmachineLib,
   ...
 }:
 let
-  inputsDisk = layers.mkInputsDisk {
+  otlpImage = tmachineLib.image {
+    name = "ghcr.io/open-telemetry/opentelemetry-collector-releases/opentelemetry-collector";
+    tag = "0.166.0";
+    digest = "sha256:5dfb40297a8da893e4e9b6b98d3ddbdd9082f73611170d6381e355e08b235334";
+    hash = {
+      aarch64 = "sha256-AoS5RRFoUdwI2f4y5c1M6qcFBzrbx2c7edeaIobbm1k=";
+      x86_64 = "sha256-glZA3nfwajR7MmoAqkKTPV+K50BNIdYNHPir7j2kKBg=";
+    };
+  };
+  inputsDisk = tmachineLib.mkInputsDisk {
     name = "otlp";
     stageScript = ''
-      cp "${guestInputs.otlpImage}" staging/otlp.tar
+      cp "${otlpImage}" staging/otlp.tar
       chmod 0644 staging/otlp.tar
     '';
   };
@@ -21,7 +29,7 @@ let
   layerFor =
     base:
     let
-      fixture = layers.podmanFixture {
+      fixture = tmachineLib.podmanFixture {
         inherit base;
         name = "openshell-otlp-collector";
         image = "ghcr.io/open-telemetry/opentelemetry-collector-releases/opentelemetry-collector:0.166.0";
@@ -36,7 +44,7 @@ let
         ready = "curl -fsS -o /dev/null --retry 60 --retry-delay 1 --retry-all-errors http://127.0.0.1:13133/";
       };
     in
-    layers.mkLayer {
+    tmachineLib.mkLayer {
       name = "feature-otlp-podman-${if base.rootless then "rootless" else "rootful"}";
       distro = "fedora";
       spec = {
@@ -48,7 +56,7 @@ let
               uid = 1000;
               gid = 1000;
             }
-            // layers.containerFile
+            // tmachineLib.containerFile
           )
         ];
         files = fixture.files ++ [
@@ -79,16 +87,16 @@ let
               uid = 1000;
               gid = 1000;
             }
-            // layers.containerFile
+            // tmachineLib.containerFile
           )
-          (layers.gatewayOverrideFile "otlp" ''
+          (tmachineLib.gatewayOverrideFile "otlp" ''
             [openshell.gateway.otlp]
             endpoint = "http://host.containers.internal:4317"
 
             [openshell.gateway.otlp.agent]
             enabled = true
           '')
-          (layers.testEnvFile "otlp" {
+          (tmachineLib.testEnvFile "otlp" {
             OPENSHELL_TEST_OTLP_LOG = "/var/lib/openshell-test/otlp/traces.jsonl";
             OPENSHELL_TEST_OTLP_ENDPOINT = "http://host.containers.internal:4317";
           })

@@ -18,8 +18,8 @@ use std::process::{ExitCode, ExitStatus, Output};
 use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
-use tmachine::Session;
 use tmachine::config::Config;
+use tmachine::{EnvironmentDisk, Session};
 
 use crate::bundle::{Bundle, Kind, PROFILE, PROGRAM_BINARY, READY_BINARY};
 use crate::disruption::Disruption;
@@ -119,6 +119,8 @@ impl fmt::Display for Status {
 pub struct Run<'a> {
     /// The tmachine environment, e.g. `ubuntu-k3s`.
     pub environment: &'a str,
+    /// Its boot files (`tmachine-envs.<environment>`).
+    pub environment_dir: &'a Path,
     /// The tmachine installer, e.g. `k3s`.
     pub installer: &'a str,
     /// The gateway name the installer registers with the CLI.
@@ -149,7 +151,8 @@ pub async fn run(config: &Config, run: &Run<'_>) -> Status {
         return Status::Error(format!("{error:#}"));
     }
     eprintln!("==> {label}: provisioning");
-    let session = match provision(config, run.environment, run.installer).await {
+    let session = match provision(config, run.environment, run.environment_dir, run.installer).await
+    {
         Ok(session) => session,
         Err(error) => return Status::Error(format!("provision environment: {error:#}")),
     };
@@ -183,9 +186,15 @@ pub async fn run(config: &Config, run: &Run<'_>) -> Status {
     status
 }
 
-/// Boot a tmachine environment by name, with OpenShell installed by the named
-/// installer.
-async fn provision(config: &Config, environment: &str, installer: &str) -> Result<Session> {
+/// Boot a tmachine environment by name from its boot files, with OpenShell
+/// installed by the named installer.
+async fn provision(
+    config: &Config,
+    environment: &str,
+    environment_dir: &Path,
+    installer: &str,
+) -> Result<Session> {
+    let env_disk = EnvironmentDisk::open(environment_dir)?;
     let names = |names: &mut dyn Iterator<Item = &String>| {
         names.map(String::as_str).collect::<Vec<_>>().join(", ")
     };
@@ -209,7 +218,7 @@ async fn provision(config: &Config, environment: &str, installer: &str) -> Resul
                 names(&mut config.installers.iter().map(|i| &i.name))
             )
         })?;
-    Session::up(environment, installer).await
+    Session::up(&env_disk, environment, installer).await
 }
 
 /// Create the results directory, and remove an earlier run's results so they

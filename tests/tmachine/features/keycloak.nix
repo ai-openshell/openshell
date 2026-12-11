@@ -3,17 +3,25 @@
 
 # Keycloak, for the keycloak-provider-refresh suite.
 {
-  guestInputs,
   dockerBases,
   podmanBases,
-  layers,
+  tmachineLib,
   ...
 }:
 let
-  inputsDisk = layers.mkInputsDisk {
+  keycloakImage = tmachineLib.image {
+    name = "quay.io/keycloak/keycloak";
+    tag = "24.0";
+    digest = "sha256:f8ade94c1d0ad2f2fa7734a455fee5392764f402c43ca35e9af6bf63a2541dc9";
+    hash = {
+      aarch64 = "sha256-Fmkj/HYrubOTvavja3zoUWx1qkNO/XPJhK6Rcy74b5Q=";
+      x86_64 = "sha256-dUWtdXUREfz3Jf88TplNH8hvoxJ4eJbxjhcJ9yJhg/A=";
+    };
+  };
+  inputsDisk = tmachineLib.mkInputsDisk {
     name = "keycloak";
     stageScript = ''
-      cp "${guestInputs.keycloakImage}" staging/keycloak.tar
+      cp "${keycloakImage}" staging/keycloak.tar
       chmod 0644 staging/keycloak.tar
     '';
   };
@@ -27,8 +35,8 @@ let
     path = "etc/openshell-test/keycloak/realm.json";
     src = "${../../../scripts/keycloak-realm.json}";
   }
-  // layers.containerFile;
-  testEnv = layers.testEnvFile "keycloak" {
+  // tmachineLib.containerFile;
+  testEnv = tmachineLib.testEnvFile "keycloak" {
     OPENSHELL_TEST_KEYCLOAK_ISSUER = "http://127.0.0.1:8180/realms/openshell";
     OPENSHELL_TEST_KEYCLOAK_CLIENT_ID = "openshell-cli";
     OPENSHELL_TEST_KEYCLOAK_USERNAME = "admin@test";
@@ -38,7 +46,7 @@ let
   podmanLayer =
     base:
     let
-      fixture = layers.podmanFixture {
+      fixture = tmachineLib.podmanFixture {
         inherit base image ready;
         name = "openshell-keycloak";
         archive = "keycloak.tar";
@@ -50,7 +58,7 @@ let
         '';
       };
     in
-    layers.mkLayer {
+    tmachineLib.mkLayer {
       name = "feature-keycloak-podman-${if base.rootless then "rootless" else "rootful"}";
       distro = "fedora";
       spec = {
@@ -64,14 +72,14 @@ let
     };
 
   # Docker has no Quadlet: load the image and start the container once.
-  dockerLayer = layers.mkLayer {
+  dockerLayer = tmachineLib.mkLayer {
     name = "feature-keycloak-docker";
     spec.files = [
       realmFile
       testEnv
     ];
     units = [
-      (layers.unit {
+      (tmachineLib.unit {
         name = "tmachine-keycloak.service";
         requiredBy = [ "tmachine-ready.target" ];
         text = ''

@@ -6,17 +6,17 @@
 {
   dockerBases,
   podmanBases,
-  layers,
+  tmachineLib,
   ...
 }:
 let
   layerFor =
     driver:
-    layers.mkLayer {
+    tmachineLib.mkLayer {
       name = "feature-driver-config-${driver}";
       spec = {
         files = [
-          (layers.gatewayOverrideFile "driver-config" ''
+          (tmachineLib.gatewayOverrideFile "driver-config" ''
             [openshell.drivers.${driver}]
             allow_driver_config = true
             enable_bind_mounts = true

@@ -6,14 +6,15 @@
 # which needs Podman's host-network supervisors.
 {
   podmanBases,
-  layers,
+  tmachineLib,
   ...
 }:
 let
-  layer = layers.mkLayer {
+  layer = tmachineLib.mkLayer {
     name = "feature-spiffe";
     distro = "fedora";
-    # The Workload API's Python libraries come from layers.packagesFedora.
+    # The Workload API's Python libraries are installed by the Fedora
+    # package-manager layer (packages.nix).
     spec = {
       dirs = [
         {
@@ -32,17 +33,17 @@ let
           path = "etc/systemd/system/openshell-gateway.service.d/spiffe.conf";
           content = "[Service]\nEnvironment=OPENSHELL_GATEWAY_SPIFFE_WORKLOAD_API_SOCKET=/var/lib/openshell-test/spiffe/gateway.sock\n";
         }
-        (layers.gatewayOverrideFile "spiffe" ''
+        (tmachineLib.gatewayOverrideFile "spiffe" ''
           [openshell.drivers.podman]
           provider_spiffe_workload_api_socket = "tcp:127.0.0.1:17690"
         '')
-        (layers.testEnvFile "spiffe" {
+        (tmachineLib.testEnvFile "spiffe" {
           OPENSHELL_TEST_SPIFFE_JWKS = "/var/lib/openshell-test/spiffe/jwks.json";
         })
       ];
     };
     units = [
-      (layers.unit {
+      (tmachineLib.unit {
         name = "openshell-test-spiffe.service";
         wantedBy = [ "multi-user.target" ];
         requiredBy = [ "tmachine-ready.target" ];
