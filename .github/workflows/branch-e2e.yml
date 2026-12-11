@@ -293,8 +293,10 @@ jobs:
       image-tag: ${{ needs.pr_metadata.outputs.sha }}
       push-images: false
 
-  # Build tmachine and the runner once and push them to Cachix, so the matrix
-  # jobs substitute them instead of each compiling them from source.
+  # Build tmachine, the runner and every environment's pieces (bases, layers,
+  # inputs disks; not the assembled disks) once and push them to Cachix, so
+  # the matrix jobs here and in ai-openshell/desktop substitute them instead
+  # of building them.
   build-tmachine:
     name: Build tmachine
     needs: [pr_metadata]
@@ -308,6 +310,16 @@ jobs:
         with:
           persist-credentials: false
           ref: ${{ needs.pr_metadata.outputs.sha }}
+      # Extracting a distro base and building a package-manager layer boot a
+      # VM. Enable KVM before installing Nix, which detects it then.
+      - name: Enable KVM access
+        run: |
+          set -euo pipefail
+          if [[ ! -c /dev/kvm ]]; then
+            echo "::error::The runner did not expose /dev/kvm"
+            exit 1
+          fi
+          sudo chmod 0666 /dev/kvm
       - uses: ./.github/actions/setup-nix
         with:
           cachix-auth-token: ${{ secrets.CACHIX_AUTH_TOKEN }}
@@ -315,6 +327,20 @@ jobs:
         run: |
           nix build --no-link .#tmachine-unwrapped .#openshell-test-runner-prebuilt \
             || nix build --no-link .#tmachine-unwrapped .#openshell-test-runner-prebuilt
+      - name: Build the environments' pieces
+        run: |
+          set -euo pipefail
+          # Build only the pieces no cache has yet (setup-nix pushes each as
+          # it is built): a plain build would download the rest.
+          names=$(nix eval --raw .#tmachine-env-inputs --apply 'inputs: toString (builtins.attrNames inputs)')
+          attrs=()
+          for name in ${names}; do attrs+=(".#tmachine-env-inputs.\"${name}\""); done
+          mapfile -t missing < <(nix build --dry-run "${attrs[@]}" 2>&1 \
+            | sed -n '/will be built:/,/will be fetched/p' | grep -o '/nix/store/[^ ]*\.drv' | sort -u)
+          echo "Building ${#missing[@]} derivations: ${missing[*]##*/}"
+          if (( ${#missing[@]} )); then
+            nix build --no-link "${missing[@]/%/^*}" || nix build --no-link "${missing[@]/%/^*}"
+          fi
 
   # Built here, in parallel with the other builds, instead of in
   # prepare-integration.

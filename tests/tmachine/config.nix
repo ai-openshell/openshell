@@ -147,14 +147,23 @@ let
     assert pkgs.lib.assertMsg (
       !(extra ? inputsDisk && base ? inputsDisk)
     ) "environment ${name}: both base and feature specify inputsDisk";
+    let
+      image = images.${base.machine};
+      layers = base.layers ++ (if extra ? layers then extra.layers base else [ ]);
+      inputsDisk = extra.inputsDisk or base.inputsDisk or null;
+    in
     {
       inherit name;
       disk = environmentDisk {
-        inherit name;
-        image = images.${base.machine};
-        layers = base.layers ++ (if extra ? layers then extra.layers base else [ ]);
-        inputsDisk = extra.inputsDisk or base.inputsDisk or null;
+        inherit
+          name
+          image
+          layers
+          inputsDisk
+          ;
       };
+      # What the disk is assembled from, which CI pushes to Cachix.
+      inputs = [ image ] ++ layers ++ pkgs.lib.optional (inputsDisk != null) inputsDisk;
     }
     // pkgs.lib.optionalAttrs (extra ? install) {
       inherit (extra) install;
@@ -269,7 +278,13 @@ let
   config = (pkgs.formats.yaml { }).generate "tmachine-config.yaml" {
     # Only names and install hooks: each environment's files are built on
     # demand from `tmachine-envs.<name>`, not pulled in by the config.
-    environments = map (env: removeAttrs env [ "disk" ]) environments;
+    environments = map (
+      env:
+      removeAttrs env [
+        "disk"
+        "inputs"
+      ]
+    ) environments;
 
     installers = [
       (k3sInstaller { name = "k3s"; })
@@ -410,5 +425,12 @@ in
   assembleCheck = assemble.check;
   environments = pkgs.lib.listToAttrs (
     map (env: pkgs.lib.nameValuePair env.name env.disk) environments
+  );
+  # Every environment's bases, layers and inputs disks, by derivation name:
+  # what Build tmachine pushes to Cachix, without the disks themselves.
+  environmentInputs = pkgs.lib.listToAttrs (
+    map (drv: pkgs.lib.nameValuePair drv.name drv) (
+      pkgs.lib.unique (pkgs.lib.concatMap (env: env.inputs) environments)
+    )
   );
 }
