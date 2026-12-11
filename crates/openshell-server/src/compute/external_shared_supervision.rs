@@ -22,7 +22,7 @@ use crate::persistence::{ObjectId, ObjectName};
 use openshell_core::jwt::SandboxLaunchAuthentication;
 use openshell_core::proto::Sandbox;
 use openshell_core::proto::compute::v1::{
-    DriverSandbox, SharedSupervisionLaunch, SharedSupervisionRuntime, WorkloadVerificationKey,
+    DriverSandbox, SharedSupervisionLaunch, SharedSupervisionRuntime,
 };
 use openshell_core::sandbox_env::MainProcessConfig;
 use openshell_isolation_interface::contract::{ProvisioningEvidence, ResolvedWorkloadIdentity};
@@ -150,23 +150,10 @@ impl ExternalSharedSupervision {
 
         let proto = SharedSupervisionLaunch {
             route: route.clone(),
-            supervisor_authority: SUPERVISOR_AUTHORITY.to_string(),
             supervisor_endpoints,
             proxy_ca_certificate_pem: proxy_ca.certificate_pem.clone(),
             workload_tls_cert_pem: tls.certificate_chain_pem,
             workload_tls_key_pem: tls.private_key_pem,
-            gateway_id: authentication.gateway_id,
-            session_id: session_id.to_string(),
-            session_rotation: authentication.supervisor.session_rotation.get(),
-            auth_epoch: authentication.supervisor.auth_epoch.get(),
-            verification_keys: authentication
-                .verification_keys
-                .into_iter()
-                .map(|key| WorkloadVerificationKey {
-                    key_id: key.key_id,
-                    public_key_pem: key.public_key_pem,
-                })
-                .collect(),
         };
 
         Ok(PreparedSharedLaunch {
@@ -430,14 +417,11 @@ mod tests {
         )
         .unwrap();
         let proto = prepared.proto();
-        assert_eq!(proto.supervisor_authority, SUPERVISOR_AUTHORITY);
         assert_eq!(proto.supervisor_endpoints, vec!["10.96.0.10:50052"]);
         assert!(proto.proxy_ca_certificate_pem.contains("BEGIN CERTIFICATE"));
         assert!(!proto.proxy_ca_certificate_pem.contains("PRIVATE KEY"));
         assert!(proto.workload_tls_cert_pem.contains("BEGIN CERTIFICATE"));
         assert!(proto.workload_tls_key_pem.contains("BEGIN PRIVATE KEY"));
-        assert_eq!(proto.gateway_id, "gw-test");
-        assert!(!proto.verification_keys.is_empty());
 
         let evidence =
             ProvisioningEvidence::from_enforcement_evidence(&generation, b"fence-proof").unwrap();
