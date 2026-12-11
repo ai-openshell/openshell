@@ -5731,6 +5731,7 @@ impl KubernetesComputeDriver {
                     .unwrap_or_else(|| self.config.namespace.clone());
                 Some(RecoverableInstance {
                     route,
+                    generation: generation.clone(),
                     sandbox_id: sandbox_id.clone(),
                     member: recorded_node_member(object),
                     record: SharedInstanceSecretRecord {
@@ -10546,7 +10547,9 @@ mod tests {
             })
         }
 
-        fn recorded(&self) -> control::PlacementFuture<BTreeMap<String, i64>> {
+        fn recorded(
+            &self,
+        ) -> control::PlacementFuture<BTreeMap<String, control::RecordedInstance>> {
             Box::pin(async { Ok(BTreeMap::new()) })
         }
 

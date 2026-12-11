@@ -1440,6 +1440,8 @@ impl SupervisorPool {
             self.placed(
                 assignment,
                 OwnerRecord {
+                    stored_payload: serde_json::to_vec(&activated_owner)
+                        .map_err(|e| e.to_string())?,
                     payload: activated_owner,
                     resource_version: results[1]
                         .as_ref()
@@ -1514,7 +1516,7 @@ impl SupervisorPool {
         self.commit_retirement(record, Vec::new()).await
     }
 
-    async fn commit_retirement(
+    pub(super) async fn commit_retirement(
         &self,
         record: &AssignmentRecord,
         mut writes: Vec<AtomicWrite>,

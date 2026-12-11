@@ -154,7 +154,9 @@ impl InstancePlacement for Placement {
     fn activate_runtime(&self, _: ActivationRequest) -> PlacementFuture<SandboxInstanceAssignment> {
         panic!("activation")
     }
-    fn recorded(&self) -> PlacementFuture<BTreeMap<String, i64>> {
+    fn recorded(
+        &self,
+    ) -> PlacementFuture<BTreeMap<String, openshell_supervisor_control::RecordedInstance>> {
         panic!("recovery")
     }
     fn record_recovered(&self, _: SandboxInstanceAssignment, _: Option<String>) -> PlacementFuture {

@@ -3370,6 +3370,13 @@ async fn atomic_write_groups_apply_all_or_nothing(store: &Store) {
         delete("x", 7),
         check("x", 7),
         check("z", 1),
+        // A recreated row can have the same version but different contents.
+        AtomicWrite::CheckExact {
+            object_type: "atomic_test".into(),
+            id: "x".into(),
+            expected_version: 1,
+            expected_payload: b"replacement".to_vec(),
+        },
     ];
     for last in failing_last {
         let unique = matches!(last, AtomicWrite::Create { .. });
@@ -3399,6 +3406,12 @@ async fn atomic_write_groups_apply_all_or_nothing(store: &Store) {
             update("a", 1),
             create("c", "c"),
             check("x", 1),
+            AtomicWrite::CheckExact {
+                object_type: "atomic_test".into(),
+                id: "x".into(),
+                expected_version: 1,
+                expected_payload: b"one".to_vec(),
+            },
         ])
         .await
         .unwrap();
@@ -3406,6 +3419,7 @@ async fn atomic_write_groups_apply_all_or_nothing(store: &Store) {
     assert_eq!(applied[1].as_ref().unwrap().resource_version, 2);
     assert_eq!(applied[2].as_ref().unwrap().resource_version, 1);
     assert!(applied[3].is_none());
+    assert!(applied[4].is_none());
     let after = store.get("atomic_test", "x").await.unwrap().unwrap();
     assert_eq!(
         (after.resource_version, after.updated_at_ms, after.payload),

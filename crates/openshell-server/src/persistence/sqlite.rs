@@ -565,6 +565,25 @@ RETURNING "resource_version", "created_at_ms", "updated_at_ms"
                     .map_err(|e| map_db_error(&e))?
                     .ok_or(PersistenceError::Conflict { current_resource_version: None })?;
                 }
+                AtomicWrite::CheckExact {
+                    object_type,
+                    id,
+                    expected_version,
+                    expected_payload,
+                } => {
+                    let exists = sqlx::query_scalar::<_, i64>(
+                        "SELECT 1 FROM objects WHERE object_type = ?1 AND id = ?2 AND resource_version = ?3 AND payload = ?4",
+                    )
+                    .bind(object_type).bind(id)
+                    .bind(i64::try_from(*expected_version).unwrap_or(i64::MAX))
+                    .bind(expected_payload)
+                    .fetch_optional(&mut *tx).await.map_err(|e| map_db_error(&e))?;
+                    if exists.is_none() {
+                        return Err(PersistenceError::Conflict {
+                            current_resource_version: None,
+                        });
+                    }
+                }
                 AtomicWrite::Create {
                     object_type,
                     id,

@@ -68,8 +68,8 @@ pub enum LaunchError<E> {
     /// The driver could not persist the launch material; nothing was assigned.
     #[error("{0}")]
     Persist(E),
-    /// The host is at capacity. The material was persisted; the caller rolls
-    /// the generation back before its workload runs.
+    /// The local controller is at capacity after pool placement. For a driver
+    /// that already persisted its material, the durable placement may remain.
     #[error("{0}")]
     Refused(AssignmentError),
     /// The pool could not place the instance: it is not ready, no member is
@@ -107,6 +107,59 @@ impl std::fmt::Debug for PlacementRequest {
 
 /// Outcome of one durable pool operation.
 pub type PlacementFuture<T = ()> = Pin<Box<dyn Future<Output = Result<T, String>> + Send>>;
+
+/// Identity of a published assignment as observed by recovery.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecordedInstance {
+    /// Sandbox that owns the assignment.
+    pub sandbox_id: String,
+    /// Runtime generation assigned to this route.
+    pub generation: String,
+    /// Unique recording attempt, retained across owner changes.
+    pub writer: String,
+    /// Store timestamp when the assignment was published, in Unix milliseconds.
+    pub published_at_ms: i64,
+}
+
+/// Identifies the assignment a withdrawal is allowed to remove.
+#[derive(Clone, Debug)]
+pub enum RecordedWithdrawal {
+    /// An external driver is withdrawing this sandbox's generation.
+    Generation {
+        /// Sandbox named in the driver's request.
+        sandbox_id: String,
+        /// Runtime generation named in the driver's request.
+        generation: String,
+    },
+    /// A recovery listing omitted this particular published assignment.
+    Recovery(RecordedInstance),
+}
+
+/// A definite capacity refusal or an uncertain external placement failure.
+#[derive(Debug, thiserror::Error)]
+pub enum ExternalPlacementError {
+    /// No instance was assigned because the pool is full.
+    #[error("supervisor pool is at capacity")]
+    Capacity,
+    /// Placement could not be completed or its outcome is uncertain.
+    #[error("{0}")]
+    Unavailable(String),
+}
+
+/// Result of placing an external driver's persisted launch.
+pub type ExternalPlacementFuture =
+    Pin<Box<dyn Future<Output = Result<(), ExternalPlacementError>> + Send>>;
+
+/// Failure to validate or place an external driver's launch.
+#[derive(Debug, thiserror::Error)]
+pub enum ExternalLaunchError {
+    /// The launch material is invalid.
+    #[error("{0}")]
+    Invalid(RegistrationError),
+    /// The pool refused or could not complete placement.
+    #[error("{0}")]
+    Placement(ExternalPlacementError),
+}
 
 /// A physical runtime's capacity reservation, before a Sandbox exists.
 #[derive(Clone, Debug)]
@@ -372,6 +425,30 @@ pub trait InstancePlacement: Send + Sync + std::fmt::Debug {
     /// member, has no room.
     fn place_launch(&self, request: PlacementRequest) -> PlacementFuture;
 
+    /// Place an external launch and distinguish definite capacity from uncertainty.
+    fn place_external_launch(&self, request: PlacementRequest) -> ExternalPlacementFuture {
+        let result = self.place_launch(request);
+        Box::pin(async move { result.await.map_err(ExternalPlacementError::Unavailable) })
+    }
+
+    /// Retire durable assignments and capacity for one stopped generation.
+    fn retire_generation(
+        &self,
+        _sandbox_id: String,
+        _generation: String,
+    ) -> PlacementFuture<Vec<(String, String)>> {
+        Box::pin(async { Err("generation retirement is not supported".into()) })
+    }
+
+    /// Retire earlier generations while preserving the claimed current generation.
+    fn retire_superseded(
+        &self,
+        _sandbox_id: String,
+        _current_generation: String,
+    ) -> PlacementFuture<Vec<(String, String)>> {
+        Box::pin(async { Err("superseded generation retirement is not supported".into()) })
+    }
+
     /// Reserve a live member and one capacity slot before releasing a warm runtime.
     fn prepare_runtime(&self, request: PreparationRequest) -> PlacementFuture;
 
@@ -403,7 +480,17 @@ pub trait InstancePlacement: Send + Sync + std::fmt::Debug {
 
     /// Routes of the durably recorded instances, with when each was
     /// published (Unix milliseconds).
-    fn recorded(&self) -> PlacementFuture<BTreeMap<String, i64>>;
+    fn recorded(&self) -> PlacementFuture<BTreeMap<String, RecordedInstance>>;
+
+    /// Remove the named record if it still matches. True allows the caller to
+    /// clear that identity locally. A replacement is left alone.
+    fn withdraw_recorded(
+        &self,
+        _route: String,
+        _condition: RecordedWithdrawal,
+    ) -> PlacementFuture<bool> {
+        Box::pin(async { Err("conditional withdrawal is not supported".into()) })
+    }
 
     /// Durably record an instance a driver recovery found without a record,
     /// such as one launched before the host became a pool; the pool places
@@ -432,6 +519,8 @@ pub struct RecoveryBaseline {
 pub struct RecoverableInstance<R> {
     pub route: String,
     pub sandbox_id: String,
+    /// Runtime generation named by the driver's durable inventory.
+    pub generation: String,
     /// The pool member the instance was launched on, when it is pinned.
     pub member: Option<String>,
     pub record: R,
@@ -871,6 +960,75 @@ impl SharedSupervision {
         })
     }
 
+    /// Assign a generation whose launch material its driver already
+    /// persisted: the same validation, encoding, and pool placement as
+    /// [`Self::launch`], for an external driver that persists before it asks
+    /// the gateway to assign.
+    pub async fn assign_persisted(
+        &self,
+        registration: &SandboxInstanceRegistration,
+    ) -> Result<(), ExternalLaunchError> {
+        registration
+            .validate()
+            .map_err(ExternalLaunchError::Invalid)?;
+        let assignment = registration
+            .to_assignment()
+            .map_err(ExternalLaunchError::Invalid)?;
+        let placement = self.controller.placement().ok_or_else(|| {
+            ExternalLaunchError::Placement(ExternalPlacementError::Unavailable(
+                "supervisor pool is not ready".into(),
+            ))
+        })?;
+        placement
+            .place_external_launch(PlacementRequest {
+                assignment: assignment.clone(),
+                auth_epoch: registration.auth.auth_epoch.get(),
+                // The bridge contract names no pool member, so the pool
+                // chooses one. A pool whose members are bound to nodes
+                // refuses the unpinned launch.
+                member: None,
+            })
+            .await
+            .map_err(ExternalLaunchError::Placement)?;
+        // Placement is durable and may already be visible on another replica.
+        // A route-only withdrawal here could remove a successful retry.
+        self.controller.assign(assignment).map_err(|error| {
+            ExternalLaunchError::Placement(ExternalPlacementError::Unavailable(error.to_string()))
+        })
+    }
+
+    /// Withdraw the external driver's recorded generation. A reused route
+    /// keeps the replacement assignment and its capacity.
+    pub async fn withdraw_persisted(
+        &self,
+        route: &str,
+        sandbox_id: &str,
+        generation: &str,
+    ) -> Result<(), String> {
+        let placement = self
+            .controller
+            .placement()
+            .ok_or("supervisor pool is not ready")?;
+        let condition = RecordedWithdrawal::Generation {
+            sandbox_id: sandbox_id.to_string(),
+            generation: generation.to_string(),
+        };
+        if placement
+            .withdraw_recorded(route.to_string(), condition)
+            .await?
+        {
+            self.controller
+                .retire_local_record(route, sandbox_id, generation);
+        }
+        Ok(())
+    }
+
+    /// Withdraw every instance of `sandbox_id`; see
+    /// [`SupervisorHostController::withdraw_sandbox`].
+    pub fn withdraw_sandbox(&self, sandbox_id: &str) -> usize {
+        self.controller.withdraw_sandbox(sandbox_id)
+    }
+
     /// Withdraw a generation's sandbox instance so its owner stops it. The
     /// gateway removes the instance's durable record right after.
     pub fn withdraw(&self, route: &str) {
@@ -936,7 +1094,14 @@ impl SharedSupervision {
         };
         let mut outcome = RecoveryOutcome::Published(self.controller.revision());
         for candidate in candidates {
-            if recorded.contains_key(&candidate.route) {
+            if let Some(existing) = recorded.get(&candidate.route) {
+                if existing.sandbox_id != candidate.sandbox_id
+                    || existing.generation != candidate.generation
+                {
+                    // Lifecycle cleanup must retire the older generation before
+                    // another pass can publish the replacement on this route.
+                    outcome = RecoveryOutcome::Kept;
+                }
                 continue;
             }
             let assignment = match read(&candidate.record).await {
@@ -959,7 +1124,7 @@ impl SharedSupervision {
                         .record_recovered(assignment, candidate.member.clone())
                         .await
                 }
-                Err(error) => Err(error.to_string()),
+                Err(_) => Err("invalid recovered launch material".to_string()),
             };
             if let Err(error) = recorded {
                 tracing::warn!(
@@ -976,15 +1141,29 @@ impl SharedSupervision {
             .map(|candidate| candidate.route.as_str())
             .collect::<BTreeSet<_>>();
         let margin = i64::try_from(RECOVERY_PRUNE_MARGIN.as_millis()).unwrap_or(i64::MAX);
-        for (route, published_at_ms) in &recorded {
+        for (route, record) in &recorded {
             if !listed.contains(route.as_str())
-                && *published_at_ms < baseline.read_at_ms.saturating_sub(margin)
+                && record.published_at_ms < baseline.read_at_ms.saturating_sub(margin)
             {
                 tracing::info!(
                     route,
                     "withdrawing a supervisor pool instance its driver no longer runs"
                 );
-                self.withdraw(route);
+                match placement
+                    .withdraw_recorded(route.clone(), RecordedWithdrawal::Recovery(record.clone()))
+                    .await
+                {
+                    Ok(true) => self.controller.retire_local_record(
+                        route,
+                        &record.sandbox_id,
+                        &record.generation,
+                    ),
+                    Ok(false) => {}
+                    Err(error) => {
+                        tracing::warn!(route, %error, "could not withdraw an omitted supervisor pool record");
+                        outcome = RecoveryOutcome::Kept;
+                    }
+                }
             }
         }
         outcome
@@ -1058,7 +1237,10 @@ fn recovered_assignment<R>(
     material: &[u8],
 ) -> Result<crate::proto::SandboxInstanceAssignment, RegistrationError> {
     let registration = SandboxInstanceRegistration::from_launch_material(material)?;
-    if registration.route != candidate.route || registration.sandbox_id != candidate.sandbox_id {
+    if registration.route != candidate.route
+        || registration.sandbox_id != candidate.sandbox_id
+        || registration.auth.runtime_generation.as_str() != candidate.generation
+    {
         return Err(RegistrationError::new(
             "shared sandbox instance launch material does not match the recorded generation",
         ));
@@ -1076,7 +1258,7 @@ mod tests {
     /// Durable pool records kept in memory.
     #[derive(Debug, Default)]
     struct RecordedPool {
-        created_at_ms: Mutex<BTreeMap<String, i64>>,
+        records: Mutex<BTreeMap<String, RecordedInstance>>,
         recovered: Mutex<Vec<String>>,
     }
 
@@ -1113,16 +1295,38 @@ mod tests {
             Box::pin(async { Err("activation not installed in this fixture".into()) })
         }
         fn place_launch(&self, request: PlacementRequest) -> PlacementFuture {
-            self.created_at_ms
-                .lock()
-                .unwrap()
-                .insert(request.assignment.route, unix_millis());
+            let assignment = request.assignment;
+            self.records.lock().unwrap().insert(
+                assignment.route,
+                RecordedInstance {
+                    sandbox_id: assignment.sandbox_id,
+                    generation: assignment.generation,
+                    writer: "writer".into(),
+                    published_at_ms: unix_millis(),
+                },
+            );
             Box::pin(async { Ok(()) })
         }
 
-        fn recorded(&self) -> PlacementFuture<BTreeMap<String, i64>> {
-            let recorded = self.created_at_ms.lock().unwrap().clone();
+        fn recorded(&self) -> PlacementFuture<BTreeMap<String, RecordedInstance>> {
+            let recorded = self.records.lock().unwrap().clone();
             Box::pin(async move { Ok(recorded) })
+        }
+
+        fn withdraw_recorded(
+            &self,
+            route: String,
+            condition: RecordedWithdrawal,
+        ) -> PlacementFuture<bool> {
+            let RecordedWithdrawal::Recovery(observed) = condition else {
+                panic!("expected a recovery withdrawal");
+            };
+            let mut records = self.records.lock().unwrap();
+            let removed = records.get(&route) == Some(&observed);
+            if removed {
+                records.remove(&route);
+            }
+            Box::pin(async move { Ok(removed) })
         }
 
         fn record_recovered(
@@ -1139,6 +1343,7 @@ mod tests {
         RecoverableInstance {
             route: route.to_string(),
             sandbox_id: sandbox_id.to_string(),
+            generation: "generation".into(),
             member: None,
             record: if route.starts_with("rt-unreadable") {
                 "unreadable"
@@ -1209,17 +1414,23 @@ mod tests {
             .install_placement(std::sync::Arc::new(records.clone()));
 
         let old = unix_millis() - 2 * 60 * 1000;
-        records.created_at_ms.lock().unwrap().extend([
-            ("rt-listed-0123456789".to_string(), old),
-            ("rt-stale-0123456789".to_string(), old),
+        let record = |published_at_ms| RecordedInstance {
+            sandbox_id: "sandbox-a".into(),
+            generation: "generation".into(),
+            writer: "writer".into(),
+            published_at_ms,
+        };
+        records.records.lock().unwrap().extend([
+            ("rt-listed-0123456789".to_string(), record(old)),
+            ("rt-stale-0123456789".to_string(), record(old)),
         ]);
         let baseline = supervision.begin_recovery();
         // A launch the listing raced on another replica is younger than it.
         records
-            .created_at_ms
+            .records
             .lock()
             .unwrap()
-            .insert("rt-raced-0123456789".to_string(), unix_millis());
+            .insert("rt-raced-0123456789".into(), record(unix_millis()));
         let outcome = supervision
             .complete_recovery(
                 baseline,
@@ -1245,9 +1456,78 @@ mod tests {
         assert_eq!(outcome, RecoveryOutcome::Kept);
         assert!(records.recovered.lock().unwrap().is_empty());
         // Only the old record the listing omits is withdrawn.
-        assert_eq!(
-            supervision.controller().pool_withdrawals(),
-            ["rt-stale-0123456789"]
+        assert!(
+            !records
+                .records
+                .lock()
+                .unwrap()
+                .contains_key("rt-stale-0123456789")
         );
+        assert!(
+            records
+                .records
+                .lock()
+                .unwrap()
+                .contains_key("rt-raced-0123456789")
+        );
+    }
+
+    #[tokio::test]
+    async fn recovery_keeps_a_reused_route_until_the_record_matches_the_generation() {
+        let supervision = SharedSupervision::new();
+        let records = std::sync::Arc::new(RecordedPool::default());
+        let route = "rt-reused-0123456789";
+        records.records.lock().unwrap().insert(
+            route.into(),
+            RecordedInstance {
+                sandbox_id: "sandbox-a".into(),
+                generation: "old".into(),
+                writer: "old-record".into(),
+                published_at_ms: 0,
+            },
+        );
+        supervision
+            .controller()
+            .install_placement(std::sync::Arc::new(records));
+        let outcome = supervision
+            .complete_recovery(
+                supervision.begin_recovery(),
+                vec![candidate(route, "sandbox-a")],
+                |_| async { Ok::<_, &str>(None) },
+            )
+            .await;
+        assert_eq!(outcome, RecoveryOutcome::Kept);
+    }
+
+    #[test]
+    fn withdrawing_a_sandbox_removes_its_assigned_instances() {
+        let assignment = |route: &str, sandbox_id: &str| SandboxInstanceAssignment {
+            route: route.to_string(),
+            sandbox_id: sandbox_id.to_string(),
+            generation: "gen".to_string(),
+            launch_material: b"opaque".to_vec(),
+            ..Default::default()
+        };
+        let supervision = SharedSupervision::new();
+        let controller = supervision.controller();
+        controller
+            .assign(assignment("rt-a-0123456789", "sandbox-a"))
+            .unwrap();
+        controller
+            .assign(assignment("rt-b-0123456789", "sandbox-b"))
+            .unwrap();
+        controller
+            .assign(assignment("rt-c-0123456789", "sandbox-b"))
+            .unwrap();
+        assert_eq!(supervision.withdraw_sandbox("sandbox-a"), 1);
+        assert!(controller.assignment("rt-a-0123456789").is_none());
+        assert!(controller.assignment("rt-b-0123456789").is_some());
+        let revision = controller.revision();
+        assert_eq!(supervision.withdraw_sandbox("sandbox-b"), 2);
+        assert!(controller.revision() > revision);
+        assert!(controller.assignment("rt-c-0123456789").is_none());
+        let revision = controller.revision();
+        assert_eq!(supervision.withdraw_sandbox("sandbox-b"), 0);
+        assert_eq!(controller.revision(), revision);
     }
 }

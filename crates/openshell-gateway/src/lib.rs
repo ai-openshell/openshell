@@ -147,6 +147,13 @@ impl openshell_server::ComputeDriverFactory for MxcFactory {
         true
     }
 
+    fn uses_shared_supervision(
+        &self,
+        _context: openshell_server::ComputeDriverConfigContext<'_>,
+    ) -> openshell_core::Result<Option<bool>> {
+        Ok(Some(false))
+    }
+
     fn validate_config(
         &self,
         context: openshell_server::ComputeDriverConfigContext<'_>,
@@ -241,8 +248,10 @@ impl openshell_server::ComputeDriverFactory for KubernetesFactory {
     fn uses_shared_supervision(
         &self,
         context: openshell_server::ComputeDriverConfigContext<'_>,
-    ) -> openshell_core::Result<bool> {
-        Ok(kubernetes_config(context)?.shared_supervisor.is_some())
+    ) -> openshell_core::Result<Option<bool>> {
+        Ok(Some(
+            kubernetes_config(context)?.shared_supervisor.is_some(),
+        ))
     }
 
     async fn build(

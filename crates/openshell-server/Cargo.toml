@@ -26,6 +26,7 @@ openshell-spiffe = { path = "../openshell-spiffe" }
 openshell-spire = { path = "../openshell-spire" }
 openshell-supervisor-middleware = { path = "../openshell-supervisor-middleware" }
 openshell-supervisor-control = { path = "../openshell-supervisor-control" }
+openshell-sandbox-backend = { path = "../openshell-sandbox-backend" }
 openshell-supervisor-middleware-builtins = { path = "../openshell-supervisor-middleware-builtins" }
 
 # Kubernetes client used by ServiceAccount bootstrap authentication and the
@@ -114,7 +115,8 @@ rand-ssh = { package = "rand", version = "0.10" }
 petname = "2"
 ipnet = "2"
 tempfile = "3"
-rustix = { workspace = true }
+zeroize = { workspace = true }
+rustix = { workspace = true, features = ["fs"] }
 x509-parser = "0.16"
 arc-swap = "1"
 notify = "8"
@@ -161,5 +163,7 @@ openshell-otel-test-support = { path = "../openshell-otel-test-support" }
 # `testing` provides InMemorySpanExporter, so span assertions do not need a
 # collector, a network hop, or a flush barrier.
 opentelemetry_sdk = { workspace = true, features = ["testing"] }
+openshell-isolation-interface = { path = "../openshell-isolation-interface" }
+
 [lints]
 workspace = true

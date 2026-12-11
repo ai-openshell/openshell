@@ -508,7 +508,9 @@ impl InstancePlacement for Placement {
             }
         })
     }
-    fn recorded(&self) -> PlacementFuture<BTreeMap<String, i64>> {
+    fn recorded(
+        &self,
+    ) -> PlacementFuture<BTreeMap<String, openshell_supervisor_control::RecordedInstance>> {
         panic!("unexpected recovery")
     }
     fn record_recovered(&self, _: SandboxInstanceAssignment, _: Option<String>) -> PlacementFuture {
@@ -929,7 +931,9 @@ impl InstancePlacement for ApiTestPlacement {
     fn activate_runtime(&self, _: ActivationRequest) -> PlacementFuture<SandboxInstanceAssignment> {
         panic!("unexpected activation")
     }
-    fn recorded(&self) -> PlacementFuture<BTreeMap<String, i64>> {
+    fn recorded(
+        &self,
+    ) -> PlacementFuture<BTreeMap<String, openshell_supervisor_control::RecordedInstance>> {
         panic!("unexpected recovery")
     }
     fn record_recovered(&self, _: SandboxInstanceAssignment, _: Option<String>) -> PlacementFuture {

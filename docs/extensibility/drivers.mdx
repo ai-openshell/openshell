@@ -87,6 +87,10 @@ active driver and negotiated capabilities. See the
 [Extension Driver configuration reference](/how-it-works/gateways/configuration#extension-driver)
 for configuration details.
 
+### Shared Supervision for External Drivers
+
+An external compute driver can place sandboxes on the gateway's shared supervisor pool by listing `openshell.compute.shared-supervision` among its extension capabilities and serving the `SharedSupervisionBridge` service from [`compute_shared_supervision.proto`](https://github.com/ai-openshell/openshell/blob/main/proto/compute_shared_supervision.proto) on the same endpoint as `ComputeDriver`. The bridge is off by default: set `enable_external_shared_supervision = true` in `[openshell.gateway]`, and configure gateway TLS and `gateway_jwt` signing material. The driver stores each generation's launch material, which holds sandbox credentials, so keep its storage on encrypted media.
+
 ## Credential Drivers
 
 Credential drivers store provider credentials behind opaque handles. The

@@ -190,6 +190,8 @@ pub struct PoolView {
     /// Every route the pool must run, from the gateway's durable records. An
     /// owned route that is not desired was withdrawn.
     pub desired: BTreeSet<String>,
+    /// Sandbox and generation identity of each desired route, including unloaded material.
+    pub identities: BTreeMap<String, (String, String)>,
     /// Assignments, launch material included, this gateway replica loaded
     /// for routes its members own. An owned desired route missing here is
     /// kept by its owner as it is.
@@ -306,6 +308,8 @@ struct Pool {
     /// Instances withdrawn here whose durable records the gateway has not
     /// removed yet; they are not desired whatever a view says.
     withdrawals: BTreeSet<String>,
+    /// Latest committed retirement; snapshots listed before it cannot be installed.
+    retired_at: Option<tokio::time::Instant>,
     /// Recovery deadline offered to every instance's runtime.
     recovery_timeout_secs: u32,
 }
@@ -319,6 +323,7 @@ impl Pool {
             placed: BTreeMap::new(),
             launched: BTreeMap::new(),
             withdrawals: BTreeSet::new(),
+            retired_at: None,
             recovery_timeout_secs,
         }
     }
@@ -617,6 +622,10 @@ impl SupervisorHostController {
                 .insert(assignment.route.clone(), tokio::time::Instant::now());
             pool.withdrawals.remove(&assignment.route);
             pool.view.desired.insert(assignment.route.clone());
+            pool.view.identities.insert(
+                assignment.route.clone(),
+                (assignment.sandbox_id.clone(), assignment.generation.clone()),
+            );
         }
         let next = desired.revision + 1;
         desired.stopping.remove(&assignment.route);
@@ -651,6 +660,7 @@ impl SupervisorHostController {
             pool.launched.remove(route);
             pool.withdrawals.insert(route.to_string());
             pool.view.desired.remove(route);
+            pool.view.identities.remove(route);
             pool.view.owners.get(route).cloned()
         };
         desired.pending_activations.remove(route);
@@ -663,6 +673,87 @@ impl SupervisorHostController {
         }
         if removed || owner.is_some() {
             self.bump(&mut desired);
+        }
+    }
+
+    /// Remove locally served generations whose durable retirement has committed.
+    pub fn retire_local_generations(
+        &self,
+        sandbox_id: &str,
+        retired: &[(String, String)],
+        matches: impl Fn(&str) -> bool,
+    ) {
+        let mut desired = lock(&self.inner.desired);
+        let mut pool = lock(&self.inner.pool);
+        pool.retired_at = Some(tokio::time::Instant::now());
+        let mut identities = pool.view.identities.clone();
+        for (route, entry) in &desired.assignments {
+            identities.insert(
+                route.clone(),
+                (
+                    entry.assignment.sandbox_id.clone(),
+                    entry.assignment.generation.clone(),
+                ),
+            );
+        }
+        let routes = identities
+            .into_iter()
+            .filter(|(route, (sandbox, generation))| {
+                sandbox == sandbox_id
+                    && (matches(generation)
+                        || retired.iter().any(|(retired_route, retired_generation)| {
+                            retired_route == route && retired_generation == generation
+                        }))
+            })
+            .map(|(route, _)| route)
+            .collect::<BTreeSet<_>>();
+        for route in &routes {
+            Self::remove_retired_route(&mut desired, &mut pool, route);
+        }
+        if !routes.is_empty() {
+            self.bump(&mut desired);
+        }
+    }
+
+    /// Remove one local assignment after its durable withdrawal, preserving
+    /// any replacement that already reached this controller.
+    pub fn retire_local_record(&self, route: &str, sandbox_id: &str, generation: &str) {
+        let mut desired = lock(&self.inner.desired);
+        let mut pool = lock(&self.inner.pool);
+        pool.retired_at = Some(tokio::time::Instant::now());
+        let identity = desired
+            .assignments
+            .get(route)
+            .map(|entry| {
+                (
+                    entry.assignment.sandbox_id.as_str(),
+                    entry.assignment.generation.as_str(),
+                )
+            })
+            .or_else(|| {
+                pool.view
+                    .identities
+                    .get(route)
+                    .map(|(sandbox, generation)| (sandbox.as_str(), generation.as_str()))
+            });
+        if identity == Some((sandbox_id, generation)) {
+            Self::remove_retired_route(&mut desired, &mut pool, route);
+            self.bump(&mut desired);
+        }
+    }
+
+    fn remove_retired_route(desired: &mut Desired, pool: &mut Pool, route: &str) {
+        pool.launched.remove(route);
+        pool.view.desired.remove(route);
+        pool.view.identities.remove(route);
+        pool.view.assignments.remove(route);
+        desired.assignments.remove(route);
+        desired.pending_activations.remove(route);
+        if let Some(owner) = pool.view.owners.get(route) {
+            desired.stopping.insert(
+                route.to_string(),
+                (owner.clone(), tokio::time::Instant::now()),
+            );
         }
     }
 
@@ -679,6 +770,35 @@ impl SupervisorHostController {
         let mut desired = lock(&self.inner.desired);
         let mut pool_guard = lock(&self.inner.pool);
         let pool = &mut *pool_guard;
+        // A view listed before durable retirement can restore an assignment or
+        // owner that this gateway never observed locally. Wait for a fresh view.
+        if pool
+            .retired_at
+            .is_some_and(|retired_at| listed_at <= retired_at)
+        {
+            return;
+        }
+        // A view listed before a local placement may contain an older owner
+        // even when it contains no desired assignment for the route.
+        if pool.placed.iter().any(|(route, (owner, placed_at))| {
+            *placed_at >= listed_at && view.owners.get(route).is_some_and(|listed| listed != owner)
+        }) {
+            return;
+        }
+        // A pre-launch view for a reused route must not replace the new
+        // generation's material or owner with the old generation's state.
+        if pool.launched.iter().any(|(route, launched_at)| {
+            *launched_at >= listed_at
+                && desired.assignments.get(route).is_some_and(|entry| {
+                    view.identities.get(route).is_some_and(|identity| {
+                        identity.0 != entry.assignment.sandbox_id
+                            || identity.1 != entry.assignment.generation
+                    })
+                })
+        }) {
+            return;
+        }
+        pool.retired_at = None;
         pool.placed
             .retain(|_, (_, placed_at)| *placed_at >= listed_at);
         for (route, (owner, _)) in &pool.placed {
@@ -691,6 +811,13 @@ impl SupervisorHostController {
         for route in pool.launched.keys() {
             view.desired.insert(route.clone());
             if let Some(assigned) = desired.assignments.get(route) {
+                view.identities.insert(
+                    route.clone(),
+                    (
+                        assigned.assignment.sandbox_id.clone(),
+                        assigned.assignment.generation.clone(),
+                    ),
+                );
                 view.assignments
                     .entry(route.clone())
                     .or_insert_with(|| assigned.assignment.clone());
@@ -698,6 +825,7 @@ impl SupervisorHostController {
         }
         for route in &pool.withdrawals {
             view.desired.remove(route);
+            view.identities.remove(route);
             view.assignments.remove(route);
         }
         let now = tokio::time::Instant::now();
@@ -887,6 +1015,29 @@ impl SupervisorHostController {
         self.inner
             .membership
             .send_modify(|changes| *changes = changes.wrapping_add(1));
+    }
+
+    /// Withdraw every instance of `sandbox_id`, assigned here or loaded from
+    /// the pool's records, so its owner stops them; returns how many routes
+    /// were withdrawn. The gateway uses this to fence a sandbox it stopped or
+    /// deleted regardless of which driver assigned the instance.
+    pub fn withdraw_sandbox(&self, sandbox_id: &str) -> usize {
+        let routes = {
+            let desired = lock(&self.inner.desired);
+            let pool = lock(&self.inner.pool);
+            desired
+                .assignments
+                .values()
+                .map(|assigned| &assigned.assignment)
+                .chain(pool.view.assignments.values())
+                .filter(|assignment| assignment.sandbox_id == sandbox_id)
+                .map(|assignment| assignment.route.clone())
+                .collect::<BTreeSet<_>>()
+        };
+        for route in &routes {
+            self.unassign(route);
+        }
+        routes.len()
     }
 
     /// Whether a host session is currently connected.
@@ -1693,6 +1844,111 @@ mod tests {
     }
 
     #[test]
+    fn committed_retirement_releases_local_capacity_and_fences_old_views() {
+        let controller = SupervisorHostController::new();
+        controller.set_pool_limits(PoolLimits::new(1, 1).unwrap());
+        let old = assignment("rt-old", b"old");
+        controller.assign(old.clone()).unwrap();
+        let listed_at = tokio::time::Instant::now();
+        controller.retire_local_generations(&old.sandbox_id, &[], |generation| generation == "gen");
+        assert!(controller.assignment("rt-old").is_none());
+        assert!(controller.pool_withdrawals().is_empty());
+        let mut stale = PoolView::default();
+        stale.desired.insert(old.route.clone());
+        stale.assignments.insert(old.route.clone(), old);
+        controller.update_pool(stale, listed_at);
+        assert!(controller.assignment("rt-old").is_none());
+        controller.assign(assignment("rt-new", b"new")).unwrap();
+    }
+
+    #[test]
+    fn retirement_fences_a_view_of_an_assignment_not_loaded_locally() {
+        let controller = SupervisorHostController::new();
+        let listed_at = tokio::time::Instant::now();
+        let old = assignment("rt-old", b"old");
+        let mut stale = PoolView::default();
+        stale.desired.insert(old.route.clone());
+        stale.assignments.insert(old.route.clone(), old.clone());
+        controller.retire_local_generations(&old.sandbox_id, &[], |generation| generation == "gen");
+        controller.update_pool(stale, listed_at);
+        assert!(controller.assignment(&old.route).is_none());
+    }
+
+    #[test]
+    fn retirement_preserves_replacement_on_a_keep_only_route() {
+        let controller = SupervisorHostController::new();
+        let mut view = PoolView::default();
+        view.desired.insert("rt-reused".into());
+        view.identities
+            .insert("rt-reused".into(), ("sandbox-a".into(), "new".into()));
+        controller.update_pool(view, tokio::time::Instant::now());
+        controller.retire_local_generations(
+            "sandbox-a",
+            &[("rt-reused".into(), "old".into())],
+            |generation| generation == "old",
+        );
+        assert!(
+            lock(&controller.inner.pool)
+                .view
+                .desired
+                .contains("rt-reused")
+        );
+        controller.retire_local_generations(
+            "sandbox-a",
+            &[("rt-reused".into(), "new".into())],
+            |generation| generation == "new",
+        );
+        assert!(
+            !lock(&controller.inner.pool)
+                .view
+                .desired
+                .contains("rt-reused")
+        );
+    }
+
+    #[test]
+    fn prelaunch_view_does_not_replace_a_reused_route() {
+        let controller = SupervisorHostController::new();
+        let listed_at = tokio::time::Instant::now();
+        let mut old = assignment("rt-reused", b"old");
+        old.generation = "old".into();
+        let mut stale = PoolView::default();
+        stale.desired.insert(old.route.clone());
+        stale.identities.insert(
+            old.route.clone(),
+            (old.sandbox_id.clone(), old.generation.clone()),
+        );
+        stale.assignments.insert(old.route.clone(), old);
+        let mut new = assignment("rt-reused", b"new");
+        new.generation = "new".into();
+        controller.assign(new.clone()).unwrap();
+        controller.update_pool(stale, listed_at);
+        assert_eq!(controller.assignment("rt-reused"), Some(new));
+    }
+
+    #[test]
+    fn preplacement_owner_only_view_does_not_replace_a_new_owner() {
+        let controller = SupervisorHostController::new();
+        let listed_at = tokio::time::Instant::now();
+        let mut stale = PoolView::default();
+        stale
+            .owners
+            .insert("rt-reused".into(), owner("old-member", "old-process", 1));
+        let new_owner = owner("new-member", "new-process", 2);
+        controller.place_owner("rt-reused", new_owner.clone());
+        controller.update_pool(stale, listed_at);
+        assert_eq!(
+            lock(&controller.inner.pool)
+                .placed
+                .get("rt-reused")
+                .unwrap()
+                .0,
+            new_owner
+        );
+        assert!(!lock(&controller.inner.pool).loaded);
+    }
+
+    #[test]
     fn assignments_are_refused_beyond_the_pools_capacity() {
         let controller = SupervisorHostController::new();
         controller.set_pool_limits(PoolLimits::new(16, 2).unwrap());
@@ -2219,6 +2475,15 @@ mod tests {
         PoolView {
             members,
             desired: owners.keys().cloned().collect(),
+            identities: owners
+                .keys()
+                .map(|route| {
+                    (
+                        route.clone(),
+                        (format!("sandbox-{route}"), "gen".to_string()),
+                    )
+                })
+                .collect(),
             assignments: owners
                 .keys()
                 .map(|route| (route.clone(), assignment(route, route.as_bytes())))

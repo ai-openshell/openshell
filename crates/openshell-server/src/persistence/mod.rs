@@ -218,6 +218,15 @@ pub enum AtomicWrite {
         id: String,
         expected_version: u64,
     },
+    /// Require the object at `expected_version` with exactly
+    /// `expected_payload`, without changing it. A recreated object restarts
+    /// at version one, so use this where an id can be reused.
+    CheckExact {
+        object_type: String,
+        id: String,
+        expected_version: u64,
+        expected_payload: Vec<u8>,
+    },
     /// Insert a new object at resource version 1; the group fails when it
     /// exists (or its name is taken).
     Create {
@@ -246,6 +255,9 @@ impl AtomicWrite {
     fn key(&self) -> (&str, &str) {
         match self {
             Self::CheckVersion {
+                object_type, id, ..
+            }
+            | Self::CheckExact {
                 object_type, id, ..
             }
             | Self::Create {

@@ -48,11 +48,13 @@ pub use controller::{
     SUPERVISOR_IDENTITY_TOKEN_AUDIENCE, SupervisorCredential, SupervisorHostController,
 };
 pub use coordinator::{
-    ActivationRequest, InstancePlacement, InstanceSupervision, LaunchError, PendingWarmClaim,
-    PlacementFuture, PlacementRequest, PreparationRelease, PreparationRequest,
-    PreparationRetirement, PreparationRevision, PreparedRuntime, PreparedRuntimeOwner,
-    RecoverableInstance, RecoveryBaseline, RecoveryOutcome, SharedSupervision, WarmClaimIntent,
-    WarmClaimInventories, WarmClaimInventory, WarmClaimLookup, WarmClaimReservation,
+    ActivationRequest, ExternalLaunchError, ExternalPlacementError, ExternalPlacementFuture,
+    InstancePlacement, InstanceSupervision, LaunchError, PendingWarmClaim, PlacementFuture,
+    PlacementRequest, PreparationRelease, PreparationRequest, PreparationRetirement,
+    PreparationRevision, PreparedRuntime, PreparedRuntimeOwner, RecordedInstance,
+    RecordedWithdrawal, RecoverableInstance, RecoveryBaseline, RecoveryOutcome, SharedSupervision,
+    WarmClaimIntent, WarmClaimInventories, WarmClaimInventory, WarmClaimLookup,
+    WarmClaimReservation,
 };
 pub use credential::deliver_credentials;
 /// Recovery deadlines, in seconds, a supervisor may offer a sandbox runtime.

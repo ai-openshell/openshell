@@ -10,6 +10,7 @@ mod mutation_guard;
 pub mod provisioning_deadline;
 mod provisioning_operation;
 pub mod rootfs_tar;
+pub mod shared_supervision_bridge;
 mod windows_pipe;
 
 pub use mutation_guard::MutationScope;
@@ -34,7 +35,7 @@ use futures::{Stream, StreamExt};
 #[cfg(any(unix, windows))]
 use hyper_util::rt::TokioIo;
 use openshell_core::extension_protocol::{
-    ExtensionFamily, NegotiatedExtension, gateway_metadata, negotiate,
+    ExtensionFamily, NegotiatedExtension, compute_gateway_metadata, gateway_metadata, negotiate,
 };
 #[cfg(test)]
 use openshell_core::proto::ServiceAuthorizationMode;
@@ -50,6 +51,7 @@ use openshell_core::proto::compute::v1::{
     WatchSandboxesRequest, WorkloadIdentityRequest, compute_driver_client::ComputeDriverClient,
     compute_driver_server::ComputeDriver, watch_sandboxes_event,
 };
+use openshell_core::proto::extension::v1::PeerMetadata;
 use openshell_core::proto::{
     PlatformEvent, Sandbox, SandboxCondition, SandboxPhase, SandboxPolicy as ProtoSandboxPolicy,
     SandboxRestartPolicy, SandboxSpec, SandboxStatus, SandboxTemplate, SandboxWorkloadTemplate,
@@ -1122,6 +1124,18 @@ struct RemoteComputeDriver {
     app_endpoints_client: openshell_core::proto::compute::v1::compute_driver_app_endpoints_client::ComputeDriverAppEndpointsClient<tonic::service::interceptor::InterceptedService<Channel, TraceContextInterceptor>>,
     configuration_updates_client: openshell_core::proto::compute::v1::compute_driver_configuration_updates_client::ComputeDriverConfigurationUpdatesClient<tonic::service::interceptor::InterceptedService<Channel, TraceContextInterceptor>>,
     admission_acknowledgement: Arc<StdMutex<Option<String>>>,
+    /// Admission checks must repeat the same capabilities offered at startup.
+    gateway_metadata: PeerMetadata,
+}
+
+/// Pool settings for a remote driver the operator allows to receive supervisor credentials.
+pub struct ExternalSharedSupervision {
+    /// Stops the driver stream when the gateway shuts down.
+    pub shutdown: watch::Receiver<bool>,
+    /// Limits used when the driver requests placement on the gateway's pool.
+    pub pool_limits: openshell_supervisor_control::PoolLimits,
+    /// Overrides the pool's default recovery deadline when configured.
+    pub recovery_timeout_secs: Option<u32>,
 }
 
 type RemoteComputeDriverClient = ComputeDriverClient<
@@ -1129,12 +1143,13 @@ type RemoteComputeDriverClient = ComputeDriverClient<
 >;
 
 impl RemoteComputeDriver {
-    fn new(channel: Channel) -> Self {
+    fn new(channel: Channel, gateway_metadata: PeerMetadata) -> Self {
         Self {
             client: ComputeDriverClient::with_interceptor(channel.clone(), TraceContextInterceptor),
             app_endpoints_client: openshell_core::proto::compute::v1::compute_driver_app_endpoints_client::ComputeDriverAppEndpointsClient::with_interceptor(channel.clone(), TraceContextInterceptor),
             configuration_updates_client: openshell_core::proto::compute::v1::compute_driver_configuration_updates_client::ComputeDriverConfigurationUpdatesClient::with_interceptor(channel, TraceContextInterceptor),
             admission_acknowledgement: Arc::new(StdMutex::new(None)),
+            gateway_metadata,
         }
     }
 
@@ -1152,7 +1167,7 @@ impl RemoteComputeDriver {
         let current = self
             .client()
             .get_capabilities(GetCapabilitiesRequest {
-                gateway: Some(gateway_metadata(ExtensionFamily::Compute)),
+                gateway: Some(self.gateway_metadata.clone()),
             })
             .await?
             .into_inner();
@@ -1396,6 +1411,9 @@ pub struct ComputeRuntime {
     lifecycle_changed: Arc<OnceLock<LifecycleChanged>>,
     #[cfg(test)]
     sandbox_update_conflict_hook: Arc<sandbox_update_conflict_hook::SandboxUpdateConflictHook>,
+    /// Gateway-owned fence over an external driver's shared supervision: stop
+    /// and delete completion withdraw the sandbox's instances through it.
+    shared_supervision_fence: Option<shared_supervision_bridge::SupervisionFence>,
 }
 
 impl fmt::Debug for ComputeRuntime {
@@ -1420,15 +1438,6 @@ enum SupervisorSessionStateUpdate<'a> {
 
 impl ComputeRuntime {
     #[allow(clippy::too_many_arguments)]
-    #[tracing::instrument(
-        name = "driver.initialize",
-        skip_all,
-        fields(
-            otel.name = "driver.initialize",
-            otel.status_code = tracing::field::Empty,
-            driver.name = %driver_name,
-        )
-    )]
     pub(crate) async fn from_driver(
         driver_name: String,
         driver: SharedComputeDriver,
@@ -1439,7 +1448,41 @@ impl ComputeRuntime {
         tracing_log_bus: TracingLogBus,
         supervisor_sessions: Arc<SupervisorSessionRegistry>,
     ) -> Result<Self, ComputeError> {
-        let gateway = gateway_metadata(ExtensionFamily::Compute);
+        Self::from_driver_with_gateway_metadata(
+            driver_name,
+            driver,
+            driver_process,
+            store,
+            sandbox_index,
+            sandbox_watch_bus,
+            tracing_log_bus,
+            supervisor_sessions,
+            gateway_metadata(ExtensionFamily::Compute),
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[tracing::instrument(
+        name = "driver.initialize",
+        skip_all,
+        fields(
+            otel.name = "driver.initialize",
+            otel.status_code = tracing::field::Empty,
+            driver.name = %driver_name,
+        )
+    )]
+    async fn from_driver_with_gateway_metadata(
+        driver_name: String,
+        driver: SharedComputeDriver,
+        driver_process: Option<Arc<ManagedDriverProcess>>,
+        store: Arc<Store>,
+        sandbox_index: SandboxIndex,
+        sandbox_watch_bus: SandboxWatchBus,
+        tracing_log_bus: TracingLogBus,
+        supervisor_sessions: Arc<SupervisorSessionRegistry>,
+        gateway: PeerMetadata,
+    ) -> Result<Self, ComputeError> {
         let capabilities = driver
             .get_capabilities(Request::new(GetCapabilitiesRequest {
                 gateway: Some(gateway.clone()),
@@ -1518,6 +1561,7 @@ impl ComputeRuntime {
             sandbox_update_conflict_hook: Arc::new(
                 sandbox_update_conflict_hook::SandboxUpdateConflictHook::default(),
             ),
+            shared_supervision_fence: None,
         })
     }
 
@@ -1529,6 +1573,88 @@ impl ComputeRuntime {
     ) -> Self {
         self.supervisor_host = supervisor_host;
         self
+    }
+
+    /// Serve the gateway's shared supervision to an external driver that
+    /// negotiated `openshell.compute.shared-supervision`, through the
+    /// `SharedSupervisionBridge` service on its socket. The gateway keeps the
+    /// coordinator and serves the host's assignment stream exactly as for an
+    /// in-process driver. Other drivers are returned unchanged.
+    fn with_external_shared_supervision(
+        self,
+        channel: Channel,
+        config: ExternalSharedSupervision,
+    ) -> Self {
+        let extension = &self.driver_info.negotiated_extension;
+        let negotiated = extension
+            .supported_capabilities
+            .iter()
+            .chain(&extension.required_capabilities)
+            .any(|capability| {
+                capability == openshell_core::extension_protocol::COMPUTE_SHARED_SUPERVISION
+            });
+        if !negotiated {
+            return self;
+        }
+        info!(
+            driver = %self.driver_info.name,
+            "external compute driver uses the gateway's shared supervision"
+        );
+        let supervision = openshell_supervisor_control::SharedSupervision::new();
+        if let Some(recovery_timeout_secs) = config.recovery_timeout_secs {
+            supervision.set_recovery_timeout_secs(recovery_timeout_secs);
+        }
+        supervision.set_pool_limits(config.pool_limits);
+        let fence = shared_supervision_bridge::SupervisionFence::new(supervision.clone());
+        shared_supervision_bridge::spawn(
+            channel,
+            fence.clone(),
+            self.store.clone(),
+            config.shutdown,
+        );
+        let mut runtime = self.with_supervisor_host(Some(supervision.controller().clone()));
+        runtime.shared_supervision_fence = Some(fence);
+        runtime
+    }
+
+    /// Withdraw every shared-supervisor instance of a sandbox whose stop or
+    /// delete the gateway committed, independently of the driver.
+    pub(crate) async fn retire_shared_instances(&self, sandbox: &Sandbox) -> Result<(), String> {
+        if let Some(fence) = &self.shared_supervision_fence {
+            let generation = sandbox.metadata.as_ref().and_then(|metadata| {
+                metadata
+                    .annotations
+                    .get(crate::auth::sandbox_session::RUNTIME_GENERATION_ANNOTATION)
+            });
+            if let Some(generation) = generation {
+                fence
+                    .retire_generation(sandbox.object_id(), generation)
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn has_external_shared_supervision(&self) -> bool {
+        self.shared_supervision_fence.is_some()
+    }
+
+    async fn retire_superseded_shared_instances(&self, sandbox: &Sandbox) -> Result<(), String> {
+        if let Some(fence) = &self.shared_supervision_fence {
+            let generation = sandbox
+                .metadata
+                .as_ref()
+                .and_then(|metadata| {
+                    metadata
+                        .annotations
+                        .get(crate::auth::sandbox_session::RUNTIME_GENERATION_ANNOTATION)
+                })
+                .ok_or("restart has no current generation")?;
+            fence
+                .retire_superseded(sandbox.object_id(), generation)
+                .await?;
+        }
+        Ok(())
     }
 
     pub(crate) fn with_dedicated_warm_supervision(
@@ -1673,9 +1799,14 @@ impl ComputeRuntime {
         sandbox_watch_bus: SandboxWatchBus,
         tracing_log_bus: TracingLogBus,
         supervisor_sessions: Arc<SupervisorSessionRegistry>,
+        external_shared_supervision: Option<ExternalSharedSupervision>,
     ) -> Result<Self, ComputeError> {
-        let driver = Arc::new(RemoteComputeDriver::new(endpoint.channel));
-        Self::from_driver(
+        let gateway = compute_gateway_metadata(external_shared_supervision.is_some());
+        let driver = Arc::new(RemoteComputeDriver::new(
+            endpoint.channel.clone(),
+            gateway.clone(),
+        ));
+        let runtime = Self::from_driver_with_gateway_metadata(
             endpoint.name,
             driver.clone(),
             endpoint.driver_process,
@@ -1684,12 +1815,14 @@ impl ComputeRuntime {
             sandbox_watch_bus,
             tracing_log_bus,
             supervisor_sessions,
+            gateway,
         )
-        .await
-        .map(|runtime| {
-            runtime
-                .with_image_update_driver(Some(driver.clone()))
-                .with_app_endpoint_resolver(Some(driver))
+        .await?
+        .with_image_update_driver(Some(driver.clone()))
+        .with_app_endpoint_resolver(Some(driver));
+        Ok(match external_shared_supervision {
+            Some(config) => runtime.with_external_shared_supervision(endpoint.channel, config),
+            None => runtime,
         })
     }
 
@@ -4049,6 +4182,15 @@ impl ComputeRuntime {
             ));
         }
 
+        // A driver failure below restores the record this delete replaces.
+        // Held from before the `Deleting` commit until this function returns,
+        // the mark keeps the shared-supervision bridge from telling an
+        // external driver to retire a generation the rollback then restores.
+        let _delete_in_flight = self
+            .shared_supervision_fence
+            .as_ref()
+            .map(|fence| fence.begin_delete(&target.sandbox_id));
+
         // `Started` carries both sides of the CAS transition: the durable
         // `Deleting` row used to fence recovery, and the prior row used only
         // for exact-version rollback after an ambiguous driver failure.
@@ -4091,6 +4233,9 @@ impl ComputeRuntime {
 
         match result {
             Ok(response) => {
+                self.retire_shared_instances(&transition.deleting)
+                    .await
+                    .map_err(Status::internal)?;
                 let deleted = response.into_inner().deleted;
                 let completed = if deleted {
                     self.cleanup_local_state_if_sandbox_absent(&delete_guard, &target.sandbox_id)
@@ -5747,6 +5892,10 @@ impl ComputeRuntime {
                     .cleanup_stopped_sandbox_sessions(&owned)
                     .await
                     .map_err(Status::internal)?;
+                runtime
+                    .retire_superseded_shared_instances(&owned)
+                    .await
+                    .map_err(Status::internal)?;
                 let Some(armed) = runtime
                     .arm_restart_readiness_watchdog(&owned)
                     .await
@@ -7067,6 +7216,7 @@ impl ComputeRuntime {
     }
 
     async fn cleanup_sandbox_owned_records(&self, sandbox: &Sandbox) -> Result<(), String> {
+        self.retire_shared_instances(sandbox).await?;
         // Keep private update intent until atomic sandbox removal: a cleanup
         // failure or CAS conflict must leave evidence for the deletion retry.
         self.cleanup_ssh_identity(sandbox)
@@ -7246,6 +7396,14 @@ impl ComputeRuntime {
         // operations are idempotent and are retried for durable Stopped
         // records during explicit stop requests and startup recovery.
         self.supervisor_sessions.disconnect(sandbox.object_id());
+        // Restart cleanup can receive the newly claimed Starting generation.
+        if matches!(
+            SandboxPhase::try_from(sandbox.phase()),
+            Ok(SandboxPhase::Stopped | SandboxPhase::Suspended | SandboxPhase::Completed)
+        ) || is_failed_main_process_result(sandbox)
+        {
+            self.retire_shared_instances(sandbox).await?;
+        }
         self.cleanup_sandbox_ssh_sessions(sandbox.object_id(), sandbox.object_workspace())
             .await
     }
@@ -9610,6 +9768,7 @@ pub fn new_test_runtime_with_driver(
         sandbox_update_conflict_hook: Arc::new(
             sandbox_update_conflict_hook::SandboxUpdateConflictHook::default(),
         ),
+        shared_supervision_fence: None,
     }
 }
 
@@ -11153,6 +11312,7 @@ mod tests {
             sandbox_update_conflict_hook: Arc::new(
                 sandbox_update_conflict_hook::SandboxUpdateConflictHook::default(),
             ),
+            shared_supervision_fence: None,
         }
     }
 
@@ -17517,6 +17677,58 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn delete_marks_the_supervision_fence_until_a_failed_delete_restores_the_record() {
+        let driver = ControlledDriver::new();
+        driver.block_delete();
+        driver.set_delete_outcome(ControlledDeleteOutcome::Error("delete failed"));
+        driver.set_get_outcome(ControlledGetOutcome::Error("lookup failed"));
+        let mut runtime = test_runtime(driver.clone()).await;
+        let fence = shared_supervision_bridge::SupervisionFence::new(
+            openshell_supervisor_control::SharedSupervision::new(),
+        );
+        runtime.shared_supervision_fence = Some(fence.clone());
+        let sandbox = sandbox_record("sb-1", "sandbox-a", SandboxPhase::Ready);
+        runtime.store.put_message(&sandbox).await.unwrap();
+
+        let delete_runtime = runtime.clone();
+        let delete =
+            tokio::spawn(
+                async move { delete_runtime.delete_sandbox("default", "sandbox-a").await },
+            );
+        tokio::time::timeout(Duration::from_secs(1), driver.delete_started.notified())
+            .await
+            .expect("delete did not reach the driver");
+
+        // The record is `Deleting` and the driver call can still fail, so the
+        // bridge must not yet report the sandbox's generation stale.
+        let deleting = runtime
+            .store
+            .get_message::<Sandbox>("sb-1")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(deleting.phase(), SandboxPhase::Deleting as i32);
+        assert!(fence.delete_in_flight("sb-1"));
+
+        driver.release_delete();
+        tokio::time::timeout(Duration::from_secs(1), delete)
+            .await
+            .expect("delete did not finish")
+            .unwrap()
+            .unwrap_err();
+
+        // The failed delete restored the record and only then dropped its mark.
+        let restored = runtime
+            .store
+            .get_message::<Sandbox>("sb-1")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(restored.phase(), SandboxPhase::Ready as i32);
+        assert!(!fence.delete_in_flight("sb-1"));
+    }
+
+    #[tokio::test]
     async fn delete_error_cleans_local_state_after_another_replica_removes_row() {
         let driver = ControlledDriver::new();
         driver.block_delete();
@@ -19911,7 +20123,8 @@ mod tests {
             .await
             .expect("connect over the named pipe");
         assert_eq!(endpoint.name, "pipe-test");
-        let remote = RemoteComputeDriver::new(endpoint.channel);
+        let remote =
+            RemoteComputeDriver::new(endpoint.channel, gateway_metadata(ExtensionFamily::Compute));
         let capabilities = remote
             .get_capabilities(Request::new(GetCapabilitiesRequest {
                 gateway: Some(gateway_metadata(ExtensionFamily::Compute)),
@@ -19947,7 +20160,8 @@ mod tests {
             connect_remote_compute_driver_trusting("reconnect-test", Path::new(&pipe), owner)
                 .await
                 .expect("connect over the named pipe");
-        let remote = RemoteComputeDriver::new(endpoint.channel);
+        let remote =
+            RemoteComputeDriver::new(endpoint.channel, gateway_metadata(ExtensionFamily::Compute));
         let capabilities = || {
             remote.get_capabilities(Request::new(GetCapabilitiesRequest {
                 gateway: Some(gateway_metadata(ExtensionFamily::Compute)),
@@ -20059,7 +20273,8 @@ mod tests {
         let endpoint = connect_remote_compute_driver("external-test", &socket_path)
             .await
             .unwrap();
-        let remote = RemoteComputeDriver::new(endpoint.channel);
+        let remote =
+            RemoteComputeDriver::new(endpoint.channel, gateway_metadata(ExtensionFamily::Compute));
         let sandbox = DriverSandbox {
             id: "sb-trace".to_string(),
             name: "trace-sandbox".to_string(),
@@ -20184,6 +20399,7 @@ mod tests {
             SandboxWatchBus::new(),
             TracingLogBus::new(),
             Arc::new(SupervisorSessionRegistry::new()),
+            None,
         )
         .await
         .unwrap();
@@ -20244,6 +20460,7 @@ endpoint = { kind = "unix", socket_path = "/run/agent-substrate/isolation.sock" 
             SandboxWatchBus::new(),
             TracingLogBus::new(),
             Arc::new(SupervisorSessionRegistry::new()),
+            None,
         )
         .await
         .unwrap()
@@ -20511,6 +20728,7 @@ endpoint = { kind = "unix", socket_path = "/run/agent-substrate/isolation.sock" 
             SandboxWatchBus::new(),
             TracingLogBus::new(),
             Arc::new(SupervisorSessionRegistry::new()),
+            None,
         )
         .await
         .unwrap();
@@ -20553,6 +20771,7 @@ endpoint = { kind = "unix", socket_path = "/run/agent-substrate/isolation.sock" 
             SandboxWatchBus::new(),
             TracingLogBus::new(),
             Arc::new(SupervisorSessionRegistry::new()),
+            None,
         )
         .await
         .unwrap();
@@ -20730,7 +20949,8 @@ endpoint = { kind = "unix", socket_path = "/run/agent-substrate/isolation.sock" 
         let endpoint = connect_remote_compute_driver("external-test", &socket_path)
             .await
             .unwrap();
-        let remote = RemoteComputeDriver::new(endpoint.channel);
+        let remote =
+            RemoteComputeDriver::new(endpoint.channel, gateway_metadata(ExtensionFamily::Compute));
         remote
             .get_capabilities(Request::new(GetCapabilitiesRequest {
                 gateway: Some(gateway_metadata(ExtensionFamily::Compute)),
@@ -20805,6 +21025,7 @@ endpoint = { kind = "unix", socket_path = "/run/agent-substrate/isolation.sock" 
                 SandboxWatchBus::new(),
                 TracingLogBus::new(),
                 Arc::new(SupervisorSessionRegistry::new()),
+                None,
             )
             .await
             .unwrap();
