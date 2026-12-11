@@ -23,6 +23,16 @@ let
     OVMF = firmwarePkgs.OVMF;
   };
   qemu = qemuPkgs.qemu.override { hostCpuOnly = true; };
+  # Fedora 45's Python 3.15 requires ansible-core 2.22.
+  ansible = pkgs.ansible.overridePythonAttrs (_: {
+    version = "2.22.1";
+    src = pkgs.fetchFromGitHub {
+      owner = "ansible";
+      repo = "ansible";
+      tag = "v2.22.1";
+      hash = "sha256-LSv6e2/tFfTCOPuMbtw8v0pPGIiwtM02m+7VyanuXKc=";
+    };
+  });
   nextestVersion =
     let
       version = "0.9.143";
@@ -351,7 +361,7 @@ let
     name = "tmachine";
     runtimeInputs = [
       qemu
-      pkgs.ansible
+      ansible
       pkgs.git
       pkgs.sshpass
     ];
@@ -371,7 +381,7 @@ let
     name = "openshell-test-runner";
     runtimeInputs = [
       qemu
-      pkgs.ansible
+      ansible
       pkgs.cargo-nextest
       pkgs.coreutils
       pkgs.git
