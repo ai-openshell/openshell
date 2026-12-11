@@ -15,31 +15,21 @@
     - name: Wait for SSH
       ansible.builtin.wait_for_connection:
   tasks:
-    - name: Copy the MCP conformance image
+    # K3s is stopped in the environment layer. It imports the archives in
+    # agent/images when the installer starts it.
+    - name: Create the K3s image import directory
+      become: true
+      ansible.builtin.file:
+        path: /var/lib/rancher/k3s/agent/images
+        state: directory
+        mode: "0755"
+
+    - name: Stage the MCP conformance image for K3s to import
       become: true
       ansible.builtin.copy:
         src: "{{ mcp_conformance_image }}"
-        dest: /var/tmp/openshell-mcp-conformance.tar
+        dest: /var/lib/rancher/k3s/agent/images/openshell-mcp-conformance.tar
         mode: "0600"
-
-    - name: Import the MCP conformance image into K3s
-      become: true
-      ansible.builtin.command:
-        argv:
-          - /usr/local/bin/k3s
-          - ctr
-          - --namespace
-          - k8s.io
-          - images
-          - import
-          - /var/tmp/openshell-mcp-conformance.tar
-      changed_when: true
-
-    - name: Remove the MCP conformance image archive
-      become: true
-      ansible.builtin.file:
-        path: /var/tmp/openshell-mcp-conformance.tar
-        state: absent
 
     - name: Create the MCP conformance runner directory
       become: true
