@@ -185,6 +185,7 @@ impl KubernetesComputeDriver {
                 sandbox_gid: gid,
                 boundary_port: self.config.sandbox_runtime.boundary_port,
                 sandbox_secret_name: &names.sandbox_secret,
+                launch_mode: SandboxLaunchMode::PreparedFile,
             },
         )
         .map_err(KubernetesDriverError::InvalidArgument)?;
@@ -950,6 +951,7 @@ fn validate_pod(
         record.uid,
         record.gid,
         &record.names().sandbox_secret,
+        SandboxLaunchMode::PreparedFile,
     )
 }
 

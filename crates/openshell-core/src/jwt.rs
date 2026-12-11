@@ -65,6 +65,8 @@ mod session {
     pub const DEFAULT_SESSION_TOKEN_TTL: Duration = Duration::from_hours(1);
     pub const MIN_SESSION_TOKEN_TTL: Duration = Duration::from_mins(1);
     pub const MAX_SESSION_TOKEN_TTL: Duration = Duration::from_hours(1);
+    /// Lifetime of a single-use runtime Join capability.
+    pub const JOIN_TOKEN_TTL: Duration = Duration::from_mins(15);
     pub const MAX_SESSION_CLOCK_LEEWAY: Duration = Duration::from_secs(30);
 
     const GATEWAY_ISSUER_PREFIX: &str = "openshell-gateway:";
@@ -1075,7 +1077,7 @@ mod session {
             resource_binding: BTreeMap<String, String>,
         ) -> Result<MintedSessionToken, SessionJwtError> {
             let ttl = if profile == SessionTokenProfile::Join {
-                Some(Duration::from_mins(15))
+                Some(JOIN_TOKEN_TTL)
             } else if profile == SessionTokenProfile::Runtime {
                 Some(MAX_SESSION_TOKEN_TTL)
             } else {
@@ -1247,9 +1249,9 @@ mod session {
             let component = match self.profile {
                 SessionTokenProfile::Join | SessionTokenProfile::Runtime => {
                     let maximum = if self.profile == SessionTokenProfile::Join {
-                        900
+                        i64::try_from(JOIN_TOKEN_TTL.as_secs()).unwrap_or(i64::MAX)
                     } else {
-                        3600
+                        i64::try_from(MAX_SESSION_TOKEN_TTL.as_secs()).unwrap_or(i64::MAX)
                     };
                     if claims.exp == 0 || claims.exp.saturating_sub(claims.iat) > maximum {
                         return Err(SessionJwtError::InvalidLifetime);

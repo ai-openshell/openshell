@@ -21,7 +21,12 @@ use serde::{Deserialize, Serialize};
 use crate::proto::SandboxInstanceAssignment;
 
 /// Largest launch material one assignment may carry.
-pub const MAX_LAUNCH_MATERIAL_BYTES: usize = 256 * 1024;
+///
+/// Budgets for an admitted `BoundaryConfig` (up to 256 KiB workload
+/// environment + 256 KiB main-process argv, JSON-encoded), `JoinServerConfig`,
+/// and gateway/proxy credentials while staying within Kubernetes' 1 MiB Secret
+/// decoded-value limit and `bootstrap::MAX_CONFIG_BYTES`.
+pub const MAX_LAUNCH_MATERIAL_BYTES: usize = 1024 * 1024;
 /// Time a shared supervisor gives a withdrawn sandbox instance's workload to
 /// stop before cancelling the instance.
 pub const INSTANCE_REMOVAL_GRACE: Duration = Duration::from_secs(20);
@@ -364,5 +369,125 @@ mod tests {
                 .to_string()
                 .contains("too large")
         );
+    }
+
+    #[test]
+    fn shared_assignment_accepts_large_workload_environment_with_join_bootstrap() {
+        use openshell_sandbox_backend::boundary_protocol::{
+            BoundaryConfig, BoundaryListener, GatewayVerificationKey, SandboxTlsClientConfig,
+            SandboxTlsServerConfig,
+        };
+        use std::collections::{BTreeMap, HashMap};
+        use std::path::PathBuf;
+
+        let route = "rt-0123456789abcdef".to_string();
+        let generation = "gen-large-env".to_string();
+        let session_id = openshell_core::SandboxSessionId::new();
+        let session_rotation = openshell_core::jwt::SessionRotation::new(1).unwrap();
+        let auth_epoch = openshell_core::jwt::CredentialEpoch::new(1).unwrap();
+        let workload_identity = serde_json::from_value(serde_json::json!({
+            "uid": 1000,
+            "gid": 1000,
+            "supplementary_gids": [],
+            "source": "test",
+            "resource_digest": "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        }))
+        .unwrap();
+        let provisioning_evidence = serde_json::from_value(serde_json::json!({
+            "generation": generation,
+            "evidence_digest": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        }))
+        .unwrap();
+        let mut child_env = HashMap::new();
+        child_env.insert("BIG_PAYLOAD".to_string(), "a".repeat(255 * 1024));
+        let boundary_config = BoundaryConfig {
+            boundary_id: "sandbox-large-env".to_string(),
+            generation: generation.clone(),
+            session_id,
+            session_rotation,
+            auth_epoch,
+            gateway_id: "gw-test".to_string(),
+            verification_keys: vec![GatewayVerificationKey {
+                key_id: "k1".to_string(),
+                public_key_pem: "-----BEGIN PUBLIC KEY-----\ntest\n-----END PUBLIC KEY-----\n"
+                    .to_string(),
+            }],
+            listener: BoundaryListener::RuntimeInitiatedTlsTcp {
+                authority: "openshell-supervisor.internal".to_string(),
+                addresses: vec!["127.0.0.1:18443".parse().unwrap()],
+                tls: SandboxTlsServerConfig {
+                    certificate_chain_path: PathBuf::from("/.openshell/state/bootstrap/tls.crt"),
+                    private_key_path: PathBuf::from("/.openshell/state/bootstrap/tls.key"),
+                },
+                route: Some(route.clone()),
+            },
+            resource_claims: BTreeMap::new(),
+            resource_claim_files: BTreeMap::new(),
+            workload_identity,
+            provisioning_evidence,
+            child_env: child_env.clone(),
+        };
+        let (_, join_server) = openshell_sandbox_backend::bootstrap::provision(
+            boundary_config,
+            "127.0.0.1:18443".to_string(),
+            route.clone(),
+        )
+        .unwrap();
+        let tls =
+            openshell_sandbox_backend::boundary_protocol::generate_sandbox_tls_material(session_id)
+                .unwrap();
+        let registration = SandboxInstanceRegistration {
+            route: route.clone(),
+            sandbox_id: "sandbox-large-env".to_string(),
+            sandbox_name: "large-env".to_string(),
+            runtime_descriptor: SandboxRuntimeDescriptor {
+                boundary_id: "sandbox-large-env".to_string(),
+                generation: generation.clone(),
+                session_id,
+                transport: SandboxTransport::RuntimeInitiatedRouted {
+                    authority: "openshell-supervisor.internal".to_string(),
+                    route,
+                },
+                workload_identity: join_server.config.workload_identity.clone(),
+                tls: SandboxTlsClientConfig {
+                    server_name: tls.server_name,
+                    trust_anchor_pem: tls.trust_anchor_pem,
+                },
+                host_gateway_ip: None,
+                resource_claims: BTreeMap::new(),
+                provisioning_evidence: join_server.config.provisioning_evidence.clone(),
+            },
+            bootstrap: Some(join_server),
+            auth: serde_json::from_value(serde_json::json!({
+                "session_id": session_id,
+                "runtime_generation": generation,
+                "session_rotation": 1,
+                "auth_epoch": 1,
+                "gateway_token": "test-gateway-token",
+                "gateway_expires_at": 0,
+                "sandbox_token": "test-bound-sandbox-token",
+                "sandbox_expires_at": 0
+            }))
+            .unwrap(),
+            main_process_spec: serde_json::to_string(
+                &openshell_core::sandbox_env::MainProcessConfig::scratch(),
+            )
+            .unwrap(),
+            workdir: None,
+            container_image: "sandbox:latest".to_string(),
+            proxy_ca: ProxyCaMaterial {
+                certificate_pem: tls.certificate_chain_pem,
+                private_key_pem: SecretPem::new(tls.private_key_pem),
+            },
+            trace_context: None,
+        };
+
+        let assignment = registration.to_assignment().unwrap();
+        assert!(
+            assignment.launch_material.len() > 256 * 1024,
+            "regression case must exceed the former 256 KiB cap"
+        );
+        let decoded = SandboxInstanceRegistration::from_assignment(&assignment).unwrap();
+        assert_eq!(decoded.bootstrap.unwrap().config.child_env, child_env);
     }
 }

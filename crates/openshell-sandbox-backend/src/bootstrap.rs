@@ -14,8 +14,8 @@ use std::time::Duration;
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use openshell_core::jwt::{
-    SandboxId, SandboxRuntimeIdentity, SessionJwtIssuer, SessionJwtVerifier, SessionTokenProfile,
-    SessionVerificationKey, SystemJwtClock,
+    JOIN_TOKEN_TTL, SandboxId, SandboxRuntimeIdentity, SessionJwtIssuer, SessionJwtVerifier,
+    SessionTokenProfile, SessionVerificationKey, SystemJwtClock,
 };
 use openshell_isolation_interface::contract::BoundaryDuplexStream;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, pem::PemObject};
@@ -421,7 +421,9 @@ impl Client {
         &self,
         raw: BoundaryDuplexStream,
     ) -> Result<(BoundaryDuplexStream, Option<BoundaryConfig>), String> {
-        let (stream, config) = self.authenticate_inner(raw).await?;
+        let (stream, config) = tokio::time::timeout(EXCHANGE_TIMEOUT, self.authenticate_inner(raw))
+            .await
+            .map_err(|_| "runtime authentication timed out".to_string())??;
         Ok((Box::new(stream), config))
     }
 
@@ -479,7 +481,7 @@ impl Client {
         if candidates.is_empty() {
             return Err("missing runtime supervisor address".into());
         }
-        tokio::time::timeout(Duration::from_mins(2), async {
+        tokio::time::timeout(JOIN_TOKEN_TTL, async {
             let mut candidate_index = 0usize;
             let mut target = candidates[candidate_index].to_string();
             let mut redirects = 0;
@@ -676,4 +678,153 @@ async fn read_frame(
     let mut bytes = vec![0; length];
     stream.read_exact(&mut bytes).await?;
     Ok(bytes)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use crate::boundary_protocol::{
+        BoundaryListener, GatewayVerificationKey, SandboxTlsServerConfig,
+    };
+    use crate::runtime_routed::{RuntimeRouter, new_route_handle};
+    use openshell_core::jwt::{CredentialEpoch, SessionRotation};
+    use openshell_core::sandbox_session::SandboxSessionId;
+    use openshell_isolation_interface::contract::{ProvisioningEvidence, ResolvedWorkloadIdentity};
+    use std::collections::BTreeMap;
+    use std::path::PathBuf;
+
+    struct AlwaysRedeem;
+    impl Redemption for AlwaysRedeem {
+        fn redeem(&self) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + '_>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    fn sample_config(address: SocketAddr, route: &str) -> BoundaryConfig {
+        BoundaryConfig {
+            boundary_id: "sandbox-bootstrap-test".into(),
+            generation: "gen-1".into(),
+            session_id: SandboxSessionId::new(),
+            session_rotation: SessionRotation::new(1).unwrap(),
+            auth_epoch: CredentialEpoch::new(1).unwrap(),
+            gateway_id: "gw-test".into(),
+            verification_keys: vec![GatewayVerificationKey {
+                key_id: "k1".into(),
+                public_key_pem: "pem".into(),
+            }],
+            listener: BoundaryListener::RuntimeInitiatedTlsTcp {
+                authority: "openshell-supervisor.internal".into(),
+                addresses: vec![address],
+                tls: SandboxTlsServerConfig {
+                    certificate_chain_path: PathBuf::from("/tmp/tls.crt"),
+                    private_key_path: PathBuf::from("/tmp/tls.key"),
+                },
+                route: Some(route.into()),
+            },
+            resource_claims: BTreeMap::new(),
+            resource_claim_files: BTreeMap::new(),
+            workload_identity: ResolvedWorkloadIdentity::new(
+                1000,
+                1000,
+                Vec::new(),
+                "test".into(),
+                "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".into(),
+            )
+            .unwrap(),
+            provisioning_evidence: ProvisioningEvidence::from_enforcement_evidence(
+                "gen-1",
+                b"evidence",
+            )
+            .unwrap(),
+            child_env: HashMap::new(),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn bootstrap_waits_for_late_route_within_default_placement_grace() {
+        openshell_crypto::tls::ensure_default_provider();
+        let router = RuntimeRouter::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let addr = router.local_addr();
+        let route = new_route_handle();
+        let config = sample_config(addr, &route);
+        let runtime_identity = identity(&config).unwrap();
+        let (credentials, pending) = provision_pending(
+            &runtime_identity,
+            config.session_id,
+            &config.gateway_id,
+            addr.to_string(),
+            route.clone(),
+        )
+        .unwrap();
+        let client_tls = pending.client_tls.clone();
+        let server_config = pending.finish(config.clone());
+        let client = Client::new(credentials).unwrap();
+
+        let bootstrap_reg = register(server_config, Arc::new(AlwaysRedeem)).unwrap();
+        let publisher = tokio::spawn({
+            let route = route.clone();
+            async move {
+                tokio::time::sleep(Duration::from_secs(150)).await;
+                let route_reg = router.register(&route, &client_tls).unwrap();
+                let _accepted = route_reg.accept(&client_tls).await.unwrap();
+            }
+        });
+
+        let (received, _detached) = client.bootstrap().await.unwrap();
+        assert_eq!(received.boundary_id, config.boundary_id);
+        publisher.await.unwrap();
+        drop(bootstrap_reg);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn authenticate_times_out_when_peer_stalls_and_allows_subsequent_retry() {
+        openshell_crypto::tls::ensure_default_provider();
+        let addr: SocketAddr = "127.0.0.1:5500".parse().unwrap();
+        let route = new_route_handle();
+        let config = sample_config(addr, &route);
+        let runtime_identity = identity(&config).unwrap();
+        let (credentials, pending) = provision_pending(
+            &runtime_identity,
+            config.session_id,
+            &config.gateway_id,
+            addr.to_string(),
+            route,
+        )
+        .unwrap();
+        let client_tls = pending.client_tls.clone();
+        let server_config = pending.finish(config);
+        let bootstrap_reg = register(server_config, Arc::new(AlwaysRedeem)).unwrap();
+        let exchange = lookup_tls(&client_tls).unwrap();
+        let client = Client::new(credentials).unwrap();
+
+        // Initial join succeeds and installs the session reconnect token.
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let server_task = tokio::spawn({
+            let exchange = exchange.clone();
+            async move { exchange.authenticate(Box::new(server_io)).await }
+        });
+        let (_stream, joined_config) = client.authenticate(Box::new(client_io)).await.unwrap();
+        assert!(joined_config.is_some());
+        server_task.await.unwrap().unwrap();
+
+        // Stalled peer during reconnect authentication must time out.
+        let (stalled_client, _stalled_server) = tokio::io::duplex(64);
+        let err = client
+            .authenticate(Box::new(stalled_client))
+            .await
+            .err()
+            .expect("stalled reconnect must time out");
+        assert!(err.contains("timed out"), "unexpected error: {err}");
+
+        // A subsequent healthy reconnect succeeds.
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let server_task = tokio::spawn({
+            let exchange = exchange.clone();
+            async move { exchange.authenticate(Box::new(server_io)).await }
+        });
+        let (_stream, reconnect_config) = client.authenticate(Box::new(client_io)).await.unwrap();
+        assert!(reconnect_config.is_none());
+        server_task.await.unwrap().unwrap();
+        drop(bootstrap_reg);
+    }
 }

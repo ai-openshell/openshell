@@ -15,10 +15,10 @@ use crate::isolation::{
 };
 use crate::lifecycle::LifecycleGates;
 use crate::sandbox_runtime::{
-    BOUNDARY_CERTIFICATE_PATH, BOUNDARY_PRIVATE_KEY_PATH, ClientTlsMaterial, SHARED_INSTANCE_KEY,
-    SUPERVISOR_TERMINATION_GRACE_PERIOD_SECONDS, SandboxRuntimeNames, SupervisorClientTls,
-    boundary_service, boundary_service_matches_mode, control_policy, generate_proxy_ca_material,
-    image_pull_secret_copy, sandbox_bootstrap_secret,
+    BOUNDARY_CERTIFICATE_PATH, BOUNDARY_CONFIG_PATH, BOUNDARY_PRIVATE_KEY_PATH, ClientTlsMaterial,
+    SANDBOX_BOOTSTRAP_INPUT_PATH, SHARED_INSTANCE_KEY, SUPERVISOR_TERMINATION_GRACE_PERIOD_SECONDS,
+    SandboxRuntimeNames, SupervisorClientTls, boundary_service, boundary_service_matches_mode,
+    control_policy, generate_proxy_ca_material, image_pull_secret_copy, sandbox_bootstrap_secret,
     sandbox_owner_reference as sandbox_runtime_sandbox_owner_reference, shared_control_policy,
     shared_instance_secret, supervisor_bootstrap_secret, supervisor_pod, workload_fence,
 };
@@ -2753,6 +2753,7 @@ impl KubernetesComputeDriver {
             sandbox_gid: resolved_group_id,
             boundary_port: self.config.sandbox_runtime.boundary_port,
             sandbox_secret_name: &proxy_names.sandbox_secret,
+            launch_mode: SandboxLaunchMode::Join,
         };
         let kube_name = self.config.kube_resource_name(workspace, name);
         let mut data = sandbox_to_k8s_spec(sandbox.spec.as_ref(), &params)
@@ -3199,6 +3200,7 @@ impl KubernetesComputeDriver {
         uid: u32,
         gid: u32,
         sandbox_secret_name: &str,
+        launch_mode: SandboxLaunchMode,
     ) -> Result<(), KubernetesDriverError> {
         let fail = |message: &str| {
             KubernetesDriverError::Precondition(format!(
@@ -3363,21 +3365,59 @@ impl KubernetesComputeDriver {
             .find(|container| container.name == SANDBOX_BOOTSTRAP_CONTAINER_NAME)
             .ok_or_else(|| fail("trusted bootstrap init container missing"))?;
         check_container(bootstrap, "bootstrap init container")?;
-        for (name, key) in openshell_sandbox_backend::bootstrap::ENV_KEYS {
-            let matches = agent.env.as_deref().unwrap_or_default().iter().any(|env| {
-                env.name == name
-                    && env
-                        .value_from
-                        .as_ref()
-                        .and_then(|source| source.secret_key_ref.as_ref())
-                        .is_some_and(|reference| {
-                            reference.name == sandbox_secret_name
-                                && reference.key == key
-                                && reference.optional != Some(true)
-                        })
-            });
-            if !matches {
-                return Err(fail("generation-specific Join token reference changed"));
+        match launch_mode {
+            SandboxLaunchMode::Join => {
+                for (name, key) in openshell_sandbox_backend::bootstrap::ENV_KEYS {
+                    let matches = agent.env.as_deref().unwrap_or_default().iter().any(|env| {
+                        env.name == name
+                            && env
+                                .value_from
+                                .as_ref()
+                                .and_then(|source| source.secret_key_ref.as_ref())
+                                .is_some_and(|reference| {
+                                    reference.name == sandbox_secret_name
+                                        && reference.key == key
+                                        && reference.optional != Some(true)
+                                })
+                    });
+                    if !matches {
+                        return Err(fail("generation-specific Join token reference changed"));
+                    }
+                }
+            }
+            SandboxLaunchMode::PreparedFile => {
+                let mounts_volume = |container: &k8s_openapi::api::core::v1::Container,
+                                     volume_name: &str| {
+                    container
+                        .volume_mounts
+                        .as_deref()
+                        .unwrap_or_default()
+                        .iter()
+                        .any(|mount| mount.name == volume_name)
+                };
+                if mounts_volume(agent, SANDBOX_BOOTSTRAP_VOLUME_NAME)
+                    || !mounts_volume(bootstrap, SANDBOX_BOOTSTRAP_VOLUME_NAME)
+                {
+                    return Err(fail(
+                        "bootstrap Secret must be mounted only by the trusted init container",
+                    ));
+                }
+                let secret_matches =
+                    spec.volumes
+                        .as_deref()
+                        .unwrap_or_default()
+                        .iter()
+                        .any(|volume| {
+                            volume.name == SANDBOX_BOOTSTRAP_VOLUME_NAME
+                                && volume
+                                    .secret
+                                    .as_ref()
+                                    .and_then(|secret| secret.secret_name.as_deref())
+                                    == Some(sandbox_secret_name)
+                        });
+                if !secret_matches {
+                    return Err(fail("generation-specific sandbox Secret changed"));
+                }
             }
         }
         Ok(())
@@ -3650,23 +3690,24 @@ impl KubernetesComputeDriver {
             ),
             &self.config.supervisor_runtime_class_name,
         );
-        pod.spec.as_mut().unwrap().containers[0]
-            .env
-            .get_or_insert_default()
-            .push(k8s_openapi::api::core::v1::EnvVar {
-                name: openshell_sandbox_backend::bootstrap::SERVER_ENV.into(),
-                value: Some(format!(
-                    "/.openshell/supervisor/{}",
-                    openshell_sandbox_backend::bootstrap::SERVER_FILE
-                )),
-                ..Default::default()
-            });
         if warm {
             warm_pool::configure_dedicated_pod(
                 &mut pod,
                 names,
                 self.config.sandbox_runtime.boundary_port,
             );
+        } else {
+            pod.spec.as_mut().unwrap().containers[0]
+                .env
+                .get_or_insert_default()
+                .push(k8s_openapi::api::core::v1::EnvVar {
+                    name: openshell_sandbox_backend::bootstrap::SERVER_ENV.into(),
+                    value: Some(format!(
+                        "/.openshell/supervisor/{}",
+                        openshell_sandbox_backend::bootstrap::SERVER_FILE
+                    )),
+                    ..Default::default()
+                });
         }
         Ok(pod)
     }
@@ -3988,6 +4029,7 @@ impl KubernetesComputeDriver {
             agent_uid,
             agent_gid,
             &names.sandbox_secret,
+            SandboxLaunchMode::Join,
         )?;
         let workload_pod_uid =
             workload_pod.metadata.uid.clone().ok_or_else(|| {
@@ -4859,6 +4901,7 @@ impl KubernetesComputeDriver {
                 self.config.sandbox_runtime_image_pull_policy,
                 agent_uid,
                 agent_gid,
+                SandboxLaunchMode::Join,
             ),
         )?;
 
@@ -8247,11 +8290,25 @@ fn sandbox_bootstrap_init_container(
     pull_policy: Option<crate::KubernetesImagePullPolicy>,
     uid: u32,
     gid: u32,
+    launch_mode: SandboxLaunchMode,
 ) -> serde_json::Value {
+    let mut command = vec!["/openshell-sandbox", "bootstrap"];
+    let mut volume_mounts = vec![
+        serde_json::json!({"name": SANDBOX_RUNTIME_VOLUME_NAME, "mountPath": SANDBOX_RUNTIME_MOUNT_PATH}),
+        serde_json::json!({"name": SANDBOX_STATE_VOLUME_NAME, "mountPath": SANDBOX_STATE_MOUNT_PATH}),
+    ];
+    if matches!(launch_mode, SandboxLaunchMode::PreparedFile) {
+        command.push("--stage-bundle");
+        volume_mounts.push(serde_json::json!({
+            "name": SANDBOX_BOOTSTRAP_VOLUME_NAME,
+            "mountPath": SANDBOX_BOOTSTRAP_INPUT_PATH,
+            "readOnly": true
+        }));
+    }
     let mut bootstrap = serde_json::json!({
         "name": SANDBOX_BOOTSTRAP_CONTAINER_NAME,
         "image": image,
-        "command": ["/openshell-sandbox", "bootstrap"],
+        "command": command,
         "securityContext": {
             "runAsUser": uid,
             "runAsGroup": gid,
@@ -8260,10 +8317,7 @@ fn sandbox_bootstrap_init_container(
             "allowPrivilegeEscalation": false,
             "capabilities": {"drop": ["ALL"]}
         },
-        "volumeMounts": [
-            {"name": SANDBOX_RUNTIME_VOLUME_NAME, "mountPath": SANDBOX_RUNTIME_MOUNT_PATH},
-            {"name": SANDBOX_STATE_VOLUME_NAME, "mountPath": SANDBOX_STATE_MOUNT_PATH}
-        ]
+        "volumeMounts": volume_mounts
     });
     if let Some(policy) = pull_policy {
         bootstrap["imagePullPolicy"] = serde_json::json!(policy.as_kubernetes_str());
@@ -8380,6 +8434,12 @@ fn apply_supervisor_sandbox_runtime_boundary(
             "emptyDir": {"medium": "Memory"}
         }),
     ]);
+    if matches!(params.launch_mode, SandboxLaunchMode::PreparedFile) {
+        volumes.push(serde_json::json!({
+            "name": SANDBOX_BOOTSTRAP_VOLUME_NAME,
+            "secret": {"secretName": params.sandbox_secret_name, "defaultMode": 0o400}
+        }));
+    }
 
     let init_containers = spec
         .entry("initContainers")
@@ -8391,6 +8451,7 @@ fn apply_supervisor_sandbox_runtime_boundary(
         params.sandbox_runtime_image_pull_policy,
         params.sandbox_uid,
         params.sandbox_gid,
+        params.launch_mode,
     ));
 
     let containers = spec
@@ -8406,13 +8467,18 @@ fn apply_supervisor_sandbox_runtime_boundary(
     let container = containers[index]
         .as_object_mut()
         .expect("agent container must be an object");
-    container.insert(
-        "command".to_string(),
-        serde_json::json!([
+    let command = match params.launch_mode {
+        SandboxLaunchMode::Join => serde_json::json!([
             format!("{SANDBOX_RUNTIME_MOUNT_PATH}/openshell-sandbox"),
             "--join",
         ]),
-    );
+        SandboxLaunchMode::PreparedFile => serde_json::json!([
+            format!("{SANDBOX_RUNTIME_MOUNT_PATH}/openshell-sandbox"),
+            "--bootstrap",
+            BOUNDARY_CONFIG_PATH,
+        ]),
+    };
+    container.insert("command".to_string(), command);
     container.insert(
         "securityContext".to_string(),
         serde_json::json!({
@@ -8655,6 +8721,16 @@ fn default_workspace_volume_claim_templates(
     }])
 }
 
+/// How a workload Pod acquires its boundary configuration and supervisor trust.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum SandboxLaunchMode {
+    /// Cold and restarted Pods join the supervisor over the wire with a Secret-backed Join token.
+    #[default]
+    Join,
+    /// Prepared warm-pool Pods stage `boundary.json`, `tls.crt`, and `tls.key` from their Secret.
+    PreparedFile,
+}
+
 /// Parameters shared by `sandbox_to_k8s_spec` and `sandbox_template_to_k8s`.
 #[allow(clippy::struct_excessive_bools)]
 struct SandboxPodParams<'a> {
@@ -8677,6 +8753,8 @@ struct SandboxPodParams<'a> {
     boundary_port: u16,
     /// Immutable Secret name for this workload Pod generation.
     sandbox_secret_name: &'a str,
+    /// How the workload Pod acquires its boundary configuration.
+    launch_mode: SandboxLaunchMode,
 }
 
 impl Default for SandboxPodParams<'_> {
@@ -8697,6 +8775,7 @@ impl Default for SandboxPodParams<'_> {
             sandbox_gid: DEFAULT_SANDBOX_UID,
             boundary_port: 5500,
             sandbox_secret_name: "os-sandbox-test-generation",
+            launch_mode: SandboxLaunchMode::Join,
         }
     }
 }
@@ -9003,10 +9082,12 @@ fn sandbox_template_to_k8s_with_validated_config(
     let mut result = serde_json::Value::Object(template_value);
 
     apply_supervisor_sandbox_runtime_boundary(&mut result, params);
-    configure_bootstrap_container(
-        &mut result["spec"]["containers"],
-        params.sandbox_secret_name,
-    );
+    if matches!(params.launch_mode, SandboxLaunchMode::Join) {
+        configure_bootstrap_container(
+            &mut result["spec"]["containers"],
+            params.sandbox_secret_name,
+        );
+    }
 
     // Inject workspace persistence (init container + PVC volume mount) so
     // that /sandbox data survives pod rescheduling. Skipped when the user
@@ -10032,7 +10113,6 @@ fn spawn_namespace_file_watcher(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sandbox_runtime::BOUNDARY_CONFIG_PATH;
 
     /// Serve Pod GETs over one reusable HTTP/1 connection per client,
     /// delaying a request for Pod `slow-<millis>` by that many milliseconds.
@@ -13251,7 +13331,7 @@ mod tests {
                 BOUNDARY_PRIVATE_KEY_PATH,
                 SANDBOX_POD_IDENTITY_MOUNT_PATH,
                 SANDBOX_POD_UID_PATH,
-                crate::sandbox_runtime::SANDBOX_BOOTSTRAP_INPUT_PATH,
+                SANDBOX_BOOTSTRAP_INPUT_PATH,
                 "/run",
                 "/run/",
                 "/run/custom",
@@ -15853,7 +15933,13 @@ mod tests {
             serde_json::json!({"name": "openshell-sandbox-bootstrap", "image": "sandbox:0.1.2"}),
             workspace_init.clone(),
         ];
-        let bootstrap = sandbox_bootstrap_init_container("sandbox:0.1.3", None, 1500, 1500);
+        let bootstrap = sandbox_bootstrap_init_container(
+            "sandbox:0.1.3",
+            None,
+            1500,
+            1500,
+            SandboxLaunchMode::Join,
+        );
 
         replace_sandbox_bootstrap_init_container(&mut init_containers, bootstrap.clone()).unwrap();
 

@@ -308,6 +308,32 @@ mod linux {
         run_boundary_source(None, qualification)
     }
 
+    /// Launch from a staged `BoundaryConfig` file (used by warm-pool prepared
+    /// Pods that park before being claimed by a sandbox generation).
+    pub fn run_bootstrap_boundary(
+        config_path: &Path,
+        qualification: crate::RuntimeQualification,
+    ) -> Result<(), String> {
+        install_boundary_signal_handlers()?;
+        make_boundary_nondumpable()?;
+        disable_core_dumps()?;
+        let bytes = std::fs::read(config_path)
+            .map_err(|error| format!("read boundary config {}: {error}", config_path.display()))?;
+        let config: BoundaryConfig = serde_json::from_slice(&bytes).map_err(|error| {
+            format!("decode boundary config {}: {error}", config_path.display())
+        })?;
+        validate_config(&config)?;
+        validate_runtime_resource_claims(&config)?;
+        validate_running_identity(
+            &config.workload_identity,
+            allows_runtime_supplementary_groups(&config),
+        )?;
+        std::fs::remove_file(config_path).map_err(|error| {
+            format!("consume boundary config {}: {error}", config_path.display())
+        })?;
+        start_boundary_runtime(config, None, None, qualification)
+    }
+
     fn run_boundary_source(
         config_path: Option<&Path>,
         qualification: crate::RuntimeQualification,
@@ -353,6 +379,15 @@ mod linux {
             &config.workload_identity,
             allows_runtime_supplementary_groups(&config),
         )?;
+        start_boundary_runtime(config, Some(bootstrap), Some(connection), qualification)
+    }
+
+    fn start_boundary_runtime(
+        config: BoundaryConfig,
+        bootstrap: Option<Arc<openshell_sandbox_backend::bootstrap::Client>>,
+        initial_control: Option<openshell_sandbox_backend::bootstrap::Detached>,
+        qualification: crate::RuntimeQualification,
+    ) -> Result<(), String> {
         crate::process::install_boundary_user_environment(config.child_env.clone())?;
         crate::sandbox::apply_supervisor_startup_hardening()
             .map_err(|error| format!("install sandbox process prelude: {error}"))?;
@@ -391,8 +426,8 @@ mod linux {
             launcher,
             qualification,
         )?;
-        runtime.bootstrap = Some(bootstrap);
-        runtime.initial_control = Mutex::new(Some(connection));
+        runtime.bootstrap = bootstrap;
+        runtime.initial_control = Mutex::new(initial_control);
         let runtime = Arc::new(runtime);
         serve_then_stop(process_runtime, &config.listener, runtime)
     }
@@ -11409,7 +11444,7 @@ mod linux {
 }
 
 #[cfg(target_os = "linux")]
-pub use linux::run_remote_boundary;
+pub use linux::{run_bootstrap_boundary, run_remote_boundary};
 
 #[cfg(target_os = "linux")]
 pub fn run_boundary(
