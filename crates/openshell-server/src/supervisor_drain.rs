@@ -3,11 +3,88 @@
 //! Planned gateway session transfers and relay lifetime tracking.
 
 use std::collections::HashMap;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::Notify;
+
+/// Keep a relay admitted until its consumer and buffered transport are dropped.
+#[derive(Debug)]
+pub struct TrackedRelay<T> {
+    inner: T,
+    lease: Arc<RelayLease>,
+}
+
+impl<T> TrackedRelay<T> {
+    pub(crate) fn new(inner: T, lease: Arc<RelayLease>) -> Self {
+        Self { inner, lease }
+    }
+
+    pub(crate) fn lease(&self) -> Arc<RelayLease> {
+        self.lease.clone()
+    }
+}
+
+impl<T: AsyncRead + Unpin> AsyncRead for TrackedRelay<T> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl<T: AsyncWrite + Unpin> AsyncWrite for TrackedRelay<T> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+impl<T: tokio_stream::Stream + Unpin> tokio_stream::Stream for TrackedRelay<T> {
+    type Item = T::Item;
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        Pin::new(&mut self.inner).poll_next(cx)
+    }
+}
+
+pub type RelayStream = TrackedRelay<tokio::io::DuplexStream>;
+
+/// HTTP connections must finish flushing after the relay producers stop.
+#[derive(Debug, Default)]
+pub struct GatewayConnections {
+    activity: Arc<RelayActivity>,
+    draining: tokio::sync::watch::Sender<bool>,
+}
+
+impl GatewayConnections {
+    pub(crate) fn track(&self) -> Arc<RelayLease> {
+        self.activity.track("connection")
+    }
+
+    pub(crate) fn subscribe(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.draining.subscribe()
+    }
+
+    pub(crate) async fn drain(&self, timeout: Duration) -> bool {
+        self.draining.send_replace(true);
+        self.activity.drain(timeout).await
+    }
+}
 
 /// `[openshell.gateway.supervisor_sessions]`.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
@@ -98,6 +175,41 @@ impl Drop for RelayLease {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn drain_waits_for_buffered_duplex_data_and_the_consumer() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let activity = Arc::new(RelayActivity::default());
+        let (mut producer, consumer) = tokio::io::duplex(64);
+        let mut consumer = TrackedRelay::new(consumer, activity.track("sandbox"));
+        producer.write_all(b"final bytes").await.unwrap();
+        producer.shutdown().await.unwrap();
+        drop(producer);
+        assert!(!activity.drain(Duration::from_millis(1)).await);
+        let mut bytes = Vec::new();
+        consumer.read_to_end(&mut bytes).await.unwrap();
+        assert_eq!(bytes, b"final bytes");
+        drop(consumer);
+        assert!(activity.drain(Duration::from_secs(1)).await);
+    }
+
+    #[tokio::test]
+    async fn drain_waits_for_the_response_queue_after_producers_exit() {
+        use tokio_stream::StreamExt as _;
+        let activity = Arc::new(RelayActivity::default());
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        let mut response = TrackedRelay::new(
+            tokio_stream::wrappers::ReceiverStream::new(rx),
+            activity.track("sandbox"),
+        );
+        tx.send(b"final frame").await.unwrap();
+        drop(tx);
+        assert!(!activity.drain(Duration::from_millis(1)).await);
+        assert_eq!(response.next().await, Some(b"final frame"));
+        assert!(response.next().await.is_none());
+        drop(response);
+        assert!(activity.drain(Duration::from_secs(1)).await);
+    }
 
     #[tokio::test]
     async fn drain_waits_for_both_relay_halves_and_has_a_deadline() {

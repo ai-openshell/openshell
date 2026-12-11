@@ -202,6 +202,9 @@ idle hosts to improve the distribution. A host is eligible when its sandbox
 sessions have no pending or active relays or unacknowledged configuration.
 Busy hosts wait; exact equality depends on host sizes and idle opportunities.
 Dedicated supervisors transfer idle sessions to their preferred gateway.
+With the defaults, transfers begin after ten seconds of stable membership and
+each gateway initiates at most one transfer every ten seconds. Allow successive
+transfers and placement updates to settle; busy hosts can delay convergence.
 
 Gateway Deployments default to `workload.rollout.maxSurge: 1`,
 `maxUnavailable: 0`, and `minReadySeconds: 10`. A replacement joins gateway
@@ -209,7 +212,7 @@ placement before becoming ready. Reserve scheduling and database connection
 capacity for surge and terminating pods. These values do not change StatefulSet updates;
 use a Deployment with external PostgreSQL for surge rollouts.
 
-On graceful shutdown, the gateway stops accepting ownership, redirects control
+On graceful shutdown, the gateway rejects new requests, redirects control
 sessions, and allows existing relays to finish for up to 30 seconds after
 control-session cleanup. The chart defaults `podLifecycle.terminationGracePeriodSeconds`
 to 60. Increase it when increasing the relay drain deadline, leaving time for
@@ -421,9 +424,10 @@ install Prometheus or an adapter. A custom metric needs these pieces:
 
 Scale on signals that fall when you add replicas, such as CPU utilization. Do
 not scale on supervisor sessions, relay utilization, relay claim latency, or
-peer request rate. New replicas do not take existing sessions, relay load stays
-on the replica that owns each session, and peer traffic grows with the replica
-count. Alert on those signals instead.
+peer request rate. New replicas receive idle established sessions gradually;
+active relays stay on their original replicas, and peer traffic grows with
+the replica count. These signals do not fall promptly or proportionally when
+replicas are added. Alert on them instead.
 
 ```yaml
 autoscaling:

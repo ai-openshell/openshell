@@ -6,6 +6,14 @@ templates:
   - templates/deployment.yaml
   - templates/statefulset.yaml
 tests:
+  - it: leaves session defaults to the binary when retaining an older image
+    template: templates/gateway-config.yaml
+    set:
+      gateway.image.tag: previous-version
+    asserts:
+      - notMatchRegex:
+          path: data["gateway.toml"]
+          pattern: 'supervisor_sessions|rebalance_enabled|rebalance_interval_secs|drain_timeout_secs'
   - it: supplies rollout defaults when upgrading values without the rollout table
     template: templates/deployment.yaml
     set:

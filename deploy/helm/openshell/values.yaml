@@ -477,13 +477,6 @@ topologySpreadConstraints: []
 # resource inputs remain outside this map; template expressions derive the
 # corresponding runtime values from their resource owner.
 gatewayConfig:
-  openshell.gateway.supervisor_sessions:
-    # -- Gradually transfer idle supervisor sessions after gateway scale-out.
-    rebalance_enabled: true
-    # -- Seconds between transfers per gateway and minimum membership stabilization time.
-    rebalance_interval_secs: 10
-    # -- Maximum relay drain time after control handoff. Leave additional pod termination time for ownership cleanup.
-    drain_timeout_secs: 30
   openshell:
     version: 2
   openshell.gateway:
