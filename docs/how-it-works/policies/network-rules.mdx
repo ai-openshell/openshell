@@ -773,10 +773,15 @@ changes them.
 On NAT64 networks, an IPv6 address inside the NAT64 prefix is checked as the
 IPv4 address it embeds, so the IPv4 rules for private, loopback, link-local,
 and cloud metadata addresses still apply. OpenShell recognizes `64:ff9b::/96`,
-discovers the active upstream's prefix automatically at startup and after an
-upstream change or failover, and fails closed for IPv6 if prefix discovery
-cannot complete. If your network uses a prefix that cannot be discovered, list
-it in the driver's `nat64_prefixes` setting.
+preserves explicitly configured `nat64_prefixes`, and tracks discovered prefixes
+for the active upstream across startup, reload, and failover so retired
+upstreams cannot shadow the active translator. If overlapping active prefixes
+disagree on the embedded IPv4 address, OpenShell denies the destination. When
+automatic `ipv4only.arpa` discovery cannot complete, addresses covered by an
+explicitly configured `nat64_prefixes` entry still go through normal destination
+filtering, while IPv6 addresses without trusted coverage fail closed. If your
+network uses a prefix that cannot be discovered, list it in the driver's
+`nat64_prefixes` setting.
 
 ## Next Steps
 

@@ -1271,10 +1271,10 @@ async fn pinned_transparent_plan<R: TrustedResolver>(
         .destination
         .as_ref()
         .ok_or(MappingLookupError::InvalidMapping)?;
-    let pinned = dns
+    let lookup = dns
         .lookup_for_pin(destination.ip(), destination.port())
-        .await?
-        .pinned_plan(plan)?;
+        .await?;
+    let pinned = lookup.pinned_plan(plan)?;
     let destination::AddressAuthorization::PinnedResolved(addresses) = pinned.address_authorization
     else {
         return Err(MappingLookupError::InvalidMapping);
@@ -1283,6 +1283,7 @@ async fn pinned_transparent_plan<R: TrustedResolver>(
         decision,
         destination.port(),
         addresses,
+        &lookup.nat64,
     ))
     .map_err(|_| MappingLookupError::InvalidMapping)
 }
@@ -1291,6 +1292,7 @@ fn policy_admitted_addresses(
     decision: &EgressDecision,
     port: u16,
     addresses: Vec<IpAddr>,
+    nat64: &crate::policy_dns::Nat64Context,
 ) -> Vec<IpAddr> {
     let Some(policy) = decision.endpoint.destination_policy.as_ref() else {
         return addresses;
@@ -1304,7 +1306,8 @@ fn policy_admitted_addresses(
     addresses
         .into_iter()
         .filter(|ip| {
-            let rejection = destination::policy_address_rejection(policy, host, *ip);
+            let rejection =
+                destination::policy_address_rejection_with_nat64(policy, host, *ip, nat64);
             if let Some(reason) = &rejection {
                 debug!(host, %ip, reason, "Policy destination rules dropped a pinned address");
             }
@@ -8596,13 +8599,44 @@ process: { run_as_user: sandbox, run_as_group: sandbox }
         ))
     }
 
+    /// Loopback DNS responder for unit tests that seed `ResolvedEndpointStore`
+    /// directly without starting an upstream DNS fixture. Answers `ipv4only.arpa`
+    /// AAAA probes with `NoData` (`Verified([])`) so live-mapping NAT64 rechecks
+    /// verify cleanly without dialing an unreachable discard port.
+    fn test_no_dns64_resolver_addr() -> SocketAddr {
+        static ADDR: std::sync::OnceLock<SocketAddr> = std::sync::OnceLock::new();
+        *ADDR.get_or_init(|| {
+            use hickory_proto::op::{Message, OpCode};
+
+            let socket = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind mock DNS socket");
+            let addr = socket.local_addr().expect("mock DNS local addr");
+            std::thread::Builder::new()
+                .name("test-no-dns64-responder".to_string())
+                .spawn(move || {
+                    let mut buf = [0_u8; 4096];
+                    while let Ok((len, peer)) = socket.recv_from(&mut buf) {
+                        let Ok(request) = Message::from_vec(&buf[..len]) else {
+                            continue;
+                        };
+                        let mut response = Message::response(request.metadata.id, OpCode::Query);
+                        response.queries = request.queries;
+                        if let Ok(wire) = response.to_vec() {
+                            let _ = socket.send_to(&wire, peer);
+                        }
+                    }
+                })
+                .expect("spawn mock DNS responder");
+            addr
+        })
+    }
+
     fn policy_dns_test_service(
         store: &Arc<ResolvedEndpointStore>,
         engine: &PolicyEngine,
     ) -> Arc<PolicyDnsService> {
         Arc::new(PolicyDnsService::new(
             engine.clone(),
-            SocketTrustedResolver::new("127.0.0.1:9".parse().unwrap()),
+            SocketTrustedResolver::new(test_no_dns64_resolver_addr()),
             store.clone(),
             None,
         ))

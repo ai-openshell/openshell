@@ -27,7 +27,10 @@ mod wire;
 pub(crate) use egress::{DefaultRoutes, Ipv6EgressDecision, Nat64Setup};
 pub(crate) use name::NormalizedName;
 pub(crate) use resolver::ResolveError as TrustedResolveError;
-pub(crate) use resolver::{AddressFamily, SocketTrustedResolver, TrustedAnswer, TrustedResolver};
+pub(crate) use resolver::{
+    AddressFamily, Nat64Classification, Nat64Context, Nat64DiscoveryState, ResolvedAnswer,
+    SocketTrustedResolver, TrustedAnswer, TrustedResolver, UpstreamToken,
+};
 pub(crate) use runtime::{PolicyDnsRuntime, PolicyDnsRuntimeConfig, trusted_resolver};
 pub(crate) use store::{
     MappingLookup, MappingLookupError, PolicyEndpointId, PublishError, PublishRequest,
@@ -36,7 +39,7 @@ pub(crate) use store::{
 
 use crate::policy_engine::PolicyEngine;
 use crate::proxy::destination::{
-    DestinationDenialKind, build_validation_plan, filter_resolved_addresses,
+    DestinationDenialKind, build_validation_plan, filter_resolved_addresses_with_nat64,
 };
 use crate::proxy::is_host_gateway_alias;
 use crate::telemetry::egress_emit;
@@ -183,6 +186,10 @@ impl<R: TrustedResolver> PolicyDnsService<R> {
         lookup().map_err(Into::into)
     }
 
+    pub(crate) fn lookup_timeout(&self) -> Duration {
+        self.resolver.lookup_timeout()
+    }
+
     /// The live mapping to pin an authorized connection to. Authorization runs
     /// between [`Self::lookup_for_connect`] and this lookup, and a short-lived
     /// mapping can expire meanwhile, so an expired mapping is refreshed here
@@ -192,12 +199,18 @@ impl<R: TrustedResolver> PolicyDnsService<R> {
         address: IpAddr,
         port: u16,
     ) -> Result<MappingLookup, MappingLookupError> {
-        let lookup = self
+        let mut lookup = self
             .lookup_for_connect(address, port)
             .await
             .map_err(|error| error.mapping_error())?;
         if lookup.record.is_observation() {
             return Err(MappingLookupError::EndpointMismatch);
+        }
+        if !is_host_gateway_alias(lookup.record.normalized_name.as_str())
+            && (lookup.record.family == AddressFamily::Ipv6
+                || lookup.record.pinned_addresses.iter().any(IpAddr::is_ipv6))
+        {
+            lookup.nat64 = self.resolver.active_nat64_context().await;
         }
         Ok(lookup)
     }
@@ -207,6 +220,17 @@ impl<R: TrustedResolver> PolicyDnsService<R> {
         raw_name: &str,
         family: AddressFamily,
         now: Instant,
+    ) -> Result<SyntheticAnswer, PolicyDnsError> {
+        self.answer_query_with_deadline(raw_name, family, now, None)
+            .await
+    }
+
+    pub(crate) async fn answer_query_with_deadline(
+        &self,
+        raw_name: &str,
+        family: AddressFamily,
+        now: Instant,
+        lookup_deadline: Option<tokio::time::Instant>,
     ) -> Result<SyntheticAnswer, PolicyDnsError> {
         let started = Instant::now();
         let normalized_name =
@@ -259,17 +283,25 @@ impl<R: TrustedResolver> PolicyDnsService<R> {
         // The trusted resolver is invoked only after the immutable snapshot
         // proved policy eligibility. It never consults sandbox resolver state.
         let endpoint_context = eligible_endpoint_context(&eligible);
-        let trusted_answer = if is_host_gateway_alias(normalized_name.as_str()) {
+        let resolved = if is_host_gateway_alias(normalized_name.as_str()) {
             let address = self
                 .trusted_host_gateway
                 .filter(|address| family.accepts(*address))
                 .ok_or(PolicyDnsError::NoValidAddress)?;
-            TrustedAnswer {
-                addresses: vec![address],
-                ttl: MAX_MAPPING_TTL,
+            ResolvedAnswer {
+                answer: TrustedAnswer {
+                    addresses: vec![address],
+                    ttl: MAX_MAPPING_TTL,
+                },
+                nat64: Nat64Context::from_process_defaults(),
+                upstream_token: None,
             }
         } else {
-            match self.resolver.resolve(&normalized_name, family).await {
+            match self
+                .resolver
+                .resolve_with_context(&normalized_name, family, lookup_deadline)
+                .await
+            {
                 Ok(answer) => answer,
                 Err(error) => {
                     emit_dns_failure(
@@ -284,6 +316,7 @@ impl<R: TrustedResolver> PolicyDnsService<R> {
                 }
             }
         };
+        let trusted_answer = resolved.answer;
         let ttl = clamp_mapping_ttl(trusted_answer.ttl);
         // Start the lease after resolution: a TTL-zero answer must still be
         // usable when the trusted resolver takes longer than the TTL floor.
@@ -294,11 +327,12 @@ impl<R: TrustedResolver> PolicyDnsService<R> {
         let mut ports = BTreeSet::new();
         for endpoint in &eligible {
             for &port in &endpoint.ports {
-                let Ok(addresses) = filter_resolved_addresses(
+                let Ok(addresses) = filter_resolved_addresses_with_nat64(
                     &endpoint.destination_plan,
                     normalized_name.as_str(),
                     port,
                     &trusted_answer.addresses,
+                    &resolved.nat64,
                 ) else {
                     continue;
                 };
@@ -321,6 +355,22 @@ impl<R: TrustedResolver> PolicyDnsService<R> {
                 "Policy DNS rejected every trusted resolver address",
             );
             return Err(PolicyDnsError::NoValidAddress);
+        }
+        if family == AddressFamily::Ipv6
+            && let Some(token) = resolved.upstream_token
+            && !self.resolver.is_upstream_current(token)
+        {
+            emit_dns_failure(
+                &normalized_name,
+                family,
+                &endpoint_context,
+                snapshot.generation,
+                "upstream_changed",
+                "Policy DNS discarded IPv6 answer because the active upstream changed before publication",
+            );
+            return Err(PolicyDnsError::Resolver(
+                resolver::ResolveError::UpstreamChanged,
+            ));
         }
 
         let request = PublishRequest {
@@ -581,6 +631,7 @@ fn resolver_failure_detail(error: &resolver::ResolveError) -> &'static str {
         resolver::ResolveError::Response(_) => "policy_dns_upstream_error_response",
         resolver::ResolveError::NoData => "policy_dns_upstream_no_data",
         resolver::ResolveError::CnameLimit => "policy_dns_upstream_cname_limit",
+        resolver::ResolveError::UpstreamChanged => "policy_dns_upstream_changed",
     }
 }
 

@@ -555,7 +555,7 @@ pub async fn run_networking(
 
     // Register NAT64 prefixes before any egress path starts, so SSRF checks
     // classify translated addresses by their embedded IPv4 address.
-    configure_nat64(nat64_prefixes).await;
+    configure_nat64(nat64_prefixes.clone()).await;
 
     // One decision for every policy DNS runtime this supervisor starts.
     let ipv6_egress = crate::policy_dns::Ipv6EgressDecision::resolve(
@@ -579,7 +579,9 @@ pub async fn run_networking(
             source,
             host_gateway_ip,
             crate::policy_dns::PolicyDnsRuntimeConfig::for_epoch(0)?
-                .with_ipv6_egress(ipv6_egress.enabled),
+                .with_ipv6_egress(ipv6_egress.enabled)
+                .with_nat64_prefixes(nat64_prefixes.clone())
+                .with_process_nat64_sync(true),
             engine_ready_rx.clone(),
         )?)
     } else {
@@ -663,7 +665,11 @@ pub async fn run_networking(
             runtime.dns_udp,
             runtime.dns_tcp,
             trusted_gateway,
-            runtime.config.with_ipv6_egress(ipv6_egress.enabled),
+            runtime
+                .config
+                .with_ipv6_egress(ipv6_egress.enabled)
+                .with_nat64_prefixes(nat64_prefixes)
+                .with_process_nat64_sync(true),
             policy_dns_engine_ready_rx,
         )?;
         let transparent = crate::proxy::TransparentTcpHandle::start(

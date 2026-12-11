@@ -32,6 +32,15 @@ pub(crate) async fn handle_udp_query_with_ipv6<R: TrustedResolver>(
     wire: &[u8],
     ipv6_egress: bool,
 ) -> Result<Vec<u8>, WireError> {
+    handle_udp_query_with_deadline(service, wire, ipv6_egress, None).await
+}
+
+pub(crate) async fn handle_udp_query_with_deadline<R: TrustedResolver>(
+    service: &PolicyDnsService<R>,
+    wire: &[u8],
+    ipv6_egress: bool,
+    lookup_deadline: Option<tokio::time::Instant>,
+) -> Result<Vec<u8>, WireError> {
     let fallback_id = wire
         .get(..2)
         .map(|bytes| u16::from_be_bytes([bytes[0], bytes[1]]))
@@ -67,7 +76,7 @@ pub(crate) async fn handle_udp_query_with_ipv6<R: TrustedResolver>(
         return encode_message(response_with_code(&request, ResponseCode::NoError));
     }
     match service
-        .answer_query(&raw_name, family, Instant::now())
+        .answer_query_with_deadline(&raw_name, family, Instant::now(), lookup_deadline)
         .await
     {
         Ok(answer) => {
@@ -119,6 +128,15 @@ pub(crate) async fn handle_tcp_query_with_ipv6<R: TrustedResolver>(
     frame: &[u8],
     ipv6_egress: bool,
 ) -> Result<Vec<u8>, WireError> {
+    handle_tcp_query_with_deadline(service, frame, ipv6_egress, None).await
+}
+
+pub(crate) async fn handle_tcp_query_with_deadline<R: TrustedResolver>(
+    service: &PolicyDnsService<R>,
+    frame: &[u8],
+    ipv6_egress: bool,
+    lookup_deadline: Option<tokio::time::Instant>,
+) -> Result<Vec<u8>, WireError> {
     let declared = frame
         .get(..2)
         .map(|bytes| usize::from(u16::from_be_bytes([bytes[0], bytes[1]])))
@@ -126,7 +144,8 @@ pub(crate) async fn handle_tcp_query_with_ipv6<R: TrustedResolver>(
     if declared > MAX_DNS_MESSAGE_BYTES || frame.len() != declared + 2 {
         return Err(WireError::InvalidTcpFrame);
     }
-    let response = handle_udp_query_with_ipv6(service, &frame[2..], ipv6_egress).await?;
+    let response =
+        handle_udp_query_with_deadline(service, &frame[2..], ipv6_egress, lookup_deadline).await?;
     let length = u16::try_from(response.len()).map_err(|_| WireError::Encode)?;
     let mut framed = Vec::with_capacity(response.len() + 2);
     framed.extend_from_slice(&length.to_be_bytes());
