@@ -7507,6 +7507,11 @@ impl ComputeRuntime {
             if let Ok(endpoint) = ServiceEndpoint::decode(record.payload.as_slice())
                 && endpoint.sandbox_id == sandbox_id
             {
+                let index = self.service_route_index.get();
+                let _route_mutation = match index {
+                    Some(index) => Some(index.begin_mutation().await),
+                    None => None,
+                };
                 let deleted = self
                     .store
                     .delete(ServiceEndpoint::object_type(), endpoint.object_id())
@@ -7514,7 +7519,7 @@ impl ComputeRuntime {
                     .map_err(|e| {
                         format!("delete service endpoint {}: {e}", endpoint.object_id())
                     })?;
-                if deleted && let Some(index) = self.service_route_index.get() {
+                if deleted && let Some(index) = index {
                     index.remove(workspace, &endpoint.sandbox, &endpoint.name);
                 }
             }
