@@ -24,9 +24,9 @@ const DRIVER_PROVISION: &str = "kubernetes.provision";
 const EXPORT_TIMEOUT: Duration = Duration::from_secs(90);
 
 /// Creating a sandbox exports the driver's provision span for it, in the
-/// same trace as the gateway's driver RPC client span, so trace context
-/// reached the driver, and the gateway's request span. Every one succeeded
-/// and carries the resource of a Kubernetes gateway.
+/// same trace as the gateway's request span and driver RPC client span, so
+/// trace context reached the driver. Every one succeeded and carries the
+/// resource of a Kubernetes gateway.
 #[testkit::test]
 async fn gateway_and_driver_spans_reach_the_collector(cx: &mut Context) -> testkit::Result {
     cx.expect_compute_driver("kubernetes").await?;
@@ -56,9 +56,9 @@ async fn gateway_and_driver_spans_reach_the_collector(cx: &mut Context) -> testk
     Ok(())
 }
 
-/// The driver's provision span for `sandbox`, the gateway's driver RPC
-/// client span in the same trace, and the gateway's request span, or which
-/// one hasn't arrived.
+/// The driver's provision span for `sandbox`, and the gateway's driver RPC
+/// client span and request span in the same trace, or which one hasn't
+/// arrived.
 fn find_spans(spans: &[Span], sandbox: &str) -> Result<(Span, Span, Span), String> {
     let provision = find(spans, DRIVER_SERVICE, DRIVER_PROVISION, |span| {
         span.span_attributes.get("sandbox.name").map(String::as_str) == Some(sandbox)
@@ -66,7 +66,9 @@ fn find_spans(spans: &[Span], sandbox: &str) -> Result<(Span, Span, Span), Strin
     let client = find(spans, GATEWAY_SERVICE, DRIVER_RPC, |span| {
         span.trace_id == provision.trace_id
     })?;
-    let request = find(spans, GATEWAY_SERVICE, GATEWAY_REQUEST, |_| true)?;
+    let request = find(spans, GATEWAY_SERVICE, GATEWAY_REQUEST, |span| {
+        span.trace_id == provision.trace_id
+    })?;
     Ok((provision.clone(), client.clone(), request.clone()))
 }
 

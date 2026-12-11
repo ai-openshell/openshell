@@ -56,7 +56,16 @@ async fn detached_no_keep_sandbox_leaves_no_kubernetes_objects(
     let mut ids = Vec::new();
     for ephemeral in &ephemerals {
         ephemeral.sandbox.wait_ready().await?;
-        ids.push(ephemeral.sandbox.id().to_string());
+        let id = ephemeral.sandbox.id().to_string();
+        // The lookup must find the live objects, so that finding none after
+        // the sandbox exits shows they were removed.
+        let live = objects_of(&cluster, &id).await?;
+        testkit::ensure!(
+            live.iter().any(|object| object.starts_with("Pod "))
+                && live.iter().any(|object| object.starts_with("Sandbox ")),
+            "the running sandbox {id} should have a labelled Pod and Sandbox object: {live:?}"
+        );
+        ids.push(id);
         ephemeral
             .sandbox
             .exec(["touch", ephemeral.release_path.as_str()])
@@ -86,27 +95,12 @@ struct Ephemeral {
 /// Wait until no Pod or `Sandbox` object in any namespace carries the
 /// sandbox ID `id`.
 async fn expect_no_objects(cluster: &Cluster, id: &str) -> testkit::Result {
-    let selector = ListParams::default().labels(&format!("{SANDBOX_ID_LABEL}={id}"));
-    let pods = Api::<Pod>::all(cluster.client().clone());
-    let objects = cluster.sandbox_api_all();
     poll_until(
         &format!("the driver to remove the objects of sandbox {id}"),
         CLEANUP_TIMEOUT,
         Duration::from_secs(1),
         async || {
-            let pods = pods
-                .list(&selector)
-                .await
-                .kube_context(format!("list Pods of sandbox {id}"))?
-                .items;
-            let objects = objects
-                .list(&selector)
-                .await
-                .kube_context(format!("list Sandbox objects of sandbox {id}"))?
-                .items;
-            let left: Vec<String> = named("Pod", pods)
-                .chain(named("Sandbox", objects))
-                .collect();
+            let left = objects_of(cluster, id).await?;
             Ok(if left.is_empty() {
                 Poll::Ready(())
             } else {
@@ -115,6 +109,26 @@ async fn expect_no_objects(cluster: &Cluster, id: &str) -> testkit::Result {
         },
     )
     .await
+}
+
+/// The Pods and `Sandbox` objects, in every namespace, labelled with the
+/// sandbox ID `id`, as `kind name`.
+async fn objects_of(cluster: &Cluster, id: &str) -> testkit::Result<Vec<String>> {
+    let selector = ListParams::default().labels(&format!("{SANDBOX_ID_LABEL}={id}"));
+    let pods = Api::<Pod>::all(cluster.client().clone())
+        .list(&selector)
+        .await
+        .kube_context(format!("list Pods of sandbox {id}"))?
+        .items;
+    let objects = cluster
+        .sandbox_api_all()
+        .list(&selector)
+        .await
+        .kube_context(format!("list Sandbox objects of sandbox {id}"))?
+        .items;
+    Ok(named("Pod", pods)
+        .chain(named("Sandbox", objects))
+        .collect())
 }
 
 /// `kind name` for each named object in `objects`.
