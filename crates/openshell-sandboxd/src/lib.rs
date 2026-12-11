@@ -18,6 +18,8 @@ pub mod backend_registry;
 #[cfg(target_os = "linux")]
 pub mod ext4;
 #[cfg(target_os = "linux")]
+pub mod fence_drops;
+#[cfg(target_os = "linux")]
 pub mod fence_events;
 #[cfg(target_os = "linux")]
 pub mod image;
