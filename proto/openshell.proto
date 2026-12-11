@@ -2656,6 +2656,17 @@ enum ProviderCredentialRefreshStrategy {
   PROVIDER_CREDENTIAL_REFRESH_STRATEGY_AWS_STS_ASSUME_ROLE = 6;
   // Gateway signs an app JWT and mints a scoped installation access token.
   PROVIDER_CREDENTIAL_REFRESH_STRATEGY_GITHUB_APP_INSTALLATION = 7;
+  // The gateway federates the host instance's identity certificate into an OCI
+  // security token and mints OCI_KEY_ID (ST$token) plus an ephemeral
+  // OCI_PRIVATE_KEY session key.
+  PROVIDER_CREDENTIAL_REFRESH_STRATEGY_OCI_INSTANCE_PRINCIPAL = 8;
+  // The gateway reads the platform-rotated OCI resource principal session token
+  // and key and republishes them as OCI_KEY_ID and OCI_PRIVATE_KEY.
+  PROVIDER_CREDENTIAL_REFRESH_STRATEGY_OCI_RESOURCE_PRINCIPAL = 9;
+  // The gateway exchanges its Kubernetes service-account token at the OKE
+  // proxymux for an OCI resource principal session token bound to an ephemeral
+  // session key.
+  PROVIDER_CREDENTIAL_REFRESH_STRATEGY_OCI_OKE_WORKLOAD_IDENTITY = 10;
 }
 
 message ProviderCredentialRefreshMaterial {

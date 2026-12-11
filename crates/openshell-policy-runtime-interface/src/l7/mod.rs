@@ -39,11 +39,25 @@ pub enum CredentialSigning {
     SigV4Body,
     /// Never include body in signature (use UNSIGNED-PAYLOAD, stream through).
     SigV4NoBody,
+    /// Oracle Cloud Infrastructure request signing: RSA-SHA256 HTTP
+    /// `Signature` over `date (request-target) host`, plus the body headers
+    /// for POST, PUT, and PATCH. The body is buffered for those methods and
+    /// streamed through for the others.
+    Oci,
 }
 
 impl CredentialSigning {
     pub fn is_sigv4(&self) -> bool {
         matches!(self, Self::SigV4 | Self::SigV4Body | Self::SigV4NoBody)
+    }
+
+    pub fn is_oci(&self) -> bool {
+        matches!(self, Self::Oci)
+    }
+
+    /// True when the proxy re-signs requests for this endpoint with any scheme.
+    pub fn signs_requests(&self) -> bool {
+        !matches!(self, Self::None)
     }
 }
 
@@ -239,6 +253,7 @@ pub fn parse_l7_config(config: &EndpointConfig) -> Option<L7EndpointConfig> {
         "sigv4" => CredentialSigning::SigV4,
         "sigv4:body" => CredentialSigning::SigV4Body,
         "sigv4:no_body" => CredentialSigning::SigV4NoBody,
+        "oci" => CredentialSigning::Oci,
         "" => CredentialSigning::None,
         other => {
             let event = openshell_ocsf::ConfigStateChangeBuilder::new(openshell_ocsf::ctx::ctx())

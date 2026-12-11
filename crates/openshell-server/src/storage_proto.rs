@@ -255,12 +255,16 @@ mod tests {
     // control protocols without changing durable schemas or discovery fields.
     // The unused legacy lease message and envelope field are deprecated.
     // Peer discovery notifications now carry an explicit workspace selector.
+    // ProviderCredentialRefreshStrategy gains the three OCI principal values
+    // (8, 9, 10). The enum is stored in refresh state, so the durable
+    // inventory moves with the public one; the overlap set is unchanged.
+    // Prior payloads carry only the earlier values and decode exactly as before.
     const PUBLIC_RPC_SCHEMA_SHA256: &str =
-        "2f980a92c00081b0166a8f157d859256f0d98777cc17d14cba93f40006c0d065";
+        "ee9a283b6153fd83c05a8d9cca19499c7a426338cef34b7f845394af7f98652b";
     // The storage.v2 refresh root adds retired handles and the first mint's
     // provider revision. All fields from the prior root retain their wire tags.
     const DURABLE_SCHEMA_SHA256: &str =
-        "ca31950286327bc385fae933bbb9e34d3c9191214f9b549c558bba40957fcc65";
+        "4dc92c614fb609375ee8c1fe2e32d3c4df56a7f346e00f582317511b0f802496";
     const PUBLIC_DURABLE_OVERLAP_SHA256: &str =
         "d0eead2cd403f6f52ecd9b7df73ca7db15e84dd847e11bc9d50469970204e589";
     // Encoded with the schema that omitted stable_placeholder. Keep these
