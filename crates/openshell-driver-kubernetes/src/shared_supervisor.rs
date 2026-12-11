@@ -26,8 +26,11 @@ use kube::core::DynamicObject;
 use openshell_supervisor_control::{SharedSupervision, SupervisorCredential, deliver_credentials};
 use tracing::{info, warn};
 
-use crate::config::{SharedSupervisorConfig, SupervisorTopology};
+use crate::config::{
+    SharedSupervisorConfig, SupervisorTopology, is_dns_1123_label, managed_namespace,
+};
 use crate::driver::KubernetesDriverError;
+use crate::workspace_supervisor::is_owned_by_workspace_supervisor;
 
 /// Supervisor placement of the current generation; absent means a dedicated
 /// supervisor Pod.
@@ -307,6 +310,16 @@ impl SharedSupervisor {
             else {
                 continue;
             };
+            if !is_dns_1123_label(workspace) || ns_name != managed_namespace(gateway_id, workspace)
+            {
+                warn!(
+                    gateway_id = %gateway_id,
+                    workspace = %workspace,
+                    namespace = %ns_name,
+                    "skipping workspace supervisor token refresh for namespace not matching expected managed name"
+                );
+                continue;
+            }
             live_workspaces.push((workspace.clone(), ns_name.to_string()));
         }
 
@@ -341,6 +354,19 @@ impl SharedSupervisor {
                     continue;
                 }
             };
+            if !is_owned_by_workspace_supervisor(
+                existing.metadata.labels.as_ref(),
+                gateway_id,
+                &workspace,
+            ) {
+                warn!(
+                    workspace = %workspace,
+                    namespace = %namespace,
+                    secret = %self.config.token_secret_name,
+                    "skipping workspace supervisor token refresh for Secret lacking workspace supervisor ownership labels"
+                );
+                continue;
+            }
 
             let tracked = {
                 let guard = self
