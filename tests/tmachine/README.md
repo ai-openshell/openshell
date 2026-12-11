@@ -55,7 +55,7 @@ After SSH comes up, tmachine runs `sudo systemctl start tmachine-ready.target` (
 
 ### 5. CI
 
-A `Build tmachine` job compiles `tmachine` and `openshell-test-runner-prebuilt` (the runner without the Rust toolchains) once, and builds every `x86_64-linux` environment disk that Cachix doesn't have yet (`nix build --dry-run` picks them, so it never downloads the others); `setup-nix` pushes everything a job builds to Cachix. Each matrix job then downloads `openshell-test-runner-prebuilt` and its finished `tmachine-envs.<environment>` and runs `openshell-test-runner run --bundle ...`. tmachine uses nixpkgs' headless `qemu_test`, about half the download of the default QEMU.
+A `Build tmachine` job compiles `tmachine` and `openshell-test-runner-prebuilt` (the runner without the Rust toolchains) once, and builds each `x86_64-linux` environment disk the CI matrix uses that Cachix doesn't have yet (`nix build --dry-run` picks them, so it never downloads the others); `setup-nix` pushes everything a job builds to Cachix. Each matrix job then downloads `openshell-test-runner-prebuilt` and its finished `tmachine-envs.<environment>` and runs `openshell-test-runner run --bundle ...`. tmachine uses nixpkgs' headless `qemu_test`, about half the download of the default QEMU.
 
 ## Design notes
 
