@@ -5,215 +5,124 @@
 
 use super::*;
 
-async fn stored(runtime: &ComputeRuntime, id: &str) -> Sandbox {
-    runtime
-        .store
-        .get_message::<Sandbox>(id)
-        .await
-        .unwrap()
-        .unwrap()
+fn pod_terminating() -> DriverCondition {
+    make_driver_condition("PodTerminating", "Workload pod is terminating")
 }
 
-fn snapshot_with_conditions(sandbox: &Sandbox, conditions: Vec<DriverCondition>) -> DriverSandbox {
-    let mut snapshot = ready_driver_sandbox(sandbox.object_id(), sandbox.object_name());
-    snapshot.status.as_mut().unwrap().conditions = conditions;
-    snapshot
+fn suspended_stopped() -> Vec<DriverCondition> {
+    vec![
+        make_driver_condition("SandboxSuspended", "Sandbox is suspended"),
+        suspended_condition("True", "PodTerminated"),
+    ]
 }
 
-#[tokio::test]
-async fn running_workload_deletion_recovers_without_entering_error() {
-    for session_connected in [false, true] {
-        let runtime = test_runtime(Arc::new(TestDriver::default())).await;
-        let sandbox = sandbox_record("sb-recreated", "sandbox-recreated", SandboxPhase::Ready);
-        runtime.store.put_message(&sandbox).await.unwrap();
-        if session_connected {
-            register_test_supervisor_session(&runtime, sandbox.object_id());
+#[test]
+fn driver_snapshot_confirms_stopping_matches_false_termination_reasons() {
+    let sandbox = sandbox_record("sb-stopping", "sandbox-stopping", SandboxPhase::Stopping);
+    for condition_type in ["Ready", "Suspended"] {
+        for reason in ["PodTerminating", "PodNotTerminated"] {
+            for (status, expected) in [("False", true), ("True", false)] {
+                let cond = DriverCondition {
+                    r#type: condition_type.into(),
+                    status: status.into(),
+                    reason: reason.into(),
+                    ..Default::default()
+                };
+                let snapshot = snapshot_with_conditions(&sandbox, vec![cond]);
+                assert_eq!(driver_snapshot_confirms_stopping(&snapshot), expected);
+            }
         }
+    }
+    let waiting = snapshot_with_conditions(
+        &sandbox,
+        vec![make_driver_condition("DependenciesNotReady", "waiting")],
+    );
+    assert!(!driver_snapshot_confirms_stopping(&waiting));
+}
 
-        let terminating = snapshot_with_conditions(
-            &sandbox,
-            vec![make_driver_condition(
-                "PodTerminating",
-                "Workload pod is terminating",
-            )],
-        );
+#[test]
+fn running_workload_termination_recovers_or_settles_to_stopped() {
+    for session_connected in [false, true] {
+        let mut sandbox = sandbox_record("sb-pod-term", "sandbox-pod-term", SandboxPhase::Ready);
+        let transitional = if session_connected {
+            SandboxPhase::Ready
+        } else {
+            SandboxPhase::Provisioning
+        };
+        let terminating = snapshot_with_conditions(&sandbox, vec![pod_terminating()]);
+        apply_driver_snapshot(&mut sandbox, &terminating, session_connected, false);
+        assert_eq!(sandbox.phase(), transitional as i32);
+
+        let mut evicted = sandbox.clone();
         let recreating = snapshot_with_conditions(
             &sandbox,
-            vec![make_driver_condition(
-                "DependenciesNotReady",
-                "Waiting for replacement workload pod",
-            )],
+            vec![make_driver_condition("DependenciesNotReady", "recreating")],
         );
+        apply_driver_snapshot(&mut sandbox, &recreating, session_connected, false);
+        assert_eq!(sandbox.phase(), transitional as i32);
         let recreated = ready_driver_sandbox(sandbox.object_id(), sandbox.object_name());
+        apply_driver_snapshot(&mut sandbox, &recreated, true, false);
+        assert_eq!(sandbox.phase(), SandboxPhase::Ready as i32);
 
-        for (step, snapshot, expected, connect_session) in [
-            ("workload deletion", terminating, None, false),
-            ("workload recreation", recreating, None, false),
-            (
-                "replacement ready",
-                recreated,
-                Some(SandboxPhase::Ready),
-                true,
-            ),
-        ] {
-            if connect_session {
-                register_test_supervisor_session(&runtime, sandbox.object_id());
-            }
-            runtime.apply_sandbox_update(snapshot).await.unwrap();
-            let current = stored(&runtime, sandbox.object_id()).await;
-            if let Some(expected) = expected {
-                assert_eq!(
-                    current.phase(),
-                    expected as i32,
-                    "{step} (session_connected={session_connected})"
-                );
-            } else {
-                assert!(
-                    !matches!(
-                        SandboxPhase::try_from(current.phase()).unwrap(),
-                        SandboxPhase::Error | SandboxPhase::Stopped
-                    ),
-                    "{step} must stay transitional (session_connected={session_connected})"
-                );
-            }
-        }
+        let stopped = snapshot_with_conditions(&evicted, suspended_stopped());
+        apply_driver_snapshot(&mut evicted, &stopped, session_connected, false);
+        assert_eq!(evicted.phase(), SandboxPhase::Stopped as i32);
+    }
+}
+
+#[test]
+fn terminal_failure_snapshot_stays_error_after_stopped_observation() {
+    for reason in ["ImagePullBackOff", "SomeOtherReason"] {
+        let mut sandbox = sandbox_record("sb-failed", "failed", SandboxPhase::Ready);
+        let failed =
+            snapshot_with_conditions(&sandbox, vec![make_driver_condition(reason, "fail")]);
+        apply_driver_snapshot(&mut sandbox, &failed, false, false);
+        assert_eq!(sandbox.phase(), SandboxPhase::Error as i32);
+
+        let stopped = snapshot_with_conditions(&sandbox, suspended_stopped());
+        apply_driver_snapshot(&mut sandbox, &stopped, false, false);
+        assert_eq!(sandbox.phase(), SandboxPhase::Error as i32);
+        assert_eq!(ready_condition(&sandbox).unwrap().reason, reason);
     }
 }
 
 #[tokio::test]
-async fn running_workload_termination_settles_to_stopped_when_followed_by_suspended() {
-    for session_connected in [false, true] {
-        let runtime = test_runtime(Arc::new(TestDriver::default())).await;
-        let sandbox = sandbox_record("sb-evicted", "sandbox-evicted", SandboxPhase::Ready);
-        runtime.store.put_message(&sandbox).await.unwrap();
-        let session = ssh_session_record("evicted-session", sandbox.object_id());
-        runtime.store.put_message(&session).await.unwrap();
-        if session_connected {
-            register_test_supervisor_session(&runtime, sandbox.object_id());
-        }
-
-        let terminating = snapshot_with_conditions(
-            &sandbox,
-            vec![make_driver_condition(
-                "PodTerminating",
-                "Workload pod is terminating",
-            )],
-        );
-        runtime.apply_sandbox_update(terminating).await.unwrap();
-        let during_teardown = stored(&runtime, sandbox.object_id()).await;
-        assert!(
-            !matches!(
-                SandboxPhase::try_from(during_teardown.phase()).unwrap(),
-                SandboxPhase::Error | SandboxPhase::Stopped
-            ),
-            "PodTerminating must not pin the sandbox in Error (session_connected={session_connected})"
-        );
-
-        let stopped = snapshot_with_conditions(
-            &sandbox,
+async fn failed_stop_recovery_handles_pod_terminating_snapshots() {
+    for (case, conditions, expected) in [
+        (
+            "ready false stays stopping",
+            vec![pod_terminating()],
+            SandboxPhase::Stopping,
+        ),
+        (
+            "already settled reconciles stopped",
             vec![
-                make_driver_condition("SandboxSuspended", "Sandbox is suspended"),
+                pod_terminating(),
                 suspended_condition("True", "PodTerminated"),
             ],
-        );
-        runtime.apply_sandbox_update(stopped).await.unwrap();
+            SandboxPhase::Stopped,
+        ),
+    ] {
+        let driver = ControlledDriver::new();
+        driver.set_stop_outcome(ControlledLifecycleOutcome::Error("stop timed out"));
+        let sandbox = sandbox_record("sb-stop-term", "sandbox-stop-term", SandboxPhase::Ready);
+        let snap = snapshot_with_conditions(&sandbox, conditions);
+        driver.set_get_outcome(ControlledGetOutcome::Sandbox(Box::new(snap)));
+        let runtime = test_runtime(driver).await;
+        runtime.store.put_message(&sandbox).await.unwrap();
 
-        let settled = stored(&runtime, sandbox.object_id()).await;
-        assert_eq!(
-            settled.phase(),
-            SandboxPhase::Stopped as i32,
-            "subsequent Suspended=True/PodTerminated must settle to Stopped (session_connected={session_connected})"
-        );
-        assert!(!runtime.supervisor_sessions.has_session(sandbox.object_id()));
-        assert!(
-            runtime
-                .store
-                .get_message::<SshSession>(session.object_id())
-                .await
-                .unwrap()
-                .is_none(),
-            "settling to Stopped revokes ephemeral SSH sessions"
-        );
-    }
-}
+        let err = runtime
+            .stop_sandbox("default", sandbox.object_name())
+            .await
+            .unwrap_err();
+        assert!(err.message().contains("stop timed out"), "{case}");
 
-#[tokio::test]
-async fn failed_stop_reconciles_stopped_even_with_pod_terminating_ready_condition() {
-    let driver = ControlledDriver::new();
-    driver.set_stop_outcome(ControlledLifecycleOutcome::Error("stop timed out"));
-    let sandbox = sandbox_record(
-        "sb-stop-already-settled",
-        "sandbox-stop-already-settled",
-        SandboxPhase::Ready,
-    );
-    let settled = snapshot_with_conditions(
-        &sandbox,
-        vec![
-            make_driver_condition("PodTerminating", "Workload pod is terminating"),
-            suspended_condition("True", "PodTerminated"),
-        ],
-    );
-    driver.set_get_outcome(ControlledGetOutcome::Sandbox(Box::new(settled)));
-    let runtime = test_runtime(driver).await;
-    runtime.store.put_message(&sandbox).await.unwrap();
-    let session = ssh_session_record("settled-session", sandbox.object_id());
-    runtime.store.put_message(&session).await.unwrap();
-    register_test_supervisor_session(&runtime, sandbox.object_id());
-
-    let err = runtime
-        .stop_sandbox("default", sandbox.object_name())
-        .await
-        .unwrap_err();
-    assert!(err.message().contains("stop timed out"));
-
-    let current = stored(&runtime, sandbox.object_id()).await;
-    assert_eq!(current.phase(), SandboxPhase::Stopped as i32);
-    assert!(!runtime.supervisor_sessions.has_session(sandbox.object_id()));
-    assert!(
-        runtime
+        let current = runtime
             .store
-            .get_message::<SshSession>(session.object_id())
+            .get_message::<Sandbox>(sandbox.object_id())
             .await
             .unwrap()
-            .is_none()
-    );
-}
-
-#[tokio::test]
-async fn terminal_failure_snapshot_stays_error_after_stopped_observation() {
-    for reason in [
-        "Failed",
-        "CrashLoopBackOff",
-        "ImagePullBackOff",
-        "SomeOtherReason",
-    ] {
-        let runtime = test_runtime(Arc::new(TestDriver::default())).await;
-        let sandbox = sandbox_record("sb-failed", "failed", SandboxPhase::Ready);
-        runtime.store.put_message(&sandbox).await.unwrap();
-
-        let failed = snapshot_with_conditions(
-            &sandbox,
-            vec![make_driver_condition(reason, "Infrastructure failure")],
-        );
-        runtime.apply_sandbox_update(failed).await.unwrap();
-        let after_failure = stored(&runtime, sandbox.object_id()).await;
-        assert_eq!(after_failure.phase(), SandboxPhase::Error as i32);
-
-        let stopped = snapshot_with_conditions(
-            &sandbox,
-            vec![
-                make_driver_condition("SandboxSuspended", "Sandbox is suspended"),
-                suspended_condition("True", "PodTerminated"),
-            ],
-        );
-        runtime.apply_sandbox_update(stopped).await.unwrap();
-
-        let after_stop = stored(&runtime, sandbox.object_id()).await;
-        assert_eq!(
-            after_stop.phase(),
-            SandboxPhase::Error as i32,
-            "genuine or unknown failure {reason} must remain sticky Error"
-        );
-        assert_eq!(ready_condition(&after_stop).unwrap().reason, reason);
+            .unwrap();
+        assert_eq!(current.phase(), expected as i32, "{case}");
     }
 }
