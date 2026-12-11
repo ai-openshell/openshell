@@ -23,7 +23,7 @@ The `class_uid` field identifies the event type. The shorthand prefix is how the
 | 1007 | Process Activity | `PROC:` | Process start, exit, timeout, signal failures, denied signal and scheduling calls |
 | 2004 | Detection Finding | `FINDING:` | Security findings (nonce replay, proxy bypass, unsafe policy) |
 | 3002 | Authentication | `AUTH:` | Gateway authentication failures and credential logons |
-| 5019 | Device Config State Change | `CONFIG:` | Policy load/reload, Landlock, TLS setup, provider and settings changes |
+| 5019 | Device Config State Change | `CONFIG:` | Policy load/reload, Landlock, TLS setup, provider and settings changes, credential disclosure reads |
 | 6002 | Application Lifecycle | `LIFECYCLE:` | Sandbox supervisor start, SSH server ready |
 | 6003 | API Activity | `API:` | Inference calls, gateway authorization denials |
 
@@ -372,6 +372,10 @@ The gateway also emits an API Activity event for each call a user or mTLS operat
 For a direct SSH connection, the `ForwardTcp` event records the sandbox ID and a `forward` resource with the channel ID, `target: "ssh"` and `admission: "gateway_principal"`. The caller authenticates with its gateway credential.
 
 Records never include credentials, tokens, environment variables, or standard input. Setting values and exec command arguments appear only when [enabled](/how-it-works/gateways/configuration#gateway-mutation-records).
+
+### Credential Disclosure Records
+
+The gateway also emits a Device Config State Change (`class_uid: 5019`) event for each attempt to read secret-bearing material through `GetSandboxProviderEnvironment`, which a sandbox supervisor calls to load its provider environment, `GetProviderCredentials`, the operator credential export, or a `ConnectSupervisor` configuration update that carries credentials. A stream update is `disclosed` once the supervisor answers it, `failed` if it cannot be queued, and `cancelled` if the session ends first; it records `delivery` (`bootstrap` or `update`), `update_id`, and `provider_env_revision`. The state is `disclosed`, `denied`, `failed`, or `cancelled`. `unmapped` holds `operation`, `actor` (the authenticated principal as `type:id`, or `unknown`), `outcome`, and `status_code` for denied or failed attempts. It also names what was requested: `requested_sandbox_id` and `providers` for the sandbox environment, or `workspace`, `provider`, and `credential_keys` for the export. The export records each target identifier that is valid on its own, even when the attempt is denied or the request is otherwise invalid. Events about a sandbox carry it in `unmapped.sandbox_id` and `unmapped.sandbox_name`, and `metadata.correlation_uid` holds the request ID as described above. These events never include credential values or error text.
 
 ## Policy Attribution
 
