@@ -140,6 +140,9 @@ const ANNOTATION_SANDBOX_RUNTIME_CONTROL_POLICY_UID: &str =
     "openshell.ai/sandbox-runtime-control-policy-uid";
 const ANNOTATION_SANDBOX_RUNTIME_CONTROL_POLICY_GENERATION: &str =
     "openshell.ai/sandbox-runtime-control-policy-generation";
+/// Named runtime profile selected for this sandbox from
+/// `[openshell.drivers.kubernetes.runtimes]`.
+const ANNOTATION_SANDBOX_RUNTIME_PROFILE: &str = "openshell.ai/runtime";
 
 /// Full gateway-normalized destination-trust digest recorded on each immutable
 /// `ConfigMap` generation. The digest is intentionally not truncated here even
@@ -2338,10 +2341,13 @@ impl KubernetesComputeDriver {
             .config
             .namespace_for_workspace(&sandbox.workspace, self.operator_allowlist.as_ref())
             .map_err(tonic::Status::failed_precondition)?;
+        let (_, default_runtime_class_name) =
+            resolve_pod_runtime_selection(&self.config, sandbox.spec.as_ref())
+                .map_err(tonic::Status::invalid_argument)?;
         let params = SandboxPodParams {
             default_image: &self.config.default_image,
             image_pull_secrets: &self.config.image_pull_secrets,
-            default_runtime_class_name: &self.config.default_runtime_class_name,
+            default_runtime_class_name,
             service_account_name: &self.config.service_account_name,
             ..Default::default()
         };
@@ -2736,6 +2742,9 @@ impl KubernetesComputeDriver {
             KubernetesDriverError::InvalidArgument(format!("encode main process spec: {error}"))
         })?;
         let log_level = openshell_core::driver_utils::sandbox_log_level(sandbox, "info");
+        let (selected_runtime_name, default_runtime_class_name) =
+            resolve_pod_runtime_selection(&self.config, sandbox.spec.as_ref())
+                .map_err(KubernetesDriverError::InvalidArgument)?;
         let params = SandboxPodParams {
             default_image: &self.config.default_image,
             image_pull_policy: self.config.image_pull_policy,
@@ -2747,7 +2756,7 @@ impl KubernetesComputeDriver {
             enable_user_namespaces: self.config.enable_user_namespaces,
             workspace_default_storage_size: &self.config.workspace_default_storage_size,
             workspace_storage_class: &self.config.workspace_storage_class,
-            default_runtime_class_name: &self.config.default_runtime_class_name,
+            default_runtime_class_name,
             sandbox_uid: resolved_user_id,
             sandbox_gid: resolved_group_id,
             boundary_port: self.config.sandbox_runtime.boundary_port,
@@ -2800,6 +2809,12 @@ impl KubernetesComputeDriver {
             ANNOTATION_SANDBOX_RUNTIME_LOG_LEVEL.to_string(),
             log_level.clone(),
         );
+        if let Some(runtime_name) = selected_runtime_name {
+            annotations.insert(
+                ANNOTATION_SANDBOX_RUNTIME_PROFILE.to_string(),
+                runtime_name.to_string(),
+            );
+        }
         let control_connection = KubernetesControlConnection::RuntimeInitiated;
         annotations.insert(
             ANNOTATION_SANDBOX_RUNTIME_CONTROL_CONNECTION.to_string(),
@@ -8588,6 +8603,43 @@ fn default_workspace_volume_claim_templates(
     }])
 }
 
+/// Resolve the named runtime profile (if any) and effective pod
+/// `runtimeClassName` default for a sandbox spec.
+fn resolve_pod_runtime_selection<'a>(
+    config: &'a KubernetesComputeConfig,
+    spec: Option<&SandboxSpec>,
+) -> Result<(Option<&'a str>, &'a str), String> {
+    let template = spec.and_then(|spec| spec.template.as_ref());
+    let requested_runtime = template.map(|template| template.runtime.as_str());
+    match config.resolve_runtime(requested_runtime)? {
+        crate::ResolvedRuntime::DefaultPod => {
+            Ok((None, config.default_runtime_class_name.as_str()))
+        }
+        crate::ResolvedRuntime::Named {
+            name,
+            config: crate::KubernetesRuntimeConfig::Pod(pod),
+        } => {
+            if !pod.runtime_class_name.is_empty()
+                && let Some(template) = template
+                && let Some(requested_class) =
+                    platform_config_string(template, "runtime_class_name")
+                && requested_class != pod.runtime_class_name
+            {
+                return Err(format!(
+                    "runtime '{name}' sets runtime_class_name to '{}', which conflicts with requested runtime_class_name '{requested_class}'",
+                    pod.runtime_class_name
+                ));
+            }
+            let effective_class = if pod.runtime_class_name.is_empty() {
+                config.default_runtime_class_name.as_str()
+            } else {
+                pod.runtime_class_name.as_str()
+            };
+            Ok((Some(name), effective_class))
+        }
+    }
+}
+
 /// Parameters shared by `sandbox_to_k8s_spec` and `sandbox_template_to_k8s`.
 #[allow(clippy::struct_excessive_bools)]
 struct SandboxPodParams<'a> {
@@ -14098,6 +14150,63 @@ mod tests {
             pod_template["spec"]["runtimeClassName"],
             serde_json::json!(null)
         );
+    }
+
+    #[test]
+    fn named_pod_runtime_selects_runtime_class_and_rejects_conflict() {
+        let cfg = KubernetesComputeConfig {
+            default_runtime: Some("gvisor".into()),
+            runtimes: BTreeMap::from([
+                (
+                    "gvisor".into(),
+                    crate::KubernetesRuntimeConfig::Pod(crate::PodRuntimeConfig {
+                        runtime_class_name: "gvisor".into(),
+                    }),
+                ),
+                (
+                    "gpu".into(),
+                    crate::KubernetesRuntimeConfig::Pod(crate::PodRuntimeConfig {
+                        runtime_class_name: "nvidia".into(),
+                    }),
+                ),
+            ]),
+            ..KubernetesComputeConfig::default()
+        };
+
+        let default_spec = SandboxSpec::default();
+        assert_eq!(
+            resolve_pod_runtime_selection(&cfg, Some(&default_spec)).unwrap(),
+            (Some("gvisor"), "gvisor")
+        );
+
+        let gpu_spec = SandboxSpec {
+            template: Some(SandboxTemplate {
+                runtime: "gpu".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_pod_runtime_selection(&cfg, Some(&gpu_spec)).unwrap(),
+            (Some("gpu"), "nvidia")
+        );
+
+        let conflict_spec = SandboxSpec {
+            template: Some(SandboxTemplate {
+                runtime: "gpu".into(),
+                platform_config: Some(Struct {
+                    fields: BTreeMap::from([(
+                        "runtime_class_name".into(),
+                        Value {
+                            kind: Some(Kind::StringValue("kata".into())),
+                        },
+                    )]),
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(resolve_pod_runtime_selection(&cfg, Some(&conflict_spec)).is_err());
     }
 
     #[test]

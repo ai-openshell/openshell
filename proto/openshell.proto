@@ -1308,6 +1308,10 @@ message SandboxTemplate {
   // forwards only that inner Struct to DriverSandboxTemplate.driver_config.
   // The selected driver owns nested schema validation.
   google.protobuf.Struct driver_config = 11;
+  // Optional named runtime profile configured on the gateway compute driver
+  // (for example "gvisor", "kubevirt", or "firecracker"). When unset, the
+  // driver's configured default_runtime applies.
+  string runtime = 12;
 }
 
 // Reusable named sandbox workload template resource.

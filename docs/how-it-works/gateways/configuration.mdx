@@ -1902,6 +1902,32 @@ The gateway verifies supervisor JWT-SVIDs with JWT bundles fetched from the
 SPIFFE Workload API, so this validation path does not require gateway access to
 the SPIRE OIDC discovery endpoint or its TLS CA.
 
+#### Scheduler and named runtimes
+
+Set `scheduler` to choose the deployment's sandbox scheduler (`"kubernetes"` is
+the default) and define named runtime profiles under
+`[openshell.drivers.kubernetes.runtimes.<name>]`. Callers select a profile with
+`SandboxTemplate.runtime`; requests that omit it use `default_runtime` (or the
+implicit default pod path when `default_runtime` is unset).
+
+```toml
+[openshell.drivers.kubernetes]
+scheduler = "kubernetes"
+default_runtime = "gvisor"
+
+[openshell.drivers.kubernetes.runtimes.gvisor]
+type = "pod"
+runtime_class_name = "gvisor"
+
+[openshell.drivers.kubernetes.runtimes.gpu]
+type = "pod"
+runtime_class_name = "nvidia"
+```
+
+Runtime names must be valid Kubernetes DNS labels, and `default_runtime` must
+match an entry in `runtimes`. When a `pod` runtime sets `runtime_class_name`,
+requests that also pass a conflicting `runtime_class_name` are rejected.
+
 ### Sandbox identity through the SPIFFE Broker API
 
 For shared-supervisor Kubernetes sandboxes, the gateway can obtain sandbox
