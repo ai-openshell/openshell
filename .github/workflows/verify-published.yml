@@ -50,43 +50,27 @@ permissions:
 
 jobs:
   verify:
-    name: Verify Published ${{ matrix.check }}
+    name: Verify Published Release
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     # Advisory callers see the failed job and its annotations, but their run
     # still succeeds.
     continue-on-error: ${{ inputs.advisory == true }}
-    strategy:
-      fail-fast: false
-      matrix:
-        check: [assets, images, charts]
     steps:
-      # The checks and the expected asset list come from this workflow's commit.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           ref: ${{ github.workflow_sha }}
-          sparse-checkout: |
-            tasks/scripts/verify-published.sh
-            .github/workflows/release-publish.yml
+          sparse-checkout: tasks/scripts/verify-published.sh
           sparse-checkout-cone-mode: false
 
-      - name: Install Helm
-        if: matrix.check == 'charts'
-        uses: azure/setup-helm@9bc31f4ebc9c6b171d7bfbaa5d006ae7abdb4310 # v5.0.1
+      - uses: azure/setup-helm@9bc31f4ebc9c6b171d7bfbaa5d006ae7abdb4310 # v5.0.1
         with:
           version: v4.3.2
 
-      - name: Verify published ${{ matrix.check }}
+      - name: Verify published artifacts
         env:
-          CHECK: ${{ matrix.check }}
           CHANNEL: ${{ inputs.channel }}
           RELEASE_TAG: ${{ inputs.release-tag }}
           SOURCE_SHA: ${{ inputs.source-sha }}
-        run: |
-          set -euo pipefail
-          args=(--channel "${CHANNEL}" --tag "${RELEASE_TAG}" --repository "${GITHUB_REPOSITORY}")
-          if [[ -n "${SOURCE_SHA}" ]]; then
-            args+=(--source-sha "${SOURCE_SHA}")
-          fi
-          tasks/scripts/verify-published.sh "${CHECK}" "${args[@]}"
+        run: tasks/scripts/verify-published.sh "${CHANNEL}" "${RELEASE_TAG}" "${SOURCE_SHA}"

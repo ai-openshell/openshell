@@ -599,9 +599,6 @@ jobs:
       - name: Test release qualification summary
         run: mise run test:qualification-summary
 
-      - name: Test published artifact checks
-        run: mise run test:verify-published
-
       - name: Test review readiness and stale closure provenance
         run: "mise run test:review-readiness ::: test:stale-closure"
 
