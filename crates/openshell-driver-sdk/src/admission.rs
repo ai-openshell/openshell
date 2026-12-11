@@ -40,6 +40,28 @@ mod tests {
     }
 
     #[test]
+    fn image_rules_round_trip_through_configure_json() {
+        let sent = DriverAdmissionConfig {
+            resource_admission: openshell_core::resource_admission::ResourceAdmissionConfig {
+                image_mounts: vec![
+                    openshell_core::resource_admission::ImageMountAdmissionRule {
+                        workspace: "team-a".into(),
+                        registry: "registry.example.com".into(),
+                        repository: "team/harness".into(),
+                        digest: None,
+                    },
+                ],
+                ..Default::default()
+            },
+            ..DriverAdmissionConfig::default()
+        };
+        let json = serde_json::to_string(&sent).unwrap();
+        let received = admission_from_json(&json).unwrap();
+        assert_eq!(received, sent);
+        assert!(sent.acknowledgement().starts_with("v2:"));
+    }
+
+    #[test]
     fn malformed_json_is_invalid() {
         let status = admission_from_json("{not json").unwrap_err();
         assert_eq!(status.code(), tonic::Code::InvalidArgument);

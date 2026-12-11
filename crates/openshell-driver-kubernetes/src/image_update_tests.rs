@@ -69,6 +69,20 @@ fn snapshot(version: &str) -> serde_json::Value {
                 LABEL_SANDBOX_ID: "sandbox-1", LABEL_SANDBOX_NAME: "sandbox-name",
                 crate::resource_admission::CONFIG_USED: "true",
                 crate::resource_admission::IDENTITIES: "{\"PersistentVolumeClaim/openshell/team-data\":\"data-pvc-uid\"}",
+                crate::resource_admission::IMAGE_MOUNTS: serde_json::to_string(
+                    &openshell_core::resource_admission::ImageMountAdmissionRecord {
+                        version: 1,
+                        workspace: "team-a".into(),
+                        mounts: vec![openshell_core::resource_admission::AdmittedImageMount {
+                            identity: openshell_core::image_mounts::ImageIdentity {
+                                registry: "registry.example.com".into(),
+                                repository: "team/tools".into(),
+                                digest: format!("sha256:{}", "a".repeat(64)),
+                            },
+                            target: "/opt/tools".into(),
+                        }],
+                    }
+                ).unwrap(),
                 "operator.example/bootstrap-provenance": "preserve-me",
                 ANNOTATION_SANDBOX_RUNTIME_MAIN_PROCESS_SPEC: "stored-launch-spec",
                 ANNOTATION_SANDBOX_RUNTIME_LOG_LEVEL: "info",
@@ -90,10 +104,11 @@ fn snapshot(version: &str) -> serde_json::Value {
                     "imagePullSecrets": [{"name":"operator-registry"}],
                     "volumes": [
                         {"name": SANDBOX_BOOTSTRAP_VOLUME_NAME, "secret":{"secretName":"old-bootstrap-secret"}},
-                        {"name":"data", "persistentVolumeClaim":{"claimName":"team-data", "readOnly":false}}
+                        {"name":"data", "persistentVolumeClaim":{"claimName":"team-data", "readOnly":false}},
+                        {"name":"openshell-image-mount-0", "image":{"reference":format!("registry.example.com/team/tools@sha256:{}", "a".repeat(64)), "pullPolicy":"IfNotPresent"}}
                     ],
                     "containers": [
-                        {"name":"agent", "image":"registry.example/agent:v1", "command":["/.openshell/runtime/openshell-sandbox"], "env":[{"name":"UNCHANGED","value":"yes"}], "volumeMounts":[{"name":"workspace", "mountPath":"/sandbox"}, {"name":"data", "mountPath":"/data", "subPath":"agent"}]},
+                        {"name":"agent", "image":"registry.example/agent:v1", "command":["/.openshell/runtime/openshell-sandbox"], "env":[{"name":"UNCHANGED","value":"yes"}], "volumeMounts":[{"name":"workspace", "mountPath":"/sandbox"}, {"name":"data", "mountPath":"/data", "subPath":"agent"}, {"name":"openshell-image-mount-0", "mountPath":"/opt/tools", "readOnly":true}]},
                         {"name":"operator-sidecar", "image":"registry.example/agent:v1"}
                     ],
                     "initContainers": [
@@ -236,6 +251,17 @@ fn fixture(
         network_trust_bundle: None,
         config: KubernetesComputeConfig {
             allow_driver_config: true,
+            resource_admission: openshell_core::resource_admission::ResourceAdmissionConfig {
+                image_mounts: vec![
+                    openshell_core::resource_admission::ImageMountAdmissionRule {
+                        workspace: "team-a".into(),
+                        registry: "registry.example.com".into(),
+                        repository: "team/tools".into(),
+                        digest: None,
+                    },
+                ],
+                ..Default::default()
+            },
             workspace_mode: if operator {
                 WorkspaceMode::Operator
             } else {
@@ -316,6 +342,25 @@ async fn image_update_capability_is_optional() {
 }
 
 #[tokio::test]
+async fn image_mount_capability_is_supported_and_optional() {
+    let (driver, _) = fixture(SANDBOX_VERSION_V1BETA1, false);
+    let metadata = driver.capabilities().unwrap().extension.unwrap();
+    let capability = openshell_core::extension_protocol::COMPUTE_IMAGE_MOUNTS;
+    assert!(
+        metadata
+            .supported_capabilities
+            .iter()
+            .any(|value| value == capability)
+    );
+    assert!(
+        !metadata
+            .required_capabilities
+            .iter()
+            .any(|value| value == capability)
+    );
+}
+
+#[tokio::test]
 async fn image_update_preserves_resource_storage_and_operator_bootstrap_annotations() {
     for version in [SANDBOX_VERSION_V1BETA1, SANDBOX_VERSION_V1ALPHA1] {
         for operator in [false, true] {
@@ -354,6 +399,14 @@ async fn image_update_preserves_resource_storage_and_operator_bootstrap_annotati
             // launch state, operator annotations, and trusted/sidecar images
             // were preserved. The API rejects any unexpected DELETE/POST.
             assert_eq!(state.sandbox, expected);
+            assert_eq!(
+                state.sandbox["spec"]["podTemplate"]["spec"]["volumes"][2]["image"]["reference"],
+                format!("registry.example.com/team/tools@sha256:{}", "a".repeat(64))
+            );
+            assert_eq!(
+                state.sandbox["spec"]["podTemplate"]["spec"]["containers"][0]["volumeMounts"][2]["mountPath"],
+                "/opt/tools"
+            );
             assert_eq!(state.pvc, pvc_before);
             assert_eq!(state.patches.len(), 1);
             assert_eq!(
@@ -375,6 +428,45 @@ async fn image_update_preserves_resource_storage_and_operator_bootstrap_annotati
             );
         }
     }
+}
+
+#[tokio::test]
+async fn image_update_rollback_preserves_image_mounts_and_workspace_storage() {
+    let (driver, state) = fixture(SANDBOX_VERSION_V1BETA1, false);
+    let before = state.lock().unwrap().sandbox.clone();
+    let pvc_before = state.lock().unwrap().pvc.clone();
+    driver.update_sandbox_image(&request()).await.unwrap();
+
+    let mut rollback = request();
+    rollback.expected_image = request().image;
+    rollback.image = request().expected_image;
+    rollback.operation_id = "rollback-operation".into();
+    rollback.revision = 2;
+    driver.update_sandbox_image(&rollback).await.unwrap();
+
+    let state = state.lock().unwrap();
+    assert_eq!(
+        state.sandbox["spec"]["podTemplate"]["spec"]["containers"][0]["image"],
+        before["spec"]["podTemplate"]["spec"]["containers"][0]["image"]
+    );
+    assert_eq!(
+        state.sandbox["spec"]["podTemplate"]["spec"]["initContainers"][1]["image"],
+        before["spec"]["podTemplate"]["spec"]["initContainers"][1]["image"]
+    );
+    assert_eq!(
+        state.sandbox["spec"]["podTemplate"]["spec"]["volumes"][2],
+        before["spec"]["podTemplate"]["spec"]["volumes"][2]
+    );
+    assert_eq!(
+        state.sandbox["spec"]["podTemplate"]["spec"]["containers"][0]["volumeMounts"][2],
+        before["spec"]["podTemplate"]["spec"]["containers"][0]["volumeMounts"][2]
+    );
+    assert_eq!(
+        state.sandbox["spec"]["volumeClaimTemplates"],
+        before["spec"]["volumeClaimTemplates"]
+    );
+    assert_eq!(state.pvc, pvc_before);
+    assert_eq!(state.patches.len(), 2);
 }
 
 #[tokio::test]

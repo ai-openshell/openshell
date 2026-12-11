@@ -53,6 +53,9 @@ Override with env vars before running `helm:k3s:create`:
 - `HELM_K3S_LB_HOST_PORT` (default: `8080`)
 - `HELM_K3S_PRELOAD_SANDBOX_IMAGE` (default:
   `nvcr.io/nvidia/base/ubuntu:24.04`; set to an empty value to skip)
+- `HELM_K3S_NODE_IMAGE` selects the k3s image for a newly created cluster. It does
+  not replace an existing cluster. For Kubernetes image volumes, use a k3s image
+  based on Kubernetes 1.36 or later, for example `rancher/k3s:v1.36.6-k3s1`.
 - `HELM_K3S_COLLECTOR_IMAGE` (default:
   `mcr.microsoft.com/dotnet/aspire-dashboard:latest`)
 - `HELM_K3S_COLLECTOR_HEALTH_TIMEOUT` (default: `120` seconds)
@@ -514,10 +517,26 @@ repository (`ai-openshell/desktop`).
 Sandbox updates do not require a gateway setting. For mixed-version deployments,
 follow the [upgrade and rollback guidance](../../../docs/kubernetes/high-availability.mdx#sandbox-update-upgrades-and-rollbacks).
 Image-update clients must call the separate `SandboxUpdates` service on the
-existing gateway listener, not add a method to the baseline `OpenShell` service or inspect new
-public `SandboxStatus` image fields. Resume a pending operation with
-`SandboxUpdates.UpdateSandbox`, the current resource version, and no selected
-fields, following the documented request-ID semantics.
+existing gateway listener, not add a method to the baseline `OpenShell` service
+or inspect new public `SandboxStatus` image fields. Resume a pending operation
+with `SandboxUpdates.UpdateSandbox`, the current resource version, and no
+selected fields, following the documented request-ID semantics.
+
+For Kubernetes OCI image mounts, run
+`mise run e2e:kubernetes:image-mounts`. The task applies
+`deploy/helm/openshell/ci/values-image-mounts-e2e.yaml`, disables caller driver
+configuration, and approves the pinned Alpine 3.22 fixture plus one isolated
+`registry.k8s.io/pause` digest used to verify missing-image pull failures. The
+suite reads the rendered gateway TOML from the deployed ConfigMap before it
+creates sandboxes, then checks the advertised capability, CLI, Rust SDK, saved
+templates, admission boundaries, stop/start and primary-image replacement, and
+the mounted filesystem's read-only behavior. Without an existing kube context,
+the task creates a fresh ephemeral cluster for each Agent Sandbox API version.
+For an existing cluster, run
+`AGENT_SANDBOX_VERSION=v1.0.3 mise run e2e:kubernetes:image-mounts:single` or
+`AGENT_SANDBOX_VERSION=v0.4.6 mise run e2e:kubernetes:image-mounts:single` in
+separate clusters. Kubernetes 1.36 or later is required for stable, enabled-by-
+default image volumes; CI pins the tested Kind node image to Kubernetes 1.37.0.
 
 
 For the opt-in application listener, build/import matching branch images and run
