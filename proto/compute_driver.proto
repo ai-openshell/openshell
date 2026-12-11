@@ -282,19 +282,16 @@ message DriverSandboxSpec {
 }
 
 // Gateway-owned shared supervision parameters supplied to an external compute
-// driver. The gateway keeps the proxy CA private key; the driver passes only
-// these workload-facing values to the runtime.
+// driver. Workload configuration and TLS private keys stay with the supervisor;
+// the driver passes only these workload-facing values to the runtime.
 message SharedSupervisionLaunch {
-  // Opaque route handle the workload presents to the shared supervisor.
-  string route = 1;
   // Shared supervisor addresses the workload may dial (host:port).
-  repeated string supervisor_endpoints = 2;
+  repeated string supervisor_endpoints = 1;
+  // Single-use versioned Join token (OSJOIN1.<payload>) carrying the supervisor
+  // CA digest, shared-supervisor route, and generation-scoped bearer JWT.
+  string join_token = 2 [(openshell.options.v1.secret) = true];
   // Public proxy CA certificate PEM trusted inside the workload.
   string proxy_ca_certificate_pem = 3;
-  // Per-generation TLS server certificate chain PEM for the workload boundary.
-  string workload_tls_cert_pem = 4;
-  // Per-generation TLS server private key PEM for the workload boundary.
-  string workload_tls_key_pem = 5 [(openshell.options.v1.secret) = true];
 }
 
 // Workload-side runtime metadata returned by an external compute driver for

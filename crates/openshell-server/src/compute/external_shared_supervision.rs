@@ -8,27 +8,35 @@
 //!
 //! - Drivers that run dedicated supervisors ignore the field and return
 //!   `shared_supervision: None`.
-//! - Drivers that use shared supervision pass the route, endpoints, TLS, and
-//!   public proxy CA to the workload and return `SharedSupervisionRuntime`
-//!   (`resolved_identity`, `provisioning_evidence`, `resource_claims`, and
-//!   optional `preferred_member`).
-//! - The gateway builds [`SandboxInstanceRegistration`] in-process, persists
-//!   and places it on the shared supervisor pool, and withdraws routes
-//!   directly on stop, suspend, delete, or restart.
+//! - Drivers that use shared supervision pass the supervisor endpoints,
+//!   single-use Join token, and public proxy CA to the workload and return
+//!   `SharedSupervisionRuntime` (`resolved_identity`, `provisioning_evidence`,
+//!   `resource_claims`, and optional `preferred_member`). Workload config and
+//!   TLS private keys stay with the supervisor.
+//! - The gateway builds [`SandboxInstanceRegistration`] (including its
+//!   `JoinServerConfig` bootstrap) in-process, persists and places it on the
+//!   shared supervisor pool, and withdraws routes directly on stop, suspend,
+//!   delete, or restart.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::net::SocketAddr;
+use std::path::PathBuf;
 
 use crate::persistence::{ObjectId, ObjectName};
-use openshell_core::jwt::SandboxLaunchAuthentication;
+use openshell_core::jwt::{
+    SandboxId, SandboxLaunchAuthentication, SandboxRuntimeIdentity, SessionRotation,
+    SessionVerificationKey,
+};
 use openshell_core::proto::Sandbox;
 use openshell_core::proto::compute::v1::{
     DriverSandbox, SharedSupervisionLaunch, SharedSupervisionRuntime,
 };
 use openshell_core::sandbox_env::MainProcessConfig;
 use openshell_isolation_interface::contract::{ProvisioningEvidence, ResolvedWorkloadIdentity};
+use openshell_sandbox_backend::bootstrap::{PendingJoinServer, provision_pending};
 use openshell_sandbox_backend::boundary_protocol::{
-    SandboxRuntimeDescriptor, SandboxTlsClientConfig, SandboxTransport,
-    generate_sandbox_tls_material,
+    BoundaryConfig, BoundaryListener, GatewayVerificationKey, SandboxRuntimeDescriptor,
+    SandboxTlsServerConfig, SandboxTransport,
 };
 use openshell_sandbox_backend::runtime_routed::new_route_handle;
 use openshell_supervisor_control::{
@@ -39,6 +47,8 @@ use rcgen::{CertificateParams, DnType, IsCa, KeyUsagePurpose};
 use tonic::Status;
 
 const SUPERVISOR_AUTHORITY: &str = "openshell-supervisor.internal";
+const PLACEHOLDER_TLS_CERT_PATH: &str = "/.openshell/state/bootstrap/tls.crt";
+const PLACEHOLDER_TLS_KEY_PATH: &str = "/.openshell/state/bootstrap/tls.key";
 
 /// Gateway configuration passed into `ComputeRuntime::new_remote_driver_with_shared_supervision`.
 #[derive(Clone, Debug)]
@@ -59,10 +69,13 @@ pub struct PreparedSharedLaunch {
     sandbox_id: String,
     sandbox_name: String,
     generation: String,
+    gateway_id: String,
+    verification_keys: Vec<SessionVerificationKey>,
+    supervisor_addrs: Vec<SocketAddr>,
     container_image: String,
     main_process_spec: String,
     auth: openshell_core::jwt::SupervisorAuthBundle,
-    tls: SandboxTlsClientConfig,
+    pending_bootstrap: PendingJoinServer,
     proxy_ca: ProxyCaMaterial,
     proto: SharedSupervisionLaunch,
 }
@@ -99,9 +112,9 @@ impl ExternalSharedSupervision {
             .collect()
     }
 
-    /// Mint the route, TLS material, proxy CA, and workload-only auth inputs
-    /// for one launch when at least one shared supervisor is connected.
-    /// Returns `Ok(None)` when no shared supervisor is attached.
+    /// Mint the route, single-use Join token, supervisor join material, and
+    /// proxy CA for one launch when at least one shared supervisor is
+    /// connected. Returns `Ok(None)` when no shared supervisor is attached.
     pub(crate) fn prepare_launch(
         &self,
         sandbox: &Sandbox,
@@ -130,11 +143,34 @@ impl ExternalSharedSupervision {
         authentication
             .validate()
             .map_err(|error| Status::internal(format!("invalid launch authentication: {error}")))?;
+        let supervisor_addrs = supervisor_endpoints
+            .iter()
+            .map(|endpoint| {
+                endpoint.parse::<SocketAddr>().map_err(|error| {
+                    Status::internal(format!(
+                        "invalid shared supervisor endpoint {endpoint:?}: {error}"
+                    ))
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
         let route = new_route_handle();
+        let sandbox_id = sandbox.object_id().to_string();
         let session_id = authentication.supervisor.session_id;
         let generation = authentication.supervisor.runtime_generation.to_string();
-        let tls = generate_sandbox_tls_material(session_id)
-            .map_err(|error| Status::internal(format!("generate sandbox TLS material: {error}")))?;
+        let runtime_identity = SandboxRuntimeIdentity {
+            sandbox_id: SandboxId::parse(sandbox_id.clone())
+                .map_err(|error| Status::internal(format!("invalid sandbox ID: {error}")))?,
+            runtime_generation: authentication.supervisor.runtime_generation.clone(),
+            auth_epoch: authentication.supervisor.auth_epoch,
+        };
+        let (credentials, pending_bootstrap) = provision_pending(
+            &runtime_identity,
+            session_id,
+            &authentication.gateway_id,
+            supervisor_endpoints.join(","),
+            route.clone(),
+        )
+        .map_err(|error| Status::internal(format!("provision join token: {error}")))?;
         let proxy_ca = generate_proxy_ca_material()
             .map_err(|error| Status::internal(format!("generate proxy CA material: {error}")))?;
         let main_process_spec = MainProcessConfig::encode_driver_spec(driver_sandbox.spec.as_ref())
@@ -149,33 +185,32 @@ impl ExternalSharedSupervision {
             .unwrap_or_default();
 
         let proto = SharedSupervisionLaunch {
-            route: route.clone(),
             supervisor_endpoints,
+            join_token: credentials.join_token,
             proxy_ca_certificate_pem: proxy_ca.certificate_pem.clone(),
-            workload_tls_cert_pem: tls.certificate_chain_pem,
-            workload_tls_key_pem: tls.private_key_pem,
         };
 
         Ok(PreparedSharedLaunch {
             route,
-            sandbox_id: sandbox.object_id().to_string(),
+            sandbox_id,
             sandbox_name: sandbox.object_name().to_string(),
             generation,
+            gateway_id: authentication.gateway_id,
+            verification_keys: authentication.verification_keys,
+            supervisor_addrs,
             container_image,
             main_process_spec,
             auth: authentication.supervisor,
-            tls: SandboxTlsClientConfig {
-                server_name: tls.server_name,
-                trust_anchor_pem: tls.trust_anchor_pem,
-            },
+            pending_bootstrap,
             proxy_ca,
             proto,
         })
     }
 
-    /// Assemble [`SandboxInstanceRegistration`] from the gateway's prepared
-    /// launch and the driver's returned runtime coordinates, then publish it
-    /// to the shared supervisor pool.
+    /// Assemble [`SandboxInstanceRegistration`] (including its supervisor-side
+    /// `JoinServerConfig`) from the gateway's prepared launch and the driver's
+    /// returned runtime coordinates, then publish it to the shared supervisor
+    /// pool.
     pub(crate) async fn publish_launch(
         &self,
         prepared: PreparedSharedLaunch,
@@ -204,6 +239,48 @@ impl ExternalSharedSupervision {
             })?;
         let preferred_member = (!runtime.preferred_member.trim().is_empty())
             .then_some(runtime.preferred_member.as_str());
+        let resource_claims: BTreeMap<String, String> =
+            runtime.resource_claims.into_iter().collect();
+        let verification_keys = prepared
+            .verification_keys
+            .into_iter()
+            .map(|key| {
+                let public_key_pem = String::from_utf8(key.public_key_pem).map_err(|error| {
+                    Status::internal(format!("invalid gateway verification key PEM: {error}"))
+                })?;
+                Ok(GatewayVerificationKey {
+                    key_id: key.key_id,
+                    public_key_pem,
+                })
+            })
+            .collect::<Result<Vec<_>, Status>>()?;
+        let session_rotation = SessionRotation::new(1)
+            .map_err(|error| Status::internal(format!("invalid session rotation: {error}")))?;
+        let boundary_config = BoundaryConfig {
+            boundary_id: prepared.sandbox_id.clone(),
+            generation: prepared.generation.clone(),
+            session_id: prepared.auth.session_id,
+            session_rotation,
+            auth_epoch: prepared.auth.auth_epoch,
+            gateway_id: prepared.gateway_id,
+            verification_keys,
+            listener: BoundaryListener::RuntimeInitiatedTlsTcp {
+                authority: SUPERVISOR_AUTHORITY.to_string(),
+                addresses: prepared.supervisor_addrs,
+                tls: SandboxTlsServerConfig {
+                    certificate_chain_path: PathBuf::from(PLACEHOLDER_TLS_CERT_PATH),
+                    private_key_path: PathBuf::from(PLACEHOLDER_TLS_KEY_PATH),
+                },
+                route: Some(prepared.route.clone()),
+            },
+            resource_claims: resource_claims.clone(),
+            resource_claim_files: BTreeMap::new(),
+            workload_identity: workload_identity.clone(),
+            provisioning_evidence: provisioning_evidence.clone(),
+            child_env: HashMap::new(),
+        };
+        let tls = prepared.pending_bootstrap.client_tls.clone();
+        let bootstrap = prepared.pending_bootstrap.finish(boundary_config);
 
         let runtime_descriptor = SandboxRuntimeDescriptor {
             boundary_id: prepared.sandbox_id.clone(),
@@ -214,9 +291,9 @@ impl ExternalSharedSupervision {
                 authority: SUPERVISOR_AUTHORITY.to_string(),
                 route: prepared.route.clone(),
             },
-            tls: prepared.tls,
+            tls,
             host_gateway_ip: None,
-            resource_claims: runtime.resource_claims.into_iter().collect(),
+            resource_claims,
             provisioning_evidence,
         };
         let registration = SandboxInstanceRegistration {
@@ -224,6 +301,7 @@ impl ExternalSharedSupervision {
             sandbox_id: prepared.sandbox_id,
             sandbox_name: prepared.sandbox_name,
             runtime_descriptor,
+            bootstrap: Some(bootstrap),
             auth: prepared.auth,
             main_process_spec: prepared.main_process_spec,
             workdir: None,
@@ -416,12 +494,12 @@ mod tests {
             vec!["10.96.0.10:50052".into()],
         )
         .unwrap();
+        let expected_route = prepared.route.clone();
         let proto = prepared.proto();
         assert_eq!(proto.supervisor_endpoints, vec!["10.96.0.10:50052"]);
+        assert!(proto.join_token.starts_with("OSJOIN1."));
         assert!(proto.proxy_ca_certificate_pem.contains("BEGIN CERTIFICATE"));
         assert!(!proto.proxy_ca_certificate_pem.contains("PRIVATE KEY"));
-        assert!(proto.workload_tls_cert_pem.contains("BEGIN CERTIFICATE"));
-        assert!(proto.workload_tls_key_pem.contains("BEGIN PRIVATE KEY"));
 
         let evidence =
             ProvisioningEvidence::from_enforcement_evidence(&generation, b"fence-proof").unwrap();
@@ -445,7 +523,10 @@ mod tests {
         assert_eq!(placed.len(), 1);
         assert_eq!(placed[0].member.as_deref(), Some("node-a"));
         assert_eq!(placed[0].assignment.sandbox_id, "sb-1");
-        assert_eq!(placed[0].assignment.route, proto.route);
+        assert_eq!(placed[0].assignment.route, expected_route);
+        let decoded: SandboxInstanceRegistration =
+            serde_json::from_slice(&placed[0].assignment.launch_material).unwrap();
+        assert!(decoded.bootstrap.is_some());
         drop(placed);
 
         assert_eq!(supervision.controller().assignments().len(), 1);
