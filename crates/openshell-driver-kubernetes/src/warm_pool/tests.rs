@@ -783,6 +783,7 @@ fn fixture(state: Arc<Mutex<State>>) -> KubernetesComputeDriver {
         token_secret_name: "token".into(),
         service_account_name: Some("supervisor".into()),
         require_identity_token: false,
+        workspace_pool: None,
     };
     let config = KubernetesComputeConfig {
         namespace: "openshell".into(),
@@ -1297,6 +1298,7 @@ fn mark_prepared_ready(driver: &KubernetesComputeDriver, prepared: &[WarmRuntime
                 supervisor_instance_id: None,
                 takeover: None,
                 pinned_node: None,
+                workspace: None,
             },
         );
         view.desired.insert(route.clone());

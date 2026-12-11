@@ -725,7 +725,7 @@ impl From<KubernetesDriverError> for openshell_core::ComputeDriverError {
 /// Timeout for individual Kubernetes API calls (create, delete, get).
 /// This prevents gRPC handlers from blocking indefinitely when the k8s
 /// API server is unreachable or slow.
-const KUBE_API_TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const KUBE_API_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long an operator-mode workspace check waits for the namespace label
 /// watcher's first full listing before reporting the driver unavailable.
 const OPERATOR_ALLOWLIST_SYNC_TIMEOUT: Duration = Duration::from_secs(10);
@@ -1270,20 +1270,20 @@ fn kubernetes_request_client(
 
 #[derive(Clone)]
 pub struct KubernetesComputeDriver {
-    client: Client,
+    pub(crate) client: Client,
     watch_client: Client,
     sandbox_api_version: Arc<OnceCell<&'static str>>,
     lifecycle_gates: Arc<LifecycleGates>,
 
-    config: KubernetesComputeConfig,
+    pub(crate) config: KubernetesComputeConfig,
     /// Gateway-normalized destination trust available only to this in-process
     /// driver. The external driver protocol deliberately has no transport for
     /// the PEM bytes or a gateway-local artifact path.
     network_trust_bundle: Option<NetworkSupervisorTrustBundle>,
     operator_allowlist: Option<OperatorNamespaceAllowlist>,
-    /// Desired shared sandbox instances while new generations use the gateway
-    /// topology.
-    shared_supervisor: Option<SharedSupervisor>,
+    /// Desired shared sandbox instances while new generations use the gateway,
+    /// node, or workspace topology.
+    pub(crate) shared_supervisor: Option<SharedSupervisor>,
     warm_supervision: Option<SharedSupervision>,
 }
 
@@ -1500,6 +1500,8 @@ impl KubernetesComputeDriver {
             .map(|(config, supervision)| SharedSupervisor::new(config, supervision));
         if let Some(shared) = &shared_supervisor {
             let node_topology = config.supervisor_topology == Some(SupervisorTopology::Node);
+            let workspace_topology =
+                config.supervisor_topology == Some(SupervisorTopology::Workspace);
             if let Some(service_account) = shared.config().service_account_name.clone() {
                 shared
                     .supervision()
@@ -1507,7 +1509,17 @@ impl KubernetesComputeDriver {
                     .require_host_identity(HostAccount {
                         namespace: shared.config().service_namespace.clone(),
                         service_account,
-                        identity_required: shared.config().require_identity_token || node_topology,
+                        identity_required: shared.config().require_identity_token
+                            || node_topology
+                            || workspace_topology,
+                        workspace_gateway_id: workspace_topology.then(|| config.gateway_id.clone()),
+                        required_pod_labels: if workspace_topology {
+                            crate::workspace_supervisor::workspace_supervisor_base_labels(
+                                &config.gateway_id,
+                            )
+                        } else {
+                            Vec::new()
+                        },
                     });
             } else {
                 warn!(
@@ -1517,7 +1529,19 @@ impl KubernetesComputeDriver {
             if node_topology {
                 shared.supervision().controller().bind_members_to_nodes();
             }
-            shared.spawn_token_secret_writer(client.clone(), shutdown_rx.clone());
+            if workspace_topology {
+                shared
+                    .supervision()
+                    .controller()
+                    .bind_members_to_workspaces();
+                shared.spawn_workspace_token_refresher(
+                    client.clone(),
+                    config.gateway_id.clone(),
+                    shutdown_rx.clone(),
+                );
+            } else {
+                shared.spawn_token_secret_writer(client.clone(), shutdown_rx.clone());
+            }
         }
         if shared_supervisor.is_some() && !config.supervisor_otlp.is_empty() {
             warn!(
@@ -1950,6 +1974,10 @@ impl KubernetesComputeDriver {
 
         self.ensure_service_account(&ns_name).await?;
         self.ensure_managed_ssh_network_policy(&ns_name).await?;
+        if self.config.supervisor_topology == Some(SupervisorTopology::Workspace) {
+            self.ensure_workspace_supervisor(workspace, &ns_name)
+                .await?;
+        }
 
         Ok(ns_name)
     }
@@ -2083,7 +2111,10 @@ impl KubernetesComputeDriver {
         }
     }
 
-    async fn read_source_secret(&self, name: &str) -> Result<Secret, KubernetesDriverError> {
+    pub(crate) async fn read_source_secret(
+        &self,
+        name: &str,
+    ) -> Result<Secret, KubernetesDriverError> {
         let source_api: Api<Secret> = Api::namespaced(self.client.clone(), &self.config.namespace);
         match tokio::time::timeout(KUBE_API_TIMEOUT, source_api.get(name)).await {
             Ok(Ok(secret)) => Ok(secret),
@@ -2130,7 +2161,7 @@ impl KubernetesComputeDriver {
 
     /// Read only the gateway CA staged into supervisor bootstrap Secrets
     /// outside the sandbox namespace.
-    async fn read_client_tls_material(
+    pub(crate) async fn read_client_tls_material(
         &self,
     ) -> Result<Option<ClientTlsMaterial>, KubernetesDriverError> {
         if self.config.supervisor_client_tls() != SupervisorClientTls::Bootstrap {
@@ -2162,6 +2193,15 @@ impl KubernetesComputeDriver {
         let ns = match tokio::time::timeout(KUBE_API_TIMEOUT, ns_api.get(&ns_name)).await {
             Ok(Ok(ns)) => ns,
             Ok(Err(KubeError::Api(api))) if api.code == 404 => {
+                if self.config.supervisor_topology == Some(SupervisorTopology::Workspace)
+                    && let Some(shared) = &self.shared_supervisor
+                {
+                    shared.untrack_workspace(workspace);
+                    shared
+                        .supervision()
+                        .controller()
+                        .disconnect_workspace(workspace);
+                }
                 debug!(namespace = %ns_name, "managed namespace already deleted");
                 return Ok(());
             }
@@ -2179,6 +2219,23 @@ impl KubernetesComputeDriver {
                 "namespace not owned by this gateway, skipping delete"
             );
             return Ok(());
+        }
+
+        if self.config.supervisor_topology == Some(SupervisorTopology::Workspace)
+            && let Some(shared) = &self.shared_supervisor
+        {
+            shared.untrack_workspace(workspace);
+            let closed = shared
+                .supervision()
+                .controller()
+                .disconnect_workspace(workspace);
+            if closed > 0 {
+                info!(
+                    workspace = %workspace,
+                    closed_sessions = closed,
+                    "disconnected workspace supervisor sessions before namespace deletion"
+                );
+            }
         }
 
         let namespace_uid = ns.metadata.uid.ok_or_else(|| {
@@ -3957,10 +4014,13 @@ impl KubernetesComputeDriver {
             .ok_or_else(|| KubernetesDriverError::Message("supervisor Pod has no UID".to_string()))
     }
 
-    /// Read the gateway's shared supervisor Service: its address and the
-    /// labels of the Pods it selects.
+    /// Read the shared supervisor Service for a sandbox in `sandbox_namespace`:
+    /// its address and the labels of the Pods it selects. In `workspace`
+    /// topology the Service lives in `sandbox_namespace`; in `gateway` and
+    /// `node` topologies it lives in `shared_supervisor.service_namespace`.
     async fn shared_supervisor_target(
         &self,
+        sandbox_namespace: &str,
     ) -> Result<(SharedSupervisor, SharedSupervisorTarget), KubernetesDriverError> {
         let shared = self.shared_supervisor.as_ref().ok_or_else(|| {
             KubernetesDriverError::Precondition(
@@ -3968,7 +4028,13 @@ impl KubernetesComputeDriver {
             )
         })?;
         let config = shared.config();
-        let services = Api::<Service>::namespaced(self.client.clone(), &config.service_namespace);
+        let service_namespace =
+            if self.config.supervisor_topology == Some(SupervisorTopology::Workspace) {
+                sandbox_namespace
+            } else {
+                config.service_namespace.as_str()
+            };
+        let services = Api::<Service>::namespaced(self.client.clone(), service_namespace);
         let service = tokio::time::timeout(KUBE_API_TIMEOUT, services.get(&config.service_name))
             .await
             .map_err(|_| {
@@ -4003,8 +4069,12 @@ impl KubernetesComputeDriver {
         Ok((
             shared.clone(),
             SharedSupervisorTarget {
-                namespace: config.service_namespace.clone(),
-                authority: format!("{}:{}", config.service_host(), config.runtime_port),
+                namespace: service_namespace.to_string(),
+                authority: format!(
+                    "{}:{}",
+                    config.service_host_in_namespace(service_namespace),
+                    config.runtime_port
+                ),
                 address: std::net::SocketAddr::new(address, config.runtime_port),
                 selector,
             },
@@ -4019,7 +4089,9 @@ impl KubernetesComputeDriver {
         if self.config.supervisor_topology != Some(SupervisorTopology::Node) {
             return Ok(None);
         }
-        let (_, target) = self.shared_supervisor_target().await?;
+        let (_, target) = self
+            .shared_supervisor_target(&self.config.namespace)
+            .await?;
         Ok(Some(node_supervisor_pod_affinity(&target)))
     }
 
@@ -4122,7 +4194,7 @@ impl KubernetesComputeDriver {
                 })
             }
             GenerationSupervisor::Shared { route } => {
-                let (shared, target) = self.shared_supervisor_target().await?;
+                let (shared, target) = self.shared_supervisor_target(namespace).await?;
                 let control_policy = self
                     .ensure_sandbox_runtime_shared_control_policy(
                         namespace,
@@ -4384,7 +4456,17 @@ impl KubernetesComputeDriver {
             tokio::spawn(Box::pin(self.clone().launch_on_scheduled_node(generation)));
             return Ok(());
         }
-        Box::pin(self.launch_sandbox_runtime_generation(generation, None, None)).await
+        let place_until = if matches!(generation.target, GenerationLaunchTarget::Shared { .. })
+            && self.config.supervisor_topology == Some(SupervisorTopology::Workspace)
+        {
+            Some(
+                tokio::time::Instant::now()
+                    + Duration::from_secs(self.config.runtime_bootstrap_grace_seconds),
+            )
+        } else {
+            None
+        };
+        Box::pin(self.launch_sandbox_runtime_generation(generation, None, place_until)).await
     }
 
     /// Finish a node-topology launch once the scheduler binds the workload
@@ -4991,6 +5073,24 @@ impl KubernetesComputeDriver {
             ));
         }
 
+        if self.config.supervisor_topology == Some(SupervisorTopology::Workspace) {
+            let workspace = object
+                .metadata
+                .labels
+                .as_ref()
+                .and_then(|labels| labels.get(LABEL_SANDBOX_WORKSPACE))
+                .map(String::as_str)
+                .or_else(|| {
+                    namespace.strip_prefix(&managed_namespace_prefix(&self.config.gateway_id))
+                })
+                .ok_or_else(|| {
+                    KubernetesDriverError::Precondition(format!(
+                        "could not determine workspace for managed namespace {namespace}"
+                    ))
+                })?;
+            self.ensure_workspace_supervisor(workspace, &namespace)
+                .await?;
+        }
         let control_connection = KubernetesControlConnection::RuntimeInitiated;
         let placement = self.new_generation_placement();
         let affinity = self.node_supervisor_affinity().await?;
@@ -11661,6 +11761,7 @@ mod tests {
                 token_secret_name: "openshell-supervisor-token".to_string(),
                 service_account_name: Some("openshell-supervisor".to_string()),
                 require_identity_token: true,
+                workspace_pool: None,
             },
             SharedSupervision::new(),
         )
@@ -11676,6 +11777,7 @@ mod tests {
                 runtime_address: "10.0.0.1:5500".to_string(),
                 leaving: false,
                 node: Some((*node).to_string()),
+                workspace: None,
             })
             .collect();
         shared.supervision().controller().update_pool(
@@ -12118,6 +12220,7 @@ mod tests {
                     runtime_address: "10.0.0.1:5500".to_string(),
                     leaving: false,
                     node: None,
+                    workspace: None,
                 }],
                 ..Default::default()
             },

@@ -25,7 +25,7 @@ use super::authenticator::{
     AuthFailureReason, AuthMechanism, AuthRejection, Authentication, Authenticator,
     bearer_credential,
 };
-use super::peer::GatewayPeerIdentityResolver;
+use super::peer::{GatewayPeerIdentityResolver, WorkspaceSupervisorIdentityResolver};
 use super::principal::{Principal, SupervisorPrincipal};
 use super::sandbox_jwt::SandboxSessionJwtAuthority;
 
@@ -35,6 +35,7 @@ use super::sandbox_jwt::SandboxSessionJwtAuthority;
 pub struct SupervisorTokenAuthenticator {
     authority: Arc<SandboxSessionJwtAuthority>,
     supervisor_identity: Option<Arc<dyn GatewayPeerIdentityResolver>>,
+    workspace_identity: Option<Arc<dyn WorkspaceSupervisorIdentityResolver>>,
     identity_required: bool,
 }
 
@@ -45,6 +46,7 @@ impl SupervisorTokenAuthenticator {
         Self {
             authority,
             supervisor_identity: None,
+            workspace_identity: None,
             identity_required: false,
         }
     }
@@ -59,18 +61,33 @@ impl SupervisorTokenAuthenticator {
         required: bool,
     ) -> Self {
         self.supervisor_identity = Some(resolver);
+        self.workspace_identity = None;
         self.identity_required = required;
         self
     }
 
-    /// The node the supervisor's Pod runs on and when its identity token
-    /// expires, or `None` for a supervisor that sent no identity token where
-    /// none is required. Resolved only after the supervisor token verified,
-    /// so callers without it can't trigger a `TokenReview`.
+    /// Accept only workspace-scoped supervisor tokens whose pod-bound identity
+    /// token resolves in that token's managed workspace namespace.
+    #[must_use]
+    pub fn with_workspace_identity_resolver(
+        mut self,
+        resolver: Arc<dyn WorkspaceSupervisorIdentityResolver>,
+    ) -> Self {
+        self.supervisor_identity = None;
+        self.workspace_identity = Some(resolver);
+        self.identity_required = true;
+        self
+    }
+
+    /// Resolve the pod identity accompanying a verified supervisor token.
+    /// Returns `(node, pod_name, identity_exp)`. Resolved only after the
+    /// supervisor token verified, so callers without it can't trigger a
+    /// `TokenReview`.
     async fn resolve_identity(
         &self,
         headers: &http::HeaderMap,
-    ) -> Result<Option<(String, Option<i64>)>, AuthRejection> {
+        workspace: Option<&str>,
+    ) -> Result<Option<(Option<String>, Option<String>, Option<i64>)>, AuthRejection> {
         let refuse = |reason, message: &str| {
             AuthRejection::new(
                 AuthMechanism::SupervisorToken,
@@ -82,6 +99,53 @@ impl SupervisorTokenAuthenticator {
             .get(HOST_IDENTITY_TOKEN_HEADER)
             .and_then(|value| value.to_str().ok())
             .filter(|value| !value.is_empty());
+
+        if let Some(workspace_resolver) = &self.workspace_identity {
+            let Some(workspace) = workspace else {
+                return Err(refuse(
+                    AuthFailureReason::InvalidCredential,
+                    "workspace supervisor topology requires a workspace-scoped supervisor token",
+                ));
+            };
+            let Some(token) = token else {
+                return Err(refuse(
+                    AuthFailureReason::MissingCredential,
+                    "supervisor identity token is required",
+                ));
+            };
+            let identity = workspace_resolver
+                .resolve_for_workspace(workspace, token)
+                .await
+                .map_err(|rejection| {
+                    AuthRejection::new(
+                        AuthMechanism::SupervisorToken,
+                        rejection.reason,
+                        tonic::Status::new(
+                            rejection.status.code(),
+                            format!("supervisor identity: {}", rejection.status.message()),
+                        ),
+                    )
+                })?
+                .ok_or_else(|| {
+                    refuse(
+                        AuthFailureReason::InvalidCredential,
+                        "supervisor identity token is invalid",
+                    )
+                })?;
+            return Ok(Some((
+                identity.node_name,
+                Some(identity.pod_name),
+                openshell_core::jwt::parse_exp_secs(token),
+            )));
+        }
+
+        if workspace.is_some() {
+            return Err(refuse(
+                AuthFailureReason::InvalidCredential,
+                "workspace-scoped supervisor tokens are not accepted in this topology",
+            ));
+        }
+
         let Some(resolver) = &self.supervisor_identity else {
             if token.is_some() {
                 return Err(refuse(
@@ -126,7 +190,11 @@ impl SupervisorTokenAuthenticator {
             )
         })?;
         // The resolver verified this token, so its `exp` is the API server's.
-        Ok(Some((node, openshell_core::jwt::parse_exp_secs(token))))
+        Ok(Some((
+            Some(node),
+            Some(identity.pod_name),
+            openshell_core::jwt::parse_exp_secs(token),
+        )))
     }
 }
 
@@ -155,22 +223,30 @@ impl Authenticator for SupervisorTokenAuthenticator {
             return Ok(Authentication::NotApplicable);
         }
         let authenticated = self.authority.verify_supervisor_token(token)?;
-        let identity = self.resolve_identity(headers).await?;
+        let identity = self
+            .resolve_identity(headers, authenticated.workspace.as_deref())
+            .await?;
         // The stream ends when either token expires, so it never outlives
-        // the Pod that proved the node.
+        // the Pod that proved the node or workspace identity.
         let expires_at = identity
             .as_ref()
-            .and_then(|(_, identity_expires_at)| *identity_expires_at)
+            .and_then(|(_, _, identity_expires_at)| *identity_expires_at)
             .map_or(authenticated.expires_at, |identity_expires_at| {
                 authenticated.expires_at.min(identity_expires_at)
             });
+        let (node, pod_name) = match identity {
+            Some((node, pod_name, _)) => (node, pod_name),
+            None => (None, None),
+        };
         Ok(Authentication::Accepted(Principal::Supervisor(
             SupervisorPrincipal {
                 identity: HostIdentity {
                     subject: authenticated.subject,
                     token_id: authenticated.token_id.to_string(),
                     expires_at,
-                    node: identity.map(|(node, _)| node),
+                    node,
+                    workspace: authenticated.workspace,
+                    pod_name,
                 },
             },
         )))
@@ -427,5 +503,79 @@ mod tests {
         let earlier = minted.expires_at - 300;
         assert_eq!(expires_at(earlier).await, earlier);
         assert_eq!(expires_at(minted.expires_at + 300).await, minted.expires_at);
+    }
+
+    #[tokio::test]
+    async fn workspace_supervisor_tokens_enforce_workspace_bound_pod_identity() {
+        use crate::auth::peer::test_support::FakeWorkspaceSupervisorIdentityResolver;
+
+        let gateway = authority("test-gateway");
+        let ws_a = gateway
+            .mint_workspace_supervisor_token("team-a", Duration::from_mins(15))
+            .unwrap();
+        let ws_b = gateway
+            .mint_workspace_supervisor_token("team-b", Duration::from_mins(15))
+            .unwrap();
+        let gateway_wide = gateway
+            .mint_supervisor_token(Duration::from_mins(15))
+            .unwrap();
+
+        let resolver = Arc::new(FakeWorkspaceSupervisorIdentityResolver::for_workspace(
+            "team-a",
+            Ok(Some(crate::auth::peer::ResolvedGatewayPeerIdentity {
+                pod_name: "openshell-supervisor-0".to_string(),
+                pod_uid: "uid-a".to_string(),
+                node_name: Some("node-1".to_string()),
+            })),
+        ));
+        let authenticator = SupervisorTokenAuthenticator::new(gateway.clone())
+            .with_workspace_identity_resolver(resolver.clone());
+
+        // Matching workspace JWT + Pod identity succeeds and binds workspace + pod_name.
+        match authenticator
+            .authenticate(&with_identity(ws_a.token.expose_secret()), ATTACH)
+            .await
+            .unwrap()
+        {
+            Authentication::Accepted(Principal::Supervisor(supervisor)) => {
+                assert_eq!(supervisor.identity.workspace.as_deref(), Some("team-a"));
+                assert_eq!(
+                    supervisor.identity.pod_name.as_deref(),
+                    Some("openshell-supervisor-0")
+                );
+                assert_eq!(supervisor.identity.node.as_deref(), Some("node-1"));
+            }
+            other => panic!("unexpected outcome {other:?}"),
+        }
+
+        // Missing pod identity token fails closed.
+        let missing = authenticator
+            .authenticate(&headers(ws_a.token.expose_secret()), ATTACH)
+            .await
+            .expect_err("workspace supervisor must present pod-bound identity token");
+        assert_eq!(missing.reason, AuthFailureReason::MissingCredential);
+
+        // Cross-workspace token fails closed when pod identity belongs to another namespace.
+        let wrong_ws = authenticator
+            .authenticate(&with_identity(ws_b.token.expose_secret()), ATTACH)
+            .await
+            .expect_err("team-b token must fail against team-a namespace");
+        assert_eq!(wrong_ws.status.code(), tonic::Code::PermissionDenied);
+
+        // Gateway-wide supervisor token is rejected on workspace-topology gateways.
+        let wrong_profile = authenticator
+            .authenticate(&with_identity(gateway_wide.token.expose_secret()), ATTACH)
+            .await
+            .expect_err("gateway-wide token must fail on workspace topology");
+        assert_eq!(wrong_profile.reason, AuthFailureReason::InvalidCredential);
+
+        // Workspace-scoped token is rejected on gateway/node-topology gateways.
+        let gateway_auth = SupervisorTokenAuthenticator::new(gateway.clone())
+            .with_identity_resolver(resolving(Some("node-1")), false);
+        let rejected = gateway_auth
+            .authenticate(&headers(ws_a.token.expose_secret()), ATTACH)
+            .await
+            .expect_err("workspace token must fail on non-workspace topology");
+        assert_eq!(rejected.reason, AuthFailureReason::InvalidCredential);
     }
 }

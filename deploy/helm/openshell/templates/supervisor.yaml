@@ -4,7 +4,7 @@
 {{- range .Values.imagePullSecrets -}}
 {{- $imagePullSecrets = append $imagePullSecrets .name -}}
 {{- end -}}
-{{- if include "openshell.supervisorEnabled" . }}
+{{- if include "openshell.supervisorChartWorkloadEnabled" . }}
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 {{- $shared := get $kubernetes "shared_supervisor" }}

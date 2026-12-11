@@ -150,5 +150,74 @@ rules:
     verbs:
       - patch
   {{- end }}
+  {{- if include "openshell.supervisorWorkspaceTopology" . }}
+  {{- $supervisorName := include "openshell.supervisorName" . }}
+  {{- $workspaceSupervisorSecrets := include "openshell.workspaceSupervisorSecretNames" . | fromJsonArray }}
+  # Per-workspace shared supervisor lifecycle in managed workspace namespaces.
+  # Read/patch access is restricted by exact resourceNames so the gateway never
+  # lists or patches arbitrary Deployments, Services, Secrets, PDBs, or
+  # NetworkPolicies outside the fixed supervisor names.
+  - apiGroups:
+      - apps
+    resources:
+      - deployments
+    verbs:
+      - create
+  - apiGroups:
+      - apps
+    resources:
+      - deployments
+    resourceNames:
+      - {{ $supervisorName | quote }}
+    verbs:
+      - get
+      - patch
+  - apiGroups:
+      - ""
+    resources:
+      - services
+    resourceNames:
+      - {{ $supervisorName | quote }}
+    verbs:
+      - patch
+  - apiGroups:
+      - ""
+    resources:
+      - secrets
+    resourceNames:
+      {{- range $workspaceSupervisorSecrets }}
+      - {{ . | quote }}
+      {{- end }}
+    verbs:
+      - get
+      - patch
+  {{- if eq (include "openshell.supervisorPodDisruptionBudgetEnabled" .) "true" }}
+  - apiGroups:
+      - policy
+    resources:
+      - poddisruptionbudgets
+    verbs:
+      - create
+  - apiGroups:
+      - policy
+    resources:
+      - poddisruptionbudgets
+    resourceNames:
+      - {{ $supervisorName | quote }}
+    verbs:
+      - get
+      - patch
+  {{- end }}
+  {{- if .Values.networkPolicy.enabled }}
+  - apiGroups:
+      - networking.k8s.io
+    resources:
+      - networkpolicies
+    resourceNames:
+      - {{ $supervisorName | quote }}
+    verbs:
+      - patch
+  {{- end }}
+  {{- end }}
   {{- end }}
 {{- end }}
