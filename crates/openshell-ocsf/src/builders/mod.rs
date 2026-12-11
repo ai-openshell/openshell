@@ -115,12 +115,12 @@ pub use process::ProcessActivityBuilder;
 pub use ssh::SshActivityBuilder;
 
 use std::net::IpAddr;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use crate::OCSF_VERSION;
 use crate::enums::StatusId;
 use crate::events::base_event::BaseEventData;
-use crate::objects::{Container, Device, Endpoint, Image, Metadata, Product};
+use crate::objects::{Container, Device, Endpoint, Image, KeyValue, Metadata, Product};
 
 /// Which `OpenShell` component produced an event.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -158,6 +158,24 @@ pub struct EventContext {
     pub proxy_port: u16,
     /// Which component is emitting.
     pub origin: EventOrigin,
+    /// Tags of the sandbox container, learned after the context is built.
+    pub container_tags: SandboxTags,
+}
+
+/// Tags of a sandbox container, set once. Clones of a context share them, so
+/// a context bound before the gateway delivers them still records them.
+#[derive(Debug, Clone, Default)]
+pub struct SandboxTags(Arc<OnceLock<Vec<KeyValue>>>);
+
+impl SandboxTags {
+    /// Set the tags. Returns `false` if they were already set.
+    pub fn set(&self, tags: Vec<KeyValue>) -> bool {
+        self.0.set(tags).is_ok()
+    }
+
+    fn get(&self) -> Option<Vec<KeyValue>> {
+        self.0.get().filter(|tags| !tags.is_empty()).cloned()
+    }
 }
 
 /// Event context borrowed from the caller or shared by a hosted sandbox
@@ -241,6 +259,7 @@ impl EventContext {
                     name: (!self.container_image.trim().is_empty())
                         .then(|| self.container_image.clone()),
                 }),
+            tags: self.container_tags.get(),
         })
     }
 
@@ -308,6 +327,7 @@ pub(crate) fn test_sandbox_context() -> EventContext {
         proxy_ip: "10.42.0.1".parse().unwrap(),
         proxy_port: 3128,
         origin: EventOrigin::Supervisor,
+        container_tags: SandboxTags::default(),
     }
 }
 
@@ -433,6 +453,7 @@ pub(crate) fn test_gateway_context() -> EventContext {
         origin: EventOrigin::Gateway {
             name: "openshell".to_string(),
         },
+        container_tags: SandboxTags::default(),
     }
 }
 
@@ -560,12 +581,31 @@ mod tests {
     #[test]
     fn every_builder_emits_schema_conformant_events() {
         let ctx = test_sandbox_context();
+        assert!(
+            ctx.container_tags
+                .set(KeyValue::tags([("team", "agents"), ("tier", "")]))
+        );
         let events = sample_events(&ctx);
         for (class, event) in &events {
             let json = event.to_json().unwrap();
             openshell_ocsf_validate::validate_event(&json)
                 .unwrap_or_else(|e| panic!("{class}: {e}"));
         }
+    }
+
+    #[test]
+    fn sandbox_tags_reach_every_clone_of_the_context() {
+        let ctx = test_sandbox_context();
+        let bound = ctx.clone();
+        assert_eq!(bound.container().unwrap().tags, None);
+
+        assert!(ctx.container_tags.set(KeyValue::tags([("team", "agents")])));
+
+        assert_eq!(
+            serde_json::to_value(bound.container().unwrap()).unwrap()["tags"],
+            serde_json::json!([{"name": "team", "value": "agents"}])
+        );
+        assert!(!ctx.container_tags.set(Vec::new()));
     }
 
     #[test]
