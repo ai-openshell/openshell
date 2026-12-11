@@ -172,6 +172,19 @@ fi
 
 ensure_prebuilt_binaries "${TARGET}"
 
+# Only a gateway built with the experimental feature uses the cvc5 solver.
+# Decide from the requested build mode, not from what is staged: a cvc5.tar
+# left by an earlier experimental build, or staged by hand, must not reach a
+# stable image.
+BUILD_ARGS=()
+if [[ "${TARGET}" == "gateway" ]]; then
+	if [[ " ${EXTRA_CARGO_FEATURES:-} " == *" experimental "* ]]; then
+		BUILD_ARGS=(--build-arg CVC5=include)
+	else
+		BUILD_ARGS=(--build-arg CVC5=omit)
+	fi
+fi
+
 TAG_ARGS=()
 if [[ "${IS_FINAL_IMAGE}" == "1" ]]; then
 	TAG_ARGS=(-t "${IMAGE_NAME}:${IMAGE_TAG}")
@@ -206,6 +219,7 @@ ce_build \
 	--target "${DOCKER_TARGET}" \
 	${TAG_ARGS[@]+"${TAG_ARGS[@]}"} \
 	${ATTESTATION_ARGS[@]+"${ATTESTATION_ARGS[@]}"} \
+	${BUILD_ARGS[@]+"${BUILD_ARGS[@]}"} \
 	"$@" \
 	${OUTPUT_ARGS[@]+"${OUTPUT_ARGS[@]}"} \
 	.

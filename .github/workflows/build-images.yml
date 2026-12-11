@@ -29,6 +29,9 @@ jobs:
     env:
       COMPONENT: gateway
       BINARY: openshell-gateway
+      # The experimental gateway's image carries the cvc5 solver. Its artifact
+      # exists only when the gateway was built experimental.
+      EXTRA_PATTERN: cvc5
       TARGET_SUFFIX: unknown-linux-gnu
     runs-on: ubuntu-24.04
     timeout-minutes: 20
@@ -42,6 +45,7 @@ jobs:
         with:
           component: ${{ env.COMPONENT }}
           binary: ${{ env.BINARY }}
+          extra-pattern: ${{ env.EXTRA_PATTERN }}
           target-suffix: ${{ env.TARGET_SUFFIX }}
           image-tag: ${{ inputs.image-tag || github.sha }}
           push: ${{ inputs.push-images }}
