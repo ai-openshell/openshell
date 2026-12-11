@@ -233,7 +233,7 @@ impl LocalBoundaryExec {
     ) -> Result<Option<crate::sandbox::linux::PreparedSandbox>, BackendError> {
         crate::sandbox::linux::log_sandbox_readiness(&self.policy, workdir);
         let runtime_read_only =
-            crate::process::ca_runtime_read_only_paths(self.ca_file_paths.as_deref());
+            crate::process::runtime_read_only_paths(self.ca_file_paths.as_deref());
         crate::process::prepare_child_sandbox(&self.policy, workdir, &runtime_read_only)
             .map_err(|error| BackendError::Process(error.to_string()))
     }

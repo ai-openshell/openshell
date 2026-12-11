@@ -55,6 +55,9 @@ pub const SUPERVISOR_CA_RUNTIME_ROOT: &str = "/run/openshell-supervisor-ca";
 /// tmpfs ownership create this child as the unprivileged sandbox identity.
 pub const SUPERVISOR_CA_RUNTIME_DIR: &str = "/run/openshell-supervisor-ca/material";
 
+/// Workload-visible memory-backed directory for read-only provider config files.
+pub const PROVIDER_FILES_RUNTIME_DIR: &str = "/run/openshell/providers";
+
 /// Generated gRPC transport envelope for the `OpenShell` Sandbox Protocol.
 pub mod proto {
     pub use openshell_core::proto::sandbox::protocol::v1::*;

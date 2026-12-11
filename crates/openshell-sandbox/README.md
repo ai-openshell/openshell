@@ -26,6 +26,44 @@ the last workload reference to a listener removes it without waiting for registr
 collection. Broker source descriptors always use close-on-exec independently of
 the workload's requested descriptor flags.
 
+A blocking loopback `connect` waits on a small pool of reusable worker threads
+rather than a thread per call. A job never queues behind a busy worker: it goes
+to a parked worker or starts a new one, and a pool with neither refuses with
+`EAGAIN`, so a slow or full listener cannot delay another connect or the
+dispatcher. Three bounds hold together. Each job carries an admission slot
+shared with external opens (256 in all), which its worker releases only after
+the pool records that worker parked or retired. Live workers are capped at that
+same number under the pool's own lock. At most four workers stay parked, for up
+to 30 seconds; a worker that finishes beyond that exits at once.
+
+`setsockopt` calls for `TCP_NODELAY`, `SO_REUSEADDR`, and `SO_KEEPALIVE` run in
+the kernel without a notification. The broker decides `setsockopt` from its two
+scalar arguments and would continue these pairs. Every other pair, and any
+level or option that does not fit a non-negative C `int`, still notifies and
+keeps the broker's `EPERM` and `EINVAL` results. The active qualification
+probe exercises both sides.
+
+## Provider files
+
+Provider files are materialized as `0400` regular files beneath
+`/run/openshell/providers` on a driver-provisioned memory-backed mount.
+Read-only `open` and `openat` calls run natively in the kernel via a BPF fast
+path (`SECCOMP_RET_ALLOW`), while write opens and `openat2` notify so the
+broker can serve `/proc/*/comm` thread-name writes and continue all other calls.
+
+The runtime mutates `/run/openshell/providers` through pinned directory
+descriptors (`O_DIRECTORY | O_NOFOLLOW`), writing changed files to a
+short-lived `0400` temporary file and atomically swapping it into place with
+`renameat`. Files whose bytes did not change keep their inode. Open workload
+descriptors continue reading the unlinked inode across updates, and detached
+files return `ENOENT` on subsequent opens.
+
+Read-only confinement for the workload is enforced by the mandatory
+capability-free Landlock baseline (`sandbox::linux::landlock`), which keeps
+`/run`, `/run/openshell`, and `/run/openshell/providers` read-only beneath any
+user filesystem policy while `openshell-sandbox` itself remains unrestricted to
+apply live updates.
+
 A boundary configured with `RuntimeInitiatedTlsTcp` binds no listener. It dials
 only the driver-provided supervisor addresses, which must be concrete,
 non-loopback, and share one port, and serves TLS and gRPC over that outbound
