@@ -360,9 +360,9 @@ identity, and draining without workspace Secret reads. The
 `k3s-warm-pool` with dedicated ones:
 
 ```shell
-nix run .#openshell-test-runner -- run \
-  --environment ubuntu-k3s --installer k3s-warm-pool-shared-supervisor \
-  --family destructive --package kubernetes-warm-pool
+nix run .#openshell-test-runner -- run --matrix tests/suites/ci-matrix.yaml \
+  --suite destructive/kubernetes-warm-pool \
+  --environment ubuntu-k3s --installer k3s-warm-pool-shared-supervisor
 ```
 
 The Kubernetes API integration test exercises real Sandbox CRD defaulting, Pod

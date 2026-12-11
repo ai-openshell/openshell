@@ -145,11 +145,8 @@ mod traced_driver {
     use std::future::Future;
 
     use tonic::Status;
-    use tracing::Instrument as _;
 
     use super::{DriverWatchStream, SharedComputeDriver};
-
-    type TracedWatchStream = openshell_otel::TracedGrpcStream<DriverWatchStream>;
 
     #[derive(Clone)]
     pub(super) struct TracedDriver {
@@ -199,23 +196,7 @@ mod traced_driver {
             Fut: Future<Output = Result<T, Status>>,
         {
             let span = self.span(rpc, sandbox_id);
-
-            let future = call(self.inner.clone());
-            async {
-                let result = future.await;
-                let current = tracing::Span::current();
-                match &result {
-                    Ok(_) => {
-                        openshell_otel::record_grpc_status(&current, tonic::Code::Ok);
-                    }
-                    Err(status) => {
-                        openshell_otel::record_grpc_status(&current, status.code());
-                    }
-                }
-                result
-            }
-            .instrument(span)
-            .await
+            openshell_otel::trace_rpc(span, call(self.inner.clone())).await
         }
 
         /// Keep a submitted call alive independently of the request handler.
@@ -236,25 +217,13 @@ mod traced_driver {
         }
 
         /// Open a driver watch while keeping the client span alive with the stream.
-        pub(super) async fn watch(&self) -> Result<tonic::Response<DriverWatchStream>, Status> {
-            let span = self.span(openshell_otel::rpc::WATCH_SANDBOXES, None);
-            let result = self
-                .inner
-                .clone()
-                .watch_sandboxes(tonic::Request::new(super::WatchSandboxesRequest {}))
-                .instrument(span.clone())
-                .await;
-            match result {
-                Ok(response) => {
-                    let (metadata, inner, extensions) = response.into_parts();
-                    let stream: DriverWatchStream = Box::pin(TracedWatchStream::new(inner, span));
-                    Ok(tonic::Response::from_parts(metadata, stream, extensions))
-                }
-                Err(status) => {
-                    openshell_otel::record_grpc_status(&span, status.code());
-                    Err(status)
-                }
-            }
+        pub(super) async fn watch(&self) -> Result<DriverWatchStream, Status> {
+            openshell_otel::trace_client_stream(
+                self.span(openshell_otel::rpc::WATCH_SANDBOXES, None),
+                tonic::Request::new(super::WatchSandboxesRequest {}),
+                |request| self.inner.watch_sandboxes(request),
+            )
+            .await
         }
     }
 }
@@ -5508,7 +5477,7 @@ impl ComputeRuntime {
     async fn watch_loop(self: Arc<Self>, mut cancel: watch::Receiver<bool>) {
         loop {
             let mut stream = match self.driver.watch().await {
-                Ok(response) => response.into_inner(),
+                Ok(stream) => stream,
                 Err(err) => {
                     warn!(error = %err, "Compute driver watch stream failed to start");
                     tokio::select! {
@@ -14102,7 +14071,7 @@ mod tests {
 
         let traced = test_exporter::install_traced();
         let driver = TracedDriver::new(Arc::new(TestDriver::default()), "test-driver".to_string());
-        let response = driver.watch().await.expect("watch opens");
+        let mut stream = driver.watch().await.expect("watch opens");
         assert!(
             traced
                 .finished_spans()
@@ -14111,7 +14080,6 @@ mod tests {
             "the client span must remain open while the response stream is alive"
         );
 
-        let mut stream = response.into_inner();
         assert!(stream.next().await.is_none());
         drop(stream);
 

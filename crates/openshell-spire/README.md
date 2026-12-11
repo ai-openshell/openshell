@@ -54,15 +54,12 @@ eligible agent, even when the sandbox and supervisor remain on other nodes.
 ## Verification
 
 ```shell
-nix run .#openshell-test-runner -- run \
-  --environment ubuntu-k3s --installer k3s-spire \
-  --family drivers/kubernetes --package spire
-nix run .#openshell-test-runner -- run \
-  --environment ubuntu-k3s --installer k3s-spire \
-  --family destructive --package kubernetes-spire --test-threads 1
-nix run .#openshell-test-runner -- run \
-  --environment ubuntu-k3s --installer k3s-spire-node-local \
-  --family destructive --package kubernetes-spire-node-local --test-threads 1
+nix run .#openshell-test-runner -- run --matrix tests/suites/ci-matrix.yaml \
+  --suite drivers/kubernetes/spire \
+  --environment ubuntu-k3s --installer k3s-spire
+nix run .#openshell-test-runner -- run --matrix tests/suites/ci-matrix.yaml \
+  --suite destructive/kubernetes-spire \
+  --environment ubuntu-k3s --installer k3s-spire
 ```
 
 The installers stage pinned SPIRE charts. The suites exercise the full provider
@@ -73,4 +70,7 @@ after the fixture's 30-second workload X.509-SVID expires. They also check that
 the gateway Pod passes Restricted Pod Security admission.
 The node-local variant uses external PostgreSQL to move the gateway across
 nodes, restricts Broker egress to its current node, and verifies fresh acquisition
-without a Broker Service, including after its local agent is replaced.
+without a Broker Service, including after its local agent is replaced. It needs
+two nodes or more, and the tmachine k3s environments run one, so it can't run
+until #6249 adds a multi-node environment. The `k3s-spire-node-local` installer
+still comes up, and CI skips the test there.
