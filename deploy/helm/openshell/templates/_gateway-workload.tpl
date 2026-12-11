@@ -153,6 +153,11 @@ spec:
         {{- toYaml . | nindent 8 }}
         {{- end }}
       volumeMounts:
+        {{- if (include "openshell.proxyEnabled" .) }}
+        - name: proxy-discovery-grants
+          mountPath: /etc/openshell-discovery
+          readOnly: true
+        {{- end }}
         {{- if eq (include "openshell.workloadKind" .) "statefulset" }}
         - name: openshell-data
           mountPath: /var/openshell
@@ -271,6 +276,14 @@ spec:
       resources:
         {{- toYaml .Values.resources | nindent 8 }}
   volumes:
+    {{- if (include "openshell.proxyEnabled" .) }}
+    - name: proxy-discovery-grants
+      secret:
+        secretName: {{ include "openshell.proxyGrantsSecret" . }}
+        items:
+          - key: grants.json
+            path: grants.json
+    {{- end }}
     - name: gateway-config
       configMap:
         name: {{ include "openshell.fullname" . }}-config
@@ -309,7 +322,12 @@ spec:
         secretName: {{ .Values.server.tls.clientTlsSecretName }}
     - name: tls-client-ca
       secret:
-        {{- if or (and .Values.pkiInitJob.enabled (not .Values.certManager.enabled)) (and .Values.certManager.enabled .Values.certManager.clientCaFromServerTlsSecret) }}
+        {{- if (include "openshell.proxyEnabled" .) }}
+        secretName: {{ include "openshell.proxyGrantsSecret" . }}
+        items:
+          - key: ca.crt
+            path: ca.crt
+        {{- else if or (and .Values.pkiInitJob.enabled (not .Values.certManager.enabled)) (and .Values.certManager.enabled .Values.certManager.clientCaFromServerTlsSecret) }}
         secretName: {{ .Values.server.tls.certSecretName }}
         items:
           - key: ca.crt

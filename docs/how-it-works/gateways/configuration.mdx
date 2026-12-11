@@ -2512,6 +2512,25 @@ use HTTP/1.1. The listener uses HTTP/1.1 to reach the sandbox service by default
 Set `--backend-http-version 2` when exposing a service to use HTTP/2 on the
 sandbox connection. [Expose long-running services](/how-it-works/sandboxes/overview#expose-long-running-services)
 
+On Kubernetes, the Helm chart can deploy the Envoy discovery proxy with
+`proxy.enabled=true`. Keep the shared supervisor application listener enabled
+with its HTTPS `base_url` and application TLS Secret. The proxy authenticates to
+the gateway for discovery and forwards application TLS directly to the owning
+supervisor. Optional `proxy.gateway` settings create a separate Kubernetes Gateway
+and wildcard TLSRoute, or attach the route to an existing TLS passthrough listener.
+Provision the matching wildcard DNS record and supervisor certificate.
+
+`proxy.credentials.mode` supports automatic built-in PKI, cert-manager, or supplied
+credentials. `auto` selects cert-manager when the chart's `certManager.enabled`
+is true and built-in PKI otherwise. A separate maintenance Job/CronJob coordinates
+renewal and restricted fingerprint grants; issuer keys stay outside the serving
+gateway and proxy. `proxy.discovery.workspaces` selects a finite scope; set it to
+`[]` with `allWorkspaces=true` for all current and future workspaces. The optional
+`proxy.autoscaling` CPU HPA is independent of gateway and supervisor autoscaling.
+See the [chart configuration](https://github.com/ai-openshell/openshell/tree/main/deploy/helm/openshell#envoy-application-proxy)
+for installation prerequisites, credential modes, trust mounts, connection budgets,
+and custom Envoy configuration.
+
 ```toml
 [openshell.supervisor.app_listener]
 enabled = true

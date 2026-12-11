@@ -185,6 +185,19 @@ Keep this default in sync with gatewayConfig."openshell.gateway".enable_gateway_
 {{- end -}}
 {{- $legacyAuth := get $legacyServer "auth" | default dict -}}
 {{- if and (get $legacyAuth "allowUnauthenticatedUsers") (not (hasKey $config "openshell.gateway.auth")) -}}{{- $_ := set $config "openshell.gateway.auth" (dict "allow_unauthenticated_users" true) -}}{{- end -}}
+{{- if (include "openshell.proxyEnabled" .) -}}
+{{- $auth := get $config "openshell.gateway.auth" | default (get $gateway "auth" | default dict) -}}
+{{- $grantsPath := "/etc/openshell-discovery/grants.json" -}}
+{{- if and (get $auth "discovery_grants_file") (ne (get $auth "discovery_grants_file") $grantsPath) -}}
+{{- fail "proxy.enabled owns discovery_grants_file; use proxy.credentials.existingGrantsSecretName for externally managed grants" -}}
+{{- end -}}
+{{- $_ := set $auth "discovery_grants_file" $grantsPath -}}
+{{- if hasKey $gateway "auth" -}}
+{{- $_ := set $gateway "auth" $auth -}}
+{{- else -}}
+{{- $_ := set $config "openshell.gateway.auth" $auth -}}
+{{- end -}}
+{{- end -}}
 {{- $legacyOcsf := get $legacyServer "ocsfLog" | default dict -}}
 {{- $ocsfConfig := get $config "openshell.gateway.ocsf_log" | default dict -}}
 {{- if or (hasKey $config "openshell.gateway.ocsf_log") (get $legacyOcsf "enabled") -}}
@@ -356,6 +369,9 @@ boundary from the gateway listener so its client CA can stay independent. */}}
 {{- end -}}
 {{- if and (get $metricsTls "clientCaSecretName") (eq (get $metricsTls "clientCaSecretName") $gatewayClientCaSecretName) -}}
 {{- fail "metrics.tls.clientCaSecretName must not reuse the gateway client CA Secret" -}}
+{{- end -}}
+{{- if and (include "openshell.proxyEnabled" .) (eq (get $metricsTls "clientCaSecretName") (include "openshell.proxyGrantsSecret" .)) -}}
+{{- fail "metrics.tls.clientCaSecretName must not reuse the proxy discovery client CA Secret" -}}
 {{- end -}}
 {{/* The sandbox client TLS Secret carries the gateway CA (certgen writes
 ca.crt into it), so trusting it as the metrics client CA would grant sandbox
