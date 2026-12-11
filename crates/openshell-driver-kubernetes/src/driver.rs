@@ -2351,13 +2351,7 @@ impl KubernetesComputeDriver {
             .config
             .namespace_for_workspace(&sandbox.workspace, self.operator_allowlist.as_ref())
             .map_err(tonic::Status::failed_precondition)?;
-        let params = SandboxPodParams {
-            default_image: &self.config.default_image,
-            image_pull_secrets: &self.config.image_pull_secrets,
-            default_runtime_class_name: &self.config.default_runtime_class_name,
-            service_account_name: &self.config.service_account_name,
-            ..Default::default()
-        };
+        let params = self.admission_pod_params();
         let rendered = sandbox_to_k8s_spec(sandbox.spec.as_ref(), &params)
             .map_err(tonic::Status::invalid_argument)?;
         crate::resource_admission::admit(
@@ -2369,6 +2363,22 @@ impl KubernetesComputeDriver {
             params.sandbox_secret_name,
         )
         .await
+    }
+
+    /// Render inputs for admission. Workspace settings must match creation so
+    /// a per-sandbox size accepted at creation is not rejected here.
+    fn admission_pod_params(&self) -> SandboxPodParams<'_> {
+        SandboxPodParams {
+            default_image: &self.config.default_image,
+            image_pull_secrets: &self.config.image_pull_secrets,
+            default_runtime_class_name: &self.config.default_runtime_class_name,
+            service_account_name: &self.config.service_account_name,
+            workspace_default_storage_size: &self.config.workspace_default_storage_size,
+            workspace_volume: self.config.workspace_volume,
+            workspace_max_storage_size: self.config.effective_workspace_max_storage_size(),
+            workspace_request_ephemeral_storage: self.config.workspace_request_ephemeral_storage,
+            ..Default::default()
+        }
     }
 
     async fn admit_stored_resources(&self, object: &DynamicObject) -> Result<(), tonic::Status> {
@@ -14699,6 +14709,28 @@ mod tests {
             .as_array()
             .expect("PVC mode must emit volumeClaimTemplates");
         assert_eq!(vcts[0]["spec"]["resources"]["requests"]["storage"], "7Gi");
+    }
+
+    #[tokio::test]
+    async fn admission_render_uses_gateway_workspace_settings() {
+        let driver = KubernetesComputeDriver::new_for_test(KubernetesComputeConfig {
+            workspace_volume: WorkspaceVolume::EmptyDir,
+            workspace_max_storage_size: "50Gi".to_string(),
+            ..Default::default()
+        });
+        let template = SandboxTemplate {
+            driver_config: Some(json_struct(
+                serde_json::json!({ "workspace_storage_size": "20Gi" }),
+            )),
+            ..SandboxTemplate::default()
+        };
+        let spec = SandboxSpec {
+            template: Some(template),
+            ..SandboxSpec::default()
+        };
+        let cr = sandbox_to_k8s_spec(Some(&spec), &driver.admission_pod_params())
+            .expect("a size under the gateway maximum must pass admission rendering");
+        assert!(cr["spec"].get("volumeClaimTemplates").is_none());
     }
 
     #[test]
