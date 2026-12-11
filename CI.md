@@ -217,18 +217,16 @@ each package on the k3s installers that configure the chart the way it needs,
 such as `k3s-workspace-managed` or `k3s-credentials-vault` (see `TESTING.md`).
 The Kubernetes driver suite runs only in `Branch E2E Checks`.
 
-Three opt-in labels enable the long-running E2E suites:
+Two opt-in labels enable the long-running E2E suites:
 
 - `test:e2e` runs the Kubernetes E2E suites with both managed and standalone
   compute drivers, plus the Kubernetes credential-driver suites (Kubernetes
-  Secrets and Vault), in `Branch E2E Checks`
+  Secrets and Vault), and the continuity suites, in `Branch E2E Checks`
 - `test:e2e-kubernetes` runs Kubernetes E2E with the HA Helm overlay
   (`replicaCount: 2` and bundled PostgreSQL) in `Branch E2E Checks`
-- `test:e2e:continuity` runs the continuity suites in `Branch E2E Checks`. Apply it
-  with `test:e2e`, whose builds it reuses.
 
 When multiple labels are present, `Branch E2E Checks` builds each generic multi-architecture artifact set once and fans out enabled suites in parallel. The Kubernetes reusable workflow defines the Kubernetes lanes. Composite actions own the replaceable kind and mise setup. Each lane depends only on the artifact categories it consumes. Kubernetes E2E reuses matching prebuilt gateway and CLI binaries instead of compiling debug binaries in test jobs. Standalone-driver lanes additionally reuse driver-free gateway and compute-driver artifacts. Kubernetes managed-driver lanes consume published gateway and supervisor images, while the standalone-driver lane composes its gateway image from prebuilt binaries.
-The `OpenShell / E2E` required status is evaluated from the `Core E2E result` job inside that workflow. `test:e2e-kubernetes` is optional while Kubernetes HA behavior is under active iteration: failures are visible in the workflow run but do not publish a required CI gate status. `test:e2e:continuity` is optional too.
+The `OpenShell / E2E` required status is evaluated from the `Core E2E result` job inside that workflow. `test:e2e-kubernetes` is optional while Kubernetes HA behavior is under active iteration: failures are visible in the workflow run but do not publish a required CI gate status.
 
 The continuity suites (`tests/suites/continuity`) check that state created before
 a disruption survives it. Each continuity suite in `tests/suites/ci-matrix.yaml`
@@ -711,7 +709,7 @@ Prerequisites:
 Flow:
 
 1. Open the PR. `Branch Checks` and `Helm Lint` run on the `pull_request` event. For a PR from an outside contributor, a maintainer reviews the diff and approves each workflow run first. `Required CI Gates` keeps the PR blocked until the checks succeed for the PR head SHA.
-2. A maintainer applies `test:e2e`, `test:e2e-kubernetes`, and/or `test:e2e:continuity`. The `labeled` event starts `Branch E2E Checks`, which builds the images and runs the selected suites. Labeling a PR with anything else starts a run that skips every job and does not cancel a running E2E run.
+2. A maintainer applies `test:e2e` and/or `test:e2e-kubernetes`. The `labeled` event starts `Branch E2E Checks`, which builds the images and runs the selected suites. Labeling a PR with anything else starts a run that skips every job and does not cancel a running E2E run.
 3. When the run finishes, `OpenShell / E2E` flips to green automatically.
 4. New commits re-run `Branch Checks`, `Helm Lint`, and any labeled E2E suites.
 5. When the PR is ready to merge, use **Add to merge queue** instead of merging directly. The queue validates the final integration state before updating `main`.
@@ -748,7 +746,7 @@ Maintainers should add ready PRs to the queue rather than pressing a direct merg
 | File | Role |
 |---|---|
 | `.github/workflows/branch-checks.yml` | Required non-E2E checks. Rust build modes, lint, and tests run in parallel on Linux and share one Apple silicon macOS job on `merge_group` and `workflow_dispatch`. Rust workspace lint and tests use `--features experimental`. |
-| `.github/workflows/branch-e2e.yml` | Standard, Kubernetes HA, Kubernetes credential-driver, and continuity E2E. PRs use the `test:e2e`, `test:e2e-kubernetes`, and `test:e2e:continuity` labels; merge groups do not run E2E. Jobs load the images this run builds from workflow artifacts, so fork PRs need no registry write access. |
+| `.github/workflows/branch-e2e.yml` | Standard, Kubernetes HA, Kubernetes credential-driver, and continuity E2E. PRs use the `test:e2e` and `test:e2e-kubernetes` labels; merge groups do not run E2E. Jobs load the images this run builds from workflow artifacts, so fork PRs need no registry write access. |
 | `.github/workflows/build-binaries-{linux,macos}.yml` | Per-platform binary builds. Branch E2E uses the Linux workflows; release workflows use both platforms. Its build steps stay inline rather than in a local action because release builds check out the release tag, which may predate the action. `experimental: true` selects `--features experimental` for the gateway and supervisor; Release Dev and branch E2E enable it, while prerelease and stable builds use the default of `false`. |
 | `.github/workflows/build-images.yml` | Builds multi-platform images and uploads them as OCI archives plus per-platform Docker archives for E2E. Release callers also push them; Branch E2E Checks does not. |
 | `.github/actions/load-e2e-images` | Downloads the per-platform Docker archives and loads them into Docker, Podman, or kind, so E2E jobs never pull OpenShell images from a registry. |
