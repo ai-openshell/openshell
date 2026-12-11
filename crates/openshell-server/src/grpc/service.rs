@@ -481,7 +481,7 @@ pub(super) fn configured_app_routes_from_endpoints(
                         sandbox.object_workspace(),
                         sandbox.object_name(),
                         &ep.name,
-                        state.config.service_routing_discriminator(),
+                        state.config.service_hostname(),
                     )
                     .ok_or_else(|| {
                         Status::failed_precondition("application listener hostname unavailable")
@@ -587,7 +587,7 @@ fn refresh_response_urls(state: &ServerState, response: &mut ServiceEndpointResp
             endpoint.object_workspace(),
             &endpoint.sandbox,
             &endpoint.name,
-            state.config.service_routing_discriminator(),
+            state.config.service_hostname(),
         )
         .unwrap_or_default();
 }
@@ -1132,9 +1132,10 @@ mod tests {
             .clone()
             .with_name("gateway-a")
             .with_service_hostname_format(ServiceHostnameFormat::Hashed);
-        state_mut.service_route_index = Arc::new(service_routing::ServiceRouteIndex::new(Some(
+        state_mut.service_route_index = Arc::new(service_routing::ServiceRouteIndex::new(
             "gateway-a".to_string(),
-        )));
+            ServiceHostnameFormat::Hashed,
+        ));
         seed_sandbox(&state, "my-sandbox").await;
 
         let label = service_routing::service_route_hash_label(
