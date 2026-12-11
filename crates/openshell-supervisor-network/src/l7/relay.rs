@@ -1949,6 +1949,7 @@ where
                 )
                 .map_err(&capture_error)?
         };
+        let force_deny = force_deny || decision.hard;
         let allowed = decision.allowed;
 
         if close_if_stale(engine.generation_guard(), ctx) {
@@ -2829,6 +2830,7 @@ where
                 || evaluate_l7_request(engine, ctx, &request_info),
             )
             .map_err(&capture_error)?;
+        let force_deny = decision.hard;
         let L7Decision {
             allowed,
             ref reason,
@@ -2853,6 +2855,7 @@ where
         };
 
         let decision_str = match (allowed, config.enforcement, is_upgrade_request) {
+            (_, _, _) if force_deny => "deny",
             (true, _, true) => "allow_upgrade",
             (true, _, false) => "allow",
             (false, EnforcementMode::Audit, _) => "audit",
@@ -2899,7 +2902,7 @@ where
             correlation.emit(event);
         }
 
-        if allowed || config.enforcement == EnforcementMode::Audit {
+        if allowed || (config.enforcement == EnforcementMode::Audit && !force_deny) {
             let chain = engine
                 .query_middleware_chain(&middleware_network_input(ctx))
                 .map_err(&capture_error)?;
@@ -3473,6 +3476,7 @@ where
                 .map_err(&capture_error)?;
             (evaluation.decision, evaluation.log_info)
         };
+        let force_deny = force_deny || decision.hard;
         let L7Decision {
             allowed,
             ref reason,
@@ -3861,6 +3865,7 @@ where
                 )
                 .map_err(&capture_error)?
         };
+        let force_deny = force_deny || decision.hard;
         let L7Decision {
             allowed,
             ref reason,
@@ -4281,7 +4286,11 @@ fn evaluate_jsonrpc_calls(
             continue;
         }
         match &mut denied {
-            Some(denied) => denied.merge_policies(decision),
+            // A hard denial of any call makes the batch's denial hard.
+            Some(denied) => {
+                denied.hard |= decision.hard;
+                denied.merge_policies(decision);
+            }
             None => denied = Some(decision),
         }
         denied_calls.push(call.clone());
@@ -4476,7 +4485,7 @@ fn reevaluate_transformed_body(
         "middleware transformation denied by policy: {}",
         decision.reason
     );
-    if config.enforcement == EnforcementMode::Audit {
+    if config.enforcement == EnforcementMode::Audit && !decision.hard {
         emit_transformed_body_decision(
             ctx,
             request_info,
@@ -8409,6 +8418,215 @@ network_policies:
             .expect("relay should finish")
             .unwrap()
             .unwrap();
+    }
+
+    /// An engine that refuses every request in all enforcement modes, as the
+    /// Cedar engine refuses a query over its combination cap.
+    struct HardDenyingPolicy;
+
+    impl openshell_policy_runtime_interface::RequestPolicy for HardDenyingPolicy {
+        fn query_middleware_chain(
+            &self,
+            _input: &NetworkInput,
+        ) -> Result<Vec<openshell_supervisor_middleware::ChainEntry>> {
+            Ok(Vec::new())
+        }
+
+        fn evaluate_request(
+            &self,
+            _ctx: &openshell_policy_runtime_interface::L7PolicyContext,
+            _request: &L7RequestInfo,
+        ) -> Result<L7Decision> {
+            Ok(L7Decision::hard_deny(
+                "query has too many value combinations",
+            ))
+        }
+
+        fn admitted_token_grant_owners(
+            &self,
+            _ctx: &openshell_policy_runtime_interface::L7PolicyContext,
+            _request: &L7RequestInfo,
+        ) -> Result<HashSet<String>> {
+            Ok(HashSet::new())
+        }
+    }
+
+    fn hard_denying_engine(engine: &TunnelPolicyEngine) -> TunnelPolicyEngine {
+        TunnelPolicyEngine::new(
+            engine.generation_guard().clone(),
+            engine.middleware_runner().clone(),
+            engine.websocket_assembly_budget(),
+            HardDenyingPolicy,
+        )
+    }
+
+    #[test]
+    fn a_hard_denial_of_any_batch_call_makes_the_batch_denial_hard() {
+        let calls = ["a", "b"].map(|method| crate::l7::jsonrpc::JsonRpcCallInfo {
+            method: method.to_string(),
+            params: TestHashMap::new(),
+            tool: None,
+            mcp_classification: None,
+            is_notification: false,
+        });
+        let request = L7RequestInfo {
+            action: "POST".to_string(),
+            target: "/rpc".to_string(),
+            query_params: TestHashMap::new(),
+            graphql: None,
+            jsonrpc: None,
+        };
+        let mut seen = 0;
+        let (decision, denied) = evaluate_jsonrpc_calls(
+            &request,
+            &calls,
+            L7Decision::allow(Vec::new()),
+            ErrorAfterDenial::Fail,
+            |_| {
+                seen += 1;
+                Ok(if seen == 1 {
+                    L7Decision::deny("denied", Vec::new())
+                } else {
+                    L7Decision::hard_deny("too many value combinations")
+                })
+            },
+        )
+        .expect("a decision");
+        assert!(!decision.allowed);
+        assert!(decision.hard);
+        assert_eq!(denied.len(), 2);
+    }
+
+    /// A Cedar guardrail that denies only a later combination of repeated
+    /// query values, after an audit forbid denies the first, still blocks
+    /// the request on an audit endpoint.
+    #[cfg(feature = "experimental")]
+    #[tokio::test]
+    async fn audit_endpoint_blocks_a_cedar_guardrail_in_a_later_query_combination() {
+        let (config, _, ctx) =
+            middleware_relay_context_with_enforcement("openshell/regex", "fail_closed", "audit");
+        let cedar = Arc::new(
+            crate::cedar_only::CedarOnlyEngine::from_policy_str(
+                r#"
+permit (principal, action == Sandbox::Action::"NetworkConnect",
+        resource == Sandbox::NetworkEndpoint::"api.example.test:8080");
+@enforcement("audit")
+permit (principal, action == Sandbox::Action::"HttpRequest",
+        resource == Sandbox::NetworkEndpoint::"api.example.test:8080");
+@enforcement("audit")
+forbid (principal, action == Sandbox::Action::"HttpRequest",
+        resource == Sandbox::NetworkEndpoint::"api.example.test:8080")
+when { context.query.hasTag("tag") && context.query.getTag("tag") == "first" };
+@guardrail
+forbid (principal, action == Sandbox::Action::"HttpRequest",
+        resource == Sandbox::NetworkEndpoint::"api.example.test:8080")
+when { context.query.hasTag("tag") && context.query.getTag("tag") == "evil" };
+"#,
+            )
+            .expect("Cedar policy parses"),
+        );
+        let tunnel_engine = PolicyEngine::from(Arc::clone(&cedar))
+            .tunnel_engine(cedar.current_generation())
+            .expect("tunnel engine");
+        let (mut app, mut relay_client) = tokio::io::duplex(8192);
+        let (mut relay_upstream, mut upstream) = tokio::io::duplex(8192);
+        let relay = tokio::spawn(async move {
+            relay_with_inspection(
+                &config,
+                tunnel_engine,
+                &mut relay_client,
+                &mut relay_upstream,
+                &ctx,
+            )
+            .await
+        });
+
+        app.write_all(
+            b"GET /v1/items?tag=first&tag=evil HTTP/1.1\r\nHost: api.example.test\r\nConnection: close\r\n\r\n",
+        )
+        .await
+        .unwrap();
+
+        let mut client_response = [0u8; 512];
+        let n = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            app.read(&mut client_response),
+        )
+        .await
+        .expect("a denial should reach the client")
+        .unwrap();
+        let response = String::from_utf8_lossy(&client_response[..n]).to_string();
+        assert!(response.contains("403"), "{response}");
+        drop(app);
+        tokio::time::timeout(std::time::Duration::from_secs(1), relay)
+            .await
+            .expect("relay should finish")
+            .unwrap()
+            .unwrap();
+        let mut upstream_request = [0u8; 64];
+        let forwarded = tokio::time::timeout(
+            std::time::Duration::from_millis(100),
+            upstream.read(&mut upstream_request),
+        )
+        .await;
+        assert!(
+            !matches!(forwarded, Ok(Ok(n)) if n > 0),
+            "a guardrail denial must not reach the upstream"
+        );
+    }
+
+    #[tokio::test]
+    async fn audit_endpoint_blocks_an_engine_hard_denial() {
+        // Unlike an ordinary policy denial, which an audit endpoint forwards
+        // (see the test above), a hard denial is blocked under audit too.
+        let (config, engine, ctx) =
+            middleware_relay_context_with_enforcement("openshell/regex", "fail_closed", "audit");
+        let tunnel_engine = hard_denying_engine(&engine);
+        let (mut app, mut relay_client) = tokio::io::duplex(8192);
+        let (mut relay_upstream, mut upstream) = tokio::io::duplex(8192);
+        let relay = tokio::spawn(async move {
+            relay_with_inspection(
+                &config,
+                tunnel_engine,
+                &mut relay_client,
+                &mut relay_upstream,
+                &ctx,
+            )
+            .await
+        });
+
+        app.write_all(
+            b"GET /other HTTP/1.1\r\nHost: api.example.test\r\nConnection: close\r\n\r\n",
+        )
+        .await
+        .unwrap();
+
+        let mut client_response = [0u8; 512];
+        let n = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            app.read(&mut client_response),
+        )
+        .await
+        .expect("a denial should reach the client")
+        .unwrap();
+        let response = String::from_utf8_lossy(&client_response[..n]).to_string();
+        assert!(response.contains("403"), "{response}");
+        drop(app);
+        tokio::time::timeout(std::time::Duration::from_secs(1), relay)
+            .await
+            .expect("relay should finish")
+            .unwrap()
+            .unwrap();
+        let mut upstream_request = [0u8; 64];
+        let forwarded = tokio::time::timeout(
+            std::time::Duration::from_millis(100),
+            upstream.read(&mut upstream_request),
+        )
+        .await;
+        assert!(
+            !matches!(forwarded, Ok(Ok(n)) if n > 0),
+            "a hard denial must not reach the upstream"
+        );
     }
 
     #[tokio::test]

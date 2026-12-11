@@ -135,7 +135,8 @@ impl CedarL7TunnelEngine {
     /// Same as the YAML path: a GraphQL request is allowed only when every
     /// operation is allowed, by the policies that allowed any operation.
     /// Otherwise it is denied with the first denial's reason, naming every
-    /// policy that denied an operation.
+    /// policy that denied an operation, unless a later operation's denial is
+    /// hard: then the request's denial is hard, with that denial's reason.
     fn decide(
         policy: &LoadedPolicy,
         ctx: &crate::L7PolicyContext,
@@ -159,12 +160,25 @@ impl CedarL7TunnelEngine {
             let decision =
                 match Self::evaluate_one(&policy.cedar, ctx, request, l7_request, staged_audit) {
                     Ok(decision) => decision,
-                    // An error after a denial ends attribution without changing it.
-                    Err(_) if denied.is_some() => break,
+                    // An error after a denial ends attribution. The operations
+                    // left could include one a guardrail denies, so the
+                    // denial is made hard rather than forwarded under audit.
+                    Err(_) if denied.is_some() => {
+                        if let Some(denied) = &mut denied {
+                            denied.hard = true;
+                        }
+                        break;
+                    }
                     Err(error) => return Err(error),
                 };
             match (&mut denied, decision.allowed) {
                 (_, true) => allowed.merge_policies(decision),
+                // A hard denial of any operation makes the request's denial
+                // hard, with that denial's reason.
+                (Some(denied), false) if decision.hard && !denied.hard => {
+                    let earlier = std::mem::replace(denied, decision);
+                    denied.merge_policies(earlier);
+                }
                 (Some(denied), false) => denied.merge_policies(decision),
                 (None, false) => denied = Some(decision),
             }
@@ -318,7 +332,10 @@ impl CedarL7TunnelEngine {
     /// `staged_audit` asks for it.
     ///
     /// A query with too many value combinations to evaluate, or a request
-    /// field over the engine's length cap, is denied with that reason.
+    /// field over the engine's length cap, is a hard denial with that reason:
+    /// networking blocks it in both enforcement modes, as it blocks a
+    /// malformed request, rather than forwarding it on an audit path. So is
+    /// a denial by a guardrail `forbid`.
     fn evaluate_one(
         cedar: &CedarEngine,
         ctx: &crate::L7PolicyContext,
@@ -332,7 +349,7 @@ impl CedarL7TunnelEngine {
                 error @ (CedarEngineError::TooManyQueryCombinations { .. }
                 | CedarEngineError::RequestFieldTooLong { .. }),
             ) => {
-                return Ok(L7Decision::deny(error.to_string(), Vec::new()));
+                return Ok(L7Decision::hard_deny(error.to_string()));
             }
             Err(error) => return Err(miette::miette!("{error}")),
         };
@@ -348,6 +365,11 @@ impl CedarL7TunnelEngine {
         }
         Ok(match evaluation.decision {
             Decision::Allow { matched_policies } => L7Decision::allow(matched_policies),
+            // A guardrail forbid blocks on every path, an audit path included.
+            Decision::Deny { matched_policies } if evaluation.guardrail => L7Decision {
+                hard: true,
+                ..L7Decision::deny("denied by Cedar guardrail policy", matched_policies)
+            },
             Decision::Deny { matched_policies } => {
                 L7Decision::deny("denied by Cedar HttpRequest policy", matched_policies)
             }

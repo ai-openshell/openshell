@@ -247,6 +247,28 @@ pub enum PolicyMergeOp {
         rule_name: String,
         binary_path: String,
     },
+    /// Denies requests to an endpoint in a Cedar policy; see [`NetworkDenial`].
+    /// A YAML policy rejects it.
+    DenyRequests(NetworkDenial),
+}
+
+/// Connections a Cedar sandbox is denied to one endpoint.
+///
+/// A denial covers every binary, or one binary and the processes it launched.
+/// Open connections close when the sandbox's policy changes, so the denial
+/// covers them too.
+///
+/// A denial overrides every grant that would allow the request, so it only
+/// narrows access. The gateway keeps denials apart from the sandbox's policy
+/// and composes them into the policy it delivers.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct NetworkDenial {
+    /// Destination host, a literal without wildcards.
+    pub host: String,
+    /// Destination port.
+    pub port: u16,
+    /// Binary the denial is limited to: an absolute path or a binary glob.
+    pub binary_path: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -486,6 +508,10 @@ pub enum PolicyMergeError {
         rule_name: String,
         binary_path: String,
     },
+    /// A deny operation targeted a YAML policy, which has no denials.
+    DenyRequiresCedar {
+        operation_index: usize,
+    },
     /// Valid inputs produced an invalid output, indicating a merge invariant failure.
     InvalidMergedPolicy {
         violations: Vec<PolicyViolation>,
@@ -638,6 +664,10 @@ impl std::fmt::Display for PolicyMergeError {
             } => write!(
                 f,
                 "merge operation {operation_index} cannot remove binary '{binary_path}' from rule '{rule_name}' because the rule authorizes any binary; replace the policy with an explicit binary list or remove the rule"
+            ),
+            Self::DenyRequiresCedar { operation_index } => write!(
+                f,
+                "merge operation {operation_index} denies requests, which only a Cedar policy supports; remove the endpoint or binary from the YAML policy instead"
             ),
             Self::InvalidMergedPolicy { violations } => {
                 write_policy_violations(f, "merge produced an invalid policy", violations)
@@ -1230,6 +1260,9 @@ fn apply_operation(
         PolicyMergeOp::AddRule { rule_name, rule } => {
             add_rule(policy, operation_index, rule_name, rule, warnings)?;
         }
+        PolicyMergeOp::DenyRequests(_) => {
+            return Err(PolicyMergeError::DenyRequiresCedar { operation_index });
+        }
         PolicyMergeOp::RemoveEndpoint {
             rule_name,
             host,
@@ -1488,7 +1521,8 @@ fn is_authorization_inheritance_conflict(error: &PolicyMergeError) -> bool {
         | PolicyMergeError::InvalidMergedPolicy { .. }
         | PolicyMergeError::MissingRuleNameForAddRule
         | PolicyMergeError::EmptyAddRuleEndpoints { .. }
-        | PolicyMergeError::CannotRemoveBinaryFromAnyBinaryScope { .. } => false,
+        | PolicyMergeError::CannotRemoveBinaryFromAnyBinaryScope { .. }
+        | PolicyMergeError::DenyRequiresCedar { .. } => false,
     }
 }
 

@@ -6611,8 +6611,8 @@ pub async fn sandbox_policy_update(
     }
     if current.policy.as_ref().is_some_and(SandboxPolicy::is_cedar) {
         return Err(miette!(
-            "incremental policy updates are not available for Cedar policies; edit the Cedar \
-             policy and replace it with `openshell policy set`"
+            "the CLI does not update Cedar policies incrementally; edit the Cedar policy and \
+             replace it with `openshell policy set`"
         ));
     }
 

@@ -17,8 +17,10 @@
 //! consumer.
 
 mod analysis;
+pub mod composition;
 mod error;
 mod limits;
+pub mod revocation;
 mod token_grants;
 
 pub use analysis::{AnalysisWarning, L7Endpoint, L7Enforcement, L7Protocol, NetworkTransport};
@@ -63,20 +65,30 @@ use limits::SourceShape;
 /// Most evaluations one `HttpRequest` gets for the combinations of its
 /// repeated query values.
 ///
-/// A policy set of more than 4 policies gets fewer; see
-/// [`MAX_QUERY_POLICY_EVALUATIONS`]. A request over the cap is not
+/// A set with more than 4 policies that can apply to `HttpRequest` gets
+/// fewer; see [`MAX_QUERY_POLICY_EVALUATIONS`]. A request over the cap is not
 /// evaluated; see [`CedarEngineError::TooManyQueryCombinations`].
 pub const MAX_QUERY_COMBINATIONS: usize = 4096;
 
 /// Most policy evaluations one `HttpRequest` gets for the combinations of
-/// its repeated query values: the combinations times the policies of the
-/// evaluated set.
+/// its repeated query values: the combinations times the policies that can
+/// apply to `HttpRequest`.
 ///
-/// Each combination evaluates every policy, so the combinations are capped
-/// at this divided by the number of policies, or [`MAX_QUERY_COMBINATIONS`]
-/// when that is smaller, and one combination is always evaluated: 81 for a
-/// set of 201 policies.
+/// Each combination evaluates those policies, so the combinations are capped
+/// at this divided by their number, or [`MAX_QUERY_COMBINATIONS`] when that
+/// is smaller, and one combination is always evaluated: 81 for 201 such
+/// policies. Policies that cannot apply to `HttpRequest`, such as
+/// `NetworkConnect` and filesystem policies, are not evaluated and do not
+/// count.
 pub const MAX_QUERY_POLICY_EVALUATIONS: usize = 16_384;
+
+/// Annotation that marks a `forbid` as a guardrail.
+///
+/// A request a guardrail denies is blocked on every path, an audit path
+/// included, rather than logged and forwarded. It takes no value, may only
+/// mark an enforced `forbid`, and the gateway adds it to every enforced
+/// `forbid` of the gateway-wide policy.
+pub const GUARDRAIL_ANNOTATION: &str = "guardrail";
 
 /// Synthetic id for the single `Process` entity built per request.
 ///
@@ -177,11 +189,14 @@ pub struct L7Evaluation {
     /// the staged ones.
     ///
     /// On an [`L7Enforcement::Audit`] path the proxy logs a deny instead of
-    /// blocking it.
+    /// blocking it, unless [`Self::guardrail`] is set.
     pub decision: Decision,
     /// The decision with the endpoint's staged policies included, present
     /// only when it differs from [`Self::decision`].
     pub staged: Option<Decision>,
+    /// A guardrail `forbid` ([`GUARDRAIL_ANNOTATION`]) denied the request, so
+    /// it is blocked on every path, an audit path included.
+    pub guardrail: bool,
 }
 
 impl L7Evaluation {
@@ -332,6 +347,13 @@ pub struct CedarEngine {
     policies: PolicySet,
     /// The policies that decide requests: every policy except staged ones.
     deciding_policies: PolicySet,
+    /// The deciding policies that can apply to `HttpRequest`, which decide
+    /// per-request inspection; the others cannot match such a request.
+    http_deciding_policies: PolicySet,
+    /// Every policy that can apply to `HttpRequest`, staged ones included.
+    http_policies: PolicySet,
+    /// The guardrail forbids among [`Self::http_deciding_policies`].
+    http_guardrails: PolicySet,
     /// The policies that decide a connection before its host is resolved:
     /// the deciding policies, with permits stripped of their
     /// `destination_ip` conditions. Forbids are kept as written; with the
@@ -422,6 +444,23 @@ impl CedarEngine {
                 .cloned(),
         )
         .map_err(|e| CedarEngineError::PolicySet(Box::new(e)))?;
+        let http_subset = |set: &PolicySet| {
+            PolicySet::from_policies(
+                set.policies()
+                    .filter(|policy| analysis.http_policies.contains(policy.id()))
+                    .cloned(),
+            )
+            .map_err(|e| CedarEngineError::PolicySet(Box::new(e)))
+        };
+        let http_deciding_policies = http_subset(&deciding_policies)?;
+        let http_policies = http_subset(&policies)?;
+        let http_guardrails = PolicySet::from_policies(
+            http_deciding_policies
+                .policies()
+                .filter(|policy| policy.annotation(GUARDRAIL_ANNOTATION).is_some())
+                .cloned(),
+        )
+        .map_err(|e| CedarEngineError::PolicySet(Box::new(e)))?;
         let unresolved_policies =
             PolicySet::from_policies(deciding_policies.policies().map(|policy| {
                 analysis
@@ -435,6 +474,9 @@ impl CedarEngine {
             evaluator,
             policies,
             deciding_policies,
+            http_deciding_policies,
+            http_policies,
+            http_guardrails,
             unresolved_policies,
             graphql_exclusions,
             analysis,
@@ -743,6 +785,7 @@ impl CedarEngine {
                     matched_policies: Vec::new(),
                 },
                 staged: None,
+                guardrail: false,
             });
         }
         with_stack(self.shape.eval_stack(longest), || {
@@ -759,7 +802,7 @@ impl CedarEngine {
         let query = QueryCombinations::new(
             &request.query,
             &self.analysis.query_keys,
-            self.deciding_policies.num_of_policies(),
+            self.http_deciding_policies.num_of_policies(),
         )?;
         // Any entry selecting the host that declares the routed path works:
         // its exclusion set covers every entry that can select the host.
@@ -780,8 +823,8 @@ impl CedarEngine {
         let excluded = |id: &PolicyId| {
             graphql.is_some_and(|exclusion| exclusion.excludes(&self.analysis.http_permits, id))
         };
-        let decision = self.decide_l7(
-            &self.deciding_policies,
+        let (decision, guardrail) = self.decide_l7(
+            &self.http_deciding_policies,
             request,
             protocol,
             &query,
@@ -794,9 +837,12 @@ impl CedarEngine {
             QueryCombinations::new(
                 &request.query,
                 &self.analysis.staged_query_keys,
-                self.policies.num_of_policies(),
+                self.http_policies.num_of_policies(),
             )
-            .and_then(|query| self.decide_l7(&self.policies, request, protocol, &query, &excluded))
+            .and_then(|query| {
+                self.decide_l7(&self.http_policies, request, protocol, &query, &excluded)
+                    .map(|(staged, _)| staged)
+            })
             .map_or_else(
                 |_| {
                     // Never include authored expressions or request query values.
@@ -808,7 +854,11 @@ impl CedarEngine {
         } else {
             None
         };
-        Ok(L7Evaluation { decision, staged })
+        Ok(L7Evaluation {
+            decision,
+            staged,
+            guardrail,
+        })
     }
 
     /// Decides one `HttpRequest` with `policies`, without the `excluded`
@@ -818,6 +868,13 @@ impl CedarEngine {
     /// A denied combination denies the request with its determining
     /// policies. When every combination is allowed but no single `permit`
     /// allows them all, the request is denied with no determining policy.
+    ///
+    /// The flag is set when a guardrail denies some combination. A denial
+    /// ends the decision before every combination is evaluated, so when the
+    /// denial is not a guardrail's, the remaining combinations are checked
+    /// against the guardrails alone, and the first a guardrail denies
+    /// decides the request instead: a guardrail blocks on an audit path, so
+    /// it must not hide behind an earlier denial that would only be logged.
     fn decide_l7(
         &self,
         policies: &PolicySet,
@@ -825,7 +882,7 @@ impl CedarEngine {
         protocol: &str,
         query: &QueryCombinations<'_>,
         excluded: &dyn Fn(&PolicyId) -> bool,
-    ) -> Result<Decision, CedarEngineError> {
+    ) -> Result<(Decision, bool), CedarEngineError> {
         let context = self.evaluator.l7_context(request);
         // The permits that allowed every combination so far.
         let mut common_permits: Option<Vec<PolicyId>> = None;
@@ -849,16 +906,34 @@ impl CedarEngine {
                 excluded,
             )?;
             if !outcome.allowed {
-                return Ok(outcome.into_decision(policies));
+                let guardrail = outcome.reasons.iter().any(|id| {
+                    policies
+                        .policy(id)
+                        .is_some_and(|policy| policy.annotation(GUARDRAIL_ANNOTATION).is_some())
+                });
+                if !guardrail
+                    && let Some(guardrail) =
+                        self.later_guardrail(request, protocol, query, index + 1)?
+                {
+                    return Ok((guardrail, true));
+                }
+                return Ok((outcome.into_decision(policies), guardrail));
             }
             let permits = common_permits.get_or_insert_with(|| outcome.reasons.clone());
             permits.retain(|id| outcome.reasons.contains(id));
             if permits.is_empty() {
+                // Denied with no determining policy; a later combination may
+                // still be one a guardrail denies.
+                if let Some(guardrail) =
+                    self.later_guardrail(request, protocol, query, index + 1)?
+                {
+                    return Ok((guardrail, true));
+                }
                 break;
             }
         }
         // No combination at all (a key without values) also denies.
-        Ok(match common_permits {
+        let decision = match common_permits {
             Some(permits) if !permits.is_empty() => Outcome {
                 allowed: true,
                 reasons: permits,
@@ -867,7 +942,51 @@ impl CedarEngine {
             _ => Decision::Deny {
                 matched_policies: Vec::new(),
             },
-        })
+        };
+        Ok((decision, false))
+    }
+
+    /// Returns the denial of the first combination from `start` on that a
+    /// guardrail forbids, evaluated against the guardrails alone, if any.
+    ///
+    /// Bounded by the same combination budget as the full evaluation, and
+    /// cheaper: only guardrail forbids are evaluated, and a policy set with
+    /// no guardrail evaluates nothing.
+    fn later_guardrail(
+        &self,
+        request: &HttpRequestInput,
+        protocol: &str,
+        query: &QueryCombinations<'_>,
+        start: usize,
+    ) -> Result<Option<Decision>, CedarEngineError> {
+        if self.http_guardrails.is_empty() {
+            return Ok(None);
+        }
+        let context = self.evaluator.l7_context(request);
+        for index in start..query.count {
+            let query_entity = self.evaluator.query_entity(query.combination(index))?;
+            let outcome = self.evaluator.authorize(
+                &self.http_guardrails,
+                &self.evaluator.uids.http_request,
+                &Subject {
+                    principal: Principal {
+                        user: &request.user,
+                        group: &request.group,
+                    },
+                    host: &request.host,
+                    port: request.port,
+                    protocol,
+                },
+                context.clone(),
+                Some(query_entity),
+                &|_| false,
+            )?;
+            // A set of forbids never allows; a satisfied one is a reason.
+            if !outcome.reasons.is_empty() {
+                return Ok(Some(outcome.into_decision(&self.http_guardrails)));
+            }
+        }
+        Ok(None)
     }
 }
 
@@ -1382,7 +1501,7 @@ mod tests {
         let query = QueryCombinations::new(
             &request.query,
             &engine.analysis.query_keys,
-            engine.deciding_policies.num_of_policies(),
+            engine.http_deciding_policies.num_of_policies(),
         )?;
         let sets = request
             .graphql_request
@@ -1398,21 +1517,30 @@ mod tests {
         let (deciding, all) = sets.map_or((&engine.deciding_policies, &engine.policies), |sets| {
             (&sets.deciding, &sets.all)
         });
-        let decision = engine.decide_l7(deciding, request, protocol, &query, &|_| false)?;
+        let (decision, guardrail) =
+            engine.decide_l7(deciding, request, protocol, &query, &|_| false)?;
         let staged = if endpoint.is_some_and(|endpoint| endpoint.staged) {
             QueryCombinations::new(
                 &request.query,
                 &engine.analysis.staged_query_keys,
-                engine.policies.num_of_policies(),
+                engine.http_policies.num_of_policies(),
             )
-            .and_then(|query| engine.decide_l7(all, request, protocol, &query, &|_| false))
+            .and_then(|query| {
+                engine
+                    .decide_l7(all, request, protocol, &query, &|_| false)
+                    .map(|(staged, _)| staged)
+            })
             .map_or(None, |staged| {
                 (staged.is_allow() != decision.is_allow()).then_some(staged)
             })
         } else {
             None
         };
-        Ok(L7Evaluation { decision, staged })
+        Ok(L7Evaluation {
+            decision,
+            staged,
+            guardrail,
+        })
     }
 
     /// An `HttpRequest` policy on `endpoint`.
@@ -1570,6 +1698,7 @@ when { resource.host like("*.example.com", ".") && resource.port == 443 && conte
         L7Evaluation {
             decision: sort(&evaluation.decision),
             staged: evaluation.staged.as_ref().map(sort),
+            guardrail: evaluation.guardrail,
         }
     }
 

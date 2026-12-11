@@ -54,7 +54,7 @@ pub use l7_validate::{
     validate_explicit_tcp_additional_fields, validate_l7_endpoint_semantics,
 };
 pub use merge::{
-    L7BinaryScope, L7RuleTarget, PolicyMergeError, PolicyMergeOp, PolicyMergeResult,
+    L7BinaryScope, L7RuleTarget, NetworkDenial, PolicyMergeError, PolicyMergeOp, PolicyMergeResult,
     PolicyMergeWarning, canonicalize_advisor_add_rule, generated_rule_name, merge_policy,
     policy_covers_rule,
 };
@@ -1821,6 +1821,108 @@ pub fn effective_filesystem(
     }
     #[cfg(not(feature = "experimental"))]
     Err(PolicyViolation::CedarUnsupported)
+}
+
+/// One policy of a Cedar policy set, as composition sees it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CedarPolicyEntry {
+    /// The policy's `@id`, if it has one.
+    pub id: Option<String>,
+    /// Whether the policy is a `forbid`.
+    pub forbid: bool,
+}
+
+/// Lists the policies of Cedar `source`, in source order.
+///
+/// # Errors
+///
+/// Returns a violation if the source does not parse, and
+/// [`PolicyViolation::CedarUnsupported`] in builds without the
+/// `experimental` feature.
+pub fn cedar_policy_entries(
+    source: &str,
+) -> std::result::Result<Vec<CedarPolicyEntry>, PolicyViolation> {
+    #[cfg(feature = "experimental")]
+    {
+        cedar::policy_entries(source)
+    }
+    #[cfg(not(feature = "experimental"))]
+    {
+        let _ = source;
+        Err(PolicyViolation::CedarUnsupported)
+    }
+}
+
+/// Composes a Cedar sandbox's effective source from the gateway-wide layer
+/// and its own layer: the union of their policies.
+///
+/// Each enforced `forbid` of the gateway-wide layer is marked `@guardrail`,
+/// so it blocks on every path, audit paths the sandbox's own policy declares
+/// included. With an empty gateway-wide layer the result is `local`
+/// unchanged.
+///
+/// # Errors
+///
+/// Returns a violation if a layer does not parse, and
+/// [`PolicyViolation::CedarUnsupported`] in builds without the
+/// `experimental` feature.
+pub fn compose_cedar_sources(
+    global: &str,
+    local: &str,
+) -> std::result::Result<String, PolicyViolation> {
+    #[cfg(feature = "experimental")]
+    {
+        cedar::compose(global, local)
+    }
+    #[cfg(not(feature = "experimental"))]
+    {
+        let _ = (global, local);
+        Err(PolicyViolation::CedarUnsupported)
+    }
+}
+
+/// Compiles `denials` into the Cedar layer the gateway composes after a
+/// sandbox's own and gateway-wide layers: one connection `forbid` for each
+/// denial. No denials compile to an empty layer.
+///
+/// # Errors
+///
+/// Returns a violation if a denial names a host that is not a literal, a zero
+/// port, or a binary that is not an absolute path or glob, and
+/// [`PolicyViolation::CedarUnsupported`] in builds without the
+/// `experimental` feature.
+pub fn cedar_denial_layer(
+    denials: &[NetworkDenial],
+) -> std::result::Result<String, PolicyViolation> {
+    #[cfg(feature = "experimental")]
+    {
+        cedar::denial_layer(denials)
+    }
+    #[cfg(not(feature = "experimental"))]
+    {
+        let _ = denials;
+        Err(PolicyViolation::CedarUnsupported)
+    }
+}
+
+/// Composes Cedar policy-set layers in the order given; see
+/// [`compose_cedar_sources`].
+///
+/// # Errors
+///
+/// Returns a violation if a layer does not parse, and
+/// [`PolicyViolation::CedarUnsupported`] in builds without the
+/// `experimental` feature.
+pub fn compose_cedar_layers(layers: &[&str]) -> std::result::Result<String, PolicyViolation> {
+    #[cfg(feature = "experimental")]
+    {
+        cedar::compose_layers(layers)
+    }
+    #[cfg(not(feature = "experimental"))]
+    {
+        let _ = layers;
+        Err(PolicyViolation::CedarUnsupported)
+    }
 }
 
 fn validate_sandbox_policy_with_mcp_presence(

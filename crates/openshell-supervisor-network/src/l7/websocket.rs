@@ -1433,7 +1433,9 @@ fn inspect_websocket_text_message(
     )
     .map_err(|error| terminate(WebSocketTerminationCause::PolicyReload, error))?;
     let allowed = l7_decision.allowed;
+    let force_deny = l7_decision.hard;
     let decision = match (allowed, inspector.enforcement) {
+        (_, _) if force_deny => "deny",
         (true, _) => "allow",
         (false, EnforcementMode::Audit) => "audit",
         (false, EnforcementMode::Enforce) => "deny",
@@ -1449,7 +1451,7 @@ fn inspect_websocket_text_message(
         &l7_decision.reason,
         None,
     );
-    if !allowed && inspector.enforcement == EnforcementMode::Enforce {
+    if (!allowed && inspector.enforcement == EnforcementMode::Enforce) || force_deny {
         return Err(terminate(
             WebSocketTerminationCause::PolicyDenial,
             miette!("websocket text message denied by policy"),
@@ -1513,6 +1515,7 @@ fn inspect_graphql_websocket_message(
                 )
                 .map_err(|error| terminate(WebSocketTerminationCause::PolicyReload, error))?
             };
+            let force_deny = force_deny || l7_decision.hard;
             let allowed = l7_decision.allowed;
             let decision = match (allowed, inspector.enforcement) {
                 (_, _) if force_deny => "deny",

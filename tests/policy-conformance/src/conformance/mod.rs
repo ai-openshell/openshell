@@ -595,10 +595,7 @@ impl Engines {
                     .cedar
                     .l7_handle(self.cedar.current_generation())
                     .evaluate_request(&ctx.policy_context(), request);
-                (
-                    request_outcome(&yaml.map(|decision| decision.allowed)),
-                    request_outcome(&cedar.map(|decision| decision.allowed)),
-                )
+                (request_outcome(&yaml), request_outcome(&cedar))
             }
             Probe::Connect(input) => (
                 connect_outcome(&self.opa.authorize_egress(input)),
@@ -1130,9 +1127,11 @@ fn http_message_complete(bytes: &[u8]) -> bool {
     bytes.len() >= header_end + 4 + length
 }
 
-fn request_outcome(result: &miette::Result<bool>) -> String {
+fn request_outcome(result: &miette::Result<crate::l7::L7Decision>) -> String {
     match result {
-        Ok(allowed) => allow_or_deny(*allowed),
+        // A denial the engine requires in every enforcement mode.
+        Ok(decision) if decision.hard => "hard deny".to_string(),
+        Ok(decision) => allow_or_deny(decision.allowed),
         Err(error) => format!("deny (error: {})", error_line(error)),
     }
 }
