@@ -294,7 +294,7 @@ async fn browser_auth(
         }
     }
 
-    let (tx, rx) = oneshot::channel::<String>();
+    let (tx, rx) = oneshot::channel();
     let expected_state = csrf_token.secret().clone();
 
     let server_handle = tokio::spawn(run_oidc_callback_server(listener, tx, expected_state));
@@ -321,7 +321,7 @@ async fn browser_auth(
         })?
         .map_err(|_| {
             miette::miette!("Browser authorization was cancelled or the callback was invalid")
-        })?;
+        })??;
 
     let http = http_client(insecure);
     client
@@ -719,11 +719,11 @@ fn percent_decode(s: &str) -> String {
 /// Callback server state.
 struct CallbackState {
     expected_state: String,
-    tx: Mutex<Option<oneshot::Sender<String>>>,
+    tx: Mutex<Option<oneshot::Sender<Result<String>>>>,
 }
 
 impl CallbackState {
-    fn take_sender(&self) -> Option<oneshot::Sender<String>> {
+    fn take_sender(&self) -> Option<oneshot::Sender<Result<String>>> {
         self.tx
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -736,7 +736,7 @@ impl CallbackState {
 /// Listens for `GET /callback?code=...&state=...`.
 async fn run_oidc_callback_server(
     listener: TcpListener,
-    tx: oneshot::Sender<String>,
+    tx: oneshot::Sender<Result<String>>,
     expected_state: String,
 ) {
     let state = Arc::new(CallbackState {
@@ -765,8 +765,8 @@ async fn run_oidc_callback_server(
     }
 }
 
-fn handle_oidc_callback(
-    req: hyper::Request<hyper::body::Incoming>,
+fn handle_oidc_callback<B>(
+    req: hyper::Request<B>,
     state: Arc<CallbackState>,
 ) -> Response<Full<Bytes>> {
     if req.method() != Method::GET || !req.uri().path().starts_with("/callback") {
@@ -791,8 +791,18 @@ fn handle_oidc_callback(
         return html_response(StatusCode::FORBIDDEN, "State parameter mismatch.");
     }
 
-    if params.contains_key("error") {
-        let _ = state.take_sender();
+    if let Some(error) = params.get("error") {
+        if let Some(sender) = state.take_sender() {
+            let diagnostic = if !error.is_empty()
+                && error.len() <= 128
+                && error.bytes().all(|b| b.is_ascii_graphic())
+            {
+                miette::miette!("Identity provider rejected authorization: {error}")
+            } else {
+                miette::miette!("Identity provider rejected authorization")
+            };
+            let _ = sender.send(Err(diagnostic));
+        }
         return html_response(
             StatusCode::BAD_REQUEST,
             "Authorization was declined or failed.",
@@ -805,7 +815,7 @@ fn handle_oidc_callback(
     };
 
     if let Some(sender) = state.take_sender() {
-        let _ = sender.send(code.clone());
+        let _ = sender.send(Ok(code.clone()));
     }
 
     html_response(
@@ -831,6 +841,49 @@ mod tests {
     use super::*;
     use wiremock::matchers::{body_string_contains, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    #[tokio::test]
+    async fn callback_reports_provider_error_only_after_state_matches() {
+        use http_body_util::BodyExt;
+
+        for (error, expected_message) in [
+            (
+                "invalid_scope",
+                "Identity provider rejected authorization: invalid_scope",
+            ),
+            (
+                "invalid%0Ascope",
+                "Identity provider rejected authorization",
+            ),
+        ] {
+            let (tx, mut rx) = oneshot::channel();
+            let state = Arc::new(CallbackState {
+                expected_state: "expected".into(),
+                tx: Mutex::new(Some(tx)),
+            });
+            let callback = |nonce| {
+                let request = hyper::Request::get(format!(
+                    "/callback?error={error}&error_description=private&state={nonce}"
+                ))
+                .body(())
+                .unwrap();
+                handle_oidc_callback(request, Arc::clone(&state))
+            };
+            assert_eq!(callback("wrong").status(), StatusCode::FORBIDDEN);
+            assert_eq!(
+                rx.try_recv().unwrap_err(),
+                oneshot::error::TryRecvError::Empty
+            );
+            let response = callback("expected");
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            let body = response.into_body().collect().await.unwrap().to_bytes();
+            let html = std::str::from_utf8(&body).unwrap();
+            assert!(html.contains("Authorization was declined or failed."));
+            assert!(!html.contains("invalid"));
+            assert!(!html.contains("private"));
+            assert_eq!(rx.await.unwrap().unwrap_err().to_string(), expected_message);
+        }
+    }
 
     fn expired_bundle(issuer: &str, client_credentials: bool) -> OidcTokenBundle {
         OidcTokenBundle {
