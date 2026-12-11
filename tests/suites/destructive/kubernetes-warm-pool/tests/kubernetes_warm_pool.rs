@@ -18,7 +18,7 @@ use std::time::Duration;
 use kube_support::k8s_openapi::api::core::v1::{Pod, Secret};
 use kube_support::kube::api::{DynamicObject, ListParams};
 use kube_support::{Cluster, KubeResultExt as _, Steps, wait_until_serving};
-use testkit::{Context, Error, Poll, Result, Sandbox, poll_until};
+use testkit::{Context, Error, ExecOutput, Poll, Result, Sandbox, poll_until};
 
 fn main() -> std::process::ExitCode {
     testkit::main()
@@ -481,10 +481,12 @@ async fn claims_existing_pod_refills_pool_and_restarts_with_fresh_identity(
         Duration::from_mins(1),
         Duration::from_secs(1),
         async || {
-            Ok(match sandbox.exec(["true"]).await {
-                Ok(_) => Poll::Ready(()),
-                Err(error) => Poll::Pending(error.to_string()),
-            })
+            Ok(
+                match sandbox.exec(["true"]).await.and_then(ExecOutput::success) {
+                    Ok(_) => Poll::Ready(()),
+                    Err(error) => Poll::Pending(error.to_string()),
+                },
+            )
         },
     )
     .await?;

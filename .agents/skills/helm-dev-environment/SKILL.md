@@ -128,13 +128,13 @@ new owner acquires a fresh provider token, and the broker rejects the old
 bearer.
 
 ```shell
-nix run .#openshell-test-runner -- run \
-  --environment ubuntu-k3s --installer k3s-spire \
-  --family drivers/kubernetes --package spire
+nix run .#openshell-test-runner -- run --matrix tests/suites/ci-matrix.yaml \
+  --suite drivers/kubernetes/spire \
+  --environment ubuntu-k3s --installer k3s-spire
 
-nix run .#openshell-test-runner -- run \
-  --environment ubuntu-k3s --installer k3s-spire \
-  --family destructive --package kubernetes-spire --test-threads 1
+nix run .#openshell-test-runner -- run --matrix tests/suites/ci-matrix.yaml \
+  --suite destructive/kubernetes-spire \
+  --environment ubuntu-k3s --installer k3s-spire
 ```
 
 The cluster-scoped `server_spiffe_id_prefix` accepts the concrete node
@@ -156,7 +156,8 @@ chart injects `OPENSHELL_NODE_IP` from `status.hostIP` for
 uses an external PostgreSQL fixture and a gateway Deployment; the test moves
 the gateway across the SPIRE nodes, restricts Broker egress to its current
 node, and forces fresh token acquisition on each node and after local agent
-replacement.
+replacement. It needs two nodes or more, so it can't run until #6249 adds a
+multi-node tmachine environment; CI skips it.
 
 The shared supervisor is always a pool of `supervisor.replicas` members
 (default 1), or an HPA-managed pool when `supervisor.autoscaling.enabled=true`.
@@ -192,9 +193,9 @@ sandbox and checks that the sandbox keeps its Pod, generation, main process,
 and in-memory state:
 
 ```shell
-nix run .#openshell-test-runner -- run \
-  --environment ubuntu-k3s --installer k3s-shared-supervisor-ha \
-  --family destructive --package kubernetes-shared-supervisor
+nix run .#openshell-test-runner -- run --matrix tests/suites/ci-matrix.yaml \
+  --suite destructive/kubernetes-shared-supervisor \
+  --environment ubuntu-k3s --installer k3s-shared-supervisor-ha
 ```
 
 The rendered gateway configuration and supervisor Pod template do not
