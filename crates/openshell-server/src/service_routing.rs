@@ -11,7 +11,7 @@ use http::{HeaderMap, HeaderValue, Method, Request, Response, StatusCode, header
 use hyper_util::rt::TokioIo;
 use openshell_core::app_listener::ServiceHostname;
 #[cfg(test)]
-pub(crate) use openshell_core::app_listener::service_route_hash_label;
+pub use openshell_core::app_listener::service_route_hash_label;
 use openshell_core::config::{ServiceHostnameFormat, ServiceRoutingConfig};
 use openshell_core::proto::{
     Sandbox, SandboxPhase, ServiceAuthorizationMode, ServiceBackendHttpVersion, ServiceEndpoint,
