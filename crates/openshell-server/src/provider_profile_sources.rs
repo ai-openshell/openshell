@@ -505,6 +505,28 @@ impl ProviderProfileSources {
         })
     }
 
+    /// Read only revisions whose cached snapshots are current and valid.
+    pub(crate) fn cached_revisions(&self) -> Option<Vec<String>> {
+        if self.sources.iter().any(|source| {
+            source.source_id() != USER_SOURCE_ID
+                && !self
+                    .cached
+                    .iter()
+                    .any(|cached| cached.source_id() == source.source_id())
+        }) {
+            return None;
+        }
+        self.cached
+            .iter()
+            .map(|source| {
+                let cached = source.cached.load();
+                let cached = cached.as_ref()?;
+                (cached.fetched_at.elapsed() <= source.max_age && cached.validation.is_ok())
+                    .then(|| cached.snapshot.revision.clone())
+            })
+            .collect()
+    }
+
     /// Refresh every cached source. Returns whether any revision changed.
     pub(crate) async fn refresh_cached(&self, store: &Store) -> bool {
         if self.cached.is_empty() {
@@ -2728,6 +2750,53 @@ mod tests {
             Arc::<SwitchableSource>::clone(inner),
             Duration::from_secs(10),
         )
+    }
+
+    #[tokio::test]
+    async fn cached_revisions_require_current_valid_cached_sources_without_fetching() {
+        let store = crate::persistence::test_store().await;
+        let inner = Arc::new(SwitchableSource::default());
+        let cached = Arc::new(cached_source(&inner));
+        let sources = ProviderProfileSources {
+            sources: vec![cached.clone()],
+            cached: vec![Arc::clone(&cached)],
+            refresh_interval: Duration::from_secs(10),
+        };
+        assert_eq!(sources.cached_revisions(), None, "not hydrated");
+        assert_eq!(inner.fetches.load(Ordering::SeqCst), 0);
+        cached.refresh(&store).await.unwrap();
+        assert_eq!(sources.cached_revisions(), Some(vec!["r1".into()]));
+        assert_eq!(inner.fetches.load(Ordering::SeqCst), 1);
+        *inner.revision.lock().unwrap() = "r2".into();
+        cached.refresh(&store).await.unwrap();
+        assert_eq!(sources.cached_revisions(), Some(vec!["r2".into()]));
+
+        tokio::time::pause();
+        tokio::time::advance(cached.max_age + Duration::from_millis(1)).await;
+        assert_eq!(sources.cached_revisions(), None, "expired");
+        cached.refresh(&store).await.unwrap();
+        let snapshot = cached.cached.load_full().unwrap();
+        cached.cached.store(Some(Arc::new(CachedSnapshot {
+            snapshot: snapshot.snapshot.clone(),
+            fetched_at: Instant::now(),
+            profiles_by_id: snapshot.profiles_by_id.clone(),
+            validation: Err(Status::failed_precondition("invalid catalog")),
+        })));
+        assert_eq!(sources.cached_revisions(), None, "invalid catalog");
+        assert_eq!(inner.fetches.load(Ordering::SeqCst), 3);
+
+        let uncached = ProviderProfileSources::uncached(vec![inner.clone()]);
+        assert_eq!(
+            uncached.cached_revisions(),
+            None,
+            "uncached external source"
+        );
+        assert_eq!(inner.fetches.load(Ordering::SeqCst), 3);
+        assert_eq!(
+            ProviderProfileSources::with_default_sources().cached_revisions(),
+            Some(Vec::new()),
+            "user profiles are tracked by their persisted object versions"
+        );
     }
 
     #[tokio::test]

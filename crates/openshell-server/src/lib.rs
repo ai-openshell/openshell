@@ -410,6 +410,7 @@ pub struct ServerState {
     pub supervisor_spread: Arc<supervisor_spread::SupervisorSpread>,
 
     /// Validated built-in and operator-registered supervisor middleware.
+    // Assembled at startup and immutable while configuration sessions run.
     pub middleware_registry: Arc<MiddlewareRegistry>,
 
     /// OIDC JWKS cache for JWT validation. `None` when OIDC is not configured.
