@@ -484,18 +484,6 @@ async fn restore_sandbox_response(
     })
 }
 
-fn redact_sandbox_response(
-    state: &ServerState,
-    principal: &Principal,
-    response: &mut SandboxResponse,
-) {
-    if !sandbox::can_view_raw_scheduling_diagnostics(state, principal)
-        && let Some(sandbox_obj) = response.sandbox.as_mut()
-    {
-        sandbox::redact_sandbox_scheduling_diagnostics(sandbox_obj);
-    }
-}
-
 macro_rules! sandbox_mutation {
     ($req:ty, $method:literal, $handler:path $(, $replay_method:literal)?) => {
         sandbox_scoped_mutation!(
@@ -506,7 +494,9 @@ macro_rules! sandbox_mutation {
             User,
             |response: &Response<SandboxResponse>| sandbox_receipt(response.get_ref(), false),
             restore_sandbox_response,
-            redact = redact_sandbox_response
+            redact = |state, principal, response: &mut SandboxResponse| {
+                sandbox::redact_optional_sandbox_for_caller(state, principal, &mut response.sandbox);
+            }
             $(, replay_method = $replay_method)?
         );
     };
@@ -519,7 +509,9 @@ scoped_mutation!(
     User,
     |response: &Response<SandboxResponse>| sandbox_receipt(response.get_ref(), false),
     restore_sandbox_response,
-    redact = redact_sandbox_response
+    redact = |state, principal, response: &mut SandboxResponse| {
+        sandbox::redact_optional_sandbox_for_caller(state, principal, &mut response.sandbox);
+    }
 );
 sandbox_mutation!(
     openshell_core::proto::UpdateSandboxRequest,
@@ -576,12 +568,12 @@ macro_rules! attachment_mutation {
                     receipt: Some(receipt.restore(store).await?),
                 })
             },
-            redact = |state: &ServerState, principal: &Principal, response: &mut $resp| {
-                if !sandbox::can_view_raw_scheduling_diagnostics(state, principal)
-                    && let Some(sandbox_obj) = response.sandbox.as_mut()
-                {
-                    sandbox::redact_sandbox_scheduling_diagnostics(sandbox_obj);
-                }
+            redact = |state, principal, response: &mut $resp| {
+                sandbox::redact_optional_sandbox_for_caller(
+                    state,
+                    principal,
+                    &mut response.sandbox,
+                );
             }
         );
     };

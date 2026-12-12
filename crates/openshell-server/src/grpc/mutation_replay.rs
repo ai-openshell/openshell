@@ -233,41 +233,6 @@ pub(super) async fn run<M: Mutation>(
             "mutation admission workers are busy; no work was started by this call",
         )
     })?;
-    let state = Arc::clone(state);
-    // Spawn BEFORE attempting MustCreate. Cancellation during the database write
-    // must not drop the owner between durable admission and execution.
-    tokio::spawn(crate::auth::audit::in_current_request(async move {
-        let _permit = permit;
-        execute_owned(
-            &state,
-            request,
-            &key,
-            &bucket,
-            payload_hash,
-            protection,
-            scope,
-        )
-        .await
-    }))
-    .await
-    .map_err(|_| uncertain())?
-}
-
-async fn execute_owned<M: Mutation>(
-    state: &Arc<ServerState>,
-    mut request: Request<M>,
-    key: &str,
-    bucket: &str,
-    payload_hash: String,
-    protection: Option<Protection>,
-    scope: Scope,
-) -> Result<Response<M::Output>, Status> {
-    let range = openshell_core::config::MUTATION_ADMISSION_LIMIT_PER_CALLER_RANGE;
-    let limit = state
-        .config
-        .mutation_admission_limit_per_caller
-        .clamp(*range.start(), *range.end());
-    let window_ms = replay_window_ms(&state.config);
     let admission = Admission {
         format_version: 1,
         payload_hash,
@@ -277,6 +242,31 @@ async fn execute_owned<M: Mutation>(
         success: None,
         completed_at_ms: None,
     };
+    let state = Arc::clone(state);
+    // Spawn BEFORE attempting MustCreate. Cancellation during the database write
+    // must not drop the owner between durable admission and execution.
+    tokio::spawn(crate::auth::audit::in_current_request(async move {
+        let _permit = permit;
+        execute_owned(&state, &principal, request, &key, &bucket, admission).await
+    }))
+    .await
+    .map_err(|_| uncertain())?
+}
+
+async fn execute_owned<M: Mutation>(
+    state: &Arc<ServerState>,
+    principal: &Principal,
+    mut request: Request<M>,
+    key: &str,
+    bucket: &str,
+    admission: Admission,
+) -> Result<Response<M::Output>, Status> {
+    let range = openshell_core::config::MUTATION_ADMISSION_LIMIT_PER_CALLER_RANGE;
+    let limit = state
+        .config
+        .mutation_admission_limit_per_caller
+        .clamp(*range.start(), *range.end());
+    let window_ms = replay_window_ms(&state.config);
     // Contention is bounded. Losing a race never authorizes execution.
     for _ in 0..8 {
         if let Some(row) = state
@@ -323,8 +313,7 @@ async fn execute_owned<M: Mutation>(
             }
             let success = previous.success.ok_or_else(uncertain)?;
             let mut output = M::restore(&state.store, success).await?;
-            let principal = super::extract_principal(&request)?;
-            M::redact_for_caller(state, &principal, &mut output);
+            M::redact_for_caller(state, principal, &mut output);
             let mut response = Response::new(output);
             response
                 .metadata_mut()

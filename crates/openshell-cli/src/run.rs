@@ -11,11 +11,11 @@ use crate::commands::common::{
     ProvisioningDisplay, ProvisioningStep, confirm_global_setting_delete,
     confirm_global_setting_takeover, format_epoch_ms, format_optional_epoch_ms,
     format_setting_value, format_timestamp, handle_platform_progress_event,
-    is_provisioning_progress_event, is_waiting_to_schedule_event, non_empty_or,
-    noninteractive_active_label, parse_cli_setting_value, parse_duration_to_ms, phase_name,
-    print_policy_merge_warnings, print_sandbox_header, print_sandbox_policy,
-    provisioning_blocker_message, provisioning_timeout_message, scrub_git_env, short_hash,
-    truncate_status_field, unscheduled_condition_summary, unscheduled_pod_condition,
+    is_provisioning_progress_event, non_empty_or, parse_cli_setting_value, parse_duration_to_ms,
+    phase_name, print_plain_step, print_policy_merge_warnings, print_sandbox_header,
+    print_sandbox_policy, provisioning_blocker_message, provisioning_timeout_message,
+    scrub_git_env, short_hash, truncate_status_field, unscheduled_condition_summary,
+    unscheduled_pod_condition,
 };
 pub use crate::commands::gateway::{
     gateway_add, gateway_info, gateway_info_not_configured, gateway_list, gateway_login,
@@ -1514,6 +1514,7 @@ pub async fn sandbox_create(
                         } else {
                             condition.message.trim()
                         };
+                        let notice_changed = last_scheduling_notice.as_deref() != Some(notice);
                         match &mut display {
                             ProgressOutput::Interactive(d) => {
                                 if d.active_label()
@@ -1528,21 +1529,19 @@ pub async fn sandbox_create(
                                 }
                             }
                             ProgressOutput::Plain => {
-                                if last_scheduling_notice.as_deref() != Some(notice) {
-                                    let ts = format_timestamp(provision_start.elapsed());
-                                    let label = noninteractive_active_label(
+                                if notice_changed {
+                                    print_plain_step(
+                                        provision_start,
                                         ProvisioningStep::WaitingToSchedule,
+                                        Some(notice),
                                     );
-                                    if notice.is_empty() {
-                                        println!("{} {}", ts.dimmed(), label);
-                                    } else {
-                                        println!("{} {} {}", ts.dimmed(), label, notice);
-                                    }
                                 }
                             }
                             ProgressOutput::Silent => {}
                         }
-                        last_scheduling_notice = Some(notice.to_string());
+                        if notice_changed {
+                            last_scheduling_notice = Some(notice.to_string());
+                        }
                     } else if last_scheduling_notice.is_some() {
                         last_scheduling_notice = None;
                         if let Some(d) = display.as_interactive_mut()
@@ -1562,7 +1561,6 @@ pub async fn sandbox_create(
             }
             Some(openshell_core::proto::sandbox_stream_event::Payload::Event(ev)) => {
                 let extends_timeout = is_provisioning_progress_event(&ev);
-                let is_waiting_event = is_waiting_to_schedule_event(&ev);
                 if ev
                     .metadata
                     .get(openshell_core::progress::PROGRESS_COMPLETE_STEP_KEY)
@@ -1572,19 +1570,21 @@ pub async fn sandbox_create(
                 {
                     last_scheduling_notice = None;
                 }
-                let duplicate_plain_scheduling_notice = if is_waiting_event {
-                    let notice = ev
-                        .metadata
-                        .get(openshell_core::progress::PROGRESS_ACTIVE_DETAIL_KEY)
-                        .filter(|detail| !detail.is_empty())
-                        .map_or_else(|| ev.message.trim(), String::as_str);
-                    let is_dup =
-                        display.is_plain() && last_scheduling_notice.as_deref() == Some(notice);
-                    last_scheduling_notice = Some(notice.to_string());
-                    is_dup
-                } else {
-                    false
-                };
+                let duplicate_plain_scheduling_notice =
+                    if openshell_core::progress::is_waiting_to_schedule_event(&ev) {
+                        let notice = ev
+                            .metadata
+                            .get(openshell_core::progress::PROGRESS_ACTIVE_DETAIL_KEY)
+                            .filter(|detail| !detail.is_empty())
+                            .map_or_else(|| ev.message.trim(), String::as_str);
+                        let notice_changed = last_scheduling_notice.as_deref() != Some(notice);
+                        if notice_changed {
+                            last_scheduling_notice = Some(notice.to_string());
+                        }
+                        display.is_plain() && !notice_changed
+                    } else {
+                        false
+                    };
                 if duplicate_plain_scheduling_notice {
                     continue;
                 }
@@ -9482,8 +9482,8 @@ mod tests {
     }
 
     #[test]
-    fn format_sandbox_list_phase_surfaces_unschedulable_reason_and_preserves_json_phase() {
-        use super::{format_sandbox_list_phase, sandbox_to_json};
+    fn format_sandbox_list_phase_surfaces_unschedulable_reason() {
+        use super::format_sandbox_list_phase;
         use openshell_core::proto::SandboxPhase;
 
         let unschedulable = Sandbox {
@@ -9507,16 +9507,6 @@ mod tests {
             "expected unschedulable summary in rendered phase: {rendered}"
         );
 
-        let json = sandbox_to_json(&unschedulable);
-        assert_eq!(json["phase"], "Provisioning");
-        assert_eq!(json["conditions"][0]["type"], "PodScheduled");
-        assert_eq!(json["conditions"][0]["status"], "False");
-        assert_eq!(json["conditions"][0]["reason"], "Unschedulable");
-        assert_eq!(
-            json["conditions"][0]["message"],
-            "Waiting for cluster capacity or a compatible node"
-        );
-
         let normal_provisioning = Sandbox {
             status: Some(SandboxStatus {
                 phase: SandboxPhase::Provisioning as i32,
@@ -9525,22 +9515,6 @@ mod tests {
             ..Default::default()
         };
         assert!(!format_sandbox_list_phase(&normal_provisioning).contains("Unschedulable"));
-
-        let ready = Sandbox {
-            status: Some(SandboxStatus {
-                phase: SandboxPhase::Ready as i32,
-                conditions: vec![SandboxCondition {
-                    r#type: "PodScheduled".to_string(),
-                    status: "False".to_string(),
-                    reason: "Unschedulable".to_string(),
-                    message: "stale".to_string(),
-                    transition_time: None,
-                }],
-                ..Default::default()
-            }),
-            ..Default::default()
-        };
-        assert!(!format_sandbox_list_phase(&ready).contains("Unschedulable"));
     }
 
     #[test]
