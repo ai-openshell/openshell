@@ -595,6 +595,10 @@ pub enum TcpOpenDenial {
     MediationUnavailable,
 }
 
+/// End-to-end timeout the sandbox-local DNS relay waits for one mediated
+/// response before dropping a UDP datagram or closing the TCP stream.
+pub const MEDIATED_DNS_RELAY_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// Timing captured while one mediated operation crosses the sandbox boundary.
 ///
 /// The durations are measured in the sandbox's monotonic clock. The supervisor
@@ -604,8 +608,12 @@ pub struct MediationTiming {
     /// Time from receiving the sandbox syscall notification or guest host call
     /// to queueing it for the transport. Zero when unmeasured.
     pub sandbox_notification_to_queue: Duration,
-    /// Time spent waiting in the sandbox-side mediation queue.
+    /// Time spent waiting in the sandbox-side mediation queue and outbound
+    /// transport backlog up to writing the frame onto the mediation stream.
     pub sandbox_queue_wait: Duration,
+    /// Observed mediation transport round-trip and response write latency
+    /// measured on the persistent mediation session. Zero when unmeasured.
+    pub relay_transport_rtt: Duration,
     /// Time at which the supervisor received the operation.
     pub supervisor_received_at: Instant,
 }
@@ -615,6 +623,7 @@ impl Default for MediationTiming {
         Self {
             sandbox_notification_to_queue: Duration::ZERO,
             sandbox_queue_wait: Duration::ZERO,
+            relay_transport_rtt: Duration::ZERO,
             supervisor_received_at: Instant::now(),
         }
     }

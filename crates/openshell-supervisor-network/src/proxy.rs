@@ -4643,13 +4643,24 @@ pub(crate) fn is_host_gateway_alias(host: &str) -> bool {
 /// addresses (e.g. `64:ff9b::a9fe:a9fe`) are normalized to their embedded IPv4
 /// representation before comparison, so the invariant holds regardless of how
 /// the address is represented.
-fn is_cloud_metadata_ip(ip: IpAddr) -> bool {
+pub(crate) fn is_cloud_metadata_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(_) => CLOUD_METADATA_IPS.contains(&ip),
-        IpAddr::V6(v6) => v6
-            .to_ipv4_mapped()
-            .or_else(|| openshell_core::net::nat64::embedded_ipv4(v6))
-            .is_some_and(|v4| CLOUD_METADATA_IPS.contains(&IpAddr::V4(v4))),
+        IpAddr::V6(v6) => {
+            if v6
+                .to_ipv4_mapped()
+                .is_some_and(|v4| CLOUD_METADATA_IPS.contains(&IpAddr::V4(v4)))
+            {
+                return true;
+            }
+            match openshell_core::net::nat64::classify(v6) {
+                openshell_core::net::nat64::Classification::Native => false,
+                openshell_core::net::nat64::Classification::Translated(v4) => {
+                    CLOUD_METADATA_IPS.contains(&IpAddr::V4(v4))
+                }
+                openshell_core::net::nat64::Classification::Unverified => true,
+            }
+        }
     }
 }
 
@@ -4921,7 +4932,7 @@ async fn resolve_socket_addrs(
     resolve_nonliteral_socket_addrs(host, port, address_binding, sandbox_hosts).await
 }
 
-fn reject_internal_resolved_addrs(
+pub(crate) fn reject_internal_resolved_addrs(
     host: &str,
     addrs: &[SocketAddr],
 ) -> std::result::Result<(), String> {
@@ -4944,7 +4955,7 @@ fn reject_internal_resolved_addrs(
     Ok(())
 }
 
-fn validate_allowed_ips_for_resolved_addrs(
+pub(crate) fn validate_allowed_ips_for_resolved_addrs(
     host: &str,
     port: u16,
     addrs: &[SocketAddr],
@@ -4988,7 +4999,7 @@ fn validate_allowed_ips_for_resolved_addrs(
     Ok(())
 }
 
-fn validate_declared_endpoint_resolved_addrs(
+pub(crate) fn validate_declared_endpoint_resolved_addrs(
     host: &str,
     port: u16,
     addrs: &[SocketAddr],

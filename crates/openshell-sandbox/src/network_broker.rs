@@ -27,8 +27,8 @@ use crate::linux::socket_registry::{
 use crate::linux::task_memory;
 use openshell_binary_identity::ProcfsIdentityResolver;
 use openshell_isolation_interface::contract::{
-    BinaryIdentity, DnsTransport, NetworkSocketMetadata, ResolveError, TcpOpenDecision,
-    TcpOpenDenial,
+    BinaryIdentity, DnsTransport, MEDIATED_DNS_RELAY_TIMEOUT, NetworkSocketMetadata, ResolveError,
+    TcpOpenDecision, TcpOpenDenial,
 };
 use tokio::sync::{mpsc, oneshot};
 
@@ -37,7 +37,7 @@ const SOCKET_FD_HEADROOM: usize = 64;
 const OPEN_QUEUE_CAPACITY: usize = 256;
 const DNS_QUEUE_CAPACITY: usize = 256;
 const DNS_WORKER_CAPACITY: usize = 256;
-const DNS_QUERY_TIMEOUT: Duration = Duration::from_secs(10);
+const DNS_QUERY_TIMEOUT: Duration = MEDIATED_DNS_RELAY_TIMEOUT;
 const DNS_RELAY_ADDRESS: SocketAddr = SocketAddr::V4(std::net::SocketAddrV4::new(
     Ipv4Addr::new(127, 0, 0, 53),
     53,
@@ -563,12 +563,13 @@ fn start_dns_relay(
                     continue;
                 };
                 let (response_tx, response_rx) = std::sync::mpsc::sync_channel(1);
+                let queued_at = Instant::now();
                 let query = PendingDnsQuery {
                     request: request[..length].to_vec(),
                     transport: DnsTransport::Udp,
                     identity: dns_sender_identity(),
                     notification_to_queue: Duration::ZERO,
-                    queued_at: Instant::now(),
+                    queued_at,
                     response: response_tx,
                 };
                 if pending_try_send(&udp_pending, query).is_err() {
@@ -581,7 +582,8 @@ fn start_dns_relay(
                     .name("openshell-dns-udp-query".to_string())
                     .spawn(move || {
                         let _worker_slot = worker_slot;
-                        if let Ok(Ok(response)) = response_rx.recv_timeout(DNS_QUERY_TIMEOUT) {
+                        let remaining = DNS_QUERY_TIMEOUT.saturating_sub(queued_at.elapsed());
+                        if let Ok(Ok(response)) = response_rx.recv_timeout(remaining) {
                             let _ = udp_response.send_to(&response, peer);
                         }
                     });
@@ -667,18 +669,20 @@ fn serve_dns_tcp(mut stream: TcpStream, pending: mpsc::Sender<PendingDnsQuery>) 
             return;
         }
         let (response_tx, response_rx) = std::sync::mpsc::sync_channel(1);
+        let queued_at = Instant::now();
         let query = PendingDnsQuery {
             request,
             transport: DnsTransport::Tcp,
             identity: dns_sender_identity(),
             notification_to_queue: Duration::ZERO,
-            queued_at: Instant::now(),
+            queued_at,
             response: response_tx,
         };
         if pending_try_send(&pending, query).is_err() {
             return;
         }
-        let Ok(Ok(response)) = response_rx.recv_timeout(DNS_QUERY_TIMEOUT) else {
+        let remaining = DNS_QUERY_TIMEOUT.saturating_sub(queued_at.elapsed());
+        let Ok(Ok(response)) = response_rx.recv_timeout(remaining) else {
             return;
         };
         if stream.write_all(&response).is_err() {

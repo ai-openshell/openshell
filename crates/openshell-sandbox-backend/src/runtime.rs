@@ -1532,6 +1532,7 @@ impl NetworkMediationSource {
                     timing.notification_to_queue_us,
                 ),
                 sandbox_queue_wait: Duration::from_micros(timing.queue_wait_us),
+                relay_transport_rtt: Duration::ZERO,
                 supervisor_received_at: Instant::now(),
             },
             decision,
@@ -1591,6 +1592,7 @@ struct OutboundMediationFrame {
     kind: MediationFrameKind,
     stream_id: u64,
     payload: Vec<u8>,
+    enqueued_at: Instant,
 }
 
 struct ClientMediationSession {
@@ -1599,7 +1601,12 @@ struct ClientMediationSession {
 }
 
 impl ClientMediationSession {
+    #[cfg(test)]
     fn start(stream: BoundaryDuplexStream) -> Arc<Self> {
+        Self::start_with_rtt(stream, Duration::ZERO)
+    }
+
+    fn start_with_rtt(stream: BoundaryDuplexStream, initial_rtt: Duration) -> Arc<Self> {
         let (dns_tx, dns_rx) = tokio::sync::mpsc::channel(MEDIATION_EVENT_QUEUE);
         let healthy = Arc::new(AtomicBool::new(true));
         let session = Arc::new(Self {
@@ -1607,7 +1614,7 @@ impl ClientMediationSession {
             healthy: healthy.clone(),
         });
         tokio::spawn(async move {
-            if let Err(error) = run_client_mediation(stream, dns_tx).await {
+            if let Err(error) = run_client_mediation(stream, dns_tx, initial_rtt).await {
                 tracing::debug!(%error, "persistent mediation session ended");
             }
             healthy.store(false, Ordering::Release);
@@ -1629,20 +1636,29 @@ impl ClientMediationSession {
 async fn run_client_mediation(
     stream: BoundaryDuplexStream,
     dns_tx: tokio::sync::mpsc::Sender<PendingDnsQuery>,
+    initial_rtt: Duration,
 ) -> std::io::Result<()> {
     let (mut reader, mut writer) = tokio::io::split(stream);
     let (outbound_tx, mut outbound_rx) =
         tokio::sync::mpsc::channel::<OutboundMediationFrame>(MEDIATION_EVENT_QUEUE);
+    let last_response_write_us = Arc::new(AtomicU64::new(0));
+    let writer_write_us = Arc::clone(&last_response_write_us);
     let writer_task = async {
         while let Some(frame) = outbound_rx.recv().await {
             mediation::write_frame(&mut writer, frame.kind, frame.stream_id, &frame.payload)
                 .await?;
+            let write_us =
+                u64::try_from(frame.enqueued_at.elapsed().as_micros()).unwrap_or(u64::MAX);
+            writer_write_us.store(write_us, Ordering::Relaxed);
         }
         Ok::<(), std::io::Error>(())
     };
     let reader_task = async {
         while let Some(frame) = mediation::read_frame(&mut reader).await? {
-            dispatch_client_mediation_frame(frame, &dns_tx, &outbound_tx).await?;
+            let observed_rtt = initial_rtt.saturating_add(Duration::from_micros(
+                last_response_write_us.load(Ordering::Relaxed),
+            ));
+            dispatch_client_mediation_frame(frame, &dns_tx, &outbound_tx, observed_rtt).await?;
         }
         Ok::<(), std::io::Error>(())
     };
@@ -1659,6 +1675,7 @@ async fn dispatch_client_mediation_frame(
     frame: MediationFrame,
     dns_tx: &tokio::sync::mpsc::Sender<PendingDnsQuery>,
     outbound: &tokio::sync::mpsc::Sender<OutboundMediationFrame>,
+    relay_transport_rtt: Duration,
 ) -> std::io::Result<()> {
     match frame.kind {
         MediationFrameKind::DnsQuery => {
@@ -1674,12 +1691,14 @@ async fn dispatch_client_mediation_frame(
                         "supervisor dropped the mediated DNS query".to_string(),
                     ),
                 };
+                let enqueued_at = Instant::now();
                 if let Ok(payload) = mediation::encode_message(&response) {
                     let _ = outbound
                         .send(OutboundMediationFrame {
                             kind: MediationFrameKind::DnsResponse,
                             stream_id: frame.stream_id,
                             payload,
+                            enqueued_at,
                         })
                         .await;
                 }
@@ -1694,6 +1713,7 @@ async fn dispatch_client_mediation_frame(
                             query.timing.notification_to_queue_us,
                         ),
                         sandbox_queue_wait: Duration::from_micros(query.timing.queue_wait_us),
+                        relay_transport_rtt,
                         supervisor_received_at: Instant::now(),
                     },
                     response,
@@ -2567,6 +2587,7 @@ impl BoundaryClient {
         let request_id = envelope.request_id.clone();
         let frame = encode_frame(&envelope)
             .map_err(|error| BackendError::Process(format!("encode mediation attach: {error}")))?;
+        let handshake_started = Instant::now();
         stream.write_all(&frame).await.map_err(|error| {
             BackendError::Unavailable(format!("write mediation attach: {error}"))
         })?;
@@ -2579,6 +2600,7 @@ impl BoundaryClient {
                 .map_err(|error| {
                     BackendError::Unavailable(format!("read mediation attach: {error}"))
                 })?;
+        let handshake_rtt = handshake_started.elapsed();
         if response.request_id != request_id {
             return Err(BackendError::Process(
                 "mediation attach response ID did not match request".to_string(),
@@ -2589,7 +2611,10 @@ impl BoundaryClient {
             Response::Error { kind, message } => return Err(guest_error(kind, message)),
             response => return Err(unexpected_response("mediation_ready", &response)),
         }
-        Ok(ClientMediationSession::start(stream))
+        Ok(ClientMediationSession::start_with_rtt(
+            stream,
+            handshake_rtt,
+        ))
     }
 
     async fn grpc_channel(&self) -> Result<tonic::transport::Channel, BackendError> {
@@ -4548,6 +4573,56 @@ mod tests {
             query.binary_identity.unwrap().executable.path,
             PathBuf::from("/usr/bin/dig")
         );
+        query.response.send(Ok(vec![4, 5, 6])).unwrap();
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn persistent_dns_exchange_propagates_relay_transport_rtt() {
+        let (client_stream, mut server_stream) = tokio::io::duplex(4096);
+        let handshake_rtt = Duration::from_millis(180);
+        let session =
+            ClientMediationSession::start_with_rtt(Box::new(client_stream), handshake_rtt);
+        let server = tokio::spawn(async move {
+            let query = DnsQueryWire {
+                request: vec![1, 2, 3],
+                transport: openshell_isolation_interface::contract::DnsTransport::Udp,
+                identity: crate::boundary_protocol::BinaryIdentityWire::Resolved {
+                    executable: crate::boundary_protocol::ExecutableIdentityWire {
+                        path: PathBuf::from("/usr/bin/dig"),
+                        digest: Some("a".repeat(64).parse().unwrap()),
+                    },
+                    ancestors: Vec::new(),
+                    cmdline_paths: Vec::new(),
+                    process: None,
+                },
+                timing: crate::boundary_protocol::MediationTimingWire {
+                    notification_to_queue_us: 15_000,
+                    queue_wait_us: 25_000,
+                },
+            };
+            mediation::write_frame(
+                &mut server_stream,
+                MediationFrameKind::DnsQuery,
+                77,
+                &mediation::encode_message(&query).unwrap(),
+            )
+            .await
+            .unwrap();
+            let reply = mediation::read_frame(&mut server_stream)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(reply.kind, MediationFrameKind::DnsResponse);
+            assert_eq!(reply.stream_id, 77);
+        });
+        let query = session.accept_dns().await.unwrap();
+        assert_eq!(
+            query.timing.sandbox_notification_to_queue,
+            Duration::from_millis(15)
+        );
+        assert_eq!(query.timing.sandbox_queue_wait, Duration::from_millis(25));
+        assert_eq!(query.timing.relay_transport_rtt, handshake_rtt);
         query.response.send(Ok(vec![4, 5, 6])).unwrap();
         server.await.unwrap();
     }

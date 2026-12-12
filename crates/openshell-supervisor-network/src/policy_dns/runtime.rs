@@ -14,7 +14,9 @@ use futures::{FutureExt as _, StreamExt as _, stream::FuturesUnordered};
 use miette::{IntoDiagnostic, Result};
 use openshell_core::net::nat64::Nat64Prefix;
 use openshell_core::net::set_tcp_nodelay_best_effort;
-use openshell_isolation_interface::contract::{DnsTransport, MediationTiming, PendingDnsQuery};
+use openshell_isolation_interface::contract::{
+    DnsTransport, MEDIATED_DNS_RELAY_TIMEOUT, MediationTiming, PendingDnsQuery,
+};
 use openshell_ocsf::{ConfigStateChangeBuilder, SeverityId, StateId, StatusId};
 use openshell_sandbox_backend::NetworkMediationSource;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -69,9 +71,17 @@ pub(crate) struct PolicyDnsRuntimeConfig {
     ipv6_egress: bool,
     nat64_prefixes: Vec<Nat64Prefix>,
     sync_process_nat64: bool,
+    relay_timeout: std::time::Duration,
+    delivery_reserve: std::time::Duration,
     #[cfg(test)]
     trusted_resolver: Option<TestResolverOverride>,
 }
+
+/// Reserve inside [`MEDIATED_DNS_RELAY_TIMEOUT`] for inbound relay transport
+/// (sandbox to supervisor) and outbound response delivery (supervisor to
+/// sandbox, including ownership check and UDP/TCP socket write).
+pub(crate) const MEDIATED_DNS_DELIVERY_RESERVE: std::time::Duration =
+    std::time::Duration::from_secs(2);
 
 impl PolicyDnsRuntimeConfig {
     pub(crate) fn for_epoch(epoch: u64) -> Result<Self> {
@@ -107,6 +117,8 @@ impl PolicyDnsRuntimeConfig {
             ipv6_egress: false,
             nat64_prefixes: Vec::new(),
             sync_process_nat64: false,
+            relay_timeout: MEDIATED_DNS_RELAY_TIMEOUT,
+            delivery_reserve: MEDIATED_DNS_DELIVERY_RESERVE,
             #[cfg(test)]
             trusted_resolver: None,
         })
@@ -190,7 +202,27 @@ impl PolicyDnsRuntimeConfig {
         self
     }
 
-    fn into_parts(self) -> Result<(SocketTrustedResolver, SyntheticPools, bool)> {
+    /// Override the mediated relay timeout and transport/delivery reserve in tests.
+    #[cfg(test)]
+    pub(crate) fn with_test_relay_budget(
+        mut self,
+        relay_timeout: std::time::Duration,
+        delivery_reserve: std::time::Duration,
+    ) -> Self {
+        self.relay_timeout = relay_timeout;
+        self.delivery_reserve = delivery_reserve;
+        self
+    }
+
+    fn into_parts(
+        self,
+    ) -> Result<(
+        SocketTrustedResolver,
+        SyntheticPools,
+        bool,
+        std::time::Duration,
+        std::time::Duration,
+    )> {
         let resolver = {
             #[cfg(test)]
             {
@@ -234,19 +266,41 @@ impl PolicyDnsRuntimeConfig {
         }?
         .with_nat64_prefixes(self.nat64_prefixes)
         .with_process_nat64_sync(self.sync_process_nat64);
-        Ok((resolver, self.pools, self.ipv6_egress))
+        Ok((
+            resolver,
+            self.pools,
+            self.ipv6_egress,
+            self.relay_timeout,
+            self.delivery_reserve,
+        ))
     }
 }
 
 fn mediated_lookup_deadline(
     lookup_timeout: std::time::Duration,
+    relay_timeout: std::time::Duration,
+    delivery_reserve: std::time::Duration,
     timing: &MediationTiming,
 ) -> tokio::time::Instant {
+    // Account for elapsed sandbox queueing, supervisor wait, observed relay
+    // round-trip transport latency, and outbound response delivery headroom so
+    // replies and SERVFAIL reach the sandbox before the relay times out.
+    let transport_and_delivery = delivery_reserve.max(
+        timing
+            .relay_transport_rtt
+            .saturating_add(delivery_reserve / 2),
+    );
     let elapsed = timing
         .sandbox_notification_to_queue
         .saturating_add(timing.sandbox_queue_wait)
         .saturating_add(timing.supervisor_received_at.elapsed());
-    let remaining = lookup_timeout.saturating_sub(elapsed);
+    let relay_remaining = relay_timeout
+        .saturating_sub(transport_and_delivery)
+        .saturating_sub(elapsed);
+    let lookup_remaining = lookup_timeout
+        .saturating_sub(elapsed)
+        .saturating_sub(timing.relay_transport_rtt);
+    let remaining = relay_remaining.min(lookup_remaining);
     tokio::time::Instant::now() + remaining
 }
 
@@ -265,7 +319,8 @@ impl PolicyDnsRuntime {
         config: PolicyDnsRuntimeConfig,
         mut engine_ready: tokio::sync::watch::Receiver<bool>,
     ) -> Result<Self> {
-        let (resolver, pools, ipv6_egress) = config.into_parts()?;
+        let (resolver, pools, ipv6_egress, relay_timeout, delivery_reserve) =
+            config.into_parts()?;
         let upstream_servers = resolver
             .servers_snapshot()
             .into_iter()
@@ -300,8 +355,12 @@ impl PolicyDnsRuntime {
                 let service = dns_service.clone();
                 tokio::spawn(async move {
                     let timing = query.timing.clone();
-                    let lookup_deadline =
-                        mediated_lookup_deadline(service.lookup_timeout(), &timing);
+                    let lookup_deadline = mediated_lookup_deadline(
+                        service.lookup_timeout(),
+                        relay_timeout,
+                        delivery_reserve,
+                        &timing,
+                    );
                     let response = match query.transport {
                         DnsTransport::Udp => {
                             wire::handle_udp_query_with_deadline(
@@ -336,6 +395,7 @@ impl PolicyDnsRuntime {
                             .sandbox_notification_to_queue
                             .as_micros(),
                         queue_wait_us = timing.sandbox_queue_wait.as_micros(),
+                        relay_transport_rtt_us = timing.relay_transport_rtt.as_micros(),
                         supervisor_processing_us = timing
                             .supervisor_received_at
                             .elapsed()
@@ -381,7 +441,7 @@ impl PolicyDnsRuntime {
         config: PolicyDnsRuntimeConfig,
         engine_ready: tokio::sync::watch::Receiver<bool>,
     ) -> Result<Self> {
-        let (resolver, pools, ipv6_egress) = config.into_parts()?;
+        let (resolver, pools, ipv6_egress, _, _) = config.into_parts()?;
         let upstream_servers = resolver
             .servers_snapshot()
             .into_iter()
@@ -1823,34 +1883,63 @@ process:
     }
 
     #[test]
-    fn mediated_lookup_deadline_deducts_sandbox_and_supervisor_elapsed_time() {
+    fn mediated_lookup_deadline_deducts_sandbox_supervisor_transport_and_delivery() {
         let lookup_timeout = std::time::Duration::from_millis(1000);
+        let relay_timeout = std::time::Duration::from_millis(1400);
+        let delivery_reserve = std::time::Duration::from_millis(400);
         let timing = MediationTiming {
             sandbox_notification_to_queue: std::time::Duration::from_millis(150),
             sandbox_queue_wait: std::time::Duration::from_millis(450),
+            relay_transport_rtt: std::time::Duration::ZERO,
             supervisor_received_at: std::time::Instant::now()
                 .checked_sub(std::time::Duration::from_millis(200))
                 .unwrap(),
         };
-        let deadline = mediated_lookup_deadline(lookup_timeout, &timing);
+        let deadline =
+            mediated_lookup_deadline(lookup_timeout, relay_timeout, delivery_reserve, &timing);
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         assert!(
             remaining <= std::time::Duration::from_millis(210),
-            "remaining budget should deduct all three mediation delays, got {remaining:?}"
+            "remaining budget should deduct all mediation delays, got {remaining:?}"
         );
         assert!(
             remaining >= std::time::Duration::from_millis(120),
             "remaining budget should preserve ~200ms headroom, got {remaining:?}"
         );
 
+        // Even when lookup_timeout equals or exceeds relay_timeout, the relay
+        // transport and delivery reserve stays protected inside relay_timeout.
+        let oversized_lookup = std::time::Duration::from_secs(12);
+        let with_rtt = MediationTiming {
+            sandbox_notification_to_queue: std::time::Duration::from_millis(50),
+            sandbox_queue_wait: std::time::Duration::from_millis(100),
+            relay_transport_rtt: std::time::Duration::from_millis(500),
+            supervisor_received_at: std::time::Instant::now(),
+        };
+        // transport_and_delivery = max(400ms, 500ms + 200ms) = 700ms;
+        // relay_remaining = 1400ms - 700ms - 150ms = 550ms.
+        let rtt_deadline =
+            mediated_lookup_deadline(oversized_lookup, relay_timeout, delivery_reserve, &with_rtt);
+        let rtt_remaining = rtt_deadline.saturating_duration_since(tokio::time::Instant::now());
+        assert!(
+            rtt_remaining <= std::time::Duration::from_millis(560),
+            "relay transport RTT and delivery reserve must cap lookup budget, got {rtt_remaining:?}"
+        );
+        assert!(
+            rtt_remaining >= std::time::Duration::from_millis(450),
+            "relay transport RTT should leave ~550ms for lookup, got {rtt_remaining:?}"
+        );
+
         let exhausted = MediationTiming {
             sandbox_notification_to_queue: std::time::Duration::from_millis(400),
             sandbox_queue_wait: std::time::Duration::from_millis(500),
+            relay_transport_rtt: std::time::Duration::from_millis(200),
             supervisor_received_at: std::time::Instant::now()
                 .checked_sub(std::time::Duration::from_millis(200))
                 .unwrap(),
         };
-        let exhausted_deadline = mediated_lookup_deadline(lookup_timeout, &exhausted);
+        let exhausted_deadline =
+            mediated_lookup_deadline(lookup_timeout, relay_timeout, delivery_reserve, &exhausted);
         assert!(
             exhausted_deadline <= tokio::time::Instant::now() + std::time::Duration::from_millis(5),
             "exhausted mediation timing must clamp remaining lookup budget to zero"
@@ -1952,6 +2041,7 @@ process:
             let timing = MediationTiming {
                 sandbox_notification_to_queue: elapsed_notification,
                 sandbox_queue_wait: elapsed_queue_wait,
+                relay_transport_rtt: Duration::ZERO,
                 supervisor_received_at: Instant::now(),
             };
             let started = Instant::now();
@@ -2015,6 +2105,7 @@ process:
             let timing = MediationTiming {
                 sandbox_notification_to_queue: elapsed_notification,
                 sandbox_queue_wait: elapsed_queue_wait,
+                relay_transport_rtt: Duration::ZERO,
                 supervisor_received_at: Instant::now(),
             };
             let started = Instant::now();
@@ -2041,6 +2132,7 @@ process:
             let exhausted = MediationTiming {
                 sandbox_notification_to_queue: Duration::from_millis(200),
                 sandbox_queue_wait: lookup_timeout,
+                relay_transport_rtt: Duration::ZERO,
                 supervisor_received_at: Instant::now(),
             };
             let started = Instant::now();
@@ -2069,5 +2161,168 @@ process:
         drop(runtime2);
         silent_counter_task.abort();
         drop((silent_1, silent_2));
+    }
+
+    #[tokio::test]
+    async fn mediated_relay_budget_accounts_for_transport_rtt_and_response_delivery() {
+        use crate::opa::OpaEngine;
+        use hickory_proto::op::{Message, OpCode, ResponseCode};
+        use hickory_proto::rr::rdata::A;
+        use hickory_proto::rr::{Name, RData, Record, RecordType};
+        use std::time::{Duration, Instant};
+
+        let policy_yaml = r"
+network_policies:
+  database:
+    name: database
+    endpoints:
+      - { host: db.example, port: 5432, protocol: tcp }
+    binaries: [{ path: /usr/bin/dig }]
+filesystem_policy: { include_workdir: true, read_only: [], read_write: [] }
+landlock: { compatibility: best_effort }
+process: { run_as_user: sandbox, run_as_group: sandbox }
+";
+        let engine = Arc::new(
+            OpaEngine::from_strings(include_str!("../../data/sandbox-policy.rego"), policy_yaml)
+                .unwrap(),
+        );
+
+        let silent_1 = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let silent_1_addr = silent_1.local_addr().unwrap();
+        let silent_2 = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let silent_2_addr = silent_2.local_addr().unwrap();
+        let silent_3 = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let silent_3_addr = silent_3.local_addr().unwrap();
+
+        let retry_third = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let retry_third_addr = retry_third.local_addr().unwrap();
+        let third_task = tokio::spawn(async move {
+            let mut buf = [0_u8; MAX_DNS_MESSAGE_BYTES];
+            while let Ok((len, peer)) = retry_third.recv_from(&mut buf).await {
+                let req = Message::from_vec(&buf[..len]).unwrap();
+                let mut resp = Message::response(req.metadata.id, OpCode::Query);
+                resp.queries = req.queries.clone();
+                resp.add_answer(Record::from_rdata(
+                    Name::from_ascii("db.example.").unwrap(),
+                    60,
+                    RData::A(A(Ipv4Addr::new(8, 8, 8, 8))),
+                ));
+                let _ = retry_third.send_to(&resp.to_vec().unwrap(), peer).await;
+            }
+        });
+
+        // Simulate a 1200ms end-to-end relay window with a 250ms transport RTT
+        // (125ms request flight + 125ms response return) and a lookup_timeout
+        // equal to relay_timeout (matching an oversized per-lookup cap).
+        let relay_timeout = Duration::from_millis(1200);
+        let delivery_reserve = Duration::from_millis(250);
+        let one_way_delay = Duration::from_millis(125);
+        let observed_rtt = Duration::from_millis(250);
+        let exchange_timeout = Duration::from_millis(150);
+
+        let (dns_tx, dns_rx) = tokio::sync::mpsc::unbounded_channel();
+        let source = rpc_test::network(Arc::new(ChannelMediationSource {
+            dns: tokio::sync::Mutex::new(dns_rx),
+        }));
+        let (_ready_tx, ready_rx) = tokio::sync::watch::channel(true);
+        let runtime = PolicyDnsRuntime::start_mediated(
+            PolicyEngine::from(Arc::clone(&engine)),
+            source,
+            None,
+            PolicyDnsRuntimeConfig::for_epoch(18)
+                .unwrap()
+                .with_test_servers(
+                    vec![silent_1_addr, silent_2_addr, retry_third_addr],
+                    exchange_timeout,
+                    relay_timeout,
+                )
+                .with_test_relay_budget(relay_timeout, delivery_reserve),
+            ready_rx,
+        )
+        .unwrap();
+
+        // 1. [silent_1, silent_2, retry_third]: client must receive NoError strictly
+        // inside relay_timeout even after request+response transport delays.
+        for transport in [DnsTransport::Udp, DnsTransport::Tcp] {
+            let client_started = Instant::now();
+            tokio::time::sleep(one_way_delay).await;
+            let timing = MediationTiming {
+                sandbox_notification_to_queue: Duration::from_millis(20),
+                sandbox_queue_wait: Duration::from_millis(30),
+                relay_transport_rtt: observed_rtt,
+                supervisor_received_at: Instant::now(),
+            };
+            let reply = send_mediated_query_with_timing(
+                &dns_tx,
+                "db.example.",
+                RecordType::A,
+                transport,
+                timing,
+                relay_timeout,
+            )
+            .await;
+            tokio::time::sleep(one_way_delay).await;
+            assert_eq!(reply.metadata.response_code, ResponseCode::NoError);
+            assert!(
+                client_started.elapsed() < relay_timeout,
+                "{transport:?}: delayed relay reply exceeded relay_timeout ({relay_timeout:?}): {:?}",
+                client_started.elapsed()
+            );
+        }
+        drop(runtime);
+        third_task.abort();
+
+        // 2. [silent_1, silent_2, silent_3]: client must receive SERVFAIL strictly
+        // inside relay_timeout even with delayed request+response transport.
+        let (silent_tx, silent_rx) = tokio::sync::mpsc::unbounded_channel();
+        let source2 = rpc_test::network(Arc::new(ChannelMediationSource {
+            dns: tokio::sync::Mutex::new(silent_rx),
+        }));
+        let (_ready_tx2, ready_rx2) = tokio::sync::watch::channel(true);
+        let runtime2 = PolicyDnsRuntime::start_mediated(
+            PolicyEngine::from(engine),
+            source2,
+            None,
+            PolicyDnsRuntimeConfig::for_epoch(19)
+                .unwrap()
+                .with_test_servers(
+                    vec![silent_1_addr, silent_2_addr, silent_3_addr],
+                    Duration::from_millis(450),
+                    relay_timeout,
+                )
+                .with_test_relay_budget(relay_timeout, delivery_reserve),
+            ready_rx2,
+        )
+        .unwrap();
+
+        for transport in [DnsTransport::Udp, DnsTransport::Tcp] {
+            let client_started = Instant::now();
+            tokio::time::sleep(one_way_delay).await;
+            let timing = MediationTiming {
+                sandbox_notification_to_queue: Duration::from_millis(20),
+                sandbox_queue_wait: Duration::from_millis(30),
+                relay_transport_rtt: observed_rtt,
+                supervisor_received_at: Instant::now(),
+            };
+            let reply = send_mediated_query_with_timing(
+                &silent_tx,
+                "db.example.",
+                RecordType::A,
+                transport,
+                timing,
+                relay_timeout,
+            )
+            .await;
+            tokio::time::sleep(one_way_delay).await;
+            assert_eq!(reply.metadata.response_code, ResponseCode::ServFail);
+            assert!(
+                client_started.elapsed() < relay_timeout,
+                "{transport:?}: delayed relay SERVFAIL exceeded relay_timeout ({relay_timeout:?}): {:?}",
+                client_started.elapsed()
+            );
+        }
+
+        drop(runtime2);
+        drop((silent_1, silent_2, silent_3));
     }
 }
