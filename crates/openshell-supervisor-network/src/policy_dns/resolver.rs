@@ -1016,10 +1016,42 @@ impl SocketTrustedResolver {
                 }
                 return Err(ResolveError::UpstreamChanged);
             }
-            if is_unavailable && state.active_epoch != token.active_epoch {
-                // An in-place rotation or failover already advanced the active
-                // epoch since this lookup sampled the upstream; ignore the
-                // obsolete failure so verified replacement state stays intact.
+            if state.active_epoch != token.active_epoch {
+                // An in-place rotation, failover, or probe transition already
+                // advanced the active epoch since this lookup sampled the
+                // upstream. Never let a pre-transition lookup overwrite
+                // committed state or invalidate verified replacement state;
+                // only allow a matching Verified read to proceed without
+                // mutating state.
+                if !is_unavailable
+                    && state.active_server == Some(token.server)
+                    && state.active_nat64.as_ref().is_some_and(|entry| {
+                        entry.generation == token.generation
+                            && entry.server == token.server
+                            && entry.discovery == discovery
+                    })
+                {
+                    return Ok((
+                        AnsweringToken {
+                            generation: state.generation,
+                            active_epoch: state.active_epoch,
+                            server: token.server,
+                            probe_seq: token.probe_seq,
+                        },
+                        Vec::new(),
+                    ));
+                }
+                return Err(ResolveError::UpstreamChanged);
+            }
+            if is_unavailable
+                && state.active_server != Some(token.server)
+                && self
+                    .verified_prefixes_for_current_generation(&state)
+                    .is_some()
+            {
+                // A failed ipv4only.arpa probe against a non-active server in
+                // the same generation must not replace the currently active
+                // server or clear its verified NAT64 classification.
                 return Err(ResolveError::UpstreamChanged);
             }
             // Preserve the last verified prefixes as transition guards before
@@ -1318,6 +1350,18 @@ impl SocketTrustedResolver {
         Ok(discovered)
     }
 
+    /// Return whether `remaining` leaves enough budget for a `Timeout` during
+    /// an `ipv4only.arpa` probe to count as an upstream failure rather than
+    /// caller-deadline starvation.
+    fn probe_has_upstream_timeout_budget(&self, remaining: Duration) -> bool {
+        let min_budget = self.exchange_timeout.min(self.lookup_timeout) / 2;
+        if min_budget.is_zero() {
+            !remaining.is_zero()
+        } else {
+            remaining >= min_budget
+        }
+    }
+
     /// Re-verify the active NAT64 prefix used by `token.server` via RFC 7050
     /// (`ipv4only.arpa`) and commit it only if `token` is still current.
     async fn probe_nat64_on_server(
@@ -1325,6 +1369,11 @@ impl SocketTrustedResolver {
         token: AnsweringToken,
         lookup_deadline: tokio::time::Instant,
     ) -> Result<ProbeOutcome, ResolveError> {
+        let remaining = lookup_deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(ResolveError::Timeout);
+        }
+        let can_mark_unavailable_on_timeout = self.probe_has_upstream_timeout_budget(remaining);
         let ipv4only = NormalizedName::parse("ipv4only.arpa").expect("static name is valid");
         match self
             .resolve_on_server(
@@ -1368,6 +1417,12 @@ impl SocketTrustedResolver {
                     token: committed,
                 })
             }
+            Err(ResolveError::Timeout) if !can_mark_unavailable_on_timeout => {
+                // Caller-deadline starvation prevented a full ipv4only.arpa
+                // probe; fail this lookup closed without clearing verified
+                // process-wide NAT64 classification.
+                Err(ResolveError::Timeout)
+            }
             Err(error) => {
                 tracing::warn!(
                     upstream = %token.server,
@@ -1392,6 +1447,11 @@ impl SocketTrustedResolver {
         &self,
         lookup_deadline: tokio::time::Instant,
     ) -> Result<ActiveProbeOutcome, ResolveError> {
+        let remaining = lookup_deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(ResolveError::Timeout);
+        }
+        let can_mark_unavailable_on_timeout = self.probe_has_upstream_timeout_budget(remaining);
         let ipv4only = NormalizedName::parse("ipv4only.arpa").expect("static name is valid");
         let (start_generation, start_active_epoch, start_probe_seq, active_server) =
             self.begin_active_probe();
@@ -1406,6 +1466,9 @@ impl SocketTrustedResolver {
         {
             Ok(result) => result,
             Err(ResolveError::UpstreamChanged) => return Err(ResolveError::UpstreamChanged),
+            Err(ResolveError::Timeout) if !can_mark_unavailable_on_timeout => {
+                return Err(ResolveError::Timeout);
+            }
             Err(error) => {
                 let Some((committed, guard_prefixes)) = self.commit_active_probe_unavailable(
                     start_generation,
@@ -1469,6 +1532,9 @@ impl SocketTrustedResolver {
                             discovery,
                             token: committed.into_upstream_token(),
                         });
+                    }
+                    Err(ResolveError::Timeout) if !can_mark_unavailable_on_timeout => {
+                        return Err(ResolveError::Timeout);
                     }
                     Err(error) => {
                         let (committed, guard_prefixes) =
@@ -1932,9 +1998,12 @@ impl TrustedResolver for SocketTrustedResolver {
     async fn active_nat64_context_with_token(&self) -> Result<ActiveNat64Context, ResolveError> {
         const MAX_PROBE_ATTEMPTS: usize = 3;
 
-        let lookup_deadline = tokio::time::Instant::now() + self.lookup_timeout;
         let mut last_error = ResolveError::UpstreamChanged;
         for attempt in 0..MAX_PROBE_ATTEMPTS {
+            // Give each retry after an upstream or epoch transition a fresh
+            // probe deadline so an obsolete timeout probe never retries with an
+            // already-expired deadline against a verified replacement's epoch.
+            let lookup_deadline = tokio::time::Instant::now() + self.lookup_timeout;
             match self.probe_active_nat64(lookup_deadline).await {
                 Ok(ActiveProbeOutcome::Verified { discovery, token }) => {
                     return Ok(ActiveNat64Context {
@@ -5662,11 +5731,13 @@ process: {{ run_as_user: sandbox, run_as_group: sandbox }}
             "obsolete probe failure must leave verified replacement intact in registry"
         );
 
-        // 5. Repeat with an obsolete timeout probe that enters
-        // commit_active_probe_unavailable after a newer replacement verifies.
+        // 5. Repeat with an obsolete timeout probe whose wire attempts both time
+        // out into commit_active_probe_unavailable after a newer replacement verifies.
         let replacement_prefix_2: Nat64Prefix = "3fff:6442:2::/96".parse().unwrap();
-        let timeout_entered = Arc::new(Notify::new());
-        let timeout_entered_server = Arc::clone(&timeout_entered);
+        let both_attempts_dropped = Arc::new(Notify::new());
+        let both_attempts_dropped_server = Arc::clone(&both_attempts_dropped);
+        let dropped_packets = Arc::new(AtomicU8::new(0));
+        let dropped_packets_server = Arc::clone(&dropped_packets);
         let timeout_mode = Arc::new(AtomicU8::new(0));
         let timeout_mode_server = Arc::clone(&timeout_mode);
         let timeout_udp = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
@@ -5688,8 +5759,11 @@ process: {{ run_as_user: sandbox, run_as_group: sandbox }}
                             .await;
                     }
                     1 => {
-                        timeout_entered_server.notify_one();
-                        // Drop packet so the obsolete probe times out into commit_active_probe_unavailable.
+                        // Drop both attempts of the obsolete probe so it genuinely
+                        // times out into commit_active_probe_unavailable.
+                        if dropped_packets_server.fetch_add(1, Ordering::AcqRel) + 1 >= 2 {
+                            both_attempts_dropped_server.notify_one();
+                        }
                     }
                     _ => {
                         let mut response = Message::response(request.metadata.id, OpCode::Query);
@@ -5715,7 +5789,7 @@ process: {{ run_as_user: sandbox, run_as_group: sandbox }}
         let timeout_resolver = Arc::new(
             SocketTrustedResolver::with_servers_and_timeouts(
                 vec![timeout_addr],
-                Duration::from_millis(120),
+                Duration::from_millis(150),
                 Duration::from_millis(250),
             )
             .with_local_nat64_registry(Arc::clone(&timeout_registry)),
@@ -5733,7 +5807,7 @@ process: {{ run_as_user: sandbox, run_as_group: sandbox }}
                 .active_nat64_context_with_token()
                 .await
         });
-        timeout_entered.notified().await;
+        both_attempts_dropped.notified().await;
 
         timeout_mode.store(2, Ordering::Release);
         let newer = timeout_resolver
@@ -5744,7 +5818,12 @@ process: {{ run_as_user: sandbox, run_as_group: sandbox }}
             newer.nat64.discovery,
             Nat64DiscoveryState::Verified(vec![replacement_prefix_2])
         );
-        let _ = obsolete_timeout_task.await.unwrap();
+        let obsolete_timeout_result = obsolete_timeout_task.await.unwrap().unwrap();
+        assert_eq!(
+            obsolete_timeout_result.nat64.discovery,
+            Nat64DiscoveryState::Verified(vec![replacement_prefix_2]),
+            "obsolete timeout probe must recover onto the verified replacement instead of publishing Unavailable"
+        );
         assert_eq!(
             timeout_registry.discovery_state(),
             nat64::DiscoveryState::Verified(vec![replacement_prefix_2]),
@@ -5753,5 +5832,264 @@ process: {{ run_as_user: sandbox, run_as_group: sandbox }}
 
         timeout_task.abort();
         task.abort();
+    }
+
+    #[tokio::test]
+    async fn starved_deadline_non_active_server_and_stale_epoch_preserve_verified_replacement() {
+        use hickory_proto::rr::rdata::AAAA;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+        use tokio::sync::Notify;
+
+        // 1. Starved lookup_deadline during ipv4only.arpa probe fails closed
+        // without clearing a verified replacement in Nat64Registry.
+        let replacement_prefix: Nat64Prefix = "3fff:6443:1::/96".parse().unwrap();
+        let delay_ipv4only = Arc::new(AtomicBool::new(false));
+        let delay_ipv4only_server = Arc::clone(&delay_ipv4only);
+        let udp_starve = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let starve_addr = udp_starve.local_addr().unwrap();
+        let udp_starve_server = Arc::clone(&udp_starve);
+        let starve_task = tokio::spawn(async move {
+            let mut wire = [0_u8; MAX_DNS_MESSAGE_BYTES];
+            while let Ok((length, peer)) = udp_starve_server.recv_from(&mut wire).await {
+                let Ok(request) = Message::from_vec(&wire[..length]) else {
+                    continue;
+                };
+                let query = request.queries[0].clone();
+                let name = canonical_name(&query.name);
+                if name == "ipv4only.arpa" && delay_ipv4only_server.load(Ordering::Acquire) {
+                    continue;
+                }
+                let mut response = Message::response(request.metadata.id, OpCode::Query);
+                response.queries = request.queries.clone();
+                let ip = if name == "ipv4only.arpa" {
+                    embed_ipv4_under_96(replacement_prefix, Ipv4Addr::new(192, 0, 0, 170))
+                } else {
+                    embed_ipv4_under_96(replacement_prefix, Ipv4Addr::new(104, 16, 132, 229))
+                };
+                response.add_answer(Record::from_rdata(query.name, 30, RData::AAAA(AAAA(ip))));
+                let _ = udp_starve_server
+                    .send_to(&response.to_vec().unwrap(), peer)
+                    .await;
+            }
+        });
+
+        let starve_registry = Arc::new(nat64::Nat64Registry::new());
+        let starve_resolver = SocketTrustedResolver::with_servers_and_timeouts(
+            vec![starve_addr],
+            Duration::from_millis(200),
+            Duration::from_millis(400),
+        )
+        .with_local_nat64_registry(Arc::clone(&starve_registry));
+        let verified = starve_resolver
+            .active_nat64_context_with_token()
+            .await
+            .unwrap();
+        assert_eq!(
+            verified.nat64.discovery,
+            Nat64DiscoveryState::Verified(vec![replacement_prefix])
+        );
+        assert_eq!(
+            starve_registry.discovery_state(),
+            nat64::DiscoveryState::Verified(vec![replacement_prefix])
+        );
+
+        // Give the lookup only 40ms (< exchange_timeout / 2 = 100ms) while
+        // ipv4only.arpa drops packets: the lookup must fail closed with
+        // Timeout, while the verified replacement stays intact.
+        delay_ipv4only.store(true, Ordering::Release);
+        let target = NormalizedName::parse("starved.wild.example").unwrap();
+        let starved_deadline = tokio::time::Instant::now() + Duration::from_millis(40);
+        let starved_err = starve_resolver
+            .resolve_with_context(&target, AddressFamily::Ipv6, Some(starved_deadline))
+            .await
+            .expect_err("starved ipv4only.arpa probe must fail lookup closed");
+        assert!(matches!(starved_err, ResolveError::Timeout));
+        assert_eq!(
+            starve_registry.discovery_state(),
+            nat64::DiscoveryState::Verified(vec![replacement_prefix]),
+            "caller-deadline starvation must not invalidate verified NAT64 replacement"
+        );
+        starve_task.abort();
+
+        // 2. Non-active server failing ipv4only.arpa in [S1, S2] must not
+        // overwrite verified replacement S2.
+        let s2_prefix: Nat64Prefix = "3fff:6443:2::/96".parse().unwrap();
+        let s1_mode = Arc::new(AtomicU8::new(0)); // 0 = silent, 1 = AAAA ok + ipv4only ServFail
+        let s1_mode_server = Arc::clone(&s1_mode);
+        let udp_s1 = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let addr_s1 = udp_s1.local_addr().unwrap();
+        let udp_s1_server = Arc::clone(&udp_s1);
+        let s1_task = tokio::spawn(async move {
+            let mut wire = [0_u8; MAX_DNS_MESSAGE_BYTES];
+            while let Ok((length, peer)) = udp_s1_server.recv_from(&mut wire).await {
+                if s1_mode_server.load(Ordering::Acquire) == 0 {
+                    continue;
+                }
+                let Ok(request) = Message::from_vec(&wire[..length]) else {
+                    continue;
+                };
+                let query = request.queries[0].clone();
+                let name = canonical_name(&query.name);
+                let mut response = Message::response(request.metadata.id, OpCode::Query);
+                response.queries = request.queries.clone();
+                if name == "ipv4only.arpa" {
+                    response.metadata.response_code = ResponseCode::ServFail;
+                } else {
+                    let ip = embed_ipv4_under_96(s2_prefix, Ipv4Addr::new(104, 16, 132, 229));
+                    response.add_answer(Record::from_rdata(query.name, 30, RData::AAAA(AAAA(ip))));
+                }
+                let _ = udp_s1_server
+                    .send_to(&response.to_vec().unwrap(), peer)
+                    .await;
+            }
+        });
+        let (addr_s2, _state_s2, s2_task) =
+            spawn_scripted_dns64_server(&s2_prefix.to_string()).await;
+
+        let failover_registry = Arc::new(nat64::Nat64Registry::new());
+        let failover_resolver = SocketTrustedResolver::with_servers_and_timeouts(
+            vec![addr_s1, addr_s2],
+            Duration::from_millis(80),
+            Duration::from_millis(400),
+        )
+        .with_local_nat64_registry(Arc::clone(&failover_registry));
+
+        // Fail over to S2 and establish verified replacement on S2.
+        let s2_verified = failover_resolver
+            .active_nat64_context_with_token()
+            .await
+            .unwrap();
+        assert_eq!(
+            s2_verified.nat64.discovery,
+            Nat64DiscoveryState::Verified(vec![s2_prefix])
+        );
+        assert_eq!(
+            failover_registry.discovery_state(),
+            nat64::DiscoveryState::Verified(vec![s2_prefix])
+        );
+
+        // Now non-active S1 answers AAAA but fails ipv4only.arpa with ServFail.
+        // That lookup must fail closed while S2's verified replacement stays intact.
+        s1_mode.store(1, Ordering::Release);
+        let non_active_name = NormalizedName::parse("nonactive.wild.example").unwrap();
+        let non_active_err = failover_resolver
+            .resolve_with_context(&non_active_name, AddressFamily::Ipv6, None)
+            .await
+            .expect_err("failed ipv4only.arpa on non-active server must fail closed");
+        assert!(matches!(non_active_err, ResolveError::UpstreamChanged));
+        assert_eq!(
+            failover_registry.discovery_state(),
+            nat64::DiscoveryState::Verified(vec![s2_prefix]),
+            "non-active server probe failure must preserve verified replacement on active server S2"
+        );
+        s1_task.abort();
+        s2_task.abort();
+
+        // 3. Pre-rotation AAAA lookup whose reply arrives after replacement P2
+        // commits must not overwrite P2 with stale P1.
+        let retired_prefix: Nat64Prefix = "3fff:6443:3::/96".parse().unwrap();
+        let fresh_prefix: Nat64Prefix = "3fff:6443:4::/96".parse().unwrap();
+        let aaaa_paused = Arc::new(Notify::new());
+        let aaaa_release = Arc::new(Notify::new());
+        let aaaa_paused_server = Arc::clone(&aaaa_paused);
+        let aaaa_release_server = Arc::clone(&aaaa_release);
+        let phase = Arc::new(AtomicU8::new(0)); // 0 = retired, 1 = fresh replacement, 2 = stale ipv4only for delayed lookup
+        let phase_server = Arc::clone(&phase);
+        let udp_epoch = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let epoch_addr = udp_epoch.local_addr().unwrap();
+        let udp_epoch_server = Arc::clone(&udp_epoch);
+        let epoch_task = tokio::spawn(async move {
+            let mut wire = [0_u8; MAX_DNS_MESSAGE_BYTES];
+            while let Ok((length, peer)) = udp_epoch_server.recv_from(&mut wire).await {
+                let Ok(request) = Message::from_vec(&wire[..length]) else {
+                    continue;
+                };
+                let query = request.queries[0].clone();
+                let name = canonical_name(&query.name);
+                if name == "delayed-epoch.wild.example" {
+                    let paused = Arc::clone(&aaaa_paused_server);
+                    let release = Arc::clone(&aaaa_release_server);
+                    let udp_reply = Arc::clone(&udp_epoch_server);
+                    tokio::spawn(async move {
+                        paused.notify_one();
+                        release.notified().await;
+                        let mut response = Message::response(request.metadata.id, OpCode::Query);
+                        response.queries = request.queries.clone();
+                        let ip =
+                            embed_ipv4_under_96(retired_prefix, Ipv4Addr::new(104, 16, 132, 229));
+                        response.add_answer(Record::from_rdata(
+                            query.name,
+                            30,
+                            RData::AAAA(AAAA(ip)),
+                        ));
+                        let _ = udp_reply.send_to(&response.to_vec().unwrap(), peer).await;
+                    });
+                    continue;
+                }
+                let mut response = Message::response(request.metadata.id, OpCode::Query);
+                response.queries = request.queries.clone();
+                let prefix = match phase_server.load(Ordering::Acquire) {
+                    1 => fresh_prefix,
+                    _ => retired_prefix,
+                };
+                let ip = embed_ipv4_under_96(prefix, Ipv4Addr::new(192, 0, 0, 170));
+                response.add_answer(Record::from_rdata(query.name, 30, RData::AAAA(AAAA(ip))));
+                let _ = udp_epoch_server
+                    .send_to(&response.to_vec().unwrap(), peer)
+                    .await;
+            }
+        });
+
+        let epoch_registry = Arc::new(nat64::Nat64Registry::new());
+        let epoch_resolver = Arc::new(
+            SocketTrustedResolver::with_servers_and_timeouts(
+                vec![epoch_addr],
+                Duration::from_millis(500),
+                Duration::from_millis(1500),
+            )
+            .with_local_nat64_registry(Arc::clone(&epoch_registry)),
+        );
+        let init_epoch = epoch_resolver.active_nat64_context().await;
+        assert_eq!(
+            init_epoch.discovery,
+            Nat64DiscoveryState::Verified(vec![retired_prefix])
+        );
+
+        let delayed_resolver = Arc::clone(&epoch_resolver);
+        let delayed_name = NormalizedName::parse("delayed-epoch.wild.example").unwrap();
+        let delayed_task = tokio::spawn(async move {
+            delayed_resolver
+                .resolve_with_context(&delayed_name, AddressFamily::Ipv6, None)
+                .await
+        });
+        aaaa_paused.notified().await;
+
+        // Commit replacement fresh_prefix while delayed_task holds the pre-rotation active_epoch.
+        phase.store(1, Ordering::Release);
+        let replaced = epoch_resolver.active_nat64_context().await;
+        assert_eq!(
+            replaced.discovery,
+            Nat64DiscoveryState::Verified(vec![fresh_prefix])
+        );
+        assert_eq!(
+            epoch_registry.discovery_state(),
+            nat64::DiscoveryState::Verified(vec![fresh_prefix])
+        );
+
+        // Release delayed_task and have its follow-up ipv4only.arpa observe stale retired_prefix.
+        phase.store(2, Ordering::Release);
+        aaaa_release.notify_one();
+        let delayed_err = delayed_task
+            .await
+            .unwrap()
+            .expect_err("pre-rotation lookup must be rejected instead of overwriting replacement");
+        assert!(matches!(delayed_err, ResolveError::UpstreamChanged));
+        assert_eq!(
+            epoch_registry.discovery_state(),
+            nat64::DiscoveryState::Verified(vec![fresh_prefix]),
+            "stale-epoch lookup must not overwrite verified replacement prefix"
+        );
+        epoch_task.abort();
     }
 }
