@@ -582,11 +582,18 @@ fn start_dns_relay(
                     .name("openshell-dns-udp-query".to_string())
                     .spawn(move || {
                         let _worker_slot = worker_slot;
-                        if let Some(remaining) = DNS_QUERY_TIMEOUT.checked_sub(queued_at.elapsed())
+                        let deadline = queued_at + DNS_QUERY_TIMEOUT;
+                        if let Some(remaining) = deadline
+                            .checked_duration_since(Instant::now())
+                            .filter(|remaining| !remaining.is_zero())
                             && let Ok(Ok(response)) = response_rx.recv_timeout(remaining)
-                            && queued_at.elapsed() < DNS_QUERY_TIMEOUT
                         {
-                            let _ = udp_response.send_to(&response, peer);
+                            let _ = crate::dns_deadline::send_udp_before_deadline(
+                                &udp_response,
+                                &response,
+                                peer,
+                                deadline,
+                            );
                         }
                     });
             }
@@ -654,10 +661,9 @@ fn pending_try_send(
 }
 
 fn serve_dns_tcp(mut stream: TcpStream, pending: mpsc::Sender<PendingDnsQuery>) {
-    use std::io::{Read as _, Write as _};
+    use std::io::Read as _;
 
     let _ = stream.set_read_timeout(Some(DNS_QUERY_TIMEOUT));
-    let _ = stream.set_write_timeout(Some(DNS_QUERY_TIMEOUT));
     loop {
         let mut length = [0_u8; 2];
         if stream.read_exact(&mut length).is_err() {
@@ -672,6 +678,7 @@ fn serve_dns_tcp(mut stream: TcpStream, pending: mpsc::Sender<PendingDnsQuery>) 
         }
         let (response_tx, response_rx) = std::sync::mpsc::sync_channel(1);
         let queued_at = Instant::now();
+        let deadline = queued_at + DNS_QUERY_TIMEOUT;
         let query = PendingDnsQuery {
             request,
             transport: DnsTransport::Tcp,
@@ -683,19 +690,17 @@ fn serve_dns_tcp(mut stream: TcpStream, pending: mpsc::Sender<PendingDnsQuery>) 
         if pending_try_send(&pending, query).is_err() {
             return;
         }
-        let Some(remaining) = DNS_QUERY_TIMEOUT.checked_sub(queued_at.elapsed()) else {
+        let Some(remaining) = deadline
+            .checked_duration_since(Instant::now())
+            .filter(|remaining| !remaining.is_zero())
+        else {
             return;
         };
         let Ok(Ok(response)) = response_rx.recv_timeout(remaining) else {
             return;
         };
-        let Some(write_remaining) = DNS_QUERY_TIMEOUT.checked_sub(queued_at.elapsed()) else {
-            return;
-        };
-        if write_remaining.is_zero() || stream.set_write_timeout(Some(write_remaining)).is_err() {
-            return;
-        }
-        if stream.write_all(&response).is_err() {
+        if crate::dns_deadline::write_tcp_all_before_deadline(&stream, &response, deadline).is_err()
+        {
             return;
         }
     }

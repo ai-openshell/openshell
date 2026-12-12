@@ -2147,19 +2147,19 @@ mod linux {
     ) {
         let deadline = tokio::time::Instant::from_std(pending.queued_at)
             + openshell_isolation_interface::contract::MEDIATED_DNS_RELAY_TIMEOUT;
-        let sent = tokio::time::timeout_at(
-            deadline,
-            outbound.send(BoundaryOutboundDnsQuery {
+        let sent = crate::dns_deadline::send_before_deadline(
+            &outbound,
+            BoundaryOutboundDnsQuery {
                 stream_id,
                 request: pending.request.clone(),
                 transport: pending.transport,
                 identity: BinaryIdentityWire::from(pending.identity.clone()),
                 notification_to_queue: pending.notification_to_queue,
                 queued_at: pending.queued_at,
-            }),
+            },
+            deadline,
         )
-        .await
-        .is_ok_and(Result::is_ok);
+        .await;
         if !sent {
             routes.lock().await.remove(&stream_id);
             return;

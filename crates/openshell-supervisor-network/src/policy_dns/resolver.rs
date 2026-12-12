@@ -476,6 +476,27 @@ enum ExchangeOutcome {
     NxDomain,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct AttemptDeadline {
+    deadline: tokio::time::Instant,
+    caller_limited: bool,
+}
+
+#[derive(Debug)]
+enum ExchangeError {
+    CallerDeadline,
+    Resolve(ResolveError),
+}
+
+impl ExchangeError {
+    fn into_resolve_error(self) -> ResolveError {
+        match self {
+            Self::CallerDeadline => ResolveError::Timeout,
+            Self::Resolve(error) => error,
+        }
+    }
+}
+
 enum ProbeOutcome {
     Verified {
         discovery: Nat64DiscoveryState,
@@ -1129,20 +1150,35 @@ impl SocketTrustedResolver {
 
     fn compute_attempt_deadline(
         &self,
-        lookup_deadline: tokio::time::Instant,
+        own_deadline: tokio::time::Instant,
+        caller_deadline: Option<tokio::time::Instant>,
         remaining_attempts: usize,
-    ) -> Result<tokio::time::Instant, ResolveError> {
+    ) -> Result<AttemptDeadline, ExchangeError> {
         let now = tokio::time::Instant::now();
-        let Some(remaining) = lookup_deadline.checked_duration_since(now) else {
-            return Err(ResolveError::Timeout);
+        let effective_deadline = caller_deadline.map_or(own_deadline, |d| own_deadline.min(d));
+        let Some(remaining) = effective_deadline
+            .checked_duration_since(now)
+            .filter(|remaining| !remaining.is_zero())
+        else {
+            return Err(if caller_deadline.is_some_and(|d| d <= now) {
+                ExchangeError::CallerDeadline
+            } else {
+                ExchangeError::Resolve(ResolveError::Timeout)
+            });
         };
-        if remaining.is_zero() {
-            return Err(ResolveError::Timeout);
-        }
         let divisor = u32::try_from(remaining_attempts.max(1)).unwrap_or(u32::MAX);
         let share = (remaining / divisor).max(Duration::from_nanos(1));
         let budget = self.exchange_timeout.min(share);
-        Ok((now + budget).min(lookup_deadline))
+        let caller_limited = caller_deadline.is_some_and(|caller| {
+            let own_remaining = own_deadline.saturating_duration_since(now);
+            let own_share = (own_remaining / divisor).max(Duration::from_nanos(1));
+            let own_budget = self.exchange_timeout.min(own_share);
+            budget < own_budget || now.checked_add(budget).is_none_or(|d| d > caller)
+        });
+        Ok(AttemptDeadline {
+            deadline: (now + budget).min(effective_deadline),
+            caller_limited,
+        })
     }
 
     async fn exchange(
@@ -1190,8 +1226,9 @@ impl SocketTrustedResolver {
             let remaining_attempts = planned_remaining
                 .min(MAX_TOTAL_ATTEMPTS - total_attempts)
                 .max(1);
-            let attempt_deadline =
-                self.compute_attempt_deadline(lookup_deadline, remaining_attempts)?;
+            let attempt = self
+                .compute_attempt_deadline(lookup_deadline, None, remaining_attempts)
+                .map_err(ExchangeError::into_resolve_error)?;
 
             let server = servers[server_index];
             let Some(attempt_epoch) = self.snapshot_attempt_epoch(server, generation) else {
@@ -1208,7 +1245,7 @@ impl SocketTrustedResolver {
             attempt_on_server += 1;
             total_attempts += 1;
 
-            match self.exchange_with(server, &query, attempt_deadline).await {
+            match self.exchange_with(server, &query, attempt.deadline).await {
                 Ok(response) => {
                     if let Some(token) =
                         self.confirm_answering_server(server, generation, attempt_epoch)
@@ -1266,27 +1303,35 @@ impl SocketTrustedResolver {
         Err(last_failure)
     }
 
-    async fn exchange_on_server(
+    async fn exchange_on_server_with_cause(
         &self,
         server: SocketAddr,
         name: Name,
         record_type: RecordType,
-        lookup_deadline: tokio::time::Instant,
-    ) -> Result<Message, ResolveError> {
+        own_deadline: tokio::time::Instant,
+        caller_deadline: Option<tokio::time::Instant>,
+    ) -> Result<Message, ExchangeError> {
         let query = Query::query(name, record_type);
-        let mut last_failure = ResolveError::Timeout;
+        let mut last_failure = ExchangeError::Resolve(ResolveError::Timeout);
 
-        for attempt in 0..ATTEMPTS_PER_SERVER {
-            let remaining_attempts = ATTEMPTS_PER_SERVER - attempt;
-            let attempt_deadline =
-                self.compute_attempt_deadline(lookup_deadline, remaining_attempts)?;
+        for attempt_index in 0..ATTEMPTS_PER_SERVER {
+            let remaining_attempts = ATTEMPTS_PER_SERVER - attempt_index;
+            let attempt =
+                self.compute_attempt_deadline(own_deadline, caller_deadline, remaining_attempts)?;
 
-            match self.exchange_with(server, &query, attempt_deadline).await {
+            match self.exchange_with(server, &query, attempt.deadline).await {
                 Ok(response) => return Ok(response),
-                Err(error @ (ResolveError::Timeout | ResolveError::Io(_))) => {
-                    last_failure = error;
+                Err(ResolveError::Timeout) => {
+                    last_failure = if attempt.caller_limited {
+                        ExchangeError::CallerDeadline
+                    } else {
+                        ExchangeError::Resolve(ResolveError::Timeout)
+                    };
                 }
-                Err(error) => return Err(error),
+                Err(error @ ResolveError::Io(_)) => {
+                    last_failure = ExchangeError::Resolve(error);
+                }
+                Err(error) => return Err(ExchangeError::Resolve(error)),
             }
         }
 
@@ -1300,6 +1345,30 @@ impl SocketTrustedResolver {
         family: AddressFamily,
         lookup_deadline: tokio::time::Instant,
     ) -> Result<TrustedAnswer, ResolveError> {
+        self.resolve_on_server_inner(server, name, family, Some(lookup_deadline), None)
+            .await
+            .map_err(ExchangeError::into_resolve_error)
+    }
+
+    async fn resolve_on_server_with_cause(
+        &self,
+        server: SocketAddr,
+        name: &NormalizedName,
+        family: AddressFamily,
+        caller_deadline: tokio::time::Instant,
+    ) -> Result<TrustedAnswer, ExchangeError> {
+        self.resolve_on_server_inner(server, name, family, None, Some(caller_deadline))
+            .await
+    }
+
+    async fn resolve_on_server_inner(
+        &self,
+        server: SocketAddr,
+        name: &NormalizedName,
+        family: AddressFamily,
+        fixed_own_deadline: Option<tokio::time::Instant>,
+        caller_deadline: Option<tokio::time::Instant>,
+    ) -> Result<TrustedAnswer, ExchangeError> {
         let mut current = name.as_absolute_name();
         let mut visited = BTreeSet::new();
         let mut chain_ttl = u32::MAX;
@@ -1308,12 +1377,15 @@ impl SocketTrustedResolver {
 
         for _ in 0..=MAX_CNAME_HOPS {
             let current_key = canonical_name(&current);
+            let own_deadline = fixed_own_deadline
+                .unwrap_or_else(|| tokio::time::Instant::now() + self.lookup_timeout);
             let response = self
-                .exchange_on_server(
+                .exchange_on_server_with_cause(
                     server,
                     current.clone(),
                     family.record_type(),
-                    lookup_deadline,
+                    own_deadline,
+                    caller_deadline,
                 )
                 .await?;
             match advance_cname_chain(
@@ -1323,13 +1395,15 @@ impl SocketTrustedResolver {
                 &mut visited,
                 &mut chain_ttl,
                 &mut cname_hops,
-            )? {
+            )
+            .map_err(ExchangeError::Resolve)?
+            {
                 ChainStep::Answer(answer) => return Ok(answer),
                 ChainStep::Follow(next) => current = next,
             }
         }
 
-        Err(ResolveError::CnameLimit)
+        Err(ExchangeError::Resolve(ResolveError::CnameLimit))
     }
 
     fn extract_discovered_prefixes(
@@ -1350,18 +1424,6 @@ impl SocketTrustedResolver {
         Ok(discovered)
     }
 
-    /// Return whether `remaining` leaves enough budget for a `Timeout` during
-    /// an `ipv4only.arpa` probe to count as an upstream failure rather than
-    /// caller-deadline starvation.
-    fn probe_has_upstream_timeout_budget(&self, remaining: Duration) -> bool {
-        let min_budget = self.exchange_timeout.min(self.lookup_timeout) / 2;
-        if min_budget.is_zero() {
-            !remaining.is_zero()
-        } else {
-            remaining >= min_budget
-        }
-    }
-
     /// Re-verify the active NAT64 prefix used by `token.server` via RFC 7050
     /// (`ipv4only.arpa`) and commit it only if `token` is still current.
     async fn probe_nat64_on_server(
@@ -1369,14 +1431,9 @@ impl SocketTrustedResolver {
         token: AnsweringToken,
         lookup_deadline: tokio::time::Instant,
     ) -> Result<ProbeOutcome, ResolveError> {
-        let remaining = lookup_deadline.saturating_duration_since(tokio::time::Instant::now());
-        if remaining.is_zero() {
-            return Err(ResolveError::Timeout);
-        }
-        let can_mark_unavailable_on_timeout = self.probe_has_upstream_timeout_budget(remaining);
         let ipv4only = NormalizedName::parse("ipv4only.arpa").expect("static name is valid");
         match self
-            .resolve_on_server(
+            .resolve_on_server_with_cause(
                 token.server,
                 &ipv4only,
                 AddressFamily::Ipv6,
@@ -1409,7 +1466,7 @@ impl SocketTrustedResolver {
             },
             // RFC 7050: no AAAA for ipv4only.arpa means this resolver does not
             // synthesize DNS64 answers.
-            Err(ResolveError::NoData | ResolveError::NxDomain) => {
+            Err(ExchangeError::Resolve(ResolveError::NoData | ResolveError::NxDomain)) => {
                 let discovery = Nat64DiscoveryState::Verified(Vec::new());
                 let (committed, _) = self.commit_nat64_discovery(token, discovery.clone())?;
                 Ok(ProbeOutcome::Verified {
@@ -1417,13 +1474,13 @@ impl SocketTrustedResolver {
                     token: committed,
                 })
             }
-            Err(ResolveError::Timeout) if !can_mark_unavailable_on_timeout => {
-                // Caller-deadline starvation prevented a full ipv4only.arpa
-                // probe; fail this lookup closed without clearing verified
+            Err(ExchangeError::CallerDeadline) => {
+                // Caller-deadline cutoff interrupted the failing ipv4only.arpa
+                // exchange; fail this lookup closed without clearing verified
                 // process-wide NAT64 classification.
                 Err(ResolveError::Timeout)
             }
-            Err(error) => {
+            Err(ExchangeError::Resolve(error)) => {
                 tracing::warn!(
                     upstream = %token.server,
                     %error,
@@ -1443,15 +1500,8 @@ impl SocketTrustedResolver {
     /// Probe `ipv4only.arpa` against the currently active upstream (reloading
     /// `resolv.conf` and failing over if needed) for live-mapping connection
     /// rechecks.
-    async fn probe_active_nat64(
-        &self,
-        lookup_deadline: tokio::time::Instant,
-    ) -> Result<ActiveProbeOutcome, ResolveError> {
-        let remaining = lookup_deadline.saturating_duration_since(tokio::time::Instant::now());
-        if remaining.is_zero() {
-            return Err(ResolveError::Timeout);
-        }
-        let can_mark_unavailable_on_timeout = self.probe_has_upstream_timeout_budget(remaining);
+    async fn probe_active_nat64(&self) -> Result<ActiveProbeOutcome, ResolveError> {
+        let probe_deadline = tokio::time::Instant::now() + self.lookup_timeout;
         let ipv4only = NormalizedName::parse("ipv4only.arpa").expect("static name is valid");
         let (start_generation, start_active_epoch, start_probe_seq, active_server) =
             self.begin_active_probe();
@@ -1460,14 +1510,13 @@ impl SocketTrustedResolver {
                 ipv4only.as_absolute_name(),
                 RecordType::AAAA,
                 active_server,
-                lookup_deadline,
+                probe_deadline,
             )
             .await
         {
             Ok(result) => result,
-            Err(ResolveError::UpstreamChanged) => return Err(ResolveError::UpstreamChanged),
-            Err(ResolveError::Timeout) if !can_mark_unavailable_on_timeout => {
-                return Err(ResolveError::Timeout);
+            Err(ResolveError::UpstreamChanged) => {
+                return Err(ResolveError::UpstreamChanged);
             }
             Err(error) => {
                 let Some((committed, guard_prefixes)) = self.commit_active_probe_unavailable(
@@ -1514,17 +1563,19 @@ impl SocketTrustedResolver {
         let mut response = first_response;
         for hop in 0..=MAX_CNAME_HOPS {
             if hop > 0 {
+                let hop_own_deadline = tokio::time::Instant::now() + self.lookup_timeout;
                 response = match self
-                    .exchange_on_server(
+                    .exchange_on_server_with_cause(
                         token.server,
                         current.clone(),
                         RecordType::AAAA,
-                        lookup_deadline,
+                        hop_own_deadline,
+                        Some(probe_deadline),
                     )
                     .await
                 {
                     Ok(response) => response,
-                    Err(ResolveError::NxDomain) => {
+                    Err(ExchangeError::Resolve(ResolveError::NxDomain)) => {
                         let discovery = Nat64DiscoveryState::Verified(Vec::new());
                         let (committed, _) =
                             self.commit_nat64_discovery(token, discovery.clone())?;
@@ -1533,10 +1584,10 @@ impl SocketTrustedResolver {
                             token: committed.into_upstream_token(),
                         });
                     }
-                    Err(ResolveError::Timeout) if !can_mark_unavailable_on_timeout => {
+                    Err(ExchangeError::CallerDeadline) => {
                         return Err(ResolveError::Timeout);
                     }
-                    Err(error) => {
+                    Err(ExchangeError::Resolve(error)) => {
                         let (committed, guard_prefixes) =
                             self.commit_nat64_discovery(token, Nat64DiscoveryState::Unavailable)?;
                         return Ok(ActiveProbeOutcome::Unavailable {
@@ -2003,8 +2054,7 @@ impl TrustedResolver for SocketTrustedResolver {
             // Give each retry after an upstream or epoch transition a fresh
             // probe deadline so an obsolete timeout probe never retries with an
             // already-expired deadline against a verified replacement's epoch.
-            let lookup_deadline = tokio::time::Instant::now() + self.lookup_timeout;
-            match self.probe_active_nat64(lookup_deadline).await {
+            match self.probe_active_nat64().await {
                 Ok(ActiveProbeOutcome::Verified { discovery, token }) => {
                     return Ok(ActiveNat64Context {
                         nat64: Nat64Context {
@@ -2796,23 +2846,24 @@ mod tests {
         let lookup_deadline = started + DEFAULT_LOOKUP_TIMEOUT;
 
         for remaining_attempts in (1..=MAX_TOTAL_ATTEMPTS).rev() {
-            let attempt_deadline = resolver
-                .compute_attempt_deadline(lookup_deadline, remaining_attempts)
+            let attempt = resolver
+                .compute_attempt_deadline(lookup_deadline, None, remaining_attempts)
                 .expect("every planned attempt must receive positive budget");
-            let slice = attempt_deadline.duration_since(tokio::time::Instant::now());
+            assert!(!attempt.caller_limited);
+            let slice = attempt.deadline.duration_since(tokio::time::Instant::now());
             assert!(slice <= DEFAULT_EXCHANGE_TIMEOUT);
             assert!(
                 slice >= Duration::from_secs(1),
                 "remaining_attempts={remaining_attempts} got unexpectedly tiny slice {slice:?}"
             );
-            assert!(attempt_deadline <= lookup_deadline);
+            assert!(attempt.deadline <= lookup_deadline);
             tokio::time::advance(slice).await;
         }
 
         assert_eq!(started.elapsed(), DEFAULT_LOOKUP_TIMEOUT);
         assert!(matches!(
-            resolver.compute_attempt_deadline(lookup_deadline, 1),
-            Err(ResolveError::Timeout)
+            resolver.compute_attempt_deadline(lookup_deadline, None, 1),
+            Err(ExchangeError::Resolve(ResolveError::Timeout))
         ));
     }
 
@@ -6091,5 +6142,353 @@ process: {{ run_as_user: sandbox, run_as_group: sandbox }}
             "stale-epoch lookup must not overwrite verified replacement prefix"
         );
         epoch_task.abort();
+    }
+
+    #[tokio::test]
+    async fn followup_exchange_caller_cutoff_preserves_verified_nat64_while_genuine_timeout_invalidates()
+     {
+        use hickory_proto::rr::rdata::{AAAA, CNAME};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+        use tokio::net::TcpListener;
+
+        let prefix_a: Nat64Prefix = "3fff:6445:1::/96".parse().unwrap();
+
+        // 1. Follow-up CNAME hop in probe_nat64_on_server running out of caller
+        // time must not clear a verified NAT64 replacement, even when entry
+        // remaining time exceeded exchange_timeout / 2.
+        // Mode: 0 = direct ipv4only.arpa AAAA, 1 = delayed CNAME + silent hop1,
+        // 2 = immediate CNAME + silent dead hop1 (genuine upstream timeout).
+        let cname_mode = Arc::new(AtomicU8::new(0));
+        let cname_mode_server = Arc::clone(&cname_mode);
+        let udp_cname = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let cname_addr = udp_cname.local_addr().unwrap();
+        let udp_cname_server = Arc::clone(&udp_cname);
+        let cname_task = tokio::spawn(async move {
+            let mut wire = [0_u8; MAX_DNS_MESSAGE_BYTES];
+            while let Ok((length, peer)) = udp_cname_server.recv_from(&mut wire).await {
+                let Ok(request) = Message::from_vec(&wire[..length]) else {
+                    continue;
+                };
+                let query = request.queries[0].clone();
+                let name = canonical_name(&query.name);
+                let mode = cname_mode_server.load(Ordering::Acquire);
+                let udp_reply = Arc::clone(&udp_cname_server);
+                tokio::spawn(async move {
+                    let mut response = Message::response(request.metadata.id, OpCode::Query);
+                    response.queries = request.queries.clone();
+                    match (mode, name.as_str()) {
+                        (1, "ipv4only.arpa") => {
+                            tokio::time::sleep(Duration::from_millis(90)).await;
+                            response.add_answer(Record::from_rdata(
+                                query.name,
+                                30,
+                                RData::CNAME(CNAME(
+                                    Name::from_ascii("hop1.ipv4only.arpa.").unwrap(),
+                                )),
+                            ));
+                        }
+                        (1, "hop1.ipv4only.arpa") => {
+                            // Slow healthy upstream (120ms < 200ms exchange_timeout)
+                            // that gets cut off by the caller's remaining deadline.
+                            tokio::time::sleep(Duration::from_millis(120)).await;
+                            let ip = embed_ipv4_under_96(prefix_a, Ipv4Addr::new(192, 0, 0, 170));
+                            response.add_answer(Record::from_rdata(
+                                query.name,
+                                30,
+                                RData::AAAA(AAAA(ip)),
+                            ));
+                        }
+                        (2, "ipv4only.arpa") => {
+                            response.add_answer(Record::from_rdata(
+                                query.name,
+                                30,
+                                RData::CNAME(CNAME(
+                                    Name::from_ascii("dead-hop1.ipv4only.arpa.").unwrap(),
+                                )),
+                            ));
+                        }
+                        (2, "dead-hop1.ipv4only.arpa") => return,
+                        (_, "ipv4only.arpa") => {
+                            let ip = embed_ipv4_under_96(prefix_a, Ipv4Addr::new(192, 0, 0, 170));
+                            response.add_answer(Record::from_rdata(
+                                query.name,
+                                30,
+                                RData::AAAA(AAAA(ip)),
+                            ));
+                        }
+                        _ => {
+                            let ip =
+                                embed_ipv4_under_96(prefix_a, Ipv4Addr::new(104, 16, 132, 229));
+                            response.add_answer(Record::from_rdata(
+                                query.name,
+                                30,
+                                RData::AAAA(AAAA(ip)),
+                            ));
+                        }
+                    }
+                    let _ = udp_reply.send_to(&response.to_vec().unwrap(), peer).await;
+                });
+            }
+        });
+
+        let cname_registry = Arc::new(nat64::Nat64Registry::new());
+        let cname_resolver = SocketTrustedResolver::with_servers_and_timeouts(
+            vec![cname_addr],
+            Duration::from_millis(200),
+            Duration::from_millis(800),
+        )
+        .with_local_nat64_registry(Arc::clone(&cname_registry));
+        let verified = cname_resolver
+            .active_nat64_context_with_token()
+            .await
+            .unwrap();
+        assert_eq!(
+            verified.nat64.discovery,
+            Nat64DiscoveryState::Verified(vec![prefix_a])
+        );
+
+        cname_mode.store(1, Ordering::Release);
+        let cname_target = NormalizedName::parse("cname-cutoff.wild.example").unwrap();
+        let cname_deadline = tokio::time::Instant::now() + Duration::from_millis(260);
+        let err = cname_resolver
+            .resolve_with_context(&cname_target, AddressFamily::Ipv6, Some(cname_deadline))
+            .await
+            .expect_err("follow-up CNAME exchange clipped by caller deadline must fail closed");
+        assert!(matches!(err, ResolveError::Timeout));
+        assert_eq!(
+            cname_registry.discovery_state(),
+            nat64::DiscoveryState::Verified(vec![prefix_a]),
+            "caller cutoff during follow-up CNAME exchange must not clear verified NAT64 state"
+        );
+
+        // 2. Genuine upstream timeout on a follow-up CNAME hop with full budget
+        // must still invalidate verification and preserve transition guards.
+        let genuine_registry = Arc::new(nat64::Nat64Registry::new());
+        let genuine_resolver = SocketTrustedResolver::with_servers_and_timeouts(
+            vec![cname_addr],
+            Duration::from_millis(80),
+            Duration::from_millis(600),
+        )
+        .with_local_nat64_registry(Arc::clone(&genuine_registry));
+        cname_mode.store(0, Ordering::Release);
+        let _ = genuine_resolver
+            .active_nat64_context_with_token()
+            .await
+            .unwrap();
+        assert_eq!(
+            genuine_registry.discovery_state(),
+            nat64::DiscoveryState::Verified(vec![prefix_a])
+        );
+
+        cname_mode.store(2, Ordering::Release);
+        let genuine_target = NormalizedName::parse("cname-genuine.wild.example").unwrap();
+        let genuine_err = genuine_resolver
+            .resolve_with_context(&genuine_target, AddressFamily::Ipv6, None)
+            .await
+            .expect_err("genuine timeout on follow-up CNAME hop must fail lookup closed");
+        assert!(matches!(genuine_err, ResolveError::Timeout));
+        assert_eq!(
+            genuine_registry.discovery_state(),
+            nat64::DiscoveryState::Unverified,
+            "genuine upstream timeout on follow-up CNAME hop must mark registry Unverified"
+        );
+        assert_eq!(
+            genuine_registry.transition_guard_prefixes(),
+            vec![prefix_a],
+            "genuine upstream timeout must preserve pre-transition guard prefixes"
+        );
+        cname_task.abort();
+
+        // 3. Follow-up UDP -> TCP fallback clipped by caller deadline must not
+        // clear verified NAT64 state.
+        let (udp_trunc_raw, tcp_listener, tcp_addr) = bind_dns_test_server().await;
+        let udp_trunc = Arc::new(udp_trunc_raw);
+        let trunc_mode = Arc::new(AtomicU8::new(0));
+        let trunc_mode_udp = Arc::clone(&trunc_mode);
+        let udp_trunc_server = Arc::clone(&udp_trunc);
+        let trunc_udp_task = tokio::spawn(async move {
+            let mut wire = [0_u8; MAX_DNS_MESSAGE_BYTES];
+            while let Ok((length, peer)) = udp_trunc_server.recv_from(&mut wire).await {
+                let Ok(request) = Message::from_vec(&wire[..length]) else {
+                    continue;
+                };
+                let query = request.queries[0].clone();
+                let name = canonical_name(&query.name);
+                let mut response = Message::response(request.metadata.id, OpCode::Query);
+                response.queries = request.queries.clone();
+                if name == "ipv4only.arpa" && trunc_mode_udp.load(Ordering::Acquire) == 1 {
+                    response.metadata.truncation = true;
+                } else {
+                    let ip = if name == "ipv4only.arpa" {
+                        embed_ipv4_under_96(prefix_a, Ipv4Addr::new(192, 0, 0, 170))
+                    } else {
+                        embed_ipv4_under_96(prefix_a, Ipv4Addr::new(104, 16, 132, 229))
+                    };
+                    response.add_answer(Record::from_rdata(query.name, 30, RData::AAAA(AAAA(ip))));
+                }
+                let _ = udp_trunc_server
+                    .send_to(&response.to_vec().unwrap(), peer)
+                    .await;
+            }
+        });
+        let trunc_tcp_task = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = tcp_listener.accept().await {
+                tokio::spawn(async move {
+                    let Ok(len) = stream.read_u16().await else {
+                        return;
+                    };
+                    let mut req = vec![0_u8; usize::from(len)];
+                    if stream.read_exact(&mut req).await.is_err() {
+                        return;
+                    }
+                    let Ok(request) = Message::from_vec(&req) else {
+                        return;
+                    };
+                    // Healthy TCP fallback (150ms < 200ms exchange_timeout),
+                    // clipped by the caller's 220ms deadline (110ms per attempt).
+                    tokio::time::sleep(Duration::from_millis(150)).await;
+                    let query = request.queries[0].clone();
+                    let mut response = Message::response(request.metadata.id, OpCode::Query);
+                    response.queries = request.queries.clone();
+                    let ip = embed_ipv4_under_96(prefix_a, Ipv4Addr::new(192, 0, 0, 170));
+                    response.add_answer(Record::from_rdata(query.name, 30, RData::AAAA(AAAA(ip))));
+                    let wire = response.to_vec().unwrap();
+                    let _ = stream.write_u16(u16::try_from(wire.len()).unwrap()).await;
+                    let _ = stream.write_all(&wire).await;
+                });
+            }
+        });
+
+        let trunc_registry = Arc::new(nat64::Nat64Registry::new());
+        let trunc_resolver = SocketTrustedResolver::with_servers_and_timeouts(
+            vec![tcp_addr],
+            Duration::from_millis(200),
+            Duration::from_millis(800),
+        )
+        .with_local_nat64_registry(Arc::clone(&trunc_registry));
+        let _ = trunc_resolver
+            .active_nat64_context_with_token()
+            .await
+            .unwrap();
+        assert_eq!(
+            trunc_registry.discovery_state(),
+            nat64::DiscoveryState::Verified(vec![prefix_a])
+        );
+
+        trunc_mode.store(1, Ordering::Release);
+        let trunc_target = NormalizedName::parse("tcp-cutoff.wild.example").unwrap();
+        let trunc_deadline = tokio::time::Instant::now() + Duration::from_millis(220);
+        let trunc_err = trunc_resolver
+            .resolve_with_context(&trunc_target, AddressFamily::Ipv6, Some(trunc_deadline))
+            .await
+            .expect_err(
+                "truncated UDP -> TCP fallback clipped by caller deadline must fail closed",
+            );
+        assert!(matches!(trunc_err, ResolveError::Timeout));
+        assert_eq!(
+            trunc_registry.discovery_state(),
+            nat64::DiscoveryState::Verified(vec![prefix_a]),
+            "caller cutoff during TCP fallback must not clear verified NAT64 state"
+        );
+        trunc_udp_task.abort();
+        trunc_tcp_task.abort();
+
+        // 4. Follow-up CNAME hop in probe_active_nat64 running out of probe time
+        // after a slow hop-0 retry must not clear verified NAT64 state.
+        let active_mode = Arc::new(AtomicU8::new(0));
+        let active_mode_server = Arc::clone(&active_mode);
+        let active_hop0_attempts = Arc::new(AtomicUsize::new(0));
+        let active_hop0_server = Arc::clone(&active_hop0_attempts);
+        let udp_active = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let active_addr = udp_active.local_addr().unwrap();
+        let udp_active_server = Arc::clone(&udp_active);
+        let active_task = tokio::spawn(async move {
+            let mut wire = [0_u8; MAX_DNS_MESSAGE_BYTES];
+            while let Ok((length, peer)) = udp_active_server.recv_from(&mut wire).await {
+                let Ok(request) = Message::from_vec(&wire[..length]) else {
+                    continue;
+                };
+                let query = request.queries[0].clone();
+                let name = canonical_name(&query.name);
+                let mode = active_mode_server.load(Ordering::Acquire);
+                let hop0_attempts = Arc::clone(&active_hop0_server);
+                let udp_reply = Arc::clone(&udp_active_server);
+                tokio::spawn(async move {
+                    let mut response = Message::response(request.metadata.id, OpCode::Query);
+                    response.queries = request.queries.clone();
+                    match (mode, name.as_str()) {
+                        (0, "ipv4only.arpa") => {
+                            let ip = embed_ipv4_under_96(prefix_a, Ipv4Addr::new(192, 0, 0, 170));
+                            response.add_answer(Record::from_rdata(
+                                query.name,
+                                30,
+                                RData::AAAA(AAAA(ip)),
+                            ));
+                        }
+                        (1, "ipv4only.arpa") => {
+                            if hop0_attempts.fetch_add(1, Ordering::AcqRel) == 0 {
+                                // Drop attempt 0 so hop 0 consumes 200ms.
+                                return;
+                            }
+                            // Reply CNAME after 120ms on attempt 1 (~320ms elapsed,
+                            // leaving ~160ms < 2 * 200ms for hop 1).
+                            tokio::time::sleep(Duration::from_millis(120)).await;
+                            response.add_answer(Record::from_rdata(
+                                query.name,
+                                30,
+                                RData::CNAME(CNAME(
+                                    Name::from_ascii("active-hop1.ipv4only.arpa.").unwrap(),
+                                )),
+                            ));
+                        }
+                        (1, "active-hop1.ipv4only.arpa") => {
+                            // Slow healthy hop 1 (120ms < 200ms exchange_timeout)
+                            // cut off by remaining ~160ms probe deadline (~80ms/attempt).
+                            tokio::time::sleep(Duration::from_millis(120)).await;
+                            let ip = embed_ipv4_under_96(prefix_a, Ipv4Addr::new(192, 0, 0, 170));
+                            response.add_answer(Record::from_rdata(
+                                query.name,
+                                30,
+                                RData::AAAA(AAAA(ip)),
+                            ));
+                        }
+                        _ => return,
+                    }
+                    let _ = udp_reply.send_to(&response.to_vec().unwrap(), peer).await;
+                });
+            }
+        });
+
+        let active_registry = Arc::new(nat64::Nat64Registry::new());
+        let active_resolver = SocketTrustedResolver::with_servers_and_timeouts(
+            vec![active_addr],
+            Duration::from_millis(200),
+            Duration::from_millis(480),
+        )
+        .with_local_nat64_registry(Arc::clone(&active_registry));
+        let _ = active_resolver
+            .active_nat64_context_with_token()
+            .await
+            .unwrap();
+        assert_eq!(
+            active_registry.discovery_state(),
+            nat64::DiscoveryState::Verified(vec![prefix_a])
+        );
+
+        active_mode.store(1, Ordering::Release);
+        let active_err = active_resolver
+            .active_nat64_context_with_token()
+            .await
+            .expect_err(
+                "follow-up CNAME exchange clipped by remaining probe budget must fail closed",
+            );
+        assert!(matches!(active_err, ResolveError::Timeout));
+        assert_eq!(
+            active_registry.discovery_state(),
+            nat64::DiscoveryState::Verified(vec![prefix_a]),
+            "timeout from exhausted probe budget on follow-up CNAME hop must not clear verified NAT64 state"
+        );
+        active_task.abort();
     }
 }
