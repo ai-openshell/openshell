@@ -139,10 +139,10 @@ dependencies = [
 name = "app-listener-disabled"
 version = "0.0.0"
 dependencies = [
+ "app-listener",
  "kube-support",
  "openshell-testkit",
  "serde_json",
- "tokio",
 ]
 
 [[package]]

@@ -9,6 +9,11 @@
 //! test controls every header, including a Host that differs from the SNI.
 //! WebSocket support covers only what the test's echo application speaks:
 //! short masked text frames.
+//!
+//! [`fixture`] holds what the installers publish and the cluster state both
+//! app-listener suites check.
+
+pub mod fixture;
 
 use std::net::IpAddr;
 use std::sync::Arc;
@@ -86,6 +91,12 @@ impl Listener {
 
     pub fn ip(&self) -> IpAddr {
         self.ip
+    }
+
+    /// The same client for the listener of another Pod.
+    #[must_use]
+    pub fn with_ip(&self, ip: IpAddr) -> Self {
+        Self { ip, ..self.clone() }
     }
 
     async fn connect(&self, sni: &str) -> Result<TlsStream<TcpStream>> {
@@ -171,7 +182,7 @@ impl Listener {
 }
 
 /// Dial `ip:port` with Nagle disabled.
-async fn dial(ip: IpAddr, port: u16) -> std::io::Result<TcpStream> {
+pub async fn dial(ip: IpAddr, port: u16) -> std::io::Result<TcpStream> {
     #[allow(
         clippy::disallowed_methods,
         reason = "standalone test support has no openshell-core dependency and enables TCP_NODELAY below"
@@ -179,6 +190,20 @@ async fn dial(ip: IpAddr, port: u16) -> std::io::Result<TcpStream> {
     let stream = TcpStream::connect((ip, port)).await?;
     stream.set_nodelay(true)?;
     Ok(stream)
+}
+
+/// Fail unless `ip:port` refuses a connection within [`REQUEST_TIMEOUT`].
+pub async fn expect_refused(ip: IpAddr, port: u16) -> Result {
+    match tokio::time::timeout(REQUEST_TIMEOUT, dial(ip, port)).await {
+        Ok(Err(error)) if error.kind() == std::io::ErrorKind::ConnectionRefused => Ok(()),
+        Ok(Ok(_)) => Err(Error::msg(format!("{ip}:{port} accepted a connection"))),
+        Ok(Err(error)) => Err(Error::msg(format!(
+            "connecting to {ip}:{port} should be refused, got {error}"
+        ))),
+        Err(_) => Err(Error::msg(format!(
+            "connecting to {ip}:{port} should be refused at once, but timed out"
+        ))),
+    }
 }
 
 fn parse_response(raw: &[u8]) -> Result<Response> {

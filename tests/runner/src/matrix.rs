@@ -96,6 +96,16 @@ pub struct Job<'a> {
     bundle: String,
 }
 
+impl Select<'_> {
+    /// Whether to run a row of `suite` installed by `installer`.
+    fn admits(&self, suite: &Suite, installer: &Installer) -> bool {
+        let in_family = self.family.is_none_or(|family| {
+            suite.family == family || suite.family.starts_with(&format!("{family}/"))
+        });
+        in_family && (!installer.kubernetes_driver || self.kubernetes_driver)
+    }
+}
+
 impl Matrix {
     pub fn load(path: &Path) -> Result<Self> {
         let yaml =
@@ -144,14 +154,10 @@ impl Matrix {
             .rows
             .iter()
             .filter_map(|row| {
+                // `load` checked that every row's suite and installer exist.
                 let suite = &self.suites[&row.suite];
-                let in_family = select.family.is_none_or(|family| {
-                    suite.family == family || suite.family.starts_with(&format!("{family}/"))
-                });
-                let wanted = in_family
-                    && (!self.installers[&row.installer].kubernetes_driver
-                        || select.kubernetes_driver);
-                wanted.then(|| Job {
+                let installer = &self.installers[&row.installer];
+                select.admits(suite, installer).then(|| Job {
                     suite: &row.suite,
                     family: &suite.family,
                     environment: &row.environment,

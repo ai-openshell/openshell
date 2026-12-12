@@ -11,34 +11,29 @@
 //! check needs clients inside the cluster, since k3s admits traffic from a
 //! Pod's own node whatever the policies say, so it runs them as Pods.
 //!
-//! The installer enables the listener on port [`APP_PORT`] with base URL
-//! `https://`[`DOMAIN`], serving a wildcard certificate for that domain, and
-//! publishes the certificate:
-//!
-//! | Variable | Meaning |
-//! |---|---|
-//! | `OPENSHELL_TEST_APP_LISTENER_CA` | A PEM file with the CA that signed the listener's certificate |
-//! | `OPENSHELL_TEST_APP_LISTENER_TOPOLOGY` | `dedicated`, or `shared` for a shared supervisor pool with metrics on port [`METRICS_PORT`] |
-//!
 //! The tmachine `k3s-app-listener` and `k3s-app-listener-push` installers
 //! run dedicated supervisors with poll and push configuration delivery, and
-//! `k3s-app-listener-shared` a shared supervisor pool with push delivery.
-//! The shared supervisor's metrics count every sandbox's services, so the
-//! suite runs one test at a time.
+//! `k3s-app-listener-shared` a shared supervisor pool with push delivery and
+//! metrics on port [`METRICS_PORT`]. [`app_listener::fixture`] lists what they
+//! publish. The shared supervisor's metrics count every sandbox's services,
+//! so the suite runs one test at a time.
 //!
-//! Ported from `e2e/kubernetes/app-listener`. Its supervisor takeover and
-//! gateway outage checks restart the release's Pods, so they belong to the
-//! destructive suite.
+//! Supervisor takeover and gateway outage restart the release's Pods, so
+//! their checks belong to the destructive suite, not here.
 
 use std::collections::BTreeMap;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr};
 use std::time::Duration;
 
+use app_listener::fixture::{
+    self, APP_TARGET, ExposedApp, POLL_INTERVAL, SUPERVISOR_CONTAINER, Topology, delete_on_cleanup,
+    pod_ip, pod_name,
+};
 use app_listener::{APPLICATION_TOKEN, Listener, PRINCIPAL_HEADER, Response, WebSocket};
-use k8s_openapi::api::core::v1::{Pod, Service};
+use k8s_openapi::api::core::v1::Pod;
 use k8s_openapi::api::networking::v1::NetworkPolicy;
-use kube_support::kube::api::{DeleteParams, ListParams, LogParams, PostParams};
-use kube_support::{Cluster, KubeResultExt as _, k8s_openapi, kube};
+use kube_support::kube::api::{ListParams, LogParams, PostParams};
+use kube_support::{Cluster, KubeResultExt as _, k8s_openapi};
 use serde_json::{Value, json};
 use testkit::{Context, Error, Poll, Result, ResultExt as _, poll_until};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -47,25 +42,13 @@ fn main() -> std::process::ExitCode {
     testkit::main()
 }
 
-/// The sandbox's application, which listens on loopback port [`APP_TARGET`].
-const APP: &str = include_str!("../fixtures/app.py");
-const APP_TARGET: &str = "8080";
-/// The listener's port, which the installer configures.
-const APP_PORT: u16 = 9443;
-/// The listener's base domain, which the installer configures.
-const DOMAIN: &str = "services.example.com";
-const CA_ENV: &str = "OPENSHELL_TEST_APP_LISTENER_CA";
-const TOPOLOGY_ENV: &str = "OPENSHELL_TEST_APP_LISTENER_TOPOLOGY";
 /// The shared supervisor's metrics port, which the installer configures.
 const METRICS_PORT: u16 = 9090;
-/// The container that runs the supervisor, in dedicated and shared Pods.
-const SUPERVISOR_CONTAINER: &str = "supervisor";
 /// How long a new or changed route may take to be served. The withdrawal
 /// test waits for routes up to four times besides its quiet and close
 /// periods, which together fit the suite's 420-second `test_timeout` in
 /// tests/suites/ci-matrix.yaml.
 const ROUTE_TIMEOUT: Duration = Duration::from_secs(60);
-const POLL_INTERVAL: Duration = Duration::from_secs(1);
 /// Longer than the 30 seconds a quiet stream could be mistaken for idle.
 const QUIET: Duration = Duration::from_secs(35);
 /// How long a withdrawn route's stream may stay open.
@@ -74,15 +57,20 @@ const CLOSE_TIMEOUT: Duration = Duration::from_secs(40);
 const CLIENT_POD_TIMEOUT: Duration = Duration::from_mins(2);
 /// The label that tells the NetworkPolicy check's client Pods apart.
 const CLIENT_LABEL: &str = "openshell-test/app-listener-client";
+/// Client scripts for the NetworkPolicy check, which read `TARGET_IP` and
+/// `TARGET_PORT`.
+const REACH: &str = include_str!("../fixtures/reach.py");
+const REFUSE: &str = include_str!("../fixtures/refuse.py");
 /// Metric names the shared supervisor reports its services under.
 const REGISTERED_METRIC: &str = "openshell_supervisor_app_listener_services_registered";
 const ADVERTISED_METRIC: &str = "openshell_supervisor_app_listener_services_advertised";
 
 /// An exposed application, served by one supervisor Pod.
 struct App {
-    name: String,
+    exposed: ExposedApp,
     /// The host label of the unnamed service, such as `default--<sandbox>`.
     label: String,
+    domain: String,
     owner: Pod,
     listener: Listener,
     /// The application's first answer through the listener.
@@ -93,43 +81,40 @@ impl App {
     /// Start the application in sandbox `suffix`, expose it unnamed and as
     /// `web`, and find the supervisor Pod that serves it.
     async fn start(cx: &Context, cluster: &Cluster, suffix: &str) -> Result<Self> {
-        let ca = ca()?;
-        let builder = cx
-            .cli_sandbox(suffix)
-            .image(testkit::python_image())
-            .args(["--expose", APP_TARGET, "--output", "json", "--detach"])
-            .command(["python3", "-c", APP]);
-        let name = builder.name().to_string();
-        let created: Value = builder
-            .run()
-            .await?
-            .success()
-            .context(format!("create sandbox {name}"))?
-            .json()?;
-        let sandbox = cx.adopt(&name).await?;
-        let label = service_label(&created)?;
-        sandbox.wait_ready().await?;
-        cx.cli(["service", "expose", &name, APP_TARGET, "web"])
+        let exposed = ExposedApp::start(cx, suffix).await?;
+        let label = exposed.label()?;
+        let domain = fixture::domain()?;
+        cx.cli(["service", "expose", exposed.name(), APP_TARGET, "web"])
             .await?
             .success()?;
-        let host = named(&label, "web");
-        let (owner, first) = owner(cluster, &ca, &host).await?;
-        let listener = Listener::new(pod_ip(&owner)?, APP_PORT, &ca)?;
+        // A client without a Pod yet; `owner` points it at each supervisor.
+        let client = Listener::new(
+            Ipv4Addr::UNSPECIFIED.into(),
+            fixture::port()?,
+            &fixture::ca()?,
+        )?;
+        let (owner, first) = owner(cluster, &client, &format!("{label}--web.{domain}")).await?;
+        let listener = client.with_ip(pod_ip(&owner)?);
         Ok(Self {
-            name,
+            exposed,
             label,
+            domain,
             owner,
             listener,
             first,
         })
     }
 
+    fn name(&self) -> &str {
+        self.exposed.name()
+    }
+
     fn host(&self, service: &str) -> String {
-        named(&self.label, service)
+        format!("{}--{service}.{}", self.label, self.domain)
     }
 
     fn unnamed_host(&self) -> String {
-        format!("{}.{DOMAIN}", self.label)
+        format!("{}.{}", self.label, self.domain)
     }
 
     /// Wait until the service at `host` answers 200, and return the answer.
@@ -174,57 +159,6 @@ impl App {
     }
 }
 
-/// Whether the installer runs a shared supervisor pool rather than dedicated
-/// supervisors.
-fn shared_topology() -> Result<bool> {
-    let topology = testkit::required_env(TOPOLOGY_ENV, "the supervisor topology")?;
-    match topology.as_str() {
-        "shared" => Ok(true),
-        "dedicated" => Ok(false),
-        other => Err(Error::msg(format!(
-            "{TOPOLOGY_ENV} must be shared or dedicated, got {other:?}"
-        ))),
-    }
-}
-
-/// The application CA the installer published.
-fn ca() -> Result<Vec<u8>> {
-    let path = testkit::required_env(CA_ENV, "the application listener's CA certificate")?;
-    std::fs::read(&path).context(format!("read {CA_ENV} {path}"))
-}
-
-/// The host label of the sandbox's unnamed service, the first label of the
-/// gateway service URL the CLI printed, such as `default--<sandbox>` in
-/// `http://default--<sandbox>.openshell.localhost:8080/`.
-fn service_label(created: &Value) -> Result<String> {
-    let url = created["service_urls"][""]
-        .as_str()
-        .ok_or_else(|| Error::msg(format!("no unnamed service URL in {created}")))?;
-    url.split_once("://")
-        .and_then(|(_, rest)| rest.split('.').next())
-        .filter(|label| !label.is_empty())
-        .map(str::to_string)
-        .ok_or_else(|| Error::msg(format!("no host label in service URL {url}")))
-}
-
-fn named(label: &str, service: &str) -> String {
-    format!("{label}--{service}.{DOMAIN}")
-}
-
-fn pod_name(pod: &Pod) -> &str {
-    pod.metadata.name.as_deref().unwrap_or_default()
-}
-
-fn pod_ip(pod: &Pod) -> Result<IpAddr> {
-    let ip = pod
-        .status
-        .as_ref()
-        .and_then(|status| status.pod_ip.as_deref())
-        .ok_or_else(|| Error::msg(format!("Pod {} has no IP", pod_name(pod))))?;
-    ip.parse()
-        .map_err(|_| Error::msg(format!("Pod {} has IP {ip:?}", pod_name(pod))))
-}
-
 /// The running Pods with a supervisor container, dedicated or shared.
 async fn supervisor_pods(cluster: &Cluster) -> Result<Vec<Pod>> {
     Ok(cluster
@@ -248,7 +182,7 @@ async fn supervisor_pods(cluster: &Cluster) -> Result<Vec<Pod>> {
 
 /// The one supervisor Pod whose listener serves `host`, and its answer. Two
 /// serving Pods fail at once: only the owner may serve a sandbox.
-async fn owner(cluster: &Cluster, ca: &[u8], host: &str) -> Result<(Pod, Value)> {
+async fn owner(cluster: &Cluster, client: &Listener, host: &str) -> Result<(Pod, Value)> {
     poll_until(
         &format!("one supervisor to serve {host}"),
         ROUTE_TIMEOUT,
@@ -257,8 +191,7 @@ async fn owner(cluster: &Cluster, ca: &[u8], host: &str) -> Result<(Pod, Value)>
             let mut serving = Vec::new();
             let mut seen = Vec::new();
             for pod in supervisor_pods(cluster).await? {
-                let listener = Listener::new(pod_ip(&pod)?, APP_PORT, ca)?;
-                match listener.get(host).await {
+                match client.with_ip(pod_ip(&pod)?).get(host).await {
                     Ok(response) if response.status == 200 => {
                         let answer = response.json()?;
                         serving.push((pod, answer));
@@ -307,42 +240,18 @@ async fn exposed_services_are_served_from_the_owning_supervisor(
     cx: &mut Context,
 ) -> testkit::Result {
     cx.expect_compute_driver("kubernetes").await?;
-    let shared = shared_topology()?;
+    let topology = Topology::from_env()?;
     let cluster = Cluster::from_env().await?;
     let app = App::start(cx, &cluster, "own").await?;
 
     let unnamed = app.wait_served(&app.unnamed_host()).await?;
     app.expect_same_process(&unnamed)?;
 
-    let services = cluster
-        .api::<Service>()
-        .list(&ListParams::default())
+    fixture::expect_no_app_services(&cluster)
         .await
-        .kube_context("list Services")?;
-    let app_services: Vec<_> = services
-        .items
-        .iter()
-        .filter(|service| {
-            service
-                .metadata
-                .name
-                .as_deref()
-                .is_some_and(|name| name.starts_with("os-app-"))
-                || service
-                    .metadata
-                    .labels
-                    .as_ref()
-                    .and_then(|labels| labels.get("openshell.ai/component"))
-                    .is_some_and(|component| component == "app-service")
-        })
-        .filter_map(|service| service.metadata.name.clone())
-        .collect();
-    testkit::ensure!(
-        app_services.is_empty(),
-        "the listener is reached by Pod IP, but the driver created app Services {app_services:?}"
-    );
+        .context("the listener is reached by Pod IP, so the driver must create no app Service")?;
 
-    if shared {
+    if topology == Topology::Shared {
         let port = metrics_port(&app.owner);
         testkit::ensure!(
             port == Some(METRICS_PORT),
@@ -403,12 +312,7 @@ async fn expect_metrics(ip: IpAddr, port: u16, services: u32) -> Result {
 /// `GET /metrics` over plain HTTP.
 async fn scrape(ip: IpAddr, port: u16) -> Result<String> {
     testkit::with_deadline("scrape metrics", app_listener::REQUEST_TIMEOUT, async {
-        #[allow(
-            clippy::disallowed_methods,
-            reason = "standalone test support has no openshell-core dependency and enables TCP_NODELAY below"
-        )]
-        let mut stream = tokio::net::TcpStream::connect((ip, port)).await?;
-        stream.set_nodelay(true)?;
+        let mut stream = app_listener::dial(ip, port).await?;
         stream
             .write_all(b"GET /metrics HTTP/1.1\r\nHost: metrics\r\nConnection: close\r\n\r\n")
             .await?;
@@ -456,7 +360,7 @@ async fn listener_keeps_public_authority_and_strips_credentials(
 
     let mismatched = app
         .listener
-        .get_as(&host, &format!("different.{DOMAIN}"))
+        .get_as(&host, &format!("different.{}", app.domain))
         .await?;
     testkit::ensure!(
         matches!(mismatched.status, 400 | 421),
@@ -473,7 +377,7 @@ async fn listener_keeps_public_authority_and_strips_credentials(
     cx.cli([
         "service",
         "expose",
-        &app.name,
+        app.name(),
         APP_TARGET,
         "token",
         "--authorization-mode",
@@ -500,6 +404,12 @@ async fn network_policy_admits_only_permitted_clients(cx: &mut Context) -> testk
     let cluster = Cluster::from_env().await?;
     let app = App::start(cx, &cluster, "np").await?;
     let ip = app.listener.ip();
+    let port = fixture::port()?;
+    let owner: BTreeMap<_, _> = Topology::from_env()?
+        .supervisor_labels(&cluster, app.name())
+        .await?
+        .into_iter()
+        .collect();
     let run = cx.name("np");
 
     let policy: NetworkPolicy = serde_json::from_value(json!({
@@ -507,11 +417,11 @@ async fn network_policy_admits_only_permitted_clients(cx: &mut Context) -> testk
         "kind": "NetworkPolicy",
         "metadata": { "name": run },
         "spec": {
-            "podSelector": { "matchLabels": owner_selector(&app.owner)? },
+            "podSelector": { "matchLabels": owner },
             "policyTypes": ["Ingress"],
             "ingress": [{
                 "from": [{ "podSelector": { "matchLabels": { CLIENT_LABEL: format!("{run}-allowed") } } }],
-                "ports": [{ "protocol": "TCP", "port": APP_PORT }],
+                "ports": [{ "protocol": "TCP", "port": port }],
             }],
         },
     }))?;
@@ -524,68 +434,25 @@ async fn network_policy_admits_only_permitted_clients(cx: &mut Context) -> testk
 
     // The admitted client retries until the policy takes effect, so the
     // refused client runs against an enforced policy.
-    let reach = format!(
-        "import socket, sys, time\n\
-         deadline = time.monotonic() + 60\n\
-         while True:\n\
-         \ttry:\n\
-         \t\tsocket.create_connection(('{ip}', {APP_PORT}), timeout=4).close()\n\
-         \t\tprint('reached')\n\
-         \t\tsys.exit(0)\n\
-         \texcept OSError as error:\n\
-         \t\tif time.monotonic() > deadline:\n\
-         \t\t\tprint(f'not reached: {{error}}')\n\
-         \t\t\tsys.exit(1)\n\
-         \t\ttime.sleep(1)\n"
-    );
-    run_client(cx, &cluster, &format!("{run}-allowed"), &reach)
+    run_client(cx, &cluster, &format!("{run}-allowed"), REACH, ip, port)
         .await
         .context("an admitted client Pod should reach the listener")?;
-
-    let refused = format!(
-        "import socket, sys\n\
-         for _ in range(3):\n\
-         \ttry:\n\
-         \t\tsocket.create_connection(('{ip}', {APP_PORT}), timeout=4).close()\n\
-         \texcept OSError as error:\n\
-         \t\tprint(f'refused: {{error}}')\n\
-         \t\tcontinue\n\
-         \tprint('reached the listener')\n\
-         \tsys.exit(1)\n"
-    );
-    run_client(cx, &cluster, &format!("{run}-denied"), &refused)
+    run_client(cx, &cluster, &format!("{run}-denied"), REFUSE, ip, port)
         .await
         .context("a client Pod the policy doesn't admit should not reach the listener")
 }
 
-/// Labels that select the supervisor Pod that owns the test's sandbox and no
-/// other: a dedicated supervisor's sandbox ID, or the shared supervisor's
-/// component and release.
-fn owner_selector(pod: &Pod) -> Result<BTreeMap<String, String>> {
-    let labels = pod.metadata.labels.clone().unwrap_or_default();
-    let keys: &[&str] = if labels.contains_key(kube_support::SANDBOX_ID_LABEL) {
-        &[kube_support::SANDBOX_ID_LABEL, "openshell.ai/component"]
-    } else {
-        &["app.kubernetes.io/component", "app.kubernetes.io/instance"]
-    };
-    keys.iter()
-        .map(|key| {
-            labels
-                .get(*key)
-                .map(|value| ((*key).to_string(), value.clone()))
-                .ok_or_else(|| {
-                    Error::msg(format!(
-                        "supervisor Pod {} has no {key} label: {labels:?}",
-                        pod_name(pod)
-                    ))
-                })
-        })
-        .collect()
-}
-
-/// Run `script` with Python in a Pod labelled [`CLIENT_LABEL`]`=name`, and
-/// fail unless it exits 0. The Pod is deleted when the test ends.
-async fn run_client(cx: &Context, cluster: &Cluster, name: &str, script: &str) -> Result {
+/// Run `script` with Python, targeting `ip:port`, in a Pod labelled
+/// [`CLIENT_LABEL`]`=name`, and fail unless it exits 0. The Pod is deleted
+/// when the test ends.
+async fn run_client(
+    cx: &Context,
+    cluster: &Cluster,
+    name: &str,
+    script: &str,
+    ip: IpAddr,
+    port: u16,
+) -> Result {
     let pod: Pod = serde_json::from_value(json!({
         "apiVersion": "v1",
         "kind": "Pod",
@@ -597,6 +464,10 @@ async fn run_client(cx: &Context, cluster: &Cluster, name: &str, script: &str) -
                 "image": testkit::python_image(),
                 "imagePullPolicy": "Never",
                 "command": ["python3", "-c", script],
+                "env": [
+                    { "name": "TARGET_IP", "value": ip.to_string() },
+                    { "name": "TARGET_PORT", "value": port.to_string() },
+                ],
             }],
         },
     }))?;
@@ -633,21 +504,6 @@ async fn run_client(cx: &Context, cluster: &Cluster, name: &str, script: &str) -
     Ok(())
 }
 
-/// Delete `name` through `api` when the test ends, if it exists.
-fn delete_on_cleanup<K>(cx: &Context, api: kube::Api<K>, name: &str)
-where
-    K: Clone + serde::de::DeserializeOwned + std::fmt::Debug + Send + Sync + 'static,
-{
-    let owned = name.to_string();
-    cx.on_cleanup(format!("delete {name}"), async move || {
-        match api.delete(&owned, &DeleteParams::default()).await {
-            Ok(_) => Ok(()),
-            Err(kube::Error::Api(status)) if status.code == 404 => Ok(()),
-            Err(error) => Err(error).kube_context(format!("delete {owned}")),
-        }
-    });
-}
-
 /// Withdrawing a service closes its open streams, even quiet ones, while a
 /// stream to the sandbox's other service carries on. Exposing the service
 /// again serves it from the same application process.
@@ -667,7 +523,7 @@ async fn withdrawing_a_service_closes_only_its_streams(cx: &mut Context) -> test
         .await
         .context(format!("quiet streams should stay open for {QUIET:?}"))?;
 
-    cx.cli(["service", "delete", &app.name, "web"])
+    cx.cli(["service", "delete", app.name(), "web"])
         .await?
         .success()?;
     affected
@@ -680,7 +536,7 @@ async fn withdrawing_a_service_closes_only_its_streams(cx: &mut Context) -> test
         .context("the unnamed service's stream should survive withdrawing web")?;
     app.wait_refused(&host).await?;
 
-    cx.cli(["service", "expose", &app.name, APP_TARGET, "web"])
+    cx.cli(["service", "expose", app.name(), APP_TARGET, "web"])
         .await?
         .success()?;
     let again = app.wait_served(&host).await?;

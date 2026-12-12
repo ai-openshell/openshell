@@ -156,8 +156,11 @@ let
   chartValues = file: "../../deploy/helm/openshell/ci/${file}";
   # A k3s installer for the app-listener suites
   # (tests/suites/drivers/kubernetes/app-listener*): the listener's TLS
-  # Secret, its settings, and `topology`'s supervisors, then `values`.
-  # Shared supervisors receive their token only over TLS.
+  # Secret, its settings, and `topology`'s supervisors, then `values`, which
+  # come last so they can override the listener settings. The domain and port
+  # published to tests must match k3s-values-app-listener.yaml and the
+  # certificate k3s-app-listener-tls.yaml issues. Shared supervisors receive
+  # their token only over TLS.
   appListenerInstaller =
     {
       name,
@@ -177,6 +180,8 @@ let
       tls = topology == "shared";
       testEnv = {
         OPENSHELL_TEST_APP_LISTENER_CA = "/etc/openshell-test/app-listener-ca.crt";
+        OPENSHELL_TEST_APP_LISTENER_DOMAIN = "services.example.com";
+        OPENSHELL_TEST_APP_LISTENER_PORT = "9443";
         OPENSHELL_TEST_APP_LISTENER_TOPOLOGY = topology;
       };
     };
