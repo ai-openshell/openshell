@@ -203,6 +203,10 @@ run = [
   "uv run --no-project python e2e/kubernetes/app-listener/run.py",
 ]
 
+["e2e:kubernetes:naming-upgrade"]
+description = "Verify legacy and hashed resource names across a Kubernetes gateway upgrade"
+run = "bash e2e/kubernetes/naming-upgrade/run.sh"
+
 ["e2e:kubernetes:shared-supervisor"]
 description = "Run Kubernetes e2e with a one-member shared supervisor pool for the gateway's sandboxes (gateway supervisor topology)"
 env = { OPENSHELL_E2E_KUBE_TEST = "kubernetes_shared_supervisor", OPENSHELL_E2E_KUBE_TLS = "1", OPENSHELL_E2E_KUBERNETES_FEATURES = "e2e,e2e-host-gateway,e2e-kubernetes,e2e-kubernetes-shared-supervisor" }

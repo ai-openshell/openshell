@@ -666,7 +666,7 @@ fn materialize_routes(
                     workspace,
                     sandbox.object_name(),
                     &route.name,
-                    state.config.service_routing_discriminator(),
+                    state.config.service_hostname(),
                 )
                 .ok_or_else(|| {
                     Status::failed_precondition("application listener hostname unavailable")

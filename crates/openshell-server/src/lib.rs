@@ -685,7 +685,8 @@ impl ServerState {
         let replica_id = compute::lease::replica_id();
         compute.configure_ssh_identities(credentials.clone());
         let service_route_index = Arc::new(service_routing::ServiceRouteIndex::new(
-            config.service_routing_discriminator().map(str::to_string),
+            config.name.clone(),
+            config.service_routing.service_hostname_format,
         ));
         compute.configure_service_route_index(Arc::clone(&service_route_index));
         let peer_endpoint = derive_peer_endpoint(&config);
@@ -1421,6 +1422,16 @@ pub(crate) async fn run_server(
     // The poller and sweeper exist to observe writes made by other replicas.
     // Single-replica backends have none, so they would only add load.
     if !store.is_single_replica() {
+        if config.service_routing.enabled
+            && config.service_routing.service_hostname_format
+                == openshell_core::config::ServiceHostnameFormat::Readable
+        {
+            state.service_route_index.spawn_replica_refresh(
+                store.clone(),
+                service_routing::SERVICE_ROUTE_REBUILD_DEBOUNCE,
+                shutdown_rx.clone(),
+            );
+        }
         sandbox_watch::spawn_store_poller(
             store.clone(),
             state.sandbox_watch_bus.clone(),

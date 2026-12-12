@@ -1281,11 +1281,16 @@ next reconciliation pass. If restart still loses its supervisor, compare the
 Sandbox and Pod UIDs and identify which gateway or external driver process
 performed cleanup; the local mutation gate does not coordinate separate processes.
 
+Find the Sandbox resource by its workspace and sandbox labels. New shared-mode
+Sandbox resources and managed namespaces use hashed names. Managed namespaces
+also carry the workspace label.
+
 ```bash
+kubectl get sandbox -A -l 'openshell.ai/sandbox-workspace=<workspace>,openshell.ai/sandbox-name=<sandbox-name>'
 helm -n openshell get values openshell | grep -A3 sandboxServiceAccount
 kubectl -n <sandbox-namespace> get serviceaccount openshell-sandbox
 kubectl -n openshell get configmap openshell-config -o jsonpath='{.data.gateway\.toml}'
-kubectl -n <sandbox-namespace> get sandbox <sandbox-name> -o jsonpath='{.spec.template.spec.serviceAccountName}{"\n"}'
+kubectl -n <sandbox-namespace> get sandbox <sandbox-resource-name> -o jsonpath='{.spec.template.spec.serviceAccountName}{"\n"}'
 ```
 
 The Kubernetes driver creates a sandbox workload Pod and a separate, directly
@@ -1326,7 +1331,7 @@ their current connection until replaced. Check the mode first when a sandbox
 never becomes ready, especially after changing images:
 
 ```bash
-kubectl -n <sandbox-namespace> get sandbox <sandbox-name> \
+kubectl -n <sandbox-namespace> get sandbox <sandbox-resource-name> \
   -o jsonpath='{.metadata.annotations.openshell\.ai/sandbox-runtime-control-connection}{"\n"}'
 kubectl -n <sandbox-namespace> get service os-boundary-<sandbox-id> -o jsonpath='{.spec.selector}{"\n"}'
 kubectl -n <sandbox-namespace> get service os-supervisor-<sandbox-id> -o jsonpath='{.spec.selector}{"\n"}'
