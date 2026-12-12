@@ -4,7 +4,7 @@
 //! Public Unix-socket transport helpers for out-of-process drivers.
 
 use std::io;
-use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::task::{Context, Poll};
@@ -12,13 +12,35 @@ use std::task::{Context, Poll};
 use tokio::net::{UnixListener, UnixStream};
 use tokio_stream::Stream;
 
-/// Prepare and bind a private Unix socket owned by the current effective UID.
+/// Bind a private Unix socket and set its dedicated parent directory to mode `0700`.
 pub fn bind_private(path: &Path) -> Result<UnixListener, String> {
+    bind(path, ParentPermissions::SetPrivate)
+}
+
+/// Bind a `0600` Unix socket without changing permissions on an existing directory.
+/// The parent must be owned by this user and must not be writable by its group or others.
+pub fn bind_in_owned_directory(path: &Path) -> Result<UnixListener, String> {
+    bind(path, ParentPermissions::Preserve)
+}
+
+#[derive(Clone, Copy)]
+enum ParentPermissions {
+    SetPrivate,
+    Preserve,
+}
+
+fn bind(path: &Path, permissions: ParentPermissions) -> Result<UnixListener, String> {
     let parent = path
         .parent()
         .ok_or_else(|| format!("driver socket path '{}' has no parent", path.display()))?;
     let expected_uid = rustix::process::geteuid().as_raw();
-    std::fs::create_dir_all(parent)
+    let mut builder = std::fs::DirBuilder::new();
+    if matches!(permissions, ParentPermissions::Preserve) {
+        builder.mode(0o700);
+    }
+    builder
+        .recursive(true)
+        .create(parent)
         .map_err(|err| format!("create socket directory {}: {err}", parent.display()))?;
     let parent_metadata = std::fs::symlink_metadata(parent)
         .map_err(|err| format!("stat socket directory {}: {err}", parent.display()))?;
@@ -36,8 +58,19 @@ pub fn bind_private(path: &Path) -> Result<UnixListener, String> {
             expected_uid
         ));
     }
-    std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))
-        .map_err(|err| format!("chmod socket directory {}: {err}", parent.display()))?;
+    match permissions {
+        ParentPermissions::SetPrivate => {
+            std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))
+                .map_err(|err| format!("chmod socket directory {}: {err}", parent.display()))?;
+        }
+        ParentPermissions::Preserve if parent_metadata.mode() & 0o022 != 0 => {
+            return Err(format!(
+                "driver socket parent '{}' is writable by its group or others; choose a dedicated directory",
+                parent.display()
+            ));
+        }
+        ParentPermissions::Preserve => {}
+    }
 
     match std::fs::symlink_metadata(path) {
         Ok(metadata)
@@ -152,36 +185,72 @@ mod tests {
 
     use super::*;
 
+    fn private_tempdir() -> tempfile::TempDir {
+        tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .expect("create private temporary directory")
+    }
+
     #[tokio::test]
-    async fn bind_private_creates_private_socket_and_cleanup_removes_it() {
-        let temp_dir = tempfile::tempdir().expect("create temporary directory");
-        let socket_dir = temp_dir.path().join("driver");
-        let socket_path = socket_dir.join("compute.sock");
+    async fn bind_preserves_existing_directory_permissions() {
+        let dir = private_tempdir();
+        let socket = dir.path().join("driver.sock");
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
 
-        let listener = bind_private(&socket_path).expect("bind private socket");
+        let _listener = bind_in_owned_directory(&socket).unwrap();
 
-        let directory_mode = std::fs::metadata(&socket_dir)
-            .expect("stat socket directory")
-            .permissions()
-            .mode()
-            & 0o777;
-        let socket_mode = std::fs::metadata(&socket_path)
-            .expect("stat socket")
-            .permissions()
-            .mode()
-            & 0o777;
-        assert_eq!(directory_mode, 0o700);
-        assert_eq!(socket_mode, 0o600);
+        assert_eq!(std::fs::metadata(dir.path()).unwrap().mode() & 0o777, 0o755);
+        assert_eq!(std::fs::metadata(socket).unwrap().mode() & 0o777, 0o600);
+    }
 
-        drop(listener);
-        let cleanup = SocketCleanup::new(socket_path.clone());
-        drop(cleanup);
-        assert!(!socket_path.exists());
+    #[tokio::test]
+    async fn bind_refuses_shared_writable_parents_before_replacing_a_socket() {
+        let dir = private_tempdir();
+        let socket = dir.path().join("driver.sock");
+        let _listener = UnixListener::bind(&socket).unwrap();
+        let original_inode = std::fs::metadata(&socket).unwrap().ino();
+        for mode in [0o770, 0o707, 0o1777] {
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(mode)).unwrap();
+            let err = bind_in_owned_directory(&socket).unwrap_err();
+            assert!(err.contains("writable by its group or others"));
+            assert_eq!(std::fs::metadata(dir.path()).unwrap().mode() & 0o7777, mode);
+            assert_eq!(std::fs::metadata(&socket).unwrap().ino(), original_inode);
+        }
+    }
+
+    #[tokio::test]
+    async fn bind_creates_private_socket_and_cleanup_removes_it() {
+        for bind in [bind_private, bind_in_owned_directory] {
+            let temp_dir = private_tempdir();
+            let socket_dir = temp_dir.path().join("driver");
+            let socket_path = socket_dir.join("compute.sock");
+
+            let listener = bind(&socket_path).expect("bind private socket");
+
+            let directory_mode = std::fs::metadata(&socket_dir)
+                .expect("stat socket directory")
+                .permissions()
+                .mode()
+                & 0o777;
+            let socket_mode = std::fs::metadata(&socket_path)
+                .expect("stat socket")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(directory_mode, 0o700);
+            assert_eq!(socket_mode, 0o600);
+
+            drop(listener);
+            let cleanup = SocketCleanup::new(socket_path.clone());
+            drop(cleanup);
+            assert!(!socket_path.exists());
+        }
     }
 
     #[test]
     fn bind_private_rejects_symlinked_parent() {
-        let temp_dir = tempfile::tempdir().expect("create temporary directory");
+        let temp_dir = private_tempdir();
         let actual_dir = temp_dir.path().join("actual");
         let linked_dir = temp_dir.path().join("linked");
         std::fs::create_dir(&actual_dir).expect("create socket directory");
@@ -195,7 +264,7 @@ mod tests {
 
     #[test]
     fn bind_private_rejects_existing_non_socket() {
-        let temp_dir = tempfile::tempdir().expect("create temporary directory");
+        let temp_dir = private_tempdir();
         let socket_path = temp_dir.path().join("compute.sock");
         std::fs::write(&socket_path, b"not a socket").expect("create conflicting file");
 
@@ -210,7 +279,7 @@ mod tests {
 
     #[tokio::test]
     async fn bind_private_replaces_existing_owned_socket() {
-        let temp_dir = tempfile::tempdir().expect("create temporary directory");
+        let temp_dir = private_tempdir();
         let socket_path = temp_dir.path().join("compute.sock");
         let stale_listener =
             std::os::unix::net::UnixListener::bind(&socket_path).expect("bind stale Unix socket");
@@ -229,7 +298,7 @@ mod tests {
 
     #[tokio::test]
     async fn same_uid_incoming_accepts_current_user() {
-        let temp_dir = tempfile::tempdir().expect("create temporary directory");
+        let temp_dir = private_tempdir();
         let socket_path = temp_dir.path().join("compute.sock");
         let listener = bind_private(&socket_path).expect("bind private socket");
         let mut incoming = SameUidUnixIncoming::new(listener);
@@ -252,7 +321,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_expected_peer_pid_is_accepted() {
-        let temp_dir = tempfile::tempdir().expect("create temporary directory");
+        let temp_dir = private_tempdir();
         let socket_path = temp_dir.path().join("compute.sock");
         let listener = bind_private(&socket_path).expect("bind private socket");
         let mut incoming =
@@ -271,7 +340,7 @@ mod tests {
 
     #[tokio::test]
     async fn another_peer_pid_is_rejected() {
-        let temp_dir = tempfile::tempdir().expect("create temporary directory");
+        let temp_dir = private_tempdir();
         let socket_path = temp_dir.path().join("compute.sock");
         let listener = bind_private(&socket_path).expect("bind private socket");
         let mut incoming =

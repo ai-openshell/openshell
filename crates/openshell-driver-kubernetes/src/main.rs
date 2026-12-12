@@ -4,7 +4,6 @@
 use clap::{ArgAction, Parser};
 use miette::{IntoDiagnostic, Result};
 use std::collections::BTreeMap;
-use std::net::SocketAddr;
 use std::path::PathBuf;
 use tracing::info;
 
@@ -39,14 +38,7 @@ struct Args {
     sandbox_attach_request_timeout_seconds: Option<u64>,
     /// Public compute-driver Unix socket used by an external gateway.
     #[arg(long, env = "OPENSHELL_COMPUTE_DRIVER_SOCKET")]
-    bind_socket: Option<PathBuf>,
-
-    #[arg(
-        long,
-        env = "OPENSHELL_COMPUTE_DRIVER_BIND",
-        default_value = "127.0.0.1:50061"
-    )]
-    bind_address: SocketAddr,
+    bind_socket: PathBuf,
 
     #[arg(long, env = "OPENSHELL_LOG_LEVEL", default_value = "info")]
     log_level: String,
@@ -375,41 +367,36 @@ async fn main() -> Result<()> {
         shutdown_signal().await;
         let _ = shutdown_tx.send(true);
     };
-    if let Some(socket_path) = args.bind_socket {
-        let listener = openshell_core::external_driver_socket::bind_private(&socket_path)
+    let listener =
+        openshell_core::external_driver_socket::bind_in_owned_directory(&args.bind_socket)
             .map_err(|err| miette::miette!("{err}"))?;
-        let _cleanup =
-            openshell_core::external_driver_socket::SocketCleanup::new(socket_path.clone());
-        info!(socket = %socket_path.display(), "Starting Kubernetes compute driver");
-        tonic::transport::Server::builder()
-            .layer(openshell_otel::compute_driver_rpc_layer())
-            .add_service(service)
-            .add_service(configuration_updates_service)
-            .add_service(app_endpoints_service)
-            .serve_with_incoming_shutdown(
-                openshell_core::external_driver_socket::SameUidUnixIncoming::new(listener),
-                shutdown,
-            )
-            .await
-            .into_diagnostic()
-    } else {
-        info!(address = %args.bind_address, "Starting Kubernetes compute driver");
-        tonic::transport::Server::builder()
-            .layer(openshell_otel::compute_driver_rpc_layer())
-            .add_service(service)
-            .add_service(configuration_updates_service)
-            .add_service(app_endpoints_service)
-            .serve_with_shutdown(args.bind_address, shutdown)
-            .await
-            .into_diagnostic()
-    }
+    let _cleanup =
+        openshell_core::external_driver_socket::SocketCleanup::new(args.bind_socket.clone());
+    info!(socket = %args.bind_socket.display(), "Starting Kubernetes compute driver");
+    tonic::transport::Server::builder()
+        .layer(openshell_otel::compute_driver_rpc_layer())
+        .add_service(service)
+        .add_service(configuration_updates_service)
+        .add_service(app_endpoints_service)
+        .serve_with_incoming_shutdown(
+            openshell_core::external_driver_socket::SameUidUnixIncoming::new(listener),
+            shutdown,
+        )
+        .await
+        .into_diagnostic()
 }
 
 #[cfg(test)]
 mod tests {
+    const ARGV: [&str; 3] = [
+        "openshell-driver-kubernetes",
+        "--bind-socket",
+        "/run/openshell/driver.sock",
+    ];
+
     #[test]
     fn bootstrap_timeout_arguments_reject_invalid_values() {
-        let defaults = Args::try_parse_from(["openshell-driver-kubernetes"]).unwrap();
+        let defaults = Args::try_parse_from(ARGV).unwrap();
         assert_eq!(defaults.runtime_bootstrap_grace_seconds, 300);
         assert!(defaults.sandbox_attach_request_timeout_seconds.is_none());
         for flag in [
@@ -417,13 +404,10 @@ mod tests {
             "--sandbox-attach-request-timeout-seconds",
         ] {
             for value in ["0", "86401", "invalid"] {
-                assert!(
-                    Args::try_parse_from(["openshell-driver-kubernetes", flag, value]).is_err()
-                );
+                assert!(Args::try_parse_from(ARGV.into_iter().chain([flag, value])).is_err());
             }
             for value in ["1", "900", "86400"] {
-                let args =
-                    Args::try_parse_from(["openshell-driver-kubernetes", flag, value]).unwrap();
+                let args = Args::try_parse_from(ARGV.into_iter().chain([flag, value])).unwrap();
                 let seconds = value.parse::<u64>().unwrap();
                 if flag == "--runtime-bootstrap-grace-seconds" {
                     assert_eq!(args.runtime_bootstrap_grace_seconds, seconds);
@@ -435,16 +419,17 @@ mod tests {
     }
 
     use super::*;
+    use clap::CommandFactory;
+    use clap::error::ErrorKind;
 
     #[test]
     fn accepts_gateway_otlp_configuration() {
-        let args = Args::try_parse_from([
-            "openshell-driver-kubernetes",
+        let args = Args::try_parse_from(ARGV.into_iter().chain([
             "--otlp-endpoint",
             "http://collector.example:4317",
             "--gateway-name",
             "kubernetes-dev",
-        ])
+        ]))
         .expect("OTLP endpoint should parse");
 
         assert_eq!(
@@ -452,5 +437,22 @@ mod tests {
             Some("http://collector.example:4317")
         );
         assert_eq!(args.gateway_name.as_deref(), Some("kubernetes-dev"));
+    }
+
+    #[test]
+    fn the_unix_socket_is_the_only_transport() {
+        let rejection = |args: &[&str]| {
+            Args::command()
+                .mut_args(|arg| arg.env(None::<&str>))
+                .try_get_matches_from(args)
+                .unwrap_err()
+        };
+
+        let no_socket = rejection(&ARGV[..1]);
+        assert_eq!(no_socket.kind(), ErrorKind::MissingRequiredArgument);
+        assert!(no_socket.to_string().contains("--bind-socket"));
+
+        let tcp = rejection(&[ARGV.as_slice(), &["--bind-address", "127.0.0.1:50061"]].concat());
+        assert_eq!(tcp.kind(), ErrorKind::UnknownArgument);
     }
 }
