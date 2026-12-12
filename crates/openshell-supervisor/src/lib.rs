@@ -1597,7 +1597,7 @@ pub async fn run_sandbox_instance(
                             )
                             .await
                             {
-                                warn!(error = %e, "Failed to flush denial summaries to gateway");
+                                warn!(error = %e, "Failed to reach gateway for denial flush");
                             }
                         }
                     },
@@ -2192,17 +2192,35 @@ async fn flush_proposals_to_gateway(
         "Flushed denial analysis to gateway"
     );
 
-    client
-        .submit_policy_analysis(
-            sandbox_name,
-            proto_summaries,
-            proposals,
-            Vec::new(),
-            "mechanistic",
-        )
-        .await?;
+    submit_denial_analysis(proto_summaries, proposals, |summaries, chunks| {
+        client.submit_policy_analysis(sandbox_name, summaries, chunks, Vec::new(), "mechanistic")
+    })
+    .await;
 
     Ok(())
+}
+
+/// Send summaries and proposals as separate requests so a gateway that refuses
+/// proposals still receives the summaries. Each failure is logged on its own.
+async fn submit_denial_analysis<F, Fut, T>(
+    summaries: Vec<openshell_core::proto::DenialSummary>,
+    proposals: Vec<openshell_core::proto::PolicyChunk>,
+    submit: F,
+) where
+    F: Fn(
+        Vec<openshell_core::proto::DenialSummary>,
+        Vec<openshell_core::proto::PolicyChunk>,
+    ) -> Fut,
+    Fut: std::future::Future<Output = Result<T>>,
+{
+    if let Err(e) = submit(summaries, Vec::new()).await {
+        warn!(error = %e, "Failed to flush denial summaries to gateway");
+    }
+    if !proposals.is_empty()
+        && let Err(e) = submit(Vec::new(), proposals).await
+    {
+        warn!(error = %e, "Failed to flush mechanistic proposals to gateway");
+    }
 }
 
 /// Flush an anonymous activity summary to the gateway via `SubmitPolicyAnalysis`.
@@ -4851,6 +4869,32 @@ mod tests {
         )
     }
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[tokio::test]
+    async fn denial_summaries_reach_a_gateway_that_refuses_proposals() {
+        use openshell_core::proto::{DenialSummary, PolicyChunk};
+
+        let delivered = std::sync::Mutex::new(Vec::new());
+        submit_denial_analysis(
+            vec![DenialSummary::default()],
+            vec![PolicyChunk::default()],
+            |summaries, chunks| {
+                let refused = !chunks.is_empty();
+                if !refused {
+                    delivered.lock().unwrap().push(summaries.len());
+                }
+                async move {
+                    if refused {
+                        Err(miette::miette!("proposals blocked"))
+                    } else {
+                        Ok(())
+                    }
+                }
+            },
+        )
+        .await;
+        assert_eq!(*delivered.lock().unwrap(), vec![1]);
+    }
 
     /// Admission must reject this input before any backend decodes its payload
     /// or contacts a workload. Keep this fixture independent of setup helpers
