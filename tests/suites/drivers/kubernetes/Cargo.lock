@@ -4968,6 +4968,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "workspace-empty-dir"
+version = "0.0.0"
+dependencies = [
+ "kube-support",
+ "openshell-testkit",
+ "serde_json",
+]
+
+[[package]]
 name = "workspace-managed"
 version = "0.0.0"
 dependencies = [
