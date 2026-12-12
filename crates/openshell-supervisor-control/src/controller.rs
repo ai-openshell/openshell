@@ -1449,17 +1449,23 @@ impl SupervisorHostController {
 
     /// Where `route` is supervised: the runtime listener of the live member
     /// that owns it, or empty when none does.
+    #[cfg(test)]
     fn route_owner(&self, route: String) -> RouteOwner {
+        self.route_owner_in_workspace(route, None)
+    }
+
+    fn route_owner_in_workspace(&self, route: String, workspace: Option<&str>) -> RouteOwner {
         let pool = lock(&self.inner.pool);
         let runtime_address = pool
             .view
             .owners
             .get(&route)
+            .filter(|owner| workspace.is_none_or(|ws| owner.workspace.as_deref() == Some(ws)))
             .and_then(|owner| {
-                pool.view
-                    .members
-                    .iter()
-                    .find(|member| member.member_id == owner.member_id)
+                pool.view.members.iter().find(|member| {
+                    member.member_id == owner.member_id
+                        && workspace.is_none_or(|ws| member.workspace.as_deref() == Some(ws))
+                })
             })
             .map(|member| member.runtime_address.clone())
             .unwrap_or_default();
@@ -1474,7 +1480,7 @@ impl SupervisorHostController {
     /// belonging to another workspace.
     fn route_owner_for_session(&self, session_id: u64, route: String) -> RouteOwner {
         if !self.members_bound_to_workspaces() {
-            return self.route_owner(route);
+            return self.route_owner_in_workspace(route, None);
         }
         let session_workspace = lock(&self.inner.observed)
             .sessions
@@ -1486,24 +1492,7 @@ impl SupervisorHostController {
                 runtime_address: String::new(),
             };
         };
-        let pool = lock(&self.inner.pool);
-        let runtime_address = pool
-            .view
-            .owners
-            .get(&route)
-            .filter(|owner| owner.workspace.as_deref() == Some(session_workspace.as_str()))
-            .and_then(|owner| {
-                pool.view.members.iter().find(|member| {
-                    member.member_id == owner.member_id
-                        && member.workspace.as_deref() == Some(session_workspace.as_str())
-                })
-            })
-            .map(|member| member.runtime_address.clone())
-            .unwrap_or_default();
-        RouteOwner {
-            route,
-            runtime_address,
-        }
+        self.route_owner_in_workspace(route, Some(&session_workspace))
     }
 
     /// The snapshot for session `id`'s member: the instances its process

@@ -709,6 +709,56 @@ fn ring_of(members: &[LiveMember]) -> GatewayRing {
     )
 }
 
+/// Precomputed consistent-hash ring(s) for a single reconcile pass.
+/// Under `supervisor_topology = "workspace"`, one ring is built per workspace
+/// that has live members instead of rebuilding a ring per reconciled route.
+enum PoolRouting<'a> {
+    Shared {
+        ring: GatewayRing,
+        members: &'a [LiveMember],
+    },
+    ByWorkspace(BTreeMap<String, (GatewayRing, Vec<LiveMember>)>),
+}
+
+impl<'a> PoolRouting<'a> {
+    fn build(members: &'a [LiveMember], workspace_bound: bool) -> Self {
+        if !workspace_bound {
+            return Self::Shared {
+                ring: ring_of(members),
+                members,
+            };
+        }
+        let mut grouped: BTreeMap<String, Vec<LiveMember>> = BTreeMap::new();
+        for member in members {
+            if let Some(workspace) = &member.workspace {
+                grouped
+                    .entry(workspace.clone())
+                    .or_default()
+                    .push(member.clone());
+            }
+        }
+        Self::ByWorkspace(
+            grouped
+                .into_iter()
+                .map(|(workspace, ws_members)| {
+                    let ring = ring_of(&ws_members);
+                    (workspace, (ring, ws_members))
+                })
+                .collect(),
+        )
+    }
+
+    fn resolve(&self, workspace: Option<&str>) -> Option<(&GatewayRing, &[LiveMember])> {
+        match (self, workspace) {
+            (Self::Shared { ring, members }, None) => Some((ring, *members)),
+            (Self::ByWorkspace(by_workspace), Some(workspace)) => by_workspace
+                .get(workspace)
+                .map(|(ring, members)| (ring, members.as_slice())),
+            _ => None,
+        }
+    }
+}
+
 /// Members to place `route` (of `sandbox_id`) on, best first: `same`, the
 /// route's previous member, when its live process may re-adopt it; then the
 /// others, least charged first. Among equally charged members the ring's
@@ -2646,7 +2696,7 @@ impl SupervisorPool {
         self.remove_withdrawn().await;
         let members = self.live_members().await?;
         self.spread.observe(&members);
-        let ring = ring_of(&members);
+        let routing = PoolRouting::build(&members, self.controller.members_bound_to_workspaces());
         let listed_at = tokio::time::Instant::now();
         // Listed before the owners, so a report row of a term newer than the
         // route's listed owner cannot exist among them, and cleanup, which
@@ -2699,7 +2749,7 @@ impl SupervisorPool {
             let takeovers_allowed = tokio::time::Instant::now() >= self.takeovers_from;
             let outcome = match owners.get(route) {
                 None if takeovers_allowed => {
-                    self.place_unowned(route, &instance.payload, &ring, &members, &charges)
+                    self.place_unowned(route, &instance.payload, &routing, &charges)
                         .await
                 }
                 // An intent recorded by any replica, including one that
@@ -2720,8 +2770,7 @@ impl SupervisorPool {
                             self.take_over(
                                 record,
                                 cause,
-                                &ring,
-                                &members,
+                                &routing,
                                 &charges,
                                 instance.payload.member_id.as_deref(),
                                 Some(&instance.payload),
@@ -3138,8 +3187,7 @@ impl SupervisorPool {
         &self,
         route: &str,
         assignment: &AssignmentPayload,
-        ring: &GatewayRing,
-        members: &[LiveMember],
+        routing: &PoolRouting<'_>,
         charges: &BTreeMap<String, BTreeSet<String>>,
     ) -> Result<Reconciled, PersistenceError> {
         let unowned_for = lock(&self.unowned_since)
@@ -3166,20 +3214,9 @@ impl SupervisorPool {
             return Ok(Reconciled::Unchanged);
         }
         let target_workspace = workspace_bound.then_some(assignment.workspace.as_str());
-        let scoped = target_workspace.map(|workspace| {
-            let scoped_members: Vec<LiveMember> = members
-                .iter()
-                .filter(|member| member.workspace.as_deref() == Some(workspace))
-                .cloned()
-                .collect();
-            let scoped_ring = ring_of(&scoped_members);
-            (scoped_ring, scoped_members)
-        });
-        let (active_ring, active_members) = scoped
-            .as_ref()
-            .map_or((ring, members), |(scoped_ring, scoped_members)| {
-                (scoped_ring, scoped_members.as_slice())
-            });
+        let Some((active_ring, active_members)) = routing.resolve(target_workspace) else {
+            return Ok(Reconciled::Unchanged);
+        };
         let targets = candidates(
             active_ring,
             active_members,
@@ -3277,13 +3314,11 @@ impl SupervisorPool {
 
     /// Move an instance whose owner failed or left, for `cause`, to the
     /// ring's choice, or only to `pinned` when the instance is pinned.
-    #[allow(clippy::too_many_arguments)]
     async fn take_over(
         &self,
         record: &OwnerRecord,
         cause: &'static str,
-        ring: &GatewayRing,
-        members: &[LiveMember],
+        routing: &PoolRouting<'_>,
         charges: &BTreeMap<String, BTreeSet<String>>,
         pinned: Option<&str>,
         assignment: Option<&AssignmentPayload>,
@@ -3324,20 +3359,9 @@ impl SupervisorPool {
         } else {
             None
         };
-        let scoped = target_workspace.map(|workspace| {
-            let scoped_members: Vec<LiveMember> = members
-                .iter()
-                .filter(|member| member.workspace.as_deref() == Some(workspace))
-                .cloned()
-                .collect();
-            let scoped_ring = ring_of(&scoped_members);
-            (scoped_ring, scoped_members)
-        });
-        let (active_ring, active_members) = scoped
-            .as_ref()
-            .map_or((ring, members), |(scoped_ring, scoped_members)| {
-                (scoped_ring, scoped_members.as_slice())
-            });
+        let Some((active_ring, active_members)) = routing.resolve(target_workspace) else {
+            return Ok(Reconciled::Unchanged);
+        };
         // A member whose process restarted re-adopts its routes first: their
         // slots are already charged to it, so this needs no free capacity.
         let targets = candidates(
@@ -5643,12 +5667,12 @@ mod tests {
         let members = taking.live_members().await.unwrap();
         let charges = charges_of(&taking.capacities().await.unwrap());
         let record = taking.reload_owner(&orphaned).await;
-        let ring = ring_of(&members);
+        let routing = PoolRouting::build(&members, false);
         let barrier = Arc::new(tokio::sync::Barrier::new(2));
         taking.pause_next_transition(barrier.clone());
         launching.pause_next_transition(barrier);
         let (taken, launched) = tokio::join!(
-            taking.take_over(&record, "expired", &ring, &members, &charges, None, None),
+            taking.take_over(&record, "expired", &routing, &charges, None, None),
             launching.place_launch(launch("rt-route-new0", "sandbox-new", "generation-1")),
         );
         taken.unwrap();

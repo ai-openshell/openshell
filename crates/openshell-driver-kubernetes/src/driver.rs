@@ -1838,6 +1838,9 @@ impl KubernetesComputeDriver {
         .await
         {
             Ok(Ok(created)) => {
+                if let Some(shared) = &self.shared_supervisor {
+                    shared.untrack_workspace(workspace);
+                }
                 info!(namespace = %ns_name, workspace = %workspace, "created managed namespace");
                 created
             }

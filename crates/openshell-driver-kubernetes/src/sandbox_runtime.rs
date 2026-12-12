@@ -847,7 +847,7 @@ fn control_labels(sandbox_id: &str, gateway_id: &str) -> BTreeMap<String, String
 /// The gateway may redirect the supervisor to a specific replica by pod
 /// address, which the server certificate does not name. Verifying every dial
 /// against the configured endpoint's host keeps those redirects valid.
-fn gateway_tls_server_name(grpc_endpoint: &str) -> Option<String> {
+pub fn gateway_tls_server_name(grpc_endpoint: &str) -> Option<String> {
     let uri = grpc_endpoint.parse::<tonic::transport::Uri>().ok()?;
     if uri.scheme_str() != Some("https") {
         return None;
@@ -856,7 +856,7 @@ fn gateway_tls_server_name(grpc_endpoint: &str) -> Option<String> {
     (!host.is_empty()).then(|| host.to_string())
 }
 
-fn env_var(name: &str, value: &str) -> EnvVar {
+pub fn env_var(name: &str, value: &str) -> EnvVar {
     EnvVar {
         name: name.to_string(),
         value: Some(value.to_string()),
@@ -864,7 +864,7 @@ fn env_var(name: &str, value: &str) -> EnvVar {
     }
 }
 
-fn volume_mount(name: &str, mount_path: &str, read_only: bool) -> VolumeMount {
+pub fn volume_mount(name: &str, mount_path: &str, read_only: bool) -> VolumeMount {
     VolumeMount {
         name: name.to_string(),
         mount_path: mount_path.to_string(),
@@ -890,7 +890,7 @@ fn config_map_volume(name: &str, config_map_name: &str, key: &str) -> Volume {
     }
 }
 
-fn secret_volume(name: &str, secret_name: &str, item: Option<KeyToPath>) -> Volume {
+pub fn secret_volume(name: &str, secret_name: &str, item: Option<KeyToPath>) -> Volume {
     Volume {
         name: name.to_string(),
         secret: Some(SecretVolumeSource {
@@ -903,7 +903,7 @@ fn secret_volume(name: &str, secret_name: &str, item: Option<KeyToPath>) -> Volu
     }
 }
 
-fn empty_dir_volume(name: &str) -> Volume {
+pub fn empty_dir_volume(name: &str) -> Volume {
     Volume {
         name: name.to_string(),
         empty_dir: Some(EmptyDirVolumeSource::default()),

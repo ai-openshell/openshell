@@ -1006,19 +1006,20 @@ Validate chart values that Helm would otherwise accept silently.
 {{- if eq (include "openshell.supervisorName" .) (include "openshell.sandboxServiceAccountName" .) -}}
 {{- fail "supervisor_topology=workspace requires distinct supervisor and sandbox ServiceAccount names" -}}
 {{- end -}}
-{{- $wsApp := include "openshell.appListenerConfig" . | fromYaml -}}
-{{- $wsAppDeployment := include "openshell.appListenerDeployment" . | fromYaml -}}
-{{- $wsAppPort := get $wsApp "port" | default 8443 -}}
-{{- $wsMetricsPort := int (include "openshell.supervisorMetricsPort" .) -}}
-{{- if and $wsMetricsPort (or (eq $wsMetricsPort 5501) (eq $wsMetricsPort 5500) (and (get $wsApp "enabled") (eq $wsMetricsPort (int $wsAppPort)))) -}}
+{{- end -}}
+{{- $supRuntimePort := int (get (get $kubernetes "shared_supervisor" | default dict) "runtime_port" | default 5500) -}}
+{{- $supApp := include "openshell.appListenerConfig" . | fromYaml -}}
+{{- $supAppDeployment := include "openshell.appListenerDeployment" . | fromYaml -}}
+{{- $supAppPort := get $supApp "port" | default 8443 -}}
+{{- $supMetricsPort := int (include "openshell.supervisorMetricsPort" .) -}}
+{{- if and $supMetricsPort (or (eq $supMetricsPort 5501) (eq $supMetricsPort $supRuntimePort) (and (get $supApp "enabled") (eq $supMetricsPort (int $supAppPort)))) -}}
 {{- fail "supervisor metrics port must differ from runtime, health, and enabled app listener ports" -}}
 {{- end -}}
-{{- if get $wsApp "enabled" -}}
-{{- $_ := required "supervisor app listener requires base_url" (get $wsApp "base_url") -}}
-{{- $_ := required "supervisor app listener requires tls_secret_name" (get $wsAppDeployment "tls_secret_name") -}}
-{{- if or (lt (int $wsAppPort) 1024) (gt (int $wsAppPort) 65535) (eq (int $wsAppPort) 5501) (eq (int $wsAppPort) 5500) -}}
+{{- if get $supApp "enabled" -}}
+{{- $_ := required "supervisor app listener requires base_url" (get $supApp "base_url") -}}
+{{- $_ := required "supervisor app listener requires tls_secret_name" (get $supAppDeployment "tls_secret_name") -}}
+{{- if or (lt (int $supAppPort) 1024) (gt (int $supAppPort) 65535) (eq (int $supAppPort) 5501) (eq (int $supAppPort) $supRuntimePort) -}}
 {{- fail "supervisor app listener port must be in 1024..65535 and distinct from runtime and health ports" -}}
-{{- end -}}
 {{- end -}}
 {{- end -}}
 {{- $gateway := get (.Values.gatewayConfig | default dict) "openshell.gateway" | default dict -}}
