@@ -1266,26 +1266,45 @@ async fn pinned_transparent_plan<R: TrustedResolver>(
     destination: SocketAddr,
     decision: &EgressDecision,
 ) -> std::result::Result<DestinationValidationPlan, MappingLookupError> {
+    const MAX_PIN_ATTEMPTS: usize = 3;
+
     let plan = decision
         .endpoint
         .destination
         .as_ref()
         .ok_or(MappingLookupError::InvalidMapping)?;
-    let lookup = dns
-        .lookup_for_pin(destination.ip(), destination.port())
-        .await?;
-    let pinned = lookup.pinned_plan(plan)?;
-    let destination::AddressAuthorization::PinnedResolved(addresses) = pinned.address_authorization
-    else {
-        return Err(MappingLookupError::InvalidMapping);
-    };
-    destination::build_pinned_validation_plan(policy_admitted_addresses(
-        decision,
-        destination.port(),
-        addresses,
-        &lookup.nat64,
-    ))
-    .map_err(|_| MappingLookupError::InvalidMapping)
+    for _ in 0..MAX_PIN_ATTEMPTS {
+        let lookup = dns
+            .lookup_for_pin(destination.ip(), destination.port())
+            .await?;
+        let pinned = match lookup.pinned_plan(plan) {
+            Ok(pinned) => pinned,
+            Err(MappingLookupError::InvalidMapping)
+                if lookup
+                    .upstream_token
+                    .is_some_and(|token| !dns.is_upstream_current(token)) =>
+            {
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
+        let destination::AddressAuthorization::PinnedResolved(addresses) =
+            pinned.address_authorization
+        else {
+            return Err(MappingLookupError::InvalidMapping);
+        };
+        let admitted =
+            policy_admitted_addresses(decision, destination.port(), addresses, &lookup.nat64);
+        if lookup
+            .upstream_token
+            .is_some_and(|token| !dns.is_upstream_current(token))
+        {
+            continue;
+        }
+        return destination::build_pinned_validation_plan(admitted)
+            .map_err(|_| MappingLookupError::InvalidMapping);
+    }
+    Err(MappingLookupError::InvalidMapping)
 }
 
 fn policy_admitted_addresses(
@@ -9384,6 +9403,180 @@ process: {{ run_as_user: sandbox, run_as_group: sandbox }}
             pinned_transparent_plan(&dns, mapped_destination, &reloaded).await,
             Ok(pinned)
         );
+    }
+
+    #[tokio::test]
+    async fn policy_dns_pinned_transparent_plan_revalidates_when_upstream_changes_before_pin() {
+        use crate::policy_dns::{
+            ActiveNat64Context, AddressFamily, Nat64Context, Nat64DiscoveryState, NormalizedName,
+            TrustedAnswer, TrustedResolveError, TrustedResolver, UpstreamToken,
+        };
+        use std::collections::VecDeque;
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        struct PostPinRotationResolver {
+            contexts: Mutex<VecDeque<ActiveNat64Context>>,
+            // Each call to is_upstream_current pops one scripted result so we can
+            // let lookup_for_pin pass (call 1) and simulate an upstream rotation
+            // before pinned_transparent_plan finishes validating (call 2).
+            current_checks: Mutex<VecDeque<bool>>,
+            probe_calls: Arc<AtomicUsize>,
+        }
+
+        impl TrustedResolver for PostPinRotationResolver {
+            fn resolve(
+                &self,
+                _name: &NormalizedName,
+                _family: AddressFamily,
+            ) -> impl Future<Output = std::result::Result<TrustedAnswer, TrustedResolveError>> + Send
+            {
+                std::future::ready(Err(TrustedResolveError::NoData))
+            }
+
+            fn active_nat64_context_with_token(
+                &self,
+            ) -> impl Future<Output = std::result::Result<ActiveNat64Context, TrustedResolveError>> + Send
+            {
+                self.probe_calls.fetch_add(1, Ordering::AcqRel);
+                std::future::ready(Ok(self
+                    .contexts
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .expect("scripted NAT64 context")))
+            }
+
+            fn is_upstream_current(&self, _token: UpstreamToken) -> bool {
+                self.current_checks
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .unwrap_or(true)
+            }
+        }
+
+        let rotated_prefix: openshell_core::net::nat64::Nat64Prefix =
+            "3fff:6444:1::/96".parse().unwrap();
+        // Looks native when discovery is Verified([]), but embeds 169.254.169.254
+        // (cloud metadata, always blocked) once the upstream rotates to rotated_prefix.
+        let metadata_under_rotated: IpAddr = "3fff:6444:1::a9fe:a9fe".parse().unwrap();
+
+        let opa = Arc::new(
+            native_identity_engine(
+                include_str!("../data/sandbox-policy.rego"),
+                &policy_with_native_executable_paths(POLICY_DNS_OPEN_POLICY),
+            )
+            .unwrap(),
+        );
+        let engine = PolicyEngine::from(Arc::clone(&opa));
+        let store = policy_dns_test_store();
+        let mapped = store
+            .publish(
+                crate::policy_dns::PublishRequest {
+                    normalized_name: NormalizedName::parse("db.example").unwrap(),
+                    family: AddressFamily::Ipv6,
+                    policy_generation: engine.current_generation(),
+                    ttl: Duration::from_secs(300),
+                    pinned_addresses: vec![metadata_under_rotated],
+                },
+                engine.current_generation(),
+                std::time::Instant::now(),
+            )
+            .unwrap();
+        let (open, _) = staged_curl_open(
+            SocketAddr::new(mapped.synthetic_address, 5432),
+            engine.current_generation(),
+        );
+        let mut decision = authorize_supplied_identity(
+            &engine,
+            &BinaryIdentityCache::new(),
+            EgressIntent::connect("db.example".to_string(), 5432),
+            &open.binary_identity,
+        );
+        hydrate_destination_plan(&mut decision, None, None).unwrap();
+
+        let probe_calls = Arc::new(AtomicUsize::new(0));
+        let resolver = PostPinRotationResolver {
+            contexts: Mutex::new(VecDeque::from([
+                // Attempt 1: pre-rotation Verified([]) would treat metadata_under_rotated as Native.
+                ActiveNat64Context {
+                    nat64: Nat64Context {
+                        configured: Vec::new(),
+                        discovery: Nat64DiscoveryState::Verified(Vec::new()),
+                        guard_prefixes: Vec::new(),
+                    },
+                    upstream_token: Some(UpstreamToken::for_test(1, 1, None)),
+                },
+                // Attempt 2: post-rotation Verified([rotated_prefix]) reveals 169.254.169.254.
+                ActiveNat64Context {
+                    nat64: Nat64Context {
+                        configured: Vec::new(),
+                        discovery: Nat64DiscoveryState::Verified(vec![rotated_prefix]),
+                        guard_prefixes: Vec::new(),
+                    },
+                    upstream_token: Some(UpstreamToken::for_test(1, 2, None)),
+                },
+            ])),
+            // Attempt 1: lookup_for_pin sees true, then pinned_transparent_plan sees false (rotated!).
+            // Attempt 2: lookup_for_pin sees true, pinned_transparent_plan sees true -> denies metadata.
+            current_checks: Mutex::new(VecDeque::from([true, false, true, true])),
+            probe_calls: Arc::clone(&probe_calls),
+        };
+        let dns = PolicyDnsService::new(engine.clone(), resolver, Arc::clone(&store), None);
+        let mapped_destination = SocketAddr::new(mapped.synthetic_address, 5432);
+
+        assert_eq!(
+            pinned_transparent_plan(&dns, mapped_destination, &decision).await,
+            Err(MappingLookupError::InvalidMapping),
+            "pinned_transparent_plan must recheck upstream currency and reject address revealed as metadata after rotation"
+        );
+        assert_eq!(
+            probe_calls.load(Ordering::Acquire),
+            2,
+            "pinned_transparent_plan must re-probe after stale upstream token"
+        );
+
+        // If the upstream keeps rotating on every attempt before pin completes, fail closed.
+        let churning_calls = Arc::new(AtomicUsize::new(0));
+        let churning = PostPinRotationResolver {
+            contexts: Mutex::new(VecDeque::from([
+                ActiveNat64Context {
+                    nat64: Nat64Context {
+                        configured: Vec::new(),
+                        discovery: Nat64DiscoveryState::Verified(Vec::new()),
+                        guard_prefixes: Vec::new(),
+                    },
+                    upstream_token: Some(UpstreamToken::for_test(1, 10, None)),
+                },
+                ActiveNat64Context {
+                    nat64: Nat64Context {
+                        configured: Vec::new(),
+                        discovery: Nat64DiscoveryState::Verified(Vec::new()),
+                        guard_prefixes: Vec::new(),
+                    },
+                    upstream_token: Some(UpstreamToken::for_test(1, 11, None)),
+                },
+                ActiveNat64Context {
+                    nat64: Nat64Context {
+                        configured: Vec::new(),
+                        discovery: Nat64DiscoveryState::Verified(Vec::new()),
+                        guard_prefixes: Vec::new(),
+                    },
+                    upstream_token: Some(UpstreamToken::for_test(1, 12, None)),
+                },
+            ])),
+            current_checks: Mutex::new(VecDeque::from([true, false, true, false, true, false])),
+            probe_calls: Arc::clone(&churning_calls),
+        };
+        let churning_dns = PolicyDnsService::new(engine, churning, store, None);
+        assert_eq!(
+            pinned_transparent_plan(&churning_dns, mapped_destination, &decision).await,
+            Err(MappingLookupError::InvalidMapping),
+            "pinned_transparent_plan must fail closed when upstream rotates on every attempt"
+        );
+        assert_eq!(churning_calls.load(Ordering::Acquire), 3);
     }
 
     /// Whether a staged curl open to `destination` is admitted, and the
