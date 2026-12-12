@@ -443,7 +443,8 @@ impl CedarOnlyEngine {
     /// `commit_credentials` must be infallible and must not call back into
     /// this engine.
     ///
-    /// Returns a guard on the middleware generation this commit published.
+    /// Returns a guard on the middleware generation this commit published,
+    /// which also records the Cedar generation decisions report under it.
     ///
     /// # Errors
     ///
@@ -463,15 +464,17 @@ impl CedarOnlyEngine {
             middleware,
         } = staged;
         let prepared = self.prepare_policy(policy, entrypoint_pid)?;
-        self.middleware.commit(
+        let mut decision_generation = 0;
+        let guard = self.middleware.commit(
             middleware,
             registry,
             || self.prepare_publication(prepared),
             |(locks, prepared), middleware_changed| {
-                self.publish_policy(locks, prepared, middleware_changed);
+                decision_generation = self.publish_policy(locks, prepared, middleware_changed);
                 commit_credentials();
             },
-        )
+        )?;
+        Ok(guard.with_decision_generation(decision_generation))
     }
 
     /// Resolves the policy a commit will activate, for the entrypoint process.
@@ -559,12 +562,14 @@ impl CedarOnlyEngine {
     /// The generation advances when the policy or its middleware configs
     /// changed, when a resolved alias or the entrypoint process changed, or
     /// when a quarantine ended. Infallible: every lock is already held.
+    ///
+    /// Returns the generation decisions report under the published policy.
     fn publish_policy(
         &self,
         locks: WriteLocks<'_>,
         prepared: PreparedPolicy,
         middleware_changed: bool,
-    ) {
+    ) -> u64 {
         let WriteLocks {
             mut engine,
             mut inputs,
@@ -585,7 +590,9 @@ impl CedarOnlyEngine {
             }
         };
         if changed || middleware_changed || was_fail_closed {
-            self.advance_generation();
+            self.advance_generation()
+        } else {
+            self.current_generation()
         }
     }
 
