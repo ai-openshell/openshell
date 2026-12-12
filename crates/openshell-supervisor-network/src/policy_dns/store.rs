@@ -17,7 +17,7 @@
 //! long a kept answer stays usable.
 
 use super::name::NormalizedName;
-use super::resolver::{AddressFamily, Nat64Context};
+use super::resolver::{AddressFamily, Nat64Context, UpstreamToken};
 use crate::proxy::destination::{
     DestinationRequest, DestinationValidationPlan, UpstreamConnector, build_pinned_validation_plan,
     filter_resolved_addresses_with_nat64, validate_destination,
@@ -83,6 +83,7 @@ pub(crate) struct MappingLookup {
     pub(crate) record: ResolvedEndpointRecord,
     pub(crate) port: u16,
     pub(crate) nat64: Nat64Context,
+    pub(crate) upstream_token: Option<UpstreamToken>,
 }
 
 impl MappingLookup {
@@ -519,6 +520,7 @@ impl ResolvedEndpointStore {
             record: record.clone(),
             port,
             nat64: Nat64Context::from_process_defaults(),
+            upstream_token: None,
         })
     }
 
