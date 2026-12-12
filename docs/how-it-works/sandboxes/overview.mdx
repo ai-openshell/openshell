@@ -1278,6 +1278,13 @@ After a gateway restart, an existing sandbox can return to `Provisioning`
 temporarily while its supervisor reconnects. Wait for the phase to return to
 `Ready` before you connect to the sandbox or execute commands.
 
+On Kubernetes, when a sandbox pod cannot be scheduled yet, the sandbox stays in
+`Provisioning` and reports a `PodScheduled=False` condition with the reason
+`Unschedulable`. `openshell sandbox create`, `openshell sandbox get`, and
+`openshell sandbox list` show this wait state until the pod is scheduled.
+OpenShell admins see the raw Kubernetes scheduler message; non-admin users see a
+generic capacity message so underlying cluster topology is not exposed.
+
 The gateway records a successful canonical main-process exit as `Ready=False`
 with reason `MainProcessCompleted`. Nonzero and signal-normalized results use
 `MainProcessFailed` and the `Error` phase. It also sets `status.exit_code`;
