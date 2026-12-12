@@ -59,7 +59,7 @@ Sandbox events identify the sandbox environment with `device.type_id: 99` (Other
 Some fields depend on the event class:
 
 - SSH Activity records name the supervisor's SSH server as `dst_endpoint`, with `svc_name: "ssh"` and the listen socket path in `name`, because the server listens on a Unix socket rather than a network address.
-- Process Activity records from the sandbox name the `openshell-sandbox` launcher as `actor.process`, except a denied signal or scheduling call, which names the workload process that made it and the target as `process`. The supervisor records a `Launch` and a `Terminate` for the sandbox entrypoint and for the process each exec or SSH session starts. `Terminate` carries `exit_code`, which is 128 plus the signal number when a signal ended the process, and `status` `Failure` when `exit_code` is not 0. `time` is when the sandbox observed the launch or exit. A replacement supervisor can report a launch or exit again with the same `metadata.uid`, so deduplicate Process Activity on that field. `process.pid` and `process.created_time` match the network events from the same process.
+- Process Activity records from the sandbox name the `openshell-sandbox` launcher as `actor.process`, except a denied signal or scheduling call, which names the workload process that made it and the target as `process`. With `ocsf_process_exec_enabled`, they also cover each exec in the workload. The supervisor records a `Launch` and a `Terminate` for the sandbox entrypoint and for the process each exec or SSH session starts. An exec in the workload is a `Launch` with `launch_type` `Exec`: `process` is the new executable, `actor.process` is the same process before the exec, and `parent_process` names its parent. `Terminate` carries `exit_code`, which is 128 plus the signal number when a signal ended the process, and `status` `Failure` when `exit_code` is not 0. `time` is when the sandbox observed the launch, exec, or exit. A replacement supervisor can report one again with the same `metadata.uid`, so deduplicate Process Activity on that field. A Process Activity record with `activity_name` `Other` and `status` `Failure` reports in `count` how many process events were not recorded or were lost before the supervisor read them. `process.pid` and `process.created_time` match the network events from the same process.
 - Network and HTTP Activity records for connections the sandbox runtime mediates name the process that opened the connection as `actor.process`, with its `pid` as the sandbox sees it and its start time in `created_time`. When the parent process is identified, `parent_process` carries its `pid`. A `pid` can be reused after its process exits; `pid` and `created_time` together identify one process.
 - `connection_info` carries `direction_id` and `direction`. OpenShell reports Unknown (`0`) where it does not track the direction.
 
@@ -200,6 +200,18 @@ And a denied connection, produced when `curl https://github.com` runs in a sandb
 <Note>
 The JSON examples above are formatted for readability. The actual JSONL file contains one JSON object per line with no whitespace formatting.
 </Note>
+
+## Record Each Exec
+
+Set `ocsf_process_exec_enabled` globally to also record a Process Activity `Launch` for each exec in the workload, such as each command a shell runs. A sandbox created while the setting is on records execs for its whole life, and one created while it is off never does, so changing the setting affects only sandboxes created afterward. A value set for one sandbox has no effect, and a sandbox claimed from a Kubernetes warm pool never records execs. In a sandbox that records execs, each exec waits while the sandbox records it, which adds time to every exec, and a signal that arrives during that wait makes the exec fail with `EINTR` if the signal's handler was installed without `SA_RESTART`.
+
+```shell
+openshell settings set --global --key ocsf_process_exec_enabled --value true
+```
+
+The sandbox records up to 500 execs at once and 200 per second after that. Execs over that rate are not recorded; a Process Activity record with `activity_name` `Other`, `status` `Failure`, and the number in `count` takes their place. A process that forks without exec, and an exec of a file that does not exist or is not executable, produce no record.
+
+The sandbox writes the record when the workload requests the exec, so the exec can still fail afterward, and the record names the file the request named at that moment. These records have an `Unknown` action, disposition, and status. A process recorded only by its exec gets no `Terminate`.
 
 ## JSONL Output
 

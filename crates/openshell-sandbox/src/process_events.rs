@@ -2,12 +2,22 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Bounded log of launch and exit events for the workload processes this
-//! runtime starts, read by the supervisor with a sequence cursor.
+//! runtime starts, and of execs in the workload when the supervisor asks for
+//! them, read by the supervisor with a sequence cursor.
 
 use std::collections::VecDeque;
-use std::sync::{Condvar, LazyLock, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::ffi::OsString;
+use std::io;
+use std::os::fd::OwnedFd;
+use std::os::unix::ffi::OsStringExt as _;
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::{self, SyncSender};
+use std::sync::{Arc, Condvar, LazyLock, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use crate::linux::seccomp_notify::{Notification, NotificationListener};
 use openshell_isolation_interface::contract::ProcessInstance;
 use openshell_sandbox_backend::boundary_protocol::{
     ExitStatusWire, ProcessEventKindWire, ProcessEventWire,
@@ -21,8 +31,17 @@ pub const MAX_READ: usize = 256;
 const MAX_READ_BYTES: usize = 512 * 1024;
 /// How long a read with nothing to return waits for an event.
 pub const READ_WAIT: Duration = Duration::from_secs(30);
+/// Execs recorded back to back before the rate applies.
+const EXEC_BURST: u64 = 500;
+/// Execs recorded per second once the burst is spent.
+const EXEC_RATE_PER_SECOND: u64 = 200;
+/// Shortest time between two reports of suppressed execs.
+const SUPPRESSED_REPORT_INTERVAL: Duration = Duration::from_secs(1);
+/// Execs waiting for their files to be looked up.
+const EXEC_QUEUE: usize = 256;
 
-static LOG: LazyLock<ProcessEventLog> = LazyLock::new(|| ProcessEventLog::new(CAPACITY));
+static LOG: LazyLock<ProcessEventLog> =
+    LazyLock::new(|| ProcessEventLog::with_exec_rate(CAPACITY, EXEC_BURST, EXEC_RATE_PER_SECOND));
 
 /// The runtime's process event log.
 pub fn log() -> &'static ProcessEventLog {
@@ -70,8 +89,236 @@ impl Launched {
     }
 }
 
+/// Record the exec a workload thread is about to make, then let it proceed.
+///
+/// Recording is best effort and never changes the outcome of the exec. The
+/// file lookups run on their own thread so a slow filesystem cannot stall
+/// the broker; an exec that finds that thread behind is counted as
+/// suppressed.
+pub fn observe_exec(
+    listener: &Arc<NotificationListener>,
+    notification: Notification,
+) -> io::Result<()> {
+    // A spawn holds the runtime's child registry until its exec completes,
+    // so it never waits behind another exec's lookups.
+    if is_runtime_spawn(notification.tid) {
+        return listener.respond_continue(notification.id);
+    }
+    let queued = exec_observer().is_some_and(|observer| {
+        observer
+            .try_send((Arc::clone(listener), notification))
+            .is_ok()
+    });
+    if queued {
+        return Ok(());
+    }
+    log().suppress_exec();
+    listener.respond_continue(notification.id)
+}
+
+type PendingExec = (Arc<NotificationListener>, Notification);
+
+/// Held by a test to stall the exec observer.
+#[cfg(test)]
+static OBSERVER_STALL: Mutex<()> = Mutex::new(());
+
+fn exec_observer() -> Option<&'static SyncSender<PendingExec>> {
+    static OBSERVER: LazyLock<Option<SyncSender<PendingExec>>> = LazyLock::new(|| {
+        let (sender, pending) = mpsc::sync_channel::<PendingExec>(EXEC_QUEUE);
+        std::thread::Builder::new()
+            .name("openshell-exec-observer".to_string())
+            .spawn(move || {
+                for (listener, notification) in pending {
+                    #[cfg(test)]
+                    drop(OBSERVER_STALL.lock());
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        record_requested_exec(&listener, notification);
+                    }));
+                    let _ = listener.respond_continue(notification.id);
+                }
+            })
+            .inspect_err(|error| tracing::warn!(%error, "exec observer did not start"))
+            .ok()?;
+        Some(sender)
+    });
+    OBSERVER.as_ref()
+}
+
+fn record_requested_exec(listener: &NotificationListener, notification: Notification) {
+    let Some(exec) = requested_exec(&notification) else {
+        return;
+    };
+    // The procfs reads describe this caller only if it is still blocked in
+    // the same notification.
+    if listener.validate_id(notification.id).is_err() {
+        return;
+    }
+    log().record(
+        exec.process,
+        &exec.executable,
+        ProcessEventKindWire::Executed {
+            previous_executable: exec.previous_executable,
+            parent_executable: exec.parent_executable,
+        },
+    );
+}
+
+struct RequestedExec {
+    process: ProcessInstance,
+    executable: String,
+    previous_executable: String,
+    parent_executable: String,
+}
+
+/// The process making an exec and the file it names. `None` when the file
+/// does not exist or is not executable, so the exec will fail, when the exec
+/// is over the log's rate, or when procfs no longer reports the caller. A
+/// file that cannot be resolved is named as the caller gave it.
+fn requested_exec(notification: &Notification) -> Option<RequestedExec> {
+    let tid = notification.tid;
+    let (dirfd, path_address, flags) = if i64::from(notification.syscall) == libc::SYS_execveat {
+        (
+            u32::try_from(notification.args[0] & u64::from(u32::MAX))
+                .ok()?
+                .cast_signed(),
+            notification.args[1],
+            notification.args[4],
+        )
+    } else {
+        (libc::AT_FDCWD, notification.args[0], 0)
+    };
+    let path = crate::provider_files::read_path_bytes(tid, path_address).ok()?;
+    // Only a path through the caller's own procfs entries needs its process
+    // before the file is known to exist.
+    let own = path.starts_with(b"/proc/self/") || path.starts_with(b"/proc/thread-self/");
+    let early = if own {
+        Some(caller_process(tid)?)
+    } else {
+        None
+    };
+    // The file itself, or where to look it up.
+    let named = if path.is_empty() && flags & u64::from(libc::AT_EMPTY_PATH.unsigned_abs()) != 0 {
+        // An exec of an open descriptor, which can name a deleted or memory
+        // file that has no path to resolve.
+        Ok(std::fs::read_link(format!("/proc/{tid}/fd/{dirfd}")).ok()?)
+    } else {
+        let lookup = lookup_path(tid, early.map_or(tid, |process| process.pid), dirfd, &path);
+        match std::fs::metadata(&lookup) {
+            Err(error) if matches!(error.raw_os_error(), Some(libc::ENOENT | libc::ENOTDIR)) => {
+                return None;
+            }
+            Ok(metadata) if !metadata.is_file() || metadata.permissions().mode() & 0o111 == 0 => {
+                return None;
+            }
+            _ => Err(lookup),
+        }
+    };
+    if !log().admit_exec() {
+        return None;
+    }
+    let process = match early {
+        Some(process) => process,
+        None => caller_process(tid)?,
+    };
+    let executable = named.unwrap_or_else(|lookup| {
+        std::fs::canonicalize(&lookup)
+            .or_else(|_| std::fs::read_link(&lookup))
+            .unwrap_or_else(|_| PathBuf::from(OsString::from_vec(path)))
+    });
+    Some(RequestedExec {
+        executable: executable.display().to_string(),
+        previous_executable: executable_of(process.pid),
+        parent_executable: executable_of(process.parent_pid),
+        process,
+    })
+}
+
+/// The process `tid` belongs to. Only a thread-group leader has a pidfd of
+/// its own, so opening one identifies a leader without reading its status.
+fn caller_process(tid: u32) -> Option<ProcessInstance> {
+    if pidfd_open(tid).is_some() {
+        openshell_binary_identity::observe_thread_group_leader(tid)
+    } else {
+        openshell_binary_identity::observe_process(tid)
+    }
+}
+
+fn pidfd_open(pid: u32) -> Option<OwnedFd> {
+    let pid = rustix::process::Pid::from_raw(pid.cast_signed())?;
+    rustix::process::pidfd_open(pid, rustix::process::PidfdFlags::empty()).ok()
+}
+
+/// Where the runtime finds the file `tid` names, with the caller's own
+/// procfs entries in place of the runtime's.
+fn lookup_path(tid: u32, pid: u32, dirfd: i32, path: &[u8]) -> PathBuf {
+    let own = (
+        path.strip_prefix(b"/proc/self/"),
+        path.strip_prefix(b"/proc/thread-self/"),
+    );
+    let (base, rest) = match own {
+        (Some(rest), _) => (format!("/proc/{tid}/root/proc/{pid}/"), rest),
+        (_, Some(rest)) => (format!("/proc/{tid}/root/proc/{pid}/task/{tid}/"), rest),
+        _ if path.starts_with(b"/") => (format!("/proc/{tid}/root"), path),
+        _ if dirfd == libc::AT_FDCWD => (format!("/proc/{tid}/cwd/"), path),
+        _ => (format!("/proc/{tid}/fd/{dirfd}/"), path),
+    };
+    let mut lookup = base.into_bytes();
+    lookup.extend_from_slice(rest);
+    PathBuf::from(OsString::from_vec(lookup))
+}
+
+fn executable_of(pid: u32) -> String {
+    std::fs::read_link(format!("/proc/{pid}/exe"))
+        .map(|path| path.display().to_string())
+        .unwrap_or_default()
+}
+
+/// This runtime process and its executable.
+fn runtime() -> &'static (ProcessInstance, String) {
+    static RUNTIME: LazyLock<(ProcessInstance, String)> = LazyLock::new(|| {
+        let pid = std::process::id();
+        let process = openshell_binary_identity::observe_process(pid).unwrap_or(ProcessInstance {
+            pid,
+            parent_pid: 0,
+            start_time_ms: 0,
+        });
+        (process, executable_of(pid))
+    });
+    &RUNTIME
+}
+
+static RUNTIME_SPAWNS: AtomicUsize = AtomicUsize::new(0);
+
+/// Run `spawn`, during which the runtime's own children are not recorded
+/// as workload execs.
+pub fn runtime_spawn<T>(spawn: impl FnOnce() -> T) -> T {
+    struct Spawning;
+    impl Drop for Spawning {
+        fn drop(&mut self) {
+            RUNTIME_SPAWNS.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+    RUNTIME_SPAWNS.fetch_add(1, Ordering::AcqRel);
+    let _spawning = Spawning;
+    spawn()
+}
+
+/// A child the runtime forked to start a session, before its exec. The
+/// session's launch is recorded when the spawn returns.
+fn is_runtime_spawn(tid: u32) -> bool {
+    if RUNTIME_SPAWNS.load(Ordering::Acquire) == 0 {
+        return false;
+    }
+    let (runtime, executable) = runtime();
+    openshell_binary_identity::observe_process(tid)
+        .is_some_and(|process| process.parent_pid == runtime.pid)
+        && executable_of(tid) == *executable
+}
+
 pub struct ProcessEventLog {
     capacity: usize,
+    exec_rate_per_second: u64,
+    suppressed_report_interval: Duration,
     state: Mutex<State>,
     changed: Condvar,
 }
@@ -82,23 +329,127 @@ struct State {
     /// The highest sequence a reader has read past.
     acknowledged: u64,
     closed: bool,
+    exec_tokens: ExecTokens,
+    suppressed: u64,
+    suppressed_reported: Option<Instant>,
+}
+
+/// Token bucket bounding how many execs the log records.
+struct ExecTokens {
+    available: u64,
+    burst: u64,
+    refilled: Instant,
+}
+
+impl ExecTokens {
+    fn take(&mut self, rate_per_second: u64) -> bool {
+        let now = Instant::now();
+        let earned = u64::try_from(
+            now.duration_since(self.refilled).as_millis() * u128::from(rate_per_second) / 1000,
+        )
+        .unwrap_or(u64::MAX);
+        if earned > 0 {
+            self.available = self.available.saturating_add(earned).min(self.burst);
+            self.refilled = now;
+        }
+        let available = self.available > 0;
+        if available {
+            self.available -= 1;
+        }
+        available
+    }
 }
 
 impl ProcessEventLog {
-    fn new(capacity: usize) -> Self {
+    #[cfg(test)]
+    pub fn new(capacity: usize) -> Self {
+        Self::with_exec_rate(capacity, EXEC_BURST, EXEC_RATE_PER_SECOND)
+    }
+
+    fn with_exec_rate(capacity: usize, burst: u64, rate_per_second: u64) -> Self {
         Self {
             capacity,
+            exec_rate_per_second: rate_per_second,
+            suppressed_report_interval: SUPPRESSED_REPORT_INTERVAL,
             state: Mutex::new(State {
                 events: VecDeque::new(),
                 next_sequence: 1,
                 acknowledged: 0,
                 closed: false,
+                exec_tokens: ExecTokens {
+                    available: burst,
+                    burst,
+                    refilled: Instant::now(),
+                },
+                suppressed: 0,
+                suppressed_reported: None,
             }),
             changed: Condvar::new(),
         }
     }
 
+    #[cfg(test)]
+    fn reporting_suppressed_every(mut self, interval: Duration) -> Self {
+        self.suppressed_report_interval = interval;
+        self
+    }
+
     pub fn record(&self, process: ProcessInstance, executable: &str, kind: ProcessEventKindWire) {
+        let mut state = self.lock();
+        self.push(&mut state, process, executable.to_string(), kind);
+        drop(state);
+        self.changed.notify_all();
+    }
+
+    /// Record an exec unless execs exceed the log's rate. Whether it was
+    /// recorded.
+    #[cfg(test)]
+    fn record_exec(
+        &self,
+        process: ProcessInstance,
+        executable: &str,
+        kind: ProcessEventKindWire,
+    ) -> bool {
+        let admitted = self.admit_exec();
+        if admitted {
+            self.record(process, executable, kind);
+        }
+        admitted
+    }
+
+    /// Whether an exec is within the log's rate. One that is not is counted
+    /// and reported as suppressed on a later read.
+    pub fn admit_exec(&self) -> bool {
+        let mut state = self.lock();
+        let admitted = state.exec_tokens.take(self.exec_rate_per_second);
+        if !admitted {
+            self.count_suppressed(state);
+        }
+        admitted
+    }
+
+    /// Count an exec that goes unrecorded.
+    pub fn suppress_exec(&self) {
+        self.count_suppressed(self.lock());
+    }
+
+    fn count_suppressed(&self, mut state: std::sync::MutexGuard<'_, State>) {
+        state.suppressed = state.suppressed.saturating_add(1);
+        let first = state.suppressed == 1;
+        drop(state);
+        // A waiting read only needs to learn when its report is due.
+        if first {
+            self.changed.notify_all();
+        }
+    }
+
+    fn push(
+        &self,
+        state: &mut State,
+        process: ProcessInstance,
+        executable: String,
+        kind: ProcessEventKindWire,
+    ) {
         let time_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .ok()
@@ -107,7 +458,7 @@ impl ProcessEventLog {
         let mut event = ProcessEventWire {
             sequence: 0,
             process,
-            executable: executable.to_string(),
+            executable,
             kind,
             time_ms,
         };
@@ -116,15 +467,12 @@ impl ProcessEventLog {
             tracing::warn!(pid = process.pid, %error, "process event not recorded");
             return;
         }
-        let mut state = self.lock();
         event.sequence = state.next_sequence;
         state.next_sequence += 1;
         if state.events.len() == self.capacity {
             state.events.pop_front();
         }
         state.events.push_back(event);
-        drop(state);
-        self.changed.notify_all();
     }
 
     /// Up to `max` events after `after` that fit the response budget, and how
@@ -137,6 +485,7 @@ impl ProcessEventLog {
         max: usize,
         wait: Duration,
     ) -> (Vec<ProcessEventWire>, u64) {
+        let started = Instant::now();
         let mut state = self.lock();
         let after = match after {
             Some(after) => {
@@ -146,12 +495,26 @@ impl ProcessEventLog {
             }
             None => state.acknowledged,
         };
-        let (state, _) = self
-            .changed
-            .wait_timeout_while(state, wait, |state| {
-                !state.closed && state.next_sequence <= after.saturating_add(1)
-            })
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        loop {
+            let now = Instant::now();
+            let report_in = self.suppressed_report_in(&state, now);
+            if report_in == Some(Duration::ZERO) {
+                self.report_suppressed(&mut state, now);
+            }
+            let remaining = wait.saturating_sub(now.duration_since(started));
+            if state.closed || state.next_sequence > after.saturating_add(1) || remaining.is_zero()
+            {
+                break;
+            }
+            let timeout = report_in
+                .filter(|report_in| !report_in.is_zero())
+                .map_or(remaining, |report_in| report_in.min(remaining));
+            state = self
+                .changed
+                .wait_timeout(state, timeout)
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .0;
+        }
         let first = state
             .events
             .front()
@@ -181,6 +544,31 @@ impl ProcessEventLog {
         self.changed.notify_all();
     }
 
+    /// How long until suppressed execs are due to be reported, `None` when
+    /// there are none.
+    fn suppressed_report_in(&self, state: &State, now: Instant) -> Option<Duration> {
+        (state.suppressed > 0).then(|| {
+            state
+                .suppressed_reported
+                .map_or(Duration::ZERO, |reported| {
+                    self.suppressed_report_interval
+                        .saturating_sub(now.duration_since(reported))
+                })
+        })
+    }
+
+    fn report_suppressed(&self, state: &mut State, now: Instant) {
+        let count = std::mem::take(&mut state.suppressed);
+        state.suppressed_reported = Some(now);
+        let (runtime, executable) = runtime();
+        self.push(
+            state,
+            *runtime,
+            executable.clone(),
+            ProcessEventKindWire::Suppressed { count },
+        );
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
         self.state
             .lock()
@@ -190,13 +578,20 @@ impl ProcessEventLog {
 
 /// An upper bound on one event's encoded size.
 fn encoded_size(event: &ProcessEventWire) -> usize {
-    event.executable.len() + 128
+    let previous = match &event.kind {
+        ProcessEventKindWire::Executed {
+            previous_executable,
+            parent_executable,
+        } => previous_executable.len() + parent_executable.len(),
+        _ => 0,
+    };
+    event.executable.len() + previous + 128
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
     use std::time::Instant;
 
     fn process(pid: u32) -> ProcessInstance {
@@ -355,6 +750,349 @@ mod tests {
         assert_eq!(lost, 0);
         assert_eq!(sequences(&events), [1]);
         assert_eq!(events[0].process.pid, 10);
+    }
+
+    fn executed() -> ProcessEventKindWire {
+        ProcessEventKindWire::Executed {
+            previous_executable: "/bin/sh".to_string(),
+            parent_executable: "/bin/sh".to_string(),
+        }
+    }
+
+    #[test]
+    fn execs_over_the_rate_are_reported_as_one_suppressed_count() {
+        let log = ProcessEventLog::with_exec_rate(8, 2, 1);
+        for pid in 1..=5 {
+            log.record_exec(process(pid), "/bin/true", executed());
+        }
+        log.record(process(9), "/bin/sh", ProcessEventKindWire::Launched);
+
+        let (events, _) = log.read(Some(0), MAX_READ, Duration::ZERO);
+        let kinds: Vec<_> = events.iter().map(|event| event.kind.clone()).collect();
+        assert_eq!(
+            kinds,
+            [
+                executed(),
+                executed(),
+                ProcessEventKindWire::Launched,
+                ProcessEventKindWire::Suppressed { count: 3 },
+            ]
+        );
+        assert_eq!(events[3].process.pid, std::process::id());
+
+        let (events, _) = log.read(Some(events[3].sequence), MAX_READ, Duration::ZERO);
+        assert!(events.is_empty());
+    }
+
+    #[test]
+    fn suppressed_execs_are_reported_at_most_once_per_interval() {
+        let log = ProcessEventLog::with_exec_rate(16, 0, 1)
+            .reporting_suppressed_every(Duration::from_millis(200));
+        log.record_exec(process(1), "/bin/true", executed());
+        let (first, _) = log.read(Some(0), MAX_READ, Duration::ZERO);
+        assert_eq!(first[0].kind, ProcessEventKindWire::Suppressed { count: 1 });
+
+        for pid in 2..=4 {
+            log.record_exec(process(pid), "/bin/true", executed());
+        }
+        let after = first[0].sequence;
+        let (events, _) = log.read(Some(after), MAX_READ, Duration::ZERO);
+        assert!(events.is_empty(), "{events:?}");
+
+        // A waiting read returns the count once the interval has passed.
+        let started = Instant::now();
+        let (events, _) = log.read(Some(after), MAX_READ, Duration::from_secs(10));
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert_eq!(
+            events
+                .iter()
+                .map(|event| event.kind.clone())
+                .collect::<Vec<_>>(),
+            [ProcessEventKindWire::Suppressed { count: 3 }]
+        );
+    }
+
+    #[test]
+    fn a_waiting_read_wakes_for_suppressed_execs() {
+        let log = Arc::new(ProcessEventLog::with_exec_rate(8, 0, 1));
+        let writer = log.clone();
+        let recorder = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            writer.record_exec(process(7), "/bin/true", executed());
+        });
+        let (events, _) = log.read(Some(0), MAX_READ, Duration::from_secs(10));
+        recorder.join().unwrap();
+        assert_eq!(
+            events
+                .iter()
+                .map(|event| event.kind.clone())
+                .collect::<Vec<_>>(),
+            [ProcessEventKindWire::Suppressed { count: 1 }]
+        );
+    }
+
+    #[test]
+    fn an_exec_left_unobserved_is_reported_as_suppressed() {
+        let log = ProcessEventLog::new(8);
+        log.suppress_exec();
+        let (events, _) = log.read(Some(0), MAX_READ, Duration::ZERO);
+        assert_eq!(
+            events
+                .iter()
+                .map(|event| event.kind.clone())
+                .collect::<Vec<_>>(),
+            [ProcessEventKindWire::Suppressed { count: 1 }]
+        );
+    }
+
+    #[test]
+    fn the_exec_rate_refills_over_time() {
+        let log = ProcessEventLog::with_exec_rate(8, 1, 1_000);
+        log.record_exec(process(1), "/bin/true", executed());
+        log.record_exec(process(2), "/bin/true", executed());
+        std::thread::sleep(Duration::from_millis(20));
+        log.record_exec(process(3), "/bin/true", executed());
+
+        let (events, _) = log.read(Some(0), MAX_READ, Duration::ZERO);
+        let pids: Vec<_> = events
+            .iter()
+            .filter(|event| event.kind == executed())
+            .map(|event| event.process.pid)
+            .collect();
+        assert_eq!(pids, [1, 3]);
+    }
+
+    /// The workload's execs are recorded under the pid that makes them,
+    /// with the parent of that pid, and the runtime's own spawns and execs
+    /// that cannot run are not.
+    #[test]
+    fn workload_execs_are_recorded_with_their_parent() {
+        use std::os::unix::ffi::OsStrExt as _;
+
+        const CHILD_MARKER: &str = "OPENSHELL_TEST_EXEC_EVENTS_CHILD";
+        if std::env::var_os(CHILD_MARKER).is_some() {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let link = dir.path().join(std::ffi::OsStr::from_bytes(b"tr\xffue"));
+            std::os::unix::fs::symlink("/bin/true", &link).expect("link");
+            let status = std::process::Command::new("/bin/sh")
+                .arg("-c")
+                .arg(
+                    "/nonexistent-exec 2>/dev/null; /etc/passwd 2>/dev/null; \"$1\"; \
+                     exec /proc/self/exe -c 'exec /bin/true'",
+                )
+                .arg("sh")
+                .arg(&link)
+                .status()
+                .expect("run shell");
+            assert!(status.success());
+            return;
+        }
+
+        let _recording = Recording::start();
+        let first = log().lock().next_sequence;
+        let (launcher, listener) = crate::linux::workload_launcher::start(true).expect("launcher");
+        let listener = Arc::new(listener);
+        let done = Arc::new(AtomicBool::new(false));
+        let broker = {
+            let done = done.clone();
+            std::thread::spawn(move || serve_notifications(&listener, &done))
+        };
+        let executable = std::env::current_exe().expect("test executable");
+        let mut child = launcher
+            .execute(move || {
+                std::process::Command::new(executable)
+                    .args([
+                        "--exact",
+                        "process_events::tests::workload_execs_are_recorded_with_their_parent",
+                        "--nocapture",
+                    ])
+                    .env(CHILD_MARKER, "1")
+                    .spawn()
+            })
+            .expect("launcher result")
+            .expect("spawn child");
+        let child_pid = child.id();
+        assert!(child.wait().expect("wait child").success());
+        done.store(true, Ordering::Release);
+        broker.join().expect("broker");
+
+        let (events, _) = log().read(Some(first - 1), usize::MAX, Duration::ZERO);
+        let execs: Vec<_> = events
+            .iter()
+            .filter(|event| matches!(event.kind, ProcessEventKindWire::Executed { .. }))
+            .collect();
+        assert!(
+            !events.iter().any(|event| event.process.pid == child_pid),
+            "the runtime's own spawn is not an exec event"
+        );
+        assert_eq!(execs.len(), 4, "{execs:#?}");
+        let (shell, linked, reexec, replaced) = (execs[0], execs[1], execs[2], execs[3]);
+        let shell_exe = shell.executable.clone();
+        assert!(shell_exe.contains("sh"), "{shell_exe}");
+        assert_eq!(shell.process.parent_pid, child_pid);
+        let test_binary = std::fs::canonicalize(std::env::current_exe().unwrap())
+            .unwrap()
+            .display()
+            .to_string();
+        assert_eq!(
+            shell.kind,
+            ProcessEventKindWire::Executed {
+                previous_executable: test_binary.clone(),
+                parent_executable: test_binary.clone(),
+            }
+        );
+        // A file named by bytes that are not UTF-8 is still recorded.
+        assert!(
+            linked.executable.ends_with("/true"),
+            "{}",
+            linked.executable
+        );
+        assert_eq!(linked.process.parent_pid, shell.process.pid);
+        // `/proc/self` names the caller, not the runtime.
+        assert_eq!(reexec.process, shell.process);
+        assert_eq!(reexec.executable, shell_exe);
+        assert_eq!(replaced.process, shell.process);
+        assert!(
+            replaced.executable.ends_with("/true"),
+            "{}",
+            replaced.executable
+        );
+        assert_eq!(
+            replaced.kind,
+            ProcessEventKindWire::Executed {
+                previous_executable: shell_exe,
+                parent_executable: test_binary,
+            }
+        );
+    }
+
+    /// Held by each test that records execs, since they share the log.
+    struct Recording(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
+
+    impl Recording {
+        fn start() -> Self {
+            static TURN: Mutex<()> = Mutex::new(());
+            Self(
+                TURN.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+            )
+        }
+    }
+
+    /// The runtime's own spawns do not wait behind a stalled exec observer.
+    #[test]
+    fn a_runtime_spawn_does_not_wait_for_the_exec_observer() {
+        let _recording = Recording::start();
+        let (launcher, listener) = crate::linux::workload_launcher::start(true).expect("launcher");
+        let listener = Arc::new(listener);
+        let done = Arc::new(AtomicBool::new(false));
+        let broker = {
+            let done = done.clone();
+            std::thread::spawn(move || serve_notifications(&listener, &done))
+        };
+        let stalled = OBSERVER_STALL
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let exited = std::thread::scope(|scope| {
+            let (spawned, spawn) = mpsc::channel();
+            let launcher = &launcher;
+            scope.spawn(move || {
+                let exited = launcher
+                    .execute(|| std::process::Command::new("/bin/true").spawn())
+                    .expect("launcher result")
+                    .and_then(|mut child| child.wait());
+                let _ = spawned.send(exited);
+            });
+            let exited = spawn.recv_timeout(Duration::from_secs(5));
+            drop(stalled);
+            exited
+        });
+        done.store(true, Ordering::Release);
+        broker.join().expect("broker");
+        assert!(
+            exited
+                .expect("the spawn returned while the observer was stalled")
+                .expect("spawn")
+                .success()
+        );
+    }
+
+    /// An exec from a thread other than the process's first is recorded
+    /// under the process, which the exec leaves with only that thread.
+    #[test]
+    fn an_exec_from_a_secondary_thread_is_recorded_under_its_process() {
+        use std::os::unix::process::CommandExt as _;
+
+        const CHILD_MARKER: &str = "OPENSHELL_TEST_THREAD_EXEC_CHILD";
+        if std::env::var_os(CHILD_MARKER).is_some() {
+            let error = std::thread::spawn(|| std::process::Command::new("/bin/true").exec())
+                .join()
+                .expect("exec thread");
+            panic!("exec failed: {error}");
+        }
+
+        let _recording = Recording::start();
+        let first = log().lock().next_sequence;
+        let (launcher, listener) = crate::linux::workload_launcher::start(true).expect("launcher");
+        let listener = Arc::new(listener);
+        let done = Arc::new(AtomicBool::new(false));
+        let broker = {
+            let done = done.clone();
+            std::thread::spawn(move || serve_notifications(&listener, &done))
+        };
+        let executable = std::env::current_exe().expect("test executable");
+        let mut child = launcher
+            .execute(move || {
+                std::process::Command::new(executable)
+                    .args([
+                        "--exact",
+                        "process_events::tests::an_exec_from_a_secondary_thread_is_recorded_under_its_process",
+                        "--nocapture",
+                    ])
+                    .env(CHILD_MARKER, "1")
+                    .stdout(std::process::Stdio::null())
+                    .spawn()
+            })
+            .expect("launcher result")
+            .expect("spawn child");
+        let child_pid = child.id();
+        assert!(child.wait().expect("wait child").success());
+        done.store(true, Ordering::Release);
+        broker.join().expect("broker");
+
+        let (events, _) = log().read(Some(first - 1), usize::MAX, Duration::ZERO);
+        let exec = events
+            .iter()
+            .find(|event| {
+                matches!(event.kind, ProcessEventKindWire::Executed { .. })
+                    && event.executable.ends_with("/true")
+            })
+            .unwrap_or_else(|| panic!("no exec of /bin/true: {events:#?}"));
+        assert_eq!(exec.process.pid, child_pid);
+    }
+
+    #[allow(unsafe_code)]
+    fn serve_notifications(listener: &Arc<NotificationListener>, done: &AtomicBool) {
+        use std::os::fd::BorrowedFd;
+        while !done.load(Ordering::Acquire) {
+            // SAFETY: the listener outlives this borrow.
+            let fd = unsafe { BorrowedFd::borrow_raw(listener.as_raw_fd()) };
+            let mut descriptors = [nix::poll::PollFd::new(fd, nix::poll::PollFlags::POLLIN)];
+            if nix::poll::poll(&mut descriptors, nix::poll::PollTimeout::from(50_u16)).unwrap_or(0)
+                == 0
+            {
+                continue;
+            }
+            let Ok(notification) = listener.receive() else {
+                continue;
+            };
+            let syscall = i64::from(notification.syscall);
+            if syscall == libc::SYS_execve || syscall == libc::SYS_execveat {
+                observe_exec(listener, notification).expect("continue exec");
+            } else {
+                let _ = listener.respond_continue(notification.id);
+            }
+        }
     }
 
     #[test]

@@ -126,6 +126,10 @@ const ANNOTATION_SANDBOX_RUNTIME_SUPERVISOR_UID: &str =
 const ANNOTATION_SANDBOX_RUNTIME_MAIN_PROCESS_SPEC: &str =
     "openshell.ai/sandbox-runtime-main-process-spec";
 const ANNOTATION_SANDBOX_RUNTIME_LOG_LEVEL: &str = "openshell.ai/sandbox-runtime-log-level";
+/// Whether the sandbox runtime stops each exec, as the gateway chose at
+/// creation. Absent on sandboxes created before the choice existed.
+const ANNOTATION_SANDBOX_RUNTIME_PROCESS_EXEC_EVENTS: &str =
+    "openshell.ai/sandbox-runtime-process-exec-events";
 const ANNOTATION_SANDBOX_RUNTIME_NETWORK_POLICY_UID: &str =
     "openshell.ai/sandbox-runtime-network-policy-uid";
 const ANNOTATION_SANDBOX_RUNTIME_NETWORK_POLICY_GENERATION: &str =
@@ -2800,6 +2804,14 @@ impl KubernetesComputeDriver {
             ANNOTATION_SANDBOX_RUNTIME_LOG_LEVEL.to_string(),
             log_level.clone(),
         );
+        annotations.insert(
+            ANNOTATION_SANDBOX_RUNTIME_PROCESS_EXEC_EVENTS.to_string(),
+            sandbox
+                .spec
+                .as_ref()
+                .is_some_and(|spec| spec.process_exec_events)
+                .to_string(),
+        );
         let control_connection = KubernetesControlConnection::RuntimeInitiated;
         annotations.insert(
             ANNOTATION_SANDBOX_RUNTIME_CONTROL_CONNECTION.to_string(),
@@ -3508,6 +3520,10 @@ impl KubernetesComputeDriver {
             agent_uid,
             agent_gid,
             child_env,
+            sandbox
+                .spec
+                .as_ref()
+                .is_some_and(|spec| spec.process_exec_events),
             &launch_authentication,
             staged,
         )
@@ -3929,6 +3945,7 @@ impl KubernetesComputeDriver {
         agent_uid: u32,
         agent_gid: u32,
         child_env: std::collections::HashMap<String, String>,
+        process_exec_events: bool,
         launch_authentication: &openshell_core::jwt::SandboxLaunchAuthentication,
         staged: StagedBootstrapMaterial,
     ) -> Result<(), KubernetesDriverError> {
@@ -4094,6 +4111,7 @@ impl KubernetesComputeDriver {
             host_gateway_ip: self.config.host_gateway_ip.parse().ok(),
             workload_identity,
             child_env,
+            process_exec_events,
         }
         .provision()
         .map_err(|error| KubernetesDriverError::Message(error.to_string()))?;
@@ -4964,6 +4982,7 @@ impl KubernetesComputeDriver {
                 agent_uid,
                 agent_gid,
                 child_env,
+                process_exec_events_from_sandbox_object(&object),
                 &launch_authentication,
                 staged,
             )
@@ -9220,6 +9239,15 @@ fn platform_config_struct(template: &SandboxTemplate, key: &str) -> Option<serde
     }
 }
 
+fn process_exec_events_from_sandbox_object(object: &DynamicObject) -> bool {
+    object
+        .metadata
+        .annotations
+        .as_ref()
+        .and_then(|annotations| annotations.get(ANNOTATION_SANDBOX_RUNTIME_PROCESS_EXEC_EVENTS))
+        .is_some_and(|value| value == "true")
+}
+
 fn child_environment_from_sandbox_object(
     object: &DynamicObject,
 ) -> std::collections::HashMap<String, String> {
@@ -10160,6 +10188,32 @@ mod tests {
         );
     }
 
+    /// A restarted generation keeps the exec trap its sandbox was created
+    /// with; sandboxes created before the choice existed have none.
+    #[test]
+    fn restart_reads_the_exec_events_chosen_at_creation() {
+        let resource = ApiResource::from_gvk(&GroupVersionKind::gvk(
+            SANDBOX_GROUP,
+            SANDBOX_VERSION_V1BETA1,
+            SANDBOX_KIND,
+        ));
+        for (annotation, expected) in [(Some("true"), true), (Some("false"), false), (None, false)]
+        {
+            let mut sandbox = DynamicObject::new("sandbox", &resource);
+            sandbox.metadata.annotations = annotation.map(|value| {
+                BTreeMap::from([(
+                    ANNOTATION_SANDBOX_RUNTIME_PROCESS_EXEC_EVENTS.to_string(),
+                    value.to_string(),
+                )])
+            });
+            assert_eq!(
+                process_exec_events_from_sandbox_object(&sandbox),
+                expected,
+                "{annotation:?}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn admission_revalidates_stopped_sandbox_without_runtime_generation() {
         let driver = KubernetesComputeDriver::new_for_test(KubernetesComputeConfig::default());
@@ -10695,6 +10749,7 @@ mod tests {
             )
             .unwrap(),
             child_env: std::collections::HashMap::new(),
+            process_exec_events: false,
         }
         .provision()
         .unwrap();

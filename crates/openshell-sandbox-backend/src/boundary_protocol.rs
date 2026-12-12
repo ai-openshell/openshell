@@ -582,6 +582,10 @@ pub struct BoundaryConfig {
     /// Driver-resolved environment exposed only to workload processes.
     #[serde(default)]
     pub child_env: std::collections::HashMap<String, String>,
+    /// Whether each exec in the workload stops for the runtime, so it can
+    /// record execs when the supervisor asks. Fixed for the boundary's life.
+    #[serde(default)]
+    pub process_exec_events: bool,
 }
 
 /// Default time a runtime keeps a workload frozen, after losing its
@@ -1074,11 +1078,22 @@ pub struct ProcessEventWire {
     pub time_ms: i64,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProcessEventKindWire {
     Launched,
     Exited(ExitStatusWire),
+    /// The process replaced `previous_executable` with the event's
+    /// executable. `parent_executable` is its parent's at the time.
+    Executed {
+        previous_executable: String,
+        parent_executable: String,
+    },
+    /// Exec events not recorded because they exceeded the runtime's rate. The
+    /// event's process is the runtime.
+    Suppressed {
+        count: u64,
+    },
 }
 
 /// Sandbox-monotonic timing carried across the boundary protocol.

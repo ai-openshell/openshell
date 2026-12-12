@@ -353,8 +353,9 @@ pub fn install_listener(syscalls: &[i64]) -> io::Result<NotificationListener> {
 /// `send()`/null-destination
 /// `sendto()` retains the audited cBPF fast path. `accept`/`accept4` run
 /// natively: the broker binds every INET socket to loopback before injecting
-/// it, and accepted sockets inherit their listener's binding.
-pub fn install_workload_listener() -> io::Result<NotificationListener> {
+/// it, and accepted sockets inherit their listener's binding. With
+/// `trap_exec`, every exec in the workload also stops for the listener.
+pub fn install_workload_listener(trap_exec: bool) -> io::Result<NotificationListener> {
     #[allow(unused_mut)] // SYS_open is unavailable on some architectures.
     let mut syscalls = vec![
         libc::SYS_socket,
@@ -373,6 +374,9 @@ pub fn install_workload_listener() -> io::Result<NotificationListener> {
         libc::SYS_openat,
         libc::SYS_openat2,
     ];
+    if trap_exec {
+        syscalls.extend([libc::SYS_execve, libc::SYS_execveat]);
+    }
     syscalls.extend(
         crate::linux::process_sched::MEDIATED_PROCESS_SCHED_SYSCALLS
             .iter()
