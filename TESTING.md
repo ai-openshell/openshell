@@ -602,9 +602,16 @@ sandbox. Each of its packages needs one way of installing the chart: `runtime`
 runs on the `k3s` and `k3s-ha` installers, `workspace-managed` and
 `workspace-operator` on `k3s-workspace-managed` and `k3s-workspace-operator`,
 `credential-drivers` on `k3s-credentials-secrets` and
-`k3s-credentials-vault`, and `spire` on `k3s-spire`. Conformance doesn't run on
-these installers. Every k3s installer publishes the cluster's kubeconfig and the
-release namespace for `tests/support/kube`.
+`k3s-credentials-vault`, `spire` on `k3s-spire`, `app-listener` on
+`k3s-app-listener` and `k3s-app-listener-push` (dedicated supervisors with poll
+and push delivery) and `k3s-app-listener-shared` (a shared supervisor pool),
+and `app-listener-disabled` on `k3s-app-listener-disabled` and
+`k3s-app-listener-disabled-shared`. Conformance doesn't run on these installers.
+`k3s-external-driver` runs conformance against the standalone Kubernetes
+driver, run on the node as the gateway's external compute driver. Its rows run
+only when the caller passes `--kubernetes-driver`, as Branch E2E does, since
+other callers don't build the driver. Every k3s installer publishes the
+cluster's kubeconfig and the release namespace for `tests/support/kube`.
 
 A k3s installer is a `k3sInstaller` in `tests/tmachine/config.nix`: fixture
 playbooks (`ansible/playbooks/k3s-<fixture>.yaml`) that stage what the gateway
@@ -868,7 +875,6 @@ Available task variants:
 | `e2e:kubernetes:db` | All database backend scenarios (SQLite + external PostgreSQL) |
 | `e2e:kubernetes:sidecar` | Supervisor sidecar topology overlay |
 | `e2e:kubernetes:v1alpha1` | Agent Sandbox v1alpha1 compatibility |
-| `e2e:kubernetes:external-driver` | External Kubernetes driver sidecar |
 | `e2e:kubernetes:shared-supervisor` | One-member shared supervisor pool for the gateway's sandboxes (gateway TLS through the port-forward) |
 | `e2e:kubernetes:tracing` | Deploys a Jaeger collector, exports gateway traces to it, and fails unless Jaeger receives gateway and Kubernetes compute-driver spans for a new sandbox. The only Kubernetes lane that exports traces |
 
