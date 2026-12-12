@@ -101,6 +101,12 @@
           src: "{{ openbao_fixture_values }}"
         - name: postgres.yaml
           src: "{{ postgres_fixture }}"
+        - name: spire-crds.tgz
+          src: "{{ spire_crds_chart }}"
+        - name: spire.tgz
+          src: "{{ spire_chart }}"
+        - name: spire-values.yaml
+          src: "{{ spire_fixture_values }}"
 
     - name: Render the OpenBao fixture
       ansible.builtin.command:
@@ -113,12 +119,25 @@
       register: k3s_openbao_render
       changed_when: false
 
+    - name: Render the SPIRE fixture
+      ansible.builtin.command:
+        argv:
+          - /usr/local/bin/helm
+          - template
+          - spire
+          - /var/lib/openshell/k3s/spire.tgz
+          - --namespace=spire
+          - --values=/var/lib/openshell/k3s/spire-values.yaml
+      register: k3s_spire_render
+      changed_when: false
+
     - name: Pull the images the staged manifests use
       vars:
         k3s_staged_manifests: >-
           {{ lookup('ansible.builtin.file', agent_sandbox_manifest) }}
           {{ lookup('ansible.builtin.file', postgres_fixture) }}
           {{ k3s_openbao_render.stdout }}
+          {{ k3s_spire_render.stdout }}
         k3s_image_pattern: 'image:[ \t]*"?([^\s"]+)'
       ansible.builtin.command:
         argv: [/usr/local/bin/k3s, crictl, pull, "{{ item }}"]
