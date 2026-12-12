@@ -377,7 +377,8 @@ mod linux {
             | BoundaryListenerConfig::Vsock { .. }
             | BoundaryListenerConfig::RuntimeInitiatedUnix { .. }
             | BoundaryListenerConfig::RuntimeInitiatedRoutedUnix { .. }
-            | BoundaryListenerConfig::RuntimeInitiatedVsock { .. } => None,
+            | BoundaryListenerConfig::RuntimeInitiatedVsock { .. }
+            | BoundaryListenerConfig::RuntimeInitiatedRoutedVsock { .. } => None,
         };
         let network_broker = NetworkBroker::start(listener, protected_control_port)
             .map_err(|error| format!("start sandbox network broker: {error}"))?;
@@ -531,9 +532,14 @@ mod linux {
                 return Err("boundary control port must be nonzero".to_string());
             }
             BoundaryListenerConfig::RuntimeInitiatedVsock { host_port, tls }
+            | BoundaryListenerConfig::RuntimeInitiatedRoutedVsock { host_port, tls, .. }
                 if *host_port == 0 || *host_port == u32::MAX || !tls_paths_are_absolute(tls) =>
             {
                 return Err("runtime-initiated vsock requires a valid host port and absolute certificate paths".into());
+            }
+            BoundaryListenerConfig::RuntimeInitiatedRoutedVsock { route, .. } => {
+                openshell_sandbox_backend::runtime_routed::validate_route_handle(route)
+                    .map_err(|error| error.to_string())?;
             }
             BoundaryListenerConfig::RuntimeInitiatedTlsTcp {
                 authority,
@@ -775,7 +781,8 @@ mod linux {
             BoundaryListenerConfig::RuntimeInitiatedTlsTcp { tls, .. }
             | BoundaryListenerConfig::RuntimeInitiatedUnix { tls, .. }
             | BoundaryListenerConfig::RuntimeInitiatedRoutedUnix { tls, .. }
-            | BoundaryListenerConfig::RuntimeInitiatedVsock { tls, .. } => Some(tls),
+            | BoundaryListenerConfig::RuntimeInitiatedVsock { tls, .. }
+            | BoundaryListenerConfig::RuntimeInitiatedRoutedVsock { tls, .. } => Some(tls),
             _ => None,
         };
         if let Some(tls) = dial_tls {
@@ -1044,6 +1051,31 @@ mod linux {
                 if let Some(error) = stream.take_error()? {
                     return Err(error);
                 }
+                Ok(PlainControlStream::Unix(stream.into_std()?))
+            }
+            BoundaryListenerConfig::RuntimeInitiatedRoutedVsock {
+                host_port, route, ..
+            } => {
+                let socket =
+                    socket2::Socket::new(socket2::Domain::VSOCK, socket2::Type::STREAM, None)?;
+                socket.set_nonblocking(true)?;
+                match socket.connect(&socket2::SockAddr::vsock(libc::VMADDR_CID_HOST, *host_port)) {
+                    Ok(()) => {}
+                    Err(error) if error.raw_os_error() == Some(libc::EINPROGRESS) => {}
+                    Err(error) => return Err(error),
+                }
+                let mut stream =
+                    tokio::net::UnixStream::from_std(std::os::unix::net::UnixStream::from(socket))?;
+                stream.writable().await?;
+                if let Some(error) = stream.take_error()? {
+                    return Err(error);
+                }
+                let preface =
+                    openshell_sandbox_backend::runtime_routed::encode_route_preface(route)
+                        .map_err(|error| {
+                            io::Error::new(io::ErrorKind::InvalidInput, error.to_string())
+                        })?;
+                stream.write_all(&preface).await?;
                 Ok(PlainControlStream::Unix(stream.into_std()?))
             }
             _ => Err(io::Error::new(
@@ -2682,7 +2714,8 @@ mod linux {
         fn for_listener(listener: &BoundaryListenerConfig) -> Option<Self> {
             match listener {
                 BoundaryListenerConfig::Vsock { .. }
-                | BoundaryListenerConfig::RuntimeInitiatedVsock { .. } => Some(Self {
+                | BoundaryListenerConfig::RuntimeInitiatedVsock { .. }
+                | BoundaryListenerConfig::RuntimeInitiatedRoutedVsock { .. } => Some(Self {
                     run: Arc::new(flush_root_filesystem),
                     timeout: FILESYSTEM_FLUSH_TIMEOUT,
                 }),
@@ -5094,10 +5127,13 @@ mod linux {
                 BoundaryListenerConfig::RuntimeInitiatedTlsTcp { .. }
                 | BoundaryListenerConfig::RuntimeInitiatedUnix { .. }
                 | BoundaryListenerConfig::RuntimeInitiatedRoutedUnix { .. }
-                | BoundaryListenerConfig::RuntimeInitiatedVsock { .. } => Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "runtime-initiated control dials the supervisor and binds no listener",
-                )),
+                | BoundaryListenerConfig::RuntimeInitiatedVsock { .. }
+                | BoundaryListenerConfig::RuntimeInitiatedRoutedVsock { .. } => {
+                    Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "runtime-initiated control dials the supervisor and binds no listener",
+                    ))
+                }
                 BoundaryListenerConfig::TlsTcp { address, tls } => {
                     let (listener, reject_local_peers) = Self::bind_tcp(*address)?;
                     listener.set_nonblocking(true)?;

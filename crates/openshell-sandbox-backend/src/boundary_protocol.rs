@@ -480,6 +480,13 @@ pub enum BoundaryListener {
         host_port: u32,
         tls: SandboxTlsServerConfig,
     },
+    /// Dial a multi-tenant shared supervisor through the VM's vsock device,
+    /// sending an `OSRP` route handle before TLS.
+    RuntimeInitiatedRoutedVsock {
+        host_port: u32,
+        route: String,
+        tls: SandboxTlsServerConfig,
+    },
 }
 
 /// Public verification key staged in the sandbox's immutable auth bundle.

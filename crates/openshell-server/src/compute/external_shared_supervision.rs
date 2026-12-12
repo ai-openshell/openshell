@@ -261,14 +261,25 @@ impl ExternalSharedSupervision {
             certificate_chain_path: PathBuf::from(PLACEHOLDER_TLS_CERT_PATH),
             private_key_path: PathBuf::from(PLACEHOLDER_TLS_KEY_PATH),
         };
-        let listener = if runtime.runtime_unix_socket.trim().is_empty() {
-            BoundaryListener::RuntimeInitiatedTlsTcp {
-                authority: SUPERVISOR_AUTHORITY.to_string(),
-                addresses: prepared.supervisor_addrs,
-                tls: tls_config,
-                route: Some(prepared.route.clone()),
+        let has_unix = !runtime.runtime_unix_socket.trim().is_empty();
+        let has_vsock = runtime.runtime_vsock_port != 0;
+        if has_unix && has_vsock {
+            return Err(Status::invalid_argument(
+                "compute driver cannot set both runtime_unix_socket and runtime_vsock_port",
+            ));
+        }
+        let listener = if has_vsock {
+            if runtime.runtime_vsock_port == u32::MAX {
+                return Err(Status::invalid_argument(
+                    "compute driver runtime_vsock_port must be a valid port",
+                ));
             }
-        } else {
+            BoundaryListener::RuntimeInitiatedRoutedVsock {
+                host_port: runtime.runtime_vsock_port,
+                route: prepared.route.clone(),
+                tls: tls_config,
+            }
+        } else if has_unix {
             let socket_path = PathBuf::from(runtime.runtime_unix_socket.trim());
             if !socket_path.is_absolute() {
                 return Err(Status::invalid_argument(
@@ -279,6 +290,13 @@ impl ExternalSharedSupervision {
                 socket_path,
                 route: prepared.route.clone(),
                 tls: tls_config,
+            }
+        } else {
+            BoundaryListener::RuntimeInitiatedTlsTcp {
+                authority: SUPERVISOR_AUTHORITY.to_string(),
+                addresses: prepared.supervisor_addrs,
+                tls: tls_config,
+                route: Some(prepared.route.clone()),
             }
         };
         let boundary_config = BoundaryConfig {
@@ -535,6 +553,7 @@ mod tests {
             resource_claims: HashMap::from([("vm_id".into(), "vm-42".into())]),
             preferred_member: "node-a".into(),
             runtime_unix_socket: String::new(),
+            runtime_vsock_port: 0,
         };
 
         supervision.publish_launch(prepared, runtime).await.unwrap();
@@ -576,6 +595,7 @@ mod tests {
             resource_claims: HashMap::new(),
             preferred_member: String::new(),
             runtime_unix_socket: "/.openshell/channel/control/supervisor/control.sock".into(),
+            runtime_vsock_port: 0,
         };
         supervision
             .publish_launch(prepared_unix, unix_runtime)

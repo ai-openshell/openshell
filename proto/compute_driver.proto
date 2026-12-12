@@ -310,6 +310,11 @@ message SharedSupervisionRuntime {
   // When set, the gateway emits BoundaryListener::RuntimeInitiatedRoutedUnix
   // instead of RuntimeInitiatedTlsTcp.
   string runtime_unix_socket = 5;
+  // Optional host vsock port forwarding guest vsock connections to the shared
+  // supervisor listener (for local microVM sandboxes). When non-zero, the
+  // gateway emits BoundaryListener::RuntimeInitiatedRoutedVsock instead of
+  // RuntimeInitiatedTlsTcp.
+  uint32 runtime_vsock_port = 6;
 }
 
 // Trusted operator registration delivered to the compute driver on every
