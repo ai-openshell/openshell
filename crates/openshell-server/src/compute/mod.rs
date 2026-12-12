@@ -13778,6 +13778,8 @@ mod tests {
                 "Backend ready; waiting for supervisor session",
             ),
             ("Starting", "VM is starting"),
+            ("PodTerminating", "Workload pod is terminating"),
+            ("PodNotTerminated", "Workload pod has not terminated"),
             (
                 "ContainerCreated",
                 "Podman created the container before starting it",

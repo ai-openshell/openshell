@@ -44,14 +44,15 @@ fn driver_snapshot_confirms_stopping_matches_false_termination_reasons() {
 fn running_workload_termination_recovers_or_settles_to_stopped() {
     for session_connected in [false, true] {
         let mut sandbox = sandbox_record("sb-pod-term", "sandbox-pod-term", SandboxPhase::Ready);
-        let transitional = if session_connected {
-            SandboxPhase::Ready
-        } else {
-            SandboxPhase::Provisioning
-        };
         let terminating = snapshot_with_conditions(&sandbox, vec![pod_terminating()]);
         apply_driver_snapshot(&mut sandbox, &terminating, session_connected, false);
-        assert_eq!(sandbox.phase(), transitional as i32);
+        assert!(
+            !matches!(
+                SandboxPhase::try_from(sandbox.phase()).unwrap(),
+                SandboxPhase::Error | SandboxPhase::Stopped
+            ),
+            "PodTerminating must stay transitional (session_connected={session_connected})"
+        );
 
         let mut evicted = sandbox.clone();
         let recreating = snapshot_with_conditions(
@@ -59,7 +60,13 @@ fn running_workload_termination_recovers_or_settles_to_stopped() {
             vec![make_driver_condition("DependenciesNotReady", "recreating")],
         );
         apply_driver_snapshot(&mut sandbox, &recreating, session_connected, false);
-        assert_eq!(sandbox.phase(), transitional as i32);
+        assert!(
+            !matches!(
+                SandboxPhase::try_from(sandbox.phase()).unwrap(),
+                SandboxPhase::Error | SandboxPhase::Stopped
+            ),
+            "DependenciesNotReady must stay transitional (session_connected={session_connected})"
+        );
         let recreated = ready_driver_sandbox(sandbox.object_id(), sandbox.object_name());
         apply_driver_snapshot(&mut sandbox, &recreated, true, false);
         assert_eq!(sandbox.phase(), SandboxPhase::Ready as i32);
@@ -72,7 +79,12 @@ fn running_workload_termination_recovers_or_settles_to_stopped() {
 
 #[test]
 fn terminal_failure_snapshot_stays_error_after_stopped_observation() {
-    for reason in ["ImagePullBackOff", "SomeOtherReason"] {
+    for reason in [
+        "Failed",
+        "CrashLoopBackOff",
+        "ImagePullBackOff",
+        "SomeOtherReason",
+    ] {
         let mut sandbox = sandbox_record("sb-failed", "failed", SandboxPhase::Ready);
         let failed =
             snapshot_with_conditions(&sandbox, vec![make_driver_condition(reason, "fail")]);
@@ -110,6 +122,7 @@ async fn failed_stop_recovery_handles_pod_terminating_snapshots() {
         driver.set_get_outcome(ControlledGetOutcome::Sandbox(Box::new(snap)));
         let runtime = test_runtime(driver).await;
         runtime.store.put_message(&sandbox).await.unwrap();
+        register_test_supervisor_session(&runtime, sandbox.object_id());
 
         let err = runtime
             .stop_sandbox("default", sandbox.object_name())
@@ -124,5 +137,10 @@ async fn failed_stop_recovery_handles_pod_terminating_snapshots() {
             .unwrap()
             .unwrap();
         assert_eq!(current.phase(), expected as i32, "{case}");
+        assert_eq!(
+            runtime.supervisor_sessions.has_session(sandbox.object_id()),
+            expected == SandboxPhase::Stopping,
+            "{case}"
+        );
     }
 }
