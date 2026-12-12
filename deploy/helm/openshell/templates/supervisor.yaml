@@ -4,7 +4,7 @@
 {{- range .Values.imagePullSecrets -}}
 {{- $imagePullSecrets = append $imagePullSecrets .name -}}
 {{- end -}}
-{{- if include "openshell.supervisorEnabled" . }}
+{{- if include "openshell.supervisorChartWorkloadEnabled" . }}
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 {{- $shared := get $kubernetes "shared_supervisor" }}
@@ -14,16 +14,6 @@
 {{- $appPort := get $app "port" | default 8443 }}
 {{- $listenHost := include "openshell.listenHost" .Values.supervisor.listenAddress }}
 {{- $metricsPort := int (include "openshell.supervisorMetricsPort" .) }}
-{{- if and $metricsPort (or (eq $metricsPort 5501) (eq $metricsPort (int (get $shared "runtime_port"))) (and (get $app "enabled") (eq $metricsPort (int $appPort)))) }}
-{{- fail "supervisor metrics port must differ from runtime, health, and enabled app listener ports" }}
-{{- end }}
-{{- if get $app "enabled" }}
-{{- $_ := required "supervisor app listener requires base_url" (get $app "base_url") }}
-{{- $_ := required "supervisor app listener requires tls_secret_name" (get $appDeployment "tls_secret_name") }}
-{{- if or (lt (int $appPort) 1024) (gt (int $appPort) 65535) (eq (int $appPort) 5501) (eq (int $appPort) (int (get $shared "runtime_port"))) }}
-{{- fail "supervisor app listener port must be in 1024..65535 and distinct from runtime and health ports" }}
-{{- end }}
-{{- end }}
 {{- $endpoint := get $kubernetes "grpc_endpoint" }}
 {{- $endpointUrl := urlParse $endpoint }}
 {{- $gatewayTls := and (not .Values.server.disableTls) .Values.server.tls.clientTlsSecretName }}

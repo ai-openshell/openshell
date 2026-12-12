@@ -281,43 +281,45 @@ impl ComputeDriver for ComputeDriverService {
         &self,
         request: Request<EnsureWorkspaceRequest>,
     ) -> Result<Response<EnsureWorkspaceResponse>, Status> {
-        self.rpc_tracer
-            .trace(openshell_otel::rpc::ENSURE_WORKSPACE, async {
-                let workspace = request.into_inner().workspace;
-                if workspace.is_empty() {
-                    return Err(Status::invalid_argument("workspace is required"));
-                }
-                self.driver
-                    .validate_workspace_namespace(&workspace)
-                    .map_err(|error| {
-                        Status::from(openshell_core::ComputeDriverError::from(error))
-                    })?;
-                match self.driver.workspace_mode() {
-                    WorkspaceMode::Managed => {
-                        self.driver.ensure_namespace(&workspace).await.map_err(
-                            |error| match error {
-                                crate::KubernetesDriverError::Precondition(message) => {
-                                    Status::failed_precondition(message)
-                                }
-                                error => Status::internal(error.to_string()),
-                            },
-                        )?;
+        Box::pin(
+            self.rpc_tracer
+                .trace(openshell_otel::rpc::ENSURE_WORKSPACE, async {
+                    let workspace = request.into_inner().workspace;
+                    if workspace.is_empty() {
+                        return Err(Status::invalid_argument("workspace is required"));
                     }
-                    WorkspaceMode::Operator => {
-                        self.driver.wait_for_operator_allowlist().await?;
-                        if let Some(allowlist) = self.driver.operator_allowlist()
-                            && !allowlist.contains(&workspace)
-                        {
-                            return Err(Status::permission_denied(format!(
-                                "workspace '{workspace}' is not in the operator namespace allowlist"
-                            )));
+                    self.driver
+                        .validate_workspace_namespace(&workspace)
+                        .map_err(|error| {
+                            Status::from(openshell_core::ComputeDriverError::from(error))
+                        })?;
+                    match self.driver.workspace_mode() {
+                        WorkspaceMode::Managed => {
+                            self.driver.ensure_namespace(&workspace).await.map_err(
+                                |error| match error {
+                                    crate::KubernetesDriverError::Precondition(message) => {
+                                        Status::failed_precondition(message)
+                                    }
+                                    error => Status::internal(error.to_string()),
+                                },
+                            )?;
                         }
+                        WorkspaceMode::Operator => {
+                            self.driver.wait_for_operator_allowlist().await?;
+                            if let Some(allowlist) = self.driver.operator_allowlist()
+                                && !allowlist.contains(&workspace)
+                            {
+                                return Err(Status::permission_denied(format!(
+                                    "workspace '{workspace}' is not in the operator namespace allowlist"
+                                )));
+                            }
+                        }
+                        WorkspaceMode::Shared => {}
                     }
-                    WorkspaceMode::Shared => {}
-                }
-                Ok(Response::new(EnsureWorkspaceResponse {}))
-            })
-            .await
+                    Ok(Response::new(EnsureWorkspaceResponse {}))
+                }),
+        )
+        .await
     }
 
     async fn delete_workspace(

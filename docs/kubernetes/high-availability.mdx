@@ -568,7 +568,8 @@ replicas so sandboxes can fail over:
 gatewayConfig:
   openshell.drivers.kubernetes:
     # Creates a supervisor Deployment alongside the gateway.
-    # Use supervisor_topology: node for one supervisor per node.
+    # Use supervisor_topology: node for one supervisor per node, or workspace
+    # for one shared supervisor pool per managed workspace namespace.
     supervisor_topology: gateway
 
 supervisor:
@@ -776,9 +777,44 @@ other Pods are preempted or evicted before the supervisor. Clusters that limit
 critical priority classes to `kube-system` need a ResourceQuota that allows it
 in the release namespace.
 
-Switching `supervisor_topology` between `gateway` and `node` terminates
-running shared sandboxes at the recovery timeout. Restart them to run under
-the new topology.
+Switching `supervisor_topology` between `gateway`, `node`, and `workspace`
+terminates running shared sandboxes at the recovery timeout. Restart them to
+run under the new topology.
+
+### Run one supervisor per workspace
+
+With `supervisor_topology: workspace` and `workspace_mode: managed`, the
+Kubernetes driver reconciles a dedicated shared supervisor pool inside each
+managed workspace namespace (`openshell-<gateway-id>-<workspace>`) instead of
+deploying a release-wide supervisor workload. Each workspace's sandboxes connect
+only to the supervisor pool in their own namespace.
+
+```yaml
+gatewayConfig:
+  openshell.drivers.kubernetes:
+    workspace_mode: managed
+    supervisor_topology: workspace
+
+supervisor:
+  replicas: 2
+```
+
+Each workspace receives its own supervisor `ServiceAccount`, workspace-scoped
+token `Secret`, gateway CA copy, `Service`, `Deployment`, `PodDisruptionBudget`
+(when `supervisor.podDisruptionBudget.enabled` is `true`), and same-namespace
+`NetworkPolicy`.
+The supervisor's Pod-bound token proves its managed namespace and required
+labels, and its session JWT is bound to that workspace, so a supervisor in one
+workspace cannot claim or serve sandboxes in another workspace.
+
+Because the driver provisions each workspace supervisor lazily when the
+namespace is created, the first sandbox in a new workspace waits up to
+`runtime_bootstrap_grace_seconds` (300 seconds by default) for its supervisor
+Pod to attach. Manual replica scaling with `kubectl scale` on a workspace
+Deployment is preserved across subsequent reconciliations. The chart disables
+HPA and release-namespace supervisor workloads in this topology, and deletes
+the supervisor resources automatically when the managed workspace namespace is
+deleted.
 
 ## Next Steps
 

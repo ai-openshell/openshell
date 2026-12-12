@@ -3998,6 +3998,8 @@ mod tests {
                     token_id: "token".to_string(),
                     expires_at: i64::MAX,
                     node: None,
+                    workspace: None,
+                    pod_name: None,
                 },
             });
             let supervisor_chain = || {

@@ -1718,7 +1718,8 @@ fn normalize_service_routing_domain(domain: &str) -> Option<String> {
     Some(domain.to_string())
 }
 
-fn is_dns_label(label: &str) -> bool {
+#[must_use]
+pub fn is_dns_label(label: &str) -> bool {
     if label.is_empty() || label.len() > 63 || label.starts_with('-') || label.ends_with('-') {
         return false;
     }

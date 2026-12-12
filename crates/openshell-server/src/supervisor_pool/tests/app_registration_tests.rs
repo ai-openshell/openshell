@@ -134,6 +134,7 @@ async fn gateway_retries_listener_registration_and_publishes_without_host_reconn
                     supervisor_instance_id: None,
                     takeover: None,
                     pinned_node: None,
+                    workspace: None,
                 },
             )]),
             desired: BTreeSet::from([route.into()]),
@@ -164,6 +165,8 @@ async fn gateway_retries_listener_registration_and_publishes_without_host_reconn
                         token_id: "test-token".into(),
                         expires_at: i64::MAX,
                         node: None,
+                        workspace: None,
+                        pod_name: None,
                     },
                 }));
             Ok(request)

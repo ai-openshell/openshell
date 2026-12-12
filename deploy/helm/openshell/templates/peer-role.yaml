@@ -18,7 +18,7 @@ rules:
       - pods
     verbs:
       - get
-  {{- if include "openshell.supervisorEnabled" . }}
+  {{- if include "openshell.supervisorChartWorkloadEnabled" . }}
   # The Kubernetes driver reads the shared supervisor Service to scope each
   # sandbox's control egress to the supervisor Pods it selects.
   - apiGroups:

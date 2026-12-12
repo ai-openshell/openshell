@@ -234,3 +234,68 @@ tests:
       - equal:
           path: metadata.name
           value: openshell-node-reader-my-namespace
+
+  - it: grants resource-scoped workspace supervisor RBAC in managed workspace topology
+    set:
+      gatewayConfig:
+        openshell.drivers.kubernetes:
+          workspace_mode: managed
+          supervisor_topology: workspace
+    asserts:
+      - contains:
+          path: rules
+          content:
+            apiGroups: ["apps"]
+            resources: ["deployments"]
+            verbs: ["create"]
+      - contains:
+          path: rules
+          content:
+            apiGroups: ["apps"]
+            resources: ["deployments"]
+            resourceNames: ["openshell-supervisor"]
+            verbs: ["get", "patch"]
+      - contains:
+          path: rules
+          content:
+            apiGroups: [""]
+            resources: ["services"]
+            resourceNames: ["openshell-supervisor"]
+            verbs: ["patch"]
+      - contains:
+          path: rules
+          content:
+            apiGroups: [""]
+            resources: ["secrets"]
+            resourceNames:
+              - "openshell-supervisor-token"
+              - "openshell-supervisor-token-gateway-ca"
+            verbs: ["get", "patch"]
+      - contains:
+          path: rules
+          content:
+            apiGroups: ["policy"]
+            resources: ["poddisruptionbudgets"]
+            resourceNames: ["openshell-supervisor"]
+            verbs: ["get", "patch"]
+      - contains:
+          path: rules
+          content:
+            apiGroups: ["networking.k8s.io"]
+            resources: ["networkpolicies"]
+            resourceNames: ["openshell-supervisor"]
+            verbs: ["patch"]
+
+  - it: omits workspace supervisor Deployment RBAC outside workspace topology
+    set:
+      gatewayConfig:
+        openshell.drivers.kubernetes:
+          workspace_mode: managed
+          supervisor_topology: gateway
+    asserts:
+      - notContains:
+          path: rules
+          content:
+            apiGroups: ["apps"]
+            resources: ["deployments"]
+            verbs: ["create"]

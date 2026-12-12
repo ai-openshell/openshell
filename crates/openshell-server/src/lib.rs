@@ -258,6 +258,29 @@ fn spawn_gateway_extension_token_refresh(
     });
 }
 
+struct GatewayWorkspaceCredentialMinter {
+    authority: Arc<auth::sandbox_jwt::SandboxSessionJwtAuthority>,
+    ttl: Duration,
+}
+
+impl openshell_supervisor_control::WorkspaceCredentialMinter for GatewayWorkspaceCredentialMinter {
+    fn mint_workspace_credential(
+        &self,
+        workspace: &str,
+    ) -> std::result::Result<openshell_supervisor_control::SupervisorCredential, String> {
+        let minted = self
+            .authority
+            .mint_workspace_supervisor_token(workspace, self.ttl)
+            .map_err(|error| {
+                format!("mint workspace supervisor token for {workspace:?}: {error}")
+            })?;
+        Ok(openshell_supervisor_control::SupervisorCredential {
+            token: minted.token,
+            expires_at: minted.expires_at,
+        })
+    }
+}
+
 /// Mint the shared supervisor's token and renew it at half its lifetime so
 /// the delivered copy is never close to expiry when the supervisor restarts
 /// or reconnects. Minting failures are logged and retried shortly.
@@ -1082,7 +1105,53 @@ pub(crate) async fn run_server(
             validate_peer_endpoint_scheme(&state.config, peer_endpoint)?;
         }
         controller.set_peer_endpoint(state.peer_endpoint.clone().unwrap_or_default());
-        if let Some(account) = controller.host_account() {
+        if controller.members_bound_to_workspaces() {
+            let Some(account) = controller.host_account() else {
+                return Err(Error::config(
+                    "the workspace supervisor topology proves each supervisor Pod with its \
+                     pod-bound token, but the compute driver registered no ServiceAccount for \
+                     shared supervisors",
+                ));
+            };
+            let Some(workspace_gateway_id) = account.workspace_gateway_id.clone() else {
+                return Err(Error::config(
+                    "the workspace supervisor topology requires a gateway_id for managed \
+                     workspace namespace verification",
+                ));
+            };
+            let client = kube::Client::try_default().await.map_err(|error| {
+                Error::config(format!(
+                    "workspace supervisors prove their Pod with Kubernetes TokenReview, but the \
+                     in-cluster client failed: {error}"
+                ))
+            })?;
+            let resolver = Arc::new(auth::peer::LiveWorkspaceSupervisorIdentityResolver::new(
+                client,
+                workspace_gateway_id.clone(),
+                openshell_supervisor_control::SUPERVISOR_IDENTITY_TOKEN_AUDIENCE.to_string(),
+                account.service_account.clone(),
+                account.required_pod_labels.clone(),
+            ));
+            let resolver = Arc::new(auth::peer::CachingWorkspaceSupervisorIdentityResolver::new(
+                resolver,
+                auth::peer::peer_token_cache_ttl_from_env(),
+            ));
+            state.supervisor_authenticator = Some(Arc::new(
+                auth::supervisor_token::SupervisorTokenAuthenticator::new(authority.clone())
+                    .with_workspace_identity_resolver(resolver),
+            ));
+            controller.set_workspace_credential_minter(Arc::new(
+                GatewayWorkspaceCredentialMinter {
+                    authority: authority.clone(),
+                    ttl,
+                },
+            ));
+            info!(
+                gateway_id = %workspace_gateway_id,
+                service_account = %account.service_account,
+                "workspace supervisor identity verification and credential minter enabled"
+            );
+        } else if let Some(account) = controller.host_account() {
             let client = kube::Client::try_default().await.map_err(|error| {
                 Error::config(format!(
                     "shared supervisors prove their Pod with Kubernetes TokenReview, but the \
@@ -1129,7 +1198,9 @@ pub(crate) async fn run_server(
                 .then_some(config.supervisor_app_listener.port),
         )
         .start(shutdown_rx.clone());
-        spawn_supervisor_token_refresh(authority, ttl, controller.clone(), shutdown_rx.clone());
+        if !controller.members_bound_to_workspaces() {
+            spawn_supervisor_token_refresh(authority, ttl, controller.clone(), shutdown_rx.clone());
+        }
     }
 
     if let Some(supervision) = state.compute.dedicated_warm_supervision() {

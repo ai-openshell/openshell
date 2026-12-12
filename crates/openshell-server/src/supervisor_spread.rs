@@ -122,6 +122,7 @@ mod tests {
             leaving: false,
             gateway_replica: gateway_replica.to_string(),
             node: None,
+            workspace: None,
         }
     }
 
