@@ -156,6 +156,10 @@ description = "Test the release, test-guest gateway config, and license header t
 run = "uv run --no-project --with pytest --with pyyaml pytest -o \"python_files=*_test.py\" tasks/scripts/release_formula_test.py tasks/scripts/release_tooling_test.py tasks/scripts/check_proto_compatibility_test.py nix/test-guest/gateway_config_test.py scripts/update_license_headers_test.py"
 hide = true
 
+["e2e:kubernetes:naming-upgrade"]
+description = "Verify legacy and hashed resource names across a Kubernetes gateway upgrade"
+run = "bash e2e/kubernetes/naming-upgrade/run.sh"
+
 ["e2e:cedar"]
 description = "Run the focused Cedar suite against an already running development gateway and supervisor"
 run = "bash e2e/cedar/test.sh"
