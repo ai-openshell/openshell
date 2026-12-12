@@ -3,8 +3,13 @@
 
 //! Build and deliver complete supervisor configuration.
 
+mod inputs;
 pub mod session;
 mod task;
+
+#[cfg(test)]
+#[path = "tests.rs"]
+mod input_tests;
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -33,6 +38,8 @@ use crate::grpc::policy::{
 };
 use crate::supervisor_owner::{OWNER_TTL, SupervisorOwnerIndex, dialable_peer_endpoint};
 
+pub use inputs::BuildInputs;
+use inputs::InputVersions;
 pub use task::Registration;
 use task::{Deliver, FanoutScope, SessionRecord};
 
@@ -353,14 +360,46 @@ impl Deliver for Builder<'_> {
         let state = self.0;
         let sandbox_id = record.sandbox_id.as_str();
         let started = Instant::now();
+        let previous = record
+            .inputs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(mut previous) = previous
+            && state.supervisor_sessions.config_acknowledged(
+                sandbox_id,
+                &record.session_id,
+                &previous.fingerprint,
+            )
+        {
+            let checked =
+                tokio::time::timeout(SANDBOX_CONFIG_BUILD_TIMEOUT, previous.unchanged(state)).await;
+            match checked {
+                Ok(Ok(true)) => {
+                    *record.inputs.lock().unwrap_or_else(PoisonError::into_inner) = Some(previous);
+                    return (false, None);
+                }
+                Ok(Ok(false)) => {}
+                failure => {
+                    *record.inputs.lock().unwrap_or_else(PoisonError::into_inner) = Some(previous);
+                    let (outcome, code) = match failure {
+                        Ok(Err(error)) => ("failed", error.code()),
+                        Err(_) => ("timeout", Code::DeadlineExceeded),
+                        Ok(Ok(_)) => unreachable!(),
+                    };
+                    record_build_failure(sandbox_id, outcome, code, started.elapsed());
+                    return (true, None);
+                }
+            }
+        }
         let built = tokio::time::timeout(
             SANDBOX_CONFIG_BUILD_TIMEOUT,
             build_sandbox_config(state, sandbox_id, record.supported_capabilities.clone()),
         )
         .await;
-        let (inputs, sandbox_config) = match built {
-            Ok(Ok(Some(BuiltSandboxConfig::Built(inputs, sandbox_config)))) => {
-                (*inputs, sandbox_config)
+        let (inputs, sandbox_config, build_inputs) = match built {
+            Ok(Ok(Some(BuiltSandboxConfig::Built(inputs, sandbox_config, build_inputs)))) => {
+                (*inputs, sandbox_config, build_inputs.map(|inputs| *inputs))
             }
             Ok(Ok(Some(BuiltSandboxConfig::Rejected {
                 sandbox_config,
@@ -416,6 +455,9 @@ impl Deliver for Builder<'_> {
         if matches!(owner, OwnerCheck::Remote) {
             notify_peer(state, PeerNotifyTarget::Sandbox(record.sandbox_id.clone()));
         }
+        if failed.is_none() && matches!(owner, OwnerCheck::Current) {
+            *record.inputs.lock().unwrap_or_else(PoisonError::into_inner) = build_inputs;
+        }
         if let Some((outcome, error_code)) = failed {
             record_build_failure(sandbox_id, outcome, error_code, started.elapsed());
         }
@@ -427,7 +469,11 @@ impl Deliver for Builder<'_> {
 }
 
 enum BuiltSandboxConfig {
-    Built(Box<SandboxConfigInputs>, SandboxConfigSnapshot),
+    Built(
+        Box<SandboxConfigInputs>,
+        SandboxConfigSnapshot,
+        Option<Box<BuildInputs>>,
+    ),
     /// The stored configuration is invalid, or is a Cedar policy the
     /// supervisor cannot enforce, so the supervisor receives a not-admitted
     /// configuration and fails closed.
@@ -454,9 +500,10 @@ async fn build_sandbox_config(
         return Ok(None);
     };
     let built = async {
+        let versions = InputVersions::capture(state, &sandbox).await?;
         let inputs = load_sandbox_config_inputs(state, sandbox.clone()).await?;
         let snapshot = build_sandbox_config_snapshot_from_inputs(state, &inputs).await?;
-        Ok::<_, Status>((inputs, snapshot))
+        Ok::<_, Status>((inputs, snapshot, versions))
     }
     .await;
     let rejected = |error: Status| BuiltSandboxConfig::Rejected {
@@ -469,9 +516,13 @@ async fn build_sandbox_config(
         error_code: error.code(),
     };
     match built {
-        Ok((inputs, snapshot)) => Ok(Some(
+        Ok((inputs, snapshot, versions)) => Ok(Some(
             match require_policy_capabilities(supported_capabilities, snapshot.policy.as_ref()) {
-                Ok(()) => BuiltSandboxConfig::Built(Box::new(inputs), snapshot),
+                Ok(()) => {
+                    let build_inputs =
+                        BuildInputs::new(versions, &sandbox, &snapshot).map(Box::new);
+                    BuiltSandboxConfig::Built(Box::new(inputs), snapshot, build_inputs)
+                }
                 Err(error) => rejected(error),
             },
         )),
@@ -933,6 +984,7 @@ fn register_test_apply_session_after(
                 .map(|spec| spec.providers.iter().cloned().collect())
                 .unwrap_or_default(),
             provider_environment: None,
+            inputs: None,
             captured_seq,
             rebuild: false,
             supported_capabilities,
@@ -1793,6 +1845,7 @@ mod tests {
                     workspace: "ws".into(),
                     providers: HashSet::new(),
                     provider_environment: None,
+                    inputs: None,
                     captured_seq: 0,
                     rebuild: false,
                     supported_capabilities: vec![
@@ -2066,6 +2119,7 @@ mod tests {
             workspace: "default".into(),
             providers: HashSet::from(["provider".to_string()]),
             provider_environment: bootstrap.and_then(|bootstrap| bootstrap.provider_environment),
+            inputs: None,
             captured_seq: 0,
             rebuild: false,
             supported_capabilities: vec![

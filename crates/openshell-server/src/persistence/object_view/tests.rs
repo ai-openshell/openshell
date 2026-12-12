@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::persistence::WriteCondition;
+use crate::policy_store::PolicyStoreExt as _;
 
 #[tokio::test]
 async fn named_authority_views_scope_batch_and_refresh_records() {
@@ -250,4 +251,307 @@ async fn assert_bounded_views(store: &Store) {
         Err(super::super::PersistenceError::ViewCapacity)
     ));
     assert!(authority.records.is_empty());
+}
+
+#[tokio::test]
+async fn config_inventory_selects_only_configuration_dependencies() {
+    let store = Store::connect("sqlite::memory:").await.unwrap();
+    assert_config_inventory(&store).await;
+}
+
+#[tokio::test]
+#[ignore = "requires OPENSHELL_TEST_POSTGRES_URL; mise run test:rust:postgres"]
+async fn postgres_config_inventory_selects_only_configuration_dependencies() {
+    let schema = crate::persistence::test_postgres::TestSchema::create("config_inventory").await;
+    let store = schema.connect_store().await;
+    assert_config_inventory(&store).await;
+    store.close().await;
+    schema.drop_schema().await;
+}
+
+async fn assert_config_inventory(store: &Store) {
+    for (kind, id, name, workspace, scope, labels) in [
+        ("sandbox", "sandbox-id", "sandbox", "team", "", None),
+        ("sandbox", "other-sandbox", "other", "team", "", None),
+        (
+            "gateway_settings",
+            "global-settings",
+            "global",
+            "",
+            "",
+            None,
+        ),
+        (
+            "gateway_settings",
+            "other-global",
+            "global",
+            "other",
+            "",
+            None,
+        ),
+        ("sandbox_settings", "settings", "sandbox", "team", "", None),
+        (
+            "sandbox_settings",
+            "other-settings",
+            "other",
+            "team",
+            "",
+            None,
+        ),
+        (
+            "provider_profile",
+            "global-profile",
+            "global-profile",
+            "",
+            "",
+            None,
+        ),
+        (
+            "provider_profile",
+            "team-profile",
+            "team-profile",
+            "team",
+            "",
+            None,
+        ),
+        (
+            "provider_profile",
+            "other-profile",
+            "other-profile",
+            "other",
+            "",
+            None,
+        ),
+        ("provider", "provider-id", "provider", "team", "", None),
+        ("provider", "other-provider", "provider", "other", "", None),
+        (
+            "provider",
+            "unmounted-provider",
+            "unmounted",
+            "team",
+            "",
+            None,
+        ),
+        (
+            "provider_credential_refresh_state",
+            "refresh",
+            "refresh",
+            "team",
+            "provider-id",
+            None,
+        ),
+        (
+            "provider_credential_refresh_state",
+            "other-refresh",
+            "other-refresh",
+            "team",
+            "unmounted-provider",
+            None,
+        ),
+        (
+            "service_endpoint",
+            "endpoint",
+            "endpoint",
+            "team",
+            "",
+            Some(r#"{"sandbox":"sandbox"}"#),
+        ),
+        (
+            "service_endpoint",
+            "other-endpoint",
+            "other-endpoint",
+            "team",
+            "",
+            Some(r#"{"sandbox":"other"}"#),
+        ),
+        (
+            "service_endpoint",
+            "other-workspace-endpoint",
+            "endpoint",
+            "other",
+            "",
+            Some(r#"{"sandbox":"sandbox"}"#),
+        ),
+        (
+            "service_endpoint",
+            "numeric-label",
+            "numeric-label",
+            "team",
+            "",
+            Some(r#"{"sandbox":12}"#),
+        ),
+    ] {
+        store
+            .put_scoped(kind, id, name, workspace, scope, b"payload", labels)
+            .await
+            .unwrap();
+    }
+    for (id, scope, version) in [
+        ("old-policy", "sandbox-id", 1),
+        ("latest-policy", "sandbox-id", 2),
+        ("global-policy", "global-scope", 1),
+        ("other-policy", "other-sandbox", 1),
+    ] {
+        store
+            .put_policy_revision(id, scope, "team", version, b"", "hash")
+            .await
+            .unwrap();
+    }
+    let providers = vec!["provider".to_string()];
+    let mut params = ConfigInputInventoryParams {
+        sandbox_id: "sandbox-id",
+        sandbox_name: "sandbox",
+        workspace: "team",
+        global_policy_scope: "global-scope",
+        providers: &providers,
+        include_service_endpoints: true,
+        max_bytes: 64 * 1024,
+    };
+    let inventory = store.config_input_versions(&params).await.unwrap();
+    let mut ids: Vec<_> = inventory.iter().map(|entry| entry.id.as_str()).collect();
+    ids.sort_unstable();
+    assert_eq!(
+        ids,
+        [
+            "endpoint",
+            "global-policy",
+            "global-profile",
+            "global-settings",
+            "latest-policy",
+            "provider-id",
+            "refresh",
+            "sandbox-id",
+            "settings",
+            "team-profile"
+        ]
+    );
+    params.include_service_endpoints = false;
+    let without_endpoints = store.config_input_versions(&params).await.unwrap();
+    assert_eq!(without_endpoints.len(), inventory.len() - 1);
+    assert!(
+        !without_endpoints
+            .iter()
+            .any(|entry| entry.object_type == "service_endpoint")
+    );
+    params.providers = &[];
+    let without_providers = store.config_input_versions(&params).await.unwrap();
+    assert_eq!(without_providers.len(), without_endpoints.len() - 2);
+    assert!(
+        !without_providers
+            .iter()
+            .any(|entry| entry.object_type == "provider"
+                || entry.object_type == "provider_credential_refresh_state")
+    );
+
+    // JSON numbers must not match a sandbox whose name happens to be numeric.
+    params.sandbox_name = "12";
+    params.include_service_endpoints = true;
+    assert!(
+        !store
+            .config_input_versions(&params)
+            .await
+            .unwrap()
+            .iter()
+            .any(|entry| entry.object_type == "service_endpoint")
+    );
+}
+
+#[tokio::test]
+async fn config_inventory_bounds_headers_without_charging_payloads() {
+    let store = Store::connect("sqlite::memory:").await.unwrap();
+    assert_config_inventory_capacity(&store).await;
+}
+
+#[tokio::test]
+#[ignore = "requires OPENSHELL_TEST_POSTGRES_URL; mise run test:rust:postgres"]
+async fn postgres_config_inventory_bounds_headers_without_charging_payloads() {
+    let schema = crate::persistence::test_postgres::TestSchema::create("config_capacity").await;
+    let store = schema.connect_store().await;
+    assert_config_inventory_capacity(&store).await;
+    store.close().await;
+    schema.drop_schema().await;
+}
+
+async fn assert_config_inventory_capacity(store: &Store) {
+    let params = ConfigInputInventoryParams {
+        sandbox_id: "sandbox-id",
+        sandbox_name: "sandbox",
+        workspace: "team",
+        global_policy_scope: "global-scope",
+        providers: &[],
+        include_service_endpoints: false,
+        max_bytes: 4096,
+    };
+    store
+        .put_scoped(
+            "sandbox",
+            "sandbox-id",
+            "sandbox",
+            "team",
+            "",
+            &vec![0; 128 * 1024],
+            None,
+        )
+        .await
+        .unwrap();
+    let inventory = store.config_input_versions(&params).await.unwrap();
+    assert_eq!(inventory.len(), 1);
+    assert_eq!(inventory[0].payload_bytes, 128 * 1024);
+    let labels = format!(r#"{{"large":"{}"}}"#, "x".repeat(8192));
+    store
+        .put_scoped(
+            "sandbox",
+            "sandbox-id",
+            "sandbox",
+            "team",
+            "",
+            b"small",
+            Some(&labels),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        store.config_input_versions(&params).await,
+        Err(super::super::PersistenceError::ViewCapacity)
+    ));
+    store
+        .put_scoped(
+            "sandbox",
+            "sandbox-id",
+            "sandbox",
+            "team",
+            "",
+            b"small",
+            None,
+        )
+        .await
+        .unwrap();
+    for index in 0..4 {
+        store
+            .put_scoped(
+                "provider_profile",
+                &format!("profile-{index}"),
+                &format!("profile-{index}"),
+                "team",
+                "",
+                b"small",
+                None,
+            )
+            .await
+            .unwrap();
+    }
+    assert!(matches!(
+        store.config_input_versions(&params).await,
+        Err(super::super::PersistenceError::ViewCapacity)
+    ));
+    let providers = vec!["provider".to_string(); super::super::EXISTING_IDS_BATCH_SIZE + 1];
+    assert!(matches!(
+        store
+            .config_input_versions(&ConfigInputInventoryParams {
+                providers: &providers,
+                ..params
+            })
+            .await,
+        Err(super::super::PersistenceError::ViewCapacity)
+    ));
 }

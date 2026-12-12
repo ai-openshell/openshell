@@ -49,6 +49,8 @@ pub struct Registration {
     pub providers: HashSet<String>,
     /// The provider environment the bootstrap delivered.
     pub provider_environment: Option<ProviderEnvironmentSnapshot>,
+    /// Input versions captured before the successful bootstrap build.
+    pub(crate) inputs: Option<super::BuildInputs>,
     /// [`super::ConfigDelivery::publications`] observed before the bootstrap
     /// inputs were read.
     pub captured_seq: u64,
@@ -66,6 +68,7 @@ pub(super) struct SessionRecord {
     /// Policy capabilities of this session; see [`Registration`].
     pub(super) supported_capabilities: Vec<String>,
     workspace: String,
+    pub(super) inputs: Mutex<Option<super::BuildInputs>>,
     marks: Mutex<Marks>,
     wake: Notify,
     /// The last provider environment this session resolved, reused while the
@@ -100,6 +103,7 @@ impl SessionRecord {
             session_id: registration.session_id,
             supported_capabilities: registration.supported_capabilities.clone(),
             workspace: registration.workspace,
+            inputs: Mutex::new(registration.inputs),
             marks: Mutex::new(Marks {
                 providers: registration.providers,
                 ..Marks::default()
@@ -340,6 +344,7 @@ mod tests {
             workspace: workspace.to_string(),
             providers: providers.iter().map(ToString::to_string).collect(),
             provider_environment: None,
+            inputs: None,
             captured_seq: 0,
             rebuild: false,
             supported_capabilities: vec![

@@ -1,0 +1,166 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Header-only inventory of the inputs used by a successful configuration build.
+
+use std::collections::BTreeMap;
+
+use openshell_core::proto::{ObjectMeta, Sandbox, SandboxConfigSnapshot, SandboxSpec};
+use tonic::Status;
+
+use super::session::ConfigFingerprint;
+use crate::ServerState;
+use crate::persistence::object_view::{ConfigInputInventoryParams, ObjectVersion};
+use crate::persistence::{ObjectId, ObjectName, ObjectWorkspace, PersistenceError};
+
+// A bounded optimization: larger inventories use the existing full build path.
+const MAX_INPUT_HEADER_BYTES: usize = 1024 * 1024;
+
+#[cfg(test)]
+mod tests;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct InputVersions {
+    objects: BTreeMap<String, ObjectVersion>,
+    profiles: Vec<String>,
+}
+
+impl InputVersions {
+    pub(super) async fn capture(
+        state: &ServerState,
+        sandbox: &Sandbox,
+    ) -> Result<Option<Self>, Status> {
+        let Some(profiles) = state.provider_profile_sources.cached_revisions() else {
+            return Ok(None);
+        };
+        let params = ConfigInputInventoryParams {
+            sandbox_id: sandbox.object_id(),
+            workspace: sandbox.object_workspace(),
+            sandbox_name: sandbox.object_name(),
+            global_policy_scope: "__global__",
+            providers: sandbox
+                .spec
+                .as_ref()
+                .map_or(&[], |spec| spec.providers.as_slice()),
+            include_service_endpoints: state.config.supervisor_app_listener.enabled,
+            max_bytes: MAX_INPUT_HEADER_BYTES,
+        };
+        let versions = match state.store.config_input_versions(&params).await {
+            Ok(versions) => versions,
+            Err(PersistenceError::ViewCapacity) => return Ok(None),
+            Err(error) => {
+                return Err(Status::internal(format!(
+                    "fetch config input versions failed: {error}"
+                )));
+            }
+        };
+        let objects = versions
+            .into_iter()
+            .map(|mut version| {
+                // Policy contents are immutable; status updates do not change configuration.
+                if version.object_type == "sandbox_policy" {
+                    version.resource_version = 0;
+                    version.updated_at_ms = 0;
+                    version.payload_bytes = 0;
+                }
+                (version.id.clone(), version)
+            })
+            .collect();
+        Ok(Some(Self { objects, profiles }))
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct BuildInputs {
+    versions: InputVersions,
+    sandbox_spec: Option<SandboxSpec>,
+    sandbox_name: String,
+    sandbox_workspace: String,
+    admission_instance_id: String,
+    sandbox_id: String,
+    pub(super) fingerprint: ConfigFingerprint,
+}
+
+fn admission_instance_id(sandbox: &Sandbox) -> &str {
+    sandbox
+        .status
+        .as_ref()
+        .and_then(|status| status.configuration_admission.as_ref())
+        .map_or("", |admission| admission.instance_id.as_str())
+}
+
+impl BuildInputs {
+    pub(super) fn new(
+        versions: Option<InputVersions>,
+        sandbox: &Sandbox,
+        config: &SandboxConfigSnapshot,
+    ) -> Option<Self> {
+        let versions = versions?;
+        if versions.objects.get(sandbox.object_id())?.resource_version
+            != sandbox.metadata.as_ref()?.resource_version
+        {
+            return None;
+        }
+        Some(Self {
+            versions,
+            sandbox_spec: sandbox.spec.clone(),
+            sandbox_name: sandbox.object_name().to_string(),
+            sandbox_workspace: sandbox.object_workspace().to_string(),
+            admission_instance_id: admission_instance_id(sandbox).to_string(),
+            sandbox_id: sandbox.object_id().to_string(),
+            fingerprint: ConfigFingerprint::of(config),
+        })
+    }
+
+    pub(super) async fn unchanged(&mut self, state: &ServerState) -> Result<bool, Status> {
+        let sandbox = Sandbox {
+            metadata: Some(ObjectMeta {
+                id: self.sandbox_id.clone(),
+                name: self.sandbox_name.clone(),
+                workspace: self.sandbox_workspace.clone(),
+                ..Default::default()
+            }),
+            spec: self.sandbox_spec.clone(),
+            ..Default::default()
+        };
+        let Some(mut current) = InputVersions::capture(state, &sandbox).await? else {
+            return Ok(false);
+        };
+        if current == self.versions {
+            return Ok(true);
+        }
+        let Some(old_sandbox) = self.versions.objects.get(&self.sandbox_id) else {
+            return Ok(false);
+        };
+        let Some(new_sandbox) = current
+            .objects
+            .insert(self.sandbox_id.clone(), old_sandbox.clone())
+        else {
+            return Ok(false);
+        };
+        // Only read a payload when the sandbox header is the sole difference.
+        if current != self.versions {
+            return Ok(false);
+        }
+        let Some(sandbox) = state
+            .store
+            .get_message::<Sandbox>(&self.sandbox_id)
+            .await
+            .map_err(|error| Status::internal(format!("fetch sandbox failed: {error}")))?
+        else {
+            return Ok(false);
+        };
+        if sandbox.metadata.as_ref().map(|meta| meta.resource_version)
+            != Some(new_sandbox.resource_version)
+            || sandbox.spec != self.sandbox_spec
+            || sandbox.object_name() != self.sandbox_name
+            || sandbox.object_workspace() != self.sandbox_workspace
+            || admission_instance_id(&sandbox) != self.admission_instance_id
+        {
+            return Ok(false);
+        }
+        self.versions
+            .objects
+            .insert(self.sandbox_id.clone(), new_sandbox);
+        Ok(true)
+    }
+}

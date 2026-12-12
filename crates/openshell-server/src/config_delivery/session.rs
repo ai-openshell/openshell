@@ -46,7 +46,7 @@ const CONFIG_BOOTSTRAP_BUILD_TIMEOUT: Duration = Duration::from_secs(45);
 /// configuration names its provider environment by revision, attachment
 /// epoch, and policy hash, so it identifies the whole update.
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct ConfigFingerprint {
+pub(super) struct ConfigFingerprint {
     revision: SandboxConfigRevision,
     provider_env_revision: u64,
     provider_attachment_epoch: String,
@@ -54,7 +54,7 @@ struct ConfigFingerprint {
 }
 
 impl ConfigFingerprint {
-    fn of(snapshot: &SandboxConfigSnapshot) -> Self {
+    pub(super) fn of(snapshot: &SandboxConfigSnapshot) -> Self {
         Self {
             revision: SandboxConfigRevision {
                 config_revision: snapshot.config_revision,
@@ -268,6 +268,24 @@ impl ConfigSessionState {
 }
 
 impl SupervisorSessionRegistry {
+    /// Only an idle session with a durably acknowledged configuration can
+    /// skip rebuilding unchanged inputs.
+    pub(super) fn config_acknowledged(
+        &self,
+        sandbox_id: &str,
+        session_id: &str,
+        fingerprint: &ConfigFingerprint,
+    ) -> bool {
+        self.with_config_session(sandbox_id, session_id, |session| {
+            session.is_some_and(|session| {
+                session.in_flight.is_none()
+                    && session.pending.is_none()
+                    && session.acknowledged.as_ref() == Some(fingerprint)
+            })
+        })
+        .unwrap_or(false)
+    }
+
     /// Hand a configuration to the session it was built for. A replacement
     /// session received its own bootstrap and must not receive an older
     /// build.
@@ -851,6 +869,7 @@ impl BootstrapOutcome {
 pub struct SessionBootstrap {
     pub config: SupervisorConfig,
     pub outcome: BootstrapOutcome,
+    pub(crate) inputs: Option<super::BuildInputs>,
 }
 
 impl SessionBootstrap {
@@ -909,9 +928,10 @@ async fn build_config_bootstrap(
 ) -> Result<SessionBootstrap, Status> {
     tokio::time::timeout(CONFIG_BOOTSTRAP_BUILD_TIMEOUT, async {
         let built = async {
+            let versions = super::InputVersions::capture(state, sandbox).await?;
             let inputs = load_sandbox_config_inputs(state, sandbox.clone()).await?;
             let sandbox_config = build_sandbox_config_snapshot_from_inputs(state, &inputs).await?;
-            Ok::<_, Status>((inputs, sandbox_config))
+            Ok::<_, Status>((versions, inputs, sandbox_config))
         }
         .await;
         let rejected = |error: Status| {
@@ -922,9 +942,10 @@ async fn build_config_bootstrap(
                     sandbox_config,
                 },
                 outcome: BootstrapOutcome::Rejected,
+                inputs: None,
             }
         };
-        let (inputs, sandbox_config) = match built {
+        let (versions, inputs, sandbox_config) = match built {
             Ok(built) => built,
             Err(error) if is_configuration_rejection(&error) => return Ok(rejected(error)),
             Err(error) => return Err(error),
@@ -957,12 +978,16 @@ async fn build_config_bootstrap(
                 )
             }
         };
+        let build_inputs = (outcome == BootstrapOutcome::Built)
+            .then(|| super::BuildInputs::new(versions, sandbox, &sandbox_config))
+            .flatten();
         Ok(SessionBootstrap {
             config: SupervisorConfig {
                 sandbox_config,
                 provider_environment,
             },
             outcome,
+            inputs: build_inputs,
         })
     })
     .await
@@ -1158,6 +1183,64 @@ mod tests {
             update_id: update.update_id.clone(),
             outcome: outcome.into(),
             ..Default::default()
+        }
+    }
+
+    #[test]
+    fn config_acknowledged_requires_a_current_idle_successful_session() {
+        let fingerprint = ConfigFingerprint::of(&config(7).sandbox_config);
+        for outcome in [
+            ConfigApplyOutcome::Applied,
+            ConfigApplyOutcome::IgnoredDuplicate,
+            ConfigApplyOutcome::RetainedLocalOverride,
+            ConfigApplyOutcome::Degraded,
+            ConfigApplyOutcome::FailedClosed,
+            ConfigApplyOutcome::FailedRetainedLastKnownGood,
+            ConfigApplyOutcome::Unsupported,
+        ] {
+            for persisted in [false, true] {
+                let registry = SupervisorSessionRegistry::new();
+                let (_slots, bootstrap) =
+                    register_bootstrapped_session(&registry, "sb-1", "session-1", config(7));
+                assert!(!registry.config_acknowledged("sb-1", "session-1", &fingerprint));
+                let completed = registry
+                    .complete_config_update(
+                        "sb-1",
+                        "session-1",
+                        &update_result(&bootstrap, outcome),
+                    )
+                    .unwrap();
+                registry.finalize_config_update("sb-1", "session-1", &completed, persisted);
+                let expected = persisted
+                    && matches!(
+                        outcome,
+                        ConfigApplyOutcome::Applied
+                            | ConfigApplyOutcome::IgnoredDuplicate
+                            | ConfigApplyOutcome::RetainedLocalOverride
+                    );
+                assert_eq!(
+                    registry.config_acknowledged("sb-1", "session-1", &fingerprint),
+                    expected,
+                    "{outcome:?}, persisted={persisted}"
+                );
+                assert!(!registry.config_acknowledged("sb-1", "stale", &fingerprint));
+                assert!(!registry.config_acknowledged(
+                    "sb-1",
+                    "session-1",
+                    &ConfigFingerprint::of(&config(8).sandbox_config),
+                ));
+                if expected {
+                    registry.with_config_session("sb-1", "session-1", |session| {
+                        session.unwrap().pending = Some(config(8));
+                    });
+                    assert!(!registry.config_acknowledged("sb-1", "session-1", &fingerprint));
+                    registry.with_config_session("sb-1", "session-1", |session| {
+                        session.unwrap().pending = None;
+                    });
+                    registry.deliver_config("sb-1", "session-1", config(8));
+                    assert!(!registry.config_acknowledged("sb-1", "session-1", &fingerprint));
+                }
+            }
         }
     }
 

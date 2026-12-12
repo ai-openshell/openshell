@@ -2286,6 +2286,9 @@ async fn accept_supervisor_session(setup: SessionSetup) -> Result<(), Status> {
     let rebuild = bootstrap
         .as_ref()
         .is_some_and(config_session::SessionBootstrap::needs_rebuild);
+    let bootstrap_inputs = bootstrap
+        .as_ref()
+        .and_then(|bootstrap| bootstrap.inputs.clone());
     let bootstrap = bootstrap.map(|bootstrap| bootstrap.config);
     let session_id = Uuid::new_v4().to_string();
     let mut acceptance = SessionAccepted {
@@ -2518,6 +2521,7 @@ async fn accept_supervisor_session(setup: SessionSetup) -> Result<(), Status> {
                 workspace: setup.workspace,
                 providers: setup.providers,
                 provider_environment: bootstrap_provider_environment,
+                inputs: bootstrap_inputs,
                 captured_seq: setup.captured_seq,
                 rebuild,
                 supported_capabilities: setup.supported_capabilities,
