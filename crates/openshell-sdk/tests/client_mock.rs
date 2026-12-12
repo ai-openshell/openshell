@@ -195,6 +195,7 @@ fn log_event(seq: u64, msg: &str) -> proto::SandboxStreamEvent {
                 message: msg.into(),
                 source: "sandbox".into(),
                 fields: HashMap::new(),
+                provenance: 0,
             },
         )),
         cursor: test_cursor(seq),
@@ -267,10 +268,25 @@ fn workload_template_proto(name: &str, workspace: &str) -> proto::SandboxWorkloa
 
 #[tonic::async_trait]
 impl OpenShell for TestOpenShell {
+    #[allow(deprecated)]
+    async fn push_sandbox_logs(
+        &self,
+        _request: tonic::Request<tonic::Streaming<proto::PushSandboxLogsRequest>>,
+    ) -> Result<Response<proto::PushSandboxLogsResponse>, Status> {
+        Err(Status::unimplemented("unused compatibility ingestion"))
+    }
+
     async fn get_sandbox_provider_access_token(
         &self,
         _request: tonic::Request<proto::GetSandboxProviderAccessTokenRequest>,
     ) -> Result<Response<proto::GetSandboxProviderAccessTokenResponse>, Status> {
+        Err(Status::unimplemented("not used by this test server"))
+    }
+
+    async fn peer_forward_sandbox_record(
+        &self,
+        _request: tonic::Request<proto::PeerForwardSandboxRecordRequest>,
+    ) -> Result<Response<proto::PeerForwardSandboxRecordResponse>, Status> {
         Err(Status::unimplemented("not used by this test server"))
     }
 
@@ -1070,13 +1086,6 @@ impl OpenShell for TestOpenShell {
         &self,
         _: tonic::Request<proto::GetSandboxLogsRequest>,
     ) -> Result<Response<proto::GetSandboxLogsResponse>, Status> {
-        Err(Status::unimplemented("unused"))
-    }
-
-    async fn push_sandbox_logs(
-        &self,
-        _: tonic::Request<tonic::Streaming<proto::PushSandboxLogsRequest>>,
-    ) -> Result<Response<proto::PushSandboxLogsResponse>, Status> {
         Err(Status::unimplemented("unused"))
     }
 

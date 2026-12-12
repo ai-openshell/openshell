@@ -9,6 +9,13 @@ The server owns control-plane RPCs, authentication, provider credential delivery
 and sandbox lifecycle orchestration. The `openshell-gateway` crate composes the
 server with selected compute drivers.
 
+Sandbox log forwarding uses live local supervisor sessions and the existing
+three-second peer owner cache. Cache misses read persistence; peer delivery
+uses the receiving gateway's local session without another owner read. A peer
+failure evicts the route for the next record without retrying a potentially
+delivered record. This is best-effort routing; authorization and readiness
+reports continue to validate durable ownership.
+
 ## Sandbox launch identity
 
 A new start, including an automatic restart, commits a fresh runtime generation
@@ -686,3 +693,11 @@ Each refresh has the same ten-second deadline. Each workspace scan retains its
 4-MiB installation payload bound. Overflow and storage failures are errors, never
 partial successful views. A workspace-set change during collection requires a
 retry; this is not a cross-resource transactional snapshot.
+
+## Legacy sandbox logging compatibility
+
+`PushSandboxLogs` is deprecated but retains its original wire contract. Authenticated pushes allocate bounded gateway history; ordinary forwarding does not create buffers. `GetSandboxLogs` and `WatchSandbox` prefer that history before routing to the owning dedicated or shared supervisor. Filtering happens after source selection. An accepted supervisor supporting log retrieval retires existing gateway history and fences late legacy writes; an accepted legacy supervisor reopens ingestion on rollback. Gateway history and supervisor history have separate cursor spaces and are not merged.
+
+The compatibility bus retains up to 2,000 log lines and 50 platform events per sandbox, limited to 1 MiB of encoded records per sandbox and 64 MiB per gateway. It shares records between replay and broadcast, limits concurrent stream readers to 64, rejects records over 32 KiB and reconciles deleted idle histories. Gateway-origin records join existing compatibility histories. Peer gateways route legacy ingestion and reads through the supervisor owner when one is available. With no owner, history remains on the receiving replica; it is not replicated or durable.
+
+Upgrade gateways before supervisors and roll back in reverse order. New supervisors do not use the deprecated ingestion RPC. Follow the [Windows migration](https://github.com/ai-openshell/windows/issues/1) before retiring compatibility support.
