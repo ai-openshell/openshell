@@ -34,6 +34,9 @@ in
   # Seconds before the VM is killed; null waits for it.
   timeout ? null,
 }:
+assert pkgs.lib.assertMsg (
+  firmware == null || kernelBoot == null
+) "runInVm ${name}: set firmware or kernelBoot, not both";
 let
   args = [
     "-machine"

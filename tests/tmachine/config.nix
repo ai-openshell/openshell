@@ -443,6 +443,7 @@ let
     runtimeInputs = [ pkgs.git ];
     text = ''
       root=$(git rev-parse --show-toplevel)
+      # nix comes from PATH: the wrappers run under `nix run`.
       exec nix build --no-link --print-out-paths "$root#tmachine-envs.$1"
     '';
   };
