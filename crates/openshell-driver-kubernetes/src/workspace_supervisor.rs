@@ -17,11 +17,11 @@ use k8s_openapi::api::apps::v1::{
     Deployment, DeploymentSpec, DeploymentStrategy, RollingUpdateDeployment,
 };
 use k8s_openapi::api::core::v1::{
-    Capabilities, Container, ContainerPort, EmptyDirVolumeSource, EnvVar, EnvVarSource, KeyToPath,
-    LocalObjectReference, ObjectFieldSelector, PodSecurityContext, PodSpec, PodTemplateSpec, Probe,
-    ProjectedVolumeSource, ResourceRequirements, SeccompProfile, Secret, SecretVolumeSource,
-    SecurityContext, Service, ServiceAccount, ServiceAccountTokenProjection, ServicePort,
-    ServiceSpec, TCPSocketAction, Toleration, Volume, VolumeMount, VolumeProjection,
+    Capabilities, Container, ContainerPort, EnvVar, EnvVarSource, KeyToPath, LocalObjectReference,
+    ObjectFieldSelector, PodSecurityContext, PodSpec, PodTemplateSpec, Probe,
+    ProjectedVolumeSource, ResourceRequirements, SeccompProfile, Secret, SecurityContext, Service,
+    ServiceAccount, ServiceAccountTokenProjection, ServicePort, ServiceSpec, TCPSocketAction,
+    Toleration, Volume, VolumeProjection,
 };
 use k8s_openapi::api::networking::v1::{
     NetworkPolicy, NetworkPolicyEgressRule, NetworkPolicyIngressRule, NetworkPolicyPeer,
@@ -45,12 +45,14 @@ use crate::config::{
 };
 use crate::driver::{KUBE_API_TIMEOUT, KubernetesComputeDriver, KubernetesDriverError};
 use crate::isolation::BOUNDARY_ROLE_LABEL;
-use crate::sandbox_runtime::SupervisorClientTls;
-use crate::shared_supervisor::{ANNOTATION_TOKEN_EXPIRES_AT, TOKEN_SECRET_KEY, write_token_secret};
+use crate::sandbox_runtime::{
+    CONTROL_HEALTH_PORT, empty_dir_volume, env_var, gateway_tls_server_name, secret_volume,
+    volume_mount,
+};
+use crate::shared_supervisor::{ANNOTATION_TOKEN_EXPIRES_AT, SharedSupervisor, TOKEN_SECRET_KEY};
 
 pub const LABEL_COMPONENT: &str = "openshell.ai/component";
 pub const LABEL_COMPONENT_WORKSPACE_SUPERVISOR: &str = "workspace-supervisor";
-const HEALTH_PORT: i32 = 5501;
 const TERMINATION_GRACE_PERIOD_SECONDS: i64 = 60;
 const PROJECTED_TOKEN_AUDIENCE: &str = "openshell-supervisor";
 const PROJECTED_TOKEN_EXPIRATION_SECONDS: i64 = 600;
@@ -149,24 +151,35 @@ fn format_listen_host(listen_address: &str) -> String {
     }
 }
 
-fn extract_https_hostname(endpoint: &str) -> Option<String> {
-    let rest = endpoint.strip_prefix("https://")?;
-    let authority = rest.split('/').next().unwrap_or(rest);
-    let authority = authority.rsplit('@').next().unwrap_or(authority);
-    if let Some(bracketed) = authority.strip_prefix('[') {
-        let host = bracketed.split(']').next()?;
-        (!host.is_empty()).then(|| host.to_string())
-    } else {
-        let host = authority.split(':').next()?;
-        (!host.is_empty()).then(|| host.to_string())
+fn resource_meta(namespace: &str, name: &str, labels: &BTreeMap<String, String>) -> ObjectMeta {
+    ObjectMeta {
+        name: Some(name.to_string()),
+        namespace: Some(namespace.to_string()),
+        labels: Some(labels.clone()),
+        ..ObjectMeta::default()
     }
 }
 
-fn image_pull_policy_string(policy: KubernetesImagePullPolicy) -> &'static str {
-    match policy {
-        KubernetesImagePullPolicy::Always => "Always",
-        KubernetesImagePullPolicy::IfNotPresent => "IfNotPresent",
-        KubernetesImagePullPolicy::Never => "Never",
+fn field_ref_env(name: &str, field_path: &str) -> EnvVar {
+    EnvVar {
+        name: name.to_string(),
+        value_from: Some(EnvVarSource {
+            field_ref: Some(ObjectFieldSelector {
+                field_path: field_path.to_string(),
+                ..ObjectFieldSelector::default()
+            }),
+            ..EnvVarSource::default()
+        }),
+        ..EnvVar::default()
+    }
+}
+
+fn tcp_port(name: &str, container_port: u16) -> ContainerPort {
+    ContainerPort {
+        name: Some(name.to_string()),
+        container_port: i32::from(container_port),
+        protocol: Some("TCP".to_string()),
+        ..ContainerPort::default()
     }
 }
 
@@ -176,12 +189,7 @@ pub fn workspace_supervisor_service_account(
     labels: &BTreeMap<String, String>,
 ) -> ServiceAccount {
     ServiceAccount {
-        metadata: ObjectMeta {
-            name: Some(service_account_name.to_string()),
-            namespace: Some(namespace.to_string()),
-            labels: Some(labels.clone()),
-            ..ObjectMeta::default()
-        },
+        metadata: resource_meta(namespace, service_account_name, labels),
         automount_service_account_token: Some(false),
         ..ServiceAccount::default()
     }
@@ -193,17 +201,13 @@ pub fn workspace_supervisor_token_secret(
     credential: &SupervisorCredential,
     labels: &BTreeMap<String, String>,
 ) -> Secret {
+    let mut metadata = resource_meta(namespace, secret_name, labels);
+    metadata.annotations = Some(BTreeMap::from([(
+        ANNOTATION_TOKEN_EXPIRES_AT.to_string(),
+        credential.expires_at.to_string(),
+    )]));
     Secret {
-        metadata: ObjectMeta {
-            name: Some(secret_name.to_string()),
-            namespace: Some(namespace.to_string()),
-            labels: Some(labels.clone()),
-            annotations: Some(BTreeMap::from([(
-                ANNOTATION_TOKEN_EXPIRES_AT.to_string(),
-                credential.expires_at.to_string(),
-            )])),
-            ..ObjectMeta::default()
-        },
+        metadata,
         string_data: Some(BTreeMap::from([(
             TOKEN_SECRET_KEY.to_string(),
             credential.token.expose_secret().to_string(),
@@ -219,12 +223,7 @@ pub fn workspace_supervisor_gateway_ca_secret(
     labels: &BTreeMap<String, String>,
 ) -> Secret {
     Secret {
-        metadata: ObjectMeta {
-            name: Some(secret_name.to_string()),
-            namespace: Some(namespace.to_string()),
-            labels: Some(labels.clone()),
-            ..ObjectMeta::default()
-        },
+        metadata: resource_meta(namespace, secret_name, labels),
         data: Some(BTreeMap::from([(
             "ca.crt".to_string(),
             ByteString(ca_certificate),
@@ -240,12 +239,7 @@ pub fn workspace_supervisor_copied_secret(
     labels: &BTreeMap<String, String>,
 ) -> Secret {
     Secret {
-        metadata: ObjectMeta {
-            name: Some(secret_name.to_string()),
-            namespace: Some(namespace.to_string()),
-            labels: Some(labels.clone()),
-            ..ObjectMeta::default()
-        },
+        metadata: resource_meta(namespace, secret_name, labels),
         type_: source.type_.clone(),
         data: source.data.clone(),
         ..Secret::default()
@@ -259,12 +253,7 @@ pub fn workspace_supervisor_service(
     labels: &BTreeMap<String, String>,
 ) -> Service {
     Service {
-        metadata: ObjectMeta {
-            name: Some(service_name.to_string()),
-            namespace: Some(namespace.to_string()),
-            labels: Some(labels.clone()),
-            ..ObjectMeta::default()
-        },
+        metadata: resource_meta(namespace, service_name, labels),
         spec: Some(ServiceSpec {
             selector: Some(labels.clone()),
             ports: Some(vec![ServicePort {
@@ -286,12 +275,7 @@ pub fn workspace_supervisor_pdb(
     labels: &BTreeMap<String, String>,
 ) -> PodDisruptionBudget {
     PodDisruptionBudget {
-        metadata: ObjectMeta {
-            name: Some(name.to_string()),
-            namespace: Some(namespace.to_string()),
-            labels: Some(labels.clone()),
-            ..ObjectMeta::default()
-        },
+        metadata: resource_meta(namespace, name, labels),
         spec: Some(PodDisruptionBudgetSpec {
             max_unavailable: Some(IntOrString::Int(1)),
             selector: Some(LabelSelector {
@@ -314,12 +298,7 @@ pub fn workspace_supervisor_network_policy(
     labels: &BTreeMap<String, String>,
 ) -> NetworkPolicy {
     NetworkPolicy {
-        metadata: ObjectMeta {
-            name: Some(name.to_string()),
-            namespace: Some(namespace.to_string()),
-            labels: Some(labels.clone()),
-            ..ObjectMeta::default()
-        },
+        metadata: resource_meta(namespace, name, labels),
         spec: Some(NetworkPolicySpec {
             pod_selector: Some(LabelSelector {
                 match_labels: Some(labels.clone()),
@@ -363,9 +342,6 @@ pub fn workspace_supervisor_deployment(
     namespace: &str,
     secrets: &WorkspaceSupervisorSecrets<'_>,
 ) -> Deployment {
-    let image_pull_secrets = secrets.image_pull_secrets;
-    let gateway_ca_secret = secrets.gateway_ca_secret;
-    let app_tls_secret = secrets.app_tls_secret;
     let labels = workspace_supervisor_selector_labels(&config.gateway_id, workspace);
     let listen_host = format_listen_host(&pool.listen_address);
     let service_account_name = shared
@@ -378,7 +354,7 @@ pub fn workspace_supervisor_deployment(
         "--gateway-endpoint".to_string(),
         config.grpc_endpoint.clone(),
         "--address".to_string(),
-        format!("{listen_host}:{HEALTH_PORT}"),
+        format!("{listen_host}:{CONTROL_HEALTH_PORT}"),
         "--token-file".to_string(),
         format!("{SUPERVISOR_TOKEN_MOUNT_PATH}/{TOKEN_SECRET_KEY}"),
         "--identity-token-file".to_string(),
@@ -399,270 +375,140 @@ pub fn workspace_supervisor_deployment(
 
     let mut env = Vec::new();
     if let Some(metrics_port) = pool.metrics_port {
-        env.push(EnvVar {
-            name: "OPENSHELL_METRICS_PORT".to_string(),
-            value: Some(metrics_port.to_string()),
-            ..EnvVar::default()
-        });
+        env.push(env_var("OPENSHELL_METRICS_PORT", &metrics_port.to_string()));
     }
     let app = &config.sandbox_runtime.app_listener.common;
     if app.enabled {
-        env.push(EnvVar {
-            name: "OPENSHELL_APP_LISTENER_ENABLED".to_string(),
-            value: Some("true".to_string()),
-            ..EnvVar::default()
-        });
-        env.push(EnvVar {
-            name: "OPENSHELL_APP_MAX_CONNECTIONS".to_string(),
-            value: Some(app.max_connections.to_string()),
-            ..EnvVar::default()
-        });
-        env.push(EnvVar {
-            name: "OPENSHELL_APP_MAX_CONNECTIONS_PER_SANDBOX".to_string(),
-            value: Some(app.max_connections_per_sandbox.to_string()),
-            ..EnvVar::default()
-        });
-        env.push(EnvVar {
-            name: "OPENSHELL_APP_LISTEN_ADDRESS".to_string(),
-            value: Some(format!("{listen_host}:{}", app.port)),
-            ..EnvVar::default()
-        });
-        env.push(EnvVar {
-            name: "OPENSHELL_APP_BASE_URL".to_string(),
-            value: app.base_url.clone(),
-            ..EnvVar::default()
-        });
-        env.push(EnvVar {
-            name: "OPENSHELL_APP_TLS_CERT".to_string(),
-            value: Some(format!("{APP_TLS_MOUNT_PATH}/tls.crt")),
-            ..EnvVar::default()
-        });
-        env.push(EnvVar {
-            name: "OPENSHELL_APP_TLS_KEY".to_string(),
-            value: Some(format!("{APP_TLS_MOUNT_PATH}/tls.key")),
-            ..EnvVar::default()
-        });
+        env.extend([
+            env_var("OPENSHELL_APP_LISTENER_ENABLED", "true"),
+            env_var(
+                "OPENSHELL_APP_MAX_CONNECTIONS",
+                &app.max_connections.to_string(),
+            ),
+            env_var(
+                "OPENSHELL_APP_MAX_CONNECTIONS_PER_SANDBOX",
+                &app.max_connections_per_sandbox.to_string(),
+            ),
+            env_var(
+                "OPENSHELL_APP_LISTEN_ADDRESS",
+                &format!("{listen_host}:{}", app.port),
+            ),
+            env_var(
+                "OPENSHELL_APP_BASE_URL",
+                app.base_url.as_deref().unwrap_or_default(),
+            ),
+            env_var(
+                "OPENSHELL_APP_TLS_CERT",
+                &format!("{APP_TLS_MOUNT_PATH}/tls.crt"),
+            ),
+            env_var(
+                "OPENSHELL_APP_TLS_KEY",
+                &format!("{APP_TLS_MOUNT_PATH}/tls.key"),
+            ),
+        ]);
     }
 
-    env.push(EnvVar {
-        name: "OPENSHELL_ENDPOINT".to_string(),
-        value: Some(config.grpc_endpoint.clone()),
-        ..EnvVar::default()
-    });
-    env.push(EnvVar {
-        name: "OPENSHELL_LOG_LEVEL".to_string(),
-        value: Some("info".to_string()),
-        ..EnvVar::default()
-    });
-    if gateway_ca_secret.is_some() {
-        env.push(EnvVar {
-            name: "OPENSHELL_TLS_CA".to_string(),
-            value: Some(format!("{GATEWAY_CA_MOUNT_PATH}/ca.crt")),
-            ..EnvVar::default()
-        });
+    env.push(env_var("OPENSHELL_ENDPOINT", &config.grpc_endpoint));
+    env.push(env_var("OPENSHELL_LOG_LEVEL", "info"));
+    if secrets.gateway_ca_secret.is_some() {
+        env.push(env_var(
+            "OPENSHELL_TLS_CA",
+            &format!("{GATEWAY_CA_MOUNT_PATH}/ca.crt"),
+        ));
     }
-    if let Some(server_name) = extract_https_hostname(&config.grpc_endpoint) {
-        env.push(EnvVar {
-            name: "OPENSHELL_GATEWAY_TLS_SERVER_NAME".to_string(),
-            value: Some(server_name),
-            ..EnvVar::default()
-        });
+    if let Some(server_name) = gateway_tls_server_name(&config.grpc_endpoint) {
+        env.push(env_var("OPENSHELL_GATEWAY_TLS_SERVER_NAME", &server_name));
     }
     // Workspace pool member IDs are `<workspace>/<pod_name>`, verified by the
     // gateway against the workspace-scoped JWT and the pod-bound TokenReview.
-    env.push(EnvVar {
-        name: "OPENSHELL_SUPERVISOR_WORKSPACE".to_string(),
-        value: Some(workspace.to_string()),
-        ..EnvVar::default()
-    });
-    env.push(EnvVar {
-        name: "OPENSHELL_POD_NAME".to_string(),
-        value_from: Some(EnvVarSource {
-            field_ref: Some(ObjectFieldSelector {
-                field_path: "metadata.name".to_string(),
-                ..ObjectFieldSelector::default()
-            }),
-            ..EnvVarSource::default()
-        }),
-        ..EnvVar::default()
-    });
-    env.push(EnvVar {
-        name: "OPENSHELL_SUPERVISOR_POOL_MEMBER_ID".to_string(),
-        value: Some("$(OPENSHELL_SUPERVISOR_WORKSPACE)/$(OPENSHELL_POD_NAME)".to_string()),
-        ..EnvVar::default()
-    });
-    env.push(EnvVar {
-        name: "OPENSHELL_OTLP_METRICS_INSTANCE_ID".to_string(),
-        value_from: Some(EnvVarSource {
-            field_ref: Some(ObjectFieldSelector {
-                field_path: "metadata.uid".to_string(),
-                ..ObjectFieldSelector::default()
-            }),
-            ..EnvVarSource::default()
-        }),
-        ..EnvVar::default()
-    });
-    env.push(EnvVar {
-        name: "OPENSHELL_SUPERVISOR_POOL_ADVERTISE_IP".to_string(),
-        value_from: Some(EnvVarSource {
-            field_ref: Some(ObjectFieldSelector {
-                field_path: "status.podIP".to_string(),
-                ..ObjectFieldSelector::default()
-            }),
-            ..EnvVarSource::default()
-        }),
-        ..EnvVar::default()
-    });
-    env.push(EnvVar {
-        name: "OPENSHELL_SUPERVISOR_POOL_MAX_INSTANCES".to_string(),
-        value: Some(pool.max_instances_per_member.to_string()),
-        ..EnvVar::default()
-    });
+    env.extend([
+        env_var("OPENSHELL_SUPERVISOR_WORKSPACE", workspace),
+        field_ref_env("OPENSHELL_POD_NAME", "metadata.name"),
+        env_var(
+            "OPENSHELL_SUPERVISOR_POOL_MEMBER_ID",
+            "$(OPENSHELL_SUPERVISOR_WORKSPACE)/$(OPENSHELL_POD_NAME)",
+        ),
+        field_ref_env("OPENSHELL_OTLP_METRICS_INSTANCE_ID", "metadata.uid"),
+        field_ref_env("OPENSHELL_SUPERVISOR_POOL_ADVERTISE_IP", "status.podIP"),
+        env_var(
+            "OPENSHELL_SUPERVISOR_POOL_MAX_INSTANCES",
+            &pool.max_instances_per_member.to_string(),
+        ),
+    ]);
 
     let mut ports = Vec::new();
     if let Some(metrics_port) = pool.metrics_port {
-        ports.push(ContainerPort {
-            name: Some("metrics".to_string()),
-            container_port: i32::from(metrics_port),
-            protocol: Some("TCP".to_string()),
-            ..ContainerPort::default()
-        });
+        ports.push(tcp_port("metrics", metrics_port));
     }
     if app.enabled {
-        ports.push(ContainerPort {
-            name: Some("app".to_string()),
-            container_port: i32::from(app.port),
-            protocol: Some("TCP".to_string()),
-            ..ContainerPort::default()
-        });
+        ports.push(tcp_port("app", app.port));
     }
-    ports.push(ContainerPort {
-        name: Some("runtime".to_string()),
-        container_port: i32::from(shared.runtime_port),
-        protocol: Some("TCP".to_string()),
-        ..ContainerPort::default()
-    });
-    ports.push(ContainerPort {
-        name: Some("health".to_string()),
-        container_port: HEALTH_PORT,
-        protocol: Some("TCP".to_string()),
-        ..ContainerPort::default()
-    });
+    ports.push(tcp_port("runtime", shared.runtime_port));
+    ports.push(tcp_port("health", CONTROL_HEALTH_PORT));
 
     let mut volume_mounts = Vec::new();
     let mut volumes = Vec::new();
-    if let Some(app_secret_name) = app_tls_secret {
-        volume_mounts.push(VolumeMount {
-            name: "app-tls".to_string(),
-            mount_path: APP_TLS_MOUNT_PATH.to_string(),
-            read_only: Some(true),
-            ..VolumeMount::default()
-        });
-        volumes.push(Volume {
-            name: "app-tls".to_string(),
-            secret: Some(SecretVolumeSource {
-                secret_name: Some(app_secret_name.to_string()),
-                ..SecretVolumeSource::default()
-            }),
-            ..Volume::default()
-        });
+    if let Some(app_secret_name) = secrets.app_tls_secret {
+        volume_mounts.push(volume_mount("app-tls", APP_TLS_MOUNT_PATH, true));
+        volumes.push(secret_volume("app-tls", app_secret_name, None));
     }
-    volume_mounts.push(VolumeMount {
-        name: "run".to_string(),
-        mount_path: "/run/openshell".to_string(),
-        ..VolumeMount::default()
-    });
-    volume_mounts.push(VolumeMount {
-        name: "logs".to_string(),
-        mount_path: "/var/log".to_string(),
-        ..VolumeMount::default()
-    });
-    volume_mounts.push(VolumeMount {
-        name: "supervisor-token".to_string(),
-        mount_path: SUPERVISOR_TOKEN_MOUNT_PATH.to_string(),
-        read_only: Some(true),
-        ..VolumeMount::default()
-    });
-    volume_mounts.push(VolumeMount {
-        name: "identity".to_string(),
-        mount_path: SUPERVISOR_IDENTITY_MOUNT_PATH.to_string(),
-        read_only: Some(true),
-        ..VolumeMount::default()
-    });
-    volumes.push(Volume {
-        name: "run".to_string(),
-        empty_dir: Some(EmptyDirVolumeSource::default()),
-        ..Volume::default()
-    });
-    volumes.push(Volume {
-        name: "logs".to_string(),
-        empty_dir: Some(EmptyDirVolumeSource::default()),
-        ..Volume::default()
-    });
-    volumes.push(Volume {
-        name: "supervisor-token".to_string(),
-        secret: Some(SecretVolumeSource {
-            secret_name: Some(shared.token_secret_name.clone()),
-            ..SecretVolumeSource::default()
-        }),
-        ..Volume::default()
-    });
-    volumes.push(Volume {
-        name: "identity".to_string(),
-        projected: Some(ProjectedVolumeSource {
-            sources: Some(vec![VolumeProjection {
-                service_account_token: Some(ServiceAccountTokenProjection {
-                    audience: Some(PROJECTED_TOKEN_AUDIENCE.to_string()),
-                    expiration_seconds: Some(PROJECTED_TOKEN_EXPIRATION_SECONDS),
-                    path: "token".to_string(),
-                }),
-                ..VolumeProjection::default()
-            }]),
-            ..ProjectedVolumeSource::default()
-        }),
-        ..Volume::default()
-    });
-    if let Some(ca_secret_name) = gateway_ca_secret {
-        volume_mounts.push(VolumeMount {
-            name: "gateway-ca".to_string(),
-            mount_path: GATEWAY_CA_MOUNT_PATH.to_string(),
-            read_only: Some(true),
-            ..VolumeMount::default()
-        });
-        volumes.push(Volume {
-            name: "gateway-ca".to_string(),
-            secret: Some(SecretVolumeSource {
-                secret_name: Some(ca_secret_name.to_string()),
-                items: Some(vec![KeyToPath {
-                    key: "ca.crt".to_string(),
-                    path: "ca.crt".to_string(),
-                    ..KeyToPath::default()
+    volume_mounts.extend([
+        volume_mount("run", "/run/openshell", false),
+        volume_mount("logs", "/var/log", false),
+        volume_mount("supervisor-token", SUPERVISOR_TOKEN_MOUNT_PATH, true),
+        volume_mount("identity", SUPERVISOR_IDENTITY_MOUNT_PATH, true),
+    ]);
+    volumes.extend([
+        empty_dir_volume("run"),
+        empty_dir_volume("logs"),
+        secret_volume("supervisor-token", &shared.token_secret_name, None),
+        Volume {
+            name: "identity".to_string(),
+            projected: Some(ProjectedVolumeSource {
+                sources: Some(vec![VolumeProjection {
+                    service_account_token: Some(ServiceAccountTokenProjection {
+                        audience: Some(PROJECTED_TOKEN_AUDIENCE.to_string()),
+                        expiration_seconds: Some(PROJECTED_TOKEN_EXPIRATION_SECONDS),
+                        path: "token".to_string(),
+                    }),
+                    ..VolumeProjection::default()
                 }]),
-                ..SecretVolumeSource::default()
+                ..ProjectedVolumeSource::default()
             }),
             ..Volume::default()
-        });
+        },
+    ]);
+    if let Some(ca_secret_name) = secrets.gateway_ca_secret {
+        volume_mounts.push(volume_mount("gateway-ca", GATEWAY_CA_MOUNT_PATH, true));
+        volumes.push(secret_volume(
+            "gateway-ca",
+            ca_secret_name,
+            Some(KeyToPath {
+                key: "ca.crt".to_string(),
+                path: "ca.crt".to_string(),
+                ..KeyToPath::default()
+            }),
+        ));
     }
 
-    let resources = if pool.resource_requests.is_empty() && pool.resource_limits.is_empty() {
-        None
-    } else {
-        Some(ResourceRequirements {
-            requests: (!pool.resource_requests.is_empty()).then(|| {
-                pool.resource_requests
-                    .iter()
-                    .map(|(k, v)| (k.clone(), Quantity(v.clone())))
-                    .collect()
-            }),
-            limits: (!pool.resource_limits.is_empty()).then(|| {
-                pool.resource_limits
-                    .iter()
-                    .map(|(k, v)| (k.clone(), Quantity(v.clone())))
-                    .collect()
-            }),
-            ..ResourceRequirements::default()
-        })
-    };
+    let resources =
+        (!pool.resource_requests.is_empty() || !pool.resource_limits.is_empty()).then(|| {
+            ResourceRequirements {
+                requests: (!pool.resource_requests.is_empty()).then(|| {
+                    pool.resource_requests
+                        .iter()
+                        .map(|(k, v)| (k.clone(), Quantity(v.clone())))
+                        .collect()
+                }),
+                limits: (!pool.resource_limits.is_empty()).then(|| {
+                    pool.resource_limits
+                        .iter()
+                        .map(|(k, v)| (k.clone(), Quantity(v.clone())))
+                        .collect()
+                }),
+                ..ResourceRequirements::default()
+            }
+        });
 
     let pod_security_context = PodSecurityContext {
         run_as_non_root: Some(pool.run_as_non_root),
@@ -689,8 +535,9 @@ pub fn workspace_supervisor_deployment(
             .collect()
     });
 
-    let image_pull_secret_refs = (!image_pull_secrets.is_empty()).then(|| {
-        image_pull_secrets
+    let image_pull_secret_refs = (!secrets.image_pull_secrets.is_empty()).then(|| {
+        secrets
+            .image_pull_secrets
             .iter()
             .map(|name| LocalObjectReference { name: name.clone() })
             .collect()
@@ -705,12 +552,7 @@ pub fn workspace_supervisor_deployment(
     };
 
     Deployment {
-        metadata: ObjectMeta {
-            name: Some(shared.service_name.clone()),
-            namespace: Some(namespace.to_string()),
-            labels: Some(labels.clone()),
-            ..ObjectMeta::default()
-        },
+        metadata: resource_meta(namespace, &shared.service_name, &labels),
         spec: Some(DeploymentSpec {
             replicas: Some(pool.replicas),
             strategy: Some(DeploymentStrategy {
@@ -744,12 +586,11 @@ pub fn workspace_supervisor_deployment(
                         name: "supervisor".to_string(),
                         image: Some(config.supervisor_image.clone()),
                         image_pull_policy: Some(
-                            image_pull_policy_string(
-                                config
-                                    .supervisor_image_pull_policy
-                                    .unwrap_or(KubernetesImagePullPolicy::IfNotPresent),
-                            )
-                            .to_string(),
+                            config
+                                .supervisor_image_pull_policy
+                                .unwrap_or(KubernetesImagePullPolicy::IfNotPresent)
+                                .as_kubernetes_str()
+                                .to_string(),
                         ),
                         args: Some(args),
                         env: Some(env),
@@ -785,8 +626,10 @@ impl KubernetesComputeDriver {
     /// `PodDisruptionBudget`, and optional `NetworkPolicy` exist and are owned
     /// by this gateway and workspace.
     ///
-    /// Existing `Deployment` replica counts are preserved across reconciles so
-    /// operators can scale individual workspace pools with `kubectl scale`.
+    /// Already-reconciled workspace namespaces are tracked on `SharedSupervisor`
+    /// so repeated sandbox launches do not re-reconcile manifests; existing
+    /// `Deployment` replica counts are preserved across reconciles so operators
+    /// can scale individual workspace pools with `kubectl scale`.
     pub(crate) async fn ensure_workspace_supervisor(
         &self,
         workspace: &str,
@@ -797,6 +640,21 @@ impl KubernetesComputeDriver {
                 "workspace supervisor topology requires a configured shared_supervisor".to_string(),
             )
         })?;
+        if shared.is_workspace_reconciled(workspace, namespace) {
+            return Ok(());
+        }
+        self.reconcile_workspace_supervisor(workspace, namespace, shared)
+            .await?;
+        shared.mark_workspace_reconciled(workspace, namespace);
+        Ok(())
+    }
+
+    async fn reconcile_workspace_supervisor(
+        &self,
+        workspace: &str,
+        namespace: &str,
+        shared: &SharedSupervisor,
+    ) -> Result<(), KubernetesDriverError> {
         let shared_cfg = shared.config();
         let pool = shared_cfg.effective_workspace_pool();
         let labels = workspace_supervisor_selector_labels(&self.config.gateway_id, workspace);
@@ -807,8 +665,11 @@ impl KubernetesComputeDriver {
                     .to_string(),
             )
         })?;
-        self.ensure_workspace_supervisor_sa(workspace, namespace, sa_name, &labels)
-            .await?;
+        {
+            let sa = workspace_supervisor_service_account(namespace, sa_name, &labels);
+            self.upsert_owned_workspace_resource(workspace, namespace, sa_name, &sa, |_| None)
+                .await?;
+        }
 
         self.ensure_workspace_supervisor_token_secret(workspace, namespace, shared, &labels)
             .await?;
@@ -816,45 +677,101 @@ impl KubernetesComputeDriver {
         let gateway_ca_secret = self
             .ensure_workspace_supervisor_gateway_ca(workspace, namespace, shared_cfg, &labels)
             .await?;
-
         let app_tls_secret = self
             .ensure_workspace_supervisor_app_tls(workspace, namespace, shared_cfg, &labels)
             .await?;
-
         let image_pull_secrets = self
             .ensure_workspace_supervisor_image_pull_secrets(
                 workspace, namespace, shared_cfg, &labels,
             )
             .await?;
 
-        self.ensure_workspace_supervisor_service(
-            workspace,
-            namespace,
-            &shared_cfg.service_name,
-            shared_cfg.runtime_port,
-            &labels,
-        )
-        .await?;
-
-        let deployment = workspace_supervisor_deployment(
-            &self.config,
-            shared_cfg,
-            &pool,
-            workspace,
-            namespace,
-            &WorkspaceSupervisorSecrets {
-                image_pull_secrets: &image_pull_secrets,
-                gateway_ca_secret: gateway_ca_secret.as_deref(),
-                app_tls_secret: app_tls_secret.as_deref(),
-            },
-        );
-        self.ensure_workspace_supervisor_deployment(workspace, namespace, deployment)
+        {
+            let service = workspace_supervisor_service(
+                namespace,
+                &shared_cfg.service_name,
+                shared_cfg.runtime_port,
+                &labels,
+            );
+            self.upsert_owned_workspace_resource(
+                workspace,
+                namespace,
+                &shared_cfg.service_name,
+                &service,
+                |_| {
+                    Some(Service {
+                        metadata: ObjectMeta {
+                            labels: service.metadata.labels.clone(),
+                            ..ObjectMeta::default()
+                        },
+                        spec: service.spec.clone(),
+                        ..Service::default()
+                    })
+                },
+            )
             .await?;
+        }
+
+        {
+            let deployment = workspace_supervisor_deployment(
+                &self.config,
+                shared_cfg,
+                &pool,
+                workspace,
+                namespace,
+                &WorkspaceSupervisorSecrets {
+                    image_pull_secrets: &image_pull_secrets,
+                    gateway_ca_secret: gateway_ca_secret.as_deref(),
+                    app_tls_secret: app_tls_secret.as_deref(),
+                },
+            );
+            self.upsert_owned_workspace_resource(
+                workspace,
+                namespace,
+                &shared_cfg.service_name,
+                &deployment,
+                |existing| {
+                    let mut spec = deployment.spec.clone();
+                    // Preserve live replica count so manual `kubectl scale` on an
+                    // individual workspace Deployment survives later reconciles.
+                    if let (Some(existing_replicas), Some(spec)) = (
+                        existing.spec.as_ref().and_then(|spec| spec.replicas),
+                        spec.as_mut(),
+                    ) {
+                        spec.replicas = Some(existing_replicas);
+                    }
+                    Some(Deployment {
+                        metadata: ObjectMeta {
+                            labels: deployment.metadata.labels.clone(),
+                            ..ObjectMeta::default()
+                        },
+                        spec,
+                        ..Deployment::default()
+                    })
+                },
+            )
+            .await?;
+        }
 
         if pool.pod_disruption_budget_enabled {
             let pdb = workspace_supervisor_pdb(namespace, &shared_cfg.service_name, &labels);
-            self.ensure_workspace_supervisor_pdb(workspace, namespace, pdb)
-                .await?;
+            self.upsert_owned_workspace_resource(
+                workspace,
+                namespace,
+                &shared_cfg.service_name,
+                &pdb,
+                |_| {
+                    Some(PodDisruptionBudget {
+                        metadata: ObjectMeta {
+                            labels: pdb.metadata.labels.clone(),
+                            ..ObjectMeta::default()
+                        },
+                        spec: pdb.spec.clone(),
+                        ..PodDisruptionBudget::default()
+                    })
+                },
+            )
+            .await?;
         }
 
         if pool.network_policy_enabled {
@@ -864,81 +781,37 @@ impl KubernetesComputeDriver {
                 shared_cfg.runtime_port,
                 &labels,
             );
-            self.ensure_workspace_supervisor_network_policy(workspace, namespace, policy)
-                .await?;
+            self.upsert_owned_workspace_resource(
+                workspace,
+                namespace,
+                &shared_cfg.service_name,
+                &policy,
+                |_| {
+                    Some(NetworkPolicy {
+                        metadata: ObjectMeta {
+                            labels: policy.metadata.labels.clone(),
+                            ..ObjectMeta::default()
+                        },
+                        spec: policy.spec.clone(),
+                    })
+                },
+            )
+            .await?;
         }
 
         Ok(())
-    }
-
-    async fn ensure_workspace_supervisor_sa(
-        &self,
-        workspace: &str,
-        namespace: &str,
-        sa_name: &str,
-        labels: &BTreeMap<String, String>,
-    ) -> Result<(), KubernetesDriverError> {
-        let sa_api: Api<ServiceAccount> = Api::namespaced(self.client.clone(), namespace);
-        let sa = workspace_supervisor_service_account(namespace, sa_name, labels);
-        match tokio::time::timeout(KUBE_API_TIMEOUT, sa_api.create(&PostParams::default(), &sa))
-            .await
-        {
-            Ok(Ok(_)) => {
-                info!(
-                    namespace = %namespace,
-                    workspace = %workspace,
-                    service_account = %sa_name,
-                    "created workspace supervisor ServiceAccount"
-                );
-                Ok(())
-            }
-            Ok(Err(KubeError::Api(api))) if api.code == 409 => {
-                let existing = match tokio::time::timeout(KUBE_API_TIMEOUT, sa_api.get(sa_name))
-                    .await
-                {
-                    Ok(Ok(sa)) => sa,
-                    Ok(Err(error)) => return Err(KubernetesDriverError::from_kube(error)),
-                    Err(_) => {
-                        return Err(KubernetesDriverError::Message(format!(
-                            "timeout reading workspace supervisor ServiceAccount {sa_name} in {namespace}"
-                        )));
-                    }
-                };
-                if !is_owned_by_workspace_supervisor(
-                    existing.metadata.labels.as_ref(),
-                    &self.config.gateway_id,
-                    workspace,
-                ) {
-                    return Err(KubernetesDriverError::Precondition(format!(
-                        "ServiceAccount {sa_name} in {namespace} exists but is not owned by this gateway's workspace supervisor"
-                    )));
-                }
-                debug!(
-                    namespace = %namespace,
-                    workspace = %workspace,
-                    service_account = %sa_name,
-                    "workspace supervisor ServiceAccount already exists"
-                );
-                Ok(())
-            }
-            Ok(Err(error)) => Err(KubernetesDriverError::from_kube(error)),
-            Err(_) => Err(KubernetesDriverError::Message(format!(
-                "timeout creating workspace supervisor ServiceAccount {sa_name} in {namespace}"
-            ))),
-        }
     }
 
     async fn ensure_workspace_supervisor_token_secret(
         &self,
         workspace: &str,
         namespace: &str,
-        shared: &crate::shared_supervisor::SharedSupervisor,
+        shared: &SharedSupervisor,
         labels: &BTreeMap<String, String>,
     ) -> Result<(), KubernetesDriverError> {
         let secret_name = &shared.config().token_secret_name;
-        let secrets: Api<Secret> = Api::namespaced(self.client.clone(), namespace);
-
         if shared.workspace_token_fresh(workspace) {
+            let secrets: Api<Secret> = Api::namespaced(self.client.clone(), namespace);
             match tokio::time::timeout(KUBE_API_TIMEOUT, secrets.get_opt(secret_name)).await {
                 Ok(Ok(Some(existing))) => {
                     if !is_owned_by_workspace_supervisor(
@@ -968,59 +841,19 @@ impl KubernetesComputeDriver {
             .mint_workspace_credential(workspace)
             .map_err(KubernetesDriverError::Precondition)?;
         let secret = workspace_supervisor_token_secret(namespace, secret_name, &credential, labels);
-
-        match tokio::time::timeout(
-            KUBE_API_TIMEOUT,
-            secrets.create(&PostParams::default(), &secret),
-        )
-        .await
-        {
-            Ok(Ok(_)) => {
-                shared.record_workspace_token(workspace, namespace, credential.expires_at);
-                info!(
-                    namespace = %namespace,
-                    workspace = %workspace,
-                    secret = %secret_name,
-                    expires_at = credential.expires_at,
-                    "created workspace supervisor token Secret"
-                );
-                Ok(())
-            }
-            Ok(Err(KubeError::Api(api))) if api.code == 409 => {
-                let existing = match tokio::time::timeout(
-                    KUBE_API_TIMEOUT,
-                    secrets.get(secret_name),
-                )
-                .await
-                {
-                    Ok(Ok(existing)) => existing,
-                    Ok(Err(error)) => return Err(KubernetesDriverError::from_kube(error)),
-                    Err(_) => {
-                        return Err(KubernetesDriverError::Message(format!(
-                            "timeout reading workspace supervisor token Secret {secret_name} in {namespace}"
-                        )));
-                    }
-                };
-                if !is_owned_by_workspace_supervisor(
-                    existing.metadata.labels.as_ref(),
-                    &self.config.gateway_id,
-                    workspace,
-                ) {
-                    return Err(KubernetesDriverError::Precondition(format!(
-                        "Secret {secret_name} in {namespace} exists but is not owned by this gateway's workspace supervisor"
-                    )));
-                }
-                write_token_secret(&secrets, secret_name, &credential)
-                    .await
-                    .map_err(KubernetesDriverError::Message)?;
-                shared.record_workspace_token(workspace, namespace, credential.expires_at);
-                Ok(())
-            }
-            Ok(Err(error)) => Err(KubernetesDriverError::from_kube(error)),
-            Err(_) => Err(KubernetesDriverError::Message(format!(
-                "timeout creating workspace supervisor token Secret {secret_name} in {namespace}"
-            ))),
-        }
+        self.upsert_owned_workspace_resource(workspace, namespace, secret_name, &secret, |_| {
+            Some(Secret {
+                metadata: ObjectMeta {
+                    annotations: secret.metadata.annotations.clone(),
+                    ..ObjectMeta::default()
+                },
+                string_data: secret.string_data.clone(),
+                ..Secret::default()
+            })
+        })
+        .await?;
+        shared.record_workspace_token(workspace, namespace, credential.expires_at);
+        Ok(())
     }
 
     async fn ensure_workspace_supervisor_gateway_ca(
@@ -1030,32 +863,17 @@ impl KubernetesComputeDriver {
         shared_cfg: &SharedSupervisorConfig,
         labels: &BTreeMap<String, String>,
     ) -> Result<Option<String>, KubernetesDriverError> {
-        let ca_cert = match self.config.supervisor_client_tls() {
-            SupervisorClientTls::Disabled => return Ok(None),
-            SupervisorClientTls::Bootstrap => {
-                let Some(material) = self.read_client_tls_material().await? else {
-                    return Ok(None);
-                };
-                material.ca_certificate
-            }
-            SupervisorClientTls::Secret(name) => {
-                let source = self.read_source_secret(name).await?;
-                source
-                    .data
-                    .and_then(|mut data| data.remove("ca.crt"))
-                    .map(|value| value.0)
-                    .ok_or_else(|| {
-                        KubernetesDriverError::Precondition(format!(
-                            "Secret {name} in {} has no ca.crt",
-                            self.config.namespace
-                        ))
-                    })?
-            }
+        let Some(material) = self.read_client_tls_material().await? else {
+            return Ok(None);
         };
         let target_name =
             workspace_supervisor_gateway_ca_secret_name(&shared_cfg.token_secret_name);
-        let secret =
-            workspace_supervisor_gateway_ca_secret(namespace, &target_name, ca_cert, labels);
+        let secret = workspace_supervisor_gateway_ca_secret(
+            namespace,
+            &target_name,
+            material.ca_certificate,
+            labels,
+        );
         self.upsert_owned_workspace_secret(workspace, namespace, &target_name, &secret)
             .await?;
         Ok(Some(target_name))
@@ -1107,79 +925,46 @@ impl KubernetesComputeDriver {
         secret_name: &str,
         secret: &Secret,
     ) -> Result<(), KubernetesDriverError> {
-        let secrets: Api<Secret> = Api::namespaced(self.client.clone(), namespace);
-        match tokio::time::timeout(
-            KUBE_API_TIMEOUT,
-            secrets.create(&PostParams::default(), secret),
-        )
+        self.upsert_owned_workspace_resource(workspace, namespace, secret_name, secret, |_| {
+            Some(Secret {
+                metadata: ObjectMeta {
+                    labels: secret.metadata.labels.clone(),
+                    ..ObjectMeta::default()
+                },
+                data: secret.data.clone(),
+                ..Secret::default()
+            })
+        })
         .await
-        {
-            Ok(Ok(_)) => Ok(()),
-            Ok(Err(KubeError::Api(api))) if api.code == 409 => {
-                let existing = match tokio::time::timeout(
-                    KUBE_API_TIMEOUT,
-                    secrets.get(secret_name),
-                )
-                .await
-                {
-                    Ok(Ok(existing)) => existing,
-                    Ok(Err(error)) => return Err(KubernetesDriverError::from_kube(error)),
-                    Err(_) => {
-                        return Err(KubernetesDriverError::Message(format!(
-                            "timeout reading workspace supervisor Secret {secret_name} in {namespace}"
-                        )));
-                    }
-                };
-                if !is_owned_by_workspace_supervisor(
-                    existing.metadata.labels.as_ref(),
-                    &self.config.gateway_id,
-                    workspace,
-                ) {
-                    return Err(KubernetesDriverError::Precondition(format!(
-                        "Secret {secret_name} in {namespace} exists but is not owned by this gateway's workspace supervisor"
-                    )));
-                }
-                let patch = Secret {
-                    metadata: ObjectMeta {
-                        labels: secret.metadata.labels.clone(),
-                        ..ObjectMeta::default()
-                    },
-                    data: secret.data.clone(),
-                    ..Secret::default()
-                };
-                match tokio::time::timeout(
-                    KUBE_API_TIMEOUT,
-                    secrets.patch(secret_name, &PatchParams::default(), &Patch::Merge(&patch)),
-                )
-                .await
-                {
-                    Ok(Ok(_)) => Ok(()),
-                    Ok(Err(error)) => Err(KubernetesDriverError::from_kube(error)),
-                    Err(_) => Err(KubernetesDriverError::Message(format!(
-                        "timeout patching workspace supervisor Secret {secret_name} in {namespace}"
-                    ))),
-                }
-            }
-            Ok(Err(error)) => Err(KubernetesDriverError::from_kube(error)),
-            Err(_) => Err(KubernetesDriverError::Message(format!(
-                "timeout creating workspace supervisor Secret {secret_name} in {namespace}"
-            ))),
-        }
     }
 
-    async fn ensure_workspace_supervisor_service(
+    async fn upsert_owned_workspace_resource<K, F>(
         &self,
         workspace: &str,
         namespace: &str,
-        service_name: &str,
-        runtime_port: u16,
-        labels: &BTreeMap<String, String>,
-    ) -> Result<(), KubernetesDriverError> {
-        let services: Api<Service> = Api::namespaced(self.client.clone(), namespace);
-        let desired = workspace_supervisor_service(namespace, service_name, runtime_port, labels);
+        name: &str,
+        desired: &K,
+        build_patch: F,
+    ) -> Result<(), KubernetesDriverError>
+    where
+        K: kube::Resource<Scope = kube::core::NamespaceResourceScope>
+            + Clone
+            + std::fmt::Debug
+            + Send
+            + Sync
+            + serde::Serialize
+            + serde::de::DeserializeOwned,
+        K::DynamicType: Default,
+        F: FnOnce(&K) -> Option<K> + Send,
+    {
+        let kind = {
+            let dt = K::DynamicType::default();
+            K::kind(&dt).into_owned()
+        };
+        let api: Api<K> = Api::namespaced(self.client.clone(), namespace);
         match tokio::time::timeout(
             KUBE_API_TIMEOUT,
-            services.create(&PostParams::default(), &desired),
+            api.create(&PostParams::default(), desired),
         )
         .await
         {
@@ -1187,276 +972,57 @@ impl KubernetesComputeDriver {
                 info!(
                     namespace = %namespace,
                     workspace = %workspace,
-                    service = %service_name,
-                    "created workspace supervisor Service"
+                    kind = %kind,
+                    name = %name,
+                    "created workspace supervisor resource"
                 );
                 Ok(())
             }
-            Ok(Err(KubeError::Api(api))) if api.code == 409 => {
-                let existing = match tokio::time::timeout(
-                    KUBE_API_TIMEOUT,
-                    services.get(service_name),
-                )
-                .await
-                {
-                    Ok(Ok(svc)) => svc,
-                    Ok(Err(error)) => return Err(KubernetesDriverError::from_kube(error)),
-                    Err(_) => {
-                        return Err(KubernetesDriverError::Message(format!(
-                            "timeout reading workspace supervisor Service {service_name} in {namespace}"
-                        )));
-                    }
-                };
-                if !is_owned_by_workspace_supervisor(
-                    existing.metadata.labels.as_ref(),
-                    &self.config.gateway_id,
-                    workspace,
-                ) {
-                    return Err(KubernetesDriverError::Precondition(format!(
-                        "Service {service_name} in {namespace} exists but is not owned by this gateway's workspace supervisor"
-                    )));
-                }
-                let patch = Service {
-                    metadata: ObjectMeta {
-                        labels: desired.metadata.labels.clone(),
-                        ..ObjectMeta::default()
-                    },
-                    spec: desired.spec,
-                    ..Service::default()
-                };
-                match tokio::time::timeout(
-                    KUBE_API_TIMEOUT,
-                    services.patch(service_name, &PatchParams::default(), &Patch::Merge(&patch)),
-                )
-                .await
-                {
-                    Ok(Ok(_)) => Ok(()),
-                    Ok(Err(error)) => Err(KubernetesDriverError::from_kube(error)),
-                    Err(_) => Err(KubernetesDriverError::Message(format!(
-                        "timeout patching workspace supervisor Service {service_name} in {namespace}"
-                    ))),
-                }
-            }
-            Ok(Err(error)) => Err(KubernetesDriverError::from_kube(error)),
-            Err(_) => Err(KubernetesDriverError::Message(format!(
-                "timeout creating workspace supervisor Service {service_name} in {namespace}"
-            ))),
-        }
-    }
-
-    async fn ensure_workspace_supervisor_deployment(
-        &self,
-        workspace: &str,
-        namespace: &str,
-        mut desired: Deployment,
-    ) -> Result<(), KubernetesDriverError> {
-        let name = desired
-            .metadata
-            .name
-            .clone()
-            .unwrap_or_else(|| "openshell-supervisor".to_string());
-        let deployments: Api<Deployment> = Api::namespaced(self.client.clone(), namespace);
-        match tokio::time::timeout(
-            KUBE_API_TIMEOUT,
-            deployments.create(&PostParams::default(), &desired),
-        )
-        .await
-        {
-            Ok(Ok(_)) => {
-                info!(
-                    namespace = %namespace,
-                    workspace = %workspace,
-                    deployment = %name,
-                    "created workspace supervisor Deployment"
-                );
-                Ok(())
-            }
-            Ok(Err(KubeError::Api(api))) if api.code == 409 => {
-                let existing = match tokio::time::timeout(KUBE_API_TIMEOUT, deployments.get(&name))
-                    .await
-                {
+            Ok(Err(KubeError::Api(api_err))) if api_err.code == 409 => {
+                let existing = match tokio::time::timeout(KUBE_API_TIMEOUT, api.get(name)).await {
                     Ok(Ok(existing)) => existing,
                     Ok(Err(error)) => return Err(KubernetesDriverError::from_kube(error)),
                     Err(_) => {
                         return Err(KubernetesDriverError::Message(format!(
-                            "timeout reading workspace supervisor Deployment {name} in {namespace}"
+                            "timeout reading workspace supervisor {kind} {name} in {namespace}"
                         )));
                     }
                 };
                 if !is_owned_by_workspace_supervisor(
-                    existing.metadata.labels.as_ref(),
+                    existing.meta().labels.as_ref(),
                     &self.config.gateway_id,
                     workspace,
                 ) {
                     return Err(KubernetesDriverError::Precondition(format!(
-                        "Deployment {name} in {namespace} exists but is not owned by this gateway's workspace supervisor"
+                        "{kind} {name} in {namespace} exists but is not owned by this gateway's workspace supervisor"
                     )));
                 }
-                // Preserve live replica count so manual `kubectl scale` on an
-                // individual workspace Deployment survives later reconciles.
-                if let (Some(existing_replicas), Some(spec)) = (
-                    existing.spec.as_ref().and_then(|spec| spec.replicas),
-                    desired.spec.as_mut(),
-                ) {
-                    spec.replicas = Some(existing_replicas);
-                }
-                let patch = Deployment {
-                    metadata: ObjectMeta {
-                        labels: desired.metadata.labels,
-                        ..ObjectMeta::default()
-                    },
-                    spec: desired.spec,
-                    ..Deployment::default()
+                let Some(patch) = build_patch(&existing) else {
+                    debug!(
+                        namespace = %namespace,
+                        workspace = %workspace,
+                        kind = %kind,
+                        name = %name,
+                        "workspace supervisor resource already exists"
+                    );
+                    return Ok(());
                 };
                 match tokio::time::timeout(
                     KUBE_API_TIMEOUT,
-                    deployments.patch(&name, &PatchParams::default(), &Patch::Merge(&patch)),
+                    api.patch(name, &PatchParams::default(), &Patch::Merge(&patch)),
                 )
                 .await
                 {
                     Ok(Ok(_)) => Ok(()),
                     Ok(Err(error)) => Err(KubernetesDriverError::from_kube(error)),
                     Err(_) => Err(KubernetesDriverError::Message(format!(
-                        "timeout patching workspace supervisor Deployment {name} in {namespace}"
+                        "timeout patching workspace supervisor {kind} {name} in {namespace}"
                     ))),
                 }
             }
             Ok(Err(error)) => Err(KubernetesDriverError::from_kube(error)),
             Err(_) => Err(KubernetesDriverError::Message(format!(
-                "timeout creating workspace supervisor Deployment {name} in {namespace}"
-            ))),
-        }
-    }
-
-    async fn ensure_workspace_supervisor_pdb(
-        &self,
-        workspace: &str,
-        namespace: &str,
-        desired: PodDisruptionBudget,
-    ) -> Result<(), KubernetesDriverError> {
-        let name = desired
-            .metadata
-            .name
-            .clone()
-            .unwrap_or_else(|| "openshell-supervisor".to_string());
-        let pdbs: Api<PodDisruptionBudget> = Api::namespaced(self.client.clone(), namespace);
-        match tokio::time::timeout(
-            KUBE_API_TIMEOUT,
-            pdbs.create(&PostParams::default(), &desired),
-        )
-        .await
-        {
-            Ok(Ok(_)) => Ok(()),
-            Ok(Err(KubeError::Api(api))) if api.code == 409 => {
-                let existing = match tokio::time::timeout(KUBE_API_TIMEOUT, pdbs.get(&name)).await {
-                    Ok(Ok(existing)) => existing,
-                    Ok(Err(error)) => return Err(KubernetesDriverError::from_kube(error)),
-                    Err(_) => {
-                        return Err(KubernetesDriverError::Message(format!(
-                            "timeout reading workspace supervisor PodDisruptionBudget {name} in {namespace}"
-                        )));
-                    }
-                };
-                if !is_owned_by_workspace_supervisor(
-                    existing.metadata.labels.as_ref(),
-                    &self.config.gateway_id,
-                    workspace,
-                ) {
-                    return Err(KubernetesDriverError::Precondition(format!(
-                        "PodDisruptionBudget {name} in {namespace} exists but is not owned by this gateway's workspace supervisor"
-                    )));
-                }
-                let patch = PodDisruptionBudget {
-                    metadata: ObjectMeta {
-                        labels: desired.metadata.labels,
-                        ..ObjectMeta::default()
-                    },
-                    spec: desired.spec,
-                    ..PodDisruptionBudget::default()
-                };
-                match tokio::time::timeout(
-                    KUBE_API_TIMEOUT,
-                    pdbs.patch(&name, &PatchParams::default(), &Patch::Merge(&patch)),
-                )
-                .await
-                {
-                    Ok(Ok(_)) => Ok(()),
-                    Ok(Err(error)) => Err(KubernetesDriverError::from_kube(error)),
-                    Err(_) => Err(KubernetesDriverError::Message(format!(
-                        "timeout patching workspace supervisor PodDisruptionBudget {name} in {namespace}"
-                    ))),
-                }
-            }
-            Ok(Err(error)) => Err(KubernetesDriverError::from_kube(error)),
-            Err(_) => Err(KubernetesDriverError::Message(format!(
-                "timeout creating workspace supervisor PodDisruptionBudget {name} in {namespace}"
-            ))),
-        }
-    }
-
-    async fn ensure_workspace_supervisor_network_policy(
-        &self,
-        workspace: &str,
-        namespace: &str,
-        desired: NetworkPolicy,
-    ) -> Result<(), KubernetesDriverError> {
-        let name = desired
-            .metadata
-            .name
-            .clone()
-            .unwrap_or_else(|| "openshell-supervisor".to_string());
-        let policies: Api<NetworkPolicy> = Api::namespaced(self.client.clone(), namespace);
-        match tokio::time::timeout(
-            KUBE_API_TIMEOUT,
-            policies.create(&PostParams::default(), &desired),
-        )
-        .await
-        {
-            Ok(Ok(_)) => Ok(()),
-            Ok(Err(KubeError::Api(api))) if api.code == 409 => {
-                let existing = match tokio::time::timeout(KUBE_API_TIMEOUT, policies.get(&name))
-                    .await
-                {
-                    Ok(Ok(existing)) => existing,
-                    Ok(Err(error)) => return Err(KubernetesDriverError::from_kube(error)),
-                    Err(_) => {
-                        return Err(KubernetesDriverError::Message(format!(
-                            "timeout reading workspace supervisor NetworkPolicy {name} in {namespace}"
-                        )));
-                    }
-                };
-                if !is_owned_by_workspace_supervisor(
-                    existing.metadata.labels.as_ref(),
-                    &self.config.gateway_id,
-                    workspace,
-                ) {
-                    return Err(KubernetesDriverError::Precondition(format!(
-                        "NetworkPolicy {name} in {namespace} exists but is not owned by this gateway's workspace supervisor"
-                    )));
-                }
-                let patch = NetworkPolicy {
-                    metadata: ObjectMeta {
-                        labels: desired.metadata.labels,
-                        ..ObjectMeta::default()
-                    },
-                    spec: desired.spec,
-                };
-                match tokio::time::timeout(
-                    KUBE_API_TIMEOUT,
-                    policies.patch(&name, &PatchParams::default(), &Patch::Merge(&patch)),
-                )
-                .await
-                {
-                    Ok(Ok(_)) => Ok(()),
-                    Ok(Err(error)) => Err(KubernetesDriverError::from_kube(error)),
-                    Err(_) => Err(KubernetesDriverError::Message(format!(
-                        "timeout patching workspace supervisor NetworkPolicy {name} in {namespace}"
-                    ))),
-                }
-            }
-            Ok(Err(error)) => Err(KubernetesDriverError::from_kube(error)),
-            Err(_) => Err(KubernetesDriverError::Message(format!(
-                "timeout creating workspace supervisor NetworkPolicy {name} in {namespace}"
+                "timeout creating workspace supervisor {kind} {name} in {namespace}"
             ))),
         }
     }
@@ -1475,7 +1041,6 @@ mod tests {
     use tower::service_fn;
 
     use crate::config::{SupervisorTopology, WorkspaceMode, WorkspaceSupervisorToleration};
-    use crate::shared_supervisor::SharedSupervisor;
 
     struct FakeMinter;
 
@@ -1489,6 +1054,128 @@ mod tests {
                     .unwrap(),
                 expires_at: openshell_core::time::now_ms() / 1000 + 3600,
             })
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct MockKubeStore {
+        objects: Arc<Mutex<BTreeMap<String, serde_json::Value>>>,
+        patched: Arc<Mutex<Vec<String>>>,
+        deleted: Arc<Mutex<Vec<String>>>,
+        request_count: Arc<Mutex<usize>>,
+    }
+
+    impl MockKubeStore {
+        fn insert(&self, key: impl Into<String>, value: serde_json::Value) {
+            self.objects.lock().unwrap().insert(key.into(), value);
+        }
+
+        fn client(&self) -> Client {
+            let store = self.clone();
+            let service = service_fn(move |request: Request<Body>| {
+                let store = store.clone();
+                async move {
+                    *store.request_count.lock().unwrap() += 1;
+                    let method = request.method().clone();
+                    let path = request.uri().path().to_string();
+                    let body_bytes = request.into_body().collect().await.unwrap().to_bytes();
+
+                    let mut guard = store.objects.lock().unwrap();
+                    let (status, payload) = match (method.as_str(), path.as_str()) {
+                        ("POST", _) => {
+                            let mut json: serde_json::Value =
+                                serde_json::from_slice(&body_bytes).unwrap();
+                            let name = json["metadata"]["name"].as_str().unwrap().to_string();
+                            if json["kind"] == "Namespace" {
+                                json["metadata"]["uid"] = serde_json::json!(format!("uid-{name}"));
+                            }
+                            let key = format!("{path}/{name}");
+                            if let std::collections::btree_map::Entry::Vacant(entry) =
+                                guard.entry(key)
+                            {
+                                entry.insert(json.clone());
+                                (StatusCode::CREATED, json)
+                            } else {
+                                (
+                                    StatusCode::CONFLICT,
+                                    serde_json::json!({
+                                        "kind": "Status",
+                                        "apiVersion": "v1",
+                                        "status": "Failure",
+                                        "reason": "AlreadyExists",
+                                        "code": 409
+                                    }),
+                                )
+                            }
+                        }
+                        ("GET", "/api/v1/namespaces") => {
+                            let items: Vec<serde_json::Value> = guard
+                                .iter()
+                                .filter(|(key, _)| {
+                                    key.strip_prefix("/api/v1/namespaces/")
+                                        .is_some_and(|rest| !rest.contains('/'))
+                                })
+                                .map(|(_, value)| value.clone())
+                                .collect();
+                            (
+                                StatusCode::OK,
+                                serde_json::json!({
+                                    "apiVersion": "v1",
+                                    "kind": "NamespaceList",
+                                    "items": items
+                                }),
+                            )
+                        }
+                        ("GET", _) => guard.get(&path).map_or_else(
+                            || {
+                                (
+                                    StatusCode::NOT_FOUND,
+                                    serde_json::json!({
+                                        "kind": "Status",
+                                        "apiVersion": "v1",
+                                        "status": "Failure",
+                                        "reason": "NotFound",
+                                        "code": 404
+                                    }),
+                                )
+                            },
+                            |obj| (StatusCode::OK, obj.clone()),
+                        ),
+                        ("PATCH", _) => {
+                            let patch_body: serde_json::Value =
+                                serde_json::from_slice(&body_bytes).unwrap();
+                            store.patched.lock().unwrap().push(path.clone());
+                            let entry = guard.get_mut(&path).unwrap();
+                            if let Some(replicas) = patch_body["spec"]["replicas"].as_i64() {
+                                entry["spec"]["replicas"] = serde_json::json!(replicas);
+                            }
+                            (StatusCode::OK, entry.clone())
+                        }
+                        ("DELETE", _) => {
+                            store.deleted.lock().unwrap().push(path.clone());
+                            guard.remove(&path);
+                            (
+                                StatusCode::OK,
+                                serde_json::json!({
+                                    "kind": "Status",
+                                    "apiVersion": "v1",
+                                    "status": "Success"
+                                }),
+                            )
+                        }
+                        _ => panic!("unexpected HTTP method {method} {path}"),
+                    };
+
+                    Ok::<_, std::convert::Infallible>(
+                        Response::builder()
+                            .status(status)
+                            .header("content-type", "application/json")
+                            .body(Body::from(serde_json::to_vec(&payload).unwrap()))
+                            .unwrap(),
+                    )
+                }
+            });
+            Client::new(service, "openshell")
         }
     }
 
@@ -1531,6 +1218,64 @@ mod tests {
             ..KubernetesComputeConfig::default()
         };
         (config, shared)
+    }
+
+    fn workspace_driver(store: &MockKubeStore) -> (KubernetesComputeDriver, SharedSupervisor) {
+        let (mut config, shared_cfg) = workspace_config();
+        config.client_tls_secret_name.clear();
+        let supervision = SharedSupervision::new();
+        supervision.controller().bind_members_to_workspaces();
+        supervision
+            .controller()
+            .set_workspace_credential_minter(Arc::new(FakeMinter));
+        let shared = SharedSupervisor::new(shared_cfg, supervision);
+        let mut driver = KubernetesComputeDriver::new_for_test(config);
+        driver.client = store.client();
+        driver.shared_supervisor = Some(shared.clone());
+        (driver, shared)
+    }
+
+    fn managed_namespace_json(name: &str, workspace: &str, phase: &str) -> serde_json::Value {
+        serde_json::json!({
+            "apiVersion": "v1",
+            "kind": "Namespace",
+            "metadata": {
+                "name": name,
+                "labels": {
+                    "openshell.ai/managed-by": "openshell",
+                    "openshell.ai/gateway-id": "gw1",
+                    "openshell.ai/sandbox-workspace": workspace
+                }
+            },
+            "status": { "phase": phase }
+        })
+    }
+
+    fn token_secret_json(
+        namespace: &str,
+        workspace: Option<&str>,
+        expires_at: i64,
+    ) -> serde_json::Value {
+        let mut metadata = serde_json::json!({
+            "name": "openshell-supervisor-token",
+            "namespace": namespace,
+            "annotations": {
+                "openshell.ai/supervisor-token-expires-at": expires_at.to_string()
+            }
+        });
+        if let Some(workspace) = workspace {
+            metadata["labels"] = serde_json::json!({
+                "openshell.ai/managed-by": "openshell",
+                "openshell.ai/gateway-id": "gw1",
+                "openshell.ai/component": "workspace-supervisor",
+                "openshell.ai/sandbox-workspace": workspace
+            });
+        }
+        serde_json::json!({
+            "apiVersion": "v1",
+            "kind": "Secret",
+            "metadata": metadata
+        })
     }
 
     #[test]
@@ -1641,134 +1386,66 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn ensure_workspace_supervisor_reconciles_and_preserves_scaled_replicas() {
-        let (mut config, shared_cfg) = workspace_config();
-        config.client_tls_secret_name.clear();
-
-        let store: Arc<Mutex<BTreeMap<String, serde_json::Value>>> =
-            Arc::new(Mutex::new(BTreeMap::new()));
-        let store_for_service = Arc::clone(&store);
-
-        let service = service_fn(move |request: Request<Body>| {
-            let store = Arc::clone(&store_for_service);
-            async move {
-                let method = request.method().clone();
-                let path = request.uri().path().to_string();
-                let body_bytes = request.into_body().collect().await.unwrap().to_bytes();
-
-                let mut guard = store.lock().unwrap();
-                let (status, payload) = match method.as_str() {
-                    "POST" => {
-                        let json: serde_json::Value = serde_json::from_slice(&body_bytes).unwrap();
-                        let name = json["metadata"]["name"].as_str().unwrap();
-                        let key = format!("{path}/{name}");
-                        if let std::collections::btree_map::Entry::Vacant(entry) = guard.entry(key)
-                        {
-                            entry.insert(json.clone());
-                            (StatusCode::CREATED, json)
-                        } else {
-                            (
-                                StatusCode::CONFLICT,
-                                serde_json::json!({
-                                    "kind": "Status",
-                                    "apiVersion": "v1",
-                                    "status": "Failure",
-                                    "reason": "AlreadyExists",
-                                    "code": 409
-                                }),
-                            )
-                        }
-                    }
-                    "GET" => guard.get(&path).map_or_else(
-                        || {
-                            (
-                                StatusCode::NOT_FOUND,
-                                serde_json::json!({
-                                    "kind": "Status",
-                                    "apiVersion": "v1",
-                                    "status": "Failure",
-                                    "reason": "NotFound",
-                                    "code": 404
-                                }),
-                            )
-                        },
-                        |obj| (StatusCode::OK, obj.clone()),
-                    ),
-                    "PATCH" => {
-                        let patch_body: serde_json::Value =
-                            serde_json::from_slice(&body_bytes).unwrap();
-                        let entry = guard.get_mut(&path).unwrap();
-                        if let Some(replicas) = patch_body["spec"]["replicas"].as_i64() {
-                            entry["spec"]["replicas"] = serde_json::json!(replicas);
-                        }
-                        (StatusCode::OK, entry.clone())
-                    }
-                    _ => panic!("unexpected HTTP method {method} {path}"),
-                };
-
-                Ok::<_, std::convert::Infallible>(
-                    Response::builder()
-                        .status(status)
-                        .header("content-type", "application/json")
-                        .body(Body::from(serde_json::to_vec(&payload).unwrap()))
-                        .unwrap(),
-                )
-            }
-        });
-
-        let supervision = SharedSupervision::new();
-        supervision
-            .controller()
-            .set_workspace_credential_minter(Arc::new(FakeMinter));
-        let mut driver = KubernetesComputeDriver::new_for_test(config);
-        driver.client = Client::new(service, "openshell");
-        driver.shared_supervisor = Some(SharedSupervisor::new(shared_cfg, supervision));
-
+    async fn ensure_workspace_supervisor_reconciles_caches_and_preserves_scaled_replicas() {
+        let store = MockKubeStore::default();
+        let (driver, shared) = workspace_driver(&store);
         let ns = "openshell-gw1-team-a";
+
         driver
             .ensure_workspace_supervisor("team-a", ns)
             .await
             .unwrap();
+        assert!(shared.is_workspace_reconciled("team-a", ns));
 
         let dep_key = format!("/apis/apps/v1/namespaces/{ns}/deployments/openshell-supervisor");
-        assert_eq!(store.lock().unwrap()[&dep_key]["spec"]["replicas"], 2);
-        assert!(store.lock().unwrap().contains_key(&format!(
-            "/api/v1/namespaces/{ns}/serviceaccounts/openshell-supervisor"
-        )));
-        assert!(store.lock().unwrap().contains_key(&format!(
-            "/api/v1/namespaces/{ns}/secrets/openshell-supervisor-token"
-        )));
-        assert!(store.lock().unwrap().contains_key(&format!(
-            "/api/v1/namespaces/{ns}/services/openshell-supervisor"
-        )));
-        assert!(store.lock().unwrap().contains_key(&format!(
-            "/apis/policy/v1/namespaces/{ns}/poddisruptionbudgets/openshell-supervisor"
-        )));
-        assert!(store.lock().unwrap().contains_key(&format!(
-            "/apis/networking.k8s.io/v1/namespaces/{ns}/networkpolicies/openshell-supervisor"
-        )));
+        {
+            let objects = store.objects.lock().unwrap();
+            assert_eq!(objects[&dep_key]["spec"]["replicas"], 2);
+            for key in [
+                format!("/api/v1/namespaces/{ns}/serviceaccounts/openshell-supervisor"),
+                format!("/api/v1/namespaces/{ns}/secrets/openshell-supervisor-token"),
+                format!("/api/v1/namespaces/{ns}/services/openshell-supervisor"),
+                format!(
+                    "/apis/policy/v1/namespaces/{ns}/poddisruptionbudgets/openshell-supervisor"
+                ),
+                format!(
+                    "/apis/networking.k8s.io/v1/namespaces/{ns}/networkpolicies/openshell-supervisor"
+                ),
+            ] {
+                assert!(objects.contains_key(&key), "missing {key}");
+            }
+        }
 
-        // Simulate an operator manually scaling this workspace's Deployment to 4 replicas.
-        store.lock().unwrap().get_mut(&dep_key).unwrap()["spec"]["replicas"] = serde_json::json!(4);
-
-        // Reconciling again must preserve the operator's scaled replica count.
+        // Subsequent sandbox launches hit the reconciled cache without calling Kubernetes.
+        let requests_after_first = *store.request_count.lock().unwrap();
         driver
             .ensure_workspace_supervisor("team-a", ns)
             .await
             .unwrap();
-        assert_eq!(store.lock().unwrap()[&dep_key]["spec"]["replicas"], 4);
+        assert_eq!(*store.request_count.lock().unwrap(), requests_after_first);
+
+        // Simulate an operator manually scaling this workspace's Deployment to 4 replicas
+        // and the gateway restarting (clearing in-memory reconciliation state).
+        store.objects.lock().unwrap().get_mut(&dep_key).unwrap()["spec"]["replicas"] =
+            serde_json::json!(4);
+        shared.untrack_workspace("team-a");
+
+        driver
+            .ensure_workspace_supervisor("team-a", ns)
+            .await
+            .unwrap();
+        assert_eq!(
+            store.objects.lock().unwrap()[&dep_key]["spec"]["replicas"],
+            4
+        );
     }
 
     #[tokio::test]
     async fn ensure_workspace_supervisor_refuses_foreign_deployment() {
-        let (mut config, shared_cfg) = workspace_config();
-        config.client_tls_secret_name.clear();
         let ns = "openshell-gw1-team-a";
-        let dep_key = format!("/apis/apps/v1/namespaces/{ns}/deployments/openshell-supervisor");
-
-        let mut initial = BTreeMap::new();
-        initial.insert(
-            dep_key,
+        let store = MockKubeStore::default();
+        store.insert(
+            format!("/apis/apps/v1/namespaces/{ns}/deployments/openshell-supervisor"),
             serde_json::json!({
                 "apiVersion": "apps/v1",
                 "kind": "Deployment",
@@ -1779,72 +1456,7 @@ mod tests {
                 }
             }),
         );
-        let store = Arc::new(Mutex::new(initial));
-        let store_for_service = Arc::clone(&store);
-
-        let service = service_fn(move |request: Request<Body>| {
-            let store = Arc::clone(&store_for_service);
-            async move {
-                let method = request.method().clone();
-                let path = request.uri().path().to_string();
-                let body_bytes = request.into_body().collect().await.unwrap().to_bytes();
-                let mut guard = store.lock().unwrap();
-                let (status, payload) = match method.as_str() {
-                    "POST" => {
-                        let json: serde_json::Value = serde_json::from_slice(&body_bytes).unwrap();
-                        let name = json["metadata"]["name"].as_str().unwrap();
-                        let key = format!("{path}/{name}");
-                        if let std::collections::btree_map::Entry::Vacant(entry) = guard.entry(key)
-                        {
-                            entry.insert(json.clone());
-                            (StatusCode::CREATED, json)
-                        } else {
-                            (
-                                StatusCode::CONFLICT,
-                                serde_json::json!({
-                                    "kind": "Status",
-                                    "apiVersion": "v1",
-                                    "status": "Failure",
-                                    "reason": "AlreadyExists",
-                                    "code": 409
-                                }),
-                            )
-                        }
-                    }
-                    "GET" => guard.get(&path).map_or_else(
-                        || {
-                            (
-                                StatusCode::NOT_FOUND,
-                                serde_json::json!({
-                                    "kind": "Status",
-                                    "apiVersion": "v1",
-                                    "status": "Failure",
-                                    "reason": "NotFound",
-                                    "code": 404
-                                }),
-                            )
-                        },
-                        |obj| (StatusCode::OK, obj.clone()),
-                    ),
-                    _ => panic!("unexpected HTTP method {method} {path}"),
-                };
-                Ok::<_, std::convert::Infallible>(
-                    Response::builder()
-                        .status(status)
-                        .header("content-type", "application/json")
-                        .body(Body::from(serde_json::to_vec(&payload).unwrap()))
-                        .unwrap(),
-                )
-            }
-        });
-
-        let supervision = SharedSupervision::new();
-        supervision
-            .controller()
-            .set_workspace_credential_minter(Arc::new(FakeMinter));
-        let mut driver = KubernetesComputeDriver::new_for_test(config);
-        driver.client = Client::new(service, "openshell");
-        driver.shared_supervisor = Some(SharedSupervisor::new(shared_cfg, supervision));
+        let (driver, shared) = workspace_driver(&store);
 
         let err = driver
             .ensure_workspace_supervisor("team-a", ns)
@@ -1855,415 +1467,92 @@ mod tests {
                 .contains("not owned by this gateway's workspace supervisor"),
             "unexpected error: {err}"
         );
+        assert!(!shared.is_workspace_reconciled("team-a", ns));
     }
 
     #[tokio::test]
     async fn ensure_and_delete_namespace_manage_workspace_supervisor_lifecycle() {
-        let (mut config, shared_cfg) = workspace_config();
-        config.client_tls_secret_name.clear();
         let ns = "openshell-gw1-team-a";
-
-        let mut initial = BTreeMap::new();
-        initial.insert(
-            "/api/v1/namespaces/openshell".to_string(),
+        let store = MockKubeStore::default();
+        store.insert(
+            "/api/v1/namespaces/openshell",
             serde_json::json!({
                 "apiVersion": "v1",
                 "kind": "Namespace",
                 "metadata": { "name": "openshell" }
             }),
         );
-        let store = Arc::new(Mutex::new(initial));
-        let deleted = Arc::new(Mutex::new(Vec::<String>::new()));
-        let store_for_service = Arc::clone(&store);
-        let deleted_for_service = Arc::clone(&deleted);
-
-        let service = service_fn(move |request: Request<Body>| {
-            let store = Arc::clone(&store_for_service);
-            let deleted = Arc::clone(&deleted_for_service);
-            async move {
-                let method = request.method().clone();
-                let path = request.uri().path().to_string();
-                let body_bytes = request.into_body().collect().await.unwrap().to_bytes();
-                let mut guard = store.lock().unwrap();
-                let (status, payload) = match method.as_str() {
-                    "POST" => {
-                        let mut json: serde_json::Value =
-                            serde_json::from_slice(&body_bytes).unwrap();
-                        let name = json["metadata"]["name"].as_str().unwrap().to_string();
-                        if json["kind"] == "Namespace" {
-                            json["metadata"]["uid"] = serde_json::json!("ns-uid-team-a");
-                        }
-                        let key = format!("{path}/{name}");
-                        if let std::collections::btree_map::Entry::Vacant(entry) = guard.entry(key)
-                        {
-                            entry.insert(json.clone());
-                            (StatusCode::CREATED, json)
-                        } else {
-                            (
-                                StatusCode::CONFLICT,
-                                serde_json::json!({
-                                    "kind": "Status",
-                                    "apiVersion": "v1",
-                                    "status": "Failure",
-                                    "reason": "AlreadyExists",
-                                    "code": 409
-                                }),
-                            )
-                        }
-                    }
-                    "GET" => guard.get(&path).map_or_else(
-                        || {
-                            (
-                                StatusCode::NOT_FOUND,
-                                serde_json::json!({
-                                    "kind": "Status",
-                                    "apiVersion": "v1",
-                                    "status": "Failure",
-                                    "reason": "NotFound",
-                                    "code": 404
-                                }),
-                            )
-                        },
-                        |obj| (StatusCode::OK, obj.clone()),
-                    ),
-                    "DELETE" => {
-                        deleted.lock().unwrap().push(path.clone());
-                        guard.remove(&path);
-                        (
-                            StatusCode::OK,
-                            serde_json::json!({ "kind": "Status", "apiVersion": "v1", "status": "Success" }),
-                        )
-                    }
-                    _ => panic!("unexpected HTTP method {method} {path}"),
-                };
-                Ok::<_, std::convert::Infallible>(
-                    Response::builder()
-                        .status(status)
-                        .header("content-type", "application/json")
-                        .body(Body::from(serde_json::to_vec(&payload).unwrap()))
-                        .unwrap(),
-                )
-            }
-        });
-
-        let supervision = SharedSupervision::new();
-        supervision.controller().bind_members_to_workspaces();
-        supervision
-            .controller()
-            .set_workspace_credential_minter(Arc::new(FakeMinter));
-        let mut driver = KubernetesComputeDriver::new_for_test(config);
-        driver.client = Client::new(service, "openshell");
-        let shared = SharedSupervisor::new(shared_cfg, supervision);
-        driver.shared_supervisor = Some(shared.clone());
+        let (driver, shared) = workspace_driver(&store);
 
         assert_eq!(driver.ensure_namespace("team-a").await.unwrap(), ns);
         assert!(shared.workspace_token_fresh("team-a"));
-        assert!(store.lock().unwrap().contains_key(&format!(
+        assert!(shared.is_workspace_reconciled("team-a", ns));
+        assert!(store.objects.lock().unwrap().contains_key(&format!(
             "/apis/apps/v1/namespaces/{ns}/deployments/openshell-supervisor"
         )));
 
         driver.delete_namespace("team-a").await.unwrap();
         assert!(!shared.workspace_token_fresh("team-a"));
+        assert!(!shared.is_workspace_reconciled("team-a", ns));
         assert_eq!(
-            deleted.lock().unwrap().as_slice(),
+            store.deleted.lock().unwrap().as_slice(),
             &[format!("/api/v1/namespaces/{ns}")]
         );
     }
 
     #[tokio::test]
-    async fn workspace_token_refresher_rotates_expiring_tokens_and_skips_terminating() {
-        let (_, shared_cfg) = workspace_config();
-        let patched_paths = Arc::new(Mutex::new(Vec::<String>::new()));
-        let patched_for_service = Arc::clone(&patched_paths);
-
+    async fn workspace_token_refresher_rotates_owned_secrets_and_skips_invalid_targets() {
         let now = openshell_core::time::now_ms() / 1000;
-        let service = service_fn(move |request: Request<Body>| {
-            let patched = Arc::clone(&patched_for_service);
-            async move {
-                let method = request.method().clone();
-                let path = request.uri().path().to_string();
-                let (status, payload) = match (method.as_str(), path.as_str()) {
-                    ("GET", "/api/v1/namespaces") => (
-                        StatusCode::OK,
-                        serde_json::json!({
-                            "apiVersion": "v1",
-                            "kind": "NamespaceList",
-                            "items": [
-                                {
-                                    "metadata": {
-                                        "name": "openshell-gw1-team-a",
-                                        "labels": {
-                                            "openshell.ai/managed-by": "openshell",
-                                            "openshell.ai/gateway-id": "gw1",
-                                            "openshell.ai/sandbox-workspace": "team-a"
-                                        }
-                                    },
-                                    "status": { "phase": "Active" }
-                                },
-                                {
-                                    "metadata": {
-                                        "name": "openshell-gw1-dying",
-                                        "labels": {
-                                            "openshell.ai/managed-by": "openshell",
-                                            "openshell.ai/gateway-id": "gw1",
-                                            "openshell.ai/sandbox-workspace": "dying"
-                                        }
-                                    },
-                                    "status": { "phase": "Terminating" }
-                                },
-                                {
-                                    "metadata": {
-                                        "name": "openshell-gw1-no-secret",
-                                        "labels": {
-                                            "openshell.ai/managed-by": "openshell",
-                                            "openshell.ai/gateway-id": "gw1",
-                                            "openshell.ai/sandbox-workspace": "no-secret"
-                                        }
-                                    },
-                                    "status": { "phase": "Active" }
-                                }
-                            ]
-                        }),
-                    ),
-                    (
-                        "GET",
-                        "/api/v1/namespaces/openshell-gw1-team-a/secrets/openshell-supervisor-token",
-                    ) => (
-                        StatusCode::OK,
-                        serde_json::json!({
-                            "apiVersion": "v1",
-                            "kind": "Secret",
-                            "metadata": {
-                                "name": "openshell-supervisor-token",
-                                "namespace": "openshell-gw1-team-a",
-                                "labels": {
-                                    "openshell.ai/managed-by": "openshell",
-                                    "openshell.ai/gateway-id": "gw1",
-                                    "openshell.ai/component": "workspace-supervisor",
-                                    "openshell.ai/sandbox-workspace": "team-a"
-                                },
-                                "annotations": {
-                                    "openshell.ai/supervisor-token-expires-at": (now + 60).to_string()
-                                }
-                            }
-                        }),
-                    ),
-                    (
-                        "GET",
-                        "/api/v1/namespaces/openshell-gw1-no-secret/secrets/openshell-supervisor-token",
-                    ) => (
-                        StatusCode::NOT_FOUND,
-                        serde_json::json!({
-                            "kind": "Status",
-                            "apiVersion": "v1",
-                            "status": "Failure",
-                            "reason": "NotFound",
-                            "code": 404
-                        }),
-                    ),
-                    (
-                        "PATCH",
-                        "/api/v1/namespaces/openshell-gw1-team-a/secrets/openshell-supervisor-token",
-                    ) => {
-                        patched.lock().unwrap().push(path);
-                        (
-                            StatusCode::OK,
-                            serde_json::json!({
-                                "apiVersion": "v1",
-                                "kind": "Secret",
-                                "metadata": { "name": "openshell-supervisor-token" }
-                            }),
-                        )
-                    }
-                    _ => panic!("unexpected {method} {path}"),
-                };
-                Ok::<_, std::convert::Infallible>(
-                    Response::builder()
-                        .status(status)
-                        .header("content-type", "application/json")
-                        .body(Body::from(serde_json::to_vec(&payload).unwrap()))
-                        .unwrap(),
-                )
-            }
-        });
-
-        let supervision = SharedSupervision::new();
-        supervision
-            .controller()
-            .set_workspace_credential_minter(Arc::new(FakeMinter));
-        let shared = SharedSupervisor::new(shared_cfg, supervision);
-        let client = Client::new(service, "openshell");
-
-        shared.refresh_workspace_tokens_once(&client, "gw1").await;
-        assert_eq!(
-            patched_paths.lock().unwrap().as_slice(),
-            &["/api/v1/namespaces/openshell-gw1-team-a/secrets/openshell-supervisor-token"]
+        let store = MockKubeStore::default();
+        // Rogue namespace with mismatched name sorts ahead of openshell-gw1-team-a.
+        store.insert(
+            "/api/v1/namespaces/evil-team-a",
+            managed_namespace_json("evil-team-a", "team-a", "Active"),
         );
-        assert!(shared.workspace_token_fresh("team-a"));
+        store.insert(
+            "/api/v1/namespaces/evil-team-a/secrets/openshell-supervisor-token",
+            token_secret_json("evil-team-a", Some("team-a"), now + 60),
+        );
+        // Real active managed workspace namespace with an owned expiring Secret.
+        store.insert(
+            "/api/v1/namespaces/openshell-gw1-team-a",
+            managed_namespace_json("openshell-gw1-team-a", "team-a", "Active"),
+        );
+        store.insert(
+            "/api/v1/namespaces/openshell-gw1-team-a/secrets/openshell-supervisor-token",
+            token_secret_json("openshell-gw1-team-a", Some("team-a"), now + 60),
+        );
+        // Terminating namespace, namespace missing its Secret, and namespace with unowned Secret.
+        store.insert(
+            "/api/v1/namespaces/openshell-gw1-dying",
+            managed_namespace_json("openshell-gw1-dying", "dying", "Terminating"),
+        );
+        store.insert(
+            "/api/v1/namespaces/openshell-gw1-no-secret",
+            managed_namespace_json("openshell-gw1-no-secret", "no-secret", "Active"),
+        );
+        store.insert(
+            "/api/v1/namespaces/openshell-gw1-unowned",
+            managed_namespace_json("openshell-gw1-unowned", "unowned", "Active"),
+        );
+        store.insert(
+            "/api/v1/namespaces/openshell-gw1-unowned/secrets/openshell-supervisor-token",
+            token_secret_json("openshell-gw1-unowned", None, now + 60),
+        );
 
-        // Second pass skips team-a while its freshly rotated token is still well before half-life.
-        shared.refresh_workspace_tokens_once(&client, "gw1").await;
-        assert_eq!(patched_paths.lock().unwrap().len(), 1);
-    }
-
-    #[tokio::test]
-    async fn workspace_token_refresher_rejects_mismatched_namespace_and_unowned_secret() {
-        let (_, shared_cfg) = workspace_config();
-        let patched_paths = Arc::new(Mutex::new(Vec::<String>::new()));
-        let patched_for_service = Arc::clone(&patched_paths);
-
-        let now = openshell_core::time::now_ms() / 1000;
-        let service = service_fn(move |request: Request<Body>| {
-            let patched = Arc::clone(&patched_for_service);
-            async move {
-                let method = request.method().clone();
-                let path = request.uri().path().to_string();
-                let (status, payload) = match (method.as_str(), path.as_str()) {
-                    ("GET", "/api/v1/namespaces") => (
-                        StatusCode::OK,
-                        serde_json::json!({
-                            "apiVersion": "v1",
-                            "kind": "NamespaceList",
-                            "items": [
-                                // Rogue namespace whose name does not match openshell-gw1-team-a,
-                                // listed ahead of the real workspace namespace.
-                                {
-                                    "metadata": {
-                                        "name": "evil-team-a",
-                                        "labels": {
-                                            "openshell.ai/managed-by": "openshell",
-                                            "openshell.ai/gateway-id": "gw1",
-                                            "openshell.ai/sandbox-workspace": "team-a"
-                                        }
-                                    },
-                                    "status": { "phase": "Active" }
-                                },
-                                // Real managed workspace namespace with an owned Secret.
-                                {
-                                    "metadata": {
-                                        "name": "openshell-gw1-team-a",
-                                        "labels": {
-                                            "openshell.ai/managed-by": "openshell",
-                                            "openshell.ai/gateway-id": "gw1",
-                                            "openshell.ai/sandbox-workspace": "team-a"
-                                        }
-                                    },
-                                    "status": { "phase": "Active" }
-                                },
-                                // Managed namespace containing an unmanaged Secret of the same name.
-                                {
-                                    "metadata": {
-                                        "name": "openshell-gw1-unowned",
-                                        "labels": {
-                                            "openshell.ai/managed-by": "openshell",
-                                            "openshell.ai/gateway-id": "gw1",
-                                            "openshell.ai/sandbox-workspace": "unowned"
-                                        }
-                                    },
-                                    "status": { "phase": "Active" }
-                                }
-                            ]
-                        }),
-                    ),
-                    (
-                        "GET",
-                        "/api/v1/namespaces/evil-team-a/secrets/openshell-supervisor-token",
-                    ) => (
-                        StatusCode::OK,
-                        serde_json::json!({
-                            "apiVersion": "v1",
-                            "kind": "Secret",
-                            "metadata": {
-                                "name": "openshell-supervisor-token",
-                                "namespace": "evil-team-a",
-                                "labels": {
-                                    "openshell.ai/managed-by": "openshell",
-                                    "openshell.ai/gateway-id": "gw1",
-                                    "openshell.ai/component": "workspace-supervisor",
-                                    "openshell.ai/sandbox-workspace": "team-a"
-                                },
-                                "annotations": {
-                                    "openshell.ai/supervisor-token-expires-at": (now + 60).to_string()
-                                }
-                            }
-                        }),
-                    ),
-                    (
-                        "GET",
-                        "/api/v1/namespaces/openshell-gw1-team-a/secrets/openshell-supervisor-token",
-                    ) => (
-                        StatusCode::OK,
-                        serde_json::json!({
-                            "apiVersion": "v1",
-                            "kind": "Secret",
-                            "metadata": {
-                                "name": "openshell-supervisor-token",
-                                "namespace": "openshell-gw1-team-a",
-                                "labels": {
-                                    "openshell.ai/managed-by": "openshell",
-                                    "openshell.ai/gateway-id": "gw1",
-                                    "openshell.ai/component": "workspace-supervisor",
-                                    "openshell.ai/sandbox-workspace": "team-a"
-                                },
-                                "annotations": {
-                                    "openshell.ai/supervisor-token-expires-at": (now + 60).to_string()
-                                }
-                            }
-                        }),
-                    ),
-                    (
-                        "GET",
-                        "/api/v1/namespaces/openshell-gw1-unowned/secrets/openshell-supervisor-token",
-                    ) => (
-                        StatusCode::OK,
-                        serde_json::json!({
-                            "apiVersion": "v1",
-                            "kind": "Secret",
-                            "metadata": {
-                                "name": "openshell-supervisor-token",
-                                "namespace": "openshell-gw1-unowned",
-                                "annotations": {
-                                    "openshell.ai/supervisor-token-expires-at": (now + 60).to_string()
-                                }
-                            }
-                        }),
-                    ),
-                    ("PATCH", _) => {
-                        patched.lock().unwrap().push(path);
-                        (
-                            StatusCode::OK,
-                            serde_json::json!({
-                                "apiVersion": "v1",
-                                "kind": "Secret",
-                                "metadata": { "name": "openshell-supervisor-token" }
-                            }),
-                        )
-                    }
-                    _ => panic!("unexpected {method} {path}"),
-                };
-                Ok::<_, std::convert::Infallible>(
-                    Response::builder()
-                        .status(status)
-                        .header("content-type", "application/json")
-                        .body(Body::from(serde_json::to_vec(&payload).unwrap()))
-                        .unwrap(),
-                )
-            }
-        });
-
-        let supervision = SharedSupervision::new();
-        supervision
-            .controller()
-            .set_workspace_credential_minter(Arc::new(FakeMinter));
-        let shared = SharedSupervisor::new(shared_cfg, supervision);
-        let client = Client::new(service, "openshell");
+        let (_, shared) = workspace_driver(&store);
+        let client = store.client();
 
         shared.refresh_workspace_tokens_once(&client, "gw1").await;
         assert_eq!(
-            patched_paths.lock().unwrap().as_slice(),
+            store.patched.lock().unwrap().as_slice(),
             &["/api/v1/namespaces/openshell-gw1-team-a/secrets/openshell-supervisor-token"]
         );
         assert!(shared.workspace_token_fresh("team-a"));
         assert!(!shared.workspace_token_fresh("unowned"));
+
+        // Second pass skips team-a while its freshly rotated token is still well before half-life.
+        shared.refresh_workspace_tokens_once(&client, "gw1").await;
+        assert_eq!(store.patched.lock().unwrap().len(), 1);
     }
 }
