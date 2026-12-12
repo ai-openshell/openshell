@@ -3,14 +3,11 @@
 # Declarative Nix-built PAX file layers (.tar.zst) and read-only ext4 inputs
 # disks for tmachine environments. File layers build offline on both
 # x86_64-linux and aarch64-darwin without booting a VM or requiring root.
-# Package-manager layers (mkPackageLayer) install pinned packages with the
-# distro's own package manager, in a VM inside the Nix build.
+# Package-manager layers are in packages.nix.
 {
   pkgs,
   guestInputs,
   images,
-  assemble,
-  qemu,
 }:
 
 let
@@ -483,22 +480,7 @@ let
     ];
   };
 
-  # ---------------------------------------------------------------------------
-  # Package-manager layers
-  # ---------------------------------------------------------------------------
-  # A layer of pinned packages installed by the distro's own package manager
-  # (dpkg or rpm), with their maintainer scripts, so the package database
-  # lists them. It is built in a VM inside the Nix build, against the distro
-  # base plus the boot layers (`bootLayers.<distro>`), and must sit directly
-  # on them: an environment has at most one, right after its boot layers,
-  # because package databases don't stack across layers.
-  #
-  # In the VM, a oneshot unit mounts an overlay whose lower directory is the
-  # booted root, chroots into it and installs the packages offline. Services
-  # don't start (policy-rc.d on Ubuntu; rpm scriptlets don't start them). The
-  # overlay's upper directory, the files the install wrote, is the layer.
-  # Deletions (overlay whiteouts) fail the build: the assembler can't express
-  # them.
+  # The boot layers of each distro: an environment's first layers.
   bootLayers = {
     ubuntu = [
       bootCommon
@@ -509,121 +491,6 @@ let
       bootFedora
     ];
   };
-  isAarch64 = pkgs.stdenv.hostPlatform.isAarch64;
-  vmConsole = if isAarch64 then "ttyAMA0" else "ttyS0";
-  vmQemu = if isAarch64 then "${qemu}/bin/qemu-system-aarch64" else "${qemu}/bin/qemu-system-x86_64";
-  vmMachine =
-    (if isAarch64 then "virt" else "q35")
-    + ",accel="
-    + (if pkgs.stdenv.hostPlatform.isDarwin then "hvf" else "kvm");
-  vmFeature = if pkgs.stdenv.hostPlatform.isDarwin then "apple-virt" else "kvm";
-  runInVm = import ./run-in-vm.nix { inherit pkgs; };
-  mkPackageLayer =
-    {
-      name,
-      distro,
-      packages,
-    }:
-    let
-      builder = mkLayer {
-        name = "package-builder-${name}";
-        inherit distro;
-        spec = {
-          dirs = [ { path = "var/tmp/tmachine-packages"; } ];
-          files = [
-            {
-              path = "usr/local/libexec/tmachine-package-layer.sh";
-              src = "${./scripts/package-layer.sh}";
-              mode = "0755";
-            }
-            {
-              path = "usr/local/libexec/tmachine-check-no-deletions.py";
-              src = "${./scripts/check-no-deletions.py}";
-            }
-          ]
-          ++ map (p: {
-            path = "var/tmp/tmachine-packages/${baseNameOf (toString p)}";
-            src = "${p}";
-          }) packages;
-          symlinks = [
-            # The second disk is the output, not an inputs disk.
-            {
-              path = "etc/systemd/system/tmachine-inputs.service";
-              target = "/dev/null";
-            }
-          ];
-        };
-        units = [
-          (unit {
-            name = "tmachine-package-layer.service";
-            wantedBy = [ "multi-user.target" ];
-            text = ''
-              [Unit]
-              Description=Install the packages of a tmachine package-manager layer
-              After=local-fs.target
-
-              [Service]
-              Type=oneshot
-              ExecStart=/usr/local/libexec/tmachine-package-layer.sh
-              StandardOutput=journal+console
-              StandardError=journal+console
-            '';
-          })
-        ];
-      };
-      disk = assemble.mkDisk {
-        name = "tmachine-package-builder-${name}";
-        layers = [ "${images.${distro}}/rootfs.tar.zst" ] ++ bootLayers.${distro} ++ [ builder ];
-      };
-    in
-    runInVm {
-      name = "tmachine-layer-packages-${name}.tar.zst";
-      inherit qemu;
-      qemuBinary = "timeout 1200 ${vmQemu}";
-      qemuArgs = [
-        "-machine"
-        vmMachine
-        "-cpu"
-        "host"
-        "-m"
-        "2G"
-        "-smp"
-        "2"
-        "-nodefaults"
-        "-no-user-config"
-        "-no-reboot"
-        "-display"
-        "none"
-        "-serial"
-        "stdio"
-        "-monitor"
-        "none"
-        "-kernel"
-        "${images.${distro}}/vmlinuz"
-        "-initrd"
-        "${images.${distro}}/initrd"
-        "-append"
-        "root=/dev/vda rw console=${vmConsole}"
-        "-drive"
-        "id=root,file=work.qcow2,format=qcow2,if=none"
-        "-device"
-        "virtio-blk-pci,drive=root"
-        "-drive"
-        "id=out,file=out.ext4,format=raw,if=none"
-        "-device"
-        "virtio-blk-pci,drive=out"
-        "-nic"
-        "none"
-      ];
-      disk = "${disk}/rootfs.qcow2";
-      outLabel = "PACKAGE_LAYER";
-      failure = "installing the packages of ${name} failed; see the console output above";
-      requiredSystemFeatures = [ vmFeature ];
-      collect = ''
-        debugfs -R "dump /layer.tar layer.tar" out.ext4
-        zstd -q -T0 -3 layer.tar -o "$out"
-      '';
-    };
 
   # ---------------------------------------------------------------------------
   # Base runtime layers
@@ -864,7 +731,6 @@ in
 {
   inherit
     mkLayer
-    mkPackageLayer
     mkInputsDisk
     homeDirs
     podmanFixture

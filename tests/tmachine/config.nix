@@ -24,18 +24,17 @@ let
   qemu = qemuPkgs.qemu_test;
   assemble = import ./assemble.nix { inherit pkgs qemu; };
   layers = import ./layers.nix {
+    inherit pkgs guestInputs images;
+  };
+  packages = import ./packages.nix {
     inherit
       pkgs
-      guestInputs
       images
+      layers
       assemble
       qemu
       ;
-  };
-  packages = import ./packages.nix {
-    inherit pkgs;
     inherit (guestInputs) pick;
-    inherit (layers) mkPackageLayer;
   };
   # What feature files (features/*.nix) build with. They get only these, not
   # layers.nix or guest-inputs.nix, so they stay self-contained.
@@ -49,8 +48,8 @@ let
       podmanFixture
       containerFile
       mkInputsDisk
-      mkPackageLayer
       ;
+    inherit (packages) mkPackageLayer;
     # A pinned container image: { name, tag, digest, hash.{aarch64,x86_64} }.
     inherit (guestInputs) image;
   };
@@ -435,18 +434,19 @@ let
     ];
   };
 
-  # The wrappers resolve an environment name to its boot files: they build
-  # `tmachine-envs.<environment>` from the checkout's flake (fetching only
-  # that environment's pieces) and pass the directory to tmachine, which makes
-  # no git or Nix calls itself.
-  environmentDir = ''
-    environment_dir() {
-      nix build --no-link --print-out-paths "$root#tmachine-envs.$1"
-    }
-  '';
+  # Prints an environment's boot files, for TMACHINE_RESOLVE_ENVIRONMENT: it
+  # builds `tmachine-envs.<environment>` from the checkout's flake, fetching
+  # only that environment's pieces. tmachine runs it when it isn't given
+  # --environment-dir; the binary makes no git or Nix calls itself.
+  resolveEnvironment = pkgs.writeShellApplication {
+    name = "tmachine-resolve-environment";
+    runtimeInputs = [ pkgs.git ];
+    text = ''
+      root=$(git rev-parse --show-toplevel)
+      exec nix build --no-link --print-out-paths "$root#tmachine-envs.$1"
+    '';
+  };
 
-  # `nix run .#tmachine -- setup <environment>` builds and prints the
-  # environment's directory; `install` and `test` boot it.
   runner = pkgs.writeShellApplication {
     name = "tmachine";
     runtimeInputs = [
@@ -459,20 +459,7 @@ let
       root=$(git rev-parse --show-toplevel)
       cd "$root/tests/tmachine"
       export ANSIBLE_CONFIG="$PWD/ansible/ansible.cfg"
-      ${environmentDir}
-      case "''${1:-}" in
-      setup)
-        environment_dir "''${2:?usage: tmachine setup <environment>}"
-        exit
-        ;;
-      install | test)
-        command=$1
-        environment=''${2:?usage: tmachine $1 <environment> ...}
-        shift 2
-        dir=$(environment_dir "$environment")
-        exec ${tmachine}/bin/tmachine --config ${config} "$command" --environment-dir "$dir" "$environment" "$@"
-        ;;
-      esac
+      export TMACHINE_RESOLVE_ENVIRONMENT=${resolveEnvironment}/bin/tmachine-resolve-environment
       exec ${tmachine}/bin/tmachine --config ${config} "$@"
     '';
   };
@@ -502,31 +489,11 @@ let
         )
         // {
           TMACHINE_CONFIG = "${config}";
+          TMACHINE_RESOLVE_ENVIRONMENT = "${resolveEnvironment}/bin/tmachine-resolve-environment";
         };
       text = ''
         root=$(git rev-parse --show-toplevel)
         export ANSIBLE_CONFIG="$root/tests/tmachine/ansible/ansible.cfg"
-        ${environmentDir}
-        # `run --environment <name>`: add the environment's directory unless
-        # the caller gave one.
-        if [ "''${1:-}" = run ]; then
-          environment=
-          has_dir=
-          previous=
-          for arg in "$@"; do
-            case "$previous" in
-            --environment) environment=$arg ;;
-            esac
-            case "$arg" in
-            --environment=*) environment=''${arg#--environment=} ;;
-            --environment-dir | --environment-dir=*) has_dir=1 ;;
-            esac
-            previous=$arg
-          done
-          if [ -z "$has_dir" ] && [ -n "$environment" ]; then
-            set -- "$@" --environment-dir "$(environment_dir "$environment")"
-          fi
-        fi
         exec ${testRunnerUnwrapped}/bin/openshell-test-runner "$@"
       '';
     };

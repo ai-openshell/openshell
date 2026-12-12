@@ -119,8 +119,8 @@ impl fmt::Display for Status {
 pub struct Run<'a> {
     /// The tmachine environment, e.g. `ubuntu-k3s`.
     pub environment: &'a str,
-    /// Its boot files (`tmachine-envs.<environment>`).
-    pub environment_dir: &'a Path,
+    /// Its boot files; resolved by name when absent.
+    pub environment_dir: Option<&'a Path>,
     /// The tmachine installer, e.g. `k3s`.
     pub installer: &'a str,
     /// The gateway name the installer registers with the CLI.
@@ -191,10 +191,10 @@ pub async fn run(config: &Config, run: &Run<'_>) -> Status {
 async fn provision(
     config: &Config,
     environment: &str,
-    environment_dir: &Path,
+    environment_dir: Option<&Path>,
     installer: &str,
 ) -> Result<Session> {
-    let env_disk = EnvironmentDisk::open(environment_dir)?;
+    let env_disk = EnvironmentDisk::resolve(environment, environment_dir)?;
     let names = |names: &mut dyn Iterator<Item = &String>| {
         names.map(String::as_str).collect::<Vec<_>>().join(", ")
     };

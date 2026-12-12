@@ -9,15 +9,12 @@
 
 let
   isAarch64 = pkgs.stdenv.hostPlatform.isAarch64;
-  isDarwin = pkgs.stdenv.hostPlatform.isDarwin;
   architecture = if isAarch64 then "aarch64" else "x86_64";
   ubuntuArchitecture = if isAarch64 then "arm64" else "amd64";
-  qemu = qemuPkgs.qemu.override { hostCpuOnly = true; };
-  qemuBinary =
-    if isAarch64 then "${qemu}/bin/qemu-system-aarch64" else "${qemu}/bin/qemu-system-x86_64";
-  machine = if isAarch64 then "virt" else "q35";
-  accelerator = if isDarwin then "hvf" else "kvm";
-  virtualizationFeature = if isDarwin then "apple-virt" else "kvm";
+  runInVm = import ./run-in-vm.nix {
+    inherit pkgs;
+    qemu = qemuPkgs.qemu.override { hostCpuOnly = true; };
+  };
 
   # Cloud-init user-data that provisions the `tmachine` user and streams the
   # live root filesystem (with full PAX xattrs including security.selinux and
@@ -112,76 +109,33 @@ let
     local-hostname: tmachine
   '';
 
-  qemuArgs = [
-    "-machine"
-    "${machine},accel=${accelerator}"
-    "-cpu"
-    "host"
-    "-m"
-    "2G"
-    "-smp"
-    "2"
-    "-nodefaults"
-    "-no-user-config"
-    "-no-reboot"
-    "-display"
-    "none"
-    "-serial"
-    "stdio"
-    "-monitor"
-    "none"
-  ]
-  ++ pkgs.lib.optionals isAarch64 [
-    "-drive"
-    "if=pflash,format=raw,readonly=on,file=${firmwarePkgs.OVMF.firmware}"
-    "-drive"
-    "if=pflash,format=raw,file=firmware-vars.fd"
-  ]
-  ++ [
-    "-drive"
-    "id=rootfs,file=work.qcow2,format=qcow2,if=none"
-    "-device"
-    "virtio-blk-pci,drive=rootfs,bootindex=1"
-    "-drive"
-    "id=outdisk,file=out.ext4,format=raw,if=none"
-    "-device"
-    "virtio-blk-pci,drive=outdisk"
-    "-device"
-    "virtio-rng-pci"
-    "-blockdev"
-    "driver=vvfat,node-name=seed,dir=seed,label=cidata,read-only=on"
-    "-device"
-    "virtio-blk-pci,drive=seed"
-    "-netdev"
-    "user,id=net0,restrict=on"
-    "-device"
-    "virtio-net-pci,netdev=net0"
-  ];
-
-  runInVm = import ./run-in-vm.nix { inherit pkgs; };
-
   mkExtractedDistro =
     { name, baseImage }:
     runInVm {
-      inherit
-        name
-        qemu
-        qemuBinary
-        qemuArgs
-        ;
+      inherit name;
       disk = baseImage;
       outLabel = "EXTRACT_OUT";
       failure = "distro extraction did not produce /DONE marker";
-      requiredSystemFeatures = [ virtualizationFeature ];
-      setup = ''
+      prepare = ''
         mkdir -p seed "$out"
         cp ${extractUserData} seed/user-data
         cp ${extractMetaData} seed/meta-data
       '';
-      beforeBoot = pkgs.lib.optionalString isAarch64 ''
-        cp ${firmwarePkgs.OVMF.variables} firmware-vars.fd
-        chmod 0600 firmware-vars.fd
-      '';
+      # The cloud image boots through UEFI on aarch64 (BIOS on x86_64), with
+      # cloud-init's seed and a restricted network.
+      firmware = if isAarch64 then firmwarePkgs.OVMF else null;
+      extraDevices = [
+        "-device"
+        "virtio-rng-pci"
+        "-blockdev"
+        "driver=vvfat,node-name=seed,dir=seed,label=cidata,read-only=on"
+        "-device"
+        "virtio-blk-pci,drive=seed"
+        "-netdev"
+        "user,id=net0,restrict=on"
+        "-device"
+        "virtio-net-pci,netdev=net0"
+      ];
       collect = ''
         debugfs -R "dump /vmlinuz $out/vmlinuz" out.ext4
         debugfs -R "dump /initrd $out/initrd" out.ext4

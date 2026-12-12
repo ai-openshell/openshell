@@ -1,28 +1,85 @@
 # SPDX-License-Identifier: Apache-2.0
 
-# Run a VM inside a Nix build and collect what it wrote. The build boots a
-# qcow2 overlay of `disk` (work.qcow2) with an empty ext4 output disk
-# (out.ext4, labelled `outLabel`) attached; the guest writes its results
-# there, then `ok` to /DONE, and powers off. `collect` then reads results
-# from out.ext4 with debugfs. Base extraction (images.nix) and
-# package-manager layers (layers.mkPackageLayer) use it.
-{ pkgs }:
+# Run a VM inside a Nix build and collect what it wrote. It boots a qcow2
+# overlay of `disk` with an empty ext4 output disk (labelled `outLabel`)
+# attached as the second drive; the guest writes its results there, then `ok`
+# to /DONE, and powers off. `collect` then reads them from out.ext4 with
+# debugfs. Base extraction (images.nix) and package-manager layers
+# (packages.nix) use it. This owns the platform: the QEMU binary, machine,
+# accelerator, console and the build's required system feature.
+{ pkgs, qemu }:
+let
+  isAarch64 = pkgs.stdenv.hostPlatform.isAarch64;
+  isDarwin = pkgs.stdenv.hostPlatform.isDarwin;
+  qemuBinary =
+    if isAarch64 then "${qemu}/bin/qemu-system-aarch64" else "${qemu}/bin/qemu-system-x86_64";
+  console = if isAarch64 then "ttyAMA0" else "ttyS0";
+in
 {
   name,
-  # The QEMU package (for qemu-img), and the command that runs the VM.
-  qemu,
-  qemuBinary,
-  # Must attach work.qcow2 and out.ext4.
-  qemuArgs,
   disk,
   outLabel,
   # Shown when the guest didn't write /DONE.
   failure,
   collect,
-  setup ? "",
-  beforeBoot ? "",
-  requiredSystemFeatures,
+  # Shell run before the VM starts, in the build directory.
+  prepare ? "",
+  # QEMU devices after the drives.
+  extraDevices ? [ ],
+  # How to boot: an OVMF package to boot through UEFI, or a directory with
+  # `vmlinuz` and `initrd` to boot that kernel straight from the drive.
+  # Neither boots through the default (BIOS) firmware.
+  firmware ? null,
+  kernelBoot ? null,
+  # Seconds before the VM is killed; null waits for it.
+  timeout ? null,
 }:
+let
+  args = [
+    "-machine"
+    "${if isAarch64 then "virt" else "q35"},accel=${if isDarwin then "hvf" else "kvm"}"
+    "-cpu"
+    "host"
+    "-m"
+    "2G"
+    "-smp"
+    "2"
+    "-nodefaults"
+    "-no-user-config"
+    "-no-reboot"
+    "-display"
+    "none"
+    "-serial"
+    "stdio"
+    "-monitor"
+    "none"
+  ]
+  ++ pkgs.lib.optionals (firmware != null) [
+    "-drive"
+    "if=pflash,format=raw,readonly=on,file=${firmware.firmware}"
+    "-drive"
+    "if=pflash,format=raw,file=firmware-vars.fd"
+  ]
+  ++ pkgs.lib.optionals (kernelBoot != null) [
+    "-kernel"
+    "${kernelBoot}/vmlinuz"
+    "-initrd"
+    "${kernelBoot}/initrd"
+    "-append"
+    "root=/dev/vda rw console=${console}"
+  ]
+  ++ [
+    "-drive"
+    "id=rootfs,file=work.qcow2,format=qcow2,if=none"
+    "-device"
+    "virtio-blk-pci,drive=rootfs,bootindex=1"
+    "-drive"
+    "id=outdisk,file=out.ext4,format=raw,if=none"
+    "-device"
+    "virtio-blk-pci,drive=outdisk"
+  ]
+  ++ extraDevices;
+in
 pkgs.runCommand name
   {
     nativeBuildInputs = [
@@ -30,10 +87,10 @@ pkgs.runCommand name
       pkgs.e2fsprogs
       pkgs.zstd
     ];
-    inherit requiredSystemFeatures;
+    requiredSystemFeatures = [ (if isDarwin then "apple-virt" else "kvm") ];
   }
   ''
-    ${setup}
+    ${prepare}
     qemu-img create \
       -f qcow2 \
       -F qcow2 \
@@ -43,9 +100,14 @@ pkgs.runCommand name
 
     mkfs.ext4 -q -F -L ${outLabel} out.ext4 4G
 
-    ${beforeBoot}
+    ${pkgs.lib.optionalString (firmware != null) ''
+      cp ${firmware.variables} firmware-vars.fd
+      chmod 0600 firmware-vars.fd
+    ''}
 
-    ${qemuBinary} ${pkgs.lib.escapeShellArgs qemuArgs}
+    ${
+      pkgs.lib.optionalString (timeout != null) "timeout ${toString timeout} "
+    }${qemuBinary} ${pkgs.lib.escapeShellArgs args}
 
     debugfs -R "dump /DONE DONE" out.ext4
     if [ ! -f DONE ] || [ "$(cat DONE)" != "ok" ]; then
