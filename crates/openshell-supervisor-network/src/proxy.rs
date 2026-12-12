@@ -5412,7 +5412,6 @@ fn endpoint_secret_resolver(
 }
 
 struct ForwardEndpointCredentials {
-    body_classifier: Option<Arc<secrets::body::BodyCredentialClassifier>>,
     resolver: Option<Arc<SecretResolver>>,
     revision: Option<u64>,
 }
@@ -5427,14 +5426,12 @@ fn endpoint_credentials_for_request(
     let Some(credentials) = provider_credentials else {
         return ForwardEndpointCredentials {
             resolver: fallback,
-            body_classifier: None,
             revision: None,
         };
     };
-    let (resolver, body_classifier, revision) =
-        credentials.resolver_and_body_classifier_for_endpoint(host, port, canonical_path);
+    let (resolver, revision) =
+        credentials.resolver_for_endpoint_with_revision(host, port, canonical_path);
     ForwardEndpointCredentials {
-        body_classifier,
         resolver,
         revision: Some(revision),
     }
@@ -5753,14 +5750,12 @@ fn complete_chunked_body_prefix_len(bytes: &[u8]) -> Option<usize> {
 
 struct ForwardRelayOptions<'a> {
     propagation: crate::l7::UpstreamPropagation,
-    body_classifier: Option<&'a secrets::body::BodyCredentialClassifier>,
     graphql_post_policy: Option<&'a str>,
     generation_guard: &'a PolicyGenerationGuard,
     credential_generation: Option<crate::l7::rest::CredentialGenerationGuard<'a>>,
     websocket_extensions: crate::l7::rest::WebSocketExtensionMode,
     secret_resolver: Option<&'a SecretResolver>,
     request_body_credential_rewrite: bool,
-    deny_uninspected_credentials: bool,
     credential_signing: crate::l7::CredentialSigning,
     signing_service: &'a str,
     signing_region: &'a str,
@@ -5817,14 +5812,12 @@ where
         crate::l7::rest::RelayRequestOptions {
             request_id: None,
             resolver: options.secret_resolver,
-            body_classifier: options.body_classifier,
             graphql_post_policy: options.graphql_post_policy,
             mcp_request_validation: None,
             credential_generation: options.credential_generation,
             generation_guard: Some(options.generation_guard),
             websocket_extensions: options.websocket_extensions,
             request_body_credential_rewrite: options.request_body_credential_rewrite,
-            deny_uninspected_credentials: options.deny_uninspected_credentials,
             propagation: options.propagation,
             identity_response_coding: false,
             credential_signing: options.credential_signing,
@@ -6250,7 +6243,6 @@ async fn handle_forward_proxy_inner(
         crate::l7::rest::request_is_websocket_upgrade(&forward_request_bytes);
     let mut propagation = crate::l7::UpstreamPropagation::default();
     let mut request_body_credential_rewrite = false;
-    let mut deny_uninspected_credentials = false;
     let mut l7_activity_pending = false;
 
     // 4b. If the endpoint has L7 config, evaluate the request against
@@ -6549,9 +6541,6 @@ async fn handle_forward_proxy_inner(
         propagation = l7_config.config.propagation;
         request_body_credential_rewrite = l7_config.config.protocol == crate::l7::L7Protocol::Rest
             && l7_config.config.request_body_credential_rewrite;
-        deny_uninspected_credentials = l7_config
-            .config
-            .deny_uninspected_body_credentials(secret_resolver.is_some());
         forward_upgrade_config = Some(l7_config.config.clone());
         forward_upgrade_target = path.clone();
         forward_upgrade_query_params = query_params.clone();
@@ -7211,7 +7200,6 @@ async fn handle_forward_proxy_inner(
         if forward_l7_reeval.is_some() {
             ForwardEndpointCredentials {
                 resolver: l7_ctx.secret_resolver.clone(),
-                body_classifier: l7_ctx.body_classifier.clone(),
                 revision: l7_ctx.provider_credential_revision,
             }
         } else {
@@ -7518,9 +7506,7 @@ async fn handle_forward_proxy_inner(
             credential_generation,
             websocket_extensions,
             secret_resolver: secret_resolver.as_deref(),
-            body_classifier: endpoint_credentials.body_classifier.as_deref(),
             request_body_credential_rewrite,
-            deny_uninspected_credentials,
             credential_signing,
             signing_service,
             signing_region,
@@ -7564,22 +7550,6 @@ async fn handle_forward_proxy_inner(
                 }
                 Ok(crate::l7::provider::RelayOutcome::Consumed)
             } else {
-                if let Some(error) = report.downcast_ref::<secrets::body::BodyCredentialError>() {
-                    if let Some(session) = middleware_session.take() {
-                        session
-                            .end(openshell_core::proto::MiddlewareSessionEndReason::Cancellation)
-                            .await;
-                    }
-                    let _ = upstream.shutdown().await;
-                    crate::l7::relay::reject_body_credential(
-                        client,
-                        *error,
-                        &l7_ctx,
-                        request_correlation,
-                    )
-                    .await?;
-                    return Ok(());
-                }
                 if let Some(error) = report.downcast_ref::<secrets::UnresolvedPlaceholderError>() {
                     if let Some(session) = middleware_session.take() {
                         session
@@ -14737,13 +14707,11 @@ network_policies:
             ForwardRelayOptions {
                 propagation: crate::l7::UpstreamPropagation::default(),
                 graphql_post_policy: None,
-                body_classifier: None,
                 generation_guard: &guard,
                 credential_generation: None,
                 websocket_extensions: crate::l7::rest::WebSocketExtensionMode::Preserve,
                 secret_resolver: None,
                 request_body_credential_rewrite: false,
-                deny_uninspected_credentials: false,
                 credential_signing: crate::l7::CredentialSigning::None,
                 signing_service: "",
                 signing_region: "",
@@ -14829,13 +14797,11 @@ network_policies:
             ForwardRelayOptions {
                 propagation: crate::l7::UpstreamPropagation::default(),
                 graphql_post_policy: None,
-                body_classifier: None,
                 generation_guard: &guard,
                 credential_generation: None,
                 websocket_extensions: crate::l7::rest::WebSocketExtensionMode::Preserve,
                 secret_resolver: None,
                 request_body_credential_rewrite: false,
-                deny_uninspected_credentials: false,
                 credential_signing: crate::l7::CredentialSigning::None,
                 signing_service: "",
                 signing_region: "",
@@ -14873,25 +14839,6 @@ network_policies:
         raw: &[u8],
         resolver: Option<&SecretResolver>,
         request_body_credential_rewrite: bool,
-    ) -> Result<String> {
-        relay_forward_request_and_capture_classified(
-            method,
-            path,
-            raw,
-            resolver,
-            request_body_credential_rewrite,
-            None,
-        )
-        .await
-    }
-
-    async fn relay_forward_request_and_capture_classified(
-        method: &str,
-        path: &str,
-        raw: &[u8],
-        resolver: Option<&SecretResolver>,
-        request_body_credential_rewrite: bool,
-        body_classifier: Option<&secrets::body::BodyCredentialClassifier>,
     ) -> Result<String> {
         let guard = forward_test_guard();
         let target_uri = std::str::from_utf8(raw)
@@ -14956,11 +14903,9 @@ network_policies:
                 graphql_post_policy: None,
                 generation_guard: &guard,
                 credential_generation: None,
-                body_classifier,
                 websocket_extensions: crate::l7::rest::WebSocketExtensionMode::Preserve,
                 secret_resolver: resolver,
                 request_body_credential_rewrite,
-                deny_uninspected_credentials: body_classifier.is_some(),
                 credential_signing: crate::l7::CredentialSigning::None,
                 signing_service: "",
                 signing_region: "",
@@ -15266,11 +15211,9 @@ network_policies:
                     graphql_post_policy: None,
                     generation_guard: guard,
                     credential_generation: None,
-                    body_classifier: None,
                     websocket_extensions,
                     secret_resolver: None,
                     request_body_credential_rewrite: false,
-                    deny_uninspected_credentials: false,
                     credential_signing: crate::l7::CredentialSigning::None,
                     signing_service: "",
                     signing_region: "",
@@ -17835,9 +17778,16 @@ network_policies:
         )
         .unwrap();
         let issued = state.snapshot().child_env["API_KEY"].clone();
-        let (resolver, classifier, _) =
-            state.resolver_and_body_classifier_for_endpoint("api.example.com", 80, "/chat");
+        let (resolver, _) =
+            state.resolver_for_endpoint_with_revision("api.example.com", 80, "/chat");
+        // Tokens an agent writes about its own setup — a bare placeholder
+        // prefix, a stale revision of a held key, an unknown key, and this
+        // provider's valid issued and percent-encoded placeholders — forward
+        // unchanged when the endpoint does not rewrite request bodies
+        // (issue #5832), while header placeholders still resolve.
         for token in [
+            "openshell:resolve:env:".to_owned(),
+            "openshell:resolve:env:v999_API_KEY".to_string(),
             "openshell:resolve:env:KEY".to_owned(),
             issued.clone(),
             issued.replace(':', "%3A"),
@@ -17852,13 +17802,12 @@ network_policies:
                 body.len()
             );
             for _ in 0..2 {
-                let forwarded = relay_forward_request_and_capture_classified(
+                let forwarded = relay_forward_request_and_capture(
                     "POST",
                     "/chat",
                     raw.as_bytes(),
                     resolver.as_deref(),
                     false,
-                    classifier.as_deref(),
                 )
                 .await
                 .unwrap();
@@ -18016,11 +17965,9 @@ network_policies:
                 graphql_post_policy: None,
                 generation_guard: &guard,
                 credential_generation: None,
-                body_classifier: None,
                 websocket_extensions: crate::l7::rest::WebSocketExtensionMode::Preserve,
                 secret_resolver: Some(&resolver),
                 request_body_credential_rewrite: true,
-                deny_uninspected_credentials: false,
                 credential_signing: crate::l7::CredentialSigning::None,
                 signing_service: "",
                 signing_region: "",
@@ -18103,11 +18050,9 @@ network_policies:
                 graphql_post_policy: None,
                 generation_guard: &guard,
                 credential_generation: None,
-                body_classifier: None,
                 websocket_extensions: crate::l7::rest::WebSocketExtensionMode::Preserve,
                 secret_resolver: Some(&resolver),
                 request_body_credential_rewrite: false,
-                deny_uninspected_credentials: false,
                 credential_signing: crate::l7::CredentialSigning::SigV4NoBody,
                 signing_service: "execute-api",
                 signing_region: "us-west-2",
@@ -18231,11 +18176,9 @@ network_policies:
                 graphql_post_policy: None,
                 generation_guard: &guard,
                 credential_generation: None,
-                body_classifier: None,
                 websocket_extensions: crate::l7::rest::WebSocketExtensionMode::Preserve,
                 secret_resolver: None,
                 request_body_credential_rewrite: false,
-                deny_uninspected_credentials: false,
                 credential_signing: crate::l7::CredentialSigning::None,
                 signing_service: "",
                 signing_region: "",
@@ -18287,11 +18230,9 @@ network_policies:
                 graphql_post_policy: None,
                 generation_guard: &guard,
                 credential_generation: None,
-                body_classifier: None,
                 websocket_extensions: crate::l7::rest::WebSocketExtensionMode::Preserve,
                 secret_resolver: None,
                 request_body_credential_rewrite: false,
-                deny_uninspected_credentials: false,
                 credential_signing: crate::l7::CredentialSigning::None,
                 signing_service: "",
                 signing_region: "",
