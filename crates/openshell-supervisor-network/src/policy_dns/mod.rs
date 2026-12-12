@@ -2372,6 +2372,7 @@ process: { run_as_user: sandbox, run_as_group: sandbox }
         let nat64 = Nat64Context {
             configured: Vec::new(),
             discovery: Nat64DiscoveryState::Verified(vec![prefix]),
+            guard_prefixes: Vec::new(),
         };
         let old_ip: IpAddr = "2001:db8:40::1".parse().unwrap();
         let new_ip: IpAddr = "2001:db8:40::2".parse().unwrap();
@@ -2432,6 +2433,7 @@ process: { run_as_user: sandbox, run_as_group: sandbox }
         let nat64 = Nat64Context {
             configured: Vec::new(),
             discovery: Nat64DiscoveryState::Verified(Vec::new()),
+            guard_prefixes: Vec::new(),
         };
         let old_ip: IpAddr = "2001:db8:41::1".parse().unwrap();
 
@@ -2520,6 +2522,7 @@ process: { run_as_user: sandbox, run_as_group: sandbox }
         let nat64 = Nat64Context {
             configured: Vec::new(),
             discovery: Nat64DiscoveryState::Verified(vec![prefix]),
+            guard_prefixes: Vec::new(),
         };
         let old_ip: IpAddr = "2001:db8:42::1".parse().unwrap();
         let replacement_ip: IpAddr = "2001:db8:42::2".parse().unwrap();

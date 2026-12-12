@@ -4658,7 +4658,8 @@ pub(crate) fn is_cloud_metadata_ip(ip: IpAddr) -> bool {
                 openshell_core::net::nat64::Classification::Translated(v4) => {
                     CLOUD_METADATA_IPS.contains(&IpAddr::V4(v4))
                 }
-                openshell_core::net::nat64::Classification::Unverified => true,
+                openshell_core::net::nat64::Classification::Ambiguous
+                | openshell_core::net::nat64::Classification::Unverified => true,
             }
         }
     }

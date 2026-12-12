@@ -1633,6 +1633,13 @@ impl ClientMediationSession {
     }
 }
 
+/// Upper bound on how much of the one-time `OpenMediation` attach duration can
+/// seed `relay_transport_rtt`. The attach handshake can wait on exclusive-lease
+/// retirement or cold-start contention for several seconds without reflecting
+/// steady-state frame transport latency.
+const MAX_INITIAL_MEDIATION_RTT: Duration = Duration::from_millis(500);
+const UNMEASURED_RESPONSE_WRITE_US: u64 = u64::MAX;
+
 async fn run_client_mediation(
     stream: BoundaryDuplexStream,
     dns_tx: tokio::sync::mpsc::Sender<PendingDnsQuery>,
@@ -1641,23 +1648,31 @@ async fn run_client_mediation(
     let (mut reader, mut writer) = tokio::io::split(stream);
     let (outbound_tx, mut outbound_rx) =
         tokio::sync::mpsc::channel::<OutboundMediationFrame>(MEDIATION_EVENT_QUEUE);
-    let last_response_write_us = Arc::new(AtomicU64::new(0));
+    let last_response_write_us = Arc::new(AtomicU64::new(UNMEASURED_RESPONSE_WRITE_US));
     let writer_write_us = Arc::clone(&last_response_write_us);
+    let slow_attach = initial_rtt > MAX_INITIAL_MEDIATION_RTT;
+    let capped_initial_rtt = initial_rtt.min(MAX_INITIAL_MEDIATION_RTT);
     let writer_task = async {
         while let Some(frame) = outbound_rx.recv().await {
             mediation::write_frame(&mut writer, frame.kind, frame.stream_id, &frame.payload)
                 .await?;
-            let write_us =
-                u64::try_from(frame.enqueued_at.elapsed().as_micros()).unwrap_or(u64::MAX);
+            let write_us = u64::try_from(frame.enqueued_at.elapsed().as_micros())
+                .unwrap_or(u64::MAX - 1)
+                .min(u64::MAX - 1);
             writer_write_us.store(write_us, Ordering::Relaxed);
         }
         Ok::<(), std::io::Error>(())
     };
     let reader_task = async {
         while let Some(frame) = mediation::read_frame(&mut reader).await? {
-            let observed_rtt = initial_rtt.saturating_add(Duration::from_micros(
-                last_response_write_us.load(Ordering::Relaxed),
-            ));
+            let write_us = last_response_write_us.load(Ordering::Relaxed);
+            let observed_rtt = if write_us == UNMEASURED_RESPONSE_WRITE_US {
+                capped_initial_rtt
+            } else if slow_attach {
+                Duration::from_micros(write_us)
+            } else {
+                capped_initial_rtt.saturating_add(Duration::from_micros(write_us))
+            };
             dispatch_client_mediation_frame(frame, &dns_tx, &outbound_tx, observed_rtt).await?;
         }
         Ok::<(), std::io::Error>(())
@@ -4624,6 +4639,68 @@ mod tests {
         assert_eq!(query.timing.sandbox_queue_wait, Duration::from_millis(25));
         assert_eq!(query.timing.relay_transport_rtt, handshake_rtt);
         query.response.send(Ok(vec![4, 5, 6])).unwrap();
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn slow_mediation_attach_does_not_starve_dns_lookup_budget() {
+        let (client_stream, mut server_stream) = tokio::io::duplex(4096);
+        // Simulate a slow attach handshake (e.g., waiting for exclusive lease
+        // retirement or startup contention) longer than the DNS lookup timeout.
+        let slow_attach_rtt = Duration::from_secs(9);
+        let session =
+            ClientMediationSession::start_with_rtt(Box::new(client_stream), slow_attach_rtt);
+        let server = tokio::spawn(async move {
+            for stream_id in [101_u64, 102_u64] {
+                let query = DnsQueryWire {
+                    request: vec![1, 2, 3],
+                    transport: openshell_isolation_interface::contract::DnsTransport::Udp,
+                    identity: crate::boundary_protocol::BinaryIdentityWire::Resolved {
+                        executable: crate::boundary_protocol::ExecutableIdentityWire {
+                            path: PathBuf::from("/usr/bin/dig"),
+                            digest: Some("a".repeat(64).parse().unwrap()),
+                        },
+                        ancestors: Vec::new(),
+                        cmdline_paths: Vec::new(),
+                        process: None,
+                    },
+                    timing: crate::boundary_protocol::MediationTimingWire {
+                        notification_to_queue_us: 1_000,
+                        queue_wait_us: 2_000,
+                    },
+                };
+                mediation::write_frame(
+                    &mut server_stream,
+                    MediationFrameKind::DnsQuery,
+                    stream_id,
+                    &mediation::encode_message(&query).unwrap(),
+                )
+                .await
+                .unwrap();
+                let reply = mediation::read_frame(&mut server_stream)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(reply.kind, MediationFrameKind::DnsResponse);
+                assert_eq!(reply.stream_id, stream_id);
+            }
+        });
+
+        let first = session.accept_dns().await.unwrap();
+        assert!(
+            first.timing.relay_transport_rtt <= Duration::from_millis(500),
+            "slow mediation attach must cap initial relay_transport_rtt instead of starving DNS lookups: {:?}",
+            first.timing.relay_transport_rtt
+        );
+        first.response.send(Ok(vec![4, 5, 6])).unwrap();
+
+        let second = session.accept_dns().await.unwrap();
+        assert!(
+            second.timing.relay_transport_rtt < Duration::from_millis(250),
+            "steady-state relay_transport_rtt must recover after fast response delivery: {:?}",
+            second.timing.relay_transport_rtt
+        );
+        second.response.send(Ok(vec![7, 8, 9])).unwrap();
         server.await.unwrap();
     }
 
