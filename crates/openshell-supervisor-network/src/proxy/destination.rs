@@ -1514,6 +1514,7 @@ when { resource.host like("*.corp.example", ".") && (resource.port == 443 || res
         let unverified = Nat64Context {
             configured: Vec::new(),
             discovery: crate::policy_dns::Nat64DiscoveryState::Verified(Vec::new()),
+            guard_prefixes: Vec::new(),
         };
         assert!(
             filter_resolved_addresses_with_nat64(
@@ -1530,6 +1531,7 @@ when { resource.host like("*.corp.example", ".") && (resource.port == 443 || res
         let active = Nat64Context {
             configured: vec![local_use],
             discovery: crate::policy_dns::Nat64DiscoveryState::Unavailable,
+            guard_prefixes: Vec::new(),
         };
         assert_eq!(
             filter_resolved_addresses_with_nat64(

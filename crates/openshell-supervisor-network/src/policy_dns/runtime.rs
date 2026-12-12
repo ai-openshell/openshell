@@ -2196,9 +2196,17 @@ process: { run_as_user: sandbox, run_as_group: sandbox }
 
         let retry_third = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let retry_third_addr = retry_third.local_addr().unwrap();
+        let third_attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let third_attempts_task = Arc::clone(&third_attempts);
         let third_task = tokio::spawn(async move {
             let mut buf = [0_u8; MAX_DNS_MESSAGE_BYTES];
             while let Ok((len, peer)) = retry_third.recv_from(&mut buf).await {
+                let attempt = third_attempts_task.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                // Drop the first attempt on the third server so only its retry
+                // (6th overall attempt) answers.
+                if attempt == 0 {
+                    continue;
+                }
                 let req = Message::from_vec(&buf[..len]).unwrap();
                 let mut resp = Message::response(req.metadata.id, OpCode::Query);
                 resp.queries = req.queries.clone();
@@ -2212,13 +2220,14 @@ process: { run_as_user: sandbox, run_as_group: sandbox }
         });
 
         // Simulate a 1200ms end-to-end relay window with a 250ms transport RTT
-        // (125ms request flight + 125ms response return) and a lookup_timeout
-        // equal to relay_timeout (matching an oversized per-lookup cap).
+        // (125ms request flight + 125ms response return) and an oversized
+        // exchange_timeout (450ms * 6 = 2700ms > 1200ms) like production's
+        // 2s/10s ratio so retries must share the bounded lookup deadline.
         let relay_timeout = Duration::from_millis(1200);
         let delivery_reserve = Duration::from_millis(250);
         let one_way_delay = Duration::from_millis(125);
         let observed_rtt = Duration::from_millis(250);
-        let exchange_timeout = Duration::from_millis(150);
+        let exchange_timeout = Duration::from_millis(450);
 
         let (dns_tx, dns_rx) = tokio::sync::mpsc::unbounded_channel();
         let source = rpc_test::network(Arc::new(ChannelMediationSource {
@@ -2241,9 +2250,11 @@ process: { run_as_user: sandbox, run_as_group: sandbox }
         )
         .unwrap();
 
-        // 1. [silent_1, silent_2, retry_third]: client must receive NoError strictly
+        // 1. [silent_1, silent_2, retry_third]: third server answers only on
+        // retry (6th overall attempt); client must receive NoError strictly
         // inside relay_timeout even after request+response transport delays.
         for transport in [DnsTransport::Udp, DnsTransport::Tcp] {
+            third_attempts.store(0, std::sync::atomic::Ordering::Release);
             let client_started = Instant::now();
             tokio::time::sleep(one_way_delay).await;
             let timing = MediationTiming {
@@ -2263,6 +2274,11 @@ process: { run_as_user: sandbox, run_as_group: sandbox }
             .await;
             tokio::time::sleep(one_way_delay).await;
             assert_eq!(reply.metadata.response_code, ResponseCode::NoError);
+            assert_eq!(
+                third_attempts.load(std::sync::atomic::Ordering::Acquire),
+                2,
+                "{transport:?}: third server must answer on its retry after dropping the first attempt"
+            );
             assert!(
                 client_started.elapsed() < relay_timeout,
                 "{transport:?}: delayed relay reply exceeded relay_timeout ({relay_timeout:?}): {:?}",

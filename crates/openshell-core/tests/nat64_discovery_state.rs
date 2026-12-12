@@ -102,4 +102,61 @@ fn unverified_discovery_fails_closed_for_unconfigured_ipv6_and_recovers_on_verif
     assert!(is_always_blocked_ip(
         "3fff:6700:3::a9fe:a9fe".parse().unwrap()
     ));
+
+    // Overlapping discovered (/32) and configured (/96) prefixes that disagree
+    // on embedded IPv4 must fail closed both while verified and across a
+    // genuine transition, while unambiguous operator fallback still succeeds.
+    let overlapping_discovered: Nat64Prefix = "3fff:6701::/32".parse().unwrap();
+    let overlapping_configured: Nat64Prefix = "3fff:6701:a00:5::/96".parse().unwrap();
+    let unambiguous_configured: Nat64Prefix = "3fff:6702:1::/96".parse().unwrap();
+    // Under /32 this embeds 10.0.0.5 (private); under /96 it embeds 104.16.132.229 (public).
+    let ambiguous_addr: IpAddr = "3fff:6701:a00:5::6810:84e5".parse().unwrap();
+    // Under /96 only (disjoint from /32), embeds 104.16.132.229 (public).
+    let unambiguous_public: IpAddr = "3fff:6702:1::6810:84e5".parse().unwrap();
+    let allow_public_v4: IpNet = "104.16.0.0/16".parse().unwrap();
+
+    nat64::register_network_prefix(overlapping_configured);
+    nat64::register_network_prefix(unambiguous_configured);
+    nat64::replace_discovered_prefixes(vec![overlapping_discovered]);
+
+    assert!(
+        is_always_blocked_ip(ambiguous_addr),
+        "disagreeing overlapping prefixes must fail closed in is_always_blocked_ip while verified"
+    );
+    assert!(
+        is_internal_ip(ambiguous_addr),
+        "disagreeing overlapping prefixes must fail closed in is_internal_ip while verified"
+    );
+    assert!(
+        !allowed_net_contains(&allow_public_v4, ambiguous_addr),
+        "disagreeing overlapping prefixes must fail closed in allowed_net_contains while verified"
+    );
+    assert!(!is_always_blocked_ip(unambiguous_public));
+    assert!(!is_internal_ip(unambiguous_public));
+
+    // During a genuine transition before replacement verification completes,
+    // ambiguous overlapping addresses stay denied while unambiguous operator
+    // fallback remains usable.
+    nat64::mark_discovery_unverified();
+    assert!(
+        is_always_blocked_ip(ambiguous_addr),
+        "ambiguous overlapping address must stay denied during transition"
+    );
+    assert!(
+        is_internal_ip(ambiguous_addr),
+        "ambiguous overlapping address must stay internal/denied during transition"
+    );
+    assert!(
+        !allowed_net_contains(&allow_public_v4, ambiguous_addr),
+        "ambiguous overlapping address must not match allowed_ips during transition"
+    );
+    assert!(!is_always_blocked_ip(unambiguous_public));
+    assert!(!is_internal_ip(unambiguous_public));
+    assert!(allowed_net_contains(&allow_public_v4, unambiguous_public));
+
+    // Publishing a verified disjoint replacement retires the old /32 guard.
+    let disjoint_replacement: Nat64Prefix = "3fff:6703:1::/96".parse().unwrap();
+    nat64::replace_discovered_prefixes(vec![disjoint_replacement]);
+    assert!(!is_always_blocked_ip(ambiguous_addr));
+    assert!(!is_internal_ip(ambiguous_addr));
 }
