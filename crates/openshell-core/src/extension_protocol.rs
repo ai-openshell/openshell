@@ -15,6 +15,13 @@ pub const PROTOCOL_MINOR: u32 = 0;
 /// Policy format implemented by a peer's registered Cedar backend.
 pub const POLICY_CEDAR_V1: &str = "openshell.policy.cedar.v1";
 
+/// Portable `SandboxPolicy.ui` contract implemented by a compute driver.
+///
+/// A driver that cannot enforce every field of an explicit `ui` section must
+/// not advertise it, so the gateway rejects the section before provisioning
+/// instead of silently ignoring a requested restriction.
+pub const POLICY_UI_V1: &str = "openshell.policy.ui.v1";
+
 /// Whether a peer advertises the required versioned capability.
 #[must_use]
 pub fn has_capability(capabilities: &[String], required: &str) -> bool {
