@@ -45,6 +45,7 @@
         dest: "{{ mcp_conformance_runner_dir }}"
         owner: root
         group: root
+        mode: u+rwX,go+rX
 
     - name: Publish the MCP conformance inputs for the suite
       ansible.builtin.include_tasks: test-env.yaml

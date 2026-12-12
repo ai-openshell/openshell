@@ -136,6 +136,8 @@ rec {
       docker cp "$container:/opt/mcp-conformance" "$runner/conformance"
       docker cp "$container:/opt/openshell" "$runner/openshell"
       docker rm "$container"
+      # The test user runs it: mktemp's directory is private.
+      chmod -R u+rwX,go+rX "$runner"
       mkdir -p artifacts/test-fixtures
       tar -C "$runner" -czf artifacts/test-fixtures/mcp-conformance-runner.tar.gz .
       rm -rf "$runner"
