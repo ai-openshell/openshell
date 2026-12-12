@@ -95,7 +95,7 @@ async fn run_scenario(cx: &Context, scenario: &str) -> Result {
     // The server's port is known only once the runner starts it, so the
     // sandbox starts without network access and the bridge sets its policy.
     let sandbox = cx
-        .sandbox("client")
+        .sandbox("mcp")
         .image(&image)
         .policy(policy::from_yaml(&client_policy(None))?)
         .command(["sleep", "infinity"])
