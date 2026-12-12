@@ -142,7 +142,7 @@ fn chunked_body_is_complete(bytes: &[u8]) -> bool {
     }
 }
 
-fn request_header_end(raw_header: &[u8]) -> usize {
+pub(super) fn request_header_end(raw_header: &[u8]) -> usize {
     raw_header
         .windows(4)
         .position(|window| window == b"\r\n\r\n")

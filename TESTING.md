@@ -599,12 +599,13 @@ suites live in `ai-openshell/desktop` (`tests/suites/drivers`), which runs them
 on the tmachine environments defined here. The Kubernetes driver suite
 (`tests/suites/drivers/kubernetes`) checks the objects the driver keeps for a
 sandbox. Each of its packages needs one way of installing the chart: `runtime`
-runs on the `k3s` and `k3s-ha` installers, `workspace-managed` and
-`workspace-operator` on `k3s-workspace-managed` and `k3s-workspace-operator`,
-`credential-drivers` on `k3s-credentials-secrets` and
-`k3s-credentials-vault`, and `spire` on `k3s-spire`. Conformance doesn't run on
-these installers. Every k3s installer publishes the cluster's kubeconfig and the
-release namespace for `tests/support/kube`.
+runs on the `k3s` and `k3s-ha` installers, `workspace-managed`,
+`workspace-operator` and `workspace-empty-dir` on `k3s-workspace-managed`,
+`k3s-workspace-operator` and `k3s-workspace-empty-dir`, `credential-drivers` on
+`k3s-credentials-secrets` and `k3s-credentials-vault`, and `spire` on
+`k3s-spire`. Conformance doesn't run on these installers. Every k3s installer
+publishes the cluster's kubeconfig and the release namespace for
+`tests/support/kube`.
 
 A k3s installer is a `k3sInstaller` in `tests/tmachine/config.nix`: fixture
 playbooks (`ansible/playbooks/k3s-<fixture>.yaml`) that stage what the gateway
