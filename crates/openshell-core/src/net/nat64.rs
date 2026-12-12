@@ -44,8 +44,196 @@ const PREFIX_LENGTHS: [u8; 6] = [96, 64, 56, 48, 40, 32];
 /// bits.
 const U_OCTET: usize = 8;
 
-static NETWORK_PREFIXES: RwLock<Vec<Nat64Prefix>> = RwLock::new(Vec::new());
-static DISCOVERED_PREFIXES: RwLock<Vec<Nat64Prefix>> = RwLock::new(Vec::new());
+static PROCESS_REGISTRY: Nat64Registry = Nat64Registry::new();
+
+/// Process-wide RFC 7050 (`ipv4only.arpa`) NAT64 discovery state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DiscoveryState {
+    /// Active discovery verified the listed prefixes (empty means no DNS64
+    /// synthesis on this network).
+    Verified(Vec<Nat64Prefix>),
+    /// A resolver transition or failed discovery left NAT64 classification
+    /// unverified; IPv6 addresses outside explicitly configured prefixes must
+    /// fail closed until a verified replacement is published.
+    Unverified,
+}
+
+/// Process-wide NAT64 classification for one IPv6 address.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Classification {
+    /// Not inside any active NAT64 prefix (native IPv6).
+    Native,
+    /// Translates to one IPv4 address under the active NAT64 prefixes.
+    Translated(Ipv4Addr),
+    /// Process discovery is unverified and `addr` is not covered by an
+    /// explicitly configured prefix. Consumers must fail closed.
+    Unverified,
+}
+
+/// Holds explicitly configured and active discovered NAT64 prefixes.
+#[derive(Debug)]
+pub struct Nat64Registry {
+    configured: RwLock<Vec<Nat64Prefix>>,
+    discovery: RwLock<DiscoveryState>,
+}
+
+impl Default for Nat64Registry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Nat64Registry {
+    /// Create a registry with no configured prefixes and verified-empty
+    /// discovery state (only [`WELL_KNOWN_PREFIX`] active).
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            configured: RwLock::new(Vec::new()),
+            discovery: RwLock::new(DiscoveryState::Verified(Vec::new())),
+        }
+    }
+
+    /// Register a network-specific prefix explicitly configured by the operator.
+    ///
+    /// Registration is append-only. Returns `false` when the prefix is the
+    /// well-known prefix or was already registered.
+    pub fn register_network_prefix(&self, prefix: Nat64Prefix) -> bool {
+        if prefix == WELL_KNOWN_PREFIX {
+            return false;
+        }
+        let mut prefixes = self
+            .configured
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if prefixes.contains(&prefix) {
+            return false;
+        }
+        prefixes.push(prefix);
+        true
+    }
+
+    /// Network-specific prefixes explicitly registered in this registry.
+    #[must_use]
+    pub fn network_prefixes(&self) -> Vec<Nat64Prefix> {
+        self.configured
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Publish a verified set of active network-discovered NAT64 prefixes.
+    pub fn replace_discovered_prefixes(&self, prefixes: Vec<Nat64Prefix>) {
+        let mut deduplicated = Vec::new();
+        for prefix in prefixes {
+            if prefix != WELL_KNOWN_PREFIX && !deduplicated.contains(&prefix) {
+                deduplicated.push(prefix);
+            }
+        }
+        let mut state = self
+            .discovery
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *state = DiscoveryState::Verified(deduplicated);
+    }
+
+    /// Mark discovered NAT64 classification as unverified after a resolver
+    /// transition or failed `ipv4only.arpa` probe.
+    ///
+    /// Consumers calling [`Self::classify`] fail closed on IPv6 addresses not
+    /// covered by an explicitly configured prefix until
+    /// [`Self::replace_discovered_prefixes`] publishes a verified replacement.
+    pub fn mark_discovery_unverified(&self) {
+        let mut state = self
+            .discovery
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *state = DiscoveryState::Unverified;
+    }
+
+    /// Active network-discovered NAT64 prefixes currently verified in this
+    /// registry (empty when none are discovered or when discovery is
+    /// unverified).
+    #[must_use]
+    pub fn discovered_prefixes(&self) -> Vec<Nat64Prefix> {
+        match &*self
+            .discovery
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        {
+            DiscoveryState::Verified(prefixes) => prefixes.clone(),
+            DiscoveryState::Unverified => Vec::new(),
+        }
+    }
+
+    /// Current RFC 7050 discovery state for this registry.
+    #[must_use]
+    pub fn discovery_state(&self) -> DiscoveryState {
+        self.discovery
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Classify `addr` under this registry's configured and discovered prefixes.
+    ///
+    /// When discovery is [`DiscoveryState::Verified`], the longest matching
+    /// prefix across [`WELL_KNOWN_PREFIX`], explicitly configured prefixes, and
+    /// active discovered prefixes wins. When discovery is
+    /// [`DiscoveryState::Unverified`], only explicitly configured prefixes can
+    /// translate `addr`; all other IPv6 addresses return
+    /// [`Classification::Unverified`] so callers fail closed.
+    #[must_use]
+    pub fn classify(&self, addr: Ipv6Addr) -> Classification {
+        let configured = self
+            .configured
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let discovery = self
+            .discovery
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match &*discovery {
+            DiscoveryState::Verified(discovered) => std::iter::once(&WELL_KNOWN_PREFIX)
+                .chain(configured.iter())
+                .chain(discovered.iter())
+                .filter(|prefix| prefix.0.contains(&addr))
+                .max_by_key(|prefix| prefix.0.prefix_len())
+                .and_then(|prefix| prefix.embedded_ipv4(addr))
+                .map_or(Classification::Native, Classification::Translated),
+            DiscoveryState::Unverified => configured
+                .iter()
+                .filter(|prefix| prefix.0.contains(&addr))
+                .max_by_key(|prefix| prefix.0.prefix_len())
+                .and_then(|prefix| prefix.embedded_ipv4(addr))
+                .map_or(Classification::Unverified, Classification::Translated),
+        }
+    }
+
+    /// The IPv4 address `addr` translates to under [`WELL_KNOWN_PREFIX`], any
+    /// explicitly configured prefix, or any active verified discovered prefix.
+    #[must_use]
+    pub fn embedded_ipv4(&self, addr: Ipv6Addr) -> Option<Ipv4Addr> {
+        let configured = self
+            .configured
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let discovery = self
+            .discovery
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let discovered = match &*discovery {
+            DiscoveryState::Verified(prefixes) => prefixes.as_slice(),
+            DiscoveryState::Unverified => &[],
+        };
+        std::iter::once(&WELL_KNOWN_PREFIX)
+            .chain(configured.iter())
+            .chain(discovered.iter())
+            .filter(|prefix| prefix.0.contains(&addr))
+            .max_by_key(|prefix| prefix.0.prefix_len())
+            .and_then(|prefix| prefix.embedded_ipv4(addr))
+    }
+}
 
 /// A NAT64 prefix with an RFC 6052 embedding length.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -137,58 +325,57 @@ impl std::fmt::Display for Nat64Prefix {
 /// to IPv4 classification, never fewer. Returns `false` when the prefix was
 /// already known.
 pub fn register_network_prefix(prefix: Nat64Prefix) -> bool {
-    if prefix == WELL_KNOWN_PREFIX {
-        return false;
-    }
-    let mut prefixes = NETWORK_PREFIXES
-        .write()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if prefixes.contains(&prefix) {
-        return false;
-    }
-    prefixes.push(prefix);
-    true
+    PROCESS_REGISTRY.register_network_prefix(prefix)
 }
 
 /// Network-specific prefixes explicitly registered for this process.
 #[must_use]
 pub fn network_prefixes() -> Vec<Nat64Prefix> {
-    NETWORK_PREFIXES
-        .read()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .clone()
+    PROCESS_REGISTRY.network_prefixes()
 }
 
-/// Replace the active network-discovered NAT64 prefixes for this process.
+/// Replace the active network-discovered NAT64 prefixes for this process with a
+/// verified discovery result.
 ///
 /// Unlike [`register_network_prefix`] (which preserves explicit operator
 /// configuration), discovered prefixes are replaced on upstream switches so a
 /// retired upstream's prefix cannot shadow the active translator.
 pub fn replace_discovered_prefixes(prefixes: Vec<Nat64Prefix>) {
-    let mut deduplicated = Vec::new();
-    for prefix in prefixes {
-        if prefix != WELL_KNOWN_PREFIX && !deduplicated.contains(&prefix) {
-            deduplicated.push(prefix);
-        }
-    }
-    let mut active = DISCOVERED_PREFIXES
-        .write()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    *active = deduplicated;
+    PROCESS_REGISTRY.replace_discovered_prefixes(prefixes);
 }
 
-/// Active network-discovered NAT64 prefixes currently registered for this process.
+/// Mark process-wide discovered NAT64 classification as unverified after a
+/// genuine resolver transition or failed discovery.
+///
+/// Registry consumers fail closed on IPv6 addresses not covered by an
+/// explicitly configured prefix until [`replace_discovered_prefixes`] publishes
+/// a verified replacement.
+pub fn mark_discovery_unverified() {
+    PROCESS_REGISTRY.mark_discovery_unverified();
+}
+
+/// Active network-discovered NAT64 prefixes currently verified for this
+/// process.
 #[must_use]
 pub fn discovered_prefixes() -> Vec<Nat64Prefix> {
-    DISCOVERED_PREFIXES
-        .read()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .clone()
+    PROCESS_REGISTRY.discovered_prefixes()
+}
+
+/// Current process-wide RFC 7050 NAT64 discovery state.
+#[must_use]
+pub fn discovery_state() -> DiscoveryState {
+    PROCESS_REGISTRY.discovery_state()
+}
+
+/// Classify `addr` under the process-wide NAT64 prefixes and discovery state.
+#[must_use]
+pub fn classify(addr: Ipv6Addr) -> Classification {
+    PROCESS_REGISTRY.classify(addr)
 }
 
 /// The IPv4 address `addr` translates to under the well-known prefix, any
-/// explicitly registered network-specific prefix, or any active discovered
-/// prefix.
+/// explicitly registered network-specific prefix, or any active verified
+/// discovered prefix.
 ///
 /// When prefixes overlap, the longest matching prefix wins, as it does for
 /// the route that carries the packet: a `/96` discovered inside a configured
@@ -196,18 +383,7 @@ pub fn discovered_prefixes() -> Vec<Nat64Prefix> {
 /// were registered in.
 #[must_use]
 pub fn embedded_ipv4(addr: Ipv6Addr) -> Option<Ipv4Addr> {
-    let configured = NETWORK_PREFIXES
-        .read()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let discovered = DISCOVERED_PREFIXES
-        .read()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    std::iter::once(&WELL_KNOWN_PREFIX)
-        .chain(configured.iter())
-        .chain(discovered.iter())
-        .filter(|prefix| prefix.0.contains(&addr))
-        .max_by_key(|prefix| prefix.0.prefix_len())
-        .and_then(|prefix| prefix.embedded_ipv4(addr))
+    PROCESS_REGISTRY.embedded_ipv4(addr)
 }
 
 #[cfg(test)]

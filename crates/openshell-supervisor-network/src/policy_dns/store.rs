@@ -147,12 +147,12 @@ impl SyntheticPools {
             return Err(StoreConfigError::InvalidPool);
         }
         for address in [IpAddr::V4(*ipv4.start()), IpAddr::V4(*ipv4.end())] {
-            if openshell_core::net::is_always_blocked_ip(address) {
+            if openshell_core::net::is_always_blocked_net(ipnet::IpNet::from(address)) {
                 return Err(StoreConfigError::InvalidPool);
             }
         }
         for address in [IpAddr::V6(*ipv6.start()), IpAddr::V6(*ipv6.end())] {
-            if openshell_core::net::is_always_blocked_ip(address) {
+            if openshell_core::net::is_always_blocked_net(ipnet::IpNet::from(address)) {
                 return Err(StoreConfigError::InvalidPool);
             }
         }

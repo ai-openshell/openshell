@@ -211,8 +211,12 @@ impl Nat64Setup {
                         discovered.push(prefix);
                     }
                 }
-                nat64::replace_discovered_prefixes(discovered.clone());
-                (discovered, None)
+                if discovered.is_empty() {
+                    (Vec::new(), Some(ResolveError::Malformed.to_string()))
+                } else {
+                    nat64::replace_discovered_prefixes(discovered.clone());
+                    (discovered, None)
+                }
             }
             // No AAAA for ipv4only.arpa: the resolver does not synthesize, so
             // there is no DNS64 on this network.
@@ -220,10 +224,7 @@ impl Nat64Setup {
                 nat64::replace_discovered_prefixes(Vec::new());
                 (Vec::new(), None)
             }
-            Err(error) => {
-                nat64::replace_discovered_prefixes(Vec::new());
-                (Vec::new(), Some(error.to_string()))
-            }
+            Err(error) => (Vec::new(), Some(error.to_string())),
         };
         Self {
             configured,
