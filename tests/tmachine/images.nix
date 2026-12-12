@@ -9,81 +9,141 @@
 
 let
   isAarch64 = pkgs.stdenv.hostPlatform.isAarch64;
-  isDarwin = pkgs.stdenv.hostPlatform.isDarwin;
   architecture = if isAarch64 then "aarch64" else "x86_64";
   ubuntuArchitecture = if isAarch64 then "arm64" else "amd64";
-  qemu = qemuPkgs.qemu.override { hostCpuOnly = true; };
-  qemuBinary =
-    if isAarch64 then "${qemu}/bin/qemu-system-aarch64" else "${qemu}/bin/qemu-system-x86_64";
-  machine = if isAarch64 then "virt" else "q35";
-  accelerator = if isDarwin then "hvf" else "kvm";
-  virtualizationFeature = if isDarwin then "apple-virt" else "kvm";
-  qemuArgs = [
-    "-machine"
-    "${machine},accel=${accelerator}"
-    "-cpu"
-    "host"
-    "-m"
-    "1G"
-    "-smp"
-    "2"
-    "-nodefaults"
-    "-no-user-config"
-    "-no-reboot"
-    "-display"
-    "none"
-    "-serial"
-    "stdio"
-    "-monitor"
-    "none"
-  ]
-  ++ pkgs.lib.optionals isAarch64 [
-    "-drive"
-    "if=pflash,format=raw,readonly=on,file=${firmwarePkgs.OVMF.firmware}"
-    "-drive"
-    "if=pflash,format=raw,file=firmware-vars.fd"
-  ]
-  ++ [
-    "-drive"
-    "id=rootfs,file=image.qcow2,format=qcow2,if=none"
-    "-device"
-    "virtio-blk-pci,drive=rootfs,bootindex=1"
-    "-device"
-    "virtio-rng-pci"
-    "-blockdev"
-    "driver=vvfat,node-name=seed,dir=${./cloud-init},label=cidata,read-only=on"
-    "-device"
-    "virtio-blk-pci,drive=seed"
-    "-netdev"
-    "user,id=net0"
-    "-device"
-    "virtio-net-pci,netdev=net0"
-  ];
+  runInVm = import ./run-in-vm.nix {
+    inherit pkgs;
+    qemu = qemuPkgs.qemu.override { hostCpuOnly = true; };
+  };
 
-  mkProvisionedImage =
+  # Cloud-init user-data that provisions the `tmachine` user and streams the
+  # live root filesystem (with full PAX xattrs including security.selinux and
+  # security.capability), kernel, and initrd onto the attached /dev/vdb drive.
+  extractUserData = pkgs.writeText "tmachine-extract-user-data" ''
+    #cloud-config
+    users:
+      - name: tmachine
+        plain_text_passwd: tmachine
+        lock_passwd: false
+        shell: /bin/bash
+        sudo: ALL=(ALL) NOPASSWD:ALL
+    ssh_pwauth: true
+    write_files:
+      - path: /usr/local/sbin/extract-rootfs.sh
+        permissions: '0755'
+        content: |
+          #!/bin/bash
+          set -uxo pipefail
+
+          cleanup() {
+            sync || true
+            umount /mnt/out 2>/dev/null || true
+            poweroff -f || poweroff || true
+          }
+          trap cleanup EXIT
+
+          mkdir -p /mnt/out
+          mount /dev/vdb /mnt/out
+
+          KVER="$(uname -r)"
+
+          # A failure here skips the DONE marker, which fails the build.
+          cp "/boot/vmlinuz-''${KVER}" /mnt/out/vmlinuz || exit 1
+          if [ -f /etc/fedora-release ]; then
+            # Fedora's host-only initramfs has the btrfs root's drivers, not
+            # the ext4-on-virtio root tmachine boots.
+            dracut --force --no-hostonly --add-drivers "ext4 virtio_blk virtio_pci virtio_net" --kver "$KVER" /mnt/out/initrd || exit 1
+          else
+            cp "/boot/initrd.img-''${KVER}" /mnt/out/initrd || exit 1
+          fi
+
+          for _ in $(seq 1 10); do
+            if ls /etc/ssh/ssh_host_*_key >/dev/null 2>&1; then
+              break
+            fi
+            sleep 1
+          done
+
+          # GNU tar exits 1 on harmless "file changed as we read it" / ignored sockets on live /.
+          tar_rc=0
+          tar --format=pax \
+            --xattrs --xattrs-include='*' \
+            --numeric-owner \
+            --sort=name \
+            --warning=no-file-ignored \
+            --warning=no-file-changed \
+            --exclude='./proc/*' \
+            --exclude='./sys/*' \
+            --exclude='./dev/*' \
+            --exclude='./run/*' \
+            --exclude='./tmp/*' \
+            --exclude='./var/tmp/*' \
+            --exclude='./mnt/out' \
+            --exclude='./mnt/out/*' \
+            --exclude='./boot/*' \
+            --exclude='./lost+found' \
+            --exclude='./usr/local/sbin/extract-rootfs.sh' \
+            --exclude='./var/cache/apt/archives/*.deb' \
+            --exclude='./var/cache/dnf/*' \
+            --exclude='./var/cache/libdnf5/*' \
+            --exclude='./var/log/journal/*' \
+            --exclude='./var/log/*.log' \
+            --exclude='./etc/NetworkManager/system-connections/*' \
+            -C / \
+            -cf /mnt/out/rootfs.tar . || tar_rc=$?
+
+          if [ "$tar_rc" -gt 1 ]; then
+            echo "ERROR: tar failed with exit code ''${tar_rc}"
+            exit "$tar_rc"
+          fi
+
+          echo "ok" > /mnt/out/DONE
+          sync
+          umount /mnt/out
+    runcmd:
+      - [ /usr/local/sbin/extract-rootfs.sh ]
+  '';
+
+  extractMetaData = pkgs.writeText "tmachine-extract-meta-data" ''
+    instance-id: tmachine-extract
+    local-hostname: tmachine
+  '';
+
+  mkExtractedDistro =
     { name, baseImage }:
-    pkgs.runCommand name
-      {
-        nativeBuildInputs = [ qemu ];
-        requiredSystemFeatures = [ virtualizationFeature ];
-      }
-      ''
-        qemu-img create \
-          -f qcow2 \
-          -F qcow2 \
-          -b "${baseImage}" \
-          image.qcow2 \
-          16G
-
-        ${pkgs.lib.optionalString isAarch64 ''
-          cp ${firmwarePkgs.OVMF.variables} firmware-vars.fd
-          chmod 0600 firmware-vars.fd
-        ''}
-
-        ${qemuBinary} ${pkgs.lib.escapeShellArgs qemuArgs}
-
-        mv image.qcow2 "$out"
+    runInVm {
+      inherit name;
+      disk = baseImage;
+      outLabel = "EXTRACT_OUT";
+      failure = "distro extraction did not produce /DONE marker";
+      prepare = ''
+        mkdir -p seed "$out"
+        cp ${extractUserData} seed/user-data
+        cp ${extractMetaData} seed/meta-data
       '';
+      # The cloud image boots through UEFI on aarch64 (BIOS on x86_64), with
+      # cloud-init's seed and a restricted network.
+      firmware = if isAarch64 then firmwarePkgs.OVMF else null;
+      extraDevices = [
+        "-device"
+        "virtio-rng-pci"
+        "-blockdev"
+        "driver=vvfat,node-name=seed,dir=seed,label=cidata,read-only=on"
+        "-device"
+        "virtio-blk-pci,drive=seed"
+        "-netdev"
+        "user,id=net0,restrict=on"
+        "-device"
+        "virtio-net-pci,netdev=net0"
+      ];
+      collect = ''
+        debugfs -R "dump /vmlinuz $out/vmlinuz" out.ext4
+        debugfs -R "dump /initrd $out/initrd" out.ext4
+
+        debugfs -R "dump /rootfs.tar rootfs.tar" out.ext4
+        zstd -T0 -3 -f rootfs.tar -o "$out/rootfs.tar.zst"
+      '';
+    };
 
   ubuntuCloudImage = pkgs.fetchurl {
     name = "ubuntu-24.04-server-cloudimg-${ubuntuArchitecture}.img";
@@ -105,13 +165,13 @@ let
         "sha256-KGgP5bNxpaguv0OjGSbghqFo5ZlJ0DlpxQk+cHH5C38=";
   };
 
-  ubuntu = mkProvisionedImage {
-    name = "ubuntu-24.04-${ubuntuArchitecture}-cloud-provisioned.qcow2";
+  ubuntu = mkExtractedDistro {
+    name = "ubuntu-24.04-${ubuntuArchitecture}-distro-base";
     baseImage = ubuntuCloudImage;
   };
 
-  fedora = mkProvisionedImage {
-    name = "fedora-44-${architecture}-cloud-provisioned.qcow2";
+  fedora = mkExtractedDistro {
+    name = "fedora-44-${architecture}-distro-base";
     baseImage = fedoraCloudImage;
   };
 in

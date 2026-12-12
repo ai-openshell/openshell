@@ -14,10 +14,11 @@ use anyhow::{Context, Result, bail, ensure};
 use tempfile::{TempDir, tempdir};
 use tokio::process::Command;
 
-use crate::config::{Environment, Installer, Machine};
+use crate::config::{Environment, Installer};
 
 use super::img::QemuImage;
 use super::install::install;
+use super::setup::EnvironmentDisk;
 use super::vm::{QemuVm, ssh_port};
 
 // The port is the QEMU forward in `vm.rs`; `ansible.rs` passes the same port
@@ -56,6 +57,9 @@ const SSH_READY_TIMEOUT: Duration = Duration::from_secs(300);
 const SSH_READY_INTERVAL: Duration = Duration::from_secs(2);
 /// How long one probe for SSH readiness may take.
 const SSH_PROBE_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long `sudo systemctl start tmachine-ready.target` may block (slightly
+/// above `JobTimeoutSec=300` on the target so systemd's timeout fires first).
+const GUEST_READY_TIMEOUT: Duration = Duration::from_secs(330);
 
 /// The longest [`Session::exec`] and the file copies wait for a command.
 /// Use [`Session::exec_timeout`] for commands that run longer, such as a
@@ -75,51 +79,27 @@ pub struct Session {
 }
 
 impl Session {
-    /// Set up and install the environment (reusing cached disks), boot a VM
-    /// from a throwaway overlay, and wait until it accepts SSH.
+    /// Install OpenShell on the environment (reusing a cached install disk),
+    /// boot a VM from a throwaway overlay, and wait until it accepts SSH and
+    /// `tmachine-ready.target` is active.
     pub async fn up(
-        machine: &Machine,
+        env_disk: &EnvironmentDisk,
         environment: &Environment,
         installer: &Installer,
     ) -> Result<Self> {
-        let install_disk = install(machine, environment, installer).await?;
+        let install_disk = install(env_disk, environment, installer).await?;
         let dir = tempdir().context("create session directory")?;
-        let image = QemuImage::create(&install_disk, dir.path().join("session.qcow2")).await;
-        let vm = QemuVm::start(&image).await?;
-        let mut session = Self {
+        let image = QemuImage::create(&install_disk, dir.path().join("session.qcow2")).await?;
+        let mut vm = QemuVm::start(env_disk, &image).await?;
+        if let Err(err) = wait_for_guest_ready(&mut vm).await {
+            vm.kill().await;
+            return Err(err);
+        }
+        Ok(Self {
             vm,
             _image: image,
             _dir: dir,
-        };
-        session.wait_for_ssh().await?;
-        Ok(session)
-    }
-
-    async fn wait_for_ssh(&mut self) -> Result<()> {
-        let started = Instant::now();
-        loop {
-            if let Some(status) = self.vm.try_wait() {
-                bail!(
-                    "QEMU exited with {status} before SSH was ready; is another tmachine VM using port {}?",
-                    ssh_port()
-                );
-            }
-            match self.exec_timeout(&["true"], SSH_PROBE_TIMEOUT).await {
-                Ok(output) if output.status.success() => return Ok(()),
-                Ok(_) | Err(_) if started.elapsed() < SSH_READY_TIMEOUT => {
-                    tokio::time::sleep(SSH_READY_INTERVAL).await;
-                }
-                Ok(output) => bail!(
-                    "SSH was not ready after {SSH_READY_TIMEOUT:?}: {}",
-                    String::from_utf8_lossy(&output.stderr).trim()
-                ),
-                Err(error) => {
-                    return Err(
-                        error.context(format!("SSH was not ready after {SSH_READY_TIMEOUT:?}"))
-                    );
-                }
-            }
-        }
+        })
     }
 
     /// Run a command in the machine as the `tmachine` user and capture its
@@ -134,21 +114,7 @@ impl Session {
     /// command is not guaranteed to stop with it (there is no TTY to hang up),
     /// so treat the machine as unusable after a timeout and shut it down.
     pub async fn exec_timeout(&self, argv: &[&str], timeout: Duration) -> Result<Output> {
-        ensure!(!argv.is_empty(), "exec needs a command");
-        let remote = argv
-            .iter()
-            .map(|arg| shell_quote(arg))
-            .collect::<Vec<_>>()
-            .join(" ");
-        let mut command = ssh_command("ssh", &["-p", &ssh_port().to_string()])?;
-        command
-            .arg(format!("{SSH_USER}@{SSH_HOST}"))
-            .arg("--")
-            .arg(remote)
-            .stdin(Stdio::null());
-        output_within(command, timeout)
-            .await
-            .with_context(|| format!("run {argv:?} in tmachine VM"))
+        ssh_exec_timeout(argv, timeout).await
     }
 
     /// Copy a local file or directory into the machine.
@@ -188,6 +154,113 @@ impl Session {
         let Self { mut vm, .. } = self;
         vm.kill().await;
     }
+}
+
+/// Wait until the VM accepts SSH and `tmachine-ready.target` reaches active.
+pub(super) async fn wait_for_guest_ready(vm: &mut QemuVm) -> Result<()> {
+    wait_for_ssh(vm).await?;
+    wait_for_ready_target(vm).await
+}
+
+async fn wait_for_ssh(vm: &mut QemuVm) -> Result<()> {
+    let started = Instant::now();
+    loop {
+        if let Some(status) = vm.try_wait() {
+            bail!(
+                "QEMU exited with {status} before SSH was ready; is another tmachine VM using port {}?",
+                ssh_port()
+            );
+        }
+        match ssh_exec_timeout(&["true"], SSH_PROBE_TIMEOUT).await {
+            Ok(output) if output.status.success() => return Ok(()),
+            Ok(_) | Err(_) if started.elapsed() < SSH_READY_TIMEOUT => {
+                tokio::time::sleep(SSH_READY_INTERVAL).await;
+            }
+            Ok(output) => bail!(
+                "SSH was not ready after {SSH_READY_TIMEOUT:?}: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            ),
+            Err(error) => {
+                return Err(error.context(format!("SSH was not ready after {SSH_READY_TIMEOUT:?}")));
+            }
+        }
+    }
+}
+
+async fn wait_for_ready_target(vm: &mut QemuVm) -> Result<()> {
+    let output = ssh_exec_timeout(
+        &["sudo", "-n", "systemctl", "start", "tmachine-ready.target"],
+        GUEST_READY_TIMEOUT,
+    )
+    .await;
+    if let Some(status) = vm.try_wait() {
+        bail!("QEMU exited with {status} while waiting for tmachine-ready.target");
+    }
+    let output = output?;
+    if output.status.success() {
+        return Ok(());
+    }
+    let diag = ssh_exec_timeout(
+        &[
+            "sudo",
+            "-n",
+            "sh",
+            "-c",
+            "systemctl --failed --no-pager; \
+             systemctl status tmachine-ready.target --no-pager; \
+             for u in $(systemctl --failed --plain --no-legend | awk '{print $1}'); do \
+               echo \"=== $u ===\"; journalctl -u \"$u\" --no-pager -n 50; \
+             done",
+        ],
+        SSH_PROBE_TIMEOUT,
+    )
+    .await
+    .ok()
+    .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+    .unwrap_or_default();
+    bail!(
+        "tmachine-ready.target failed ({}): {}\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr).trim(),
+        diag.trim()
+    );
+}
+
+/// Request a clean systemd power-off over SSH so cached layers flush all
+/// services and filesystems on both ACPI (x86_64) and DTB (aarch64) guests.
+pub(super) async fn poweroff_guest() -> Result<()> {
+    let output = ssh_exec_timeout(
+        &["sudo", "-n", "systemctl", "poweroff", "--no-block"],
+        SSH_PROBE_TIMEOUT,
+    )
+    .await?;
+    // Exit 0 means the job was queued; exit 255 can happen if sshd closes the
+    // connection immediately as shutdown starts.
+    ensure!(
+        output.status.success() || output.status.code() == Some(255),
+        "guest poweroff exited with {}: {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
+    Ok(())
+}
+
+async fn ssh_exec_timeout(argv: &[&str], timeout: Duration) -> Result<Output> {
+    ensure!(!argv.is_empty(), "exec needs a command");
+    let remote = argv
+        .iter()
+        .map(|arg| shell_quote(arg))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut command = ssh_command("ssh", &["-p", &ssh_port().to_string()])?;
+    command
+        .arg(format!("{SSH_USER}@{SSH_HOST}"))
+        .arg("--")
+        .arg(remote)
+        .stdin(Stdio::null());
+    output_within(command, timeout)
+        .await
+        .with_context(|| format!("run {argv:?} in tmachine VM"))
 }
 
 /// A script that prints the guest's password, for `SSH_ASKPASS`. The password

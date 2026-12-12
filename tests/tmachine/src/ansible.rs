@@ -7,23 +7,19 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, ensure};
 use tokio::process::Command;
 
-pub fn requirements_path() -> PathBuf {
-    PathBuf::from(std::env::var("ANSIBLE_CONFIG").unwrap()).with_file_name("requirements.yaml")
-}
-
-pub async fn install_roles() -> Result<()> {
-    let status = Command::new("ansible-galaxy")
-        .arg("role")
-        .arg("install")
-        .arg("--force-with-deps")
-        .arg("--role-file")
-        .arg(requirements_path())
-        .status()
-        .await
-        .context("run ansible-galaxy")?;
-
-    ensure!(status.success(), "ansible-galaxy exited with {status}");
-    Ok(())
+/// Directory containing the Ansible tree, derived from `ANSIBLE_CONFIG`.
+pub fn ansible_root() -> Result<PathBuf> {
+    let config_path =
+        PathBuf::from(std::env::var("ANSIBLE_CONFIG").context("ANSIBLE_CONFIG is not set")?);
+    config_path
+        .parent()
+        .map(Path::to_path_buf)
+        .with_context(|| {
+            format!(
+                "ANSIBLE_CONFIG {} has no parent directory",
+                config_path.display()
+            )
+        })
 }
 
 pub async fn run(playbook: &Path, inputs: &BTreeMap<String, PathBuf>) -> Result<()> {

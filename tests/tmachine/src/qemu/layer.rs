@@ -10,50 +10,71 @@ use blake3::Hasher;
 use directories::ProjectDirs;
 
 use super::img::QemuImage;
+use super::session::{poweroff_guest, wait_for_guest_ready};
+use super::setup::EnvironmentDisk;
 use super::vm::{LAYER_POWER_OFF_TIMEOUT, QemuVm};
 
-/// Where setup layers are kept, under tmachine's cache directory. They depend
-/// only on the environment, so CI caches the disks here across commits.
-pub(super) const SETUP_DISKS: &str = "disks/setup";
 /// Where install layers are kept. They hold the build under test, so CI leaves
 /// them out of its cache.
 pub(super) const INSTALL_DISKS: &str = "disks/install";
 
 pub(super) async fn cached_layer(
     disks: &str,
-    base_image: &Path,
+    env_disk: &EnvironmentDisk,
     hash: &str,
-    use_galaxy: bool,
     playbooks: &[PathBuf],
     inputs: &BTreeMap<String, PathBuf>,
 ) -> Result<PathBuf> {
-    let project_dirs = ProjectDirs::from("com", "nvidia", "tmachine").unwrap();
+    let project_dirs =
+        ProjectDirs::from("com", "nvidia", "tmachine").context("resolve tmachine cache dir")?;
     let disks_dir = project_dirs.cache_dir().join(disks);
-    std::fs::create_dir_all(&disks_dir).unwrap();
+    std::fs::create_dir_all(&disks_dir)
+        .with_context(|| format!("create layer cache directory {}", disks_dir.display()))?;
 
     let disk = disks_dir.join(format!("{hash}.qcow2"));
     if disk.exists() {
         return Ok(disk);
     }
 
-    if use_galaxy {
-        crate::ansible::install_roles().await?;
-    }
-
-    let temporary_disk = disks_dir.join(format!("{hash}.tmp"));
+    let temporary_disk = disks_dir.join(format!("{hash}.{}.tmp", std::process::id()));
     if temporary_disk.exists() {
-        std::fs::remove_file(&temporary_disk).unwrap();
+        std::fs::remove_file(&temporary_disk)?;
     }
 
-    let image = QemuImage::create(base_image, temporary_disk.clone()).await;
-    let vm = QemuVm::start(&image).await?;
-    run_playbooks(playbooks, inputs).await?;
-    // A layer is only cached after a clean power-off, so failing here is an
-    // error rather than something to log and move past.
-    vm.shutdown().await.context("power off the VM")?;
-    vm.wait(LAYER_POWER_OFF_TIMEOUT).await?;
+    let image = QemuImage::create(&env_disk.rootfs(), temporary_disk.clone()).await?;
+    let mut vm = QemuVm::start(env_disk, &image).await?;
+    let provision = async {
+        wait_for_guest_ready(&mut vm).await?;
+        run_playbooks(playbooks, inputs).await?;
+        // A layer is only cached after a clean power-off, so failing here is an
+        // error rather than something to log and move past.
+        if poweroff_guest().await.is_err() {
+            vm.shutdown_qmp()
+                .await
+                .context("power off the VM via QMP")?;
+        }
+        Ok::<(), anyhow::Error>(())
+    }
+    .await;
 
-    std::fs::rename(temporary_disk, &disk).unwrap();
+    if let Err(err) = provision {
+        vm.kill().await;
+        let _ = std::fs::remove_file(&temporary_disk);
+        return Err(err);
+    }
+
+    if let Err(err) = vm.wait(LAYER_POWER_OFF_TIMEOUT).await {
+        let _ = std::fs::remove_file(&temporary_disk);
+        return Err(err);
+    }
+
+    std::fs::rename(&temporary_disk, &disk).with_context(|| {
+        format!(
+            "move cached layer {} to {}",
+            temporary_disk.display(),
+            disk.display()
+        )
+    })?;
     Ok(disk)
 }
 

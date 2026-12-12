@@ -1,13 +1,8 @@
 // SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-#[cfg(target_arch = "aarch64")]
-use std::fs;
 use std::net::{Ipv4Addr, TcpListener};
-#[cfg(target_arch = "aarch64")]
-use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
-use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -17,6 +12,8 @@ use tempfile::{TempDir, tempdir};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use tokio::process::{Child, Command};
+
+use super::setup::EnvironmentDisk;
 
 use super::cleanup;
 use super::img::QemuImage;
@@ -61,7 +58,7 @@ pub(super) struct QemuVm {
 }
 
 impl QemuVm {
-    pub(super) async fn start(image: &QemuImage) -> Result<Self> {
+    pub(super) async fn start(env_disk: &EnvironmentDisk, image: &QemuImage) -> Result<Self> {
         let port = ssh_port();
         // QEMU reports a taken port only by exiting, and Ansible would then
         // provision whatever VM already holds the port. The check can race
@@ -79,8 +76,7 @@ impl QemuVm {
             "QMP socket path is too long: {} (set TMPDIR to a shorter path)",
             qmp_socket.display()
         );
-        let firmware = prepare_firmware(runtime_dir.path())?;
-        let child = command(image, &qmp_socket, firmware.as_ref(), port)
+        let child = command(env_disk, image, &qmp_socket, port)
             .spawn()
             .context("start QEMU")?;
 
@@ -113,8 +109,9 @@ impl QemuVm {
         let _ = self.child.kill().await;
     }
 
-    /// Ask the guest to power off over QMP.
-    pub(super) async fn shutdown(&self) -> Result<()> {
+    /// Ask the guest to power off over QMP (used as fallback if SSH poweroff
+    /// cannot be delivered).
+    pub(super) async fn shutdown_qmp(&self) -> Result<()> {
         let stream = UnixStream::connect(self.runtime_dir.path().join("qmp.sock"))
             .await
             .context("connect to QMP")?;
@@ -165,9 +162,9 @@ impl QemuVm {
 }
 
 fn command(
+    env_disk: &EnvironmentDisk,
     image: &QemuImage,
     qmp_socket: &Path,
-    firmware: Option<&Firmware>,
     ssh_port: u16,
 ) -> Command {
     let qemu = if cfg!(target_arch = "aarch64") {
@@ -175,7 +172,7 @@ fn command(
     } else {
         "qemu-system-x86_64"
     };
-    let machine = if cfg!(target_arch = "aarch64") {
+    let arch_machine = if cfg!(target_arch = "aarch64") {
         "virt"
     } else {
         "q35"
@@ -185,11 +182,18 @@ fn command(
     } else {
         "kvm"
     };
+    let console = if cfg!(target_arch = "aarch64") {
+        "ttyAMA0"
+    } else {
+        "ttyS0"
+    };
+    let append = format!("root=/dev/vda rw console={console}");
+
     let mut command = Command::new(qemu);
 
     command
         .arg("-machine")
-        .arg(format!("{machine},accel={accelerator}"))
+        .arg(format!("{arch_machine},accel={accelerator}"))
         .arg("-cpu")
         .arg("host")
         .arg("-m")
@@ -205,24 +209,33 @@ fn command(
         .arg("-monitor")
         .arg("none")
         .arg("-qmp")
-        .arg(format!("unix:{},server=on,wait=off", qmp_socket.display()));
-
-    if let Some(Firmware { code, vars }) = firmware {
-        command
-            .arg("-drive")
-            .arg(format!("if=pflash,format=raw,readonly=on,file={code}"))
-            .arg("-drive")
-            .arg(format!("if=pflash,format=raw,file={}", vars.display()));
-    }
-
-    command
+        .arg(format!("unix:{},server=on,wait=off", qmp_socket.display()))
+        .arg("-kernel")
+        .arg(env_disk.kernel())
+        .arg("-initrd")
+        .arg(env_disk.initrd())
+        .arg("-append")
+        .arg(append)
         .arg("-drive")
         .arg(format!(
             "id=rootfs,file={},format=qcow2,if=none",
             image.path().display()
         ))
         .arg("-device")
-        .arg("virtio-blk-pci,drive=rootfs,bootindex=1")
+        .arg("virtio-blk-pci,drive=rootfs");
+
+    if let Some(inputs) = env_disk.inputs() {
+        command
+            .arg("-drive")
+            .arg(format!(
+                "id=inputs,file={},format=raw,readonly=on,if=none",
+                inputs.display()
+            ))
+            .arg("-device")
+            .arg("virtio-blk-pci,drive=inputs");
+    }
+
+    command
         .arg("-device")
         .arg("virtio-rng-pci")
         // A unique local IPv6 prefix instead of user networking's default
@@ -245,36 +258,6 @@ fn command(
     command.kill_on_drop(true);
     cleanup::die_with_parent(&mut command);
     command
-}
-
-/// UEFI firmware for ARM guests: the read-only code and a writable copy of
-/// the variable store.
-struct Firmware {
-    code: &'static str,
-    vars: PathBuf,
-}
-
-/// The firmware paths are compiled in by the Nix build.
-fn prepare_firmware(runtime_dir: &Path) -> Result<Option<Firmware>> {
-    #[cfg(target_arch = "aarch64")]
-    {
-        let missing =
-            |name: &str| format!("{name} was not set when tmachine was built; build it with Nix");
-        let code = option_env!("TMACHINE_FIRMWARE_CODE")
-            .with_context(|| missing("TMACHINE_FIRMWARE_CODE"))?;
-        let template = option_env!("TMACHINE_FIRMWARE_VARS")
-            .with_context(|| missing("TMACHINE_FIRMWARE_VARS"))?;
-        let vars = runtime_dir.join("firmware-vars.fd");
-        fs::copy(template, &vars).context("copy the firmware variable store")?;
-        fs::set_permissions(&vars, fs::Permissions::from_mode(0o600))?;
-        Ok(Some(Firmware { code, vars }))
-    }
-
-    #[cfg(not(target_arch = "aarch64"))]
-    {
-        let _ = runtime_dir;
-        Ok(None)
-    }
 }
 
 #[cfg(test)]

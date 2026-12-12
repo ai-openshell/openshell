@@ -8,11 +8,12 @@ environment and a fixture share a contract.
 ## Environment contract
 
 An environment, the test runner or CI sets variables for tests to read. A
-tmachine environment publishes its variables with
-`tests/tmachine/ansible/playbooks/test-env.yaml`, and `openshell-test-runner`
-passes them to the tests. To run a suite against your own deployment, set them
-yourself. A fixture fails the test when a variable it needs is missing; it
-never skips it.
+tmachine environment publishes its variables under
+`/etc/openshell-test/env.d/*.env` (via `testEnvFile` in
+`tests/tmachine/layers.nix`, or `tests/tmachine/ansible/playbooks/test-env.yaml`
+for Layer 2 install hooks), and `openshell-test-runner` passes them to the
+tests. To run a suite against your own deployment, set them yourself. A fixture
+fails the test when a variable it needs is missing; it never skips it.
 
 Each support crate, and each suite that reads a variable of its own,
 documents its variables and the environment that sets them in its crate docs,

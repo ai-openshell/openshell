@@ -34,8 +34,10 @@ workflow enforces it.
 `.github/workflows/e2e-suites.yml` implements this model. It downloads
 exact-revision binaries and OCI image artifacts and runs one job per row of
 `tests/suites/ci-matrix.yaml` on KVM-enabled runners, through
-`openshell-test-runner run --matrix`. The workflow caches prepared disks, while
-`tmachine` gives each run a fresh writable overlay. Core's rows use the k3s
+`openshell-test-runner run --matrix`. Nix and Cachix cache the distro bases,
+file-level setup layers and inputs disks; each job assembles its environment's
+setup disk locally, and `tmachine` gives each run a fresh writable overlay (see
+[tests/tmachine/README.md](tests/tmachine/README.md)). Core's rows use the k3s
 environments; the Docker and Podman rows live in `ai-openshell/desktop`.
 The Kubernetes and Windows workflows provide the coverage that has not migrated
 to tmachine.

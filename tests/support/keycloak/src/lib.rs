@@ -6,7 +6,7 @@
 //! The environment runs Keycloak and publishes how to reach it in
 //! `OPENSHELL_TEST_KEYCLOAK_*` variables. Under `openshell-test-runner`, the
 //! tmachine `<base>-keycloak` environments do that
-//! (`tests/tmachine/ansible/playbooks/keycloak.yaml`); against your own
+//! (`featureKeycloak` in `tests/tmachine/layers.nix`); against your own
 //! deployment, set them yourself:
 //!
 //! | Variable | Example |

@@ -187,9 +187,6 @@ temp/
 *.tmp
 e2e/gpu/images/.build/
 
-# Ansible Galaxy roles
-/tests/tmachine/ansible/.roles/
-
 # Secrets/credentials (should never be committed)
 *.pem
 *.key

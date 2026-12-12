@@ -37,6 +37,11 @@ runs:
         name: openshell
         authToken: ${{ inputs.cachix-auth-token }}
         skipPush: ${{ inputs.cachix-auth-token == '' }}
+        # tmachine environment disks are assembled locally from cached layers
+        # in seconds, and a package-manager layer's builder disk and package
+        # staging layer are intermediates; storing them would fill the shared
+        # Cachix plan.
+        pushFilter: "(-tmachine-env-|-tmachine-package-builder-|-tmachine-layer-package-builder-)"
 
     - name: Prepare Nix development shell
       if: inputs.prepare-shell == 'true'

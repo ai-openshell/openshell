@@ -16,99 +16,46 @@ let
   images = import ./images.nix {
     inherit pkgs qemuPkgs firmwarePkgs;
   };
-  tmachine = pkgs.callPackage ./. {
-    OVMF = firmwarePkgs.OVMF;
+  guestInputs = import ./guest-inputs.nix {
+    inherit pkgs isAarch64;
   };
-  testRunnerUnwrapped = pkgs.callPackage ../runner {
-    OVMF = firmwarePkgs.OVMF;
+  # Headless QEMU (no GUI, audio or USB redirection): about half the
+  # download of the default build, and cached by cache.nixos.org.
+  qemu = qemuPkgs.qemu_test;
+  assemble = import ./assemble.nix { inherit pkgs qemu; };
+  layers = import ./layers.nix {
+    inherit pkgs guestInputs images;
   };
-  qemu = qemuPkgs.qemu.override { hostCpuOnly = true; };
-  nextestVersion =
-    let
-      version = "0.9.143";
-    in
-    assert pkgs.lib.assertMsg (
-      pkgs.cargo-nextest.version == version
-    ) "the guest cargo-nextest (${version}) must match the host's (${pkgs.cargo-nextest.version})";
-    version;
-  # Release assets for the guest, whose architecture matches the host's.
-  guestArch = if isAarch64 then "aarch64" else "x86_64";
-  nextestAsset =
-    {
-      aarch64 = {
-        name = "cargo-nextest-${nextestVersion}-aarch64-unknown-linux-musl.tar.gz";
-        sha256 = "0560ce0ce017f368c54b5db86588370fc03b470985490fa81200e62a657dda05";
-      };
-      x86_64 = {
-        name = "cargo-nextest-${nextestVersion}-x86_64-unknown-linux-musl.tar.gz";
-        sha256 = "6d891c18105ec2d33f6e441a4f92b7ccab47ba263e22055c8bb66884243f3389";
-      };
-    }
-    .${guestArch};
-  setupInputs = {
-    cargo_nextest_archive = "${pkgs.fetchurl {
-      url = "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-${nextestVersion}/${nextestAsset.name}";
-      inherit (nextestAsset) sha256;
-    }}";
+  packages = import ./packages.nix {
+    inherit
+      pkgs
+      images
+      layers
+      assemble
+      qemu
+      ;
+    inherit (guestInputs) pick;
   };
-  k3sVersion = "1.33.13+k3s2";
-  k3sRelease = "https://github.com/k3s-io/k3s/releases/download/v${pkgs.lib.escapeURL k3sVersion}";
-  k3sAsset =
-    {
-      aarch64 = {
-        name = "k3s-arm64";
-        sha256 = "cf6afb3944f9ecf120fa2837b542479018c08f9ea1d1d181d4a68445e7717a8d";
-      };
-      x86_64 = {
-        name = "k3s";
-        sha256 = "1572f0f23bd5a844bd405b71875877aacacc7ab79e279d3d73735654c37c7735";
-      };
-    }
-    .${guestArch};
-  k3sSetupInputs = {
-    k3s_binary = "${pkgs.fetchurl {
-      url = "${k3sRelease}/${k3sAsset.name}";
-      inherit (k3sAsset) sha256;
-    }}";
-    # The install script from the same release tag (get.k3s.io serves the latest).
-    k3s_installer = "${pkgs.fetchurl {
-      url = "https://raw.githubusercontent.com/k3s-io/k3s/v${pkgs.lib.escapeURL k3sVersion}/install.sh";
-      sha256 = "9ca7930c31179d83bc13de20078fd8ad3e1ee00875b31f39a7e524ca4ef7d9de";
-    }}";
-    # What k3s installers deploy besides OpenShell, staged in the cached setup
-    # layer with the images it uses (ansible/playbooks/k3s.yaml).
-    agent_sandbox_manifest = "${pkgs.fetchurl {
-      url = "https://github.com/kubernetes-sigs/agent-sandbox/releases/download/v0.5.0/manifest.yaml";
-      sha256 = "ccfe3649de8b33f0ee0ec635e2c7b40e1c468ad9fde6aac7c7379501327d9c4c";
-    }}";
-    openbao_chart = "${pkgs.fetchurl {
-      url = "https://github.com/openbao/openbao-helm/releases/download/openbao-0.28.3/openbao-0.28.3.tgz";
-      sha256 = "8612ab52ca1383b61dbf54c0a40691aaeba2bb9f4e542134c9ad06fce15a907c";
-    }}";
-    openbao_fixture_values = "../support/kube/fixtures/openbao-values.yaml";
-    spire_chart = "${pkgs.fetchurl {
-      url = "https://github.com/spiffe/helm-charts-hardened/releases/download/spire-0.30.3/spire-0.30.3.tgz";
-      sha256 = "9e52f523dfb755b0d64b245be04d4085b0cff893aa939270a89b78e56ac62f6f";
-    }}";
-    spire_crds_chart = "${pkgs.fetchurl {
-      url = "https://github.com/spiffe/helm-charts-hardened/releases/download/spire-crds-0.6.1/spire-crds-0.6.1.tgz";
-      sha256 = "ce982e63fc375e392b014fc99e621a55442ab886052413e9bb052f72d66580a8";
-    }}";
-    spire_fixture_values = "../../deploy/helm/openshell/ci/values-spire-broker-stack.yaml";
-    postgres_fixture = "../support/kube/fixtures/postgres.yaml";
+  # What feature files (features/*.nix) build with. They get only these, not
+  # layers.nix or guest-inputs.nix, so they stay self-contained.
+  tmachineLib = {
+    inherit (layers)
+      mkLayer
+      unit
+      homeDirs
+      testEnvFile
+      gatewayOverrideFile
+      podmanFixture
+      containerFile
+      mkInputsDisk
+      ;
+    inherit (packages) mkPackageLayer;
+    # A pinned container image: { name, tag, digest, hash.{aarch64,x86_64} }.
+    inherit (guestInputs) image;
   };
-  # The setup of an environment built on `parent`: its playbooks and inputs,
-  # then `extra`'s. A parent with a compute driver also passes it as
-  # `environment_driver`, for setup that configures the gateway's driver table.
-  setupOf = parent: extra: {
-    inherit (parent) use_galaxy;
-    playbooks = parent.playbooks ++ (extra.playbooks or [ ]);
-    inputs =
-      setupInputs
-      // (parent.inputs or { })
-      // (if parent ? driver then { environment_driver = parent.driver; } else { })
-      // (extra.inputs or { });
-  };
+  tmachine = pkgs.callPackage ./. { };
+  testRunnerUnwrapped = pkgs.callPackage ../runner { };
+
   # Every installer loads the sandbox workload image tests run python3 in.
   e2ePythonImage = "../../artifacts/images/openshell-e2e-python-dev.tar";
   k3sInputs = {
@@ -137,7 +84,6 @@ let
     }:
     {
       inherit name;
-      use_galaxy = false;
       playbooks = map (fixture: "ansible/playbooks/k3s-${fixture}.yaml") fixtures ++ [
         "ansible/playbooks/openshell-k3s.yaml"
       ];
@@ -151,132 +97,199 @@ let
             value = file;
           }) values
         )
-        // pkgs.lib.mapAttrs' (
-          name: pkgs.lib.nameValuePair "openshell_k3s_test_env_${name}"
-        ) testEnv;
+        // pkgs.lib.mapAttrs' (name: pkgs.lib.nameValuePair "openshell_k3s_test_env_${name}") testEnv;
     };
   chartValues = file: "../../deploy/helm/openshell/ci/${file}";
-  fedoraPodman = podman: {
-    machine = "fedora";
-    driver = "podman";
-    use_galaxy = false;
-    playbooks = [
-      "ansible/playbooks/nextest.yaml"
-      "ansible/playbooks/test-tools.yaml"
-      "ansible/playbooks/selinux.yaml"
-      "ansible/playbooks/podman-${podman}.yaml"
-    ];
-  };
-  # Base environments, keyed by name: a machine and the playbooks that set up
-  # its container engine (or k3s), with the inputs they read. Core's own rows
-  # (tests/suites/ci-matrix.yaml) use only the k3s environments. The Docker and
-  # Podman environments, and the feature and userns environments built on
-  # them, are for ai-openshell/desktop, whose driver suites run on them with the
-  # binaries installer. Keep them while desktop does.
+
+  # Base environments: a distro machine, its file-level setup layers, and an
+  # optional read-only ext4 inputs disk attached as /dev/vdb.
+  # Core's own rows (tests/suites/ci-matrix.yaml) use only the k3s
+  # environments. The Docker and Podman environments, and the feature and
+  # userns environments built on them, are for ai-openshell/desktop, whose
+  # driver suites run on them with the binaries installer. Keep them while
+  # desktop does.
   bases = {
+    # The stock distro and the boot layers only, with no runtime or other
+    # packages: for testing that installing OpenShell's packages pulls in
+    # their dependencies. The stock Fedora image ships Podman.
+    ubuntu = {
+      machine = "ubuntu";
+      layers = layers.bootLayers.ubuntu;
+    };
+    fedora = {
+      machine = "fedora";
+      layers = layers.bootLayers.fedora;
+    };
     ubuntu-docker-rootful = {
       machine = "ubuntu";
       driver = "docker";
-      use_galaxy = true;
-      playbooks = [
-        "ansible/playbooks/disable-unattended-upgrades.yaml"
-        "ansible/playbooks/nextest.yaml"
-        "ansible/playbooks/test-tools.yaml"
-        "ansible/playbooks/docker.yaml"
+      rootless = false;
+      layers = layers.bootLayers.ubuntu ++ [
+        packages.ubuntuDocker
+        layers.baseDocker
       ];
     };
     ubuntu-k3s = {
       machine = "ubuntu";
-      use_galaxy = false;
-      playbooks = [
-        "ansible/playbooks/disable-unattended-upgrades.yaml"
-        "ansible/playbooks/nextest.yaml"
-        "ansible/playbooks/test-tools.yaml"
-        "ansible/playbooks/k3s.yaml"
+      layers = [
+        layers.bootCommon
+        layers.bootUbuntu
+        layers.baseK3s
       ];
-      inputs = k3sSetupInputs;
+      inputsDisk = layers.inputsDisks.k3s;
     };
-    fedora-podman-rootful = fedoraPodman "rootful";
-    fedora-podman-rootless = fedoraPodman "rootless";
+    fedora-podman-rootful = {
+      machine = "fedora";
+      driver = "podman";
+      rootless = false;
+      layers = layers.bootLayers.fedora ++ [
+        packages.fedora
+        layers.basePodmanRootful
+      ];
+    };
+    fedora-podman-rootless = {
+      machine = "fedora";
+      driver = "podman";
+      rootless = true;
+      layers = layers.bootLayers.fedora ++ [
+        packages.fedora
+        layers.basePodmanRootless
+      ];
+    };
   };
   dockerBases = [ "ubuntu-docker-rootful" ];
   podmanBases = [
     "fedora-podman-rootful"
     "fedora-podman-rootless"
   ];
-  # An environment named <base>-<suffix>: a base with more setup playbooks and
-  # the inputs they read, run after the base's own.
-  withSetup =
-    base: suffix: setup:
-    let
-      parent = bases.${base};
-    in
+
+  envOf =
+    name: base: extra:
+    assert pkgs.lib.assertMsg (
+      !(extra ? inputsDisk && base ? inputsDisk)
+    ) "environment ${name}: both base and feature specify inputsDisk";
     {
-      name = "${base}-${suffix}";
-      inherit (parent) machine;
-      setup = setupOf parent setup;
+      inherit name;
+      disk = environmentDisk {
+        inherit name;
+        image = images.${base.machine};
+        layers = base.layers ++ (if extra ? layers then extra.layers base else [ ]);
+        inputsDisk = extra.inputsDisk or base.inputsDisk or null;
+      };
+    }
+    // pkgs.lib.optionalAttrs (extra ? install) {
+      inherit (extra) install;
     };
+
+  # An environment's boot files: its setup disk, assembled from the distro
+  # base and its layers (assemble.nix), plus links to the kernel, initrd and
+  # inputs disk. tmachine builds `tmachine-envs.<name>` when it starts the
+  # environment, so a job fetches only this environment's base, layers and
+  # inputs disk. The disk doesn't depend on tmachine itself, so tmachine
+  # changes don't rebuild disks or invalidate install disks.
+  environmentDisk =
+    {
+      name,
+      image,
+      layers,
+      inputsDisk,
+    }:
+    assemble.mkDisk {
+      name = "tmachine-env-${name}";
+      layers = [ "${image}/rootfs.tar.zst" ] ++ layers;
+      extraCommands = ''
+        ln -s ${image}/vmlinuz "$out/vmlinuz"
+        ln -s ${image}/initrd "$out/initrd"
+        ${pkgs.lib.optionalString (inputsDisk != null) ''ln -s ${inputsDisk} "$out/inputs.ext4"''}
+      '';
+    };
+
   # Feature environments, <base>-<feature>, one per base the feature supports.
-  # A suite that needs a feature's setup runs in that environment, so the setup
-  # lands in a cached layer and other suites don't carry it. Each feature is a
-  # file, features/<feature>.nix, that takes the base lists and the musl
-  # target and returns the bases it supports and its setup.
+  # Each feature is a file, features/<feature>.nix, that returns the bases it
+  # supports plus `layers = base: [...]` (and optional `inputsDisk`) or an
+  # install-time playbook hook for commit-under-test binaries.
   featureFiles = pkgs.lib.filterAttrs (
     file: type: type == "regular" && pkgs.lib.hasSuffix ".nix" file
   ) (builtins.readDir ./features);
   features = pkgs.lib.mapAttrs' (
     file: _:
     pkgs.lib.nameValuePair (pkgs.lib.removeSuffix ".nix" file) (
-      import (./features + "/${file}") { inherit dockerBases podmanBases muslTarget; }
+      import (./features + "/${file}") {
+        inherit
+          pkgs
+          dockerBases
+          podmanBases
+          muslTarget
+          tmachineLib
+          ;
+      }
     )
   ) featureFiles;
   featureEnvironments = pkgs.lib.concatMap (
-    feature: map (base: withSetup base feature features.${feature}.setup) features.${feature}.bases
+    feature:
+    map (
+      baseName: envOf "${baseName}-${feature}" bases.${baseName} features.${feature}
+    ) features.${feature}.bases
   ) (builtins.attrNames features);
+
   # <podman base>-userns-{default,auto,keep-id,private} configure the Podman
   # gateway's user-namespace mode, for the Podman driver suite. Every installer
   # applies the mode through /etc/openshell-test/gateway-overrides.d. They
   # also configure an additional destination CA, whose delivery the Podman
   # driver suite in ai-openshell/desktop checks in each mode.
+  podmanUsernsSettings = {
+    default = null;
+    auto = ''
+      [openshell.drivers.podman]
+      userns = "auto"
+    '';
+    keep-id = ''
+      [openshell.drivers.podman]
+      userns = "keep-id"
+    '';
+    private = ''
+      [openshell.drivers.podman]
+      userns = "private"
+      uidmap = ["0:0:1", "1:1:65535"]
+      gidmap = ["0:0:1", "1:1:65535"]
+    '';
+  };
+  podmanUsernsLayerFor =
+    mode:
+    let
+      settings = podmanUsernsSettings.${mode};
+    in
+    layers.mkLayer {
+      name = "feature-podman-userns-${mode}";
+      spec = {
+        files =
+          pkgs.lib.optional (settings != null) (layers.gatewayOverrideFile "podman-userns" settings)
+          ++ [
+            (layers.testEnvFile "podman-userns" {
+              OPENSHELL_TEST_PODMAN_USERNS = mode;
+            })
+          ];
+      };
+    };
   podmanUsernsEnvironments = pkgs.lib.concatMap (
-    base:
+    baseName:
     map (
       userns:
-      withSetup base "userns-${userns}" {
-        playbooks = [
-          "ansible/playbooks/drivers/podman/userns.yaml"
-          "ansible/playbooks/additional-ca.yaml"
-        ];
-        inputs.podman_userns_mode = userns;
+      envOf "${baseName}-userns-${userns}" bases.${baseName} {
+        layers = base: [ (podmanUsernsLayerFor userns) ] ++ features.additional-ca.layers base;
       }
-    ) podmanUsernsModes
+    ) (builtins.attrNames podmanUsernsSettings)
   ) podmanBases;
-  podmanUsernsModes = [
-    "default"
-    "auto"
-    "keep-id"
-    "private"
-  ];
-  config = (pkgs.formats.yaml { }).generate "tmachine-config.yaml" {
-    machines = [
-      {
-        name = "ubuntu";
-        base_image = "${images.ubuntu}";
-      }
-      {
-        name = "fedora";
-        base_image = "${images.fedora}";
-      }
-    ];
 
-    environments =
-      pkgs.lib.mapAttrsToList (name: base: {
-        inherit name;
-        inherit (base) machine;
-        setup = setupOf base { };
-      }) bases
-      ++ featureEnvironments
-      ++ podmanUsernsEnvironments;
+  environments =
+    pkgs.lib.mapAttrsToList (name: base: envOf name base { }) bases
+    ++ featureEnvironments
+    ++ podmanUsernsEnvironments;
+
+  config = (pkgs.formats.yaml { }).generate "tmachine-config.yaml" {
+    # Only names and install hooks: each environment's files are built on
+    # demand from `tmachine-envs.<name>`, not pulled in by the config.
+    environments = map (env: removeAttrs env [ "disk" ]) environments;
 
     installers = [
       (k3sInstaller { name = "k3s"; })
@@ -376,7 +389,6 @@ let
       })
       {
         name = "none";
-        use_galaxy = false;
         playbooks = [ ];
         inputs = { };
       }
@@ -389,7 +401,6 @@ let
         # where the gateway launches it. It fails if that driver is missing;
         # core builds neither, so core has no rows on this installer.
         name = "binaries";
-        use_galaxy = false;
         playbooks = [
           "ansible/playbooks/openshell.yaml"
           "ansible/playbooks/gateway.yaml"
@@ -413,7 +424,28 @@ let
         inputs = { };
         interactive = true;
       }
+      {
+        # Passes once the machine is up: tmachine has already waited for
+        # tmachine-ready.target. CI's boot smoke rows run it.
+        name = "boot";
+        playbooks = [ "ansible/playbooks/boot.yaml" ];
+        inputs = { };
+      }
     ];
+  };
+
+  # Prints an environment's boot files, for TMACHINE_RESOLVE_ENVIRONMENT: it
+  # builds `tmachine-envs.<environment>` from the checkout's flake, fetching
+  # only that environment's pieces. tmachine runs it when it isn't given
+  # --environment-dir; the binary makes no git or Nix calls itself.
+  resolveEnvironment = pkgs.writeShellApplication {
+    name = "tmachine-resolve-environment";
+    runtimeInputs = [ pkgs.git ];
+    text = ''
+      root=$(git rev-parse --show-toplevel)
+      # nix comes from PATH: the wrappers run under `nix run`.
+      exec nix build --no-link --print-out-paths "$root#tmachine-envs.$1"
+    '';
   };
 
   runner = pkgs.writeShellApplication {
@@ -428,6 +460,7 @@ let
       root=$(git rev-parse --show-toplevel)
       cd "$root/tests/tmachine"
       export ANSIBLE_CONFIG="$PWD/ansible/ansible.cfg"
+      export TMACHINE_RESOLVE_ENVIRONMENT=${resolveEnvironment}/bin/tmachine-resolve-environment
       exec ${tmachine}/bin/tmachine --config ${config} "$@"
     '';
   };
@@ -436,31 +469,49 @@ let
   # (`nix run .#openshell-test-runner -- run --environment ubuntu-k3s
   # --installer k3s --family conformance`). It cross-builds guest test bundles
   # and drives tmachine sessions, so it needs the toolchains and the VM tools.
-  testRunner = pkgs.writeShellApplication {
-    name = "openshell-test-runner";
-    runtimeInputs = [
-      qemu
-      pkgs.ansible
-      pkgs.cargo-nextest
-      pkgs.coreutils
-      pkgs.git
-      pkgs.sshpass
-      rustToolchain
-    ];
-    runtimeEnv =
-      pkgs.lib.foldl' (env: toolchain: env // toolchain.env) { } (builtins.attrValues toolchains)
-      // {
-        TMACHINE_CONFIG = "${config}";
-      };
-    text = ''
-      root=$(git rev-parse --show-toplevel)
-      export ANSIBLE_CONFIG="$root/tests/tmachine/ansible/ansible.cfg"
-      exec ${testRunnerUnwrapped}/bin/openshell-test-runner "$@"
-    '';
-  };
+  # The `prebuilt` variant leaves the toolchains (about 1 GiB) out, for runs
+  # given `--bundle` or `--program`, which build nothing.
+  mkTestRunner =
+    { withToolchains }:
+    pkgs.writeShellApplication {
+      name = "openshell-test-runner";
+      runtimeInputs = [
+        qemu
+        pkgs.ansible
+        pkgs.cargo-nextest
+        pkgs.coreutils
+        pkgs.git
+        pkgs.sshpass
+      ]
+      ++ pkgs.lib.optional withToolchains rustToolchain;
+      runtimeEnv =
+        pkgs.lib.optionalAttrs withToolchains (
+          pkgs.lib.foldl' (env: toolchain: env // toolchain.env) { } (builtins.attrValues toolchains)
+        )
+        // {
+          TMACHINE_CONFIG = "${config}";
+          TMACHINE_RESOLVE_ENVIRONMENT = "${resolveEnvironment}/bin/tmachine-resolve-environment";
+        };
+      text = ''
+        root=$(git rev-parse --show-toplevel)
+        export ANSIBLE_CONFIG="$root/tests/tmachine/ansible/ansible.cfg"
+        exec ${testRunnerUnwrapped}/bin/openshell-test-runner "$@"
+      '';
+    };
+  testRunner = mkTestRunner { withToolchains = true; };
+  testRunnerPrebuilt = mkTestRunner { withToolchains = false; };
 in
 {
   package = runner;
   unwrapped = tmachine;
-  inherit config testRunner testRunnerUnwrapped;
+  inherit
+    config
+    testRunner
+    testRunnerPrebuilt
+    testRunnerUnwrapped
+    ;
+  assembleCheck = assemble.check;
+  environments = pkgs.lib.listToAttrs (
+    map (env: pkgs.lib.nameValuePair env.name env.disk) environments
+  );
 }

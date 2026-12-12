@@ -9,30 +9,25 @@ use serde::Deserialize;
 
 #[derive(Clone, Deserialize)]
 pub struct Config {
-    pub machines: Vec<Machine>,
     pub environments: Vec<Environment>,
     pub installers: Vec<Installer>,
     pub testsuites: Vec<Testsuite>,
 }
 
 #[derive(Clone, Deserialize)]
-pub struct Machine {
-    pub name: String,
-    pub base_image: PathBuf,
-}
-
-#[derive(Clone, Deserialize)]
 pub struct Environment {
+    /// Also names the flake attribute `tmachine-envs.<name>` that builds
+    /// the environment's boot files (see [`crate::EnvironmentDisk`]).
     pub name: String,
-    pub machine: String,
-    pub setup: Setup,
+    /// Optional install-time Ansible hook for environment fixtures built from
+    /// the commit under test (e.g., `middleware-http-hooks`).
+    #[serde(default)]
+    pub install: Option<EnvironmentInstall>,
 }
 
 #[derive(Clone, Deserialize)]
-pub struct Setup {
-    pub use_galaxy: bool,
+pub struct EnvironmentInstall {
     pub playbooks: Vec<PathBuf>,
-    /// Files the setup playbooks read, such as a service's fixture data.
     #[serde(default)]
     pub inputs: BTreeMap<String, PathBuf>,
 }
@@ -40,7 +35,6 @@ pub struct Setup {
 #[derive(Clone, Deserialize)]
 pub struct Installer {
     pub name: String,
-    pub use_galaxy: bool,
     pub playbooks: Vec<PathBuf>,
     pub inputs: BTreeMap<String, PathBuf>,
 }

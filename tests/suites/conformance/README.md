@@ -47,9 +47,9 @@ tmachine environment on CI. The other suites are ports of the old
 (credited in each file), and of the Python E2E suites (`policy-validation`,
 `policy-enforcement` and `provider-credentials`). `file-transfer` runs `git` on the machine that runs the
 tests, so a test environment needs it installed
-(`tests/tmachine/ansible/playbooks/test-tools.yaml` does that for the tmachine
-environments). `credential-gating`, `network`, `network-l7`, `network-egress`,
-`policy-advisor` and `provider-credentials` start servers
+(the stock Ubuntu image and `packagesFedora` in `tests/tmachine/layers.nix` provide
+it for the tmachine environments). `credential-gating`, `network`, `network-l7`,
+`network-egress`, `policy-advisor` and `provider-credentials` start servers
 (`tests/support/host-server`) on the machine that runs the tests and reaches them from sandboxes created from `testkit::python_image()` through
 `host.openshell.internal`. `ssh` runs `ssh` and `ssh-keygen` there and needs a named
 gateway, which `sandbox ssh-config` writes into its `ProxyCommand`.

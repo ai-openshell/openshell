@@ -467,6 +467,14 @@ jobs:
           cargo nextest run --locked --config-file .config/nextest.toml --profile ci --manifest-path tests/support/Cargo.toml
           tasks/scripts/check-conformance-program.sh
 
+      - name: Check tmachine disk assembly
+        if: contains(matrix.suite.checks, 'test')
+        env:
+          SYSTEM: ${{ matrix.platform.system }}
+        run: |
+          nix build --no-link ".#checks.${SYSTEM}.tmachine-assemble" \
+            || nix build --no-link ".#checks.${SYSTEM}.tmachine-assemble"
+
   rust-postgres-test:
     name: Rust PostgreSQL tests
     # Bare runner: the test script starts a disposable PostgreSQL container
