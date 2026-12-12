@@ -43,7 +43,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             println!("{}", serde_json::to_string(record.as_ref())?);
         }
         ("tail", [limit]) => {
-            for record in store.tail(limit.parse()?) {
+            for record in store.tail(limit.parse()?)? {
                 println!("{}", serde_json::to_string(record.as_ref())?);
             }
         }

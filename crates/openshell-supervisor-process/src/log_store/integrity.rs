@@ -376,7 +376,7 @@ mod tests {
                 .unwrap();
         }
         let key = IntegrityKey::derive("sandbox-a", "private test identity").unwrap();
-        let bytes = key.snapshot(store.tail(100)).unwrap();
+        let bytes = key.snapshot(store.tail(100).unwrap()).unwrap();
         let replacement = IntegrityKey::derive("sandbox-a", "private test identity").unwrap();
         assert!(
             replacement
@@ -442,7 +442,7 @@ mod tests {
             .append_log(line("new supervisor startup"), None)
             .unwrap();
         assert_eq!(destination.import_mirror(&bytes).unwrap(), 1);
-        let records = destination.tail(10);
+        let records = destination.tail(10).unwrap();
         assert_ne!(records[0].epoch, last.epoch);
         assert!(records[0].recovered);
         assert!(!records[1].recovered);
@@ -467,8 +467,8 @@ mod tests {
         drop(destination);
         let reopened =
             super::super::LocalLogStore::open(new.path(), "sandbox-a", Limits::default()).unwrap();
-        assert_eq!(reopened.tail(10)[0].cursor(), recovered_cursor);
-        assert!(reopened.tail(10)[0].recovered);
+        assert_eq!(reopened.tail(10).unwrap()[0].cursor(), recovered_cursor);
+        assert!(reopened.tail(10).unwrap()[0].recovered);
         assert!(!new.path().join("sandbox-a/.recovery-pending").exists());
     }
 }

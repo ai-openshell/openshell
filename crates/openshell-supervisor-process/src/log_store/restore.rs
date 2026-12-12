@@ -110,8 +110,8 @@ impl LocalLogStore {
                 self.active = None;
                 repair(&self.directory, self.budget.as_ref())?;
                 self.segments.clear();
-                self.memory.clear();
-                self.memory_bytes = 0;
+                self.last_integrity_tag.clear();
+                self.last_record_bytes = 0;
                 self.sequence = 0;
                 self.recover()?;
             } else if fs::remove_dir_all(&backup).is_ok()
@@ -131,8 +131,8 @@ impl LocalLogStore {
                 }
             }
             self.segments.clear();
-            self.memory.clear();
-            self.memory_bytes = 0;
+            self.last_integrity_tag.clear();
+            self.last_record_bytes = 0;
             // An authentic mirror can still be stale. Its owner may have
             // issued later cursors, so never reuse that owner's cursor space.
             self.sequence = 0;
@@ -163,8 +163,8 @@ impl LocalLogStore {
             self.active = None;
             repair(&self.directory, self.budget.as_ref())?;
             self.segments.clear();
-            self.memory.clear();
-            self.memory_bytes = 0;
+            self.last_integrity_tag.clear();
+            self.last_record_bytes = 0;
             self.sequence = 0;
             self.failed = false;
             self.recover()?;
@@ -207,7 +207,13 @@ mod tests {
             destination.append_log(line(), None).unwrap();
         }
         assert!(destination.sequence > later.sequence);
-        assert!(destination.tail(10).iter().all(|r| r.epoch != later.epoch));
+        assert!(
+            destination
+                .tail(10)
+                .unwrap()
+                .iter()
+                .all(|r| r.epoch != later.epoch)
+        );
         assert_eq!(
             destination
                 .read_after(Some(&later.cursor()), 10)
@@ -215,14 +221,14 @@ mod tests {
                 .kind(),
             io::ErrorKind::NotFound
         );
-        let cursor = destination.tail(1)[0].cursor();
+        let cursor = destination.tail(1).unwrap()[0].cursor();
         drop(destination);
         let destination = LocalLogStore::open(new.path(), "sandbox-a", Limits::default()).unwrap();
-        assert_eq!(destination.tail(1)[0].cursor(), cursor);
+        assert_eq!(destination.tail(1).unwrap()[0].cursor(), cursor);
     }
 
     #[test]
-    fn recovery_preserves_startup_records_beyond_the_memory_window() {
+    fn recovery_preserves_startup_records_beyond_one_read_budget() {
         let old = tempfile::tempdir().unwrap();
         let new = tempfile::tempdir().unwrap();
         let limits = Limits {
@@ -245,7 +251,7 @@ mod tests {
         for _ in 0..10 {
             destination.append_log(line("s".repeat(512)), None).unwrap();
         }
-        assert!(destination.tail(100).len() < 10);
+        assert!(destination.tail(100).unwrap().len() < 10);
         destination.import_mirror(&mirror).unwrap();
         assert_eq!(destination.sequence, 11);
         assert_eq!(
@@ -278,8 +284,8 @@ mod tests {
         fs::write(directory.join(PENDING), b"rollback\n").unwrap();
         fs::write(&original, b"partial imported history").unwrap();
         let store = LocalLogStore::open(root.path(), "sandbox-a", Limits::default()).unwrap();
-        assert_eq!(store.tail(10)[0].cursor(), old.cursor());
-        assert_eq!(store.tail(10)[0].entry, old.entry);
+        assert_eq!(store.tail(10).unwrap()[0].cursor(), old.cursor());
+        assert_eq!(store.tail(10).unwrap()[0].entry, old.entry);
         assert!(!backup.exists());
         assert!(!directory.join(PENDING).exists());
     }

@@ -118,7 +118,7 @@ async fn handoff_recovers_over_the_sandbox_protocol_and_renders_provenance() {
     old_sink.capture(line("before handoff\u{1b}[31m"));
     old.checkpoint().await.unwrap();
     let cursor = old
-        .access(|store| Ok(store.tail(1)[0].cursor()))
+        .access(|store| Ok(store.tail(1).unwrap()[0].cursor()))
         .await
         .unwrap();
     let mirror_job = old.start_mirroring(connector.clone()).await.unwrap();
@@ -263,6 +263,100 @@ async fn history(runtime: &LogRuntime, request: GetSandboxLogsRequest) -> Vec<Sa
     }
     task.await.unwrap();
     lines
+}
+
+#[tokio::test]
+async fn history_and_watch_tail_read_the_journal_beyond_one_page_after_restart() {
+    let root = tempfile::tempdir().unwrap();
+    let (sink, worker) = LogRuntime::prepare(root.path(), "sb-a").unwrap();
+    let runtime = sink.runtime.clone().unwrap();
+    let writer = tokio::spawn(worker.run());
+    runtime
+        .access(|store| {
+            for index in 0..100 {
+                store.append_log(
+                    line(&format!("entry-{index:03}")),
+                    Some(serde_json::json!({"payload": "x".repeat(48 * 1024)})),
+                )?;
+                store.append_platform(PlatformEvent {
+                    reason: format!("event-{index:03}"),
+                    ..Default::default()
+                })?;
+            }
+            assert!(store.tail(usize::MAX)?.len() < 100);
+            assert!(store.segments.len() > 1);
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let request = GetSandboxLogsRequest {
+        lines: 100,
+        ..Default::default()
+    };
+    let before_restart = history(&runtime, request.clone()).await;
+    assert_eq!(before_restart.len(), 100);
+    assert_eq!(before_restart[0].message, "entry-000");
+    drop(sink);
+    writer.await.unwrap();
+    drop(runtime);
+
+    let (sink, worker) = LogRuntime::prepare(root.path(), "sb-a").unwrap();
+    let runtime = sink.runtime.clone().unwrap();
+    let writer = tokio::spawn(worker.run());
+    assert_eq!(history(&runtime, request).await, before_restart);
+    let (mut stream, watch_task) = serve(
+        &runtime,
+        Operation::Watch(WatchSandboxRequest {
+            follow_logs: true,
+            follow_events: true,
+            log_tail_lines: 12,
+            event_tail: 3,
+            ..Default::default()
+        }),
+    );
+    let mut messages = Vec::new();
+    let mut events = Vec::new();
+    let mut cursors = Vec::new();
+    for _ in 0..15 {
+        let frame =
+            tokio::time::timeout(std::time::Duration::from_secs(3), read_reply(&mut stream))
+                .await
+                .unwrap()
+                .unwrap();
+        let event = frame.event.unwrap();
+        cursors.push(event.cursor);
+        match event.payload.unwrap() {
+            Payload::Log(log) => messages.push(log.message),
+            Payload::Event(event) => events.push(event.reason),
+            _ => panic!("expected journal history"),
+        }
+    }
+    assert_eq!(
+        messages,
+        (88..100)
+            .map(|i| format!("entry-{i:03}"))
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(events, ["event-097", "event-098", "event-099"]);
+    assert!(cursors.windows(2).all(|pair| pair[0] < pair[1]));
+    sink.capture(line("live after disk replay"));
+    let next = tokio::time::timeout(std::time::Duration::from_secs(3), read_reply(&mut stream))
+        .await
+        .unwrap()
+        .unwrap()
+        .event
+        .unwrap();
+    assert!(next.cursor > *cursors.last().unwrap());
+    assert!(
+        matches!(next.payload, Some(Payload::Log(log)) if log.message == "live after disk replay")
+    );
+    drop(stream);
+    tokio::time::timeout(std::time::Duration::from_secs(3), watch_task)
+        .await
+        .unwrap()
+        .unwrap();
+    drop(sink);
+    writer.await.unwrap();
 }
 
 #[tokio::test]
@@ -413,7 +507,7 @@ async fn resume_uses_disk_when_recent_memory_no_longer_contains_the_cursor() {
     sink.capture(line("first"));
     runtime.checkpoint().await.unwrap();
     let first = runtime
-        .access(|store| Ok(store.tail(1)[0].cursor()))
+        .access(|store| Ok(store.tail(1).unwrap()[0].cursor()))
         .await
         .unwrap();
     // Append from the trusted relay path so this test fills retained storage
@@ -532,7 +626,7 @@ async fn forwarded_records_share_bounded_capture_queue_and_close_with_the_sink()
     let records = history(&runtime, GetSandboxLogsRequest::default()).await;
     assert!(!records.is_empty());
     assert!(
-        runtime.store.lock().unwrap().tail(1)[0]
+        runtime.store.lock().unwrap().tail(1).unwrap()[0]
             .cursor()
             .starts_with("sl1:")
     );

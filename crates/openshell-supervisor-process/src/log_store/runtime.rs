@@ -406,7 +406,10 @@ impl LogRuntime {
                         Ok(Some((
                             store.sequence,
                             key.snapshot_with_limit(
-                                store.tail(super::integrity::MAX_MIRROR_RECORDS),
+                                store.tail_with_bytes(
+                                    super::integrity::MAX_MIRROR_RECORDS,
+                                    SETTINGS.get_or_init(Settings::default).mirror_bytes,
+                                )?,
                                 SETTINGS.get_or_init(Settings::default).mirror_bytes,
                             )?,
                         )))
@@ -580,41 +583,61 @@ impl LogRuntime {
                 } else {
                     req.lines.min(2000)
                 };
-                let records = self
+                let (selection, mut page, watermark) = self
                     .access(move |store| {
-                        let mut records: Vec<_> = store
-                            .tail(usize::MAX)
-                            .into_iter()
-                            .filter(|r| matches!(r.entry, Entry::Log { .. }))
-                            .rev()
-                            .take(limit as usize)
-                            .collect();
-                        records.reverse();
-                        Ok(records)
+                        let selection = store.select_tail(limit as usize, 0)?;
+                        let page = selection
+                            .after(&store.epoch)
+                            .map(|cursor| store.read_after(Some(&cursor), 256))
+                            .transpose()?;
+                        Ok((selection, page, store.sequence))
                     })
                     .await?;
                 write_reply(
                     stream,
                     SupervisorLogReply {
-                        buffer_total: u32::try_from(records.len()).unwrap_or(u32::MAX),
+                        buffer_total: u32::try_from(selection.log_count).unwrap_or(u32::MAX),
                         ..Default::default()
                     },
                 )
                 .await?;
-                for record in records {
-                    let event = wire_record(&record);
-                    if let Some(Payload::Log(ref line)) = event.payload
-                        && matches_log(line, &req.sources, &req.min_level, req.since_time.as_ref())
-                    {
-                        write_reply(
-                            stream,
-                            SupervisorLogReply {
-                                event: Some(event),
-                                ..Default::default()
-                            },
-                        )
-                        .await?;
+                while let Some(current) = page {
+                    let cursor = current.records.last().map(|r| r.cursor());
+                    for record in &current.records {
+                        if record.sequence > watermark || !selection.contains(record) {
+                            continue;
+                        }
+                        let event = wire_record(record);
+                        if let Some(Payload::Log(ref line)) = event.payload
+                            && matches_log(
+                                line,
+                                &req.sources,
+                                &req.min_level,
+                                req.since_time.as_ref(),
+                            )
+                        {
+                            write_reply(
+                                stream,
+                                SupervisorLogReply {
+                                    event: Some(event),
+                                    ..Default::default()
+                                },
+                            )
+                            .await?;
+                        }
                     }
+                    if !current.has_more
+                        || current
+                            .records
+                            .last()
+                            .is_some_and(|r| r.sequence >= watermark)
+                    {
+                        break;
+                    }
+                    page = Some(
+                        self.access(move |store| store.read_after(cursor.as_deref(), 256))
+                            .await?,
+                    );
                 }
             }
             Operation::Watch(req) => {
@@ -625,62 +648,53 @@ impl LogRuntime {
                     req.log_tail_lines.min(2000)
                 };
                 let resume = req.resume_after_cursor.clone();
-                let (mut subscription, first_page, watermark) = self
+                let logs = if req.follow_logs {
+                    log_tail as usize
+                } else {
+                    0
+                };
+                let events = if req.follow_events {
+                    req.event_tail as usize
+                } else {
+                    0
+                };
+                let (mut subscription, mut page, watermark, selection) = self
                     .access(move |store| {
-                        let subscription = store.subscribe(None, usize::MAX)?;
-                        let page = if resume.is_empty() {
-                            None
+                        let subscription = store.subscribe(None, 0)?;
+                        let (selection, cursor) = if resume.is_empty() {
+                            let selection = store.select_tail(logs, events)?;
+                            let cursor = selection.after(&store.epoch);
+                            (Some(selection), cursor)
                         } else {
-                            Some(store.read_after(Some(&resume), 256)?)
+                            (None, Some(resume))
                         };
-                        Ok((subscription, page, store.sequence))
+                        let page = cursor
+                            .map(|cursor| store.read_after(Some(&cursor), 256))
+                            .transpose()?;
+                        Ok((subscription, page, store.sequence, selection))
                     })
                     .await?;
-                if let Some(mut page) = first_page {
-                    loop {
-                        let cursor = page.records.last().map(|r| r.cursor());
-                        for record in &page.records {
-                            if record.sequence <= watermark {
-                                send_filtered(stream, record, &req).await?;
-                            }
-                        }
-                        if !page.has_more
-                            || page.records.last().is_some_and(|r| r.sequence >= watermark)
+                while let Some(current) = page {
+                    let cursor = current.records.last().map(|r| r.cursor());
+                    for record in &current.records {
+                        if record.sequence <= watermark
+                            && selection.as_ref().is_none_or(|tail| tail.contains(record))
                         {
-                            break;
+                            send_filtered(stream, record, &req).await?;
                         }
-                        page = self
-                            .access(move |store| store.read_after(cursor.as_deref(), 256))
-                            .await?;
                     }
-                    subscription.replay.clear();
-                }
-                let mut logs_left = log_tail as usize;
-                let mut events_left = req.event_tail as usize;
-                // Select each source's newest requested records while retaining
-                // their common sequence order in the output.
-                let mut replay = Vec::new();
-                for record in subscription.replay.into_iter().rev() {
-                    match &record.entry {
-                        Entry::Log { .. }
-                            if req.follow_logs
-                                && (logs_left > 0 || !req.resume_after_cursor.is_empty()) =>
-                        {
-                            logs_left = logs_left.saturating_sub(1);
-                            replay.push(record);
-                        }
-                        Entry::Platform { .. }
-                            if req.follow_events
-                                && (events_left > 0 || !req.resume_after_cursor.is_empty()) =>
-                        {
-                            events_left = events_left.saturating_sub(1);
-                            replay.push(record);
-                        }
-                        _ => {}
+                    if !current.has_more
+                        || current
+                            .records
+                            .last()
+                            .is_some_and(|r| r.sequence >= watermark)
+                    {
+                        break;
                     }
-                }
-                for record in replay.into_iter().rev() {
-                    send_filtered(stream, &record, &req).await?;
+                    page = Some(
+                        self.access(move |store| store.read_after(cursor.as_deref(), 256))
+                            .await?,
+                    );
                 }
                 let mut dropped = self.dropped.load(Ordering::Relaxed);
                 let mut health = tokio::time::interval(std::time::Duration::from_secs(1));
