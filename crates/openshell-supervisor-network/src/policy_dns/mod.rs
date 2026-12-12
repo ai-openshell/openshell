@@ -27,7 +27,10 @@ mod wire;
 pub(crate) use egress::{DefaultRoutes, Ipv6EgressDecision, Nat64Setup};
 pub(crate) use name::NormalizedName;
 pub(crate) use resolver::ResolveError as TrustedResolveError;
-pub(crate) use resolver::{AddressFamily, SocketTrustedResolver, TrustedAnswer, TrustedResolver};
+pub(crate) use resolver::{
+    ActiveNat64Context, AddressFamily, Nat64Classification, Nat64Context, Nat64DiscoveryState,
+    ResolvedAnswer, SocketTrustedResolver, TrustedAnswer, TrustedResolver, UpstreamToken,
+};
 pub(crate) use runtime::{PolicyDnsRuntime, PolicyDnsRuntimeConfig, trusted_resolver};
 pub(crate) use store::{
     MappingLookup, MappingLookupError, PolicyEndpointId, PublishError, PublishRequest,
@@ -36,7 +39,7 @@ pub(crate) use store::{
 
 use crate::policy_engine::PolicyEngine;
 use crate::proxy::destination::{
-    DestinationDenialKind, build_validation_plan, filter_resolved_addresses,
+    DestinationDenialKind, build_validation_plan, filter_resolved_addresses_with_nat64,
 };
 use crate::proxy::is_host_gateway_alias;
 use crate::telemetry::egress_emit;
@@ -183,6 +186,14 @@ impl<R: TrustedResolver> PolicyDnsService<R> {
         lookup().map_err(Into::into)
     }
 
+    pub(crate) fn lookup_timeout(&self) -> Duration {
+        self.resolver.lookup_timeout()
+    }
+
+    pub(crate) fn is_upstream_current(&self, token: UpstreamToken) -> bool {
+        self.resolver.is_upstream_current(token)
+    }
+
     /// The live mapping to pin an authorized connection to. Authorization runs
     /// between [`Self::lookup_for_connect`] and this lookup, and a short-lived
     /// mapping can expire meanwhile, so an expired mapping is refreshed here
@@ -192,14 +203,53 @@ impl<R: TrustedResolver> PolicyDnsService<R> {
         address: IpAddr,
         port: u16,
     ) -> Result<MappingLookup, MappingLookupError> {
-        let lookup = self
-            .lookup_for_connect(address, port)
-            .await
-            .map_err(|error| error.mapping_error())?;
-        if lookup.record.is_observation() {
-            return Err(MappingLookupError::EndpointMismatch);
+        const MAX_REVALIDATION_ATTEMPTS: usize = 3;
+
+        for _ in 0..MAX_REVALIDATION_ATTEMPTS {
+            let lookup = self
+                .lookup_for_connect(address, port)
+                .await
+                .map_err(|error| error.mapping_error())?;
+            if lookup.record.is_observation() {
+                return Err(MappingLookupError::EndpointMismatch);
+            }
+            if is_host_gateway_alias(lookup.record.normalized_name.as_str())
+                || (lookup.record.family != AddressFamily::Ipv6
+                    && !lookup.record.pinned_addresses.iter().any(IpAddr::is_ipv6))
+            {
+                return Ok(lookup);
+            }
+
+            let Ok(active) = self.resolver.active_nat64_context_with_token().await else {
+                continue;
+            };
+            // Connection-time NAT64 discovery performs network I/O and can
+            // outlast the mapping's lease or race with a concurrent refresh or
+            // upstream rotation. Re-read the live mapping and confirm the
+            // upstream token stays current before returning the pin context.
+            match self.store.lookup_intent(address, port, Instant::now()) {
+                Ok(mut current) => {
+                    if current.record.is_observation() {
+                        return Err(MappingLookupError::EndpointMismatch);
+                    }
+                    if current.record.mapping_id == lookup.record.mapping_id
+                        && current.record.mapping_generation == lookup.record.mapping_generation
+                        && current.record.pinned_addresses == lookup.record.pinned_addresses
+                        && active
+                            .upstream_token
+                            .is_none_or(|token| self.resolver.is_upstream_current(token))
+                    {
+                        current.nat64 = active.nat64;
+                        current.upstream_token = active.upstream_token;
+                        return Ok(current);
+                    }
+                }
+                Err(MappingLookupError::Expired) => {}
+                Err(error) => return Err(error),
+            }
         }
-        Ok(lookup)
+
+        Err(MappingLookupError::Expired)
     }
 
     pub(crate) async fn answer_query(
@@ -207,6 +257,17 @@ impl<R: TrustedResolver> PolicyDnsService<R> {
         raw_name: &str,
         family: AddressFamily,
         now: Instant,
+    ) -> Result<SyntheticAnswer, PolicyDnsError> {
+        self.answer_query_with_deadline(raw_name, family, now, None)
+            .await
+    }
+
+    pub(crate) async fn answer_query_with_deadline(
+        &self,
+        raw_name: &str,
+        family: AddressFamily,
+        now: Instant,
+        lookup_deadline: Option<tokio::time::Instant>,
     ) -> Result<SyntheticAnswer, PolicyDnsError> {
         let started = Instant::now();
         let normalized_name =
@@ -259,17 +320,25 @@ impl<R: TrustedResolver> PolicyDnsService<R> {
         // The trusted resolver is invoked only after the immutable snapshot
         // proved policy eligibility. It never consults sandbox resolver state.
         let endpoint_context = eligible_endpoint_context(&eligible);
-        let trusted_answer = if is_host_gateway_alias(normalized_name.as_str()) {
+        let resolved = if is_host_gateway_alias(normalized_name.as_str()) {
             let address = self
                 .trusted_host_gateway
                 .filter(|address| family.accepts(*address))
                 .ok_or(PolicyDnsError::NoValidAddress)?;
-            TrustedAnswer {
-                addresses: vec![address],
-                ttl: MAX_MAPPING_TTL,
+            ResolvedAnswer {
+                answer: TrustedAnswer {
+                    addresses: vec![address],
+                    ttl: MAX_MAPPING_TTL,
+                },
+                nat64: Nat64Context::from_process_defaults(),
+                upstream_token: None,
             }
         } else {
-            match self.resolver.resolve(&normalized_name, family).await {
+            match self
+                .resolver
+                .resolve_with_context(&normalized_name, family, lookup_deadline)
+                .await
+            {
                 Ok(answer) => answer,
                 Err(error) => {
                     emit_dns_failure(
@@ -284,6 +353,7 @@ impl<R: TrustedResolver> PolicyDnsService<R> {
                 }
             }
         };
+        let trusted_answer = resolved.answer;
         let ttl = clamp_mapping_ttl(trusted_answer.ttl);
         // Start the lease after resolution: a TTL-zero answer must still be
         // usable when the trusted resolver takes longer than the TTL floor.
@@ -294,11 +364,12 @@ impl<R: TrustedResolver> PolicyDnsService<R> {
         let mut ports = BTreeSet::new();
         for endpoint in &eligible {
             for &port in &endpoint.ports {
-                let Ok(addresses) = filter_resolved_addresses(
+                let Ok(addresses) = filter_resolved_addresses_with_nat64(
                     &endpoint.destination_plan,
                     normalized_name.as_str(),
                     port,
                     &trusted_answer.addresses,
+                    &resolved.nat64,
                 ) else {
                     continue;
                 };
@@ -321,6 +392,22 @@ impl<R: TrustedResolver> PolicyDnsService<R> {
                 "Policy DNS rejected every trusted resolver address",
             );
             return Err(PolicyDnsError::NoValidAddress);
+        }
+        if family == AddressFamily::Ipv6
+            && let Some(token) = resolved.upstream_token
+            && !self.resolver.is_upstream_current(token)
+        {
+            emit_dns_failure(
+                &normalized_name,
+                family,
+                &endpoint_context,
+                snapshot.generation,
+                "upstream_changed",
+                "Policy DNS discarded IPv6 answer because the active upstream changed before publication",
+            );
+            return Err(PolicyDnsError::Resolver(
+                resolver::ResolveError::UpstreamChanged,
+            ));
         }
 
         let request = PublishRequest {
@@ -581,6 +668,7 @@ fn resolver_failure_detail(error: &resolver::ResolveError) -> &'static str {
         resolver::ResolveError::Response(_) => "policy_dns_upstream_error_response",
         resolver::ResolveError::NoData => "policy_dns_upstream_no_data",
         resolver::ResolveError::CnameLimit => "policy_dns_upstream_cname_limit",
+        resolver::ResolveError::UpstreamChanged => "policy_dns_upstream_changed",
     }
 }
 
@@ -2221,6 +2309,410 @@ process: { run_as_user: sandbox, run_as_group: sandbox }
                 "8.8.8.8".parse::<IpAddr>().unwrap(),
                 "10.2.3.4".parse().unwrap()
             ]
+        );
+    }
+
+    struct GatedNat64Resolver {
+        answers: Mutex<std::collections::VecDeque<Result<TrustedAnswer, resolver::ResolveError>>>,
+        resolve_calls: AtomicUsize,
+        nat64_calls: AtomicUsize,
+        nat64_context: Nat64Context,
+        pause_first_nat64: std::sync::atomic::AtomicBool,
+        nat64_entered: Arc<Notify>,
+        nat64_release: Arc<Notify>,
+    }
+
+    impl TrustedResolver for GatedNat64Resolver {
+        async fn resolve(
+            &self,
+            _: &NormalizedName,
+            _: AddressFamily,
+        ) -> Result<TrustedAnswer, resolver::ResolveError> {
+            self.resolve_calls.fetch_add(1, Ordering::SeqCst);
+            self.answers
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("unexpected DNS query")
+        }
+
+        async fn active_nat64_context(&self) -> Nat64Context {
+            self.nat64_calls.fetch_add(1, Ordering::SeqCst);
+            if self.pause_first_nat64.swap(false, Ordering::AcqRel) {
+                self.nat64_entered.notify_one();
+                self.nat64_release.notified().await;
+            }
+            self.nat64_context.clone()
+        }
+    }
+
+    fn gated_nat64_service(
+        policy_yaml: &str,
+        answers: Vec<Result<TrustedAnswer, resolver::ResolveError>>,
+        nat64_context: Nat64Context,
+    ) -> (
+        Arc<OpaEngine>,
+        Arc<PolicyDnsService<GatedNat64Resolver>>,
+        Arc<Notify>,
+        Arc<Notify>,
+    ) {
+        let (opa, base) = service_with_opa(policy_yaml, vec![], None);
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let svc = Arc::new(PolicyDnsService::new(
+            opa.clone(),
+            GatedNat64Resolver {
+                answers: Mutex::new(answers.into()),
+                resolve_calls: AtomicUsize::new(0),
+                nat64_calls: AtomicUsize::new(0),
+                nat64_context,
+                pause_first_nat64: std::sync::atomic::AtomicBool::new(true),
+                nat64_entered: Arc::clone(&entered),
+                nat64_release: Arc::clone(&release),
+            },
+            base.store,
+            None,
+        ));
+        (opa, svc, entered, release)
+    }
+
+    #[tokio::test]
+    async fn lookup_for_pin_refreshes_when_mapping_expires_during_nat64_discovery() {
+        let prefix: openshell_core::net::nat64::Nat64Prefix = "3fff:6440:1::/96".parse().unwrap();
+        let nat64 = Nat64Context {
+            configured: Vec::new(),
+            discovery: Nat64DiscoveryState::Verified(vec![prefix]),
+            guard_prefixes: Vec::new(),
+        };
+        let old_ip: IpAddr = "2001:db8:40::1".parse().unwrap();
+        let new_ip: IpAddr = "2001:db8:40::2".parse().unwrap();
+
+        let (_opa, svc, entered, release) = gated_nat64_service(
+            BASE_POLICY,
+            vec![
+                Ok(TrustedAnswer {
+                    addresses: vec![old_ip],
+                    ttl: Duration::ZERO,
+                }),
+                Ok(TrustedAnswer {
+                    addresses: vec![new_ip],
+                    ttl: Duration::from_mins(5),
+                }),
+            ],
+            nat64.clone(),
+        );
+
+        // Seed a live IPv6 mapping with ~80ms remaining before expiry.
+        let seeded_at = Instant::now()
+            .checked_sub(Duration::from_millis(920))
+            .unwrap();
+        let initial = svc
+            .answer_query("db.example", AddressFamily::Ipv6, seeded_at)
+            .await
+            .unwrap();
+
+        let svc_task = Arc::clone(&svc);
+        let pin_task =
+            tokio::spawn(async move { svc_task.lookup_for_pin(initial.address, 5432).await });
+
+        entered.notified().await;
+        // Let the pre-discovery mapping expire while NAT64 discovery is paused.
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert!(matches!(
+            svc.store.lookup(initial.address, 5432, Instant::now()),
+            Err(MappingLookupError::Expired)
+        ));
+        release.notify_one();
+
+        let pinned = pin_task
+            .await
+            .unwrap()
+            .expect("expired pre-discovery mapping must refresh and revalidate");
+        assert_ne!(
+            pinned.record.mapping_id, initial.mapping_id,
+            "must not return the expired pre-discovery mapping"
+        );
+        assert_eq!(pinned.record.pinned_addresses, vec![new_ip]);
+        assert_eq!(pinned.nat64, nat64);
+        assert_eq!(svc.resolver.resolve_calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn lookup_for_pin_refuses_when_expired_during_nat64_discovery_and_refresh_fails_or_revoked()
+     {
+        let nat64 = Nat64Context {
+            configured: Vec::new(),
+            discovery: Nat64DiscoveryState::Verified(Vec::new()),
+            guard_prefixes: Vec::new(),
+        };
+        let old_ip: IpAddr = "2001:db8:41::1".parse().unwrap();
+
+        // Case 1: Mapping expires during discovery and refresh fails (NXDOMAIN).
+        let (_opa, svc, entered, release) = gated_nat64_service(
+            BASE_POLICY,
+            vec![
+                Ok(TrustedAnswer {
+                    addresses: vec![old_ip],
+                    ttl: Duration::ZERO,
+                }),
+                Err(resolver::ResolveError::NxDomain),
+            ],
+            nat64.clone(),
+        );
+        let seeded_at = Instant::now()
+            .checked_sub(Duration::from_millis(920))
+            .unwrap();
+        let initial = svc
+            .answer_query("db.example", AddressFamily::Ipv6, seeded_at)
+            .await
+            .unwrap();
+        let svc_task = Arc::clone(&svc);
+        let pin_task =
+            tokio::spawn(async move { svc_task.lookup_for_pin(initial.address, 5432).await });
+
+        entered.notified().await;
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        release.notify_one();
+
+        assert_eq!(
+            pin_task.await.unwrap().err(),
+            Some(MappingLookupError::Expired),
+            "must refuse instead of pinning expired pre-discovery addresses on refresh failure"
+        );
+
+        // Case 2: Mapping expires during discovery and policy revokes the endpoint.
+        let (revoked_opa, revoked_svc, revoked_entered, revoked_release) = gated_nat64_service(
+            BASE_POLICY,
+            vec![
+                Ok(TrustedAnswer {
+                    addresses: vec![old_ip],
+                    ttl: Duration::ZERO,
+                }),
+                Ok(TrustedAnswer {
+                    addresses: vec!["2001:db8:41::2".parse().unwrap()],
+                    ttl: Duration::from_mins(5),
+                }),
+            ],
+            nat64,
+        );
+        let revoked_seeded_at = Instant::now()
+            .checked_sub(Duration::from_millis(920))
+            .unwrap();
+        let revoked_initial = revoked_svc
+            .answer_query("db.example", AddressFamily::Ipv6, revoked_seeded_at)
+            .await
+            .unwrap();
+        let revoked_task_svc = Arc::clone(&revoked_svc);
+        let revoked_pin_task = tokio::spawn(async move {
+            revoked_task_svc
+                .lookup_for_pin(revoked_initial.address, 5432)
+                .await
+        });
+
+        revoked_entered.notified().await;
+        revoked_opa
+            .reload(
+                include_str!("../../data/sandbox-policy.rego"),
+                "network_policies: {}\nfilesystem_policy: { include_workdir: true, read_only: [], read_write: [] }\nlandlock: { compatibility: best_effort }\nprocess: { run_as_user: sandbox, run_as_group: sandbox }\n",
+            )
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        revoked_release.notify_one();
+
+        assert_eq!(
+            revoked_pin_task.await.unwrap().err(),
+            Some(MappingLookupError::PolicyChanged),
+            "must refuse with PolicyChanged when policy revokes host while discovery was paused"
+        );
+    }
+
+    #[tokio::test]
+    async fn lookup_for_pin_revalidates_replacement_mapping_installed_during_nat64_discovery() {
+        let prefix: openshell_core::net::nat64::Nat64Prefix = "3fff:6442:1::/96".parse().unwrap();
+        let nat64 = Nat64Context {
+            configured: Vec::new(),
+            discovery: Nat64DiscoveryState::Verified(vec![prefix]),
+            guard_prefixes: Vec::new(),
+        };
+        let old_ip: IpAddr = "2001:db8:42::1".parse().unwrap();
+        let replacement_ip: IpAddr = "2001:db8:42::2".parse().unwrap();
+
+        let (_opa, svc, entered, release) = gated_nat64_service(
+            BASE_POLICY,
+            vec![
+                Ok(TrustedAnswer {
+                    addresses: vec![old_ip],
+                    ttl: Duration::ZERO,
+                }),
+                Ok(TrustedAnswer {
+                    addresses: vec![replacement_ip],
+                    ttl: Duration::from_mins(5),
+                }),
+            ],
+            nat64.clone(),
+        );
+        let seeded_at = Instant::now()
+            .checked_sub(Duration::from_millis(920))
+            .unwrap();
+        let initial = svc
+            .answer_query("db.example", AddressFamily::Ipv6, seeded_at)
+            .await
+            .unwrap();
+
+        let svc_task = Arc::clone(&svc);
+        let pin_task =
+            tokio::spawn(async move { svc_task.lookup_for_pin(initial.address, 5432).await });
+
+        entered.notified().await;
+        // Let the old mapping expire and install a concurrent replacement before discovery returns.
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let replaced = svc
+            .lookup_for_connect(initial.address, 5432)
+            .await
+            .expect("concurrent refresh installs replacement mapping");
+        assert_ne!(replaced.record.mapping_id, initial.mapping_id);
+        assert_eq!(replaced.record.pinned_addresses, vec![replacement_ip]);
+
+        release.notify_one();
+
+        let pinned = pin_task
+            .await
+            .unwrap()
+            .expect("must return validated replacement mapping");
+        assert_eq!(pinned.record.mapping_id, replaced.record.mapping_id);
+        assert_eq!(pinned.record.pinned_addresses, vec![replacement_ip]);
+        assert_eq!(pinned.nat64, nat64);
+    }
+
+    #[tokio::test]
+    async fn lookup_for_pin_revalidates_when_upstream_token_changes_after_nat64_probe() {
+        use std::collections::VecDeque;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct RotatingTokenResolver {
+            answers: Mutex<VecDeque<Result<TrustedAnswer, TrustedResolveError>>>,
+            contexts: Mutex<VecDeque<ActiveNat64Context>>,
+            stale_checks_remaining: Arc<AtomicUsize>,
+            current_epoch: Arc<AtomicUsize>,
+        }
+
+        impl TrustedResolver for RotatingTokenResolver {
+            fn resolve(
+                &self,
+                _name: &NormalizedName,
+                _family: AddressFamily,
+            ) -> impl Future<Output = Result<TrustedAnswer, TrustedResolveError>> + Send
+            {
+                std::future::ready(
+                    self.answers
+                        .lock()
+                        .unwrap()
+                        .pop_front()
+                        .unwrap_or(Err(TrustedResolveError::NoData)),
+                )
+            }
+
+            fn active_nat64_context_with_token(
+                &self,
+            ) -> impl Future<Output = Result<ActiveNat64Context, TrustedResolveError>> + Send
+            {
+                std::future::ready(Ok(self
+                    .contexts
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .expect("scripted NAT64 context")))
+            }
+
+            fn is_upstream_current(&self, token: UpstreamToken) -> bool {
+                let remaining = self.stale_checks_remaining.load(Ordering::Acquire);
+                if remaining > 0 {
+                    self.stale_checks_remaining.fetch_sub(1, Ordering::AcqRel);
+                    return false;
+                }
+                let expected = UpstreamToken::for_test(
+                    1,
+                    self.current_epoch.load(Ordering::Acquire) as u64,
+                    None,
+                );
+                token == expected
+            }
+        }
+
+        let old_prefix: openshell_core::net::nat64::Nat64Prefix =
+            "3fff:6443:1::/96".parse().unwrap();
+        let new_prefix: openshell_core::net::nat64::Nat64Prefix =
+            "3fff:6443:2::/96".parse().unwrap();
+        let old_ctx = Nat64Context {
+            configured: Vec::new(),
+            discovery: Nat64DiscoveryState::Verified(vec![old_prefix]),
+            guard_prefixes: Vec::new(),
+        };
+        let new_ctx = Nat64Context {
+            configured: Vec::new(),
+            discovery: Nat64DiscoveryState::Verified(vec![new_prefix]),
+            guard_prefixes: Vec::new(),
+        };
+        let ip: IpAddr = "2001:db8:43::1".parse().unwrap();
+
+        let (opa, base) = service_with_opa(BASE_POLICY, vec![], None);
+        let stale_checks_remaining = Arc::new(AtomicUsize::new(1));
+        let current_epoch = Arc::new(AtomicUsize::new(2));
+        let resolver = RotatingTokenResolver {
+            answers: Mutex::new(VecDeque::from([Ok(TrustedAnswer {
+                addresses: vec![ip],
+                ttl: Duration::from_mins(5),
+            })])),
+            contexts: Mutex::new(VecDeque::from([
+                ActiveNat64Context {
+                    nat64: old_ctx,
+                    upstream_token: Some(UpstreamToken::for_test(1, 1, None)),
+                },
+                ActiveNat64Context {
+                    nat64: new_ctx.clone(),
+                    upstream_token: Some(UpstreamToken::for_test(1, 2, None)),
+                },
+                // Exhausted-rotation second lookup (3 stale tokens)
+                ActiveNat64Context {
+                    nat64: new_ctx.clone(),
+                    upstream_token: Some(UpstreamToken::for_test(1, 3, None)),
+                },
+                ActiveNat64Context {
+                    nat64: new_ctx.clone(),
+                    upstream_token: Some(UpstreamToken::for_test(1, 4, None)),
+                },
+                ActiveNat64Context {
+                    nat64: new_ctx.clone(),
+                    upstream_token: Some(UpstreamToken::for_test(1, 5, None)),
+                },
+            ])),
+            stale_checks_remaining: Arc::clone(&stale_checks_remaining),
+            current_epoch: Arc::clone(&current_epoch),
+        };
+        let svc = PolicyDnsService::new(opa, resolver, base.store, None);
+        let initial = svc
+            .answer_query("db.example", AddressFamily::Ipv6, Instant::now())
+            .await
+            .unwrap();
+
+        // First probe's token is stale; lookup_for_pin must retry and return the
+        // current context along with its upstream token.
+        let pinned = svc
+            .lookup_for_pin(initial.address, 5432)
+            .await
+            .expect("lookup_for_pin must retry stale upstream token and succeed");
+        assert_eq!(pinned.nat64, new_ctx);
+        assert_eq!(
+            pinned.upstream_token,
+            Some(UpstreamToken::for_test(1, 2, None))
+        );
+
+        // When every revalidation attempt sees a rotated upstream token, fail closed.
+        stale_checks_remaining.store(3, Ordering::Release);
+        assert_eq!(
+            svc.lookup_for_pin(initial.address, 5432).await.err(),
+            Some(MappingLookupError::Expired),
+            "lookup_for_pin must fail closed when upstream keeps rotating"
         );
     }
 }

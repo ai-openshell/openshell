@@ -17,10 +17,10 @@
 //! long a kept answer stays usable.
 
 use super::name::NormalizedName;
-use super::resolver::AddressFamily;
+use super::resolver::{AddressFamily, Nat64Context, UpstreamToken};
 use crate::proxy::destination::{
     DestinationRequest, DestinationValidationPlan, UpstreamConnector, build_pinned_validation_plan,
-    filter_resolved_addresses, validate_destination,
+    filter_resolved_addresses_with_nat64, validate_destination,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -82,6 +82,8 @@ impl ResolvedEndpointRecord {
 pub(crate) struct MappingLookup {
     pub(crate) record: ResolvedEndpointRecord,
     pub(crate) port: u16,
+    pub(crate) nat64: Nat64Context,
+    pub(crate) upstream_token: Option<UpstreamToken>,
 }
 
 impl MappingLookup {
@@ -99,11 +101,12 @@ impl MappingLookup {
         if self.record.is_observation() {
             return Err(MappingLookupError::EndpointMismatch);
         }
-        let addresses = filter_resolved_addresses(
+        let addresses = filter_resolved_addresses_with_nat64(
             plan,
             self.record.normalized_name.as_str(),
             self.port,
             &self.record.pinned_addresses,
+            &self.nat64,
         )
         .map_err(|_| MappingLookupError::InvalidMapping)?;
         build_pinned_validation_plan(addresses).map_err(|_| MappingLookupError::InvalidMapping)
@@ -145,12 +148,12 @@ impl SyntheticPools {
             return Err(StoreConfigError::InvalidPool);
         }
         for address in [IpAddr::V4(*ipv4.start()), IpAddr::V4(*ipv4.end())] {
-            if openshell_core::net::is_always_blocked_ip(address) {
+            if openshell_core::net::is_always_blocked_net(ipnet::IpNet::from(address)) {
                 return Err(StoreConfigError::InvalidPool);
             }
         }
         for address in [IpAddr::V6(*ipv6.start()), IpAddr::V6(*ipv6.end())] {
-            if openshell_core::net::is_always_blocked_ip(address) {
+            if openshell_core::net::is_always_blocked_net(ipnet::IpNet::from(address)) {
                 return Err(StoreConfigError::InvalidPool);
             }
         }
@@ -516,6 +519,8 @@ impl ResolvedEndpointStore {
         Ok(MappingLookup {
             record: record.clone(),
             port,
+            nat64: Nat64Context::from_process_defaults(),
+            upstream_token: None,
         })
     }
 

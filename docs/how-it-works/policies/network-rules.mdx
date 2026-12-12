@@ -758,11 +758,30 @@ addresses. Set `policy_dns_ipv6_egress` to `enabled` or `disabled` in the
 compute driver configuration to force either behavior. The sandbox logs record
 the decision and the detected route state.
 
+By default, the supervisor tracks up to three literal `nameserver` entries from
+the host `/etc/resolv.conf` and reloads the file automatically so VPN or network
+switches take effect without restarting running sandboxes. If `/etc/resolv.conf`
+is briefly empty or unreadable, OpenShell keeps the last valid server list. Each
+lookup retries timeouts and transport errors within a bounded deadline, rechecks
+`/etc/resolv.conf` once on failure, and falls back to the next configured server
+while returning explicit DNS responses such as `NXDOMAIN` or `REFUSED`
+immediately. Set `OPENSHELL_TRUSTED_DNS_SERVER` to pin a single upstream
+resolver instead of tracking `/etc/resolv.conf`. Sandbox configuration logs
+record the active upstream servers at startup and whenever `/etc/resolv.conf`
+changes them.
+
 On NAT64 networks, an IPv6 address inside the NAT64 prefix is checked as the
 IPv4 address it embeds, so the IPv4 rules for private, loopback, link-local,
-and cloud metadata addresses still apply. OpenShell recognizes `64:ff9b::/96`
-and discovers the network's prefix automatically. If your network uses a prefix
-that cannot be discovered, list it in the driver's `nat64_prefixes` setting.
+and cloud metadata addresses still apply. OpenShell recognizes `64:ff9b::/96`,
+preserves explicitly configured `nat64_prefixes`, and tracks discovered prefixes
+for the active upstream across startup, reload, and failover so retired
+upstreams cannot shadow the active translator. If overlapping active prefixes
+disagree on the embedded IPv4 address, OpenShell denies the destination. When
+automatic `ipv4only.arpa` discovery cannot complete, addresses covered by an
+explicitly configured `nat64_prefixes` entry still go through normal destination
+filtering, while IPv6 addresses without trusted coverage fail closed. If your
+network uses a prefix that cannot be discovered, list it in the driver's
+`nat64_prefixes` setting.
 
 ## Next Steps
 

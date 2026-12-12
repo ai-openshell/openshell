@@ -84,11 +84,14 @@ pub fn is_always_blocked_ip(ip: IpAddr) -> bool {
             if let Some(v4) = v6.to_ipv4_mapped() {
                 return v4.is_loopback() || v4.is_unspecified();
             }
-            // A NAT64 address reaches its embedded IPv4 address.
-            if let Some(v4) = nat64::embedded_ipv4(v6) {
-                return is_always_blocked_ip(IpAddr::V4(v4));
+            // A NAT64 address reaches its embedded IPv4 address. When process
+            // discovery is unverified after a genuine transition, fail closed
+            // for IPv6 addresses outside explicitly configured prefixes.
+            match nat64::classify(v6) {
+                nat64::Classification::Native => false,
+                nat64::Classification::Translated(v4) => is_always_blocked_ip(IpAddr::V4(v4)),
+                nat64::Classification::Ambiguous | nat64::Classification::Unverified => true,
             }
-            false
         }
     }
 }
@@ -266,14 +269,19 @@ pub fn is_internal_ip(ip: IpAddr) -> bool {
             if let Some(v4) = v6.to_ipv4_mapped() {
                 return is_internal_v4(v4);
             }
-            // A NAT64 address reaches its embedded IPv4 address.
-            if let Some(v4) = nat64::embedded_ipv4(v6) {
-                return is_internal_v4(v4);
+            // A NAT64 address reaches its embedded IPv4 address. When process
+            // discovery is unverified after a genuine transition, fail closed
+            // for IPv6 addresses outside explicitly configured prefixes.
+            match nat64::classify(v6) {
+                nat64::Classification::Native => {
+                    // 64:ff9b:1::/48 is local-use translation space (RFC 8215)
+                    // and not globally reachable; without a registered prefix
+                    // its embedding is unknown.
+                    nat64::LOCAL_USE_NET.contains(&v6)
+                }
+                nat64::Classification::Translated(v4) => is_internal_v4(v4),
+                nat64::Classification::Ambiguous | nat64::Classification::Unverified => true,
             }
-            // 64:ff9b:1::/48 is local-use translation space (RFC 8215) and
-            // not globally reachable; without a registered prefix its
-            // embedding is unknown.
-            nat64::LOCAL_USE_NET.contains(&v6)
         }
     }
 }
@@ -284,12 +292,15 @@ pub fn is_internal_ip(ip: IpAddr) -> bool {
 /// `10.0.0.0/8` covers the DNS64 answer `64:ff9b::a00:5` exactly as it covers
 /// `10.0.0.5`. Callers apply the always-blocked check first.
 pub fn allowed_net_contains(net: &IpNet, ip: IpAddr) -> bool {
-    if net.contains(&ip) {
-        return true;
-    }
     match ip {
-        IpAddr::V6(v6) => nat64::embedded_ipv4(v6).is_some_and(|v4| net.contains(&IpAddr::V4(v4))),
-        IpAddr::V4(_) => false,
+        IpAddr::V4(_) => net.contains(&ip),
+        IpAddr::V6(v6) => match nat64::classify(v6) {
+            nat64::Classification::Ambiguous | nat64::Classification::Unverified => false,
+            nat64::Classification::Native => net.contains(&ip),
+            nat64::Classification::Translated(v4) => {
+                net.contains(&ip) || net.contains(&IpAddr::V4(v4))
+            }
+        },
     }
 }
 
@@ -904,7 +915,7 @@ mod tests {
     }
 
     #[test]
-    fn nat64_nested_prefix_registered_last_classifies_by_the_nested_prefix() {
+    fn nat64_overlapping_disagreeing_prefixes_fail_closed() {
         // Only this test registers these documentation prefixes (RFC 9637).
         // Under the broad /32 alone every address below embeds 140.82.112.3,
         // which is public.
@@ -913,17 +924,28 @@ mod tests {
         let loopback: IpAddr = "3fff:6464:8c52:7003::7f00:1".parse().unwrap();
         let metadata: IpAddr = "3fff:6464:8c52:7003::a9fe:a9fe".parse().unwrap();
         let private: IpAddr = "3fff:6464:8c52:7003::a00:5".parse().unwrap();
+        let agreeing_public: IpAddr = "3fff:6464:8c52:7003::8c52:7003".parse().unwrap();
+        let broad_only_private: IpAddr = "3fff:6464:a00:5::".parse().unwrap();
         nat64::register_network_prefix(broad);
         assert!(!is_internal_ip(loopback), "only the /32 is known");
         nat64::register_network_prefix(nested);
+        // Overlapping prefixes that extract different IPv4 addresses fail closed.
         assert!(is_always_blocked_ip(loopback));
         assert!(is_always_blocked_ip(metadata));
         assert!(is_internal_ip(private));
-        assert!(!is_always_blocked_ip(private));
+        assert!(is_always_blocked_ip(private));
         let public: IpNet = "140.82.112.0/20".parse().unwrap();
         let rfc1918: IpNet = "10.0.0.0/8".parse().unwrap();
         assert!(!allowed_net_contains(&public, private));
-        assert!(allowed_net_contains(&rfc1918, private));
+        assert!(!allowed_net_contains(&rfc1918, private));
+        // Addresses where overlapping prefixes agree, or where only one prefix
+        // matches, classify normally.
+        assert!(!is_always_blocked_ip(agreeing_public));
+        assert!(!is_internal_ip(agreeing_public));
+        assert!(allowed_net_contains(&public, agreeing_public));
+        assert!(is_internal_ip(broad_only_private));
+        assert!(!is_always_blocked_ip(broad_only_private));
+        assert!(allowed_net_contains(&rfc1918, broad_only_private));
     }
 
     #[test]

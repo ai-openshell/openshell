@@ -311,7 +311,14 @@ impl Peer {
                     destination: open.destination,
                     socket: open.socket,
                     policy_generation: open.policy_generation,
-                    timing: w::MediationTimingWire::default(),
+                    timing: w::MediationTimingWire {
+                        notification_to_queue_us: u64::try_from(
+                            open.timing.sandbox_notification_to_queue.as_micros(),
+                        )
+                        .unwrap_or(u64::MAX),
+                        queue_wait_us: u64::try_from(open.timing.sandbox_queue_wait.as_micros())
+                            .unwrap_or(u64::MAX),
+                    },
                 };
                 network = Some(open);
                 response
@@ -416,7 +423,16 @@ impl SandboxProtocol for Service {
                         request: query.message,
                         transport: query.transport,
                         identity: query.binary_identity.into(),
-                        timing: w::MediationTimingWire::default(),
+                        timing: w::MediationTimingWire {
+                            notification_to_queue_us: u64::try_from(
+                                query.timing.sandbox_notification_to_queue.as_micros(),
+                            )
+                            .unwrap_or(u64::MAX),
+                            queue_wait_us: u64::try_from(
+                                query.timing.sandbox_queue_wait.as_micros(),
+                            )
+                            .unwrap_or(u64::MAX),
+                        },
                     };
                     let mut wire = message.to_proto().unwrap();
                     wire.stream_id = stream_id;
