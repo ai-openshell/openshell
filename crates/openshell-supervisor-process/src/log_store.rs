@@ -26,6 +26,7 @@ const UNAVAILABLE_MARKER: &str = ".history-unavailable";
 const UNAVAILABLE_CONTENT: &[u8] = b"openshell-history-unavailable-v1\n";
 
 pub mod budget;
+mod disk;
 pub mod integrity;
 mod restore;
 pub mod runtime;
@@ -180,8 +181,8 @@ pub struct LocalLogStore {
     limits: Limits,
     segments: VecDeque<Segment>,
     active: Option<File>,
-    memory: VecDeque<(Arc<Record>, usize)>,
-    memory_bytes: usize,
+    last_integrity_tag: String,
+    last_record_bytes: usize,
     importing: bool,
     sender: Option<broadcast::Sender<Arc<Record>>>,
     failed: bool,
@@ -235,8 +236,8 @@ impl LocalLogStore {
             limits,
             segments: VecDeque::new(),
             active: None,
-            memory: VecDeque::new(),
-            memory_bytes: 0,
+            last_integrity_tag: String::new(),
+            last_record_bytes: 0,
             importing: false,
             sender: None,
             failed: false,
@@ -286,7 +287,7 @@ impl LocalLogStore {
         self.integrity_key
             .as_ref()
             .ok_or_else(|| invalid_input("log integrity identity unavailable"))?
-            .snapshot(self.tail(integrity::MAX_MIRROR_RECORDS))
+            .snapshot(self.tail(integrity::MAX_MIRROR_RECORDS)?)
     }
 
     pub fn import_mirror(&mut self, data: &[u8]) -> io::Result<usize> {
@@ -411,7 +412,7 @@ impl LocalLogStore {
             metrics::counter!("openshell_supervisor_log_written_records_total", "kind" => kind)
                 .increment(1);
             // The record envelope, integrity seal and newline are included.
-            let bytes = self.memory.back().expect("appended record retained").1;
+            let bytes = self.last_record_bytes;
             metrics::counter!("openshell_supervisor_log_written_bytes_total", "kind" => kind)
                 .increment(bytes as u64);
         }
@@ -423,12 +424,7 @@ impl LocalLogStore {
 
     fn append_record(&mut self, mut record: Record) -> io::Result<Arc<Record>> {
         if let Some(key) = &self.integrity_key {
-            let previous = self
-                .memory
-                .back()
-                .and_then(|(r, _)| r.integrity.as_ref())
-                .map_or_else(String::new, |seal| seal.tag.clone());
-            key.sign(&mut record, previous)?;
+            key.sign(&mut record, self.last_integrity_tag.clone())?;
         }
         let record = Arc::new(record);
         let mut encoded = serde_json::to_vec(record.as_ref())?;
@@ -441,7 +437,11 @@ impl LocalLogStore {
             return Err(error);
         }
         self.sequence = record.sequence;
-        self.remember(Arc::clone(&record), encoded.len());
+        self.last_record_bytes = encoded.len();
+        self.last_integrity_tag = record
+            .integrity
+            .as_ref()
+            .map_or_else(String::new, |seal| seal.tag.clone());
         if let Some(sender) = &self.sender {
             let _ = sender.send(Arc::clone(&record));
         }
@@ -529,15 +529,6 @@ impl LocalLogStore {
         Ok(())
     }
 
-    /// Recent history, bounded by encoded bytes rather than only line count.
-    pub fn tail(&self, limit: usize) -> Vec<Arc<Record>> {
-        self.memory
-            .iter()
-            .skip(self.memory.len().saturating_sub(limit))
-            .map(|(record, _)| Arc::clone(record))
-            .collect()
-    }
-
     /// Read retained disk history in pages bounded by `memory_bytes` and `limit`.
     /// Invalid/foreign/future/evicted cursors fail explicitly.
     pub fn read_after(&self, after: Option<&str>, limit: usize) -> io::Result<Page> {
@@ -550,7 +541,14 @@ impl LocalLogStore {
         }
         let mut records = Vec::new();
         let mut bytes = 0;
-        for segment in &self.segments {
+        for (index, segment) in self.segments.iter().enumerate() {
+            if sequence.is_some_and(|seq| {
+                self.segments
+                    .get(index + 1)
+                    .is_some_and(|next| seq >= next.first - 1)
+            }) {
+                continue;
+            }
             let mut reader = BufReader::new(private_read(&segment.path)?);
             while let Some((record, size)) = read_record(&mut reader, MAX_RECORD_BYTES)? {
                 if sequence.is_some_and(|seq| record.sequence <= seq) {
@@ -574,35 +572,28 @@ impl LocalLogStore {
         })
     }
 
-    /// Subscribe with an atomic recent-history/live handoff. For older retained
-    /// disk history, page through `read_after` before subscribing at that cursor.
+    /// Subscribe atomically with bounded disk replay. Larger replays use
+    /// `read_after` pages while retaining this receiver and a sequence watermark.
     pub fn subscribe(&mut self, after: Option<&str>, tail: usize) -> io::Result<Subscription> {
         let sequence = after.map(|cursor| self.parse_cursor(cursor)).transpose()?;
         if let Some(seq) = sequence {
             self.check_disk_position(seq)?;
-            if self
-                .memory
-                .front()
-                .is_some_and(|(record, _)| seq < record.sequence - 1)
-            {
-                return Err(io::Error::new(
-                    io::ErrorKind::NotFound,
-                    "resume requires retained disk history",
-                ));
-            }
         }
         let receiver = self
             .sender
             .get_or_insert_with(|| broadcast::channel(self.limits.broadcast_capacity).0)
             .subscribe();
-        let replay = if let Some(seq) = sequence {
-            self.memory
-                .iter()
-                .filter(|(record, _)| record.sequence > seq)
-                .map(|(record, _)| Arc::clone(record))
-                .collect()
+        let replay = if sequence.is_some() {
+            let page = self.read_after(after, usize::MAX)?;
+            if page.has_more {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "resume requires paginated disk history",
+                ));
+            }
+            page.records
         } else {
-            self.tail(tail)
+            self.tail(tail)?
         };
         Ok(Subscription { replay, receiver })
     }
@@ -644,28 +635,12 @@ impl LocalLogStore {
         Ok(())
     }
 
-    fn remember(&mut self, record: Arc<Record>, bytes: usize) {
-        self.memory_bytes += bytes;
-        self.memory.push_back((record, bytes));
-        while self.memory_bytes > self.limits.memory_bytes {
-            self.memory_bytes -= self.memory.pop_front().expect("memory is nonempty").1;
-        }
-    }
-
     fn trim_disk(&mut self) -> io::Result<()> {
         let mut bytes: u64 = self.segments.iter().map(|s| s.bytes).sum();
         while self.segments.len() > 1
             && (bytes > self.limits.disk_bytes || self.segments.len() > self.limits.max_segments)
         {
             bytes -= self.evict_front_segment()?;
-        }
-        let first = self.segments.front().map_or(1, |s| s.first);
-        while self
-            .memory
-            .front()
-            .is_some_and(|(record, _)| record.sequence < first)
-        {
-            self.memory_bytes -= self.memory.pop_front().expect("memory is nonempty").1;
         }
         Ok(())
     }
@@ -741,7 +716,11 @@ impl LocalLogStore {
                 }
                 self.epoch.clone_from(&record.epoch);
                 self.sequence = record.sequence;
-                self.remember(Arc::new(record), size);
+                self.last_record_bytes = size;
+                self.last_integrity_tag = record
+                    .integrity
+                    .as_ref()
+                    .map_or_else(String::new, |seal| seal.tag.clone());
                 valid_bytes += size as u64;
             }
             if let Some(first) = first {
@@ -938,7 +917,6 @@ mod tests {
         let page = store.read_after(None, 1).unwrap();
         assert_eq!(page.records[0].cursor(), historical.cursor());
         assert_eq!(page.records[0].entry, historical.entry);
-        assert!(store.memory_bytes <= store.limits.memory_bytes);
         let next = store
             .append_log(line("new write under reduced limits"), None)
             .unwrap();
@@ -959,7 +937,7 @@ mod tests {
             for _ in 1..320 {
                 original.append_log(line(&"x".repeat(4096)), None).unwrap();
             }
-            let last = original.tail(1)[0].clone();
+            let last = original.tail(1).unwrap()[0].clone();
             assert_eq!(original.segments.len(), 1);
             assert!(original.segments[0].bytes > ROOT_BYTES);
             original.sync().unwrap();
@@ -1022,6 +1000,7 @@ mod tests {
             assert!(
                 reopened
                     .tail(10)
+                    .unwrap()
                     .iter()
                     .any(|record| record.cursor() == next.cursor())
             );
@@ -1089,7 +1068,7 @@ mod tests {
         let third = store.append_log(line("after restart"), None).unwrap();
         assert_eq!(third.sequence, 3);
         assert_eq!(third.epoch, history.records[0].epoch);
-        assert_eq!(store.tail(2).len(), 2);
+        assert_eq!(store.tail(2).unwrap().len(), 2);
     }
 
     #[test]
@@ -1103,7 +1082,6 @@ mod tests {
                 .append_log(line(&format!("{i}:{}", "y".repeat(250))), None)
                 .unwrap();
         }
-        assert!(store.memory_bytes <= limits.memory_bytes);
         assert!(store.segments.len() <= limits.max_segments);
         assert!(store.segments.iter().map(|s| s.bytes).sum::<u64>() <= limits.disk_bytes);
         assert!(
@@ -1131,11 +1109,11 @@ mod tests {
         assert!(retained.records[0].sequence > 1);
         drop(store);
         let store = open(root.path(), limits);
-        assert_eq!(store.tail(1)[0].sequence, 11);
+        assert_eq!(store.tail(1).unwrap()[0].sequence, 11);
     }
 
     #[test]
-    fn disk_pages_reach_history_evicted_from_memory() {
+    fn disk_pages_cover_history_beyond_one_read_budget() {
         let root = tempfile::tempdir().unwrap();
         let mut limits = small_limits();
         limits.disk_bytes = 32 * 1024;
@@ -1146,7 +1124,7 @@ mod tests {
                 .append_log(line(&format!("message-{i}")), None)
                 .unwrap();
         }
-        assert!(store.tail(100).len() < 10);
+        assert!(store.tail(100).unwrap().len() < 10);
         let mut cursor = None;
         let mut sequences = Vec::new();
         loop {
@@ -1207,7 +1185,7 @@ mod tests {
             .write_all(b"{\"partial\":")
             .unwrap();
         let mut store = open(root.path(), Limits::default());
-        assert_eq!(store.tail(10), vec![first]);
+        assert_eq!(store.tail(10).unwrap(), vec![first]);
         store.append_log(line("after repair"), None).unwrap();
         drop(store);
         assert_eq!(
@@ -1257,7 +1235,7 @@ mod tests {
         store.active = Some(File::open(&store.segments.back().unwrap().path).unwrap());
         assert!(store.append_log(line("cannot write"), None).is_err());
         assert!(store.append_log(line("still cannot write"), None).is_err());
-        assert_eq!(store.tail(10).len(), 1);
+        assert_eq!(store.tail(10).unwrap().len(), 1);
         assert!(matches!(
             watch.receiver.try_recv(),
             Err(broadcast::error::TryRecvError::Empty)
@@ -1400,7 +1378,7 @@ mod tests {
         assert!(LocalLogStore::open(Path::new("relative"), "sb-b", Limits::default()).is_err());
         let mut other = LocalLogStore::open(root.path(), "sb-b", Limits::default()).unwrap();
         other.append_platform(PlatformEvent::default()).unwrap();
-        assert!(store.tail(10).is_empty());
+        assert!(store.tail(10).unwrap().is_empty());
         drop(store);
         assert!(LocalLogStore::open(root.path(), "sb-a", Limits::default()).is_ok());
     }
