@@ -127,20 +127,21 @@ rec {
         --output artifacts/images/openshell-e2e-mcp-conformance-dev.tar \
         openshell/e2e-mcp-conformance:dev
 
-      # The mcp-conformance suite runs the upstream runner on the test host:
-      # pack the image's Node and the built runner for it.
+      # The mcp-conformance suite runs the upstream runner on the test host,
+      # from the layout its README describes: the image's Node (Debian
+      # bookworm's glibc, which the Ubuntu test host's glibc runs), the built
+      # runner and the suite's files.
       runner=$(mktemp -d)
       container=$(docker create openshell/e2e-mcp-conformance:dev)
+      trap 'docker rm "$container" >/dev/null; rm -rf "$runner"' EXIT
       mkdir -p "$runner/bin"
       docker cp "$container:/usr/local/bin/node" "$runner/bin/node"
       docker cp "$container:/opt/mcp-conformance" "$runner/conformance"
       docker cp "$container:/opt/openshell" "$runner/openshell"
-      docker rm "$container"
       # The test user runs it: mktemp's directory is private.
       chmod -R u+rwX,go+rX "$runner"
       mkdir -p artifacts/test-fixtures
       tar -C "$runner" -czf artifacts/test-fixtures/mcp-conformance-runner.tar.gz .
-      rm -rf "$runner"
     '';
   };
 

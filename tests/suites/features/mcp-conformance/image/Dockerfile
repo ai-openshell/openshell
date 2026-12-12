@@ -12,13 +12,10 @@ FROM public.ecr.aws/docker/library/node:22-bookworm-slim
 ARG CONFORMANCE_REF=b9041ea41b0188581803459dbae71bc7e02fd995
 ARG CONFORMANCE_SHA256=73690c726fafb70a2c258c627d1a501b3b1a1513f0fae063aa524ef7a1481e97
 
-ARG SANDBOX_UID=1000660000
-ARG SANDBOX_GID=1000660000
-
 # Match the sandbox user OpenShell policies expect. The UID and GID are
 # outside Debian's default login.defs range on purpose.
-RUN groupadd -K "GID_MAX=${SANDBOX_GID}" -g "${SANDBOX_GID}" sandbox \
-    && useradd -K "UID_MAX=${SANDBOX_UID}" --no-log-init -m -u "${SANDBOX_UID}" -g sandbox sandbox
+RUN groupadd -K GID_MAX=1000660000 -g 1000660000 sandbox \
+    && useradd -K UID_MAX=1000660000 --no-log-init -m -u 1000660000 -g sandbox sandbox
 
 WORKDIR /opt/mcp-conformance
 
@@ -33,8 +30,7 @@ RUN echo "${CONFORMANCE_SHA256}  /tmp/conformance.tar.gz" | sha256sum -c - \
     && npm run build \
     && npm cache clean --force
 
+# The checkout stays root-owned, so the client can't change the runner or
+# the reference clients.
 COPY runner-shim.mjs expected-failures.yml /opt/openshell/
-RUN chown -R sandbox:sandbox /opt/mcp-conformance /home/sandbox
-
 USER sandbox
-CMD ["sleep", "infinity"]

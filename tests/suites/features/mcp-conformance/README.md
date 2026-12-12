@@ -21,9 +21,15 @@ configuration or credentials.
 upstream commit, patched by `image/patch-fixtures.mjs` for the fixture drift
 in modelcontextprotocol/conformance#345. Remove the patch when the pin
 includes those fixes. `nix run .#build-artifacts-test-images` builds it as
-`openshell/e2e-mcp-conformance:dev`, and packs the image's Node, the built
-runner and the files in `image/` into
-`artifacts/test-fixtures/mcp-conformance-runner.tar.gz` for the host.
+`openshell/e2e-mcp-conformance:dev`, and packs the runner for the host into
+`artifacts/test-fixtures/mcp-conformance-runner.tar.gz`, laid out as the test
+expects:
+
+| Path | From the image |
+|---|---|
+| `bin/node` | `/usr/local/bin/node` |
+| `conformance/` | `/opt/mcp-conformance`, the built upstream checkout |
+| `openshell/` | `/opt/openshell`: `runner-shim.mjs` and `expected-failures.yml` |
 
 Add a scenario OpenShell can't pass yet to `image/expected-failures.yml`. The
 runner allows a listed failure and fails a listed scenario that passes.

@@ -14,12 +14,6 @@
 
 import process from 'node:process';
 
-const SCENARIO_ENV = [
-  'MCP_CONFORMANCE_SCENARIO',
-  'MCP_CONFORMANCE_CONTEXT',
-  'MCP_CONFORMANCE_PROTOCOL_VERSION',
-];
-
 const bridgeUrl = process.env.MCP_CONFORMANCE_BRIDGE_URL;
 if (!bridgeUrl) {
   throw new Error('MCP_CONFORMANCE_BRIDGE_URL is required');
@@ -29,10 +23,12 @@ if (!serverUrl) {
   throw new Error('usage: node runner-shim.mjs <server-url>');
 }
 
+// Forward the runner's scenario variables. The bridge decides which it
+// accepts.
 const env = {};
-for (const name of SCENARIO_ENV) {
-  if (process.env[name] !== undefined) {
-    env[name] = process.env[name];
+for (const [name, value] of Object.entries(process.env)) {
+  if (name.startsWith('MCP_CONFORMANCE_') && name !== 'MCP_CONFORMANCE_BRIDGE_URL') {
+    env[name] = value;
   }
 }
 

@@ -2318,6 +2318,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "openshell-testkit",
+ "serde",
  "serde_json",
  "tempfile",
  "tokio",
