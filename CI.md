@@ -226,6 +226,11 @@ One opt-in label enables the long-running E2E suites:
 `Branch E2E Checks` builds each generic multi-architecture artifact set once and fans out enabled suites in parallel. The Kubernetes reusable workflow defines the Kubernetes lanes. Composite actions own the replaceable kind and mise setup. Each lane depends only on the artifact categories it consumes. Kubernetes E2E reuses matching prebuilt gateway and CLI binaries instead of compiling debug binaries in test jobs. Standalone-driver lanes additionally reuse driver-free gateway and compute-driver artifacts. Kubernetes managed-driver lanes consume published gateway and supervisor images, while the standalone-driver lane composes its gateway image from prebuilt binaries.
 The `OpenShell / E2E` required status is evaluated from the `Core E2E result` job inside that workflow.
 
+The Kubernetes resource naming job upgrades shared and managed Helm releases
+from a pinned pre-hash gateway to the PR images. It checks that sandboxes,
+workspace data, and service URLs survive, and that the upgraded gateway
+provisions new 63-character names.
+
 The continuity suites (`tests/suites/continuity`) check that state created before
 a disruption survives it. Each continuity suite in `tests/suites/ci-matrix.yaml`
 names one disruption. CI runs `gateway-restart` on k3s, which rolls out the
