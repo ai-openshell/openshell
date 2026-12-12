@@ -362,24 +362,28 @@ impl PolicyDnsRuntime {
                         &timing,
                     );
                     let response = match query.transport {
-                        DnsTransport::Udp => {
+                        DnsTransport::Udp => tokio::time::timeout_at(
+                            lookup_deadline,
                             wire::handle_udp_query_with_deadline(
                                 &service,
                                 &query.message,
                                 ipv6_egress,
                                 Some(lookup_deadline),
-                            )
-                            .await
-                        }
-                        DnsTransport::Tcp => {
+                            ),
+                        )
+                        .await
+                        .unwrap_or_else(|_| wire::servfail_udp_response(&query.message)),
+                        DnsTransport::Tcp => tokio::time::timeout_at(
+                            lookup_deadline,
                             wire::handle_tcp_query_with_deadline(
                                 &service,
                                 &query.message,
                                 ipv6_egress,
                                 Some(lookup_deadline),
-                            )
-                            .await
-                        }
+                            ),
+                        )
+                        .await
+                        .unwrap_or_else(|_| wire::servfail_tcp_response(&query.message)),
                     }
                     .map_err(|error| {
                         openshell_isolation_interface::contract::BackendError::Process(format!(
@@ -1320,7 +1324,8 @@ process:
                     vec![silent_1_addr, silent_2_addr, retry_third_addr],
                     exchange_timeout,
                     lookup_timeout,
-                ),
+                )
+                .with_test_relay_budget(relay_deadline, std::time::Duration::from_millis(300)),
             ready_rx,
         )
         .unwrap();
@@ -1374,7 +1379,8 @@ process:
                     vec![silent_1_addr, silent_2_addr, silent_3_addr],
                     exchange_timeout,
                     lookup_timeout,
-                ),
+                )
+                .with_test_relay_budget(relay_deadline, std::time::Duration::from_millis(300)),
             ready_rx2,
         )
         .unwrap();
@@ -2340,5 +2346,122 @@ process: { run_as_user: sandbox, run_as_group: sandbox }
 
         drop(runtime2);
         drop((silent_1, silent_2, silent_3));
+    }
+
+    #[tokio::test]
+    async fn mediated_lookup_timeout_enforces_hard_deadline_and_preserves_delivery_reserve() {
+        use crate::opa::OpaEngine;
+        use hickory_proto::op::ResponseCode;
+        use hickory_proto::rr::RecordType;
+        use std::time::{Duration, Instant};
+
+        // Configure a relay budget with a large delivery_reserve (600ms out of
+        // 1000ms) and an oversized resolver lookup_timeout (5s). Even with a
+        // silent upstream, the mediated handler must cut off at lookup_deadline
+        // (~400ms) and deliver a valid SERVFAIL for both UDP and TCP while the
+        // delivery reserve remains intact.
+        let relay_timeout = Duration::from_millis(1000);
+        let delivery_reserve = Duration::from_millis(600);
+        let oversized_lookup = Duration::from_secs(5);
+        let exchange_timeout = Duration::from_secs(2);
+
+        let policy_yaml = r"
+version: 1
+network_policies:
+  hard_deadline_test:
+    name: hard_deadline_test
+    endpoints:
+      - host: db.example
+        port: 443
+    binaries:
+      - path: /usr/bin/curl
+filesystem_policy:
+  include_workdir: false
+  read_only: []
+  read_write: []
+landlock:
+  compatibility: best_effort
+process:
+  run_as_user: sandbox
+  run_as_group: sandbox
+";
+        let engine = Arc::new(
+            OpaEngine::from_strings(include_str!("../../data/sandbox-policy.rego"), policy_yaml)
+                .unwrap(),
+        );
+        let silent = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let silent_addr = silent.local_addr().unwrap();
+
+        let (dns_tx, dns_rx) = tokio::sync::mpsc::unbounded_channel();
+        let source = rpc_test::network(Arc::new(ChannelMediationSource {
+            dns: tokio::sync::Mutex::new(dns_rx),
+        }));
+        let (_ready_tx, ready_rx) = tokio::sync::watch::channel(true);
+        let runtime = PolicyDnsRuntime::start_mediated(
+            PolicyEngine::from(engine),
+            source,
+            None,
+            PolicyDnsRuntimeConfig::for_epoch(20)
+                .unwrap()
+                .with_test_servers(vec![silent_addr], exchange_timeout, oversized_lookup)
+                .with_test_relay_budget(relay_timeout, delivery_reserve),
+            ready_rx,
+        )
+        .unwrap();
+
+        for transport in [DnsTransport::Udp, DnsTransport::Tcp] {
+            let started = Instant::now();
+            let timing = MediationTiming {
+                sandbox_notification_to_queue: Duration::from_millis(20),
+                sandbox_queue_wait: Duration::from_millis(30),
+                relay_transport_rtt: Duration::from_millis(50),
+                supervisor_received_at: Instant::now(),
+            };
+            let reply = send_mediated_query_with_timing(
+                &dns_tx,
+                "db.example.",
+                RecordType::A,
+                transport,
+                timing,
+                relay_timeout,
+            )
+            .await;
+            let elapsed = started.elapsed();
+            assert_eq!(reply.metadata.response_code, ResponseCode::ServFail);
+            assert!(
+                elapsed <= Duration::from_millis(650),
+                "{transport:?}: mediated query must return SERVFAIL near lookup_deadline (~350ms) leaving delivery_reserve intact, took {elapsed:?}"
+            );
+        }
+
+        // Already-exhausted timing must immediately yield SERVFAIL without
+        // waiting on upstream exchanges.
+        for transport in [DnsTransport::Udp, DnsTransport::Tcp] {
+            let started = Instant::now();
+            let exhausted = MediationTiming {
+                sandbox_notification_to_queue: Duration::from_millis(200),
+                sandbox_queue_wait: Duration::from_millis(300),
+                relay_transport_rtt: Duration::from_millis(100),
+                supervisor_received_at: Instant::now(),
+            };
+            let reply = send_mediated_query_with_timing(
+                &dns_tx,
+                "db.example.",
+                RecordType::A,
+                transport,
+                exhausted,
+                relay_timeout,
+            )
+            .await;
+            let elapsed = started.elapsed();
+            assert_eq!(reply.metadata.response_code, ResponseCode::ServFail);
+            assert!(
+                elapsed <= Duration::from_millis(200),
+                "{transport:?}: exhausted mediation timing must immediately emit SERVFAIL, took {elapsed:?}"
+            );
+        }
+
+        drop(runtime);
+        drop(silent);
     }
 }

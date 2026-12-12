@@ -582,8 +582,10 @@ fn start_dns_relay(
                     .name("openshell-dns-udp-query".to_string())
                     .spawn(move || {
                         let _worker_slot = worker_slot;
-                        let remaining = DNS_QUERY_TIMEOUT.saturating_sub(queued_at.elapsed());
-                        if let Ok(Ok(response)) = response_rx.recv_timeout(remaining) {
+                        if let Some(remaining) = DNS_QUERY_TIMEOUT.checked_sub(queued_at.elapsed())
+                            && let Ok(Ok(response)) = response_rx.recv_timeout(remaining)
+                            && queued_at.elapsed() < DNS_QUERY_TIMEOUT
+                        {
                             let _ = udp_response.send_to(&response, peer);
                         }
                     });
@@ -681,10 +683,18 @@ fn serve_dns_tcp(mut stream: TcpStream, pending: mpsc::Sender<PendingDnsQuery>) 
         if pending_try_send(&pending, query).is_err() {
             return;
         }
-        let remaining = DNS_QUERY_TIMEOUT.saturating_sub(queued_at.elapsed());
+        let Some(remaining) = DNS_QUERY_TIMEOUT.checked_sub(queued_at.elapsed()) else {
+            return;
+        };
         let Ok(Ok(response)) = response_rx.recv_timeout(remaining) else {
             return;
         };
+        let Some(write_remaining) = DNS_QUERY_TIMEOUT.checked_sub(queued_at.elapsed()) else {
+            return;
+        };
+        if write_remaining.is_zero() || stream.set_write_timeout(Some(write_remaining)).is_err() {
+            return;
+        }
         if stream.write_all(&response).is_err() {
             return;
         }

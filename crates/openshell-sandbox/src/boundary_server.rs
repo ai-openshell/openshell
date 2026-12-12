@@ -2145,47 +2145,59 @@ mod linux {
         routes: BoundaryMediationRoutes,
         (runtime, principal): (Arc<BoundaryRuntime>, SandboxProtocolPrincipal),
     ) {
-        if outbound
-            .send(BoundaryOutboundDnsQuery {
+        let deadline = tokio::time::Instant::from_std(pending.queued_at)
+            + openshell_isolation_interface::contract::MEDIATED_DNS_RELAY_TIMEOUT;
+        let sent = tokio::time::timeout_at(
+            deadline,
+            outbound.send(BoundaryOutboundDnsQuery {
                 stream_id,
                 request: pending.request.clone(),
                 transport: pending.transport,
                 identity: BinaryIdentityWire::from(pending.identity.clone()),
                 notification_to_queue: pending.notification_to_queue,
                 queued_at: pending.queued_at,
-            })
-            .await
-            .is_err()
-        {
+            }),
+        )
+        .await
+        .is_ok_and(Result::is_ok);
+        if !sent {
             routes.lock().await.remove(&stream_id);
             return;
         }
-        let result = match inbound.recv().await {
-            Some(MediationFrame {
+        let result = match tokio::time::timeout_at(deadline, inbound.recv()).await {
+            Ok(Some(MediationFrame {
                 kind: MediationFrameKind::DnsResponse,
                 payload,
                 ..
-            }) => mediation::decode_message::<DnsQueryResultWire>(&payload)
+            })) => mediation::decode_message::<DnsQueryResultWire>(&payload)
                 .map_err(io::Error::other)
                 .and_then(|response| match response {
                     DnsQueryResultWire::Response(response) => Ok(response),
                     DnsQueryResultWire::Error(error) => Err(io::Error::other(error)),
                 }),
-            _ => Err(io::Error::new(
+            Ok(_) => Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
                 "mediation session ended before DNS response",
+            )),
+            Err(_) => Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "mediated DNS reply did not arrive before relay deadline",
             )),
         };
         // Answer only for the owner in force; a replaced owner's answer fails.
         {
-            let current = runtime.owner_operation_async(&principal).await;
-            let result = if current.is_ok() {
-                result
-            } else {
-                Err(io::Error::new(
+            let current =
+                tokio::time::timeout_at(deadline, runtime.owner_operation_async(&principal)).await;
+            let result = match &current {
+                Ok(Ok(_)) => result,
+                Ok(Err(_)) => Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
                     "the supervisor that answered is no longer the owner",
-                ))
+                )),
+                Err(_) => Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "mediated DNS reply delivery exceeded relay deadline",
+                )),
             };
             let _ = pending.complete(result);
         }
