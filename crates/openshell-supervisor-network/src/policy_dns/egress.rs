@@ -201,23 +201,13 @@ impl Nat64Setup {
         let name = NormalizedName::parse("ipv4only.arpa").expect("static name is valid");
         let (discovered, discovery_error) = match resolver.resolve(&name, AddressFamily::Ipv6).await
         {
-            Ok(answer) => {
-                let mut discovered = Vec::new();
-                for address in answer.addresses {
-                    if let IpAddr::V6(v6) = address
-                        && let Some(prefix) = Nat64Prefix::from_ipv4only_arpa_answer(v6)
-                        && !discovered.contains(&prefix)
-                    {
-                        discovered.push(prefix);
-                    }
-                }
-                if discovered.is_empty() {
-                    (Vec::new(), Some(ResolveError::Malformed.to_string()))
-                } else {
+            Ok(answer) => match super::resolver::extract_discovered_prefixes(&answer.addresses) {
+                Ok(discovered) => {
                     nat64::replace_discovered_prefixes(discovered.clone());
                     (discovered, None)
                 }
-            }
+                Err(error) => (Vec::new(), Some(error.to_string())),
+            },
             // No AAAA for ipv4only.arpa: the resolver does not synthesize, so
             // there is no DNS64 on this network.
             Err(ResolveError::NoData | ResolveError::NxDomain) => {
@@ -516,11 +506,9 @@ mod tests {
         }
     }
 
-    static NAT64_SETUP_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
     #[tokio::test]
     async fn nat64_setup_registers_configured_and_discovered_prefixes() {
-        let _guard = NAT64_SETUP_TEST_LOCK.lock().await;
+        let _guard = crate::test_support::lock_nat64_test().await;
         let configured: Nat64Prefix = "2001:db8:5001::/48".parse().unwrap();
         let resolver = FakeResolver(Ok(vec![
             "2001:db8:5002:64::c000:aa".parse().unwrap(),
@@ -548,7 +536,7 @@ mod tests {
 
     #[tokio::test]
     async fn nat64_setup_without_dns64_is_not_an_error() {
-        let _guard = NAT64_SETUP_TEST_LOCK.lock().await;
+        let _guard = crate::test_support::lock_nat64_test().await;
         let setup =
             Nat64Setup::apply(Vec::new(), &FakeResolver(Err(|| ResolveError::NoData))).await;
         assert!(setup.discovered.is_empty());

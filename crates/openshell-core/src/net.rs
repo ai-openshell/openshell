@@ -65,12 +65,24 @@ pub fn is_link_local_ip(ip: IpAddr) -> bool {
     }
 }
 
+fn classify_ip(ip: IpAddr) -> nat64::Classification {
+    match ip {
+        IpAddr::V4(_) => nat64::Classification::Native,
+        IpAddr::V6(v6) => nat64::classify(v6),
+    }
+}
+
 /// Check if an IP address is always blocked regardless of policy.
 ///
 /// Loopback, link-local, and unspecified addresses are never allowed even when
 /// an endpoint has `allowed_ips` configured. This prevents proxy bypass
 /// (loopback) and cloud metadata SSRF (link-local 169.254.x.x).
 pub fn is_always_blocked_ip(ip: IpAddr) -> bool {
+    is_always_blocked_ip_with_nat64(ip, classify_ip(ip))
+}
+
+/// [`is_always_blocked_ip`] using an explicit NAT64 [`nat64::Classification`].
+pub fn is_always_blocked_ip_with_nat64(ip: IpAddr, classification: nat64::Classification) -> bool {
     match ip {
         IpAddr::V4(v4) => v4.is_loopback() || v4.is_link_local() || v4.is_unspecified(),
         IpAddr::V6(v6) => {
@@ -84,10 +96,9 @@ pub fn is_always_blocked_ip(ip: IpAddr) -> bool {
             if let Some(v4) = v6.to_ipv4_mapped() {
                 return v4.is_loopback() || v4.is_unspecified();
             }
-            // A NAT64 address reaches its embedded IPv4 address. When process
-            // discovery is unverified after a genuine transition, fail closed
-            // for IPv6 addresses outside explicitly configured prefixes.
-            match nat64::classify(v6) {
+            // A NAT64 address reaches its embedded IPv4 address. When discovery
+            // is unverified or ambiguous, fail closed.
+            match classification {
                 nat64::Classification::Native => false,
                 nat64::Classification::Translated(v4) => is_always_blocked_ip(IpAddr::V4(v4)),
                 nat64::Classification::Ambiguous | nat64::Classification::Unverified => true,
@@ -252,6 +263,11 @@ fn ipv4_net_to_nat64_wkp(net: Ipv4Net) -> Ipv6Net {
 /// Used by the proxy's default SSRF path and the mechanistic mapper to detect
 /// when `allowed_ips` should be populated in proposals.
 pub fn is_internal_ip(ip: IpAddr) -> bool {
+    is_internal_ip_with_nat64(ip, classify_ip(ip))
+}
+
+/// [`is_internal_ip`] using an explicit NAT64 [`nat64::Classification`].
+pub fn is_internal_ip_with_nat64(ip: IpAddr, classification: nat64::Classification) -> bool {
     match ip {
         IpAddr::V4(v4) => is_internal_v4(v4),
         IpAddr::V6(v6) => {
@@ -269,10 +285,9 @@ pub fn is_internal_ip(ip: IpAddr) -> bool {
             if let Some(v4) = v6.to_ipv4_mapped() {
                 return is_internal_v4(v4);
             }
-            // A NAT64 address reaches its embedded IPv4 address. When process
-            // discovery is unverified after a genuine transition, fail closed
-            // for IPv6 addresses outside explicitly configured prefixes.
-            match nat64::classify(v6) {
+            // A NAT64 address reaches its embedded IPv4 address. When discovery
+            // is unverified or ambiguous, fail closed.
+            match classification {
                 nat64::Classification::Native => {
                     // 64:ff9b:1::/48 is local-use translation space (RFC 8215)
                     // and not globally reachable; without a registered prefix
@@ -292,9 +307,18 @@ pub fn is_internal_ip(ip: IpAddr) -> bool {
 /// `10.0.0.0/8` covers the DNS64 answer `64:ff9b::a00:5` exactly as it covers
 /// `10.0.0.5`. Callers apply the always-blocked check first.
 pub fn allowed_net_contains(net: &IpNet, ip: IpAddr) -> bool {
+    allowed_net_contains_with_nat64(net, ip, classify_ip(ip))
+}
+
+/// [`allowed_net_contains`] using an explicit NAT64 [`nat64::Classification`].
+pub fn allowed_net_contains_with_nat64(
+    net: &IpNet,
+    ip: IpAddr,
+    classification: nat64::Classification,
+) -> bool {
     match ip {
         IpAddr::V4(_) => net.contains(&ip),
-        IpAddr::V6(v6) => match nat64::classify(v6) {
+        IpAddr::V6(_) => match classification {
             nat64::Classification::Ambiguous | nat64::Classification::Unverified => false,
             nat64::Classification::Native => net.contains(&ip),
             nat64::Classification::Translated(v4) => {

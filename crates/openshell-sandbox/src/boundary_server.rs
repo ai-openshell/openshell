@@ -44,7 +44,7 @@ mod linux {
     };
     use openshell_core::provider_credentials::ProviderCredentialState;
     use openshell_isolation_interface::contract::{
-        BoundaryConfirmation, DnsTransport, LoopbackTarget, ResolvedWorkloadIdentity,
+        BoundaryConfirmation, LoopbackTarget, ResolvedWorkloadIdentity,
     };
     use openshell_sandbox_backend::backend_proto::{
         DescribeIsolationBackendRequest, DescribeIsolationBackendResponse, OpenBoundaryRequest,
@@ -1961,13 +1961,10 @@ mod linux {
     const MEDIATION_EVENT_QUEUE: usize = 256;
     const MEDIATION_ROUTE_QUEUE: usize = 64;
 
-    struct BoundaryOutboundDnsQuery {
+    struct BoundaryOutboundFrame {
+        kind: MediationFrameKind,
         stream_id: u64,
-        request: Vec<u8>,
-        transport: DnsTransport,
-        identity: BinaryIdentityWire,
-        notification_to_queue: Duration,
-        queued_at: std::time::Instant,
+        payload: Vec<u8>,
     }
 
     type BoundaryMediationRoutes = Arc<
@@ -2044,36 +2041,14 @@ mod linux {
     ) -> Result<(), String> {
         let (mut reader, mut writer) = tokio::io::split(stream);
         let (outbound_tx, mut outbound_rx) =
-            tokio::sync::mpsc::channel::<BoundaryOutboundDnsQuery>(MEDIATION_EVENT_QUEUE);
+            tokio::sync::mpsc::channel::<BoundaryOutboundFrame>(MEDIATION_EVENT_QUEUE);
         let routes: BoundaryMediationRoutes =
             Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new()));
-        let writer_routes = routes.clone();
         let writer_task = async {
-            while let Some(outbound_query) = outbound_rx.recv().await {
-                let stream_id = outbound_query.stream_id;
-                let query = DnsQueryWire {
-                    request: outbound_query.request,
-                    transport: outbound_query.transport,
-                    identity: outbound_query.identity,
-                    timing: MediationTimingWire {
-                        notification_to_queue_us: duration_micros(
-                            outbound_query.notification_to_queue,
-                        ),
-                        queue_wait_us: duration_micros(outbound_query.queued_at.elapsed()),
-                    },
-                };
-                let Ok(payload) = mediation::encode_message(&query) else {
-                    writer_routes.lock().await.remove(&stream_id);
-                    continue;
-                };
-                mediation::write_frame(
-                    &mut writer,
-                    MediationFrameKind::DnsQuery,
-                    stream_id,
-                    &payload,
-                )
-                .await
-                .map_err(|error| format!("write persistent mediation frame: {error}"))?;
+            while let Some(frame) = outbound_rx.recv().await {
+                mediation::write_frame(&mut writer, frame.kind, frame.stream_id, &frame.payload)
+                    .await
+                    .map_err(|error| format!("write persistent mediation frame: {error}"))?;
             }
             Ok::<(), String>(())
         };
@@ -2112,7 +2087,7 @@ mod linux {
     async fn run_boundary_accepts(
         runtime: Arc<BoundaryRuntime>,
         broker: NetworkBroker,
-        outbound: tokio::sync::mpsc::Sender<BoundaryOutboundDnsQuery>,
+        outbound: tokio::sync::mpsc::Sender<BoundaryOutboundFrame>,
         routes: BoundaryMediationRoutes,
         principal: SandboxProtocolPrincipal,
     ) -> Result<(), String> {
@@ -2141,63 +2116,61 @@ mod linux {
         stream_id: u64,
         pending: crate::network_broker::PendingDnsQuery,
         mut inbound: tokio::sync::mpsc::Receiver<MediationFrame>,
-        outbound: tokio::sync::mpsc::Sender<BoundaryOutboundDnsQuery>,
+        outbound: tokio::sync::mpsc::Sender<BoundaryOutboundFrame>,
         routes: BoundaryMediationRoutes,
         (runtime, principal): (Arc<BoundaryRuntime>, SandboxProtocolPrincipal),
     ) {
-        let deadline = tokio::time::Instant::from_std(pending.queued_at)
-            + openshell_isolation_interface::contract::MEDIATED_DNS_RELAY_TIMEOUT;
-        let sent = crate::dns_deadline::send_before_deadline(
-            &outbound,
-            BoundaryOutboundDnsQuery {
-                stream_id,
-                request: pending.request.clone(),
-                transport: pending.transport,
-                identity: BinaryIdentityWire::from(pending.identity.clone()),
-                notification_to_queue: pending.notification_to_queue,
-                queued_at: pending.queued_at,
+        let query = DnsQueryWire {
+            request: pending.request.clone(),
+            transport: pending.transport,
+            identity: BinaryIdentityWire::from(pending.identity.clone()),
+            timing: MediationTimingWire {
+                notification_to_queue_us: duration_micros(pending.notification_to_queue),
+                queue_wait_us: duration_micros(pending.queued_at.elapsed()),
             },
-            deadline,
-        )
-        .await;
-        if !sent {
+        };
+        let Ok(payload) = mediation::encode_message(&query) else {
+            routes.lock().await.remove(&stream_id);
+            return;
+        };
+        if outbound
+            .send(BoundaryOutboundFrame {
+                kind: MediationFrameKind::DnsQuery,
+                stream_id,
+                payload,
+            })
+            .await
+            .is_err()
+        {
             routes.lock().await.remove(&stream_id);
             return;
         }
-        let result = match tokio::time::timeout_at(deadline, inbound.recv()).await {
-            Ok(Some(MediationFrame {
+        let result = match inbound.recv().await {
+            Some(MediationFrame {
                 kind: MediationFrameKind::DnsResponse,
                 payload,
                 ..
-            })) => mediation::decode_message::<DnsQueryResultWire>(&payload)
+            }) => mediation::decode_message::<DnsQueryResultWire>(&payload)
                 .map_err(io::Error::other)
                 .and_then(|response| match response {
                     DnsQueryResultWire::Response(response) => Ok(response),
                     DnsQueryResultWire::Error(error) => Err(io::Error::other(error)),
                 }),
-            Ok(_) => Err(io::Error::new(
+            _ => Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
                 "mediation session ended before DNS response",
-            )),
-            Err(_) => Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "mediated DNS reply did not arrive before relay deadline",
             )),
         };
         // Answer only for the owner in force; a replaced owner's answer fails.
         {
-            let current =
-                tokio::time::timeout_at(deadline, runtime.owner_operation_async(&principal)).await;
-            let result = match &current {
-                Ok(Ok(_)) => result,
-                Ok(Err(_)) => Err(io::Error::new(
+            let current = runtime.owner_operation_async(&principal).await;
+            let result = if current.is_ok() {
+                result
+            } else {
+                Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
                     "the supervisor that answered is no longer the owner",
-                )),
-                Err(_) => Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "mediated DNS reply delivery exceeded relay deadline",
-                )),
+                ))
             };
             let _ = pending.complete(result);
         }

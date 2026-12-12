@@ -555,7 +555,7 @@ pub async fn run_networking(
 
     // Register NAT64 prefixes before any egress path starts, so SSRF checks
     // classify translated addresses by their embedded IPv4 address.
-    configure_nat64(nat64_prefixes.clone()).await;
+    let startup_nat64 = configure_nat64(nat64_prefixes).await;
 
     // One decision for every policy DNS runtime this supervisor starts.
     let ipv6_egress = crate::policy_dns::Ipv6EgressDecision::resolve(
@@ -580,8 +580,7 @@ pub async fn run_networking(
             host_gateway_ip,
             crate::policy_dns::PolicyDnsRuntimeConfig::for_epoch(0)?
                 .with_ipv6_egress(ipv6_egress.enabled)
-                .with_nat64_prefixes(nat64_prefixes.clone())
-                .with_process_nat64_sync(true),
+                .with_startup_nat64(startup_nat64.clone()),
             engine_ready_rx.clone(),
         )?)
     } else {
@@ -668,8 +667,7 @@ pub async fn run_networking(
             runtime
                 .config
                 .with_ipv6_egress(ipv6_egress.enabled)
-                .with_nat64_prefixes(nat64_prefixes)
-                .with_process_nat64_sync(true),
+                .with_startup_nat64(startup_nat64),
             policy_dns_engine_ready_rx,
         )?;
         let transparent = crate::proxy::TransparentTcpHandle::start(
@@ -812,7 +810,9 @@ mod transparent_runtime_tests {
 
 /// Register configured NAT64 prefixes and discover the network's prefix
 /// through the trusted resolver, then report the prefixes in effect.
-async fn configure_nat64(configured: Vec<Nat64Prefix>) {
+/// Returns `Some(discovered)` when startup discovery verified cleanly so policy
+/// DNS runtimes can seed their generation cache without re-probing.
+async fn configure_nat64(configured: Vec<Nat64Prefix>) -> Option<Vec<Nat64Prefix>> {
     let setup = match crate::policy_dns::trusted_resolver() {
         Ok(resolver) => crate::policy_dns::Nat64Setup::apply(configured, &resolver).await,
         Err(error) => {
@@ -827,4 +827,5 @@ async fn configure_nat64(configured: Vec<Nat64Prefix>) {
         }
     };
     crate::telemetry::egress_emit!(setup.event());
+    setup.discovery_error.is_none().then_some(setup.discovered)
 }

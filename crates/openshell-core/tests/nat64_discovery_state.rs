@@ -28,7 +28,7 @@ fn unverified_discovery_fails_closed_for_unconfigured_ipv6_and_recovers_on_verif
     nat64::register_network_prefix(configured);
     nat64::replace_discovered_prefixes(vec![discovered]);
     assert_eq!(
-        nat64::discovery_state(),
+        nat64::snapshot().discovery,
         DiscoveryState::Verified(vec![discovered])
     );
     assert_eq!(nat64::classify(native_v6), Classification::Native);
@@ -42,8 +42,7 @@ fn unverified_discovery_fails_closed_for_unconfigured_ipv6_and_recovers_on_verif
     // Genuine transition before a verified replacement is published:
     // IPv6 addresses outside explicitly configured prefixes fail closed.
     nat64::mark_discovery_unverified();
-    assert_eq!(nat64::discovery_state(), DiscoveryState::Unverified);
-    assert!(nat64::discovered_prefixes().is_empty());
+    assert_eq!(nat64::snapshot().discovery, DiscoveryState::Unverified);
 
     for unconfigured in [
         native_v6,
@@ -92,7 +91,7 @@ fn unverified_discovery_fails_closed_for_unconfigured_ipv6_and_recovers_on_verif
     let replacement: Nat64Prefix = "3fff:6700:3::/96".parse().unwrap();
     nat64::replace_discovered_prefixes(vec![replacement]);
     assert_eq!(
-        nat64::discovery_state(),
+        nat64::snapshot().discovery,
         DiscoveryState::Verified(vec![replacement])
     );
     assert!(!is_always_blocked_ip(IpAddr::V6(native_v6)));

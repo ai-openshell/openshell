@@ -131,3 +131,29 @@ pub fn policy_with_native_executable_paths(data: &str) -> String {
     }
     serde_yml::to_string(&policy).expect("serialize test policy")
 }
+
+static NAT64_PROCESS_STATE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Serializes tests that inspect or mutate process-wide NAT64 discovery state
+/// and restores verified-empty discovery on drop.
+pub struct Nat64TestGuard {
+    _guard: tokio::sync::MutexGuard<'static, ()>,
+}
+
+impl Drop for Nat64TestGuard {
+    fn drop(&mut self) {
+        openshell_core::net::nat64::replace_discovered_prefixes(Vec::new());
+    }
+}
+
+pub async fn lock_nat64_test() -> Nat64TestGuard {
+    Nat64TestGuard {
+        _guard: NAT64_PROCESS_STATE_LOCK.lock().await,
+    }
+}
+
+pub fn lock_nat64_test_blocking() -> Nat64TestGuard {
+    Nat64TestGuard {
+        _guard: NAT64_PROCESS_STATE_LOCK.blocking_lock(),
+    }
+}

@@ -10,16 +10,19 @@
 
 use super::{
     AddressBinding, BLOCKED_CONTROL_PLANE_PORTS, DestinationCheckError,
-    implicit_allowed_ips_for_ip_host, is_cloud_metadata_ip, is_host_gateway_alias,
+    implicit_allowed_ips_for_ip_host, is_cloud_metadata_ip_with_nat64, is_host_gateway_alias,
     is_link_local_ip, normalize_host_lookup_key, parse_allowed_ips, resolve_and_check_allowed_ips,
     resolve_and_check_declared_endpoint, resolve_and_check_trusted_gateway,
     resolve_and_reject_internal, resolve_socket_addrs,
 };
-use crate::policy_dns::{Nat64Classification, Nat64Context};
 use ipnet::IpNet;
-use openshell_core::net::{connect_tcp_nodelay_best_effort, is_always_blocked_ip, is_internal_ip};
+use openshell_core::net::nat64::{self, Classification, Nat64Snapshot};
+use openshell_core::net::{
+    allowed_net_contains_with_nat64, connect_tcp_nodelay_best_effort,
+    is_always_blocked_ip_with_nat64, is_internal_ip, is_internal_ip_with_nat64,
+};
 use openshell_policy_runtime_interface::DestinationPolicy;
-use std::net::{IpAddr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, SocketAddr};
 use tokio::net::TcpStream;
 
 /// Address-validation mode selected from the current endpoint configuration.
@@ -194,95 +197,10 @@ fn policy_address_binding(policy: &DestinationPolicy) -> AddressBinding {
     }
 }
 
-fn native_v6_is_always_blocked(v6: Ipv6Addr) -> bool {
-    if v6.is_loopback() || v6.is_unspecified() || is_link_local_ip(IpAddr::V6(v6)) {
-        return true;
-    }
-    if let Some(v4) = v6.to_ipv4_mapped() {
-        return is_always_blocked_ip(IpAddr::V4(v4));
-    }
-    false
-}
-
-fn native_v6_is_internal_without_local_use(v6: Ipv6Addr) -> bool {
-    if native_v6_is_always_blocked(v6) {
-        return true;
-    }
-    // fc00::/7 — IPv6 unique local addresses (ULA)
-    if (v6.segments()[0] & 0xfe00) == 0xfc00 {
-        return true;
-    }
-    if let Some(v4) = v6.to_ipv4_mapped() {
-        return is_internal_ip(IpAddr::V4(v4));
-    }
-    false
-}
-
-fn native_v6_is_internal(v6: Ipv6Addr) -> bool {
-    // 64:ff9b:1::/48 is local-use translation space (RFC 8215); without an
-    // active NAT64 prefix its embedding is unknown.
-    native_v6_is_internal_without_local_use(v6)
-        || openshell_core::net::nat64::LOCAL_USE_NET.contains(&v6)
-}
-
-fn is_always_blocked_in_nat64(ip: IpAddr, classification: Nat64Classification) -> bool {
+fn classify_for_snapshot(ip: IpAddr, nat64: &Nat64Snapshot) -> Classification {
     match ip {
-        IpAddr::V4(_) => is_always_blocked_ip(ip),
-        IpAddr::V6(v6) => match classification {
-            Nat64Classification::Ambiguous => true,
-            Nat64Classification::Native => native_v6_is_always_blocked(v6),
-            Nat64Classification::Translated(v4) => {
-                native_v6_is_always_blocked(v6) || is_always_blocked_ip(IpAddr::V4(v4))
-            }
-        },
-    }
-}
-
-fn is_internal_in_nat64(ip: IpAddr, classification: Nat64Classification) -> bool {
-    match ip {
-        IpAddr::V4(_) => is_internal_ip(ip),
-        IpAddr::V6(v6) => match classification {
-            Nat64Classification::Ambiguous => true,
-            Nat64Classification::Native => native_v6_is_internal(v6),
-            Nat64Classification::Translated(v4) => {
-                native_v6_is_internal_without_local_use(v6) || is_internal_ip(IpAddr::V4(v4))
-            }
-        },
-    }
-}
-
-fn is_cloud_metadata_in_nat64(ip: IpAddr, classification: Nat64Classification) -> bool {
-    match ip {
-        IpAddr::V4(_) => is_cloud_metadata_ip(ip),
-        IpAddr::V6(v6) => match classification {
-            Nat64Classification::Ambiguous => true,
-            Nat64Classification::Native => v6
-                .to_ipv4_mapped()
-                .is_some_and(|v4| is_cloud_metadata_ip(IpAddr::V4(v4))),
-            Nat64Classification::Translated(v4) => {
-                is_cloud_metadata_ip(IpAddr::V4(v4))
-                    || v6
-                        .to_ipv4_mapped()
-                        .is_some_and(|mapped| is_cloud_metadata_ip(IpAddr::V4(mapped)))
-            }
-        },
-    }
-}
-
-fn allowed_net_contains_in_nat64(
-    net: &IpNet,
-    ip: IpAddr,
-    classification: Nat64Classification,
-) -> bool {
-    match ip {
-        IpAddr::V4(_) => net.contains(&ip),
-        IpAddr::V6(_) => match classification {
-            Nat64Classification::Ambiguous => false,
-            Nat64Classification::Native => net.contains(&ip),
-            Nat64Classification::Translated(v4) => {
-                net.contains(&ip) || net.contains(&IpAddr::V4(v4))
-            }
-        },
+        IpAddr::V4(_) => Classification::Native,
+        IpAddr::V6(v6) => nat64.classify(v6),
     }
 }
 
@@ -293,12 +211,7 @@ pub(crate) fn policy_address_rejection(
     host: &str,
     ip: IpAddr,
 ) -> Option<String> {
-    if is_always_blocked_ip(ip) {
-        return Some(format!(
-            "{host} resolves to always-blocked address {ip}, connection rejected"
-        ));
-    }
-    policy.rejection(host, ip)
+    policy_address_rejection_with_nat64(policy, host, ip, &nat64::snapshot())
 }
 
 /// Apply networking's address-safety floor using an explicit active NAT64
@@ -307,23 +220,23 @@ pub(crate) fn policy_address_rejection_with_nat64(
     policy: &DestinationPolicy,
     host: &str,
     ip: IpAddr,
-    nat64: &Nat64Context,
+    nat64: &Nat64Snapshot,
 ) -> Option<String> {
-    let classification = match ip {
-        IpAddr::V4(_) => Nat64Classification::Native,
-        IpAddr::V6(v6) => nat64.classify(v6),
-    };
-    if classification == Nat64Classification::Ambiguous {
+    let classification = classify_for_snapshot(ip, nat64);
+    if matches!(
+        classification,
+        Classification::Ambiguous | Classification::Unverified
+    ) {
         return Some(format!(
             "{host} resolves to {ip} whose NAT64 classification is ambiguous or unverified, connection rejected"
         ));
     }
-    if is_always_blocked_in_nat64(ip, classification) {
+    if is_always_blocked_ip_with_nat64(ip, classification) {
         return Some(format!(
             "{host} resolves to always-blocked address {ip}, connection rejected"
         ));
     }
-    if let Nat64Classification::Translated(v4) = classification
+    if let Classification::Translated(v4) = classification
         && is_internal_ip(IpAddr::V4(v4))
     {
         if !policy.blocks_control_plane(host) {
@@ -397,13 +310,7 @@ pub(crate) fn filter_resolved_addresses(
     port: u16,
     resolved_ips: &[IpAddr],
 ) -> Result<Vec<IpAddr>, DestinationDenial> {
-    filter_resolved_addresses_with_nat64(
-        plan,
-        host,
-        port,
-        resolved_ips,
-        &Nat64Context::from_process_defaults(),
-    )
+    filter_resolved_addresses_with_nat64(plan, host, port, resolved_ips, &nat64::snapshot())
 }
 
 /// Filter resolver-provided addresses through a materialized destination plan
@@ -413,7 +320,7 @@ pub(crate) fn filter_resolved_addresses_with_nat64(
     host: &str,
     port: u16,
     resolved_ips: &[IpAddr],
-    nat64: &Nat64Context,
+    nat64: &Nat64Snapshot,
 ) -> Result<Vec<IpAddr>, DestinationDenial> {
     let (kind, control_plane_blocked) = match &plan.address_authorization {
         AddressAuthorization::TrustedGatewayAlias { .. }
@@ -441,101 +348,103 @@ pub(crate) fn filter_resolved_addresses_with_nat64(
     let mut allowed = Vec::new();
     let mut first_rejection = None;
     for &ip in resolved_ips {
-        let classification = match ip {
-            IpAddr::V4(_) => Nat64Classification::Native,
-            IpAddr::V6(v6) => nat64.classify(v6),
-        };
-        let rejection = if classification == Nat64Classification::Ambiguous {
-            Some(format!(
-                "{host} resolves to {ip} whose NAT64 classification is ambiguous or unverified, connection rejected"
-            ))
-        } else {
-            match &plan.address_authorization {
-                AddressAuthorization::DefaultPublicOnly
-                    if is_internal_in_nat64(ip, classification) =>
-                {
-                    Some(format!(
-                        "{host} resolves to internal address {ip}, connection rejected"
-                    ))
-                }
-                AddressAuthorization::ExplicitAllowedIps(networks) => {
-                    if is_always_blocked_in_nat64(ip, classification) {
-                        Some(format!(
-                            "{host} resolves to always-blocked address {ip}, connection rejected"
-                        ))
-                    } else if !networks
-                        .iter()
-                        .any(|network| allowed_net_contains_in_nat64(network, ip, classification))
-                    {
-                        Some(format!(
-                            "{host} resolves to {ip} which is not in allowed_ips, connection rejected"
-                        ))
-                    } else {
-                        None
-                    }
-                }
-                AddressAuthorization::ImplicitIpLiteral(expected_ip) => {
-                    if is_always_blocked_in_nat64(ip, classification) {
-                        Some(format!(
-                            "{host} resolves to always-blocked address {ip}, connection rejected"
-                        ))
-                    } else if ip != *expected_ip {
-                        Some(format!(
-                            "{host} resolves to {ip} which is not in allowed_ips, connection rejected"
-                        ))
-                    } else {
-                        None
-                    }
-                }
-                AddressAuthorization::ExactDeclaredHost
-                    if is_always_blocked_in_nat64(ip, classification) =>
-                {
+        let classification = classify_for_snapshot(ip, nat64);
+        if matches!(
+            classification,
+            Classification::Ambiguous | Classification::Unverified
+        ) {
+            first_rejection.get_or_insert_with(|| {
+                format!(
+                    "{host} resolves to {ip} whose NAT64 classification is ambiguous or unverified, connection rejected"
+                )
+            });
+            continue;
+        }
+        let rejection = match &plan.address_authorization {
+            AddressAuthorization::DefaultPublicOnly
+                if is_internal_ip_with_nat64(ip, classification) =>
+            {
+                Some(format!(
+                    "{host} resolves to internal address {ip}, connection rejected"
+                ))
+            }
+            AddressAuthorization::ExplicitAllowedIps(networks) => {
+                if is_always_blocked_ip_with_nat64(ip, classification) {
                     Some(format!(
                         "{host} resolves to always-blocked address {ip}, connection rejected"
                     ))
+                } else if !networks
+                    .iter()
+                    .any(|network| allowed_net_contains_with_nat64(network, ip, classification))
+                {
+                    Some(format!(
+                        "{host} resolves to {ip} which is not in allowed_ips, connection rejected"
+                    ))
+                } else {
+                    None
                 }
-                AddressAuthorization::TrustedGatewayAlias { expected_ip } => {
-                    if is_cloud_metadata_in_nat64(ip, classification) {
-                        Some(format!(
-                            "{host} resolves to cloud metadata address {ip}, connection rejected"
-                        ))
-                    } else if ip != *expected_ip {
-                        Some(format!(
-                            "{host} resolves to {ip} which does not match trusted host gateway \
-                             {expected_ip}, connection rejected"
-                        ))
-                    } else if !is_link_local_ip(ip) {
-                        Some(format!(
-                            "{host} resolves to non-link-local address {ip}, connection rejected"
-                        ))
-                    } else {
-                        None
-                    }
-                }
-                AddressAuthorization::BackendPinnedGateway(expected_ip) => {
-                    if is_cloud_metadata_in_nat64(ip, classification) {
-                        Some(format!(
-                            "{host} resolves to cloud metadata address {ip}, connection rejected"
-                        ))
-                    } else if ip != *expected_ip {
-                        Some(format!(
-                            "{host} resolves to {ip} which does not match backend host gateway \
-                             {expected_ip}, connection rejected"
-                        ))
-                    } else {
-                        None
-                    }
-                }
-                AddressAuthorization::PinnedResolved(pinned) if !pinned.contains(&ip) => Some(
-                    format!("{host} resolves to unpinned address {ip}, connection rejected"),
-                ),
-                AddressAuthorization::Policy(policy) => {
-                    policy_address_rejection_with_nat64(policy, host, ip, nat64)
-                }
-                AddressAuthorization::DefaultPublicOnly
-                | AddressAuthorization::ExactDeclaredHost
-                | AddressAuthorization::PinnedResolved(_) => None,
             }
+            AddressAuthorization::ImplicitIpLiteral(expected_ip) => {
+                if is_always_blocked_ip_with_nat64(ip, classification) {
+                    Some(format!(
+                        "{host} resolves to always-blocked address {ip}, connection rejected"
+                    ))
+                } else if ip != *expected_ip {
+                    Some(format!(
+                        "{host} resolves to {ip} which is not in allowed_ips, connection rejected"
+                    ))
+                } else {
+                    None
+                }
+            }
+            AddressAuthorization::ExactDeclaredHost
+                if is_always_blocked_ip_with_nat64(ip, classification) =>
+            {
+                Some(format!(
+                    "{host} resolves to always-blocked address {ip}, connection rejected"
+                ))
+            }
+            AddressAuthorization::TrustedGatewayAlias { expected_ip } => {
+                if is_cloud_metadata_ip_with_nat64(ip, classification) {
+                    Some(format!(
+                        "{host} resolves to cloud metadata address {ip}, connection rejected"
+                    ))
+                } else if ip != *expected_ip {
+                    Some(format!(
+                        "{host} resolves to {ip} which does not match trusted host gateway \
+                         {expected_ip}, connection rejected"
+                    ))
+                } else if !is_link_local_ip(ip) {
+                    Some(format!(
+                        "{host} resolves to non-link-local address {ip}, connection rejected"
+                    ))
+                } else {
+                    None
+                }
+            }
+            AddressAuthorization::BackendPinnedGateway(expected_ip) => {
+                if is_cloud_metadata_ip_with_nat64(ip, classification) {
+                    Some(format!(
+                        "{host} resolves to cloud metadata address {ip}, connection rejected"
+                    ))
+                } else if ip != *expected_ip {
+                    Some(format!(
+                        "{host} resolves to {ip} which does not match backend host gateway \
+                         {expected_ip}, connection rejected"
+                    ))
+                } else {
+                    None
+                }
+            }
+            AddressAuthorization::PinnedResolved(pinned) if !pinned.contains(&ip) => Some(format!(
+                "{host} resolves to unpinned address {ip}, connection rejected"
+            )),
+            AddressAuthorization::Policy(policy) => {
+                policy_address_rejection_with_nat64(policy, host, ip, nat64)
+            }
+            AddressAuthorization::DefaultPublicOnly
+            | AddressAuthorization::ExactDeclaredHost
+            | AddressAuthorization::PinnedResolved(_) => None,
         };
         if let Some(reason) = rejection {
             first_rejection.get_or_insert(reason);
@@ -622,7 +531,7 @@ pub(crate) async fn validate_destination(
                     format!("port {port} is a blocked control-plane port, connection rejected"),
                 ));
             }
-            if is_cloud_metadata_ip(*ip) {
+            if crate::proxy::is_cloud_metadata_ip(*ip) {
                 return Err(DestinationDenial::new(
                     DestinationDenialKind::TrustedGateway,
                     format!(
@@ -809,7 +718,7 @@ mod tests {
                 &decision,
                 443,
                 vec![loopback, public, metadata, private],
-                &Nat64Context::from_process_defaults(),
+                &nat64::snapshot(),
             ),
             vec![public, private]
         );
@@ -819,7 +728,7 @@ mod tests {
                 &decision,
                 10250,
                 vec![private],
-                &Nat64Context::from_process_defaults(),
+                &nat64::snapshot(),
             )
             .is_empty()
         );
@@ -945,6 +854,7 @@ mod tests {
 
     #[test]
     fn address_filter_drops_nat64_answers_wrapping_internal_ipv4() {
+        let _nat64_guard = crate::test_support::lock_nat64_test_blocking();
         let plan = DestinationValidationPlan {
             address_authorization: AddressAuthorization::DefaultPublicOnly,
         };
@@ -967,6 +877,7 @@ mod tests {
 
     #[test]
     fn address_filter_matches_nat64_answers_against_allowed_ipv4_networks() {
+        let _nat64_guard = crate::test_support::lock_nat64_test_blocking();
         let plan = DestinationValidationPlan {
             address_authorization: AddressAuthorization::ExplicitAllowedIps(vec![
                 "10.0.0.0/8".parse().unwrap(),
@@ -1503,7 +1414,7 @@ when { resource.host like("*.corp.example", ".") && (resource.port == 443 || res
 
     #[test]
     fn rfc8215_local_use_nat64_prefix_allows_public_embedded_ipv4_and_blocks_internal() {
-        let local_use: openshell_core::net::nat64::Nat64Prefix = "64:ff9b:1::/96".parse().unwrap();
+        let local_use: nat64::Nat64Prefix = "64:ff9b:1::/96".parse().unwrap();
         let public_v6: IpAddr = "64:ff9b:1::6810:84e5".parse().unwrap();
         let private_v6: IpAddr = "64:ff9b:1::a00:5".parse().unwrap();
         let plan = DestinationValidationPlan {
@@ -1511,10 +1422,10 @@ when { resource.host like("*.corp.example", ".") && (resource.port == 443 || res
         };
 
         // Without an active NAT64 prefix, 64:ff9b:1::/48 is treated as internal.
-        let unverified = Nat64Context {
+        let unverified = Nat64Snapshot {
             configured: Vec::new(),
-            discovery: crate::policy_dns::Nat64DiscoveryState::Verified(Vec::new()),
-            guard_prefixes: Vec::new(),
+            discovery: nat64::DiscoveryState::Verified(Vec::new()),
+            transition_guard: Vec::new(),
         };
         assert!(
             filter_resolved_addresses_with_nat64(
@@ -1528,10 +1439,10 @@ when { resource.host like("*.corp.example", ".") && (resource.port == 443 || res
         );
 
         // With 64:ff9b:1::/96 active, classification follows the embedded IPv4 address.
-        let active = Nat64Context {
+        let active = Nat64Snapshot {
             configured: vec![local_use],
-            discovery: crate::policy_dns::Nat64DiscoveryState::Unavailable,
-            guard_prefixes: Vec::new(),
+            discovery: nat64::DiscoveryState::Unverified,
+            transition_guard: Vec::new(),
         };
         assert_eq!(
             filter_resolved_addresses_with_nat64(

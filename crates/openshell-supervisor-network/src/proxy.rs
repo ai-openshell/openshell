@@ -1022,9 +1022,11 @@ pub(crate) async fn stage_transparent_open_for_test(
         timing: MediationTiming::default(),
         decision,
     };
+    let resolver = SocketTrustedResolver::new("127.0.0.1:9".parse().unwrap());
+    resolver.seed_nat64_discovery(Vec::new());
     let policy_dns = Arc::new(PolicyDnsService::new(
         engine.clone(),
-        SocketTrustedResolver::new("127.0.0.1:9".parse().unwrap()),
+        resolver,
         Arc::clone(store),
         None,
     ));
@@ -1266,52 +1268,30 @@ async fn pinned_transparent_plan<R: TrustedResolver>(
     destination: SocketAddr,
     decision: &EgressDecision,
 ) -> std::result::Result<DestinationValidationPlan, MappingLookupError> {
-    const MAX_PIN_ATTEMPTS: usize = 3;
-
     let plan = decision
         .endpoint
         .destination
         .as_ref()
         .ok_or(MappingLookupError::InvalidMapping)?;
-    for _ in 0..MAX_PIN_ATTEMPTS {
-        let lookup = dns
-            .lookup_for_pin(destination.ip(), destination.port())
-            .await?;
-        let pinned = match lookup.pinned_plan(plan) {
-            Ok(pinned) => pinned,
-            Err(MappingLookupError::InvalidMapping)
-                if lookup
-                    .upstream_token
-                    .is_some_and(|token| !dns.is_upstream_current(token)) =>
-            {
-                continue;
-            }
-            Err(error) => return Err(error),
-        };
-        let destination::AddressAuthorization::PinnedResolved(addresses) =
-            pinned.address_authorization
-        else {
-            return Err(MappingLookupError::InvalidMapping);
-        };
-        let admitted =
-            policy_admitted_addresses(decision, destination.port(), addresses, &lookup.nat64);
-        if lookup
-            .upstream_token
-            .is_some_and(|token| !dns.is_upstream_current(token))
-        {
-            continue;
-        }
-        return destination::build_pinned_validation_plan(admitted)
-            .map_err(|_| MappingLookupError::InvalidMapping);
-    }
-    Err(MappingLookupError::InvalidMapping)
+    let lookup = dns
+        .lookup_for_pin(destination.ip(), destination.port())
+        .await?;
+    let pinned = lookup.pinned_plan(plan)?;
+    let destination::AddressAuthorization::PinnedResolved(addresses) = pinned.address_authorization
+    else {
+        return Err(MappingLookupError::InvalidMapping);
+    };
+    let admitted =
+        policy_admitted_addresses(decision, destination.port(), addresses, &lookup.nat64);
+    destination::build_pinned_validation_plan(admitted)
+        .map_err(|_| MappingLookupError::InvalidMapping)
 }
 
 fn policy_admitted_addresses(
     decision: &EgressDecision,
     port: u16,
     addresses: Vec<IpAddr>,
-    nat64: &crate::policy_dns::Nat64Context,
+    nat64: &openshell_core::net::nat64::Nat64Snapshot,
 ) -> Vec<IpAddr> {
     let Some(policy) = decision.endpoint.destination_policy.as_ref() else {
         return addresses;
@@ -4663,6 +4643,17 @@ pub(crate) fn is_host_gateway_alias(host: &str) -> bool {
 /// representation before comparison, so the invariant holds regardless of how
 /// the address is represented.
 pub(crate) fn is_cloud_metadata_ip(ip: IpAddr) -> bool {
+    let classification = match ip {
+        IpAddr::V4(_) => openshell_core::net::nat64::Classification::Native,
+        IpAddr::V6(v6) => openshell_core::net::nat64::classify(v6),
+    };
+    is_cloud_metadata_ip_with_nat64(ip, classification)
+}
+
+pub(crate) fn is_cloud_metadata_ip_with_nat64(
+    ip: IpAddr,
+    classification: openshell_core::net::nat64::Classification,
+) -> bool {
     match ip {
         IpAddr::V4(_) => CLOUD_METADATA_IPS.contains(&ip),
         IpAddr::V6(v6) => {
@@ -4672,7 +4663,7 @@ pub(crate) fn is_cloud_metadata_ip(ip: IpAddr) -> bool {
             {
                 return true;
             }
-            match openshell_core::net::nat64::classify(v6) {
+            match classification {
                 openshell_core::net::nat64::Classification::Native => false,
                 openshell_core::net::nat64::Classification::Translated(v4) => {
                     CLOUD_METADATA_IPS.contains(&IpAddr::V4(v4))
@@ -4952,7 +4943,7 @@ async fn resolve_socket_addrs(
     resolve_nonliteral_socket_addrs(host, port, address_binding, sandbox_hosts).await
 }
 
-pub(crate) fn reject_internal_resolved_addrs(
+fn reject_internal_resolved_addrs(
     host: &str,
     addrs: &[SocketAddr],
 ) -> std::result::Result<(), String> {
@@ -4975,7 +4966,7 @@ pub(crate) fn reject_internal_resolved_addrs(
     Ok(())
 }
 
-pub(crate) fn validate_allowed_ips_for_resolved_addrs(
+fn validate_allowed_ips_for_resolved_addrs(
     host: &str,
     port: u16,
     addrs: &[SocketAddr],
@@ -5019,7 +5010,7 @@ pub(crate) fn validate_allowed_ips_for_resolved_addrs(
     Ok(())
 }
 
-pub(crate) fn validate_declared_endpoint_resolved_addrs(
+fn validate_declared_endpoint_resolved_addrs(
     host: &str,
     port: u16,
     addrs: &[SocketAddr],
@@ -8642,44 +8633,15 @@ process: { run_as_user: sandbox, run_as_group: sandbox }
         ))
     }
 
-    /// Loopback DNS responder for unit tests that seed `ResolvedEndpointStore`
-    /// directly without starting an upstream DNS fixture. Answers `ipv4only.arpa`
-    /// AAAA probes with `NoData` (`Verified([])`) so live-mapping NAT64 rechecks
-    /// verify cleanly without dialing an unreachable discard port.
-    fn test_no_dns64_resolver_addr() -> SocketAddr {
-        static ADDR: std::sync::OnceLock<SocketAddr> = std::sync::OnceLock::new();
-        *ADDR.get_or_init(|| {
-            use hickory_proto::op::{Message, OpCode};
-
-            let socket = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind mock DNS socket");
-            let addr = socket.local_addr().expect("mock DNS local addr");
-            std::thread::Builder::new()
-                .name("test-no-dns64-responder".to_string())
-                .spawn(move || {
-                    let mut buf = [0_u8; 4096];
-                    while let Ok((len, peer)) = socket.recv_from(&mut buf) {
-                        let Ok(request) = Message::from_vec(&buf[..len]) else {
-                            continue;
-                        };
-                        let mut response = Message::response(request.metadata.id, OpCode::Query);
-                        response.queries = request.queries;
-                        if let Ok(wire) = response.to_vec() {
-                            let _ = socket.send_to(&wire, peer);
-                        }
-                    }
-                })
-                .expect("spawn mock DNS responder");
-            addr
-        })
-    }
-
     fn policy_dns_test_service(
         store: &Arc<ResolvedEndpointStore>,
         engine: &PolicyEngine,
     ) -> Arc<PolicyDnsService> {
+        let resolver = SocketTrustedResolver::new("127.0.0.1:9".parse().unwrap());
+        resolver.seed_nat64_discovery(Vec::new());
         Arc::new(PolicyDnsService::new(
             engine.clone(),
-            SocketTrustedResolver::new(test_no_dns64_resolver_addr()),
+            resolver,
             store.clone(),
             None,
         ))
@@ -9415,180 +9377,6 @@ process: {{ run_as_user: sandbox, run_as_group: sandbox }}
             pinned_transparent_plan(&dns, mapped_destination, &reloaded).await,
             Ok(pinned)
         );
-    }
-
-    #[tokio::test]
-    async fn policy_dns_pinned_transparent_plan_revalidates_when_upstream_changes_before_pin() {
-        use crate::policy_dns::{
-            ActiveNat64Context, AddressFamily, Nat64Context, Nat64DiscoveryState, NormalizedName,
-            TrustedAnswer, TrustedResolveError, TrustedResolver, UpstreamToken,
-        };
-        use std::collections::VecDeque;
-        use std::sync::Mutex;
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        use std::time::Duration;
-
-        struct PostPinRotationResolver {
-            contexts: Mutex<VecDeque<ActiveNat64Context>>,
-            // Each call to is_upstream_current pops one scripted result so we can
-            // let lookup_for_pin pass (call 1) and simulate an upstream rotation
-            // before pinned_transparent_plan finishes validating (call 2).
-            current_checks: Mutex<VecDeque<bool>>,
-            probe_calls: Arc<AtomicUsize>,
-        }
-
-        impl TrustedResolver for PostPinRotationResolver {
-            fn resolve(
-                &self,
-                _name: &NormalizedName,
-                _family: AddressFamily,
-            ) -> impl Future<Output = std::result::Result<TrustedAnswer, TrustedResolveError>> + Send
-            {
-                std::future::ready(Err(TrustedResolveError::NoData))
-            }
-
-            fn active_nat64_context_with_token(
-                &self,
-            ) -> impl Future<Output = std::result::Result<ActiveNat64Context, TrustedResolveError>> + Send
-            {
-                self.probe_calls.fetch_add(1, Ordering::AcqRel);
-                std::future::ready(Ok(self
-                    .contexts
-                    .lock()
-                    .unwrap()
-                    .pop_front()
-                    .expect("scripted NAT64 context")))
-            }
-
-            fn is_upstream_current(&self, _token: UpstreamToken) -> bool {
-                self.current_checks
-                    .lock()
-                    .unwrap()
-                    .pop_front()
-                    .unwrap_or(true)
-            }
-        }
-
-        let rotated_prefix: openshell_core::net::nat64::Nat64Prefix =
-            "3fff:6444:1::/96".parse().unwrap();
-        // Looks native when discovery is Verified([]), but embeds 169.254.169.254
-        // (cloud metadata, always blocked) once the upstream rotates to rotated_prefix.
-        let metadata_under_rotated: IpAddr = "3fff:6444:1::a9fe:a9fe".parse().unwrap();
-
-        let opa = Arc::new(
-            native_identity_engine(
-                include_str!("../data/sandbox-policy.rego"),
-                &policy_with_native_executable_paths(POLICY_DNS_OPEN_POLICY),
-            )
-            .unwrap(),
-        );
-        let engine = PolicyEngine::from(Arc::clone(&opa));
-        let store = policy_dns_test_store();
-        let mapped = store
-            .publish(
-                crate::policy_dns::PublishRequest {
-                    normalized_name: NormalizedName::parse("db.example").unwrap(),
-                    family: AddressFamily::Ipv6,
-                    policy_generation: engine.current_generation(),
-                    ttl: Duration::from_secs(300),
-                    pinned_addresses: vec![metadata_under_rotated],
-                },
-                engine.current_generation(),
-                std::time::Instant::now(),
-            )
-            .unwrap();
-        let (open, _) = staged_curl_open(
-            SocketAddr::new(mapped.synthetic_address, 5432),
-            engine.current_generation(),
-        );
-        let mut decision = authorize_supplied_identity(
-            &engine,
-            &BinaryIdentityCache::new(),
-            EgressIntent::connect("db.example".to_string(), 5432),
-            &open.binary_identity,
-        );
-        hydrate_destination_plan(&mut decision, None, None).unwrap();
-
-        let probe_calls = Arc::new(AtomicUsize::new(0));
-        let resolver = PostPinRotationResolver {
-            contexts: Mutex::new(VecDeque::from([
-                // Attempt 1: pre-rotation Verified([]) would treat metadata_under_rotated as Native.
-                ActiveNat64Context {
-                    nat64: Nat64Context {
-                        configured: Vec::new(),
-                        discovery: Nat64DiscoveryState::Verified(Vec::new()),
-                        guard_prefixes: Vec::new(),
-                    },
-                    upstream_token: Some(UpstreamToken::for_test(1, 1, None)),
-                },
-                // Attempt 2: post-rotation Verified([rotated_prefix]) reveals 169.254.169.254.
-                ActiveNat64Context {
-                    nat64: Nat64Context {
-                        configured: Vec::new(),
-                        discovery: Nat64DiscoveryState::Verified(vec![rotated_prefix]),
-                        guard_prefixes: Vec::new(),
-                    },
-                    upstream_token: Some(UpstreamToken::for_test(1, 2, None)),
-                },
-            ])),
-            // Attempt 1: lookup_for_pin sees true, then pinned_transparent_plan sees false (rotated!).
-            // Attempt 2: lookup_for_pin sees true, pinned_transparent_plan sees true -> denies metadata.
-            current_checks: Mutex::new(VecDeque::from([true, false, true, true])),
-            probe_calls: Arc::clone(&probe_calls),
-        };
-        let dns = PolicyDnsService::new(engine.clone(), resolver, Arc::clone(&store), None);
-        let mapped_destination = SocketAddr::new(mapped.synthetic_address, 5432);
-
-        assert_eq!(
-            pinned_transparent_plan(&dns, mapped_destination, &decision).await,
-            Err(MappingLookupError::InvalidMapping),
-            "pinned_transparent_plan must recheck upstream currency and reject address revealed as metadata after rotation"
-        );
-        assert_eq!(
-            probe_calls.load(Ordering::Acquire),
-            2,
-            "pinned_transparent_plan must re-probe after stale upstream token"
-        );
-
-        // If the upstream keeps rotating on every attempt before pin completes, fail closed.
-        let churning_calls = Arc::new(AtomicUsize::new(0));
-        let churning = PostPinRotationResolver {
-            contexts: Mutex::new(VecDeque::from([
-                ActiveNat64Context {
-                    nat64: Nat64Context {
-                        configured: Vec::new(),
-                        discovery: Nat64DiscoveryState::Verified(Vec::new()),
-                        guard_prefixes: Vec::new(),
-                    },
-                    upstream_token: Some(UpstreamToken::for_test(1, 10, None)),
-                },
-                ActiveNat64Context {
-                    nat64: Nat64Context {
-                        configured: Vec::new(),
-                        discovery: Nat64DiscoveryState::Verified(Vec::new()),
-                        guard_prefixes: Vec::new(),
-                    },
-                    upstream_token: Some(UpstreamToken::for_test(1, 11, None)),
-                },
-                ActiveNat64Context {
-                    nat64: Nat64Context {
-                        configured: Vec::new(),
-                        discovery: Nat64DiscoveryState::Verified(Vec::new()),
-                        guard_prefixes: Vec::new(),
-                    },
-                    upstream_token: Some(UpstreamToken::for_test(1, 12, None)),
-                },
-            ])),
-            current_checks: Mutex::new(VecDeque::from([true, false, true, false, true, false])),
-            probe_calls: Arc::clone(&churning_calls),
-        };
-        let churning_dns = PolicyDnsService::new(engine, churning, store, None);
-        assert_eq!(
-            pinned_transparent_plan(&churning_dns, mapped_destination, &decision).await,
-            Err(MappingLookupError::InvalidMapping),
-            "pinned_transparent_plan must fail closed when upstream rotates on every attempt"
-        );
-        assert_eq!(churning_calls.load(Ordering::Acquire), 3);
     }
 
     /// Whether a staged curl open to `destination` is admitted, and the
@@ -11124,6 +10912,8 @@ process:
         use hickory_proto::op::{Message, ResponseCode};
         use hickory_proto::rr::{RData, RecordType};
         use openshell_isolation_interface::contract::{DnsTransport, PendingDnsQuery};
+
+        let _nat64_guard = crate::test_support::lock_nat64_test().await;
 
         let engine = Arc::new(
             OpaEngine::from_strings(

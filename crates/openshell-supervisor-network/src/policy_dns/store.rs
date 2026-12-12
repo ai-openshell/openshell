@@ -17,11 +17,12 @@
 //! long a kept answer stays usable.
 
 use super::name::NormalizedName;
-use super::resolver::{AddressFamily, Nat64Context, UpstreamToken};
+use super::resolver::AddressFamily;
 use crate::proxy::destination::{
     DestinationRequest, DestinationValidationPlan, UpstreamConnector, build_pinned_validation_plan,
     filter_resolved_addresses_with_nat64, validate_destination,
 };
+use openshell_core::net::nat64::{self, Nat64Snapshot};
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::ops::RangeInclusive;
@@ -82,8 +83,7 @@ impl ResolvedEndpointRecord {
 pub(crate) struct MappingLookup {
     pub(crate) record: ResolvedEndpointRecord,
     pub(crate) port: u16,
-    pub(crate) nat64: Nat64Context,
-    pub(crate) upstream_token: Option<UpstreamToken>,
+    pub(crate) nat64: Nat64Snapshot,
 }
 
 impl MappingLookup {
@@ -519,8 +519,7 @@ impl ResolvedEndpointStore {
         Ok(MappingLookup {
             record: record.clone(),
             port,
-            nat64: Nat64Context::from_process_defaults(),
-            upstream_token: None,
+            nat64: nat64::snapshot(),
         })
     }
 

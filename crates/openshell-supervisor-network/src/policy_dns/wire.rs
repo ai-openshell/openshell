@@ -35,29 +35,55 @@ pub(crate) async fn handle_udp_query_with_ipv6<R: TrustedResolver>(
     handle_udp_query_with_deadline(service, wire, ipv6_egress, None).await
 }
 
+fn decode_udp_request(wire: &[u8]) -> Result<Message, Result<Vec<u8>, WireError>> {
+    let fallback_id = wire
+        .get(..2)
+        .map(|bytes| u16::from_be_bytes([bytes[0], bytes[1]]))
+        .unwrap_or_default();
+    if wire.len() > MAX_DNS_MESSAGE_BYTES {
+        return Err(encode_message(Message::error_msg(
+            fallback_id,
+            OpCode::Query,
+            ResponseCode::FormErr,
+        )));
+    }
+    Message::from_vec(wire).map_err(|_| {
+        encode_message(Message::error_msg(
+            fallback_id,
+            OpCode::Query,
+            ResponseCode::FormErr,
+        ))
+    })
+}
+
+fn decode_tcp_frame(frame: &[u8]) -> Result<&[u8], WireError> {
+    let declared = frame
+        .get(..2)
+        .map(|bytes| usize::from(u16::from_be_bytes([bytes[0], bytes[1]])))
+        .ok_or(WireError::InvalidTcpFrame)?;
+    if declared > MAX_DNS_MESSAGE_BYTES || frame.len() != declared + 2 {
+        return Err(WireError::InvalidTcpFrame);
+    }
+    Ok(&frame[2..])
+}
+
+fn encode_tcp_frame(response: &[u8]) -> Result<Vec<u8>, WireError> {
+    let length = u16::try_from(response.len()).map_err(|_| WireError::Encode)?;
+    let mut framed = Vec::with_capacity(response.len() + 2);
+    framed.extend_from_slice(&length.to_be_bytes());
+    framed.extend_from_slice(response);
+    Ok(framed)
+}
+
 pub(crate) async fn handle_udp_query_with_deadline<R: TrustedResolver>(
     service: &PolicyDnsService<R>,
     wire: &[u8],
     ipv6_egress: bool,
     lookup_deadline: Option<tokio::time::Instant>,
 ) -> Result<Vec<u8>, WireError> {
-    let fallback_id = wire
-        .get(..2)
-        .map(|bytes| u16::from_be_bytes([bytes[0], bytes[1]]))
-        .unwrap_or_default();
-    if wire.len() > MAX_DNS_MESSAGE_BYTES {
-        return encode_message(Message::error_msg(
-            fallback_id,
-            OpCode::Query,
-            ResponseCode::FormErr,
-        ));
-    }
-    let Ok(request) = Message::from_vec(wire) else {
-        return encode_message(Message::error_msg(
-            fallback_id,
-            OpCode::Query,
-            ResponseCode::FormErr,
-        ));
+    let request = match decode_udp_request(wire) {
+        Ok(request) => request,
+        Err(response) => return response,
     };
     let Some((query, family)) = validate_request(&request) else {
         let code = if request.metadata.message_type != MessageType::Query
@@ -118,40 +144,17 @@ pub(crate) async fn handle_udp_query_with_deadline<R: TrustedResolver>(
 /// Build a DNS `SERVFAIL` response datagram for `wire` when a caller deadline
 /// expires before query handling finishes.
 pub(crate) fn servfail_udp_response(wire: &[u8]) -> Result<Vec<u8>, WireError> {
-    let fallback_id = wire
-        .get(..2)
-        .map(|bytes| u16::from_be_bytes([bytes[0], bytes[1]]))
-        .unwrap_or_default();
-    if wire.len() > MAX_DNS_MESSAGE_BYTES {
-        return encode_message(Message::error_msg(
-            fallback_id,
-            OpCode::Query,
-            ResponseCode::FormErr,
-        ));
+    match decode_udp_request(wire) {
+        Ok(request) => encode_message(response_with_code(&request, ResponseCode::ServFail)),
+        Err(response) => response,
     }
-    let message = Message::from_vec(wire).map_or_else(
-        |_| Message::error_msg(fallback_id, OpCode::Query, ResponseCode::FormErr),
-        |request| response_with_code(&request, ResponseCode::ServFail),
-    );
-    encode_message(message)
 }
 
 /// Build a length-prefixed DNS-over-TCP `SERVFAIL` response for `frame` when a
 /// caller deadline expires before query handling finishes.
 pub(crate) fn servfail_tcp_response(frame: &[u8]) -> Result<Vec<u8>, WireError> {
-    let declared = frame
-        .get(..2)
-        .map(|bytes| usize::from(u16::from_be_bytes([bytes[0], bytes[1]])))
-        .ok_or(WireError::InvalidTcpFrame)?;
-    if declared > MAX_DNS_MESSAGE_BYTES || frame.len() != declared + 2 {
-        return Err(WireError::InvalidTcpFrame);
-    }
-    let response = servfail_udp_response(&frame[2..])?;
-    let length = u16::try_from(response.len()).map_err(|_| WireError::Encode)?;
-    let mut framed = Vec::with_capacity(response.len() + 2);
-    framed.extend_from_slice(&length.to_be_bytes());
-    framed.extend_from_slice(&response);
-    Ok(framed)
+    let response = servfail_udp_response(decode_tcp_frame(frame)?)?;
+    encode_tcp_frame(&response)
 }
 
 /// Handle exactly one length-prefixed DNS-over-TCP message.
@@ -176,20 +179,14 @@ pub(crate) async fn handle_tcp_query_with_deadline<R: TrustedResolver>(
     ipv6_egress: bool,
     lookup_deadline: Option<tokio::time::Instant>,
 ) -> Result<Vec<u8>, WireError> {
-    let declared = frame
-        .get(..2)
-        .map(|bytes| usize::from(u16::from_be_bytes([bytes[0], bytes[1]])))
-        .ok_or(WireError::InvalidTcpFrame)?;
-    if declared > MAX_DNS_MESSAGE_BYTES || frame.len() != declared + 2 {
-        return Err(WireError::InvalidTcpFrame);
-    }
-    let response =
-        handle_udp_query_with_deadline(service, &frame[2..], ipv6_egress, lookup_deadline).await?;
-    let length = u16::try_from(response.len()).map_err(|_| WireError::Encode)?;
-    let mut framed = Vec::with_capacity(response.len() + 2);
-    framed.extend_from_slice(&length.to_be_bytes());
-    framed.extend_from_slice(&response);
-    Ok(framed)
+    let response = handle_udp_query_with_deadline(
+        service,
+        decode_tcp_frame(frame)?,
+        ipv6_egress,
+        lookup_deadline,
+    )
+    .await?;
+    encode_tcp_frame(&response)
 }
 
 fn validate_request(request: &Message) -> Option<(&hickory_proto::op::Query, AddressFamily)> {
@@ -245,12 +242,12 @@ mod tests {
     struct NoDataResolver;
 
     impl TrustedResolver for NoDataResolver {
-        async fn resolve(
+        fn resolve(
             &self,
             _name: &NormalizedName,
             _family: AddressFamily,
-        ) -> Result<TrustedAnswer, ResolveError> {
-            Err(ResolveError::NoData)
+        ) -> impl Future<Output = Result<TrustedAnswer, ResolveError>> + Send {
+            std::future::ready(Err(ResolveError::NoData))
         }
     }
 
@@ -317,6 +314,7 @@ process: { run_as_user: sandbox, run_as_group: sandbox }
 
     #[tokio::test]
     async fn udp_and_tcp_queries_return_synthetic_answers() {
+        let _nat64_guard = crate::test_support::lock_nat64_test().await;
         let service = service();
         let udp = handle_udp_query(&service, &request("DB.EXAMPLE.", RecordType::A))
             .await
@@ -400,6 +398,7 @@ process: { run_as_user: sandbox, run_as_group: sandbox }
 
     #[tokio::test]
     async fn runtime_with_ipv6_egress_resolves_aaaa_to_synthetic_ipv6() {
+        let _nat64_guard = crate::test_support::lock_nat64_test().await;
         let service = service();
         let query = request("db.example.", RecordType::AAAA);
         let mut frame = Vec::with_capacity(query.len() + 2);

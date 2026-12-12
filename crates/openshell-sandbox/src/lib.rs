@@ -21,7 +21,6 @@ pub mod child_env;
 pub mod container_log;
 #[cfg(target_os = "linux")]
 pub(crate) mod delegated;
-mod dns_deadline;
 #[cfg(target_os = "linux")]
 pub mod linux;
 #[cfg(target_os = "linux")]
