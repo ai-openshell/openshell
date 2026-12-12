@@ -135,6 +135,7 @@ pub struct SharedSupervisor {
     config: SharedSupervisorConfig,
     supervision: SharedSupervision,
     workspace_tokens: Arc<Mutex<HashMap<String, WorkspaceTokenState>>>,
+    reconciled_workspaces: Arc<Mutex<HashMap<String, String>>>,
 }
 
 impl SharedSupervisor {
@@ -143,6 +144,7 @@ impl SharedSupervisor {
             config,
             supervision,
             workspace_tokens: Arc::new(Mutex::new(HashMap::new())),
+            reconciled_workspaces: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -167,13 +169,37 @@ impl SharedSupervisor {
         );
     }
 
-    /// Stop tracking a deleted workspace's supervisor token.
-    pub fn untrack_workspace(&self, workspace: &str) {
-        let mut guard = self
-            .workspace_tokens
+    /// Record that the per-workspace supervisor manifests in `namespace` have
+    /// been reconciled during this gateway process lifetime so sandbox launches
+    /// do not repeat manifest upserts on every start.
+    pub fn mark_workspace_reconciled(&self, workspace: &str, namespace: &str) {
+        self.reconciled_workspaces
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.remove(workspace);
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(workspace.to_string(), namespace.to_string());
+    }
+
+    /// Whether the per-workspace supervisor manifests in `namespace` have
+    /// already been reconciled during this gateway process lifetime.
+    #[must_use]
+    pub fn is_workspace_reconciled(&self, workspace: &str, namespace: &str) -> bool {
+        self.reconciled_workspaces
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(workspace)
+            .is_some_and(|recorded| recorded == namespace)
+    }
+
+    /// Stop tracking a deleted or recreated workspace's supervisor state.
+    pub fn untrack_workspace(&self, workspace: &str) {
+        self.workspace_tokens
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(workspace);
+        self.reconciled_workspaces
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(workspace);
     }
 
     /// Whether the last token written for `workspace` is still well before its
@@ -333,6 +359,17 @@ impl SharedSupervisor {
                 live_workspaces
                     .iter()
                     .any(|(live_ws, live_ns)| live_ws == workspace && live_ns == &state.namespace)
+            });
+        }
+        {
+            let mut guard = self
+                .reconciled_workspaces
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.retain(|workspace, namespace| {
+                live_workspaces
+                    .iter()
+                    .any(|(live_ws, live_ns)| live_ws == workspace && live_ns == namespace)
             });
         }
 

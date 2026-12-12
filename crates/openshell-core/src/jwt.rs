@@ -1493,14 +1493,7 @@ mod session {
     }
 
     fn validate_supervisor_workspace(workspace: &str) -> Result<&str, SessionJwtError> {
-        let bytes = workspace.as_bytes();
-        let is_alnum = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit();
-        let valid = !bytes.is_empty()
-            && bytes.len() <= 63
-            && is_alnum(bytes[0])
-            && is_alnum(bytes[bytes.len() - 1])
-            && bytes.iter().all(|&b| is_alnum(b) || b == b'-');
-        if !valid {
+        if !crate::config::is_dns_label(workspace) {
             return Err(SessionJwtError::InvalidWorkspace);
         }
         Ok(workspace)
