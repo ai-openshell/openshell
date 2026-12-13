@@ -41,7 +41,7 @@ pub(crate) const ATTEMPTS_PER_SERVER: usize = 2;
 pub(crate) const MAX_TOTAL_ATTEMPTS: usize = MAX_UPSTREAM_SERVERS * ATTEMPTS_PER_SERVER;
 const STAT_COOLDOWN: Duration = Duration::from_secs(1);
 const MIN_NAT64_CACHE_TTL: Duration = Duration::from_secs(30);
-const MAX_NAT64_CACHE_TTL: Duration = Duration::from_secs(300);
+const MAX_NAT64_CACHE_TTL: Duration = Duration::from_mins(5);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum AddressFamily {
@@ -107,12 +107,26 @@ fn parse_nat64_probe(
     result: Result<TrustedAnswer, ResolveError>,
 ) -> Result<(Vec<Nat64Prefix>, Duration), ResolveError> {
     match result {
-        Ok(answer) => extract_discovered_prefixes(&answer.addresses).map(|prefixes| {
-            (
-                prefixes,
+        Ok(answer) => {
+            let mut discovered = Vec::new();
+            for &address in &answer.addresses {
+                let IpAddr::V6(v6) = address else {
+                    return Err(ResolveError::Malformed);
+                };
+                let prefix =
+                    Nat64Prefix::from_ipv4only_arpa_answer(v6).ok_or(ResolveError::Malformed)?;
+                if !discovered.contains(&prefix) {
+                    discovered.push(prefix);
+                }
+            }
+            if discovered.is_empty() {
+                return Err(ResolveError::Malformed);
+            }
+            Ok((
+                discovered,
                 answer.ttl.clamp(MIN_NAT64_CACHE_TTL, MAX_NAT64_CACHE_TTL),
-            )
-        }),
+            ))
+        }
         Err(ResolveError::NoData | ResolveError::NxDomain) => Ok((Vec::new(), MAX_NAT64_CACHE_TTL)),
         Err(error) => Err(error),
     }
@@ -265,6 +279,11 @@ impl ResolverState {
             self.invalidate_on_server_switch(server, nat64_epoch);
         }
         Ok(None)
+    }
+
+    fn stat_cooldown_active(&self, now: Instant) -> bool {
+        self.last_stat_at
+            .is_some_and(|checked| now.saturating_duration_since(checked) < STAT_COOLDOWN)
     }
 
     fn nat64_cache_hit(
@@ -499,11 +518,8 @@ impl SocketTrustedResolver {
         };
         let cooldown_snapshot = |now: Instant| {
             let state = self.read_state();
-            (!force
-                && state
-                    .last_stat_at
-                    .is_some_and(|checked| now.saturating_duration_since(checked) < STAT_COOLDOWN))
-            .then(|| state.servers_with_epochs(&self.0.nat64_epoch))
+            (!force && state.stat_cooldown_active(now))
+                .then(|| state.servers_with_epochs(&self.0.nat64_epoch))
         };
         if let Some(snapshot) = cooldown_snapshot(Instant::now()) {
             return snapshot;
@@ -690,6 +706,15 @@ impl SocketTrustedResolver {
         &self,
         allow_unverified_cooldown: bool,
     ) -> Result<(u64, Option<ResolveError>), ResolveError> {
+        {
+            let now = Instant::now();
+            let state = self.read_state();
+            if (self.0.resolv_conf_path.is_none() || state.stat_cooldown_active(now))
+                && state.nat64_cache_hit(None, now, allow_unverified_cooldown)?
+            {
+                return Ok((self.0.nat64_epoch.load(Ordering::Acquire), None));
+            }
+        }
         for attempt in 0..3 {
             let _ = self.refresh_resolv_conf(false).await;
             match self
@@ -920,27 +945,6 @@ impl TrustedResolver for SocketTrustedResolver {
     fn lookup_timeout(&self) -> Duration {
         self.0.lookup_timeout
     }
-}
-
-/// Extract RFC 7050 NAT64 prefixes from an `ipv4only.arpa` AAAA answer,
-/// failing closed on empty or non-matching records.
-pub(crate) fn extract_discovered_prefixes(
-    addresses: &[IpAddr],
-) -> Result<Vec<Nat64Prefix>, ResolveError> {
-    let mut discovered = Vec::new();
-    for &address in addresses {
-        let IpAddr::V6(v6) = address else {
-            return Err(ResolveError::Malformed);
-        };
-        let prefix = Nat64Prefix::from_ipv4only_arpa_answer(v6).ok_or(ResolveError::Malformed)?;
-        if !discovered.contains(&prefix) {
-            discovered.push(prefix);
-        }
-    }
-    if discovered.is_empty() {
-        return Err(ResolveError::Malformed);
-    }
-    Ok(discovered)
 }
 
 pub(crate) const fn is_usable_resolver_ip(ip: IpAddr) -> bool {
@@ -1510,40 +1514,82 @@ pub(in crate::policy_dns) mod tests {
         task3.abort();
     }
 
+    struct Nat64ProbeGate {
+        pause: std::sync::atomic::AtomicBool,
+        fail: std::sync::atomic::AtomicBool,
+        started: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+    }
+
+    impl Nat64ProbeGate {
+        fn new(pause: bool) -> Arc<Self> {
+            Arc::new(Self {
+                pause: std::sync::atomic::AtomicBool::new(pause),
+                fail: std::sync::atomic::AtomicBool::new(false),
+                started: tokio::sync::Notify::new(),
+                release: tokio::sync::Notify::new(),
+            })
+        }
+    }
+
+    struct Nat64Mock {
+        addr: SocketAddr,
+        hits: Arc<AtomicUsize>,
+        probe_hits: Arc<AtomicUsize>,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    impl Drop for Nat64Mock {
+        fn drop(&mut self) {
+            self.task.abort();
+        }
+    }
+
     async fn spawn_nat64_mock(
         ipv4only_ip: Option<Ipv6Addr>,
         answer_ip: Ipv6Addr,
-    ) -> (SocketAddr, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
-        spawn_mock_dns(move |req| {
-            let is_probe = req.queries[0]
-                .name
-                .to_ascii()
-                .eq_ignore_ascii_case("ipv4only.arpa.");
-            if is_probe {
-                let Some(ip) = ipv4only_ip else {
-                    return Some(dns_response(req, ResponseCode::ServFail, Vec::new()));
+        gate: Option<(Arc<Nat64ProbeGate>, bool)>,
+    ) -> Nat64Mock {
+        let probe_hits = Arc::new(AtomicUsize::new(0));
+        let task_probe_hits = Arc::clone(&probe_hits);
+        let (addr, hits, task) = spawn_async_mock_dns(move |req| {
+            let gate = gate.clone();
+            let probe_hits = Arc::clone(&task_probe_hits);
+            async move {
+                let query = &req.queries[0];
+                let is_probe = query.name.to_ascii().eq_ignore_ascii_case("ipv4only.arpa.");
+                if is_probe {
+                    probe_hits.fetch_add(1, Ordering::AcqRel);
+                }
+                if let Some((gate, pause_on_probe)) = &gate
+                    && is_probe == *pause_on_probe
+                    && gate.pause.load(Ordering::Acquire)
+                {
+                    gate.started.notify_one();
+                    gate.release.notified().await;
+                }
+                let ip = if is_probe {
+                    let fail = gate
+                        .as_ref()
+                        .is_some_and(|(g, _)| g.fail.load(Ordering::Acquire));
+                    match ipv4only_ip {
+                        Some(ip) if !fail => ip,
+                        _ => return Some(dns_response(&req, ResponseCode::ServFail, Vec::new())),
+                    }
+                } else {
+                    answer_ip
                 };
-                return Some(dns_response(
-                    req,
-                    ResponseCode::NoError,
-                    vec![Record::from_rdata(
-                        req.queries[0].name.clone(),
-                        120,
-                        RData::AAAA(AAAA(ip)),
-                    )],
-                ));
+                let rec = Record::from_rdata(query.name.clone(), 120, RData::AAAA(AAAA(ip)));
+                Some(dns_response(&req, ResponseCode::NoError, vec![rec]))
             }
-            Some(dns_response(
-                req,
-                ResponseCode::NoError,
-                vec![Record::from_rdata(
-                    req.queries[0].name.clone(),
-                    120,
-                    RData::AAAA(AAAA(answer_ip)),
-                )],
-            ))
         })
-        .await
+        .await;
+        Nat64Mock {
+            addr,
+            hits,
+            probe_hits,
+            task,
+        }
     }
 
     #[tokio::test]
@@ -1553,22 +1599,23 @@ pub(in crate::policy_dns) mod tests {
         let p1: Nat64Prefix = "3fff:7101::/96".parse().unwrap();
         let p2: Nat64Prefix = "3fff:7102::/96".parse().unwrap();
 
-        let (srv1, hits1, task1) = spawn_nat64_mock(
+        let srv1 = spawn_nat64_mock(
             Some("3fff:7101::c000:aa".parse().unwrap()),
             "3fff:7101::6810:84e5".parse().unwrap(),
+            None,
         )
         .await;
-        let (srv2, hits2, task2) = spawn_nat64_mock(
+        let srv2 = spawn_nat64_mock(
             Some("3fff:7102::c000:aa".parse().unwrap()),
             "3fff:7102::6810:84e5".parse().unwrap(),
+            None,
         )
         .await;
-        let (srv_fail, _, task_fail) =
-            spawn_nat64_mock(None, "2001:4860:4860::8888".parse().unwrap()).await;
+        let srv_fail = spawn_nat64_mock(None, "2001:4860:4860::8888".parse().unwrap(), None).await;
 
         // 1. Startup discover_nat64 primes cache; subsequent IPv6 resolve and check reuse it.
         let resolver = SocketTrustedResolver::from_parts(
-            vec![srv1, srv2],
+            vec![srv1.addr, srv2.addr],
             None,
             None,
             Duration::from_millis(25),
@@ -1582,16 +1629,16 @@ pub(in crate::policy_dns) mod tests {
             .unwrap();
         assert_eq!(answer.nat64_epoch, Some(rev1));
         assert_eq!(resolver.ensure_nat64_current().await.unwrap(), rev1);
-        assert_eq!(hits1.load(Ordering::Acquire), 2);
+        assert_eq!(srv1.hits.load(Ordering::Acquire), 2);
         assert_eq!(
             nat64::classify("3fff:7101::a9fe:a9fe".parse().unwrap()),
             nat64::Classification::Translated(Ipv4Addr::new(169, 254, 169, 254))
         );
 
         // 2. Failover to srv2 re-probes once, bumps epoch, and replaces p1 with p2.
-        task1.abort();
+        drop(srv1);
         let (silent_srv1, _, task_silent1) = spawn_mock_dns(|_| None).await;
-        resolver.write_state().servers = Arc::from([silent_srv1, srv2]);
+        resolver.write_state().servers = Arc::from([silent_srv1, srv2.addr]);
         let failover_answer = resolver
             .resolve(&target, AddressFamily::Ipv6)
             .await
@@ -1599,9 +1646,9 @@ pub(in crate::policy_dns) mod tests {
         let rev2 = resolver.nat64_epoch();
         assert!(rev2 > rev1);
         assert_eq!(failover_answer.nat64_epoch, Some(rev2));
-        assert_eq!(hits2.load(Ordering::Acquire), 2);
+        assert_eq!(srv2.hits.load(Ordering::Acquire), 2);
         assert_eq!(resolver.ensure_nat64_current().await.unwrap(), rev2);
-        assert_eq!(hits2.load(Ordering::Acquire), 2);
+        assert_eq!(srv2.hits.load(Ordering::Acquire), 2);
         assert_eq!(
             nat64::classify("3fff:7101::a9fe:a9fe".parse().unwrap()),
             nat64::Classification::Native
@@ -1641,7 +1688,7 @@ pub(in crate::policy_dns) mod tests {
         // 4. Failed ipv4only.arpa marks Unverified, then recovers and an
         //    unchanged expired re-probe leaves nat64_epoch stable.
         resolver.write_state().advance_config(
-            Arc::from([srv_fail]),
+            Arc::from([srv_fail.addr]),
             &resolver.0.nat64_epoch,
             &resolver.0.config_epoch_tx,
         );
@@ -1652,7 +1699,7 @@ pub(in crate::policy_dns) mod tests {
         assert!(nat64::is_discovery_unverified());
 
         resolver.write_state().advance_config(
-            Arc::from([srv2]),
+            Arc::from([srv2.addr]),
             &resolver.0.nat64_epoch,
             &resolver.0.config_epoch_tx,
         );
@@ -1667,56 +1714,6 @@ pub(in crate::policy_dns) mod tests {
 
         task_silent1.abort();
         task_drop.abort();
-        task2.abort();
-        task_fail.abort();
-    }
-
-    struct Nat64ProbeGate {
-        pause: std::sync::atomic::AtomicBool,
-        fail: std::sync::atomic::AtomicBool,
-        started: tokio::sync::Notify,
-        release: tokio::sync::Notify,
-    }
-
-    impl Nat64ProbeGate {
-        fn new(pause: bool) -> Arc<Self> {
-            Arc::new(Self {
-                pause: std::sync::atomic::AtomicBool::new(pause),
-                fail: std::sync::atomic::AtomicBool::new(false),
-                started: tokio::sync::Notify::new(),
-                release: tokio::sync::Notify::new(),
-            })
-        }
-    }
-
-    async fn spawn_gated_nat64_mock(
-        ipv4only_ip: Ipv6Addr,
-        answer_ip: Ipv6Addr,
-        gate: Arc<Nat64ProbeGate>,
-        pause_on_probe: bool,
-    ) -> (SocketAddr, tokio::task::JoinHandle<()>) {
-        let (addr, _, task) = spawn_async_mock_dns(move |req| {
-            let gate = Arc::clone(&gate);
-            async move {
-                let is_probe = req.queries[0]
-                    .name
-                    .to_ascii()
-                    .eq_ignore_ascii_case("ipv4only.arpa.");
-                if is_probe == pause_on_probe && gate.pause.load(Ordering::Acquire) {
-                    gate.started.notify_one();
-                    gate.release.notified().await;
-                }
-                if is_probe && gate.fail.load(Ordering::Acquire) {
-                    return Some(dns_response(&req, ResponseCode::ServFail, Vec::new()));
-                }
-                let ip = if is_probe { ipv4only_ip } else { answer_ip };
-                let rec =
-                    Record::from_rdata(req.queries[0].name.clone(), 120, RData::AAAA(AAAA(ip)));
-                Some(dns_response(&req, ResponseCode::NoError, vec![rec]))
-            }
-        })
-        .await;
-        (addr, task)
     }
 
     #[tokio::test]
@@ -1726,21 +1723,21 @@ pub(in crate::policy_dns) mod tests {
         let p2: Nat64Prefix = "3fff:7302::/96".parse().unwrap();
 
         let gate = Nat64ProbeGate::new(false);
-        let (srv1, srv1_task) = spawn_gated_nat64_mock(
-            "3fff:7301::c000:aa".parse().unwrap(),
+        let srv1 = spawn_nat64_mock(
+            Some("3fff:7301::c000:aa".parse().unwrap()),
             "3fff:7301::6810:84e5".parse().unwrap(),
-            Arc::clone(&gate),
-            true,
+            Some((Arc::clone(&gate), true)),
         )
         .await;
-        let (srv2, _, srv2_task) = spawn_nat64_mock(
+        let srv2 = spawn_nat64_mock(
             Some("3fff:7302::c000:aa".parse().unwrap()),
             "3fff:7302::6810:84e5".parse().unwrap(),
+            None,
         )
         .await;
 
         let resolver = SocketTrustedResolver::from_parts(
-            vec![srv1],
+            vec![srv1.addr],
             None,
             None,
             Duration::from_millis(100),
@@ -1754,16 +1751,17 @@ pub(in crate::policy_dns) mod tests {
             resolver.write_state().verified_until = Some(Instant::now() - Duration::from_secs(1));
             let old_epoch = resolver.read_state().config_epoch;
             let r = resolver.clone();
-            let in_flight =
-                tokio::spawn(
-                    async move { r.ensure_nat64(Some((srv1, old_epoch)), None, true).await },
-                );
+            let srv1_addr = srv1.addr;
+            let in_flight = tokio::spawn(async move {
+                r.ensure_nat64(Some((srv1_addr, old_epoch)), None, true)
+                    .await
+            });
             gate.started.notified().await;
 
             // Upstream switches while srv1's probe is still in flight; the obsolete
             // probe aborts immediately and releases nat64_gate without waiting for srv1.
             resolver.write_state().advance_config(
-                Arc::from([srv2]),
+                Arc::from([srv2.addr]),
                 &resolver.0.nat64_epoch,
                 &resolver.0.config_epoch_tx,
             );
@@ -1785,7 +1783,7 @@ pub(in crate::policy_dns) mod tests {
             tokio::task::yield_now().await;
             assert!(matches!(
                 resolver
-                    .ensure_nat64(Some((srv1, old_epoch)), None, true)
+                    .ensure_nat64(Some((srv1.addr, old_epoch)), None, true)
                     .await,
                 Err(ResolveError::UpstreamChanged)
             ));
@@ -1796,13 +1794,11 @@ pub(in crate::policy_dns) mod tests {
                 nat64::Classification::Translated(Ipv4Addr::new(169, 254, 169, 254))
             );
             resolver.write_state().advance_config(
-                Arc::from([srv1]),
+                Arc::from([srv1.addr]),
                 &resolver.0.nat64_epoch,
                 &resolver.0.config_epoch_tx,
             );
         }
-        srv1_task.abort();
-        srv2_task.abort();
     }
 
     #[tokio::test]
@@ -1813,33 +1809,30 @@ pub(in crate::policy_dns) mod tests {
         let p2: Nat64Prefix = "3fff:7500:2::/96".parse().unwrap();
 
         let srv1_gate = Nat64ProbeGate::new(false);
-        let (srv1, srv1_task) = spawn_gated_nat64_mock(
-            "3fff:7500:1::c000:aa".parse().unwrap(),
+        let srv1 = spawn_nat64_mock(
+            Some("3fff:7500:1::c000:aa".parse().unwrap()),
             "3fff:7500:1::6810:84e5".parse().unwrap(),
-            Arc::clone(&srv1_gate),
-            true,
+            Some((Arc::clone(&srv1_gate), true)),
         )
         .await;
         let srv2_gate = Nat64ProbeGate::new(true);
-        let (srv2, srv2_task) = spawn_gated_nat64_mock(
-            "3fff:7500:2::c000:aa".parse().unwrap(),
+        let srv2 = spawn_nat64_mock(
+            Some("3fff:7500:2::c000:aa".parse().unwrap()),
             "3fff:7500:2::6810:84e5".parse().unwrap(),
-            Arc::clone(&srv2_gate),
-            true,
+            Some((Arc::clone(&srv2_gate), true)),
         )
         .await;
         let lookup_gate = Nat64ProbeGate::new(true);
-        let (srv_lookup_paused, srv_lookup_task) = spawn_gated_nat64_mock(
-            "3fff:7500:2::c000:aa".parse().unwrap(),
+        let srv_lookup_paused = spawn_nat64_mock(
+            Some("3fff:7500:2::c000:aa".parse().unwrap()),
             "3fff:7500:2::6810:84e5".parse().unwrap(),
-            Arc::clone(&lookup_gate),
-            false,
+            Some((Arc::clone(&lookup_gate), false)),
         )
         .await;
         let (silent_srv1, _, silent_task) = spawn_mock_dns(|_| None).await;
 
         let resolver = SocketTrustedResolver::from_parts(
-            vec![srv1, srv2],
+            vec![srv1.addr, srv2.addr],
             None,
             None,
             Duration::from_millis(25),
@@ -1854,12 +1847,13 @@ pub(in crate::policy_dns) mod tests {
         srv1_gate.pause.store(true, Ordering::Release);
         resolver.write_state().verified_until = Some(Instant::now() - Duration::from_secs(1));
         let r = resolver.clone();
+        let srv1_addr = srv1.addr;
         let in_flight =
-            tokio::spawn(async move { r.ensure_nat64(Some((srv1, cfg)), None, true).await });
+            tokio::spawn(async move { r.ensure_nat64(Some((srv1_addr, cfg)), None, true).await });
         srv1_gate.started.notified().await;
         let err = resolver
             .ensure_nat64(
-                Some((srv2, cfg)),
+                Some((srv2.addr, cfg)),
                 Some(Instant::now() + Duration::from_millis(15)),
                 true,
             )
@@ -1880,10 +1874,10 @@ pub(in crate::policy_dns) mod tests {
 
         // 2. Unpinned ensure_nat64_current within-list failover enters guarded
         //    unverified state as soon as the primary server times out, then recovers on srv2.
-        resolver.write_state().servers = Arc::from([srv1, srv2]);
+        resolver.write_state().servers = Arc::from([srv1.addr, srv2.addr]);
         assert_eq!(resolver.discover_nat64().await.unwrap(), vec![p1]);
         let rev_before_unpinned = resolver.nat64_epoch();
-        resolver.write_state().servers = Arc::from([silent_srv1, srv2]);
+        resolver.write_state().servers = Arc::from([silent_srv1, srv2.addr]);
         resolver.write_state().verified_until = Some(Instant::now() - Duration::from_secs(1));
         let r = resolver.clone();
         let unpinned = tokio::spawn(async move { r.ensure_nat64_current().await });
@@ -1900,13 +1894,13 @@ pub(in crate::policy_dns) mod tests {
         //    failover server is selected, even before the replacement AAAA
         //    query itself answers, and keeps it when the caller is canceled.
         resolver.write_state().advance_config(
-            Arc::from([srv1, srv_lookup_paused]),
+            Arc::from([srv1.addr, srv_lookup_paused.addr]),
             &resolver.0.nat64_epoch,
             &resolver.0.config_epoch_tx,
         );
         assert_eq!(resolver.discover_nat64().await.unwrap(), vec![p1]);
         let rev_before_lookup_failover = resolver.nat64_epoch();
-        resolver.write_state().servers = Arc::from([silent_srv1, srv_lookup_paused]);
+        resolver.write_state().servers = Arc::from([silent_srv1, srv_lookup_paused.addr]);
         let r = resolver.clone();
         let t = target.clone();
         let lookup_failover = tokio::spawn(async move { r.resolve(&t, AddressFamily::Ipv6).await });
@@ -1919,9 +1913,6 @@ pub(in crate::policy_dns) mod tests {
         assert!(nat64::is_discovery_unverified());
         assert_eq!(resolver.nat64_epoch(), rev_pending);
 
-        srv1_task.abort();
-        srv2_task.abort();
-        srv_lookup_task.abort();
         silent_task.abort();
     }
 
@@ -1933,27 +1924,11 @@ pub(in crate::policy_dns) mod tests {
         let target_ip: Ipv6Addr = "3fff:7510::6810:84e5".parse().unwrap();
         nat64::register_network_prefix(configured);
 
-        let spawn_failing_probe_server = || async {
-            let probe_hits = Arc::new(AtomicUsize::new(0));
-            let hits = Arc::clone(&probe_hits);
-            let (addr, _, task) = spawn_mock_dns(move |req| {
-                let query = &req.queries[0];
-                if query.name.to_ascii().eq_ignore_ascii_case("ipv4only.arpa.") {
-                    hits.fetch_add(1, Ordering::AcqRel);
-                    return Some(dns_response(req, ResponseCode::ServFail, Vec::new()));
-                }
-                let rec = Record::from_rdata(query.name.clone(), 60, RData::AAAA(AAAA(target_ip)));
-                Some(dns_response(req, ResponseCode::NoError, vec![rec]))
-            })
-            .await;
-            (addr, probe_hits, task)
-        };
-
-        let (srv1, probe_hits1, srv1_task) = spawn_failing_probe_server().await;
-        let (srv2, probe_hits2, srv2_task) = spawn_failing_probe_server().await;
+        let srv1 = spawn_nat64_mock(None, target_ip, None).await;
+        let srv2 = spawn_nat64_mock(None, target_ip, None).await;
 
         let resolver = SocketTrustedResolver::from_parts(
-            vec![srv1],
+            vec![srv1.addr],
             None,
             None,
             Duration::from_millis(50),
@@ -1967,7 +1942,7 @@ pub(in crate::policy_dns) mod tests {
         let epoch1 = first.nat64_epoch.unwrap();
         assert!(nat64::is_discovery_unverified());
         assert_eq!(resolver.nat64_epoch(), epoch1);
-        assert_eq!(probe_hits1.load(Ordering::Acquire), 1);
+        assert_eq!(srv1.probe_hits.load(Ordering::Acquire), 1);
 
         // Subsequent ensure_nat64_current() and AAAA resolutions on the same
         // unverified server hit the cooldown without extra probes or epoch churn.
@@ -1978,37 +1953,33 @@ pub(in crate::policy_dns) mod tests {
             .unwrap();
         assert_eq!(second.nat64_epoch, Some(epoch1));
         assert_eq!(resolver.nat64_epoch(), epoch1);
-        assert_eq!(probe_hits1.load(Ordering::Acquire), 1);
+        assert_eq!(srv1.probe_hits.load(Ordering::Acquire), 1);
 
         // Explicit discover_nat64() bypasses the negative-probe cooldown while
         // keeping nat64_epoch stable on a repeated failure against the same server.
         assert!(resolver.discover_nat64().await.is_err());
-        assert_eq!(probe_hits1.load(Ordering::Acquire), 2);
+        assert_eq!(srv1.probe_hits.load(Ordering::Acquire), 2);
         assert_eq!(resolver.nat64_epoch(), epoch1);
 
         // Failing over to a different server bypasses cooldown and bumps nat64_epoch.
-        resolver.write_state().servers = Arc::from([srv2]);
+        resolver.write_state().servers = Arc::from([srv2.addr]);
         let third = resolver
             .resolve(&target, AddressFamily::Ipv6)
             .await
             .unwrap();
         let epoch2 = third.nat64_epoch.unwrap();
         assert!(epoch2 > epoch1);
-        assert_eq!(probe_hits2.load(Ordering::Acquire), 1);
+        assert_eq!(srv2.probe_hits.load(Ordering::Acquire), 1);
         assert_eq!(resolver.ensure_nat64_current().await.unwrap(), epoch2);
-        assert_eq!(probe_hits2.load(Ordering::Acquire), 1);
+        assert_eq!(srv2.probe_hits.load(Ordering::Acquire), 1);
 
         // A resolv.conf config transition also clears cooldown and bumps nat64_epoch.
-        let (srv3, _, srv3_task) = spawn_failing_probe_server().await;
+        let srv3 = spawn_nat64_mock(None, target_ip, None).await;
         resolver.write_state().advance_config(
-            Arc::from([srv3]),
+            Arc::from([srv3.addr]),
             &resolver.0.nat64_epoch,
             &resolver.0.config_epoch_tx,
         );
         assert!(resolver.nat64_epoch() > epoch2);
-
-        srv1_task.abort();
-        srv2_task.abort();
-        srv3_task.abort();
     }
 }

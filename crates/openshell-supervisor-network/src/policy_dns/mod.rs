@@ -2423,7 +2423,7 @@ process: { run_as_user: sandbox, run_as_group: sandbox }
         let store = base.store.clone();
         let mut stale = EpochResolver::new(
             "3fff:7401::a9fe:a9fe".parse().unwrap(),
-            Duration::from_secs(60),
+            Duration::from_mins(1),
         );
         stale.bump_on_resolve = true;
         let svc = PolicyDnsService::new(opa, stale, store.clone(), None);
@@ -2448,7 +2448,7 @@ process: { run_as_user: sandbox, run_as_group: sandbox }
         let current_gen = opa.current_generation();
         let svc = PolicyDnsService::new(
             opa,
-            EpochResolver::new(old_ip, Duration::from_secs(300)),
+            EpochResolver::new(old_ip, Duration::from_mins(5)),
             store.clone(),
             None,
         );
@@ -2519,7 +2519,7 @@ process: { run_as_user: sandbox, run_as_group: sandbox }
         let (opa, base) = service_with_opa(BASE_POLICY, vec![], None);
         let started = Arc::new(Notify::new());
         let release = Arc::new(Notify::new());
-        let mut gated = EpochResolver::new(old_ip, Duration::from_secs(300));
+        let mut gated = EpochResolver::new(old_ip, Duration::from_mins(5));
         gated.ensure_gate = Some((Arc::clone(&started), Arc::clone(&release)));
         let svc = Arc::new(PolicyDnsService::new(opa, gated, base.store, None));
         let initial = svc

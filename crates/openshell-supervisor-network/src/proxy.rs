@@ -3191,6 +3191,7 @@ async fn handle_mediated_connection(
             denial_tx.as_ref(),
             activity_tx.as_ref(),
             endpoint_observation_tx,
+            policy_dns.as_deref(),
         ))
         .await;
     }
@@ -6055,7 +6056,7 @@ async fn inject_token_grant_for_forward_request(
 // Many distinct, non-related context parameters are required for forward proxy
 // dispatch; bundling them into a struct would just shift the noise into call sites.
 #[allow(clippy::too_many_arguments)]
-async fn handle_forward_proxy(
+async fn handle_forward_proxy<R: TrustedResolver>(
     method: &str,
     target_uri: &str,
     buf: &[u8],
@@ -6075,6 +6076,7 @@ async fn handle_forward_proxy(
     denial_tx: Option<&mpsc::UnboundedSender<DenialEvent>>,
     activity_tx: Option<&ActivitySender>,
     endpoint_observation_tx: Option<EndpointObservationSender>,
+    policy_dns: Option<&PolicyDnsService<R>>,
 ) -> Result<()> {
     Box::pin(crate::l7::correlation::scope_connection(
         handle_forward_proxy_inner(
@@ -6097,13 +6099,14 @@ async fn handle_forward_proxy(
             denial_tx,
             activity_tx,
             endpoint_observation_tx,
+            policy_dns,
         ),
     ))
     .await
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn handle_forward_proxy_inner(
+async fn handle_forward_proxy_inner<R: TrustedResolver>(
     method: &str,
     target_uri: &str,
     buf: &[u8],
@@ -6123,6 +6126,7 @@ async fn handle_forward_proxy_inner(
     denial_tx: Option<&mpsc::UnboundedSender<DenialEvent>>,
     activity_tx: Option<&ActivitySender>,
     endpoint_observation_tx: Option<EndpointObservationSender>,
+    policy_dns: Option<&PolicyDnsService<R>>,
 ) -> Result<()> {
     let endpoint_observation_context = endpoint_observation_tx
         .as_ref()
@@ -7002,6 +7006,7 @@ async fn handle_forward_proxy_inner(
         .as_ref()
         .expect("destination plan hydrated");
 
+    let pre_validate_nat64_epoch = policy_dns.map(PolicyDnsService::nat64_epoch);
     let resolve_span = if inspected {
         correlation.stage(RequestStage::UpstreamResolve)
     } else {
@@ -7028,7 +7033,15 @@ async fn handle_forward_proxy_inner(
     }
     drop(resolve_span);
     let connector = match resolved {
-        Ok(connector) => connector,
+        Ok(connector) => {
+            let nat64_epoch = connector
+                .addrs()
+                .iter()
+                .any(|addr| addr.ip().is_ipv6())
+                .then_some(pre_validate_nat64_epoch)
+                .flatten();
+            connector.with_nat64_epoch(nat64_epoch)
+        }
         Err(denial) => {
             deny_forward_destination(
                 client,
@@ -7529,6 +7542,54 @@ async fn handle_forward_proxy_inner(
         )
         .await;
     }
+    let nat64_epoch_is_current = || {
+        policy_dns.is_none_or(|service| {
+            service
+                .with_current_nat64_epoch(connector.nat64_epoch(), || ())
+                .is_some()
+        })
+    };
+    let deny_stale_nat64 =
+        async |client: &mut ProxyClient,
+               session: Option<openshell_supervisor_middleware::WebSocketSession>,
+               reason: &'static str| {
+            if let Some(session) = session {
+                session
+                    .end(openshell_core::proto::MiddlewareSessionEndReason::Cancellation)
+                    .await;
+            }
+            let denial = DestinationDenial {
+                kind: DestinationDenialKind::DeclaredEndpoint,
+                reason: reason.to_string(),
+            };
+            deny_forward_destination(
+                client,
+                &connect_span,
+                &denial,
+                workload_addr,
+                method,
+                &host_lc,
+                port,
+                &telemetry_path,
+                &binary_str,
+                &actor,
+                policy_str,
+                &decision,
+                denial_tx,
+                activity_tx,
+                request_correlation,
+            )
+            .await
+        };
+    if !nat64_epoch_is_current() {
+        deny_stale_nat64(
+            client,
+            middleware_session.take(),
+            "NAT64 verification changed before forward proxy handoff",
+        )
+        .await?;
+        return Ok(());
+    }
     // Plain-HTTP requests dial the destination directly: only TLS (CONNECT)
     // tunnels chain through the corporate proxy, since plain-HTTP forwarding
     // would need absolute-form requests rather than a CONNECT tunnel. Dial
@@ -7598,6 +7659,16 @@ async fn handle_forward_proxy_inner(
             return Ok(());
         }
     };
+    if !nat64_epoch_is_current() {
+        drop(upstream);
+        deny_stale_nat64(
+            client,
+            middleware_session.take(),
+            "NAT64 verification changed while forward proxy was dialing upstream",
+        )
+        .await?;
+        return Ok(());
+    }
     drop(dial_span);
     drop(connect_span);
 
@@ -9521,50 +9592,67 @@ process: {{ run_as_user: sandbox, run_as_group: sandbox }}
         );
     }
 
+    struct EpochSwitchResolver {
+        epoch: std::sync::atomic::AtomicU64,
+        answer: Option<IpAddr>,
+        switch_on_call: usize,
+        guard_calls: std::sync::atomic::AtomicUsize,
+        new_prefix: Option<openshell_core::net::nat64::Nat64Prefix>,
+    }
+
+    impl EpochSwitchResolver {
+        fn new(
+            answer: Option<IpAddr>,
+            switch_on_call: usize,
+            new_prefix: Option<openshell_core::net::nat64::Nat64Prefix>,
+        ) -> Self {
+            Self {
+                epoch: std::sync::atomic::AtomicU64::new(1),
+                answer,
+                switch_on_call,
+                guard_calls: std::sync::atomic::AtomicUsize::new(0),
+                new_prefix,
+            }
+        }
+    }
+
+    impl TrustedResolver for EpochSwitchResolver {
+        async fn resolve(
+            &self,
+            _: &crate::policy_dns::NormalizedName,
+            _: crate::policy_dns::AddressFamily,
+        ) -> std::result::Result<
+            crate::policy_dns::TrustedAnswer,
+            crate::policy_dns::TrustedResolveError,
+        > {
+            let Some(answer) = self.answer else {
+                return Err(crate::policy_dns::TrustedResolveError::NoData);
+            };
+            Ok(crate::policy_dns::TrustedAnswer {
+                addresses: vec![answer],
+                ttl: std::time::Duration::from_mins(1),
+                nat64_epoch: Some(self.epoch.load(Ordering::Acquire)),
+            })
+        }
+
+        fn nat64_epoch(&self) -> u64 {
+            self.epoch.load(Ordering::Acquire)
+        }
+
+        fn with_current_nat64_epoch<T>(&self, expected: u64, f: impl FnOnce() -> T) -> Option<T> {
+            let call = self.guard_calls.fetch_add(1, Ordering::AcqRel) + 1;
+            if call == self.switch_on_call {
+                if let Some(prefix) = self.new_prefix {
+                    openshell_core::net::nat64::replace_discovered_prefixes(vec![prefix]);
+                }
+                self.epoch.fetch_add(1, Ordering::AcqRel);
+            }
+            (self.nat64_epoch() == expected).then(f)
+        }
+    }
+
     #[tokio::test]
     async fn pinned_transparent_plan_refuses_nat64_epoch_change_during_validation() {
-        struct SwitchingResolver {
-            epoch: std::sync::atomic::AtomicU64,
-            answer: IpAddr,
-            switch_on_call: usize,
-            guard_calls: std::sync::atomic::AtomicUsize,
-            new_prefix: openshell_core::net::nat64::Nat64Prefix,
-        }
-
-        impl TrustedResolver for SwitchingResolver {
-            async fn resolve(
-                &self,
-                _: &crate::policy_dns::NormalizedName,
-                _: crate::policy_dns::AddressFamily,
-            ) -> std::result::Result<
-                crate::policy_dns::TrustedAnswer,
-                crate::policy_dns::TrustedResolveError,
-            > {
-                Ok(crate::policy_dns::TrustedAnswer {
-                    addresses: vec![self.answer],
-                    ttl: std::time::Duration::from_secs(60),
-                    nat64_epoch: Some(self.epoch.load(Ordering::Acquire)),
-                })
-            }
-
-            fn nat64_epoch(&self) -> u64 {
-                self.epoch.load(Ordering::Acquire)
-            }
-
-            fn with_current_nat64_epoch<T>(
-                &self,
-                expected: u64,
-                f: impl FnOnce() -> T,
-            ) -> Option<T> {
-                let call = self.guard_calls.fetch_add(1, Ordering::AcqRel) + 1;
-                if call == self.switch_on_call {
-                    openshell_core::net::nat64::replace_discovered_prefixes(vec![self.new_prefix]);
-                    self.epoch.fetch_add(1, Ordering::AcqRel);
-                }
-                (self.nat64_epoch() == expected).then(f)
-            }
-        }
-
         let _nat64_guard = crate::test_support::lock_nat64_test().await;
         let rego = include_str!("../data/sandbox-policy.rego");
         let opa = Arc::new(native_identity_engine(rego, POLICY_DNS_OPEN_POLICY).unwrap());
@@ -9578,13 +9666,11 @@ process: {{ run_as_user: sandbox, run_as_group: sandbox }}
                 openshell_core::net::nat64::replace_discovered_prefixes(Vec::new());
                 let dns = PolicyDnsService::new(
                     engine.clone(),
-                    SwitchingResolver {
-                        epoch: std::sync::atomic::AtomicU64::new(1),
-                        answer: metadata_under_new_prefix,
+                    EpochSwitchResolver::new(
+                        Some(metadata_under_new_prefix),
                         switch_on_call,
-                        guard_calls: std::sync::atomic::AtomicUsize::new(0),
-                        new_prefix,
-                    },
+                        Some(new_prefix),
+                    ),
                     policy_dns_test_store(),
                     None,
                 );
@@ -9625,6 +9711,150 @@ process: {{ run_as_user: sandbox, run_as_group: sandbox }}
                 MappingLookupError::InvalidMapping
             ))
         ));
+    }
+
+    #[tokio::test]
+    async fn forward_proxy_refuses_nat64_epoch_change_before_and_after_dial() {
+        let _nat64_guard = crate::test_support::lock_nat64_test().await;
+        openshell_core::net::nat64::replace_discovered_prefixes(Vec::new());
+        let rego = include_str!("../data/sandbox-policy.rego");
+        let identity = Ok(ContractBinaryIdentity {
+            executable: ContractExecutableIdentity {
+                path: executable_path("/usr/bin/curl"),
+                digest: Some("00".repeat(32).parse().unwrap()),
+            },
+            ancestors: Vec::new(),
+            cmdline_paths: Vec::new(),
+            process: None,
+        });
+
+        let run_case = |policy_yaml: String,
+                        host_header: String,
+                        backend_gw: Option<IpAddr>,
+                        switch_on_call: usize,
+                        expected_reason: &'static str| {
+            let identity = &identity;
+            async move {
+                let engine = Arc::new(native_identity_engine(rego, &policy_yaml).unwrap());
+                let dns = PolicyDnsService::new(
+                    PolicyEngine::from(engine.clone()),
+                    EpochSwitchResolver::new(None, switch_on_call, None),
+                    policy_dns_test_store(),
+                    None,
+                );
+                let (mut app, proxy) = tokio::io::duplex(8192);
+                let mut proxy: ProxyClient = tokio::io::BufReader::new(Box::new(proxy));
+                let (denial_tx, mut denial_rx) = mpsc::unbounded_channel();
+                let target = format!("http://{host_header}/v1/test");
+                let request = format!(
+                    "GET {target} HTTP/1.1\r\nHost: {host_header}\r\nConnection: close\r\n\r\n"
+                );
+                let (result, response) = tokio::join!(
+                    async {
+                        let res = Box::pin(handle_forward_proxy(
+                            "GET",
+                            &target,
+                            request.as_bytes(),
+                            request.len(),
+                            &mut proxy,
+                            Some(identity),
+                            Some((
+                                "192.0.2.20:42123".parse().unwrap(),
+                                "192.0.2.10:3128".parse().unwrap(),
+                            )),
+                            engine.into(),
+                            Arc::new(BinaryIdentityCache::new()),
+                            Arc::new(AtomicU32::new(0)),
+                            None,
+                            AgentProposals::default(),
+                            Arc::new(backend_gw),
+                            Arc::new(None),
+                            None,
+                            None,
+                            Some(&denial_tx),
+                            None,
+                            None,
+                            Some(&dns),
+                        ))
+                        .await;
+                        drop(proxy);
+                        res
+                    },
+                    async {
+                        let mut buf = Vec::new();
+                        app.read_to_end(&mut buf).await.unwrap();
+                        buf
+                    },
+                );
+                result.unwrap();
+                let response_text = String::from_utf8_lossy(&response);
+                assert!(
+                    response_text.starts_with("HTTP/1.1 403 Forbidden\r\n"),
+                    "{response_text}"
+                );
+                assert!(response_text.contains("ssrf_denied"), "{response_text}");
+                let denial = denial_rx.try_recv().expect("denial emitted");
+                assert!(
+                    denial.deny_reason.contains(expected_reason),
+                    "{}",
+                    denial.deny_reason
+                );
+            }
+        };
+
+        // 1. Pre-dial NAT64 transition denies the IPv6 forward request before dialing.
+        run_case(
+            r#"
+network_policies:
+  ipv6_plain:
+    name: ipv6_plain
+    endpoints:
+      - host: "2001:db8:40::1"
+        port: 8080
+        allowed_ips: ["2001:db8:40::1/128"]
+    binaries:
+      - path: /usr/bin/curl
+"#
+            .to_string(),
+            "[2001:db8:40::1]:8080".to_string(),
+            None,
+            1,
+            "NAT64 verification changed before forward proxy handoff",
+        )
+        .await;
+
+        // 2. Post-dial NAT64 transition drops the IPv6 upstream before relaying bytes.
+        let Ok(listener) = TcpListener::bind((Ipv6Addr::LOCALHOST, 0)).await else {
+            return;
+        };
+        let port = listener.local_addr().unwrap().port();
+        let ((), upstream_bytes) = tokio::join!(
+            run_case(
+                format!(
+                    r#"
+network_policies:
+  ipv6_gateway:
+    name: ipv6_gateway
+    endpoints:
+      - host: host.openshell.internal
+        port: {port}
+    binaries:
+      - path: /usr/bin/curl
+"#
+                ),
+                format!("host.openshell.internal:{port}"),
+                Some(IpAddr::V6(Ipv6Addr::LOCALHOST)),
+                2,
+                "NAT64 verification changed while forward proxy was dialing upstream",
+            ),
+            async {
+                let (mut upstream, _) = listener.accept().await.unwrap();
+                let mut received = Vec::new();
+                upstream.read_to_end(&mut received).await.unwrap();
+                received
+            },
+        );
+        assert_eq!(upstream_bytes, Vec::<u8>::new());
     }
 
     /// Whether a staged curl open to `destination` is admitted, and the
@@ -12508,7 +12738,7 @@ network_policies:
                         Some(("192.0.2.20:42123".parse().unwrap(), "192.0.2.10:3128".parse().unwrap())),
                         engine.into(), Arc::new(BinaryIdentityCache::new()), Arc::new(AtomicU32::new(0)),
                         None, AgentProposals::default(), Arc::new(None), Arc::new(None),
-                        None, None, None, None, None,
+                        None, None, None, None, None, None::<&PolicyDnsService>,
                     )).await;
                     drop(proxy);
                     result
@@ -12632,6 +12862,7 @@ network_policies:
                 None,
                 Some(&activity),
                 None,
+                None::<&PolicyDnsService>,
             ))
             .await
             .unwrap();
@@ -12829,6 +13060,7 @@ network_policies:
                     None,
                     None,
                     None,
+                    None::<&PolicyDnsService>,
                 )),
             ))
             .await
@@ -12988,6 +13220,7 @@ when {{
                 None,
                 None,
                 None,
+                None::<&PolicyDnsService>,
             )),
         ))
         .await
@@ -13097,6 +13330,7 @@ network_policies:
                 None,
                 None,
                 None,
+                None::<&PolicyDnsService>,
             )),
         )
         .await
@@ -13216,6 +13450,7 @@ network_policies:
                 None,
                 None,
                 None,
+                None::<&PolicyDnsService>,
             )),
         )
         .await
@@ -13344,6 +13579,7 @@ network_policies:
                 None,
                 None,
                 None,
+                None::<&PolicyDnsService>,
             )),
         )
         .await
@@ -13487,6 +13723,7 @@ network_policies:
                 None,
                 None,
                 None,
+                None::<&PolicyDnsService>,
             ))
             .await
         });

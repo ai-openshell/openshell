@@ -397,7 +397,7 @@ impl Drop for PolicyDnsRuntime {
 pub(crate) fn trusted_resolver() -> Result<SocketTrustedResolver> {
     resolve_trusted_resolver(
         std::env::var_os(openshell_core::sandbox_env::TRUSTED_DNS_SERVER),
-        trusted_resolver_from_resolv_conf,
+        || SocketTrustedResolver::from_resolv_conf("/etc/resolv.conf"),
     )
 }
 
@@ -446,10 +446,6 @@ fn parse_trusted_resolver(value: &str) -> Result<SocketAddr> {
         ));
     }
     Ok(address)
-}
-
-pub(crate) fn trusted_resolver_from_resolv_conf() -> Result<SocketTrustedResolver> {
-    SocketTrustedResolver::from_resolv_conf("/etc/resolv.conf")
 }
 
 #[cfg(test)]
