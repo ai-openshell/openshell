@@ -9,8 +9,8 @@ gateway-name resolution.
 ## Two layers
 
 - `OpenShellClient` — the curated, sandbox-focused surface: health, sandbox
-  CRUD, reusable sandbox template CRUD, readiness/deletion waits, and
-  non-streaming exec.
+  CRUD, reusable sandbox template CRUD, readiness/deletion waits, status
+  watches (`watch_sandbox_status`), and non-streaming exec.
 - `raw` — direct access to the generated tonic clients for RPCs the curated
   surface doesn't yet cover (providers, policy, logs, settings, SSH,
   forwarding).

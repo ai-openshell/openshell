@@ -17,6 +17,14 @@ use openshell_core::proto;
 use std::collections::HashMap;
 use std::time::Duration;
 
+macro_rules! timestamp_ms {
+    ($time:expr) => {
+        $time
+            .as_ref()
+            .and_then(|time| openshell_core::time::timestamp_to_millis(time).ok())
+    };
+}
+
 /// Missing targets are errors unless explicitly allowed.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct DeleteOptions {
@@ -198,11 +206,7 @@ impl From<proto::SandboxLogLine> for LogLine {
             // same reduction the CLI applies at its own presentation edge. An
             // absent or unrepresentable timestamp reads as 0, which is what
             // this field meant before the wire types gained presence.
-            timestamp_ms: value
-                .event_time
-                .as_ref()
-                .and_then(|time| openshell_core::time::timestamp_to_millis(time).ok())
-                .unwrap_or(0),
+            timestamp_ms: timestamp_ms!(value.event_time).unwrap_or(0),
             level: value.level,
             target: value.target,
             message: value.message,
@@ -215,11 +219,7 @@ impl From<proto::SandboxLogLine> for LogLine {
 impl From<proto::PlatformEvent> for PlatformEvent {
     fn from(value: proto::PlatformEvent) -> Self {
         Self {
-            timestamp_ms: value
-                .event_time
-                .as_ref()
-                .and_then(|time| openshell_core::time::timestamp_to_millis(time).ok())
-                .unwrap_or(0),
+            timestamp_ms: timestamp_ms!(value.event_time).unwrap_or(0),
             source: value.source,
             r#type: value.r#type,
             reason: value.reason,
@@ -435,6 +435,60 @@ pub struct SandboxRef {
     pub restart_count: u32,
     pub next_restart_at_ms: Option<i64>,
     pub main_process_started_at_ms: Option<i64>,
+    /// Readiness conditions the gateway reports; empty when it reports none.
+    pub conditions: Vec<SandboxCondition>,
+    /// Provisioning timing; absent when the gateway omits it.
+    pub provisioning: Option<SandboxProvisioning>,
+}
+
+/// Readiness condition reported for a sandbox.
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub struct SandboxCondition {
+    pub condition_type: String,
+    pub status: String,
+    pub reason: String,
+    pub message: String,
+    pub transition_time_ms: Option<i64>,
+}
+
+impl From<proto::SandboxCondition> for SandboxCondition {
+    fn from(value: proto::SandboxCondition) -> Self {
+        Self {
+            condition_type: value.r#type,
+            status: value.status,
+            reason: value.reason,
+            message: value.message,
+            transition_time_ms: timestamp_ms!(value.transition_time),
+        }
+    }
+}
+
+/// Provisioning timing reported for a sandbox.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub struct SandboxProvisioning {
+    /// Deadline of the attempt in progress; absent once it ends.
+    pub deadline_ms: Option<i64>,
+    /// When the gateway timed the attempt out.
+    pub timeout_ms: Option<i64>,
+}
+
+impl SandboxProvisioning {
+    /// Whether the gateway has timed the attempt out.
+    #[must_use]
+    pub fn timed_out(&self) -> bool {
+        self.timeout_ms.is_some()
+    }
+}
+
+impl From<proto::SandboxProvisioning> for SandboxProvisioning {
+    fn from(value: proto::SandboxProvisioning) -> Self {
+        Self {
+            deadline_ms: timestamp_ms!(value.deadline),
+            timeout_ms: timestamp_ms!(value.timeout_time),
+        }
+    }
 }
 
 /// Reusable workload template revision used to create a sandbox.
@@ -462,16 +516,18 @@ impl SandboxRef {
                 (
                     status.exit_code,
                     status.restart_count,
-                    status
-                        .next_restart_time
-                        .as_ref()
-                        .and_then(|time| openshell_core::time::timestamp_to_millis(time).ok()),
-                    status
-                        .main_process_started_time
-                        .as_ref()
-                        .and_then(|time| openshell_core::time::timestamp_to_millis(time).ok()),
+                    timestamp_ms!(status.next_restart_time),
+                    timestamp_ms!(status.main_process_started_time),
                 )
             });
+        let conditions = sandbox.status.as_ref().map_or_else(Vec::new, |status| {
+            status.conditions.iter().cloned().map(Into::into).collect()
+        });
+        let provisioning = sandbox
+            .status
+            .as_ref()
+            .and_then(|status| status.provisioning.clone())
+            .map(Into::into);
         let meta = sandbox.metadata.unwrap_or_default();
         Self {
             id: meta.id,
@@ -490,6 +546,8 @@ impl SandboxRef {
             restart_count,
             next_restart_at_ms,
             main_process_started_at_ms,
+            conditions,
+            provisioning,
         }
     }
 }
