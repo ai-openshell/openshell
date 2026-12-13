@@ -52,9 +52,10 @@ pub(crate) struct PublishRequest {
     /// Trusted resolver addresses that passed the destination rules of at
     /// least one eligible endpoint, in resolver order.
     pub(crate) pinned_addresses: Vec<IpAddr>,
-    /// Upstream resolver epoch active when IPv6 addresses were filtered; `None`
-    /// for IPv4, host-gateway aliases, and direct test store fixtures.
-    pub(crate) upstream_epoch: Option<u64>,
+    /// Resolver NAT64 verification revision active when IPv6 addresses were
+    /// filtered; `None` for IPv4, host-gateway aliases, and direct test store
+    /// fixtures.
+    pub(crate) nat64_epoch: Option<u64>,
 }
 
 #[derive(Debug, Clone)]
@@ -71,7 +72,7 @@ pub(crate) struct ResolvedEndpointRecord {
     pub(crate) expires_at: Instant,
     /// Deduplicated, in resolver order. Empty for an observation.
     pub(crate) pinned_addresses: Vec<IpAddr>,
-    pub(crate) upstream_epoch: Option<u64>,
+    pub(crate) nat64_epoch: Option<u64>,
 }
 
 impl ResolvedEndpointRecord {
@@ -256,7 +257,7 @@ struct Publication {
     policy_generation: u64,
     ttl: Duration,
     pinned_addresses: Vec<IpAddr>,
-    upstream_epoch: Option<u64>,
+    nat64_epoch: Option<u64>,
 }
 
 struct StoreState {
@@ -356,7 +357,7 @@ impl ResolvedEndpointStore {
                 policy_generation: request.policy_generation,
                 ttl: request.ttl,
                 pinned_addresses,
-                upstream_epoch: request.upstream_epoch,
+                nat64_epoch: request.nat64_epoch,
             },
             now,
         )
@@ -386,7 +387,7 @@ impl ResolvedEndpointStore {
                 policy_generation,
                 ttl: super::MAX_MAPPING_TTL,
                 pinned_addresses: Vec::new(),
-                upstream_epoch: None,
+                nat64_epoch: None,
             },
             now,
         )
@@ -412,7 +413,7 @@ impl ResolvedEndpointStore {
             policy_generation,
             ttl,
             pinned_addresses,
-            upstream_epoch,
+            nat64_epoch,
         } = publication;
         let family = key.family;
         let mut state = self.state.write().map_err(|_| PublishError::LockPoisoned)?;
@@ -484,7 +485,7 @@ impl ResolvedEndpointStore {
             created_at: now,
             expires_at: now + ttl,
             pinned_addresses,
-            upstream_epoch,
+            nat64_epoch,
         };
         state.expired_allocations.remove(&synthetic_address);
         state.records.insert(synthetic_address, record.clone());
@@ -625,7 +626,7 @@ mod tests {
             policy_generation: generation,
             ttl,
             pinned_addresses: vec!["203.0.113.8".parse().unwrap()],
-            upstream_epoch: None,
+            nat64_epoch: None,
         }
     }
 

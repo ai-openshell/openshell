@@ -22,11 +22,12 @@ use openshell_ocsf::{ConfigStateChangeBuilder, SeverityId, StateId, StatusId};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UdpSocket;
-use tokio::time::{Instant, timeout, timeout_at};
+use tokio::time::{Instant, timeout_at};
 
 pub(crate) const DEFAULT_EXCHANGE_TIMEOUT: Duration = Duration::from_secs(2);
 /// Shared deadline across retries and failover for a single policy DNS lookup,
@@ -75,6 +76,9 @@ impl AddressFamily {
 pub(crate) struct TrustedAnswer {
     pub(crate) addresses: Vec<IpAddr>,
     pub(crate) ttl: Duration,
+    /// Resolver NAT64 verification revision active when an IPv6 answer was
+    /// verified; `None` for IPv4, host-gateway aliases, and fixed test mocks.
+    pub(crate) nat64_epoch: Option<u64>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -99,10 +103,10 @@ pub(crate) enum ResolveError {
     UpstreamChanged,
 }
 
-fn apply_nat64_probe(
+fn parse_nat64_probe(
     result: Result<TrustedAnswer, ResolveError>,
 ) -> Result<(Vec<Nat64Prefix>, Duration), ResolveError> {
-    let parsed = match result {
+    match result {
         Ok(answer) => extract_discovered_prefixes(&answer.addresses).map(|prefixes| {
             (
                 prefixes,
@@ -111,16 +115,6 @@ fn apply_nat64_probe(
         }),
         Err(ResolveError::NoData | ResolveError::NxDomain) => Ok((Vec::new(), MAX_NAT64_CACHE_TTL)),
         Err(error) => Err(error),
-    };
-    match parsed {
-        Ok((prefixes, ttl)) => {
-            nat64::replace_discovered_prefixes(prefixes.clone());
-            Ok((prefixes, ttl))
-        }
-        Err(error) => {
-            nat64::mark_discovery_unverified();
-            Err(error)
-        }
     }
 }
 
@@ -131,21 +125,11 @@ pub(crate) trait TrustedResolver: Send + Sync {
         family: AddressFamily,
     ) -> impl Future<Output = Result<TrustedAnswer, ResolveError>> + Send;
 
-    fn discover_nat64(
-        &self,
-    ) -> impl Future<Output = Result<Vec<Nat64Prefix>, ResolveError>> + Send {
-        async move {
-            let name = NormalizedName::parse("ipv4only.arpa").expect("static name is valid");
-            apply_nat64_probe(self.resolve(&name, AddressFamily::Ipv6).await)
-                .map(|(prefixes, _)| prefixes)
-        }
-    }
-
     fn ensure_nat64_current(&self) -> impl Future<Output = Result<u64, ResolveError>> + Send {
-        std::future::ready(Ok(self.upstream_epoch()))
+        std::future::ready(Ok(self.nat64_epoch()))
     }
 
-    fn upstream_epoch(&self) -> u64 {
+    fn nat64_epoch(&self) -> u64 {
         0
     }
 
@@ -159,47 +143,42 @@ struct ResolverState {
     servers: Arc<[SocketAddr]>,
     fingerprint: Option<FileFingerprint>,
     last_stat_at: Option<Instant>,
-    upstream_epoch: u64,
+    /// Incremented whenever the configured upstream server list changes.
+    config_epoch: u64,
     active_server: Option<SocketAddr>,
     verified_until: Option<Instant>,
     discovered_prefixes: Vec<Nat64Prefix>,
 }
 
 impl ResolverState {
-    fn advance_upstream(&mut self, active_server: Option<SocketAddr>) {
-        self.upstream_epoch = self.upstream_epoch.saturating_add(1);
-        self.active_server = active_server;
+    fn advance_config(&mut self, servers: Arc<[SocketAddr]>, nat64_epoch: &AtomicU64) {
+        self.servers = servers;
+        self.config_epoch = self.config_epoch.saturating_add(1);
+        nat64_epoch.fetch_add(1, Ordering::AcqRel);
+        self.active_server = None;
         self.verified_until = None;
         self.discovered_prefixes.clear();
         nat64::mark_discovery_unverified();
     }
 
-    fn nat64_is_fresh(&self, pinned: Option<SocketAddr>, now: Instant) -> bool {
-        let server_matches = pinned.map_or_else(
-            || self.active_server.is_some(),
-            |s| self.active_server == Some(s),
-        );
-        server_matches
-            && self.verified_until.is_some_and(|until| now < until)
-            && !nat64::is_discovery_unverified()
-    }
-
-    fn check_nat64_cache(
+    fn nat64_cache_hit(
         &self,
-        pinned: Option<SocketAddr>,
+        pinned: Option<(SocketAddr, u64)>,
         now: Instant,
     ) -> Result<bool, ResolveError> {
-        if pinned.is_some_and(|server| !self.servers.contains(&server)) {
+        if let Some((server, expected_config_epoch)) = pinned
+            && (self.config_epoch != expected_config_epoch || !self.servers.contains(&server))
+        {
             return Err(ResolveError::UpstreamChanged);
         }
-        Ok(self.nat64_is_fresh(pinned, now))
+        let server_matches = match pinned {
+            Some((server, _)) => self.active_server == Some(server),
+            None => self.active_server.is_some(),
+        };
+        Ok(server_matches
+            && self.verified_until.is_some_and(|until| now < until)
+            && !nat64::is_discovery_unverified())
     }
-}
-
-#[derive(Debug)]
-enum Nat64Check {
-    Verified,
-    Unverified(ResolveError),
 }
 
 /// Trusted DNS client using host `/etc/resolv.conf` upstreams or one
@@ -212,6 +191,9 @@ struct SocketTrustedResolverInner {
     resolv_conf_path: Option<PathBuf>,
     reload_gate: tokio::sync::Mutex<()>,
     nat64_gate: tokio::sync::Mutex<()>,
+    /// Monotonically incremented before any NAT64 verification or prefix
+    /// state change so publication and pin checks can revalidate lock-free.
+    nat64_epoch: AtomicU64,
     state: Mutex<ResolverState>,
     exchange_timeout: Duration,
     lookup_timeout: Duration,
@@ -274,12 +256,11 @@ impl SocketTrustedResolver {
         let socket = UdpSocket::bind(bind).await?;
         socket.connect(server).await?;
 
-        let rem = || deadline.saturating_duration_since(Instant::now());
-        timeout(rem(), socket.send(request))
+        timeout_at(deadline, socket.send(request))
             .await
             .map_err(|_| ResolveError::Timeout)??;
         let mut response = vec![0_u8; MAX_DNS_MESSAGE_BYTES + 1];
-        let received = timeout(rem(), socket.recv(&mut response))
+        let received = timeout_at(deadline, socket.recv(&mut response))
             .await
             .map_err(|_| ResolveError::Timeout)??;
         if received > MAX_DNS_MESSAGE_BYTES {
@@ -295,27 +276,26 @@ impl SocketTrustedResolver {
         request: &[u8],
         deadline: Instant,
     ) -> Result<Vec<u8>, ResolveError> {
-        let rem = || deadline.saturating_duration_since(Instant::now());
-        let mut stream = timeout(rem(), connect_tcp_nodelay_best_effort(server))
+        let mut stream = timeout_at(deadline, connect_tcp_nodelay_best_effort(server))
             .await
             .map_err(|_| ResolveError::Timeout)??;
 
         let request_len = u16::try_from(request.len()).map_err(|_| ResolveError::Oversized)?;
-        timeout(rem(), stream.write_u16(request_len))
+        timeout_at(deadline, stream.write_u16(request_len))
             .await
             .map_err(|_| ResolveError::Timeout)??;
-        timeout(rem(), stream.write_all(request))
+        timeout_at(deadline, stream.write_all(request))
             .await
             .map_err(|_| ResolveError::Timeout)??;
 
-        let response_len = timeout(rem(), stream.read_u16())
+        let response_len = timeout_at(deadline, stream.read_u16())
             .await
             .map_err(|_| ResolveError::Timeout)?? as usize;
         if response_len > MAX_DNS_MESSAGE_BYTES {
             return Err(ResolveError::Oversized);
         }
         let mut response = vec![0_u8; response_len];
-        timeout(rem(), stream.read_exact(&mut response))
+        timeout_at(deadline, stream.read_exact(&mut response))
             .await
             .map_err(|_| ResolveError::Timeout)??;
         Ok(response)
@@ -359,11 +339,12 @@ impl SocketTrustedResolver {
             resolv_conf_path,
             reload_gate: tokio::sync::Mutex::new(()),
             nat64_gate: tokio::sync::Mutex::new(()),
+            nat64_epoch: AtomicU64::new(1),
             state: Mutex::new(ResolverState {
                 servers: servers.into(),
                 fingerprint,
                 last_stat_at,
-                upstream_epoch: 1,
+                config_epoch: 1,
                 active_server: None,
                 verified_until: None,
                 discovered_prefixes: Vec::new(),
@@ -382,10 +363,14 @@ impl SocketTrustedResolver {
 
     fn current_servers(&self) -> (Arc<[SocketAddr]>, u64) {
         let state = self.lock_state();
-        (Arc::clone(&state.servers), state.upstream_epoch)
+        (Arc::clone(&state.servers), state.config_epoch)
     }
 
-    async fn stat_resolv_conf(&self, path: &Path, now: Instant) -> Option<FileFingerprint> {
+    async fn stat_resolv_conf(
+        &self,
+        path: &Path,
+        now: Instant,
+    ) -> Option<(FileFingerprint, Option<FileFingerprint>)> {
         let Ok(metadata) = tokio::fs::metadata(path).await else {
             self.lock_state().last_stat_at = Some(now);
             tracing::warn!(path = %path.display(), "failed to stat resolv.conf; retaining previous upstreams");
@@ -394,7 +379,8 @@ impl SocketTrustedResolver {
         let fingerprint = FileFingerprint::from_metadata(&metadata);
         let mut state = self.lock_state();
         state.last_stat_at = Some(now);
-        (state.fingerprint.as_ref() != Some(&fingerprint)).then_some(fingerprint)
+        (state.fingerprint.as_ref() != Some(&fingerprint))
+            .then(|| (fingerprint, state.fingerprint.clone()))
     }
 
     /// Check `/etc/resolv.conf` metadata asynchronously with a steady-path
@@ -412,15 +398,20 @@ impl SocketTrustedResolver {
                     .last_stat_at
                     .is_some_and(|checked| now.saturating_duration_since(checked) < STAT_COOLDOWN)
             {
-                return (Arc::clone(&state.servers), state.upstream_epoch);
+                return (Arc::clone(&state.servers), state.config_epoch);
             }
         }
-        if self.stat_resolv_conf(path, now).await.is_none() {
+        let Some((initial_fp, pre_lock_fp)) = self.stat_resolv_conf(path, now).await else {
             return self.current_servers();
-        }
+        };
         let _reload_guard = self.0.reload_gate.lock().await;
-        let Some(fingerprint) = self.stat_resolv_conf(path, Instant::now()).await else {
-            return self.current_servers();
+        let fingerprint = if self.lock_state().fingerprint == pre_lock_fp {
+            initial_fp
+        } else {
+            let Some((fp, _)) = self.stat_resolv_conf(path, Instant::now()).await else {
+                return self.current_servers();
+            };
+            fp
         };
         let Ok(contents) = tokio::fs::read_to_string(path).await else {
             tracing::warn!(path = %path.display(), "failed to read resolv.conf; retaining previous upstreams");
@@ -432,14 +423,13 @@ impl SocketTrustedResolver {
             state.fingerprint = Some(fingerprint);
             if parsed.is_empty() {
                 tracing::warn!(path = %path.display(), "resolv.conf had no usable nameservers; retaining previous upstreams");
-                return (Arc::clone(&state.servers), state.upstream_epoch);
+                return (Arc::clone(&state.servers), state.config_epoch);
             }
             if parsed.as_ref() == state.servers.as_ref() {
-                return (Arc::clone(&state.servers), state.upstream_epoch);
+                return (Arc::clone(&state.servers), state.config_epoch);
             }
-            state.servers = Arc::clone(&parsed);
-            state.advance_upstream(None);
-            (Arc::clone(&state.servers), state.upstream_epoch)
+            state.advance_config(Arc::clone(&parsed), &self.0.nat64_epoch);
+            (Arc::clone(&state.servers), state.config_epoch)
         };
         emit_upstream_updated(&servers);
         (servers, epoch)
@@ -447,90 +437,118 @@ impl SocketTrustedResolver {
 
     async fn ensure_nat64(
         &self,
-        pinned_server: Option<SocketAddr>,
-        deadline: Instant,
-    ) -> Result<Nat64Check, ResolveError> {
-        if self
-            .lock_state()
-            .check_nat64_cache(pinned_server, Instant::now())?
+        pinned: Option<(SocketAddr, u64)>,
+        caller_deadline: Option<Instant>,
+    ) -> Result<(u64, Option<ResolveError>), ResolveError> {
         {
-            return Ok(Nat64Check::Verified);
+            let state = self.lock_state();
+            if state.nat64_cache_hit(pinned, Instant::now())? {
+                return Ok((self.0.nat64_epoch.load(Ordering::Acquire), None));
+            }
         }
 
-        // Serialize RFC 7050 re-discovery under one probe mutex bounded by the caller deadline.
-        let _gate = timeout_at(deadline, self.0.nat64_gate.lock())
+        // Serialize RFC 7050 re-discovery under one probe mutex bounded by the
+        // caller deadline (or lookup timeout when called without a caller cap).
+        let gate_deadline =
+            caller_deadline.unwrap_or_else(|| Instant::now() + self.0.lookup_timeout);
+        let _gate = timeout_at(gate_deadline, self.0.nat64_gate.lock())
             .await
             .map_err(|_| ResolveError::Timeout)?;
 
-        let (servers, start_epoch) = {
-            let mut state = self.lock_state();
+        let (servers, mut probe_config_epoch) = {
+            let state = self.lock_state();
             let now = Instant::now();
-            if state.check_nat64_cache(pinned_server, now)? {
-                return Ok(Nat64Check::Verified);
+            if state.nat64_cache_hit(pinned, now)? {
+                return Ok((self.0.nat64_epoch.load(Ordering::Acquire), None));
             }
-            if deadline <= now {
+            if caller_deadline.is_some_and(|deadline| deadline <= now) {
                 return Err(ResolveError::Timeout);
             }
-            if let Some(server) = pinned_server
-                && state.active_server != Some(server)
-            {
-                state.advance_upstream(Some(server));
-            }
-            let servers = pinned_server
-                .map_or_else(|| Arc::clone(&state.servers), |server| Arc::from([server]));
-            (servers, state.upstream_epoch)
+            let servers = match pinned {
+                Some((server, _)) => Arc::from([server]),
+                None => Arc::clone(&state.servers),
+            };
+            (servers, state.config_epoch)
         };
 
-        let probe_budget = self
-            .0
-            .exchange_timeout
-            .saturating_mul(u32::try_from(ATTEMPTS_PER_SERVER).unwrap())
-            .min(self.0.lookup_timeout);
         let ipv4only = NormalizedName::parse("ipv4only.arpa").expect("static name is valid");
+        let probe_deadline = Instant::now() + self.0.lookup_timeout;
+        let probe_fut = self.resolve_chain(
+            &ipv4only,
+            AddressFamily::Ipv6,
+            servers,
+            &mut probe_config_epoch,
+            pinned.is_some(),
+            probe_deadline,
+        );
 
-        // Bound wait by caller deadline without letting a caller-starved cutoff
-        // mark shared discovery unverified.
-        let probe_result = timeout_at(
-            deadline,
-            self.resolve_chain(
-                &ipv4only,
-                AddressFamily::Ipv6,
-                servers,
-                start_epoch,
-                pinned_server.is_some(),
-                Instant::now() + probe_budget,
-            ),
-        )
-        .await
-        .map_err(|_| ResolveError::Timeout)?;
+        // Keep a caller-starved cutoff local to that lookup without clearing
+        // shared NAT64 verification. Uncapped discovery/refresh calls commit
+        // genuine full-budget timeouts as unverified.
+        let probe_result = match caller_deadline {
+            Some(deadline) => timeout_at(deadline, probe_fut)
+                .await
+                .map_err(|_| ResolveError::Timeout)?,
+            None => probe_fut.await,
+        };
 
-        let (probe_answer, answered_server, answered_epoch) = match probe_result {
-            Ok((answer, server, epoch)) => (answer, Some(server), epoch),
-            Err(error) => (Err(error), pinned_server, start_epoch),
+        let (probe_answer, answered_server) = match probe_result {
+            Ok((answer, server)) => (answer, Some(server)),
+            Err(error) => (Err(error), pinned.map(|(server, _)| server)),
         };
 
         let mut state = self.lock_state();
-        if state.upstream_epoch != answered_epoch
+        if state.config_epoch != probe_config_epoch
             || answered_server.is_some_and(|server| !state.servers.contains(&server))
         {
             return Err(ResolveError::UpstreamChanged);
         }
-        if let Some(server) = answered_server
-            && state.active_server != Some(server)
-        {
-            state.upstream_epoch = state.upstream_epoch.saturating_add(1);
-            state.active_server = Some(server);
-        }
-        match apply_nat64_probe(probe_answer) {
+
+        match parse_nat64_probe(probe_answer) {
             Ok((prefixes, ttl)) => {
+                let changed = state.active_server != answered_server
+                    || state.discovered_prefixes != prefixes
+                    || nat64::is_discovery_unverified();
+                if changed {
+                    self.0.nat64_epoch.fetch_add(1, Ordering::AcqRel);
+                }
+                state.discovered_prefixes.clone_from(&prefixes);
+                nat64::replace_discovered_prefixes(prefixes);
+                state.active_server = answered_server;
                 state.verified_until = Some(Instant::now() + ttl);
-                state.discovered_prefixes = prefixes;
-                Ok(Nat64Check::Verified)
+                Ok((self.0.nat64_epoch.load(Ordering::Acquire), None))
             }
             Err(error) => {
+                self.0.nat64_epoch.fetch_add(1, Ordering::AcqRel);
+                nat64::mark_discovery_unverified();
+                state.active_server = answered_server;
                 state.verified_until = None;
                 state.discovered_prefixes.clear();
-                Ok(Nat64Check::Unverified(error))
+                Ok((self.0.nat64_epoch.load(Ordering::Acquire), Some(error)))
+            }
+        }
+    }
+
+    async fn refresh_and_ensure_nat64(&self) -> Result<(u64, Option<ResolveError>), ResolveError> {
+        for attempt in 0..2 {
+            let _ = self.refresh_resolv_conf(false).await;
+            match self.ensure_nat64(None, None).await {
+                Ok(result) => return Ok(result),
+                Err(ResolveError::UpstreamChanged) if attempt == 0 => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Err(ResolveError::UpstreamChanged)
+    }
+
+    pub(crate) async fn discover_nat64(&self) -> Result<Vec<Nat64Prefix>, ResolveError> {
+        match self.refresh_and_ensure_nat64().await? {
+            (_, Some(error)) => Err(error),
+            (epoch, None) => {
+                let state = self.lock_state();
+                (self.0.nat64_epoch.load(Ordering::Acquire) == epoch)
+                    .then(|| state.discovered_prefixes.clone())
+                    .ok_or(ResolveError::UpstreamChanged)
             }
         }
     }
@@ -540,7 +558,7 @@ impl SocketTrustedResolver {
         name: Name,
         record_type: RecordType,
         servers: &mut Arc<[SocketAddr]>,
-        start_upstream_epoch: &mut u64,
+        config_epoch: &mut u64,
         pinned: bool,
         deadline: Instant,
     ) -> Result<(Option<Message>, SocketAddr), ResolveError> {
@@ -569,11 +587,9 @@ impl SocketTrustedResolver {
                     if !pinned && !reloaded_on_failure {
                         reloaded_on_failure = true;
                         let (fresh_servers, fresh_epoch) = self.refresh_resolv_conf(true).await;
-                        if fresh_epoch != *start_upstream_epoch
-                            && fresh_servers.as_ref() != servers.as_ref()
-                        {
+                        if fresh_epoch != *config_epoch {
                             *servers = fresh_servers;
-                            *start_upstream_epoch = fresh_epoch;
+                            *config_epoch = fresh_epoch;
                             server_idx = 0;
                             server_attempts = 0;
                             continue;
@@ -596,10 +612,10 @@ impl SocketTrustedResolver {
         name: &NormalizedName,
         family: AddressFamily,
         mut servers: Arc<[SocketAddr]>,
-        mut start_upstream_epoch: u64,
+        config_epoch: &mut u64,
         pinned: bool,
         deadline: Instant,
-    ) -> Result<(Result<TrustedAnswer, ResolveError>, SocketAddr, u64), ResolveError> {
+    ) -> Result<(Result<TrustedAnswer, ResolveError>, SocketAddr), ResolveError> {
         let mut current = name.as_absolute_name();
         let mut visited = BTreeSet::from([canonical_name(&current)]);
         let mut chain_ttl = u32::MAX;
@@ -612,13 +628,13 @@ impl SocketTrustedResolver {
                     current.clone(),
                     family.record_type(),
                     &mut servers,
-                    &mut start_upstream_epoch,
+                    config_epoch,
                     pinned,
                     deadline,
                 )
                 .await?;
             let Some(response) = response else {
-                return Ok((Err(ResolveError::NxDomain), server, start_upstream_epoch));
+                return Ok((Err(ResolveError::NxDomain), server));
             };
             let parsed = parse_answer_records(&response, family);
             let mut cursor = current_key;
@@ -636,14 +652,14 @@ impl SocketTrustedResolver {
                         Ok(TrustedAnswer {
                             addresses,
                             ttl: Duration::from_secs(u64::from(chain_ttl.min(address_ttl))),
+                            nat64_epoch: None,
                         }),
                         server,
-                        start_upstream_epoch,
                     ));
                 }
 
                 let Some((target, ttl)) = parsed.cnames.get(&cursor) else {
-                    return Ok((Err(ResolveError::NoData), server, start_upstream_epoch));
+                    return Ok((Err(ResolveError::NoData), server));
                 };
                 cname_hops += 1;
                 if cname_hops > MAX_CNAME_HOPS {
@@ -674,46 +690,41 @@ impl TrustedResolver for SocketTrustedResolver {
         family: AddressFamily,
     ) -> Result<TrustedAnswer, ResolveError> {
         let deadline = Instant::now() + self.0.lookup_timeout;
-        let (servers, start_epoch) = self.refresh_resolv_conf(false).await;
-        let (answer, server, _) = self
-            .resolve_chain(name, family, servers, start_epoch, false, deadline)
-            .await?;
-        let answer = answer?;
-        if family == AddressFamily::Ipv6 {
-            self.ensure_nat64(Some(server), deadline).await?;
+        for attempt in 0..2 {
+            let (servers, mut config_epoch) = self.refresh_resolv_conf(false).await;
+            let (answer, server) = self
+                .resolve_chain(name, family, servers, &mut config_epoch, false, deadline)
+                .await?;
+            let mut answer = answer?;
+            if family == AddressFamily::Ipv6 {
+                match self
+                    .ensure_nat64(Some((server, config_epoch)), Some(deadline))
+                    .await
+                {
+                    Ok((epoch, _)) => {
+                        answer.nat64_epoch = Some(epoch);
+                    }
+                    Err(ResolveError::UpstreamChanged)
+                        if attempt == 0 && Instant::now() < deadline =>
+                    {
+                        continue;
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+            return Ok(answer);
         }
-        Ok(answer)
-    }
-
-    async fn discover_nat64(&self) -> Result<Vec<Nat64Prefix>, ResolveError> {
-        let _ = self.refresh_resolv_conf(false).await;
-        let deadline = Instant::now() + self.0.lookup_timeout;
-        match self.ensure_nat64(None, deadline).await? {
-            Nat64Check::Verified => Ok(self.lock_state().discovered_prefixes.clone()),
-            Nat64Check::Unverified(error) => Err(error),
-        }
+        Err(ResolveError::UpstreamChanged)
     }
 
     async fn ensure_nat64_current(&self) -> Result<u64, ResolveError> {
-        let now = Instant::now();
-        {
-            let state = self.lock_state();
-            let stat_fresh = self.0.resolv_conf_path.is_none()
-                || state
-                    .last_stat_at
-                    .is_some_and(|checked| now.saturating_duration_since(checked) < STAT_COOLDOWN);
-            if stat_fresh && state.nat64_is_fresh(None, now) {
-                return Ok(state.upstream_epoch);
-            }
-        }
-        let _ = self.refresh_resolv_conf(false).await;
-        let deadline = Instant::now() + self.0.lookup_timeout;
-        self.ensure_nat64(None, deadline).await?;
-        Ok(self.upstream_epoch())
+        self.refresh_and_ensure_nat64()
+            .await
+            .map(|(epoch, _)| epoch)
     }
 
-    fn upstream_epoch(&self) -> u64 {
-        self.lock_state().upstream_epoch
+    fn nat64_epoch(&self) -> u64 {
+        self.0.nat64_epoch.load(Ordering::Acquire)
     }
 
     fn lookup_timeout(&self) -> Duration {
@@ -864,7 +875,7 @@ fn canonical_name(name: &Name) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(in crate::policy_dns) mod tests {
     use super::*;
     use hickory_proto::rr::Record;
     use hickory_proto::rr::rdata::{A, AAAA, CNAME};
@@ -1081,11 +1092,12 @@ mod tests {
         ));
     }
 
-    async fn spawn_mock_dns<F>(
+    async fn spawn_async_mock_dns<F, Fut>(
         handler: F,
     ) -> (SocketAddr, Arc<AtomicUsize>, tokio::task::JoinHandle<()>)
     where
-        F: Fn(&Message) -> Option<Message> + Send + Sync + 'static,
+        F: Fn(Message) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Option<Message>> + Send,
     {
         let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let addr = udp.local_addr().unwrap();
@@ -1098,7 +1110,7 @@ mod tests {
                 let Ok(request) = Message::from_vec(&wire[..length]) else {
                     continue;
                 };
-                if let Some(response) = handler(&request)
+                if let Some(response) = handler(request).await
                     && let Ok(bytes) = response.to_vec()
                 {
                     let _ = udp.send_to(&bytes, peer).await;
@@ -1108,7 +1120,20 @@ mod tests {
         (addr, hits, task)
     }
 
-    fn dns_response(request: &Message, code: ResponseCode, records: Vec<Record>) -> Message {
+    pub(in crate::policy_dns) async fn spawn_mock_dns<F>(
+        handler: F,
+    ) -> (SocketAddr, Arc<AtomicUsize>, tokio::task::JoinHandle<()>)
+    where
+        F: Fn(&Message) -> Option<Message> + Send + Sync + 'static,
+    {
+        spawn_async_mock_dns(move |request| std::future::ready(handler(&request))).await
+    }
+
+    pub(in crate::policy_dns) fn dns_response(
+        request: &Message,
+        code: ResponseCode,
+        records: Vec<Record>,
+    ) -> Message {
         let mut response = Message::response(request.metadata.id, OpCode::Query);
         response.metadata.response_code = code;
         response.queries = request.queries.clone();
@@ -1362,12 +1387,13 @@ mod tests {
             Duration::from_millis(400),
         );
         assert_eq!(resolver.discover_nat64().await.unwrap(), vec![p1]);
-        let epoch1 = resolver.upstream_epoch();
-        resolver
+        let rev1 = resolver.nat64_epoch();
+        let answer = resolver
             .resolve(&target, AddressFamily::Ipv6)
             .await
             .unwrap();
-        resolver.ensure_nat64_current().await.unwrap();
+        assert_eq!(answer.nat64_epoch, Some(rev1));
+        assert_eq!(resolver.ensure_nat64_current().await.unwrap(), rev1);
         assert_eq!(hits1.load(Ordering::Acquire), 2);
         assert_eq!(
             nat64::classify("3fff:7101::a9fe:a9fe".parse().unwrap()),
@@ -1378,13 +1404,15 @@ mod tests {
         task1.abort();
         let (silent_srv1, _, task_silent1) = spawn_mock_dns(|_| None).await;
         resolver.lock_state().servers = Arc::from([silent_srv1, srv2]);
-        resolver
+        let failover_answer = resolver
             .resolve(&target, AddressFamily::Ipv6)
             .await
             .unwrap();
-        assert!(resolver.upstream_epoch() > epoch1);
+        let rev2 = resolver.nat64_epoch();
+        assert!(rev2 > rev1);
+        assert_eq!(failover_answer.nat64_epoch, Some(rev2));
         assert_eq!(hits2.load(Ordering::Acquire), 2);
-        resolver.ensure_nat64_current().await.unwrap();
+        assert_eq!(resolver.ensure_nat64_current().await.unwrap(), rev2);
         assert_eq!(hits2.load(Ordering::Acquire), 2);
         assert_eq!(
             nat64::classify("3fff:7101::a9fe:a9fe".parse().unwrap()),
@@ -1410,18 +1438,20 @@ mod tests {
             state.verified_until = Some(Instant::now() - Duration::from_secs(1));
         }
         let err = starved
-            .ensure_nat64(Some(drop_probe), Instant::now() + Duration::from_millis(20))
+            .ensure_nat64(
+                Some((drop_probe, 1)),
+                Some(Instant::now() + Duration::from_millis(20)),
+            )
             .await
             .unwrap_err();
         assert!(matches!(err, ResolveError::Timeout));
         assert!(!nat64::is_discovery_unverified());
 
-        // 4. Failed ipv4only.arpa marks Unverified (keeping configured prefixes), then recovers.
-        {
-            let mut state = resolver.lock_state();
-            state.servers = Arc::from([srv_fail]);
-            state.advance_upstream(None);
-        }
+        // 4. Failed ipv4only.arpa marks Unverified (keeping configured prefixes), then recovers
+        //    and an unchanged expired re-probe leaves nat64_epoch stable.
+        resolver
+            .lock_state()
+            .advance_config(Arc::from([srv_fail]), &resolver.0.nat64_epoch);
         resolver
             .resolve(&target, AddressFamily::Ipv6)
             .await
@@ -1436,17 +1466,118 @@ mod tests {
             nat64::Classification::Translated(Ipv4Addr::new(104, 16, 132, 229))
         );
 
-        {
-            let mut state = resolver.lock_state();
-            state.servers = Arc::from([srv2]);
-            state.advance_upstream(None);
-        }
+        resolver
+            .lock_state()
+            .advance_config(Arc::from([srv2]), &resolver.0.nat64_epoch);
         assert_eq!(resolver.discover_nat64().await.unwrap(), vec![p2]);
         assert!(!nat64::is_discovery_unverified());
+        let rev_recovered = resolver.nat64_epoch();
+        resolver.lock_state().verified_until = Some(Instant::now() - Duration::from_secs(1));
+        assert_eq!(
+            resolver.ensure_nat64_current().await.unwrap(),
+            rev_recovered
+        );
 
         task_silent1.abort();
         task_drop.abort();
         task2.abort();
         task_fail.abort();
+    }
+
+    #[tokio::test]
+    async fn obsolete_nat64_probe_cannot_overwrite_or_clear_newer_verification() {
+        struct ProbeGate {
+            started: tokio::sync::Notify,
+            release: tokio::sync::Notify,
+            fail: std::sync::atomic::AtomicBool,
+            count: AtomicUsize,
+        }
+        let _guard = crate::test_support::lock_nat64_test().await;
+        let p1: Nat64Prefix = "3fff:7301::/96".parse().unwrap();
+        let p2: Nat64Prefix = "3fff:7302::/96".parse().unwrap();
+
+        let gate = Arc::new(ProbeGate {
+            started: tokio::sync::Notify::new(),
+            release: tokio::sync::Notify::new(),
+            fail: std::sync::atomic::AtomicBool::new(false),
+            count: AtomicUsize::new(0),
+        });
+        let gate_h = Arc::clone(&gate);
+        let (srv1, _, srv1_task) = spawn_async_mock_dns(move |req| {
+            let gate = Arc::clone(&gate_h);
+            async move {
+                let n = gate.count.fetch_add(1, Ordering::AcqRel);
+                if n >= 1 {
+                    gate.started.notify_one();
+                    gate.release.notified().await;
+                }
+                if n >= 1 && gate.fail.load(Ordering::Acquire) {
+                    Some(dns_response(&req, ResponseCode::ServFail, Vec::new()))
+                } else {
+                    let ip = "3fff:7301::c000:aa".parse().unwrap();
+                    let rec =
+                        Record::from_rdata(req.queries[0].name.clone(), 120, RData::AAAA(AAAA(ip)));
+                    Some(dns_response(&req, ResponseCode::NoError, vec![rec]))
+                }
+            }
+        })
+        .await;
+        let (srv2, _, srv2_task) = spawn_nat64_mock(
+            Some("3fff:7302::c000:aa".parse().unwrap()),
+            "3fff:7302::6810:84e5".parse().unwrap(),
+        )
+        .await;
+
+        let resolver = SocketTrustedResolver::from_parts(
+            vec![srv1],
+            None,
+            None,
+            Duration::from_millis(100),
+            Duration::from_secs(2),
+        );
+        assert_eq!(resolver.discover_nat64().await.unwrap(), vec![p1]);
+
+        for fail_obsolete in [false, true] {
+            gate.fail.store(fail_obsolete, Ordering::Release);
+            resolver.lock_state().verified_until = Some(Instant::now() - Duration::from_secs(1));
+            let old_epoch = resolver.lock_state().config_epoch;
+            let r = resolver.clone();
+            let in_flight =
+                tokio::spawn(async move { r.ensure_nat64(Some((srv1, old_epoch)), None).await });
+            gate.started.notified().await;
+
+            // Upstream switches while srv1's probe is still in flight; obsolete result is rejected.
+            resolver
+                .lock_state()
+                .advance_config(Arc::from([srv2]), &resolver.0.nat64_epoch);
+            let rev_after_switch = resolver.nat64_epoch();
+            assert!(nat64::is_discovery_unverified());
+            gate.release.notify_one();
+            assert!(matches!(
+                in_flight.await.unwrap(),
+                Err(ResolveError::UpstreamChanged)
+            ));
+            assert_eq!(resolver.nat64_epoch(), rev_after_switch);
+            assert!(nat64::is_discovery_unverified());
+
+            // srv2 commits cleanly; obsolete pinned srv1 check cannot touch srv2's verified cache.
+            assert_eq!(resolver.discover_nat64().await.unwrap(), vec![p2]);
+            let rev_srv2 = resolver.nat64_epoch();
+            assert!(matches!(
+                resolver.ensure_nat64(Some((srv1, old_epoch)), None).await,
+                Err(ResolveError::UpstreamChanged)
+            ));
+            assert_eq!(resolver.nat64_epoch(), rev_srv2);
+            assert!(!nat64::is_discovery_unverified());
+            assert_eq!(
+                nat64::classify("3fff:7302::a9fe:a9fe".parse().unwrap()),
+                nat64::Classification::Translated(Ipv4Addr::new(169, 254, 169, 254))
+            );
+            resolver
+                .lock_state()
+                .advance_config(Arc::from([srv1]), &resolver.0.nat64_epoch);
+        }
+        srv1_task.abort();
+        srv2_task.abort();
     }
 }

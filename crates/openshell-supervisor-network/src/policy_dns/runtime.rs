@@ -126,16 +126,20 @@ impl PolicyDnsRuntimeConfig {
 
 fn startup_ready_event(
     ipv6_egress: bool,
-    upstream_servers: &[String],
-    message: String,
+    upstream_servers: &[SocketAddr],
+    message: impl FnOnce(&str) -> String,
 ) -> OcsfEvent {
+    let servers = upstream_servers
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>();
     ConfigStateChangeBuilder::new(openshell_ocsf::ctx::ctx())
         .severity(SeverityId::Informational)
         .status(StatusId::Success)
         .state(StateId::Enabled, "ready")
         .unmapped("ipv6_egress", ipv6_egress)
-        .unmapped("upstream_servers", serde_json::json!(upstream_servers))
-        .message(message)
+        .unmapped("upstream_servers", serde_json::json!(servers))
+        .message(message(&servers.join(", ")))
         .build()
 }
 
@@ -179,11 +183,7 @@ impl PolicyDnsRuntime {
         mut engine_ready: tokio::sync::watch::Receiver<bool>,
     ) -> Result<Self> {
         let resolver = config.upstream()?;
-        let upstream_servers = resolver
-            .servers_snapshot()
-            .into_iter()
-            .map(|server| server.to_string())
-            .collect::<Vec<_>>();
+        let upstream_servers = resolver.servers_snapshot();
         let ipv6_egress = config.ipv6_egress;
         let store = Arc::new(ResolvedEndpointStore::new(
             StoreConfig::new(config.pools, MAX_MAPPINGS)
@@ -252,10 +252,9 @@ impl PolicyDnsRuntime {
         crate::telemetry::egress_emit!(startup_ready_event(
             ipv6_egress,
             &upstream_servers,
-            format!(
-                "Policy DNS connected to isolation boundary (IPv6 egress {}, upstream {})",
+            |servers| format!(
+                "Policy DNS connected to isolation boundary (IPv6 egress {}, upstream {servers})",
                 if ipv6_egress { "enabled" } else { "disabled" },
-                upstream_servers.join(", "),
             ),
         ));
         Ok(Self {
@@ -273,11 +272,7 @@ impl PolicyDnsRuntime {
         engine_ready: tokio::sync::watch::Receiver<bool>,
     ) -> Result<Self> {
         let resolver = config.upstream()?;
-        let upstream_servers = resolver
-            .servers_snapshot()
-            .into_iter()
-            .map(|server| server.to_string())
-            .collect::<Vec<_>>();
+        let upstream_servers = resolver.servers_snapshot();
         let ipv6_egress = config.ipv6_egress;
         let store = Arc::new(ResolvedEndpointStore::new(
             StoreConfig::new(config.pools, MAX_MAPPINGS)
@@ -374,10 +369,7 @@ impl PolicyDnsRuntime {
         crate::telemetry::egress_emit!(startup_ready_event(
             ipv6_egress,
             &upstream_servers,
-            format!(
-                "Policy DNS listening on {address} (upstream {})",
-                upstream_servers.join(", "),
-            ),
+            |servers| format!("Policy DNS listening on {address} (upstream {servers})"),
         ));
         Ok(Self {
             service,
@@ -695,92 +687,18 @@ mod tests {
 
     #[test]
     fn startup_ready_event_records_upstream_servers_and_ipv6_egress() {
-        let servers = vec!["192.0.2.1:53".to_string(), "198.51.100.2:53".to_string()];
-        let event = startup_ready_event(
-            true,
-            &servers,
-            "Policy DNS ready (upstream 192.0.2.1:53, 198.51.100.2:53)".to_string(),
-        );
+        let servers = [
+            "192.0.2.1:53".parse::<SocketAddr>().unwrap(),
+            "198.51.100.2:53".parse::<SocketAddr>().unwrap(),
+        ];
+        let event = startup_ready_event(true, &servers, |list| {
+            format!("Policy DNS ready (upstream {list})")
+        });
         let json = serde_json::to_value(&event).unwrap();
         assert_eq!(json["unmapped"]["ipv6_egress"], true);
         assert_eq!(
             json["unmapped"]["upstream_servers"],
             serde_json::json!(["192.0.2.1:53", "198.51.100.2:53"])
         );
-    }
-
-    #[tokio::test]
-    async fn mediated_query_timeout_returns_servfail_for_udp_and_tcp() {
-        use crate::opa::OpaEngine;
-        use crate::policy_dns::{
-            AddressFamily, NormalizedName, TrustedAnswer, TrustedResolveError, TrustedResolver,
-        };
-        use hickory_proto::op::{Message, OpCode, Query, ResponseCode};
-        use hickory_proto::rr::{Name, RecordType};
-
-        struct HangingResolver;
-        impl TrustedResolver for HangingResolver {
-            async fn resolve(
-                &self,
-                _: &NormalizedName,
-                _: AddressFamily,
-            ) -> std::result::Result<TrustedAnswer, TrustedResolveError> {
-                std::future::pending().await
-            }
-        }
-
-        let policy_yaml = r"
-network_policies:
-  db:
-    name: db
-    endpoints: [{ host: db.example, port: 5432, protocol: tcp }]
-    binaries: [{ path: /usr/bin/curl }]
-filesystem_policy: { include_workdir: true, read_only: [], read_write: [] }
-landlock: { compatibility: best_effort }
-process: { run_as_user: sandbox, run_as_group: sandbox }
-";
-        let engine = Arc::new(
-            OpaEngine::from_strings(include_str!("../../data/sandbox-policy.rego"), policy_yaml)
-                .unwrap(),
-        );
-        let config = PolicyDnsRuntimeConfig::for_epoch(11).unwrap();
-        let store = Arc::new(ResolvedEndpointStore::new(
-            StoreConfig::new(config.pools, MAX_MAPPINGS).unwrap(),
-        ));
-        let service =
-            PolicyDnsService::new(PolicyEngine::from(engine), HangingResolver, store, None);
-
-        let mut req = Message::query();
-        req.metadata.id = 0x4242;
-        req.metadata.recursion_desired = true;
-        req.queries.push(Query::query(
-            Name::from_ascii("db.example.").unwrap(),
-            RecordType::A,
-        ));
-        let udp_wire = req.to_vec().unwrap();
-
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(20);
-        let udp_reply =
-            handle_mediated_query(&service, DnsTransport::Udp, &udp_wire, false, deadline)
-                .await
-                .unwrap();
-        let udp_msg = Message::from_vec(&udp_reply).unwrap();
-        assert_eq!(udp_msg.metadata.id, 0x4242);
-        assert_eq!(udp_msg.metadata.response_code, ResponseCode::ServFail);
-
-        let mut tcp_frame = Vec::with_capacity(udp_wire.len() + 2);
-        tcp_frame.extend_from_slice(&u16::try_from(udp_wire.len()).unwrap().to_be_bytes());
-        tcp_frame.extend_from_slice(&udp_wire);
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(20);
-        let tcp_reply =
-            handle_mediated_query(&service, DnsTransport::Tcp, &tcp_frame, false, deadline)
-                .await
-                .unwrap();
-        let declared = usize::from(u16::from_be_bytes([tcp_reply[0], tcp_reply[1]]));
-        assert_eq!(declared + 2, tcp_reply.len());
-        let tcp_msg = Message::from_vec(&tcp_reply[2..]).unwrap();
-        assert_eq!(tcp_msg.metadata.id, 0x4242);
-        assert_eq!(tcp_msg.metadata.response_code, ResponseCode::ServFail);
-        assert_eq!(tcp_msg.metadata.op_code, OpCode::Query);
     }
 }

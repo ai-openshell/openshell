@@ -1271,20 +1271,31 @@ async fn pinned_transparent_plan<R: TrustedResolver>(
         .destination
         .as_ref()
         .ok_or(MappingLookupError::InvalidMapping)?;
-    let pinned = dns
-        .lookup_for_pin(destination.ip(), destination.port())
-        .await?
-        .pinned_plan(plan)?;
-    let destination::AddressAuthorization::PinnedResolved(addresses) = pinned.address_authorization
-    else {
-        return Err(MappingLookupError::InvalidMapping);
-    };
-    destination::build_pinned_validation_plan(policy_admitted_addresses(
-        decision,
-        destination.port(),
-        addresses,
-    ))
-    .map_err(|_| MappingLookupError::InvalidMapping)
+    for _ in 0..2 {
+        let lookup = dns
+            .lookup_for_pin(destination.ip(), destination.port())
+            .await?;
+        let pinned = lookup.pinned_plan(plan)?;
+        let destination::AddressAuthorization::PinnedResolved(addresses) =
+            pinned.address_authorization
+        else {
+            return Err(MappingLookupError::InvalidMapping);
+        };
+        let validated = destination::build_pinned_validation_plan(policy_admitted_addresses(
+            decision,
+            destination.port(),
+            addresses,
+        ))
+        .map_err(|_| MappingLookupError::InvalidMapping)?;
+        if lookup
+            .record
+            .nat64_epoch
+            .is_none_or(|epoch| dns.is_nat64_epoch_current(epoch))
+        {
+            return Ok(validated);
+        }
+    }
+    Err(MappingLookupError::InvalidMapping)
 }
 
 fn policy_admitted_addresses(
@@ -8640,7 +8651,7 @@ process: { run_as_user: sandbox, run_as_group: sandbox }
                     policy_generation: generation,
                     ttl: std::time::Duration::from_secs(30),
                     pinned_addresses: vec!["203.0.113.8".parse().unwrap()],
-                    upstream_epoch: None,
+                    nat64_epoch: None,
                 },
                 generation,
                 std::time::Instant::now(),
@@ -9126,7 +9137,7 @@ process: {{ run_as_user: sandbox, run_as_group: sandbox }}
                                 policy_generation: engine.current_generation(),
                                 ttl: std::time::Duration::from_secs(30),
                                 pinned_addresses,
-                                upstream_epoch: None,
+                                nat64_epoch: None,
                             },
                             engine.current_generation(),
                             std::time::Instant::now(),
@@ -10693,7 +10704,7 @@ process:
                     policy_generation: engine.current_generation(),
                     ttl: std::time::Duration::from_secs(30),
                     pinned_addresses: vec![upstream],
-                    upstream_epoch: None,
+                    nat64_epoch: None,
                 },
                 engine.current_generation(),
                 std::time::Instant::now(),

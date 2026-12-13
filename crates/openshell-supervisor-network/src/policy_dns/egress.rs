@@ -9,7 +9,7 @@
 //! NAT64 prefixes are registered with [`openshell_core::net::nat64`] so every
 //! SSRF check classifies translated addresses by their embedded IPv4 address.
 
-use crate::policy_dns::resolver::TrustedResolver;
+use crate::policy_dns::resolver::SocketTrustedResolver;
 use openshell_core::PolicyDnsIpv6Egress;
 use openshell_core::net::nat64::{self, Nat64Prefix};
 use openshell_ocsf::{ConfigStateChangeBuilder, OcsfEvent, SeverityId, StateId, StatusId};
@@ -188,11 +188,12 @@ impl Nat64Setup {
     ///
     /// Operator-configured prefixes remain registered across upstream switches,
     /// while discovered prefixes can be replaced when the active upstream
-    /// changes. A failed discovery marks discovery unverified while leaving
-    /// the well-known prefix and the configured prefixes in effect.
-    pub(crate) async fn apply<R: TrustedResolver>(
+    /// changes. A failed discovery marks discovery unverified, retaining the
+    /// last verified prefixes as transition guards while keeping unambiguous
+    /// explicitly configured prefixes in effect.
+    pub(crate) async fn apply(
         configured: Vec<Nat64Prefix>,
-        resolver: &R,
+        resolver: &SocketTrustedResolver,
     ) -> Self {
         for prefix in &configured {
             nat64::register_network_prefix(*prefix);
@@ -239,8 +240,9 @@ impl Nat64Setup {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::policy_dns::resolver::{AddressFamily, ResolveError};
-    use crate::policy_dns::{NormalizedName, TrustedAnswer};
+    use crate::policy_dns::resolver::tests::{dns_response, spawn_mock_dns};
+    use hickory_proto::op::ResponseCode;
+    use hickory_proto::rr::{RData, Record, rdata::AAAA};
     use std::time::Duration;
 
     const V4_HEADER: &str =
@@ -472,35 +474,27 @@ mod tests {
         );
     }
 
-    struct FakeResolver(Result<Vec<IpAddr>, fn() -> ResolveError>);
-
-    impl TrustedResolver for FakeResolver {
-        async fn resolve(
-            &self,
-            name: &NormalizedName,
-            family: AddressFamily,
-        ) -> Result<TrustedAnswer, ResolveError> {
-            assert_eq!(name.as_str(), "ipv4only.arpa");
-            assert_eq!(family, AddressFamily::Ipv6);
-            match &self.0 {
-                Ok(addresses) => Ok(TrustedAnswer {
-                    addresses: addresses.clone(),
-                    ttl: Duration::from_mins(1),
-                }),
-                Err(error) => Err(error()),
-            }
-        }
-    }
-
     #[tokio::test]
     async fn nat64_setup_registers_configured_and_discovered_prefixes() {
         let _guard = crate::test_support::lock_nat64_test().await;
         let configured: Nat64Prefix = "2001:db8:5001::/48".parse().unwrap();
-        let resolver = FakeResolver(Ok(vec![
-            "2001:db8:5002:64::c000:aa".parse().unwrap(),
-            "2001:db8:5002:64::c000:ab".parse().unwrap(),
-        ]));
+        let (addr, _, task) = spawn_mock_dns(|req| {
+            let addrs = ["2001:db8:5002:64::c000:aa", "2001:db8:5002:64::c000:ab"]
+                .into_iter()
+                .map(|ip| {
+                    Record::from_rdata(
+                        req.queries[0].name.clone(),
+                        60,
+                        RData::AAAA(AAAA(ip.parse().unwrap())),
+                    )
+                })
+                .collect();
+            Some(dns_response(req, ResponseCode::NoError, addrs))
+        })
+        .await;
+        let resolver = SocketTrustedResolver::with_timeout(addr, Duration::from_millis(100));
         let setup = Nat64Setup::apply(vec![configured], &resolver).await;
+        task.abort();
         let discovered: Nat64Prefix = "2001:db8:5002:64::/96".parse().unwrap();
         assert_eq!(setup.configured, [configured]);
         assert_eq!(setup.discovered, [discovered]);
@@ -523,12 +517,24 @@ mod tests {
     #[tokio::test]
     async fn nat64_setup_without_dns64_is_not_an_error() {
         let _guard = crate::test_support::lock_nat64_test().await;
-        let setup =
-            Nat64Setup::apply(Vec::new(), &FakeResolver(Err(|| ResolveError::NoData))).await;
+        let (nodata_addr, _, nodata_task) =
+            spawn_mock_dns(|req| Some(dns_response(req, ResponseCode::NoError, Vec::new()))).await;
+        let setup = Nat64Setup::apply(
+            Vec::new(),
+            &SocketTrustedResolver::with_timeout(nodata_addr, Duration::from_millis(50)),
+        )
+        .await;
+        nodata_task.abort();
         assert!(setup.discovered.is_empty());
         assert_eq!(setup.discovery_error, None);
-        let setup =
-            Nat64Setup::apply(Vec::new(), &FakeResolver(Err(|| ResolveError::Timeout))).await;
+
+        let (silent_addr, _, silent_task) = spawn_mock_dns(|_| None).await;
+        let setup = Nat64Setup::apply(
+            Vec::new(),
+            &SocketTrustedResolver::with_timeout(silent_addr, Duration::from_millis(40)),
+        )
+        .await;
+        silent_task.abort();
         assert!(setup.discovery_error.is_some());
         assert_eq!(
             unmapped(&setup.event())["nat64_discovery_error"],
