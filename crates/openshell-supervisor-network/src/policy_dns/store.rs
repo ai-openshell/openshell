@@ -463,14 +463,16 @@ impl ResolvedEndpointStore {
             address
         };
 
-        // Defense in depth for callers outside the OPA generation guard: a
-        // delayed publication from an older generation must never replace a
-        // newer live correlation for the same name.
-        if state
-            .records
-            .get(&synthetic_address)
-            .is_some_and(|record| record.policy_generation > policy_generation)
-        {
+        // Defense in depth for callers outside the OPA generation and NAT64
+        // epoch guards: a delayed publication from an older policy generation
+        // or NAT64 verification epoch must never replace a newer live record.
+        if state.records.get(&synthetic_address).is_some_and(|record| {
+            record.policy_generation > policy_generation
+                || matches!(
+                    (record.nat64_epoch, nat64_epoch),
+                    (Some(existing), Some(incoming)) if existing > incoming
+                )
+        }) {
             return Err(PublishError::StalePolicy);
         }
 

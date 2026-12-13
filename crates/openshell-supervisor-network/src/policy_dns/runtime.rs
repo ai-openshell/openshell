@@ -50,8 +50,7 @@ pub(crate) struct PolicyDnsRuntimeConfig {
     pub(crate) ipv6_cidr: ipnet::Ipv6Net,
     pools: SyntheticPools,
     ipv6_egress: bool,
-    shared_resolver: Option<SocketTrustedResolver>,
-    trusted_resolver: Option<SocketAddr>,
+    resolver: Option<SocketTrustedResolver>,
 }
 
 impl PolicyDnsRuntimeConfig {
@@ -86,8 +85,7 @@ impl PolicyDnsRuntimeConfig {
             ipv6_cidr,
             pools,
             ipv6_egress: false,
-            shared_resolver: None,
-            trusted_resolver: None,
+            resolver: None,
         })
     }
 
@@ -103,24 +101,19 @@ impl PolicyDnsRuntimeConfig {
     /// its cached NAT64 discovery without re-probing.
     #[must_use]
     pub(crate) fn with_resolver(mut self, resolver: Option<SocketTrustedResolver>) -> Self {
-        self.shared_resolver = resolver;
+        self.resolver = resolver;
         self
     }
 
     /// Use `server` instead of the resolver chosen by [`trusted_resolver`].
     #[cfg(test)]
     pub(crate) fn with_trusted_resolver(mut self, server: SocketAddr) -> Self {
-        self.trusted_resolver = Some(server);
+        self.resolver = Some(SocketTrustedResolver::new(server));
         self
     }
 
     fn upstream(&self) -> Result<SocketTrustedResolver> {
-        if let Some(server) = self.trusted_resolver {
-            return Ok(SocketTrustedResolver::new(server));
-        }
-        self.shared_resolver
-            .clone()
-            .map_or_else(trusted_resolver, Ok)
+        self.resolver.clone().map_or_else(trusted_resolver, Ok)
     }
 }
 

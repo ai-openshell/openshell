@@ -1275,24 +1275,26 @@ async fn pinned_transparent_plan<R: TrustedResolver>(
         let lookup = dns
             .lookup_for_pin(destination.ip(), destination.port())
             .await?;
-        let pinned = lookup.pinned_plan(plan)?;
-        let destination::AddressAuthorization::PinnedResolved(addresses) =
-            pinned.address_authorization
-        else {
-            return Err(MappingLookupError::InvalidMapping);
-        };
-        let validated = destination::build_pinned_validation_plan(policy_admitted_addresses(
-            decision,
-            destination.port(),
-            addresses,
-        ))
-        .map_err(|_| MappingLookupError::InvalidMapping)?;
-        if lookup
-            .record
-            .nat64_epoch
-            .is_none_or(|epoch| dns.is_nat64_epoch_current(epoch))
-        {
-            return Ok(validated);
+        let validated = dns.with_current_nat64_epoch(lookup.record.nat64_epoch, || {
+            if std::time::Instant::now() >= lookup.record.expires_at {
+                return Err(MappingLookupError::Expired);
+            }
+            let pinned = lookup.pinned_plan(plan)?;
+            let destination::AddressAuthorization::PinnedResolved(addresses) =
+                pinned.address_authorization
+            else {
+                return Err(MappingLookupError::InvalidMapping);
+            };
+            destination::build_pinned_validation_plan(policy_admitted_addresses(
+                decision,
+                destination.port(),
+                addresses,
+            ))
+            .map_err(|_| MappingLookupError::InvalidMapping)
+        });
+        match validated {
+            Some(Err(MappingLookupError::Expired)) | None => {}
+            Some(result) => return result,
         }
     }
     Err(MappingLookupError::InvalidMapping)
@@ -9058,6 +9060,7 @@ process: { run_as_user: sandbox, run_as_group: sandbox }
 
     #[tokio::test]
     async fn staged_transparent_pins_preserve_process_destination_authorization() {
+        let _nat64_guard = crate::test_support::lock_nat64_test().await;
         for (family, private, public, second_public) in [
             (
                 crate::policy_dns::AddressFamily::Ipv4,
@@ -9369,6 +9372,95 @@ process: {{ run_as_user: sandbox, run_as_group: sandbox }}
         assert_eq!(
             pinned_transparent_plan(&dns, mapped_destination, &reloaded).await,
             Ok(pinned)
+        );
+    }
+
+    #[tokio::test]
+    async fn pinned_transparent_plan_refuses_nat64_epoch_change_during_validation() {
+        struct SwitchingResolver {
+            epoch: std::sync::atomic::AtomicU64,
+            answer: IpAddr,
+            switch_on_guard: Arc<AtomicBool>,
+            new_prefix: openshell_core::net::nat64::Nat64Prefix,
+        }
+
+        impl TrustedResolver for SwitchingResolver {
+            async fn resolve(
+                &self,
+                _: &crate::policy_dns::NormalizedName,
+                _: crate::policy_dns::AddressFamily,
+            ) -> std::result::Result<
+                crate::policy_dns::TrustedAnswer,
+                crate::policy_dns::TrustedResolveError,
+            > {
+                Ok(crate::policy_dns::TrustedAnswer {
+                    addresses: vec![self.answer],
+                    ttl: std::time::Duration::from_secs(60),
+                    nat64_epoch: Some(self.epoch.load(Ordering::Acquire)),
+                })
+            }
+
+            fn nat64_epoch(&self) -> u64 {
+                self.epoch.load(Ordering::Acquire)
+            }
+
+            fn with_current_nat64_epoch<T>(
+                &self,
+                expected: u64,
+                f: impl FnOnce() -> T,
+            ) -> Option<T> {
+                if self.nat64_epoch() != expected {
+                    return None;
+                }
+                let value = f();
+                if self.switch_on_guard.swap(false, Ordering::AcqRel) {
+                    openshell_core::net::nat64::replace_discovered_prefixes(vec![self.new_prefix]);
+                    self.epoch.fetch_add(1, Ordering::AcqRel);
+                }
+                (self.nat64_epoch() == expected).then_some(value)
+            }
+        }
+
+        let _nat64_guard = crate::test_support::lock_nat64_test().await;
+        let rego = include_str!("../data/sandbox-policy.rego");
+        let opa = Arc::new(native_identity_engine(rego, POLICY_DNS_OPEN_POLICY).unwrap());
+        let engine = PolicyEngine::from(opa.clone());
+        let store = policy_dns_test_store();
+        let metadata_under_new_prefix: IpAddr = "3fff:7601::a9fe:a9fe".parse().unwrap();
+        let switch_on_guard = Arc::new(AtomicBool::new(false));
+        let resolver = SwitchingResolver {
+            epoch: std::sync::atomic::AtomicU64::new(1),
+            answer: metadata_under_new_prefix,
+            switch_on_guard: Arc::clone(&switch_on_guard),
+            new_prefix: "3fff:7601::/96".parse().unwrap(),
+        };
+        let dns = PolicyDnsService::new(engine.clone(), resolver, Arc::clone(&store), None);
+        let mapped = dns
+            .answer_query(
+                "db.example",
+                crate::policy_dns::AddressFamily::Ipv6,
+                std::time::Instant::now(),
+            )
+            .await
+            .unwrap();
+        let destination = SocketAddr::new(mapped.address, 5432);
+        let (open, _) = staged_curl_open(destination, opa.current_generation());
+        let mut decision = authorize_supplied_identity(
+            &engine,
+            &BinaryIdentityCache::new(),
+            EgressIntent::connect("db.example".to_string(), 5432),
+            &open.binary_identity,
+        );
+        hydrate_destination_plan(&mut decision, None, None).unwrap();
+
+        // Simulate NAT64 verification changing while pinned_transparent_plan evaluates:
+        // the first attempt sees the epoch mismatch and retries under the new prefix,
+        // where 3fff:7601::a9fe:a9fe translates to metadata 169.254.169.254 and fails closed.
+        switch_on_guard.store(true, Ordering::Release);
+        assert!(
+            pinned_transparent_plan(&dns, destination, &decision)
+                .await
+                .is_err()
         );
     }
 
@@ -10660,6 +10752,7 @@ network_policies:
             AddressFamily, NormalizedName, PublishRequest, ResolvedEndpointStore, StoreConfig,
             SyntheticPools,
         };
+        let _nat64_guard = crate::test_support::lock_nat64_test().await;
 
         let engine = Arc::new(
             OpaEngine::from_strings(
@@ -15781,12 +15874,14 @@ network_policies:
 
     #[test]
     fn test_is_cloud_metadata_ip_blocks_nat64_metadata() {
+        let _nat64_guard = crate::test_support::lock_nat64_test_blocking();
         assert!(is_cloud_metadata_ip("64:ff9b::a9fe:a9fe".parse().unwrap()));
         assert!(!is_cloud_metadata_ip("64:ff9b::a9fe:102".parse().unwrap()));
     }
 
     #[test]
     fn test_nat64_answers_follow_ipv4_ssrf_tiers() {
+        let _nat64_guard = crate::test_support::lock_nat64_test_blocking();
         let addr = |raw: &str| vec![SocketAddr::new(raw.parse().unwrap(), 443)];
         // DNS64 answer wrapping 10.1.2.3: internal without allowed_ips.
         assert!(
