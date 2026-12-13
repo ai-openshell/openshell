@@ -775,13 +775,11 @@ IPv4 address it embeds, so the IPv4 rules for private, loopback, link-local,
 and cloud metadata addresses still apply. OpenShell recognizes `64:ff9b::/96`,
 preserves explicitly configured `nat64_prefixes`, and tracks discovered prefixes
 for the active upstream across startup, reload, and failover so retired
-upstreams cannot shadow the active translator. If overlapping active prefixes
-disagree on the embedded IPv4 address, OpenShell denies the destination. When
-automatic `ipv4only.arpa` discovery cannot complete, addresses covered by an
-explicitly configured `nat64_prefixes` entry still go through normal destination
-filtering, while IPv6 addresses without trusted coverage fail closed. If your
-network uses a prefix that cannot be discovered, list it in the driver's
-`nat64_prefixes` setting.
+upstreams cannot shadow the active translator. When automatic `ipv4only.arpa`
+discovery cannot complete, addresses covered by an explicitly configured
+`nat64_prefixes` entry still go through normal destination filtering, while IPv6
+addresses without trusted coverage fail closed. If your network uses a prefix
+that cannot be discovered, list it in the driver's `nat64_prefixes` setting.
 
 ## Next Steps
 

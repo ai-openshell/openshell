@@ -9,8 +9,7 @@
 //! NAT64 prefixes are registered with [`openshell_core::net::nat64`] so every
 //! SSRF check classifies translated addresses by their embedded IPv4 address.
 
-use crate::policy_dns::NormalizedName;
-use crate::policy_dns::resolver::{AddressFamily, ResolveError, TrustedResolver};
+use crate::policy_dns::resolver::TrustedResolver;
 use openshell_core::PolicyDnsIpv6Egress;
 use openshell_core::net::nat64::{self, Nat64Prefix};
 use openshell_ocsf::{ConfigStateChangeBuilder, OcsfEvent, SeverityId, StateId, StatusId};
@@ -189,8 +188,8 @@ impl Nat64Setup {
     ///
     /// Operator-configured prefixes remain registered across upstream switches,
     /// while discovered prefixes can be replaced when the active upstream
-    /// changes. A failed discovery leaves the well-known prefix and the
-    /// configured prefixes in effect.
+    /// changes. A failed discovery marks discovery unverified while leaving
+    /// the well-known prefix and the configured prefixes in effect.
     pub(crate) async fn apply<R: TrustedResolver>(
         configured: Vec<Nat64Prefix>,
         resolver: &R,
@@ -198,22 +197,8 @@ impl Nat64Setup {
         for prefix in &configured {
             nat64::register_network_prefix(*prefix);
         }
-        let name = NormalizedName::parse("ipv4only.arpa").expect("static name is valid");
-        let (discovered, discovery_error) = match resolver.resolve(&name, AddressFamily::Ipv6).await
-        {
-            Ok(answer) => match super::resolver::extract_discovered_prefixes(&answer.addresses) {
-                Ok(discovered) => {
-                    nat64::replace_discovered_prefixes(discovered.clone());
-                    (discovered, None)
-                }
-                Err(error) => (Vec::new(), Some(error.to_string())),
-            },
-            // No AAAA for ipv4only.arpa: the resolver does not synthesize, so
-            // there is no DNS64 on this network.
-            Err(ResolveError::NoData | ResolveError::NxDomain) => {
-                nat64::replace_discovered_prefixes(Vec::new());
-                (Vec::new(), None)
-            }
+        let (discovered, discovery_error) = match resolver.discover_nat64().await {
+            Ok(discovered) => (discovered, None),
             Err(error) => (Vec::new(), Some(error.to_string())),
         };
         Self {
@@ -254,7 +239,8 @@ impl Nat64Setup {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::policy_dns::TrustedAnswer;
+    use crate::policy_dns::resolver::{AddressFamily, ResolveError};
+    use crate::policy_dns::{NormalizedName, TrustedAnswer};
     use std::time::Duration;
 
     const V4_HEADER: &str =

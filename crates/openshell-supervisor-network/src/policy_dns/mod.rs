@@ -27,9 +27,7 @@ mod wire;
 pub(crate) use egress::{DefaultRoutes, Ipv6EgressDecision, Nat64Setup};
 pub(crate) use name::NormalizedName;
 pub(crate) use resolver::ResolveError as TrustedResolveError;
-pub(crate) use resolver::{
-    AddressFamily, ResolvedAnswer, SocketTrustedResolver, TrustedAnswer, TrustedResolver,
-};
+pub(crate) use resolver::{AddressFamily, SocketTrustedResolver, TrustedAnswer, TrustedResolver};
 pub(crate) use runtime::{PolicyDnsRuntime, PolicyDnsRuntimeConfig, trusted_resolver};
 pub(crate) use store::{
     MappingLookup, MappingLookupError, PolicyEndpointId, PublishError, PublishRequest,
@@ -38,7 +36,7 @@ pub(crate) use store::{
 
 use crate::policy_engine::PolicyEngine;
 use crate::proxy::destination::{
-    DestinationDenialKind, build_validation_plan, filter_resolved_addresses_with_nat64,
+    DestinationDenialKind, build_validation_plan, filter_resolved_addresses,
 };
 use crate::proxy::is_host_gateway_alias;
 use crate::telemetry::egress_emit;
@@ -138,6 +136,10 @@ impl<R: TrustedResolver> PolicyDnsService<R> {
         }
     }
 
+    pub(crate) fn lookup_timeout(&self) -> Duration {
+        self.resolver.lookup_timeout()
+    }
+
     /// Return connection intent, refreshing only expired policy-backed mappings.
     /// The caller must still authorize the process and pin the current mapping.
     pub(crate) async fn lookup_for_connect(
@@ -185,10 +187,6 @@ impl<R: TrustedResolver> PolicyDnsService<R> {
         lookup().map_err(Into::into)
     }
 
-    pub(crate) fn lookup_timeout(&self) -> Duration {
-        self.resolver.lookup_timeout()
-    }
-
     /// The live mapping to pin an authorized connection to. Authorization runs
     /// between [`Self::lookup_for_connect`] and this lookup, and a short-lived
     /// mapping can expire meanwhile, so an expired mapping is refreshed here
@@ -198,38 +196,61 @@ impl<R: TrustedResolver> PolicyDnsService<R> {
         address: IpAddr,
         port: u16,
     ) -> Result<MappingLookup, MappingLookupError> {
-        for _ in 0..2 {
-            let lookup = self
-                .lookup_for_connect(address, port)
-                .await
-                .map_err(|error| error.mapping_error())?;
-            if lookup.record.is_observation() {
-                return Err(MappingLookupError::EndpointMismatch);
-            }
-            if is_host_gateway_alias(lookup.record.normalized_name.as_str())
-                || (lookup.record.family != AddressFamily::Ipv6
-                    && !lookup.record.pinned_addresses.iter().any(IpAddr::is_ipv6))
-            {
-                return Ok(lookup);
-            }
-
-            let nat64 = self.resolver.active_nat64_snapshot().await;
-            // Re-read the live mapping after potential slow-path NAT64
-            // discovery so an expired or replaced mapping is not pinned stale.
-            match self.store.lookup_intent(address, port, Instant::now()) {
-                Ok(mut current) => {
-                    if current.record.is_observation() {
-                        return Err(MappingLookupError::EndpointMismatch);
-                    }
-                    current.nat64 = nat64;
-                    return Ok(current);
-                }
-                Err(MappingLookupError::Expired) => {}
-                Err(error) => return Err(error),
-            }
+        let lookup = self
+            .lookup_for_connect(address, port)
+            .await
+            .map_err(|error| error.mapping_error())?;
+        if lookup.record.is_observation() {
+            return Err(MappingLookupError::EndpointMismatch);
         }
-
-        Err(MappingLookupError::Expired)
+        let Some(record_epoch) = lookup.record.upstream_epoch else {
+            return Ok(lookup);
+        };
+        let current_epoch = self
+            .resolver
+            .ensure_nat64_current()
+            .await
+            .unwrap_or_else(|_| self.resolver.upstream_epoch());
+        if current_epoch == record_epoch {
+            return Ok(lookup);
+        }
+        let refresh = self
+            .refreshes
+            .lock()
+            .map_err(|_| MappingLookupError::LockPoisoned)?
+            .entry(address)
+            .or_default()
+            .clone();
+        let mut failed_at = refresh.lock().await;
+        if let Ok(current) = self.store.lookup_intent(address, port, Instant::now())
+            && current.record.upstream_epoch == Some(self.resolver.upstream_epoch())
+        {
+            return if current.record.is_observation() {
+                Err(MappingLookupError::EndpointMismatch)
+            } else {
+                Ok(current)
+            };
+        }
+        let answer = self
+            .answer_query(
+                lookup.record.normalized_name.as_str(),
+                lookup.record.family,
+                Instant::now(),
+            )
+            .await;
+        *failed_at = answer.as_ref().err().map(|_| Instant::now());
+        let answer = answer.map_err(|error| match error {
+            PolicyDnsError::Ineligible => MappingLookupError::PolicyChanged,
+            _ => MappingLookupError::InvalidMapping,
+        })?;
+        if answer.address != lookup.record.synthetic_address {
+            return Err(MappingLookupError::PolicyChanged);
+        }
+        let refreshed = self.store.lookup_intent(address, port, Instant::now())?;
+        if refreshed.record.is_observation() {
+            return Err(MappingLookupError::EndpointMismatch);
+        }
+        Ok(refreshed)
     }
 
     pub(crate) async fn answer_query(
@@ -237,17 +258,6 @@ impl<R: TrustedResolver> PolicyDnsService<R> {
         raw_name: &str,
         family: AddressFamily,
         now: Instant,
-    ) -> Result<SyntheticAnswer, PolicyDnsError> {
-        self.answer_query_with_deadline(raw_name, family, now, None)
-            .await
-    }
-
-    pub(crate) async fn answer_query_with_deadline(
-        &self,
-        raw_name: &str,
-        family: AddressFamily,
-        now: Instant,
-        lookup_deadline: Option<tokio::time::Instant>,
     ) -> Result<SyntheticAnswer, PolicyDnsError> {
         let started = Instant::now();
         let normalized_name =
@@ -300,24 +310,17 @@ impl<R: TrustedResolver> PolicyDnsService<R> {
         // The trusted resolver is invoked only after the immutable snapshot
         // proved policy eligibility. It never consults sandbox resolver state.
         let endpoint_context = eligible_endpoint_context(&eligible);
-        let resolved = if is_host_gateway_alias(normalized_name.as_str()) {
+        let trusted_answer = if is_host_gateway_alias(normalized_name.as_str()) {
             let address = self
                 .trusted_host_gateway
                 .filter(|address| family.accepts(*address))
                 .ok_or(PolicyDnsError::NoValidAddress)?;
-            ResolvedAnswer {
-                answer: TrustedAnswer {
-                    addresses: vec![address],
-                    ttl: MAX_MAPPING_TTL,
-                },
-                nat64: openshell_core::net::nat64::snapshot(),
+            TrustedAnswer {
+                addresses: vec![address],
+                ttl: MAX_MAPPING_TTL,
             }
         } else {
-            match self
-                .resolver
-                .resolve_with_context(&normalized_name, family, lookup_deadline)
-                .await
-            {
+            match self.resolver.resolve(&normalized_name, family).await {
                 Ok(answer) => answer,
                 Err(error) => {
                     emit_dns_failure(
@@ -332,23 +335,24 @@ impl<R: TrustedResolver> PolicyDnsService<R> {
                 }
             }
         };
-        let trusted_answer = resolved.answer;
         let ttl = clamp_mapping_ttl(trusted_answer.ttl);
         // Start the lease after resolution: a TTL-zero answer must still be
         // usable when the trusted resolver takes longer than the TTL floor.
         let now = now + started.elapsed();
+        let upstream_epoch = (family == AddressFamily::Ipv6
+            && !is_host_gateway_alias(normalized_name.as_str()))
+        .then(|| self.resolver.upstream_epoch());
         // Pin every answer some eligible endpoint permits on one of its ports.
         // Each connection is filtered again through its own endpoint's rules.
         let mut permitted = BTreeSet::new();
         let mut ports = BTreeSet::new();
         for endpoint in &eligible {
             for &port in &endpoint.ports {
-                let Ok(addresses) = filter_resolved_addresses_with_nat64(
+                let Ok(addresses) = filter_resolved_addresses(
                     &endpoint.destination_plan,
                     normalized_name.as_str(),
                     port,
                     &trusted_answer.addresses,
-                    &resolved.nat64,
                 ) else {
                     continue;
                 };
@@ -357,6 +361,18 @@ impl<R: TrustedResolver> PolicyDnsService<R> {
                     ports.insert(port);
                 }
             }
+        }
+        if upstream_epoch.is_some_and(|epoch| self.resolver.upstream_epoch() != epoch) {
+            let error = resolver::ResolveError::UpstreamChanged;
+            emit_dns_failure(
+                &normalized_name,
+                family,
+                &endpoint_context,
+                snapshot.generation,
+                resolver_failure_detail(&error),
+                "Policy DNS trusted resolver query failed",
+            );
+            return Err(PolicyDnsError::Resolver(error));
         }
         let pinned_addresses = trusted_answer
             .addresses
@@ -379,6 +395,7 @@ impl<R: TrustedResolver> PolicyDnsService<R> {
             policy_generation: snapshot.generation,
             ttl,
             pinned_addresses,
+            upstream_epoch,
         };
         let record = self.publish_guarded(
             &normalized_name,
@@ -631,6 +648,7 @@ fn resolver_failure_detail(error: &resolver::ResolveError) -> &'static str {
         resolver::ResolveError::Response(_) => "policy_dns_upstream_error_response",
         resolver::ResolveError::NoData => "policy_dns_upstream_no_data",
         resolver::ResolveError::CnameLimit => "policy_dns_upstream_cname_limit",
+        resolver::ResolveError::UpstreamChanged => "policy_dns_upstream_changed",
     }
 }
 
@@ -2275,95 +2293,58 @@ process: { run_as_user: sandbox, run_as_group: sandbox }
     }
 
     #[tokio::test]
-    async fn lookup_for_pin_revalidates_expired_ipv6_mapping_against_active_nat64_snapshot() {
-        struct GatedPinResolver {
-            answers: Mutex<std::collections::VecDeque<Result<TrustedAnswer, TrustedResolveError>>>,
-            snapshot: openshell_core::net::nat64::Nat64Snapshot,
-            pause: std::sync::atomic::AtomicBool,
-            entered: Arc<Notify>,
-            release: Arc<Notify>,
+    async fn lookup_for_pin_refreshes_ipv6_mapping_when_upstream_epoch_changes() {
+        struct SwitchingResolver {
+            epoch: std::sync::atomic::AtomicU64,
+            answer: Mutex<IpAddr>,
         }
 
-        impl TrustedResolver for GatedPinResolver {
-            fn resolve(
+        impl TrustedResolver for SwitchingResolver {
+            async fn resolve(
                 &self,
                 _: &NormalizedName,
                 _: AddressFamily,
-            ) -> impl Future<Output = Result<TrustedAnswer, TrustedResolveError>> + Send
-            {
-                std::future::ready(
-                    self.answers
-                        .lock()
-                        .unwrap()
-                        .pop_front()
-                        .unwrap_or(Err(TrustedResolveError::NoData)),
-                )
+            ) -> Result<TrustedAnswer, TrustedResolveError> {
+                Ok(TrustedAnswer {
+                    addresses: vec![*self.answer.lock().unwrap()],
+                    ttl: Duration::from_secs(300),
+                })
             }
 
-            async fn active_nat64_snapshot(&self) -> openshell_core::net::nat64::Nat64Snapshot {
-                if self.pause.swap(false, Ordering::AcqRel) {
-                    self.entered.notify_one();
-                    self.release.notified().await;
-                }
-                self.snapshot.clone()
+            fn upstream_epoch(&self) -> u64 {
+                self.epoch.load(Ordering::Acquire)
             }
         }
 
-        let nat64 = openshell_core::net::nat64::Nat64Snapshot {
-            configured: Vec::new(),
-            discovery: openshell_core::net::nat64::DiscoveryState::Verified(vec![
-                "3fff:6440:1::/96".parse().unwrap(),
-            ]),
-            transition_guard: Vec::new(),
-        };
         let old_ip: IpAddr = "2001:db8:40::1".parse().unwrap();
         let new_ip: IpAddr = "2001:db8:40::2".parse().unwrap();
-        let entered = Arc::new(Notify::new());
-        let release = Arc::new(Notify::new());
         let (opa, base) = service_with_opa(BASE_POLICY, vec![], None);
-        let svc = Arc::new(PolicyDnsService::new(
+        let svc = PolicyDnsService::new(
             opa,
-            GatedPinResolver {
-                answers: Mutex::new(
-                    vec![
-                        Ok(TrustedAnswer {
-                            addresses: vec![old_ip],
-                            ttl: Duration::ZERO,
-                        }),
-                        Ok(TrustedAnswer {
-                            addresses: vec![new_ip],
-                            ttl: Duration::from_secs(300),
-                        }),
-                    ]
-                    .into(),
-                ),
-                snapshot: nat64.clone(),
-                pause: std::sync::atomic::AtomicBool::new(true),
-                entered: Arc::clone(&entered),
-                release: Arc::clone(&release),
+            SwitchingResolver {
+                epoch: std::sync::atomic::AtomicU64::new(1),
+                answer: Mutex::new(old_ip),
             },
             base.store,
             None,
-        ));
-
-        let seeded_at = Instant::now()
-            .checked_sub(Duration::from_millis(920))
-            .unwrap();
+        );
         let initial = svc
-            .answer_query("db.example", AddressFamily::Ipv6, seeded_at)
+            .answer_query("db.example", AddressFamily::Ipv6, Instant::now())
             .await
             .unwrap();
-        let pin = tokio::spawn({
-            let svc = Arc::clone(&svc);
-            async move { svc.lookup_for_pin(initial.address, 5432).await }
-        });
-        entered.notified().await;
-        tokio::time::sleep(Duration::from_millis(120)).await;
-        release.notify_one();
+        assert_eq!(
+            svc.lookup_for_pin(initial.address, 5432)
+                .await
+                .unwrap()
+                .record
+                .pinned_addresses,
+            vec![old_ip]
+        );
 
-        let pinned = pin.await.unwrap().expect("expired mapping must refresh");
-        assert_ne!(pinned.record.mapping_id, initial.mapping_id);
-        assert_eq!(pinned.record.pinned_addresses, vec![new_ip]);
-        assert_eq!(pinned.nat64, nat64);
+        *svc.resolver.answer.lock().unwrap() = new_ip;
+        svc.resolver.epoch.store(2, Ordering::Release);
+        let refreshed = svc.lookup_for_pin(initial.address, 5432).await.unwrap();
+        assert_eq!(refreshed.record.pinned_addresses, vec![new_ip]);
+        assert_eq!(refreshed.record.upstream_epoch, Some(2));
     }
 }

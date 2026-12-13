@@ -1022,11 +1022,9 @@ pub(crate) async fn stage_transparent_open_for_test(
         timing: MediationTiming::default(),
         decision,
     };
-    let resolver = SocketTrustedResolver::new("127.0.0.1:9".parse().unwrap());
-    resolver.seed_nat64_discovery(Vec::new());
     let policy_dns = Arc::new(PolicyDnsService::new(
         engine.clone(),
-        resolver,
+        SocketTrustedResolver::new("127.0.0.1:9".parse().unwrap()),
         Arc::clone(store),
         None,
     ));
@@ -1273,25 +1271,26 @@ async fn pinned_transparent_plan<R: TrustedResolver>(
         .destination
         .as_ref()
         .ok_or(MappingLookupError::InvalidMapping)?;
-    let lookup = dns
+    let pinned = dns
         .lookup_for_pin(destination.ip(), destination.port())
-        .await?;
-    let pinned = lookup.pinned_plan(plan)?;
+        .await?
+        .pinned_plan(plan)?;
     let destination::AddressAuthorization::PinnedResolved(addresses) = pinned.address_authorization
     else {
         return Err(MappingLookupError::InvalidMapping);
     };
-    let admitted =
-        policy_admitted_addresses(decision, destination.port(), addresses, &lookup.nat64);
-    destination::build_pinned_validation_plan(admitted)
-        .map_err(|_| MappingLookupError::InvalidMapping)
+    destination::build_pinned_validation_plan(policy_admitted_addresses(
+        decision,
+        destination.port(),
+        addresses,
+    ))
+    .map_err(|_| MappingLookupError::InvalidMapping)
 }
 
 fn policy_admitted_addresses(
     decision: &EgressDecision,
     port: u16,
     addresses: Vec<IpAddr>,
-    nat64: &openshell_core::net::nat64::Nat64Snapshot,
 ) -> Vec<IpAddr> {
     let Some(policy) = decision.endpoint.destination_policy.as_ref() else {
         return addresses;
@@ -1305,8 +1304,7 @@ fn policy_admitted_addresses(
     addresses
         .into_iter()
         .filter(|ip| {
-            let rejection =
-                destination::policy_address_rejection_with_nat64(policy, host, *ip, nat64);
+            let rejection = destination::policy_address_rejection(policy, host, *ip);
             if let Some(reason) = &rejection {
                 debug!(host, %ip, reason, "Policy destination rules dropped a pinned address");
             }
@@ -4642,35 +4640,19 @@ pub(crate) fn is_host_gateway_alias(host: &str) -> bool {
 /// addresses (e.g. `64:ff9b::a9fe:a9fe`) are normalized to their embedded IPv4
 /// representation before comparison, so the invariant holds regardless of how
 /// the address is represented.
-pub(crate) fn is_cloud_metadata_ip(ip: IpAddr) -> bool {
-    let classification = match ip {
-        IpAddr::V4(_) => openshell_core::net::nat64::Classification::Native,
-        IpAddr::V6(v6) => openshell_core::net::nat64::classify(v6),
-    };
-    is_cloud_metadata_ip_with_nat64(ip, classification)
-}
-
-pub(crate) fn is_cloud_metadata_ip_with_nat64(
-    ip: IpAddr,
-    classification: openshell_core::net::nat64::Classification,
-) -> bool {
+fn is_cloud_metadata_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(_) => CLOUD_METADATA_IPS.contains(&ip),
         IpAddr::V6(v6) => {
-            if v6
-                .to_ipv4_mapped()
+            v6.to_ipv4_mapped()
                 .is_some_and(|v4| CLOUD_METADATA_IPS.contains(&IpAddr::V4(v4)))
-            {
-                return true;
-            }
-            match classification {
-                openshell_core::net::nat64::Classification::Native => false,
-                openshell_core::net::nat64::Classification::Translated(v4) => {
-                    CLOUD_METADATA_IPS.contains(&IpAddr::V4(v4))
+                || match openshell_core::net::nat64::classify(v6) {
+                    openshell_core::net::nat64::Classification::Native => false,
+                    openshell_core::net::nat64::Classification::Translated(v4) => {
+                        CLOUD_METADATA_IPS.contains(&IpAddr::V4(v4))
+                    }
+                    openshell_core::net::nat64::Classification::Unverified => true,
                 }
-                openshell_core::net::nat64::Classification::Ambiguous
-                | openshell_core::net::nat64::Classification::Unverified => true,
-            }
         }
     }
 }
@@ -8637,11 +8619,9 @@ process: { run_as_user: sandbox, run_as_group: sandbox }
         store: &Arc<ResolvedEndpointStore>,
         engine: &PolicyEngine,
     ) -> Arc<PolicyDnsService> {
-        let resolver = SocketTrustedResolver::new("127.0.0.1:9".parse().unwrap());
-        resolver.seed_nat64_discovery(Vec::new());
         Arc::new(PolicyDnsService::new(
             engine.clone(),
-            resolver,
+            SocketTrustedResolver::new("127.0.0.1:9".parse().unwrap()),
             store.clone(),
             None,
         ))
@@ -8660,6 +8640,7 @@ process: { run_as_user: sandbox, run_as_group: sandbox }
                     policy_generation: generation,
                     ttl: std::time::Duration::from_secs(30),
                     pinned_addresses: vec!["203.0.113.8".parse().unwrap()],
+                    upstream_epoch: None,
                 },
                 generation,
                 std::time::Instant::now(),
@@ -9145,6 +9126,7 @@ process: {{ run_as_user: sandbox, run_as_group: sandbox }}
                                 policy_generation: engine.current_generation(),
                                 ttl: std::time::Duration::from_secs(30),
                                 pinned_addresses,
+                                upstream_epoch: None,
                             },
                             engine.current_generation(),
                             std::time::Instant::now(),
@@ -10711,6 +10693,7 @@ process:
                     policy_generation: engine.current_generation(),
                     ttl: std::time::Duration::from_secs(30),
                     pinned_addresses: vec![upstream],
+                    upstream_epoch: None,
                 },
                 engine.current_generation(),
                 std::time::Instant::now(),
@@ -10912,7 +10895,6 @@ process:
         use hickory_proto::op::{Message, ResponseCode};
         use hickory_proto::rr::{RData, RecordType};
         use openshell_isolation_interface::contract::{DnsTransport, PendingDnsQuery};
-
         let _nat64_guard = crate::test_support::lock_nat64_test().await;
 
         let engine = Arc::new(
@@ -11213,6 +11195,7 @@ process:
         use hickory_proto::op::Message;
         use hickory_proto::rr::RecordType;
         use openshell_isolation_interface::contract::{DnsTransport, PendingDnsQuery};
+        let _nat64_guard = crate::test_support::lock_nat64_test().await;
 
         // Nothing listens here, so every upstream exchange fails.
         let closed = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();

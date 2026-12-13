@@ -44,126 +44,17 @@ const PREFIX_LENGTHS: [u8; 6] = [96, 64, 56, 48, 40, 32];
 /// bits.
 const U_OCTET: usize = 8;
 
-/// Explicitly configured network-specific prefixes (append-only).
 static CONFIGURED_PREFIXES: RwLock<Vec<Nat64Prefix>> = RwLock::new(Vec::new());
+/// Active RFC 7050 (`ipv4only.arpa`) discovered prefixes, or `None` when
+/// discovery failed or an upstream switch invalidated the previous result.
+static DISCOVERED_PREFIXES: RwLock<Option<Vec<Nat64Prefix>>> = RwLock::new(Some(Vec::new()));
 
-/// Active RFC 7050 (`ipv4only.arpa`) discovery state and pre-transition guard.
-static DISCOVERY_STATE: RwLock<RegistryDiscovery> = RwLock::new(RegistryDiscovery {
-    state: DiscoveryState::Verified(Vec::new()),
-    transition_guard: Vec::new(),
-});
-
-/// Point-in-time snapshot of configured prefixes, RFC 7050 discovery state,
-/// and any pre-transition ambiguity guard prefixes.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Nat64Snapshot {
-    pub configured: Vec<Nat64Prefix>,
-    pub discovery: DiscoveryState,
-    pub transition_guard: Vec<Nat64Prefix>,
-}
-
-impl Nat64Snapshot {
-    /// Classify `addr` under this snapshot's configured and discovered prefixes.
-    #[must_use]
-    pub fn classify(&self, addr: Ipv6Addr) -> Classification {
-        classify_with_parts(
-            &self.configured,
-            &self.discovery,
-            &self.transition_guard,
-            addr,
-        )
-    }
-}
-
-/// Process-wide RFC 7050 (`ipv4only.arpa`) NAT64 discovery state.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum DiscoveryState {
-    /// Active discovery verified the listed prefixes (empty means no DNS64
-    /// synthesis on this network).
-    Verified(Vec<Nat64Prefix>),
-    /// A resolver transition or failed discovery left NAT64 classification
-    /// unverified; IPv6 addresses outside explicitly configured prefixes must
-    /// fail closed until a verified replacement is published.
-    Unverified,
-}
-
-/// Process-wide NAT64 classification for one IPv6 address.
+/// NAT64 classification for one IPv6 address under the active prefixes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Classification {
-    /// Not inside any active NAT64 prefix (native IPv6).
     Native,
-    /// Translates to one IPv4 address under the active NAT64 prefixes.
     Translated(Ipv4Addr),
-    /// Overlapping active or pre-transition NAT64 prefixes extract different
-    /// IPv4 addresses for `addr`. Consumers must fail closed.
-    Ambiguous,
-    /// Process discovery is unverified and `addr` is not covered by an
-    /// explicitly configured prefix. Consumers must fail closed.
     Unverified,
-}
-
-#[derive(Debug, Clone)]
-struct RegistryDiscovery {
-    state: DiscoveryState,
-    /// Previously verified discovered prefixes retained while `state` is
-    /// [`DiscoveryState::Unverified`] so overlapping-prefix ambiguity is still
-    /// refused during transitions while unambiguous operator fallback remains
-    /// available. Cleared when a verified replacement is published.
-    transition_guard: Vec<Nat64Prefix>,
-}
-
-fn classify_with_parts(
-    configured: &[Nat64Prefix],
-    discovery: &DiscoveryState,
-    transition_guard: &[Nat64Prefix],
-    addr: Ipv6Addr,
-) -> Classification {
-    match discovery {
-        DiscoveryState::Verified(discovered) => match unique_embedded_ipv4(
-            std::iter::once(&WELL_KNOWN_PREFIX)
-                .chain(configured.iter())
-                .chain(discovered.iter()),
-            addr,
-        ) {
-            Ok(Some(v4)) => Classification::Translated(v4),
-            Ok(None) => Classification::Native,
-            Err(()) => Classification::Ambiguous,
-        },
-        DiscoveryState::Unverified => {
-            if !configured.iter().any(|prefix| prefix.0.contains(&addr)) {
-                return Classification::Unverified;
-            }
-            match unique_embedded_ipv4(
-                std::iter::once(&WELL_KNOWN_PREFIX)
-                    .chain(configured.iter())
-                    .chain(transition_guard.iter()),
-                addr,
-            ) {
-                Ok(Some(v4)) => Classification::Translated(v4),
-                Ok(None) => Classification::Unverified,
-                Err(()) => Classification::Ambiguous,
-            }
-        }
-    }
-}
-
-fn unique_embedded_ipv4<'a>(
-    prefixes: impl IntoIterator<Item = &'a Nat64Prefix>,
-    addr: Ipv6Addr,
-) -> Result<Option<Ipv4Addr>, ()> {
-    let mut embedded: Option<Ipv4Addr> = None;
-    for prefix in prefixes {
-        if let Some(v4) = prefix.embedded_ipv4(addr) {
-            if let Some(prev) = embedded {
-                if prev != v4 {
-                    return Err(());
-                }
-            } else {
-                embedded = Some(v4);
-            }
-        }
-    }
-    Ok(embedded)
 }
 
 /// A NAT64 prefix with an RFC 6052 embedding length.
@@ -269,7 +160,7 @@ pub fn register_network_prefix(prefix: Nat64Prefix) -> bool {
     true
 }
 
-/// Network-specific prefixes explicitly registered for this process.
+/// Network-specific prefixes explicitly registered in this process.
 #[must_use]
 pub fn network_prefixes() -> Vec<Nat64Prefix> {
     CONFIGURED_PREFIXES
@@ -278,12 +169,7 @@ pub fn network_prefixes() -> Vec<Nat64Prefix> {
         .clone()
 }
 
-/// Replace the active network-discovered NAT64 prefixes for this process with a
-/// verified discovery result.
-///
-/// Unlike [`register_network_prefix`] (which preserves explicit operator
-/// configuration), discovered prefixes are replaced on upstream switches so a
-/// retired upstream's prefix cannot shadow the active translator.
+/// Replace the active RFC 7050 discovered NAT64 prefixes with a verified set.
 pub fn replace_discovered_prefixes(prefixes: Vec<Nat64Prefix>) {
     let mut deduplicated = Vec::new();
     for prefix in prefixes {
@@ -291,74 +177,57 @@ pub fn replace_discovered_prefixes(prefixes: Vec<Nat64Prefix>) {
             deduplicated.push(prefix);
         }
     }
-    let mut discovery = DISCOVERY_STATE
+    *DISCOVERED_PREFIXES
         .write()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    discovery.state = DiscoveryState::Verified(deduplicated);
-    discovery.transition_guard.clear();
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(deduplicated);
 }
 
-/// Mark process-wide discovered NAT64 classification as unverified after a
-/// genuine resolver transition or failed discovery.
-///
-/// Registry consumers fail closed on IPv6 addresses not covered by an
-/// explicitly configured prefix until [`replace_discovered_prefixes`] publishes
-/// a verified replacement.
+/// Mark discovered NAT64 prefixes unverified so unconfigured IPv6 addresses
+/// fail closed until a verified discovery result is published.
 pub fn mark_discovery_unverified() {
-    let mut discovery = DISCOVERY_STATE
+    *DISCOVERED_PREFIXES
         .write()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let DiscoveryState::Verified(prefixes) =
-        std::mem::replace(&mut discovery.state, DiscoveryState::Unverified)
-    {
-        discovery.transition_guard = prefixes;
-    }
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
 }
 
-/// Atomically snapshot process-wide configured prefixes, RFC 7050 discovery
-/// state, and any pre-transition ambiguity guard prefixes.
+/// Whether discovered NAT64 classification is currently unverified.
 #[must_use]
-pub fn snapshot() -> Nat64Snapshot {
-    let configured = network_prefixes();
-    let discovery = DISCOVERY_STATE
+pub fn is_discovery_unverified() -> bool {
+    DISCOVERED_PREFIXES
         .read()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let (state, transition_guard) = match &discovery.state {
-        DiscoveryState::Verified(prefixes) => {
-            (DiscoveryState::Verified(prefixes.clone()), Vec::new())
-        }
-        DiscoveryState::Unverified => (
-            DiscoveryState::Unverified,
-            discovery.transition_guard.clone(),
-        ),
-    };
-    Nat64Snapshot {
-        configured,
-        discovery: state,
-        transition_guard,
-    }
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .is_none()
 }
 
-/// Classify `addr` under the process-wide NAT64 prefixes and discovery state.
+/// Classify `addr` under the well-known prefix, explicitly registered prefixes,
+/// and active verified discovered prefixes using longest-prefix match.
 #[must_use]
 pub fn classify(addr: Ipv6Addr) -> Classification {
     let configured = CONFIGURED_PREFIXES
         .read()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let discovery = DISCOVERY_STATE
+    let discovered = DISCOVERED_PREFIXES
         .read()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    classify_with_parts(
-        &configured,
-        &discovery.state,
-        &discovery.transition_guard,
-        addr,
-    )
+    let active_discovered = discovered.as_deref().unwrap_or(&[]);
+    if let Some(v4) = std::iter::once(&WELL_KNOWN_PREFIX)
+        .chain(configured.iter())
+        .chain(active_discovered.iter())
+        .filter(|prefix| prefix.0.contains(&addr))
+        .max_by_key(|prefix| prefix.0.prefix_len())
+        .and_then(|prefix| prefix.embedded_ipv4(addr))
+    {
+        return Classification::Translated(v4);
+    }
+    if discovered.is_none() {
+        Classification::Unverified
+    } else {
+        Classification::Native
+    }
 }
 
 /// The IPv4 address `addr` translates to under the well-known prefix, any
-/// explicitly registered network-specific prefix, or any active verified
-/// discovered prefix.
+/// registered network-specific prefix, or any active discovered prefix.
 ///
 /// When prefixes overlap, the longest matching prefix wins, as it does for
 /// the route that carries the packet: a `/96` discovered inside a configured
@@ -366,22 +235,10 @@ pub fn classify(addr: Ipv6Addr) -> Classification {
 /// were registered in.
 #[must_use]
 pub fn embedded_ipv4(addr: Ipv6Addr) -> Option<Ipv4Addr> {
-    let configured = CONFIGURED_PREFIXES
-        .read()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let discovery = DISCOVERY_STATE
-        .read()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let discovered = match &discovery.state {
-        DiscoveryState::Verified(prefixes) => prefixes.as_slice(),
-        DiscoveryState::Unverified => &[],
-    };
-    std::iter::once(&WELL_KNOWN_PREFIX)
-        .chain(configured.iter())
-        .chain(discovered.iter())
-        .filter(|prefix| prefix.0.contains(&addr))
-        .max_by_key(|prefix| prefix.0.prefix_len())
-        .and_then(|prefix| prefix.embedded_ipv4(addr))
+    match classify(addr) {
+        Classification::Translated(v4) => Some(v4),
+        Classification::Native | Classification::Unverified => None,
+    }
 }
 
 #[cfg(test)]
@@ -490,93 +347,6 @@ mod tests {
         assert_eq!(
             embedded_ipv4("3fff:64:a00:5::".parse().unwrap()),
             Some(Ipv4Addr::new(10, 0, 0, 5))
-        );
-    }
-
-    #[test]
-    fn replacing_discovered_prefixes_drops_retired_entries_and_preserves_configured() {
-        let configured = prefix("3fff:66:1::/96");
-        let broad = prefix("3fff:65::/32");
-        let nested = prefix("3fff:65:a00:500::/96");
-        register_network_prefix(configured);
-
-        replace_discovered_prefixes(vec![nested]);
-        assert_eq!(snapshot().discovery, DiscoveryState::Verified(vec![nested]));
-        assert_eq!(
-            embedded_ipv4("3fff:65:a00:500::6810:84e5".parse().unwrap()),
-            Some(Ipv4Addr::new(104, 16, 132, 229))
-        );
-
-        // Switching to the broader prefix retires the nested /96 so it cannot
-        // shadow the active translator's /32 classification.
-        replace_discovered_prefixes(vec![broad]);
-        assert_eq!(snapshot().discovery, DiscoveryState::Verified(vec![broad]));
-        assert_eq!(
-            embedded_ipv4("3fff:65:a00:500::6810:84e5".parse().unwrap()),
-            Some(Ipv4Addr::new(10, 0, 5, 0))
-        );
-        // Configured prefixes stay active across discovered-prefix replacements.
-        assert_eq!(
-            embedded_ipv4("3fff:66:1::a00:5".parse().unwrap()),
-            Some(Ipv4Addr::new(10, 0, 0, 5))
-        );
-
-        replace_discovered_prefixes(Vec::new());
-        assert_eq!(snapshot().discovery, DiscoveryState::Verified(Vec::new()));
-        assert_eq!(
-            embedded_ipv4("3fff:66:1::a00:5".parse().unwrap()),
-            Some(Ipv4Addr::new(10, 0, 0, 5))
-        );
-    }
-
-    #[test]
-    fn snapshot_classify_refuses_disagreeing_overlapping_prefixes_when_verified_and_unverified() {
-        let configured_overlap = prefix("3fff:6800:a00:5::/96");
-        let configured_disjoint = prefix("3fff:6801:1::/96");
-        let discovered_broad = prefix("3fff:6800::/32");
-        let replacement_disjoint = prefix("3fff:6802:1::/96");
-
-        let ambiguous: Ipv6Addr = "3fff:6800:a00:5::6810:84e5".parse().unwrap();
-        let agreeing: Ipv6Addr = "3fff:6800:a00:5::a00:5".parse().unwrap();
-        let disjoint_public: Ipv6Addr = "3fff:6801:1::6810:84e5".parse().unwrap();
-        let native: Ipv6Addr = "2001:4860:4860::8888".parse().unwrap();
-
-        let verified = Nat64Snapshot {
-            configured: vec![configured_overlap, configured_disjoint],
-            discovery: DiscoveryState::Verified(vec![discovered_broad]),
-            transition_guard: Vec::new(),
-        };
-        assert_eq!(verified.classify(ambiguous), Classification::Ambiguous);
-        assert_eq!(
-            verified.classify(agreeing),
-            Classification::Translated(Ipv4Addr::new(10, 0, 0, 5))
-        );
-        assert_eq!(
-            verified.classify(disjoint_public),
-            Classification::Translated(Ipv4Addr::new(104, 16, 132, 229))
-        );
-        assert_eq!(verified.classify(native), Classification::Native);
-
-        let unverified = Nat64Snapshot {
-            configured: vec![configured_overlap, configured_disjoint],
-            discovery: DiscoveryState::Unverified,
-            transition_guard: vec![discovered_broad],
-        };
-        assert_eq!(unverified.classify(ambiguous), Classification::Ambiguous);
-        assert_eq!(unverified.classify(native), Classification::Unverified);
-        assert_eq!(
-            unverified.classify(disjoint_public),
-            Classification::Translated(Ipv4Addr::new(104, 16, 132, 229))
-        );
-
-        let replaced = Nat64Snapshot {
-            configured: vec![configured_overlap, configured_disjoint],
-            discovery: DiscoveryState::Verified(vec![replacement_disjoint]),
-            transition_guard: Vec::new(),
-        };
-        assert_eq!(
-            replaced.classify(ambiguous),
-            Classification::Translated(Ipv4Addr::new(104, 16, 132, 229))
         );
     }
 }

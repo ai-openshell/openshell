@@ -12,7 +12,6 @@ use crate::policy_dns::{POLICY_LOCAL_ADDRESS, PolicyDnsService, SocketTrustedRes
 use crate::policy_engine::PolicyEngine;
 use futures::{FutureExt as _, StreamExt as _, stream::FuturesUnordered};
 use miette::{IntoDiagnostic, Result};
-use openshell_core::net::nat64::Nat64Prefix;
 use openshell_core::net::set_tcp_nodelay_best_effort;
 use openshell_isolation_interface::contract::{DnsTransport, PendingDnsQuery};
 use openshell_ocsf::{ConfigStateChangeBuilder, OcsfEvent, SeverityId, StateId, StatusId};
@@ -51,7 +50,7 @@ pub(crate) struct PolicyDnsRuntimeConfig {
     pub(crate) ipv6_cidr: ipnet::Ipv6Net,
     pools: SyntheticPools,
     ipv6_egress: bool,
-    startup_nat64: Option<Vec<Nat64Prefix>>,
+    shared_resolver: Option<SocketTrustedResolver>,
     trusted_resolver: Option<SocketAddr>,
 }
 
@@ -87,7 +86,7 @@ impl PolicyDnsRuntimeConfig {
             ipv6_cidr,
             pools,
             ipv6_egress: false,
-            startup_nat64: None,
+            shared_resolver: None,
             trusted_resolver: None,
         })
     }
@@ -100,10 +99,11 @@ impl PolicyDnsRuntimeConfig {
         self
     }
 
-    /// Seed the runtime resolver's NAT64 cache with prefixes verified at startup.
+    /// Share the startup-probed trusted resolver so steady-state lookups reuse
+    /// its cached NAT64 discovery without re-probing.
     #[must_use]
-    pub(crate) fn with_startup_nat64(mut self, discovered: Option<Vec<Nat64Prefix>>) -> Self {
-        self.startup_nat64 = discovered;
+    pub(crate) fn with_resolver(mut self, resolver: Option<SocketTrustedResolver>) -> Self {
+        self.shared_resolver = resolver;
         self
     }
 
@@ -114,16 +114,13 @@ impl PolicyDnsRuntimeConfig {
         self
     }
 
-    fn into_parts(self) -> Result<(SocketTrustedResolver, SyntheticPools, bool)> {
-        let resolver = self
-            .trusted_resolver
-            .map_or_else(trusted_resolver, |server| {
-                Ok(SocketTrustedResolver::new(server))
-            })?;
-        if let Some(discovered) = self.startup_nat64 {
-            resolver.seed_nat64_discovery(discovered);
+    fn upstream(&self) -> Result<SocketTrustedResolver> {
+        if let Some(server) = self.trusted_resolver {
+            return Ok(SocketTrustedResolver::new(server));
         }
-        Ok((resolver, self.pools, self.ipv6_egress))
+        self.shared_resolver
+            .clone()
+            .map_or_else(trusted_resolver, Ok)
     }
 }
 
@@ -149,31 +146,17 @@ async fn handle_mediated_query<R: crate::policy_dns::TrustedResolver>(
     ipv6_egress: bool,
     lookup_deadline: tokio::time::Instant,
 ) -> std::result::Result<Vec<u8>, openshell_isolation_interface::contract::BackendError> {
-    match transport {
-        DnsTransport::Udp => tokio::time::timeout_at(
-            lookup_deadline,
-            wire::handle_udp_query_with_deadline(
-                service,
-                message,
-                ipv6_egress,
-                Some(lookup_deadline),
-            ),
-        )
-        .await
-        .unwrap_or_else(|_| wire::servfail_udp_response(message)),
-        DnsTransport::Tcp => tokio::time::timeout_at(
-            lookup_deadline,
-            wire::handle_tcp_query_with_deadline(
-                service,
-                message,
-                ipv6_egress,
-                Some(lookup_deadline),
-            ),
-        )
-        .await
-        .unwrap_or_else(|_| wire::servfail_tcp_response(message)),
-    }
-    .map_err(|error| {
+    let is_tcp = matches!(transport, DnsTransport::Tcp);
+    let result = tokio::time::timeout_at(lookup_deadline, async {
+        if is_tcp {
+            wire::handle_tcp_query_with_ipv6(service, message, ipv6_egress).await
+        } else {
+            wire::handle_udp_query_with_ipv6(service, message, ipv6_egress).await
+        }
+    })
+    .await
+    .unwrap_or_else(|_| wire::servfail_response(message, is_tcp));
+    result.map_err(|error| {
         openshell_isolation_interface::contract::BackendError::Process(format!(
             "policy DNS response failed: {error}"
         ))
@@ -195,14 +178,15 @@ impl PolicyDnsRuntime {
         config: PolicyDnsRuntimeConfig,
         mut engine_ready: tokio::sync::watch::Receiver<bool>,
     ) -> Result<Self> {
-        let (resolver, pools, ipv6_egress) = config.into_parts()?;
+        let resolver = config.upstream()?;
         let upstream_servers = resolver
             .servers_snapshot()
             .into_iter()
             .map(|server| server.to_string())
             .collect::<Vec<_>>();
+        let ipv6_egress = config.ipv6_egress;
         let store = Arc::new(ResolvedEndpointStore::new(
-            StoreConfig::new(pools, MAX_MAPPINGS)
+            StoreConfig::new(config.pools, MAX_MAPPINGS)
                 .map_err(|error| miette::miette!(error.to_string()))?,
         ));
         let service = Arc::new(PolicyDnsService::new(
@@ -288,14 +272,15 @@ impl PolicyDnsRuntime {
         config: PolicyDnsRuntimeConfig,
         engine_ready: tokio::sync::watch::Receiver<bool>,
     ) -> Result<Self> {
-        let (resolver, pools, ipv6_egress) = config.into_parts()?;
+        let resolver = config.upstream()?;
         let upstream_servers = resolver
             .servers_snapshot()
             .into_iter()
             .map(|server| server.to_string())
             .collect::<Vec<_>>();
+        let ipv6_egress = config.ipv6_egress;
         let store = Arc::new(ResolvedEndpointStore::new(
-            StoreConfig::new(pools, MAX_MAPPINGS)
+            StoreConfig::new(config.pools, MAX_MAPPINGS)
                 .map_err(|error| miette::miette!(error.to_string()))?,
         ));
         let service = Arc::new(PolicyDnsService::new(
