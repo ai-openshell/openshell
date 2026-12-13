@@ -15,11 +15,17 @@ use super::{
     resolve_and_check_declared_endpoint, resolve_and_check_trusted_gateway,
     resolve_and_reject_internal, resolve_socket_addrs,
 };
+use crate::policy_dns::{PolicyDnsService, TrustedResolver};
 use ipnet::IpNet;
-use openshell_core::net::{connect_tcp_nodelay_best_effort, is_always_blocked_ip, is_internal_ip};
+use openshell_core::net::{
+    connect_tcp_nodelay_best_effort, is_always_blocked_ip, is_internal_ip,
+    set_tcp_nodelay_best_effort,
+};
 use openshell_policy_runtime_interface::DestinationPolicy;
+use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
-use tokio::net::TcpStream;
+use std::task::Poll;
+use tokio::net::{TcpSocket, TcpStream};
 
 /// Address-validation mode selected from the current endpoint configuration.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -51,6 +57,7 @@ pub(crate) struct DestinationValidationPlan {
 }
 
 /// Inputs needed to apply the current SSRF and endpoint destination policy.
+#[derive(Clone, Copy)]
 pub(crate) struct DestinationRequest<'a> {
     pub(crate) host: &'a str,
     pub(crate) port: u16,
@@ -81,7 +88,7 @@ pub(crate) struct DestinationDenial {
 }
 
 impl DestinationDenial {
-    fn new(kind: DestinationDenialKind, reason: String) -> Self {
+    pub(crate) fn new(kind: DestinationDenialKind, reason: String) -> Self {
         Self { kind, reason }
     }
 
@@ -400,6 +407,74 @@ pub(crate) struct UpstreamConnector {
     nat64_epoch: Option<u64>,
 }
 
+/// Failure opening an upstream TCP connection under an active NAT64 epoch guard.
+#[derive(Debug)]
+pub(crate) enum GuardedConnectError {
+    StaleNat64,
+    Io(std::io::Error),
+}
+
+impl From<std::io::Error> for GuardedConnectError {
+    fn from(error: std::io::Error) -> Self {
+        Self::Io(error)
+    }
+}
+
+/// Connect to the first reachable address in `addrs` while holding the resolver's
+/// NAT64 epoch read guard across the non-blocking `connect(2)` initiation of
+/// each attempt so no connection attempt can start under a stale epoch.
+pub(crate) async fn connect_addrs_guarded<R: TrustedResolver>(
+    addrs: &[SocketAddr],
+    policy_dns: Option<&PolicyDnsService<R>>,
+    expected_nat64_epoch: Option<u64>,
+) -> Result<TcpStream, GuardedConnectError> {
+    let (Some(service), Some(expected)) = (policy_dns, expected_nat64_epoch) else {
+        return connect_tcp_nodelay_best_effort(addrs)
+            .await
+            .map_err(GuardedConnectError::Io);
+    };
+    let mut last_err = None;
+    for &addr in addrs {
+        let socket = match addr {
+            SocketAddr::V4(_) => TcpSocket::new_v4(),
+            SocketAddr::V6(_) => TcpSocket::new_v6(),
+        }
+        .map_err(GuardedConnectError::Io)?;
+        let mut connect_fut = Box::pin(socket.connect(addr));
+        let mut started = false;
+        let result = std::future::poll_fn(|cx| {
+            if !started {
+                started = true;
+                return service
+                    .with_current_nat64_epoch(Some(expected), || connect_fut.as_mut().poll(cx))
+                    .map_or_else(
+                        || Poll::Ready(Err(GuardedConnectError::StaleNat64)),
+                        |poll| poll.map(|res| res.map_err(GuardedConnectError::Io)),
+                    );
+            }
+            connect_fut
+                .as_mut()
+                .poll(cx)
+                .map(|res| res.map_err(GuardedConnectError::Io))
+        })
+        .await;
+        match result {
+            Ok(stream) => {
+                set_tcp_nodelay_best_effort(&stream);
+                return Ok(stream);
+            }
+            Err(GuardedConnectError::StaleNat64) => return Err(GuardedConnectError::StaleNat64),
+            Err(GuardedConnectError::Io(err)) => last_err = Some(err),
+        }
+    }
+    Err(GuardedConnectError::Io(last_err.unwrap_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "no validated upstream addresses",
+        )
+    })))
+}
+
 impl UpstreamConnector {
     pub(crate) fn addrs(&self) -> &[SocketAddr] {
         &self.addrs
@@ -414,17 +489,19 @@ impl UpstreamConnector {
         self
     }
 
-    /// Opens the connection with `TCP_NODELAY` set: this is the upstream dial
-    /// boundary for latency-sensitive proxied request/response traffic, where
-    /// Nagle would stall sub-MSS writes on delayed ACKs.
-    pub(crate) async fn connect(&self) -> std::io::Result<TcpStream> {
+    /// Opens the connection with `TCP_NODELAY` set while guarding each
+    /// non-blocking `connect(2)` initiation with the connector's NAT64 epoch.
+    pub(crate) async fn connect_guarded<R: TrustedResolver>(
+        &self,
+        policy_dns: Option<&PolicyDnsService<R>>,
+    ) -> Result<TcpStream, GuardedConnectError> {
         tracing::debug!(
             host = %self.host,
             port = self.port,
             address_count = self.addrs.len(),
             "Opening validated upstream connection"
         );
-        connect_tcp_nodelay_best_effort(self.addrs.as_slice()).await
+        connect_addrs_guarded(self.addrs.as_slice(), policy_dns, self.nat64_epoch).await
     }
 
     pub(crate) fn new(host: &str, port: u16, addrs: Vec<SocketAddr>) -> Self {
@@ -668,7 +745,10 @@ mod tests {
         let addr = listener.local_addr().expect("local addr");
 
         let connector = UpstreamConnector::new("127.0.0.1", addr.port(), vec![addr]);
-        let stream = connector.connect().await.expect("connect");
+        let stream = connector
+            .connect_guarded(None::<&PolicyDnsService>)
+            .await
+            .expect("connect");
         assert!(stream.nodelay().expect("query TCP_NODELAY"));
     }
 

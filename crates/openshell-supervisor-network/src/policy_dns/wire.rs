@@ -50,6 +50,15 @@ pub(crate) async fn handle_udp_query_with_ipv6<R: TrustedResolver>(
     wire: &[u8],
     ipv6_egress: bool,
 ) -> Result<Vec<u8>, WireError> {
+    handle_udp_query_with_options(service, wire, ipv6_egress, None).await
+}
+
+pub(crate) async fn handle_udp_query_with_options<R: TrustedResolver>(
+    service: &PolicyDnsService<R>,
+    wire: &[u8],
+    ipv6_egress: bool,
+    resolve_deadline: Option<tokio::time::Instant>,
+) -> Result<Vec<u8>, WireError> {
     let request = match decode_request_or_formerr(wire)? {
         Ok(request) => request,
         Err(formerr) => return Ok(formerr),
@@ -71,7 +80,7 @@ pub(crate) async fn handle_udp_query_with_ipv6<R: TrustedResolver>(
         return encode_message(response_with_code(&request, ResponseCode::NoError));
     }
     match service
-        .answer_query(&raw_name, family, Instant::now())
+        .answer_query_with_deadline(&raw_name, family, Instant::now(), resolve_deadline)
         .await
     {
         Ok(answer) => {
@@ -142,8 +151,18 @@ pub(crate) async fn handle_tcp_query_with_ipv6<R: TrustedResolver>(
     frame: &[u8],
     ipv6_egress: bool,
 ) -> Result<Vec<u8>, WireError> {
+    handle_tcp_query_with_options(service, frame, ipv6_egress, None).await
+}
+
+pub(crate) async fn handle_tcp_query_with_options<R: TrustedResolver>(
+    service: &PolicyDnsService<R>,
+    frame: &[u8],
+    ipv6_egress: bool,
+    resolve_deadline: Option<tokio::time::Instant>,
+) -> Result<Vec<u8>, WireError> {
     let payload = unwrap_tcp_frame(frame)?;
-    let response = handle_udp_query_with_ipv6(service, payload, ipv6_egress).await?;
+    let response =
+        handle_udp_query_with_options(service, payload, ipv6_egress, resolve_deadline).await?;
     wrap_tcp_frame(&response)
 }
 

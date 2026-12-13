@@ -589,6 +589,49 @@ pub async fn run_networking(
         None
     };
 
+    #[cfg(target_os = "linux")]
+    let (policy_dns, transparent_setup) = if let Some(runtime) = transparent_runtime {
+        let active_network_engine = network_engine.clone().ok_or_else(|| {
+            miette::miette!("transparent TCP requires a network policy engine (OPA or Cedar)")
+        })?;
+        let cache = identity_cache
+            .clone()
+            .ok_or_else(|| miette::miette!("transparent TCP requires a process identity cache"))?;
+        let trusted_gateway = crate::proxy::detect_trusted_host_gateway();
+        let dns = crate::policy_dns::PolicyDnsRuntime::start(
+            active_network_engine.clone(),
+            runtime.dns_udp,
+            runtime.dns_tcp,
+            trusted_gateway,
+            runtime
+                .config
+                .with_ipv6_egress(ipv6_egress.enabled)
+                .with_resolver(shared_resolver),
+            policy_dns_engine_ready_rx,
+        )?;
+        (
+            Some(dns),
+            Some((
+                runtime.listeners,
+                active_network_engine,
+                cache,
+                trusted_gateway,
+            )),
+        )
+    } else {
+        (None, None)
+    };
+
+    #[cfg(target_os = "linux")]
+    let proxy_policy_dns = mediated_policy_dns
+        .as_ref()
+        .or(policy_dns.as_ref())
+        .map(|runtime| runtime.service.clone());
+    #[cfg(not(target_os = "linux"))]
+    let proxy_policy_dns = mediated_policy_dns
+        .as_ref()
+        .map(|runtime| runtime.service.clone());
+
     let proxy_handle = if matches!(policy.network.mode, NetworkMode::Proxy) {
         let proxy_policy = policy.network.proxy.as_ref().ok_or_else(|| {
             miette::miette!("Network mode is set to proxy but no proxy configuration was provided")
@@ -635,9 +678,7 @@ pub async fn run_networking(
             upstream_proxy_args,
             host_gateway_ip,
             network_mediation_source,
-            mediated_policy_dns
-                .as_ref()
-                .map(|runtime| runtime.service.clone()),
+            proxy_policy_dns,
             proxy_listener
                 .as_ref()
                 .map(|proxy| proxy.binary_identity.clone()),
@@ -653,42 +694,26 @@ pub async fn run_networking(
     };
 
     #[cfg(target_os = "linux")]
-    let (policy_dns, transparent_tcp) = if let Some(runtime) = transparent_runtime {
-        let active_network_engine = network_engine.clone().ok_or_else(|| {
-            miette::miette!("transparent TCP requires a network policy engine (OPA or Cedar)")
-        })?;
-        let cache = identity_cache
-            .clone()
-            .ok_or_else(|| miette::miette!("transparent TCP requires a process identity cache"))?;
-        let trusted_gateway = crate::proxy::detect_trusted_host_gateway();
-        let dns = crate::policy_dns::PolicyDnsRuntime::start(
-            active_network_engine.clone(),
-            runtime.dns_udp,
-            runtime.dns_tcp,
-            trusted_gateway,
-            runtime
-                .config
-                .with_ipv6_egress(ipv6_egress.enabled)
-                .with_resolver(shared_resolver),
-            policy_dns_engine_ready_rx,
-        )?;
-        let transparent = crate::proxy::TransparentTcpHandle::start(
-            runtime.listeners,
-            dns.service.clone(),
-            active_network_engine,
-            cache,
-            entrypoint_pid,
-            agent_proposals,
-            denial_tx,
-            activity_tx,
-            upstream_proxy_args,
-            transparent_engine_ready_rx,
-            trusted_gateway,
-        )?;
-        (Some(dns), Some(transparent))
-    } else {
-        (None, None)
-    };
+    let transparent_tcp =
+        if let (Some(dns), Some((listeners, active_network_engine, cache, trusted_gateway))) =
+            (policy_dns.as_ref(), transparent_setup)
+        {
+            Some(crate::proxy::TransparentTcpHandle::start(
+                listeners,
+                dns.service.clone(),
+                active_network_engine,
+                cache,
+                entrypoint_pid,
+                agent_proposals,
+                denial_tx,
+                activity_tx,
+                upstream_proxy_args,
+                transparent_engine_ready_rx,
+                trusted_gateway,
+            )?)
+        } else {
+            None
+        };
 
     Ok(Networking {
         proxy: proxy_handle,

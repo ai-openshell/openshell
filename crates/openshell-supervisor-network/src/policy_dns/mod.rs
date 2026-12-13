@@ -144,6 +144,10 @@ impl<R: TrustedResolver> PolicyDnsService<R> {
         self.resolver.nat64_epoch()
     }
 
+    pub(crate) async fn ensure_nat64_current(&self) -> Result<u64, resolver::ResolveError> {
+        self.resolver.ensure_nat64_current().await
+    }
+
     pub(crate) fn with_current_nat64_epoch<T>(
         &self,
         expected: Option<u64>,
@@ -274,6 +278,17 @@ impl<R: TrustedResolver> PolicyDnsService<R> {
         family: AddressFamily,
         now: Instant,
     ) -> Result<SyntheticAnswer, PolicyDnsError> {
+        self.answer_query_with_deadline(raw_name, family, now, None)
+            .await
+    }
+
+    pub(crate) async fn answer_query_with_deadline(
+        &self,
+        raw_name: &str,
+        family: AddressFamily,
+        now: Instant,
+        resolve_deadline: Option<tokio::time::Instant>,
+    ) -> Result<SyntheticAnswer, PolicyDnsError> {
         let started = Instant::now();
         let normalized_name =
             NormalizedName::parse(raw_name).map_err(|_| PolicyDnsError::InvalidName)?;
@@ -336,7 +351,11 @@ impl<R: TrustedResolver> PolicyDnsService<R> {
                 nat64_epoch: None,
             }
         } else {
-            match self.resolver.resolve(&normalized_name, family).await {
+            match self
+                .resolver
+                .resolve_with_deadline(&normalized_name, family, resolve_deadline)
+                .await
+            {
                 Ok(answer) => answer,
                 Err(error) => {
                     emit_dns_failure(

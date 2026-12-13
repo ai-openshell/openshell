@@ -898,19 +898,50 @@ pub async fn connect_via(
     port: u16,
     target: ConnectTarget,
 ) -> std::io::Result<PrefixedStream> {
+    match connect_via_guarded(
+        endpoint,
+        host,
+        port,
+        target,
+        None::<&crate::policy_dns::PolicyDnsService>,
+        None,
+    )
+    .await
+    {
+        Ok(stream) => Ok(stream),
+        Err(crate::proxy::destination::GuardedConnectError::Io(err)) => Err(err),
+        Err(crate::proxy::destination::GuardedConnectError::StaleNat64) => unreachable!(),
+    }
+}
+
+pub(crate) async fn connect_via_guarded<R: crate::policy_dns::TrustedResolver>(
+    endpoint: &ProxyEndpoint,
+    host: &str,
+    port: u16,
+    target: ConnectTarget,
+    policy_dns: Option<&crate::policy_dns::PolicyDnsService<R>>,
+    expected_nat64_epoch: Option<u64>,
+) -> Result<PrefixedStream, crate::proxy::destination::GuardedConnectError> {
     tokio::time::timeout(
         CONNECT_HANDSHAKE_TIMEOUT,
-        connect_via_inner(endpoint, host, port, target),
+        connect_via_inner(
+            endpoint,
+            host,
+            port,
+            target,
+            policy_dns,
+            expected_nat64_epoch,
+        ),
     )
     .await
     .map_err(|_| {
-        IoError::new(
+        crate::proxy::destination::GuardedConnectError::Io(IoError::new(
             ErrorKind::TimedOut,
             format!(
                 "upstream proxy {} CONNECT handshake timed out",
                 endpoint.display_addr()
             ),
-        )
+        ))
     })?
 }
 
@@ -942,6 +973,26 @@ pub async fn connect_via_validated(
     connect_via_validated_with_budget(endpoint, host, port, addrs, CONNECT_HANDSHAKE_TIMEOUT).await
 }
 
+pub(crate) async fn connect_via_validated_guarded<R: crate::policy_dns::TrustedResolver>(
+    endpoint: &ProxyEndpoint,
+    host: &str,
+    port: u16,
+    addrs: &[SocketAddr],
+    policy_dns: Option<&crate::policy_dns::PolicyDnsService<R>>,
+    expected_nat64_epoch: Option<u64>,
+) -> Result<PrefixedStream, crate::proxy::destination::GuardedConnectError> {
+    connect_via_validated_with_budget_guarded(
+        endpoint,
+        host,
+        port,
+        addrs,
+        CONNECT_HANDSHAKE_TIMEOUT,
+        policy_dns,
+        expected_nat64_epoch,
+    )
+    .await
+}
+
 /// [`connect_via_validated`] with an explicit aggregate budget, split out so
 /// tests can exercise the hang-fallback behavior without real 30s waits.
 async fn connect_via_validated_with_budget(
@@ -951,10 +1002,38 @@ async fn connect_via_validated_with_budget(
     addrs: &[SocketAddr],
     budget: Duration,
 ) -> std::io::Result<PrefixedStream> {
+    match connect_via_validated_with_budget_guarded(
+        endpoint,
+        host,
+        port,
+        addrs,
+        budget,
+        None::<&crate::policy_dns::PolicyDnsService>,
+        None,
+    )
+    .await
+    {
+        Ok(stream) => Ok(stream),
+        Err(crate::proxy::destination::GuardedConnectError::Io(err)) => Err(err),
+        Err(crate::proxy::destination::GuardedConnectError::StaleNat64) => unreachable!(),
+    }
+}
+
+async fn connect_via_validated_with_budget_guarded<R: crate::policy_dns::TrustedResolver>(
+    endpoint: &ProxyEndpoint,
+    host: &str,
+    port: u16,
+    addrs: &[SocketAddr],
+    budget: Duration,
+    policy_dns: Option<&crate::policy_dns::PolicyDnsService<R>>,
+    expected_nat64_epoch: Option<u64>,
+) -> Result<PrefixedStream, crate::proxy::destination::GuardedConnectError> {
     if addrs.is_empty() {
-        return Err(IoError::new(
-            ErrorKind::InvalidInput,
-            format!("no validated addresses to CONNECT to for {host}"),
+        return Err(crate::proxy::destination::GuardedConnectError::Io(
+            IoError::new(
+                ErrorKind::InvalidInput,
+                format!("no validated addresses to CONNECT to for {host}"),
+            ),
         ));
     }
     let deadline = tokio::time::Instant::now() + budget;
@@ -970,12 +1049,24 @@ async fn connect_via_validated_with_budget(
         attempted += 1;
         match tokio::time::timeout(
             attempt_budget,
-            connect_via_inner(endpoint, host, port, ConnectTarget::Ip(addr.ip())),
+            connect_via_inner(
+                endpoint,
+                host,
+                port,
+                ConnectTarget::Ip(addr.ip()),
+                policy_dns,
+                expected_nat64_epoch,
+            ),
         )
         .await
         {
             Ok(Ok(stream)) => return Ok(stream),
-            Ok(Err(err)) => last_err = Some(err),
+            Ok(Err(crate::proxy::destination::GuardedConnectError::StaleNat64)) => {
+                return Err(crate::proxy::destination::GuardedConnectError::StaleNat64);
+            }
+            Ok(Err(crate::proxy::destination::GuardedConnectError::Io(err))) => {
+                last_err = Some(err);
+            }
             Err(_) => {
                 last_err = Some(IoError::new(
                     ErrorKind::TimedOut,
@@ -992,7 +1083,7 @@ async fn connect_via_validated_with_budget(
     // budget), so at least one attempt recorded an error.
     let last = last_err.expect("at least one CONNECT attempt");
     if addrs.len() == 1 {
-        return Err(last);
+        return Err(crate::proxy::destination::GuardedConnectError::Io(last));
     }
     let scope = if attempted == addrs.len() {
         format!("all {} validated addresses", addrs.len())
@@ -1002,53 +1093,60 @@ async fn connect_via_validated_with_budget(
             addrs.len()
         )
     };
-    Err(IoError::new(
-        last.kind(),
-        format!("CONNECT failed for {scope} of {host}; last: {last}"),
+    Err(crate::proxy::destination::GuardedConnectError::Io(
+        IoError::new(
+            last.kind(),
+            format!("CONNECT failed for {scope} of {host}; last: {last}"),
+        ),
     ))
 }
 
-async fn connect_via_inner(
+async fn connect_via_inner<R: crate::policy_dns::TrustedResolver>(
     endpoint: &ProxyEndpoint,
     host: &str,
     port: u16,
     target: ConnectTarget,
-) -> std::io::Result<PrefixedStream> {
-    let tcp = match endpoint.dial_ip {
-        Some(ip) => {
-            openshell_core::net::connect_tcp_nodelay_best_effort(SocketAddr::new(ip, endpoint.port))
-                .await?
-        }
-        None => {
-            openshell_core::net::connect_tcp_nodelay_best_effort((
-                endpoint.host.as_str(),
-                endpoint.port,
-            ))
+    policy_dns: Option<&crate::policy_dns::PolicyDnsService<R>>,
+    expected_nat64_epoch: Option<u64>,
+) -> Result<PrefixedStream, crate::proxy::destination::GuardedConnectError> {
+    let tcp = if let Some(ip) = endpoint.dial_ip {
+        crate::proxy::destination::connect_addrs_guarded(
+            &[SocketAddr::new(ip, endpoint.port)],
+            policy_dns,
+            expected_nat64_epoch,
+        )
+        .await?
+    } else {
+        let addrs: Vec<SocketAddr> =
+            tokio::net::lookup_host((endpoint.host.as_str(), endpoint.port))
+                .await
+                .map_err(crate::proxy::destination::GuardedConnectError::Io)?
+                .collect();
+        crate::proxy::destination::connect_addrs_guarded(&addrs, policy_dns, expected_nat64_epoch)
             .await?
-        }
     };
     // For an `https://` proxy, wrap the connection in TLS (verifying the proxy
     // certificate against the configured roots) before the CONNECT handshake.
     let mut stream = match &endpoint.tls {
         Some(config) => {
             let server_name = ServerName::try_from(endpoint.host.clone()).map_err(|err| {
-                IoError::new(
+                crate::proxy::destination::GuardedConnectError::Io(IoError::new(
                     ErrorKind::InvalidInput,
                     format!(
                         "upstream proxy host '{}' is not a valid TLS server name: {err}",
                         endpoint.host
                     ),
-                )
+                ))
             })?;
             let connector = TlsConnector::from(Arc::clone(config));
             let tls = connector.connect(server_name, tcp).await.map_err(|err| {
-                IoError::new(
+                crate::proxy::destination::GuardedConnectError::Io(IoError::new(
                     err.kind(),
                     format!(
                         "TLS handshake with upstream proxy {} failed: {err}",
                         endpoint.display_addr()
                     ),
-                )
+                ))
             })?;
             UpstreamStream::Tls(Box::new(tls))
         }
@@ -1069,7 +1167,17 @@ async fn connect_via_inner(
         request.push_str("\r\n");
     }
     request.push_str("\r\n");
-    stream.write_all(request.as_bytes()).await?;
+    if let Some(service) = policy_dns
+        && service
+            .with_current_nat64_epoch(expected_nat64_epoch, || ())
+            .is_none()
+    {
+        return Err(crate::proxy::destination::GuardedConnectError::StaleNat64);
+    }
+    stream
+        .write_all(request.as_bytes())
+        .await
+        .map_err(crate::proxy::destination::GuardedConnectError::Io)?;
 
     // Read the proxy's response header block. A read may run past the
     // `\r\n\r\n` terminator into tunneled payload; those bytes are preserved
@@ -1081,7 +1189,8 @@ async fn connect_via_inner(
             return Err(IoError::other(format!(
                 "upstream proxy {} CONNECT response headers exceed {MAX_CONNECT_RESPONSE_BYTES} bytes",
                 endpoint.display_addr()
-            )));
+            ))
+            .into());
         }
         let n = stream.read(&mut buf[used..]).await?;
         if n == 0 {
@@ -1091,7 +1200,8 @@ async fn connect_via_inner(
                     "upstream proxy {} closed the connection during CONNECT",
                     endpoint.display_addr()
                 ),
-            ));
+            )
+            .into());
         }
         used += n;
         if let Some(pos) = buf[..used].windows(4).position(|win| win == b"\r\n\r\n") {
@@ -1119,14 +1229,16 @@ async fn connect_via_inner(
         Some(code) => Err(IoError::other(format!(
             "upstream proxy {} refused CONNECT to {target}: HTTP {code}",
             endpoint.display_addr()
-        ))),
+        ))
+        .into()),
         None => Err(IoError::new(
             ErrorKind::InvalidData,
             format!(
                 "upstream proxy {} sent a malformed CONNECT response",
                 endpoint.display_addr()
             ),
-        )),
+        )
+        .into()),
     }
 }
 

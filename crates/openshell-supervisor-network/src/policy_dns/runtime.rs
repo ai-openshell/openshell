@@ -155,11 +155,29 @@ async fn handle_mediated_query<R: crate::policy_dns::TrustedResolver>(
     lookup_deadline: tokio::time::Instant,
 ) -> std::result::Result<Vec<u8>, openshell_isolation_interface::contract::BackendError> {
     let is_tcp = matches!(transport, DnsTransport::Tcp);
+    let now = tokio::time::Instant::now();
+    let headroom = (service.lookup_timeout() / 16).min(std::time::Duration::from_millis(50));
+    let resolve_deadline = lookup_deadline
+        .checked_sub(headroom)
+        .filter(|deadline| *deadline > now)
+        .unwrap_or(lookup_deadline);
     let result = tokio::time::timeout_at(lookup_deadline, async {
         if is_tcp {
-            wire::handle_tcp_query_with_ipv6(service, message, ipv6_egress).await
+            wire::handle_tcp_query_with_options(
+                service,
+                message,
+                ipv6_egress,
+                Some(resolve_deadline),
+            )
+            .await
         } else {
-            wire::handle_udp_query_with_ipv6(service, message, ipv6_egress).await
+            wire::handle_udp_query_with_options(
+                service,
+                message,
+                ipv6_egress,
+                Some(resolve_deadline),
+            )
+            .await
         }
     })
     .await
@@ -729,5 +747,100 @@ mod tests {
             exhausted_deadline.saturating_duration_since(tokio::time::Instant::now())
                 <= std::time::Duration::from_millis(50)
         );
+    }
+
+    #[tokio::test]
+    async fn handle_mediated_query_reserves_headroom_for_configured_fallback() {
+        use crate::policy_dns::{
+            AddressFamily, NormalizedName, TrustedAnswer, TrustedResolveError,
+        };
+        use hickory_proto::op::{Message, Query, ResponseCode};
+        use hickory_proto::rr::{Name, RecordType};
+
+        struct DeadlineFallbackResolver(std::time::Duration);
+
+        impl crate::policy_dns::TrustedResolver for DeadlineFallbackResolver {
+            async fn resolve(
+                &self,
+                _: &NormalizedName,
+                _: AddressFamily,
+            ) -> std::result::Result<TrustedAnswer, TrustedResolveError> {
+                Err(TrustedResolveError::Timeout)
+            }
+
+            async fn resolve_with_deadline(
+                &self,
+                _: &NormalizedName,
+                _: AddressFamily,
+                deadline: Option<tokio::time::Instant>,
+            ) -> std::result::Result<TrustedAnswer, TrustedResolveError> {
+                let deadline = deadline.expect("mediated query supplies resolve deadline");
+                tokio::time::sleep_until(deadline).await;
+                Ok(TrustedAnswer {
+                    addresses: vec!["2001:db8:44::1".parse().unwrap()],
+                    ttl: std::time::Duration::from_mins(1),
+                    nat64_epoch: Some(1),
+                })
+            }
+
+            fn nat64_epoch(&self) -> u64 {
+                1
+            }
+
+            fn lookup_timeout(&self) -> std::time::Duration {
+                self.0
+            }
+        }
+
+        let _guard = crate::test_support::lock_nat64_test().await;
+        openshell_core::net::nat64::replace_discovered_prefixes(Vec::new());
+        let policy = PolicyEngine::from(Arc::new(
+            crate::opa::OpaEngine::from_strings(
+                include_str!("../../data/sandbox-policy.rego"),
+                r"
+network_policies:
+  api:
+    name: api
+    endpoints:
+      - host: fallback.example
+        port: 443
+    binaries:
+      - path: /usr/bin/curl
+",
+            )
+            .unwrap(),
+        ));
+        let store = Arc::new(ResolvedEndpointStore::new(
+            StoreConfig::new(
+                PolicyDnsRuntimeConfig::for_epoch(0).unwrap().pools,
+                MAX_MAPPINGS,
+            )
+            .unwrap(),
+        ));
+        let service = PolicyDnsService::new(
+            policy,
+            DeadlineFallbackResolver(std::time::Duration::from_millis(80)),
+            store,
+            None,
+        );
+        let mut query = Message::query();
+        query.metadata.id = 0x4242;
+        query.add_query(Query::query(
+            Name::from_ascii("fallback.example.").unwrap(),
+            RecordType::AAAA,
+        ));
+        let wire = query.to_vec().unwrap();
+        let response_wire = handle_mediated_query(
+            &service,
+            DnsTransport::Udp,
+            &wire,
+            true,
+            tokio::time::Instant::now() + std::time::Duration::from_millis(80),
+        )
+        .await
+        .unwrap();
+        let response = Message::from_vec(&response_wire).unwrap();
+        assert_eq!(response.metadata.response_code, ResponseCode::NoError);
+        assert_eq!(response.answers.len(), 1);
     }
 }
