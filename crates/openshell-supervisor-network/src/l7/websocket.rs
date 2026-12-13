@@ -10,7 +10,7 @@ use crate::l7::graphql::wire::{self, Shape, WS_FIELDS};
 use crate::l7::json_keys::json_fields;
 use crate::l7::relay::{L7EvalContext, evaluate_l7_in_scope};
 use crate::l7::{EnforcementMode, L7Decision, L7RequestInfo};
-use crate::metrics::{Outcome, Scope, Stage, Timer};
+use crate::metrics::{Admission, Outcome, Scope, Stage, Timer};
 use crate::policy_engine::TunnelPolicyEngine;
 use crate::policy_types::PolicyGenerationGuard;
 use crate::telemetry::egress_emit;
@@ -1187,6 +1187,7 @@ where
         port,
         options,
         before_credential_write,
+        &mut timer,
     )
     .await
     .and_then(|prepared| {
@@ -1227,6 +1228,7 @@ async fn prepare_text_frame<'a, F>(
     port: u16,
     options: &mut RelayOptions<'_>,
     before_credential_write: F,
+    timer: &mut Timer,
 ) -> WebSocketRelayResult<(Cow<'a, [u8]>, Vec<u8>)>
 where
     F: Future<Output = ()>,
@@ -1275,7 +1277,13 @@ where
     // message. External transformations run next, then policy is re-evaluated
     // before credential material is introduced.
     if let Some(inspector) = options.inspector.as_ref() {
-        inspect_websocket_text_message(host, port, options.policy_name, inspector, &text)?;
+        timer.note_admission(inspect_websocket_text_message(
+            host,
+            port,
+            options.policy_name,
+            inspector,
+            &text,
+        )?);
     }
     ensure_generation_current(host, port, options)?;
 
@@ -1313,11 +1321,25 @@ where
             .invocations
             .iter()
             .any(|invocation| invocation.transformed);
+        if outcome.invocations.iter().any(|invocation| {
+            matches!(
+                invocation.outcome,
+                openshell_supervisor_middleware::WebSocketInvocationOutcome::FailOpen
+            )
+        }) {
+            timer.note_admission(Admission::FailOpen);
+        }
         text = outcome.payload;
     }
 
     if middleware_transformed && let Some(inspector) = options.inspector.as_ref() {
-        inspect_websocket_text_message(host, port, options.policy_name, inspector, &text)?;
+        timer.note_admission(inspect_websocket_text_message(
+            host,
+            port,
+            options.policy_name,
+            inspector,
+            &text,
+        )?);
     }
     ensure_generation_current(host, port, options)?;
 
@@ -1413,7 +1435,7 @@ fn inspect_websocket_text_message(
     policy_name: &str,
     inspector: &InspectionOptions<'_>,
     text: &str,
-) -> WebSocketRelayResult<()> {
+) -> WebSocketRelayResult<Admission> {
     if inspector.graphql_policy {
         return inspect_graphql_websocket_message(host, port, policy_name, inspector, text);
     }
@@ -1455,7 +1477,11 @@ fn inspect_websocket_text_message(
             miette!("websocket text message denied by policy"),
         ));
     }
-    Ok(())
+    Ok(if decision == "audit" {
+        Admission::Audit
+    } else {
+        Admission::Allow
+    })
 }
 
 fn inspect_graphql_websocket_message(
@@ -1464,7 +1490,7 @@ fn inspect_graphql_websocket_message(
     policy_name: &str,
     inspector: &InspectionOptions<'_>,
     text: &str,
-) -> WebSocketRelayResult<()> {
+) -> WebSocketRelayResult<Admission> {
     match classify_graphql_websocket_message(text) {
         GraphqlWebSocketMessage::Control { message_type } => {
             let request_info = L7RequestInfo {
@@ -1484,7 +1510,7 @@ fn inspect_graphql_websocket_message(
                 &format!("GraphQL WebSocket control message {message_type}"),
                 None,
             );
-            Ok(())
+            Ok(Admission::Allow)
         }
         GraphqlWebSocketMessage::Operation {
             message_type,
@@ -1543,7 +1569,11 @@ fn inspect_graphql_websocket_message(
                     miette!("websocket GraphQL message denied by policy"),
                 ));
             }
-            Ok(())
+            Ok(if decision == "audit" {
+                Admission::Audit
+            } else {
+                Admission::Allow
+            })
         }
     }
 }

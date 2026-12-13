@@ -16,7 +16,7 @@ use crate::l7::provider::L7Request;
 use crate::l7::relay::L7EvalContext;
 pub use crate::l7::request_trace::RequestStage;
 use crate::l7::request_trace::RequestTrace;
-use crate::metrics::{Outcome, Scope, Stage, Timer};
+use crate::metrics::{Admission, Outcome, Scope, Stage, Timer};
 
 tokio::task_local! {
     static CURRENT_REQUEST: Arc<Mutex<Option<Arc<RequestScope>>>>;
@@ -86,6 +86,12 @@ pub fn record_policy_reload() {
     }
 }
 
+pub(super) fn note_current_fail_open() {
+    if let Some(scope) = current_request() {
+        scope.inspection(|timer| timer.note_admission(Admission::FailOpen));
+    }
+}
+
 fn enrich_request(event: &mut openshell_ocsf::BaseEventData) {
     let Some(scope) = current_request().filter(|scope| scope.inspected) else {
         return;
@@ -132,6 +138,18 @@ struct RequestScope {
 }
 
 impl RequestScope {
+    fn inspection(&self, update: impl FnOnce(&mut Timer)) {
+        if let Some(timer) = self
+            .trace
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_mut()
+            .and_then(|trace| trace.inspection.as_mut())
+        {
+            update(timer);
+        }
+    }
+
     fn span(&self) -> tracing::Span {
         self.trace
             .lock()
@@ -374,16 +392,17 @@ impl RequestCorrelation {
     }
 
     pub(crate) fn inspection(&self, update: impl FnOnce(&mut Timer)) {
-        if let Some(timer) = self
-            .scope
-            .trace
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .as_mut()
-            .and_then(|trace| trace.inspection.as_mut())
-        {
-            update(timer);
+        self.scope.inspection(update);
+    }
+
+    pub(crate) fn note_policy_decision(&self, decision: &str) {
+        if decision == "audit" {
+            self.note_admission(Admission::Audit);
         }
+    }
+
+    pub(super) fn note_admission(&self, admission: Admission) {
+        self.inspection(|timer| timer.note_admission(admission));
     }
 
     pub(crate) fn finish_inspection(&self, outcome: Outcome) {

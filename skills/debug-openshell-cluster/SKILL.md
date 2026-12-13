@@ -962,7 +962,7 @@ curl -s http://localhost:9090/metrics \
 kill "${pf_pid}"
 ```
 
-For shared supervisor app-listener metrics, enable `supervisor.metrics.enabled=true`
+For shared supervisor metrics, enable `supervisor.metrics.enabled=true`
 and allow your scraper to reach the `metrics` Pod port (9090 by default) through
 NetworkPolicy. Set `supervisor.metrics.port` to change both the listener and
 the advertised Pod port. The listener uses the IP address from
@@ -974,6 +974,8 @@ Deployment overlay to mount a collector TLS Secret read-only in the supervisor
 container. Reference the mounted files through
 `OPENSHELL_OTLP_METRICS_CA_FILE`, `OPENSHELL_OTLP_METRICS_CERT_FILE`, and
 `OPENSHELL_OTLP_METRICS_KEY_FILE`. Invalid TLS configuration prevents startup.
+For egress metrics from a directly launched dedicated supervisor, set
+`OPENSHELL_OTLP_METRICS_ENDPOINT` in that supervisor's environment.
 Port-forward a shared supervisor Pod to inspect its
 `openshell_supervisor_app_listener_*` and `openshell_supervisor_service_discovery_*`
 series. A registered count above the advertised count indicates the supervisor

@@ -324,6 +324,7 @@ impl SandboxInstanceHost {
                 removal: None,
             },
         );
+        crate::metrics::set_active_sandboxes(instances.len());
         self.changes.notify();
         Ok(SandboxInstanceAdmitted::Created)
     }
@@ -519,6 +520,7 @@ impl Removal {
         match cleanup {
             Ok(()) => {
                 instances.remove(&self.key);
+                crate::metrics::set_active_sandboxes(instances.len());
             }
             Err(error) => {
                 tracing::warn!(%error, "could not delete removed sandbox instance files; keeping its key reserved");

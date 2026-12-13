@@ -10,12 +10,14 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use clap::{Parser, ValueEnum};
-use miette::{IntoDiagnostic, Result};
+use miette::{IntoDiagnostic, Result, WrapErr};
 use openshell_core::jwt::{
     OtlpExportCredentials, OtlpTlsMaterial, SecretOtlpHeaders, SupervisorAuthBundle,
 };
 use openshell_core::sandbox_env::OtlpProtocol;
 use openshell_isolation_interface::contract::BackendDescriptor;
+use openshell_otel::{CollectorTransport, OtlpTls, parse_otlp_headers};
+use openshell_supervisor::metrics::{Exporters, OtlpMetricsConfig, set_active_sandboxes};
 use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::{Layer as _, layer::SubscriberExt as _, util::SubscriberInitExt as _};
@@ -230,11 +232,11 @@ struct Args {
     #[arg(long, env = "OPENSHELL_METRICS_BIND_ADDRESS")]
     metrics_bind_address: Option<std::net::SocketAddr>,
 
-    /// OTLP collector endpoint for shared supervisor metrics.
+    /// OTLP collector endpoint for supervisor metrics.
     #[arg(long, env = "OPENSHELL_OTLP_METRICS_ENDPOINT")]
     otlp_metrics_endpoint: Option<String>,
 
-    /// OTLP transport for shared supervisor metrics: `grpc` or `http/protobuf`.
+    /// OTLP transport for supervisor metrics: `grpc` or `http/protobuf`.
     #[arg(long, env = "OPENSHELL_OTLP_METRICS_PROTOCOL", default_value_t)]
     otlp_metrics_protocol: OtlpProtocol,
 
@@ -267,7 +269,7 @@ struct Args {
     )]
     otlp_metrics_key_file: Option<PathBuf>,
 
-    /// Stable service.instance.id for shared supervisor OTLP metrics.
+    /// Stable service.instance.id for supervisor OTLP metrics.
     #[arg(
         long,
         env = "OPENSHELL_OTLP_METRICS_INSTANCE_ID",
@@ -378,8 +380,8 @@ struct Args {
     attach_request_timeout_seconds: u64,
 }
 
-#[cfg(any(unix, test))]
 impl Args {
+    #[cfg(any(unix, test))]
     fn shared_metrics_bind_address(
         &self,
         mut runtime_listen: std::net::SocketAddr,
@@ -389,6 +391,26 @@ impl Args {
                 runtime_listen.set_port(self.metrics_port);
                 runtime_listen
             })
+        })
+    }
+
+    fn otlp_metrics_transport(&self) -> Result<CollectorTransport> {
+        let tls = OtlpTls::from_files(
+            self.otlp_metrics_ca_file.as_deref(),
+            self.otlp_metrics_cert_file.as_deref(),
+            self.otlp_metrics_key_file.as_deref(),
+        )
+        .into_diagnostic()
+        .wrap_err("configure supervisor OTLP metrics TLS")?;
+        Ok(CollectorTransport {
+            protocol: self.otlp_metrics_protocol.into(),
+            headers: self
+                .otlp_metrics_headers
+                .as_ref()
+                .map_or_else(http::HeaderMap::new, |headers| {
+                    parse_otlp_headers(headers.expose_secret())
+                }),
+            tls,
         })
     }
 }
@@ -755,6 +777,32 @@ fn main() -> Result<()> {
             settings.ocsf,
         )
     });
+    let metrics = if let Some(endpoint) = args.otlp_metrics_endpoint.as_deref() {
+        let sandbox_id = args.sandbox_id.as_deref();
+        let default_instance_id = sandbox_id.map(|sandbox_id| {
+            let gateway = args
+                .gateway_name
+                .as_deref()
+                .filter(|name| !name.is_empty())
+                .unwrap_or(openshell_core::config::DEFAULT_GATEWAY_NAME);
+            format!("{gateway}/{sandbox_id}")
+        });
+        let config = OtlpMetricsConfig {
+            endpoint,
+            transport: args.otlp_metrics_transport()?,
+            gateway_name: args.gateway_name.as_deref(),
+            sandbox_id,
+            instance_id: args
+                .otlp_metrics_instance_id
+                .as_deref()
+                .or(default_instance_id.as_deref()),
+        };
+        let exporters = runtime.block_on(async { Exporters::start_dedicated(&config) })?;
+        set_active_sandboxes(usize::from(sandbox_id.is_some()));
+        Some(exporters)
+    } else {
+        None
+    };
     let otlp_layer_provider = otlp_provider.clone();
     let ocsf_layer = ocsf_export.as_ref().map(openshell_otel::OcsfOtlp::layer);
 
@@ -959,7 +1007,11 @@ fn main() -> Result<()> {
             }
         }
     });
-    // Flush spans and OCSF records before `process::exit` skips destructors.
+    // Flush telemetry before `process::exit` skips destructors.
+    if let Some(exporters) = metrics {
+        set_active_sandboxes(0);
+        runtime.block_on(exporters.shutdown());
+    }
     if let Some(export) = ocsf_export {
         runtime.block_on(export.shutdown());
     }
@@ -1065,12 +1117,9 @@ fn target(
     config: &openshell_otel::OtlpExportConfig<'_>,
     settings: ExportSettings<'_>,
 ) -> Result<openshell_otel::OtlpTarget, openshell_otel::SetupError> {
-    let transport = openshell_otel::CollectorTransport {
+    let transport = CollectorTransport {
         protocol: settings.protocol.into(),
-        headers: settings
-            .headers
-            .map(openshell_otel::parse_otlp_headers)
-            .unwrap_or_default(),
+        headers: settings.headers.map(parse_otlp_headers).unwrap_or_default(),
         tls: settings
             .tls
             .map(OtlpTlsMaterial::otlp_tls)

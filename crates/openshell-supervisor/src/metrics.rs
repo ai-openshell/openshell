@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Process metrics for shared supervisors.
+//! Process metrics for supervisors.
 
 use std::net::SocketAddr;
 
@@ -12,7 +12,9 @@ use miette::{IntoDiagnostic, Result, WrapErr};
 use openshell_otel::{
     CollectorTransport, OtlpExportConfig, OtlpRecorder, OtlpTarget, SdkMeterProvider, ServiceName,
 };
-use openshell_supervisor_network::metrics::{LATENCY_HISTOGRAMS, describe_latency_histograms};
+use openshell_supervisor_network::metrics::{
+    LATENCY_HISTOGRAMS, describe_admission_metrics, describe_latency_histograms,
+};
 use openshell_supervisor_process::installation_metrics;
 use opentelemetry::{KeyValue, metrics::MeterProvider as _};
 use tokio::net::TcpListener;
@@ -26,6 +28,7 @@ const ADDITIONS: &str = "openshell_supervisor_app_listener_service_additions_tot
 const UPDATES: &str = "openshell_supervisor_app_listener_service_updates_total";
 const REMOVALS: &str = "openshell_supervisor_app_listener_service_removals_total";
 const FAILURES: &str = "openshell_supervisor_app_listener_service_registration_failures_total";
+const ACTIVE_SANDBOXES: &str = "openshell_supervisor_sandboxes_active";
 // Attempts back off to 30 s. Accepted reports include the time across retries.
 const DISCOVERY_REPORT_BUCKETS_SECONDS: [f64; 18] = [
     0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 15.0, 30.0, 60.0,
@@ -70,7 +73,7 @@ impl RemovalReason {
     }
 }
 
-fn describe_and_initialize() {
+fn describe_app_listener() {
     describe_gauge!(
         REGISTERED,
         Unit::Count,
@@ -108,7 +111,22 @@ fn describe_and_initialize() {
         counter!(FAILURES, "reason" => reason.metric_label()).increment(0);
     }
     installation_metrics::describe_and_initialize();
+}
+
+fn describe_egress() {
+    describe_gauge!(
+        ACTIVE_SANDBOXES,
+        Unit::Count,
+        "Sandboxes assigned to this supervisor."
+    );
+    set_active_sandboxes(0);
+    describe_admission_metrics();
     describe_latency_histograms();
+}
+
+/// Report hosted sandbox assignments in this process.
+pub fn set_active_sandboxes(count: usize) {
+    gauge!(ACTIVE_SANDBOXES).set(f64::from(u32::try_from(count).unwrap_or(u32::MAX)));
 }
 
 pub(crate) fn record_install(additions: u32, updates: u32) {
@@ -148,12 +166,13 @@ pub struct Exporters {
     otlp: Option<SdkMeterProvider>,
 }
 
-/// Direct OTLP export configuration for a shared supervisor.
+/// Direct OTLP export configuration for a supervisor.
 pub struct OtlpMetricsConfig<'a> {
     pub endpoint: &'a str,
     pub transport: CollectorTransport,
     pub gateway_name: Option<&'a str>,
-    pub instance_id: &'a str,
+    pub sandbox_id: Option<&'a str>,
+    pub instance_id: Option<&'a str>,
 }
 
 impl Exporters {
@@ -172,12 +191,18 @@ impl Exporters {
         } else {
             None
         };
-        Self::start_with_listener(listener, otlp_config)
+        Self::start_with_listener(listener, otlp_config, true)
+    }
+
+    /// Start OTLP egress metrics inside the dedicated supervisor runtime.
+    pub fn start_dedicated(otlp_config: &OtlpMetricsConfig<'_>) -> Result<Self> {
+        Self::start_with_listener(None, Some(otlp_config), false)
     }
 
     fn start_with_listener(
         listener: Option<TcpListener>,
         otlp_config: Option<&OtlpMetricsConfig<'_>>,
+        shared: bool,
     ) -> Result<Self> {
         let prometheus = listener
             .as_ref()
@@ -219,7 +244,10 @@ impl Exporters {
             (None, None) => {}
         }
         if handle.is_some() || otlp.is_some() {
-            describe_and_initialize();
+            describe_egress();
+            if shared {
+                describe_app_listener();
+            }
         }
         let prometheus = listener.zip(handle).map(|(listener, handle)| {
             tracing::info!(address = ?listener.local_addr(), "Supervisor metrics listener started");
@@ -270,10 +298,12 @@ fn meter_provider(
     config: &OtlpMetricsConfig<'_>,
 ) -> std::result::Result<SdkMeterProvider, openshell_otel::SetupError> {
     let mut attributes = openshell_otel::gateway_resource_attributes(config.gateway_name, None);
-    attributes.push(KeyValue::new(
-        "service.instance.id",
-        config.instance_id.to_owned(),
-    ));
+    if let Some(instance_id) = config.instance_id {
+        attributes.push(KeyValue::new("service.instance.id", instance_id.to_owned()));
+    }
+    if let Some(sandbox_id) = config.sandbox_id {
+        attributes.push(KeyValue::new("openshell.sandbox.id", sandbox_id.to_owned()));
+    }
     OtlpTarget::new(&OtlpExportConfig {
         endpoint: config.endpoint,
         service_name: ServiceName::Fixed(SERVICE_NAME),
@@ -352,7 +382,8 @@ mod tests {
                             tls: tls.clone(),
                         },
                         gateway_name: None,
-                        instance_id: "test-member",
+                        sandbox_id: Some("test-sandbox"),
+                        instance_id: Some("test-gateway/test-sandbox"),
                     })
                     .unwrap();
                     provider
@@ -372,6 +403,18 @@ mod tests {
                 let request = http.next_export().await;
                 assert_eq!(request.headers["authorization"], "Bearer metrics");
                 assert_eq!(request.path, "/v1/metrics");
+                let metrics = ExportMetricsServiceRequest::decode(request.body).unwrap();
+                let attributes = &metrics.resource_metrics[0]
+                    .resource
+                    .as_ref()
+                    .unwrap()
+                    .attributes;
+                assert!(attributes.contains(
+                    &openshell_otel_test_support::relay::string_attribute(
+                        "openshell.sandbox.id",
+                        "test-sandbox",
+                    )
+                ));
             })
             .await;
     }
@@ -396,12 +439,14 @@ mod tests {
                             ..CollectorTransport::default()
                         },
                         gateway_name: Some("metrics-test-gateway"),
-                        instance_id: "metrics-test-member",
+                        sandbox_id: None,
+                        instance_id: Some("metrics-test-member"),
                     });
-                    let exporters = Exporters::start_with_listener(listener, config.as_ref()).unwrap();
+                    let exporters = Exporters::start_with_listener(listener, config.as_ref(), true).unwrap();
 
                     record_install(3, 1);
                     change_registered(3.0);
+                    set_active_sandboxes(2);
                     let duration = installation_metrics::REPORT_DURATION;
                     ::metrics::histogram!(duration, "operation" => "install", "outcome" => "accepted").record(120.5);
                     ::metrics::histogram!(duration, "operation" => "install", "outcome" => "failed").record(30.5);
@@ -414,6 +459,7 @@ mod tests {
                     if let Some(address) = address {
                         let text = scrape(address).await;
                         assert!(text.contains(&format!("{REGISTERED} 3")));
+                        assert!(text.contains(&format!("{ACTIVE_SANDBOXES} 2")));
                         assert!(text.contains(&format!("{ADDITIONS} 3")));
                         assert!(text.contains(&format!("{REMOVALS}{{reason=\"teardown\"}} 0\n")));
                         assert!(text.contains(&format!("{FAILURES}{{reason=\"invalid_route\"}} 0\n")));
@@ -453,6 +499,8 @@ mod tests {
                             .find(|metric| metric.name == name).unwrap().data.as_ref().unwrap();
                         let Data::Gauge(gauge) = find(REGISTERED) else { panic!("registered gauge") };
                         assert_eq!(gauge.data_points[0].value, Some(Value::AsDouble(3.0)));
+                        let Data::Gauge(gauge) = find(ACTIVE_SANDBOXES) else { panic!("active sandboxes gauge") };
+                        assert_eq!(gauge.data_points[0].value, Some(Value::AsDouble(2.0)));
                         let Data::Sum(counter) = find(ADDITIONS) else { panic!("additions counter") };
                         assert!(counter.is_monotonic);
                         assert_eq!(counter.data_points[0].value, Some(Value::AsInt(3)));

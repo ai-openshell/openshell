@@ -932,6 +932,7 @@ where
             deny_uninspected_credentials: config
                 .deny_uninspected_body_credentials(ctx.secret_resolver.is_some()),
             identity_response_coding: false,
+            forwarded_admission: None,
             credential_signing: config.credential_signing,
             signing_service: &config.signing_service,
             signing_region: &config.signing_region,
@@ -1581,7 +1582,9 @@ where
             // chain can never inspect this stream: gate it like any other
             // uninspectable protocol.
             let chain = engine.query_middleware_chain(&middleware_network_input(ctx))?;
-            match uninspectable_traffic_gate(&chain) {
+            let gate = uninspectable_traffic_gate(&chain);
+            metrics::decision(Scope::Connection, gate.into(), "tcp");
+            match gate {
                 UninspectableTrafficGate::Deny => {
                     emit_middleware_uninspectable(ctx, "sql passthrough", true);
                     return Ok(());
@@ -1591,6 +1594,7 @@ where
                 }
                 UninspectableTrafficGate::Unrestricted => {}
             }
+            let _connection = metrics::ActiveConnection::new("tcp");
             // SQL provider is Phase 3 — fall through to passthrough with warning
             {
                 let event = NetworkActivityBuilder::new(openshell_ocsf::ctx::ctx())
@@ -1961,6 +1965,7 @@ where
             (false, EnforcementMode::Audit) => "audit",
             (false, EnforcementMode::Enforce) => "deny",
         };
+        correlation.note_policy_decision(decision_str);
         let engine_type = engine_type_for_protocol(config.protocol);
         let protocol_summary =
             l7_protocol_log_summary(graphql_info.as_ref(), jsonrpc_info.as_ref());
@@ -2858,6 +2863,7 @@ where
             (false, EnforcementMode::Audit, _) => "audit",
             (false, EnforcementMode::Enforce, _) => "deny",
         };
+        correlation.note_policy_decision(decision_str);
 
         // Log every L7 decision as an OCSF HTTP Activity event.
         // Uses redacted_target (path only, no query params) to avoid logging secrets.
@@ -3489,6 +3495,7 @@ where
             (false, EnforcementMode::Audit) => "audit",
             (false, EnforcementMode::Enforce) => "deny",
         };
+        correlation.note_policy_decision(decision_str);
 
         {
             let (action_id, disposition_id, severity) = match decision_str {
@@ -3877,6 +3884,7 @@ where
             (false, EnforcementMode::Audit) => "audit",
             (false, EnforcementMode::Enforce) => "deny",
         };
+        correlation.note_policy_decision(decision_str);
 
         {
             let (action_id, disposition_id, severity) = match decision_str {

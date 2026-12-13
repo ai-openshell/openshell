@@ -32,6 +32,7 @@ use crate::l7::correlation::{HttpOutcome, RequestCorrelation, RequestStage};
 use crate::l7::credential_preparation::{CredentialPreparation, CredentialStage};
 use crate::l7::http::{parse_chunk_size_line, validate_chunk_trailer_line};
 use crate::l7::provider::{BodyLength, L7Provider, L7Request, RelayOutcome};
+use crate::metrics::{self, Admission, Scope};
 use crate::policy_types::PolicyGenerationGuard;
 use aws_sigv4::http_request::SignableBody;
 use base64::Engine as _;
@@ -809,6 +810,7 @@ where
             request_body_credential_rewrite: false,
             deny_uninspected_credentials: false,
             identity_response_coding: false,
+            forwarded_admission: None,
             credential_signing: crate::l7::CredentialSigning::None,
             signing_service: "",
             signing_region: "",
@@ -843,6 +845,8 @@ pub(crate) struct RelayRequestOptions<'a> {
     /// The relay sets it when an HTTP hook response stage may inspect
     /// the body.
     pub(crate) identity_response_coding: bool,
+    /// Admission to record after forwarding a request that has no inspection scope.
+    pub(crate) forwarded_admission: Option<Admission>,
     pub(crate) credential_signing: crate::l7::CredentialSigning,
     pub(crate) signing_service: &'a str,
     pub(crate) signing_region: &'a str,
@@ -1572,6 +1576,9 @@ where
     }
     upstream.flush().await.into_diagnostic()?;
     upstream.request_span.take();
+    if let Some(admission) = options.forwarded_admission {
+        metrics::decision(Scope::Request, admission, "http");
+    }
 
     let response = relay_response(
         &req.action,
@@ -1743,7 +1750,7 @@ impl<U: AsyncWrite + Unpin> AsyncWrite for ObservedUpstream<'_, U> {
             let span = this.request_span.get_or_insert_with(|| {
                 this.correlation
                     .map_or_else(tracing::Span::none, |correlation| {
-                        correlation.finish_inspection(crate::metrics::Outcome::Success);
+                        correlation.finish_inspection(metrics::Outcome::Success);
                         correlation.stage(RequestStage::UpstreamSend)
                     })
             });

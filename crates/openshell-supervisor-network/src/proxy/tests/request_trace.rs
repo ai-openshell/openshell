@@ -746,6 +746,157 @@ network_policies:
 }
 
 #[tokio::test]
+async fn uninspected_forward_counts_final_admissions() {
+    use openshell_core::proto::{StaticCredentialBinding, StaticCredentialEndpointBinding};
+
+    let ip = non_loopback_test_ipv4().expect("FORWARD metrics require a non-loopback address");
+    let listener = TcpListener::bind((ip, 0)).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let host = ip.to_string();
+    let target = format!("http://{host}:{port}/api");
+    let policy = format!(
+        r#"
+network_policies:
+  forwarding:
+    name: forwarding
+    endpoints:
+      - host: "{host}"
+        port: {port}
+        allowed_ips: ["{host}/32"]
+    binaries:
+      - path: /usr/bin/python3
+"#,
+    );
+    let engine = PolicyEngine::from(Arc::new(
+        native_identity_engine(include_str!("../../../data/sandbox-policy.rego"), &policy).unwrap(),
+    ));
+    let identity = Ok(ContractBinaryIdentity {
+        executable: ContractExecutableIdentity {
+            path: executable_path("/usr/bin/python3"),
+            digest: Some("00".repeat(32).parse().unwrap()),
+        },
+        ancestors: Vec::new(),
+        cmdline_paths: Vec::new(),
+        process: None,
+    });
+    let credential_state = ProviderCredentialState::from_bound_environment(
+        1,
+        [("API_TOKEN".into(), "test-token".into())].into(),
+        Default::default(),
+        Default::default(),
+        [(
+            "API_TOKEN".into(),
+            StaticCredentialBinding {
+                endpoints: vec![StaticCredentialEndpointBinding {
+                    host: "other.example.test".into(),
+                    port: u32::from(port),
+                    path: "/api".into(),
+                }],
+                credential_identity: "test-provider:API_TOKEN".into(),
+                workload_credential_handle: String::new(),
+            },
+        )]
+        .into(),
+        Vec::new(),
+    )
+    .unwrap();
+
+    for (extra_headers, status, admission) in [
+        ("", Some("200"), Some("allowed")),
+        (
+            "Authorization: Bearer openshell:resolve:env:v1_API_TOKEN\r\n",
+            Some("403"),
+            Some("denied"),
+        ),
+        (
+            "Authorization: Bearer openshell:resolve:env:MISSING\r\n",
+            Some("500"),
+            None,
+        ),
+        ("Content-Length: 1\r\n", None, None),
+    ] {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let _recorder = ::metrics::set_default_local_recorder(&recorder);
+        metrics::describe_latency_histograms();
+        let request = format!(
+            "POST {target} HTTP/1.1\r\nHost: {host}:{port}\r\n{extra_headers}Connection: close\r\n\r\n"
+        );
+        let (mut app, proxy) = tokio::io::duplex(8192);
+        app.shutdown().await.unwrap();
+        let mut proxy: ProxyClient = tokio::io::BufReader::new(Box::new(proxy));
+        let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            tokio::join!(
+                Box::pin(handle_forward_proxy(
+                    "POST",
+                    &target,
+                    request.as_bytes(),
+                    request.len(),
+                    &mut proxy,
+                    Some(&identity),
+                    Some((
+                        "192.0.2.20:42123".parse().unwrap(),
+                        "192.0.2.10:3128".parse().unwrap(),
+                    )),
+                    engine.clone(),
+                    Arc::new(BinaryIdentityCache::new()),
+                    Arc::new(AtomicU32::new(0)),
+                    None,
+                    AgentProposals::default(),
+                    Arc::new(None),
+                    Arc::new(None),
+                    Some(credential_state.clone()),
+                    None,
+                    None,
+                    None,
+                    None,
+                )),
+                async {
+                    if status == Some("200") || status.is_none() {
+                        let (mut upstream, _) = listener.accept().await.unwrap();
+                        let mut head = Vec::new();
+                        while !head.ends_with(b"\r\n\r\n") {
+                            head.push(upstream.read_u8().await.unwrap());
+                        }
+                        if status == Some("200") {
+                            assert!(recorder.handle().render().contains("outcome=\"allowed\""));
+                            upstream
+                                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                                .await
+                                .unwrap();
+                        }
+                    }
+                }
+            )
+        })
+        .await
+        .expect("uninspected forward request must finish");
+        drop(proxy);
+        if let Some(status) = status {
+            result.unwrap();
+            let mut response = Vec::new();
+            app.read_to_end(&mut response).await.unwrap();
+            assert!(response.starts_with(format!("HTTP/1.1 {status} ").as_bytes()));
+        } else {
+            assert!(result.is_err(), "an incomplete upload must fail");
+        }
+
+        let rendered = recorder.handle().render();
+        let decisions: Vec<_> = rendered
+            .lines()
+            .filter(|line| line.starts_with("openshell_supervisor_egress_decisions_total{"))
+            .collect();
+        if let Some(admission) = admission {
+            assert_eq!(decisions.len(), 1, "{rendered}");
+            assert!(decisions[0].contains(&format!("outcome=\"{admission}\"")));
+            assert!(decisions[0].contains("scope=\"request\""));
+            assert!(decisions[0].ends_with(" 1"));
+        } else {
+            assert!(decisions.is_empty(), "{rendered}");
+        }
+    }
+}
+
+#[tokio::test]
 async fn inspected_forward_traces_all_outcomes_without_sampling_or_export_dependencies() {
     let _lock = openshell_otel_test_support::tracing_test_lock().await;
     let ip = non_loopback_test_ipv4()

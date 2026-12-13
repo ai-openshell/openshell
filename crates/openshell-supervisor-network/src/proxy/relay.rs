@@ -6,7 +6,8 @@
 use super::{
     DecisionProvenance, EgressDecision, L7RouteSnapshot, emit_l7_tunnel_close_after_policy_change,
 };
-use crate::l7::relay::L7EvalContext;
+use crate::l7::{L7Protocol, relay::L7EvalContext};
+use crate::metrics::{self, ActiveConnection, Admission, Scope};
 use crate::policy_engine::{PassthroughMiddleware, PolicyEngine, TunnelPolicyEngine};
 use crate::policy_types::{NetworkAction, PolicyGenerationGuard};
 use miette::{IntoDiagnostic, Result};
@@ -341,6 +342,18 @@ where
     C: AsyncRead + AsyncWrite + Unpin + Send,
     U: AsyncRead + AsyncWrite + Unpin + Send,
 {
+    let protocol = match &context.policy {
+        PreparedHttpPolicy::Inspect { configs, .. } if configs.len() == 1 => {
+            Some(configs[0].protocol)
+        }
+        _ => None,
+    };
+    // The SQL passthrough branch admits the connection after its middleware gate.
+    let _connection = (protocol != Some(L7Protocol::Sql)).then(|| {
+        let inspection = protocol.map_or("http", metrics::inspection_type);
+        metrics::decision(Scope::Connection, Admission::Allow, inspection);
+        ActiveConnection::new(inspection)
+    });
     match context.policy {
         PreparedHttpPolicy::Inspect { configs, evaluator } if configs.len() == 1 => {
             let generation_guard = evaluator.generation_guard().clone();
@@ -439,6 +452,7 @@ where
     C: AsyncRead + AsyncWrite + Unpin,
     U: AsyncRead + AsyncWrite + Unpin,
 {
+    let _connection = ActiveConnection::new("tcp");
     tokio::select! {
         result = tokio::io::copy_bidirectional(client, upstream) => {
             result.into_diagnostic()?;
@@ -662,7 +676,7 @@ mod tests {
         let route = L7RouteSnapshot {
             configs: vec![super::super::L7ConfigSnapshot {
                 config: crate::l7::L7EndpointConfig {
-                    protocol: crate::l7::L7Protocol::Rest,
+                    protocol: L7Protocol::Rest,
                     endpoint_id: String::new(),
                     policy_hash: String::new(),
                     path: "/**".to_string(),

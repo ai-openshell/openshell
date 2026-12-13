@@ -18,7 +18,7 @@ use crate::identity::{BinaryIdentityCache, SuppliedIdentityError};
 use crate::l7::correlation::{HttpOutcome, RequestStage};
 use crate::l7::credential_preparation::{CredentialPreparation, CredentialStage};
 use crate::l7::tls::ProxyTlsState;
-use crate::metrics::{self, Outcome, Route, Timer};
+use crate::metrics::{self, Admission, Outcome, Route, Scope, Timer};
 #[cfg(any(test, feature = "test-support"))]
 use crate::policy_dns::ResolvedEndpointStore;
 #[cfg(any(test, feature = "test-support"))]
@@ -830,6 +830,7 @@ async fn preauthorize_transparent_open(
     });
     let mut decision = supplied_authorization.decision;
     if let NetworkAction::Deny { reason } = &decision.action {
+        metrics::decision(Scope::Connection, Admission::Deny, "tcp");
         let (denial, status_detail) = supplied_authorization.denial.map_or(
             (TcpOpenDenial::PolicyDenied, "transparent_tcp_policy_denied"),
             |denial| match denial {
@@ -949,6 +950,7 @@ async fn preauthorize_transparent_open(
     {
         Ok(connector) => connector,
         Err(denial) => {
+            metrics::decision(Scope::Connection, Admission::Deny, "tcp");
             warn!(%destination, reason = %denial.reason, "Denied staged transparent destination");
             emit_staged_transparent_denial(
                 destination,
@@ -1479,6 +1481,7 @@ async fn handle_transparent_tcp_connection(
     .map_err(|error| miette::miette!("identity resolution task panicked: {error}"))?;
 
     if let NetworkAction::Deny { reason } = &decision.action {
+        metrics::decision(Scope::Connection, Admission::Deny, "tcp");
         emit_transparent_policy_denial(&decision, workload_addr, &host, port);
         emit_denial(
             &denial_tx,
@@ -1559,6 +1562,7 @@ async fn handle_transparent_tcp_connection(
     );
     let middleware_gate = middleware_uninspectable_gate(&network_engine, &ctx)?;
     if middleware_gate == crate::l7::middleware::UninspectableTrafficGate::Deny {
+        metrics::decision(Scope::Connection, Admission::Deny, "tcp");
         crate::l7::middleware::emit_middleware_uninspectable(&ctx, "transparent tcp", true);
         return Ok(());
     }
@@ -1638,6 +1642,7 @@ async fn handle_transparent_tcp_connection(
         }
     ));
     emit_activity(&activity_tx, false, "transparent_tcp");
+    metrics::decision(Scope::Connection, middleware_gate.into(), "tcp");
     relay::relay_tcp(
         &mut client,
         &mut upstream,
@@ -2663,6 +2668,7 @@ async fn deny_connect_destination<C>(
 where
     C: TokioAsyncWrite + Unpin,
 {
+    metrics::decision(Scope::Connection, Admission::Deny, "unknown");
     let detail = destination_denial_detail(denial.kind);
     egress_emit!(build_connect_destination_deny_ocsf_event(
         denial,
@@ -2736,6 +2742,7 @@ where
         correlation.reject_inspection(403, HttpOutcome::Denied, None);
         correlation.emit(event);
     } else {
+        metrics::decision(Scope::Request, Admission::Deny, "http");
         crate::telemetry::emit_decision([event], Some(connect_span));
     }
 
@@ -3172,6 +3179,7 @@ async fn handle_mediated_connection(
     // Allowed connections are logged after the L7 config check (below)
     // so we can distinguish CONNECT (L4-only) from CONNECT_L7 (L7 follows).
     if matches!(decision.action, NetworkAction::Deny { .. }) {
+        metrics::decision(Scope::Connection, Admission::Deny, "unknown");
         let event = NetworkActivityBuilder::new(openshell_ocsf::ctx::ctx())
             .activity(ActivityId::Open)
             .action(ActionId::Denied)
@@ -3346,6 +3354,7 @@ async fn handle_mediated_connection(
     if refuse_connect_when_tls_unavailable(&mut client, tls_state.is_some(), effective_tls_skip)
         .await?
     {
+        metrics::decision(Scope::Connection, Admission::Deny, "unknown");
         if let Some(observer) = connect_endpoint_observer.as_ref() {
             observer.observe(EndpointResult::TlsFailed);
         }
@@ -3460,9 +3469,11 @@ async fn handle_mediated_connection(
     // Gate a `tls: skip` tunnel before `200 Connection Established`, so a
     // denial is a plain 403. Policy validation rejects fail-closed middleware
     // overlapping `tls: skip` endpoints; this runtime gate is defense in depth.
-    if effective_tls_skip {
-        match middleware_uninspectable_gate(&network_engine, &ctx)? {
+    let raw_admission = if effective_tls_skip {
+        let gate = middleware_uninspectable_gate(&network_engine, &ctx)?;
+        match gate {
             crate::l7::middleware::UninspectableTrafficGate::Deny => {
+                metrics::decision(Scope::Connection, Admission::Deny, "tcp");
                 crate::l7::middleware::emit_middleware_uninspectable(&ctx, "tls-skip tunnel", true);
                 respond(
                     &mut client,
@@ -3485,7 +3496,10 @@ async fn handle_mediated_connection(
             }
             crate::l7::middleware::UninspectableTrafficGate::Unrestricted => {}
         }
-    }
+        Admission::from(gate)
+    } else {
+        Admission::Allow
+    };
 
     let dial_span = egress::dial_span(&connect_span);
     let upstream_result = tokio::select! {
@@ -3567,6 +3581,7 @@ async fn handle_mediated_connection(
         else {
             return Ok(());
         };
+        metrics::decision(Scope::Connection, raw_admission, "tcp");
         relay::relay_tcp(
             &mut client,
             &mut upstream,
@@ -3730,6 +3745,7 @@ async fn handle_mediated_connection(
         if let Some(protocol_detail) =
             unsupported_l7_tunnel_protocol_detail(tunnel_protocol, requirement)
         {
+            metrics::decision(Scope::Connection, Admission::Deny, "unknown");
             if requirement == InspectionRequirement::RequiredMiddleware {
                 crate::l7::middleware::emit_middleware_uninspectable(&ctx, protocol_detail, true);
             }
@@ -3785,6 +3801,7 @@ async fn handle_mediated_connection(
         else {
             return Ok(());
         };
+        metrics::decision(Scope::Connection, middleware_gate.into(), "tcp");
         relay::relay_tcp(
             &mut client,
             &mut upstream,
@@ -5757,6 +5774,14 @@ struct ForwardResponseMiddleware<'a> {
     exchange: &'a crate::l7::middleware::HttpMiddlewareExchange,
 }
 
+fn record_uninspected_forward_denial(
+    correlation: Option<&crate::l7::correlation::RequestCorrelation>,
+) {
+    if correlation.is_none() {
+        metrics::decision(Scope::Request, Admission::Deny, "http");
+    }
+}
+
 async fn relay_rewritten_forward_request<C, U>(
     method: &str,
     path: &str,
@@ -5806,6 +5831,7 @@ where
             request_body_credential_rewrite: options.request_body_credential_rewrite,
             deny_uninspected_credentials: options.deny_uninspected_credentials,
             identity_response_coding: false,
+            forwarded_admission: correlation.is_none().then_some(Admission::Allow),
             credential_signing: options.credential_signing,
             signing_service: options.signing_service,
             signing_region: options.signing_region,
@@ -6117,6 +6143,7 @@ async fn handle_forward_proxy_inner(
     let matched_policy = match &decision.action {
         NetworkAction::Allow { matched_policy } => matched_policy.clone(),
         NetworkAction::Deny { reason } => {
+            metrics::decision(Scope::Request, Admission::Deny, "http");
             crate::telemetry::emit_decision(
                 [build_forward_policy_deny_ocsf_event(
                     workload_addr,
@@ -6693,6 +6720,7 @@ async fn handle_forward_proxy_inner(
             (false, crate::l7::EnforcementMode::Audit) => "audit",
             (false, crate::l7::EnforcementMode::Enforce) => "deny",
         };
+        correlation.note_policy_decision(decision_str);
 
         {
             let (action_id, disposition_id, severity) = match decision_str {
@@ -7240,6 +7268,7 @@ async fn handle_forward_proxy_inner(
                     .await;
             }
             if e.is_placement_mismatch() {
+                record_uninspected_forward_denial(request_correlation);
                 crate::l7::relay::reject_credential_resolution(
                     client,
                     &l7_ctx,
@@ -7251,6 +7280,7 @@ async fn handle_forward_proxy_inner(
                 .await?;
                 client.shutdown().await.into_diagnostic()?;
             } else if e.is_endpoint_mismatch() {
+                record_uninspected_forward_denial(request_correlation);
                 correlation.reject_inspection(403, HttpOutcome::Denied, None);
                 if let Some(observer) = endpoint_observer.as_ref() {
                     observer.observe_credential_failure(true);
@@ -7469,6 +7499,10 @@ async fn handle_forward_proxy_inner(
     let signing_region = forward_upgrade_config
         .as_ref()
         .map_or("", |config| config.signing_region.as_str());
+    let inspection = forward_upgrade_config
+        .as_ref()
+        .map_or("http", |config| metrics::inspection_type(config.protocol));
+    let _connection = metrics::ActiveConnection::new(inspection);
     let outcome_result = relay_rewritten_forward_request(
         method,
         &upstream_target,
@@ -7527,6 +7561,7 @@ async fn handle_forward_proxy_inner(
                 Ok(crate::l7::provider::RelayOutcome::Consumed)
             } else {
                 if let Some(error) = report.downcast_ref::<secrets::body::BodyCredentialError>() {
+                    record_uninspected_forward_denial(request_correlation);
                     if let Some(session) = middleware_session.take() {
                         session
                             .end(openshell_core::proto::MiddlewareSessionEndReason::Cancellation)
@@ -7543,6 +7578,9 @@ async fn handle_forward_proxy_inner(
                     return Ok(());
                 }
                 if let Some(error) = report.downcast_ref::<secrets::UnresolvedPlaceholderError>() {
+                    if error.is_endpoint_mismatch() || error.is_placement_mismatch() {
+                        record_uninspected_forward_denial(request_correlation);
+                    }
                     if let Some(session) = middleware_session.take() {
                         session
                             .end(openshell_core::proto::MiddlewareSessionEndReason::Cancellation)

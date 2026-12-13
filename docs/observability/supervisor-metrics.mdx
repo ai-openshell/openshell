@@ -2,11 +2,11 @@
 # SPDX-License-Identifier: Apache-2.0
 title: "Supervisor Metrics"
 sidebar-title: "Supervisor Metrics"
-description: "Collect OpenShell shared supervisor egress latency, app-listener, and discovery metrics with Prometheus or OTLP."
+description: "Collect OpenShell supervisor egress, load, app-listener, and discovery metrics with Prometheus or OTLP."
 position: 4
 ---
 
-Each shared supervisor reports egress latency, app-listener inventory, registration changes, and discovery report outcomes across its assignments. Metric labels contain no service, hostname, sandbox, or workspace identifiers.
+Supervisors report egress decisions, latency, and load. Shared supervisors also report app-listener inventory, registration changes, and discovery report outcomes. Metric labels contain no service, hostname, sandbox, or workspace identifiers.
 
 ## Configure Collection
 
@@ -71,7 +71,7 @@ supervisor:
       value: http/protobuf
 ```
 
-Entries can use Kubernetes `valueFrom` to read from a Secret. Direct launches can also use `--otlp-metrics-endpoint` and `--otlp-metrics-protocol`.
+Entries can use Kubernetes `valueFrom` to read from a Secret. When you launch a dedicated supervisor directly, use the same OTLP environment settings for egress metrics. Direct launches of either topology can also use `--otlp-metrics-endpoint` and `--otlp-metrics-protocol`. The gateway's `[openshell.gateway.otlp.metrics]` table configures the gateway exporter.
 
 For an authenticated collector, set `OPENSHELL_OTLP_METRICS_HEADERS` to a comma-separated list of OTLP `key=value` pairs. An `https://` endpoint uses platform trust by default. Set `OPENSHELL_OTLP_METRICS_CA_FILE` to trust a private CA. For mutual TLS, set `OPENSHELL_OTLP_METRICS_CERT_FILE` and `OPENSHELL_OTLP_METRICS_KEY_FILE` to the PEM files for the client identity. Make the configured files available to the supervisor process. The supervisor fails to start if it cannot configure TLS with those files.
 
@@ -99,11 +99,13 @@ spec:
 
 Use `supervisor.extraEnv` to point the file settings at the mounted paths, such as `/etc/openshell/collector-tls/ca.crt`. For mutual TLS, set both client identity paths, such as `/etc/openshell/collector-tls/tls.crt` and `/etc/openshell/collector-tls/tls.key`.
 
-Shared supervisors export with `service.name=openshell-supervisor`. Helm uses the Pod UID for `service.instance.id`, which stays stable across container restarts. Direct launches derive the ID from the gateway host and port and the supervisor's pool member ID. Set `OPENSHELL_OTLP_METRICS_INSTANCE_ID` or `--otlp-metrics-instance-id` to assign a unique, stable ID when deployments reuse those values.
+Supervisors export with `service.name=openshell-supervisor`. Helm uses the Pod UID for a shared supervisor's `service.instance.id`. Directly launched shared supervisors derive it from the gateway host and port and the pool member ID. A dedicated supervisor with a sandbox ID uses the gateway name and sandbox ID and includes `openshell.sandbox.id` as a resource attribute. Set `OPENSHELL_OTLP_METRICS_INSTANCE_ID` or `--otlp-metrics-instance-id` to assign a unique, stable ID when deployments reuse those values.
 
 ## Metric Catalog
 
 Names have the `openshell_supervisor_` prefix. A logical service is identified by its name within a sandbox attachment. An empty name identifies the unnamed service. Alternate hostnames share the same service identity. Counters reset on restart, and the inventory reflects each configuration as it is reinstalled.
+
+### App Listener and Discovery
 
 | Suffix | Type | Meaning |
 | --- | --- | --- |
@@ -125,9 +127,19 @@ An attempt is `failed` with reason `ack_timeout` when the retry deadline passes 
 
 Use `openshell_server_service_discovery_report_failures_total` to identify gateway rejections and processing timeouts. Adding it to the supervisor's `ack_timeout` count can count the same attempt twice. See [Gateway Metrics](/observability/gateway-metrics#service-discovery-metrics).
 
+### Egress Decisions and Load
+
+| Suffix | Type | Measures |
+| --- | --- | --- |
+| `egress_decisions_total{scope,outcome,inspection_type}` | Counter | Final admission decisions for connections, HTTP requests, and WebSocket text messages. |
+| `connections_active{inspection_type}` | Gauge | Proxied connections currently being relayed. |
+| `sandboxes_active` | Gauge | Sandbox instances currently held by the supervisor. |
+
+The `outcome` label is `allowed`, `denied`, `audit`, or `fail_open`. A request admitted after a bypass uses `fail_open` even if an audit rule also matched. An enforced denial takes precedence. The supervisor counts an uninspected HTTP forward request as allowed once it sends the request upstream. Errors and cancellations that end inspection before a decision appear in the latency histograms.
+
 ### Egress Latency
 
-Egress latency metrics are available on shared supervisors when either exporter is enabled. The policy evaluation histogram's `_count` counts evaluations. Middleware can cause a request to be evaluated again after transforming its body.
+The policy evaluation histogram's `_count` counts evaluations. Middleware can cause a request to be evaluated again after transforming its body.
 
 | Suffix | Type | Measures |
 | --- | --- | --- |
@@ -142,6 +154,14 @@ Inspection excludes upstream DNS and connect waits. JSON-RPC and MCP decoding co
 The operational health dashboard shows the 95th percentile per stage. Use the supervisor selector to compare individual supervisors or aggregate the selected targets.
 
 ## Example Alerts
+
+Track egress denials per second by scope.
+
+```promql
+sum by (scope) (
+  rate(openshell_supervisor_egress_decisions_total{outcome="denied"}[5m])
+)
+```
 
 Alert when some locally installed services remain unacknowledged for five minutes. Evaluate this expression per scrape target with an alert rule `for: 5m`.
 

@@ -1,21 +1,26 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Egress latency observations for the supervisor's process-wide recorder.
+//! Egress observations for the supervisor's process-wide recorder.
 
 use std::future::Future;
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use ::metrics::{Unit, describe_histogram, histogram};
+use ::metrics::{
+    Gauge, Unit, counter, describe_counter, describe_gauge, describe_histogram, gauge, histogram,
+};
 
 use crate::l7::L7Protocol;
+use crate::l7::middleware::UninspectableTrafficGate;
 use crate::policy_engine::PolicyEngine;
 use crate::policy_types::{EgressAuthorization, NetworkAction, NetworkInput};
 
 const POLICY_EVALUATION: &str = "openshell_supervisor_policy_evaluation_duration_seconds";
 const REQUEST_INSPECTION: &str = "openshell_supervisor_request_inspection_duration_seconds";
 const UPSTREAM_CONNECT: &str = "openshell_supervisor_upstream_connect_duration_seconds";
+const EGRESS_DECISIONS: &str = "openshell_supervisor_egress_decisions_total";
+const ACTIVE_CONNECTIONS: &str = "openshell_supervisor_connections_active";
 
 pub const LATENCY_HISTOGRAMS: [&str; 3] = [POLICY_EVALUATION, REQUEST_INSPECTION, UPSTREAM_CONNECT];
 
@@ -39,6 +44,81 @@ pub fn describe_latency_histograms() {
         "Time to establish a new upstream connection."
     );
     ENABLED.store(true, Ordering::Release);
+}
+
+/// Describe the egress decision counter and connection gauge.
+pub fn describe_admission_metrics() {
+    describe_counter!(
+        EGRESS_DECISIONS,
+        Unit::Count,
+        "Final egress admission decisions."
+    );
+    describe_gauge!(
+        ACTIVE_CONNECTIONS,
+        Unit::Count,
+        "Active proxied connections."
+    );
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Admission {
+    // In increasing precedence when multiple checks contribute to an admission.
+    Allow,
+    Audit,
+    FailOpen,
+    Deny,
+}
+
+impl Admission {
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::Allow => "allowed",
+            Self::Audit => "audit",
+            Self::FailOpen => "fail_open",
+            Self::Deny => "denied",
+        }
+    }
+}
+
+impl From<UninspectableTrafficGate> for Admission {
+    fn from(gate: UninspectableTrafficGate) -> Self {
+        match gate {
+            UninspectableTrafficGate::Unrestricted => Self::Allow,
+            UninspectableTrafficGate::BypassWithFinding => Self::FailOpen,
+            UninspectableTrafficGate::Deny => Self::Deny,
+        }
+    }
+}
+
+pub(crate) fn decision(scope: Scope, admission: Admission, inspection_type: &'static str) {
+    if ENABLED.load(Ordering::Acquire) {
+        counter!(EGRESS_DECISIONS,
+            "scope" => scope.label(),
+            "outcome" => admission.label(),
+            "inspection_type" => inspection_type,
+        )
+        .increment(1);
+    }
+}
+
+pub(crate) struct ActiveConnection(Option<Gauge>);
+
+impl ActiveConnection {
+    pub(crate) fn new(inspection_type: &'static str) -> Self {
+        Self(ENABLED.load(Ordering::Acquire).then(|| {
+            let gauge = gauge!(ACTIVE_CONNECTIONS, "inspection_type" => inspection_type);
+            gauge.increment(1.0);
+            gauge
+        }))
+    }
+}
+
+impl Drop for ActiveConnection {
+    fn drop(&mut self) {
+        if let Some(gauge) = &self.0 {
+            gauge.decrement(1.0);
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -127,6 +207,7 @@ pub(crate) struct Timer {
     started: Option<Instant>,
     paused: Option<Instant>,
     excluded: Duration,
+    admission: Admission,
 }
 
 impl Timer {
@@ -136,6 +217,7 @@ impl Timer {
             started: ENABLED.load(Ordering::Acquire).then(Instant::now),
             paused: None,
             excluded: Duration::ZERO,
+            admission: Admission::Allow,
         }
     }
 
@@ -143,6 +225,10 @@ impl Timer {
         if let Stage::Inspection(_, kind) = &mut self.stage {
             *kind = inspection_type(protocol);
         }
+    }
+
+    pub(crate) fn note_admission(&mut self, admission: Admission) {
+        self.admission = self.admission.max(admission);
     }
 
     pub(crate) fn pause(&mut self) {
@@ -172,6 +258,11 @@ impl Timer {
             Stage::Inspection(scope, kind) => {
                 histogram!(REQUEST_INSPECTION, "scope" => scope.label(), "inspection_type" => kind, "result" => result)
                     .record(elapsed);
+                match outcome {
+                    Outcome::Success => decision(scope, self.admission, kind),
+                    Outcome::Denied => decision(scope, Admission::Deny, kind),
+                    _ => {}
+                }
             }
             Stage::UpstreamConnect(route) => {
                 histogram!(UPSTREAM_CONNECT, "route" => route.label(), "result" => result)
@@ -242,6 +333,26 @@ mod tests {
     use super::*;
     use crate::l7::jsonrpc::{JsonRpcInspectionMode, inspect_jsonrpc_request};
     use crate::l7::provider::{BodyLength, L7Request};
+
+    #[test]
+    fn active_connections_track_the_lifetime_of_each_relay() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let _recorder = ::metrics::set_default_local_recorder(&recorder);
+        describe_latency_histograms();
+        let handle = recorder.handle();
+        let sample = |count| {
+            handle.render().contains(&format!(
+                "{ACTIVE_CONNECTIONS}{{inspection_type=\"tcp\"}} {count}\n"
+            ))
+        };
+        let first = ActiveConnection::new("tcp");
+        let second = ActiveConnection::new("tcp");
+        assert!(sample(2));
+        drop(first);
+        assert!(sample(1));
+        drop(second);
+        assert!(sample(0));
+    }
 
     #[tokio::test]
     async fn jsonrpc_inspection_pauses_for_body_collection() {

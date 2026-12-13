@@ -20,7 +20,6 @@ pub fn run(args: crate::Args) -> Result<()> {
 #[cfg(unix)]
 fn run_platform(args: crate::Args) -> Result<()> {
     use miette::{IntoDiagnostic as _, WrapErr as _};
-    use openshell_otel::{CollectorTransport, OtlpTls, parse_otlp_headers};
     use openshell_supervisor::metrics::OtlpMetricsConfig;
     use std::sync::Arc;
     use std::sync::atomic::AtomicBool;
@@ -30,6 +29,11 @@ fn run_platform(args: crate::Args) -> Result<()> {
         .runtime_listen
         .ok_or_else(|| miette::miette!("--runtime-listen is required for --mode=shared"))?;
     let metrics_bind_address = args.shared_metrics_bind_address(runtime_listen);
+    let metrics_transport = args
+        .otlp_metrics_endpoint
+        .as_ref()
+        .map(|_| args.otlp_metrics_transport())
+        .transpose();
     let address = args
         .address
         .ok_or_else(|| miette::miette!("--address is required for --mode=shared"))?;
@@ -88,31 +92,14 @@ from sandbox runtimes)",
     let otlp = args
         .otlp_metrics_endpoint
         .as_deref()
-        .map(|endpoint| -> Result<_> {
-            let tls = OtlpTls::from_files(
-                args.otlp_metrics_ca_file.as_deref(),
-                args.otlp_metrics_cert_file.as_deref(),
-                args.otlp_metrics_key_file.as_deref(),
-            )
-            .into_diagnostic()
-            .wrap_err("configure supervisor OTLP metrics TLS")?;
-            Ok(OtlpMetricsConfig {
-                endpoint,
-                transport: CollectorTransport {
-                    protocol: args.otlp_metrics_protocol.into(),
-                    headers: args
-                        .otlp_metrics_headers
-                        .as_ref()
-                        .map_or_else(http::HeaderMap::new, |headers| {
-                            parse_otlp_headers(headers.expose_secret())
-                        }),
-                    tls,
-                },
-                gateway_name: args.gateway_name.as_deref(),
-                instance_id: &instance_id,
-            })
-        })
-        .transpose()?;
+        .zip(metrics_transport?)
+        .map(|(endpoint, transport)| OtlpMetricsConfig {
+            endpoint,
+            transport,
+            gateway_name: args.gateway_name.as_deref(),
+            sandbox_id: None,
+            instance_id: Some(&instance_id),
+        });
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()

@@ -116,6 +116,44 @@ fn inspection_results_are_independent_of_trace_failures() {
             "{rendered}"
         );
     }
+    assert!(!rendered.contains("openshell_supervisor_egress_decisions_total"));
+}
+
+#[test]
+fn admission_records_one_final_decision_for_each_inspected_request() {
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let _guard = ::metrics::set_default_local_recorder(&recorder);
+    crate::metrics::describe_latency_histograms();
+
+    for (admissions, outcome) in [
+        (&[Admission::Audit][..], Outcome::Success),
+        (&[Admission::FailOpen, Admission::Audit], Outcome::Success),
+        (&[Admission::Audit, Admission::FailOpen], Outcome::Denied),
+    ] {
+        let correlation = RequestCorrelation::new(&request(), &context());
+        for admission in admissions {
+            correlation.note_admission(*admission);
+        }
+        correlation.finish_inspection(outcome);
+        correlation.finish_inspection(Outcome::Success);
+    }
+
+    let rendered = recorder.handle().render();
+    let decisions: Vec<_> = rendered
+        .lines()
+        .filter(|line| line.starts_with("openshell_supervisor_egress_decisions_total{"))
+        .collect();
+    assert_eq!(decisions.len(), 3, "{rendered}");
+    for outcome in ["audit", "fail_open", "denied"] {
+        assert!(
+            decisions.iter().any(|line| {
+                line.contains(&format!("outcome=\"{outcome}\""))
+                    && line.contains("scope=\"request\"")
+                    && line.ends_with(" 1")
+            }),
+            "{rendered}"
+        );
+    }
 }
 
 #[test]
