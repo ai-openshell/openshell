@@ -114,6 +114,142 @@ impl FromStr for KubernetesControlConnection {
     }
 }
 
+/// Default ceiling for a per-sandbox `workspace_storage_size` override.
+///
+/// Caller requests above this are rejected so a single sandbox cannot claim an
+/// unbounded `emptyDir` (and starve the node) or an oversized PVC.
+pub const DEFAULT_WORKSPACE_MAX_STORAGE_SIZE: &str = "10Gi";
+
+/// How the sandbox workspace (`/sandbox`) is backed on Kubernetes.
+///
+/// - `PersistentVolumeClaim` (default) — a per-sandbox PVC declared via
+///   `volumeClaimTemplates` on the `agents.x-k8s.io/Sandbox` CR. Survives pod
+///   rescheduling, but requires dynamic provisioning (a `StorageClass`).
+/// - `EmptyDir` — a size-capped `emptyDir` mounted at `/sandbox`. No PVC is
+///   created, so it works on clusters without dynamic provisioning; the
+///   workspace is reclaimed by kubelet when the Pod goes away.
+///
+/// Set gateway-wide via `workspace_volume`, and per-sandbox via
+/// `driver_config.kubernetes.workspace_volume` on gateways that enable
+/// `allow_driver_config`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkspaceVolume {
+    /// Per-sandbox PVC via `volumeClaimTemplates` on the Sandbox CR.
+    #[default]
+    PersistentVolumeClaim,
+    /// Size-capped `emptyDir` volume — no PVC, reclaimed with the Pod.
+    EmptyDir,
+}
+
+impl std::fmt::Display for WorkspaceVolume {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::PersistentVolumeClaim => f.write_str("persistent_volume_claim"),
+            Self::EmptyDir => f.write_str("empty_dir"),
+        }
+    }
+}
+
+impl FromStr for WorkspaceVolume {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "persistent_volume_claim" => Ok(Self::PersistentVolumeClaim),
+            "empty_dir" => Ok(Self::EmptyDir),
+            other => Err(format!(
+                "unknown workspace volume '{other}'; expected 'persistent_volume_claim' or 'empty_dir'"
+            )),
+        }
+    }
+}
+
+/// Parse a Kubernetes resource quantity into a byte count for comparison.
+///
+/// Supports bare integers (bytes), IEC binary suffixes (`Ki Mi Gi Ti Pi Ei`),
+/// and SI decimal suffixes (`k M G T P E`, plus the `m` milli suffix which
+/// rounds up to at least one byte). This is deliberately a small subset of the
+/// full quantity grammar — enough to bound a workspace size. The number must be
+/// plain decimal digits with an optional fraction: no sign, no exponent (`e`)
+/// notation. Zero is rejected because a zero-sized workspace evicts the pod.
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_precision_loss,
+    reason = "value is validated finite and non-negative, then clamped below u64::MAX before the cast"
+)]
+pub(crate) fn parse_quantity_bytes(quantity: &str) -> Result<u64, String> {
+    let trimmed = quantity.trim();
+    if trimmed.is_empty() {
+        return Err("empty quantity".to_string());
+    }
+
+    let (number, multiplier) = split_quantity_suffix(trimmed);
+    if number.is_empty() {
+        return Err(format!("invalid quantity '{quantity}': missing number"));
+    }
+
+    let plain_decimal = number.chars().all(|c| c.is_ascii_digit() || c == '.')
+        && number.chars().filter(|c| *c == '.').count() <= 1
+        && number.chars().any(|c| c.is_ascii_digit());
+    if !plain_decimal {
+        return Err(format!(
+            "invalid quantity '{quantity}': '{number}' is not a plain decimal number"
+        ));
+    }
+    let value: f64 = number
+        .parse()
+        .map_err(|_| format!("invalid quantity '{quantity}': '{number}' is not a number"))?;
+
+    // Round up so a fractional or milli quantity never resolves to zero bytes.
+    let bytes = (value * multiplier).ceil();
+    if !bytes.is_finite() || bytes > u64::MAX as f64 {
+        return Err(format!("invalid quantity '{quantity}': out of range"));
+    }
+    if bytes == 0.0 {
+        return Err(format!(
+            "invalid quantity '{quantity}': must be greater than zero"
+        ));
+    }
+    Ok(bytes as u64)
+}
+
+/// Split a quantity string into its numeric part and the byte multiplier its
+/// suffix implies.
+fn split_quantity_suffix(quantity: &str) -> (&str, f64) {
+    const KI: f64 = 1024.0;
+    const K: f64 = 1000.0;
+    let binary = [
+        ("Ki", KI),
+        ("Mi", KI * KI),
+        ("Gi", KI * KI * KI),
+        ("Ti", KI * KI * KI * KI),
+        ("Pi", KI * KI * KI * KI * KI),
+        ("Ei", KI * KI * KI * KI * KI * KI),
+    ];
+    for (suffix, multiplier) in binary {
+        if let Some(number) = quantity.strip_suffix(suffix) {
+            return (number, multiplier);
+        }
+    }
+    let decimal = [
+        ("m", 0.001),
+        ("k", K),
+        ("M", K * K),
+        ("G", K * K * K),
+        ("T", K * K * K * K),
+        ("P", K * K * K * K * K),
+        ("E", K * K * K * K * K * K),
+    ];
+    for (suffix, multiplier) in decimal {
+        if let Some(number) = quantity.strip_suffix(suffix) {
+            return (number, multiplier);
+        }
+    }
+    (quantity, 1.0)
+}
+
 /// Driver-owned requirements for the Kubernetes sandbox runtime.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -506,11 +642,28 @@ pub struct KubernetesComputeConfig {
     pub host_gateway_ip: String,
     pub enable_user_namespaces: bool,
     pub workspace_default_storage_size: String,
+    /// How the sandbox workspace (`/sandbox`) is backed. `"persistent_volume_claim"`
+    /// (default) creates a per-sandbox PVC via `volumeClaimTemplates`;
+    /// `"empty_dir"` mounts a size-capped `emptyDir` instead, so sandboxes run
+    /// on clusters without dynamic storage provisioning. The workspace is then
+    /// reclaimed with the Pod and does not survive a reschedule or eviction.
+    pub workspace_volume: WorkspaceVolume,
+    /// Upper bound for a per-sandbox `workspace_storage_size` override. A caller
+    /// request above this is rejected. Bounds both the `emptyDir` `sizeLimit`
+    /// and the PVC storage request. Empty (default) = `10Gi`, raised to
+    /// `workspace_default_storage_size` when the default is larger.
+    pub workspace_max_storage_size: String,
+    /// When `true`, an `empty_dir` workspace also sets the agent container's
+    /// `ephemeral-storage` request to the workspace size, so the scheduler only
+    /// places the sandbox on a node with that much free local disk. Off by
+    /// default because namespaces with an `ephemeral-storage` `ResourceQuota`
+    /// or `LimitRange` may then reject the pod.
+    pub workspace_request_ephemeral_storage: bool,
     /// Kubernetes `StorageClass` name for the default workspace PVC.
     /// Empty string (default) = omit `storageClassName`, using the cluster's
     /// default `StorageClass`. Set this on clusters with no default
     /// `StorageClass`, otherwise the workspace PVC stays `Pending` and the
-    /// sandbox never starts.
+    /// sandbox never starts. Ignored when `workspace_volume = "empty_dir"`.
     pub workspace_storage_class: String,
     /// Default Kubernetes `runtimeClassName` for sandbox pods.
     /// Applied when a `CreateSandbox` request does not specify one.
@@ -640,6 +793,9 @@ impl Default for KubernetesComputeConfig {
             host_gateway_ip: String::new(),
             enable_user_namespaces: false,
             workspace_default_storage_size: DEFAULT_WORKSPACE_STORAGE_SIZE.to_string(),
+            workspace_volume: WorkspaceVolume::default(),
+            workspace_max_storage_size: String::new(),
+            workspace_request_ephemeral_storage: false,
             workspace_storage_class: String::new(),
             default_runtime_class_name: String::new(),
             supervisor_runtime_class_name: String::new(),
@@ -681,6 +837,7 @@ impl KubernetesComputeConfig {
         self.validate_warm_pools()?;
         self.validate_supervisor_topology()?;
         self.validate_workspace_mode()?;
+        self.validate_workspace_sizes()?;
         self.validate_provider_spiffe_workload_api_socket_path()?;
         self.validate_sandbox_identity_config()?;
         self.validate_proxy_uid()?;
@@ -786,6 +943,62 @@ impl KubernetesComputeConfig {
         openshell_core::SupervisorIpv6EgressConfig {
             policy_dns_ipv6_egress: self.policy_dns_ipv6_egress,
             nat64_prefixes: self.nat64_prefixes.clone(),
+        }
+    }
+
+    /// Reject workspace size settings that would never admit a sandbox: a
+    /// malformed quantity, or a default size above an explicitly configured
+    /// per-sandbox maximum. Surfaces operator mistakes at startup instead of
+    /// at first `sandbox create`.
+    pub fn validate_workspace_sizes(&self) -> Result<(), String> {
+        let default_size = self.effective_workspace_default_storage_size();
+        let default_bytes = parse_quantity_bytes(default_size)
+            .map_err(|err| format!("workspace_default_storage_size: {err}"))?;
+
+        let max_size = self.workspace_max_storage_size.trim();
+        if max_size.is_empty() {
+            return Ok(());
+        }
+        let max_bytes = parse_quantity_bytes(max_size)
+            .map_err(|err| format!("workspace_max_storage_size: {err}"))?;
+
+        if default_bytes > max_bytes {
+            return Err(format!(
+                "workspace_default_storage_size ('{default_size}') exceeds \
+                 workspace_max_storage_size ('{max_size}')"
+            ));
+        }
+        Ok(())
+    }
+
+    /// The gateway default workspace size, trimmed, with the empty-string
+    /// sentinel resolved to the built-in default.
+    #[must_use]
+    pub fn effective_workspace_default_storage_size(&self) -> &str {
+        let size = self.workspace_default_storage_size.trim();
+        if size.is_empty() {
+            DEFAULT_WORKSPACE_STORAGE_SIZE
+        } else {
+            size
+        }
+    }
+
+    /// The effective per-sandbox maximum workspace size. When unset, this is
+    /// the built-in maximum, raised to the gateway default size if that is
+    /// larger, so gateways configured before the maximum existed keep starting.
+    #[must_use]
+    pub fn effective_workspace_max_storage_size(&self) -> &str {
+        let max_size = self.workspace_max_storage_size.trim();
+        if !max_size.is_empty() {
+            return max_size;
+        }
+        let default_size = self.effective_workspace_default_storage_size();
+        match (
+            parse_quantity_bytes(default_size),
+            parse_quantity_bytes(DEFAULT_WORKSPACE_MAX_STORAGE_SIZE),
+        ) {
+            (Ok(default_bytes), Ok(max_bytes)) if default_bytes > max_bytes => default_size,
+            _ => DEFAULT_WORKSPACE_MAX_STORAGE_SIZE,
         }
     }
 
@@ -1611,6 +1824,161 @@ mod tests {
         });
         let cfg: KubernetesComputeConfig = serde_json::from_value(json).unwrap();
         assert_eq!(cfg.workspace_storage_class, "fast-ssd");
+    }
+
+    #[test]
+    fn default_workspace_volume_is_persistent_volume_claim() {
+        let cfg = KubernetesComputeConfig::default();
+        assert_eq!(cfg.workspace_volume, WorkspaceVolume::PersistentVolumeClaim);
+    }
+
+    #[test]
+    fn default_workspace_max_storage_size_is_10gi() {
+        let cfg = KubernetesComputeConfig::default();
+        assert!(cfg.workspace_max_storage_size.is_empty());
+        assert_eq!(
+            cfg.effective_workspace_max_storage_size(),
+            DEFAULT_WORKSPACE_MAX_STORAGE_SIZE
+        );
+    }
+
+    #[test]
+    fn unset_workspace_max_accepts_larger_default_and_follows_it() {
+        let cfg = KubernetesComputeConfig {
+            workspace_default_storage_size: "20Gi".to_string(),
+            ..KubernetesComputeConfig::default()
+        };
+        cfg.validate_workspace_sizes().unwrap();
+        assert_eq!(cfg.effective_workspace_max_storage_size(), "20Gi");
+    }
+
+    #[test]
+    fn explicit_workspace_max_is_used_as_is() {
+        let cfg = KubernetesComputeConfig {
+            workspace_max_storage_size: "50Gi".to_string(),
+            ..KubernetesComputeConfig::default()
+        };
+        assert_eq!(cfg.effective_workspace_max_storage_size(), "50Gi");
+    }
+
+    #[test]
+    fn serde_override_workspace_volume_empty_dir() {
+        let json = serde_json::json!({ "workspace_volume": "empty_dir" });
+        let cfg: KubernetesComputeConfig = serde_json::from_value(json).unwrap();
+        assert_eq!(cfg.workspace_volume, WorkspaceVolume::EmptyDir);
+    }
+
+    #[test]
+    fn serde_override_workspace_volume_persistent_volume_claim() {
+        let json = serde_json::json!({ "workspace_volume": "persistent_volume_claim" });
+        let cfg: KubernetesComputeConfig = serde_json::from_value(json).unwrap();
+        assert_eq!(cfg.workspace_volume, WorkspaceVolume::PersistentVolumeClaim);
+    }
+
+    #[test]
+    fn serde_rejects_unknown_workspace_volume() {
+        let json = serde_json::json!({ "workspace_volume": "tmpfs" });
+        let err = serde_json::from_value::<KubernetesComputeConfig>(json).unwrap_err();
+        assert!(err.to_string().contains("unknown variant"));
+    }
+
+    #[test]
+    fn workspace_volume_display_round_trips() {
+        for volume in [
+            WorkspaceVolume::PersistentVolumeClaim,
+            WorkspaceVolume::EmptyDir,
+        ] {
+            let rendered = volume.to_string();
+            let parsed: WorkspaceVolume = rendered.parse().unwrap();
+            assert_eq!(parsed, volume);
+        }
+    }
+
+    #[test]
+    fn validate_workspace_sizes_accepts_default() {
+        KubernetesComputeConfig::default()
+            .validate_workspace_sizes()
+            .unwrap();
+    }
+
+    #[test]
+    fn validate_workspace_sizes_rejects_default_above_max() {
+        let cfg = KubernetesComputeConfig {
+            workspace_default_storage_size: "20Gi".to_string(),
+            workspace_max_storage_size: "10Gi".to_string(),
+            ..KubernetesComputeConfig::default()
+        };
+        let err = cfg.validate_workspace_sizes().unwrap_err();
+        assert!(err.contains("exceeds"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn validate_workspace_sizes_rejects_malformed_quantity() {
+        let cfg = KubernetesComputeConfig {
+            workspace_default_storage_size: "banana".to_string(),
+            ..KubernetesComputeConfig::default()
+        };
+        assert!(cfg.validate_workspace_sizes().is_err());
+    }
+
+    #[test]
+    fn parse_quantity_bytes_handles_binary_and_decimal_suffixes() {
+        assert_eq!(parse_quantity_bytes("2Gi").unwrap(), 2 * 1024 * 1024 * 1024);
+        assert_eq!(parse_quantity_bytes("500Mi").unwrap(), 500 * 1024 * 1024);
+        assert_eq!(parse_quantity_bytes("1G").unwrap(), 1_000_000_000);
+        assert_eq!(parse_quantity_bytes("1000").unwrap(), 1000);
+        // Comparisons used by the per-sandbox clamp.
+        assert!(parse_quantity_bytes("5Gi").unwrap() < parse_quantity_bytes("10Gi").unwrap());
+        assert!(parse_quantity_bytes("2000Mi").unwrap() > parse_quantity_bytes("1Gi").unwrap());
+    }
+
+    #[test]
+    fn parse_quantity_bytes_rejects_garbage() {
+        assert!(parse_quantity_bytes("").is_err());
+        assert!(parse_quantity_bytes("abc").is_err());
+        assert!(parse_quantity_bytes("-5Gi").is_err());
+        assert!(parse_quantity_bytes("+5Gi").is_err());
+        assert!(parse_quantity_bytes(".").is_err());
+        assert!(parse_quantity_bytes("1.2.3Gi").is_err());
+        assert!(parse_quantity_bytes("inf").is_err());
+        assert!(parse_quantity_bytes("NaN").is_err());
+    }
+
+    #[test]
+    fn parse_quantity_bytes_rejects_zero() {
+        for zero in ["0", "0Gi", "0.0Mi", "0m"] {
+            assert!(
+                parse_quantity_bytes(zero).is_err(),
+                "{zero} must be rejected"
+            );
+        }
+        assert_eq!(parse_quantity_bytes("1m").unwrap(), 1);
+    }
+
+    #[test]
+    fn parse_quantity_bytes_rejects_exponent_notation() {
+        for exponent in ["1e3", "1E3", "2e9Mi", "1.5e3"] {
+            assert!(
+                parse_quantity_bytes(exponent).is_err(),
+                "{exponent} must be rejected"
+            );
+        }
+        assert_eq!(
+            parse_quantity_bytes("1E").unwrap(),
+            1_000_000_000_000_000_000
+        );
+    }
+
+    #[test]
+    fn workspace_sizes_are_trimmed() {
+        let cfg = KubernetesComputeConfig {
+            workspace_default_storage_size: " 20Gi ".to_string(),
+            workspace_max_storage_size: " 30Gi ".to_string(),
+            ..KubernetesComputeConfig::default()
+        };
+        cfg.validate_workspace_sizes().unwrap();
+        assert_eq!(cfg.effective_workspace_default_storage_size(), "20Gi");
+        assert_eq!(cfg.effective_workspace_max_storage_size(), "30Gi");
     }
 
     #[test]

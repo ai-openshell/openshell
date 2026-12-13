@@ -206,6 +206,61 @@
       environment:
         KUBECONFIG: /etc/rancher/k3s/k3s.yaml
 
+    # The chart runs the gateway as a StatefulSet, or as a Deployment when
+    # workload.kind is deployment (k3s-ha).
+    - name: Discover the gateway workload
+      ansible.builtin.command:
+        argv:
+          - /usr/local/bin/k3s
+          - kubectl
+          - --request-timeout=10s
+          - --namespace
+          - openshell
+          - get
+          - deployment/openshell
+          - statefulset/openshell
+          - --ignore-not-found
+          - --output=name
+      register: k3s_gateway_workload
+      changed_when: false
+      failed_when: k3s_gateway_workload.rc != 0 or k3s_gateway_workload.stdout_lines | length != 1
+
+    # The runner's continuity disruptions run the executables staged here as
+    # the login user. Tests reach the gateway through its Service, which keeps
+    # its address across the restart. The runner waits for the gateway to be
+    # ready afterwards, but until the rollout finishes an old pod can still
+    # answer, so wait for it here.
+    - name: Create disruptions directory
+      ansible.builtin.file:
+        path: /var/lib/openshell-qualification/disruptions
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: Stage the gateway-restart disruption
+      ansible.builtin.copy:
+        content: |
+          #!/usr/bin/env bash
+          set -euo pipefail
+          kubectl=(sudo -n /usr/local/bin/k3s kubectl --namespace openshell)
+          "${kubectl[@]}" rollout restart {{ k3s_gateway_workload.stdout | trim }}
+          "${kubectl[@]}" rollout status {{ k3s_gateway_workload.stdout | trim }} --timeout=5m
+        dest: /var/lib/openshell-qualification/disruptions/gateway-restart
+        owner: root
+        group: root
+        mode: "0755"
+
+    # Destructive tests SIGKILL a container through an executable here,
+    # the way the runner's continuity disruptions change the environment.
+    - name: Stage the kill-container disruption
+      ansible.builtin.copy:
+        src: files/k3s-kill-container.sh
+        dest: /var/lib/openshell-qualification/disruptions/kill-container
+        owner: root
+        group: root
+        mode: "0755"
+
     # The Kubernetes driver suite inspects the objects the driver keeps for
     # its sandboxes. See tests/support/kube. test-env.yaml creates
     # /etc/openshell-test, so publish before copying the kubeconfig there.
@@ -217,6 +272,19 @@
           OPENSHELL_TEST_KUBECONFIG: /etc/openshell-test/kubeconfig
           OPENSHELL_TEST_KUBE_NAMESPACE: openshell
           OPENSHELL_TEST_KUBE_RELEASE: openshell
+          OPENSHELL_TEST_KILL_CONTAINER: /var/lib/openshell-qualification/disruptions/kill-container
+          OPENSHELL_TEST_KUBE_CHART: /etc/openshell-test/openshell.tgz
+
+    # Destructive tests upgrade the release with the chart it was installed
+    # from.
+    - name: Give tests the installed chart
+      ansible.builtin.copy:
+        src: /var/lib/openshell/artifacts/helm-chart.tgz
+        remote_src: true
+        dest: /etc/openshell-test/openshell.tgz
+        owner: tmachine
+        group: tmachine
+        mode: "0644"
 
     - name: Publish the installer's test variables
       ansible.builtin.include_tasks: test-env.yaml
