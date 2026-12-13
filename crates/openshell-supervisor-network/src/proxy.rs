@@ -152,14 +152,14 @@ use self::egress::{
 const MAX_HEADER_BYTES: usize = 8192;
 const MEDIATION_ACCEPT_WINDOW: usize = 32;
 
-fn addrs_allowed_under_unverified_nat64(addrs: &[SocketAddr]) -> bool {
-    openshell_core::net::nat64::is_discovery_unverified()
+fn addrs_allowed_without_live_nat64_probe(addrs: &[SocketAddr]) -> bool {
+    !addrs.is_empty()
         && addrs.iter().all(|addr| match addr.ip() {
             IpAddr::V4(_) => true,
-            IpAddr::V6(v6) => matches!(
-                openshell_core::net::nat64::classify(v6),
-                openshell_core::net::nat64::Classification::Translated(_)
-            ),
+            IpAddr::V6(v6) => {
+                v6.to_ipv4_mapped().is_some()
+                    || openshell_core::net::nat64::is_unambiguously_configured(v6)
+            }
         })
 }
 
@@ -174,6 +174,9 @@ async fn validate_destination_with_nat64<R: TrustedResolver>(
             .await
             .map(|connector| connector.with_nat64_epoch(pinned_nat64_epoch));
     }
+    if request.host.parse::<std::net::Ipv4Addr>().is_ok() {
+        return validate_destination(request).await;
+    }
     let nat64_unavailable = || {
         DestinationDenial::new(
             DestinationDenialKind::DeclaredEndpoint,
@@ -185,25 +188,41 @@ async fn validate_destination_with_nat64<R: TrustedResolver>(
         .trim_matches(|c| c == '[' || c == ']')
         .parse::<std::net::Ipv6Addr>()
         .is_ok();
-    let (mut pre_epoch, pre_refresh_status) = match policy_dns {
-        Some(service)
-            if host_is_ipv6_literal || openshell_core::net::nat64::is_discovery_unverified() =>
-        {
-            service.ensure_nat64_current().await.map_or_else(
-                |_| (Some(service.nat64_epoch()), Some(false)),
-                |epoch| (Some(epoch), Some(true)),
-            )
-        }
+    let (mut pre_epoch, mut pre_refresh_status) = match policy_dns {
+        Some(service) if host_is_ipv6_literal => service.ensure_nat64_current().await.map_or_else(
+            |_| (Some(service.nat64_epoch()), Some(false)),
+            |epoch| (Some(epoch), Some(true)),
+        ),
         Some(service) => (Some(service.nat64_epoch()), None),
         None => (None, None),
     };
-    let mut connector = validate_destination(request).await?;
+    let mut connector = match validate_destination(request).await {
+        Ok(connector) => connector,
+        Err(denial)
+            if !host_is_ipv6_literal
+                && !matches!(denial.kind, DestinationDenialKind::Resolution)
+                && openshell_core::net::nat64::is_discovery_unverified() =>
+        {
+            let Some(service) = policy_dns else {
+                return Err(denial);
+            };
+            match service.ensure_nat64_current().await {
+                Ok(epoch) => {
+                    pre_epoch = Some(epoch);
+                    pre_refresh_status = Some(true);
+                    validate_destination(request).await?
+                }
+                Err(_) => return Err(denial),
+            }
+        }
+        Err(denial) => return Err(denial),
+    };
     if connector.addrs().iter().any(|addr| addr.ip().is_ipv6()) {
         if let Some(service) = policy_dns {
             match pre_refresh_status {
                 Some(false) => {
                     if service.with_current_nat64_epoch(pre_epoch, || {
-                        addrs_allowed_under_unverified_nat64(connector.addrs())
+                        addrs_allowed_without_live_nat64_probe(connector.addrs())
                     }) != Some(true)
                     {
                         return Err(nat64_unavailable());
@@ -219,7 +238,7 @@ async fn validate_destination_with_nat64<R: TrustedResolver>(
                     }
                     Err(_) => {
                         if service.with_current_nat64_epoch(pre_epoch, || {
-                            addrs_allowed_under_unverified_nat64(connector.addrs())
+                            addrs_allowed_without_live_nat64_probe(connector.addrs())
                         }) != Some(true)
                         {
                             return Err(nat64_unavailable());
@@ -251,7 +270,7 @@ async fn refresh_connector_nat64_epoch<R: TrustedResolver>(
     service.ensure_nat64_current().await.map_or_else(
         |_| {
             service.with_current_nat64_epoch(Some(expected), || {
-                addrs_allowed_under_unverified_nat64(addrs)
+                addrs_allowed_without_live_nat64_probe(addrs)
             }) == Some(true)
         },
         |current| current == expected,
@@ -9925,7 +9944,9 @@ process: {{ run_as_user: sandbox, run_as_group: sandbox }}
             }
         }
 
-        struct TimeoutNat64Resolver;
+        struct TimeoutNat64Resolver {
+            ensure_calls: Arc<std::sync::atomic::AtomicUsize>,
+        }
 
         impl TrustedResolver for TimeoutNat64Resolver {
             async fn resolve(
@@ -9942,6 +9963,7 @@ process: {{ run_as_user: sandbox, run_as_group: sandbox }}
             async fn ensure_nat64_current(
                 &self,
             ) -> std::result::Result<u64, crate::policy_dns::TrustedResolveError> {
+                self.ensure_calls.fetch_add(1, Ordering::AcqRel);
                 Err(crate::policy_dns::TrustedResolveError::Timeout)
             }
 
@@ -10167,9 +10189,12 @@ network_policies:
             )
             .unwrap(),
         );
+        let timeout_ensure_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let timeout_dns = PolicyDnsService::new(
             PolicyEngine::from(timeout_engine),
-            TimeoutNat64Resolver,
+            TimeoutNat64Resolver {
+                ensure_calls: Arc::clone(&timeout_ensure_calls),
+            },
             policy_dns_test_store(),
             None,
         );
@@ -10197,6 +10222,11 @@ network_policies:
         .await
         .expect("pure IPv4 must not fail when NAT64 probe times out");
         assert_eq!(v4_connector.nat64_epoch(), None);
+        assert_eq!(
+            timeout_ensure_calls.load(Ordering::Acquire),
+            0,
+            "pure IPv4 validation must not stall on NAT64 discovery"
+        );
 
         let v6_configured_plan = build_validation_plan(
             "3fff:7603::5db8:d822",
@@ -10208,29 +10238,6 @@ network_policies:
             None,
         )
         .unwrap();
-        let v6_configured = validate_destination_with_nat64(
-            DestinationRequest {
-                host: "3fff:7603::5db8:d822",
-                port: 443,
-                sandbox_entrypoint_pid: 0,
-                plan: &v6_configured_plan,
-            },
-            Some(&timeout_dns),
-            None,
-            false,
-        )
-        .await
-        .expect("configured NAT64 prefix should remain usable while discovery times out");
-        assert_eq!(v6_configured.nat64_epoch(), Some(7));
-        assert!(
-            refresh_connector_nat64_epoch(
-                Some(&timeout_dns),
-                v6_configured.nat64_epoch(),
-                v6_configured.addrs(),
-            )
-            .await
-        );
-
         let v6_unconfigured_plan = build_validation_plan(
             "2606:2800:220:1:248:1893:25c8:1946",
             "2606:2800:220:1:248:1893:25c8:1946",
@@ -10241,21 +10248,51 @@ network_policies:
             None,
         )
         .unwrap();
-        assert!(
-            validate_destination_with_nat64(
+        for unverified in [true, false] {
+            if unverified {
+                openshell_core::net::nat64::mark_discovery_unverified();
+            } else {
+                openshell_core::net::nat64::replace_discovered_prefixes(Vec::new());
+            }
+            let v6_configured = validate_destination_with_nat64(
                 DestinationRequest {
-                    host: "2606:2800:220:1:248:1893:25c8:1946",
+                    host: "3fff:7603::5db8:d822",
                     port: 443,
                     sandbox_entrypoint_pid: 0,
-                    plan: &v6_unconfigured_plan,
+                    plan: &v6_configured_plan,
                 },
                 Some(&timeout_dns),
                 None,
                 false,
             )
             .await
-            .is_err()
-        );
+            .expect("configured NAT64 prefix should remain usable while discovery times out");
+            assert_eq!(v6_configured.nat64_epoch(), Some(7));
+            assert!(
+                refresh_connector_nat64_epoch(
+                    Some(&timeout_dns),
+                    v6_configured.nat64_epoch(),
+                    v6_configured.addrs(),
+                )
+                .await
+            );
+
+            assert!(
+                validate_destination_with_nat64(
+                    DestinationRequest {
+                        host: "2606:2800:220:1:248:1893:25c8:1946",
+                        port: 443,
+                        sandbox_entrypoint_pid: 0,
+                        plan: &v6_unconfigured_plan,
+                    },
+                    Some(&timeout_dns),
+                    None,
+                    false,
+                )
+                .await
+                .is_err()
+            );
+        }
         openshell_core::net::nat64::replace_discovered_prefixes(Vec::new());
     }
 

@@ -229,6 +229,33 @@ pub fn is_discovery_unverified() -> bool {
     read_state().discovered.is_none()
 }
 
+fn classify_configured_unambiguously(state: &Nat64State, addr: Ipv6Addr) -> Option<Ipv4Addr> {
+    if !state.configured.iter().any(|p| p.0.contains(&addr)) {
+        return None;
+    }
+    let v4 = longest_embedded_ipv4(addr, &state.configured, &[])?;
+    let guards = state
+        .discovered
+        .as_deref()
+        .unwrap_or(state.transition_guard.as_slice());
+    if guards
+        .iter()
+        .filter_map(|prefix| prefix.embedded_ipv4(addr))
+        .any(|guarded| guarded != v4)
+    {
+        return None;
+    }
+    Some(v4)
+}
+
+/// Whether `addr` falls inside an operator-configured NAT64 prefix and no
+/// active discovered prefix or retained transition guard embeds a different
+/// IPv4 address for it.
+#[must_use]
+pub fn is_unambiguously_configured(addr: Ipv6Addr) -> bool {
+    classify_configured_unambiguously(&read_state(), addr).is_some()
+}
+
 /// Classify `addr` under the well-known, configured, and discovered prefixes
 /// using longest-prefix match, failing closed on unverified IPv6 addresses.
 #[must_use]
@@ -238,21 +265,8 @@ pub fn classify(addr: Ipv6Addr) -> Classification {
         return longest_embedded_ipv4(addr, &state.configured, discovered)
             .map_or(Classification::Native, Classification::Translated);
     }
-    if !state.configured.iter().any(|p| p.0.contains(&addr)) {
-        return Classification::Unverified;
-    }
-    let Some(v4) = longest_embedded_ipv4(addr, &state.configured, &[]) else {
-        return Classification::Unverified;
-    };
-    if state
-        .transition_guard
-        .iter()
-        .filter_map(|prefix| prefix.embedded_ipv4(addr))
-        .any(|guarded| guarded != v4)
-    {
-        return Classification::Unverified;
-    }
-    Classification::Translated(v4)
+    classify_configured_unambiguously(&state, addr)
+        .map_or(Classification::Unverified, Classification::Translated)
 }
 
 /// The IPv4 address `addr` translates to under the well-known prefix, any

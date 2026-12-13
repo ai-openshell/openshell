@@ -1101,6 +1101,60 @@ async fn connect_via_validated_with_budget_guarded<R: crate::policy_dns::Trusted
     ))
 }
 
+async fn write_connect_request_guarded<W, R>(
+    stream: &mut W,
+    bytes: &[u8],
+    policy_dns: Option<&crate::policy_dns::PolicyDnsService<R>>,
+    expected_nat64_epoch: Option<u64>,
+) -> Result<(), crate::proxy::destination::GuardedConnectError>
+where
+    W: AsyncWrite + Unpin,
+    R: crate::policy_dns::TrustedResolver,
+{
+    let (Some(service), Some(expected)) = (policy_dns, expected_nat64_epoch) else {
+        stream
+            .write_all(bytes)
+            .await
+            .map_err(crate::proxy::destination::GuardedConnectError::Io)?;
+        return stream
+            .flush()
+            .await
+            .map_err(crate::proxy::destination::GuardedConnectError::Io);
+    };
+    let mut written = 0;
+    std::future::poll_fn(|cx| {
+        service
+            .with_current_nat64_epoch(Some(expected), || {
+                while written < bytes.len() {
+                    match Pin::new(&mut *stream).poll_write(cx, &bytes[written..]) {
+                        Poll::Ready(Ok(0)) => {
+                            return Poll::Ready(Err(
+                                crate::proxy::destination::GuardedConnectError::Io(IoError::new(
+                                    ErrorKind::WriteZero,
+                                    "failed to write whole CONNECT request",
+                                )),
+                            ));
+                        }
+                        Poll::Ready(Ok(n)) => written += n,
+                        Poll::Ready(Err(err)) => {
+                            return Poll::Ready(Err(
+                                crate::proxy::destination::GuardedConnectError::Io(err),
+                            ));
+                        }
+                        Poll::Pending => return Poll::Pending,
+                    }
+                }
+                Pin::new(&mut *stream)
+                    .poll_flush(cx)
+                    .map_err(crate::proxy::destination::GuardedConnectError::Io)
+            })
+            .unwrap_or(Poll::Ready(Err(
+                crate::proxy::destination::GuardedConnectError::StaleNat64,
+            )))
+    })
+    .await
+}
+
 async fn connect_via_inner<R: crate::policy_dns::TrustedResolver>(
     endpoint: &ProxyEndpoint,
     host: &str,
@@ -1167,17 +1221,13 @@ async fn connect_via_inner<R: crate::policy_dns::TrustedResolver>(
         request.push_str("\r\n");
     }
     request.push_str("\r\n");
-    if let Some(service) = policy_dns
-        && service
-            .with_current_nat64_epoch(expected_nat64_epoch, || ())
-            .is_none()
-    {
-        return Err(crate::proxy::destination::GuardedConnectError::StaleNat64);
-    }
-    stream
-        .write_all(request.as_bytes())
-        .await
-        .map_err(crate::proxy::destination::GuardedConnectError::Io)?;
+    write_connect_request_guarded(
+        &mut stream,
+        request.as_bytes(),
+        policy_dns,
+        expected_nat64_epoch,
+    )
+    .await?;
 
     // Read the proxy's response header block. A read may run past the
     // `\r\n\r\n` terminator into tunneled payload; those bytes are preserved
@@ -1217,6 +1267,13 @@ async fn connect_via_inner<R: crate::policy_dns::TrustedResolver>(
         .and_then(|code| code.parse::<u16>().ok());
     match status_code {
         Some(200) => {
+            if let Some(service) = policy_dns
+                && service
+                    .with_current_nat64_epoch(expected_nat64_epoch, || ())
+                    .is_none()
+            {
+                return Err(crate::proxy::destination::GuardedConnectError::StaleNat64);
+            }
             debug!(
                 proxy = %endpoint.display_addr(),
                 target = %target,
@@ -2465,5 +2522,259 @@ mod tests {
                 .contains("TLS handshake with upstream proxy"),
             "{err}"
         );
+    }
+
+    #[tokio::test]
+    async fn connect_via_guarded_enforces_nat64_epoch_through_connect_write_and_response() {
+        use crate::opa::OpaEngine;
+        use crate::policy_dns::{
+            AddressFamily, NormalizedName, PolicyDnsService, ResolvedEndpointStore, StoreConfig,
+            SyntheticPools, TrustedAnswer, TrustedResolveError, TrustedResolver,
+        };
+        use crate::proxy::destination::GuardedConnectError;
+        use std::net::{Ipv4Addr, Ipv6Addr};
+        use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+        use tokio::sync::Notify;
+
+        struct SwitchableEpochResolver {
+            epoch: Arc<AtomicU64>,
+        }
+
+        impl TrustedResolver for SwitchableEpochResolver {
+            fn resolve(
+                &self,
+                _: &NormalizedName,
+                _: AddressFamily,
+            ) -> impl Future<Output = Result<TrustedAnswer, TrustedResolveError>> + Send
+            {
+                std::future::ready(Err(TrustedResolveError::Timeout))
+            }
+
+            fn ensure_nat64_current(
+                &self,
+            ) -> impl Future<Output = Result<u64, TrustedResolveError>> + Send {
+                std::future::ready(Ok(self.epoch.load(Ordering::Acquire)))
+            }
+
+            fn nat64_epoch(&self) -> u64 {
+                self.epoch.load(Ordering::Acquire)
+            }
+        }
+
+        struct PartialPendingWriter {
+            buf: Vec<u8>,
+            paused: bool,
+            flushed: bool,
+            partial_done: Arc<Notify>,
+            resume: Arc<AtomicBool>,
+            waker: Arc<std::sync::Mutex<Option<std::task::Waker>>>,
+        }
+
+        impl AsyncWrite for PartialPendingWriter {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                data: &[u8],
+            ) -> Poll<std::io::Result<usize>> {
+                if !self.paused {
+                    self.paused = true;
+                    let take = data.len().min(8);
+                    self.buf.extend_from_slice(&data[..take]);
+                    self.partial_done.notify_one();
+                    return Poll::Ready(Ok(take));
+                }
+                if !self.resume.load(Ordering::Acquire) {
+                    *self.waker.lock().unwrap() = Some(cx.waker().clone());
+                    return Poll::Pending;
+                }
+                self.buf.extend_from_slice(data);
+                Poll::Ready(Ok(data.len()))
+            }
+
+            fn poll_flush(
+                mut self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                self.flushed = true;
+                Poll::Ready(Ok(()))
+            }
+
+            fn poll_shutdown(
+                self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        let yaml = "
+version: 1
+filesystem_policy: { include_workdir: true, read_only: [], read_write: [] }
+landlock: { compatibility: best_effort }
+process: { run_as_user: sandbox, run_as_group: sandbox }
+";
+        let epoch = Arc::new(AtomicU64::new(1));
+        let policy = Arc::new(
+            OpaEngine::from_strings(include_str!("../data/sandbox-policy.rego"), yaml).unwrap(),
+        );
+        let pools = SyntheticPools::new(
+            Ipv4Addr::new(198, 18, 0, 1)..=Ipv4Addr::new(198, 18, 0, 4),
+            "fd00:1::1".parse::<Ipv6Addr>().unwrap()..="fd00:1::4".parse::<Ipv6Addr>().unwrap(),
+        )
+        .unwrap();
+        let dns = Arc::new(PolicyDnsService::new(
+            policy,
+            SwitchableEpochResolver {
+                epoch: Arc::clone(&epoch),
+            },
+            Arc::new(ResolvedEndpointStore::new(
+                StoreConfig::new(pools, 8).unwrap(),
+            )),
+            None,
+        ));
+
+        // 1. Epoch changing mid-CONNECT write aborts before writing the rest or flushing.
+        let partial_done = Arc::new(Notify::new());
+        let resume = Arc::new(AtomicBool::new(false));
+        let waker: Arc<std::sync::Mutex<Option<std::task::Waker>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let mut writer = PartialPendingWriter {
+            buf: Vec::new(),
+            paused: false,
+            flushed: false,
+            partial_done: Arc::clone(&partial_done),
+            resume: Arc::clone(&resume),
+            waker: Arc::clone(&waker),
+        };
+        let request = b"CONNECT api.example.com:443 HTTP/1.1\r\nHost: api.example.com:443\r\n\r\n";
+        let dns_write = Arc::clone(&dns);
+        let write_task = tokio::spawn(async move {
+            let res = write_connect_request_guarded(
+                &mut writer,
+                request,
+                Some(dns_write.as_ref()),
+                Some(1),
+            )
+            .await;
+            (res, writer.buf, writer.flushed)
+        });
+        partial_done.notified().await;
+        tokio::task::yield_now().await;
+        epoch.store(2, Ordering::Release);
+        resume.store(true, Ordering::Release);
+        let pending_waker = waker.lock().unwrap().take();
+        if let Some(w) = pending_waker {
+            w.wake();
+        }
+        let (write_res, written_bytes, flushed) = write_task.await.unwrap();
+        assert!(matches!(write_res, Err(GuardedConnectError::StaleNat64)));
+        assert_eq!(written_bytes, b"CONNECT ");
+        assert!(!flushed);
+
+        // 2. Epoch changing during the HTTPS proxy TLS handshake aborts before
+        //    any CONNECT request bytes are sent to the proxy.
+        let proxy_identity = "proxy.corp.test";
+        openshell_crypto::tls::ensure_default_provider();
+        let key = openshell_crypto::pki::generate_keypair().unwrap();
+        let cert = openshell_crypto::pki::self_signed(
+            rcgen::CertificateParams::new(vec![proxy_identity.to_string()]).unwrap(),
+            &key,
+        )
+        .unwrap();
+        let cert_pem = cert.pem();
+        let server_config = openshell_crypto::tls::server_builder()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![cert.der().clone()],
+                rustls::pki_types::PrivateKeyDer::try_from(key.serialize_der().unwrap()).unwrap(),
+            )
+            .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_config));
+        let tls_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tls_addr = tls_listener.local_addr().unwrap();
+        let epoch_tls = Arc::clone(&epoch);
+        let tls_server = tokio::spawn(async move {
+            let (socket, _) = tls_listener.accept().await.unwrap();
+            // Advance epoch before completing the server side of the TLS
+            // handshake so the client sees the stale epoch before poll_write.
+            epoch_tls.store(3, Ordering::Release);
+            let mut tls = acceptor.accept(socket).await.unwrap();
+            let mut received = Vec::new();
+            let _ = tls.read_to_end(&mut received).await;
+            received
+        });
+        let ca_file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(ca_file.path(), cert_pem).unwrap();
+        let proxy_url = format!("https://{proxy_identity}:{}", tls_addr.port());
+        let ca_path = ca_file.path().to_string_lossy().into_owned();
+        let dial_ip = tls_addr.ip().to_string();
+        let cfg = config_ok(&[
+            (HTTPS_PROXY, proxy_url.as_str()),
+            (PROXY_DIAL_IP, dial_ip.as_str()),
+            (PROXY_CA_BUNDLE, ca_path.as_str()),
+        ]);
+        let tls_res = connect_via_guarded(
+            &cfg.https,
+            "api.example.com",
+            443,
+            ConnectTarget::Hostname,
+            Some(dns.as_ref()),
+            Some(2),
+        )
+        .await;
+        assert!(matches!(tls_res, Err(GuardedConnectError::StaleNat64)));
+        let received_after_tls = tls_server.await.unwrap();
+        assert!(
+            received_after_tls.is_empty(),
+            "stale epoch must prevent writing CONNECT bytes: {:?}",
+            String::from_utf8_lossy(&received_after_tls)
+        );
+
+        // 3. Epoch changing while waiting for the proxy's 200 OK aborts
+        //    connect_via_validated_guarded without dialing subsequent addresses.
+        let plain_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let plain_addr = plain_listener.local_addr().unwrap();
+        let accepted_count = Arc::new(AtomicUsize::new(0));
+        let accepted_count_task = Arc::clone(&accepted_count);
+        let epoch_plain = Arc::clone(&epoch);
+        let plain_server = tokio::spawn(async move {
+            let (mut socket, _) = plain_listener.accept().await.unwrap();
+            accepted_count_task.fetch_add(1, Ordering::AcqRel);
+            let mut buf = vec![0u8; 4096];
+            let mut used = 0;
+            loop {
+                let n = socket.read(&mut buf[used..]).await.unwrap();
+                used += n;
+                if n == 0 || buf[..used].windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            epoch_plain.store(4, Ordering::Release);
+            socket
+                .write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
+                .await
+                .unwrap();
+            socket.flush().await.unwrap();
+        });
+        let plain_endpoint = endpoint_for(plain_addr, None);
+        let addrs = [
+            SocketAddr::new(IpAddr::V6("2001:db8::1".parse().unwrap()), 443),
+            SocketAddr::new(IpAddr::V6("2001:db8::2".parse().unwrap()), 443),
+        ];
+        let validated_res = connect_via_validated_guarded(
+            &plain_endpoint,
+            "v6.example.com",
+            443,
+            &addrs,
+            Some(dns.as_ref()),
+            Some(3),
+        )
+        .await;
+        assert!(matches!(
+            validated_res,
+            Err(GuardedConnectError::StaleNat64)
+        ));
+        plain_server.await.unwrap();
+        assert_eq!(accepted_count.load(Ordering::Acquire), 1);
     }
 }

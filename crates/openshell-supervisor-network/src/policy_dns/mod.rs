@@ -240,10 +240,7 @@ impl<R: TrustedResolver> PolicyDnsService<R> {
         if lookup.record.nat64_epoch.is_none() {
             return Ok(lookup);
         }
-        self.resolver
-            .ensure_nat64_current()
-            .await
-            .map_err(|_| MappingLookupError::InvalidMapping)?;
+        let ensure_err = self.resolver.ensure_nat64_current().await.err();
         let current_live = || -> Result<Option<MappingLookup>, MappingLookupError> {
             let Ok(live) = self.store.lookup_intent(address, port, Instant::now()) else {
                 return Ok(None);
@@ -253,6 +250,29 @@ impl<R: TrustedResolver> PolicyDnsService<R> {
             }
             Ok((live.record.nat64_epoch == Some(self.resolver.nat64_epoch())).then_some(live))
         };
+        if let Some(err) = ensure_err {
+            if !matches!(err, TrustedResolveError::Timeout) {
+                return Err(MappingLookupError::InvalidMapping);
+            }
+            let Some(live) = current_live()? else {
+                return Err(MappingLookupError::InvalidMapping);
+            };
+            let fallback_ok = self
+                .with_current_nat64_epoch(live.record.nat64_epoch, || {
+                    !live.record.pinned_addresses.is_empty()
+                        && live.record.pinned_addresses.iter().all(|ip| match ip {
+                            IpAddr::V4(_) => true,
+                            IpAddr::V6(v6) => {
+                                v6.to_ipv4_mapped().is_some()
+                                    || openshell_core::net::nat64::is_unambiguously_configured(*v6)
+                            }
+                        })
+                })
+                .unwrap_or(false);
+            return fallback_ok
+                .then_some(live)
+                .ok_or(MappingLookupError::InvalidMapping);
+        }
         if let Some(live) = current_live()? {
             return Ok(live);
         }
@@ -2556,5 +2576,49 @@ process: { run_as_user: sandbox, run_as_group: sandbox }
         release.notify_one();
         let pinned = pin_task.await.unwrap().unwrap();
         assert_eq!(pinned.record.pinned_addresses, vec![new_ip]);
+
+        // 5. Configured NAT64 pins survive a discovery timeout at the same
+        //    nat64_epoch (both verified and unverified), while still failing
+        //    closed if the epoch advances.
+        let configured_ip: IpAddr = "3fff:7540::5db8:d822".parse().unwrap();
+        openshell_core::net::nat64::register_network_prefix("3fff:7540::/96".parse().unwrap());
+        openshell_core::net::nat64::replace_discovered_prefixes(Vec::new());
+        let (opa, base) = service_with_opa(BASE_POLICY, vec![], None);
+        let svc = PolicyDnsService::new(
+            opa,
+            EpochResolver::new(configured_ip, Duration::from_mins(5)),
+            base.store,
+            None,
+        );
+        let configured_answer = svc
+            .answer_query("db.example", AddressFamily::Ipv6, Instant::now())
+            .await
+            .unwrap();
+        svc.resolver.fail_ensure.store(true, Ordering::Release);
+        assert_eq!(
+            svc.lookup_for_pin(configured_answer.address, 5432)
+                .await
+                .unwrap()
+                .record
+                .pinned_addresses,
+            vec![configured_ip]
+        );
+        openshell_core::net::nat64::mark_discovery_unverified();
+        assert_eq!(
+            svc.lookup_for_pin(configured_answer.address, 5432)
+                .await
+                .unwrap()
+                .record
+                .pinned_addresses,
+            vec![configured_ip]
+        );
+        svc.resolver.epoch.store(2, Ordering::Release);
+        assert_eq!(
+            svc.lookup_for_pin(configured_answer.address, 5432)
+                .await
+                .unwrap_err(),
+            MappingLookupError::InvalidMapping
+        );
+        openshell_core::net::nat64::replace_discovered_prefixes(Vec::new());
     }
 }

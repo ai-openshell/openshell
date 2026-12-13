@@ -47,6 +47,9 @@ fn discovered_prefixes_replace_guard_transitions_fail_closed_and_recover() {
         Classification::Translated(Ipv4Addr::new(169, 254, 169, 254))
     );
     assert!(is_always_blocked_ip(IpAddr::V6(overlapping_conflict)));
+    assert!(!nat64::is_unambiguously_configured(overlapping_conflict));
+    assert!(!nat64::is_unambiguously_configured(native_v6));
+    assert!(nat64::is_unambiguously_configured(broad_public));
 
     // 3. Repeated unverified invalidations retain the transition guard while
     // keeping unambiguous configured prefixes usable.
@@ -55,6 +58,7 @@ fn discovered_prefixes_replace_guard_transitions_fail_closed_and_recover() {
     assert!(nat64::is_discovery_unverified());
     for denied in [overlapping_conflict, native_v6, retired_addr] {
         assert_eq!(nat64::classify(denied), Classification::Unverified);
+        assert!(!nat64::is_unambiguously_configured(denied));
         assert!(is_always_blocked_ip(IpAddr::V6(denied)));
         assert!(is_internal_ip(IpAddr::V6(denied)));
     }
@@ -68,6 +72,7 @@ fn discovered_prefixes_replace_guard_transitions_fail_closed_and_recover() {
         nat64::classify(broad_public),
         Classification::Translated(Ipv4Addr::new(104, 16, 132, 228))
     );
+    assert!(nat64::is_unambiguously_configured(broad_public));
     assert!(!is_internal_ip(IpAddr::V6(broad_public)));
     assert!(is_internal_ip(IpAddr::V6(broad_private)));
     assert!(allowed_net_contains(&allow_v4, IpAddr::V6(broad_private)));
@@ -82,6 +87,10 @@ fn discovered_prefixes_replace_guard_transitions_fail_closed_and_recover() {
         nat64::classify(overlapping_conflict),
         Classification::Translated(Ipv4Addr::new(104, 16, 132, 229))
     );
+    assert!(nat64::is_unambiguously_configured(overlapping_conflict));
+    assert!(!nat64::is_unambiguously_configured(
+        "3fff:6700:3::a9fe:a9fe".parse().unwrap()
+    ));
     assert!(is_always_blocked_ip(
         "3fff:6700:3::a9fe:a9fe".parse().unwrap()
     ));
@@ -93,7 +102,9 @@ fn discovered_prefixes_replace_guard_transitions_fail_closed_and_recover() {
     let masked_conflict: Ipv6Addr = "3fff:6900:a00:500::6810:84e5".parse().unwrap();
     nat64::register_network_prefix(configured_nested);
     nat64::replace_discovered_prefixes(vec![discovered_broad]);
+    assert!(!nat64::is_unambiguously_configured(masked_conflict));
     nat64::mark_discovery_unverified();
+    assert!(!nat64::is_unambiguously_configured(masked_conflict));
     assert_eq!(nat64::classify(masked_conflict), Classification::Unverified);
     assert!(is_always_blocked_ip(IpAddr::V6(masked_conflict)));
     assert!(is_internal_ip(IpAddr::V6(masked_conflict)));
