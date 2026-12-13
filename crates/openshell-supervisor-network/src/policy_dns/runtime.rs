@@ -13,7 +13,7 @@ use crate::policy_engine::PolicyEngine;
 use futures::{FutureExt as _, StreamExt as _, stream::FuturesUnordered};
 use miette::{IntoDiagnostic, Result};
 use openshell_core::net::set_tcp_nodelay_best_effort;
-use openshell_isolation_interface::contract::{DnsTransport, PendingDnsQuery};
+use openshell_isolation_interface::contract::{DnsTransport, MediationTiming, PendingDnsQuery};
 use openshell_ocsf::{ConfigStateChangeBuilder, OcsfEvent, SeverityId, StateId, StatusId};
 use openshell_sandbox_backend::NetworkMediationSource;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -136,6 +136,17 @@ fn startup_ready_event(
         .build()
 }
 
+fn mediated_lookup_deadline(
+    timing: &MediationTiming,
+    lookup_timeout: std::time::Duration,
+) -> tokio::time::Instant {
+    let elapsed = timing
+        .sandbox_notification_to_queue
+        .saturating_add(timing.sandbox_queue_wait)
+        .saturating_add(timing.supervisor_received_at.elapsed());
+    tokio::time::Instant::now() + lookup_timeout.saturating_sub(elapsed)
+}
+
 async fn handle_mediated_query<R: crate::policy_dns::TrustedResolver>(
     service: &PolicyDnsService<R>,
     transport: DnsTransport,
@@ -207,7 +218,8 @@ impl PolicyDnsRuntime {
                 let service = dns_service.clone();
                 tokio::spawn(async move {
                     let timing = query.timing.clone();
-                    let lookup_deadline = tokio::time::Instant::now() + service.lookup_timeout();
+                    let lookup_deadline =
+                        mediated_lookup_deadline(&timing, service.lookup_timeout());
                     let response = handle_mediated_query(
                         &service,
                         query.transport,
@@ -692,6 +704,34 @@ mod tests {
         assert_eq!(
             json["unmapped"]["upstream_servers"],
             serde_json::json!(["192.0.2.1:53", "198.51.100.2:53"])
+        );
+    }
+
+    #[test]
+    fn mediated_lookup_deadline_deducts_prior_mediation_wait() {
+        let timeout = std::time::Duration::from_secs(8);
+        let timing = MediationTiming {
+            sandbox_notification_to_queue: std::time::Duration::from_secs(2),
+            sandbox_queue_wait: std::time::Duration::from_secs(3),
+            supervisor_received_at: std::time::Instant::now(),
+        };
+        let deadline = mediated_lookup_deadline(&timing, timeout);
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        assert!(
+            remaining <= std::time::Duration::from_secs(3)
+                && remaining >= std::time::Duration::from_secs(2),
+            "expected ~3s remaining budget, got {remaining:?}"
+        );
+
+        let exhausted = MediationTiming {
+            sandbox_notification_to_queue: std::time::Duration::from_secs(5),
+            sandbox_queue_wait: std::time::Duration::from_secs(5),
+            supervisor_received_at: std::time::Instant::now(),
+        };
+        let exhausted_deadline = mediated_lookup_deadline(&exhausted, timeout);
+        assert!(
+            exhausted_deadline.saturating_duration_since(tokio::time::Instant::now())
+                <= std::time::Duration::from_millis(50)
         );
     }
 }

@@ -397,11 +397,21 @@ pub(crate) struct UpstreamConnector {
     host: String,
     port: u16,
     addrs: Vec<SocketAddr>,
+    nat64_epoch: Option<u64>,
 }
 
 impl UpstreamConnector {
     pub(crate) fn addrs(&self) -> &[SocketAddr] {
         &self.addrs
+    }
+
+    pub(crate) fn nat64_epoch(&self) -> Option<u64> {
+        self.nat64_epoch
+    }
+
+    pub(crate) fn with_nat64_epoch(mut self, nat64_epoch: Option<u64>) -> Self {
+        self.nat64_epoch = nat64_epoch;
+        self
     }
 
     /// Opens the connection with `TCP_NODELAY` set: this is the upstream dial
@@ -422,6 +432,7 @@ impl UpstreamConnector {
             host: host.to_string(),
             port,
             addrs,
+            nat64_epoch: None,
         }
     }
 }

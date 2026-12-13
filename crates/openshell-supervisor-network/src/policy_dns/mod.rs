@@ -140,6 +140,10 @@ impl<R: TrustedResolver> PolicyDnsService<R> {
         self.resolver.lookup_timeout()
     }
 
+    pub(crate) fn nat64_epoch(&self) -> u64 {
+        self.resolver.nat64_epoch()
+    }
+
     pub(crate) fn with_current_nat64_epoch<T>(
         &self,
         expected: Option<u64>,
@@ -351,10 +355,9 @@ impl<R: TrustedResolver> PolicyDnsService<R> {
         // Start the lease after resolution: a TTL-zero answer must still be
         // usable when the trusted resolver takes longer than the TTL floor.
         let now = now + started.elapsed();
-        let nat64_epoch = (family == AddressFamily::Ipv6
-            && !is_host_gateway_alias(normalized_name.as_str()))
-        .then_some(trusted_answer.nat64_epoch)
-        .flatten();
+        let nat64_epoch = (family == AddressFamily::Ipv6)
+            .then_some(trusted_answer.nat64_epoch)
+            .flatten();
         let (record, ports) = self.publish_guarded(
             &normalized_name,
             family,

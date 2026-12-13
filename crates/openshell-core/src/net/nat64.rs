@@ -241,13 +241,18 @@ pub fn classify(addr: Ipv6Addr) -> Classification {
     if !state.configured.iter().any(|p| p.0.contains(&addr)) {
         return Classification::Unverified;
     }
-    match (
-        longest_embedded_ipv4(addr, &state.configured, &[]),
-        longest_embedded_ipv4(addr, &state.configured, &state.transition_guard),
-    ) {
-        (Some(v4), Some(guarded)) if v4 == guarded => Classification::Translated(v4),
-        _ => Classification::Unverified,
+    let Some(v4) = longest_embedded_ipv4(addr, &state.configured, &[]) else {
+        return Classification::Unverified;
+    };
+    if state
+        .transition_guard
+        .iter()
+        .filter_map(|prefix| prefix.embedded_ipv4(addr))
+        .any(|guarded| guarded != v4)
+    {
+        return Classification::Unverified;
     }
+    Classification::Translated(v4)
 }
 
 /// The IPv4 address `addr` translates to under the well-known prefix, any

@@ -85,4 +85,16 @@ fn discovered_prefixes_replace_guard_transitions_fail_closed_and_recover() {
     assert!(is_always_blocked_ip(
         "3fff:6700:3::a9fe:a9fe".parse().unwrap()
     ));
+
+    // 5. A shorter overlapping transition guard must still fail closed even when
+    // an operator configured a longer nested prefix that extracts a public IPv4.
+    let configured_nested: Nat64Prefix = "3fff:6900:a00:500::/96".parse().unwrap();
+    let discovered_broad: Nat64Prefix = "3fff:6900::/32".parse().unwrap();
+    let masked_conflict: Ipv6Addr = "3fff:6900:a00:500::6810:84e5".parse().unwrap();
+    nat64::register_network_prefix(configured_nested);
+    nat64::replace_discovered_prefixes(vec![discovered_broad]);
+    nat64::mark_discovery_unverified();
+    assert_eq!(nat64::classify(masked_conflict), Classification::Unverified);
+    assert!(is_always_blocked_ip(IpAddr::V6(masked_conflict)));
+    assert!(is_internal_ip(IpAddr::V6(masked_conflict)));
 }
