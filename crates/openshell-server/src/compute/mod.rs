@@ -274,10 +274,9 @@ impl fmt::Display for SandboxUpdateError {
 /// A watch snapshot that can be applied directly never takes these gates. A
 /// snapshot that must be revalidated (`apply_sandbox_update_once`, gated on
 /// Starting, a Ready container exit, or a stopped bootstrap) takes the gate:
-/// the first attempt waits for it (`lock_for`), while a retry only tries it
-/// without blocking (`try_lock_for`) and defers to reconciliation when it is
-/// held. A slow driver operation can therefore not stall the sequential watch
-/// loop through the retry path. Weak values let entries disappear after the
+/// every attempt tries it without blocking (`try_lock_for`) and defers to
+/// reconciliation when it is held. A slow driver operation must not stall the
+/// sequential watch loop. Weak values let entries disappear after the
 /// last request using a sandbox's gate completes.
 #[derive(Debug, Default)]
 struct LifecycleGateRegistry {
@@ -6253,29 +6252,21 @@ impl ComputeRuntime {
         // terminal container snapshots need the same check after readiness.
         // A bootstrap event queued before Stop reached Stopped must also be
         // revalidated so it cannot undo the completed stop.
-        // Release this sandbox's local mutation lock, wait for that lifecycle
-        // operation, and then reread both the driver and store before applying
-        // an authoritative observation. A first-attempt ambiguous snapshot
-        // waits on the per-sandbox gate as before. A retry only tries the gate
-        // without blocking: the sequential watch loop must never stall behind a
-        // lifecycle operation that holds the gate across a slow driver RPC, so
-        // a busy gate defers the stale retry to reconciliation instead.
+        // Release this sandbox's local mutation lock before taking its lifecycle
+        // gate and rereading the driver and store. Every attempt must defer when
+        // the gate is busy: waiting behind a slow driver RPC would stall the
+        // sequential watch loop for all sandboxes, including shutdown.
         let existing_name = existing_sandbox.as_ref().map_or_else(
             || incoming.name.clone(),
             |sandbox| sandbox.object_name().to_string(),
         );
         drop(guard);
-        let _lifecycle_guard = if revalidate {
-            let Some(guard) = self.lifecycle_gates.try_lock_for(&incoming.id) else {
-                warn!(
-                    sandbox_id = %incoming.id,
-                    "Sandbox update retry deferred to reconciliation: lifecycle gate is busy"
-                );
-                return Ok(());
-            };
-            guard
-        } else {
-            self.lifecycle_gates.lock_for(&incoming.id).await
+        let Some(_lifecycle_guard) = self.lifecycle_gates.try_lock_for(&incoming.id) else {
+            warn!(
+                sandbox_id = %incoming.id,
+                "Sandbox update deferred to reconciliation: lifecycle gate is busy"
+            );
+            return Ok(());
         };
         let observed = self.get_driver_sandbox(&incoming.id, &existing_name).await;
         let _guard = self.lock_sandbox_local(&incoming.id).await;
@@ -15417,20 +15408,17 @@ mod tests {
                 reason,
                 "container stopped before restart",
             )));
-            let update_runtime = runtime.clone();
-            let mut update =
-                tokio::spawn(async move { update_runtime.apply_sandbox_update(stale_exit).await });
-
-            assert!(
-                tokio::time::timeout(Duration::from_millis(50), &mut update)
-                    .await
-                    .is_err(),
-                "{reason} watch update must wait for the active start operation"
-            );
+            tokio::time::timeout(
+                Duration::from_secs(1),
+                runtime.apply_sandbox_update(stale_exit.clone()),
+            )
+            .await
+            .expect("busy start must defer the stale exit")
+            .unwrap();
 
             driver.release_start();
             start.await.unwrap().unwrap();
-            update.await.unwrap().unwrap();
+            runtime.apply_sandbox_update(stale_exit).await.unwrap();
 
             let stored = runtime
                 .store
@@ -15535,19 +15523,17 @@ mod tests {
             .expect("start did not reach the driver");
 
         let stale_ready = ready_driver_sandbox(sandbox.object_id(), sandbox.object_name());
-        let update_runtime = runtime.clone();
-        let mut update =
-            tokio::spawn(async move { update_runtime.apply_sandbox_update(stale_ready).await });
-        assert!(
-            tokio::time::timeout(Duration::from_millis(50), &mut update)
-                .await
-                .is_err(),
-            "queued Ready event must wait for the active start operation"
-        );
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            runtime.apply_sandbox_update(stale_ready.clone()),
+        )
+        .await
+        .expect("busy start must defer the queued Ready event")
+        .unwrap();
 
         driver.release_start();
         start.await.unwrap().unwrap();
-        update.await.unwrap().unwrap();
+        runtime.apply_sandbox_update(stale_ready).await.unwrap();
 
         let stored = runtime
             .store
@@ -15915,7 +15901,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn stale_bootstrap_snapshot_waits_for_stop_and_revalidates() {
+    async fn stale_bootstrap_snapshot_defers_during_stop_and_revalidates() {
         let sandbox = sandbox_record("sb-stop-race", "sandbox-stop-race", SandboxPhase::Ready);
         let mut stopped = ready_driver_sandbox(sandbox.object_id(), sandbox.object_name());
         stopped.status = Some(make_driver_status(make_driver_condition(
@@ -15977,28 +15963,20 @@ mod tests {
                 .expect("stop did not reach the driver");
             runtime.apply_sandbox_update(stopped.clone()).await.unwrap();
 
-            let gate = runtime.lifecycle_gates.gate_for(sandbox.object_id());
-            let update_runtime = runtime.clone();
-            let stale_bootstrap = bootstrapping.clone();
-            let update =
-                tokio::spawn(
-                    async move { update_runtime.apply_sandbox_update(stale_bootstrap).await },
-                );
-            tokio::time::timeout(Duration::from_secs(1), async {
-                while Arc::strong_count(&gate) < 3 {
-                    assert!(
-                        !update.is_finished(),
-                        "{observation}: queued bootstrap must wait for the active stop"
-                    );
-                    tokio::task::yield_now().await;
-                }
-            })
+            tokio::time::timeout(
+                Duration::from_secs(1),
+                runtime.apply_sandbox_update(bootstrapping.clone()),
+            )
             .await
-            .expect("bootstrap update did not wait on the lifecycle gate");
+            .expect("busy stop must defer the queued bootstrap")
+            .unwrap();
 
             driver.release_stop();
             stop.await.unwrap().unwrap();
-            update.await.unwrap().unwrap();
+            runtime
+                .apply_sandbox_update(bootstrapping.clone())
+                .await
+                .unwrap();
             let current = runtime
                 .store
                 .get_message::<Sandbox>(sandbox.object_id())
