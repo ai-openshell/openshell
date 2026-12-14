@@ -48,6 +48,11 @@ impl CryptoBackend for AwsLc {
     fn sha256_digest(&self) -> Result<Box<dyn Digest>, CryptoError> {
         Ok(Box::new(Sha256(digest::Context::new(&digest::SHA256))))
     }
+    fn sha1(&self, data: &[u8]) -> Result<[u8; 20], CryptoError> {
+        let mut output = [0; 20];
+        output.copy_from_slice(digest::digest(&digest::SHA1_FOR_LEGACY_USE_ONLY, data).as_ref());
+        Ok(output)
+    }
     fn seal(
         &self,
         key: &[u8; 32],
