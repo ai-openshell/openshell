@@ -31,25 +31,24 @@ pub async fn register(
         .member
         .as_ref()
         .ok_or_else(|| Status::failed_precondition("pool member missing"))?;
-    let endpoint = tokio::time::timeout(
-        std::time::Duration::from_secs(5),
-        state
-            .compute
-            .supervisor_app_endpoint(&member.member_id, &member.runtime_address),
-    )
-    .await
-    .map_err(|_| Status::deadline_exceeded("supervisor listener registration timed out"))??
-    .ok_or_else(|| Status::failed_precondition("trusted supervisor listener unavailable"))?;
-    if endpoint.port != u32::from(state.config.supervisor_app_listener.port)
-        || endpoint.host.parse::<std::net::IpAddr>().is_err()
+    // The authenticated host advertises its own address. Workload compute
+    // drivers do not own shared supervisor listeners.
+    let address: std::net::SocketAddr = member
+        .runtime_address
+        .parse()
+        .map_err(|_| Status::failed_precondition("invalid supervisor runtime address"))?;
+    if address.ip().is_unspecified()
+        || address.ip().is_multicast()
+        || address.port() == 0
+        || state.config.supervisor_app_listener.port == 0
     {
         return Err(Status::failed_precondition(
             "invalid supervisor listener registration",
         ));
     }
     Ok(Some(AppListenerEndpoint {
-        host: endpoint.host,
-        port: endpoint.port,
+        host: address.ip().to_string(),
+        port: u32::from(state.config.supervisor_app_listener.port),
     }))
 }
 
