@@ -4,21 +4,21 @@
 
 //! Functional logging qualification on an owned local Kubernetes fixture.
 
-mod shared_supervisor;
+mod logging_support;
 
 use std::path::PathBuf;
 use std::time::Duration;
 
+use logging_support::{
+    COUNTER_MAIN, GATEWAY_SELECTOR, HostEndpoint, SUPERVISOR_COMPONENT, SUPERVISOR_CONTAINER,
+    kubectl, kubectl_json, main_process, policy, release_namespace,
+};
 use openshell_core::proto::{
     GetSandboxLogsRequest, SandboxLogLine, SandboxLogProvenance, WatchSandboxRequest,
     open_shell_client::OpenShellClient, sandbox_stream_event::Payload, workspace_selector,
 };
 use openshell_e2e::harness::binary::openshell_cmd;
 use openshell_e2e::harness::sandbox::SandboxGuard;
-use shared_supervisor::{
-    COUNTER_MAIN, GATEWAY_SELECTOR, HostEndpoint, SUPERVISOR_COMPONENT, SUPERVISOR_CONTAINER,
-    kubectl, kubectl_json, main_process, policy, release_namespace,
-};
 use tokio::time::{sleep, timeout};
 use tonic::transport::{Certificate, Channel, ClientTlsConfig, Endpoint, Identity};
 
@@ -454,7 +454,12 @@ async fn kubernetes_history_follow_resume_and_supervisor_recovery() {
 /// Run unchanged against dedicated and shared supervisor Helm deployments.
 #[tokio::test]
 #[allow(deprecated)]
+#[allow(
+    clippy::too_many_lines,
+    reason = "Exercises one legacy-to-supervisor logging migration"
+)]
 async fn kubernetes_gateway_first_logs_with_supervisor_fallback() {
+    use base64::Engine as _;
     use openshell_core::{
         ObjectId as _,
         proto::{GetSandboxRequest, PushSandboxLogsRequest},
@@ -491,7 +496,6 @@ async fn kubernetes_gateway_first_logs_with_supervisor_fallback() {
         .get_sandbox(GetSandboxRequest {
             name: sandbox.name.clone(),
             workspace_scope: Some(workspace_selector("default")),
-            ..Default::default()
         })
         .await
         .unwrap()
@@ -502,7 +506,6 @@ async fn kubernetes_gateway_first_logs_with_supervisor_fallback() {
         .to_string();
     // Read launch credentials only inside this owned test fixture. Never print
     // Secret payloads or bearer tokens into test output.
-    use base64::Engine as _;
     let secrets = kubectl_json(&[
         "get",
         "secret",
