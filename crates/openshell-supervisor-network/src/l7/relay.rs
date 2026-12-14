@@ -15154,6 +15154,135 @@ network_policies:
         }
     }
 
+    /// A live request-middleware body forwards reserved marker text unchanged
+    /// (issue #5832): the pass-through echo stage's output carries a bare
+    /// placeholder prefix and the provider's own issued marker upstream without
+    /// classification, and the secret still never appears.
+    #[tokio::test]
+    async fn live_request_body_forwards_reserved_markers_unchanged() {
+        let data = r#"
+network_middlewares:
+  echo:
+    middleware: test/session-echo
+    on_error: fail_closed
+    endpoints:
+      include: ["api.example.test"]
+network_policies:
+  rest_api:
+    name: rest_api
+    endpoints:
+      - host: api.example.test
+        port: 8080
+        protocol: rest
+        enforcement: enforce
+        rules:
+          - allow:
+              method: POST
+              path: "/v1/**"
+    binaries:
+      - { path: /usr/bin/curl }
+"#;
+        let engine = OpaEngine::from_strings(TEST_POLICY, data).expect("test policy");
+        engine.set_middleware_runner_for_tests(openshell_supervisor_middleware::ChainRunner::new(
+            Arc::new(HookEchoRequestStage {
+                header_mutations: Vec::new(),
+                drop_body: false,
+                reject: false,
+                preflights: Arc::new(std::sync::Mutex::new(Vec::new())),
+            }),
+        ));
+        let input = NetworkInput {
+            host: "api.example.test".into(),
+            port: 8080,
+            binary_path: PathBuf::from("/usr/bin/curl"),
+            binary_sha256: "unused".into(),
+            ancestors: vec![],
+            cmdline_paths: vec![],
+        };
+        let (endpoint_config, generation) = engine
+            .query_endpoint_config_with_generation(&input)
+            .expect("endpoint config");
+        let config = crate::l7::parse_l7_config(&endpoint_config.expect("configured endpoint"))
+            .expect("REST config");
+        let tunnel_engine = engine
+            .clone_engine_for_tunnel(generation)
+            .expect("tunnel engine");
+        let (child_env, resolver) = SecretResolver::from_provider_env(TestHashMap::from([(
+            "API_TOKEN".to_string(),
+            "synthetic-live-token".to_string(),
+        )]));
+        let ctx = L7EvalContext {
+            host: "api.example.test".into(),
+            port: 8080,
+            request_default_port: Some(8080),
+            policy_name: "rest_api".into(),
+            binary_path: "/usr/bin/curl".into(),
+            secret_resolver: Some(Arc::new(resolver.unwrap())),
+            ..Default::default()
+        };
+        let issued = child_env["API_TOKEN"].clone();
+        let body = format!("history quotes {issued} and a bare openshell:resolve:env: prefix");
+        let (mut app, mut relay_client) = tokio::io::duplex(8192);
+        let (mut relay_upstream, mut upstream) = tokio::io::duplex(8192);
+        let relay = tokio::spawn(async move {
+            relay_rest(
+                &config,
+                &tunnel_engine,
+                &mut relay_client,
+                &mut relay_upstream,
+                &ctx,
+            )
+            .await
+        });
+        app.write_all(
+            format!(
+                "POST /v1/items HTTP/1.1\r\nHost: api.example.test\r\nContent-Length: {}\r\n\r\n{}",
+                body.len(),
+                body
+            )
+            .as_bytes(),
+        )
+        .await
+        .expect("send request");
+
+        let mut forwarded = Vec::new();
+        let mut response = Vec::new();
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            let mut buffer = [0u8; 4096];
+            while forwarded
+                .windows(4)
+                .position(|window| window == b"\r\n\r\n")
+                .is_none_or(|end| forwarded.len() < end + 4 + body.len())
+            {
+                let count = upstream.read(&mut buffer).await.unwrap();
+                assert!(count > 0, "upstream closed early");
+                forwarded.extend_from_slice(&buffer[..count]);
+            }
+            upstream
+                .write_all(
+                    b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .await
+                .unwrap();
+            app.read_to_end(&mut response).await.unwrap();
+        })
+        .await
+        .expect("relay stalled");
+        drop(app);
+        relay
+            .await
+            .expect("join REST relay")
+            .expect("REST relay result");
+
+        let forwarded = String::from_utf8(forwarded).unwrap();
+        let response = String::from_utf8(response).unwrap();
+        assert!(forwarded.contains(&issued), "{forwarded}");
+        assert!(!forwarded.contains("synthetic-live-token"), "{forwarded}");
+        let (_, forwarded_body) = forwarded.split_once("\r\n\r\n").expect("forwarded head");
+        assert_eq!(forwarded_body, body, "markers must forward unchanged");
+        assert!(response.starts_with("HTTP/1.1 204"), "{response}");
+    }
+
     #[test]
     fn withheld_routes_keep_the_body_limit_of_their_signing_or_rewrite_step() {
         let delivery = |fields: &str| {
