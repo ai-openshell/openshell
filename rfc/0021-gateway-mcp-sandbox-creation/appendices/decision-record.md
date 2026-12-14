@@ -22,7 +22,7 @@ from; all were accepted by the author.
 | Providers | Subset of the parent's, for users and agents; removals reach children | author |
 | Results | Idle children, `exec`, background jobs and `wait` | Piotr |
 | Retries | Over MCP, the same name returns the existing sandbox with `already_existed` | Piotr |
-| User check | The root's user must still be a workspace member | Piotr |
+| User check | None. Access follows workspace membership and attribution comes from the audit log (RFC 0011), so a sandbox records no creator; an earlier draft rechecked the root's user | Piotr |
 | Deleting a parent | Refused while it has children; `--with-children` is future work | author |
 | Protocol | 2025 MCP revisions, no sessions, calls under the door's 60 s | Piotr |
 | Credential | Existing sandbox session token, attached by the supervisor | Piotr |

@@ -14,7 +14,7 @@ a user's mTLS client certificate, which is what `openshell mcp serve` sends,
 yields a user. An operator certificate is refused with "MCP is available to
 users and sandboxes only", and anonymous callers are refused. On a gateway
 that allows unauthenticated users for development, an anonymous caller is the
-development user, and roots it creates skip the creator check.
+development user.
 
 The handler then dispatches the RPC to the gRPC router inside the gateway
 process, with that caller and an in-memory marker saying the request came from
@@ -51,22 +51,17 @@ rewrites a request cannot move a child to another parent or workspace.
   sandbox that does not exist, reads as "not found", so these calls cannot
   probe names.
 
-## The recorded creator
+## Attribution
 
-When a user creates a sandbox, the gateway records that user in its read-only
-`created_by` field. When a root creates a child through MCP, the child records
-the root instead, as `sandbox:<id>`, the same form the audit log uses:
-`created_by` names whoever decided to create the sandbox, and the user a root
-acts for is the root's own `created_by`.
+A sandbox does not record who created it. RFC 0011 bases access on workspace
+membership and leaves attribution to the audit log, so the gateway makes no
+access decision from one user's membership: a root creates children whoever
+started it, and whether or not that user is still a member.
 
-The check that this user still has access fails closed. A root created before
-`created_by` existed, or by an identity that has no workspace membership to
-recheck, such as an operator's client certificate, cannot create children
-through MCP; the error says so. The check knows only the creator's subject,
-not their roles, so a root created by a platform administrator who is not a
-member of the workspace cannot create children through MCP either. Users can
-still create children under such a root from the CLI or through MCP, where the
-user is the caller and is checked directly.
+The audit log answers who a sandbox works for. A user's `CreateSandbox` is
+recorded with the user as its actor, and a child an agent creates is recorded
+as an MCP tool call with the calling sandbox as its actor. Following a child
+to its parent, and the parent to its create event, gives the user.
 
 ## Audit events
 
@@ -74,10 +69,7 @@ Every MCP tool call is logged as one OCSF API Activity event. A call to an
 unknown tool, or one whose caller fails authentication partway, is refused
 without an event.
 
-- **Actor:** the calling sandbox or user and, for a sandbox, the user it acts
-  for (`acting_for`, the root's `created_by`). For a child calling `/mcp`, that
-  is whoever created the child: its root, `sandbox:<id>`, when an agent
-  created it, or the user when a user did.
+- **Actor:** the calling sandbox or user.
 - **Outcome:** a refusal by policy or by the request, such as not found or a
   limit, is denied with its code. An internal, unavailable or timed-out call
   is allowed but failed. For an internal, unknown or unavailable gateway

@@ -170,11 +170,6 @@ message Sandbox {
   // Set by the gateway when the sandbox is created as a child. Absent on roots.
   // Never changes after creation.
   SandboxParent parent = 21;
-  // Set by the gateway at creation: the user who created it, or
-  // `sandbox:<id>` when a root sandbox created it through MCP. Never changes
-  // after creation. Empty when another principal, such as an operator,
-  // created it, and on sandboxes created before this field.
-  string created_by = 22;
 }
 
 message SandboxParent {
@@ -242,7 +237,6 @@ the creator may choose:
 | Main command | None; always idle | Optional; idle without one |
 | Parent | Always the caller | Any root the user can access |
 | Retry with an existing name | Returns the child with `already_existed: true` | MCP: returns the sandbox with `already_existed: true`; CLI: "already exists" error |
-| Creator check | The root's `created_by` user is rechecked | The user is checked as the caller |
 
 After creation, both are the same kind of child: the same policy sync,
 lifecycle, limits and parent link. The audit log records which path created
@@ -728,25 +722,25 @@ the CLI, an SDK or MCP. Nothing in this RFC lets a user do more than before.
 | List, exec, wait, logs, delete | sandboxes they can access | its own children | nothing |
 | Change a child's policy | no (change the parent's) | no | no |
 
-**The user who started the root must still have access.** Each sandbox
-records who created it in a read-only `created_by` field: a user, or
-`sandbox:<id>` for a child an agent created. Every time a root creates a child
-through MCP, the gateway checks that the root's user is still a member of the
-workspace with at least the user role; if not, the create is refused with
-"the user who started this sandbox no longer has access". Existing children
-keep running. The check fails closed for roots without a recheckable user.
+**A sandbox does not record who created it.** RFC 0011 bases access on
+workspace membership and leaves attribution to the audit log, not to a field
+on the resource. A root therefore creates children for as long as it exists,
+also after the user who started it leaves the workspace, just as it keeps
+running and keeps the workspace's providers. Any member of the workspace can
+still delete it.
 
 **Credentials.** The supervisor attaches the sandbox's existing session token
 to MCP calls. The agent never receives it, and it is not a new credential. A
 token that can be used only for `/mcp` is planned for v1.
 
 **Audit.** Every MCP tool call is logged as one OCSF API Activity event with
-the caller, the user it acts for, the outcome and the main arguments, so an
-operator can answer "which sandbox created this one, for which user, and what
-did it run". Output, stdin and environment values are never recorded.
+the caller, the outcome and the main arguments. A root's own create event
+names the user who created it, so an operator can answer "which sandbox
+created this one, for which user, and what did it run" by following a child to
+its root. Output, stdin and environment values are never recorded.
 
 The [authorization appendix](appendices/authorization.md) gives the checks per
-method, the recorded creator and the audit fields in full.
+method and the audit fields in full.
 
 ### Compatibility
 
@@ -774,7 +768,7 @@ feature is never reachable on a default gateway.
    `max_concurrent_children` to the gateway configuration, with defaults,
    range checks and documentation in the gateway configuration reference.
 2. **Parentage from the CLI.** Add `CreateSandboxRequest.parent`, the
-   read-only `Sandbox.parent` and `Sandbox.created_by` fields, `--parent` on
+   read-only `Sandbox.parent` field, `--parent` on
    `sandbox create` and `sandbox list`, and the refusal to delete a parent
    with children. The create path checks the feature, the parent, the depth, the absence of a policy, the
    provider subset and the per-parent limit. A new child starts with a copy of
@@ -937,8 +931,8 @@ reused; its grants, lineage store and result files are not part of this design.
   secret. The supervisor door follows this pattern, as OpenShell's provider
   credential injection already does.
 - **OpenShell RFC 0010 (gateway interceptors)** and **RFC 0011 (workspaces).**
-  MCP calls run through interceptors, and workspace membership remains the
-  access model; the root's user check builds on it.
+  MCP calls run through interceptors, workspace membership remains the access
+  model, and attribution stays in the audit log.
 - **The earlier draft of this RFC** and its proof of concept on the
   `gateway-mcp-poc` branch, which tested the door, the MCP endpoint and
   sub-agents in Pi, Codex, OpenCode, Qwen Code and other harnesses.
@@ -951,10 +945,6 @@ reused; its grants, lineage store and result files are not part of this design.
 - **The session token on other drivers.** Docker is checked. Confirm on
   Kubernetes, Podman and VM drivers that the agent process cannot read the
   sandbox's session token.
-- **Automation identities.** Roots created by identities without workspace
-  membership cannot create children through MCP in this version. Whether some
-  automation identities, such as CI service accounts, should be rechecked
-  another way is open.
 - **Harness permission checks in children.** A harness running unattended in a
   child cannot get approval from a person, so it declines edits or commands
   unless it is told how much it may do without asking. Whether the guidance
