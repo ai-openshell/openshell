@@ -2083,7 +2083,8 @@ pub struct SettingsPollResult {
     pub policy_validation_failure_mode: crate::PolicyValidationFailureMode,
     /// Whether the gateway can mint authenticated extension credentials.
     pub extension_authentication_enabled: bool,
-    /// Whether the gateway has child sandboxes on.
+    /// Whether this sandbox may have children: the gateway has child sandboxes
+    /// on and this sandbox is not a child.
     pub child_sandboxes_enabled: bool,
 }
 

@@ -232,7 +232,8 @@ impl PolicyLocalContext {
         &self.mcp_door_switch
     }
 
-    /// Record whether the gateway has child sandboxes on, from its latest
+    /// Record whether this sandbox may have children (the gateway has child
+    /// sandboxes on and this sandbox is not a child), from the gateway's latest
     /// configuration, and return the previous value. `openshell.local/mcp` is
     /// served only while this is true.
     pub fn set_child_sandboxes_enabled(&self, enabled: bool) -> bool {
@@ -243,7 +244,8 @@ impl PolicyLocalContext {
         was_enabled
     }
 
-    /// Whether the gateway's latest configuration has child sandboxes on.
+    /// Whether the gateway's latest configuration lets this sandbox have
+    /// children.
     #[must_use]
     pub fn child_sandboxes_enabled(&self) -> bool {
         self.mcp_door_switch.is_on()

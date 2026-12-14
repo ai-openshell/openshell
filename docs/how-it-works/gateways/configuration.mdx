@@ -1022,7 +1022,7 @@ capture_exec_command = true
 | Field | Default | Behavior |
 |---|---|---|
 | `capture_setting_values` | `false` | Record the value an `UpdateConfig` call sets for a registered setting. |
-| `capture_exec_command` | `false` | Record the first 32 arguments of each exec command. Arguments can contain secrets the caller passes, such as an `Authorization` header. Also controls the `argv` field of [MCP tool call records](/observability/ocsf-json-export#mcp-tool-call-records). |
+| `capture_exec_command` | `false` | Record the first 32 arguments of each exec command. Arguments can contain secrets the caller passes, such as an `Authorization` header. Also controls the `argv` field of [MCP tool call records](/observability/ocsf-events#mcp-tool-call-records). |
 
 Unknown fields are rejected. Restart the gateway after changing this configuration.
 

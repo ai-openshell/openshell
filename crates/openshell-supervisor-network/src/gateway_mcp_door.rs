@@ -25,7 +25,8 @@ const DOOR_PATH: &str = "/mcp";
 const MAX_REQUEST_BYTES: usize = 1024 * 1024;
 /// Largest gateway reply the door holds in memory.
 const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
-/// Covers the gateway's 45 second tool limit with margin.
+/// Covers the longest tool call, an exec's 45 second timeout plus its 5
+/// second grace, with margin.
 const GATEWAY_TIMEOUT: std::time::Duration = std::time::Duration::from_mins(1);
 /// Door requests one sandbox may have open at once, so a workload cannot
 /// flood the gateway through its supervisor.
@@ -260,7 +261,9 @@ enum Forward {
 
 /// Whether the door is served.
 ///
-/// On while the gateway's last configuration said child sandboxes are on.
+/// On while the gateway's last configuration said this sandbox may have
+/// children: the gateway has child sandboxes on and this sandbox is not a
+/// child.
 /// Off until the gateway says so, and for a gateway that does not say. Off,
 /// `openshell.local` is a host like any other. Clones share one value.
 #[derive(Clone, Debug, Default)]

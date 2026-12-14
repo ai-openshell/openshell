@@ -61,7 +61,7 @@ The parent's policy names the parent's filesystem paths, program paths and proce
 
 A child that cannot load a policy version blocks its network traffic until it gets one it can load, whatever the gateway's [`policy_validation_failure_mode`](/how-it-works/gateways/configuration#full-example) says for other sandboxes. [How Changes Take Effect](/how-it-works/policies/manage-policies#how-changes-take-effect) explains when a sandbox cannot load a policy.
 
-The parent and its children can run different policy versions for a while. This lasts until the gateway delivers a copy or, when the parent cannot load a version its children loaded, until the parent loads a later one. If that version grants more access, the children keep that access meanwhile. [#6091](https://github.com/ai-openshell/openshell/issues/6091) tracks this.
+The parent and its children can run different policy versions for a while. This lasts until the gateway delivers a copy or, when the parent cannot load a version its children loaded, until the parent loads a later one. If that version grants more access, the children have that access until a later parent version is committed. [#6091](https://github.com/ai-openshell/openshell/issues/6091) tracks this.
 
 ## Providers
 

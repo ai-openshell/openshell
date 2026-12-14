@@ -2980,7 +2980,8 @@ struct LoadedPolicy {
     origin: LoadedPolicyOrigin,
     agent_proposals_enabled: bool,
     extension_authentication_enabled: bool,
-    /// Whether the gateway has child sandboxes on. False without a gateway.
+    /// Whether this sandbox may have children: the gateway has child sandboxes
+    /// on and this sandbox is not a child. False without a gateway.
     child_sandboxes_enabled: bool,
     captured_provider_environment: Option<CapturedProviderEnvironment>,
 }
