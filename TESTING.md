@@ -601,12 +601,13 @@ on the tmachine environments defined here. The Kubernetes driver suite
 sandbox. Each of its packages needs one way of installing the chart: `runtime`
 runs on the `k3s` and `k3s-ha` installers and on the Agent Sandbox v1 and
 v1alpha1 installers (`k3s-agent-sandbox-v1`, `k3s-agent-sandbox-v1alpha1`),
-`workspace-managed` and
-`workspace-operator` on `k3s-workspace-managed` and `k3s-workspace-operator`,
-`credential-drivers` on `k3s-credentials-secrets` and
-`k3s-credentials-vault`, and `spire` on `k3s-spire`. Conformance runs on the
-`k3s`, `k3s-ha` and Agent Sandbox installers, not the others. Every k3s installer publishes the cluster's kubeconfig and the
-release namespace for `tests/support/kube`.
+`workspace-managed`, `workspace-operator` and `workspace-empty-dir` on
+`k3s-workspace-managed`, `k3s-workspace-operator` and
+`k3s-workspace-empty-dir`, `credential-drivers` on `k3s-credentials-secrets`
+and `k3s-credentials-vault`, and `spire` on `k3s-spire`. Conformance runs on
+the `k3s`, `k3s-ha` and Agent Sandbox installers, not the others. Every k3s
+installer publishes the cluster's kubeconfig and the release namespace for
+`tests/support/kube`.
 
 A k3s installer is a `k3sInstaller` in `tests/tmachine/config.nix`: fixture
 playbooks (`ansible/playbooks/k3s-<fixture>.yaml`) that stage what the gateway
