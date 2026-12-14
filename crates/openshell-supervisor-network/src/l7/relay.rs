@@ -917,6 +917,9 @@ where
             request_id: Some(request_id),
             resolver: ctx.secret_resolver.as_deref(),
             body_classifier: ctx.body_classifier.as_deref(),
+            graphql_post_policy: (config.protocol == L7Protocol::Graphql
+                && request.action.eq_ignore_ascii_case("POST"))
+            .then_some(ctx.policy_name.as_str()),
             mcp_request_validation: (config.protocol == L7Protocol::Mcp).then_some(
                 crate::l7::rest::McpRequestValidation {
                     config,
@@ -5424,6 +5427,7 @@ mod tests {
             sandbox_name: "nightly-build".into(),
             container_image: String::new(),
             container_image_uid: None,
+            workload_user: Arc::default(),
             hostname: "h".into(),
             product_version: "0".into(),
             proxy_ip: [127, 0, 0, 1].into(),
