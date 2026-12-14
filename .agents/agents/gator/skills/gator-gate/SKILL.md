@@ -15,7 +15,7 @@ Load this skill from `.agents/agents/gator/skills/gator-gate/SKILL.md`, or its [
 
 ## Prerequisites
 
-- The run targets one repository, `$OPENSHELL_AGENT_OPTION_REPO` (`OWNER/NAME`). The command examples below use it.
+- The run targets one repository, `$OPENSHELL_AGENT_OPTION_REPO` (`OWNER/NAME`). The command examples below use it. When the operator scopes the run to a private advisory fork, use the fork's `OWNER/NAME` instead in every command, including `review-feedback-ledger`, and never fall back to the public repository.
 - The `gh` CLI must be able to call GitHub APIs (`gh api "repos/$OPENSHELL_AGENT_OPTION_REPO" --jq .full_name`)
 - You must be in the OpenShell repository root
 - GitHub write permissions are required to apply labels, comment, close issues/PRs, or approve workflow runs
