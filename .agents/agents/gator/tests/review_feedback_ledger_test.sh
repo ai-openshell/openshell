@@ -495,7 +495,7 @@ ruby -ryaml -e '
 rg -Fq 'manifest.fetch("resources", [])' "$ROOT_DIR/scripts/agents/run.sh"
 rg -Fq 'Gator payload version: {{PAYLOAD_VERSION}}' \
     "$GATOR_DIR/prompts/gator.md"
-rg -Fq 'review-feedback-ledger "${OPENSHELL_AGENT_OPTION_REPO%/*}" "${OPENSHELL_AGENT_OPTION_REPO#*/}" <pr-number>' \
+rg -Fq 'review-feedback-ledger "${REPO%/*}" "${REPO#*/}" <pr-number>' \
     "$GATOR_DIR/skills/gator-gate/SKILL.md"
 rg -q 'Keep the same GitHub identity for the life of a watcher' \
     "$GATOR_DIR/skills/gator-gate/SKILL.md"
