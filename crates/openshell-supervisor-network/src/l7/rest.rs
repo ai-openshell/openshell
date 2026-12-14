@@ -955,6 +955,39 @@ impl<'a> CredentialGenerationGuard<'a> {
     }
 }
 
+/// Generation guards revalidated before each streamed request-body write.
+///
+/// The marker-guarded relay path checked both the provider credential
+/// generation and the policy generation on every body write. Forwarding
+/// bodies verbatim (issue #5832) keeps both checks: a provider credential
+/// installation can change mid-upload without a policy reload, and the
+/// upstream must never receive the rest of a request whose authorization
+/// was prepared under the previous installation.
+#[derive(Clone, Copy, Default)]
+struct BodyGenerationGuards<'a> {
+    policy: Option<&'a PolicyGenerationGuard>,
+    credentials: Option<CredentialGenerationGuard<'a>>,
+}
+
+impl<'a> BodyGenerationGuards<'a> {
+    fn from_options(options: &RelayRequestOptions<'a>) -> Self {
+        Self {
+            policy: options.generation_guard,
+            credentials: options.credential_generation,
+        }
+    }
+
+    fn ensure_current(self) -> Result<()> {
+        if let Some(guard) = self.credentials {
+            guard.ensure_current()?;
+        }
+        if let Some(guard) = self.policy {
+            guard.ensure_current()?;
+        }
+        Ok(())
+    }
+}
+
 struct SigV4Material<'a> {
     access_key: &'a str,
     secret_key: &'a str,
@@ -1484,17 +1517,26 @@ where
                     let overflow_len = overflow.len() as u64;
                     let remaining = len.saturating_sub(overflow_len);
                     if remaining > 0 {
-                        relay_fixed(client, upstream, remaining, options.generation_guard).await?;
+                        relay_fixed(
+                            client,
+                            upstream,
+                            remaining,
+                            BodyGenerationGuards::from_options(&options),
+                        )
+                        .await?;
                     }
                 }
                 BodyLength::Chunked => {
+                    // The SigV4 stream framing is the client's; signed or
+                    // size-carrying uploads must keep it byte-for-byte.
                     relay_chunked_with_protection(
                         client,
                         upstream,
                         overflow,
-                        options.generation_guard,
+                        BodyGenerationGuards::from_options(&options),
                         correlation.is_some(),
                         options.propagation.trace_context,
+                        ChunkFraming::Preserve,
                     )
                     .await?;
                 }
@@ -1546,13 +1588,21 @@ where
         // body is never resolved and reserved credential markers in it are
         // inert. Forward it byte-for-byte, including marker text an agent
         // quoted from tool output, instead of failing the session closed
-        // (issue #5832).
+        // (issue #5832). Credentialed endpoints keep the guarded path's
+        // generation checks on every body write and normalize chunk framing;
+        // the payload itself forwards unchanged.
         ensure_credential_generation_current(options)?;
         upstream
             .write_all(&rewrite_result.rewritten)
             .await
             .into_diagnostic()?;
 
+        let guards = BodyGenerationGuards::from_options(&options);
+        let framing = if options.credential_generation.is_some() {
+            ChunkFraming::Normalize
+        } else {
+            ChunkFraming::Preserve
+        };
         let overflow = &req.raw_header[header_end..];
         match req.body_length {
             BodyLength::ContentLength(len) => {
@@ -1562,7 +1612,7 @@ where
                 let overflow_len = overflow.len() as u64;
                 let remaining = len.saturating_sub(overflow_len);
                 if remaining > 0 {
-                    relay_fixed(client, upstream, remaining, options.generation_guard).await?;
+                    relay_fixed(client, upstream, remaining, guards).await?;
                 }
             }
             BodyLength::Chunked => {
@@ -1570,9 +1620,10 @@ where
                     client,
                     upstream,
                     overflow,
-                    options.generation_guard,
+                    guards,
                     correlation.is_some(),
                     options.propagation.trace_context,
+                    framing,
                 )
                 .await?;
             }
@@ -1838,7 +1889,14 @@ async fn write_guarded_chunk<W: AsyncWrite + Unpin>(
 }
 
 fn protected_trailer(line: &[u8], receipt: bool, trace: bool) -> bool {
-                if !protected_trailer(&trailer, protect_receipt, options.propagation.trace_context)
+    (receipt
+        && http_field_line_has_name(line, openshell_core::token_grant_failure::REQUEST_ID_HEADER))
+        || (trace
+            && TRACE_CONTEXT_HEADERS
+                .iter()
+                .any(|name| http_field_line_has_name(line, name)))
+}
+
 struct PreparedRequestBody {
     headers: Vec<u8>,
     body: Vec<u8>,
@@ -3866,7 +3924,7 @@ async fn relay_fixed<R, W>(
     reader: &mut R,
     writer: &mut W,
     len: u64,
-    generation_guard: Option<&PolicyGenerationGuard>,
+    guards: BodyGenerationGuards<'_>,
 ) -> Result<()>
 where
     R: AsyncRead + Unpin,
@@ -3884,13 +3942,24 @@ where
                 "Connection closed with {remaining} bytes remaining"
             ))));
         }
-        if let Some(guard) = generation_guard {
-            guard.ensure_current()?;
-        }
+        guards.ensure_current()?;
         writer.write_all(&buf[..n]).await.into_diagnostic()?;
         remaining -= n as u64;
     }
     Ok(())
+}
+
+/// How a chunked request body's framing reaches the upstream.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ChunkFraming {
+    /// Forward size lines and chunk extensions verbatim, for framing the
+    /// sender may have signed (`SigV4` streams) and for endpoints without
+    /// provider credentials.
+    Preserve,
+    /// Re-emit each size line from its parsed size, dropping client chunk
+    /// extensions the way the marker-guarded path this replaced did, so a
+    /// credentialed upstream only ever receives validated framing.
+    Normalize,
 }
 
 /// Relay chunked transfer encoding from reader to writer.
@@ -3906,8 +3975,9 @@ async fn relay_chunked_with_receipt_protection<R, W>(
     reader: &mut R,
     writer: &mut W,
     already_read: &[u8],
-    generation_guard: Option<&PolicyGenerationGuard>,
+    guards: BodyGenerationGuards<'_>,
     protect_receipt: bool,
+    framing: ChunkFraming,
 ) -> Result<()>
 where
     R: AsyncRead + Unpin,
@@ -3917,9 +3987,10 @@ where
         reader,
         writer,
         already_read,
-        generation_guard,
+        guards,
         protect_receipt,
         false,
+        framing,
     )
     .await
 }
@@ -3928,9 +3999,10 @@ async fn relay_chunked_with_protection<R, W>(
     reader: &mut R,
     writer: &mut W,
     already_read: &[u8],
-    generation_guard: Option<&PolicyGenerationGuard>,
+    guards: BodyGenerationGuards<'_>,
     protect_receipt: bool,
     protect_trace: bool,
+    framing: ChunkFraming,
 ) -> Result<()>
 where
     R: AsyncRead + Unpin,
@@ -3942,6 +4014,7 @@ where
     let mut chunk_payload_bytes = 0usize;
 
     loop {
+        let size_line_start = input.pending_len();
         let size_line = input
             .read_line(
                 reader,
@@ -3950,6 +4023,18 @@ where
             )
             .await?;
         let chunk_size = parse_chunk_size_line(&size_line)?;
+        if framing == ChunkFraming::Normalize {
+            // Emit a fresh size line from the parsed size: client chunk
+            // extensions never reach the upstream unvalidated. Payload
+            // bytes, validated trailers, and the final terminator are
+            // forwarded unchanged below.
+            input.pending.truncate(size_line_start);
+            guards.ensure_current()?;
+            writer
+                .write_all(format!("{chunk_size:X}\r\n").as_bytes())
+                .await
+                .into_diagnostic()?;
+        }
 
         if chunk_size == 0 {
             let mut trailer_count = 0usize;
@@ -3971,7 +4056,7 @@ where
                     return Err(miette!("Chunk trailers exceed {MAX_HEADER_BYTES} bytes"));
                 }
                 if trailer_line.is_empty() {
-                    input.flush_pending(writer, generation_guard).await?;
+                    input.flush_pending(writer, guards).await?;
                     debug!(
                         chunk_count,
                         chunk_payload_bytes,
@@ -3991,7 +4076,7 @@ where
                 }
                 trailer_count += 1;
                 if input.pending_len() >= RELAY_BUF_SIZE {
-                    input.flush_pending(writer, generation_guard).await?;
+                    input.flush_pending(writer, guards).await?;
                 }
             }
         }
@@ -4001,7 +4086,7 @@ where
                 reader,
                 writer,
                 chunk_size,
-                generation_guard,
+                guards,
                 "Chunked body ended mid-chunk",
             )
             .await?;
@@ -4016,7 +4101,7 @@ where
         if terminator != *b"\r\n" {
             return Err(miette!("Chunk missing terminating CRLF"));
         }
-        input.flush_pending(writer, generation_guard).await?;
+        input.flush_pending(writer, guards).await?;
         chunk_count += 1;
         chunk_payload_bytes = chunk_payload_bytes.saturating_add(chunk_size);
     }
@@ -4068,7 +4153,7 @@ impl<'a> ChunkedRelayInput<'a> {
         reader: &mut R,
         writer: &mut W,
         mut remaining: usize,
-        generation_guard: Option<&PolicyGenerationGuard>,
+        guards: BodyGenerationGuards<'_>,
         eof_message: &'static str,
     ) -> Result<()>
     where
@@ -4077,7 +4162,7 @@ impl<'a> ChunkedRelayInput<'a> {
     {
         while remaining > 0 {
             if self.pending.len() >= RELAY_BUF_SIZE {
-                self.flush_pending(writer, generation_guard).await?;
+                self.flush_pending(writer, guards).await?;
             }
             let available = RELAY_BUF_SIZE - self.pending.len();
             let to_read = remaining.min(available);
@@ -4103,9 +4188,7 @@ impl<'a> ChunkedRelayInput<'a> {
                 )));
             }
             self.pending.truncate(start + read);
-            if let Some(guard) = generation_guard {
-                guard.ensure_current()?;
-            }
+            guards.ensure_current()?;
             remaining -= read;
         }
         Ok(())
@@ -4137,7 +4220,7 @@ impl<'a> ChunkedRelayInput<'a> {
     async fn flush_pending<W>(
         &mut self,
         writer: &mut W,
-        generation_guard: Option<&PolicyGenerationGuard>,
+        guards: BodyGenerationGuards<'_>,
     ) -> Result<()>
     where
         W: AsyncWrite + Unpin,
@@ -4145,9 +4228,7 @@ impl<'a> ChunkedRelayInput<'a> {
         if self.pending.is_empty() {
             return Ok(());
         }
-        if let Some(guard) = generation_guard {
-            guard.ensure_current()?;
-        }
+        guards.ensure_current()?;
         writer.write_all(&self.pending).await.into_diagnostic()?;
         self.pending.clear();
         Ok(())
@@ -4814,10 +4895,16 @@ mod tests {
         let mut reader = CountingReader::new(wire);
         let mut writer = tokio::io::sink();
 
-        let error =
-            relay_chunked_with_receipt_protection(&mut reader, &mut writer, &[], None, false)
-                .await
-                .expect_err("an incomplete chunk must fail");
+        let error = relay_chunked_with_receipt_protection(
+            &mut reader,
+            &mut writer,
+            &[],
+            BodyGenerationGuards::default(),
+            false,
+            ChunkFraming::Preserve,
+        )
+        .await
+        .expect_err("an incomplete chunk must fail");
 
         assert!(error.to_string().contains("ended mid-chunk"));
         assert_eq!(
@@ -4834,10 +4921,16 @@ mod tests {
         let mut reader = CountingReader::new(wire);
         let mut writer = tokio::io::sink();
 
-        let error =
-            relay_chunked_with_receipt_protection(&mut reader, &mut writer, &[], None, false)
-                .await
-                .expect_err("an oversized chunk-size line must fail");
+        let error = relay_chunked_with_receipt_protection(
+            &mut reader,
+            &mut writer,
+            &[],
+            BodyGenerationGuards::default(),
+            false,
+            ChunkFraming::Preserve,
+        )
+        .await
+        .expect_err("an oversized chunk-size line must fail");
 
         assert!(error.to_string().contains("Chunk-size line exceeds"));
     }
@@ -4854,10 +4947,16 @@ mod tests {
         let mut reader = CountingReader::new(wire);
         let mut writer = tokio::io::sink();
 
-        let error =
-            relay_chunked_with_receipt_protection(&mut reader, &mut writer, &[], None, false)
-                .await
-                .expect_err("an oversized trailer block must fail");
+        let error = relay_chunked_with_receipt_protection(
+            &mut reader,
+            &mut writer,
+            &[],
+            BodyGenerationGuards::default(),
+            false,
+            ChunkFraming::Preserve,
+        )
+        .await
+        .expect_err("an oversized trailer block must fail");
 
         assert!(error.to_string().contains("Chunk trailers exceed"));
     }
@@ -4872,10 +4971,16 @@ mod tests {
         let mut reader = CountingReader::new(wire);
         let mut writer = tokio::io::sink();
 
-        let error =
-            relay_chunked_with_receipt_protection(&mut reader, &mut writer, &[], None, false)
-                .await
-                .expect_err("too many trailer fields must fail");
+        let error = relay_chunked_with_receipt_protection(
+            &mut reader,
+            &mut writer,
+            &[],
+            BodyGenerationGuards::default(),
+            false,
+            ChunkFraming::Preserve,
+        )
+        .await
+        .expect_err("too many trailer fields must fail");
 
         assert!(
             error
@@ -4905,8 +5010,9 @@ mod tests {
                     &mut reader,
                     &mut writer,
                     already_read,
-                    None,
+                    BodyGenerationGuards::default(),
                     false,
+                    ChunkFraming::Preserve,
                 )
                 .await
                 .expect_err("ambiguous chunked framing must fail closed");
@@ -5698,8 +5804,9 @@ mod tests {
             &mut relay_reader,
             &mut relay_writer,
             &[],
-            None,
+            BodyGenerationGuards::default(),
             false,
+            ChunkFraming::Preserve,
         )
         .await
         .expect("chunked body should relay");
@@ -5732,8 +5839,9 @@ mod tests {
             &mut relay_reader,
             &mut relay_writer,
             already_read,
-            None,
+            BodyGenerationGuards::default(),
             false,
+            ChunkFraming::Preserve,
         )
         .await
         .expect("chunked body with trailers should relay");
@@ -5759,9 +5867,10 @@ mod tests {
                 &mut body.as_slice(),
                 &mut writer,
                 &[],
-                None,
+                BodyGenerationGuards::default(),
                 true,
                 enabled,
+                ChunkFraming::Preserve,
             )
             .await
             .unwrap();
@@ -5780,15 +5889,21 @@ mod tests {
             b"3\r\nabc\r\n0\r\nX-OpenShell-Request-ID: forged\r\nX-Checksum: ok\r\n\r\n".as_slice();
         let mut writer = Vec::new();
 
-        relay_chunked_with_receipt_protection(&mut reader, &mut writer, &[], None, true)
-            .await
-            .expect("chunked body should relay");
+        relay_chunked_with_receipt_protection(
+            &mut reader,
+            &mut writer,
+            &[],
+            BodyGenerationGuards::default(),
+            true,
+            ChunkFraming::Preserve,
+        )
+        .await
+        .expect("chunked body should relay");
 
         assert_eq!(writer, b"3\r\nabc\r\n0\r\nX-Checksum: ok\r\n\r\n");
     }
 
     #[tokio::test]
-                propagation: crate::l7::UpstreamPropagation {
     async fn relay_chunked_handles_tiny_chunks_without_an_aggregate_framing_limit() {
         let mut chunked_body = Vec::new();
         for _ in 0..10_000 {
@@ -5802,9 +5917,16 @@ mod tests {
         let mut reader =
             tokio::io::BufReader::with_capacity(RELAY_BUF_SIZE, CountingReader::new(wire));
         let mut writer = CountingWriter::default();
-        relay_chunked_with_receipt_protection(&mut reader, &mut writer, &[], None, false)
-            .await
-            .expect("valid tiny chunks must not be rejected by an aggregate framing limit");
+        relay_chunked_with_receipt_protection(
+            &mut reader,
+            &mut writer,
+            &[],
+            BodyGenerationGuards::default(),
+            false,
+            ChunkFraming::Preserve,
+        )
+        .await
+        .expect("valid tiny chunks must not be rejected by an aggregate framing limit");
 
         let reads_after_body = reader.get_ref().reads;
         let mut remaining = vec![0; pipelined_request.len()];
@@ -5834,8 +5956,9 @@ mod tests {
                 &mut relay_reader,
                 &mut relay_writer,
                 &[],
-                None,
+                BodyGenerationGuards::default(),
                 false,
+                ChunkFraming::Preserve,
             )
             .await
         });
@@ -11894,6 +12017,310 @@ mod tests {
         let text = String::from_utf8_lossy(&forwarded);
         assert!(text.contains("\r\n\r\nprefix-openshell:resolve:env:API_TOKEN-suffix"));
         assert!(!text.contains("private-test-secret"));
+    }
+
+    /// A provider credential installation can change mid-upload without a
+    /// policy reload, so `relay_fixed` revalidates the provider generation —
+    /// not just the policy generation — before every streamed body write.
+    #[tokio::test]
+    async fn relay_fixed_rechecks_provider_generation_mid_upload() {
+        let state = openshell_core::provider_credentials::ProviderCredentialState::from_environment(
+            1,
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+        );
+        let guards = BodyGenerationGuards {
+            credentials: Some(CredentialGenerationGuard::new(&state, 1)),
+            // The policy generation is held steady for this upload.
+            policy: None,
+        };
+        let (mut client, mut relay_reader) = tokio::io::duplex(64);
+        let (mut relay_writer, mut upstream) = tokio::io::duplex(4096);
+
+        let relay = relay_fixed(&mut relay_reader, &mut relay_writer, 8, guards);
+        let driver = async {
+            client.write_all(b"first").await.unwrap();
+            let mut seen = vec![0u8; 5];
+            upstream.read_exact(&mut seen).await.unwrap();
+            assert_eq!(&seen, b"first");
+            state.revoke_static_provider_environment(2);
+            client.write_all(b"xyz").await.unwrap();
+        };
+        let (result, ()) = tokio::join!(relay, driver);
+        let error = result.expect_err("a stale provider generation must stop the upload");
+        assert!(error.to_string().contains("provider credential generation"));
+        drop(client);
+        drop(relay_writer);
+        drop(relay_reader);
+        let mut rest = Vec::new();
+        upstream.read_to_end(&mut rest).await.unwrap();
+        assert!(
+            rest.is_empty(),
+            "bytes after the provider change must not forward: {rest:?}"
+        );
+    }
+
+    /// The chunked relay keeps the same provider-generation check on every
+    /// framing write, including the fresh size line a normalized upload
+    /// emits after each parsed chunk.
+    #[tokio::test]
+    async fn relay_chunked_rechecks_provider_generation_mid_upload() {
+        let state = openshell_core::provider_credentials::ProviderCredentialState::from_environment(
+            1,
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+        );
+        let guards = BodyGenerationGuards {
+            credentials: Some(CredentialGenerationGuard::new(&state, 1)),
+            policy: None,
+        };
+        let (mut client, mut relay_reader) = tokio::io::duplex(64);
+        let (mut relay_writer, mut upstream) = tokio::io::duplex(4096);
+
+        let relay = relay_chunked_with_receipt_protection(
+            &mut relay_reader,
+            &mut relay_writer,
+            &[],
+            guards,
+            false,
+            ChunkFraming::Normalize,
+        );
+        let driver = async {
+            client.write_all(b"5;ext=meta\r\nhello\r\n").await.unwrap();
+            let mut seen = vec![0u8; 10];
+            upstream.read_exact(&mut seen).await.unwrap();
+            assert_eq!(&seen, b"5\r\nhello\r\n");
+            state.revoke_static_provider_environment(2);
+            client.write_all(b"5\r\nworld\r\n0\r\n\r\n").await.unwrap();
+        };
+        let (result, ()) = tokio::join!(relay, driver);
+        let error = result.expect_err("a stale provider generation must stop the upload");
+        assert!(error.to_string().contains("provider credential generation"));
+        drop(client);
+        drop(relay_writer);
+        drop(relay_reader);
+        let mut rest = Vec::new();
+        upstream.read_to_end(&mut rest).await.unwrap();
+        assert!(
+            rest.is_empty(),
+            "bytes after the provider change must not forward: {rest:?}"
+        );
+    }
+
+    /// The credentialed forwarding path normalizes chunk framing the way the
+    /// marker-guarded path did: fresh size lines, no client chunk extensions,
+    /// validated trailers, and the platform request-id trailer still stripped.
+    #[tokio::test]
+    async fn relay_chunked_normalize_strips_extensions_and_request_id_trailer() {
+        let mut reader =
+            b"3;ext=meta\r\nabc\r\n0\r\nX-OpenShell-Request-ID: forged\r\nX-Checksum: ok\r\n\r\n"
+                .as_slice();
+        let mut writer = Vec::new();
+
+        relay_chunked_with_receipt_protection(
+            &mut reader,
+            &mut writer,
+            &[],
+            BodyGenerationGuards::default(),
+            true,
+            ChunkFraming::Normalize,
+        )
+        .await
+        .expect("normalized chunked body should relay");
+
+        assert_eq!(writer, b"3\r\nabc\r\n0\r\nX-Checksum: ok\r\n\r\n");
+    }
+
+    /// A marker split across chunk boundaries, the buffered overflow, and
+    /// socket reads forwards unchanged on a credentialed endpoint, while the
+    /// framing it travels in is normalized: extensions never reach the
+    /// upstream and legitimate trailers survive (issue #5832).
+    #[tokio::test]
+    async fn credentialed_chunked_body_forwards_split_markers_with_normalized_framing() {
+        let state = openshell_core::provider_credentials::ProviderCredentialState::from_environment(
+            1,
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+        );
+        let head =
+            b"POST /api HTTP/1.1\r\nHost: api.example.com\r\nTransfer-Encoding: chunked\r\n\r\n";
+        let chunk1 = b"Token: openshell:resolve:env:";
+        let chunk2 = b"API_TOKEN-suffix";
+        assert_eq!(chunk1.len(), 0x1D);
+        assert_eq!(chunk2.len(), 0x10);
+        let trailer = b"X-Note: openshell:resolve:env:KEY";
+        // The head arrives with the first size line (carrying a chunk
+        // extension) and the first part of the marker already buffered.
+        let mut raw_header = head.to_vec();
+        raw_header.extend_from_slice(b"1D;ext=meta\r\n");
+        raw_header.extend_from_slice(&chunk1[..chunk1.len() - 4]);
+        let req = L7Request {
+            action: "POST".to_string(),
+            target: "/api".to_string(),
+            query_params: HashMap::new(),
+            raw_header,
+            body_length: BodyLength::Chunked,
+        };
+        let (mut client_side, mut proxy_client) = tokio::io::duplex(1024);
+        let (mut proxy_upstream, mut upstream_side) = tokio::io::duplex(4096);
+
+        let relay = relay_http_request_with_options_guarded(
+            &req,
+            &mut proxy_client,
+            &mut proxy_upstream,
+            RelayRequestOptions {
+                credential_generation: Some(CredentialGenerationGuard::new(&state, 1)),
+                host: "api.example.com",
+                port: 443,
+                ..Default::default()
+            },
+        );
+        let driver = async {
+            async fn read_exact<S: AsyncRead + Unpin>(stream: &mut S, count: usize) -> Vec<u8> {
+                use tokio::io::AsyncReadExt as _;
+                let mut buf = vec![0u8; count];
+                stream.read_exact(&mut buf).await.unwrap();
+                buf
+            }
+            let mut forwarded = Vec::new();
+            // Head.
+            loop {
+                let mut byte = [0u8; 1];
+                upstream_side.read_exact(&mut byte).await.unwrap();
+                forwarded.push(byte[0]);
+                if forwarded.ends_with(b"\r\n\r\n") {
+                    break;
+                }
+            }
+            // Rest of the marker, then the chunk terminator: the relay emits
+            // the fresh size line first, then the payload.
+            client_side.write_all(b"env:\r\n").await.unwrap();
+            let buf = read_exact(&mut upstream_side, 4).await;
+            forwarded.extend_from_slice(&buf);
+            assert_eq!(&buf, b"1D\r\n");
+            let buf = read_exact(&mut upstream_side, chunk1.len() + 2).await;
+            forwarded.extend_from_slice(&buf);
+            assert_eq!(&buf[..chunk1.len()], chunk1);
+            assert_eq!(&buf[chunk1.len()..], b"\r\n");
+            // Second chunk, split mid-marker across socket reads.
+            client_side.write_all(b"10\r\nAPI_").await.unwrap();
+            let buf = read_exact(&mut upstream_side, 4).await;
+            forwarded.extend_from_slice(&buf);
+            assert_eq!(&buf, b"10\r\n");
+            client_side.write_all(b"TOKEN-suffix\r\n").await.unwrap();
+            let buf = read_exact(&mut upstream_side, chunk2.len() + 2).await;
+            forwarded.extend_from_slice(&buf);
+            assert_eq!(&buf[..chunk2.len()], chunk2);
+            assert_eq!(&buf[chunk2.len()..], b"\r\n");
+            // Last chunk and a marker-bearing trailer.
+            client_side.write_all(b"0\r\n").await.unwrap();
+            let buf = read_exact(&mut upstream_side, 3).await;
+            forwarded.extend_from_slice(&buf);
+            assert_eq!(&buf, b"0\r\n");
+            client_side.write_all(trailer).await.unwrap();
+            client_side.write_all(b"\r\n\r\n").await.unwrap();
+            let buf = read_exact(&mut upstream_side, trailer.len() + 4).await;
+            forwarded.extend_from_slice(&buf);
+            assert_eq!(&buf[..trailer.len()], trailer);
+            assert_eq!(&buf[trailer.len()..], b"\r\n\r\n");
+            upstream_side
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                .await
+                .unwrap();
+            upstream_side.flush().await.unwrap();
+            forwarded
+        };
+        let (result, forwarded) = tokio::join!(relay, driver);
+        result.expect("chunked marker body must relay without rewriting");
+        drop(proxy_upstream);
+        drop(proxy_client);
+        drop(client_side);
+        let text = String::from_utf8_lossy(&forwarded);
+        assert!(
+            !text.contains("ext=meta"),
+            "extensions must not forward: {text}"
+        );
+        assert!(text.contains("1D\r\nToken: openshell:resolve:env:\r\n"));
+        assert!(text.contains("10\r\nAPI_TOKEN-suffix\r\n"));
+        assert!(text.contains("0\r\nX-Note: openshell:resolve:env:KEY\r\n\r\n"));
+    }
+
+    /// Endpoints without provider credentials keep the pre-#5832 plain
+    /// forwarding behavior: the client's chunk framing, including extensions,
+    /// is forwarded verbatim.
+    #[tokio::test]
+    async fn uncredentialed_chunked_body_preserves_client_framing() {
+        let head =
+            b"POST /api HTTP/1.1\r\nHost: api.example.com\r\nTransfer-Encoding: chunked\r\n\r\n";
+        let chunk1 = b"Token: openshell:resolve:env:";
+        let mut raw_header = head.to_vec();
+        raw_header.extend_from_slice(b"1D;ext=meta\r\n");
+        raw_header.extend_from_slice(&chunk1[..chunk1.len() - 4]);
+        let req = L7Request {
+            action: "POST".to_string(),
+            target: "/api".to_string(),
+            query_params: HashMap::new(),
+            raw_header,
+            body_length: BodyLength::Chunked,
+        };
+        let (mut client_side, mut proxy_client) = tokio::io::duplex(1024);
+        let (mut proxy_upstream, mut upstream_side) = tokio::io::duplex(4096);
+
+        let relay = relay_http_request_with_options_guarded(
+            &req,
+            &mut proxy_client,
+            &mut proxy_upstream,
+            RelayRequestOptions {
+                host: "api.example.com",
+                port: 443,
+                ..Default::default()
+            },
+        );
+        let driver = async {
+            let mut buf = Vec::new();
+            let mut forwarded = Vec::new();
+            loop {
+                let mut byte = [0u8; 1];
+                upstream_side.read_exact(&mut byte).await.unwrap();
+                forwarded.push(byte[0]);
+                if forwarded.ends_with(b"\r\n\r\n") {
+                    break;
+                }
+            }
+            client_side.write_all(b"env:\r\n").await.unwrap();
+            buf.resize("1D;ext=meta\r\n".len() + chunk1.len() + 2, 0);
+            upstream_side.read_exact(&mut buf).await.unwrap();
+            assert_eq!(
+                buf,
+                b"1D;ext=meta\r\nToken: openshell:resolve:env:\r\n".to_vec()
+            );
+            forwarded.extend_from_slice(&buf);
+            client_side
+                .write_all(b"10\r\nAPI_TOKEN-suffix\r\n0\r\nX-Note: plain\r\n\r\n")
+                .await
+                .unwrap();
+            buf.resize(42, 0);
+            upstream_side.read_exact(&mut buf).await.unwrap();
+            assert_eq!(buf, b"10\r\nAPI_TOKEN-suffix\r\n0\r\nX-Note: plain\r\n\r\n");
+            forwarded.extend_from_slice(&buf);
+            upstream_side
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                .await
+                .unwrap();
+            upstream_side.flush().await.unwrap();
+            forwarded
+        };
+        let (result, forwarded) = tokio::join!(relay, driver);
+        result.expect("chunked body must relay verbatim");
+        drop(proxy_upstream);
+        drop(proxy_client);
+        drop(client_side);
+        let text = String::from_utf8_lossy(&forwarded);
+        assert!(text.contains("1D;ext=meta\r\nToken: openshell:resolve:env:\r\n"));
+        assert!(text.contains("10\r\nAPI_TOKEN-suffix\r\n0\r\nX-Note: plain\r\n\r\n"));
     }
 
     #[tokio::test]

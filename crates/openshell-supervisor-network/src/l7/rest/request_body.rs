@@ -1018,6 +1018,8 @@ async fn write_live_trailers<U: AsyncWrite + Unpin>(
     for trailer in trailers {
         let encoded = format!("{}: {}\r\n", trailer.name, trailer.value);
         if protected_trailer(encoded.as_bytes(), true, options.propagation.trace_context) {
+            continue;
+        }
         write_body_bytes(upstream, encoded.as_bytes(), options).await?;
     }
     write_body_bytes(upstream, b"\r\n", options).await
