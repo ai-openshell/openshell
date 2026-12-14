@@ -6355,6 +6355,9 @@ impl ComputeRuntime {
         let sandbox = self
             .store
             .update_message_cas::<Sandbox, _>(&incoming.id, expected_resource_version, |sandbox| {
+                if reports_earlier_runtime_termination(sandbox, incoming) {
+                    return;
+                }
                 apply_driver_snapshot(
                     sandbox,
                     incoming,
@@ -8875,6 +8878,19 @@ fn runtime_termination_finished_at_ms(termination: &DriverRuntimeTermination) ->
         .and_then(|time| openshell_core::time::timestamp_to_millis(time).ok())
 }
 
+/// Whether the snapshot reports the termination of an earlier runtime
+/// generation, so its status describes a runtime that was already replaced.
+fn reports_earlier_runtime_termination(sandbox: &Sandbox, incoming: &DriverSandbox) -> bool {
+    incoming
+        .status
+        .as_ref()
+        .and_then(|status| status.runtime_termination.as_ref())
+        .is_some_and(|termination| {
+            !termination.generation.is_empty()
+                && !termination_matches_runtime_generation(sandbox, termination)
+        })
+}
+
 /// Whether the termination belongs to the sandbox's current runtime
 /// generation. Every start replaces the generation, so an earlier runtime's
 /// termination never matches.
@@ -10433,6 +10449,10 @@ mod tests {
                 .lock()
                 .unwrap()
                 .is_empty()
+        );
+        assert_eq!(
+            stored_sandbox(&runtime).await.phase(),
+            SandboxPhase::Ready as i32
         );
 
         runtime
