@@ -685,6 +685,7 @@ mod tests {
 
     #[test]
     fn k3s_diagnostics_keep_everything_the_old_playbook_collected() {
+        let scripts = format!("{COLLECT_K3S}\n{COLLECT_K3S_GATEWAY}");
         for wanted in [
             "systemctl show k3s.service",
             "journalctl -b --no-pager --lines=500 -u k3s.service",
@@ -710,13 +711,10 @@ mod tests {
             "df -h",
             "[REDACTED]",
         ] {
-            assert!(COLLECT_K3S.contains(wanted), "missing {wanted:?}");
+            assert!(scripts.contains(wanted), "missing {wanted:?}");
         }
         for unwanted in ["get secret", "--kubeconfig", "-o yaml", "-o json"] {
-            assert!(
-                !COLLECT_K3S.contains(unwanted),
-                "must not collect {unwanted:?}"
-            );
+            assert!(!scripts.contains(unwanted), "must not collect {unwanted:?}");
         }
     }
 
