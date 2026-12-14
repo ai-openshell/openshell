@@ -151,6 +151,7 @@ let
       testEnv ? { },
       inputs ? { },
     }:
+    assert agentSandbox == null || k3sSetupInputs ? "agent_sandbox_manifest_${agentSandbox}";
     {
       inherit name;
       use_galaxy = false;
