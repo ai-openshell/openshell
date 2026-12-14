@@ -3,8 +3,8 @@ authors:
   - "@patkraw"
 state: review
 links:
-  - https://github.com/NVIDIA/OpenShell/issues/4574
-  - https://github.com/NVIDIA/OpenShell/pull/4721
+  - https://github.com/ai-openshell/openshell/issues/4574
+  - https://github.com/ai-openshell/openshell/pull/4721
 ---
 
 # RFC 0021 - Sandboxed Subagents
@@ -23,9 +23,9 @@ A user creates a child from the CLI with
 root sandbox creates one through a small set of MCP tools at
 `http://openshell.local/mcp`, with no token: the sandbox's supervisor
 identifies it. The tools let the agent create, list and delete its children,
-run commands in them, wait for long-running jobs and read their logs. Users
-can call the same tools from the host through `openshell mcp serve`, a local
-bridge that reuses their CLI login.
+run commands in them and read their logs. Users can call the same tools from
+the host through `openshell mcp serve`, a local bridge that reuses their CLI
+login.
 
 The design is deliberately small. Trees are one level deep: only a root, a
 sandbox without a parent, can be a parent. A child always uses its parent's
@@ -182,7 +182,23 @@ message CreateSandboxRequest {
   // Name of the root sandbox to create this sandbox under.
   string parent = 10;
 }
+
+message ListSandboxesRequest {
+  // ... existing fields ...
+  // Name of a parent sandbox; lists only its children.
+  string parent = 5;
+}
+
+message ListSandboxesResponse {
+  // ... existing fields ...
+  // The parent whose children this response lists, set when the request
+  // named a parent.
+  SandboxParent parent = 3;
+}
 ```
+
+A gateway older than this change ignores the request's `parent` and leaves the
+response's `parent` unset, so a client can tell that a list was not filtered.
 
 The gateway stores the parent's id so that deleting a parent and creating a
 new sandbox with the same name never re-attaches the old children. Older
@@ -192,17 +208,22 @@ needed.
 When a request names a parent, the gateway checks, in order:
 
 1. Child sandboxes are enabled on this gateway.
-2. The parent exists and is in the same workspace.
+2. The parent exists and is in the same workspace. Otherwise the request
+   fails with `NOT_FOUND`.
 3. The parent is not being deleted.
 4. The parent has no parent of its own. Otherwise the request fails with
    "only one level of child sandboxes is supported".
-5. The request carries no policy (see [Policy](#policy)).
-6. Any providers named are attached to the parent (see [Providers](#providers)).
+5. The parent was not created with `--no-keep`. The gateway deletes such a
+   sandbox when its command finishes, and it refuses to delete a parent that
+   has children.
+6. The request carries no policy (see [Policy](#policy)).
+7. Any providers named are attached to the parent (see [Providers](#providers)).
 
-Under the lock on the parent, the gateway checks the parent and the providers
-again, so a parent deleted or changed meanwhile is refused with "parent
-sandbox '<name>' is no longer available", and then checks that the parent
-has fewer children than `max_concurrent_children` (see
+Under the lock on the parent, the gateway reads the parent again. A parent
+deleted meanwhile is `NOT_FOUND`, and one whose delete has started is refused
+with "parent sandbox 'lead' is no longer available". The gateway then
+checks the providers again and that the parent has fewer children than
+`experimental_max_concurrent_children` (see
 [Gateway configuration and limits](#gateway-configuration-and-limits)).
 
 **Who sets the parent.** For a user, `parent` is optional: without it the
@@ -222,21 +243,21 @@ openshell sandbox create --name nested --parent reviewer
 # error: only one level of child sandboxes is supported
 ```
 
-`openshell sandbox list` shows each sandbox's parent, and
-`openshell sandbox list --parent lead` lists one parent's children.
+`openshell sandbox list` adds a `PARENT` column when the page holds a child,
+and `openshell sandbox list --parent lead` lists one parent's children.
 
 **Children created by agents and by users.** A child can be created by a user
-(CLI, SDK or MCP) or by its parent sandbox (MCP). The two differ only in what
+(CLI or MCP) or by its parent sandbox (MCP). The two differ only in what
 the creator may choose:
 
-| | Created by the parent sandbox (MCP) | Created by a user (CLI, SDK or MCP) |
+| | Created by the parent sandbox (MCP) | Created by a user (CLI or MCP) |
 |---|---|---|
 | Create inputs | `name`, and optionally `template` and `providers` | CLI: every `sandbox create` option except a policy; MCP: `name`, `parent`, `image`, `providers` |
 | Image and resources | Copied from the parent, or from a template approved for agents | Chosen by the user; default as for any sandbox |
 | Providers | All of the parent's, or a subset | All of the parent's, or a subset |
 | Main command | None; always idle | Optional; idle without one |
 | Parent | Always the caller | Any root the user can access |
-| Retry with an existing name | Returns the child with `already_existed: true` | MCP: returns the sandbox with `already_existed: true`; CLI: "already exists" error |
+| Retry with an existing name | Returns the child with `already_existed: true` | MCP: returns the sandbox with `already_existed: true` when it is under the requested parent; CLI: "already exists" error |
 
 After creation, both are the same kind of child: the same policy sync,
 lifecycle, limits and parent link. The audit log records which path created
@@ -274,8 +295,9 @@ so a template cannot weaken how the child is isolated.
 **Agents can narrow their children's providers.** A child created by an agent
 gets all of its parent's providers unless the agent names a subset, so each
 child can hold only the credentials its harness needs. Naming a provider the
-parent does not have is refused, as it is for users. A subset can only remove
-access, so it needs no further check.
+parent does not have is refused, as it is for users. An empty `providers`
+list is refused too, because a child cannot be created with none. A subset
+can only remove access, so it needs no further check.
 
 ```text
 create_sandbox {name: "reviewer", template: "claude-agent", providers: ["anthropic"]}
@@ -288,55 +310,47 @@ A child always runs under its parent's policy. It has no policy of its own to
 set, edit or widen. The [policy sync appendix](appendices/policy-sync.md)
 diagrams the flow and its edge cases.
 
-**At creation** the gateway copies the parent's current policy into the
-child's policy history and records which parent version it came from, for
-example "copied from `lead` version 7". A request that carries a policy for a
-child is refused with "a child sandbox uses its parent's policy; omit the
-policy". This applies to the SDKs; the CLI refuses `--policy` with
+**At creation** the gateway copies the parent's latest policy revision into
+the child's policy history, under the lock on the parent. A parent that has
+no policy of its own cannot have children, except under a global policy:
+then the child gets no copy either, both run the global policy, and the sync
+copies the parent's policy once it has one. A request that carries a policy
+for a child is refused with "a child sandbox uses its parent's policy; omit
+the policy". This applies to any gRPC client; the CLI refuses `--policy` with
 `--parent` before sending. MCP's `create_sandbox` has no policy argument, so
 a call that passes one is refused as not available over MCP. The CLI also
 ignores the `OPENSHELL_SANDBOX_POLICY` environment variable when `--parent` is
 set and prints a one-line note, so a policy left in the user's shell does not
 cause a confusing error.
 
-**When the parent's policy changes**, the gateway copies the new version into
-each child and delivers it the same way it delivers any policy update. One
-function does this: for each child, compare the parent version it was copied
-from with the parent's latest version, and copy and deliver if the child is
-behind. The write is conditional on the child's recorded parent version, so a
-child only ever moves forward: a slow or repeated run can never replace a newer
-copy with an older one, and running it twice changes nothing. The gateway runs
-it after the parent loads a new policy, at gateway start, and when a child's
-supervisor connects.
-
-**Delivery checks the parent itself**, so a child's safety never depends on a
-sync reaching it. Every time the gateway builds a child's configuration or
-provider credentials, it reads the parent's record. It refuses the child,
-which then denies all new network access, while the parent is missing, is
-blocked, or has loaded a version the child's copy has not reached; that
-refusal also starts a sync for the child. It serves the child only the
-providers both the child and the parent have. Every supervisor's
-configuration is rebuilt at least every 30 seconds, so a missed or failed sync
-is retried that often with no separate retry loop.
+**When the parent's policy changes**, the gateway copies the new revision into
+each child as soon as it is committed, and delivers it to the parent and the
+children the same way it delivers any policy update. It does not wait for the
+parent to load the revision. One function does this: for each child, under
+the lock on the child and its parent, compare the hash of the child's latest
+revision with the parent's latest, and write the parent's as the child's next
+revision if they differ. Running it twice changes nothing, and one child's
+failure does not hold the copy back from the others. The gateway runs it
+after each commit of a parent revision, at gateway start, and every 30
+seconds, so a copy that failed is made again.
 
 ```text
 lead:      v6 ──── v7 ──────────── v8
-reviewer:  v1 (from lead v6) ─ v2 (from lead v7) ─ v3 (from lead v8)
+reviewer:  v1 (copy of lead v6) ─ v2 (copy of lead v7) ─ v3 (copy of lead v8)
 ```
 
 Each child keeps its own history and its own load status, so a child that
 fails to load a version never marks the parent's version as failed, and the
-reverse. Delivery is asynchronous, as it is for every sandbox today: a child
-normally applies a new version within seconds of the parent. After a parent
-policy change, a child may be refused, with no new network access, until the
-copy lands and its configuration is rebuilt; at most about 30 seconds. A parent's policy follows the existing rules for
-running sandboxes: Landlock and process rules cannot change after creation, and
-filesystem rules can only gain paths, which take effect on the next start.
-Because children only receive versions their parent accepted, the same limits
-hold for children.
+reverse. Delivery is asynchronous, as it is for every sandbox today, so a
+parent and its children can run different versions for a while: until the
+copy is delivered, or, when the parent cannot load a revision its children
+loaded, until the parent loads a later one. A parent's policy follows the
+existing rules for running sandboxes: Landlock and process rules cannot
+change after creation, and filesystem rules can only gain paths, which take
+effect on the next start. The same limits hold for children.
 
 **Children cannot change their policy.** The gateway refuses policy updates
-addressed to a child, from any client. At startup a supervisor normally adds
+and approvals addressed to a child, from any client. At startup a supervisor normally adds
 required filesystem paths to its policy and writes the result back to the
 gateway. For a child the gateway answers that write with success and stores
 nothing, and the supervisor re-reads the stored copy, so the child keeps
@@ -346,10 +360,15 @@ child's image needs but the parent's policy lacks is therefore not added.
 **Children always fail closed.** If a child cannot load its copy, it denies
 all new network access, whatever failure mode the gateway uses for other
 sandboxes: a child that kept an older copy could keep access its parent just
-lost. If a parent under `fail_closed` rejects a new policy and blocks all new
-access, its children are blocked too, and new children cannot be created,
-until the parent loads a fixed policy. A parent that keeps its last valid
-policy instead keeps its children on their last copy.
+lost.
+
+**A child follows its parent's latest revision, loaded or not.** The copy
+happens at commit, before the parent loads the revision, and each sandbox
+handles its own load result. If the parent rejects a revision that its
+children load, the children keep it until the parent loads a later one, also
+while the parent is blocked under `fail_closed`. If that revision grants more
+access, the children have that access meanwhile.
+[#6091](https://github.com/ai-openshell/openshell/issues/6091) tracks this.
 
 **Children cannot request more access.** A child's policy proposals through
 `policy.local` are refused with "child sandboxes use their parent's policy;
@@ -387,10 +406,14 @@ openshell sandbox create --name helper --parent lead --provider github
 
 When the parent's providers change:
 
-- **The parent loses a provider:** its children lose it too. Provider changes
-  are not policy versions, so the sync compares each child's providers with the
-  parent's separately and detaches any the parent no longer has. Revoking a
-  credential on the lead therefore reaches the whole tree.
+- **The parent loses a provider:** its children lose it in the same store
+  write, so a refused detach changes none of them. Attaching the provider to
+  the parent again does not give it back to those children. Revoking a
+  credential on the lead therefore reaches the whole tree. The gateway also
+  treats a child's provider as attached only while its parent has it, each
+  time it builds the child's configuration, checks readiness or answers a
+  provider token request, and the periodic sync removes any provider the
+  parent no longer has.
 - **The parent gains a provider:** existing children are unchanged. New
   children get it.
 - **Attaching a provider to a child later** follows the same rule as at
@@ -415,16 +438,27 @@ gRPC calls from a sandbox stay refused (see
 sandbox's supervisor serves that address, the same way it serves
 `policy.local`. It drops any credentials or identity headers the agent sent,
 attaches the sandbox's existing session token and forwards the call to the
-gateway. The agent never holds a token. Only roots can create children, but
-every sandbox can reach the endpoint, so a child gets a clear refusal instead
-of a connection error. The supervisor opens one gateway connection for the
-door on first use and reuses it, with the token attached to each request, and
-allows 8 door requests at a time; another gets `503` and should retry.
+gateway. The agent never holds a token. The supervisor opens one gateway
+connection for the door on first use and reuses it, with the token attached
+to each request, and allows 8 door requests at a time; another gets `503` and
+should retry. The door accepts a `POST` with a JSON body and a
+`Content-Length`, refuses chunked bodies, and always sends JSON to the
+gateway.
+
+The supervisor serves the address only while the gateway has child sandboxes
+on, and never inside a child, which cannot have children. The gateway says so
+in each sandbox's configuration, and a supervisor that has not been told
+keeps the door closed. Where the door is closed, `openshell.local` is a host
+like any other and network policy applies to it. Where it is open, it answers
+before network policy applies, so any process in the sandbox can call it,
+even under a policy that denies all other traffic.
 
 **From the host**, a user adds `openshell mcp serve` to their MCP client's
 configuration. The client starts it as a local process, and it forwards each
 message to `/mcp` over the CLI's own connection and login, acting in the
-CLI's `--workspace`. This works with gateways that use mTLS client
+CLI's `--workspace`. A user's request names its workspace in the
+`x-openshell-workspace` header, which the bridge sends; the gateway refuses a
+user's request without it. This works with gateways that use mTLS client
 certificates or the edge tunnel, which most MCP clients cannot use, and the
 bridge refreshes an OIDC login for as long as it runs. Its stdout carries MCP
 messages only. With no usable login it still starts and answers each call
@@ -437,17 +471,17 @@ already have run.
 {"mcpServers": {"openshell": {"command": "openshell", "args": ["mcp", "serve"]}}}
 ```
 
-**Tools.** Every caller sees the same six tools; whether a call is allowed is
-decided when it is made. Arguments only users may send are described as
-"(users only)", and `template` as "(sandboxes only)"; a caller that sends the
-other kind gets a clear refusal. A sandbox's list also names its templates.
+**Tools.** Every caller sees the same five tools; whether a call is allowed
+is decided when it is made. `tools/list` describes each tool for the caller's
+role: a user's list has the arguments only users may send, such as `parent`
+and `image`, and a sandbox's list has `template` and names its templates. A
+caller that sends an argument of the other role gets a clear refusal.
 
 | Tool | What it does | RPC |
 |---|---|---|
 | `create_sandbox` | Create a sandbox and wait until it is ready, up to 45 s | `CreateSandbox` |
 | `list` | List sandboxes and their state | `ListSandboxes` |
-| `exec` | Run a command; with `background: true`, start a job and return its id | `ExecSandbox` |
-| `wait` | Wait for a job, up to 40 s | `ExecSandbox` |
+| `exec` | Run a command and return its exit code and output | `ExecSandbox` |
 | `delete` | Delete a sandbox | `DeleteSandbox` |
 | `logs` | Read a sandbox's logs, such as startup errors and policy denials | `GetSandboxLogs` |
 
@@ -460,24 +494,26 @@ What a caller can do depends on who it is:
   children, and `logs` returns only a child's own lines, not the gateway's
   lines about it. Its `tools/list` names the templates it may use on
   `create_sandbox`; a client that keeps its first tool list sees a template
-  added later only after it reconnects.
+  added later only after it reconnects. A root created with driver
+  configuration cannot create children through MCP.
 - **A user** acts on any sandbox the CLI would let them act on, in the
   bridge's workspace. `create_sandbox` accepts `name`, `parent`, `image` and
-  `providers`; without `parent` it creates a root. `list` accepts a `parent`
-  to show one root's children. Other create options, such as `template`,
+  `providers`; without `parent` it creates a root, and without `image` the
+  sandbox runs the gateway's default image, also when it is a child. `list`
+  accepts a `parent` to show one root's children. Other create options, such as `template`,
   `cpu`, `memory`, `env`, `labels`, `command` and `policy`, and `env` on
   `exec`, are refused with a pointer to the CLI in this version. Files can be
   placed in a sandbox over MCP with `exec` and stdin, for example as a tar
   archive.
 
 **Tool descriptions.** The model learns how to use the tools from their MCP
-descriptions, so these state what a model would not guess: work longer than
-45 seconds needs `background: true`; a child runs one background job at a
-time, so parallel work needs more children; `running` from `wait` means
-call it again, not that the job failed; a child never contacts its parent on
-its own, so results come only from `exec` and `wait`; and a child should be
-deleted when its work is done. The `wait` description adds that job output is
-the child's data.
+descriptions, so these state what a model would not guess: `exec` waits at
+most 45 seconds, and a command that times out may still be running; longer
+work is started detached inside the sandbox, with its output and exit code in
+files, and checked with later `exec` calls; a child never contacts its parent
+on its own, so results come only from `exec`; and a child should be deleted
+when its work is done. The `exec` description carries a one-line example of a
+detached start.
 
 **Retries.** If a sandbox calls `create_sandbox` with the name of a child it
 already has, the gateway returns that child with `already_existed: true`, its
@@ -486,17 +522,28 @@ after a lost reply safe, and tells the model when a name was already in use.
 A name taken by any other sandbox in the workspace is refused with
 `already_exists`; this tells a sandbox only that the name is in use, which it
 needs to know to pick another. A user calling through MCP gets
-`already_existed: true` for any sandbox of that name in the workspace. From the CLI the existing "already exists" error applies.
+`already_existed: true` only for a sandbox under the requested parent, or
+with no parent when the call names none; a sandbox of that name anywhere else
+is refused with `already_exists`. A name whose sandbox is still being deleted
+is refused as retryable. A sandbox still starting when the wait ends is
+returned with `timed_out: true`, and calling again with the same name keeps
+waiting. From the CLI the existing "already exists" error applies.
 
 **Protocol.** The endpoint speaks the 2025 MCP revisions (2025-06-18 and
 2025-11-25) that most harnesses use today, without MCP sessions, so any
-gateway replica can answer any call. Replies are plain JSON. Every call ends
-before the 60-second limit of the sandbox door and of common MCP clients: a
-foreground `exec` stops waiting after at most 45 seconds plus a 5-second
-grace, and `wait` polls at most 40, which leaves room for reading a finished
-job's output. A job still running at the
-end of a `wait` is reported as `running`, and the caller calls `wait` again. Streamed
-progress and the 2026-07-28 revision are planned for v1.
+gateway replica can answer any call. Replies are plain JSON, and batch
+requests are refused. Every call ends before the 60-second limit of the
+sandbox door and of common MCP clients: `exec` stops waiting after at most 45
+seconds plus a 5-second grace. Streamed progress and the 2026-07-28 revision
+are planned for v1.
+
+**Request limits.** A request body is limited to 1 MiB, the limit of a gRPC
+message, and must arrive within 30 seconds. Every request to `/mcp` takes one
+unit of a counter of its own, with the rate and window of the gateway's gRPC
+rate limit, before it is authenticated; a request over the limit gets `429`.
+Each RPC a tool call makes takes one unit of the gRPC rate limit, as any
+caller's RPC does, and a tool call refused there is reported as
+`rate_limited` and retryable.
 
 ### Running work and collecting results
 
@@ -508,8 +555,8 @@ image contains it.
 
 A user can give a child a main command, as with any sandbox; without one, the
 child starts idle. When a main command ends, the sandbox completes and `exec`
-and `wait` no longer work on it, as for any sandbox today, so a child whose
-results are needed should start idle and run its work with `exec`.
+no longer works on it, as for any sandbox today, so a child whose results are
+needed should start idle and run its work with `exec`.
 
 **Short commands** run in the foreground. `exec` returns the exit code, stdout
 and stderr. Each stream keeps its first and last 16 KiB, cut on character
@@ -517,75 +564,68 @@ boundaries, with a marker between them, because errors usually appear at the
 end, and its `truncated` flag is set. The timeout is 30 seconds by default and
 45 at most. A command that reaches it is reported as timed out, but it may
 keep running in the child: the gateway's `exec` does not stop a command whose
-caller has gone, today for any sandbox. The reply says so and points to
-`background: true` for long work. Deleting the child stops everything;
-stopping a timed-out command is future work.
+caller has gone, today for any sandbox. The reply says so and points to a
+detached start for long work. Deleting the child stops everything; stopping a
+timed-out command is future work.
 
 ```text
 exec {name: "box", command: ["cargo", "test"]}
 → exit 0 · stdout: "test result: ok. 214 passed"
 ```
 
-**Long work**, such as a sub-agent, runs as a background job. `exec` with
-`background: true` returns a job id at once, and `wait` returns the job's
-result in the same shape as a foreground `exec`, or `running` after its limit
-(30 seconds by default, 40 at most) so the caller can call it again. A
-background job has no time limit of its own; it runs until it ends or the
-child is deleted. The job id is chosen by the gateway and the child together:
-a number the child assigns, and a random part from the gateway, such as
-`3-9f2c41ab`. A start retried after a lost reply is refused because a job is
-already running, and the refusal names that job.
+**Long work**, such as a sub-agent, is started detached inside the child and
+collected with later `exec` calls. The gateway has no job tool and keeps no
+job state. The caller:
+
+1. Starts the command in its own session, with its input from `/dev/null`
+   and its output in files, and has it write its exit code to a file when it
+   ends. This `exec` returns at once.
+2. Waits with a short loop in `exec` that checks for the exit code file, at
+   most 25 seconds per call, and repeats it until the file exists.
+3. Reads the output with `tail` or `grep`.
 
 ```text
 create_sandbox {name: "reviewer"}
-exec {name: "reviewer", command: ["claude", "-p", "Review the diff"], background: true}
-→ job: 1-9f2c41ab · running
-wait {name: "reviewer", job: "1-9f2c41ab"}
-→ running
-wait {name: "reviewer", job: "1-9f2c41ab"}
-→ completed · exit 0 · stdout: the review
+exec {name: "reviewer", command: ["sh", "-c", "mkdir -p /tmp/jobs/review || exit 1; setsid sh -c 'claude -p \"Review the diff\" > /tmp/jobs/review/out 2> /tmp/jobs/review/err; echo $? > /tmp/jobs/review/exit.tmp; mv /tmp/jobs/review/exit.tmp /tmp/jobs/review/exit' < /dev/null > /dev/null 2>&1 &"]}
+→ exit 0
+exec {name: "reviewer", command: ["sh", "-c", "for i in $(seq 25); do [ -f /tmp/jobs/review/exit ] && break; sleep 1; done; cat /tmp/jobs/review/exit 2>/dev/null || echo running"]}
+→ running, then 0
+exec {name: "reviewer", command: ["tail", "/tmp/jobs/review/out"]}
+→ the review
 delete {name: "reviewer"}
 ```
 
-The result is the harness's stdout. One-shot modes such as `pi -p`,
-`codex exec` and `claude -p` print the final answer there, so the parent needs
-no result file.
+The result is the harness's stdout, in the output file. One-shot modes such
+as `pi -p`, `codex exec` and `claude -p` print the final answer there, so the
+harness needs no result file of its own.
 
-**Follow-up turns.** Each turn is a new background job in the same working
+The `exec` tool's description gives the agent a short form of these steps.
+Weaker models may need the full steps in their instructions. The
+[long-running work appendix](appendices/background-jobs.md) gives the
+details.
+
+**Follow-up turns.** Each turn is a new detached command in the same working
 directory. The parent asks for structured output, keeps the harness's
 conversation id and passes it to the next turn; OpenShell never stores
-conversation ids. A child cannot ask its parent anything while a job runs: it
-ends its turn with the question, and the parent answers in the next turn.
+conversation ids. A child cannot ask its parent anything while a command
+runs: it ends its turn with the question, and the parent answers in the next
+turn.
 
-**How jobs work.** Every step is a short `exec` of a fixed script built into
-the gateway. The caller's command reaches it as separate arguments and runs as
-`"$@"`; it is never pasted into the script. A start claims the next job number
-by creating `/tmp/openshell/jobs/<n>/`, starts the command detached with its
-output in files, and returns at once. `wait` reads the job's state every two
-seconds: **completed** when its exit file exists, **running** while its
-recorded process is alive, and **lost** otherwise, for example after the child
-restarted. A job id that names no job in the child, such as an earlier job
-whose folder a later start removed, gets **not_found**. The
-[background jobs appendix](appendices/background-jobs.md) gives
-the details.
+**Long work is the caller's job.** The gateway does not track detached
+commands. Nothing stops a second long command in the same child, so parallel
+work uses one child for each piece. A detached command that is killed leaves
+no exit code, so a caller that waits for the file must also check that the
+process is still there, for example with `ps`. Deleting the child stops
+everything in it.
 
-**One background job at a time.** Starting another while one is running is
-refused with an error that names the running job; parallel work uses more
-children. Foreground `exec` stays available while a job runs, for example to
-`tail` its output, which `wait` does not return until the job completes. A
-single job cannot be cancelled in this version; deleting or stopping the child
-ends all of its work. `wait` only reads a job's state, so calling it again is
-always safe.
-
-Job output is written by the child, so the parent receives it as data from the
-child, not as facts the gateway has checked. The gateway stores no output:
-a job's result lives in the child and can be read until the next job starts
-there or the child is deleted, which is one reason deleting a parent with
-children is refused (see [Lifecycle](#lifecycle)). Jobs need a POSIX `sh` with
-common utilities, `/proc` and a writable `/tmp` in the child (see the
-[background jobs appendix](appendices/background-jobs.md#requirements)); a
-parent whose policy does not let `/tmp` be written has children that cannot
-run jobs, and a start says so.
+Output is written by the child, so the parent receives it as data from the
+child, not as facts the gateway has checked. The gateway stores no output: a
+result lives in the child until the child is deleted, which is one reason
+deleting a parent with children is refused (see [Lifecycle](#lifecycle)).
+The files need a writable `/tmp` in the child (see the
+[long-running work appendix](appendices/background-jobs.md#requirements)). A
+child uses its parent's filesystem policy, so the parent's policy must let
+`/tmp` be written; the default policy does.
 
 ### Gateway configuration and limits
 
@@ -595,33 +635,45 @@ in the gateway configuration:
 ```toml
 [openshell.gateway]
 experimental_enable_child_sandboxes = true
-max_concurrent_children = 10
+experimental_max_concurrent_children = 100
 ```
 
 The gateway reads both settings at startup; changing them needs a restart.
 
-**`experimental_enable_child_sandboxes`** (default `false`) controls only the
-creation of new children, from the CLI and MCP alike. When it is off, a create
-request with a parent is refused with "child sandboxes are disabled on this
-gateway". Children that already exist keep their policy sync, and users can
-still list, run commands in, read the logs of and delete them from the CLI.
-Turning the setting off never deletes children, and policy changes keep
-reaching them, so a revocation on a parent still applies. The policy sync
-therefore runs whatever the setting says: delivery refuses a child whose copy
-is behind its parent's, so a sync stopped by the setting would cut existing
-children off at their parent's next policy change.
+**`experimental_enable_child_sandboxes`** (default `false`) turns the whole
+feature on: creating children, from the CLI and MCP alike, the `/mcp`
+endpoint, for users and sandboxes alike, and the `openshell.local/mcp` door
+inside sandboxes. A gateway that has not opted in exposes no new endpoint.
 
-The setting also controls the MCP endpoint: `/mcp` is served only while it is
-on, for users and sandboxes alike, so a gateway that has not opted in exposes
-no new endpoint. With the setting off, agents cannot reach their existing
-children over MCP. When the feature leaves experimental, `/mcp` is always
-served and the setting controls only the creation of children.
+With the setting off the gateway does no child work. A create request with a
+parent is refused with "child sandboxes are disabled on this gateway", and
+`openshell sandbox list --parent` is refused too. The gateway does not route
+`/mcp`, so neither agents nor `openshell mcp serve` reach any tool, and
+supervisors stop serving the door. The periodic child sync does not run, and
+a delete or a provider detach takes no extra lock and reads nothing extra.
 
-**`max_concurrent_children`** (default `10`) limits how many children each
-parent can have at once. The limit applies to each parent separately; it is not
-a pool shared across the gateway, and the parent does not count itself. `0`
-means no children even when the feature is on. The gateway refuses values above
-1,000 at startup.
+Turning the setting off never deletes children. Children that already exist
+keep running, with these differences:
+
+- A plain `openshell sandbox list` still shows them, with the `PARENT`
+  column, and users can still use and delete them from the CLI.
+- Their policy no longer follows their parent's: the gateway stops copying
+  the parent's policy changes, and a child's own policy still cannot be
+  changed.
+- A child still uses a provider only while its parent has it attached. The
+  gateway no longer removes a detached provider from the child's record, so
+  attaching it to the parent again gives it back to the child.
+- A parent can be deleted while it still has children.
+
+Operators should delete children before turning the setting off. When the
+feature leaves experimental, `/mcp` is always served and the setting controls
+only the creation of children.
+
+**`experimental_max_concurrent_children`** (default `100`) limits how many
+children each parent can have at once. The limit applies to each parent
+separately; it is not a pool shared across the gateway, and the parent does
+not count itself. `0` means no children even when the feature is on. The
+gateway refuses values above 1,000 at startup.
 
 Every child that exists counts, whether it is starting, running, stopped or
 failed, because a stopped child still holds a name and storage. A child keeps
@@ -640,16 +692,15 @@ The other limits are fixed in this version:
 
 | What | Limit |
 |---|---|
-| `create_sandbox` wait until ready | 45 s; a child still starting is returned as it is |
-| Foreground `exec` timeout | 30 s by default, 45 s at most, plus a 5 s grace |
-| `background: true` with `timeout_s` | Refused; a background job has no time limit |
-| `wait` | 30 s by default, 40 s at most, checking every 2 s |
-| `exec` and `wait` output | First and last 16 KiB of each stream |
+| `create_sandbox` wait until ready | 45 s; a child still starting is returned as it is, with `timed_out: true` |
+| `exec` timeout | 30 s by default, 45 s at most, plus a 5 s grace |
+| `exec` output | First and last 16 KiB of each stream |
 | `exec` stdin | 512 KiB |
 | `logs` | 200 lines by default, 2,000 at most, 64 KiB per reply |
 | Templates offered to an agent | 50 |
-| MCP request body | 2 MiB |
-| Sandbox door | 8 calls at once per sandbox (503 beyond that), 2 MiB request (413), 4 MiB reply (502), 60 s per call (504) |
+| MCP request body | 1 MiB (413), read within 30 s (408) |
+| MCP request rate | The gRPC rate limit's rate and window, on a counter of its own (429) |
+| Sandbox door | 8 calls at once per sandbox (503 beyond that), 1 MiB request (413), 4 MiB reply (502), 60 s per call (504) |
 
 ### Lifecycle
 
@@ -663,10 +714,11 @@ restarting a child works as for any sandbox; on reconnect the child receives
 the parent's latest policy.
 
 **Deleting a parent that has children is refused**, in the same way a
-workspace cannot be deleted while it still holds sandboxes. Children whose
-delete has started do not block it, although they still count toward the
-limit until their delete finishes. The caller
-deletes the children first, from the CLI or with the MCP `delete` tool:
+workspace cannot be deleted while it still holds sandboxes. A child counts
+until its delete finishes, so a child whose delete has started still blocks
+its parent's delete: its compute resources may still run, and the parent must
+not leave it without a parent. The caller deletes the children first, from
+the CLI or with the MCP `delete` tool:
 
 ```shell
 openshell sandbox delete lead
@@ -675,20 +727,32 @@ openshell sandbox delete reviewer coder helper
 openshell sandbox delete lead
 ```
 
-A child's job output lives only inside the child, so this rule keeps a single
+`openshell sandbox delete <name>` does not wait for the children. A child's
+delete finishes in the background, so a parent's delete run right after it
+can be refused with "has 1 child sandbox still being deleted; try again once
+they are gone", and the caller runs it again. `openshell sandbox delete
+--all` deletes children first and waits up to two minutes for them before it
+deletes their parents. If a child's delete is stuck, the parent stays until
+the child is gone.
+
+A child's results live only inside the child, so this rule keeps a single
 command from discarding results nobody has collected. A sandbox calling
 `delete` through MCP can delete only its own children, which have no children
-of their own.
+of their own. A sandbox created with `--no-keep` cannot be a parent, because
+the gateway deletes it when its command finishes.
 
-**A child whose parent is missing is stopped.** Because creating a child and
-deleting its parent take the same lock on every replica, a child can lose its
-parent only through a crash or a bug. Such a child is refused configuration at once, so it denies
-new network access. When its supervisor reconnects or the gateway starts, the
-gateway stops it as `openshell sandbox stop` would, which ends its processes
-and with them its use of credentials and any open connections. The record and
-files stay, so a user can inspect the child, read its logs and delete it.
-Starting it again is refused, because nothing would keep its policy in line
-with a parent, and it never receives a default policy.
+**A child whose parent is missing keeps its last policy and loses its
+providers.** Creating a child and deleting its parent take the same lock on
+every replica, so a child's parent record goes missing only in three ways:
+the parent is deleted while the setting is off, a gateway version without
+child sandboxes deletes it, or its container or pod is removed outside
+OpenShell, which removes the record with no check for children. Such a child
+keeps running under its last policy, which no longer changes. The gateway
+serves it no providers, because a child uses a provider only while its parent
+has it. A gateway restart does not start it again. `openshell sandbox list`
+shows its parent as `deleted (<id>)`, and a sandbox created later under the
+parent's name is not its parent, because the parent is recorded by id. The
+user deletes such a child.
 
 ### Authorization and audit
 
@@ -719,7 +783,7 @@ the CLI, an SDK or MCP. Nothing in this RFC lets a user do more than before.
 |---|---|---|---|
 | Create a root | yes | no | no |
 | Create a child | under any root they can access | under itself only | no |
-| List, exec, wait, logs, delete | sandboxes they can access | its own children | nothing |
+| List, exec, logs, delete | sandboxes they can access | its own children | nothing |
 | Change a child's policy | no (change the parent's) | no | no |
 
 **A sandbox does not record who created it.** RFC 0011 bases access on
@@ -737,7 +801,11 @@ token that can be used only for `/mcp` is planned for v1.
 the caller, the outcome and the main arguments. A root's own create event
 names the user who created it, so an operator can answer "which sandbox
 created this one, for which user, and what did it run" by following a child to
-its root. Output, stdin and environment values are never recorded.
+its root. An `exec` call's command arguments are recorded only when the
+gateway's `capture_exec_command` audit setting is on, as for a gRPC exec.
+Output, stdin and environment values are never recorded. The supervisor
+records an OCSF configuration change each time the door opens or closes, and
+one HTTP Activity event for each request the door answers.
 
 The [authorization appendix](appendices/authorization.md) gives the checks per
 method and the audit fields in full.
@@ -745,55 +813,61 @@ method and the audit fields in full.
 ### Compatibility
 
 The change is additive. With `experimental_enable_child_sandboxes` off, which
-is the default, the gateway behaves as today and serves no `/mcp`. Sandboxes
+is the default, the gateway behaves as today: it serves no `/mcp`, does no
+child work, and sandboxes do not serve `openshell.local`. Sandboxes
 created without `--parent` are unchanged. The new `parent`
 fields are optional, and records written before this change read as roots, so
-existing gRPC clients and stored sandboxes need no migration. Regenerated SDKs
-expose the new fields.
+existing gRPC clients and stored sandboxes need no migration. The SDKs cannot
+create or list children yet;
+[#6247](https://github.com/ai-openshell/openshell/issues/6247) tracks that.
 
 A supervisor older than this change does not serve `openshell.local`, so
 agents in sandboxes started from an older supervisor image cannot reach the MCP
-tools until the image is updated. Host users can use `/mcp` as soon as the
+tools until the image is updated. A supervisor with a gateway older than this
+change keeps the door closed, because that gateway never says child sandboxes
+are on. Host users can use `/mcp` as soon as the
 gateway supports it and the setting is on. Children need no supervisor
 change: the gateway accepts and drops a child's startup policy write-back
 from any supervisor version.
 
+A gateway older than this change ignores `parent`. The CLI reads support
+from `ListSandboxesResponse.parent`, so with `--parent` it sends such a
+gateway no create and does not show its unfiltered list as children.
+
 ## Implementation plan
 
-Each phase is a separate pull request with its own tests. Child creation stays
-behind `experimental_enable_child_sandboxes` throughout, so a partly finished
-feature is never reachable on a default gateway.
+The phases ship together in one pull request,
+[#5641](https://github.com/ai-openshell/openshell/pull/5641), each with its
+own tests. Child creation stays behind `experimental_enable_child_sandboxes`
+throughout, so the feature is never reachable on a default gateway.
 
 1. **Configuration.** Add `experimental_enable_child_sandboxes` and
-   `max_concurrent_children` to the gateway configuration, with defaults,
+   `experimental_max_concurrent_children` to the gateway configuration, with defaults,
    range checks and documentation in the gateway configuration reference.
 2. **Parentage from the CLI.** Add `CreateSandboxRequest.parent`, the
    read-only `Sandbox.parent` field, `--parent` on
    `sandbox create` and `sandbox list`, and the refusal to delete a parent
    with children. The create path checks the feature, the parent, the depth, the absence of a policy, the
    provider subset and the per-parent limit. A new child starts with a copy of
-   the parent's current policy. Regenerate the SDKs.
+   the parent's latest policy.
 3. **Policy and provider sync.** Add the sync that copies a parent's policy and
-   provider removals into its children, run after parent changes, at gateway
-   start and when a child connects. Refuse policy writes and proposals for
+   provider removals into its children, run after each parent policy commit,
+   at gateway start and every 30 seconds. Refuse policy writes and proposals for
    children, and accept and drop their supervisors' startup write-back.
 4. **MCP for sandboxes.** Add the `openshell.local` door to the supervisor and
    the `/mcp` endpoint to the gateway. Tools call the existing RPCs through the
-   router; sandbox callers act only on their own children, and the root's user
-   is rechecked on every create. Include the `template` and `providers`
+   router; sandbox callers act only on their own children. Include the `template` and `providers`
    arguments for sandbox callers, the `openshell.ai/agent-usable` check and
    the approved templates in a sandbox's tool list.
-5. **Results.** Foreground `exec` with the output cap, background jobs and
-   `wait`.
+5. **Results.** `exec` with the output cap and the timeout, and the steps for
+   detached long work in the `exec` description.
 6. **MCP for users.** Accept user callers on `/mcp` and add
    `openshell mcp serve`.
 7. **Documentation and end-to-end tests.** Publish user documentation for the
    CLI, the MCP tools and the gateway settings, and add end-to-end tests that
    create, use and delete children from the CLI and from an agent in a sandbox.
 
-All seven phases are built on the
-[`feat/child-sandboxes/patkraw`](https://github.com/patkraw/OpenShell/tree/feat/child-sandboxes/patkraw)
-branch. The proof of concept on the
+The proof of concept on the
 [`gateway-mcp-poc`](https://github.com/patkraw/OpenShell/tree/gateway-mcp-poc)
 branch implements the door, the `/mcp` endpoint and child creation for the
 earlier draft of this RFC. Its MCP protocol handling and supervisor door can be
@@ -824,43 +898,90 @@ reused; its grants, lineage store and result files are not part of this design.
   agent can start children and run commands in them. Children cannot exceed
   the parent's policy, the limit caps how many run at once, and every call is
   audited.
-- **Revocation is not instant.** If the parent loses access and the sync
-  fails, the child keeps its old copy until its next configuration rebuild,
-  about 30 seconds. A provider the parent loses reaches a running child the
-  same way; testing measured about 15 seconds.
+- **Children keep a revision their parent rejected.** The copy happens at
+  commit, before the parent loads it. If the parent rejects a revision its
+  children loaded, they keep it until the parent loads a later one, even
+  while the parent is blocked under `fail_closed`.
+  [#6091](https://github.com/ai-openshell/openshell/issues/6091) tracks this.
+- **Revocation is not instant.** A copied revision reaches a child the way
+  any policy update reaches a sandbox, and a copy that failed is made again
+  within about 30 seconds. A provider the parent loses reached a running
+  child in about 15 seconds in testing.
+- **A provider and a child that is being deleted.** A parent's provider
+  detach leaves out a child whose delete has started. If that delete fails
+  and the child stays, the periodic sync removes any provider its parent no
+  longer has. A provider that was detached from the parent and attached to
+  it again while the delete was in progress stays on that child.
 - **The MCP door uses the sandbox's session token.** That token can do more
-  than call `/mcp`, so the agent must never be able to read it. With the
+  than call `/mcp`, so the agent must never be able to read it. Where the
+  door is served it answers before network policy, so any process in the
+  sandbox can use it, even under a policy that denies all traffic. With the
   Docker driver, the supervisor's credentials live in a volume mounted only
   into the supervisor's container; the workload's container does not mount
   it, and an end-to-end test checks this from both sides. A token limited to
   `/mcp` is planned for v1.
-- **Background jobs were checked on Docker only.** They assume a process
-  started with redirected input and output outlives the `exec` that started
-  it, and that `/tmp` is writable. An end-to-end task exists for Podman but
-  does not run in CI yet; Kubernetes and VM drivers are still to be checked.
+- **Long work is the caller's job.** Detached work assumes that a process
+  started in its own session, with redirected input and output, outlives the
+  `exec` that started it, and that `/tmp` is writable. The gateway does not
+  track detached commands: nothing stops a second long command in the same
+  child, and a detached command that is killed leaves no exit code.
+- **Tested with one gateway, on Docker and Kubernetes.** The feature was
+  tested on Docker. After the Docker driver moved out of this repository,
+  the end-to-end suite, including an agent that starts a detached command
+  through MCP and collects its result, passed on Kubernetes (a local k3d
+  cluster; CI runs the suite on k3s). Podman and VM drivers are not
+  exercised. Several gateway replicas are covered only by the PostgreSQL
+  lock tests. On Kubernetes, a child created without a template does not
+  copy its parent's template labels or annotations; whether any isolation
+  depends on those is unverified.
+- **A parent's delete right after a child's delete is refused.** A child's
+  delete finishes in the background, so the parent's delete must be run
+  again once the child is gone. Only `sandbox delete --all` waits.
+- **Turning the setting off leaves children behind.** With the setting off
+  the gateway does no child work: children stop following their parent's
+  policy, a detached provider comes back to a child when it is attached to
+  the parent again, and a parent can be deleted from under its children.
+  Delete children before turning the setting off.
 - **Downgrading the gateway turns children into roots.** An older gateway drops
-  the `parent` field the next time it saves a child's record. Before
-  downgrading, delete all children.
-- **Smaller limits.** A foreground `exec` that times out keeps running until
-  the child is deleted. A parent policy that cannot be copied refuses its
-  children until it is fixed. Children created by agents get no GPU without a
+  the `parent` field the next time it saves a child's record, and so does an
+  older replica running next to a newer one. Before downgrading, delete all
+  children.
+- **Templates are not checked against the parent's policy.** A template whose
+  image lacks the user the parent's policy runs as fails at create, and the
+  child keeps a slot until it is deleted.
+- **The gateway's own changes to a child have no audit event.** Copying a
+  parent's policy into a child, and removing a provider the parent lost, are
+  logged but not recorded as OCSF events on the child.
+- **Smaller limits.** An `exec` that times out keeps running until
+  the child is deleted. Children created by agents get no GPU without a
   template. Roots with driver configuration cannot create children through
-  MCP; use the CLI. `openshell mcp serve` through the edge tunnel
-  has only a manual test, not run in CI.
+  MCP; use the CLI. The SDKs cannot create or list children yet.
+  `openshell mcp serve` through the edge tunnel has only a manual test, not
+  run in CI.
 
 ## Future work
 
 - **Finding a parent's children by an index.** Children are found by scanning
-  the parent's workspace, after every root policy load and for each child
-  that delivery refuses as behind. A lookup indexed by parent id would remove
-  that cost on gateways with many sandboxes.
+  the parent's workspace: on child create, on delete of a parent, after each
+  parent policy commit, when a parent loses a provider, and every 30 seconds.
+  The periodic pass also locks each child, even when nothing changed. A
+  lookup indexed by parent id would remove that cost on gateways with many
+  sandboxes.
 - **Telling clients when templates change.** A sandbox's tool list is built
   when the client asks for it. MCP's `notifications/tools/list_changed` needs
   a session, which this version does not keep, so a client sees a new
   template only when it lists the tools again.
 - **More create options over MCP for users**, such as `template`, resources,
   environment, labels and a policy for roots.
-- **Stopping a timed-out command**, and output while a job runs.
+- **Stopping a timed-out command.**
+- **A skill with the steps for long work**, for models that need more than
+  the short example in the `exec` description.
+- **SDK support** for creating and listing children.
+- **Waiting for children on a parent's delete.** A gateway that finishes the
+  parent's delete itself once its children are gone, so the caller need not
+  run it again.
+- **Binding a child's provider to its parent's attachment**, so a provider
+  detached from the parent and attached again never stays on a child.
 - **Deleting a parent with its children in one step.** `--with-children` on
   `sandbox delete` and `with_children: true` on the MCP `delete` tool would
   delete the children first and the parent last. It needs its own design for
@@ -878,13 +999,8 @@ reused; its grants, lineage store and result files are not part of this design.
   agents discover and message each other is a separate proposal.
 - **Progress and newer MCP revisions.** Streamed progress during long calls and
   the 2026-07-28 MCP revision.
-- **A token for `/mcp` only**, and a native detach option on `ExecSandbox` to
-  replace the job wrapper.
-- **Cancelling a single job.** An optional argument that ends one job's
-  process group and returns its output so far, so a parent can stop a stuck
-  job without deleting the child, its files and its other jobs. Deferred until
-  the job wrapper is proven, because a harness can start processes outside the
-  group and a cancel can race with the job finishing.
+- **A token for `/mcp` only**, and a native detach option on `ExecSandbox`,
+  so detached work does not depend on a process outliving its `exec`.
 - **A CLI over the door**, for harnesses that use skills and shell commands
   instead of MCP.
 - **Harness integration.** Configuration that turns off a harness's built-in
@@ -917,6 +1033,10 @@ reused; its grants, lineage store and result files are not part of this design.
   agent could copy the token and use it from anywhere.
 - **Skills and a CLI instead of MCP.** MCP came first because most harnesses
   already speak it; a CLI over the same door is future work.
+- **Background jobs managed by the gateway**, with a `background` argument
+  on `exec` and a `wait` tool. Not chosen: the gateway would keep job state
+  and run a job script in each child. Long work is started detached through
+  `exec` instead.
 - **Grants**, from the earlier draft: per-tree limits on depth, breadth, total,
   expiry and programs, with each child's policy checked by the prover.
   Reviewers found it more than a first version needs.
@@ -939,9 +1059,10 @@ reused; its grants, lineage store and result files are not part of this design.
 
 ## Open questions
 
-- **Background jobs on other drivers.** Docker is checked. Confirm on
-  Kubernetes, Podman and VM drivers that a job keeps running after its `exec`
-  ends and that a child created without a command stays ready.
+- **Detached work on other drivers.** Docker and Kubernetes are checked.
+  Confirm on Podman and VM drivers that a detached command keeps running
+  after its `exec` ends and that a child created without a command stays
+  ready.
 - **The session token on other drivers.** Docker is checked. Confirm on
   Kubernetes, Podman and VM drivers that the agent process cannot read the
   sandbox's session token.
@@ -957,7 +1078,7 @@ reused; its grants, lineage store and result files are not part of this design.
 ## Appendices
 
 - [Policy sync between parents and children](appendices/policy-sync.md)
-- [Background jobs](appendices/background-jobs.md)
+- [Long-running work](appendices/background-jobs.md)
 - [End-to-end walkthrough](appendices/walkthrough.md)
 - [Authorization and audit details](appendices/authorization.md)
 - [Decision record](appendices/decision-record.md)

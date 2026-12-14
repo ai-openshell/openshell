@@ -16,6 +16,16 @@ users and sandboxes only", and anonymous callers are refused. On a gateway
 that allows unauthenticated users for development, an anonymous caller is the
 development user.
 
+A user's request names its workspace in the `x-openshell-workspace` header,
+which `openshell mcp serve` sends; the gateway refuses a user's request
+without it. A sandbox sends no workspace: it always acts in its own, which
+the handlers read from its record.
+
+The handler refuses a request that carries an `Origin` header or an
+unsupported `MCP-Protocol-Version`, then takes one unit of the `/mcp` rate
+limit, and only then authenticates. It reads the body, at most 1 MiB and
+within 30 seconds, after the caller is authenticated.
+
 The handler then dispatches the RPC to the gRPC router inside the gateway
 process, with that caller and an in-memory marker saying the request came from
 `/mcp`. The marker is a typed value in the request's extensions, not a header,
@@ -28,7 +38,8 @@ rewrites a request cannot move a child to another parent or workspace.
 
 ## Sandbox callers, per method
 
-- `CreateSandbox`: the caller must be a root. The gateway sets the parent to
+- `CreateSandbox`: the caller must be a root that was not created with
+  `--no-keep` and has no driver configuration. The gateway sets the parent to
   the caller and creates the child in the caller's workspace. The request may
   carry only a name, a workload template and a list of providers. A named
   template must be in the caller's workspace, carry the
@@ -36,7 +47,8 @@ rewrites a request cannot move a child to another parent or workspace.
   without one, the gateway fills in the image, CPU and memory from the caller.
   Either way the child keeps the caller's runtime class and user namespaces.
   Named providers must be attached to the caller; without any, the gateway
-  fills in all of the caller's. Any other fields in the request are refused.
+  fills in all of the caller's. The `create_sandbox` tool refuses an empty
+  `providers` list. Any other fields in the request are refused.
   A name already used by a sandbox that is not the caller's child is refused
   with `already_exists`. Names share one namespace per workspace, so a create
   can tell a sandbox that a name is taken, but nothing else about that
@@ -72,23 +84,26 @@ without an event.
 - **Actor:** the calling sandbox or user.
 - **Outcome:** a refusal by policy or by the request, such as not found or a
   limit, is denied with its code. An internal, unavailable or timed-out call
-  is allowed but failed. For an internal, unknown or unavailable gateway
-  error the agent sees only a request id; the error's text goes to the gateway
-  log and the event (`error_detail`) under the same id. Other refusals keep
-  their message, which is written for agents; a conflict that is worth
-  retrying is reported as `unavailable` with its message. A job step that
-  fails in the child returns up to 200 characters of the child's own error
-  output, which is the child's data rather than the gateway's.
+  is allowed but failed. For an internal, unknown, unavailable or aborted
+  gateway error the agent sees only a request id; the error's text goes to
+  the gateway log and the event (`error_detail`) under the same id. Other
+  refusals keep their message, which is written for agents. A call refused by
+  the gateway's rate limit is reported as `rate_limited` and retryable.
 - **Arguments:** the target; for `create_sandbox` the template, parent, image,
-  providers and new id; for `list` the filter and count; for `exec` the
-  argument list, working directory, timeout and exit code; for jobs the job
-  id, state and exit code. The argument list is kept because "what did it run"
-  is what operators ask, and secrets belong in providers, not command lines.
+  providers, the new id and whether the sandbox already existed or the wait
+  timed out; for `list` the filter and count; for `logs` the line count; for
+  `exec` the working directory, timeout, exit code and whether it timed out.
+  An `exec` call's argument list is recorded only when the gateway's
+  `capture_exec_command` audit setting is on, as for a gRPC exec, because
+  command arguments can hold secrets.
 - **Limits:** every field is capped (argument list 1 KiB, working directory
   512 bytes, others 256 bytes) with a cut marker, so an event stays under
   4 KiB. Stdin, environment values, output, log lines and reply bodies are
   never recorded.
 
-Refusals at the supervisor door are logged as HTTP denials, like other egress
-denials. The door refuses any `Origin` other than `openshell.local`, and
-forwards only the `content-type`, `accept` and `mcp-protocol-version` headers.
+The supervisor logs one HTTP Activity event for each request the door
+answers, and an OCSF configuration change each time the door opens or closes,
+also at startup. The door refuses any `Origin` other than `openshell.local`,
+a chunked body, a body without a `Content-Length` and a content type other
+than JSON. It forwards only the `accept` and `mcp-protocol-version` headers
+and always sends `application/json`.

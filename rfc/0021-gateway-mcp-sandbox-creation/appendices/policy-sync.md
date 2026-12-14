@@ -2,14 +2,16 @@
 
 > This is an appendix to the [RFC](../README.md). Please familiarize yourself with the RFC before reading this.
 
-This appendix shows how a parent's policy reaches its children and what happens in each edge case, as built on the `feat/child-sandboxes/patkraw` branch. In short:
+This appendix shows how a parent's policy reaches its children and what happens in each edge case, as built in [#5641](https://github.com/ai-openshell/openshell/pull/5641). In short:
 
+- A child gets a copy of its parent's latest policy revision when it is created.
+- Each commit of a new parent revision copies it into every child at once. The copy does not wait for the parent to load the revision.
+- The same pass runs at gateway start and every 30 s, so a copy that failed is made again.
 - A child's supervisor still writes its startup policy back. The gateway answers OK and stores nothing.
 - Children always fail closed, whatever failure mode the gateway uses.
-- Every configuration and credential build for a child checks the parent's live record. The child is refused while the parent is missing or blocked, or while its copy is behind the parent's loaded version, and it is served only providers the parent still has.
-- A refusal for a copy that is behind starts a sync for that child. Rebuilds happen at least every 30 s, so a failed sync is retried that often.
-- A provider the parent loses is withheld at the child's next build, and the sync removes it from the child's record.
-- A child whose parent record is gone is stopped.
+- A provider the parent loses is removed from its children in the same store write. Every configuration build, readiness check and provider token request for a child also treats a provider as attached only while the parent has it.
+- A child whose parent record is gone keeps its last policy and loses its providers.
+- With `experimental_enable_child_sandboxes` off, none of this runs.
 
 ## What OpenShell already had
 
@@ -31,60 +33,57 @@ sequenceDiagram
     participant Lead as Lead supervisor
     participant Child as Child supervisor
     User->>GW: policy set lead
-    GW->>GW: validate, store lead v8 as pending
-    GW->>Lead: deliver v8 by push or poll
-    Lead->>Lead: apply network rules
-    Lead->>GW: report v8 loaded
-    GW->>GW: record v8 loaded, lead is a root, start sync in background
-    Note over GW: lock lead, list its children, unlock
-    loop each live child, one at a time
+    GW->>GW: validate, commit lead v8 under lead's lock, release it
+    GW->>GW: list lead's children in its workspace
+    loop each child, one at a time
         GW->>GW: lock lead and child
         GW->>GW: detach providers lead no longer has
-        GW->>GW: check tag
-        alt child tag older than v8
-            GW->>GW: write cleaned copy of v8, tagged parent v8
-        else child already at v8 or newer
+        alt child's latest revision has another hash than lead v8
+            GW->>GW: write the cleaned copy of v8 as the child's next revision
+        else same hash
             GW->>GW: skip
         end
+        GW->>GW: unlock
     end
-    GW->>Child: re-push every child
-    Child->>GW: fetch snapshot, mode always fail_closed
-    Child->>Child: apply copy of v8
-    Child->>GW: report loaded
+    par
+        GW->>Lead: deliver v8 by push or poll
+        Lead->>GW: report v8 loaded or failed
+    and each child that changed
+        GW->>Child: deliver the copy by push or poll
+        Child->>GW: fetch configuration, mode always fail_closed
+        Child->>Child: apply the copy of v8
+        Child->>GW: report loaded or failed
+    end
 ```
+
+The copy is the parent's revision cleaned exactly as a create cleans it, so a child's first revision and its later copies of the same parent revision are identical. The child's revision records no link to the parent's version; the sync compares hashes.
 
 ## What the gateway serves a child
 
 ```mermaid
 flowchart TD
-    A["Child config or credentials are built"] --> M{"Parent record found?"}
-    M -- no --> C0["Not admitted: the parent no longer exists"]
-    M -- yes --> B{"Is the parent blocked?<br/>fail_closed parent rejected<br/>a newer revision"}
-    B -- yes --> C["Not admitted:<br/>parent sandbox 'lead' rejected its latest policy"]
-    C --> D["Child denies all new egress"]
-    C0 --> D
-    B -- no --> K{"Child's copy older than<br/>the parent's loaded version?"}
-    K -- yes --> C2["Not admitted: waiting for a copy;<br/>a sync for this child starts"]
-    C2 --> D
-    K -- no --> E["Serve the child's newest revision,<br/>a copy of the parent's,<br/>plus providers both have,<br/>mode fail_closed"]
+    A["Child configuration is built"] --> P["Keep only the providers<br/>the parent still has;<br/>none when the parent record is gone"]
+    P --> E["Serve the child's own latest revision,<br/>a copy of the parent's,<br/>mode fail_closed"]
     E --> F{"Does the copy load on the child?"}
-    F -- yes --> G["Child enforces exactly the parent's policy"]
+    F -- yes --> G["Child enforces the parent's policy"]
     F -- no --> H["Child fails closed and denies all new egress"]
 ```
+
+Delivery does not compare the child's copy with the parent's load status. A child is served the revision in its own history, whatever the parent has loaded.
 
 ## Who can change a child's policy
 
 ```mermaid
 flowchart LR
     U["User: policy set or policy add"] --> R1["Refused: change the parent's policy"]
-    AP["User: approve, approve all, undo"] --> R1
-    PR["Child's proposals:<br/>from denials or policy.local"] --> R2["Returned as rejected,<br/>never stored, no prover run"]
+    AP["User: approve, reject, undo"] --> R1
+    PR["Child's proposals:<br/>from denials or policy.local"] --> R2["Returned as rejected,<br/>never stored"]
     WB["Child's supervisor:<br/>startup path write-back"] --> R3["Answered OK, nothing stored,<br/>supervisor re-reads the parent's copy"]
     SY["Gateway sync from the parent"] --> OK["Stored as the child's next revision"]
-    PA["Proposal on the parent"] --> PV["Prover check, then approve"] --> PL["Parent loads it"] --> SY
+    PA["Proposal on the parent"] --> PV["Prover check, then approve"] --> PC["Parent revision committed"] --> SY
 ```
 
-## A `fail_closed` parent rejects a policy, then is fixed
+## A parent rejects a revision its children load
 
 ```mermaid
 sequenceDiagram
@@ -93,99 +92,96 @@ sequenceDiagram
     participant GW as Gateway
     participant Lead as Lead supervisor
     participant Child as Child supervisor
-    User->>GW: policy set lead v9, which has a mistake
+    User->>GW: policy set lead v9
+    GW->>GW: commit lead v9, copy it into the child
     GW->>Lead: deliver v9
+    GW->>Child: deliver the copy of v9
     Lead->>GW: report v9 failed
-    Note over Lead: lead denies all new egress
-    GW->>GW: lead is blocked, sync writes nothing
-    GW->>Child: re-push every child
-    Child->>GW: fetch snapshot
-    GW-->>Child: not admitted, parent rejected its latest policy
-    Note over Child: child denies all new egress, history unchanged
-    Note over GW: new children of lead are refused while it is blocked
-    User->>GW: policy set lead v10, fixed
-    GW->>Lead: deliver v10
+    Note over Lead: under fail_closed, lead denies all new egress
+    Child->>GW: report the copy of v9 loaded
+    Note over Child: child enforces v9, which lead does not
+    User->>GW: policy set lead v10
+    GW->>GW: commit lead v10, copy it into the child
     Lead->>GW: report v10 loaded
-    GW->>GW: lead unblocked, copy v10 into child
-    GW->>Child: re-push every child
-    Child->>GW: fetch snapshot
-    GW-->>Child: admitted, copy of v10
-    Note over Child: child enforces v10 again
+    Child->>GW: report the copy of v10 loaded
+    Note over Lead,Child: lead and child enforce the same policy again
 ```
 
-## A child catches up
+The parent and the child each handle their own load result. A child keeps a revision its parent rejected until the parent loads a later one. If that revision grants more access, the child has that access meanwhile. [#6091](https://github.com/ai-openshell/openshell/issues/6091) tracks this.
+
+## A copy that failed is made again
 
 ```mermaid
 sequenceDiagram
     autonumber
-    participant Child as Child supervisor
     participant GW as Gateway
-    Note over Child: offline while lead moved to v8
-    Child->>GW: connect
-    GW->>GW: start a sync for the child in the background
-    GW-->>Child: first configuration: not admitted, copy behind v8
-    GW->>GW: sync copies v8, removes lost providers
-    GW->>Child: re-push
-    Child->>GW: fetch snapshot
-    GW-->>Child: admitted, copy of v8
-    Note over GW: at gateway start, every root's children are synced in the background
+    participant Child as Child supervisor
+    GW->>GW: commit lead v8
+    GW->>GW: copy into the child fails, for example a lock times out
+    Note over GW: the error is logged, the other children are still synced
+    Note over Child: child keeps its last copy
+    GW->>GW: periodic pass, at most 30 s later, or gateway start
+    GW->>GW: child's latest revision has another hash than lead v8, write the copy
+    GW->>Child: deliver the copy of v8
+    Child->>GW: report loaded
 ```
 
 ## A child's parent is gone
 
 ```mermaid
 flowchart TD
-    A["Child supervisor asks for its config"] --> B{"Parent record found by id?"}
-    B -- "store error" --> E["Logged; nothing is decided"]
-    B -- yes --> N["Normal delivery"]
-    B -- no --> C["Not admitted:<br/>the parent sandbox no longer exists"]
-    C --> D["Child denies all new egress"]
-    D --> S["Stopped on reconnect or at gateway start;<br/>record and files kept; start and resume refused"]
+    A["Child's parent record is missing"] --> B["Sync finds no parent: writes nothing"]
+    B --> C["Child keeps its last policy, which no longer changes"]
+    A --> D["Configuration build keeps none of the child's providers"]
+    A --> E["Gateway start does not start the child again;<br/>a running child keeps running"]
+    C --> F["The user deletes the child"]
+    D --> F
+    E --> F
 ```
 
-A root created later under the same name is not the parent, because the parent is looked up by id.
+A parent record goes missing when the parent is deleted while the setting is off, when a gateway version without child sandboxes deletes it, or when its container or pod is removed outside OpenShell. A root created later under the same name is not the parent, because the parent is looked up by id.
 
 ## A child is created while a sync runs
 
 ```mermaid
 sequenceDiagram
     autonumber
-    participant Create as Child create
+    participant NewChild as Child create
     participant Sync as Sync for lead v8
     participant Lock as Lead's lock
-    Create->>Lock: take lead and new child
-    Create->>Create: read lead's enforced policy, save child
-    Create->>Lock: release
-    Sync->>Lock: take lead
-    Sync->>Sync: read lead v8, list children, new child included
+    NewChild->>Lock: take lead and new child
+    NewChild->>NewChild: read lead's latest revision, save child with its copy
+    NewChild->>Lock: release
+    Sync->>Sync: list lead's children
+    Sync->>Lock: take lead and one child
+    Sync->>Sync: compare hashes, copy if they differ
     Sync->>Lock: release
-    Note over Create,Sync: The lock serializes the two. A create either finishes before<br/>the list and gets synced, or starts after v8 is recorded and copies v8 itself.
+    Note over NewChild,Sync: A child created after the list copies lead's latest revision itself,<br/>under lead's lock. A commit of a lead revision waits for a copy in progress or lands before it.
 ```
 
 ## Other edge cases
 
 | Situation | What happens | Why |
 |---|---|---|
-| Child created while the parent has no loaded revision | Refused | A child copies only a policy the parent enforces |
-| Which parent revision is "enforced" | The one at the parent's `current_policy_version`, the last version it reported loaded, read by version | A newer revision marks it superseded before loading, and a failed re-apply marks it failed, so "the newest revision with status loaded" can be missing or older |
-| A "failed" report for the parent's current version | `fail_closed`: parent and children blocked. `retain_last_valid`: children keep that version, and new children copy it | The parent still enforces that version under `retain_last_valid`; an older one could allow more |
-| Two syncs finish out of order, v8 then v7 | v7 is skipped | The child's tag already says v8; a sync only moves a child forward |
-| Sync runs twice for v8 | The second run writes nothing | The tag check makes it safe to repeat |
-| One child's lock times out during a sync | Its siblings are still synced; the error is logged and reported at the end | One stuck child must not hold a revocation back from the others |
-| The child's newest revision has no parent tag | It counts as behind and gets re-copied | Nothing but the sync may decide a child's policy |
-| The parent's copy binds a provider the child lacks | Child is not admitted and fails closed | Children never keep access the parent lost |
+| Child created while the parent has no policy of its own and no global policy is set | Refused: the parent has no policy of its own | There is no parent revision to copy |
+| Child created while a global policy is set and the parent has no policy of its own | Created with no copy; parent and child run the global policy; the sync copies the parent's policy once it has one | A root started under a global policy has no revision of its own |
+| Which parent revision a child copies | The parent's latest revision, whether or not the parent has loaded it | Each sandbox handles its own load result |
+| Sync runs twice for v8 | The second run writes nothing | The child's latest revision already has that hash |
+| One child's copy fails during a sync | Its siblings are still synced; the error is logged and reported at the end; the periodic pass makes the copy again | One stuck child must not hold a change back from the others |
+| The parent's latest revision cannot be copied | The sync for each child fails and is logged; providers the parent lost are still detached first; children keep their last copy | Losing a provider is a revocation, so it does not wait for the policy copy |
+| A child's delete has started | The sync leaves it alone | A record under its delete is not rewritten |
 | Gateway set to `retain_last_valid` | The parent keeps that mode; children always use `fail_closed` | A child that kept its old copy could keep revoked access |
-| Parent uses `retain_last_valid` and has a newer pending or failed revision | Children copy the parent's enforced revision | Children get what the parent enforces |
-| Child's image needs a system path its parent's image lacks | The path is not added; something in the child may get "permission denied" | Child = parent exactly; the gateway log shows the dropped write |
-| Parent is unblocked but the child's copy is already current | The re-push of every child admits it again | This is why re-push runs on every sync, not only when it writes |
+| Child's image needs a system path its parent's image lacks | The path is not added; something in the child may get "permission denied" | A child keeps exactly its parent's policy; its supervisor's write-back is dropped |
 | Provider attach on a child | Allowed only if the parent has the provider, checked under the parent's lock | A child's providers are a subset of its parent's |
-| Global policy active, parent has no policy history | Child create is refused | There is no parent revision to copy |
-| Parent is deleted while it has live children | Refused: "has N child sandboxes; delete them first" | No orphaned children |
-| A child is offline during a parent change | Refused on reconnect until the copy lands, then admitted | Delivery checks the parent, not the sync |
-| The parent's loaded policy cannot be copied | Child refused with that reason; logged once per parent version | A copy that can never succeed must say why |
+| Parent loses a provider | Removed from the parent and its children in one store write; a refused detach changes none of them | Attaching it to the parent again must not give it back to the children |
+| Parent is deleted while it has children | Refused: "has N child sandboxes; delete them first", also while a child's delete is still running | No orphaned children |
+| A child is offline during a parent change | The copy is written to the child's history; the child gets it when it reconnects, as any sandbox gets its latest policy | The sync writes to the store, not to the supervisor |
+| The setting is off | No sync runs; children keep their last copy | With the setting off the gateway does no child work |
 
 ## Still open
 
-- **Up to one rebuild of extra access.** A child keeps its old copy until its next rebuild, about 30 s, if the sync after a parent change fails. Notifying children when the parent loads would close this.
-- **Stopping an orphan by name.** The stop re-reads the child by name and checks its id, but a short window remains before the stop; closing it needs a stop by id in the compute layer.
-- **Failures of a loaded version cannot be told apart.** A "failed" report for the version a parent last loaded may be a re-apply that failed or a late result from a replaced polling session; both are recorded as failed. Under `fail_closed` the children are then blocked with the parent until it loads again.
+- **A child can run a revision its parent rejected.** The copy happens at commit, before the parent loads it. Tracked in [#6091](https://github.com/ai-openshell/openshell/issues/6091).
+- **Up to 30 s of extra access after a failed copy.** A child keeps its old copy until the periodic pass makes the copy again.
+- **No audit event for the gateway's own changes to a child.** Copying a parent's policy into a child, and removing a provider the parent lost, are logged but not recorded as OCSF events on the child.
+- **Workspace scans.** The sync finds a parent's children by listing its workspace, and the periodic pass locks each child even when nothing changed. An index by parent is future work.
+- **A provider and a child that is being deleted.** A parent's provider detach leaves out a child whose delete has started. If that delete fails, the periodic pass removes any provider the parent no longer has, but a provider detached from the parent and attached again meanwhile stays on that child.
