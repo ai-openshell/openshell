@@ -336,6 +336,15 @@ fn validate_target(
         driver_mounts::validate_mount_control_path(target, protected_path)
             .map_err(|error| ImageMountValidationError::field(index, "target", error))?;
     }
+    for runtime_root in crate::container_paths::OCI_RUNTIME_MOUNT_ROOTS {
+        driver_mounts::validate_mount_control_path(target, runtime_root).map_err(|_| {
+            ImageMountValidationError::field(
+                index,
+                "target",
+                format!("must not overlap OCI runtime mount root '{runtime_root}'"),
+            )
+        })?;
+    }
     if let Some(workspace_root) = workspace_root {
         driver_mounts::validate_workspace_mount_target(target, workspace_root)
             .map_err(|error| ImageMountValidationError::field(index, "target", error))?;
@@ -550,10 +559,24 @@ mod tests {
             "/.openshell/runtime/tools",
             "/run",
             "/run/cache",
+            "/proc",
+            "/proc/self",
+            "/sys",
+            "/sys/fs/cgroup",
+            "/dev",
+            "/dev/pts",
+            "/dev/shm",
         ] {
             assert!(
                 validate_image_mounts(&[mount(&image, target)]).is_err(),
                 "{target:?}"
+            );
+        }
+
+        for target in ["/procfs", "/sysroot", "/devtools"] {
+            assert!(
+                validate_image_mounts(&[mount(&image, target)]).is_ok(),
+                "{target:?} should not overlap a runtime mount root"
             );
         }
     }
