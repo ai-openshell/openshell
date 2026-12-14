@@ -13,12 +13,13 @@ mod request_body;
 pub(crate) use http_response::{
     DEFAULT_HTTP_RESPONSE_WHOLE_BODY_TIMEOUT, HttpResponseMiddlewareRelay,
 };
-use http_response::{RelayResponseOptions, finish_response, relay_response};
+use http_response::{
+    RelayResponseOptions, finish_response, parse_connection_close, relay_response,
+};
 #[cfg(test)]
 use http_response::{
     http_response_middleware_fail_open_finding_event, http_response_middleware_invocation_events,
-    parse_connection_close, parse_status_code, response_is_event_stream,
-    strip_response_integrity_headers,
+    parse_status_code, response_is_event_stream, strip_response_integrity_headers,
 };
 pub(crate) use request_body::{
     LiveRequestFailure, RequestBodyReader, prepare_request_body_stream,
@@ -1143,6 +1144,8 @@ where
         transport_failed: false,
         read_eof: false,
     };
+    let head = &req.raw_header[..request_body::request_header_end(&req.raw_header)];
+    let client_wants_close = parse_connection_close(&String::from_utf8_lossy(head));
     let mut client = ResponseProgress {
         client,
         response_started: false,
@@ -1177,6 +1180,11 @@ where
             } else {
                 Err(report)
             }
+        }
+        // The upstream does not see the client's `Connection: close`, so a
+        // client that reads to EOF waits until this side closes.
+        Ok(RelayOutcome::Reusable) if client_wants_close => {
+            finish_response(&mut client, true).await
         }
         result => result,
     }
@@ -10316,6 +10324,73 @@ mod tests {
         );
 
         upstream_task.await.expect("upstream task should complete");
+    }
+
+    #[tokio::test]
+    async fn relay_closes_the_client_after_a_request_with_connection_close() {
+        let response = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+        for (connection, closes) in [("", false), ("Connection: close\r\n", true)] {
+            let (mut proxy_to_upstream, mut upstream_side) = tokio::io::duplex(8192);
+            let (mut app_side, mut proxy_to_client) = tokio::io::duplex(8192);
+
+            let req = L7Request {
+                action: "GET".to_string(),
+                target: "/api".to_string(),
+                query_params: HashMap::new(),
+                raw_header: format!("GET /api HTTP/1.1\r\nHost: example.com\r\n{connection}\r\n")
+                    .into_bytes(),
+                body_length: BodyLength::None,
+            };
+
+            // The upstream keeps its connection open after the response.
+            let upstream_task = tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                let mut total = 0;
+                loop {
+                    let n = upstream_side.read(&mut buf[total..]).await.unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    total += n;
+                    if buf[..total].windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                upstream_side.write_all(response).await.unwrap();
+                upstream_side
+            });
+
+            let outcome = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                relay_http_request_with_resolver(
+                    &req,
+                    &mut proxy_to_client,
+                    &mut proxy_to_upstream,
+                    None,
+                ),
+            )
+            .await
+            .expect("relay must not deadlock")
+            .expect("relay should succeed");
+            assert_eq!(
+                matches!(outcome, RelayOutcome::Consumed),
+                closes,
+                "request with {connection:?}, got {outcome:?}"
+            );
+
+            let _upstream_side = upstream_task.await.expect("upstream task should complete");
+            if closes {
+                let mut received = Vec::new();
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    app_side.read_to_end(&mut received),
+                )
+                .await
+                .expect("the client must see EOF")
+                .unwrap();
+                assert_eq!(received, response);
+            }
+        }
     }
 
     #[tokio::test]

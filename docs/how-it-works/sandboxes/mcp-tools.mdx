@@ -27,7 +27,7 @@ The gateway offers five tools. A user and a sandbox get the same five, with the 
 | `delete` | Delete a sandbox. |
 | `logs` | Read a sandbox's log lines, such as startup errors and policy denials. |
 
-The gateway records each tool call it runs as an [MCP tool call record](/observability/ocsf-json-export#mcp-tool-call-records). The record includes an `exec` command's arguments only when the gateway's `capture_exec_command` audit setting is on.
+The gateway records each tool call it runs as an [MCP tool call record](/observability/ocsf-events#mcp-tool-call-records). The record includes an `exec` command's arguments only when the gateway's `capture_exec_command` audit setting is on.
 
 ## From Inside a Sandbox
 

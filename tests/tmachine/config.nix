@@ -86,6 +86,15 @@ let
       sha256 = "8612ab52ca1383b61dbf54c0a40691aaeba2bb9f4e542134c9ad06fce15a907c";
     }}";
     openbao_fixture_values = "../support/kube/fixtures/openbao-values.yaml";
+    spire_chart = "${pkgs.fetchurl {
+      url = "https://github.com/spiffe/helm-charts-hardened/releases/download/spire-0.30.3/spire-0.30.3.tgz";
+      sha256 = "9e52f523dfb755b0d64b245be04d4085b0cff893aa939270a89b78e56ac62f6f";
+    }}";
+    spire_crds_chart = "${pkgs.fetchurl {
+      url = "https://github.com/spiffe/helm-charts-hardened/releases/download/spire-crds-0.6.1/spire-crds-0.6.1.tgz";
+      sha256 = "ce982e63fc375e392b014fc99e621a55442ab886052413e9bb052f72d66580a8";
+    }}";
+    spire_fixture_values = "../../deploy/helm/openshell/ci/values-spire-broker-stack.yaml";
     postgres_fixture = "../support/kube/fixtures/postgres.yaml";
   };
   # The setup of an environment built on `parent`: its playbooks and inputs,
@@ -159,7 +168,11 @@ let
     ];
   };
   # Base environments, keyed by name: a machine and the playbooks that set up
-  # its container engine (or k3s), with the inputs they read.
+  # its container engine (or k3s), with the inputs they read. Core's own rows
+  # (tests/suites/ci-matrix.yaml) use only the k3s environments. The Docker and
+  # Podman environments, and the feature and userns environments built on
+  # them, are for ai-openshell/desktop, whose driver suites run on them with the
+  # binaries installer. Keep them while desktop does.
   bases = {
     ubuntu-docker-rootful = {
       machine = "ubuntu";
@@ -273,6 +286,66 @@ let
         values = [ "ansible/playbooks/files/k3s-values-ha.yaml" ];
         tls = true;
       })
+      # A six-member shared supervisor pool behind the HA gateway. The shared
+      # supervisor requires gateway TLS.
+      (k3sInstaller {
+        name = "k3s-shared-supervisor-ha";
+        fixtures = [ "postgres" ];
+        values = [
+          "ansible/playbooks/files/k3s-values-ha.yaml"
+          (chartValues "values-supervisor-ha.yaml")
+          "ansible/playbooks/files/k3s-values-supervisor-spread.yaml"
+        ];
+        tls = true;
+      })
+      # A one-member shared supervisor pool that tests scale with Helm.
+      (k3sInstaller {
+        name = "k3s-shared-supervisor-scaling";
+        values = [ (chartValues "values-supervisor-ha-scaling.yaml") ];
+        tls = true;
+      })
+      # One shared supervisor per node. Its tests need two nodes or more.
+      (k3sInstaller {
+        name = "k3s-shared-supervisor-node";
+        values = [ (chartValues "values-supervisor-node.yaml") ];
+        tls = true;
+      })
+      # Warm pools, with dedicated and with shared supervisors.
+      (k3sInstaller {
+        name = "k3s-warm-pool";
+        values = [ (chartValues "values-warm-pool.yaml") ];
+        tls = true;
+      })
+      (k3sInstaller {
+        name = "k3s-warm-pool-shared-supervisor";
+        values = [
+          (chartValues "values-supervisor.yaml")
+          (chartValues "values-warm-pool.yaml")
+        ];
+        tls = true;
+      })
+      # SPIRE serving the SPIFFE Broker API to a gateway with two shared
+      # supervisors, through a Service in front of every agent or, for
+      # node-local, through the agent on the gateway's node.
+      (k3sInstaller {
+        name = "k3s-spire";
+        fixtures = [ "spire" ];
+        values = [ (chartValues "values-supervisor-spiffe.yaml") ];
+        tls = true;
+      })
+      (k3sInstaller {
+        name = "k3s-spire-node-local";
+        fixtures = [
+          "postgres"
+          "spire"
+        ];
+        values = [
+          (chartValues "values-supervisor-spiffe-node-local.yaml")
+          "ansible/playbooks/files/k3s-values-spire-node-local.yaml"
+        ];
+        tls = true;
+        inputs.spire_node_local = "true";
+      })
       (k3sInstaller {
         name = "k3s-workspace-managed";
         fixtures = [ "regcred" ];
@@ -283,6 +356,10 @@ let
         # The supervisor reads the client certificate only with TLS on.
         tls = true;
         testEnv.OPENSHELL_TEST_KUBE_IMAGE_PULL_SECRET = "e2e-regcred";
+      })
+      (k3sInstaller {
+        name = "k3s-workspace-empty-dir";
+        values = [ (chartValues "values-workspace-empty-dir.yaml") ];
       })
       (k3sInstaller {
         name = "k3s-workspace-operator";
@@ -308,6 +385,13 @@ let
         inputs = { };
       }
       {
+        # Installs the gateway and CLI binaries and runs the gateway on the
+        # environment's Docker or Podman engine. ai-openshell/desktop runs its
+        # driver suites on this installer: it stages the openshell-driver-docker
+        # and openshell-driver-podman binaries it builds at the driver inputs
+        # below, and the installer puts the one for the environment's engine
+        # where the gateway launches it. It fails if that driver is missing;
+        # core builds neither, so core has no rows on this installer.
         name = "binaries";
         use_galaxy = false;
         playbooks = [
@@ -317,82 +401,8 @@ let
         inputs = {
           openshell_cli_binary = "../../artifacts/binaries/${muslTarget}/openshell";
           openshell_gateway_binary = "../../artifacts/binaries/${gnuTarget}/openshell-gateway";
-          openshell_e2e_python_image = e2ePythonImage;
-          openshell_supervisor_image = "../../artifacts/images/openshell-supervisor-tmachine.tar";
-          openshell_sandbox_image = "../../artifacts/images/openshell-sandbox-tmachine.tar";
-        };
-      }
-      {
-        name = "deb";
-        use_galaxy = false;
-        playbooks = [
-          "ansible/playbooks/openshell-deb.yaml"
-        ];
-        inputs = {
-          openshell_deb = "../../artifacts/packages/openshell.deb";
-          openshell_e2e_python_image = e2ePythonImage;
-          openshell_supervisor_image = "../../artifacts/images/openshell-supervisor-tmachine.tar";
-          openshell_sandbox_image = "../../artifacts/images/openshell-sandbox-tmachine.tar";
-        };
-      }
-      {
-        # The deb installer, with the Docker compute driver run as an external service,
-        # built from the same revision as the gateway.
-        name = "deb-external-docker-driver";
-        use_galaxy = false;
-        playbooks = [
-          "ansible/playbooks/openshell-deb.yaml"
-        ];
-        inputs = {
-          openshell_deb = "../../artifacts/packages/openshell.deb";
-          openshell_e2e_python_image = e2ePythonImage;
-          openshell_external_driver_binary = "../../artifacts/external-drivers/${gnuTarget}/openshell-driver-docker";
-          openshell_external_driver_name = "external";
-          openshell_supervisor_image = "../../artifacts/images/openshell-supervisor-tmachine.tar";
-          openshell_sandbox_image = "../../artifacts/images/openshell-sandbox-tmachine.tar";
-        };
-      }
-      {
-        # Installs the latest published release, as the baseline of an upgrade
-        # test, and stages the candidate under /var/lib/openshell-qualification
-        # for the `upgrade` disruption to install.
-        name = "deb-upgrade-source";
-        use_galaxy = false;
-        playbooks = [ "ansible/playbooks/openshell-deb-upgrade-source.yaml" ];
-        inputs = {
-          openshell_deb = "../../artifacts/upgrade/deb/source/openshell.deb";
-          openshell_supervisor_image = "../../artifacts/upgrade/source-images/openshell-supervisor-tmachine.tar";
-          openshell_sandbox_image = "../../artifacts/upgrade/source-images/openshell-sandbox-tmachine.tar";
-          openshell_e2e_python_image = e2ePythonImage;
-          openshell_candidate_deb = "../../artifacts/packages/openshell.deb";
-          openshell_candidate_supervisor_image = "../../artifacts/images/openshell-supervisor-tmachine.tar";
-          openshell_candidate_sandbox_image = "../../artifacts/images/openshell-sandbox-tmachine.tar";
-        };
-      }
-      {
-        # The deb-upgrade-source installer for the rpm packages.
-        name = "rpm-upgrade-source";
-        use_galaxy = false;
-        playbooks = [ "ansible/playbooks/openshell-rpm-upgrade-source.yaml" ];
-        inputs = {
-          openshell_rpm = "../../artifacts/upgrade/rpm/source/openshell.rpm";
-          openshell_gateway_rpm = "../../artifacts/upgrade/rpm/source/openshell-gateway.rpm";
-          openshell_supervisor_image = "../../artifacts/upgrade/source-images/openshell-supervisor-tmachine.tar";
-          openshell_sandbox_image = "../../artifacts/upgrade/source-images/openshell-sandbox-tmachine.tar";
-          openshell_e2e_python_image = e2ePythonImage;
-          openshell_candidate_rpm = "../../artifacts/packages/rpm/openshell.rpm";
-          openshell_candidate_gateway_rpm = "../../artifacts/packages/rpm/openshell-gateway.rpm";
-          openshell_candidate_supervisor_image = "../../artifacts/images/openshell-supervisor-tmachine.tar";
-          openshell_candidate_sandbox_image = "../../artifacts/images/openshell-sandbox-tmachine.tar";
-        };
-      }
-      {
-        name = "rpm";
-        use_galaxy = false;
-        playbooks = [ "ansible/playbooks/openshell-rpm.yaml" ];
-        inputs = {
-          openshell_rpm = "../../artifacts/packages/rpm/openshell.rpm";
-          openshell_gateway_rpm = "../../artifacts/packages/rpm/openshell-gateway.rpm";
+          openshell_driver_docker_binary = "../../artifacts/drivers/${gnuTarget}/openshell-driver-docker";
+          openshell_driver_podman_binary = "../../artifacts/drivers/${gnuTarget}/openshell-driver-podman";
           openshell_e2e_python_image = e2ePythonImage;
           openshell_supervisor_image = "../../artifacts/images/openshell-supervisor-tmachine.tar";
           openshell_sandbox_image = "../../artifacts/images/openshell-sandbox-tmachine.tar";
@@ -406,14 +416,6 @@ let
         playbooks = [ "ansible/playbooks/shell.yaml" ];
         inputs = { };
         interactive = true;
-      }
-      {
-        name = "e2e-podman";
-        playbooks = [ "ansible/playbooks/drivers/podman/e2e.yaml" ];
-        inputs = {
-          openshell_podman_e2e_test_bundle = "../../artifacts/test-archives/${muslTarget}/openshell-podman-e2e-tests.tar";
-          openshell_podman_e2e_workload_image = e2ePythonImage;
-        };
       }
     ];
   };
@@ -435,8 +437,8 @@ let
   };
 
   # Runs a test family in a tmachine environment with tests/runner
-  # (`nix run .#openshell-test-runner -- run --environment ubuntu-docker-rootful
-  # --installer deb --family conformance`). It cross-builds guest test bundles
+  # (`nix run .#openshell-test-runner -- run --environment ubuntu-k3s
+  # --installer k3s --family conformance`). It cross-builds guest test bundles
   # and drives tmachine sessions, so it needs the toolchains and the VM tools.
   testRunner = pkgs.writeShellApplication {
     name = "openshell-test-runner";

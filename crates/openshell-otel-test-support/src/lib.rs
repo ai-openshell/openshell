@@ -102,6 +102,58 @@ pub async fn tracing_test_lock() -> tokio::sync::MutexGuard<'static, ()> {
     guard
 }
 
+/// Captures finished spans in memory for the lifetime of the value.
+///
+/// Holds [`tracing_test_lock`] and installs a thread-local subscriber, so
+/// spans created on the test's task are exported to the in-memory exporter.
+pub struct SpanCapture {
+    exporter: opentelemetry_sdk::trace::InMemorySpanExporter,
+    provider: opentelemetry_sdk::trace::SdkTracerProvider,
+    _subscriber: tracing::subscriber::DefaultGuard,
+    _lock: tokio::sync::MutexGuard<'static, ()>,
+}
+
+impl SpanCapture {
+    pub async fn start() -> Self {
+        use tracing_subscriber::layer::SubscriberExt as _;
+
+        let lock = tracing_test_lock().await;
+        let exporter = opentelemetry_sdk::trace::InMemorySpanExporter::default();
+        let provider = opentelemetry_sdk::trace::SdkTracerProvider::builder()
+            .with_simple_exporter(exporter.clone())
+            .build();
+        let subscriber =
+            tracing_subscriber::registry().with(openshell_otel::layer(&provider, "span-capture"));
+        Self {
+            exporter,
+            provider,
+            _subscriber: tracing::subscriber::set_default(subscriber),
+            _lock: lock,
+        }
+    }
+
+    /// Finished spans named `name`, after flushing the provider.
+    #[must_use]
+    pub fn finished(&self, name: &str) -> Vec<opentelemetry_sdk::trace::SpanData> {
+        self.provider.force_flush().expect("flush spans");
+        self.exporter
+            .get_finished_spans()
+            .expect("finished spans")
+            .into_iter()
+            .filter(|span| span.name == name)
+            .collect()
+    }
+}
+
+/// The string form of attribute `key` on `span`, if set.
+#[must_use]
+pub fn span_attribute(span: &opentelemetry_sdk::trace::SpanData, key: &str) -> Option<String> {
+    span.attributes
+        .iter()
+        .find(|attribute| attribute.key.as_str() == key)
+        .map(|attribute| attribute.value.to_string())
+}
+
 /// Verify one compute-driver descriptor exports spans and shared resources.
 pub async fn assert_compute_driver_tracing(
     descriptor: openshell_otel::ComputeDriverTracing,
