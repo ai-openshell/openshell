@@ -141,8 +141,10 @@ GitHub requires **Contents: Read and write** and **Pull requests: Read and write
 To replace the PEM, launch with the new key and a new `--github-provider NAME`. The previous provider keeps serving while the replacement mints its first token. Use the new provider name on subsequent launches after it succeeds. `--reset-refresh` does not replace App keys.
 
 Each sandbox works in one repository, set with `--option repo=OWNER/NAME`.
-The default and currently only accepted value is `ai-openshell/openshell`,
-because the provider profiles reach no other repository.
+It accepts `ai-openshell/openshell` (the default) and `ai-openshell/desktop`.
+Desktop uses its own review-only providers, `providers/github-gator-desktop.yaml`
+and `providers/github-app-gator-desktop.yaml`: they reach only desktop, cannot
+approve workflow runs, and the App token is scoped to desktop.
 
 Use `--once` for a single reconciliation cycle and `--poll-interval <seconds>`
 to change the default 15-minute watch cadence. Use `--option reviewer=team`

@@ -659,7 +659,7 @@ for ((provider_index = 0; provider_index < PROVIDER_COUNT; provider_index++)); d
     name_var="PROVIDER_${provider_index}_NAME"
     refresh_key_var="PROVIDER_${provider_index}_REFRESH_CREDENTIAL_KEY"
     case "${!profile_var}" in
-        github-gator|github-app-gator)
+        github-gator|github-app-gator|github-gator-desktop|github-app-gator-desktop)
             [[ -z "$GITHUB_PROVIDER_OVERRIDE" ]] || set_var "$name_var" "$GITHUB_PROVIDER_OVERRIDE"
             ;;
         codex-gator)

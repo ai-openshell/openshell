@@ -543,6 +543,20 @@ ruby -ryaml -e '
     .filter_map { |rule| rule["allow"] }.select { |rule| rule["method"] == "POST" }
   abort "App cannot submit reviews to OpenShell" unless writes.any? { |rule| rule.fetch("path") == "/repos/ai-openshell/openshell/pulls/*/reviews" }
 ' "$profile"
+# Desktop Gators are review-only: their profiles reach only desktop (plus the
+# openshell manifest for the stale-payload check) and cannot approve runs.
+ruby -ryaml -e '
+  ARGV.each do |file|
+    rules = YAML.safe_load_file(file).fetch("endpoints").flat_map { |e| e.fetch("rules", []) }.filter_map { |r| r["allow"] }
+    rules.each do |rule|
+      path = rule["path"].to_s
+      next unless path.include?("/ai-openshell/") || path.include?("NVIDIA")
+      next if path == "/repos/ai-openshell/openshell/contents/.agents/agents/gator/agent.yaml" && rule["method"] == "GET"
+      abort "#{file}: #{path} leaves ai-openshell/desktop" unless path.match?(%r{\A/(repos/)?ai-openshell/desktop([/.]|\z)})
+      abort "#{file}: #{path} approves workflow runs" if path.include?("/actions/runs/")
+    end
+  end
+' "$(dirname "$WRAPPER")/../providers/github-gator-desktop.yaml" "$(dirname "$WRAPPER")/../providers/github-app-gator-desktop.yaml"
 rm -rf "$approval_dir"
 
 printf 'PASS: gh same-SHA guard tests\n'

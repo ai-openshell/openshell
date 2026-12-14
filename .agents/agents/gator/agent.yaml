@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 id: gator
-payload_version: 30
+payload_version: 31
 display_name: Gator Gate Agent
 description: Validate and monitor OpenShell GitHub issues and pull requests through the gator state machine.
 
@@ -36,9 +36,9 @@ runtime:
     github:
       values: [user, app]
       default: user
-    # Providers reach only ai-openshell/openshell until #6553 step 2.
+    # Each value needs its own providers below.
     repo:
-      values: [ai-openshell/openshell]
+      values: [ai-openshell/openshell, ai-openshell/desktop]
       default: ai-openshell/openshell
 
 profile_paths:
@@ -54,7 +54,7 @@ providers:
   - id: github
     name: github-gator
     profile: github-gator
-    option: {github: user}
+    option: {github: user, repo: ai-openshell/openshell}
     credential_mode: explicit
     credentials:
       - env: GITHUB_TOKEN
@@ -67,7 +67,7 @@ providers:
     # The old provider keeps its read-only Contents scope on refresh.
     name: github-gator-app-v2
     profile: github-app-gator
-    option: {github: app}
+    option: {github: app, repo: ai-openshell/openshell}
     credential_mode: runtime
     refresh:
       credential_key: GITHUB_TOKEN
@@ -83,6 +83,43 @@ providers:
         - name: permissions
           # GitHub requires Contents write for resolveReviewThread.
           value: '{"actions":"write","checks":"read","contents":"write","issues":"write","members":"read","pull_requests":"write","statuses":"write"}'
+        - name: private_key
+          secret: true
+          source:
+            kind: file
+            path_env: GATOR_GITHUB_APP_PRIVATE_KEY_FILE
+
+  - id: github-desktop
+    name: github-gator-desktop
+    profile: github-gator-desktop
+    option: {github: user, repo: ai-openshell/desktop}
+    credential_mode: explicit
+    credentials:
+      - env: GITHUB_TOKEN
+        source:
+          kind: host_command
+          command: gh auth token
+        export: true
+
+  - id: github-app-desktop
+    name: github-gator-app-desktop
+    profile: github-app-gator-desktop
+    option: {github: app, repo: ai-openshell/desktop}
+    credential_mode: runtime
+    refresh:
+      credential_key: GITHUB_TOKEN
+      strategy: github-app-installation
+      materials:
+        - name: client_id
+          value: Iv23liXeS0Vd5XOUzVgN
+        - name: installation_id
+          value: "187638323"
+        # ai-openshell/desktop
+        - name: repository_ids
+          value: "[1439928637]"
+        - name: permissions
+          # Review only: no actions permission, so no workflow-run approval.
+          value: '{"checks":"read","contents":"write","issues":"write","members":"read","pull_requests":"write","statuses":"write"}'
         - name: private_key
           secret: true
           source:
