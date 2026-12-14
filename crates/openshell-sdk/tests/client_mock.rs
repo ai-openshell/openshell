@@ -1579,7 +1579,7 @@ async fn workspace_image_mount_retry_preflights_and_preserves_workspace() {
 }
 
 #[tokio::test]
-async fn saved_template_mounts_are_preflighted_for_workspace_retry() {
+async fn saved_template_mount_workspace_retry_skips_client_preflight() {
     let state = Arc::new(MockState {
         supports_image_mounts: true,
         template_image_mounts: vec![proto::datamodel::v1::ImageMount {
@@ -1603,23 +1603,15 @@ async fn saved_template_mounts_are_preflighted_for_workspace_retry() {
         .await
         .unwrap();
 
-    let template_get = state.last_template_get.lock().await.clone().unwrap();
-    assert_eq!(
-        selected_workspace(&template_get.workspace_scope),
-        Some("team-b")
-    );
-    let capability_request = state.last_capability_request.lock().await.clone().unwrap();
-    assert_eq!(
-        selected_workspace(&capability_request.workspace_scope),
-        Some("team-b")
-    );
+    assert!(state.last_template_get.lock().await.is_none());
+    assert!(state.last_capability_request.lock().await.is_none());
     let create = state.last_create.lock().await.clone().unwrap();
     assert_eq!(create.workload_template, "mounted-template");
     assert_eq!(selected_workspace(&create.workspace_scope), Some("team-b"));
 }
 
 #[tokio::test]
-async fn default_saved_template_mount_retry_preflights_default_workspace() {
+async fn default_saved_template_mount_retry_skips_client_preflight() {
     let state = Arc::new(MockState {
         supports_image_mounts: true,
         template_image_mounts: vec![proto::datamodel::v1::ImageMount {
@@ -1642,17 +1634,14 @@ async fn default_saved_template_mount_retry_preflights_default_workspace() {
         .await
         .unwrap();
 
-    let capability_request = state.last_capability_request.lock().await.clone().unwrap();
-    assert_eq!(
-        selected_workspace(&capability_request.workspace_scope),
-        Some("default")
-    );
+    assert!(state.last_template_get.lock().await.is_none());
+    assert!(state.last_capability_request.lock().await.is_none());
     let create = state.last_create.lock().await.clone().unwrap();
     assert_eq!(create.workload_template, "mounted-template");
 }
 
 #[tokio::test]
-async fn saved_template_mount_create_fails_closed_when_gateway_lacks_capability() {
+async fn saved_template_mount_create_skips_capability_preflight() {
     let state = Arc::new(MockState {
         template_image_mounts: vec![proto::datamodel::v1::ImageMount {
             image: image_mount().image,
@@ -1664,15 +1653,17 @@ async fn saved_template_mount_create_fails_closed_when_gateway_lacks_capability(
     let endpoint = start_mock(state.clone()).await;
     let client = connect(&endpoint).await;
 
-    let error = client
+    let sandbox = client
         .create_sandbox_from_template(SandboxTemplateCreateSpec {
             template_name: "mounted-template".into(),
             ..Default::default()
         })
         .await
-        .unwrap_err();
-    assert!(error.to_string().contains("upgrade every gateway instance"));
-    assert_eq!(state.create_calls.load(Ordering::SeqCst), 0);
+        .unwrap();
+    assert_eq!(sandbox.name, "generated");
+    assert_eq!(state.create_calls.load(Ordering::SeqCst), 1);
+    assert!(state.last_template_get.lock().await.is_none());
+    assert!(state.last_capability_request.lock().await.is_none());
 }
 
 #[tokio::test]

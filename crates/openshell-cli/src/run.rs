@@ -1185,28 +1185,6 @@ pub async fn sandbox_create(
     if !image_mounts.is_empty() {
         ensure_image_mount_support(&mut client, workspace).await?;
     }
-    if let Some(template_name) = template {
-        let response = client
-            .get_sandbox_template(GetSandboxTemplateRequest {
-                name: template_name.to_string(),
-                workspace_scope: Some(openshell_core::proto::workspace_selector(
-                    workspace.to_string(),
-                )),
-            })
-            .await
-            .into_diagnostic()?;
-        let template_mounts = response
-            .into_inner()
-            .template
-            .and_then(|template| template.spec)
-            .and_then(|spec| spec.workload)
-            .map(|workload| workload.image_mounts)
-            .unwrap_or_default();
-        if !template_mounts.is_empty() {
-            ensure_image_mount_support(&mut client, workspace).await?;
-        }
-    }
-
     // Provider profiles are import-only, so the catalog lives on the gateway.
     // Its only consumer is the credential warning, which is advisory: an
     // unreachable catalog degrades the warning to its generic form rather than
