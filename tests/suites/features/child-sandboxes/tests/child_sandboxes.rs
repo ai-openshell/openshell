@@ -13,12 +13,11 @@
 //! The gateway must have `experimental_enable_child_sandboxes = true` under
 //! `[openshell.gateway]`. It must also write its OCSF events as JSONL
 //! (`OPENSHELL_OCSF_JSON=1`) to a directory the tests can read, named by
-//! `OPENSHELL_TEST_GATEWAY_OCSF_DIR`, such as
-//! `/home/tmachine/.local/state/openshell/logs`. Under
-//! `openshell-test-runner`, the tmachine `<base>-child-sandboxes` environments
-//! do both (`tests/tmachine/ansible/playbooks/child-sandboxes.yaml`); against
-//! your own gateway, set the variable yourself. A missing variable fails the
-//! test that reads it; it never skips it.
+//! `OPENSHELL_TEST_GATEWAY_OCSF_DIR`. Under `openshell-test-runner`, the
+//! tmachine `k3s-child-sandboxes` installer does both
+//! (`deploy/helm/openshell/ci/values-child-sandboxes.yaml`); against your own
+//! gateway, set the variable yourself. A missing variable fails the test that
+//! reads it; it never skips it.
 //!
 //! Each test creates its parent before its children, so cleanup deletes the
 //! children first.

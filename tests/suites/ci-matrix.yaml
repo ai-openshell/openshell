@@ -22,6 +22,7 @@
 installers:
   binaries:                   {}
   k3s:                        {}
+  k3s-child-sandboxes:        {}
   k3s-credentials-secrets:    {}
   k3s-credentials-vault:      {}
   k3s-ha:                     {}
@@ -86,6 +87,7 @@ rows:
   - { suite: features/host-gateway,              environment: ubuntu-k3s,                                  installer: k3s }
   - { suite: features/resource-limits,           environment: ubuntu-k3s,                                  installer: k3s }
   - { suite: features/routable-host-ip,          environment: ubuntu-k3s,                                  installer: k3s }
+  - { suite: features/child-sandboxes,           environment: ubuntu-k3s,                                  installer: k3s-child-sandboxes }
   - { suite: drivers/kubernetes/credential-drivers, environment: ubuntu-k3s,                               installer: k3s-credentials-secrets }
   - { suite: drivers/kubernetes/credential-drivers, environment: ubuntu-k3s,                               installer: k3s-credentials-vault }
   - { suite: conformance,                        environment: ubuntu-k3s,                                  installer: k3s-ha }
