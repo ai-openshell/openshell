@@ -302,12 +302,6 @@ impl OpenShellClient {
         &self,
         spec: SandboxTemplateCreateSpec,
     ) -> Result<SandboxRef> {
-        if self
-            .template_uses_image_mounts("default", &spec.template_name)
-            .await?
-        {
-            self.require_image_mount_support("default").await?;
-        }
         let request = create_sandbox_from_template_request(spec);
         let response = self
             .unary(|mut grpc| {
@@ -349,12 +343,6 @@ impl OpenShellClient {
         spec: SandboxTemplateCreateSpec,
         options: CreateRetryOptions,
     ) -> Result<SandboxRef> {
-        if self
-            .template_uses_image_mounts("default", &spec.template_name)
-            .await?
-        {
-            self.require_image_mount_support("default").await?;
-        }
         let request = create_sandbox_from_template_request(spec);
         Box::pin(self.create_with_retry(request, "default", options)).await
     }
@@ -1066,22 +1054,6 @@ impl OpenShellClient {
         Ok(())
     }
 
-    async fn template_uses_image_mounts(&self, workspace: &str, name: &str) -> Result<bool> {
-        let response = self
-            .unary(|mut grpc| {
-                let request = proto::GetSandboxTemplateRequest {
-                    name: name.to_string(),
-                    workspace_scope: Some(proto::workspace_selector(workspace)),
-                };
-                async move { grpc.get_sandbox_template(request).await }
-            })
-            .await?;
-        Ok(response
-            .template
-            .as_ref()
-            .is_some_and(template_has_image_mounts))
-    }
-
     /// Errors that exec would hit anyway are returned; any other failed lookup
     /// leaves the call unrouted.
     async fn owner_of(&self, workspace: &str, name: &str) -> Result<Option<AsciiMetadataValue>> {
@@ -1528,15 +1500,6 @@ impl WorkspaceScopedClient {
         &self,
         spec: SandboxTemplateCreateSpec,
     ) -> Result<SandboxRef> {
-        if self
-            .client
-            .template_uses_image_mounts(&self.workspace, &spec.template_name)
-            .await?
-        {
-            self.client
-                .require_image_mount_support(&self.workspace)
-                .await?;
-        }
         let mut request = create_sandbox_from_template_request(spec);
         request.workspace_scope = Some(proto::workspace_selector(&self.workspace));
         let response = self
@@ -1580,15 +1543,6 @@ impl WorkspaceScopedClient {
         spec: SandboxTemplateCreateSpec,
         options: CreateRetryOptions,
     ) -> Result<SandboxRef> {
-        if self
-            .client
-            .template_uses_image_mounts(&self.workspace, &spec.template_name)
-            .await?
-        {
-            self.client
-                .require_image_mount_support(&self.workspace)
-                .await?;
-        }
         let mut request = create_sandbox_from_template_request(spec);
         request.workspace_scope = Some(proto::workspace_selector(&self.workspace));
         Box::pin(

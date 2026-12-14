@@ -1689,13 +1689,8 @@ async fn sandbox_create_rejects_mounts_when_selected_driver_lacks_support() {
 }
 
 #[tokio::test]
-async fn sandbox_create_from_mount_template_checks_stored_mounts() {
+async fn sandbox_create_from_mount_template_skips_client_preflight() {
     let server = run_server().await;
-    server
-        .openshell
-        .state
-        .supports_image_mounts
-        .store(true, Ordering::SeqCst);
     *server.openshell.state.template_image_mounts.lock().await = vec![test_image_mount()];
     let tls = test_tls(&server);
 
@@ -1712,28 +1707,45 @@ async fn sandbox_create_from_mount_template_checks_stored_mounts() {
         &tls,
     )
     .await
-    .expect("saved-template create should preflight its stored mounts");
+    .expect("saved-template create should go directly to the gateway");
 
     let requests = create_requests(&server).await;
     assert_eq!(requests.len(), 1);
     assert_eq!(requests[0].workload_template, "mounted-template");
     assert!(requests[0].spec.as_ref().unwrap().template.is_none());
-    assert_eq!(
+    assert!(
+        server
+            .openshell
+            .state
+            .template_get_requests
+            .lock()
+            .await
+            .is_empty()
+    );
+    assert!(
         server
             .openshell
             .state
             .capability_requests
             .lock()
             .await
-            .len(),
-        1
+            .is_empty()
     );
 }
 
 #[tokio::test]
-async fn sandbox_create_from_mount_template_rejects_unsupported_driver() {
+async fn sandbox_create_from_mount_template_surfaces_gateway_rejection() {
     let server = run_server().await;
     *server.openshell.state.template_image_mounts.lock().await = vec![test_image_mount()];
+    server
+        .openshell
+        .state
+        .create_failures
+        .lock()
+        .await
+        .push_back(Status::failed_precondition(
+            "compute driver does not support first-class image mounts",
+        ));
     let tls = test_tls(&server);
 
     let error = run::sandbox_create(
@@ -1749,19 +1761,33 @@ async fn sandbox_create_from_mount_template_rejects_unsupported_driver() {
         &tls,
     )
     .await
-    .expect_err("saved-template mounts need selected-driver support");
+    .expect_err("the gateway should reject unsupported saved-template mounts");
 
-    assert!(error.to_string().contains("selected compute driver"));
-    assert!(create_requests(&server).await.is_empty());
-    assert_eq!(
+    assert!(
+        error
+            .to_string()
+            .contains("does not support first-class image mounts")
+    );
+    let requests = create_requests(&server).await;
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].workload_template, "mounted-template");
+    assert!(
+        server
+            .openshell
+            .state
+            .template_get_requests
+            .lock()
+            .await
+            .is_empty()
+    );
+    assert!(
         server
             .openshell
             .state
             .capability_requests
             .lock()
             .await
-            .len(),
-        1
+            .is_empty()
     );
 }
 
