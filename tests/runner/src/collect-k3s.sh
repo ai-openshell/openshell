@@ -8,7 +8,13 @@
 # kubeconfig, Secrets, environment dumps, or complete Pod specifications.
 set -u
 umask 077
-gateway_log=$1
+
+# fs.protected_regular refuses root an O_CREAT open, '>>' included, of another
+# user's file in sticky /var/tmp. Create the file as root, keep it open, and
+# hand it to the invoking user, who copies it out.
+rm -f "$1"
+exec 3>"$1"
+chown "${SUDO_UID:-0}:${SUDO_GID:-0}" "$1"
 
 redact() {
   sed -E \
@@ -92,7 +98,7 @@ collect_log() {
       timeout 60s /usr/local/bin/k3s kubectl --request-timeout=30s -n openshell logs "$pod" \
         -c openshell-gateway $flag --timestamps 2>&1
       printf '\ncommand status: %s\n' "$?"
-    done | redact >>"$gateway_log"
+    done | redact >&3
   done
   printf '\n### Gateway logs\nIn k3s-gateway.log.\n'
   collect 'Memory' free -m

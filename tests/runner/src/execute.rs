@@ -614,9 +614,8 @@ async fn collect_k3s_diagnostics(session: &Session, dir: &Path) -> Result<()> {
             &[
                 "sh",
                 "-c",
-                // The unprivileged user creates both files, so it can copy
-                // them out; the script, as root, appends the gateway logs.
-                r#": >"$3" && timeout "$1" sudo -n bash -c "$2" collect-k3s "$3" >"$0" 2>&1"#,
+                // The script writes the gateway logs to "$3".
+                r#"timeout "$1" sudo -n bash -c "$2" collect-k3s "$3" >"$0" 2>&1"#,
                 COLLECT_K3S_OUTPUT,
                 &guest_limit,
                 COLLECT_K3S,
@@ -634,10 +633,10 @@ async fn collect_k3s_diagnostics(session: &Session, dir: &Path) -> Result<()> {
     let gateway = session
         .copy_out(COLLECT_K3S_GATEWAY_OUTPUT, &dir.join("k3s-gateway.log"))
         .await;
-    if let Err(error) = &gateway {
+    if let Err(error) = gateway {
         eprintln!("==> copying the k3s gateway logs failed: {error:#}");
     }
-    diagnostics.and(gateway)
+    diagnostics
 }
 
 fn checked(step: &str, output: Output) -> Result<String> {

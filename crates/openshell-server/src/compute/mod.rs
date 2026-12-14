@@ -6238,13 +6238,14 @@ impl ComputeRuntime {
         }
 
         // The snapshot may describe a previous runtime generation
-        // (`snapshot_needs_live_check`). Release this sandbox's local mutation lock, wait for that lifecycle
-        // operation, and then reread both the driver and store before applying
-        // an authoritative observation. A first-attempt ambiguous snapshot
-        // waits on the per-sandbox gate as before. A retry only tries the gate
-        // without blocking: the sequential watch loop must never stall behind a
-        // lifecycle operation that holds the gate across a slow driver RPC, so
-        // a busy gate defers the stale retry to reconciliation instead.
+        // (`snapshot_needs_live_check`). Release this sandbox's local mutation
+        // lock, wait for that lifecycle operation, and then reread both the
+        // driver and store before applying an authoritative observation. A
+        // first-attempt ambiguous snapshot waits on the per-sandbox gate as
+        // before. A retry only tries the gate without blocking: the sequential
+        // watch loop must never stall behind a lifecycle operation that holds
+        // the gate across a slow driver RPC, so a busy gate defers the stale
+        // retry to reconciliation instead.
         let existing_name = existing_sandbox.as_ref().map_or_else(
             || incoming.name.clone(),
             |sandbox| sandbox.object_name().to_string(),
