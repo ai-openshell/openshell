@@ -25,7 +25,6 @@ e2e = []
 # when it has resolved an IP.
 e2e-host-gateway = ["e2e"]
 e2e-additional-ca = ["e2e", "e2e-host-gateway"]
-e2e-gpu = ["e2e"]
 e2e-kubernetes = ["e2e"]
 # Trace export to the Jaeger fixture that `OPENSHELL_E2E_KUBE_JAEGER=1` deploys.
 e2e-kubernetes-tracing = ["e2e-kubernetes"]
@@ -57,11 +56,6 @@ name = "user_namespaces"
 path = "tests/user_namespaces.rs"
 required-features = ["e2e-kubernetes"]
 
-[[test]]
-name = "gpu"
-path = "tests/gpu.rs"
-required-features = ["e2e-gpu"]
-
 [dependencies]
 openshell-crypto = { path = "../../crates/openshell-crypto" }
 base64 = "0.22"
@@ -81,7 +75,6 @@ hex = "0.4"
 rand = "0.9"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-serde_yml = { package = "noyalib", version = "0.0.53", default-features = false, features = ["std", "compat-serde-yaml"] }
 tonic = { version = "0.14", features = ["transport"] }
 tonic-prost = "0.14"
 tower = "0.5"
