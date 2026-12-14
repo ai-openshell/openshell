@@ -557,7 +557,7 @@ const WAIT_K3S_CONTROLLER_TIMEOUT: Duration = Duration::from_mins(12);
 
 /// Where the guest keeps the script's output until it is copied out.
 const COLLECT_K3S_OUTPUT: &str = "/var/tmp/openshell-k3s-diagnostics.txt";
-/// Prints the complete logs of the gateway Pods on a k3s guest.
+/// Prints the gateway Pods' current and previous container logs on a k3s guest.
 const COLLECT_K3S_GATEWAY: &str = include_str!("collect-k3s-gateway.sh");
 /// Where the guest keeps the gateway logs until they are copied out.
 const COLLECT_K3S_GATEWAY_OUTPUT: &str = "/var/tmp/openshell-k3s-gateway.log";

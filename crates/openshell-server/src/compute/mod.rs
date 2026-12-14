@@ -6162,8 +6162,9 @@ impl ComputeRuntime {
         // which re-queries the driver, so a retry cannot apply a stale snapshot
         // over a Starting, Ready, or Stopped transition: for those phases the
         // path either applies the live driver snapshot or retains the current
-        // state. When the driver re-read fails or reports nothing and the fresh
-        // record's phase is outside those three (Provisioning, Error, Deleting,
+        // state. The same holds for a suspended snapshot over Provisioning.
+        // When the driver re-read fails or reports nothing and the fresh
+        // record's phase is outside those (Provisioning, Error, Deleting,
         // Unknown), the original event snapshot proceeds to
         // `apply_sandbox_update_locked` exactly as on a first attempt.
         for attempt in 1..=WATCH_UPDATE_CAS_RETRY_LIMIT {
@@ -6305,7 +6306,10 @@ impl ComputeRuntime {
 
         // Only an authoritative live read replaces the event snapshot; every
         // other outcome keeps it, so a retry re-enters with the original
-        // snapshot and revalidates it against the fresh record.
+        // snapshot and revalidates it against the fresh record. An unverified
+        // suspension must not stop a replacement still awaiting admission.
+        let unverified_suspension = current_phase == SandboxPhase::Provisioning
+            && derive_phase(incoming.status.as_ref()) == SandboxPhase::Stopped;
         let replacement;
         let incoming = match observed {
             Ok(Some(live)) if live.id == incoming.id && live.status.is_some() => {
@@ -6313,10 +6317,11 @@ impl ComputeRuntime {
                 &replacement
             }
             Ok(Some(_) | None) | Err(_)
-                if matches!(
-                    current_phase,
-                    SandboxPhase::Starting | SandboxPhase::Ready | SandboxPhase::Stopped
-                ) =>
+                if unverified_suspension
+                    || matches!(
+                        current_phase,
+                        SandboxPhase::Starting | SandboxPhase::Ready | SandboxPhase::Stopped
+                    ) =>
             {
                 warn!(
                     sandbox_id = %incoming.id,
@@ -15517,101 +15522,127 @@ mod tests {
 
     /// Regression for #6551. A Kubernetes stop reports `Ready=False` with
     /// `Suspended=True`. When that snapshot is still queued after a restart,
-    /// it must not stop the replacement once its supervisor made it Ready.
+    /// it must not stop the replacement once its supervisor made it
+    /// Provisioning or Ready, unless the live driver confirms the suspension.
     #[tokio::test]
-    async fn suspended_snapshot_after_restart_ready_is_revalidated() {
-        for (live_suspended, admitted) in
-            [(false, false), (false, true), (true, false), (true, true)]
-        {
-            let driver = ControlledDriver::new();
-            let sandbox = sandbox_record(
-                "sb-restart-stop",
-                "sandbox-restart-stop",
-                SandboxPhase::Stopped,
-            );
-            let mut suspended = ready_driver_sandbox(sandbox.object_id(), sandbox.object_name());
-            let mut status = make_driver_status(make_driver_condition(
-                "SandboxSuspended",
-                "Sandbox is suspended",
-            ));
-            status.conditions.push(DriverCondition {
-                r#type: "Suspended".to_string(),
-                status: "True".to_string(),
-                reason: "PodTerminated".to_string(),
-                message: "Pod was terminated".to_string(),
-                transition_time: None,
-            });
-            suspended.status = Some(status);
-            let live = if live_suspended {
-                suspended.clone()
-            } else {
-                ready_driver_sandbox(sandbox.object_id(), sandbox.object_name())
-            };
-            driver.set_get_outcome(ControlledGetOutcome::Sandbox(Box::new(live)));
-            let runtime = test_runtime(driver).await;
-            runtime.store.put_message(&sandbox).await.unwrap();
+    async fn suspended_snapshot_after_restart_is_revalidated() {
+        #[derive(Clone, Copy, Debug)]
+        enum LiveRead {
+            Running,
+            Suspended,
+            Missing,
+            Error,
+        }
+        for live_read in [
+            LiveRead::Running,
+            LiveRead::Suspended,
+            LiveRead::Missing,
+            LiveRead::Error,
+        ] {
+            for admitted in [false, true] {
+                let driver = ControlledDriver::new();
+                let sandbox = sandbox_record(
+                    "sb-restart-stop",
+                    "sandbox-restart-stop",
+                    SandboxPhase::Stopped,
+                );
+                let mut suspended =
+                    ready_driver_sandbox(sandbox.object_id(), sandbox.object_name());
+                let mut status = make_driver_status(make_driver_condition(
+                    "SandboxSuspended",
+                    "Sandbox is suspended",
+                ));
+                status.conditions.push(DriverCondition {
+                    r#type: "Suspended".to_string(),
+                    status: "True".to_string(),
+                    reason: "PodTerminated".to_string(),
+                    message: "Pod was terminated".to_string(),
+                    transition_time: None,
+                });
+                suspended.status = Some(status);
+                let runtime = test_runtime(driver.clone()).await;
+                runtime.store.put_message(&sandbox).await.unwrap();
 
-            runtime
-                .start_sandbox("default", sandbox.object_name())
-                .await
-                .unwrap();
-            register_test_supervisor_session(&runtime, sandbox.object_id());
-            runtime
-                .supervisor_session_connected(sandbox.object_id(), "replacement")
-                .await
-                .unwrap();
-            // Provisioning until the configuration is admitted, then Ready.
-            if admitted {
-                let accepted = openshell_core::proto::SandboxConfigurationAdmission {
-                    instance_id: "configuration-1".into(),
-                    state: openshell_core::proto::ConfigurationAdmissionState::Accepted.into(),
-                    policy_version: 1,
-                    config_revision: 1,
-                    ..Default::default()
-                };
                 runtime
-                    .supervisor_session_admission(
-                        sandbox.object_id(),
-                        "session-1",
-                        "replacement",
-                        &accepted,
-                    )
+                    .start_sandbox("default", sandbox.object_name())
                     .await
                     .unwrap();
-            }
-            let running = runtime
-                .store
-                .get_message::<Sandbox>(sandbox.object_id())
-                .await
-                .unwrap()
-                .unwrap()
-                .phase();
-            assert_eq!(
-                running,
+                register_test_supervisor_session(&runtime, sandbox.object_id());
+                runtime
+                    .supervisor_session_connected(sandbox.object_id(), "replacement")
+                    .await
+                    .unwrap();
+                // Provisioning until the configuration is admitted, then Ready.
                 if admitted {
-                    SandboxPhase::Ready
-                } else {
-                    SandboxPhase::Provisioning
-                } as i32
-            );
+                    let accepted = openshell_core::proto::SandboxConfigurationAdmission {
+                        instance_id: "configuration-1".into(),
+                        state: openshell_core::proto::ConfigurationAdmissionState::Accepted.into(),
+                        policy_version: 1,
+                        config_revision: 1,
+                        ..Default::default()
+                    };
+                    runtime
+                        .supervisor_session_admission(
+                            sandbox.object_id(),
+                            "session-1",
+                            "replacement",
+                            &accepted,
+                        )
+                        .await
+                        .unwrap();
+                }
+                let running = runtime
+                    .store
+                    .get_message::<Sandbox>(sandbox.object_id())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .phase();
+                assert_eq!(
+                    running,
+                    if admitted {
+                        SandboxPhase::Ready
+                    } else {
+                        SandboxPhase::Provisioning
+                    } as i32
+                );
 
-            runtime.apply_sandbox_update(suspended).await.unwrap();
+                driver.set_get_outcome(match live_read {
+                    LiveRead::Running => ControlledGetOutcome::Sandbox(Box::new(
+                        ready_driver_sandbox(sandbox.object_id(), sandbox.object_name()),
+                    )),
+                    LiveRead::Suspended => {
+                        ControlledGetOutcome::Sandbox(Box::new(suspended.clone()))
+                    }
+                    LiveRead::Missing => ControlledGetOutcome::Missing,
+                    LiveRead::Error => ControlledGetOutcome::Error("injected driver read outage"),
+                });
+                runtime.apply_sandbox_update(suspended).await.unwrap();
 
-            let stored = runtime
-                .store
-                .get_message::<Sandbox>(sandbox.object_id())
-                .await
-                .unwrap()
-                .unwrap();
-            assert_eq!(
-                stored.phase(),
-                if live_suspended {
-                    SandboxPhase::Stopped as i32
-                } else {
-                    running
-                },
-                "only a live suspension may stop the restarted sandbox"
-            );
+                let stored = runtime
+                    .store
+                    .get_message::<Sandbox>(sandbox.object_id())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let confirmed = matches!(live_read, LiveRead::Suspended);
+                assert_eq!(
+                    stored.phase(),
+                    if confirmed {
+                        SandboxPhase::Stopped as i32
+                    } else {
+                        running
+                    },
+                    "{live_read:?} live read, admitted {admitted}: only a live suspension may stop the restarted sandbox"
+                );
+                assert_eq!(
+                    runtime
+                        .supervisor_sessions
+                        .is_current_session(sandbox.object_id(), "session-1"),
+                    !confirmed,
+                    "{live_read:?} live read, admitted {admitted}: the replacement supervisor session"
+                );
+            }
         }
     }
 

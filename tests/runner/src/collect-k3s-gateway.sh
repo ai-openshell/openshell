@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
 
-# Prints the complete logs of every gateway Pod on a k3s guest, current and
-# previous container, to stdout; the runner saves them. A failure can happen
-# long before diagnostics are collected, so the logs are not truncated.
+# Prints the logs of every gateway Pod on a k3s guest, current and previous
+# container, to stdout; the runner saves them. A failure can happen long
+# before diagnostics are collected, so this keeps everything `kubectl logs`
+# still has, untruncated. Segments the kubelet already rotated away are lost.
 set -u
 umask 077
 
