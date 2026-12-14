@@ -86,9 +86,22 @@ pub fn validate_open(
     config: &BoundaryConfig,
     principal: &crate::sandbox_auth::SandboxProtocolPrincipal,
 ) -> Result<(), tonic::Status> {
-    if request.backend_name != crate::BACKEND_NAME
-        || request.session_id != config.session_id.to_string()
-    {
+    validate_open_for_backend(request, config, principal, crate::BACKEND_NAME)
+}
+
+/// Like [`validate_open`], for a backend that serves the Sandbox Protocol under
+/// its own `backend_name`.
+///
+/// The checks are the same: the request must name `backend_name` and the
+/// launch's session, and its runtime descriptor must match the provisioned
+/// boundary and the authenticated principal's sandbox.
+pub fn validate_open_for_backend(
+    request: &OpenBoundaryRequest,
+    config: &BoundaryConfig,
+    principal: &crate::sandbox_auth::SandboxProtocolPrincipal,
+    backend_name: &str,
+) -> Result<(), tonic::Status> {
+    if request.backend_name != backend_name || request.session_id != config.session_id.to_string() {
         return Err(tonic::Status::permission_denied(
             "boundary launch identity does not match runtime",
         ));
