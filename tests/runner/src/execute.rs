@@ -557,9 +557,7 @@ const WAIT_K3S_CONTROLLER_TIMEOUT: Duration = Duration::from_mins(12);
 
 /// Where the guest keeps the script's output until it is copied out.
 const COLLECT_K3S_OUTPUT: &str = "/var/tmp/openshell-k3s-diagnostics.txt";
-/// Prints the gateway Pods' current and previous container logs on a k3s guest.
-const COLLECT_K3S_GATEWAY: &str = include_str!("collect-k3s-gateway.sh");
-/// Where the guest keeps the gateway logs until they are copied out.
+/// Where the guest keeps the gateway Pods' logs, which the script writes.
 const COLLECT_K3S_GATEWAY_OUTPUT: &str = "/var/tmp/openshell-k3s-gateway.log";
 /// How long the guest lets the script run before stopping it. The script
 /// bounds each command itself; this bounds the whole run, so a stalled API
@@ -570,7 +568,7 @@ const COLLECT_K3S_SLACK: Duration = Duration::from_secs(60);
 
 /// Write the OpenShell gateway's journal to `dir/gateway.log`, and on a k3s
 /// guest the k3s diagnostics to `dir/k3s.txt` and the gateway Pods' logs to
-/// `dir/k3s-gateway.log`. Each is collected even if the others fail; a k3s
+/// `dir/k3s-gateway.log`. Each is collected even if the other fails; a k3s
 /// failure is reported, and a journal failure returned.
 async fn collect_diagnostics(session: &Session, dir: &Path) -> Result<()> {
     std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
@@ -603,56 +601,43 @@ async fn collect_gateway_journal(session: &Session, dir: &Path) -> Result<()> {
 }
 
 /// Write the k3s diagnostics to `dir/k3s.txt` and the gateway Pods' logs to
-/// `dir/k3s-gateway.log` when the guest runs k3s.
+/// `dir/k3s-gateway.log` when the guest runs k3s. The script writes to files
+/// in the guest, which are copied out even when the script ran out of time.
 async fn collect_k3s_diagnostics(session: &Session, dir: &Path) -> Result<()> {
     let probe = session.exec(&["test", "-x", K3S_BINARY]).await?;
     if !probe.status.success() {
         return Ok(());
     }
-    let gateway = run_k3s_script(
-        session,
-        COLLECT_K3S_GATEWAY,
-        COLLECT_K3S_GATEWAY_OUTPUT,
-        &dir.join("k3s-gateway.log"),
-    )
-    .await;
-    run_k3s_script(
-        session,
-        COLLECT_K3S,
-        COLLECT_K3S_OUTPUT,
-        &dir.join("k3s.txt"),
-    )
-    .await?;
-    gateway
-}
-
-/// Run `script` as root on the guest and copy its output to `local`. The
-/// script writes to `guest_output`, which is copied out even when the script
-/// ran out of time.
-async fn run_k3s_script(
-    session: &Session,
-    script: &str,
-    guest_output: &str,
-    local: &Path,
-) -> Result<()> {
     let guest_limit = COLLECT_K3S_GUEST_LIMIT.as_secs().to_string();
     let run = session
         .exec_timeout(
             &[
                 "sh",
                 "-c",
-                r#"timeout "$1" sudo -n bash -c "$2" >"$0" 2>&1"#,
-                guest_output,
+                // The unprivileged user creates both files, so it can copy
+                // them out; the script, as root, appends the gateway logs.
+                r#": >"$3" && timeout "$1" sudo -n bash -c "$2" collect-k3s "$3" >"$0" 2>&1"#,
+                COLLECT_K3S_OUTPUT,
                 &guest_limit,
-                script,
+                COLLECT_K3S,
+                COLLECT_K3S_GATEWAY_OUTPUT,
             ],
             COLLECT_K3S_GUEST_LIMIT + COLLECT_K3S_SLACK,
         )
         .await;
     if let Err(error) = &run {
-        eprintln!("==> running {guest_output} failed: {error:#}");
+        eprintln!("==> running the k3s diagnostics failed: {error:#}");
     }
-    session.copy_out(guest_output, local).await
+    let diagnostics = session
+        .copy_out(COLLECT_K3S_OUTPUT, &dir.join("k3s.txt"))
+        .await;
+    let gateway = session
+        .copy_out(COLLECT_K3S_GATEWAY_OUTPUT, &dir.join("k3s-gateway.log"))
+        .await;
+    if let Err(error) = &gateway {
+        eprintln!("==> copying the k3s gateway logs failed: {error:#}");
+    }
+    diagnostics.and(gateway)
 }
 
 fn checked(step: &str, output: Output) -> Result<String> {
@@ -685,7 +670,6 @@ mod tests {
 
     #[test]
     fn k3s_diagnostics_keep_everything_the_old_playbook_collected() {
-        let scripts = format!("{COLLECT_K3S}\n{COLLECT_K3S_GATEWAY}");
         for wanted in [
             "systemctl show k3s.service",
             "journalctl -b --no-pager --lines=500 -u k3s.service",
@@ -711,10 +695,13 @@ mod tests {
             "df -h",
             "[REDACTED]",
         ] {
-            assert!(scripts.contains(wanted), "missing {wanted:?}");
+            assert!(COLLECT_K3S.contains(wanted), "missing {wanted:?}");
         }
         for unwanted in ["get secret", "--kubeconfig", "-o yaml", "-o json"] {
-            assert!(!scripts.contains(unwanted), "must not collect {unwanted:?}");
+            assert!(
+                !COLLECT_K3S.contains(unwanted),
+                "must not collect {unwanted:?}"
+            );
         }
     }
 

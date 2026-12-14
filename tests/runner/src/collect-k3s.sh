@@ -2,11 +2,19 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-# Prints the diagnostics for a failed run on a k3s guest to stdout; the runner
-# saves them. Carried over from the tmachine conformance playbook's diagnostics
-# role. No kubeconfig, Secrets, environment dumps, or complete Pod specifications.
+# Prints the diagnostics for a failed run on a k3s guest to stdout, and writes
+# the gateway Pods' logs to the file named by $1; the runner saves both.
+# Carried over from the tmachine conformance playbook's diagnostics role. No
+# kubeconfig, Secrets, environment dumps, or complete Pod specifications.
 set -u
 umask 077
+gateway_log=$1
+
+redact() {
+  sed -E \
+    -e 's/(Bearer )[A-Za-z0-9._~+\/-]+/\1[REDACTED]/gI' \
+    -e 's/((token|password|secret|authorization)[" ]*[=:][" ]*)[^ ,"]+/\1[REDACTED]/gI'
+}
 
 collect() {
   printf '\n### %s\n' "$1"
@@ -70,9 +78,23 @@ collect_log() {
   collect 'Endpoint readiness' /usr/local/bin/k3s kubectl --request-timeout=5s -n openshell get endpointslices \
     -o 'custom-columns=NAME:.metadata.name,PORTS:.ports,ADDRESSES:.endpoints[*].addresses,CONDITIONS:.endpoints[*].conditions'
   collect 'Gateway events' /usr/local/bin/k3s kubectl --request-timeout=5s -n openshell get events --sort-by=.lastTimestamp
-  # The gateway logs are saved whole, in k3s-gateway.log (collect-k3s-gateway.sh).
+  # Gateway Pods are named by a StatefulSet or a Deployment, depending on the installer.
+  mapfile -t gateway_pods < <(timeout 10s /usr/local/bin/k3s kubectl --request-timeout=5s -n openshell get pods \
+    --selector app.kubernetes.io/name=openshell,app.kubernetes.io/instance=openshell --output name 2>/dev/null)
+  for pod in "${gateway_pods[@]}"; do
+    # Untruncated: a failure can come long before collection. Segments the
+    # kubelet already rotated away are lost.
+    for container in current previous; do
+      flag=
+      [ "$container" = previous ] && flag=--previous
+      printf '\n### Gateway %s logs (%s)\n' "$container" "$pod"
+      # shellcheck disable=SC2086 # An empty $flag is no argument.
+      timeout 60s /usr/local/bin/k3s kubectl --request-timeout=30s -n openshell logs "$pod" \
+        -c openshell-gateway $flag --timestamps 2>&1
+      printf '\ncommand status: %s\n' "$?"
+    done | redact >>"$gateway_log"
+  done
+  printf '\n### Gateway logs\nIn k3s-gateway.log.\n'
   collect 'Memory' free -m
   collect 'Disk' df -h / /var/lib/rancher/k3s
-} | sed -E \
-  -e 's/(Bearer )[A-Za-z0-9._~+\/-]+/\1[REDACTED]/gI' \
-  -e 's/((token|password|secret|authorization)[" ]*[=:][" ]*)[^ ,"]+/\1[REDACTED]/gI'
+} | redact
