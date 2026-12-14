@@ -1876,19 +1876,21 @@ impl ComputeRuntime {
             let mounts =
                 openshell_core::image_mounts::validate_image_mounts(&template.image_mounts)
                     .map_err(|error| Status::invalid_argument(error.to_string()))?;
+            if !mounts.is_empty()
+                && !supports_image_mounts(
+                    &self.driver_info.negotiated_extension.supported_capabilities,
+                )
+            {
+                return Err(Status::failed_precondition(format!(
+                    "compute driver '{}' does not support first-class image mounts",
+                    self.driver_info.name
+                )));
+            }
             self.admission
                 .resource_admission
                 .admit_image_mounts(workspace, &mounts)?;
         }
         self.validate_caller_driver_config(template)?;
-        if template.is_some_and(|template| !template.image_mounts.is_empty())
-            && !supports_image_mounts(&self.driver_info.negotiated_extension.supported_capabilities)
-        {
-            return Err(Status::failed_precondition(format!(
-                "compute driver '{}' does not support first-class image mounts",
-                self.driver_info.name
-            )));
-        }
         Ok(())
     }
 
@@ -12229,14 +12231,6 @@ mod tests {
         let driver = Arc::new(TestDriver::default());
         let mut runtime = test_runtime(driver.clone()).await;
         runtime.admission.allow_driver_config = false;
-        runtime.admission.resource_admission.image_mounts = vec![
-            openshell_core::resource_admission::ImageMountAdmissionRule {
-                workspace: "default".into(),
-                registry: "registry.example.com".into(),
-                repository: "team/harness".into(),
-                digest: Some(format!("sha256:{}", "0123456789abcdef".repeat(4))),
-            },
-        ];
         let mut sandbox = sandbox_record(
             "sb-image-mount-create",
             "image-mount-create",
@@ -12376,7 +12370,12 @@ mod tests {
     #[tokio::test]
     async fn unapproved_image_mounts_fail_in_gateway_before_driver_rpcs() {
         let driver = Arc::new(TestDriver::default());
-        let runtime = test_runtime(driver.clone()).await;
+        let mut runtime = test_runtime(driver.clone()).await;
+        runtime
+            .driver_info
+            .negotiated_extension
+            .supported_capabilities
+            .push(openshell_core::extension_protocol::COMPUTE_IMAGE_MOUNTS.to_string());
         let mut sandbox = sandbox_record(
             "sb-image-mount-unapproved",
             "image-mount-unapproved",
