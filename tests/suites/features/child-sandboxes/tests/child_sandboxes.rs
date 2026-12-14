@@ -93,7 +93,7 @@ async fn create_parent(cx: &Context, suffix: &str) -> Result<Sandbox> {
 }
 
 /// A child of `parent` from the Python test image, created with
-/// `sandbox create --parent`, which only the CLI offers.
+/// `sandbox create --parent`, because the SDK builder takes no parent yet.
 async fn create_child(cx: &Context, suffix: &str, parent: &Sandbox) -> Result<Sandbox> {
     cx.cli_sandbox(suffix)
         .image(testkit::python_image())
@@ -434,47 +434,6 @@ async fn create_until_ready(mcp: &mut impl Mcp, arguments: &Value) -> Result<Val
     .await
 }
 
-/// Make the CLI's user a member of the tests' workspace, so a sandbox it
-/// creates may create children through MCP. A local development gateway's
-/// built-in user needs no membership. The membership stays after the test:
-/// tests share it.
-async fn ensure_workspace_member(cx: &Context) -> Result {
-    let identity: Value = cx
-        .cli(["whoami", "--output", "json"])
-        .await?
-        .success()?
-        .json()?;
-    if identity["identity_provider"] == "local_dev" {
-        return Ok(());
-    }
-    let subject = identity["subject"]
-        .as_str()
-        .ok_or_else(|| Error::msg(format!("`whoami` reports no subject: {identity}")))?;
-    let workspace = cx.cli_handle().gateway().workspace.clone();
-    let added = cx
-        .cli([
-            "workspace",
-            "member",
-            "add",
-            "--workspace",
-            &workspace,
-            "--subject",
-            subject,
-            "--role",
-            "user",
-        ])
-        .await?;
-    testkit::ensure!(
-        added.exit_code == 0
-            || added
-                .report_text()
-                .contains("member already exists in this workspace"),
-        "add {subject} to workspace {workspace}: {}",
-        added.output()
-    );
-    Ok(())
-}
-
 /// The gateway's OCSF events, from its JSONL files in `dir`
 /// (`openshell-ocsf.<date>.log`). The directory can hold other things, such
 /// as the gateway's own log or a subdirectory, and a file can be rotated away
@@ -515,7 +474,6 @@ fn audit_events(dir: &str) -> Result<Vec<Value>> {
 #[testkit::test]
 async fn an_agent_in_a_sandbox_manages_its_children_through_mcp(cx: &mut Context) -> Result {
     let audit_dir = testkit::required_env(AUDIT_DIR_ENV, AUDIT_DIR_NEEDS)?;
-    ensure_workspace_member(cx).await?;
     // The other root starts while the agent's root does.
     let other_root = cx
         .sandbox("o")
@@ -644,7 +602,6 @@ async fn create_template(cx: &Context, name: &str, mark: &str, agent_usable: boo
 async fn an_agent_creates_children_only_from_templates_marked_for_agents(
     cx: &mut Context,
 ) -> Result {
-    ensure_workspace_member(cx).await?;
     let approved = cx.name("ta");
     let unlabelled = cx.name("tp");
     let missing = cx.name("tn");
