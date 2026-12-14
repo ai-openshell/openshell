@@ -20,6 +20,8 @@ OpenShell is agent-first, not agent-only. The distinction matters:
 
 ## First-Time Contributors
 
+Start by using OpenShell. To get guided help, fork the repository, open your agent in your local checkout, and run the `getting-started-with-openshell` skill. It asks what you want to do with OpenShell, helps you run your own agent in a sandbox, and once you have hands-on experience, points you toward [CNCF Slack](https://slack.cncf.io), the community call, and first issues.
+
 Pull requests from authors without write access must link an issue labeled `state:accepted`. See [Pull Requests](#pull-requests).
 
 ### Finding Work
@@ -69,7 +71,7 @@ Once your pull request represents [accepted work](#accepted-work), it needs exac
 
 Branch Checks requires accounts in `REVIEWERS.md` to appear in the repository collaborator list or have confirmed write or admin permission. Public read access alone does not qualify; read and triage accounts must appear in the collaborator list.
 
-If your pull request has been idle, ask for a reviewer in the pull request or in the CNCF Slack channel rather than waiting.
+If your pull request has been idle, ask for a reviewer in the pull request or in the OpenShell channel on [CNCF Slack](https://slack.cncf.io) rather than waiting.
 
 ## Agent Skills
 
@@ -94,6 +96,7 @@ Contributor and maintainer skills live in `.agents/skills/`. They are marked int
 
 | Category        | Skill                     | Purpose                                                                                             |
 | --------------- | ------------------------- | --------------------------------------------------------------------------------------------------- |
+| Contributing    | `getting-started-with-openshell` | Guide a prospective contributor from first use to community involvement                     |
 | Contributing    | `create-spike`            | Investigate a problem, produce a structured GitHub issue                                            |
 | Contributing    | `create-rfc`              | Create RFC proposals from the repository template                                                   |
 | Contributing    | `build-from-issue`        | Plan and implement work from a GitHub issue (maintainer workflow)                                   |
