@@ -100,6 +100,7 @@ async fn github_app_tokens_reach_gh_and_git_across_rotations_and_reconfigure_rev
         path: "/**",
         binaries: BINARIES,
         probe: probe(github.port),
+        environment: None,
     };
     check_rotations_and_revocation(cx, &case, &tokens, &[&issuer, &github]).await
 }
