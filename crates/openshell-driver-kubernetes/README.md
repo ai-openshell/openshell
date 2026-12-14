@@ -71,6 +71,17 @@ owner references, or using the configured sandbox ServiceAccount. Treat adding
 a namespace to the operator allowlist as granting this trust; the allowlist is
 not a tenant isolation boundary.
 
+## Standalone mode
+
+When you start `openshell-driver-kubernetes` directly, pass `--bind-socket` or
+set `OPENSHELL_COMPUTE_DRIVER_SOCKET`. The driver requires the socket and has
+no TCP listener. Use a directory dedicated to the driver, for example
+`--bind-socket "$XDG_RUNTIME_DIR/openshell-kubernetes/driver.sock"`. The socket
+uses mode `0600`. The driver creates missing directories with mode `0700`,
+subject to the process umask. The driver user must own an existing parent
+directory, and that directory must not allow group or other writes. The driver
+accepts connections only from its own user, so run the gateway as that user.
+
 ## Runtime Model
 
 The gateway stores platform state and delegates sandbox workload creation to
