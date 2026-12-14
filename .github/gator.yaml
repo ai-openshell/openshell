@@ -1,0 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+
+# Gator settings for this repository. See .agents/agents/gator/README.md.
+version: 1
+approve_pull_requests: true

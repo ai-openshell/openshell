@@ -36,10 +36,14 @@ runtime:
     github:
       values: [user, app]
       default: user
-    # Each value needs its own providers below.
+    # The one repository this sandbox works in.
     repo:
-      values: [ai-openshell/openshell, ai-openshell/desktop]
+      pattern: "ai-openshell/[A-Za-z0-9._-]+"
       default: ai-openshell/openshell
+    # Set by run.sh from the target repository's .github/gator.yaml.
+    approve_pull_requests:
+      values: ["true", "false"]
+      default: "false"
 
 profile_paths:
   - providers
@@ -89,10 +93,13 @@ providers:
             kind: file
             path_env: GATOR_GITHUB_APP_PRIVATE_KEY_FILE
 
-  - id: github-desktop
-    name: github-gator-desktop
-    profile: github-gator-desktop
-    option: {github: user, repo: ai-openshell/desktop}
+  # Repositories other than ai-openshell/openshell use the templates in
+  # providers/github-gator-repo.yaml and providers/github-app-gator-repo.yaml.
+  - id: github-repo
+    name: github-gator-{{OPTION_REPO_SLUG}}
+    profile: github-gator-{{OPTION_REPO_SLUG}}
+    option: {github: user}
+    except_option: {repo: ai-openshell/openshell}
     credential_mode: explicit
     credentials:
       - env: GITHUB_TOKEN
@@ -101,10 +108,11 @@ providers:
           command: gh auth token
         export: true
 
-  - id: github-app-desktop
-    name: github-gator-app-desktop
-    profile: github-app-gator-desktop
-    option: {github: app, repo: ai-openshell/desktop}
+  - id: github-app-repo
+    name: github-gator-app-{{OPTION_REPO_SLUG}}
+    profile: github-app-gator-{{OPTION_REPO_SLUG}}
+    option: {github: app}
+    except_option: {repo: ai-openshell/openshell}
     credential_mode: runtime
     refresh:
       credential_key: GITHUB_TOKEN
@@ -114,11 +122,12 @@ providers:
           value: Iv23liXeS0Vd5XOUzVgN
         - name: installation_id
           value: "187638323"
-        # ai-openshell/desktop
         - name: repository_ids
-          value: "[1439928637]"
+          source:
+            kind: host_command
+            command: gh api repos/{{OPTION_REPO}} --jq '[.id]'
         - name: permissions
-          # Review only: no actions permission, so no workflow-run approval.
+          # No actions permission: Gator approves workflow runs only in openshell.
           value: '{"checks":"read","contents":"write","issues":"write","members":"read","pull_requests":"write","statuses":"write"}'
         - name: private_key
           secret: true

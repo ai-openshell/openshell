@@ -98,9 +98,10 @@ images must match the local manifest's agent ID and payload version and support
 the runtime task contract; legacy baked-task images fail startup. See
 `.agents/agents/gator/README.md` for examples and option compatibility.
 
-Each Gator works in one repository, set with `--option repo=OWNER/NAME`:
-`ai-openshell/openshell` (the default) or `ai-openshell/desktop`. Desktop
-Gators are review-only.
+Each Gator works in one repository, set with `--option repo=OWNER/NAME`: any
+`ai-openshell/*` repository, defaulting to `ai-openshell/openshell`. Whether
+it may approve pull requests comes from that repository's `.github/gator.yaml`;
+see `.agents/agents/gator/README.md`.
 
 ### Step 5: Verify Gateway Is Registered And Alive
 

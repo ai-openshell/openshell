@@ -9,6 +9,7 @@ GATOR_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SCRIPT_DIR="$GATOR_DIR/bin"
 WRAPPER="$SCRIPT_DIR/gh"
 export OPENSHELL_AGENT_OPTION_REPO=ai-openshell/openshell
+export OPENSHELL_AGENT_OPTION_APPROVE_PULL_REQUESTS=true
 
 assert_status() {
     local expected="$1"
@@ -430,6 +431,11 @@ if grep -Eq '^pr checks |/actions/|/check-runs' "$approval_dir/log"; then
     echo 'FAIL: code approval depended on CI execution state' >&2
     exit 1
 fi
+if OPENSHELL_AGENT_OPTION_APPROVE_PULL_REQUESTS=false approve app maint-one "$head77"; then
+    echo 'FAIL: approved without approve_pull_requests in .github/gator.yaml' >&2
+    exit 1
+fi
+if grep -q -- '--method POST' "$approval_dir/log"; then exit 1; fi
 APPROVAL_REVIEW_SOURCE=issue approve app maint-one "$head77"
 [[ "$(grep -c -- '--method POST' "$approval_dir/log")" == 1 ]]
 (
@@ -543,20 +549,22 @@ ruby -ryaml -e '
     .filter_map { |rule| rule["allow"] }.select { |rule| rule["method"] == "POST" }
   abort "App cannot submit reviews to OpenShell" unless writes.any? { |rule| rule.fetch("path") == "/repos/ai-openshell/openshell/pulls/*/reviews" }
 ' "$profile"
-# Desktop Gators are review-only: their profiles reach only desktop (plus the
-# openshell manifest for the stale-payload check) and cannot approve runs.
+# Profiles rendered from the repository templates reach only the target
+# repository (plus the openshell manifest for the stale-payload check) and
+# cannot approve workflow runs.
 ruby -ryaml -e '
   ARGV.each do |file|
-    rules = YAML.safe_load_file(file).fetch("endpoints").flat_map { |e| e.fetch("rules", []) }.filter_map { |r| r["allow"] }
+    text = File.read(file).gsub("{{OPTION_REPO}}", "ai-openshell/desktop").gsub("{{OPTION_REPO_SLUG}}", "ai-openshell-desktop")
+    rules = YAML.safe_load(text).fetch("endpoints").flat_map { |e| e.fetch("rules", []) }.filter_map { |r| r["allow"] }
     rules.each do |rule|
       path = rule["path"].to_s
       next unless path.include?("/ai-openshell/") || path.include?("NVIDIA")
       next if path == "/repos/ai-openshell/openshell/contents/.agents/agents/gator/agent.yaml" && rule["method"] == "GET"
-      abort "#{file}: #{path} leaves ai-openshell/desktop" unless path.match?(%r{\A/(repos/)?ai-openshell/desktop([/.]|\z)})
+      abort "#{file}: #{path} leaves the target repository" unless path.match?(%r{\A/(repos/)?ai-openshell/desktop([/.]|\z)})
       abort "#{file}: #{path} approves workflow runs" if path.include?("/actions/runs/")
     end
   end
-' "$(dirname "$WRAPPER")/../providers/github-gator-desktop.yaml" "$(dirname "$WRAPPER")/../providers/github-app-gator-desktop.yaml"
+' "$(dirname "$WRAPPER")/../providers/github-gator-repo.yaml" "$(dirname "$WRAPPER")/../providers/github-app-gator-repo.yaml"
 rm -rf "$approval_dir"
 
 printf 'PASS: gh same-SHA guard tests\n'

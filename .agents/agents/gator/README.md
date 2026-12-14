@@ -141,10 +141,24 @@ GitHub requires **Contents: Read and write** and **Pull requests: Read and write
 To replace the PEM, launch with the new key and a new `--github-provider NAME`. The previous provider keeps serving while the replacement mints its first token. Use the new provider name on subsequent launches after it succeeds. `--reset-refresh` does not replace App keys.
 
 Each sandbox works in one repository, set with `--option repo=OWNER/NAME`.
-It accepts `ai-openshell/openshell` (the default) and `ai-openshell/desktop`.
-Desktop uses its own review-only providers, `providers/github-gator-desktop.yaml`
-and `providers/github-app-gator-desktop.yaml`: they reach only desktop, cannot
-approve workflow runs, and the App token is scoped to desktop.
+Any `ai-openshell/*` repository works; the default is `ai-openshell/openshell`.
+Other repositories use the provider templates `providers/github-gator-repo.yaml`
+and `providers/github-app-gator-repo.yaml`. The launcher fills in the
+repository, scopes the App token to it, and leaves out workflow-run approval,
+which only openshell's providers allow.
+
+A repository configures Gator in `.github/gator.yaml` on its default branch:
+
+```yaml
+version: 1
+approve_pull_requests: true
+```
+
+`approve_pull_requests` lets Gator approve maintainer-authored pull requests
+as the App. The repository must also list maintainers in `MAINTAINERS.md` and
+require `OpenShell / Maintainer Approval` from GitHub Actions on the base
+branch. Without the file, Gator reviews but never approves. `run.sh` reads the
+file at launch; relaunch after changing it.
 
 Use `--once` for a single reconciliation cycle and `--poll-interval <seconds>`
 to change the default 15-minute watch cadence. Use `--option reviewer=team`
