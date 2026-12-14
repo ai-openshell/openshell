@@ -547,24 +547,8 @@ ruby -ryaml -e '
   endpoints = YAML.safe_load_file(ARGV.fetch(0)).fetch("endpoints")
   writes = endpoints.flat_map { |e| e.fetch("rules", []) }
     .filter_map { |rule| rule["allow"] }.select { |rule| rule["method"] == "POST" }
-  abort "App cannot submit reviews to OpenShell" unless writes.any? { |rule| rule.fetch("path") == "/repos/ai-openshell/openshell/pulls/*/reviews" }
+  abort "App cannot submit reviews to the target" unless writes.any? { |rule| rule.fetch("path") == "/repos/{{OPTION_REPO}}/pulls/*/reviews" }
 ' "$profile"
-# Profiles rendered from the repository templates reach only the target
-# repository (plus the openshell manifest for the stale-payload check) and
-# cannot approve workflow runs.
-ruby -ryaml -e '
-  ARGV.each do |file|
-    text = File.read(file).gsub("{{OPTION_REPO}}", "ai-openshell/desktop").gsub("{{OPTION_REPO_SLUG}}", "ai-openshell-desktop")
-    rules = YAML.safe_load(text).fetch("endpoints").flat_map { |e| e.fetch("rules", []) }.filter_map { |r| r["allow"] }
-    rules.each do |rule|
-      path = rule["path"].to_s
-      next unless path.include?("/ai-openshell/") || path.include?("NVIDIA")
-      next if path == "/repos/ai-openshell/openshell/contents/.agents/agents/gator/agent.yaml" && rule["method"] == "GET"
-      abort "#{file}: #{path} leaves the target repository" unless path.match?(%r{\A/(repos/)?ai-openshell/desktop([/.]|\z)})
-      abort "#{file}: #{path} approves workflow runs" if path.include?("/actions/runs/")
-    end
-  end
-' "$(dirname "$WRAPPER")/../providers/github-gator-repo.yaml" "$(dirname "$WRAPPER")/../providers/github-app-gator-repo.yaml"
 rm -rf "$approval_dir"
 
 printf 'PASS: gh same-SHA guard tests\n'

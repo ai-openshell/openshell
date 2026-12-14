@@ -104,7 +104,7 @@ The manifest-driven launcher at `scripts/agents/run.sh` reads `agent.yaml`, whic
 The launcher:
 
 - Scans `profile_paths` in manifest order and imports or updates `providers/github-gator.yaml`.
-- Creates or updates the `github-gator` provider from `gh auth token`. With `--option github=app`, it instead imports `providers/github-app-gator.yaml`, creates the `github-gator-app-v2` provider, and configures gateway refresh for the `gator-review-bot` GitHub App installation token.
+- Creates or updates the `github-gator-<repo>` provider from `gh auth token`. With `--option github=app`, it instead imports `providers/github-app-gator.yaml`, creates the `github-gator-app-<repo>` provider, and configures gateway refresh for the `gator-review-bot` GitHub App installation token.
 - Selects the requested harness and bakes the common runtime into the immutable sandbox payload.
 - Builds with the latest Codex CLI by default. Docker can reuse the cached install layer; rebuild with that layer's cache disabled to fetch a newer release.
 - For `--harness codex`, imports `providers/codex-gator.yaml`, creates or updates the `codex-gator` provider from `$HOME/.codex/auth.json`, and stores the refresh token as gateway-only refresh material.
@@ -134,18 +134,17 @@ The GitHub provider profile allows read-only GraphQL queries on `api.github.com/
 
 Set `GATOR_CODEX_ACCESS_CREDENTIAL_KEY` or pass `--codex-access-key` if the gator Codex profile uses a credential key other than `CODEX_AUTH_ACCESS_TOKEN` for the short-lived access token.
 
-To run Gator as the `gator-review-bot` GitHub App, point `GATOR_GITHUB_APP_PRIVATE_KEY_FILE` at the App PEM and pass `--option github=app`. The gateway mints installation tokens scoped to `ai-openshell/openshell` with the permissions in `agent.yaml`; the sandbox sees only a placeholder. App launches cannot reach private advisory forks.
+To run Gator as the `gator-review-bot` GitHub App, point `GATOR_GITHUB_APP_PRIVATE_KEY_FILE` at the App PEM and pass `--option github=app`. The gateway mints installation tokens scoped to the target repository with the permissions in `agent.yaml`; the sandbox sees only a placeholder. App launches cannot reach private advisory forks.
 
-GitHub requires **Contents: Read and write** and **Pull requests: Read and write** for the App to resolve review threads. Approve updated permissions on the installation before launching. Relaunch older watchers with the default `github-gator-app-v2` provider, or choose a fresh custom provider name. Refreshing an older provider keeps its original token scopes. The sandbox policy still permits thread resolution and blocks push and merge routes.
+GitHub requires **Contents: Read and write** and **Pull requests: Read and write** for the App to resolve review threads. Approve updated permissions on the installation before launching. Relaunch older watchers with the default provider name, or choose a fresh custom provider name. Refreshing an older provider keeps its original token scopes. The sandbox policy still permits thread resolution and blocks push and merge routes.
 
 To replace the PEM, launch with the new key and a new `--github-provider NAME`. The previous provider keeps serving while the replacement mints its first token. Use the new provider name on subsequent launches after it succeeds. `--reset-refresh` does not replace App keys.
 
 Each sandbox works in one repository, set with `--option repo=OWNER/NAME`.
 Any `ai-openshell/*` repository works; the default is `ai-openshell/openshell`.
-Other repositories use the provider templates `providers/github-gator-repo.yaml`
-and `providers/github-app-gator-repo.yaml`. The launcher fills in the
-repository, scopes the App token to it, and leaves out workflow-run approval,
-which only openshell's providers allow.
+The launcher fills `{{OPTION_REPO}}` into the profiles in `providers/` and
+creates providers named for the repository, such as
+`github-gator-app-ai-openshell-desktop`, with the App token scoped to it.
 
 A repository configures Gator in `.github/gator.yaml` on its default branch:
 

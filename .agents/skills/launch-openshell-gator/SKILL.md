@@ -286,7 +286,7 @@ identity's findings as ordinary PR feedback.
 GitHub requires **Contents: Read and write** and **Pull requests: Read and write**
 for the App to resolve review threads. Approve the updated permissions on the
 installation before launching. Relaunch older watchers with the default
-`github-gator-app-v2` provider, or use a fresh `--github-provider NAME` if you
+provider name, or use a fresh `--github-provider NAME` if you
 use a custom name. Rotating an older provider keeps its original scopes.
 
 If App token minting fails, check that the installation grants every

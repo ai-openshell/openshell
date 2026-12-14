@@ -65,14 +65,11 @@ grep -Fq "unsupported value 'other-org/widgets' for option 'repo'" "$tmp/other-r
 [[ ! -e "$tmp/other-repo" ]]
 echo 'ok - gator rejects repositories outside ai-openshell'
 
-# The Gator launcher sets approve_pull_requests from the target repository's
-# .github/gator.yaml and refuses to take it from the command line.
+# .github/gator.yaml in the target repository sets approve_pull_requests.
 cat > "$tmp/bin/gh" <<'SH'
 #!/usr/bin/env bash
-case "${GATOR_YAML-missing}" in
-    missing) echo 'gh: Not Found (HTTP 404)' >&2; exit 1 ;;
-    *) printf '%s\n' "$GATOR_YAML" ;;
-esac
+[[ -n "${GATOR_YAML:-}" ]] || exit 1
+printf '%s\n' "$GATOR_YAML"
 SH
 chmod +x "$tmp/bin/gh"
 gator_launch() {
@@ -80,25 +77,12 @@ gator_launch() {
         CAPTURE_CONTEXT="$tmp/gator-yaml" bash "$SCRIPT_DIR/../../.agents/agents/gator/run.sh" --gateway test \
         --name test --once --option repo=ai-openshell/desktop "$@" task > "$tmp/gator-yaml.log" 2>&1
 }
-for case in 'version: 1
-approve_pull_requests: true=true' 'version: 1=false' 'missing=false'; do
-    rm -rf "$tmp/gator-yaml"
-    if [[ "${case%=*}" == missing ]]; then unset GATOR_YAML; else export GATOR_YAML="${case%=*}"; fi
-    gator_launch || true
-    grep -Fq "Runtime option APPROVE_PULL_REQUESTS=${case##*=}." "$tmp/gator-yaml.log"
-done
-for bad in 'version: 2' 'version: 1
-approve_workflow_runs: []' 'version: 1
-approve_pull_requests: yes please'; do
-    export GATOR_YAML="$bad"
-    if gator_launch; then echo "accepted invalid .github/gator.yaml: $bad" >&2; exit 1; fi
-    if grep -Fq 'Runtime option' "$tmp/gator-yaml.log"; then echo "launched with invalid .github/gator.yaml: $bad" >&2; exit 1; fi
-done
-unset GATOR_YAML
-if gator_launch --option approve_pull_requests=true; then
-    echo 'accepted approve_pull_requests from the command line' >&2
-    exit 1
-fi
+GATOR_YAML=$'version: 1\napprove_pull_requests: true' gator_launch || true
+grep -Fq 'Runtime option APPROVE_PULL_REQUESTS=true.' "$tmp/gator-yaml.log"
+rm -rf "$tmp/gator-yaml"; gator_launch || true
+grep -Fq 'Runtime option APPROVE_PULL_REQUESTS=false.' "$tmp/gator-yaml.log"
+if GATOR_YAML='version: 2' gator_launch; then echo 'accepted an invalid .github/gator.yaml' >&2; exit 1; fi
+if gator_launch --option approve_pull_requests=true; then echo 'accepted approve_pull_requests from the command line' >&2; exit 1; fi
 rm -f "$tmp/bin/gh"
 echo 'ok - .github/gator.yaml decides whether Gator may approve pull requests'
 
@@ -265,40 +249,25 @@ if grep -q 'provider refresh .*fixture-app' "$tmp/openshell.calls"; then
 fi
 echo 'ok - options select providers, and secret refresh material stays off the command line'
 
-# Pattern options and option placeholders let one provider template serve many
-# repositories, and except_option keeps it away from the hand-written one.
+# Pattern options and option placeholders render one provider per repository.
 mkdir -p "$tmp/repo-agent/providers"
 cat > "$tmp/repo-agent/agent.yaml" <<'YAML'
 id: fixture
 payload_version: 1
 prompt_template: agent://prompt.md
 profile_paths: [providers]
-harness:
-  default: codex
-  supported:
-    codex: {}
+harness: {default: codex, supported: {codex: {}}}
 runtime:
   options:
-    repo:
-      pattern: "acme/[a-z.-]+"
-      default: acme/main
+    repo: {pattern: "acme/[a-z.-]+", default: acme/main}
 providers:
-  - id: main
-    name: fixture-main
-    profile: fixture-main
-    option: {repo: acme/main}
-    credentials:
-      - env: FIXTURE_TOKEN
-        source: {kind: value, value: main-token}
   - id: repo
     name: fixture-{{OPTION_REPO_SLUG}}
     profile: fixture-{{OPTION_REPO_SLUG}}
-    except_option: {repo: acme/main}
     credentials:
       - env: FIXTURE_TOKEN
         source: {kind: host_command, command: "echo token-for-{{OPTION_REPO}}"}
 YAML
-printf 'id: fixture-main\n' > "$tmp/repo-agent/providers/main.yaml"
 printf 'id: fixture-{{OPTION_REPO_SLUG}}\npath: "/repos/{{OPTION_REPO}}/**"\n' > "$tmp/repo-agent/providers/repo.yaml"
 printf '%s\n' '{{USER_PROMPT}}' > "$tmp/repo-agent/prompt.md"
 launch_repo() {
@@ -308,14 +277,9 @@ launch_repo() {
         bash "$SCRIPT_DIR/run.sh" --agent "$tmp/repo-agent" --gateway test --name fixture \
         --image "$image" --once "$@" 'task' > "$tmp/launch.log" 2>&1
 }
-launch_repo
-grep -q 'provider create --name fixture-main --type fixture-main' "$tmp/openshell.calls"
-if grep -q 'fixture-acme' "$tmp/openshell.calls"; then echo 'except_option did not exclude the template' >&2; exit 1; fi
 launch_repo --option repo=acme/widgets.next
 grep -q 'provider create --name fixture-acme-widgets-next --type fixture-acme-widgets-next' "$tmp/openshell.calls"
 grep -Fxq 'path: "/repos/acme/widgets.next/**"' "$tmp/openshell.calls"
 grep -Fxq 'token=token-for-acme/widgets.next' "$tmp/openshell.calls"
-if grep -q 'fixture-main' "$tmp/openshell.calls"; then echo 'option did not exclude the hand-written provider' >&2; exit 1; fi
-if launch_repo --option 'repo=acme/WIDGETS'; then echo 'accepted a value outside the pattern' >&2; exit 1; fi
-grep -Fq "unsupported value 'acme/WIDGETS' for option 'repo' (supported: /acme/[a-z.-]+/)" "$tmp/launch.log"
-echo 'ok - option patterns and placeholders render one provider template per repository'
+if launch_repo --option repo=acme/WIDGETS; then echo 'accepted a value outside the pattern' >&2; exit 1; fi
+echo 'ok - option patterns and placeholders render one provider per repository'

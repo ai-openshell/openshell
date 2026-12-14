@@ -310,18 +310,15 @@ settings.each_with_index do |setting, index|
 end
 
 # A provider with "option: {NAME: VALUE}" is used only when every named
-# runtime option has that value, and one with "except_option" only when none
-# of the named options has that value.
+# runtime option has that value.
 providers = manifest.fetch("providers", []).select do |provider|
   when_options = provider.fetch("option", {})
-  except_options = provider.fetch("except_option", {})
-  when_options.merge(except_options).each do |name, value|
+  when_options.each do |name, value|
     abort "provider #{provider.fetch('id')} uses undeclared option '#{name}'" unless declared_options.key?(name)
     validate_option(name, declared_options[name], value.to_s)
   end
   (provider["harness"].nil? || provider["harness"] == harness) &&
-    when_options.all? { |name, value| resolved_options[name] == value.to_s } &&
-    except_options.none? { |name, value| resolved_options[name] == value.to_s }
+    when_options.all? { |name, value| resolved_options[name] == value.to_s }
 end
 emit "PROVIDER_COUNT", providers.length
 providers.each_with_index do |provider, index|
@@ -687,7 +684,7 @@ for ((provider_index = 0; provider_index < PROVIDER_COUNT; provider_index++)); d
     name_var="PROVIDER_${provider_index}_NAME"
     refresh_key_var="PROVIDER_${provider_index}_REFRESH_CREDENTIAL_KEY"
     case "${!profile_var}" in
-        github-gator|github-app-gator|github-gator-*|github-app-gator-*)
+        github-gator*|github-app-gator*)
             [[ -z "$GITHUB_PROVIDER_OVERRIDE" ]] || set_var "$name_var" "$GITHUB_PROVIDER_OVERRIDE"
             ;;
         codex-gator)

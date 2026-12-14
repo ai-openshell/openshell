@@ -55,10 +55,12 @@ settings:
     value: auto
 
 providers:
+  # Provider names and profiles are per repository, so launches for different
+  # repositories never change each other's scope.
   - id: github
-    name: github-gator
-    profile: github-gator
-    option: {github: user, repo: ai-openshell/openshell}
+    name: github-gator-{{OPTION_REPO_SLUG}}
+    profile: github-gator-{{OPTION_REPO_SLUG}}
+    option: {github: user}
     credential_mode: explicit
     credentials:
       - env: GITHUB_TOKEN
@@ -68,51 +70,9 @@ providers:
         export: true
 
   - id: github-app
-    # The old provider keeps its read-only Contents scope on refresh.
-    name: github-gator-app-v2
-    profile: github-app-gator
-    option: {github: app, repo: ai-openshell/openshell}
-    credential_mode: runtime
-    refresh:
-      credential_key: GITHUB_TOKEN
-      strategy: github-app-installation
-      materials:
-        - name: client_id
-          value: Iv23liXeS0Vd5XOUzVgN
-        - name: installation_id
-          value: "187638323"
-        # ai-openshell/openshell
-        - name: repository_ids
-          value: "[1166129534]"
-        - name: permissions
-          # GitHub requires Contents write for resolveReviewThread.
-          value: '{"actions":"write","checks":"read","contents":"write","issues":"write","members":"read","pull_requests":"write","statuses":"write"}'
-        - name: private_key
-          secret: true
-          source:
-            kind: file
-            path_env: GATOR_GITHUB_APP_PRIVATE_KEY_FILE
-
-  # Repositories other than ai-openshell/openshell use the templates in
-  # providers/github-gator-repo.yaml and providers/github-app-gator-repo.yaml.
-  - id: github-repo
-    name: github-gator-{{OPTION_REPO_SLUG}}
-    profile: github-gator-{{OPTION_REPO_SLUG}}
-    option: {github: user}
-    except_option: {repo: ai-openshell/openshell}
-    credential_mode: explicit
-    credentials:
-      - env: GITHUB_TOKEN
-        source:
-          kind: host_command
-          command: gh auth token
-        export: true
-
-  - id: github-app-repo
     name: github-gator-app-{{OPTION_REPO_SLUG}}
     profile: github-app-gator-{{OPTION_REPO_SLUG}}
     option: {github: app}
-    except_option: {repo: ai-openshell/openshell}
     credential_mode: runtime
     refresh:
       credential_key: GITHUB_TOKEN
@@ -127,8 +87,8 @@ providers:
             kind: host_command
             command: gh api repos/{{OPTION_REPO}} --jq '[.id]'
         - name: permissions
-          # No actions permission: Gator approves workflow runs only in openshell.
-          value: '{"checks":"read","contents":"write","issues":"write","members":"read","pull_requests":"write","statuses":"write"}'
+          # GitHub requires Contents write for resolveReviewThread.
+          value: '{"actions":"write","checks":"read","contents":"write","issues":"write","members":"read","pull_requests":"write","statuses":"write"}'
         - name: private_key
           secret: true
           source:
