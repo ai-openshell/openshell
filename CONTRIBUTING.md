@@ -129,7 +129,7 @@ Do not file suspected vulnerabilities as public issues. Follow [SECURITY.md](SEC
 
 ### Accepted Work
 
-Accepted work is work the project intends to pursue. Work submitted by a maintainer listed in the merged [MAINTAINERS.md](MAINTAINERS.md), or someone with repository `WRITE`, `MAINTAIN`, or `ADMIN` access, qualifies immediately. Other issues require a maintainer's acceptance, recorded with `state:accepted`.
+Accepted work is work the project intends to pursue. Work submitted by a maintainer listed in the merged [MAINTAINERS.md](MAINTAINERS.md), or someone with repository `WRITE`, `MAINTAIN`, or `ADMIN` access, qualifies immediately. Other issues require a maintainer's acceptance, recorded with `state:accepted`. The [issue triage workflow](.github/workflows/issue-triage.yml) adds `state:accepted` to newly opened issues whose author qualifies, with the same label rationale as [PRs](#automatic-acceptance-labeling).
 
 A PR represents accepted work when either:
 

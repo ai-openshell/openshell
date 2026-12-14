@@ -3,9 +3,9 @@
 
 """Shared accepted-work checks; see CONTRIBUTING.md#accepted-work.
 
-Use is_accepted_work for supplied facts or check_pr_accepted_work and
-check_issue_accepted_work with an API callable. Adapters return bools and
-propagate API errors; they do not write labels.
+Use is_accepted_work for supplied facts, or the PR and issue adapters with an
+API callable. check_* adapters return bools and evaluate_* adapters return
+evidence. Adapters propagate API errors; they do not write labels.
 """
 
 from __future__ import annotations
@@ -159,23 +159,29 @@ def evaluate_pr_accepted_work(
     if not maintainers:
         raise ValueError("Could not parse any maintainers from MAINTAINERS.md")
     author = pr["user"]["login"]
-    permission = "none"
-    if author.lower() not in {login.lower() for login in maintainers}:
-        try:
-            result = api(
-                f"repos/{repository}/collaborators/{quote(author, safe='')}/permission"
-            )
-            permission = result["permission"]
-        except subprocess.CalledProcessError as exc:
-            if "(HTTP 404)" not in (exc.stderr or ""):
-                raise
     return acceptance_evidence(
         author,
         repository=repository,
         maintainers=maintainers,
-        permission=permission,
+        permission=_author_permission(repository, author, maintainers, api),
         closing_issues=_closing_issue_facts(repository, pr["number"], api),
     )
+
+
+def _author_permission(
+    repository: str, author: str, maintainers: set[str], api: Callable
+) -> str:
+    """Look up repository access, skipping maintainers; 404 means none."""
+    if author.lower() in {login.lower() for login in maintainers}:
+        return "none"
+    try:
+        return api(
+            f"repos/{repository}/collaborators/{quote(author, safe='')}/permission"
+        )["permission"]
+    except subprocess.CalledProcessError as exc:
+        if "(HTTP 404)" not in (exc.stderr or ""):
+            raise
+        return "none"
 
 
 def check_issue_accepted_work(
@@ -191,15 +197,30 @@ def check_issue_accepted_work(
     )
     if any(label["name"] == ACCEPTED_LABEL for label in labels):
         return True
-    author = issue["user"]["login"]
-    if author.lower() in {login.lower() for login in maintainers}:
-        return True
-    try:
-        permission = api(
-            f"repos/{repository}/collaborators/{quote(author, safe='')}/permission"
-        )["permission"]
-    except subprocess.CalledProcessError as exc:
-        if "(HTTP 404)" not in (exc.stderr or ""):
-            raise
-        permission = "none"
-    return permission in WRITE_PERMISSIONS
+    return (
+        evaluate_issue_accepted_work(repository, issue, maintainers, api=api)
+        is not None
+    )
+
+
+def evaluate_issue_accepted_work(
+    repository: str, issue: dict, maintainers: set[str], *, api: Callable
+):
+    """Return the issue author's acceptance evidence, ignoring recorded labels.
+
+    Callers supply maintainer membership from a trusted merged roster. A 404
+    collaborator lookup means no repository access; other lookup errors propagate.
+    """
+    if "pull_request" in issue:
+        raise ValueError("Use the PR adapter for pull requests")
+    if not maintainers:
+        raise ValueError("Could not parse any maintainers from MAINTAINERS.md")
+    author = (issue.get("user") or {}).get("login")
+    if not author:
+        return None
+    return acceptance_evidence(
+        author,
+        repository=repository,
+        maintainers=maintainers,
+        permission=_author_permission(repository, author, maintainers, api),
+    )

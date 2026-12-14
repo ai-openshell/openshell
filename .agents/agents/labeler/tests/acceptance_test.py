@@ -389,6 +389,43 @@ class IssueAdapterTests(unittest.TestCase):
                     with self.assertRaises(subprocess.CalledProcessError):
                         check_issue_accepted_work(REPO, item, {"m"}, api=api)
 
+    def test_issue_evidence_names_the_basis_and_ignores_labels(self):
+        from acceptance import evaluate_issue_accepted_work
+
+        item = {"number": 9, "user": {"login": "M"}, "labels": [{"name": "x"}]}
+        api = mock.Mock()
+        self.assertEqual(
+            evaluate_issue_accepted_work(REPO, item, {"m"}, api=api),
+            {"basis": "maintainer"},
+        )
+        api.assert_not_called()
+        item = {"number": 9, "user": {"login": "x"}}
+        for permission, expected in (
+            ("maintain", {"basis": "repository_permission", "permission": "maintain"}),
+            ("triage", None),
+        ):
+            with self.subTest(permission=permission):
+                api = mock.Mock(return_value={"permission": permission})
+                self.assertEqual(
+                    evaluate_issue_accepted_work(REPO, item, {"m"}, api=api), expected
+                )
+                api.assert_called_once_with(f"repos/{REPO}/collaborators/x/permission")
+
+    def test_issue_evidence_without_author_or_maintainers(self):
+        from acceptance import evaluate_issue_accepted_work
+
+        api = mock.Mock()
+        self.assertIsNone(
+            evaluate_issue_accepted_work(
+                REPO, {"number": 9, "user": None}, {"m"}, api=api
+            )
+        )
+        api.assert_not_called()
+        with self.assertRaises(ValueError):
+            evaluate_issue_accepted_work(
+                REPO, {"number": 9, "user": {"login": "x"}}, set(), api=api
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -649,14 +649,14 @@ class AcceptedWorkIntegrationTests(unittest.TestCase):
             ),
             self.assertRaisesRegex(ValueError, "Could not apply"),
         ):
-            routing._add_accepted_label(
+            routing.add_accepted_label(
                 REPO, {"node_id": "PR_node"}, {"basis": "maintainer"}
             )
 
     def run_check(self, value, *, accepted=True, apply=True, opened=True):
         with (
             mock.patch.object(routing, "_api", side_effect=[value]) as api,
-            mock.patch.object(routing, "_add_accepted_label") as add_label,
+            mock.patch.object(routing, "add_accepted_label") as add_label,
             mock.patch.object(
                 routing,
                 "evaluate_pr_accepted_work",
@@ -737,7 +737,7 @@ class AcceptedWorkIntegrationTests(unittest.TestCase):
             mock.patch.object(
                 routing, "_api", side_effect=[pr("area:build"), None]
             ) as api,
-            mock.patch.object(routing, "_add_accepted_label"),
+            mock.patch.object(routing, "add_accepted_label"),
             mock.patch.object(
                 routing,
                 "evaluate_pr_accepted_work",
@@ -786,7 +786,7 @@ class AcceptedWorkIntegrationTests(unittest.TestCase):
             mock.patch.object(
                 routing, "_api", side_effect=[pr(author="MAINTAINER", draft=True)]
             ) as api,
-            mock.patch.object(routing, "_add_accepted_label"),
+            mock.patch.object(routing, "add_accepted_label"),
         ):
             plan = routing.check_review_readiness(
                 CATEGORIES,
@@ -807,7 +807,7 @@ class AcceptedWorkIntegrationTests(unittest.TestCase):
             mock.patch.object(
                 routing, "_api", side_effect=[before, after, None]
             ) as api,
-            mock.patch.object(routing, "_add_accepted_label"),
+            mock.patch.object(routing, "add_accepted_label"),
             mock.patch.object(
                 routing,
                 "evaluate_pr_accepted_work",
@@ -839,7 +839,7 @@ class AcceptedWorkIntegrationTests(unittest.TestCase):
         error = subprocess.CalledProcessError(1, "gh", stderr="(HTTP 403)")
         with (
             mock.patch.object(routing, "_api", side_effect=[pr("area:build")]),
-            mock.patch.object(routing, "_add_accepted_label", side_effect=error),
+            mock.patch.object(routing, "add_accepted_label", side_effect=error),
             mock.patch.object(
                 routing,
                 "evaluate_pr_accepted_work",
