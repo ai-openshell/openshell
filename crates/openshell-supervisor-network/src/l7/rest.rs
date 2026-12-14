@@ -13,12 +13,13 @@ mod request_body;
 pub(crate) use http_response::{
     DEFAULT_HTTP_RESPONSE_WHOLE_BODY_TIMEOUT, HttpResponseMiddlewareRelay,
 };
-use http_response::{RelayResponseOptions, finish_response, relay_response};
+use http_response::{
+    RelayResponseOptions, finish_response, parse_connection_close, relay_response,
+};
 #[cfg(test)]
 use http_response::{
     http_response_middleware_fail_open_finding_event, http_response_middleware_invocation_events,
-    parse_connection_close, parse_status_code, response_is_event_stream,
-    strip_response_integrity_headers,
+    parse_status_code, response_is_event_stream, strip_response_integrity_headers,
 };
 pub(crate) use request_body::{
     LiveRequestFailure, RequestBodyReader, prepare_request_body_stream,
@@ -644,7 +645,7 @@ fn is_http_field_name_byte(byte: u8) -> bool {
         )
 }
 
-fn is_http_field_value_byte(byte: u8) -> bool {
+pub(super) fn is_http_field_value_byte(byte: u8) -> bool {
     byte == b'\t' || (b' '..=b'~').contains(&byte) || byte >= 0x80
 }
 
@@ -801,6 +802,7 @@ where
             request_id: None,
             resolver,
             body_classifier: None,
+            graphql_post_policy: None,
             mcp_request_validation: None,
             credential_generation: None,
             generation_guard,
@@ -830,6 +832,8 @@ pub(crate) struct RelayRequestOptions<'a> {
     pub(crate) request_id: Option<&'a str>,
     pub(crate) resolver: Option<&'a SecretResolver>,
     pub(crate) body_classifier: Option<&'a openshell_core::secrets::body::BodyCredentialClassifier>,
+    /// Policy that inspected a GraphQL POST and requires JSON on the wire.
+    pub(crate) graphql_post_policy: Option<&'a str>,
     /// Revalidate buffered MCP requests after header transformations.
     pub(crate) mcp_request_validation: Option<McpRequestValidation<'a>>,
     pub(crate) credential_generation: Option<CredentialGenerationGuard<'a>>,
@@ -1143,6 +1147,8 @@ where
         transport_failed: false,
         read_eof: false,
     };
+    let head = &req.raw_header[..request_body::request_header_end(&req.raw_header)];
+    let client_wants_close = parse_connection_close(&String::from_utf8_lossy(head));
     let mut client = ResponseProgress {
         client,
         response_started: false,
@@ -1178,6 +1184,11 @@ where
                 Err(report)
             }
         }
+        // The upstream does not see the client's `Connection: close`, so a
+        // client that reads to EOF waits until this side closes.
+        Ok(RelayOutcome::Reusable) if client_wants_close => {
+            finish_response(&mut client, true).await
+        }
         result => result,
     }
 }
@@ -1211,10 +1222,11 @@ where
         .map_err(|_| miette!("HTTP headers contain invalid UTF-8"))?;
     let client_requested_upgrade = client_requested_upgrade(header_str);
     if let Some(body) = live_body {
-        // Signing, body rewriting, and MCP validation need the whole body, so
-        // their routes withhold middleware output instead.
+        // Signing, body rewriting, and MCP validation need the buffered body.
+        // GraphQL POST also uses the buffered path to validate the final headers.
         if options.credential_signing.is_sigv4()
             || options.request_body_credential_rewrite
+            || options.graphql_post_policy.is_some()
             || options.mcp_request_validation.is_some()
         {
             return Err(miette!(
@@ -1283,6 +1295,30 @@ where
     let rewrite_result =
         rewrite_credential_header_block(&header_bytes, options.resolver, correlation)
             .map_err(miette::Report::new)?;
+
+    // Middleware and hop-by-hop cleanup can change Content-Type after inspection.
+    if let Some(policy) = options.graphql_post_policy
+        && let Err(detail) = crate::l7::graphql::validate_post_content_type(
+            std::str::from_utf8(&rewrite_result.rewritten).into_diagnostic()?,
+        )
+    {
+        if let Some(observer) = observer {
+            observer.observe(EndpointResult::PolicyDenied);
+        }
+        if let Some(correlation) = correlation {
+            correlation.reject_inspection(415, HttpOutcome::Denied, None);
+        }
+        send_json_response_internal(
+            policy,
+            serde_json::json!({"error": "unsupported_media_type", "detail": detail}),
+            client,
+            "415 Unsupported Media Type",
+            None,
+            options.request_id,
+        )
+        .await?;
+        return Ok(RelayOutcome::Consumed);
+    }
 
     if let Some(validation) = options.mcp_request_validation {
         // Header credential resolution and hop-by-hop cleanup must finish
@@ -3436,7 +3472,7 @@ fn parse_http_token_list(value: &str) -> Result<Vec<String>> {
     Ok(tokens)
 }
 
-fn is_http_token(value: &str) -> bool {
+pub(super) fn is_http_token(value: &str) -> bool {
     !value.is_empty()
         && value.as_bytes().iter().all(|byte| {
             matches!(
@@ -7174,6 +7210,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn graphql_post_pins_the_wire_media_type_after_header_changes() {
+        for (headers, status) in [
+            ("Content-Type: application/json\r\n", 204),
+            ("", 415),
+            (
+                "Content-Type: application/json\r\nConnection: Content-Type\r\n",
+                415,
+            ),
+            ("Content-Type: application/x-www-form-urlencoded\r\n", 415),
+        ] {
+            let body = br#"{"query":"{ viewer }"}"#;
+            let mut wire = format!("POST /graphql HTTP/1.1\r\nHost: example.test\r\n{headers}Content-Length: {}\r\n\r\n", body.len()).into_bytes();
+            wire.extend_from_slice(body);
+            let req = request_from_buffered_http("POST", "/graphql", "/graphql", wire).unwrap();
+            let mut response = Vec::new();
+            let mut forwarded = Vec::new();
+            let mut client = tokio::io::join(tokio::io::empty(), &mut response);
+            let mut upstream = tokio::io::join(
+                b"HTTP/1.1 204 No Content\r\n\r\n".as_slice(),
+                &mut forwarded,
+            );
+            relay_http_request_with_options_guarded(
+                &req,
+                &mut client,
+                &mut upstream,
+                RelayRequestOptions {
+                    graphql_post_policy: Some("test"),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+            assert!(response.starts_with(format!("HTTP/1.1 {status} ").as_bytes()));
+            if status == 204 {
+                let message = std::str::from_utf8(&forwarded).unwrap();
+                assert!(message.contains("\r\nContent-Type: application/json\r\n"));
+                assert!(forwarded.ends_with(body));
+            } else {
+                assert!(forwarded.is_empty());
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn endpoint_observation_records_mcp_denial_after_header_cleanup() {
         for disconnect_client in [false, true] {
             let (observer, mut receiver) = test_endpoint_observer().await;
@@ -10316,6 +10396,73 @@ mod tests {
         );
 
         upstream_task.await.expect("upstream task should complete");
+    }
+
+    #[tokio::test]
+    async fn relay_closes_the_client_after_a_request_with_connection_close() {
+        let response = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+        for (connection, closes) in [("", false), ("Connection: close\r\n", true)] {
+            let (mut proxy_to_upstream, mut upstream_side) = tokio::io::duplex(8192);
+            let (mut app_side, mut proxy_to_client) = tokio::io::duplex(8192);
+
+            let req = L7Request {
+                action: "GET".to_string(),
+                target: "/api".to_string(),
+                query_params: HashMap::new(),
+                raw_header: format!("GET /api HTTP/1.1\r\nHost: example.com\r\n{connection}\r\n")
+                    .into_bytes(),
+                body_length: BodyLength::None,
+            };
+
+            // The upstream keeps its connection open after the response.
+            let upstream_task = tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                let mut total = 0;
+                loop {
+                    let n = upstream_side.read(&mut buf[total..]).await.unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    total += n;
+                    if buf[..total].windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                upstream_side.write_all(response).await.unwrap();
+                upstream_side
+            });
+
+            let outcome = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                relay_http_request_with_resolver(
+                    &req,
+                    &mut proxy_to_client,
+                    &mut proxy_to_upstream,
+                    None,
+                ),
+            )
+            .await
+            .expect("relay must not deadlock")
+            .expect("relay should succeed");
+            assert_eq!(
+                matches!(outcome, RelayOutcome::Consumed),
+                closes,
+                "request with {connection:?}, got {outcome:?}"
+            );
+
+            let _upstream_side = upstream_task.await.expect("upstream task should complete");
+            if closes {
+                let mut received = Vec::new();
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    app_side.read_to_end(&mut received),
+                )
+                .await
+                .expect("the client must see EOF")
+                .unwrap();
+                assert_eq!(received, response);
+            }
+        }
     }
 
     #[tokio::test]

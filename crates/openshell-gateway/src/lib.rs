@@ -368,6 +368,17 @@ fn kubernetes_config(
     if let Ok(storage_class) = std::env::var("OPENSHELL_K8S_WORKSPACE_STORAGE_CLASS") {
         config.workspace_storage_class = storage_class;
     }
+    if let Ok(volume) = std::env::var("OPENSHELL_K8S_WORKSPACE_VOLUME") {
+        config.workspace_volume = volume.parse().map_err(|err: String| {
+            openshell_core::Error::config(format!("invalid OPENSHELL_K8S_WORKSPACE_VOLUME: {err}"))
+        })?;
+    }
+    if let Ok(max_size) = std::env::var("OPENSHELL_K8S_WORKSPACE_MAX_STORAGE_SIZE") {
+        config.workspace_max_storage_size = max_size;
+    }
+    if let Ok(value) = std::env::var("OPENSHELL_K8S_WORKSPACE_REQUEST_EPHEMERAL_STORAGE") {
+        config.workspace_request_ephemeral_storage = value == "true";
+    }
     Ok(config)
 }
 

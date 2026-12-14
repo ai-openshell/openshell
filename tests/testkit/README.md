@@ -311,9 +311,9 @@ the first directory under the last `suites` directory in the crate's path:
 
 ### Unsupported tests
 
-When a conformance, continuity, features or drivers test can't pass in one CI
-environment, keep it in the row and skip it there instead of using `#[ignore]`
-everywhere:
+When a conformance, continuity, features, drivers or destructive test can't pass
+in one CI environment, keep it in the row and skip it there instead of using
+`#[ignore]` everywhere:
 
 1. File an issue for the bug.
 2. Add the test, issue URL and affected environments to the shared
@@ -332,8 +332,8 @@ export OPENSHELL_TEST_UNSUPPORTED="cdi::read_only_file=https://github.com/ai-ope
 ```
 
 `<test>` is the crate name (`conformance` or `continuity`, the `[[test]]` target
-name for features and drivers, with `_` for `-`), then `::` and the name listed
-by nextest. Features and drivers integration targets need a unique `[[test]]`
+name for features, drivers and destructive, with `_` for `-`), then `::` and the
+name listed by nextest. Their integration targets need a unique `[[test]]`
 name, `harness = false`, and a `main` that returns `testkit::main()`.
 
 `cargo test` and nextest treat unsupported tests as ignored. Testkit's `list`
