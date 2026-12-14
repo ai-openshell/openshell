@@ -441,6 +441,9 @@ pub struct ServerState {
     /// Gateway-wide gRPC request rate limiter shared by every multiplex path.
     pub(crate) grpc_rate_limiter: Option<multiplex::GrpcRateLimiter>,
     pub(crate) provider_token_rate_limiter: Option<multiplex::GrpcRateLimiter>,
+    /// Gateway-wide `/mcp` request rate limiter, counted apart from the gRPC
+    /// calls its tools make. `None` with child sandboxes off.
+    pub(crate) mcp_rate_limiter: Option<multiplex::GrpcRateLimiter>,
 
     /// Immutable public reflection index and its per-query rate limiter.
     pub(crate) reflection_service: reflection::GatewayReflectionServer,
@@ -694,6 +697,7 @@ impl ServerState {
         let peer_endpoint = derive_peer_endpoint(&config);
         let grpc_rate_limiter = multiplex::GrpcRateLimiter::from_config(&config);
         let provider_token_rate_limiter = multiplex::GrpcRateLimiter::from_config(&config);
+        let mcp_rate_limiter = multiplex::GrpcRateLimiter::for_mcp(&config);
         let reflection_service = reflection::build_gateway_reflection_service(&config)
             .expect("compiled public gateway descriptors must be valid");
         let admin_role = config
@@ -741,6 +745,7 @@ impl ServerState {
             logons: auth::audit::Logons::default(),
             grpc_rate_limiter,
             provider_token_rate_limiter,
+            mcp_rate_limiter,
             reflection_service,
             gateway_interceptors: None,
             provider_profile_sources:

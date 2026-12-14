@@ -72,9 +72,9 @@ pub struct McpConnection {
     /// Whether audit events record an exec's command arguments: the gateway's
     /// `capture_exec_command` setting, as for a gRPC exec.
     capture_exec_command: bool,
-    /// The gateway's gRPC rate limit. Every `/mcp` request takes one unit
-    /// before it is authenticated, so a request that never reaches a tool's
-    /// RPC is limited too.
+    /// The gateway's `/mcp` rate limit. Every request takes one unit before
+    /// it is authenticated, so a request that never reaches a tool's RPC is
+    /// limited too. It is not the gRPC stack's limiter, which counts the RPC.
     rate_limiter: Option<crate::multiplex::GrpcRateLimiter>,
 }
 
@@ -120,7 +120,7 @@ impl McpConnection {
         }
     }
 
-    /// Count every `/mcp` request against the gateway's gRPC rate limit.
+    /// Count every `/mcp` request against `rate_limiter`.
     #[must_use]
     pub fn with_rate_limiter(
         mut self,

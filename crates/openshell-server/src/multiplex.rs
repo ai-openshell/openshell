@@ -394,11 +394,10 @@ impl MultiplexService {
                 source: Some(source),
             },
         ));
-        // `/mcp` is routed only with child sandboxes on. It re-enters this
-        // connection's gRPC stack, so its tool calls are authenticated, rate
-        // limited and intercepted like any other request.
+        // `/mcp` is routed only with child sandboxes on.
         if let Some(caller_authenticator) = caller_authenticator {
-            let mcp_connection = crate::mcp::McpConnection::new(
+            let mcp_connection = mcp_connection(
+                &self.state,
                 caller_authenticator,
                 grpc_service
                     .clone()
@@ -406,9 +405,7 @@ impl MultiplexService {
                         let (parts, body) = req.into_parts();
                         Request::from_parts(parts, BoxBody(body.map_err(Into::into).boxed_unsync()))
                     }),
-            )
-            .with_exec_command_capture(self.state.config.audit.capture_exec_command)
-            .with_rate_limiter(self.state.grpc_rate_limiter.clone());
+            );
             http_service = http_service.layer(axum::Extension(mcp_connection));
         }
 
@@ -931,6 +928,30 @@ fn identity_provider_name(provider: crate::auth::identity::IdentityProvider) -> 
     }
 }
 
+/// One connection's `/mcp` endpoint. `grpc` is the connection's gRPC stack
+/// with its rate limit, so the RPC a tool makes is authenticated, rate limited
+/// and intercepted like a direct call. The request itself is counted by the
+/// gateway's `/mcp` limiter, a different counter, so a request that is
+/// admitted still has the unit its RPC needs.
+fn mcp_connection<S>(
+    state: &ServerState,
+    auth: CallerAuthenticator,
+    grpc: S,
+) -> crate::mcp::McpConnection
+where
+    S: tower::Service<Request<tonic::body::Body>, Response = Response<tonic::body::Body>>
+        + Clone
+        + Send
+        + Sync
+        + 'static,
+    S::Error: Into<tower::BoxError>,
+    S::Future: Send + 'static,
+{
+    crate::mcp::McpConnection::new(auth, grpc)
+        .with_exec_command_capture(state.config.audit.capture_exec_command)
+        .with_rate_limiter(state.mcp_rate_limiter.clone())
+}
+
 #[derive(Clone, Debug)]
 pub struct GrpcRateLimiter {
     requests: u64,
@@ -955,6 +976,17 @@ impl GrpcRateLimiter {
                 remaining: requests,
             })),
         })
+    }
+
+    /// The counter for `/mcp` requests: the gRPC rate and window, counted
+    /// apart from gRPC calls, so admitting a request never takes the unit its
+    /// tool's RPC needs. `None` with child sandboxes off, when `/mcp` is not
+    /// routed.
+    pub fn for_mcp(config: &Config) -> Option<Self> {
+        config
+            .enable_child_sandboxes
+            .then(|| Self::from_config(config))
+            .flatten()
     }
 
     pub(crate) fn allow(&self) -> bool {
@@ -2757,6 +2789,88 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(grpc_status_from_response(&exhausted), "8");
+    }
+
+    /// A `/mcp` request and the RPC its tool makes each take a unit. With a
+    /// limit of one and no other traffic, a list call still reaches its RPC,
+    /// because the request is not counted against the RPC's limiter.
+    #[tokio::test]
+    async fn an_mcp_request_does_not_take_the_unit_its_rpc_needs() {
+        use crate::auth::authenticator::test_support::MockAuthenticator;
+        use crate::auth::authenticator::{Authentication, AuthenticatorChain};
+        use crate::auth::principal::{Principal, SandboxIdentitySource, SandboxPrincipal};
+
+        let mut state = crate::grpc::test_support::test_server_state().await;
+        let inner = Arc::get_mut(&mut state).unwrap();
+        inner.config = inner.config.clone().with_grpc_rate_limit(Some(1), Some(60));
+        inner.config.enable_child_sandboxes = true;
+        inner.compute = inner.compute.clone().with_child_sandboxes(true);
+        inner.grpc_rate_limiter = GrpcRateLimiter::from_config(&inner.config);
+        inner.mcp_rate_limiter = GrpcRateLimiter::for_mcp(&inner.config);
+        state
+            .store
+            .put_message(&openshell_core::proto::Sandbox {
+                metadata: Some(openshell_core::proto::datamodel::v1::ObjectMeta {
+                    id: "lead-id".to_string(),
+                    name: "lead".to_string(),
+                    workspace: "default".to_string(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        let caller = Principal::Sandbox(SandboxPrincipal {
+            sandbox_id: "lead-id".to_string(),
+            source: SandboxIdentitySource::BootstrapJwt {
+                issuer: "openshell-gateway:test".to_string(),
+                auth_epoch: None,
+            },
+            trust_domain: Some("openshell".to_string()),
+        });
+        let chain = AuthenticatorChain::new(vec![Arc::new(MockAuthenticator::returning(Ok(
+            Authentication::Accepted(caller),
+        )))]);
+        let stack = AuthGrpcRouter::new(
+            OpenShellServer::new(OpenShellService::new(state.clone())),
+            Some(chain),
+            None,
+        );
+        let connection = mcp_connection(
+            &state,
+            stack.caller_authenticator(),
+            GrpcRateLimitService::new(stack, state.grpc_rate_limiter.clone()),
+        );
+        let list = || {
+            let body = serde_json::json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {"name": "list", "arguments": {}},
+            });
+            crate::mcp::router()
+                .layer(axum::Extension(connection.clone()))
+                .oneshot(
+                    Request::post("/mcp")
+                        .header("content-type", "application/json")
+                        .header("authorization", "Bearer caller-token")
+                        .body(axum::body::Body::from(body.to_string()))
+                        .unwrap(),
+                )
+        };
+
+        let response = list().await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let reply: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(reply["result"]["isError"], false, "{reply}");
+
+        // The request's own limit is one as well, so the next is refused.
+        let response = list().await.unwrap();
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
     }
 
     #[tokio::test]

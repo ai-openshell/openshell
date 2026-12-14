@@ -664,9 +664,10 @@ authorization, rate limits and interceptors apply as for any caller. A sandbox
 caller reaches six methods (create, list, list templates, exec, delete, logs),
 only on requests that carry the in-process `McpOrigin` marker, and only for its
 own children. A user's request names its workspace in the `x-openshell-workspace` header,
-which `openshell mcp serve` sends. Every `/mcp` request takes one unit of the
-gRPC rate limit before it is authenticated and answers 429 when the limit is
-used up; each RPC a tool call makes takes one more. A request body must arrive
+which `openshell mcp serve` sends. Every `/mcp` request takes one unit of a
+counter of its own, with the gRPC rate limit's count and window, before it is
+authenticated, and answers 429 when that is used up; each RPC a tool call makes
+takes one unit of the gRPC rate limit. A request body must arrive
 within 30 seconds or the request answers 408. Each tool
 call the endpoint runs emits one API Activity event, besides any record of the
 RPC it invokes; an exec's arguments are recorded only with
