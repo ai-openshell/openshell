@@ -76,17 +76,8 @@ fn membership_filter_subject<'a>(
 }
 
 pub fn validate_workspace_name(name: &str) -> Result<(), Status> {
-    if name.is_empty() {
-        return Err(Status::invalid_argument("workspace name is required"));
-    }
-    if name.len() > crate::grpc::MAX_ROUTABLE_NAME_LEN {
-        return Err(Status::invalid_argument(format!(
-            "workspace name exceeds maximum length ({} > {})",
-            name.len(),
-            crate::grpc::MAX_ROUTABLE_NAME_LEN,
-        )));
-    }
-    super::validation::validate_dns1123_label(name, "workspace name")
+    openshell_core::names::validate_workspace_name(name)
+        .map_err(|error| Status::invalid_argument(error.to_string()))
 }
 
 /// A resolved workspace name with its current lifecycle state.
