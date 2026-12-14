@@ -557,6 +557,10 @@ const WAIT_K3S_CONTROLLER_TIMEOUT: Duration = Duration::from_mins(12);
 
 /// Where the guest keeps the script's output until it is copied out.
 const COLLECT_K3S_OUTPUT: &str = "/var/tmp/openshell-k3s-diagnostics.txt";
+/// Prints the complete logs of the gateway Pods on a k3s guest.
+const COLLECT_K3S_GATEWAY: &str = include_str!("collect-k3s-gateway.sh");
+/// Where the guest keeps the gateway logs until they are copied out.
+const COLLECT_K3S_GATEWAY_OUTPUT: &str = "/var/tmp/openshell-k3s-gateway.log";
 /// How long the guest lets the script run before stopping it. The script
 /// bounds each command itself; this bounds the whole run, so a stalled API
 /// server leaves partial output instead of nothing.
@@ -565,8 +569,9 @@ const COLLECT_K3S_GUEST_LIMIT: Duration = Duration::from_mins(4);
 const COLLECT_K3S_SLACK: Duration = Duration::from_secs(60);
 
 /// Write the OpenShell gateway's journal to `dir/gateway.log`, and on a k3s
-/// guest the k3s diagnostics to `dir/k3s.txt`. Each is collected even if the
-/// other fails; a k3s failure is reported, and a journal failure returned.
+/// guest the k3s diagnostics to `dir/k3s.txt` and the gateway Pods' logs to
+/// `dir/k3s-gateway.log`. Each is collected even if the others fail; a k3s
+/// failure is reported, and a journal failure returned.
 async fn collect_diagnostics(session: &Session, dir: &Path) -> Result<()> {
     std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
     let journal = collect_gateway_journal(session, dir).await;
@@ -597,14 +602,33 @@ async fn collect_gateway_journal(session: &Session, dir: &Path) -> Result<()> {
     std::fs::write(&log, contents).with_context(|| format!("write {}", log.display()))
 }
 
-/// Write the k3s diagnostics to `dir/k3s.txt` when the guest runs k3s. The
-/// script writes to a file in the guest, which is copied out even when the
-/// script ran out of time.
+/// Write the k3s diagnostics to `dir/k3s.txt` and the gateway Pods' logs to
+/// `dir/k3s-gateway.log` when the guest runs k3s.
 async fn collect_k3s_diagnostics(session: &Session, dir: &Path) -> Result<()> {
     let probe = session.exec(&["test", "-x", K3S_BINARY]).await?;
     if !probe.status.success() {
         return Ok(());
     }
+    let gateway = run_k3s_script(
+        session,
+        COLLECT_K3S_GATEWAY,
+        COLLECT_K3S_GATEWAY_OUTPUT,
+        &dir.join("k3s-gateway.log"),
+    )
+    .await;
+    run_k3s_script(session, COLLECT_K3S, COLLECT_K3S_OUTPUT, &dir.join("k3s.txt")).await?;
+    gateway
+}
+
+/// Run `script` as root on the guest and copy its output to `local`. The
+/// script writes to `guest_output`, which is copied out even when the script
+/// ran out of time.
+async fn run_k3s_script(
+    session: &Session,
+    script: &str,
+    guest_output: &str,
+    local: &Path,
+) -> Result<()> {
     let guest_limit = COLLECT_K3S_GUEST_LIMIT.as_secs().to_string();
     let run = session
         .exec_timeout(
@@ -612,19 +636,17 @@ async fn collect_k3s_diagnostics(session: &Session, dir: &Path) -> Result<()> {
                 "sh",
                 "-c",
                 r#"timeout "$1" sudo -n bash -c "$2" >"$0" 2>&1"#,
-                COLLECT_K3S_OUTPUT,
+                guest_output,
                 &guest_limit,
-                COLLECT_K3S,
+                script,
             ],
             COLLECT_K3S_GUEST_LIMIT + COLLECT_K3S_SLACK,
         )
         .await;
     if let Err(error) = &run {
-        eprintln!("==> running the k3s diagnostics failed: {error:#}");
+        eprintln!("==> running {guest_output} failed: {error:#}");
     }
-    session
-        .copy_out(COLLECT_K3S_OUTPUT, &dir.join("k3s.txt"))
-        .await
+    session.copy_out(guest_output, local).await
 }
 
 fn checked(step: &str, output: Output) -> Result<String> {
