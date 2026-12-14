@@ -7,14 +7,13 @@ section gives the rules; this page gives the details.
 
 ## How `/mcp` reaches the router
 
-Plain HTTP routes on the gateway are not authenticated today; only the gRPC
-service is. The `/mcp` handler runs the gateway's existing authenticator
-chain. A sandbox session token yields a sandbox caller. An OIDC bearer token or
-a user's mTLS client certificate, which is what `openshell mcp serve` sends,
-yields a user. An operator certificate is refused with "MCP is available to
-users and sandboxes only", and anonymous callers are refused. On a gateway
-that allows unauthenticated users for development, an anonymous caller is the
-development user.
+The gateway's other HTTP routes do not use the authenticator chain of the gRPC
+service. The `/mcp` handler runs that chain. A sandbox session token yields a
+sandbox caller. An OIDC bearer token or a user's mTLS client certificate,
+which is what `openshell mcp serve` sends, yields a user. An operator
+certificate is refused with "MCP is available to users and sandboxes only",
+and anonymous callers are refused. On a gateway that allows unauthenticated
+users for development, an anonymous caller is the development user.
 
 A user's request names its workspace in the `x-openshell-workspace` header,
 which `openshell mcp serve` sends; the gateway refuses a user's request
@@ -77,9 +76,13 @@ to its parent, and the parent to its create event, gives the user.
 
 ## Audit events
 
-Every MCP tool call is logged as one OCSF API Activity event. A call to an
-unknown tool, or one whose caller fails authentication partway, is refused
-without an event.
+Every MCP tool call the gateway runs is logged as one OCSF API Activity event.
+A request refused before a tool runs leaves no tool-call event: one with an
+`Origin` header, an unsupported protocol version or no workspace header, one
+over the `/mcp` rate limit, one whose body is too large or too slow, one that
+fails authentication, which is logged as an authentication failure, and a call
+to an unknown tool. A call whose caller fails authentication partway is also
+refused without an event.
 
 - **Actor:** the calling sandbox or user.
 - **Outcome:** a refusal by policy or by the request, such as not found or a

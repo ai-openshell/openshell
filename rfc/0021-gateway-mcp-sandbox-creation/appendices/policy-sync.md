@@ -11,7 +11,7 @@ This appendix shows how a parent's policy reaches its children and what happens 
 - Children always fail closed, whatever failure mode the gateway uses.
 - A provider the parent loses is removed from its children in the same store write. Every configuration build, readiness check and provider token request for a child also treats a provider as attached only while the parent has it.
 - A child whose parent record is gone keeps its last policy and loses its providers.
-- With `experimental_enable_child_sandboxes` off, none of this runs.
+- With `experimental_enable_child_sandboxes` off, the gateway stops copying policy into children, stops the periodic pass and stops removing a detached provider from children's records. Children that already exist still fail closed, still cannot change their policy, and still use a provider only while their parent has it.
 
 ## What OpenShell already had
 
@@ -75,13 +75,15 @@ Delivery does not compare the child's copy with the parent's load status. A chil
 
 ```mermaid
 flowchart LR
-    U["User: policy set or policy add"] --> R1["Refused: change the parent's policy"]
-    AP["User: approve, reject, undo"] --> R1
+    U["User: policy set or policy update"] --> R1["Refused: change the parent's policy"]
+    AP["User: approve or undo"] --> R1
     PR["Child's proposals:<br/>from denials or policy.local"] --> R2["Returned as rejected,<br/>never stored"]
     WB["Child's supervisor:<br/>startup path write-back"] --> R3["Answered OK, nothing stored,<br/>supervisor re-reads the parent's copy"]
     SY["Gateway sync from the parent"] --> OK["Stored as the child's next revision"]
     PA["Proposal on the parent"] --> PV["Prover check, then approve"] --> PC["Parent revision committed"] --> SY
 ```
+
+A reject on a child finds no proposal, because a child's proposals are never stored.
 
 ## A parent rejects a revision its children load
 
@@ -107,7 +109,7 @@ sequenceDiagram
     Note over Lead,Child: lead and child enforce the same policy again
 ```
 
-The parent and the child each handle their own load result. A child keeps a revision its parent rejected until the parent loads a later one. If that revision grants more access, the child has that access meanwhile. [#6091](https://github.com/ai-openshell/openshell/issues/6091) tracks this.
+The parent and the child each handle their own load result. A child runs a revision its parent rejected until a later parent revision is committed. If that revision grants more access, the child has that access meanwhile. [#6091](https://github.com/ai-openshell/openshell/issues/6091) tracks this.
 
 ## A copy that failed is made again
 
@@ -176,7 +178,7 @@ sequenceDiagram
 | Parent loses a provider | Removed from the parent and its children in one store write; a refused detach changes none of them | Attaching it to the parent again must not give it back to the children |
 | Parent is deleted while it has children | Refused: "has N child sandboxes; delete them first", also while a child's delete is still running | No orphaned children |
 | A child is offline during a parent change | The copy is written to the child's history; the child gets it when it reconnects, as any sandbox gets its latest policy | The sync writes to the store, not to the supervisor |
-| The setting is off | No sync runs; children keep their last copy | With the setting off the gateway does no child work |
+| The setting is off | No sync runs; children keep their last copy | With the setting off the gateway does not sync children |
 
 ## Still open
 

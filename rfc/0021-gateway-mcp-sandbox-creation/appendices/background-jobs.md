@@ -64,11 +64,11 @@ The parent uses the id rather than "continue the last conversation", which
 would pick the wrong one if a child ever held two. A child cannot ask its
 parent anything while a command runs: a child that needs input ends its turn
 with the question, and the parent answers in the next turn. An exit code of 0
-does not prove the task succeeded, so the parent also checks the harness's
-own error fields. An `exec` reply keeps only the first and last 16 KiB of a
-stream, so structured output larger than that is cut in the reply and cannot
-be parsed whole. The file in the child stays complete, and the parent reads
-the fields it needs from it with `tail` or `grep`.
+does not prove the task succeeded, so the parent also checks the harness's own
+error fields. An `exec` reply keeps the first and last 16 KiB of a stream, so
+a stream over 32 KiB is cut in the middle and cannot be parsed whole. The file
+in the child stays complete, and the parent reads the fields it needs from it
+with `tail` or `grep`.
 
 ## What the gateway does not do
 
