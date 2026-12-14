@@ -61,7 +61,7 @@ async fn connect_host(
 }
 
 #[tokio::test]
-async fn gateway_registers_shared_listener_without_a_compute_driver_extension() {
+async fn gateway_registers_application_endpoint_without_a_compute_driver_extension() {
     let (mut state, owner, report) = installed_fixture().await;
     let controller = SupervisorHostController::new();
     let inner = Arc::get_mut(&mut state).unwrap();

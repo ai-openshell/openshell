@@ -90,12 +90,14 @@ identifies the service being exposed.
   Run `mise run pre-commit`, the affected SDK checks, and relevant server tests
   before submitting the change.
 
-## Shared supervisor application endpoints
+## Supervisor application endpoints
 
-Shared supervisors register their application listeners through the authenticated
-`SupervisorHost.Attach` session, independently of the workload compute driver.
-The gateway uses the IP in `PoolMember.runtime_address` and its configured
-application-listener port. Both listeners must be reachable on the same IP.
+Supervisor application endpoints identify the host and port of an application
+listener on a supervisor process. In the shared topology, registration uses the
+authenticated `SupervisorHost.Attach` session, independently of the workload
+compute driver. The gateway combines the IP in `PoolMember.runtime_address` with
+its configured application-listener port. Both listeners must be reachable on
+the same IP.
 The supervisor credential authorizes this address claim; registration does not
 resolve Kubernetes Pods or Services. Keep these credentials outside workloads
 and restrict supervisor and ingress connectivity to the intended network.

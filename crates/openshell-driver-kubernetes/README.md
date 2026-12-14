@@ -380,8 +380,8 @@ e2e/with-kube-gateway.sh cargo test -p openshell-driver-kubernetes --lib \
 
 ### Shared supervisor topology
 
-Shared supervisor application listeners register directly with the gateway through
-its authenticated host session. The gateway combines the host's advertised runtime
+The gateway registers supervisor application endpoints through the authenticated
+host session in the shared topology. It combines the host's advertised runtime
 IP with its configured application-listener port and binds it to the host process.
 The Kubernetes compute driver does not resolve application endpoints or perform
 Pod/Service lookups for registration. Assignment ownership and attachment reports

@@ -1995,9 +1995,9 @@ records referenced by its installations. An edit to one service does not
 withdraw unrelated services. For shared pools, check assignment generation,
 owner epoch and the acknowledged ready report against the returned Pod IP/app
 port. A missing member/session heartbeat alone does not withdraw the location.
-Shared hosts register their application endpoint through their authenticated
-assignment stream. The gateway combines the IP in `PoolMember.runtime_address`
-with its configured application-listener port. Both listeners must be reachable
+In the shared topology, hosts register supervisor application endpoints through
+their authenticated assignment stream. The gateway combines the IP in
+`PoolMember.runtime_address` with its configured application-listener port. Both listeners must be reachable
 on that IP. There is no endpoint-resolution RPC to the workload compute driver
 and no Kubernetes Pod/Service lookup for listener registration. Supervisor
 credentials authorize the address claim; keep them outside workloads and restrict

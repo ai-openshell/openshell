@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Attachment-scoped installation evidence. Shared hosts register listener addresses
+//! Attachment-scoped installation evidence. Supervisor hosts register listener addresses
 //! on authenticated sessions; sandbox reports supply only installed declarations.
 
 use std::sync::Arc;

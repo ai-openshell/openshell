@@ -31,8 +31,8 @@ pub async fn register(
         .member
         .as_ref()
         .ok_or_else(|| Status::failed_precondition("pool member missing"))?;
-    // The authenticated host advertises its own address. Workload compute
-    // drivers do not own shared supervisor listeners.
+    // The authenticated host advertises its own address; application endpoint
+    // registration is independent of the workload compute driver.
     let address: std::net::SocketAddr = member
         .runtime_address
         .parse()

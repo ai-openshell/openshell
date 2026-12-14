@@ -418,9 +418,10 @@ renewal. The gateway checks declarations, configuration-instance and runtime
 identity, current session ownership, and the registered app endpoint
 under the sandbox mutation guard before acknowledging durable acceptance.
 
-Shared hosts register their listeners on the authenticated host assignment
-stream. The gateway derives the listener from the IP in the host's advertised
-runtime address and its configured application-listener port. Runtime and
+The gateway registers supervisor application endpoints through the authenticated
+host assignment stream in the shared topology. It derives the endpoint from the IP
+in the host's advertised runtime address and its configured application-listener
+port. Runtime and
 application listeners must share a reachable IP. Supervisor credentials authorize
 this address claim; no compute-driver RPC or Kubernetes Pod/Service lookup is
 involved. Keep supervisor credentials outside workloads and restrict connectivity
@@ -438,7 +439,7 @@ is published and withdrawn atomically with the assignment, including warm
 activation. Installation reports contain installed configuration without an
 assignment handle. The gateway joins the derived assignment, its ownership term,
 the host's acknowledged attachment, and the registered listener. Workload compute
-drivers do not participate in shared-supervisor endpoint registration.
+drivers do not participate in supervisor application endpoint registration.
 
 ```mermaid
 flowchart TB
