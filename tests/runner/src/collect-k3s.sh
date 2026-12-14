@@ -42,7 +42,8 @@ gateway_logs() {
     --selector app.kubernetes.io/name=openshell,app.kubernetes.io/instance=openshell --output name 2>/dev/null)
   for pod in "${gateway_pods[@]}"; do
     # Untruncated: a failure can come long before collection. Segments the
-    # kubelet already rotated away are lost.
+    # kubelet already rotated away are lost. With a stalled API server and
+    # several gateway Pods, the runner's deadline can cut off the last Pods.
     for container in current previous; do
       flag=
       [ "$container" = previous ] && flag=--previous
@@ -55,10 +56,17 @@ gateway_logs() {
   done
 }
 
-if [ "${1:-}" = gateway-logs ]; then
-  gateway_logs | redact
-  exit
-fi
+case "${1:-}" in
+  report) ;;
+  gateway-logs)
+    gateway_logs | redact
+    exit
+    ;;
+  *)
+    echo "unknown mode: ${1:-}" >&2
+    exit 2
+    ;;
+esac
 
 {
   date --utc --iso-8601=seconds

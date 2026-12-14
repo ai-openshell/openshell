@@ -565,22 +565,21 @@ struct K3sCollection {
     local_name: &'static str,
 }
 
-/// The general report and the gateway Pods' logs. They run concurrently, each
+/// The general report. It runs concurrently with [`K3S_GATEWAY_LOGS`], each
 /// with its own deadline, so a slow report cannot cut off the gateway logs.
-const K3S_COLLECTIONS: [K3sCollection; 2] = [
-    K3sCollection {
-        mode: "report",
-        label: "the k3s diagnostics",
-        guest_output: "/var/tmp/openshell-k3s-diagnostics.txt",
-        local_name: "k3s.txt",
-    },
-    K3sCollection {
-        mode: "gateway-logs",
-        label: "the k3s gateway logs",
-        guest_output: "/var/tmp/openshell-k3s-gateway.log",
-        local_name: "k3s-gateway.log",
-    },
-];
+const K3S_REPORT: K3sCollection = K3sCollection {
+    mode: "report",
+    label: "the k3s diagnostics",
+    guest_output: "/var/tmp/openshell-k3s-diagnostics.txt",
+    local_name: "k3s.txt",
+};
+/// The gateway Pods' logs.
+const K3S_GATEWAY_LOGS: K3sCollection = K3sCollection {
+    mode: "gateway-logs",
+    label: "the k3s gateway logs",
+    guest_output: "/var/tmp/openshell-k3s-gateway.log",
+    local_name: "k3s-gateway.log",
+};
 /// How long the guest lets the script run before stopping it. The script
 /// bounds each command itself; this bounds the whole run, so a stalled API
 /// server leaves partial output instead of nothing.
@@ -630,10 +629,9 @@ async fn collect_k3s_diagnostics(session: &Session, dir: &Path) -> Result<()> {
     if !probe.status.success() {
         return Ok(());
     }
-    let [report, gateway] = &K3S_COLLECTIONS;
     let (report, gateway) = tokio::join!(
-        run_k3s_collection(session, report, dir),
-        run_k3s_collection(session, gateway, dir),
+        run_k3s_collection(session, &K3S_REPORT, dir),
+        run_k3s_collection(session, &K3S_GATEWAY_LOGS, dir),
     );
     if let Err(error) = gateway {
         eprintln!("==> collecting the k3s gateway logs failed: {error:#}");
