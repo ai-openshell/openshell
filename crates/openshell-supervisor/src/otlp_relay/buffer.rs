@@ -60,8 +60,16 @@ impl BatchReceiver {
     /// Next buffered batch, or `None` once every sender has been dropped and
     /// the buffer is drained. When several signals are waiting, tokio picks
     /// one at random, so none starves; arrival order holds within a signal.
+    /// Once the sender is gone the buffer is being flushed against a deadline,
+    /// so buffered traces go first and a slow logs or metrics export cannot
+    /// use up the time they need.
     pub async fn recv(&mut self) -> Option<(Signal, Bytes)> {
         let [traces, logs, metrics] = &mut self.queues;
+        if traces.is_closed()
+            && let Ok(batch) = traces.try_recv()
+        {
+            return Some((Signal::Traces, batch));
+        }
         tokio::select! {
             Some(batch) = traces.recv() => Some((Signal::Traces, batch)),
             Some(batch) = logs.recv() => Some((Signal::Logs, batch)),
@@ -169,6 +177,27 @@ mod tests {
                 (Signal::Metrics, Bytes::from_static(b"b"))
             ]
         );
+        assert!(rx.recv().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn traces_drain_first_once_the_sender_drops() {
+        let (tx, mut rx) = new_buffer(32);
+        for signal in [Signal::Logs, Signal::Metrics] {
+            for _ in 0..8 {
+                tx.try_send(signal, Bytes::from_static(b"x")).unwrap();
+            }
+        }
+        for _ in 0..32 {
+            tx.try_send(T, Bytes::from_static(b"t")).unwrap();
+        }
+        drop(tx);
+        for _ in 0..32 {
+            assert_eq!(rx.recv().await.unwrap().0, T);
+        }
+        for _ in 0..16 {
+            assert_ne!(rx.recv().await.unwrap().0, T);
+        }
         assert!(rx.recv().await.is_none());
     }
 

@@ -119,8 +119,8 @@ pub const MAX_CONCURRENT_CONNECTIONS: usize = 16;
 pub const ENRICHMENT_CONCURRENCY: usize = 2;
 /// Number of enriched trace batches held between receipt and export. Logs
 /// and metrics each get a quarter of it in a buffer of their own, so a chatty
-/// signal cannot fill the others' buffers; the export task drains them
-/// round robin.
+/// signal cannot fill the others' buffers; the export task drains them in
+/// random order, except that traces go first once the relay shuts down.
 pub const BUFFER_CAPACITY: usize = 32;
 /// Deadline for one export attempt to the collector.
 pub const EXPORT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -633,7 +633,7 @@ impl OtlpRelay {
             if pending > 0 {
                 warn!(
                     pending,
-                    "OTLP relay flush skipped: the last export to the collector failed"
+                    "OTLP relay flush skipped: the last export of every pending signal failed"
                 );
             }
             return;
@@ -681,7 +681,7 @@ impl OtlpRelay {
             if discarded > 0 {
                 warn!(
                     discarded,
-                    "OTLP relay flush skipped: the last export to the collector failed; discarding buffered batches"
+                    "OTLP relay flush skipped: the last export of every pending signal failed; discarding buffered batches"
                 );
             }
             self.summary_task.abort();
@@ -1369,7 +1369,7 @@ mod tests {
         assert_eq!(
             logs.count(
                 tracing::Level::WARN,
-                "OTLP relay flush skipped: the last export to the collector failed"
+                "OTLP relay flush skipped: the last export of every pending signal failed"
             ),
             1
         );
