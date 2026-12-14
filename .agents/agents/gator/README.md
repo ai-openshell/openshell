@@ -146,18 +146,10 @@ The launcher fills `{{OPTION_REPO}}` into the profiles in `providers/` and
 creates providers named for the repository, such as
 `github-gator-app-ai-openshell-desktop`, with the App token scoped to it.
 
-A repository configures Gator in `.github/gator.yaml` on its default branch:
-
-```yaml
-version: 1
-approve_pull_requests: true
-```
-
-`approve_pull_requests` lets Gator approve maintainer-authored pull requests
-as the App. The repository must also list maintainers in `MAINTAINERS.md` and
-require `OpenShell / Maintainer Approval` from GitHub Actions on the base
-branch. Without the file, Gator reviews but never approves. `run.sh` reads the
-file at launch; relaunch after changing it.
+Gator approves maintainer-authored pull requests as the App only in
+repositories that list maintainers in `MAINTAINERS.md` and require
+`OpenShell / Maintainer Approval` from GitHub Actions on the base branch.
+Elsewhere it reviews without approving.
 
 Use `--once` for a single reconciliation cycle and `--poll-interval <seconds>`
 to change the default 15-minute watch cadence. Use `--option reviewer=team`

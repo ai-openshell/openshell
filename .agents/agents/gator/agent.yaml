@@ -40,10 +40,6 @@ runtime:
     repo:
       pattern: "ai-openshell/[A-Za-z0-9._-]+"
       default: ai-openshell/openshell
-    # Set by run.sh from the target repository's .github/gator.yaml.
-    approve_pull_requests:
-      values: ["true", "false"]
-      default: "false"
 
 profile_paths:
   - providers

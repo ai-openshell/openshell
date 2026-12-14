@@ -65,27 +65,6 @@ grep -Fq "unsupported value 'other-org/widgets' for option 'repo'" "$tmp/other-r
 [[ ! -e "$tmp/other-repo" ]]
 echo 'ok - gator rejects repositories outside ai-openshell'
 
-# .github/gator.yaml in the target repository sets approve_pull_requests.
-cat > "$tmp/bin/gh" <<'SH'
-#!/usr/bin/env bash
-[[ -n "${GATOR_YAML:-}" ]] || exit 1
-printf '%s\n' "$GATOR_YAML"
-SH
-chmod +x "$tmp/bin/gh"
-gator_launch() {
-    PATH="$tmp/bin:$PATH" OPENSHELL_BIN="$tmp/bin/openshell" CONTAINER_ENGINE=docker \
-        CAPTURE_CONTEXT="$tmp/gator-yaml" bash "$SCRIPT_DIR/../../.agents/agents/gator/run.sh" --gateway test \
-        --name test --once --option repo=ai-openshell/desktop "$@" task > "$tmp/gator-yaml.log" 2>&1
-}
-GATOR_YAML=$'version: 1\napprove_pull_requests: true' gator_launch || true
-grep -Fq 'Runtime option APPROVE_PULL_REQUESTS=true.' "$tmp/gator-yaml.log"
-rm -rf "$tmp/gator-yaml"; gator_launch || true
-grep -Fq 'Runtime option APPROVE_PULL_REQUESTS=false.' "$tmp/gator-yaml.log"
-if GATOR_YAML='version: 2' gator_launch; then echo 'accepted an invalid .github/gator.yaml' >&2; exit 1; fi
-if gator_launch --option approve_pull_requests=true; then echo 'accepted approve_pull_requests from the command line' >&2; exit 1; fi
-rm -f "$tmp/bin/gh"
-echo 'ok - .github/gator.yaml decides whether Gator may approve pull requests'
-
 # Exercise the complete launcher with a credential-free agent fixture. All
 # external commands remain mocked; the runtime task must reach sandbox create.
 mkdir -p "$tmp/agent"

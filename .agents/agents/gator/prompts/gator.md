@@ -8,8 +8,6 @@ Gator payload version: {{PAYLOAD_VERSION}}.
 Reviewer: {{OPTION_REVIEWER}}.
 Team specialist budget: {{OPTION_SPECIALIST_BUDGET}}.
 GitHub identity: {{OPTION_GITHUB}}.
-PR approval enabled: {{OPTION_APPROVE_PULL_REQUESTS}}. When false, never submit
-an approving review; stop at `gator:approval-needed` for a maintainer.
 
 Load and follow this skill exactly:
 

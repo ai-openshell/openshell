@@ -336,10 +336,9 @@ guard_gator_approval() {
     local pull default_branch base_ref author maintainers maintainer_logins
     local target="${OPENSHELL_AGENT_OPTION_REPO:-}"
     if [[ "${OPENSHELL_AGENT_OPTION_GITHUB:-user}" != app ||
-        "${OPENSHELL_AGENT_OPTION_APPROVE_PULL_REQUESTS:-false}" != true ||
         "${repo,,}" != "${target,,}" ||
         "$body" != "$GATOR_MARKER"* ]]; then
-        echo "openshell-agent: Gator approval requires the App identity, approve_pull_requests in the target repository's .github/gator.yaml, and a marked review" >&2
+        echo "openshell-agent: Gator approval requires the App identity and a marked review in the target repository" >&2
         return 23
     fi
     pull="$("$REAL_GH" api "repos/$repo/pulls/$number")" || return 21

@@ -9,7 +9,6 @@ GATOR_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SCRIPT_DIR="$GATOR_DIR/bin"
 WRAPPER="$SCRIPT_DIR/gh"
 export OPENSHELL_AGENT_OPTION_REPO=ai-openshell/openshell
-export OPENSHELL_AGENT_OPTION_APPROVE_PULL_REQUESTS=true
 
 assert_status() {
     local expected="$1"
@@ -431,11 +430,6 @@ if grep -Eq '^pr checks |/actions/|/check-runs' "$approval_dir/log"; then
     echo 'FAIL: code approval depended on CI execution state' >&2
     exit 1
 fi
-if OPENSHELL_AGENT_OPTION_APPROVE_PULL_REQUESTS=false approve app maint-one "$head77"; then
-    echo 'FAIL: approved without approve_pull_requests in .github/gator.yaml' >&2
-    exit 1
-fi
-if grep -q -- '--method POST' "$approval_dir/log"; then exit 1; fi
 APPROVAL_REVIEW_SOURCE=issue approve app maint-one "$head77"
 [[ "$(grep -c -- '--method POST' "$approval_dir/log")" == 1 ]]
 (

@@ -99,9 +99,9 @@ the runtime task contract; legacy baked-task images fail startup. See
 `.agents/agents/gator/README.md` for examples and option compatibility.
 
 Each Gator works in one repository, set with `--option repo=OWNER/NAME`: any
-`ai-openshell/*` repository, defaulting to `ai-openshell/openshell`. Whether
-it may approve pull requests comes from that repository's `.github/gator.yaml`;
-see `.agents/agents/gator/README.md`.
+`ai-openshell/*` repository, defaulting to `ai-openshell/openshell`. It approves
+only where the repository requires `OpenShell / Maintainer Approval`; see
+`.agents/agents/gator/README.md`.
 
 ### Step 5: Verify Gateway Is Registered And Alive
 
