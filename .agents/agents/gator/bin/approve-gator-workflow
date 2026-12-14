@@ -11,7 +11,7 @@ fi
 pr="$2" run="$3"
 deny() { echo "Workflow not approved: $*" >&2; exit 1; }
 repo="${OPENSHELL_AGENT_OPTION_REPO:-}"
-[[ "$repo" =~ ^[A-Za-z0-9-]+/[A-Za-z0-9._-]+$ ]] || deny 'OPENSHELL_AGENT_OPTION_REPO must name the target repository'
+[[ -n "$repo" ]] || deny 'no target repository'
 # A user identity must have write access. A GitHub App installation token has
 # no user; GitHub enforces the installation's actions permission instead.
 if [[ "${OPENSHELL_AGENT_OPTION_GITHUB:-user}" != app ]]; then

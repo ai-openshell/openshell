@@ -36,9 +36,7 @@ runtime:
     github:
       values: [user, app]
       default: user
-    # The one repository this sandbox works in. The provider profiles reach
-    # only ai-openshell/openshell, so it is the only supported value until
-    # they are generated per repository (#6553).
+    # Providers reach only ai-openshell/openshell until #6553 step 2.
     repo:
       values: [ai-openshell/openshell]
       default: ai-openshell/openshell

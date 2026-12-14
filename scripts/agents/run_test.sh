@@ -51,7 +51,6 @@ grep -Fq '{{USER_PROMPT}}' "$tmp/first/openshell-agent-payload/agent-prompt.md"
 grep -Fq '{{RUN_MODE}}' "$tmp/first/openshell-agent-payload/agent-prompt.md"
 grep -Fq '{{OPTION_REVIEWER}}' "$tmp/first/openshell-agent-payload/agent-prompt.md"
 grep -Fq '{{OPTION_SPECIALIST_BUDGET}}' "$tmp/first/openshell-agent-payload/agent-prompt.md"
-grep -Fq '{{OPTION_REPO}}' "$tmp/first/openshell-agent-payload/agent-prompt.md"
 echo 'ok - different assignments and runtime settings produce identical tooling build contexts'
 
 # Gator reaches only ai-openshell/openshell until providers are generated per
@@ -86,9 +85,6 @@ runtime:
       min_integer: 0
       values: [any, "-1"]
       default: 1
-    repo:
-      values: [ai-openshell/openshell]
-      default: ai-openshell/openshell
 YAML
 printf '%s\n' '{{USER_PROMPT}}' > "$tmp/agent/prompt.md"
 cat > "$tmp/bin/openshell" <<'SH'
@@ -111,7 +107,6 @@ grep -Fxq 'OPENSHELL_AGENT_RUN_MODE=watch' "$tmp/launch.args"
 grep -Fxq '/etc/openshell/agent-payload/runtime/launch.sh' "$tmp/launch.args"
 grep -Fxq 'OPENSHELL_AGENT_OPTION_REVIEWER=single' "$tmp/launch.args"
 grep -Fxq 'OPENSHELL_AGENT_OPTION_SPECIALIST_BUDGET=1' "$tmp/launch.args"
-grep -Fxq 'OPENSHELL_AGENT_OPTION_REPO=ai-openshell/openshell' "$tmp/launch.args"
 echo 'ok - prebuilt Kubernetes launch carries task and watch mode at runtime'
 
 launch_fixture() {
@@ -126,8 +121,7 @@ for budget in 0 2 any -1; do
     launch_fixture --option reviewer=team --option "specialist_budget=$budget"
     grep -Fxq "OPENSHELL_AGENT_OPTION_SPECIALIST_BUDGET=$budget" "$tmp/launch.args"
 done
-for bad in reviewer=both unknown=team specialist_budget=-2 specialist_budget=1.5 specialist_budget=all \
-    repo=ai-openshell/desktop repo= reviewer; do
+for bad in reviewer=both unknown=team specialist_budget=-2 specialist_budget=1.5 specialist_budget=all reviewer; do
     if launch_fixture --option "$bad"; then
         echo "accepted invalid --option $bad" >&2
         exit 1

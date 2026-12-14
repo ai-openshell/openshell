@@ -15,7 +15,7 @@ Load this skill from `.agents/agents/gator/skills/gator-gate/SKILL.md`, or its [
 
 ## Prerequisites
 
-- The run targets one repository, named in the prompt and in `$OPENSHELL_AGENT_OPTION_REPO` (`OWNER/NAME`). The command examples below use that variable. The `gh` wrapper refuses writes to any other repository.
+- The run targets one repository, `$OPENSHELL_AGENT_OPTION_REPO` (`OWNER/NAME`). The command examples below use it.
 - The `gh` CLI must be able to call GitHub APIs (`gh api "repos/$OPENSHELL_AGENT_OPTION_REPO" --jq .full_name`)
 - You must be in the OpenShell repository root
 - GitHub write permissions are required to apply labels, comment, close issues/PRs, or approve workflow runs
