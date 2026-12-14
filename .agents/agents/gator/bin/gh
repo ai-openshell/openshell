@@ -19,11 +19,46 @@ if [[ "${OPENSHELL_AGENT_OPTION_GITHUB:-user}" == app && "${1:-}" == pr && "${2:
     done
 fi
 
+GATOR_REPO="${OPENSHELL_AGENT_OPTION_REPO:-}"
+if [[ ! "$GATOR_REPO" =~ ^[A-Za-z0-9-]+/[A-Za-z0-9._-]+$ ]]; then
+    echo "openshell-agent: OPENSHELL_AGENT_OPTION_REPO must name the target repository" >&2
+    exit 24
+fi
+
+# Private security advisory forks (OWNER/NAME-ghsa-*) belong to the target.
+in_target_repo() {
+    local selected="${1,,}" target="${GATOR_REPO,,}"
+    [[ "$selected" == "$target" || "$selected" == "$target"-ghsa-* ]] &&
+        [[ "$selected" =~ ^[a-z0-9-]+/[a-z0-9._-]+$ ]]
+}
+
+deny_other_repo() {
+    echo "openshell-agent: blocked gh $1 outside the target repository $GATOR_REPO" >&2
+    exit 24
+}
+
 if [[ $# -lt 1 || "$1" != "api" ]]; then
+    # High-level commands select a repository with -R/--repo. Keep them on the
+    # target repository; the gate skill uses REST through `gh api` for writes.
+    for ((i = 1; i <= $#; i++)); do
+        case "${!i}" in
+            -R|--repo)
+                next=$((i + 1))
+                in_target_repo "${!next:-}" || deny_other_repo "${!next:-}"
+                ;;
+            -R?*|--repo=*)
+                selected="${!i#--repo=}"
+                selected="${selected#-R}"
+                in_target_repo "$selected" || deny_other_repo "$selected"
+                ;;
+        esac
+    done
     exec "$REAL_GH" "$@"
 fi
 
 method="GET"
+method_set=false
+has_fields=false
 input_file=""
 body_field=""
 event_field=""
@@ -44,22 +79,34 @@ for ((i = 1; i < ${#args[@]}; i++)); do
         --method|-X)
             if (( i + 1 < ${#args[@]} )); then
                 method="${args[$((i + 1))]}"
+                method_set=true
                 consume_next=true
             fi
             ;;
         --method=*)
             method="${arg#--method=}"
+            method_set=true
+            ;;
+        -X?*)
+            method="${arg#-X}"
+            method_set=true
             ;;
         --input)
+            has_fields=true
             if (( i + 1 < ${#args[@]} )); then
                 input_file="${args[$((i + 1))]}"
                 consume_next=true
             fi
             ;;
         --input=*)
+            has_fields=true
             input_file="${arg#--input=}"
             ;;
+        -H|--header|-q|--jq|-t|--template|-p|--preview|--hostname|--cache)
+            consume_next=true
+            ;;
         -f|--field|-F|--raw-field)
+            has_fields=true
             if (( i + 1 < ${#args[@]} )); then
                 field="${args[$((i + 1))]}"
                 case "$field" in
@@ -71,15 +118,21 @@ for ((i = 1; i < ${#args[@]}; i++)); do
             fi
             ;;
         -fbody=*|--field=body=*|-Fbody=*|--raw-field=body=*)
+            has_fields=true
             body_field="${arg#*body=}"
             ;;
         -fevent=*|--field=event=*|-Fevent=*|--raw-field=event=*)
+            has_fields=true
             event_field="${arg#*event=}"
             ;;
         -fcommit_id=*|--field=commit_id=*|-Fcommit_id=*|--raw-field=commit_id=*)
+            has_fields=true
             commit_id_field="${arg#*commit_id=}"
             ;;
-        --*)
+        -f?*|-F?*|--field=*|--raw-field=*)
+            has_fields=true
+            ;;
+        -*)
             ;;
         *)
             if [[ -z "$endpoint" ]]; then
@@ -88,6 +141,19 @@ for ((i = 1; i < ${#args[@]}; i++)); do
             ;;
     esac
 done
+
+# gh api sends POST when fields or --input are supplied without --method.
+effective_method="${method^^}"
+if [[ "$method_set" != true && "$has_fields" == true ]]; then
+    effective_method=POST
+fi
+if [[ "$effective_method" != GET ]]; then
+    # GraphQL carries its own operation; the provider policy limits mutations.
+    if [[ "$endpoint" != graphql ]] &&
+        ! { [[ "$endpoint" =~ ^repos/([^/]+/[^/?]+)/ ]] && in_target_repo "${BASH_REMATCH[1]}"; }; then
+        deny_other_repo "$effective_method ${endpoint:-<missing endpoint>}"
+    fi
+fi
 
 read_field() {
     local name="$1" fallback="$2"
@@ -335,9 +401,9 @@ guard_gator_approval() {
     local repo="$1" number="$2" body="$3" commit="$4"
     local pull default_branch base_ref author maintainers maintainer_logins
     if [[ "${OPENSHELL_AGENT_OPTION_GITHUB:-user}" != app ||
-        "${repo,,}" != ai-openshell/openshell ||
+        "${repo,,}" != "${GATOR_REPO,,}" ||
         "$body" != "$GATOR_MARKER"* ]]; then
-        echo "openshell-agent: Gator approval requires the App identity and a marked review in ai-openshell/openshell" >&2
+        echo "openshell-agent: Gator approval requires the App identity and a marked review in $GATOR_REPO" >&2
         return 23
     fi
     pull="$("$REAL_GH" api "repos/$repo/pulls/$number")" || return 21
