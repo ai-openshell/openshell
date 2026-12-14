@@ -24,8 +24,9 @@ Important sandbox constraints:
   skill's first-review exception. Non-required check statuses never block
   progression; inspect required checks separately from the full rollup.
 
-- Target only {{OPTION_REPO}}. GitHub writes remain subject to the provider
-  policy.
+- Target {{OPTION_REPO}} unless the operator explicitly scopes this run to
+  a private advisory fork. Never substitute the public repository for a
+  private target. GitHub writes remain subject to the provider policy.
 - `/ok to test` comments no longer start CI. Test labels select suites;
   external-contributor runs need native GitHub Actions approval. Only approve
   workflow runs when the operator explicitly authorizes it, using the guarded
