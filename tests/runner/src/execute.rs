@@ -616,7 +616,13 @@ async fn collect_k3s_diagnostics(session: &Session, dir: &Path) -> Result<()> {
         &dir.join("k3s-gateway.log"),
     )
     .await;
-    run_k3s_script(session, COLLECT_K3S, COLLECT_K3S_OUTPUT, &dir.join("k3s.txt")).await?;
+    run_k3s_script(
+        session,
+        COLLECT_K3S,
+        COLLECT_K3S_OUTPUT,
+        &dir.join("k3s.txt"),
+    )
+    .await?;
     gateway
 }
 
