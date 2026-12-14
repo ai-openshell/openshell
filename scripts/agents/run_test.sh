@@ -245,7 +245,7 @@ providers:
     profile: fixture-{{OPTION_REPO_SLUG}}
     credentials:
       - env: FIXTURE_TOKEN
-        source: {kind: host_command, command: "echo token-for-{{OPTION_REPO}}"}
+        source: {kind: host_command, command: "echo token-for-$OPENSHELL_AGENT_OPTION_REPO"}
 YAML
 printf 'id: fixture-{{OPTION_REPO_SLUG}}\npath: "/repos/{{OPTION_REPO}}/**"\n' > "$tmp/repo-agent/providers/repo.yaml"
 printf '%s\n' '{{USER_PROMPT}}' > "$tmp/repo-agent/prompt.md"

@@ -38,7 +38,7 @@ runtime:
       default: user
     # The one repository this sandbox works in.
     repo:
-      pattern: "ai-openshell/[A-Za-z0-9._-]+"
+      pattern: "ai-openshell/[a-z0-9-]+"
       default: ai-openshell/openshell
 
 profile_paths:
@@ -81,7 +81,7 @@ providers:
         - name: repository_ids
           source:
             kind: host_command
-            command: gh api repos/{{OPTION_REPO}} --jq '[.id]'
+            command: gh api "repos/$OPENSHELL_AGENT_OPTION_REPO" --jq '[.id]'
         - name: permissions
           # GitHub requires Contents write for resolveReviewThread.
           value: '{"actions":"write","checks":"read","contents":"write","issues":"write","members":"read","pull_requests":"write","statuses":"write"}'

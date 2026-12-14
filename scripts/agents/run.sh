@@ -286,19 +286,6 @@ resolved_options = declared_options.to_h do |name, spec|
   [name, value]
 end
 emit_array "OPTION_ENV_ARGS", resolved_options.map { |name, value| "OPENSHELL_AGENT_OPTION_#{name.upcase}=#{value}" }
-
-# Provider names, profiles, and refresh materials may use {{OPTION_<NAME>}}
-# and {{OPTION_<NAME>_SLUG}} (lowercase, runs of other characters as "-").
-OPTION_PLACEHOLDERS = resolved_options.flat_map do |name, value|
-  slug = value.downcase.gsub(/[^a-z0-9]+/, "-").gsub(/\A-+|-+\z/, "")
-  [["{{OPTION_#{name.upcase}}}", value], ["{{OPTION_#{name.upcase}_SLUG}}", slug]]
-end.to_h
-def expand_options(text)
-  text.to_s.gsub(/\{\{OPTION_[A-Z0-9_]+\}\}/) do |token|
-    OPTION_PLACEHOLDERS.fetch(token) { abort "unknown placeholder #{token}" }
-  end
-end
-emit_array "OPTION_PLACEHOLDER_ARGS", OPTION_PLACEHOLDERS.flat_map { |token, value| [token, value] }
 emit "RUNTIME_POLL_INTERVAL_SECONDS", runtime.fetch("poll_interval_seconds", 900)
 emit "RUNTIME_MAX_TRANSIENT_FAILURES", runtime.fetch("max_transient_failures", 5)
 
@@ -323,8 +310,8 @@ end
 emit "PROVIDER_COUNT", providers.length
 providers.each_with_index do |provider, index|
   emit "PROVIDER_#{index}_ID", provider.fetch("id")
-  emit "PROVIDER_#{index}_NAME", expand_options(provider.fetch("name"))
-  emit "PROVIDER_#{index}_PROFILE", expand_options(provider.fetch("profile"))
+  emit "PROVIDER_#{index}_NAME", provider.fetch("name")
+  emit "PROVIDER_#{index}_PROFILE", provider.fetch("profile")
   emit "PROVIDER_#{index}_CREDENTIAL_MODE", provider.fetch("credential_mode", "explicit")
   credentials = provider.fetch("credentials", [])
   emit "PROVIDER_#{index}_CREDENTIAL_COUNT", credentials.length
@@ -334,11 +321,11 @@ providers.each_with_index do |provider, index|
     emit "#{prefix}_ENV", credential.fetch("env")
     emit "#{prefix}_EXPORT", credential.fetch("export", true)
     emit "#{prefix}_KIND", source.fetch("kind", "value")
-    emit "#{prefix}_COMMAND", expand_options(source.fetch("command", ""))
+    emit "#{prefix}_COMMAND", source.fetch("command", "")
     emit "#{prefix}_PATH", source.fetch("path", "")
     emit "#{prefix}_PATH_ENV", source.fetch("path_env", "")
     emit "#{prefix}_QUERY", source.fetch("query", "")
-    emit "#{prefix}_VALUE", expand_options(source.fetch("value", ""))
+    emit "#{prefix}_VALUE", source.fetch("value", "")
   end
 
   refresh = provider["refresh"] || {}
@@ -353,11 +340,11 @@ providers.each_with_index do |provider, index|
     emit "#{prefix}_NAME", material.fetch("name")
     emit "#{prefix}_SECRET", material.fetch("secret", false)
     emit "#{prefix}_KIND", source.fetch("kind", material.key?("value") ? "value" : "")
-    emit "#{prefix}_COMMAND", expand_options(source.fetch("command", ""))
+    emit "#{prefix}_COMMAND", source.fetch("command", "")
     emit "#{prefix}_PATH", source.fetch("path", "")
     emit "#{prefix}_PATH_ENV", source.fetch("path_env", "")
     emit "#{prefix}_QUERY", source.fetch("query", "")
-    emit "#{prefix}_VALUE", expand_options(material.fetch("value", source.fetch("value", "")))
+    emit "#{prefix}_VALUE", material.fetch("value", source.fetch("value", ""))
   end
 end
 
@@ -393,6 +380,23 @@ resolve_manifest_path() {
         /*) printf '%s' "$path" ;;
         *) printf '%s/%s' "$AGENT_DIR" "$path" ;;
     esac
+}
+
+# Fill {{OPTION_<NAME>}} and {{OPTION_<NAME>_SLUG}} (lowercase, runs of other
+# characters as "-") in provider names and profiles.
+render_options() {
+    shopt -u patsub_replacement 2>/dev/null || true
+    local text="$1" option name value slug
+    for option in ${OPTION_ENV_ARGS[@]+"${OPTION_ENV_ARGS[@]}"}; do
+        name="${option%%=*}"
+        name="${name#OPENSHELL_AGENT_OPTION_}"
+        value="${option#*=}"
+        slug="$(printf '%s' "$value" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9]+/-/g; s/^-+|-+$//g')"
+        text="${text//"{{OPTION_${name}_SLUG}}"/$slug}"
+        text="${text//"{{OPTION_${name}}}"/$value}"
+    done
+    [[ "$text" != *"{{OPTION_"* ]] || fail "unknown option placeholder in provider name or profile"
+    printf '%s\n' "$text"
 }
 
 expand_home_path() {
@@ -471,18 +475,11 @@ RUBY
     return 1
 }
 
-# Print a profile file with its option placeholders expanded.
 resolve_profile_file() {
     local profile_id="$1"
-    mkdir -p "$PAYLOAD_PARENT/profiles"
-    ruby -ryaml - "$MANIFEST_FILE" "$ROOT_DIR" "$AGENT_DIR" "$profile_id" "$PAYLOAD_PARENT/profiles" \
-        ${OPTION_PLACEHOLDER_ARGS[@]+"${OPTION_PLACEHOLDER_ARGS[@]}"} <<'RUBY'
-manifest_path, root_dir, agent_dir, profile_id, rendered_dir, *placeholder_args = ARGV
+    ruby -ryaml - "$MANIFEST_FILE" "$ROOT_DIR" "$AGENT_DIR" "$profile_id" <<'RUBY'
+manifest_path, root_dir, agent_dir, profile_id = ARGV
 manifest = YAML.load_file(manifest_path) || {}
-placeholders = placeholder_args.each_slice(2).to_h
-render = lambda do |text|
-  text.gsub(/\{\{OPTION_[A-Z0-9_]+\}\}/) { |token| placeholders.fetch(token) { abort "unknown placeholder #{token}" } }
-end
 
 def resolve(path, root_dir, agent_dir)
   case path.to_s
@@ -500,7 +497,7 @@ manifest.fetch("profile_paths", []).each do |raw_path|
 
   ids = {}
   Dir.glob(File.join(dir, "*.{yaml,yml}")).sort.each do |file|
-    data = YAML.safe_load(render.call(File.read(file))) || {}
+    data = YAML.load_file(file) || {}
     id = data["id"]
     next if id.nil? || id.to_s.empty?
     if ids.key?(id)
@@ -521,9 +518,7 @@ manifest.fetch("profile_paths", []).each do |raw_path|
 end
 
 abort "provider profile not found in profile_paths: #{profile_id}" unless selected
-rendered = File.join(rendered_dir, "#{profile_id}.yaml")
-File.write(rendered, render.call(File.read(selected)))
-puts rendered
+puts selected
 RUBY
 }
 
@@ -683,6 +678,8 @@ for ((provider_index = 0; provider_index < PROVIDER_COUNT; provider_index++)); d
     profile_var="PROVIDER_${provider_index}_PROFILE"
     name_var="PROVIDER_${provider_index}_NAME"
     refresh_key_var="PROVIDER_${provider_index}_REFRESH_CREDENTIAL_KEY"
+    provider_name="$(render_options "${!name_var}")"
+    set_var "$name_var" "$provider_name"
     case "${!profile_var}" in
         github-gator*|github-app-gator*)
             [[ -z "$GITHUB_PROVIDER_OVERRIDE" ]] || set_var "$name_var" "$GITHUB_PROVIDER_OVERRIDE"
@@ -706,6 +703,7 @@ trap 'cleanup_config; cleanup_payload' EXIT
 log "Preparing $AGENT_DISPLAY_NAME with harness '$HARNESS' in '$RUN_MODE' mode on gateway '$GATEWAY'."
 for option in ${OPTION_ENV_ARGS[@]+"${OPTION_ENV_ARGS[@]}"}; do
     log "Runtime option ${option#OPENSHELL_AGENT_OPTION_}."
+    export "$option" # for host_command credential sources
 done
 source "$SCRIPT_DIR/image.sh"
 prepare_agent_image_transport
@@ -872,6 +870,9 @@ for ((provider_index = 0; provider_index < PROVIDER_COUNT; provider_index++)); d
         reset=1
     fi
     profile_file="$(resolve_profile_file "$profile_id")"
+    profile_id="$(render_options "$profile_id")"
+    render_options "$(cat "$profile_file")" > "$PAYLOAD_PARENT/$profile_id.yaml"
+    profile_file="$PAYLOAD_PARENT/$profile_id.yaml"
 
     log "Importing provider profile '$profile_id' for provider '$provider_name'."
     import_provider_profile "$profile_id" "$profile_file"
