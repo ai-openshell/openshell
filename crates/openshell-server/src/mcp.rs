@@ -72,14 +72,15 @@ pub struct McpConnection {
     /// Whether audit events record an exec's command arguments: the gateway's
     /// `capture_exec_command` setting, as for a gRPC exec.
     capture_exec_command: bool,
-    /// The gateway's `/mcp` rate limit. Every request takes one unit before
-    /// it is authenticated, so a request that never reaches a tool's RPC is
-    /// limited too. It is not the gRPC stack's limiter, which counts the RPC.
+    /// The gateway's `/mcp` rate limit. Every request that passes the Origin
+    /// and protocol-version checks takes one unit before it is authenticated,
+    /// so a request that never reaches a tool's RPC is limited too. It is not
+    /// the gRPC stack's limiter, which counts the RPC.
     rate_limiter: Option<crate::multiplex::GrpcRateLimiter>,
 }
 
-/// How long `create_sandbox` waits for a child to become ready, and how often
-/// it looks.
+/// How long `create_sandbox` waits for the sandbox to become ready, and how
+/// often it looks.
 #[derive(Clone, Copy)]
 struct CreateWait {
     limit: std::time::Duration,
@@ -367,9 +368,10 @@ const EXEC_DESCRIPTION: &str = concat!(
     "waits at most 45 seconds (timeout_s); if it times out, the command may still be running. For ",
     "longer work, start the command detached inside the sandbox and check on it with later exec ",
     "calls: run it in its own session, with its input from /dev/null and its output in files, and ",
-    "write its exit code to a file when it ends. For example: setsid sh -c 'cmd > /tmp/job/out ",
-    "2> /tmp/job/err; echo $? > /tmp/job/exit' < /dev/null > /dev/null 2>&1 & echo $! . Then use ",
-    "exec to read /tmp/job/exit and tail /tmp/job/out. Delete the sandbox to stop everything in it.",
+    "write its exit code to a file when it ends. For example, pass this script to sh -c: mkdir -p ",
+    "/tmp/job; setsid sh -c 'cmd > /tmp/job/out 2> /tmp/job/err; echo $? > /tmp/job/exit' ",
+    "< /dev/null > /dev/null 2>&1 & echo $! . Then use exec to read /tmp/job/exit and tail ",
+    "/tmp/job/out. Delete the sandbox to stop everything in it.",
 );
 
 struct Tool {
@@ -403,8 +405,8 @@ const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "logs",
-        description: "Read a sandbox's recent log lines (its output, policy denials and the gateway's lines about it), newest kept.",
-        from_sandbox: "Read the recent log lines of one of this sandbox's children (its output and policy denials), newest kept.",
+        description: "Read a sandbox's recent log lines (its supervisor's lines, such as startup errors and policy denials, and the gateway's lines about it), newest kept. A command's output is not in the log; exec returns it.",
+        from_sandbox: "Read the recent log lines of one of this sandbox's children (its supervisor's lines, such as startup errors and policy denials), newest kept. A command's output is not in the log; exec returns it.",
     },
 ];
 
@@ -713,7 +715,8 @@ fn parse_exec_args(arguments: &Value) -> Result<ExecArgs, ToolError> {
     })
 }
 
-/// Run a command in one of the caller's children and collect its output, for
+/// Run a command in one of the caller's sandboxes (a sandbox caller's
+/// children, or any sandbox in a user's workspace) and collect its output, for
 /// at most `timeout_s` plus a short grace for the gateway's exit event.
 async fn exec_in_child(call: &Call<'_>, arguments: &Value) -> Result<Value, ToolError> {
     let args = parse_exec_args(arguments)?;
@@ -1070,7 +1073,7 @@ fn arguments_object(arguments: &Value) -> Result<serde_json::Map<String, Value>,
     }
 }
 
-/// Delete one of the caller's children. Returns at once; deletion finishes in
+/// Delete one of the caller's sandboxes. Returns at once; deletion finishes in
 /// the background.
 async fn delete_child(call: &Call<'_>, arguments: &Value) -> Result<Value, ToolError> {
     let name = required_name(&arguments_object(arguments)?, &["name"])?;
@@ -1090,7 +1093,7 @@ const MAX_LOG_LINES: u64 = 2000;
 /// Largest log reply; the newest lines are kept.
 const MAX_LOG_BYTES: usize = 64 * 1024;
 
-/// A child's own recent output, newest lines kept within the reply cap.
+/// A sandbox's recent log lines, newest lines kept within the reply cap.
 async fn child_logs(call: &Call<'_>, arguments: &Value) -> Result<Value, ToolError> {
     let args = arguments_object(arguments)?;
     let name = required_name(&args, &["name", "lines", "since"])?;
@@ -1359,7 +1362,7 @@ async fn wait_for_existing(
     wait_until_ready(call, name, existing.object_id(), true).await
 }
 
-/// Poll the caller's children until the sandbox `id`, named `name`, is ready
+/// Poll the caller's sandboxes until the sandbox `id`, named `name`, is ready
 /// or failed, for at most the create wait. Still provisioning at the end is
 /// not an error. The wait follows the id: a name can be reused once its
 /// sandbox is deleted.

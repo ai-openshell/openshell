@@ -5588,7 +5588,7 @@ pub(super) async fn handle_get_sandbox_logs(
     let principal = super::extract_principal(&request)?;
     let mut req = request.into_inner();
     // A sandbox caller (only through `/mcp`) reads one of its own children,
-    // ready or not, and only the child's own output: gateway lines about it
+    // ready or not, and only the child's own supervisor lines: gateway lines about it
     // can carry audit and internal detail.
     let sandbox_caller = matches!(principal, Principal::Sandbox(_));
     let sandbox = if let Principal::Sandbox(caller) = &principal {

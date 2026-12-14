@@ -21,7 +21,7 @@ The gateway offers five tools. A user and a sandbox get the same five, with the 
 
 | Tool | What it does |
 |---|---|
-| `create_sandbox` | Create a sandbox and wait until it is ready, up to 45 seconds. If it is still starting by then, the tool returns its current state with `timed_out: true`, not an error. Call it again with the same name to keep waiting. A call for a sandbox that already exists returns it with `already_existed: true`. A sandbox that failed to start is an error. The tool refuses a name whose sandbox is still being deleted. Call again once it is gone. |
+| `create_sandbox` | Create a sandbox and wait until it is ready, up to 45 seconds. If it is still starting by then, the tool returns its current state with `timed_out: true`, not an error. Call it again with the same name to keep waiting. A call for a sandbox the caller already has under the same parent returns it with `already_existed: true`. A name that another sandbox in the workspace holds is an `already_exists` error. A sandbox that failed to start is an error. The tool refuses a name whose sandbox is still being deleted. Call again once it is gone. |
 | `list` | List sandboxes and their state. |
 | `exec` | Run a command and return its exit code and output. |
 | `delete` | Delete a sandbox. |
@@ -36,7 +36,7 @@ An agent in a sandbox calls `http://openshell.local/mcp`. The sandbox's supervis
 - `create_sandbox` takes a `name`, and optionally a `template` and `providers`. Without a template, the child copies the parent's image, CPU and memory, but not a GPU or other device. With a template, the child gets the template's resources, including a GPU the template requests. A template must carry the label `openshell.ai/agent-usable: "true"` and have no driver configuration. The MCP tool list names up to 50 of the templates the sandbox may use, with their images, so the agent does not need to be told them. Either way, the child runs with the parent's runtime class when the parent has one, and with user namespaces when the parent uses them.
 - Without `providers`, the child gets all of the parent's. The tool refuses an empty `providers` list, because a child cannot be created with none.
 - A sandbox created with driver configuration cannot create children through MCP.
-- `list`, `exec`, `delete` and `logs` act only on the sandbox's own children. Any other name reads as not found. `logs` returns the child's own output and policy denials, not the gateway's log lines about it.
+- `list`, `exec`, `delete` and `logs` act only on the sandbox's own children. Any other name reads as not found. `logs` returns the lines of the child's supervisor, such as startup errors and policy denials, not the gateway's log lines about it. Command output is not in the log; `exec` returns it.
 - A sandbox can have 8 requests to `openshell.local/mcp` open at once. The supervisor refuses a ninth with `503`. Try again.
 - Send requests as JSON with a `Content-Length`. The supervisor refuses chunked request bodies.
 
