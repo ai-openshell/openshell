@@ -44,6 +44,7 @@ pub mod local_api_socket;
 pub mod mcp;
 pub mod metadata;
 pub mod middleware;
+pub mod names;
 pub mod net;
 pub mod network_trust;
 #[cfg(feature = "oauth")]

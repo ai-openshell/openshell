@@ -370,18 +370,8 @@ impl ResourceAdmissionConfig {
     }
 }
 
-// Keep this in sync with the gateway's routable workspace-name contract.
-const MAX_WORKSPACE_NAME_BYTES: usize = 19;
-
 fn valid_workspace_name(value: &str) -> bool {
-    !value.is_empty()
-        && value.len() <= MAX_WORKSPACE_NAME_BYTES
-        && !value.starts_with('-')
-        && !value.ends_with('-')
-        && !value.contains("--")
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+    crate::names::validate_workspace_name(value).is_ok()
 }
 
 fn valid_sha256_digest(value: &str) -> bool {
