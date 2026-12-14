@@ -538,14 +538,14 @@ impl MxcComputeBackend {
             let mounts =
                 openshell_core::image_mounts::validate_image_mounts(&template.image_mounts)
                     .map_err(|error| tonic::Status::invalid_argument(error.to_string()))?;
-            self.config
-                .resource_admission
-                .admit_image_mounts(&sandbox.workspace, &mounts)?;
             if !mounts.is_empty() {
                 return Err(tonic::Status::failed_precondition(
                     "mxc compute driver does not support first-class image mounts",
                 ));
             }
+            self.config
+                .resource_admission
+                .admit_image_mounts(&sandbox.workspace, &mounts)?;
         }
         openshell_core::resource_admission::check_sandbox_driver_config(
             self.config.allow_driver_config,
@@ -1298,6 +1298,34 @@ mod lifecycle_tests {
         assert_eq!(error.code(), tonic::Code::FailedPrecondition);
         assert!(backend.create_sandbox(&sandbox).await.is_err());
         assert!(backend.get_sandbox("sb-admission").await.is_none());
+    }
+
+    #[test]
+    fn unsupported_image_mounts_fail_before_resource_admission() {
+        let backend = MxcComputeBackend::new_mocked(MxcComputeConfig::default());
+        let mut sandbox = driver_sandbox("sb-image-mount-unsupported");
+        sandbox.workspace = "default".to_string();
+        sandbox
+            .spec
+            .as_mut()
+            .and_then(|spec| spec.template.as_mut())
+            .expect("sandbox template")
+            .image_mounts
+            .push(openshell_core::proto::datamodel::v1::ImageMount {
+                image: "registry.example.com/team/harness@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_string(),
+                target: "/opt/agent-tools".to_string(),
+            });
+
+        let error = backend
+            .validate_sandbox_create(&sandbox)
+            .expect_err("MXC must reject image mounts before admission rules");
+
+        assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+        assert!(
+            error
+                .message()
+                .contains("does not support first-class image mounts")
+        );
     }
 
     fn driver_sandbox(id: &str) -> DriverSandbox {
