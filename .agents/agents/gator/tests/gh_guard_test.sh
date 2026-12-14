@@ -545,7 +545,7 @@ ruby -ryaml -e '
 ' "$profile"
 rm -rf "$approval_dir"
 
-# Writes stay in the launch's target repository and its advisory forks.
+# Writes stay in the launch's target repository.
 target_dir="$(mktemp -d)"
 cat > "$target_dir/mock-gh" <<'MOCK'
 #!/usr/bin/env bash
@@ -571,7 +571,7 @@ target_case() {
 }
 target_case allow 'target label write' api --method POST repos/ai-openshell/openshell/issues/5/labels -f 'labels[]=x'
 target_case allow 'target write is case-insensitive' api -X DELETE repos/AI-OpenShell/OpenShell/issues/5/labels/x
-target_case allow 'advisory fork write' api --method POST repos/ai-openshell/OpenShell-ghsa-abcd-1234/issues/5/comments -f body=x
+target_case deny 'advisory fork write' api --method POST repos/ai-openshell/OpenShell-ghsa-abcd-1234/issues/5/comments -f body=x
 target_case allow 'other-repo read' api repos/ai-openshell/desktop/pulls/5
 target_case allow 'other-repo read with a field' api -X GET repos/ai-openshell/desktop/contents/README.md -f ref=main
 target_case allow 'GraphQL' api graphql -f query='query { viewer { login } }'

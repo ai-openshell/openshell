@@ -144,9 +144,9 @@ Each sandbox works in one repository, set with `--option repo=OWNER/NAME`.
 The default and currently only accepted value is `ai-openshell/openshell`,
 because the provider profiles reach no other repository. The sandbox receives
 the target as `OPENSHELL_AGENT_OPTION_REPO`. The `gh` wrapper and
-`approve-gator-workflow` refuse writes outside it and its private advisory
-forks. The wrapper is a guardrail, not a security boundary: the provider
-policy is what limits the token.
+`approve-gator-workflow` refuse writes outside it. The wrapper is a
+guardrail, not a security boundary: the provider policy is what limits the
+token.
 
 Use `--once` for a single reconciliation cycle and `--poll-interval <seconds>`
 to change the default 15-minute watch cadence. Use `--option reviewer=team`

@@ -25,11 +25,8 @@ if [[ ! "$GATOR_REPO" =~ ^[A-Za-z0-9-]+/[A-Za-z0-9._-]+$ ]]; then
     exit 24
 fi
 
-# Private security advisory forks (OWNER/NAME-ghsa-*) belong to the target.
 in_target_repo() {
-    local selected="${1,,}" target="${GATOR_REPO,,}"
-    [[ "$selected" == "$target" || "$selected" == "$target"-ghsa-* ]] &&
-        [[ "$selected" =~ ^[a-z0-9-]+/[a-z0-9._-]+$ ]]
+    [[ "${1,,}" == "${GATOR_REPO,,}" ]]
 }
 
 deny_other_repo() {

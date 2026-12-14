@@ -100,7 +100,8 @@ the runtime task contract; legacy baked-task images fail startup. See
 
 Each Gator works in one repository, set with `--option repo=OWNER/NAME`. Only
 the default, `ai-openshell/openshell`, is accepted until provider profiles are
-generated per repository (#6553).
+generated per repository (#6553). Private advisory forks are not supported
+targets.
 
 ### Step 5: Verify Gateway Is Registered And Alive
 
@@ -248,8 +249,7 @@ Do not reuse an old launch assignment's `/ok to test` authorization as permissio
 to approve workflow runs. Request explicit workflow-approval authorization.
 
 When a new payload is published, replace still-active older watchers after checking
-their current state. Baked skills cannot update in place. Keep private-advisory
-watchers scoped to their private repository and review-only authorization.
+their current state. Baked skills cannot update in place.
 
 ### Run As The GitHub App
 
@@ -294,7 +294,7 @@ new `--github-provider NAME`.
 This keeps the old provider serving while the replacement mints its first
 token. After the new launch succeeds, use the new provider name on subsequent
 launches. `--reset-refresh` does not reset the App provider. App launches cover only
-`ai-openshell/openshell`; use the default identity for private advisory forks.
+`ai-openshell/openshell`.
 
 ### Review With The Team
 

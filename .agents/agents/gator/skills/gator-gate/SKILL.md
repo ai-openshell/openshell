@@ -15,7 +15,7 @@ Load this skill from `.agents/agents/gator/skills/gator-gate/SKILL.md`, or its [
 
 ## Prerequisites
 
-- The run targets one repository, named in the prompt and in `$OPENSHELL_AGENT_OPTION_REPO` (`OWNER/NAME`). The command examples below use that variable. The `gh` wrapper refuses writes to any other repository except the target's private advisory forks.
+- The run targets one repository, named in the prompt and in `$OPENSHELL_AGENT_OPTION_REPO` (`OWNER/NAME`). The command examples below use that variable. The `gh` wrapper refuses writes to any other repository.
 - The `gh` CLI must be able to call GitHub APIs (`gh api "repos/$OPENSHELL_AGENT_OPTION_REPO" --jq .full_name`)
 - You must be in the OpenShell repository root
 - GitHub write permissions are required to apply labels, comment, close issues/PRs, or approve workflow runs
@@ -30,8 +30,7 @@ The sandbox prompt names Gator's GitHub identity:
   that login.
 - `app`: Gator acts as the `gator-review-bot` GitHub App installation and posts
   as `gator-review-bot[bot]`. Installation tokens cannot call `gh api user`;
-  do not use it. The token covers only the target repository, so private
-  advisory forks need a `user` launch.
+  do not use it. The token covers only the target repository.
 
 Use REST-backed `gh api` for GitHub write actions inside gator sandboxes. Do not rely on `gh issue edit`, `gh pr edit`, or other high-level write commands when a REST path is available, because some of them use GraphQL mutations and gator policy allows GraphQL reads only. Do not fall back to `curl` for credentialed GitHub writes unless the active provider policy explicitly allows the `curl` binary for the same scoped endpoint. Preferred write shapes:
 
