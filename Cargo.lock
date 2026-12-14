@@ -4671,6 +4671,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sqlx",
+ "tempfile",
  "thiserror 2.0.21",
  "tonic",
  "x509-parser 0.18.1",

@@ -64,6 +64,10 @@ driver-launcher = [
     "dep:tempfile",
 ]
 telemetry = ["openshell-core/telemetry", "openshell-server/telemetry"]
+## Refuse to start unless the host kernel's FIPS module is enabled; see
+## `openshell-server`'s `fips` feature for the startup check and the
+## `OPENSHELL_ALLOW_NON_FIPS_KERNEL` escape hatch.
+fips = ["openshell-server/fips"]
 ## Convenience alias: every default feature except `telemetry`. Build a
 ## telemetry-free gateway with
 ## `--no-default-features --features defaults-without-telemetry` and stay
