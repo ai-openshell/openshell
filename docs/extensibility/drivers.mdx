@@ -16,7 +16,7 @@ lifecycle.
 Compute drivers create, inspect, and delete sandbox workloads. OpenShell ships
 drivers for Kubernetes, Docker, Podman, and virtual machines. An
 external compute driver communicates with the gateway over a Unix domain
-socket and negotiates its protocol version and capabilities before serving
+socket, or over a local named pipe on Windows, and negotiates its protocol version and capabilities before serving
 requests.
 
 For built-in driver configuration and behavior, refer to
