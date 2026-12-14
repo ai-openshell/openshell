@@ -248,6 +248,7 @@ async fn main() -> Result<()> {
             ca_file: args.otlp.ca_file.as_deref(),
             cert_file: args.otlp.cert_file.as_deref(),
             key_file: args.otlp.key_file.as_deref(),
+            tls_reload_interval: args.otlp.tls_reload_interval(),
             gateway_name: args.gateway_name.as_deref(),
             service_version: VERSION,
             log_level: &args.log_level,
@@ -329,6 +330,21 @@ async fn main() -> Result<()> {
             .unwrap_or_else(|_| {
                 openshell_driver_kubernetes::DEFAULT_WORKSPACE_STORAGE_SIZE.to_string()
             }),
+            workspace_volume: std::env::var("OPENSHELL_K8S_WORKSPACE_VOLUME")
+                .ok()
+                .as_deref()
+                .map(str::parse)
+                .transpose()
+                .map_err(|err: String| {
+                    miette::miette!("invalid OPENSHELL_K8S_WORKSPACE_VOLUME: {err}")
+                })?
+                .unwrap_or_default(),
+            workspace_max_storage_size: std::env::var("OPENSHELL_K8S_WORKSPACE_MAX_STORAGE_SIZE")
+                .unwrap_or_default(),
+            workspace_request_ephemeral_storage: std::env::var(
+                "OPENSHELL_K8S_WORKSPACE_REQUEST_EPHEMERAL_STORAGE",
+            )
+            .is_ok_and(|value| value == "true"),
             workspace_storage_class: std::env::var("OPENSHELL_K8S_WORKSPACE_STORAGE_CLASS")
                 .unwrap_or_default(),
             default_runtime_class_name: std::env::var("OPENSHELL_K8S_DEFAULT_RUNTIME_CLASS_NAME")
