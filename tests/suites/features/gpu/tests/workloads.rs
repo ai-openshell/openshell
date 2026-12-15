@@ -10,8 +10,8 @@
 use std::path::Path;
 
 use serde::Deserialize;
-use testkit::sdk::SandboxPhase;
-use testkit::{Context, Error, ResultExt as _};
+use testkit::sdk::{DeleteOptions, SandboxPhase};
+use testkit::{Context, DELETE_TIMEOUT, Error, READY_TIMEOUT, ResultExt as _};
 
 fn main() -> std::process::ExitCode {
     testkit::main()
@@ -115,7 +115,9 @@ async fn run_workload(cx: &Context, name: &str, workload: &Workload) -> testkit:
         "--",
     ];
     args.extend(workload.command.iter().map(String::as_str));
-    let output = cx.cli(args).await?;
+    // `cx.cli` allows five minutes; pulling a CUDA image and running the
+    // workload can take longer.
+    let output = cx.cli_spawn(args)?.output(READY_TIMEOUT).await?;
     let printed = output.output();
     testkit::ensure!(
         expect.accepts_exit_code(output.exit_code),
@@ -124,7 +126,10 @@ async fn run_workload(cx: &Context, name: &str, workload: &Workload) -> testkit:
         output.exit_code
     );
 
-    let sandbox = cx.adopt(name).await?;
+    let sandbox = cx.adopt(name).await.context(format!(
+        "`{}` exited {}:\n{printed}",
+        output.command, output.exit_code
+    ))?;
     // The phase can trail the CLI's exit by a status update.
     let finished = sandbox.wait_finished().await?;
     testkit::ensure!(
@@ -140,7 +145,27 @@ async fn run_workload(cx: &Context, name: &str, workload: &Workload) -> testkit:
         "did not print {}:\n{printed}",
         expect.marker()
     );
-    sandbox.delete().await
+    Ok(())
+}
+
+/// Delete sandbox `name` if it exists and wait until it is gone, so the next
+/// workload can have the GPU.
+async fn delete_sandbox(cx: &Context, name: &str) -> testkit::Result {
+    let client = cx.client();
+    client
+        .delete_sandbox(
+            name,
+            DeleteOptions {
+                allow_missing: true,
+            },
+        )
+        .await
+        .context(format!("delete sandbox {name}"))?;
+    client
+        .wait_deleted(name, DELETE_TIMEOUT, None)
+        .await
+        .context(format!("wait for sandbox {name} to be deleted"))?;
+    Ok(())
 }
 
 /// Each GPU workload in the manifest, run with `sandbox create --gpu --from
@@ -150,19 +175,24 @@ async fn run_workload(cx: &Context, name: &str, workload: &Workload) -> testkit:
 /// sandbox in Error with that exit code.
 ///
 /// The workloads run one at a time, since a host with one GPU can't give it
-/// to two sandboxes at once. Every workload runs; the test reports all that
-/// failed.
+/// to two sandboxes at once. Each sandbox is deleted before the next workload
+/// starts. Every workload runs, and the test reports all that failed; if a
+/// sandbox can't be deleted, the test stops there.
 #[testkit::test]
 async fn gpu_workloads_end_as_the_manifest_expects(cx: &mut Context) -> testkit::Result {
     let mut failures = Vec::new();
     for (index, workload) in gpu_workloads()?.iter().enumerate() {
         let name = cx.name(&format!("gpu{index}"));
         cx.track(&name);
+        let label = format!("workload {} ({})", workload.name, workload.image);
         if let Err(err) = run_workload(cx, &name, workload).await {
+            failures.push(format!("{label}: {err}"));
+        }
+        if let Err(err) = delete_sandbox(cx, &name).await {
             failures.push(format!(
-                "workload {} ({}): {err}",
-                workload.name, workload.image
+                "{label}: {err}; stopped, since the sandbox may still hold the GPU"
             ));
+            break;
         }
     }
     testkit::ensure!(failures.is_empty(), "{}", failures.join("\n\n"));
