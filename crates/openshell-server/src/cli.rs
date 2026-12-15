@@ -613,6 +613,11 @@ fn assemble_server_config(
             "operator authentication requires TLS and --tls-client-ca"
         ));
     }
+    if discovery_auth_enabled(file) && (args.disable_tls || !has_client_ca) {
+        return Err(miette::miette!(
+            "discovery authentication requires TLS and a client CA"
+        ));
+    }
     if mtls_auth_enabled && args.disable_tls {
         return Err(miette::miette!(
             "mTLS user authentication requires TLS. Remove --disable-tls or disable --enable-mtls-auth."
@@ -687,6 +692,7 @@ fn assemble_server_config(
     }
     config.mtls_auth.enabled = mtls_auth_enabled;
     config.mtls_auth.operator_enabled = args.enable_operator_auth;
+    config.mtls_auth.discovery_enabled = discovery_auth_enabled(file);
 
     // Listener addresses for the health and metrics endpoints. The file may
     // pin a different interface than the main listener (e.g. health on
@@ -963,22 +969,15 @@ fn unauthenticated_users_allowed(file: Option<&ConfigFile>) -> bool {
         .is_some_and(|auth| auth.allow_unauthenticated_users)
 }
 
+fn discovery_auth_enabled(file: Option<&ConfigFile>) -> bool {
+    file.and_then(|file| file.openshell.gateway.mtls_auth.as_ref())
+        .is_some_and(|auth| auth.discovery_enabled)
+}
+
 /// Reject an implicit development gateway before starting any listeners or services.
 fn validate_user_auth(config: &openshell_core::Config) -> Result<()> {
-    if config.auth.discovery_grants_file.is_some()
-        && config
-            .tls
-            .as_ref()
-            .and_then(|tls| tls.client_ca_path.as_ref())
-            .is_none()
-    {
-        return Err(miette::miette!(
-            "discovery grants require TLS and a client CA"
-        ));
-    }
-
     if !config.auth.allow_unauthenticated_users
-        && config.auth.discovery_grants_file.is_none()
+        && !config.mtls_auth.discovery_enabled
         && !config.mtls_auth.enabled
         && !config.mtls_auth.operator_enabled
         && config.oidc.is_none()
@@ -1012,11 +1011,6 @@ async fn run_from_args(
 ) -> Result<()> {
     let prepared = prepare_server_config_with_drivers(&mut args, &matches, &compute_drivers)?;
     validate_user_auth(&prepared.config)?;
-    crate::auth::discovery::validate_configured(
-        prepared.config.auth.discovery_grants_file.as_deref(),
-    )
-    .await
-    .map_err(|error| miette::miette!("{error}"))?;
 
     openshell_ocsf::register_trace_correlation_extractor(
         openshell_otel::current_ocsf_trace_correlation,
@@ -1145,6 +1139,11 @@ async fn run_from_args(
     if prepared.config.mtls_auth.operator_enabled {
         info!(
             "mTLS operator authentication enabled (OU=operator grants gateway-wide administration)"
+        );
+    }
+    if prepared.config.mtls_auth.discovery_enabled {
+        info!(
+            "mTLS discovery authentication enabled (OU=discovery grants read-only discovery across all workspaces)"
         );
     }
     if has_oidc {
@@ -1562,6 +1561,11 @@ fn validate_preflight_semantics(
 
     let has_client_ca = args.tls_client_ca.is_some();
     let mtls_auth_enabled = resolve_mtls_auth_enabled(args, matches, Some(file));
+    if discovery_auth_enabled(Some(file)) && (args.disable_tls || !has_client_ca) {
+        return Err(miette::miette!(
+            "discovery authentication requires TLS and a client CA"
+        ));
+    }
     if args.disable_tls && has_client_ca {
         return Err(miette::miette!(
             "--disable-tls and --tls-client-ca are mutually exclusive"
@@ -5027,6 +5031,43 @@ service_auth_login_origins = ["https://gateway.example.com:8443"]
                     parse_with_args(&["openshell-gateway", "--enable-operator-auth", "false"]);
                 merge_file_into_args(&mut args, &file.openshell.gateway, &matches);
                 assert!(!args.enable_operator_auth);
+            });
+    }
+
+    #[test]
+    fn discovery_auth_is_opt_in_and_preflight_requires_tls_and_client_ca() {
+        let config_home = tempfile::tempdir().unwrap();
+        Environment::new()
+            .set("XDG_CONFIG_HOME", config_home.path().to_str().unwrap())
+            .remove("OPENSHELL_GATEWAY_CONFIG")
+            .remove("OPENSHELL_DRIVERS")
+            .run(|| {
+                assert!(!super::discovery_auth_enabled(None));
+                let registry = test_registry("shared");
+                let path = config_home.path().join("discovery.toml");
+                for (enabled, tls, ca, expected) in [
+                    (false, false, false, true),
+                    (true, false, false, false),
+                    (true, true, false, false),
+                    (true, true, true, true),
+                ] {
+                    let tls_fields = if ca { "client_ca_path = '/tls/ca.pem'\n" } else { "" };
+                    let tls_table = if tls {
+                        format!("[openshell.gateway.tls]\ncert_path = '/tls/server.pem'\nkey_path = '/tls/key.pem'\n{tls_fields}")
+                    } else { String::new() };
+                    std::fs::write(&path, format!(
+                        "[openshell]\nversion = 2\n[openshell.gateway]\ncompute_driver = 'shared'\ndisable_tls = {}\n[openshell.gateway.mtls_auth]\nenabled = false\ndiscovery_enabled = {enabled}\n{tls_table}", !tls
+                    )).unwrap();
+                    let (run, matches) = parse_with_args(&["openshell-gateway"]);
+                    let result = super::run_config_preflight_with_drivers(
+                        super::ConfigPreflightArgs { path: Some(path.clone()), ..Default::default() },
+                        run, &matches, &registry,
+                    );
+                    assert_eq!(result.is_ok(), expected, "enabled={enabled}, tls={tls}, ca={ca}: {result:?}");
+                }
+                let file = config_file_from_toml("[openshell.gateway.mtls_auth]\ndiscovery_enabled = true\n");
+                assert!(super::discovery_auth_enabled(Some(&file)));
+                assert!(!file.openshell.gateway.mtls_auth.unwrap().operator_enabled);
             });
     }
 
