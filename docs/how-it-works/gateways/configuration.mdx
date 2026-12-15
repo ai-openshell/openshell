@@ -2784,6 +2784,11 @@ Workspace selectors filter results; they do not restrict the certificate's
 authority. The application listener must also be enabled for discovery to serve
 routes.
 
+Setting `discovery_enabled` to either value leaves user mTLS automatic when
+`enabled` is omitted: it defaults on with a client CA and no OIDC issuer,
+including issuers supplied through the environment. Set `enabled` explicitly
+to override that default.
+
 Discovery identities have no user, operator, application, exec, forwarding,
 provider, or administrative authority. They remain restricted when
 `discovery_enabled=false` and takes precedence over an additional `OU=operator`.

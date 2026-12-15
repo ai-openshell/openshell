@@ -971,7 +971,7 @@ fn unauthenticated_users_allowed(file: Option<&ConfigFile>) -> bool {
 
 fn discovery_auth_enabled(file: Option<&ConfigFile>) -> bool {
     file.and_then(|file| file.openshell.gateway.mtls_auth.as_ref())
-        .is_some_and(|auth| auth.discovery_enabled)
+        .is_some_and(|auth| auth.discovery_enabled.unwrap_or(false))
 }
 
 /// Reject an implicit development gateway before starting any listeners or services.
@@ -1987,9 +1987,10 @@ fn merge_file_into_args(args: &mut RunArgs, file: &GatewayFileSection, matches: 
         args.enable_secret_endpoint_updates = enabled;
     }
     if let Some(mtls_auth) = &file.mtls_auth
+        && let Some(enabled) = mtls_auth.user_auth_override()
         && arg_defaulted(matches, "enable_mtls_auth")
     {
-        args.enable_mtls_auth = mtls_auth.enabled;
+        args.enable_mtls_auth = enabled;
     }
     if let Some(mtls_auth) = &file.mtls_auth
         && arg_defaulted(matches, "enable_operator_auth")
@@ -2168,6 +2169,7 @@ fn resolve_mtls_auth_enabled(
 ) -> bool {
     let file_configured = file
         .and_then(|f| f.openshell.gateway.mtls_auth.as_ref())
+        .and_then(config_file::MtlsAuthFileConfig::user_auth_override)
         .is_some();
     if file_configured || !arg_defaulted(matches, "enable_mtls_auth") {
         return args.enable_mtls_auth;
@@ -4938,6 +4940,100 @@ enabled = false
                     &matches,
                     Some(&file)
                 ));
+            });
+    }
+
+    #[test]
+    fn discovery_configuration_preserves_automatic_user_mtls_and_explicit_overrides() {
+        Environment::new()
+            .remove("OPENSHELL_ENABLE_MTLS_AUTH")
+            .remove("OPENSHELL_OIDC_ISSUER")
+            .run(|| {
+                for (fields, user_override) in [
+                    ("discovery_enabled = true", None),
+                    ("discovery_enabled = false", None),
+                    ("discovery_enabled = true\nenabled = false", Some(false)),
+                    ("discovery_enabled = true\nenabled = true", Some(true)),
+                    ("discovery_enabled = false\nenabled = false", Some(false)),
+                    ("discovery_enabled = false\nenabled = true", Some(true)),
+                    // Existing tables keep their previous user-auth semantics.
+                    ("", Some(false)),
+                    ("operator_enabled = true", Some(false)),
+                ] {
+                    let file = config_file_from_toml(&format!(
+                        "[openshell.gateway.mtls_auth]\n{fields}\n"
+                    ));
+                    for oidc in [false, true] {
+                        let mut cli_values =
+                            vec!["openshell-gateway", "--tls-client-ca", "/tls/ca.pem"];
+                        if oidc {
+                            cli_values.extend(["--oidc-issuer", "https://issuer.example.com"]);
+                        }
+                        let (mut args, matches) = parse_with_args(&cli_values);
+                        merge_file_into_args(&mut args, &file.openshell.gateway, &matches);
+                        assert_eq!(
+                            super::resolve_mtls_auth_enabled(&args, &matches, Some(&file)),
+                            user_override.unwrap_or(!oidc),
+                            "fields={fields:?}, oidc={oidc}",
+                        );
+                    }
+                }
+            });
+    }
+
+    #[test]
+    fn discovery_configuration_preserves_environment_and_cli_user_auth_precedence() {
+        for env_enabled in [false, true] {
+            Environment::new()
+                .set("OPENSHELL_ENABLE_MTLS_AUTH", env_enabled.to_string())
+                .set("OPENSHELL_OIDC_ISSUER", "https://issuer.example.com")
+                .run(|| {
+                    let file = config_file_from_toml(&format!(
+                        "[openshell.gateway.mtls_auth]\ndiscovery_enabled = true\nenabled = {}\n",
+                        !env_enabled
+                    ));
+                    for cli_enabled in [None, Some(false), Some(true)] {
+                        let mut cli_values =
+                            vec!["openshell-gateway", "--tls-client-ca", "/tls/ca.pem"];
+                        if let Some(enabled) = cli_enabled {
+                            cli_values.extend([
+                                "--enable-mtls-auth",
+                                if enabled { "true" } else { "false" },
+                            ]);
+                        }
+                        let (mut args, matches) = parse_with_args(&cli_values);
+                        merge_file_into_args(&mut args, &file.openshell.gateway, &matches);
+                        assert_eq!(
+                            super::resolve_mtls_auth_enabled(&args, &matches, Some(&file)),
+                            cli_enabled.unwrap_or(env_enabled),
+                        );
+                        assert!(super::discovery_auth_enabled(Some(&file)));
+                    }
+                });
+        }
+    }
+
+    #[test]
+    fn discovery_configuration_uses_the_effective_oidc_environment_default() {
+        Environment::new()
+            .remove("OPENSHELL_ENABLE_MTLS_AUTH")
+            .set("OPENSHELL_OIDC_ISSUER", "https://issuer.example.com")
+            .run(|| {
+                // This is the discovery-only table rendered by Helm, including
+                // after a configuration-file serialization round trip.
+                let file = config_file_from_toml(
+                    "[openshell.gateway.mtls_auth]\ndiscovery_enabled = true\n",
+                );
+                let file: ConfigFile = toml::from_str(&toml::to_string(&file).unwrap()).unwrap();
+                let (mut args, matches) =
+                    parse_with_args(&["openshell-gateway", "--tls-client-ca", "/tls/ca.pem"]);
+                merge_file_into_args(&mut args, &file.openshell.gateway, &matches);
+                assert!(!super::resolve_mtls_auth_enabled(
+                    &args,
+                    &matches,
+                    Some(&file)
+                ));
+                assert!(super::discovery_auth_enabled(Some(&file)));
             });
     }
 
