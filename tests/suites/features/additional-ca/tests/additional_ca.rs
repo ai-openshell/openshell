@@ -66,8 +66,8 @@ sys.exit(f"the handshake as {server_name} succeeded")
 "#;
 
 /// The workload trusts a server whose certificate the additional CA signed,
-/// still rejects that server under a name its certificate doesn't cover, and
-/// still trusts public hosts through the system roots.
+/// rejects a name its certificate does not cover and an unrelated issuer,
+/// and still trusts public hosts through the system roots.
 #[testkit::test]
 async fn additional_ca_trusts_matching_and_public_hosts_and_rejects_mismatch(
     cx: &mut Context,
@@ -127,8 +127,9 @@ async fn additional_ca_trusts_matching_and_public_hosts_and_rejects_mismatch(
          check, not: {rejected}"
     );
 
+    let untrusted_url = format!("https://{TEST_HOST}:{}/", untrusted.port);
     sandbox
-        .run_python(FETCH, &[&format!("https://{TEST_HOST}:{}/", untrusted.port)])
+        .exec(["python3", "-c", FETCH, untrusted_url.as_str()])
         .await?
         .failure()
         .context("a policy-permitted host signed by an unrelated CA must be rejected")?;

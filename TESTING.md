@@ -607,7 +607,8 @@ v1alpha1 installers (`k3s-agent-sandbox-v1`, `k3s-agent-sandbox-v1alpha1`),
 `k3s-workspace-empty-dir`, `credential-drivers` on `k3s-credentials-secrets`
 and `k3s-credentials-vault`, `spire` on `k3s-spire`, `shared-supervisor` on
 `k3s-shared-supervisor`, `trace-export` on `k3s-otlp`, whose collector the
-gateway exports its traces to, `additional-ca` on `k3s-additional-ca`,
+gateway exports its traces to, `additional-ca` on `k3s-additional-ca` and
+`k3s-additional-ca-shared`,
 `app-listener` on `k3s-app-listener` and `k3s-app-listener-push` (dedicated
 supervisors with poll and push delivery) and `k3s-app-listener-shared` (a
 shared supervisor pool), and `app-listener-disabled` on
