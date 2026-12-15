@@ -1317,6 +1317,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "gpu"
+version = "0.0.0"
+dependencies = [
+ "noyalib",
+ "openshell-testkit",
+ "serde",
+]
+
+[[package]]
 name = "granit-parser"
 version = "2.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2935,18 +2944,6 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror 2.0.20",
-]
-
-[[package]]
-name = "openshell-test-feature-kubernetes-updates"
-version = "0.0.0"
-dependencies = [
- "openshell-testkit",
- "serde_json",
- "tempfile",
- "tokio",
- "tonic",
- "uuid",
 ]
 
 [[package]]
