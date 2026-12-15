@@ -6,9 +6,9 @@
 //! supervisors receive the bundle in each generation's launch material.
 //!
 //! `features/additional-ca` checks that sandbox egress trusts the CA. Ported
-//! from the Kubernetes branch of `e2e/rust/tests/additional_ca.rs`. Its checks
-//! that tamper with the staged CA or remove it and restart the gateway were
-//! dropped (#5917).
+//! from the Kubernetes branch of `e2e/rust/tests/additional_ca.rs`. The
+//! destructive `kubernetes-additional-ca` suite checks CA retirement across
+//! gateway restart and sandbox stop/start.
 
 use k8s_openapi::api::core::v1::{ConfigMap, Container, Pod};
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;

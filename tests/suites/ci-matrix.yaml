@@ -57,6 +57,7 @@ suites:
   conformance:                        { family: conformance, test_threads: 4 }
   continuity/gateway-restart:         { family: continuity, disruption: gateway-restart }
   destructive/global-settings:        { family: destructive, package: global-settings, test_threads: 1 }
+  destructive/kubernetes-additional-ca: { family: destructive, package: kubernetes-additional-ca, test_threads: 1, test_timeout: 600 }
   destructive/kubernetes-ha:          { family: destructive, package: kubernetes-ha, test_threads: 1, test_timeout: 300 }
   destructive/kubernetes-shared-supervisor: { family: destructive, package: kubernetes-shared-supervisor, test_threads: 1, test_timeout: 300 }
   destructive/kubernetes-shared-supervisor-node: { family: destructive, package: kubernetes-shared-supervisor-node, test_threads: 1, test_timeout: 720 }
@@ -112,6 +113,7 @@ rows:
   - { suite: features/routable-host-ip,          environment: ubuntu-k3s,                                  installer: k3s }
   - { suite: drivers/kubernetes/additional-ca,   environment: ubuntu-k3s,                                  installer: k3s-additional-ca }
   - { suite: features/additional-ca,             environment: ubuntu-k3s,                                  installer: k3s-additional-ca }
+  - { suite: destructive/kubernetes-additional-ca, environment: ubuntu-k3s,                                installer: k3s-additional-ca-shared }
   - { suite: drivers/kubernetes/additional-ca,   environment: ubuntu-k3s,                                  installer: k3s-additional-ca-shared }
   - { suite: features/additional-ca,             environment: ubuntu-k3s,                                  installer: k3s-additional-ca-shared }
   - { suite: features/corporate-proxy,           environment: ubuntu-k3s,                                  installer: k3s-corporate-proxy }

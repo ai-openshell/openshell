@@ -473,6 +473,10 @@ nix run .#openshell-test-runner -- run --matrix tests/suites/ci-matrix.yaml \
   --suite destructive/kubernetes-ha --environment ubuntu-k3s --installer k3s-ha
 ```
 
+`destructive/kubernetes-additional-ca` runs on `k3s-additional-ca-shared`. It
+removes the gateway's additional CA, restarts the gateway, and stops and starts
+the same sandbox to verify that its new generation rejects the retired CA.
+
 ### E2E Python image (`tests/workload/`)
 
 `tasks/scripts/e2e-build-workload.sh` builds `openshell/e2e-python:dev` from

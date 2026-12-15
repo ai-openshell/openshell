@@ -7,9 +7,9 @@
 //! certificate and key (see `TestCa::from_env` in `host-server-support`). The
 //! test signs a certificate for its own TLS server with it.
 //!
-//! Ported from `e2e/rust/tests/additional_ca.rs`. The checks that tamper with
-//! the gateway's staged CA or remove it and restart the gateway were dropped
-//! (#5917). The driver suites check how the CA reaches the supervisor.
+//! The driver suites check CA delivery. The destructive
+//! `kubernetes-additional-ca` suite checks retirement across gateway restart
+//! and sandbox stop/start without disrupting other tests.
 
 use host_server_support::{HttpRecorder, TEST_HOST, TestCa, allow_host};
 use testkit::policy::{self, Access, Endpoint as _};
