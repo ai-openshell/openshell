@@ -944,16 +944,29 @@ async fn warm_runtime_resources_on_kubernetes() {
         .expect("set OPENSHELL_TEST_KUBE_NAMESPACE to the release namespace");
     let release = std::env::var("OPENSHELL_TEST_KUBE_RELEASE")
         .expect("set OPENSHELL_TEST_KUBE_RELEASE to the release name");
-    // Toolchain launchers can override KUBECONFIG. Use an explicit kubeconfig
-    // so this test cannot accidentally target another cluster.
+    // Toolchain launchers can override KUBECONFIG, and a kubeconfig's current
+    // context can point at another cluster. Use an explicit kubeconfig, and
+    // an explicit context unless it holds only one, so this test cannot write
+    // to a cluster other than the fixture's.
     let path = std::env::var("OPENSHELL_TEST_KUBECONFIG")
         .expect("set OPENSHELL_TEST_KUBECONFIG to the cluster's kubeconfig");
-    let kube_config = kube::Config::from_custom_kubeconfig(
-        kube::config::Kubeconfig::read_from(path).unwrap(),
-        &kube::config::KubeConfigOptions::default(),
-    )
-    .await
-    .unwrap();
+    let file = kube::config::Kubeconfig::read_from(path).unwrap();
+    let context = match std::env::var("OPENSHELL_TEST_KUBE_CONTEXT") {
+        Ok(context) => context,
+        Err(_) => match file.contexts.as_slice() {
+            [only] => only.name.clone(),
+            _ => panic!(
+                "OPENSHELL_TEST_KUBECONFIG has several contexts; set OPENSHELL_TEST_KUBE_CONTEXT"
+            ),
+        },
+    };
+    let options = kube::config::KubeConfigOptions {
+        context: Some(context),
+        ..Default::default()
+    };
+    let kube_config = kube::Config::from_custom_kubeconfig(file, &options)
+        .await
+        .unwrap();
     let client = Client::try_from(kube_config).unwrap();
     let config_map = Api::<ConfigMap>::namespaced(client.clone(), &namespace)
         .get(&format!("{release}-config"))

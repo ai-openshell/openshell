@@ -368,17 +368,24 @@ nix run .#openshell-test-runner -- run --matrix tests/suites/ci-matrix.yaml \
 The Kubernetes API integration test exercises real Sandbox CRD defaulting, Pod
 creation, Secret ownership, gate release, journal recovery and conditional
 retirement. It uses an
-in-memory capacity authority; it does not test runtime activation. Install a
-release with the `ci/values-supervisor.yaml` and `ci/values-tls-port-forward.yaml`
-overlays, then run it from the repository root with that release's coordinates:
+in-memory capacity authority; it does not test runtime activation. It creates
+real Sandbox resources, so run it only against a disposable cluster. Install a
+release there with the `ci/values-supervisor.yaml` and
+`ci/values-tls-port-forward.yaml` overlays, then run it from the repository
+root with that release's coordinates. `OPENSHELL_TEST_KUBE_CONTEXT` names the
+cluster's context; it can be left out when the kubeconfig has only one:
 
 ```shell
 OPENSHELL_TEST_KUBECONFIG=kubeconfig \
+OPENSHELL_TEST_KUBE_CONTEXT=k3d-openshell-dev \
 OPENSHELL_TEST_KUBE_NAMESPACE=openshell \
 OPENSHELL_TEST_KUBE_RELEASE=openshell \
 cargo test -p openshell-driver-kubernetes --lib \
   warm_runtime_resources_on_kubernetes -- --ignored --nocapture
 ```
+
+A failed run can leave Sandbox resources behind. Delete the cluster afterwards,
+for example with `mise run helm:k3s:delete`.
 
 ### Shared supervisor topology
 
