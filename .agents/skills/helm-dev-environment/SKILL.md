@@ -326,7 +326,7 @@ task running while using those endpoints.
 The gateway exports OTLP/gRPC to
 `http://openshell-collector.observability.svc.cluster.local:4317` through
 `ci/values-local-tracing.yaml`, which only `skaffold.yaml` layers. The tmachine
-k3s installers omit it. Forward OTLP/gRPC and the trace UI to the host:
+k3s installers do not layer it. Forward OTLP/gRPC and the trace UI to the host:
 
 ```bash
 mise run helm:k3s:forward

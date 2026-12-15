@@ -4,7 +4,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 # Local k3s for Helm / Skaffold workflows using k3d. macOS gets k3d from mise;
-# Linux users should install k3d explicitly or point tests at a kind/existing cluster.
+# Linux users should install k3d explicitly or point tests at an existing cluster.
 # Requires Docker running. Writes merged kubeconfig to HELM_K3S_KUBECONFIG or $KUBECONFIG or ./kubeconfig.
 #
 # Multi-worktree: the cluster name is derived from the last component of the current
@@ -87,7 +87,7 @@ Environment:
                                (default: worktree-specific k3d cluster name)
 
 macOS uses k3d from mise (Docker required). Linux can use this flow only when
-k3d is installed explicitly; otherwise use kind or an existing cluster context.
+k3d is installed explicitly; otherwise use an existing cluster context.
 Pair with: mise run helm:skaffold:dev
 EOF
 }

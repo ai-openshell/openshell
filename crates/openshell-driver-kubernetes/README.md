@@ -372,8 +372,7 @@ in-memory capacity authority; it does not test runtime activation. It creates
 real Sandbox resources, so run it only against a disposable cluster. Install a
 release there with the `ci/values-supervisor.yaml` and
 `ci/values-tls-port-forward.yaml` overlays, then run it from the repository
-root with that release's coordinates. `OPENSHELL_TEST_KUBE_CONTEXT` names the
-cluster's context; it can be left out when the kubeconfig has only one:
+root with that release's coordinates:
 
 ```shell
 OPENSHELL_TEST_KUBECONFIG=kubeconfig \
