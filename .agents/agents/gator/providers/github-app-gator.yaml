@@ -65,7 +65,7 @@ endpoints:
       - allow: { method: POST, path: "/repos/{{OPTION_REPO}}/pulls/*/comments" }
       - allow: { method: POST, path: "/repos/{{OPTION_REPO}}/pulls/*/reviews" }
       - allow: { method: POST, path: "/repos/{{OPTION_REPO}}/statuses/*" }
-      - allow: { method: POST, path: "/repos/{{OPTION_REPO}}/actions/runs/*/approve" }
+      - allow: { method: POST, path: "/repos/{{OPTION_REPO}}/actions/runs/*/approve" }  # only-if OPTION_REPO=ai-openshell/openshell
   - host: api.github.com
     port: 443
     path: /graphql

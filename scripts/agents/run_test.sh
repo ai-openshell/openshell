@@ -247,7 +247,7 @@ providers:
       - env: FIXTURE_TOKEN
         source: {kind: host_command, command: "echo token-for-$OPENSHELL_AGENT_OPTION_REPO"}
 YAML
-printf 'id: fixture-{{OPTION_REPO_SLUG}}\npath: "/repos/{{OPTION_REPO}}/**"\n' > "$tmp/repo-agent/providers/repo.yaml"
+printf 'id: fixture-{{OPTION_REPO_SLUG}}\npath: "/repos/{{OPTION_REPO}}/**"\nmain_only: yes  # only-if OPTION_REPO=acme/main\n' > "$tmp/repo-agent/providers/repo.yaml"
 printf '%s\n' '{{USER_PROMPT}}' > "$tmp/repo-agent/prompt.md"
 launch_repo() {
     : > "$tmp/openshell.calls"
@@ -260,5 +260,8 @@ launch_repo --option repo=acme/widgets.next
 grep -q 'provider create --name fixture-acme-widgets-next --type fixture-acme-widgets-next' "$tmp/openshell.calls"
 grep -Fxq 'path: "/repos/acme/widgets.next/**"' "$tmp/openshell.calls"
 grep -Fxq 'token=token-for-acme/widgets.next' "$tmp/openshell.calls"
+if grep -q 'main_only' "$tmp/openshell.calls"; then echo 'kept an only-if line for another repository' >&2; exit 1; fi
+launch_repo
+grep -Fxq 'main_only: yes  # only-if OPTION_REPO=acme/main' "$tmp/openshell.calls"
 if launch_repo --option repo=acme/WIDGETS; then echo 'accepted a value outside the pattern' >&2; exit 1; fi
 echo 'ok - option patterns and placeholders render one provider per repository'
