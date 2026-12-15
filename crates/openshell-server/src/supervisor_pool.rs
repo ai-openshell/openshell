@@ -1228,6 +1228,7 @@ impl SupervisorPool {
             .and_then(|previous| previous.app_endpoint.clone())
             .filter(|endpoint| {
                 self.app_listener_port.map(u32::from) == Some(endpoint.port)
+                    && endpoint.port == member.app_listener_port
                     && endpoint.host.parse::<std::net::IpAddr>().is_ok()
             });
         let payload = MemberPayload {
@@ -3937,6 +3938,7 @@ mod tests {
                 member_id: member_id.to_string(),
                 process_id: process_id.to_string(),
                 runtime_address: "10.0.0.1:5500".to_string(),
+                app_listener_port: 9443,
                 app_endpoint: Some(openshell_supervisor_control::AppListenerEndpoint {
                     host: "10.0.0.1".into(),
                     port: 9443,
@@ -5893,6 +5895,7 @@ mod tests {
             member_id: member_id.to_string(),
             process_id: process_id.to_string(),
             runtime_address: "10.0.0.1:5500".to_string(),
+            app_listener_port: 9443,
             app_endpoint: Some(openshell_supervisor_control::AppListenerEndpoint {
                 host: "10.0.0.1".into(),
                 port: 9443,
@@ -5917,12 +5920,14 @@ mod tests {
     #[tokio::test]
     async fn membership_refresh_preserves_only_matching_listener_registrations() {
         let fixture = Fixture::new().await;
-        for (index, (process, address, port, preserved)) in [
-            ("process", "10.0.0.1:5500", Some(9443), true),
-            ("replacement", "10.0.0.1:5500", Some(9443), false),
-            ("process", "10.0.0.2:5500", Some(9443), true),
-            ("process", "10.0.0.1:5500", Some(9555), false),
-            ("process", "10.0.0.1:5500", None, false),
+        for (index, (process, address, port, confirmed_port, preserved)) in [
+            ("process", "10.0.0.1:5500", Some(9443), 9443, true),
+            ("replacement", "10.0.0.1:5500", Some(9443), 9443, false),
+            ("process", "10.0.0.2:5500", Some(9443), 9443, true),
+            ("process", "10.0.0.1:5500", Some(9555), 9443, false),
+            ("process", "10.0.0.1:5500", None, 9443, false),
+            ("process", "10.0.0.1:5500", Some(9443), 0, false),
+            ("process", "10.0.0.1:5500", Some(9443), 9444, false),
         ]
         .into_iter()
         .enumerate()
@@ -5933,6 +5938,7 @@ mod tests {
                 member_id: format!("host-{index}"),
                 process_id: "process".into(),
                 runtime_address: "10.0.0.1:5500".into(),
+                app_listener_port: 9443,
                 app_endpoint: Some(openshell_supervisor_control::AppListenerEndpoint {
                     host: "10.0.0.1".into(),
                     port: 9443,
@@ -5947,6 +5953,7 @@ mod tests {
             member.app_endpoint = None;
             member.connected_at_ms += 1;
             member.process_id = process.into();
+            member.app_listener_port = confirmed_port;
             member.runtime_address = address.into();
             pool.write_member(&member).await.unwrap();
             let record = member_record(&fixture, &member.member_id).await;

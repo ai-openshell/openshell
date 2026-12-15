@@ -17,6 +17,12 @@ pub struct ApplicationAttachment {
     pub ownership_epoch: u64,
 }
 
+fn listener_confirmed(state: &ServerState, hello: &HostHello) -> bool {
+    state.config.supervisor_app_listener.enabled
+        && hello.app_listener_port != 0
+        && hello.app_listener_port == u32::from(state.config.supervisor_app_listener.port)
+}
+
 pub async fn register(
     state: &ServerState,
     hello: &HostHello,
@@ -24,7 +30,7 @@ pub async fn register(
     if let Some(endpoint) = cached(state, hello).await? {
         return Ok(Some(endpoint));
     }
-    if !state.config.supervisor_app_listener.enabled {
+    if !listener_confirmed(state, hello) {
         return Ok(None);
     }
     let member = hello
@@ -78,6 +84,7 @@ pub async fn cached(
                 ));
             }
             if let Some(endpoint) = cached.app_endpoint
+                && listener_confirmed(state, hello)
                 && endpoint.port == u32::from(state.config.supervisor_app_listener.port)
             {
                 return Ok(Some(endpoint));

@@ -41,6 +41,7 @@ async fn connect_host(
     tx.send(HostMessage {
         payload: Some(host_message::Payload::Hello(HostHello {
             instance_id: "host-process".into(),
+            app_listener_port: 9443,
             connection_epoch: epoch,
             member: Some(PoolMember {
                 member_id: "host".into(),
@@ -263,4 +264,97 @@ async fn gateway_registers_application_endpoint_without_a_compute_driver_extensi
     shutdown.send(true).unwrap();
     heartbeat.abort();
     server.abort();
+}
+
+#[tokio::test]
+async fn port_change_withholds_discovery_until_the_host_confirms_the_listener() {
+    let (mut state, owner, report) = installed_fixture().await;
+    Arc::get_mut(&mut state)
+        .unwrap()
+        .config
+        .supervisor_app_listener
+        .port = 9444;
+    let mut hello = HostHello {
+        instance_id: "host-process".into(),
+        connection_epoch: 2,
+        app_listener_port: 9443,
+        member: Some(PoolMember {
+            member_id: "host".into(),
+            runtime_address: "10.0.0.7:5500".into(),
+        }),
+        ..Default::default()
+    };
+    assert!(
+        app_registration::cached(&state, &hello)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let endpoint = app_registration::register(&state, &hello).await.unwrap();
+    assert!(endpoint.is_none());
+    let pool = SupervisorPool::new(
+        state.store.clone(),
+        SupervisorHostController::new(),
+        Fixture::new().await.authority,
+        state.credentials.clone(),
+        state.replica_id.clone(),
+        Arc::default(),
+        Some(9444),
+    );
+    pool.write_member(&ConnectedMember {
+        member_id: "host".into(),
+        process_id: hello.instance_id.clone(),
+        runtime_address: "10.0.0.7:5500".into(),
+        app_endpoint: endpoint,
+        app_listener_port: hello.app_listener_port,
+        leaving: false,
+        connected_at_ms: now_ms(),
+        node: None,
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        accept(&state, &owner, &report).await.unwrap_err().code(),
+        tonic::Code::FailedPrecondition
+    );
+    assert!(snapshot(&state).await.routes.is_empty());
+    hello.instance_id = "replacement-process".into();
+    hello.app_listener_port = 9444;
+    assert_eq!(
+        app_registration::register(&state, &hello)
+            .await
+            .unwrap()
+            .unwrap()
+            .port,
+        9444
+    );
+}
+
+#[tokio::test]
+async fn unconfirmed_listener_cannot_reuse_a_matching_cached_endpoint() {
+    let (state, _owner, _report) = installed_fixture().await;
+    for port in [0, 9444] {
+        let hello = HostHello {
+            instance_id: "host-process".into(),
+            connection_epoch: 2,
+            app_listener_port: port,
+            member: Some(PoolMember {
+                member_id: "host".into(),
+                runtime_address: "10.0.0.7:5500".into(),
+            }),
+            ..Default::default()
+        };
+        assert!(
+            app_registration::cached(&state, &hello)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            app_registration::register(&state, &hello)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
 }

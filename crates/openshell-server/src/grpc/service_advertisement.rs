@@ -1039,6 +1039,7 @@ pub mod test_support {
         let route = format!("pool-route:{}", sandbox.object_id());
         let hello = openshell_supervisor_control::proto::HostHello {
             instance_id: "host-process".into(),
+            app_listener_port: 9443,
             connection_epoch: 1,
             member: Some(openshell_supervisor_control::proto::PoolMember {
                 member_id: "host".into(),

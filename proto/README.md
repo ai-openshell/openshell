@@ -98,6 +98,10 @@ authenticated `SupervisorHost.Attach` session, independently of the workload
 compute driver. The gateway combines the IP in `PoolMember.runtime_address` with
 its configured application-listener port. Both listeners must be reachable on
 the same IP.
+The host hello also confirms the successfully bound application-listener port.
+The gateway withholds routes when the port is missing or differs from its
+configuration, including cached registrations; sandbox assignment delivery
+continues.
 The supervisor credential authorizes this address claim; registration does not
 resolve Kubernetes Pods or Services. Keep these credentials outside workloads
 and restrict supervisor and ingress connectivity to the intended network.

@@ -21,6 +21,7 @@ async fn fixture() -> (Arc<ServerState>, OwnerGuard, SupervisorServiceAdvertisem
 fn hello() -> HostHello {
     HostHello {
         instance_id: "host-process".into(),
+        app_listener_port: 9443,
         connection_epoch: 1,
         member: Some(PoolMember {
             member_id: "host".into(),

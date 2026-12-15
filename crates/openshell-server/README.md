@@ -422,7 +422,9 @@ The gateway registers supervisor application endpoints through the authenticated
 host assignment stream in the shared topology. It derives the endpoint from the IP
 in the host's advertised runtime address and its configured application-listener
 port. Runtime and
-application listeners must share a reachable IP. Supervisor credentials authorize
+application listeners must share a reachable IP. The host confirms its bound app
+port in its hello; a missing or mismatched port withholds application routes
+without blocking sandbox assignment delivery. Supervisor credentials authorize
 this address claim; no compute-driver RPC or Kubernetes Pod/Service lookup is
 involved. Keep supervisor credentials outside workloads and restrict connectivity
 to the intended supervisor network.

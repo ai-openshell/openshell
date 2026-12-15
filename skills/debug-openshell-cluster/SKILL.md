@@ -1998,7 +1998,10 @@ port. A missing member/session heartbeat alone does not withdraw the location.
 In the shared topology, hosts register supervisor application endpoints through
 their authenticated assignment stream. The gateway combines the IP in
 `PoolMember.runtime_address` with its configured application-listener port. Both listeners must be reachable
-on that IP. There is no endpoint-resolution RPC to the workload compute driver
+on that IP. The host hello must confirm the configured bound app port. During
+a port change, old or unconfirmed supervisors keep managing sandboxes but do
+not register new application routes; check the supervisor rollout and
+`OPENSHELL_APP_LISTEN_ADDRESS`. There is no endpoint-resolution RPC to the workload compute driver
 and no Kubernetes Pod/Service lookup for listener registration. Supervisor
 credentials authorize the address claim; keep them outside workloads and restrict
 ingress connectivity to the intended supervisor network.
