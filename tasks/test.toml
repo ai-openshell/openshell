@@ -161,13 +161,21 @@ description = "Run the focused Cedar suite against an already running developmen
 run = "bash e2e/cedar/test.sh"
 
 ["e2e:kubernetes:logging-compatibility"]
-description = "Validate gateway-first log reads and supervisor fallback on a local Helm fixture; layer values-supervisor.yaml for shared supervisors"
+description = "Run testkit logging compatibility against a local Helm fixture; layer values-supervisor.yaml for shared supervisors"
 env = { OPENSHELL_E2E_KUBE_TLS = "1" }
-run = """
+run = '''
+cargo build -p openshell-cli
+cargo nextest run --locked --manifest-path tests/suites/drivers/kubernetes/Cargo.toml --package kubernetes-logging --no-run
 export OPENSHELL_E2E_KUBE_EXTRA_VALUES="deploy/helm/openshell/ci/values-tls-port-forward.yaml${OPENSHELL_E2E_KUBE_EXTRA_VALUES:+:$OPENSHELL_E2E_KUBE_EXTRA_VALUES}"
-e2e/with-kube-gateway.sh cargo nextest run --profile e2e-kubernetes \
-  --config-file "$PWD/.config/nextest.toml" \
-  --manifest-path "$PWD/e2e/rust/Cargo.toml" \
-  --features e2e,e2e-host-gateway,e2e-kubernetes-logging \
-  --test kubernetes_logging --success-output immediate -E 'test(kubernetes_gateway_first_logs_with_supervisor_fallback)'
-"""
+OPENSHELL_BIN="$PWD/target/debug/openshell" e2e/with-kube-gateway.sh bash tasks/scripts/run-logging-tests.sh compatibility
+'''
+
+["e2e:kubernetes:logging"]
+description = "Run testkit supervisor logging recovery against a disposable shared-supervisor Helm fixture"
+env = { OPENSHELL_E2E_KUBE_TLS = "1", OPENSHELL_E2E_KUBE_RESTART_PORT_FORWARD = "1" }
+run = '''
+cargo build -p openshell-cli
+cargo nextest run --locked --manifest-path tests/suites/destructive/Cargo.toml --package kubernetes-logging-recovery --no-run
+export OPENSHELL_E2E_KUBE_EXTRA_VALUES="deploy/helm/openshell/ci/values-tls-port-forward.yaml:deploy/helm/openshell/ci/values-supervisor.yaml${OPENSHELL_E2E_KUBE_EXTRA_VALUES:+:$OPENSHELL_E2E_KUBE_EXTRA_VALUES}"
+OPENSHELL_BIN="$PWD/target/debug/openshell" e2e/with-kube-gateway.sh bash tasks/scripts/run-logging-tests.sh recovery
+'''
