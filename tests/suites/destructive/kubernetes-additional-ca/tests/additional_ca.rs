@@ -105,11 +105,30 @@ async fn shared_generation_retires_ca_after_gateway_restart_and_stop_start(
         .await?
         .expect_stdout(sandbox.id())?;
     fetch(&sandbox, PUBLIC_URL).await?;
+    let alerts_before = server.unknown_ca_alerts();
+    let requests_before = server.requests().len();
     sandbox
         .exec(["python3", "-c", FETCH, private_url.as_str()])
         .await?
         .failure()
         .context("the restarted generation still trusts the retired CA")?;
+    poll_until(
+        "upstream TLS unknown_ca alert for the retired CA",
+        Duration::from_secs(10),
+        Duration::from_millis(50),
+        async || {
+            Ok(if server.unknown_ca_alerts() > alerts_before {
+                Poll::Ready(())
+            } else {
+                Poll::Pending("no TLS unknown_ca alert received".to_string())
+            })
+        },
+    )
+    .await?;
+    testkit::ensure!(
+        server.requests().len() == requests_before,
+        "the retired-CA request reached HTTP instead of failing during TLS"
+    );
     fetch(&sandbox, PUBLIC_URL).await?;
     Ok(())
 }

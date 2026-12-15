@@ -138,7 +138,8 @@ coverage against the same one-member pool. Run the
 that installer to check delivery through launch material and destination trust.
 The `destructive/kubernetes-additional-ca` suite uses its own disposable gateway
 on that installer to verify CA retirement after gateway restart and sandbox
-stop/start, then restores the release's CA configuration.
+stop/start, requiring an upstream TLS `unknown_ca` alert rather than only a failed
+fetch, then restores the release's CA configuration.
 
 The `k3s-spire` installer stages pinned SPIRE charts
 (`ci/values-spire-broker-stack.yaml`) and the `openshell.gateway.spiffe_broker`

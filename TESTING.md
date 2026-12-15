@@ -476,6 +476,8 @@ nix run .#openshell-test-runner -- run --matrix tests/suites/ci-matrix.yaml \
 `destructive/kubernetes-additional-ca` runs on `k3s-additional-ca-shared`. It
 removes the gateway's additional CA, restarts the gateway, and stops and starts
 the same sandbox to verify that its new generation rejects the retired CA.
+The upstream fixture must receive a TLS `unknown_ca` alert and no HTTP request
+for that attempt, so a DNS, policy, or transport failure cannot satisfy the test.
 
 ### E2E Python image (`tests/workload/`)
 
