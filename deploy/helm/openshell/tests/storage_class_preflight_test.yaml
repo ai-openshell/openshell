@@ -6,7 +6,7 @@ templates:
   - templates/storage-class-preflight.yaml
 set:
   agentSandbox.preflight.enabled: false
-  storageClass.preflight.enabled: true
+  gateway.storageClass.preflight.enabled: true
 kubernetesProvider:
   scheme:
     storage.k8s.io/v1/StorageClass:
@@ -25,19 +25,19 @@ tests:
   - it: explains the gateway class setting and retained PVC opt-out when no default exists
     asserts:
       - failedTemplate:
-          errorPattern: 'The cluster has no default StorageClass\. Set server\.dataStorageClass.*reusing retained gateway PVCs.*storageClass\.preflight\.enabled=false'
+          errorPattern: 'The cluster has no default StorageClass\. Set gateway\.dataStorageClass.*reusing retained gateway PVCs.*gateway\.storageClass\.preflight\.enabled=false'
 
   - it: skips the check for a gateway Deployment
     set:
-      workload.kind: deployment
-      server.externalDbSecret: postgres
+      gateway.workload.kind: deployment
+      gateway.externalDbSecret: postgres
     asserts:
       - hasDocuments:
           count: 0
 
   - it: accepts an explicit gateway class
     set:
-      server.dataStorageClass: fast-ssd
+      gateway.dataStorageClass: fast-ssd
     asserts:
       - hasDocuments:
           count: 0

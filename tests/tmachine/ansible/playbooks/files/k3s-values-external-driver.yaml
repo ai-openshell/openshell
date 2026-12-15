@@ -9,7 +9,7 @@ gatewayConfig:
     compute_driver: external
   openshell.drivers.external:
     socket_path: /run/openshell-driver-kubernetes/compute.sock
-server:
+gateway:
   extraVolumes:
     - name: compute-driver
       hostPath:

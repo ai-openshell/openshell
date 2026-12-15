@@ -19,7 +19,7 @@ tests:
   - it: renders a configured appProtocol on the gateway Service
     template: templates/service.yaml
     set:
-      service.appProtocol: kubernetes.io/h2c
+      gateway.service.appProtocol: kubernetes.io/h2c
     asserts:
       - equal:
           path: spec.ports[0].appProtocol
@@ -28,7 +28,7 @@ tests:
   - it: omits appProtocol on the gateway Service when empty
     template: templates/service.yaml
     set:
-      service.appProtocol: ""
+      gateway.service.appProtocol: ""
     asserts:
       - notExists:
           path: spec.ports[0].appProtocol
@@ -38,10 +38,10 @@ tests:
     set:
       grpcRoute.enabled: true
       grpcRoute.replicaRouting.enabled: true
-      replicaCount: 2
-      workload.allowMultiReplicaStatefulSet: true
-      server.externalDbSecret: db
-      service.appProtocol: kubernetes.io/h2c
+      gateway.replicaCount: 2
+      gateway.workload.allowMultiReplicaStatefulSet: true
+      gateway.externalDbSecret: db
+      gateway.service.appProtocol: kubernetes.io/h2c
     asserts:
       - hasDocuments:
           count: 2
@@ -54,10 +54,10 @@ tests:
     set:
       grpcRoute.enabled: true
       grpcRoute.replicaRouting.enabled: true
-      replicaCount: 2
-      workload.allowMultiReplicaStatefulSet: true
-      server.externalDbSecret: db
-      service.appProtocol: ""
+      gateway.replicaCount: 2
+      gateway.workload.allowMultiReplicaStatefulSet: true
+      gateway.externalDbSecret: db
+      gateway.service.appProtocol: ""
     asserts:
       - notExists:
           path: spec.ports[0].appProtocol
@@ -65,7 +65,7 @@ tests:
   - it: keeps appProtocol grpc on the gateway Service when values from an older release lack the key
     template: templates/service.yaml
     set:
-      service.appProtocol: null
+      gateway.service.appProtocol: null
     asserts:
       - equal:
           path: spec.ports[0].appProtocol
@@ -76,10 +76,10 @@ tests:
     set:
       grpcRoute.enabled: true
       grpcRoute.replicaRouting.enabled: true
-      replicaCount: 2
-      workload.allowMultiReplicaStatefulSet: true
-      server.externalDbSecret: db
-      service.appProtocol: null
+      gateway.replicaCount: 2
+      gateway.workload.allowMultiReplicaStatefulSet: true
+      gateway.externalDbSecret: db
+      gateway.service.appProtocol: null
     asserts:
       - hasDocuments:
           count: 2

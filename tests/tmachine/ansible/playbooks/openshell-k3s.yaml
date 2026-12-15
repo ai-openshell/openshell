@@ -128,25 +128,27 @@
               repository: openshell/gateway
               tag: tmachine
               pullPolicy: Never
-          sandboxRuntime:
-            image:
-              repository: openshell/sandbox
-              tag: tmachine
-              pullPolicy: never
+            disableTls: {{ (not k3s_tls) | string | lower }}
+            telemetryEnabled: false
+          sandbox:
+            runtime:
+              image:
+                repository: openshell/sandbox
+                tag: tmachine
+                pullPolicy: never
+            networkPolicy:
+              enabled: true
           supervisor:
             listenAddress: "{{ '::' if k3s_ipv6 else '0.0.0.0' }}"
             image:
               repository: openshell/supervisor
               tag: tmachine
               pullPolicy: never
-          networkPolicy:
-            enabled: true
-          server:
-            auth:
-              allowUnauthenticatedUsers: true
-            disableTls: {{ (not k3s_tls) | string | lower }}
-            hostGatewayIP: "{{ k3s_node_ip }}"
-            telemetryEnabled: false
+          gatewayConfig:
+            openshell.gateway.auth:
+              allow_unauthenticated_users: true
+            openshell.drivers.kubernetes:
+              host_gateway_ip: "{{ k3s_node_ip }}"
 
     - name: Copy the installer's Helm values
       ansible.builtin.copy:
@@ -212,7 +214,7 @@
         KUBECONFIG: /etc/rancher/k3s/k3s.yaml
 
     # The chart runs the gateway as a StatefulSet, or as a Deployment when
-    # workload.kind is deployment (k3s-ha).
+    # gateway.workload.kind is deployment (k3s-ha).
     - name: Discover the gateway workload
       ansible.builtin.command:
         argv:

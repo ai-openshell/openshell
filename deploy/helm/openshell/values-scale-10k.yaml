@@ -7,16 +7,16 @@
 # supervisors the pool holds 80 * 128 = 10,240 sandboxes.
 #
 # Multiple gateway replicas need an external database. Set
-# server.externalDbSecret:
+# gateway.externalDbSecret:
 #
 #   helm install openshell deploy/helm/openshell \
 #     -f deploy/helm/openshell/values-scale-10k.yaml \
-#     --set server.externalDbSecret=<secret>
+#     --set gateway.externalDbSecret=<secret>
 
-replicaCount: 2
-
-workload:
-  kind: deployment
+gateway:
+  replicaCount: 2
+  workload:
+    kind: deployment
 
 gatewayConfig:
   openshell.drivers.kubernetes:

@@ -25,10 +25,9 @@ Enable the scrape listener in one of these ways:
   [Gateway Configuration](/how-it-works/gateways/configuration).
 - On the command line, pass `--metrics-port` or set `OPENSHELL_METRICS_PORT`.
   The listener uses the gateway's bind IP. The standalone gateway binary defaults to `0`, which disables the endpoint.
-- In the Helm chart, set `service.metricsPort`, which defaults to `9090`. The
+- In the Helm chart, set `gateway.service.metricsPort`, which defaults to `9090`. The
   chart renders the TOML key, a container port named `metrics`, and a
-  `metrics` port on the gateway Service. Set it to `0` to disable the
-  endpoint.
+  `metrics` port on the gateway Service. Set `gateway.metrics.enabled=false` to disable the endpoint.
 
 A stopping gateway keeps serving metrics until the process exits.
 
@@ -42,7 +41,7 @@ monitoring system.
 
 The following NetworkPolicy keeps the API and health ports open and accepts
 metrics scrapes only from the `monitoring` namespace. Adjust the ports if you
-changed `service.port`, `service.healthPort`, or `service.metricsPort`.
+changed `gateway.service.port`, `gateway.service.healthPort`, or `gateway.service.metricsPort`.
 
 ```yaml
 apiVersion: networking.k8s.io/v1

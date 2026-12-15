@@ -4,5 +4,5 @@
 # ci/values-supervisor-spiffe-node-local.yaml: the gateway keeps its records
 # in the PostgreSQL database the postgres fixture stages (k3s-postgres.yaml),
 # so tests can move it between nodes.
-server:
+gateway:
   externalDbSecret: openshell-e2e-postgres-credentials
