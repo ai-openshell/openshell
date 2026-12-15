@@ -263,6 +263,8 @@ mod tests {
             product_version: "0.0.0".to_string(),
             proxy_ip: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
             proxy_port: 8888,
+            workload_user: Arc::default(),
+            container_tags: openshell_ocsf::SandboxTags::default(),
         }
     }
 
