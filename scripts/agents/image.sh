@@ -64,6 +64,7 @@ prepare_agent_image_transport() {
         if [[ -n "${CONTAINER_ENGINE:-}" && "$(printf '%s' "$CONTAINER_ENGINE" | tr '[:upper:]' '[:lower:]')" != "$vm_engine" ]]; then
             fail "CONTAINER_ENGINE=$CONTAINER_ENGINE would build into a store the VM driver does not read (it reads $vm_engine); unset CONTAINER_ENGINE, or use --image or --publish-image"
         fi
+        require_vm_engine_endpoint_shared "$vm_engine"
         set_agent_build_engine "$vm_engine"
     else
         IMAGE_MODE=engine
@@ -82,6 +83,25 @@ vm_image_engine() {
         fi
     done
     return 1
+}
+
+# The launcher cannot ask the gateway which engine endpoint it reads, so it only
+# builds locally when its own endpoint is the one the VM driver uses by default.
+# Anything redirected (DOCKER_HOST, CONTAINER_HOST, a non-default Docker context)
+# could build into a store the gateway never reads, and the sandbox would fail
+# after provider setup. Refuse early and point at registry delivery instead.
+require_vm_engine_endpoint_shared() {
+    local engine="$1" endpoint="" socket
+    local registry_hint="use --image REGISTRY/REPOSITORY@sha256:DIGEST or --publish-image REGISTRY/REPOSITORY:TAG"
+    if [[ "$engine" == docker ]]; then
+        [[ -z "${DOCKER_HOST:-}" ]] || fail "DOCKER_HOST redirects the launcher's Docker endpoint, so the image may land in a store the VM gateway does not read; unset it, or $registry_hint"
+        endpoint="$(docker context inspect --format '{{.Endpoints.docker.Host}}' 2>/dev/null)" || endpoint=""
+        socket="${endpoint#unix://}"
+        [[ "$endpoint" == unix://* && "$(realpath "$socket" 2>/dev/null)" == "$(realpath "${VM_DRIVER_DOCKER_SOCKET:-/var/run/docker.sock}" 2>/dev/null)" ]] \
+            || fail "the launcher's Docker endpoint '${endpoint:-unknown}' is not the VM driver's default socket, so the image may land in a store the VM gateway does not read; $registry_hint"
+    else
+        [[ -z "${CONTAINER_HOST:-}" ]] || fail "CONTAINER_HOST redirects the launcher's Podman endpoint, so the image may land in a store the VM gateway does not read; unset it, or $registry_hint"
+    fi
 }
 
 set_agent_build_engine() {

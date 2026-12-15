@@ -35,10 +35,16 @@ inputs. Docker and Podman builds use the gateway's engine; an explicit
 A VM gateway resolves the built image from the Docker or Podman engine on the
 gateway host. The driver reads Docker when it responds and Podman otherwise, so
 the launcher builds into that engine. It refuses a `CONTAINER_ENGINE` that
-names the other one, because the driver would not find the image. When the
-gateway host cannot share a local engine with the builder, use `--image` with a
-digest-pinned registry reference, or `--publish-image`. Neither needs a local
-engine to match. The VM guest must
+names the other one, because the driver would not find the image.
+
+The launcher cannot ask the gateway which engine endpoint it reads, so it
+builds locally only when its own endpoint is the driver's default: the Docker
+socket must resolve to `/var/run/docker.sock`, and `DOCKER_HOST` and
+`CONTAINER_HOST` must be unset. Otherwise it stops before provider setup. The
+gateway must also run with default endpoints, which the launcher cannot check.
+When either side is redirected or the gateway host cannot share a local engine
+with the builder, use `--image` with a digest-pinned registry reference, or
+`--publish-image`. Neither needs a local engine to match. The VM guest must
 provide `/dev/stdin`. VM drivers that predate
 [ai-openshell/desktop#48](https://github.com/ai-openshell/desktop/pull/48) omit
 it, so the in-sandbox supervisor falls back to `/proc/self/fd/0` as a

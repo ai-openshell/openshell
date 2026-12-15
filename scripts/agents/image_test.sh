@@ -7,6 +7,8 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
 tmp="$(mktemp -d)"
+touch "$tmp/docker.sock" "$tmp/other.sock"
+export TEST_DRIVER_SOCKET="$tmp/docker.sock" VM_DRIVER_DOCKER_SOCKET="$tmp/docker.sock"
 trap 'rm -rf "$tmp"' EXIT
 mkdir -p "$tmp/bin"
 export CALLS="$tmp/calls"
@@ -39,6 +41,7 @@ case "$1" in
         if [[ "$(basename "$0")" == docker ]]; then exit "${TEST_DOCKER_INFO:-0}"; fi
         exit "${TEST_PODMAN_INFO:-0}"
         ;;
+    context) printf '%s\n' "${TEST_DOCKER_CONTEXT_HOST:-unix://$TEST_DRIVER_SOCKET}" ;;
     push)
         if [[ "${2:-}" == --digestfile && "${TEST_SKIP_DIGEST:-0}" != 1 ]]; then
             printf '%s\n' "${TEST_PUSH_DIGEST:-sha256:$TEST_DIGEST}" > "$3"
@@ -149,5 +152,16 @@ TEST_DRIVER=vm TEST_ENGINE=docker TEST_DOCKER_INFO=1 expect_failure run_transpor
 TEST_DRIVER=vm TEST_DOCKER_INFO=1 TEST_PODMAN_INFO=1 expect_failure run_transport
 grep -Fq 'running Docker or Podman' "$tmp/error"
 echo 'ok - VM delivery refuses an engine whose store the driver does not read'
+TEST_DRIVER=vm TEST_DOCKER_CONTEXT_HOST=unix://$tmp/other.sock expect_failure run_transport
+grep -Fq "not the VM driver's default socket" "$tmp/error"
+TEST_DRIVER=vm TEST_DOCKER_CONTEXT_HOST=tcp://10.0.0.5:2375 expect_failure run_transport
+DOCKER_HOST=unix://$tmp/other.sock TEST_DRIVER=vm expect_failure run_transport
+grep -Fq 'DOCKER_HOST redirects' "$tmp/error"
+DOCKER_HOST=unix://$tmp/other.sock TEST_DRIVER=vm TEST_ENGINE=docker expect_failure run_transport
+CONTAINER_HOST=unix://$tmp/other.sock TEST_DRIVER=vm TEST_ENGINE=podman TEST_DOCKER_INFO=1 expect_failure run_transport
+grep -Fq 'CONTAINER_HOST redirects' "$tmp/error"
+echo 'ok - VM delivery refuses a redirected launcher endpoint'
+DOCKER_HOST=unix://$tmp/other.sock TEST_DRIVER=vm TEST_PUBLISH=registry.test/team/gator:tooling run_transport > "$tmp/out"
+echo 'ok - VM registry delivery ignores a redirected endpoint'
 TEST_DRIVER=vm TEST_ENGINE=podman TEST_PUBLISH=registry.test/team/gator:tooling run_transport > "$tmp/out"
 echo 'ok - VM registry builds may use either engine'
