@@ -44,6 +44,28 @@ enum Expectation {
     Fail,
 }
 
+impl Expectation {
+    /// The phase the sandbox ends in.
+    fn phase(self) -> SandboxPhase {
+        match self {
+            Self::Pass => SandboxPhase::Completed,
+            Self::Fail => SandboxPhase::Error,
+        }
+    }
+
+    /// The marker the workload prints.
+    fn marker(self) -> &'static str {
+        match self {
+            Self::Pass => SUCCESS_MARKER,
+            Self::Fail => FAILURE_MARKER,
+        }
+    }
+
+    fn accepts_exit_code(self, code: i32) -> bool {
+        (code == 0) == (self == Self::Pass)
+    }
+}
+
 #[derive(Debug, Default, Deserialize)]
 struct Requirements {
     #[serde(default)]
@@ -77,6 +99,50 @@ fn gpu_workloads() -> testkit::Result<Vec<Workload>> {
     Ok(workloads)
 }
 
+/// Run `workload` with `sandbox create --gpu --from <image> -- <command>` in
+/// a sandbox named `name`, and check that it ends as the manifest expects.
+async fn run_workload(cx: &Context, name: &str, workload: &Workload) -> testkit::Result {
+    let expect = workload.expect;
+    let mut args = vec![
+        "sandbox",
+        "create",
+        "--name",
+        name,
+        "--no-tty",
+        "--gpu",
+        "--from",
+        &workload.image,
+        "--",
+    ];
+    args.extend(workload.command.iter().map(String::as_str));
+    let output = cx.cli(args).await?;
+    let printed = output.output();
+    testkit::ensure!(
+        expect.accepts_exit_code(output.exit_code),
+        "expected to {expect:?}, but `{}` exited {}:\n{printed}",
+        output.command,
+        output.exit_code
+    );
+
+    let sandbox = cx.adopt(name).await?;
+    // The phase can trail the CLI's exit by a status update.
+    let finished = sandbox.wait_finished().await?;
+    testkit::ensure!(
+        finished.phase == expect.phase() && finished.exit_code == Some(output.exit_code),
+        "left sandbox {name} in phase {:?} with exit code {:?}; expected {:?} with Some({})",
+        finished.phase,
+        finished.exit_code,
+        expect.phase(),
+        output.exit_code
+    );
+    testkit::ensure!(
+        printed.contains(expect.marker()),
+        "did not print {}:\n{printed}",
+        expect.marker()
+    );
+    sandbox.delete().await
+}
+
 /// Each GPU workload in the manifest, run with `sandbox create --gpu --from
 /// <image> -- <command>`, ends as the manifest expects. One that should pass
 /// exits 0, prints the success marker and leaves the sandbox Completed. One
@@ -84,68 +150,21 @@ fn gpu_workloads() -> testkit::Result<Vec<Workload>> {
 /// sandbox in Error with that exit code.
 ///
 /// The workloads run one at a time, since a host with one GPU can't give it
-/// to two sandboxes at once.
+/// to two sandboxes at once. Every workload runs; the test reports all that
+/// failed.
 #[testkit::test]
 async fn gpu_workloads_end_as_the_manifest_expects(cx: &mut Context) -> testkit::Result {
+    let mut failures = Vec::new();
     for (index, workload) in gpu_workloads()?.iter().enumerate() {
         let name = cx.name(&format!("gpu{index}"));
         cx.track(&name);
-        let mut args = vec![
-            "sandbox",
-            "create",
-            "--name",
-            &name,
-            "--no-tty",
-            "--gpu",
-            "--from",
-            &workload.image,
-            "--",
-        ];
-        args.extend(workload.command.iter().map(String::as_str));
-        let output = cx.cli(args).await?;
-        let printed = output.output();
-
-        let sandbox = cx.adopt(&name).await?;
-        // The phase can trail the CLI's exit by a status update.
-        let finished = sandbox.wait_finished().await?;
-        let (expected_phase, marker) = match workload.expect {
-            Expectation::Pass => {
-                testkit::ensure!(
-                    output.exit_code == 0,
-                    "workload {} ({}) should pass but `{}` exited {}:\n{printed}",
-                    workload.name,
-                    workload.image,
-                    output.command,
-                    output.exit_code
-                );
-                (SandboxPhase::Completed, SUCCESS_MARKER)
-            }
-            Expectation::Fail => {
-                testkit::ensure!(
-                    output.exit_code != 0,
-                    "workload {} ({}) should fail but `{}` exited 0:\n{printed}",
-                    workload.name,
-                    workload.image,
-                    output.command
-                );
-                (SandboxPhase::Error, FAILURE_MARKER)
-            }
-        };
-        testkit::ensure!(
-            finished.phase == expected_phase && finished.exit_code == Some(output.exit_code),
-            "workload {} left sandbox {name} in phase {:?} with exit code {:?}; expected {expected_phase:?} with Some({})",
-            workload.name,
-            finished.phase,
-            finished.exit_code,
-            output.exit_code
-        );
-        testkit::ensure!(
-            printed.contains(marker),
-            "workload {} ({}) did not print {marker}:\n{printed}",
-            workload.name,
-            workload.image
-        );
-        sandbox.delete().await?;
+        if let Err(err) = run_workload(cx, &name, workload).await {
+            failures.push(format!(
+                "workload {} ({}): {err}",
+                workload.name, workload.image
+            ));
+        }
     }
+    testkit::ensure!(failures.is_empty(), "{}", failures.join("\n\n"));
     Ok(())
 }
