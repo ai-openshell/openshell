@@ -4946,6 +4946,7 @@ dependencies = [
  "openshell-core",
  "openshell-crypto",
  "openshell-sdk",
+ "rcgen",
  "rustls",
  "serde",
  "serde_json",

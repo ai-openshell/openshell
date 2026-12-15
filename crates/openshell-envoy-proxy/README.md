@@ -20,6 +20,9 @@ Use HTTPS with `gateway_ca` and either `discovery_client_cert` /
 the watch reconnects. The watch begins with a complete snapshot, so initialization
 does not perform a separate snapshot RPC.
 Mount Secret directories without `subPath` so renewed files can be projected.
+The gateway bounds watches to one minute; after Kubernetes projects a renewed
+Secret, the next reconnect presents its new certificate and key without an Envoy
+restart. Existing TLS connections retain the identity used at their handshake.
 See the [gateway configuration guide](https://docs.nvidia.com/openshell/latest/how-it-works/gateways/configuration#supervisor-application-listener)
 for listener setup and discovery authentication.
 

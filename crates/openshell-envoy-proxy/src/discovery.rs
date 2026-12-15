@@ -204,3 +204,137 @@ async fn run_loop(cfg: ProxyConfig, registry: Arc<RouteRegistry>) {
         }
     }
 }
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use openshell_core::proto::{
+        GetServiceRouteSnapshotRequest, GetServiceRouteSnapshotResponse, ServiceRouteSnapshot,
+        WatchServiceRoutesResponse,
+        service_discovery_server::{ServiceDiscovery, ServiceDiscoveryServer},
+    };
+    use rcgen::{BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa};
+    use std::{os::unix::fs::symlink, sync::Mutex};
+    use tonic::{Request, Response};
+
+    struct Discovery(Arc<Mutex<Vec<Vec<u8>>>>);
+
+    #[tonic::async_trait]
+    impl ServiceDiscovery for Discovery {
+        async fn get_service_route_snapshot(
+            &self,
+            _: Request<GetServiceRouteSnapshotRequest>,
+        ) -> Result<Response<GetServiceRouteSnapshotResponse>, Status> {
+            Err(Status::unimplemented("watch only"))
+        }
+
+        type WatchServiceRoutesStream =
+            tokio_stream::Iter<std::array::IntoIter<Result<WatchServiceRoutesResponse, Status>, 1>>;
+
+        async fn watch_service_routes(
+            &self,
+            request: Request<WatchServiceRoutesRequest>,
+        ) -> Result<Response<Self::WatchServiceRoutesStream>, Status> {
+            let certificates = request.peer_certs().expect("mTLS client certificate");
+            self.0.lock().unwrap().push(certificates[0].to_vec());
+            // A normal gateway also ends each bounded watch, causing reconnect.
+            Ok(Response::new(tokio_stream::iter([Ok(
+                WatchServiceRoutesResponse {
+                    snapshot: Some(ServiceRouteSnapshot {
+                        routes: vec![],
+                        revision: "ready".into(),
+                    }),
+                },
+            )])))
+        }
+    }
+
+    #[tokio::test]
+    async fn reconnect_presents_the_renewed_projected_client_certificate() {
+        openshell_crypto::tls::ensure_default_provider();
+        let directory = tempfile::tempdir().unwrap();
+        let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
+        params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let issuer_key = openshell_crypto::pki::generate_keypair().unwrap();
+        let issuer = openshell_crypto::pki::self_signed(params, &issuer_key).unwrap();
+        let server_key = openshell_crypto::pki::generate_keypair().unwrap();
+        let mut params = CertificateParams::new(vec!["localhost".into()]).unwrap();
+        params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+        let server =
+            openshell_crypto::pki::signed_by(params, &server_key, &issuer, &issuer_key).unwrap();
+        std::fs::write(directory.path().join("ca.crt"), issuer.pem()).unwrap();
+
+        let mut expected = Vec::new();
+        for generation in ["v1", "v2"] {
+            let path = directory.path().join(generation);
+            std::fs::create_dir(&path).unwrap();
+            let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
+            params.distinguished_name.push(DnType::CommonName, "router");
+            params
+                .distinguished_name
+                .push(DnType::OrganizationalUnitName, "discovery");
+            params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
+            let key = openshell_crypto::pki::generate_keypair().unwrap();
+            let cert =
+                openshell_crypto::pki::signed_by(params, &key, &issuer, &issuer_key).unwrap();
+            expected.push(cert.der().to_vec());
+            std::fs::write(path.join("tls.crt"), cert.pem()).unwrap();
+            std::fs::write(path.join("tls.key"), key.serialize_pem().unwrap()).unwrap();
+        }
+        symlink("v1", directory.path().join("..data")).unwrap();
+        symlink("..data/tls.crt", directory.path().join("tls.crt")).unwrap();
+        symlink("..data/tls.key", directory.path().join("tls.key")).unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let observed = Arc::new(Mutex::new(Vec::new()));
+        let tls = tonic::transport::ServerTlsConfig::new()
+            .identity(tonic::transport::Identity::from_pem(
+                server.pem(),
+                server_key.serialize_pem().unwrap(),
+            ))
+            .client_ca_root(tonic::transport::Certificate::from_pem(issuer.pem()));
+        let service = ServiceDiscoveryServer::new(Discovery(observed.clone()));
+        let mut tasks = tokio::task::JoinSet::new();
+        tasks.spawn(async move {
+            tonic::transport::Server::builder()
+                .tls_config(tls)
+                .unwrap()
+                .add_service(service)
+                .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener))
+                .await
+                .unwrap();
+        });
+        let config = ProxyConfig::parse_and_validate(
+            serde_json::to_string(&serde_json::json!({
+                "gateway_endpoint": format!("https://localhost:{}", address.port()),
+                "workspace": "default",
+                "gateway_ca": directory.path().join("ca.crt"),
+                "discovery_client_cert": directory.path().join("tls.crt"),
+                "discovery_client_key": directory.path().join("tls.key"),
+            }))
+            .unwrap()
+            .as_bytes(),
+        )
+        .unwrap();
+        let registry = RouteRegistry::new(10, 10, Duration::from_secs(15), true, 1);
+        tokio::time::timeout(Duration::from_secs(10), consume_once(&config, &registry))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(registry.is_ready());
+        // Match cert-manager Secret projection: atomically replace ..data.
+        symlink("v2", directory.path().join("..data-next")).unwrap();
+        std::fs::rename(
+            directory.path().join("..data-next"),
+            directory.path().join("..data"),
+        )
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(10), consume_once(&config, &registry))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(registry.is_ready());
+        assert_eq!(*observed.lock().unwrap(), expected);
+    }
+}
