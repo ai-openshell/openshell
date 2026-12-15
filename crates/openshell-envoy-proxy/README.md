@@ -15,8 +15,8 @@ These are consumer filters, independent of the certificate's installation-wide
 discovery authority. Enable `openshell.gateway.mtls_auth.discovery_enabled` and
 provision a trusted `OU=discovery` client certificate using the same external
 issuance and renewal process as operator certificates.
-Use HTTPS with `gateway_ca` and either `discovery_client_cert` /
-`discovery_client_key` or `discovery_token_file`. Credential files are reread when
+Use HTTPS with `gateway_ca`, `discovery_client_cert`, and
+`discovery_client_key`. Credential files are reread when
 the watch reconnects. The watch begins with a complete snapshot, so initialization
 does not perform a separate snapshot RPC.
 Mount Secret directories without `subPath` so renewed files can be projected.
@@ -49,8 +49,7 @@ The module receives JSON through `filter_config` in `envoy.yaml`.
 | `gateway_endpoint` | required | HTTPS gateway origin |
 | `workspace` / `workspaces` / `all_workspaces` | exactly one | Discovery workspace selection |
 | `gateway_ca` | system trust | Gateway CA bundle path |
-| `discovery_client_cert` / `discovery_client_key` | none | Discovery mTLS identity paths |
-| `discovery_token_file` | none | Bearer token path; exclusive with mTLS |
+| `discovery_client_cert` / `discovery_client_key` | required for HTTPS | Discovery mTLS identity paths |
 | `retain_stale_routes` | `false` | Retain previously accepted installations during outages |
 | `max_connections_per_host` | `64` | Concurrent connections per hostname |
 | `max_routes` | `4096` | Combined route limit across configured workspaces |

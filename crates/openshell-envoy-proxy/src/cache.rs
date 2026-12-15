@@ -376,7 +376,7 @@ mod tests {
 
     fn test_config() -> ProxyConfig {
         ProxyConfig::parse_and_validate(
-            br#"{"gateway_endpoint":"https://gateway.example.com","workspace":"default"}"#,
+            br#"{"gateway_endpoint":"https://gateway.example.com","discovery_client_cert":"/client/tls.crt","discovery_client_key":"/client/tls.key","workspace":"default"}"#,
         )
         .unwrap()
     }
@@ -522,7 +522,7 @@ mod tests {
         use tonic::Code;
 
         let reg = RouteRegistry::new(2, 8, Duration::from_secs(15), true, 2);
-        let cfg = ProxyConfig::parse_and_validate(br#"{"gateway_endpoint":"https://gateway.example.com","workspaces":["default","team-b"]}"#).unwrap();
+        let cfg = ProxyConfig::parse_and_validate(br#"{"gateway_endpoint":"https://gateway.example.com","discovery_client_cert":"/client/tls.crt","discovery_client_key":"/client/tls.key","workspaces":["default","team-b"]}"#).unwrap();
         let scopes = cfg.subscriptions();
         reg.replace_snapshot(make_snapshot("owner-1", 10_000), &scopes[0])
             .unwrap();
@@ -578,7 +578,7 @@ mod tests {
     #[test]
     fn workspace_watches_replace_and_revoke_only_their_own_routes() {
         let reg = RouteRegistry::new(2, 8, Duration::from_secs(15), false, 2);
-        let cfg = ProxyConfig::parse_and_validate(br#"{"gateway_endpoint":"https://gateway.example.com","workspaces":["default","team-b"]}"#).unwrap();
+        let cfg = ProxyConfig::parse_and_validate(br#"{"gateway_endpoint":"https://gateway.example.com","discovery_client_cert":"/client/tls.crt","discovery_client_key":"/client/tls.key","workspaces":["default","team-b"]}"#).unwrap();
         let scopes = cfg.subscriptions();
         let first = make_snapshot("owner-1", 10_000);
         let mut second = first.clone();

@@ -12,6 +12,7 @@ pub const DEFAULT_MAX_ROUTES: usize = 4096;
 pub const DEFAULT_MAX_LEASE_SECS: u64 = 15;
 
 #[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ProxyConfig {
     pub gateway_endpoint: String,
     #[serde(default)]
@@ -30,8 +31,6 @@ pub struct ProxyConfig {
     pub discovery_client_cert: Option<PathBuf>,
     #[serde(default)]
     pub discovery_client_key: Option<PathBuf>,
-    #[serde(default)]
-    pub discovery_token_file: Option<PathBuf>,
     #[serde(default)]
     pub allow_insecure_gateway: bool,
     #[serde(default = "default_max_connections_per_host")]
@@ -141,7 +140,6 @@ impl ProxyConfig {
             if gateway.scheme() != "http"
                 || !loopback
                 || !self.allow_insecure_gateway
-                || self.discovery_token_file.is_some()
                 || self.discovery_client_cert.is_some()
                 || self.discovery_client_key.is_some()
                 || self.gateway_ca.is_some()
@@ -152,13 +150,11 @@ impl ProxyConfig {
                 );
             }
         }
-        if self.discovery_token_file.is_some()
-            && (self.discovery_client_cert.is_some() || self.discovery_client_key.is_some())
-        {
-            return Err("choose bearer credentials or a discovery client certificate".to_string());
-        }
         if self.discovery_client_cert.is_some() != self.discovery_client_key.is_some() {
             return Err("client certificate and key must be configured together".to_string());
+        }
+        if gateway.scheme() == "https" && self.discovery_client_cert.is_none() {
+            return Err("HTTPS discovery requires a client certificate and key".to_string());
         }
         if self.max_connections_per_host == 0
             || self.max_connections_per_host > tokio::sync::Semaphore::MAX_PERMITS
@@ -176,8 +172,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn https_discovery_requires_a_complete_client_identity() {
+        for (cert, key, expected) in [
+            (None, None, false),
+            (Some("/client/tls.crt"), None, false),
+            (None, Some("/client/tls.key"), false),
+            (Some("/client/tls.crt"), Some("/client/tls.key"), true),
+        ] {
+            let mut value = serde_json::json!({
+                "gateway_endpoint": "https://gateway.example.com",
+                "workspace": "default",
+            });
+            if let Some(cert) = cert {
+                value["discovery_client_cert"] = cert.into();
+            }
+            if let Some(key) = key {
+                value["discovery_client_key"] = key.into();
+            }
+            assert_eq!(
+                ProxyConfig::parse_and_validate(&serde_json::to_vec(&value).unwrap()).is_ok(),
+                expected,
+            );
+        }
+    }
+
+    #[test]
     fn workspace_configuration_builds_named_or_platform_subscriptions() {
-        let cfg = ProxyConfig::parse_and_validate(br#"{"gateway_endpoint":"https://gateway.example.com","workspaces":["team-a","team-b"]}"#).unwrap();
+        let cfg = ProxyConfig::parse_and_validate(br#"{"gateway_endpoint":"https://gateway.example.com","discovery_client_cert":"/client/tls.crt","discovery_client_key":"/client/tls.key","workspaces":["team-a","team-b"]}"#).unwrap();
         let scopes = cfg.subscriptions();
         assert_eq!(scopes.len(), 2);
         for (scope, workspace) in scopes.iter().zip(["team-a", "team-b"]) {
@@ -188,7 +209,7 @@ mod tests {
             assert!(scope.workspaces.is_empty());
         }
         let all = ProxyConfig::parse_and_validate(
-            br#"{"gateway_endpoint":"https://gateway.example.com","all_workspaces":true}"#,
+            br#"{"gateway_endpoint":"https://gateway.example.com","discovery_client_cert":"/client/tls.crt","discovery_client_key":"/client/tls.key","all_workspaces":true}"#,
         )
         .unwrap();
         assert_eq!(all.subscriptions().len(), 1);
@@ -196,6 +217,6 @@ mod tests {
             all.selection(),
             openshell_core::proto::all_workspaces_selector()
         );
-        assert!(ProxyConfig::parse_and_validate(br#"{"gateway_endpoint":"https://gateway.example.com","workspaces":["team-a","team-a"]}"#).is_err());
+        assert!(ProxyConfig::parse_and_validate(br#"{"gateway_endpoint":"https://gateway.example.com","discovery_client_cert":"/client/tls.crt","discovery_client_key":"/client/tls.key","workspaces":["team-a","team-a"]}"#).is_err());
     }
 }

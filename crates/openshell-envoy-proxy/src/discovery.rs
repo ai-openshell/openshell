@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use envoy_proxy_dynamic_modules_rust_sdk::{envoy_log_info, envoy_log_warn};
 use openshell_core::proto::WatchServiceRoutesRequest;
-use openshell_sdk::{AuthConfig, ClientConfig, ClientIdentity, OpenShellClient, SdkError};
+use openshell_sdk::{ClientConfig, ClientIdentity, OpenShellClient, SdkError};
 use tonic::{Code, Status};
 
 use crate::cache::RouteRegistry;
@@ -166,23 +166,10 @@ async fn connect_client(cfg: &ProxyConfig) -> Result<OpenShellClient, Status> {
             read_file(key).await?,
         ));
     }
-    if let Some(path) = &cfg.discovery_token_file {
-        let bytes = read_file(path).await?;
-        let token = std::str::from_utf8(&bytes)
-            .map_err(|_| Status::invalid_argument("invalid token encoding"))?
-            .trim();
-        if token.is_empty() {
-            return Err(Status::invalid_argument("empty discovery token"));
-        }
-        client_cfg.auth = Some(AuthConfig::oidc(token));
-    }
     OpenShellClient::connect(client_cfg)
         .await
         .map_err(|error| match error {
-            SdkError::Auth {
-                retryable: false, ..
-            }
-            | SdkError::Tls { .. } => Status::unauthenticated("discovery credential rejected"),
+            SdkError::Tls { .. } => Status::unauthenticated("discovery credential rejected"),
             SdkError::InvalidConfig { .. } => {
                 Status::invalid_argument("invalid discovery client configuration")
             }
@@ -347,22 +334,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn invalid_bearer_revokes_routes_but_network_outages_retain_them() {
+    async fn network_outages_retain_routes_and_connections() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
-        let task = tokio::spawn(async move {
-            tonic::transport::Server::builder()
-                .add_service(ServiceDiscoveryServer::new(LifecycleDiscovery(
-                    tokio::sync::mpsc::unbounded_channel().0,
-                )))
-                .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener))
-                .await
-                .unwrap();
-        });
-        let directory = tempfile::tempdir().unwrap();
-        let token_path = directory.path().join("token");
-        std::fs::write(&token_path, "invalid\nheader").unwrap();
-        let mut config = ProxyConfig::parse_and_validate(
+        drop(listener);
+        let config = ProxyConfig::parse_and_validate(
             serde_json::to_string(&serde_json::json!({
                 "gateway_endpoint": format!("http://{address}"), "allow_insecure_gateway": true,
                 "workspace": "default"
@@ -371,22 +347,6 @@ mod tests {
             .as_bytes(),
         )
         .unwrap();
-        // Credential-free loopback is the production configuration contract;
-        // inject the token here to exercise SDK header validation itself.
-        config.discovery_token_file = Some(token_path);
-        let (registry, revoked) = populated_registry(&config);
-        let error = consume_once(&config, &registry).await.unwrap_err();
-        assert_eq!(error.code(), Code::Unauthenticated);
-        assert_eq!(
-            handle_discovery_error(&config, &registry, error.code()),
-            Some(1)
-        );
-        assert_eq!(revoked.load(Ordering::SeqCst), 1);
-        assert!(!registry.is_ready());
-
-        task.abort();
-        let _ = task.await;
-        config.discovery_token_file = None;
         let (registry, revoked) = populated_registry(&config);
         let error = consume_once(&config, &registry).await.unwrap_err();
         assert_eq!(error.code(), Code::Unavailable);
