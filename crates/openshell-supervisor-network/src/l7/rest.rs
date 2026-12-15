@@ -32,6 +32,7 @@ use crate::l7::correlation::{HttpOutcome, RequestCorrelation, RequestStage};
 use crate::l7::credential_preparation::{CredentialPreparation, CredentialStage};
 use crate::l7::http::{parse_chunk_size_line, validate_chunk_trailer_line};
 use crate::l7::provider::{BodyLength, L7Provider, L7Request, RelayOutcome};
+use crate::l7::request_trace::TRACE_CONTEXT_HEADERS;
 use crate::policy_types::PolicyGenerationGuard;
 use aws_sigv4::http_request::SignableBody;
 use base64::Engine as _;
@@ -645,7 +646,7 @@ fn is_http_field_name_byte(byte: u8) -> bool {
         )
 }
 
-fn is_http_field_value_byte(byte: u8) -> bool {
+pub(super) fn is_http_field_value_byte(byte: u8) -> bool {
     byte == b'\t' || (b' '..=b'~').contains(&byte) || byte >= 0x80
 }
 
@@ -802,12 +803,14 @@ where
             request_id: None,
             resolver,
             body_classifier: None,
+            graphql_post_policy: None,
             mcp_request_validation: None,
             credential_generation: None,
             generation_guard,
             websocket_extensions: WebSocketExtensionMode::Preserve,
             request_body_credential_rewrite: false,
             deny_uninspected_credentials: false,
+            propagation: crate::l7::UpstreamPropagation::default(),
             identity_response_coding: false,
             credential_signing: crate::l7::CredentialSigning::None,
             signing_service: "",
@@ -828,9 +831,12 @@ pub(crate) enum WebSocketExtensionMode {
 
 #[derive(Clone, Copy, Default)]
 pub(crate) struct RelayRequestOptions<'a> {
+    pub(crate) propagation: crate::l7::UpstreamPropagation,
     pub(crate) request_id: Option<&'a str>,
     pub(crate) resolver: Option<&'a SecretResolver>,
     pub(crate) body_classifier: Option<&'a openshell_core::secrets::body::BodyCredentialClassifier>,
+    /// Policy that inspected a GraphQL POST and requires JSON on the wire.
+    pub(crate) graphql_post_policy: Option<&'a str>,
     /// Revalidate buffered MCP requests after header transformations.
     pub(crate) mcp_request_validation: Option<McpRequestValidation<'a>>,
     pub(crate) credential_generation: Option<CredentialGenerationGuard<'a>>,
@@ -1219,10 +1225,11 @@ where
         .map_err(|_| miette!("HTTP headers contain invalid UTF-8"))?;
     let client_requested_upgrade = client_requested_upgrade(header_str);
     if let Some(body) = live_body {
-        // Signing, body rewriting, and MCP validation need the whole body, so
-        // their routes withhold middleware output instead.
+        // Signing, body rewriting, and MCP validation need the buffered body.
+        // GraphQL POST also uses the buffered path to validate the final headers.
         if options.credential_signing.is_sigv4()
             || options.request_body_credential_rewrite
+            || options.graphql_post_policy.is_some()
             || options.mcp_request_validation.is_some()
         {
             return Err(miette!(
@@ -1288,9 +1295,34 @@ where
                 offered_subprotocols: request.subprotocols.clone(),
             });
 
+    let header_bytes = apply_upstream_propagation(header_bytes, options.propagation, correlation)?;
     let rewrite_result =
         rewrite_credential_header_block(&header_bytes, options.resolver, correlation)
             .map_err(miette::Report::new)?;
+
+    // Middleware and hop-by-hop cleanup can change Content-Type after inspection.
+    if let Some(policy) = options.graphql_post_policy
+        && let Err(detail) = crate::l7::graphql::validate_post_content_type(
+            std::str::from_utf8(&rewrite_result.rewritten).into_diagnostic()?,
+        )
+    {
+        if let Some(observer) = observer {
+            observer.observe(EndpointResult::PolicyDenied);
+        }
+        if let Some(correlation) = correlation {
+            correlation.reject_inspection(415, HttpOutcome::Denied, None);
+        }
+        send_json_response_internal(
+            policy,
+            serde_json::json!({"error": "unsupported_media_type", "detail": detail}),
+            client,
+            "415 Unsupported Media Type",
+            None,
+            options.request_id,
+        )
+        .await?;
+        return Ok(RelayOutcome::Consumed);
+    }
 
     if let Some(validation) = options.mcp_request_validation {
         // Header credential resolution and hop-by-hop cleanup must finish
@@ -1465,12 +1497,13 @@ where
                     }
                 }
                 BodyLength::Chunked => {
-                    relay_chunked_with_receipt_protection(
+                    relay_chunked_with_protection(
                         client,
                         upstream,
                         overflow,
                         options.generation_guard,
                         correlation.is_some(),
+                        options.propagation.trace_context,
                     )
                     .await?;
                 }
@@ -1554,12 +1587,13 @@ where
                 }
             }
             BodyLength::Chunked => {
-                relay_chunked_with_receipt_protection(
+                relay_chunked_with_protection(
                     client,
                     upstream,
                     overflow,
                     options.generation_guard,
                     correlation.is_some(),
+                    options.propagation.trace_context,
                 )
                 .await?;
             }
@@ -1890,6 +1924,15 @@ where
     Ok(())
 }
 
+fn protected_trailer(line: &[u8], receipt: bool, trace: bool) -> bool {
+    (receipt
+        && http_field_line_has_name(line, openshell_core::token_grant_failure::REQUEST_ID_HEADER))
+        || (trace
+            && TRACE_CONTEXT_HEADERS
+                .iter()
+                .any(|name| http_field_line_has_name(line, name)))
+}
+
 async fn relay_chunked_with_marker_guard<C, U>(
     client: &mut C,
     upstream: &mut U,
@@ -1931,11 +1974,7 @@ where
                     write_body_bytes(upstream, b"\r\n", options).await?;
                     return Ok(());
                 }
-                if !protect_receipt
-                    || !http_field_line_has_name(
-                        &trailer,
-                        openshell_core::token_grant_failure::REQUEST_ID_HEADER,
-                    )
+                if !protected_trailer(&trailer, protect_receipt, options.propagation.trace_context)
                 {
                     write_body_bytes(upstream, &trailer, options).await?;
                     write_body_bytes(upstream, b"\r\n", options).await?;
@@ -2848,6 +2887,39 @@ fn set_content_length(headers: &[u8], len: usize) -> Result<Vec<u8>> {
     Ok(out.into_bytes())
 }
 
+fn apply_upstream_propagation(
+    mut header_bytes: Vec<u8>,
+    propagation: crate::l7::UpstreamPropagation,
+    correlation: Option<&RequestCorrelation>,
+) -> Result<Vec<u8>> {
+    if propagation.trace_context {
+        for name in TRACE_CONTEXT_HEADERS {
+            header_bytes = strip_header(&header_bytes, name)?;
+        }
+        if let Some(request) = correlation {
+            for (name, value) in request.upstream_trace_headers() {
+                if !value.is_empty() {
+                    header_bytes = append_header(&header_bytes, &name, &value);
+                }
+            }
+        }
+    }
+    if propagation.request_id
+        && let Some(request) = correlation
+    {
+        header_bytes = strip_header(
+            &header_bytes,
+            openshell_core::token_grant_failure::REQUEST_ID_HEADER,
+        )?;
+        header_bytes = append_header(
+            &header_bytes,
+            openshell_core::token_grant_failure::REQUEST_ID_HEADER,
+            request.request_id(),
+        );
+    }
+    Ok(header_bytes)
+}
+
 fn strip_header(headers: &[u8], strip_name: &str) -> Result<Vec<u8>> {
     let header_str =
         std::str::from_utf8(headers).map_err(|_| miette!("HTTP headers contain invalid UTF-8"))?;
@@ -3444,7 +3516,7 @@ fn parse_http_token_list(value: &str) -> Result<Vec<String>> {
     Ok(tokens)
 }
 
-fn is_http_token(value: &str) -> bool {
+pub(super) fn is_http_token(value: &str) -> bool {
     !value.is_empty()
         && value.as_bytes().iter().all(|byte| {
             matches!(
@@ -4057,6 +4129,29 @@ where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
+    relay_chunked_with_protection(
+        reader,
+        writer,
+        already_read,
+        generation_guard,
+        protect_receipt,
+        false,
+    )
+    .await
+}
+
+async fn relay_chunked_with_protection<R, W>(
+    reader: &mut R,
+    writer: &mut W,
+    already_read: &[u8],
+    generation_guard: Option<&PolicyGenerationGuard>,
+    protect_receipt: bool,
+    protect_trace: bool,
+) -> Result<()>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
     let started_at = std::time::Instant::now();
     let mut input = ChunkedRelayInput::new(already_read);
     let mut chunk_count = 0usize;
@@ -4102,12 +4197,7 @@ where
                     );
                     return Ok(());
                 }
-                if protect_receipt
-                    && http_field_line_has_name(
-                        &trailer_line,
-                        openshell_core::token_grant_failure::REQUEST_ID_HEADER,
-                    )
-                {
+                if protected_trailer(&trailer_line, protect_receipt, protect_trace) {
                     input.pending.truncate(pending_start);
                 }
                 if trailer_count == MAX_CHUNK_TRAILER_FIELDS {
@@ -5877,6 +5967,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn relay_chunked_protects_trace_trailers_only_on_opt_in() {
+        let body = b"0\r\nTraceParent: forged\r\ntracestate: forged\r\nX-Checksum: ok\r\n\r\n";
+        for enabled in [false, true] {
+            let mut writer = Vec::new();
+            relay_chunked_with_protection(
+                &mut body.as_slice(),
+                &mut writer,
+                &[],
+                None,
+                true,
+                enabled,
+            )
+            .await
+            .unwrap();
+            let expected: &[u8] = if enabled {
+                b"0\r\nX-Checksum: ok\r\n\r\n"
+            } else {
+                body
+            };
+            assert_eq!(writer, expected);
+        }
+    }
+
+    #[tokio::test]
     async fn relay_chunked_strips_platform_request_id_trailer() {
         let mut reader =
             b"3\r\nabc\r\n0\r\nX-OpenShell-Request-ID: forged\r\nX-Checksum: ok\r\n\r\n".as_slice();
@@ -5892,14 +6006,20 @@ mod tests {
     #[tokio::test]
     async fn guarded_chunked_request_strips_platform_request_id_trailer() {
         let mut reader =
-            b"3\r\nabc\r\n0\r\nx-openshell-request-id: forged\r\nX-Checksum: ok\r\n\r\n".as_slice();
+            b"3\r\nabc\r\n0\r\nx-openshell-request-id: forged\r\nTraceparent: forged\r\nTraceState: forged\r\nX-Checksum: ok\r\n\r\n".as_slice();
         let mut writer = Vec::new();
 
         relay_chunked_with_marker_guard(
             &mut reader,
             &mut writer,
             &[],
-            RelayRequestOptions::default(),
+            RelayRequestOptions {
+                propagation: crate::l7::UpstreamPropagation {
+                    request_id: true,
+                    trace_context: true,
+                },
+                ..Default::default()
+            },
             true,
         )
         .await
@@ -7179,6 +7299,50 @@ mod tests {
         let observer =
             EndpointObserver::begin(Some(&sender), &config).expect("begin MCP observation");
         (observer, receiver)
+    }
+
+    #[tokio::test]
+    async fn graphql_post_pins_the_wire_media_type_after_header_changes() {
+        for (headers, status) in [
+            ("Content-Type: application/json\r\n", 204),
+            ("", 415),
+            (
+                "Content-Type: application/json\r\nConnection: Content-Type\r\n",
+                415,
+            ),
+            ("Content-Type: application/x-www-form-urlencoded\r\n", 415),
+        ] {
+            let body = br#"{"query":"{ viewer }"}"#;
+            let mut wire = format!("POST /graphql HTTP/1.1\r\nHost: example.test\r\n{headers}Content-Length: {}\r\n\r\n", body.len()).into_bytes();
+            wire.extend_from_slice(body);
+            let req = request_from_buffered_http("POST", "/graphql", "/graphql", wire).unwrap();
+            let mut response = Vec::new();
+            let mut forwarded = Vec::new();
+            let mut client = tokio::io::join(tokio::io::empty(), &mut response);
+            let mut upstream = tokio::io::join(
+                b"HTTP/1.1 204 No Content\r\n\r\n".as_slice(),
+                &mut forwarded,
+            );
+            relay_http_request_with_options_guarded(
+                &req,
+                &mut client,
+                &mut upstream,
+                RelayRequestOptions {
+                    graphql_post_policy: Some("test"),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+            assert!(response.starts_with(format!("HTTP/1.1 {status} ").as_bytes()));
+            if status == 204 {
+                let message = std::str::from_utf8(&forwarded).unwrap();
+                assert!(message.contains("\r\nContent-Type: application/json\r\n"));
+                assert!(forwarded.ends_with(body));
+            } else {
+                assert!(forwarded.is_empty());
+            }
+        }
     }
 
     #[tokio::test]
