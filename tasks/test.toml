@@ -12,7 +12,6 @@ depends = [
   "test:install-sh",
   "test:build-env",
   "test:postgres-runner",
-  "test:e2e-image-overrides",
   "test:qualification-summary",
   "test:codex-security-release-range",
   "test:codex-security-diagnostics",
@@ -67,12 +66,6 @@ hide = true
 description = "Run build-env.sh helper shell tests"
 run = "tasks/scripts/test-build-env.sh"
 run_windows = "echo Skipping test:build-env: the Unix build-env.sh helper does not apply on Windows."
-hide = true
-
-["test:e2e-image-overrides"]
-description = "Test E2E gateway and supervisor image override resolution"
-run = "tasks/scripts/test-e2e-image-overrides.sh"
-run_windows = "echo Skipping test:e2e-image-overrides: Unix E2E wrappers do not apply on Windows."
 hide = true
 
 ["test:qualification-summary"]
@@ -160,7 +153,7 @@ hide = true
 
 ["test:python-scripts"]
 description = "Test the release, E2E gateway config, and license header tooling"
-run = "uv run --no-project --with pytest --with pyyaml pytest -o \"python_files=*_test.py\" tasks/scripts/release_formula_test.py tasks/scripts/release_tooling_test.py tasks/scripts/check_proto_compatibility_test.py e2e/configs/gateway/ scripts/update_license_headers_test.py"
+run = "uv run --no-project --with pytest --with pyyaml pytest -o \"python_files=*_test.py\" tasks/scripts/release_formula_test.py tasks/scripts/release_tooling_test.py tasks/scripts/check_proto_compatibility_test.py nix/test-guest/gateway_config_test.py scripts/update_license_headers_test.py"
 hide = true
 
 

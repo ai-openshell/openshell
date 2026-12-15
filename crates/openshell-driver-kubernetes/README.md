@@ -368,13 +368,15 @@ nix run .#openshell-test-runner -- run --matrix tests/suites/ci-matrix.yaml \
 The Kubernetes API integration test exercises real Sandbox CRD defaulting, Pod
 creation, Secret ownership, gate release, journal recovery and conditional
 retirement. It uses an
-in-memory capacity authority; it does not test runtime activation. From the
-repository root, run it in an ephemeral cluster with:
+in-memory capacity authority; it does not test runtime activation. Install a
+release with the `ci/values-supervisor.yaml` and `ci/values-tls-port-forward.yaml`
+overlays, then run it from the repository root with that release's coordinates:
 
 ```shell
-OPENSHELL_E2E_KUBE_TLS=1 \
-OPENSHELL_E2E_KUBE_EXTRA_VALUES=deploy/helm/openshell/ci/values-supervisor.yaml:deploy/helm/openshell/ci/values-tls-port-forward.yaml \
-e2e/with-kube-gateway.sh cargo test -p openshell-driver-kubernetes --lib \
+OPENSHELL_TEST_KUBECONFIG=kubeconfig \
+OPENSHELL_TEST_KUBE_NAMESPACE=openshell \
+OPENSHELL_TEST_KUBE_RELEASE=openshell \
+cargo test -p openshell-driver-kubernetes --lib \
   warm_runtime_resources_on_kubernetes -- --ignored --nocapture
 ```
 

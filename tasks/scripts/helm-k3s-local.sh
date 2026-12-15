@@ -117,7 +117,7 @@ require_k3d() {
   if ! command -v k3d >/dev/null 2>&1; then
     if [[ "$(uname -s)" == "Linux" ]]; then
       echo "error: k3d not found. This repo no longer installs k3d through mise on Linux." >&2
-      echo "Install k3d explicitly, or use kind/an existing cluster and set OPENSHELL_E2E_KUBE_CONTEXT." >&2
+      echo "Install k3d explicitly, or use an existing cluster." >&2
     else
       echo "error: k3d not found. Run: mise install" >&2
     fi

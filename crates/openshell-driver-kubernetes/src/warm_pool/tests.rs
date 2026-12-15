@@ -938,21 +938,19 @@ impl InstancePlacement for ApiTestPlacement {
 }
 
 #[tokio::test]
-#[ignore = "requires e2e/with-kube-gateway.sh with the shared-supervisor overlay"]
+#[ignore = "requires a Helm release with the shared-supervisor overlay; see the crate README"]
 async fn warm_runtime_resources_on_kubernetes() {
-    let namespace =
-        std::env::var("OPENSHELL_E2E_KUBE_NAMESPACE").expect("run with the Kubernetes E2E wrapper");
-    let release = std::env::var("OPENSHELL_E2E_KUBE_RELEASE").unwrap();
-    // Toolchain launchers can override KUBECONFIG. Use the wrapper's explicit
-    // coordinates so this test cannot accidentally target another cluster.
-    let path = std::env::var("OPENSHELL_E2E_KUBECONFIG").unwrap();
-    let options = kube::config::KubeConfigOptions {
-        context: Some(std::env::var("OPENSHELL_E2E_KUBE_CONTEXT_ACTIVE").unwrap()),
-        ..Default::default()
-    };
+    let namespace = std::env::var("OPENSHELL_TEST_KUBE_NAMESPACE")
+        .expect("set OPENSHELL_TEST_KUBE_NAMESPACE to the release namespace");
+    let release = std::env::var("OPENSHELL_TEST_KUBE_RELEASE")
+        .expect("set OPENSHELL_TEST_KUBE_RELEASE to the release name");
+    // Toolchain launchers can override KUBECONFIG. Use an explicit kubeconfig
+    // so this test cannot accidentally target another cluster.
+    let path = std::env::var("OPENSHELL_TEST_KUBECONFIG")
+        .expect("set OPENSHELL_TEST_KUBECONFIG to the cluster's kubeconfig");
     let kube_config = kube::Config::from_custom_kubeconfig(
         kube::config::Kubeconfig::read_from(path).unwrap(),
-        &options,
+        &kube::config::KubeConfigOptions::default(),
     )
     .await
     .unwrap();
