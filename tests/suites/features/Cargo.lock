@@ -878,17 +878,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "docker-updates"
-version = "0.0.0"
-dependencies = [
- "openshell-testkit",
- "serde_json",
- "tokio",
- "tonic",
- "uuid",
-]
-
-[[package]]
 name = "dotenvy"
 version = "0.15.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1253,6 +1242,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "gateway-session-migration"
+version = "0.0.0"
+dependencies = [
+ "http",
+ "kube-support",
+ "openshell-testkit",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "generic-array"
 version = "0.14.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1325,6 +1325,15 @@ dependencies = [
  "futures-core",
  "js-sys",
  "wasm-bindgen",
+]
+
+[[package]]
+name = "gpu"
+version = "0.0.0"
+dependencies = [
+ "noyalib",
+ "openshell-testkit",
+ "serde",
 ]
 
 [[package]]
@@ -2194,6 +2203,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "kube-support"
+version = "0.0.0"
+dependencies = [
+ "http",
+ "k8s-openapi",
+ "kube",
+ "openshell-crypto",
+ "openshell-testkit",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "lazy_static"
 version = "1.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2414,9 +2437,9 @@ dependencies = [
 
 [[package]]
 name = "mime"
-version = "0.3.17"
+version = "0.3.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6877bb514081ee2a7ff5ef9de3281f14a4dd4bceac4c09388074a6b5df8a139a"
+checksum = "d5848f5a9e8117cf94f2f90faac24a87ff81600ff8628c1e3deaab572e76bfa1"
 
 [[package]]
 name = "minimal-lexical"
@@ -2840,6 +2863,7 @@ dependencies = [
  "tokio",
  "tonic",
  "tower-http 0.6.8",
+ "tower-service",
  "tracing",
  "tracing-opentelemetry",
  "tracing-subscriber",
@@ -2857,7 +2881,9 @@ dependencies = [
  "hyper-util",
  "openshell-crypto",
  "openshell-otel",
+ "opentelemetry",
  "opentelemetry-proto",
+ "opentelemetry_sdk",
  "prost",
  "rcgen",
  "rustls",
@@ -2943,18 +2969,6 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror 2.0.20",
-]
-
-[[package]]
-name = "openshell-test-feature-kubernetes-updates"
-version = "0.0.0"
-dependencies = [
- "openshell-testkit",
- "serde_json",
- "tempfile",
- "tokio",
- "tonic",
- "uuid",
 ]
 
 [[package]]

@@ -44,7 +44,9 @@ zig = "0.14.1"
 "github:rust-secure-code/cargo-auditable" = "0.7.5"
 "github:nextest-rs/nextest" = { version = "0.9.143", version_prefix = "cargo-nextest-" }
 "github:rust-cross/cargo-zigbuild" = "0.22.3"
-"npm:markdownlint-cli2" = "0.22.0"
+# fastq@1.20.4 was published by hand without provenance; v1.20.5 republished
+# the same commit through the trusted workflow.
+"npm:markdownlint-cli2" = { version = "0.22.0", trust_policy_excludes = ["fastq@1.20.4"] }
 
 [tools."github:mozilla/sccache"]
 version = "0.16.0"
@@ -72,7 +74,7 @@ DOCKER_BUILDKIT = "1"
 
 [vars]
 # Python paths to include in formatting/linting
-python_paths = "tasks/scripts/*.py e2e/mcp-conformance/*.py e2e/kubernetes/app-listener/*.py deploy/sbom/*.py deploy/rpm/*.py e2e/configs/gateway/*.py"
+python_paths = "tasks/scripts/*.py tests/suites/drivers/kubernetes/app-listener/fixtures/*.py deploy/sbom/*.py e2e/configs/gateway/*.py"
 
 [task_config]
 includes = ["tasks/*.toml"]
