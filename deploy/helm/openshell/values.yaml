@@ -1025,7 +1025,7 @@ proxy:
     # -- Image registry override; defaults to global.image.registry.
     registry: ""
     # -- Release-matched multi-architecture Envoy/module image.
-    repository: ai-openshell/envoy-proxy
+    repository: ai-openshell/service-router-envoy
     # -- Image tag override; defaults to global.image.tag or Chart.appVersion.
     tag: ""
     # -- Immutable image digest override.

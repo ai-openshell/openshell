@@ -62,6 +62,12 @@ tests:
     documentIndex: 1
     asserts:
       - equal:
+          path: spec.template.spec.containers[0].name
+          value: service-router-envoy
+      - matchRegex:
+          path: spec.template.spec.containers[0].image
+          pattern: '^quay.io/ai-openshell/service-router-envoy:'
+      - equal:
           path: spec.selector.matchLabels
           value:
             app.kubernetes.io/name: openshell-proxy
@@ -163,6 +169,9 @@ tests:
     set:
       proxy.discovery.workspaces: [team-a, team-b]
     asserts:
+      - matchRegex:
+          path: data['envoy.yaml']
+          pattern: 'name: openshell_service_router_envoy'
       - matchRegex:
           path: data['envoy.yaml']
           pattern: 'team-a.*team-b'

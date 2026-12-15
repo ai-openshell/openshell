@@ -850,7 +850,7 @@ for peer identity policies, multi-node registrations, and authorization.
 | proxy.image.digest | string | `""` | Immutable image digest override. |
 | proxy.image.pullPolicy | string | `""` | Image pull policy override. |
 | proxy.image.registry | string | `""` | Image registry override; defaults to global.image.registry. |
-| proxy.image.repository | string | `"ai-openshell/envoy-proxy"` | Release-matched multi-architecture Envoy/module image. |
+| proxy.image.repository | string | `"ai-openshell/service-router-envoy"` | Release-matched multi-architecture Envoy/module image. |
 | proxy.image.tag | string | `""` | Image tag override; defaults to global.image.tag or Chart.appVersion. |
 | proxy.listenPort | int | `18443` | Unprivileged application TLS listen port. |
 | proxy.maxConnections | int | `16384` | Global concurrent downstream connection limit per proxy replica. |
