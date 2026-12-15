@@ -1,0 +1,66 @@
+{{/* SPDX-License-Identifier: Apache-2.0 */}}
+{{- include "openshell.validateValues" . }}
+{{- $root := . }}
+{{- range $component := list "gateway" "supervisor" }}
+{{- $a := ternary $root.Values.autoscaling $root.Values.supervisor.autoscaling (eq $component "gateway") | default dict }}
+{{- if and $a.enabled (eq ($a.provider | default "hpa") "keda") }}
+{{- $name := ternary (include "openshell.fullname" $root) (include "openshell.supervisorName" $root) (eq $component "gateway") }}
+{{- $behavior := mergeOverwrite (dict "scaleUp" (dict "tolerance" (toString $root.Values.keda.scaleUpTolerance))) (deepCopy ($a.behavior | default dict)) }}
+{{- range $direction := list "scaleUp" "scaleDown" }}
+{{- $policy := get $behavior $direction | default dict }}
+{{- if and (hasKey $policy "tolerance") (not (kindIs "invalid" (get $policy "tolerance"))) }}
+{{- $_ := set $policy "tolerance" (toString (get $policy "tolerance")) }}
+{{- end }}
+{{- end }}
+---
+apiVersion: keda.sh/v1alpha1
+kind: ScaledObject
+metadata:
+  name: {{ $name }}
+  namespace: {{ $root.Release.Namespace }}
+  labels:
+    {{- include "openshell.labels" $root | nindent 4 }}
+    app.kubernetes.io/component: {{ $component }}
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: {{ $name }}
+  pollingInterval: {{ $root.Values.keda.pollingInterval }}
+  minReplicaCount: {{ $a.minReplicas }}
+  maxReplicaCount: {{ $a.maxReplicas }}
+  advanced:
+    horizontalPodAutoscalerConfig:
+      behavior:
+        {{- toYaml $behavior | nindent 8 }}
+  triggers:
+    {{- with $a.targetCPUUtilizationPercentage }}
+    - type: cpu
+      metricType: Utilization
+      metadata:
+        containerName: {{ ternary "openshell-gateway" "supervisor" (eq $component "gateway") }}
+        value: {{ . | quote }}
+    {{- end }}
+    {{- if or $a.targetMemoryAverageValue $a.targetMemoryUtilizationPercentage }}
+    - type: memory
+      metricType: {{ ternary "AverageValue" "Utilization" (not (empty $a.targetMemoryAverageValue)) }}
+      metadata:
+        containerName: {{ ternary "openshell-gateway" "supervisor" (eq $component "gateway") }}
+        value: {{ ($a.targetMemoryAverageValue | default $a.targetMemoryUtilizationPercentage) | quote }}
+    {{- end }}
+    - type: prometheus
+      metricType: AverageValue
+      metadata:
+        serverAddress: {{ $root.Values.keda.prometheus.serverAddress | quote }}
+        threshold: {{ divf $a.targetCapacityUtilizationPercentage 100 | quote }}
+        ignoreNullValues: "false"
+        {{- if $root.Values.keda.prometheus.authenticationRef }}
+        authModes: {{ $root.Values.keda.prometheus.authModes | quote }}
+        {{- end }}
+        query: {{ include "openshell.kedaCapacityQuery" (dict "root" $root "component" $component "name" $name "settings" $a) | quote }}
+      {{- with $root.Values.keda.prometheus.authenticationRef }}
+      authenticationRef:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+{{- end }}
+{{- end }}

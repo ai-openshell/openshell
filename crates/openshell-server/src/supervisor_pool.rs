@@ -2746,6 +2746,18 @@ impl SupervisorPool {
             .view(&members, &owners, &desired, materials, reports, expired)
             .await
         {
+            crate::gateway_metrics::record_supervisor_pool(
+                members.len(),
+                charges.values().map(BTreeSet::len).sum(),
+                self.controller.pool_limits(),
+                members.iter().all(|member| !member.leaving)
+                    && unconfirmed.is_empty()
+                    && desired.keys().all(|route| owners.contains_key(route))
+                    && owners.values().all(|record| {
+                        record.payload.phase == OwnerPhase::Granted
+                            && owner_alive(&record.payload, &members)
+                    }),
+            );
             self.controller.update_pool(view, listed_at);
         }
         Ok(())

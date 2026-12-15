@@ -516,6 +516,92 @@ Some add-ons can be enabled by uncommenting values in `skaffold.yaml`, but prefe
 the dedicated Skaffold profiles when they exist. Profiles avoid leaving local
 manual edits in the worktree.
 
+### KEDA and Prometheus autoscaling
+
+Use a separate Kubernetes 1.34 or newer cluster to exercise gateway and shared
+supervisor autoscaling. The example uses a distinct name and port so it does not
+reuse another worktree's cluster. `HELM_K3S_IMAGE` selects the k3s image only when
+creating a cluster; it does not upgrade an existing one. The tolerance flag
+enables `HPAConfigurableTolerance` on both the API server and controller manager
+at creation. A Kubernetes version number alone does not establish support.
+
+```shell
+export HELM_K3S_CLUSTER_NAME=openshell-keda-dev
+export HELM_K3S_LB_HOST_PORT=18080
+export HELM_K3S_IMAGE=rancher/k3s:v1.34.3-k3s1
+export HELM_K3S_HPA_CONFIGURABLE_TOLERANCE=true
+mise run helm:k3s:create
+mise run helm:k3s:autoscaling:install
+export KUBECONFIG="$PWD/kubeconfig"
+```
+
+The install task always selects this cluster's explicit `k3d-<name>` context.
+It verifies that the API retains HPA tolerance and that k3s's Metrics Server is
+available, installs KEDA chart 2.21.1 and Prometheus
+chart 31.2.0, and waits for the KEDA CRD. Prometheus uses a 2Gi local PVC and
+six-hour retention. It scrapes each gateway and supervisor metrics port every
+15 seconds, preserving `namespace`, `pod`, and `openshell_release` labels.
+It also collects deployment readiness through kube-state-metrics and container
+CPU/memory through kubelet/cAdvisor. Node Exporter is disabled. A local
+NetworkPolicy allows this Prometheus release to scrape supervisor port 9090.
+
+Deploy the disposable PostgreSQL fixture, then matching branch images with the
+autoscaling profile. These commands use the `openshell` release and namespace,
+which the profile and fixture expect.
+
+```shell
+kubectl --context k3d-openshell-keda-dev -n openshell apply \
+  -f tests/support/kube/fixtures/postgres.yaml
+kubectl --context k3d-openshell-keda-dev -n openshell rollout status \
+  deployment/openshell-e2e-postgres --timeout=120s
+cd deploy/helm/openshell
+skaffold run -p shared-supervisor-autoscaling
+cd ../../..
+mise run helm:k3s:autoscaling:status
+```
+
+The profile enables TLS, two to four gateways, and two to six shared supervisors.
+Its small test limits are four sandbox slots per supervisor and two supervisors
+per gateway. Each deployment has CPU, absolute memory, and 75% capacity triggers.
+KEDA creates the HPAs; do not install another HPA or manually scale these
+Deployments during the test. Use `helm:k3s:forward` and the mTLS client setup in
+this skill to access the gateway.
+
+The resource-only fallback selects `provider: hpa` in both autoscaling blocks.
+It supports the same CPU and absolute memory targets without KEDA or Prometheus.
+With the small limits in this profile, also reduce
+`supervisor.autoscaling.maxReplicas` to four or raise the gateway minimum to
+three, so the supervisor pool fits behind the minimum gateway count. Apply
+these changes together in a Helm upgrade. The native HPA has no capacity trigger.
+
+For a capacity-only check, layer an overlay setting both deployments'
+`targetCPUUtilizationPercentage` and `targetMemoryAverageValue` to null. Six
+allocated slots fit two supervisors at 75%; the seventh requires three. Ten
+slots require four supervisors, which exceed two gateways' 75% capacity and
+require a third gateway. Prepared runtimes and charged reservations count too.
+Adding replicas does not move healthy sandbox owners. Downscaling waits five
+minutes and removes at most one replica every two minutes; allow exec or app
+streams to reconnect through ownership handoffs and check workload identity.
+
+Inspect `ScaledObject` conditions, the generated `keda-hpa-*` HPAs, and Prometheus
+when scaling stalls. Missing or stale pool snapshots, unavailable deployment
+metrics, or unresolved membership prevent downscaling. The Prometheus capacity
+query must return one value, including an explicitly observed zero; absence is
+an error. `mise run helm:test:keda` evaluates the rendered queries against
+threshold, duplicate observation, handoff, readiness, and missing-data fixtures.
+
+```shell
+kubectl --context k3d-openshell-keda-dev -n openshell get scaledobjects,hpa
+kubectl --context k3d-openshell-keda-dev -n observability port-forward \
+  service/openshell-prometheus-server 19090:80
+```
+
+Prometheus is available at `http://127.0.0.1:19090`. After removing the OpenShell
+release or switching it to the `hpa` provider, run
+`mise run helm:k3s:autoscaling:delete` to remove the add-ons. The task refuses
+while any ScaledObject remains. The Prometheus PVC is retained by Helm;
+`mise run helm:k3s:delete` removes the entire disposable cluster and its storage.
+
 ### Envoy Gateway (Gateway API / GRPCRoute)
 
 Use the `high-availability` Skaffold profile for HA reverse-proxy testing. The
