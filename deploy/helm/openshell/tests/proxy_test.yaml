@@ -2,10 +2,14 @@
 suite: discovery proxy deployment
 templates:
   - templates/proxy-deployment.yaml
+  - templates/proxy-serviceaccount.yaml
+  - templates/proxy-service.yaml
   - templates/proxy-config.yaml
   - templates/proxy-gateway.yaml
+  - templates/proxy-tlsroute.yaml
   - templates/proxy-hpa.yaml
   - templates/proxy-networkpolicy.yaml
+  - templates/proxy-supervisor-networkpolicy.yaml
   - templates/gateway-config.yaml
   - templates/statefulset.yaml
 release:
@@ -59,7 +63,6 @@ tests:
   - it: isolates proxy pod selectors and mounts only client credentials and public gateway trust
     template: templates/proxy-deployment.yaml
     values: [../ci/values-proxy.yaml]
-    documentIndex: 1
     asserts:
       - equal:
           path: spec.template.spec.containers[0].name
@@ -110,7 +113,11 @@ tests:
           pattern: 'operator_enabled = true'
   - it: rejects an explicit conflict with the required discovery auth
     template: templates/statefulset.yaml
-    values: [../ci/values-proxy.yaml, fixtures/proxy-auth-disabled.yaml]
+    values: [../ci/values-proxy.yaml]
+    set:
+      gatewayConfig:
+        openshell.gateway.mtls_auth:
+          discovery_enabled: false
     asserts:
       - failedTemplate:
           errorMessage: proxy.enabled requires openshell.gateway.mtls_auth.discovery_enabled=true
@@ -193,30 +200,28 @@ tests:
     asserts:
       - isKind:
           of: Gateway
-        documentIndex: 0
       - equal:
           path: spec.listeners[0].tls.mode
           value: Passthrough
-        documentIndex: 0
       - isKind:
           of: TLSRoute
-        documentIndex: 1
+        template: templates/proxy-tlsroute.yaml
       - equal:
           path: apiVersion
           value: gateway.networking.k8s.io/v1
-        documentIndex: 1
+        template: templates/proxy-tlsroute.yaml
       - equal:
           path: spec.hostnames
           value: ['*.services.example.com']
-        documentIndex: 1
+        template: templates/proxy-tlsroute.yaml
       - equal:
           path: spec.rules[0].backendRefs
           value:
             - name: openshell-proxy
               port: 443
-        documentIndex: 1
+        template: templates/proxy-tlsroute.yaml
   - it: supports an existing Gateway in another namespace
-    template: templates/proxy-gateway.yaml
+    template: templates/proxy-tlsroute.yaml
     values: [../ci/values-proxy.yaml]
     capabilities:
       apiVersions: [gateway.networking.k8s.io/v1/TLSRoute]
@@ -237,24 +242,22 @@ tests:
             namespace: ingress-system
             sectionName: apps
   - it: prefers the standard TLSRoute API when both versions are served
-    template: templates/proxy-gateway.yaml
+    template: templates/proxy-tlsroute.yaml
     values: [../ci/values-proxy.yaml]
     capabilities:
       apiVersions:
         - gateway.networking.k8s.io/v1/TLSRoute
         - gateway.networking.k8s.io/v1alpha2/TLSRoute
-    documentIndex: 1
     asserts:
       - equal:
           path: apiVersion
           value: gateway.networking.k8s.io/v1
   - it: supports older experimental clusters that advertise only the alpha TLSRoute API
-    template: templates/proxy-gateway.yaml
+    template: templates/proxy-tlsroute.yaml
     values: [../ci/values-proxy.yaml]
     capabilities:
       apiVersions:
         - gateway.networking.k8s.io/v1alpha2/TLSRoute
-    documentIndex: 1
     asserts:
       - equal:
           path: apiVersion
@@ -270,25 +273,22 @@ tests:
       - equal:
           path: spec.listeners[0].port
           value: 10443
-        documentIndex: 0
       - equal:
           path: spec.listeners[0].hostname
           value: '*.services.example.com'
-        documentIndex: 0
       - equal:
           path: spec.hostnames[0]
           value: '*.services.example.com'
-        documentIndex: 1
+        template: templates/proxy-tlsroute.yaml
       - equal:
           path: spec.rules[0].backendRefs[0].port
           value: 443
-        documentIndex: 1
+        template: templates/proxy-tlsroute.yaml
   - it: allows an explicit listener port for external port mapping
     template: templates/proxy-gateway.yaml
     values: [../ci/values-proxy.yaml]
     set:
       proxy.gateway.port: 8443
-    documentIndex: 0
     asserts:
       - equal:
           path: spec.listeners[0].port
@@ -298,7 +298,6 @@ tests:
     values: [../ci/values-proxy.yaml]
     set:
       fullnameOverride: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
-    documentIndex: 1
     asserts:
       - matchRegex:
           path: metadata.name
@@ -311,7 +310,6 @@ tests:
     values: [../ci/values-proxy.yaml]
     set:
       nameOverride: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
-    documentIndex: 1
     asserts:
       - matchRegex:
           path: spec.selector.matchLabels['app.kubernetes.io/name']
