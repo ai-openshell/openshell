@@ -192,9 +192,6 @@ struct MemberPayload {
     runtime_address: String,
     #[serde(default)]
     app_endpoint: Option<openshell_supervisor_control::AppListenerEndpoint>,
-    /// Bound-port confirmation belongs to this process, not its control stream.
-    #[serde(default)]
-    confirmed_app_listener_port: u32,
     #[serde(default)]
     leaving: bool,
     /// When the stream that wrote this record was accepted.
@@ -659,8 +656,6 @@ async fn app_endpoint_authority_from(
         if member.member_id != owner.member_id
             || member.process_id != owner.process_id
             || member.leaving
-            || member.confirmed_app_listener_port == 0
-            || member.confirmed_app_listener_port != endpoint.port
             || member.app_endpoint.as_ref().is_none_or(|registered| {
                 registered.host != endpoint.host || registered.port != endpoint.port
             })
@@ -1239,8 +1234,7 @@ impl SupervisorPool {
                 && (member.app_listener_port == endpoint.port
                     || (member.app_listener_port == 0
                         && same_process.is_some_and(|previous| {
-                            previous.confirmed_app_listener_port == endpoint.port
-                                && previous.app_endpoint.as_ref() == Some(endpoint)
+                            previous.app_endpoint.as_ref() == Some(endpoint)
                         })))
         };
         let preserved_endpoint = same_process
@@ -1259,7 +1253,6 @@ impl SupervisorPool {
             member_id: member.member_id.clone(),
             process_id: member.process_id.clone(),
             runtime_address: runtime_address.clone(),
-            confirmed_app_listener_port: app_endpoint.as_ref().map_or(0, |endpoint| endpoint.port),
             app_endpoint,
             leaving: member.leaving,
             connected_at_ms: member.connected_at_ms,
@@ -5979,11 +5972,6 @@ mod tests {
             pool.write_member(&member).await.unwrap();
             let record = member_record(&fixture, &member.member_id).await;
             assert_eq!(record.app_endpoint.is_some(), preserved, "case {index}");
-            assert_eq!(
-                record.confirmed_app_listener_port,
-                if preserved { 9443 } else { 0 },
-                "case {index}"
-            );
             if process == "process" {
                 assert_eq!(record.runtime_address, "10.0.0.1:5500", "case {index}");
             }

@@ -426,7 +426,6 @@ application listeners must share a reachable IP. The host confirms its bound app
 port in its hello. The gateway persists that confirmation with the member's process
 identity and listener endpoint. Reconnects of the same process reuse confirmation
 for the same configured port, without matching control-connection timestamps.
-Legacy registrations without confirmation cannot authorize new installations.
 Changing the process or port requires a new confirmation; assignment delivery
 continues while confirmation is unavailable. Acknowledged
 installations survive control-stream interruptions. Loopback and link-local backend

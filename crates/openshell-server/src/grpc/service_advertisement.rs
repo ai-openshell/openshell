@@ -1052,7 +1052,7 @@ pub mod test_support {
             .unwrap()
             .unwrap();
         put_authority(state, "supervisor_pool_member", "supervisor-pool-member:host", "host", serde_json::json!({
-            "member_id": "host", "process_id": "host-process", "runtime_address": "10.0.0.7:5500", "gateway_replica": "replica", "app_endpoint": endpoint, "confirmed_app_listener_port": hello.app_listener_port
+            "member_id": "host", "process_id": "host-process", "runtime_address": "10.0.0.7:5500", "gateway_replica": "replica", "app_endpoint": endpoint
         })).await;
         put_authority(state, "supervisor_instance_assignment", &format!("assignment:{}", sandbox.object_id()), &route, serde_json::json!({
             "route": route, "sandbox_id": sandbox.object_id(), "generation": identity.runtime_generation.as_str(),

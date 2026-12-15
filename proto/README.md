@@ -101,8 +101,7 @@ the same IP.
 The host hello also confirms the successfully bound application-listener port.
 The gateway persists confirmation with the member/process identity and listener
 endpoint. The same process may reuse it across control-stream reconnects for the
-same configured port; legacy registrations without confirmation cannot authorize
-new installations. A different process or port needs fresh confirmation. Sandbox
+same configured port. A different process or port needs fresh confirmation. Sandbox
 assignment delivery continues while confirmation is unavailable.
 Loopback and link-local addresses are rejected, including IPv4-mapped IPv6
 forms. Private network addresses remain supported.

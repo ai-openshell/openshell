@@ -94,8 +94,7 @@ pub async fn cached(
                 ));
             }
             if let Some(endpoint) = cached.app_endpoint
-                && cached.confirmed_app_listener_port != 0
-                && cached.confirmed_app_listener_port == endpoint.port
+                && endpoint.port != 0
                 && (hello.app_listener_port == 0 || hello.app_listener_port == endpoint.port)
                 && endpoint.port == u32::from(state.config.supervisor_app_listener.port)
                 && endpoint.host.parse().is_ok_and(application_ip_allowed)

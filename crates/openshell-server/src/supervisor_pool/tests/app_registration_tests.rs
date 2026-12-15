@@ -73,29 +73,6 @@ async fn connect_host_with_port(
     )
 }
 
-async fn forget_listener_confirmation(state: &crate::ServerState) {
-    let id = member_object_id("host");
-    let row = state
-        .store
-        .get(MEMBER_OBJECT_TYPE, &id)
-        .await
-        .unwrap()
-        .unwrap();
-    let mut legacy: serde_json::Value = serde_json::from_slice(&row.payload).unwrap();
-    legacy
-        .as_object_mut()
-        .unwrap()
-        .remove("confirmed_app_listener_port");
-    crate::grpc::service_advertisement::test_support::put_authority(
-        state,
-        MEMBER_OBJECT_TYPE,
-        &id,
-        &row.name,
-        legacy,
-    )
-    .await;
-}
-
 #[tokio::test]
 async fn gateway_requires_host_port_confirmation_without_a_compute_driver_extension() {
     let (mut state, owner, report) = installed_fixture().await;
@@ -105,9 +82,11 @@ async fn gateway_requires_host_port_confirmation_without_a_compute_driver_extens
         .compute
         .clone()
         .with_supervisor_host(Some(controller.clone()));
-    // Preserve the legacy cached endpoint and ready report while the
-    // membership writer is paused. Neither proves a bound listener yet.
-    forget_listener_confirmation(&state).await;
+    state
+        .store
+        .delete(MEMBER_OBJECT_TYPE, &member_object_id("host"))
+        .await
+        .unwrap();
     let pool = SupervisorPool::new(
         state.store.clone(),
         controller.clone(),
@@ -172,13 +151,13 @@ async fn gateway_requires_host_port_confirmation_without_a_compute_driver_extens
     let mut client = SupervisorHostClient::connect(format!("http://{address}"))
         .await
         .unwrap();
-    let (_legacy_tx, legacy_stream) =
+    let (_unconfirmed_tx, unconfirmed_stream) =
         connect_host_with_port(&mut client, 1, "10.0.0.7:5500", 0).await;
-    let mut legacy_stream = legacy_stream.unwrap();
+    let mut unconfirmed_stream = unconfirmed_stream.unwrap();
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             if let Some(host_gateway_message::Payload::Assignments(assignments)) =
-                legacy_stream.message().await.unwrap().unwrap().payload
+                unconfirmed_stream.message().await.unwrap().unwrap().payload
             {
                 assert_eq!(assignments.instances[0].route, route);
                 break;
@@ -187,15 +166,14 @@ async fn gateway_requires_host_port_confirmation_without_a_compute_driver_extens
     })
     .await
     .expect("missing app confirmation must not block assignments");
-    // The old endpoint has not been cleared by membership refresh. It must
-    // still be insufficient to admit the first installation on this gateway.
+    // A new process has no registered listener until it confirms its bound port.
     assert!(
         state
             .store
             .get(MEMBER_OBJECT_TYPE, &member_object_id("host"))
             .await
             .unwrap()
-            .is_some()
+            .is_none()
     );
     assert_eq!(
         accept(&state, &owner, &report).await.unwrap_err().code(),
@@ -334,7 +312,9 @@ async fn gateway_requires_host_port_confirmation_without_a_compute_driver_extens
     assert_eq!(
         member_record_for_state(&state)
             .await
-            .confirmed_app_listener_port,
+            .app_endpoint
+            .unwrap()
+            .port,
         9443
     );
     assert_eq!(snapshot(&state).await.routes.len(), 1);
@@ -488,9 +468,13 @@ async fn port_change_reconciles_discovery_after_supervisor_rollout() {
 }
 
 #[tokio::test]
-async fn legacy_unconfirmed_listener_cannot_reuse_a_matching_cached_endpoint() {
+async fn unconfirmed_process_cannot_register_an_application_endpoint() {
     let (state, _owner, _report) = installed_fixture().await;
-    forget_listener_confirmation(&state).await;
+    state
+        .store
+        .delete(MEMBER_OBJECT_TYPE, &member_object_id("host"))
+        .await
+        .unwrap();
     for port in [0, 9444] {
         let hello = HostHello {
             instance_id: "host-process".into(),
@@ -645,7 +629,7 @@ async fn confirmed_process_admits_installations_after_reconnect_to_a_slower_cloc
     pool.write_member(&member).await.unwrap();
     let stored = member_record_for_state(&state).await;
     assert_eq!(stored.connected_at_ms, 100);
-    assert_eq!(stored.confirmed_app_listener_port, 9443);
+    assert_eq!(stored.app_endpoint.unwrap().port, 9443);
     accept(&state, &owner, &report).await.unwrap();
     assert_eq!(
         snapshot(&state).await.routes[0]
@@ -658,11 +642,6 @@ async fn confirmed_process_admits_installations_after_reconnect_to_a_slower_cloc
     // A different process cannot inherit the bound-port confirmation.
     member.process_id = "replacement-process".into();
     pool.write_member(&member).await.unwrap();
-    assert_eq!(
-        member_record_for_state(&state)
-            .await
-            .confirmed_app_listener_port,
-        0
-    );
+    assert!(member_record_for_state(&state).await.app_endpoint.is_none());
     assert!(accept(&state, &owner, &report).await.is_err());
 }

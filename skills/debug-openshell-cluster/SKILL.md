@@ -2012,8 +2012,7 @@ changed runtime address. Replacement processes register again. Installation
 reports validate against gateway assignment and attachment records. New admission
 requires the member process's persisted bound-port confirmation. Reconnects reuse
 that confirmation for the same process and configured port; connection timestamps
-need not match. Legacy registrations without confirmation cannot authorize new
-installations. Existing acknowledged routes survive control-stream interruptions.
+need not match. Existing acknowledged routes survive control-stream interruptions.
 After a port-changing supervisor rollout, verify that discovery publishes the new
 port once the replacement registers and reports ready.
 The gateway selects the assignment through a durable lookup by immutable sandbox ID and runtime
