@@ -32,7 +32,7 @@ static_resources:
               typed_config:
                 "@type": type.googleapis.com/envoy.extensions.filters.network.dynamic_modules.v3.DynamicModuleNetworkFilter
                 dynamic_module_config:
-                  name: openshell_envoy_proxy
+                  name: openshell_service_router_envoy
                 filter_name: sandbox_sni_router
                 filter_config:
                   "@type": type.googleapis.com/google.protobuf.StringValue

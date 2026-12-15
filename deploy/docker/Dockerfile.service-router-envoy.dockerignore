@@ -7,4 +7,4 @@
 !deploy/docker/.build/prebuilt-binaries/
 !deploy/docker/.build/prebuilt-binaries/amd64/
 !deploy/docker/.build/prebuilt-binaries/arm64/
-!deploy/docker/.build/prebuilt-binaries/*/libopenshell_envoy_proxy.so
+!deploy/docker/.build/prebuilt-binaries/*/libopenshell_service_router_envoy.so

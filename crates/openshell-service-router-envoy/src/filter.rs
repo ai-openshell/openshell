@@ -33,7 +33,7 @@ pub fn new_network_filter_config_fn<EC: EnvoyNetworkFilterConfig, ENF: EnvoyNetw
         Ok(cfg) => cfg,
         Err(err) => {
             envoy_log_error!(
-                "openshell-envoy-proxy ({}): invalid config: {}",
+                "openshell-service-router-envoy ({}): invalid config: {}",
                 filter_name,
                 err
             );
@@ -50,7 +50,7 @@ pub fn new_network_filter_config_fn<EC: EnvoyNetworkFilterConfig, ENF: EnvoyNetw
     ));
 
     envoy_log_info!(
-        "openshell-envoy-proxy ({}): starting ServiceDiscovery against {} (subscriptions={})",
+        "openshell-service-router-envoy ({}): starting ServiceDiscovery against {} (subscriptions={})",
         filter_name,
         cfg.gateway_endpoint,
         cfg.subscriptions().len()
@@ -59,7 +59,7 @@ pub fn new_network_filter_config_fn<EC: EnvoyNetworkFilterConfig, ENF: EnvoyNetw
         Ok(worker) => Arc::new(worker),
         Err(error) => {
             envoy_log_error!(
-                "openshell-envoy-proxy ({}): cannot start discovery: {}",
+                "openshell-service-router-envoy ({}): cannot start discovery: {}",
                 filter_name,
                 error
             );
@@ -139,7 +139,10 @@ impl SandboxProxyFilter {
         if let Some(counter) = self.rejected {
             let _ = envoy_filter.increment_counter(counter, 1);
         }
-        envoy_log_debug!("openshell-envoy-proxy: denied connection: {}", reason);
+        envoy_log_debug!(
+            "openshell-service-router-envoy: denied connection: {}",
+            reason
+        );
         envoy_filter.close_with_details(
             envoy_dynamic_module_type_network_connection_close_type::NoFlush,
             reason,
@@ -187,7 +190,7 @@ impl<ENF: EnvoyNetworkFilter> NetworkFilter<ENF> for SandboxProxyFilter {
         }
 
         envoy_log_debug!(
-            "openshell-envoy-proxy: routing conn={} sni={} -> {}",
+            "openshell-service-router-envoy: routing conn={} sni={} -> {}",
             conn_id,
             sni,
             upstream

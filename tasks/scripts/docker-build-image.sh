@@ -49,8 +49,8 @@ required_prebuilt_binaries() {
 		supervisor|supervisor-sideload|supervisor-output)
 			echo "openshell-supervisor"
 			;;
-    envoy-proxy)
-      echo "libopenshell_envoy_proxy.so"
+    service-router-envoy)
+      echo "libopenshell_service_router_envoy.so"
       ;;
 	esac
 }
@@ -98,7 +98,7 @@ ensure_prebuilt_binaries() {
 	fi
 }
 
-TARGET=${1:?"Usage: docker-build-image.sh <gateway|sandbox|supervisor|supervisor-output|envoy-proxy> [extra-args...]"}
+TARGET=${1:?"Usage: docker-build-image.sh <gateway|sandbox|supervisor|supervisor-output|service-router-envoy> [extra-args...]"}
 shift
 
 IS_FINAL_IMAGE=0
@@ -131,11 +131,11 @@ case "${TARGET}" in
     DOCKER_TARGET="supervisor"
     DOCKERFILE="deploy/docker/Dockerfile.supervisor"
     ;;
-  envoy-proxy)
+  service-router-envoy)
     IS_FINAL_IMAGE=1
-    IMAGE_NAME="openshell/envoy-proxy"
-    DOCKER_TARGET="envoy-proxy"
-    DOCKERFILE="deploy/docker/Dockerfile.envoy-proxy"
+    IMAGE_NAME="openshell/service-router-envoy"
+    DOCKER_TARGET="service-router-envoy"
+    DOCKERFILE="deploy/docker/Dockerfile.service-router-envoy"
     ;;
   *)
     echo "Error: unsupported target '${TARGET}'" >&2

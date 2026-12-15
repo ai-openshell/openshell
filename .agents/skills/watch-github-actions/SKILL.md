@@ -129,7 +129,7 @@ gh run list --json databaseId,status,headBranch,url --jq '.[] | {id: .databaseId
 
 ## View Job Logs
 
-`Envoy proxy image (amd64)` and `Envoy proxy image (arm64)` in Branch Checks
+`Envoy service router image (amd64)` and `Envoy service router image (arm64)` in Branch Checks
 build the auditable module and image, then run the real-Envoy component test.
 Inspect the module build, dependency-metadata verification, and smoke-test steps
 separately. A module load failure usually indicates an SDK/runtime ABI or libc mismatch.

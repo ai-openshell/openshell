@@ -1,4 +1,4 @@
-# Envoy discovery proxy
+# Envoy service router
 
 Routes application TLS through Envoy directly
 to shared supervisors. A Rust dynamic module watches `openshell.v1.ServiceDiscovery`
@@ -78,7 +78,7 @@ settings independently of the image.
 
 ## Run
 
-The release image `quay.io/ai-openshell/envoy-proxy:<version>` contains Envoy and
+The release image `quay.io/ai-openshell/service-router-envoy:<version>` contains Envoy and
 its matching discovery module for Linux amd64 and arm64. Use the gateway and
 supervisor version matching the image. Mount a bootstrap and a directory holding
 the gateway CA and discovery client certificate/key. Edit `gateway_endpoint`
@@ -87,22 +87,22 @@ Application TLS terminates at the supervisor.
 
 ```shell
 docker run --rm -p 18443:18443 \
-  -v "$PWD/crates/openshell-envoy-proxy/envoy.yaml:/etc/envoy/envoy.yaml:ro" \
+  -v "$PWD/crates/openshell-service-router-envoy/envoy.yaml:/etc/envoy/envoy.yaml:ro" \
   -v "$DISCOVERY_CERT_DIR:/etc/openshell/discovery:ro" \
-  quay.io/ai-openshell/envoy-proxy:VERSION -c /etc/envoy/envoy.yaml
+  quay.io/ai-openshell/service-router-envoy:VERSION -c /etc/envoy/envoy.yaml
 ```
 
 ## Build and validate
 
 The SDK revision in `Cargo.toml` and the Envoy digest in
-`deploy/docker/Dockerfile.envoy-proxy` pin one module ABI. Update them together.
+`deploy/docker/Dockerfile.service-router-envoy` pin one module ABI. Update them together.
 The build tasks compile the Linux module against glibc 2.35 for the selected
 architecture and stage it in `deploy/docker/.build/prebuilt-binaries/<arch>/`.
 
 ```shell
-cargo test --locked -p openshell-envoy-proxy --lib
-PREBUILT_ARCH=amd64 DOCKER_PLATFORM=linux/amd64 mise run build:docker:envoy-proxy
-PREBUILT_ARCH=arm64 DOCKER_PLATFORM=linux/arm64 mise run build:docker:envoy-proxy
+cargo test --locked -p openshell-service-router-envoy --lib
+PREBUILT_ARCH=amd64 DOCKER_PLATFORM=linux/amd64 mise run build:docker:service-router-envoy
+PREBUILT_ARCH=arm64 DOCKER_PLATFORM=linux/arm64 mise run build:docker:service-router-envoy
 ```
 
 Set `OPENSHELL_AUDITABLE=1` to embed the Rust dependency inventory, as CI and
@@ -112,10 +112,10 @@ backends to verify unknown SNI rejection, verbatim ClientHello passthrough,
 renewal past the original expiry, owner takeover, and withdrawal.
 
 ```shell
-OPENSHELL_ENVOY_PROXY_TEST_IMAGE=openshell/envoy-proxy:dev \
-  cargo test --locked -p openshell-envoy-proxy --test envoy -- --ignored --nocapture
+OPENSHELL_SERVICE_ROUTER_ENVOY_TEST_IMAGE=openshell/service-router-envoy:dev \
+  cargo test --locked -p openshell-service-router-envoy --test envoy -- --ignored --nocapture
 ```
 
 To test a prebuilt Linux module against the pinned upstream Envoy image, set
-`OPENSHELL_ENVOY_PROXY_TEST_MODULE` to its absolute path instead. The test needs
+`OPENSHELL_SERVICE_ROUTER_ENVOY_TEST_MODULE` to its absolute path instead. The test needs
 Docker host networking.

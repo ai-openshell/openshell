@@ -4939,25 +4939,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "openshell-envoy-proxy"
-version = "0.0.0"
-dependencies = [
- "envoy-proxy-dynamic-modules-rust-sdk",
- "openshell-core",
- "openshell-crypto",
- "openshell-sdk",
- "rcgen",
- "rustls",
- "serde",
- "serde_json",
- "tempfile",
- "tokio",
- "tokio-stream",
- "tonic",
- "url",
-]
-
-[[package]]
 name = "openshell-extension-core"
 version = "0.0.0"
 dependencies = [
@@ -5508,6 +5489,25 @@ dependencies = [
  "windows",
  "wiremock",
  "x509-parser 0.16.0",
+]
+
+[[package]]
+name = "openshell-service-router-envoy"
+version = "0.0.0"
+dependencies = [
+ "envoy-proxy-dynamic-modules-rust-sdk",
+ "openshell-core",
+ "openshell-crypto",
+ "openshell-sdk",
+ "rcgen",
+ "rustls",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tokio-stream",
+ "tonic",
+ "url",
 ]
 
 [[package]]

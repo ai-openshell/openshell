@@ -20,8 +20,8 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  envoy-proxy:
-    name: Envoy proxy image (${{ matrix.arch }})
+  service-router-envoy:
+    name: Envoy service router image (${{ matrix.arch }})
     strategy:
       fail-fast: false
       matrix:
@@ -42,8 +42,8 @@ jobs:
           cachix-auth-token: ${{ secrets.CACHIX_AUTH_TOKEN }}
       - uses: ./.github/actions/setup-rust
         with:
-          cache-key: envoy-proxy-${{ matrix.arch }}
-      - uses: ./.github/actions/build-envoy-proxy
+          cache-key: service-router-envoy-${{ matrix.arch }}
+      - uses: ./.github/actions/build-service-router-envoy
         with:
           arch: ${{ matrix.arch }}
       - uses: ./.github/actions/setup-buildx
@@ -55,12 +55,12 @@ jobs:
           DOCKER_PLATFORM: linux/${{ matrix.arch }}
           PREBUILT_AUTO_STAGE: "0"
           IMAGE_TAG: ci
-        run: tasks/scripts/docker-build-image.sh envoy-proxy
+        run: tasks/scripts/docker-build-image.sh service-router-envoy
       - name: Test real Envoy image
         shell: nix develop -c bash -euo pipefail {0}
         env:
-          OPENSHELL_ENVOY_PROXY_TEST_IMAGE: openshell/envoy-proxy:ci
-        run: cargo test --locked -p openshell-envoy-proxy --test envoy -- --ignored --nocapture
+          OPENSHELL_SERVICE_ROUTER_ENVOY_TEST_IMAGE: openshell/service-router-envoy:ci
+        run: cargo test --locked -p openshell-service-router-envoy --test envoy -- --ignored --nocapture
 
   reviewer-roster:
     name: Reviewer Roster

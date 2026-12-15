@@ -174,8 +174,8 @@ jobs:
         id: components
         run: |
           images="gateway sandbox supervisor"
-          if [[ -f crates/openshell-envoy-proxy/Cargo.toml ]]; then
-            images+=" envoy-proxy"
+          if [[ -f crates/openshell-service-router-envoy/Cargo.toml ]]; then
+            images+=" service-router-envoy"
           fi
           echo "images=${images}" >> "$GITHUB_OUTPUT"
 

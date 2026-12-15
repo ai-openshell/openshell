@@ -141,8 +141,8 @@ jobs:
           retention-days: 5
           if-no-files-found: error
 
-  envoy-proxy:
-    name: Envoy proxy module (${{ matrix.arch }})
+  service-router-envoy:
+    name: Envoy service router module (${{ matrix.arch }})
     strategy:
       matrix:
         include:
@@ -161,8 +161,8 @@ jobs:
         with:
           prepare-shell: "true"
           cachix-auth-token: ${{ secrets.CACHIX_AUTH_TOKEN }}
-      - uses: ./.github/actions/build-envoy-proxy
-        if: hashFiles('crates/openshell-envoy-proxy/Cargo.toml') != ''
+      - uses: ./.github/actions/build-service-router-envoy
+        if: hashFiles('crates/openshell-service-router-envoy/Cargo.toml') != ''
         with:
           arch: ${{ matrix.arch }}
           cargo-version: ${{ inputs.cargo-version }}

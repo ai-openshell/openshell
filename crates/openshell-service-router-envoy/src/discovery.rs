@@ -80,7 +80,7 @@ async fn run_background(
             let revoked = sweep_registry.sweep_expired();
             if revoked > 0 {
                 envoy_log_info!(
-                    "openshell-envoy-proxy: expired {} active connection(s)",
+                    "openshell-service-router-envoy: expired {} active connection(s)",
                     revoked
                 );
             }
@@ -125,7 +125,10 @@ async fn run_background(
     }
     while let Some(result) = subscriptions.join_next().await {
         if let Err(error) = result {
-            envoy_log_warn!("openshell-envoy-proxy: discovery task stopped: {}", error);
+            envoy_log_warn!(
+                "openshell-service-router-envoy: discovery task stopped: {}",
+                error
+            );
         }
     }
 }
@@ -265,13 +268,13 @@ async fn run_loop(cfg: ProxyConfig, registry: Arc<RouteRegistry>) {
             Err(err) => {
                 if let Some(revoked) = handle_discovery_error(&cfg, &registry, err.code()) {
                     envoy_log_warn!(
-                        "openshell-envoy-proxy: hard discovery error ({:?}), cleared subscription and revoked {} connection(s)",
+                        "openshell-service-router-envoy: hard discovery error ({:?}), cleared subscription and revoked {} connection(s)",
                         err.code(),
                         revoked
                     );
                 } else {
                     envoy_log_warn!(
-                        "openshell-envoy-proxy: transient discovery error ({:?}): {}",
+                        "openshell-service-router-envoy: transient discovery error ({:?}): {}",
                         err.code(),
                         err.message()
                     );

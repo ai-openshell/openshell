@@ -9,7 +9,7 @@ depends = [
   "build:docker:gateway",
   "build:docker:sandbox",
   "build:docker:supervisor",
-  "build:docker:envoy-proxy",
+  "build:docker:service-router-envoy",
 ]
 hide = true
 
@@ -38,9 +38,9 @@ description = "Build the supervisor image"
 run = "tasks/scripts/docker-build-image.sh supervisor"
 hide = true
 
-["build:docker:envoy-proxy"]
-description = "Build the Envoy discovery proxy image"
-run = "tasks/scripts/docker-build-image.sh envoy-proxy"
+["build:docker:service-router-envoy"]
+description = "Build the Envoy service router image"
+run = "tasks/scripts/docker-build-image.sh service-router-envoy"
 hide = true
 
 ["docker:build:gateway"]

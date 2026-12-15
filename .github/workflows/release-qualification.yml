@@ -52,8 +52,8 @@ jobs:
           SOURCE_SHA: ${{ inputs.source-sha }}
         run: |
           components="gateway sandbox supervisor"
-          if [[ -f crates/openshell-envoy-proxy/Cargo.toml ]]; then
-            components+=" envoy-proxy"
+          if [[ -f crates/openshell-service-router-envoy/Cargo.toml ]]; then
+            components+=" service-router-envoy"
           fi
           {
             echo 'images<<EOF'

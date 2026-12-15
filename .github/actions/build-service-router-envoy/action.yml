@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
-name: Build Envoy proxy module
+name: Build Envoy service router module
 description: Build and verify the Linux dynamic module for the pinned Envoy runtime
 inputs:
   arch:
@@ -37,10 +37,10 @@ runs:
         MODULE_TRIPLE: ${{ steps.target.outputs.triple }}
         MODULE_ARCH: ${{ inputs.arch }}
       run: |
-        cargo auditable build --release --target "$MODULE_TRIPLE" -p openshell-envoy-proxy --lib
-        module="target/${MODULE_TRIPLE}/release/libopenshell_envoy_proxy.so"
+        cargo auditable build --release --target "$MODULE_TRIPLE" -p openshell-service-router-envoy --lib
+        module="target/${MODULE_TRIPLE}/release/libopenshell_service_router_envoy.so"
         tasks/scripts/verify-glibc-symbols.sh 2.35 "$module"
-        install -Dm0755 "$module" "deploy/docker/.build/prebuilt-binaries/${MODULE_ARCH}/libopenshell_envoy_proxy.so"
+        install -Dm0755 "$module" "deploy/docker/.build/prebuilt-binaries/${MODULE_ARCH}/libopenshell_service_router_envoy.so"
 
     - name: Verify Rust dependency metadata
       shell: nix develop -c bash -euo pipefail {0}
@@ -48,14 +48,14 @@ runs:
         MODULE_ARCH: ${{ inputs.arch }}
       run: |
         SYFT_CHECK_FOR_APP_UPDATE=false syft \
-          "file:deploy/docker/.build/prebuilt-binaries/${MODULE_ARCH}/libopenshell_envoy_proxy.so" \
+          "file:deploy/docker/.build/prebuilt-binaries/${MODULE_ARCH}/libopenshell_service_router_envoy.so" \
           -o cyclonedx-json > module-sbom.json
-        grep -q 'pkg:cargo/openshell-envoy-proxy' module-sbom.json
+        grep -q 'pkg:cargo/openshell-service-router-envoy' module-sbom.json
 
     - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
       with:
-        name: libopenshell_envoy_proxy.so-${{ steps.target.outputs.triple }}
-        path: deploy/docker/.build/prebuilt-binaries/${{ inputs.arch }}/libopenshell_envoy_proxy.so
+        name: libopenshell_service_router_envoy.so-${{ steps.target.outputs.triple }}
+        path: deploy/docker/.build/prebuilt-binaries/${{ inputs.arch }}/libopenshell_service_router_envoy.so
         compression-level: 0
         retention-days: 5
         if-no-files-found: error

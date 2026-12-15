@@ -2,18 +2,18 @@
 # SPDX-License-Identifier: Apache-2.0
 
 [package]
-name = "openshell-envoy-proxy"
+name = "openshell-service-router-envoy"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Envoy discovery proxy for OpenShell application TLS passthrough"
+description = "Envoy service router for OpenShell application TLS passthrough"
 publish = false
 autobins = false
 
 [lib]
-name = "openshell_envoy_proxy"
+name = "openshell_service_router_envoy"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]

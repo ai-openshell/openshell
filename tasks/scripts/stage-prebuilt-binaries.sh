@@ -12,7 +12,7 @@ ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 source "${SCRIPT_DIR}/build-env.sh"
 
 usage() {
-  echo "Usage: stage-prebuilt-binaries.sh <gateway|sandbox|supervisor|supervisor-output|envoy-proxy|all>" >&2
+  echo "Usage: stage-prebuilt-binaries.sh <gateway|sandbox|supervisor|supervisor-output|service-router-envoy|all>" >&2
 }
 
 normalize_arch() {
@@ -93,11 +93,11 @@ components_for_target() {
     supervisor|supervisor-output)
       echo "supervisor"
       ;;
-    envoy-proxy)
-      echo "envoy-proxy"
+    service-router-envoy)
+      echo "service-router-envoy"
       ;;
     all)
-      echo "gateway sandbox supervisor envoy-proxy"
+      echo "gateway sandbox supervisor service-router-envoy"
       ;;
     *)
       usage
@@ -125,9 +125,9 @@ resolve_component() {
       binary=openshell-supervisor
       target_libc=gnu
       ;;
-    envoy-proxy)
-      crate=openshell-envoy-proxy
-      binary=libopenshell_envoy_proxy.so
+    service-router-envoy)
+      crate=openshell-service-router-envoy
+      binary=libopenshell_service_router_envoy.so
       artifact_kind=lib
       target_libc=gnu
       glibc_floor=2.35

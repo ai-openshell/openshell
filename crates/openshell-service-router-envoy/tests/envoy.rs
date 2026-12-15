@@ -158,19 +158,20 @@ async fn assert_closed(stream: &mut tokio::net::TcpStream, context: &str) {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "requires Docker and a Linux module or OPENSHELL_ENVOY_PROXY_TEST_IMAGE"]
+#[ignore = "requires Docker and a Linux module or OPENSHELL_SERVICE_ROUTER_ENVOY_TEST_IMAGE"]
 async fn envoy_tls_passthrough() -> Result<(), Box<dyn std::error::Error>> {
-    let (envoy_image, mounted_so) =
-        if let Ok(image) = std::env::var("OPENSHELL_ENVOY_PROXY_TEST_IMAGE") {
-            (image, None)
-        } else {
-            let so_path = std::env::var("OPENSHELL_ENVOY_PROXY_TEST_MODULE").map_err(
-                |_| "set OPENSHELL_ENVOY_PROXY_TEST_IMAGE or OPENSHELL_ENVOY_PROXY_TEST_MODULE",
+    let (envoy_image, mounted_so) = if let Ok(image) =
+        std::env::var("OPENSHELL_SERVICE_ROUTER_ENVOY_TEST_IMAGE")
+    {
+        (image, None)
+    } else {
+        let so_path = std::env::var("OPENSHELL_SERVICE_ROUTER_ENVOY_TEST_MODULE").map_err(
+                |_| "set OPENSHELL_SERVICE_ROUTER_ENVOY_TEST_IMAGE or OPENSHELL_SERVICE_ROUTER_ENVOY_TEST_MODULE",
             )?;
-            let so_abs = std::fs::canonicalize(&so_path)
-                .map_err(|e| format!("cannot find dynamic module at {so_path}: {e}"))?;
-            (ENVOY_IMAGE.to_string(), Some(so_abs))
-        };
+        let so_abs = std::fs::canonicalize(&so_path)
+            .map_err(|e| format!("cannot find dynamic module at {so_path}: {e}"))?;
+        (ENVOY_IMAGE.to_string(), Some(so_abs))
+    };
 
     // 1. Bind two mock supervisor backends (owner-1 and owner-2).
     let backend1 = TcpListener::bind("127.0.0.1:0").await?;
@@ -248,7 +249,7 @@ static_resources:
               typed_config:
                 "@type": type.googleapis.com/envoy.extensions.filters.network.dynamic_modules.v3.DynamicModuleNetworkFilter
                 dynamic_module_config:
-                  name: openshell_envoy_proxy
+                  name: openshell_service_router_envoy
                 filter_name: sandbox_sni_router
                 filter_config:
                   "@type": type.googleapis.com/google.protobuf.StringValue
@@ -300,7 +301,7 @@ static_resources:
     if let Some(so_abs) = &mounted_so {
         docker_args.push("-v".to_string());
         docker_args.push(format!(
-            "{}:/usr/local/lib/libopenshell_envoy_proxy.so:ro",
+            "{}:/usr/local/lib/libopenshell_service_router_envoy.so:ro",
             so_abs.display()
         ));
     }
