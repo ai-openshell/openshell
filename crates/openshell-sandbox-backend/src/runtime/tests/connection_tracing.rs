@@ -254,7 +254,7 @@ async fn connection_span_covers_authenticated_wait_and_cached_reuse() {
                 let listener =
                     crate::runtime_routed::RuntimeRouter::bind("127.0.0.1:0".parse().unwrap())
                         .unwrap();
-                let address = listener.local_addr();
+                let address = listener.local_addr().unwrap();
                 let route = crate::runtime_routed::new_route_handle();
                 descriptor.transport = SandboxTransport::RuntimeInitiatedRouted {
                     authority: "sandbox.test".to_string(),

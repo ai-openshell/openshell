@@ -2708,6 +2708,7 @@ async fn build_compute_runtime(
         .then_some(compute::ExternalSharedSupervisionOptions {
             pool_limits: supervisor_pool_limits,
             recovery_timeout_secs: supervisor_recovery_timeout_secs,
+            supervision: None,
         });
     let runtime = match driver {
         ConfiguredComputeDriver::Registered(registration) => {
@@ -2739,8 +2740,9 @@ async fn build_compute_runtime(
                 .factory
                 .build_with_configuration_updates(build_context)
                 .await?;
-            let supervisor_host = shared_supervision
-                .into_inner()
+            let requested_supervision = shared_supervision.into_inner();
+            let supervisor_host = requested_supervision
+                .as_ref()
                 .map(|supervision| supervision.controller().clone());
             match instance {
                 ComputeDriverInstance::InProcess(driver) => ComputeRuntime::from_driver(
@@ -2761,14 +2763,26 @@ async fn build_compute_runtime(
                 .with_supervisor_host(supervisor_host)
                 .with_image_update_driver(image_updates)
                 .with_app_endpoint_resolver(app_endpoint_resolver.into_inner()),
-                ComputeDriverInstance::ManagedRemote(_) if supervisor_host.is_some() => {
-                    return Err(Error::config(
-                        "only an in-process compute driver can use the gateway's shared supervision",
-                    ));
-                }
                 ComputeDriverInstance::ManagedRemote(mut endpoint) => {
+                    // A factory that starts its own shared supervisor hands
+                    // the gateway the coordinator that supervisor attaches to.
+                    let requested = requested_supervision.is_some();
+                    let options = match (external_shared_supervision, requested_supervision) {
+                        (Some(options), supervision) => {
+                            Some(compute::ExternalSharedSupervisionOptions {
+                                supervision,
+                                ..options
+                            })
+                        }
+                        (None, None) => None,
+                        (None, Some(_)) => {
+                            return Err(Error::config(
+                                "shared supervision requires gateway TLS and launch signing",
+                            ));
+                        }
+                    };
                     endpoint.name = registration.name;
-                    ComputeRuntime::new_remote_driver(
+                    let runtime = ComputeRuntime::new_remote_driver(
                         endpoint,
                         store,
                         sandbox_index,
@@ -2780,7 +2794,14 @@ async fn build_compute_runtime(
                     .map_err(|error| {
                         Error::execution(format!("failed to create compute runtime: {error}"))
                     })?
-                    .with_external_shared_supervision(external_shared_supervision)
+                    .with_external_shared_supervision(options);
+                    if requested && runtime.supervisor_host().is_none() {
+                        return Err(Error::config(format!(
+                            "compute driver started a shared supervisor but does not declare {}",
+                            openshell_core::extension_protocol::COMPUTE_SHARED_SUPERVISION
+                        )));
+                    }
+                    runtime
                 }
             }
         }

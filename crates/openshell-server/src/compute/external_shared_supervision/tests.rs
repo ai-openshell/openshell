@@ -82,6 +82,7 @@ fn runtime_facts() -> SharedSupervisionRuntime {
         }),
         provisioning_evidence: serde_json::to_vec(&evidence).unwrap(),
         resource_claims: HashMap::from([("vm_id".into(), "vm-42".into())]),
+        ..Default::default()
     }
 }
 
@@ -90,6 +91,7 @@ fn supervision(fixture: &Fixture) -> (ExternalSharedSupervision, Arc<SupervisorP
     let supervision = ExternalSharedSupervision::new(ExternalSharedSupervisionOptions {
         pool_limits: PoolLimits::default(),
         recovery_timeout_secs: None,
+        supervision: None,
     });
     let pool = fixture.replica_over("gw-a", supervision.controller().clone());
     pool.serve_placement();
@@ -252,4 +254,56 @@ async fn a_launch_without_a_connected_supervisor_is_unavailable() {
         .err()
         .expect("no supervisor");
     assert_eq!(error.code(), tonic::Code::Unavailable);
+}
+
+#[tokio::test]
+async fn the_driver_chooses_how_the_workload_dials_the_supervisor() {
+    let fixture = Fixture::new().await;
+    fixture.member("m1", "p1", false).await;
+    fixture
+        .sandbox(SANDBOX, &generation(), SandboxPhase::Provisioning)
+        .await;
+    let (supervision, pool) = supervision(&fixture);
+    let prepared = supervision
+        .prepare(
+            &stored_sandbox(&pool).await,
+            &driver_sandbox(),
+            launch_authentication(&authority(), uuid::Uuid::new_v4()),
+        )
+        .await
+        .unwrap();
+    let facts = |unix: &str, vsock: u32| SharedSupervisionRuntime {
+        runtime_unix_socket: unix.into(),
+        runtime_vsock_port: vsock,
+        ..runtime_facts()
+    };
+
+    assert!(matches!(
+        listener(&prepared, &facts("", 0)).unwrap(),
+        BoundaryListener::RuntimeInitiatedTlsTcp { addresses, route: Some(route), .. }
+            if addresses == vec!["10.0.0.1:5500".parse::<SocketAddr>().unwrap()]
+                && route == prepared.route
+    ));
+    assert!(matches!(
+        listener(&prepared, &facts("/.openshell/channel/control/supervisor/runtime.sock", 0))
+            .unwrap(),
+        BoundaryListener::RuntimeInitiatedRoutedUnix { socket_path, route, .. }
+            if socket_path == std::path::Path::new("/.openshell/channel/control/supervisor/runtime.sock")
+                && route == prepared.route
+    ));
+    assert!(matches!(
+        listener(&prepared, &facts("", 1024)).unwrap(),
+        BoundaryListener::RuntimeInitiatedRoutedVsock { host_port: 1024, route, .. }
+            if route == prepared.route
+    ));
+    for (unix, vsock) in [
+        ("relative.sock", 0),
+        ("", u32::MAX),
+        ("/runtime.sock", 1024),
+    ] {
+        assert_eq!(
+            listener(&prepared, &facts(unix, vsock)).unwrap_err().code(),
+            tonic::Code::InvalidArgument
+        );
+    }
 }

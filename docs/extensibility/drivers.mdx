@@ -103,6 +103,11 @@ things on every `CreateSandbox` and `StartSandbox` request:
 - Return `SharedSupervisionRuntime` in the response with the workload's
   resolved identity, provisioning evidence, and resource claims.
 
+By default the workload dials the supervisor endpoints over TCP. A local driver
+can instead mount the supervisor's Unix socket into the sandbox and return its
+in-sandbox path in `runtime_unix_socket`, or forward a vsock port and return it
+in `runtime_vsock_port`.
+
 A retry of the same generation receives the same Join token while it is
 unused, so a workload your driver already started can still join. Pool limits
 come from `[openshell.gateway.supervisor_pool]`.

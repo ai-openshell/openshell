@@ -303,6 +303,14 @@ message SharedSupervisionRuntime {
   bytes provisioning_evidence = 2;
   // Driver-specific immutable resource coordinates bound at attach.
   map<string, string> resource_claims = 3;
+  // Absolute in-sandbox path of a bind-mounted shared supervisor Unix socket,
+  // for local sandboxes without networking. When set, the workload dials it
+  // instead of supervisor_endpoints.
+  string runtime_unix_socket = 4;
+  // Host vsock port that forwards guest connections to the shared supervisor,
+  // for local microVM sandboxes. When non-zero, the workload dials it instead
+  // of supervisor_endpoints. Mutually exclusive with runtime_unix_socket.
+  uint32 runtime_vsock_port = 5;
 }
 
 // Trusted operator registration delivered to the compute driver on every

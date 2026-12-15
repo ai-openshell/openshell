@@ -19,6 +19,7 @@ async fn shared_runtime(driver: Arc<ControlledDriver>) -> ComputeRuntime {
         runtime.with_external_shared_supervision(Some(ExternalSharedSupervisionOptions {
             pool_limits: openshell_supervisor_control::PoolLimits::default(),
             recovery_timeout_secs: None,
+            supervision: None,
         }));
     let fixture = Fixture::with_store((*runtime.store).clone());
     fixture.member("m1", "p1", false).await;
@@ -35,6 +36,7 @@ async fn a_driver_without_the_capability_gets_no_shared_supervision() {
         .with_external_shared_supervision(Some(ExternalSharedSupervisionOptions {
             pool_limits: openshell_supervisor_control::PoolLimits::default(),
             recovery_timeout_secs: None,
+            supervision: None,
         }));
     assert!(runtime.supervisor_host().is_none());
 }

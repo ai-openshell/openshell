@@ -744,7 +744,7 @@ mod tests {
     async fn bootstrap_waits_for_late_route_within_issued_join_lifetime() {
         openshell_crypto::tls::ensure_default_provider();
         let router = RuntimeRouter::bind("127.0.0.1:0".parse().unwrap()).unwrap();
-        let addr = router.local_addr();
+        let addr = router.local_addr().expect("TCP router");
         let route = new_route_handle();
         let config = sample_config(addr, &route);
         let runtime_identity = identity(&config).unwrap();
@@ -783,7 +783,7 @@ mod tests {
     async fn bootstrap_gives_up_when_join_token_expires() {
         openshell_crypto::tls::ensure_default_provider();
         let router = RuntimeRouter::bind("127.0.0.1:0".parse().unwrap()).unwrap();
-        let addr = router.local_addr();
+        let addr = router.local_addr().expect("TCP router");
         let route = new_route_handle();
         let config = sample_config(addr, &route);
         let runtime_identity = identity(&config).unwrap();

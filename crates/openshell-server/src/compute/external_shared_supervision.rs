@@ -70,6 +70,9 @@ const JOIN_REUSE_MARGIN_SECS: i64 = 60;
 pub struct ExternalSharedSupervisionOptions {
     pub(crate) pool_limits: PoolLimits,
     pub(crate) recovery_timeout_secs: Option<u32>,
+    /// The coordinator of a shared supervisor the driver's factory started,
+    /// if any; otherwise the gateway creates one.
+    pub(crate) supervision: Option<SharedSupervision>,
 }
 
 /// Gateway-side shared supervision coordinator for an external compute driver.
@@ -152,7 +155,7 @@ impl PreparedSharedLaunch {
 
 impl ExternalSharedSupervision {
     pub(crate) fn new(options: ExternalSharedSupervisionOptions) -> Self {
-        let supervision = SharedSupervision::new();
+        let supervision = options.supervision.unwrap_or_default();
         supervision.set_pool_limits(options.pool_limits);
         if let Some(timeout) = options.recovery_timeout_secs {
             supervision.set_recovery_timeout_secs(timeout);
@@ -518,11 +521,69 @@ async fn discard_secrets(pool: &SupervisorPool, workspace: &str, sandbox_id: &st
     }
 }
 
+/// Where the workload dials the shared supervisor: the driver's bind-mounted
+/// Unix socket, its vsock port, or the supervisor endpoints over TCP.
+fn listener(
+    prepared: &PreparedSharedLaunch,
+    runtime: &SharedSupervisionRuntime,
+) -> Result<BoundaryListener, Status> {
+    let tls = SandboxTlsServerConfig {
+        certificate_chain_path: PathBuf::from(PLACEHOLDER_TLS_CERT_PATH),
+        private_key_path: PathBuf::from(PLACEHOLDER_TLS_KEY_PATH),
+    };
+    let route = prepared.route.clone();
+    let unix_socket = runtime.runtime_unix_socket.trim();
+    match (unix_socket.is_empty(), runtime.runtime_vsock_port) {
+        (false, 0) => {
+            let socket_path = PathBuf::from(unix_socket);
+            if !socket_path.is_absolute() {
+                return Err(Status::invalid_argument(
+                    "compute driver runtime_unix_socket must be an absolute path",
+                ));
+            }
+            Ok(BoundaryListener::RuntimeInitiatedRoutedUnix {
+                socket_path,
+                route,
+                tls,
+            })
+        }
+        (true, 0) => Ok(BoundaryListener::RuntimeInitiatedTlsTcp {
+            authority: SUPERVISOR_AUTHORITY.to_string(),
+            addresses: prepared
+                .secrets
+                .supervisor_endpoints
+                .iter()
+                .map(|endpoint| {
+                    endpoint.parse::<SocketAddr>().map_err(|error| {
+                        Status::internal(format!(
+                            "invalid shared supervisor endpoint {endpoint:?}: {error}"
+                        ))
+                    })
+                })
+                .collect::<Result<_, _>>()?,
+            tls,
+            route: Some(route),
+        }),
+        (true, u32::MAX) => Err(Status::invalid_argument(
+            "compute driver runtime_vsock_port must be a valid port",
+        )),
+        (true, host_port) => Ok(BoundaryListener::RuntimeInitiatedRoutedVsock {
+            host_port,
+            route,
+            tls,
+        }),
+        (false, _) => Err(Status::invalid_argument(
+            "compute driver cannot set both runtime_unix_socket and runtime_vsock_port",
+        )),
+    }
+}
+
 /// Build the supervisor registration from a reservation and the driver's facts.
 fn registration(
     prepared: PreparedSharedLaunch,
     runtime: SharedSupervisionRuntime,
 ) -> Result<SandboxInstanceRegistration, Status> {
+    let listener = listener(&prepared, &runtime)?;
     let identity = runtime.resolved_identity.ok_or_else(|| {
         Status::internal("compute driver omitted resolved_identity for shared supervision")
     })?;
@@ -545,18 +606,6 @@ fn registration(
             ))
         })?;
     let resource_claims: BTreeMap<String, String> = runtime.resource_claims.into_iter().collect();
-    let supervisor_addrs = prepared
-        .secrets
-        .supervisor_endpoints
-        .iter()
-        .map(|endpoint| {
-            endpoint.parse::<SocketAddr>().map_err(|error| {
-                Status::internal(format!(
-                    "invalid shared supervisor endpoint {endpoint:?}: {error}"
-                ))
-            })
-        })
-        .collect::<Result<Vec<_>, _>>()?;
     let SandboxLaunchAuthentication {
         supervisor: auth,
         gateway_id,
@@ -587,15 +636,7 @@ fn registration(
         auth_epoch: auth.auth_epoch,
         gateway_id,
         verification_keys,
-        listener: BoundaryListener::RuntimeInitiatedTlsTcp {
-            authority: SUPERVISOR_AUTHORITY.to_string(),
-            addresses: supervisor_addrs,
-            tls: SandboxTlsServerConfig {
-                certificate_chain_path: PathBuf::from(PLACEHOLDER_TLS_CERT_PATH),
-                private_key_path: PathBuf::from(PLACEHOLDER_TLS_KEY_PATH),
-            },
-            route: Some(prepared.route.clone()),
-        },
+        listener,
         resource_claims: resource_claims.clone(),
         resource_claim_files: BTreeMap::new(),
         workload_identity: workload_identity.clone(),

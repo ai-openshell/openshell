@@ -468,9 +468,23 @@ pub enum BoundaryListener {
         socket_path: PathBuf,
         tls: SandboxTlsServerConfig,
     },
+    /// Dial a multi-tenant shared supervisor over a Unix domain socket,
+    /// sending an `OSRP` route handle before TLS.
+    RuntimeInitiatedRoutedUnix {
+        socket_path: PathBuf,
+        route: String,
+        tls: SandboxTlsServerConfig,
+    },
     /// Dial the host supervisor through the VM's vsock device.
     RuntimeInitiatedVsock {
         host_port: u32,
+        tls: SandboxTlsServerConfig,
+    },
+    /// Dial a multi-tenant shared supervisor through the VM's vsock device,
+    /// sending an `OSRP` route handle before TLS.
+    RuntimeInitiatedRoutedVsock {
+        host_port: u32,
+        route: String,
         tls: SandboxTlsServerConfig,
     },
 }
