@@ -285,11 +285,33 @@ impl OpenShellClient {
         &self,
         opts: SandboxTemplateListOptions,
     ) -> Pager<SandboxWorkloadTemplate> {
+        self.list_sandbox_templates_in_scope(proto::workspace_selector("default"), opts)
+    }
+
+    /// List reusable sandbox templates in an explicit, non-empty workspace set.
+    /// The gateway authorizes every workspace and normalizes the set for paging.
+    pub fn list_sandbox_templates_in_workspaces(
+        &self,
+        workspaces: &[String],
+        opts: SandboxTemplateListOptions,
+    ) -> Pager<SandboxWorkloadTemplate> {
+        self.list_sandbox_templates_in_scope(
+            proto::workspaces_selector(workspaces.iter().cloned()),
+            opts,
+        )
+    }
+
+    fn list_sandbox_templates_in_scope(
+        &self,
+        scope: proto::WorkspaceSelector,
+        opts: SandboxTemplateListOptions,
+    ) -> Pager<SandboxWorkloadTemplate> {
         let client = self.clone();
         let initial_page_token = opts.page_token.clone();
         Pager::new(initial_page_token, move |page_token| {
             let client = client.clone();
             let opts = opts.clone();
+            let scope = scope.clone();
             async move {
                 let response = client
                     .unary(|mut grpc| {
@@ -298,7 +320,7 @@ impl OpenShellClient {
                             page_size: opts.page_size,
                             page_token,
                             label_selector: opts.label_selector.clone(),
-                            workspace_scope: Some(proto::workspace_selector("default")),
+                            workspace_scope: Some(scope.clone()),
                         };
                         async move { grpc.list_sandbox_templates(request).await }
                     })
@@ -319,35 +341,23 @@ impl OpenShellClient {
         self.list_sandbox_templates(opts).collect_all().await
     }
 
+    /// List and collect reusable templates from an explicit workspace set.
+    pub async fn list_all_sandbox_templates_in_workspaces(
+        &self,
+        workspaces: &[String],
+        opts: SandboxTemplateListOptions,
+    ) -> Result<Vec<SandboxWorkloadTemplate>> {
+        self.list_sandbox_templates_in_workspaces(workspaces, opts)
+            .collect_all()
+            .await
+    }
+
     /// List reusable sandbox templates across all workspaces.
     pub fn list_sandbox_templates_all_workspaces(
         &self,
         opts: SandboxTemplateListOptions,
     ) -> Pager<SandboxWorkloadTemplate> {
-        let client = self.clone();
-        let initial_page_token = opts.page_token.clone();
-        Pager::new(initial_page_token, move |page_token| {
-            let client = client.clone();
-            let opts = opts.clone();
-            async move {
-                let response = client
-                    .unary(|mut grpc| {
-                        let page_token = page_token.clone();
-                        let request = proto::ListSandboxTemplatesRequest {
-                            page_size: opts.page_size,
-                            page_token,
-                            label_selector: opts.label_selector.clone(),
-                            workspace_scope: Some(proto::all_workspaces_selector()),
-                        };
-                        async move { grpc.list_sandbox_templates(request).await }
-                    })
-                    .await?;
-                Ok(Page {
-                    items: response.templates,
-                    next_page_token: response.next_page_token,
-                })
-            }
-        })
+        self.list_sandbox_templates_in_scope(proto::all_workspaces_selector(), opts)
     }
 
     /// List and collect every reusable sandbox template across all workspaces.
@@ -390,11 +400,30 @@ impl OpenShellClient {
 
     /// List sandboxes.
     pub fn list_sandboxes(&self, opts: ListOptions) -> Pager<SandboxRef> {
+        self.list_sandboxes_in_scope(proto::workspace_selector("default"), opts)
+    }
+
+    /// List sandboxes in an explicit, non-empty workspace set.
+    /// The gateway authorizes every workspace and normalizes the set for paging.
+    pub fn list_sandboxes_in_workspaces(
+        &self,
+        workspaces: &[String],
+        opts: ListOptions,
+    ) -> Pager<SandboxRef> {
+        self.list_sandboxes_in_scope(proto::workspaces_selector(workspaces.iter().cloned()), opts)
+    }
+
+    fn list_sandboxes_in_scope(
+        &self,
+        scope: proto::WorkspaceSelector,
+        opts: ListOptions,
+    ) -> Pager<SandboxRef> {
         let client = self.clone();
         let initial_page_token = opts.page_token.clone();
         Pager::new(initial_page_token, move |page_token| {
             let client = client.clone();
             let opts = opts.clone();
+            let scope = scope.clone();
             async move {
                 let response = client
                     .unary(|mut grpc| {
@@ -403,7 +432,7 @@ impl OpenShellClient {
                             page_size: opts.page_size,
                             page_token,
                             label_selector: opts.label_selector.clone().unwrap_or_default(),
-                            workspace_scope: Some(proto::workspace_selector("default")),
+                            workspace_scope: Some(scope.clone()),
                         };
                         async move { grpc.list_sandboxes(request).await }
                     })
@@ -423,6 +452,17 @@ impl OpenShellClient {
     /// List and collect every sandbox in the default workspace.
     pub async fn list_all_sandboxes(&self, opts: ListOptions) -> Result<Vec<SandboxRef>> {
         self.list_sandboxes(opts).collect_all().await
+    }
+
+    /// List and collect sandboxes from an explicit workspace set.
+    pub async fn list_all_sandboxes_in_workspaces(
+        &self,
+        workspaces: &[String],
+        opts: ListOptions,
+    ) -> Result<Vec<SandboxRef>> {
+        self.list_sandboxes_in_workspaces(workspaces, opts)
+            .collect_all()
+            .await
     }
 
     /// Delete a sandbox by name.
@@ -580,34 +620,7 @@ impl OpenShellClient {
 
     /// List sandboxes across all workspaces.
     pub fn list_sandboxes_all_workspaces(&self, opts: ListOptions) -> Pager<SandboxRef> {
-        let client = self.clone();
-        let initial_page_token = opts.page_token.clone();
-        Pager::new(initial_page_token, move |page_token| {
-            let client = client.clone();
-            let opts = opts.clone();
-            async move {
-                let response = client
-                    .unary(|mut grpc| {
-                        let page_token = page_token.clone();
-                        let request = proto::ListSandboxesRequest {
-                            page_size: opts.page_size,
-                            page_token,
-                            label_selector: opts.label_selector.clone().unwrap_or_default(),
-                            workspace_scope: Some(proto::all_workspaces_selector()),
-                        };
-                        async move { grpc.list_sandboxes(request).await }
-                    })
-                    .await?;
-                Ok(Page {
-                    items: response
-                        .sandboxes
-                        .into_iter()
-                        .map(SandboxRef::from_proto)
-                        .collect(),
-                    next_page_token: response.next_page_token,
-                })
-            }
-        })
+        self.list_sandboxes_in_scope(proto::all_workspaces_selector(), opts)
     }
 
     /// List and collect every sandbox across all workspaces.

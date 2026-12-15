@@ -126,6 +126,18 @@ pub fn all_workspaces_selector() -> WorkspaceSelector {
     }
 }
 
+/// Build a finite selector for collection and service discovery requests.
+/// The gateway validates and normalizes the names before use.
+pub fn workspaces_selector(
+    names: impl IntoIterator<Item = impl Into<String>>,
+) -> WorkspaceSelector {
+    WorkspaceSelector {
+        selection: Some(workspace_selector::Selection::Workspaces(WorkspaceSet {
+            names: names.into_iter().map(Into::into).collect(),
+        })),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;

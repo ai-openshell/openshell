@@ -2795,8 +2795,8 @@ use tonic::{Request, Response};
 
 use crate::auth::principal::Principal;
 use crate::auth::workspace_authz::{
-    AuthorizedWorkspaceScope, MinWorkspaceRole, authorize_list_workspace_selector,
-    authorize_workspace, require_platform_admin,
+    MinWorkspaceRole, authorize_list_workspace_selector, authorize_workspace,
+    require_platform_admin,
 };
 use openshell_core::oauth::{
     self, TokenExchangeParams, TokenGrantClient, effective_client_assertion_type,
@@ -3052,34 +3052,16 @@ pub(super) async fn handle_list_providers(
         MinWorkspaceRole::User,
     )
     .await?;
-    let workspace = if matches!(scope, AuthorizedWorkspaceScope::AllWorkspaces) {
-        None
-    } else {
-        let AuthorizedWorkspaceScope::Workspace(authz) = scope else {
-            unreachable!("all-workspaces scope handled above")
-        };
-        let workspace = super::workspace::resolve_workspace(state.store.as_ref(), &authz.workspace)
-            .await?
-            .name;
-        Some(workspace)
-    };
-    let scope_fingerprint = workspace.as_deref().unwrap_or("*");
+    let scope = scope.resolve(state.store.as_ref()).await?;
+    let scope_fingerprint = scope.fingerprint();
     let pagination = Pagination::new(
         request.page_size,
         &request.page_token,
         "ListProviders",
-        &[scope_fingerprint, &request.label_selector],
+        &[&scope_fingerprint, &request.label_selector],
     )?;
     let after = pagination.object_cursor()?;
-    let query = match (workspace.as_deref(), request.label_selector.as_str()) {
-        (Some(workspace), "") => ObjectListQuery::Workspace(workspace),
-        (Some(workspace), label_selector) => ObjectListQuery::WorkspaceSelector {
-            workspace,
-            label_selector,
-        },
-        (None, "") => ObjectListQuery::AllWorkspaces,
-        (None, label_selector) => ObjectListQuery::AllWorkspacesSelector(label_selector),
-    };
+    let query = scope.query(&request.label_selector);
     let page = state
         .store
         .list_message_page::<Provider>(query, after.as_ref(), pagination.page_size())
@@ -18218,6 +18200,33 @@ pub(super) mod tests {
         .into_inner();
         assert_eq!(listed.providers.len(), 1);
         assert_eq!(listed.providers[0].object_id(), beta_id);
+
+        let listed = handle_list_providers(
+            &state,
+            authed_request(ListProvidersRequest {
+                label_selector: String::new(),
+                page_size: 100,
+                page_token: String::new(),
+                workspace_scope: Some(openshell_core::proto::workspaces_selector([
+                    "beta".to_string(),
+                    "default".to_string(),
+                ])),
+            }),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        assert_eq!(listed.providers.len(), 2);
+        assert_eq!(
+            listed
+                .providers
+                .iter()
+                .map(ObjectId::object_id)
+                .collect::<HashSet<_>>(),
+            [default_id.as_str(), beta_id.as_str()]
+                .into_iter()
+                .collect()
+        );
 
         // Delete in "default" does not affect "beta".
         let deleted = handle_delete_provider(

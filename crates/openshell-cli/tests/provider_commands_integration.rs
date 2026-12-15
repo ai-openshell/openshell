@@ -3121,6 +3121,7 @@ async fn provider_cli_run_functions_support_full_crud_flow() {
         "table",
         "default",
         false,
+        &[],
         &ts.tls,
     )
     .await
@@ -3434,6 +3435,7 @@ async fn provider_list_json_output() {
         "json",
         "default",
         false,
+        &[],
         &ts.tls,
     )
     .await
@@ -3478,6 +3480,7 @@ async fn provider_list_yaml_output() {
         "yaml",
         "default",
         false,
+        &[],
         &ts.tls,
     )
     .await
@@ -3507,6 +3510,7 @@ async fn provider_list_json_empty() {
         "json",
         "default",
         false,
+        &[],
         &ts.tls,
     )
     .await

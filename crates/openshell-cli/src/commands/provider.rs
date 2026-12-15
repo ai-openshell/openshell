@@ -1502,6 +1502,7 @@ pub async fn provider_list(
     output: &str,
     workspace: &str,
     all_workspaces: bool,
+    workspaces: &[String],
     tls: &TlsOptions,
 ) -> Result<()> {
     let mut client = grpc_client(server, tls).await?;
@@ -1510,11 +1511,11 @@ pub async fn provider_list(
             page_size,
             page_token: page_token.to_string(),
             label_selector: label_selector.to_string(),
-            workspace_scope: Some(if all_workspaces {
-                openshell_core::proto::all_workspaces_selector()
-            } else {
-                openshell_core::proto::workspace_selector(workspace)
-            }),
+            workspace_scope: Some(crate::run::list_workspace_selector(
+                workspace,
+                all_workspaces,
+                workspaces,
+            )),
         })
         .await
         .into_diagnostic()?;
@@ -1543,7 +1544,7 @@ pub async fn provider_list(
 
     if names_only {
         for provider in &providers {
-            if all_workspaces {
+            if all_workspaces || !workspaces.is_empty() {
                 println!("{}/{}", provider.object_workspace(), provider.object_name());
             } else {
                 println!("{}", provider.object_name());
@@ -1552,7 +1553,7 @@ pub async fn provider_list(
         return Ok(());
     }
 
-    let ws_width = if all_workspaces {
+    let ws_width = if all_workspaces || !workspaces.is_empty() {
         providers
             .iter()
             .map(|p| p.object_workspace().len())
@@ -1575,7 +1576,7 @@ pub async fn provider_list(
         .unwrap_or(4)
         .max(4);
 
-    if all_workspaces {
+    if all_workspaces || !workspaces.is_empty() {
         println!(
             "{:<ws_width$}  {:<name_width$}  {:<type_width$}  {:<16}  {}",
             "WORKSPACE".bold(),
@@ -1595,7 +1596,7 @@ pub async fn provider_list(
     }
 
     for provider in providers {
-        if all_workspaces {
+        if all_workspaces || !workspaces.is_empty() {
             println!(
                 "{:<ws_width$}  {:<name_width$}  {:<type_width$}  {:<16}  {}",
                 provider.object_workspace(),

@@ -56,6 +56,16 @@ identifies the service being exposed.
   public collections are sandboxes, sandbox templates, providers, and
   services. Service-route snapshot/watch discovery also accepts this selector
   with explicit platform discovery authorization.
+- Accept `WorkspaceSelector.workspaces` only on those same four collection
+  lists and service-route snapshot/watch discovery. Supply 1 to 100 names of
+  active workspaces, counting duplicates. The gateway deduplicates names,
+  sorts them lexically, and requires user membership (or an explicit discovery
+  grant) in every selected workspace. Platform administrators and operators
+  may select any existing active workspace. Continuation tokens bind to this
+  normalized set. Finite-set requests fail as a whole if a selected workspace
+  is missing or terminating. Service-route watches end with an error if any
+  selected workspace disappears, becomes terminating, or loses authorization;
+  clients must reconnect with a new selection rather than receive a partial view.
 - Requests whose primary resource is a workspace use `name`, not
   `workspace_scope`.
 - Document every request that permits an omitted selector. Current exceptions

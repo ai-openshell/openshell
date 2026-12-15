@@ -86,6 +86,20 @@ use std::time::{Duration, Instant};
 use tonic::metadata::AsciiMetadataValue;
 use tonic::{Code, Status};
 
+pub(crate) fn list_workspace_selector(
+    workspace: &str,
+    all_workspaces: bool,
+    workspaces: &[String],
+) -> openshell_core::proto::WorkspaceSelector {
+    if all_workspaces {
+        openshell_core::proto::all_workspaces_selector()
+    } else if workspaces.is_empty() {
+        openshell_core::proto::workspace_selector(workspace)
+    } else {
+        openshell_core::proto::workspaces_selector(workspaces.iter().cloned())
+    }
+}
+
 const PROVISIONAL_CONTAINER_EXIT_RECONCILIATION_TIMEOUT: Duration = Duration::from_secs(5);
 
 fn proto_timestamp_ms(timestamp: Option<&prost_types::Timestamp>) -> i64 {
@@ -3418,6 +3432,7 @@ pub async fn sandbox_list(
     output: &str,
     workspace: &str,
     all_workspaces: bool,
+    workspaces: &[String],
     tls: &TlsOptions,
 ) -> Result<()> {
     let mut client = grpc_client(server, tls).await?;
@@ -3427,11 +3442,11 @@ pub async fn sandbox_list(
             page_size,
             page_token: page_token.to_string(),
             label_selector: label_selector.unwrap_or("").to_string(),
-            workspace_scope: Some(if all_workspaces {
-                openshell_core::proto::all_workspaces_selector()
-            } else {
-                openshell_core::proto::workspace_selector(workspace)
-            }),
+            workspace_scope: Some(list_workspace_selector(
+                workspace,
+                all_workspaces,
+                workspaces,
+            )),
         })
         .await
         .into_diagnostic()?;
@@ -3467,7 +3482,7 @@ pub async fn sandbox_list(
 
     if names_only {
         for sandbox in &sandboxes {
-            if all_workspaces {
+            if all_workspaces || !workspaces.is_empty() {
                 println!("{}/{}", sandbox.object_workspace(), sandbox.object_name());
             } else {
                 println!("{}", sandbox.object_name());
@@ -3484,7 +3499,7 @@ pub async fn sandbox_list(
         .unwrap_or(4)
         .max(4);
     let created_width = 19; // "YYYY-MM-DD HH:MM:SS"
-    let ws_width = if all_workspaces {
+    let ws_width = if all_workspaces || !workspaces.is_empty() {
         sandboxes
             .iter()
             .map(|s| s.object_workspace().len())
@@ -3496,7 +3511,7 @@ pub async fn sandbox_list(
     };
 
     // Print header
-    if all_workspaces {
+    if all_workspaces || !workspaces.is_empty() {
         println!(
             "{:<ws_width$}  {:<name_width$}  {:<created_width$}  {}",
             "WORKSPACE".bold(),
@@ -3537,7 +3552,7 @@ pub async fn sandbox_list(
                 .as_ref()
                 .map_or(0, |m| proto_timestamp_ms(m.created_time.as_ref())),
         );
-        if all_workspaces {
+        if all_workspaces || !workspaces.is_empty() {
             println!(
                 "{:<ws_width$}  {:<name_width$}  {:<created_width$}  {}",
                 sandbox.object_workspace().to_string(),
@@ -4093,6 +4108,7 @@ pub async fn sandbox_template_list(
     output: &str,
     workspace: &str,
     all_workspaces: bool,
+    workspaces: &[String],
     tls: &TlsOptions,
 ) -> Result<()> {
     let mut client = grpc_client(server, tls).await?;
@@ -4100,11 +4116,11 @@ pub async fn sandbox_template_list(
         .list_sandbox_templates(ListSandboxTemplatesRequest {
             page_size,
             page_token: page_token.to_string(),
-            workspace_scope: Some(if all_workspaces {
-                openshell_core::proto::all_workspaces_selector()
-            } else {
-                openshell_core::proto::workspace_selector(workspace)
-            }),
+            workspace_scope: Some(list_workspace_selector(
+                workspace,
+                all_workspaces,
+                workspaces,
+            )),
             label_selector: label_selector.unwrap_or_default().to_string(),
         })
         .await
@@ -4133,7 +4149,7 @@ pub async fn sandbox_template_list(
 
     if names_only {
         for template in &templates {
-            if all_workspaces {
+            if all_workspaces || !workspaces.is_empty() {
                 println!("{}/{}", template.object_workspace(), template.object_name());
             } else {
                 println!("{}", template.object_name());
@@ -4142,7 +4158,7 @@ pub async fn sandbox_template_list(
         return Ok(());
     }
 
-    print_sandbox_template_table(&templates, all_workspaces);
+    print_sandbox_template_table(&templates, all_workspaces || !workspaces.is_empty());
     Ok(())
 }
 
@@ -4960,6 +4976,7 @@ pub async fn service_list(
     page_token: &str,
     workspace: &str,
     all_workspaces: bool,
+    workspaces: &[String],
     output: &str,
     tls: &TlsOptions,
 ) -> Result<()> {
@@ -4969,11 +4986,11 @@ pub async fn service_list(
             sandbox: sandbox.unwrap_or_default().to_string(),
             page_size,
             page_token: page_token.to_string(),
-            workspace_scope: Some(if all_workspaces {
-                openshell_core::proto::all_workspaces_selector()
-            } else {
-                openshell_core::proto::workspace_selector(workspace)
-            }),
+            workspace_scope: Some(list_workspace_selector(
+                workspace,
+                all_workspaces,
+                workspaces,
+            )),
         })
         .await
         .map_err(|status| {
@@ -5012,7 +5029,11 @@ pub async fn service_list(
         return Ok(());
     }
 
-    print_service_endpoint_table(&response.services, server, all_workspaces);
+    print_service_endpoint_table(
+        &response.services,
+        server,
+        all_workspaces || !workspaces.is_empty(),
+    );
     Ok(())
 }
 

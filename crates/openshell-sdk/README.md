@@ -115,6 +115,7 @@ failure.
 `create_sandbox_template`,
 `get_sandbox_template`, `list_sandbox_templates`, `delete_sandbox_template`,
 `list_sandboxes_all_workspaces`, `list_sandbox_templates_all_workspaces`,
+`list_sandboxes_in_workspaces`, `list_sandbox_templates_in_workspaces`,
 `wait_ready`, `wait_deleted`, and `exec`. Curated types (`SandboxSpec`,
 `SandboxRef`, `Health`, `ListOptions`, `SandboxTemplateListOptions`,
 `ExecOptions`, `SandboxPhase`) use SDK-shaped enums rather than raw proto
@@ -136,8 +137,9 @@ for 30 seconds, and a call is retried once without the header if the owner's
 route has no ready endpoints.
 
 Curated calls without a workspace argument explicitly select the `default`
-workspace. Cross-workspace listing uses the separate `*_all_workspaces`
-methods and requires Platform Admin access.
+workspace. Pass 1 to 100 workspace names to the `*_in_workspaces` methods
+for a combined view. The gateway requires access to every selected workspace.
+The `*_all_workspaces` methods require Platform Admin access.
 
 For an accepted sandbox deletion, pass its original ID to `wait_deleted` so a
 same-name replacement does not extend the wait. Both the default and

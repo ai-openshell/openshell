@@ -14,14 +14,13 @@ use crate::auth::authenticator::{AuthFailureReason, AuthMechanism, AuthRejection
 use crate::auth::authz::AuthzPolicy;
 use crate::auth::identity::IdentityProvider;
 use crate::auth::workspace_authz::{
-    AuthorizedWorkspaceScope, MinWorkspaceRole, authorize_list_workspace_selector,
-    authorize_sandbox_workspace, authorize_workspace,
+    MinWorkspaceRole, authorize_list_workspace_selector, authorize_sandbox_workspace,
+    authorize_workspace,
 };
 use crate::compute::{MutationScope, SandboxDeletePreconditions};
 use crate::pagination::Pagination;
 use crate::persistence::{
-    ObjectLabels, ObjectListQuery, ObjectType, PersistenceResult, Store, WriteCondition,
-    generate_name,
+    ObjectLabels, ObjectType, PersistenceResult, Store, WriteCondition, generate_name,
 };
 use crate::tracing_bus::CursoredEvent;
 use crate::watch_cursor::WatchCursor;
@@ -1150,34 +1149,16 @@ pub(super) async fn handle_list_sandboxes(
     if !request.label_selector.is_empty() {
         crate::grpc::validation::validate_label_selector(&request.label_selector)?;
     }
-    let workspace = if matches!(scope, AuthorizedWorkspaceScope::AllWorkspaces) {
-        None
-    } else {
-        let AuthorizedWorkspaceScope::Workspace(authz) = scope else {
-            unreachable!("all-workspaces scope handled above")
-        };
-        let workspace = super::workspace::resolve_workspace(state.store.as_ref(), &authz.workspace)
-            .await?
-            .name;
-        Some(workspace)
-    };
-    let scope_fingerprint = workspace.as_deref().unwrap_or("*");
+    let scope = scope.resolve(state.store.as_ref()).await?;
+    let scope_fingerprint = scope.fingerprint();
     let pagination = Pagination::new(
         request.page_size,
         &request.page_token,
         "ListSandboxes",
-        &[scope_fingerprint, &request.label_selector],
+        &[&scope_fingerprint, &request.label_selector],
     )?;
     let after = pagination.object_cursor()?;
-    let query = match (workspace.as_deref(), request.label_selector.as_str()) {
-        (None, "") => ObjectListQuery::AllWorkspaces,
-        (None, selector) => ObjectListQuery::AllWorkspacesSelector(selector),
-        (Some(workspace), "") => ObjectListQuery::Workspace(workspace),
-        (Some(workspace), selector) => ObjectListQuery::WorkspaceSelector {
-            workspace,
-            label_selector: selector,
-        },
-    };
+    let query = scope.query(&request.label_selector);
     let page = state
         .store
         .list_message_page::<Sandbox>(query, after.as_ref(), pagination.page_size())
@@ -1333,34 +1314,16 @@ pub(super) async fn handle_list_sandbox_templates(
     if !request.label_selector.is_empty() {
         crate::grpc::validation::validate_label_selector(&request.label_selector)?;
     }
-    let workspace = if matches!(scope, AuthorizedWorkspaceScope::AllWorkspaces) {
-        None
-    } else {
-        let AuthorizedWorkspaceScope::Workspace(authz) = scope else {
-            unreachable!("all-workspaces scope handled above")
-        };
-        let workspace = super::workspace::resolve_workspace(state.store.as_ref(), &authz.workspace)
-            .await?
-            .name;
-        Some(workspace)
-    };
-    let scope_fingerprint = workspace.as_deref().unwrap_or("*");
+    let scope = scope.resolve(state.store.as_ref()).await?;
+    let scope_fingerprint = scope.fingerprint();
     let pagination = Pagination::new(
         request.page_size,
         &request.page_token,
         "ListSandboxTemplates",
-        &[scope_fingerprint, &request.label_selector],
+        &[&scope_fingerprint, &request.label_selector],
     )?;
     let after = pagination.object_cursor()?;
-    let query = match (workspace.as_deref(), request.label_selector.as_str()) {
-        (None, "") => ObjectListQuery::AllWorkspaces,
-        (None, selector) => ObjectListQuery::AllWorkspacesSelector(selector),
-        (Some(workspace), "") => ObjectListQuery::Workspace(workspace),
-        (Some(workspace), selector) => ObjectListQuery::WorkspaceSelector {
-            workspace,
-            label_selector: selector,
-        },
-    };
+    let query = scope.query(&request.label_selector);
     let page = state
         .store
         .list_message_page::<SandboxWorkloadTemplate>(query, after.as_ref(), pagination.page_size())
@@ -8994,6 +8957,21 @@ mod tests {
 
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].object_name(), "gpu-kata");
+
+        let selected = handle_list_sandbox_templates(
+            &state,
+            authed_request(ListSandboxTemplatesRequest {
+                workspace_scope: Some(openshell_core::proto::workspaces_selector([
+                    "default".to_string()
+                ])),
+                label_selector: "team=runtime".to_string(),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        assert_eq!(selected.templates, listed);
     }
 
     #[tokio::test]
@@ -10863,6 +10841,62 @@ mod tests {
         .unwrap()
         .into_inner();
         assert_eq!(listed.sandboxes.len(), 2);
+
+        let finite_scope = openshell_core::proto::workspaces_selector([
+            "beta".to_string(),
+            "default".to_string(),
+            "beta".to_string(),
+        ]);
+        let finite_page = handle_list_sandboxes(
+            &state,
+            authed_request(ListSandboxesRequest {
+                page_size: 1,
+                page_token: String::new(),
+                label_selector: String::new(),
+                workspace_scope: Some(finite_scope.clone()),
+            }),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        assert_eq!(finite_page.sandboxes.len(), 1);
+        assert!(!finite_page.next_page_token.is_empty());
+        let normalized_finite_page = handle_list_sandboxes(
+            &state,
+            authed_request(ListSandboxesRequest {
+                page_size: 1,
+                page_token: finite_page.next_page_token.clone(),
+                label_selector: String::new(),
+                workspace_scope: Some(openshell_core::proto::workspaces_selector([
+                    "default".to_string(),
+                    "beta".to_string(),
+                ])),
+            }),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        assert_eq!(normalized_finite_page.sandboxes.len(), 1);
+        assert!(normalized_finite_page.next_page_token.is_empty());
+        assert_ne!(
+            finite_page.sandboxes[0].object_id(),
+            normalized_finite_page.sandboxes[0].object_id()
+        );
+        let changed_selection = handle_list_sandboxes(
+            &state,
+            authed_request(ListSandboxesRequest {
+                page_size: 1,
+                page_token: finite_page.next_page_token,
+                label_selector: String::new(),
+                workspace_scope: Some(openshell_core::proto::workspaces_selector([
+                    "default".to_string()
+                ])),
+            }),
+        )
+        .await
+        .expect_err("page token must be bound to the normalized workspace set");
+        assert_eq!(changed_selection.code(), tonic::Code::InvalidArgument);
+
         let first_page = handle_list_sandboxes(
             &state,
             authed_request(ListSandboxesRequest {

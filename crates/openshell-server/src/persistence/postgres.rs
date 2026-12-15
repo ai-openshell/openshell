@@ -1779,6 +1779,22 @@ LIMIT $2 OFFSET $3
                         .map_err(|e| PersistenceError::Encode(e.to_string()))?,
                 );
             }
+            ObjectListQuery::Workspaces {
+                workspaces,
+                label_selector,
+            } => {
+                sql.push(" AND o.workspace IN (");
+                let mut separated = sql.separated(", ");
+                for workspace in workspaces {
+                    separated.push_bind(workspace);
+                }
+                separated.push_unseparated(")");
+                if !label_selector.is_empty() {
+                    let labels = serde_json::to_value(parse_label_selector(label_selector)?)
+                        .map_err(|e| PersistenceError::Encode(e.to_string()))?;
+                    sql.push(" AND o.labels @> ").push_bind(labels);
+                }
+            }
             ObjectListQuery::AllWorkspacesSelector(label_selector) => {
                 let labels = serde_json::to_value(parse_label_selector(label_selector)?)
                     .map_err(|e| PersistenceError::Encode(e.to_string()))?;
