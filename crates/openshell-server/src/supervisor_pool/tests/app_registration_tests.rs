@@ -37,11 +37,23 @@ async fn connect_host(
     tokio::sync::mpsc::Sender<HostMessage>,
     Result<tonic::Streaming<HostGatewayMessage>, Status>,
 ) {
+    connect_host_with_port(client, epoch, address, 9443).await
+}
+
+async fn connect_host_with_port(
+    client: &mut SupervisorHostClient<tonic::transport::Channel>,
+    epoch: u64,
+    address: &str,
+    port: u32,
+) -> (
+    tokio::sync::mpsc::Sender<HostMessage>,
+    Result<tonic::Streaming<HostGatewayMessage>, Status>,
+) {
     let (tx, rx) = tokio::sync::mpsc::channel(8);
     tx.send(HostMessage {
         payload: Some(host_message::Payload::Hello(HostHello {
             instance_id: "host-process".into(),
-            app_listener_port: 9443,
+            app_listener_port: port,
             connection_epoch: epoch,
             member: Some(PoolMember {
                 member_id: "host".into(),
@@ -62,7 +74,7 @@ async fn connect_host(
 }
 
 #[tokio::test]
-async fn gateway_registers_application_endpoint_without_a_compute_driver_extension() {
+async fn gateway_requires_host_port_confirmation_without_a_compute_driver_extension() {
     let (mut state, owner, report) = installed_fixture().await;
     let controller = SupervisorHostController::new();
     let inner = Arc::get_mut(&mut state).unwrap();
@@ -70,13 +82,25 @@ async fn gateway_registers_application_endpoint_without_a_compute_driver_extensi
         .compute
         .clone()
         .with_supervisor_host(Some(controller.clone()));
-    state
+    // A gateway-first upgrade starts with a ready legacy report and a cached
+    // endpoint. No membership writer runs until explicitly refreshed below.
+    let report_id = report_object_id("pool-route:sandbox", owner.auth_epoch.unwrap().get());
+    let old_report = state
         .store
-        .delete(MEMBER_OBJECT_TYPE, &member_object_id("host"))
+        .get(REPORT_OBJECT_TYPE, &report_id)
         .await
+        .unwrap()
         .unwrap();
-    // Keep the fixture's durable assignment/attachment evidence, but let the
-    // real membership task publish this new host's listener registration.
+    let mut legacy: serde_json::Value = serde_json::from_slice(&old_report.payload).unwrap();
+    legacy.as_object_mut().unwrap().remove("app_listener_port");
+    crate::grpc::service_advertisement::test_support::put_authority(
+        &state,
+        REPORT_OBJECT_TYPE,
+        &report_id,
+        &old_report.name,
+        legacy,
+    )
+    .await;
     let pool = SupervisorPool::new(
         state.store.clone(),
         controller.clone(),
@@ -86,8 +110,6 @@ async fn gateway_registers_application_endpoint_without_a_compute_driver_extensi
         Arc::default(),
         Some(9443),
     );
-    let (shutdown, shutdown_rx) = tokio::sync::watch::channel(false);
-    pool.start_membership_heartbeat(shutdown_rx);
     let route = "pool-route:sandbox";
     controller.update_pool(
         PoolView {
@@ -143,7 +165,37 @@ async fn gateway_registers_application_endpoint_without_a_compute_driver_extensi
     let mut client = SupervisorHostClient::connect(format!("http://{address}"))
         .await
         .unwrap();
-    let (tx, stream) = connect_host(&mut client, 1, "10.0.0.7:5500").await;
+    let (_legacy_tx, legacy_stream) =
+        connect_host_with_port(&mut client, 1, "10.0.0.7:5500", 0).await;
+    let mut legacy_stream = legacy_stream.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(host_gateway_message::Payload::Assignments(assignments)) =
+                legacy_stream.message().await.unwrap().unwrap().payload
+            {
+                assert_eq!(assignments.instances[0].route, route);
+                break;
+            }
+        }
+    })
+    .await
+    .expect("missing app confirmation must not block assignments");
+    // The old endpoint has not been cleared by membership refresh. It must
+    // still be insufficient to admit the first installation on this gateway.
+    assert!(
+        state
+            .store
+            .get(MEMBER_OBJECT_TYPE, &member_object_id("host"))
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(
+        accept(&state, &owner, &report).await.unwrap_err().code(),
+        tonic::Code::FailedPrecondition
+    );
+    assert!(snapshot(&state).await.routes.is_empty());
+    let (tx, stream) = connect_host(&mut client, 2, "10.0.0.7:5500").await;
     let mut stream = stream.unwrap();
     let Some(host_gateway_message::Payload::Accepted(accepted)) =
         stream.message().await.unwrap().unwrap().payload
@@ -181,6 +233,7 @@ async fn gateway_registers_application_endpoint_without_a_compute_driver_extensi
     .expect("listener registration must not prevent assignment delivery");
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
+            pool.refresh_members().await;
             let record = state
                 .store
                 .get(MEMBER_OBJECT_TYPE, &member_object_id("host"))
@@ -197,35 +250,6 @@ async fn gateway_registers_application_endpoint_without_a_compute_driver_extensi
     })
     .await
     .expect("host membership must persist its advertised listener");
-    accept(&state, &owner, &report).await.unwrap();
-    let published = snapshot(&state).await;
-    assert_eq!(published.routes.len(), 1);
-    let endpoint = published.routes[0].endpoint.as_ref().unwrap();
-    assert_eq!(endpoint.host, "10.0.0.7");
-    assert_eq!(endpoint.port, 9443);
-    let before = controller.connected_members();
-    let (_, conflict) = connect_host(&mut client, 2, "10.0.9.10:5500").await;
-    assert_eq!(
-        conflict.unwrap_err().code(),
-        tonic::Code::FailedPrecondition
-    );
-    assert_eq!(controller.connected_members(), before);
-    pool.refresh_members().await;
-    let stored = state
-        .store
-        .get(MEMBER_OBJECT_TYPE, &member_object_id("host"))
-        .await
-        .unwrap()
-        .unwrap();
-    let stored: MemberPayload = serde_json::from_slice(&stored.payload).unwrap();
-    assert_eq!(stored.runtime_address, "10.0.0.7:5500");
-    assert_eq!(stored.app_endpoint.unwrap().host, "10.0.0.7");
-    assert_eq!(snapshot(&state).await.routes.len(), 1);
-    let members = controller.connected_members();
-    assert_eq!(members.len(), 1);
-    assert_eq!(members[0].process_id, "host-process");
-    // The same inbound stream remains usable; no second hello/attach is sent.
-    assert!(!accepted.session_id.is_empty());
     tx.send(HostMessage {
         payload: Some(host_message::Payload::Status(
             openshell_supervisor_control::proto::HostStatus {
@@ -250,8 +274,42 @@ async fn gateway_registers_application_endpoint_without_a_compute_driver_extensi
     })
     .await
     .expect("the original host stream must still process status reports");
+    pool.record_reports(
+        &pool.owners().await.unwrap(),
+        &pool.report_rows().await.unwrap(),
+    )
+    .await;
+    accept(&state, &owner, &report).await.unwrap();
+    let published = snapshot(&state).await;
+    assert_eq!(published.routes.len(), 1);
+    let endpoint = published.routes[0].endpoint.as_ref().unwrap();
+    assert_eq!(endpoint.host, "10.0.0.7");
+    assert_eq!(endpoint.port, 9443);
+    let before = controller.connected_members();
+    let (_, conflict) = connect_host(&mut client, 3, "10.0.9.10:5500").await;
+    assert_eq!(
+        conflict.unwrap_err().code(),
+        tonic::Code::FailedPrecondition
+    );
+    assert_eq!(controller.connected_members(), before);
+    pool.refresh_members().await;
+    let stored = state
+        .store
+        .get(MEMBER_OBJECT_TYPE, &member_object_id("host"))
+        .await
+        .unwrap()
+        .unwrap();
+    let stored: MemberPayload = serde_json::from_slice(&stored.payload).unwrap();
+    assert_eq!(stored.runtime_address, "10.0.0.7:5500");
+    assert_eq!(stored.app_endpoint.unwrap().host, "10.0.0.7");
+    assert_eq!(snapshot(&state).await.routes.len(), 1);
+    let members = controller.connected_members();
+    assert_eq!(members.len(), 1);
+    assert_eq!(members[0].process_id, "host-process");
+    // The same inbound stream remains usable; no second hello/attach is sent.
+    assert!(!accepted.session_id.is_empty());
     // A consistent reconnect reuses the process binding without a driver extension.
-    let (_reconnect_tx, reconnect) = connect_host(&mut client, 2, "10.0.0.7:5500").await;
+    let (_reconnect_tx, reconnect) = connect_host(&mut client, 3, "10.0.0.7:5500").await;
     let mut reconnect = reconnect.unwrap();
     let Some(host_gateway_message::Payload::Accepted(reconnected)) =
         reconnect.message().await.unwrap().unwrap().payload
@@ -261,19 +319,21 @@ async fn gateway_registers_application_endpoint_without_a_compute_driver_extensi
     assert_ne!(accepted.session_id, reconnected.session_id);
     pool.refresh_members().await;
     assert_eq!(snapshot(&state).await.routes.len(), 1);
-    shutdown.send(true).unwrap();
     heartbeat.abort();
     server.abort();
 }
 
 #[tokio::test]
-async fn port_change_withholds_discovery_until_the_host_confirms_the_listener() {
-    let (mut state, owner, report) = installed_fixture().await;
-    Arc::get_mut(&mut state)
-        .unwrap()
-        .config
-        .supervisor_app_listener
-        .port = 9444;
+async fn port_change_reconciles_discovery_after_supervisor_rollout() {
+    let (state, owner, mut report) = installed_fixture().await;
+    accept(&state, &owner, &report).await.unwrap();
+    let initial = snapshot(&state).await;
+    assert_eq!(initial.routes[0].endpoint.as_ref().unwrap().port, 9443);
+    let (mut rolled_gateway, _, _) = installed_fixture().await;
+    let inner = Arc::get_mut(&mut rolled_gateway).unwrap();
+    inner.store = state.store.clone();
+    inner.config.supervisor_app_listener.port = 9444;
+    let state = rolled_gateway;
     let mut hello = HostHello {
         instance_id: "host-process".into(),
         connection_epoch: 2,
@@ -301,32 +361,111 @@ async fn port_change_withholds_discovery_until_the_host_confirms_the_listener() 
         Arc::default(),
         Some(9444),
     );
-    pool.write_member(&ConnectedMember {
+    let mut member = ConnectedMember {
         member_id: "host".into(),
         process_id: hello.instance_id.clone(),
         runtime_address: "10.0.0.7:5500".into(),
         app_endpoint: endpoint,
         app_listener_port: hello.app_listener_port,
         leaving: false,
-        connected_at_ms: now_ms(),
+        connected_at_ms: 1,
         node: None,
-    })
-    .await
-    .unwrap();
+    };
+    pool.write_member(&member).await.unwrap();
+    report.lease_sequence += 1;
     assert_eq!(
         accept(&state, &owner, &report).await.unwrap_err().code(),
         tonic::Code::FailedPrecondition
     );
-    assert!(snapshot(&state).await.routes.is_empty());
+    assert_eq!(
+        snapshot(&state).await.routes,
+        initial.routes,
+        "the acknowledged installation survives the control-stream interruption"
+    );
+
+    // The replacement binds the new port and registers through the same contract.
     hello.instance_id = "replacement-process".into();
     hello.app_listener_port = 9444;
-    assert_eq!(
-        app_registration::register(&state, &hello)
-            .await
-            .unwrap()
-            .unwrap()
-            .port,
-        9444
+    member.process_id.clone_from(&hello.instance_id);
+    member.app_listener_port = hello.app_listener_port;
+    member.app_endpoint = app_registration::register(&state, &hello).await.unwrap();
+    member.connected_at_ms = 2;
+    pool.write_member(&member).await.unwrap();
+    let route = "pool-route:sandbox";
+    let owner_row = state
+        .store
+        .get(OWNER_OBJECT_TYPE, &owner_object_id(route))
+        .await
+        .unwrap()
+        .unwrap();
+    let mut pool_owner: OwnerPayload = serde_json::from_slice(&owner_row.payload).unwrap();
+    pool_owner.process_id.clone_from(&hello.instance_id);
+    state
+        .store
+        .put(
+            OWNER_OBJECT_TYPE,
+            &owner_row.id,
+            &owner_row.name,
+            "",
+            &serde_json::to_vec(&pool_owner).unwrap(),
+            None,
+        )
+        .await
+        .unwrap();
+    let owners = crate::supervisor_owner::SupervisorOwnerIndex::new(
+        state.store.clone(),
+        crate::supervisor_owner::OWNER_TTL,
+    );
+    owners.release_if_current(&owner).await.unwrap();
+    let replacement = owners
+        .publish_term(
+            "sandbox",
+            "replacement-session",
+            "replacement-instance",
+            1,
+            owner.auth_epoch,
+            "replica",
+            "local://replica",
+        )
+        .await
+        .unwrap();
+    crate::config_delivery::discovery_changed(&state, Some("default"));
+    assert!(
+        snapshot(&state).await.routes.is_empty(),
+        "a replacement instance fences the earlier installation"
+    );
+    // Ready authority from the old process cannot authorize a new installation.
+    assert!(accept(&state, &replacement, &report).await.is_err());
+    let report_id = report_object_id(route, owner.auth_epoch.unwrap().get());
+    let row = state
+        .store
+        .get(REPORT_OBJECT_TYPE, &report_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut ready: ReportPayload = serde_json::from_slice(&row.payload).unwrap();
+    ready.process_id.clone_from(&hello.instance_id);
+    ready.app_listener_port = hello.app_listener_port;
+    ready.connected_at_ms = member.connected_at_ms;
+    state
+        .store
+        .put(
+            REPORT_OBJECT_TYPE,
+            &row.id,
+            &row.name,
+            "",
+            &serde_json::to_vec(&ready).unwrap(),
+            None,
+        )
+        .await
+        .unwrap();
+    accept(&state, &replacement, &report).await.unwrap();
+    let recovered = snapshot(&state).await;
+    assert_eq!(recovered.routes.len(), 1);
+    assert_eq!(recovered.routes[0].endpoint.as_ref().unwrap().port, 9444);
+    assert_ne!(
+        recovered.routes[0].installation_version,
+        initial.routes[0].installation_version
     );
 }
 

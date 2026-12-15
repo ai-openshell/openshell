@@ -2592,8 +2592,10 @@ its configured app port. Both listeners must be reachable on that IP.
 Loopback and link-local addresses are rejected; private network addresses are
 supported.
 The supervisor must confirm that it has bound the configured port. Until it
-does, the gateway withholds application routes while sandbox management
-continues. Roll out supervisors after changing the listener port.
+does, the gateway withholds new application installations while sandbox management
+continues. Roll out supervisors after changing the listener port. After a replacement
+binds the new port and reports its installed routes, discovery publishes its new
+endpoint. Traffic can be interrupted during the rollout.
 Registration requires no compute-driver
 endpoint lookup or Kubernetes Pod/Service lookup. Keep supervisor credentials
 outside workloads and restrict ingress access to the intended supervisor network.

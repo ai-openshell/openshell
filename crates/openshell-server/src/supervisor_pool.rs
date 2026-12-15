@@ -347,6 +347,10 @@ struct ReportPayload {
     route: String,
     member_id: String,
     process_id: String,
+    /// The reporting host connection's bound-port confirmation. Legacy
+    /// reports cannot authorize new application installations.
+    #[serde(default)]
+    app_listener_port: u32,
     auth_epoch: u64,
     sandbox_id: String,
     phase: i32,
@@ -639,7 +643,7 @@ async fn app_endpoint_authority_from(
     {
         return Ok(false);
     }
-    if require_live_member {
+    let connected_at_ms = if require_live_member {
         let Some(member_row) = store
             .record(MEMBER_OBJECT_TYPE, &member_object_id(&owner.member_id))
             .await?
@@ -662,7 +666,10 @@ async fn app_endpoint_authority_from(
         {
             return Ok(false);
         }
-    }
+        Some(member.connected_at_ms)
+    } else {
+        None
+    };
     let Some(report_row) = store
         .record(
             REPORT_OBJECT_TYPE,
@@ -682,7 +689,11 @@ async fn app_endpoint_authority_from(
         // Readiness tracks the gateway control session. A previously accepted
         // attachment still serves while that session reconnects; only new
         // admission needs a currently accepted control session.
-        && (!require_live_member || report.ready)
+        && (!require_live_member
+            || (report.ready
+                && report.app_listener_port != 0
+                && report.app_listener_port == endpoint.port
+                && connected_at_ms == Some(report.connected_at_ms)))
         && report.phase == SandboxInstancePhase::Supervising as i32)
 }
 
@@ -2914,6 +2925,7 @@ impl SupervisorPool {
                 route: route.clone(),
                 member_id: report.member_id,
                 process_id: report.process_id,
+                app_listener_port: report.app_listener_port,
                 auth_epoch,
                 sandbox_id: report.status.sandbox_id,
                 phase: report.status.phase,
@@ -3947,7 +3959,7 @@ mod tests {
                     port: 9443,
                 }),
                 leaving,
-                connected_at_ms: now_ms(),
+                connected_at_ms: 0,
                 node: Some(member_id.to_string()),
             })
             .await
@@ -5025,6 +5037,7 @@ mod tests {
             route: "rt-route-a000".to_string(),
             member_id: "m1".to_string(),
             process_id: process.to_string(),
+            app_listener_port: 9443,
             auth_epoch: 1,
             sandbox_id: "sandbox-a".to_string(),
             phase: 2,
@@ -5068,6 +5081,7 @@ mod tests {
                 route: route.clone(),
                 member_id: member.to_string(),
                 process_id: process.to_string(),
+                app_listener_port: 9443,
                 auth_epoch,
                 sandbox_id: "sandbox-m1-0".to_string(),
                 phase: 2,
@@ -5267,6 +5281,7 @@ mod tests {
                     route: format!("rt-filler-{index:05}"),
                     member_id: "m1".to_string(),
                     process_id: "p1".to_string(),
+                    app_listener_port: 9443,
                     auth_epoch: 1,
                     sandbox_id: "sandbox-filler".to_string(),
                     phase: 2,
@@ -5304,6 +5319,7 @@ mod tests {
                 route: route.clone(),
                 member_id: "m2".to_string(),
                 process_id: "p2".to_string(),
+                app_listener_port: 9443,
                 auth_epoch: 1,
                 sandbox_id: sandbox.clone(),
                 phase: 2,
@@ -6149,6 +6165,7 @@ mod tests {
         MemberReport {
             member_id: member_id.to_string(),
             process_id: process_id.to_string(),
+            app_listener_port: 9443,
             auth_epoch,
             connected_at_ms,
             status: SandboxInstanceStatus {
@@ -6338,12 +6355,13 @@ mod tests {
             route: route.clone(),
             member_id: "m1".into(),
             process_id: "p1".into(),
+            app_listener_port: 9443,
             auth_epoch: 1,
             sandbox_id: sandbox_id.clone(),
             phase: SandboxInstancePhase::Supervising as i32,
             ready: true,
             exit_code: 0,
-            connected_at_ms: now_ms(),
+            connected_at_ms: member_record(&fixture, "m1").await.connected_at_ms,
         };
         fixture.write_report(report.clone()).await;
         let mut authority = crate::persistence::object_view::ObjectView::default();
@@ -6366,6 +6384,31 @@ mod tests {
                 .await
                 .unwrap()
         );
+        for (port, connected_at_ms) in [
+            (0, report.connected_at_ms),
+            (9444, report.connected_at_ms),
+            (9443, report.connected_at_ms + 1),
+        ] {
+            fixture
+                .write_report(ReportPayload {
+                    app_listener_port: port,
+                    connected_at_ms,
+                    ..report.clone()
+                })
+                .await;
+            assert!(
+                !app_endpoint_current(&fixture.store, &sandbox, &endpoint)
+                    .await
+                    .unwrap(),
+                "admission requires port confirmation from the member's reporting connection"
+            );
+            assert!(
+                app_endpoint_attached_from(fixture.store.as_ref(), &sandbox, &endpoint)
+                    .await
+                    .unwrap(),
+                "port confirmation only gates new admission"
+            );
+        }
         fixture
             .write_report(ReportPayload {
                 ready: false,
@@ -6694,6 +6737,7 @@ mod tests {
                     route: route.clone(),
                     member_id: "m1".to_string(),
                     process_id: "p1".to_string(),
+                    app_listener_port: 9443,
                     auth_epoch,
                     sandbox_id: "sandbox".to_string(),
                     phase: 2,
@@ -6735,6 +6779,7 @@ mod tests {
                 route: route.clone(),
                 member_id: "m1".to_string(),
                 process_id: "p1".to_string(),
+                app_listener_port: 9443,
                 auth_epoch: 2,
                 sandbox_id: "sandbox".to_string(),
                 phase: 2,
@@ -6750,6 +6795,7 @@ mod tests {
                 route: route.clone(),
                 member_id: "m1".to_string(),
                 process_id: "p1".to_string(),
+                app_listener_port: 9443,
                 auth_epoch: 2,
                 sandbox_id: "sandbox".to_string(),
                 phase: 3,

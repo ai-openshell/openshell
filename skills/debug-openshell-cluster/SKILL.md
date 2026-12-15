@@ -2009,8 +2009,13 @@ credentials authorize the address claim; keep them outside workloads and restric
 ingress connectivity to the intended supervisor network.
 Reconnects of the same process reuse its persisted registration and reject a
 changed runtime address. Replacement processes register again. Installation
-reports validate against gateway assignment and attachment records. The gateway
-selects the assignment through a durable lookup by immutable sandbox ID and runtime
+reports validate against gateway assignment and attachment records. New admission
+also requires the ready report's port confirmation to match the member's host
+connection before accepting a new installation. Legacy reports cannot authorize
+new installations; existing acknowledged routes survive control-stream interruptions.
+After a port-changing supervisor rollout, verify that discovery publishes the new
+port once the replacement registers and reports ready.
+The gateway selects the assignment through a durable lookup by immutable sandbox ID and runtime
 generation; the supervisor report supplies no assignment handle. For missing
 application discovery, check the advertised runtime IP, configured listener port,
 listener TLS configuration, NetworkPolicy, and current assignment/attachment.
