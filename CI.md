@@ -432,7 +432,9 @@ reruns without overwriting earlier evidence.
 
 `release-notes.yml` uses Claude Code Action through NVIDIA Inference Hub to
 summarize PRs since the previous stable tag. Prereleases retain a `release-notes`
-artifact, with advisory failures. Stable releases publish the promoted
+artifact, with advisory failures. Stable v0.1.13 promotion of v0.1.13-pre.7
+uses the temporary notes in `.github/release-notes/v0.1.13.md`.
+Remove this override after the release. Other stable releases publish the promoted
 prerelease's preview with the prerelease tag replaced by the stable tag. If that
 preview is missing or expired, the Release workflow's notes job generates new
 notes and requires generation to succeed before publishing. That job's summary

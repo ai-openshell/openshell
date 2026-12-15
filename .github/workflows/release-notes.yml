@@ -47,10 +47,26 @@ jobs:
       ANTHROPIC_BASE_URL: ${{ vars.ANTHROPIC_BASE_URL }}
       ANTHROPIC_MODEL: ${{ vars.ANTHROPIC_MODEL }}
     steps:
+      # Temporary fallback for the candidate whose preview failed.
+      - name: Check out prepared notes for v0.1.13
+        if: ${{ inputs.release-tag == 'v0.1.13' && inputs.preview-tag == 'v0.1.13-pre.7' }}
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Use prepared notes for v0.1.13
+        id: override
+        if: ${{ inputs.release-tag == 'v0.1.13' && inputs.preview-tag == 'v0.1.13-pre.7' }}
+        run: |
+          cp .github/release-notes/v0.1.13.md release-notes.md
+          echo 'used=true' >> "$GITHUB_OUTPUT"
+          echo 'Release notes use the v0.1.13-pre.7 override.' >> "$GITHUB_STEP_SUMMARY"
+
       # Without a preview (missing or expired), the notes are generated instead.
       - name: Reuse the prerelease notes preview
         id: preview
-        if: ${{ inputs.preview-run-id != '' }}
+        if: ${{ steps.override.outputs.used != 'true' && inputs.preview-run-id != '' }}
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -70,7 +86,7 @@ jobs:
           fi
 
       - name: Check out release source
-        if: ${{ steps.preview.outputs.reused != 'true' }}
+        if: ${{ steps.override.outputs.used != 'true' && steps.preview.outputs.reused != 'true' }}
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
@@ -79,7 +95,7 @@ jobs:
 
       - name: Prepare release notes
         id: comparison
-        if: ${{ steps.preview.outputs.reused != 'true' }}
+        if: ${{ steps.override.outputs.used != 'true' && steps.preview.outputs.reused != 'true' }}
         shell: bash
         env:
           RELEASE_TAG: ${{ inputs.release-tag }}
@@ -98,7 +114,7 @@ jobs:
           echo "url=${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/compare/${BASE_TAG}...${RELEASE_TAG}" >> "$GITHUB_OUTPUT"
 
       - name: Write notes with Claude
-        if: ${{ steps.preview.outputs.reused != 'true' }}
+        if: ${{ steps.override.outputs.used != 'true' && steps.preview.outputs.reused != 'true' }}
         uses: anthropics/claude-code-action@374f254f5efaf968abfe15d399fd90972e8138b9 # v1
         env:
           GH_TOKEN: ${{ github.token }}
