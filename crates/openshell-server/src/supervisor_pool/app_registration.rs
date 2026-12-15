@@ -23,6 +23,17 @@ fn listener_confirmed(state: &ServerState, hello: &HostHello) -> bool {
         && hello.app_listener_port == u32::from(state.config.supervisor_app_listener.port)
 }
 
+pub(super) fn application_ip_allowed(ip: std::net::IpAddr) -> bool {
+    let ip = ip.to_canonical();
+    !ip.is_unspecified()
+        && !ip.is_multicast()
+        && !ip.is_loopback()
+        && match ip {
+            std::net::IpAddr::V4(ip) => !ip.is_link_local(),
+            std::net::IpAddr::V6(ip) => !ip.is_unicast_link_local(),
+        }
+}
+
 pub async fn register(
     state: &ServerState,
     hello: &HostHello,
@@ -43,8 +54,7 @@ pub async fn register(
         .runtime_address
         .parse()
         .map_err(|_| Status::failed_precondition("invalid supervisor runtime address"))?;
-    if address.ip().is_unspecified()
-        || address.ip().is_multicast()
+    if !application_ip_allowed(address.ip())
         || address.port() == 0
         || state.config.supervisor_app_listener.port == 0
     {
@@ -86,6 +96,7 @@ pub async fn cached(
             if let Some(endpoint) = cached.app_endpoint
                 && listener_confirmed(state, hello)
                 && endpoint.port == u32::from(state.config.supervisor_app_listener.port)
+                && endpoint.host.parse().is_ok_and(application_ip_allowed)
             {
                 return Ok(Some(endpoint));
             }

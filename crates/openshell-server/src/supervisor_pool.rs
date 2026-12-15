@@ -1229,7 +1229,10 @@ impl SupervisorPool {
             .filter(|endpoint| {
                 self.app_listener_port.map(u32::from) == Some(endpoint.port)
                     && endpoint.port == member.app_listener_port
-                    && endpoint.host.parse::<std::net::IpAddr>().is_ok()
+                    && endpoint
+                        .host
+                        .parse()
+                        .is_ok_and(app_registration::application_ip_allowed)
             });
         let payload = MemberPayload {
             member_id: member.member_id.clone(),

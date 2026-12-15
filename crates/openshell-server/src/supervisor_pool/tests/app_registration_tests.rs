@@ -358,3 +358,65 @@ async fn unconfirmed_listener_cannot_reuse_a_matching_cached_endpoint() {
         );
     }
 }
+
+#[tokio::test]
+async fn unsafe_cached_application_addresses_are_not_reused() {
+    let (state, _owner, _report) = installed_fixture().await;
+    let id = member_object_id("host");
+    let row = state
+        .store
+        .get(MEMBER_OBJECT_TYPE, &id)
+        .await
+        .unwrap()
+        .unwrap();
+    let original: serde_json::Value = serde_json::from_slice(&row.payload).unwrap();
+    for address in [
+        "127.0.0.1:5500",
+        "[::1]:5500",
+        "169.254.169.254:5500",
+        "[fe80::1]:5500",
+        "[::ffff:127.0.0.1]:5500",
+    ] {
+        let mut member = original.clone();
+        member["runtime_address"] = address.into();
+        member["app_endpoint"]["host"] = address
+            .parse::<std::net::SocketAddr>()
+            .unwrap()
+            .ip()
+            .to_string()
+            .into();
+        crate::grpc::service_advertisement::test_support::put_authority(
+            &state,
+            MEMBER_OBJECT_TYPE,
+            &id,
+            "host",
+            member,
+        )
+        .await;
+        let hello = HostHello {
+            instance_id: "host-process".into(),
+            connection_epoch: 2,
+            app_listener_port: 9443,
+            member: Some(PoolMember {
+                member_id: "host".into(),
+                runtime_address: address.into(),
+            }),
+            ..Default::default()
+        };
+        assert!(
+            app_registration::cached(&state, &hello)
+                .await
+                .unwrap()
+                .is_none(),
+            "{address}"
+        );
+        assert_eq!(
+            app_registration::register(&state, &hello)
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::FailedPrecondition,
+            "{address}"
+        );
+    }
+}

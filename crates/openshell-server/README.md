@@ -424,7 +424,8 @@ in the host's advertised runtime address and its configured application-listener
 port. Runtime and
 application listeners must share a reachable IP. The host confirms its bound app
 port in its hello; a missing or mismatched port withholds application routes
-without blocking sandbox assignment delivery. Supervisor credentials authorize
+without blocking sandbox assignment delivery. Loopback and link-local backend
+IPs, including IPv4-mapped IPv6 forms, are rejected. Supervisor credentials authorize
 this address claim; no compute-driver RPC or Kubernetes Pod/Service lookup is
 involved. Keep supervisor credentials outside workloads and restrict connectivity
 to the intended supervisor network.

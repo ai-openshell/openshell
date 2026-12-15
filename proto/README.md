@@ -102,6 +102,8 @@ The host hello also confirms the successfully bound application-listener port.
 The gateway withholds routes when the port is missing or differs from its
 configuration, including cached registrations; sandbox assignment delivery
 continues.
+Loopback and link-local addresses are rejected, including IPv4-mapped IPv6
+forms. Private network addresses remain supported.
 The supervisor credential authorizes this address claim; registration does not
 resolve Kubernetes Pods or Services. Keep these credentials outside workloads
 and restrict supervisor and ingress connectivity to the intended network.

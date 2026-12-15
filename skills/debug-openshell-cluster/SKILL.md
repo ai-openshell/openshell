@@ -2001,7 +2001,9 @@ their authenticated assignment stream. The gateway combines the IP in
 on that IP. The host hello must confirm the configured bound app port. During
 a port change, old or unconfirmed supervisors keep managing sandboxes but do
 not register new application routes; check the supervisor rollout and
-`OPENSHELL_APP_LISTEN_ADDRESS`. There is no endpoint-resolution RPC to the workload compute driver
+`OPENSHELL_APP_LISTEN_ADDRESS`. Loopback and link-local addresses, including
+IPv4-mapped IPv6 forms, cannot be application backends; advertise a reachable
+private or public supervisor IP. There is no endpoint-resolution RPC to the workload compute driver
 and no Kubernetes Pod/Service lookup for listener registration. Supervisor
 credentials authorize the address claim; keep them outside workloads and restrict
 ingress connectivity to the intended supervisor network.

@@ -68,6 +68,14 @@ async fn host_registration_requires_a_usable_runtime_address() {
         "[::]:5500",
         "224.0.0.1:5500",
         "[ff02::1]:5500",
+        "127.0.0.1:5500",
+        "127.42.0.1:5500",
+        "[::1]:5500",
+        "169.254.169.254:5500",
+        "[fe80::1]:5500",
+        "[febf::1]:5500",
+        "[::ffff:127.0.0.1]:5500",
+        "[::ffff:169.254.1.1]:5500",
         "10.0.0.7:0",
     ] {
         let mut greeting = hello();
@@ -81,10 +89,7 @@ async fn host_registration_requires_a_usable_runtime_address() {
             "{address}"
         );
     }
-    for (address, ip) in [
-        ("[fd00::7]:5500", "fd00::7"),
-        ("127.0.0.1:5500", "127.0.0.1"),
-    ] {
+    for (address, ip) in [("[fd00::7]:5500", "fd00::7"), ("10.0.0.8:5500", "10.0.0.8")] {
         let mut greeting = hello();
         greeting.member.as_mut().unwrap().runtime_address = address.into();
         let endpoint = crate::supervisor_pool::app_registration::register(&state, &greeting)
