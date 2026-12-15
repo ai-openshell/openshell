@@ -5,12 +5,52 @@ templates:
   - templates/proxy-config.yaml
   - templates/proxy-gateway.yaml
   - templates/proxy-hpa.yaml
+  - templates/proxy-networkpolicy.yaml
   - templates/gateway-config.yaml
   - templates/statefulset.yaml
 release:
   name: openshell
   namespace: gateway
 tests:
+  - it: grants no ingress through the proxy policy when its peer list is empty
+    template: templates/proxy-networkpolicy.yaml
+    values: [../ci/values-proxy.yaml]
+    set:
+      proxy.networkPolicy.ingressFrom: []
+    documentIndex: 0
+    asserts:
+      - equal:
+          path: spec.ingress
+          value: []
+      - equal:
+          path: spec.policyTypes
+          value: [Ingress, Egress]
+  - it: grants only configured gateway peers access to the application TLS port
+    template: templates/proxy-networkpolicy.yaml
+    values: [../ci/values-proxy.yaml]
+    set:
+      proxy.networkPolicy.ingressFrom:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: ingress-system
+          podSelector:
+            matchLabels:
+              app: envoy
+    documentIndex: 0
+    asserts:
+      - equal:
+          path: spec.ingress
+          value:
+            - from:
+                - namespaceSelector:
+                    matchLabels:
+                      kubernetes.io/metadata.name: ingress-system
+                  podSelector:
+                    matchLabels:
+                      app: envoy
+              ports:
+                - protocol: TCP
+                  port: 18443
   - it: creates no proxy workloads or credentials by default
     template: templates/proxy-deployment.yaml
     asserts:

@@ -1105,7 +1105,7 @@ proxy:
   networkPolicy:
     # -- Create proxy policies when networkPolicy.enabled is also true.
     enabled: true
-    # -- Application ingress peers. Default accepts traffic from cluster namespaces; restrict to the Gateway implementation's data-plane pods as needed.
+    # -- Application ingress peers. Default accepts traffic from cluster namespaces; restrict to the Gateway implementation's data-plane pods as needed. An empty list grants no ingress through this policy.
     ingressFrom:
       - namespaceSelector: {}
     # -- Additional egress rules, for example a collector used by a custom bootstrap.

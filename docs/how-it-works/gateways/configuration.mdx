@@ -2622,6 +2622,8 @@ the gateway for discovery and forwards application TLS directly to the owning
 supervisor. Optional `proxy.gateway` settings create a separate Kubernetes Gateway
 and wildcard TLSRoute, or attach the route to an existing TLS passthrough listener.
 Provision the matching wildcard DNS record and supervisor certificate.
+An empty `proxy.networkPolicy.ingressFrom` list grants no application ingress
+through the proxy policy.
 
 Supply `proxy.discovery.clientTlsSecretName` with a trusted `OU=discovery`
 client certificate and key. The chart enables

@@ -856,7 +856,7 @@ for peer identity policies, multi-node registrations, and authorization.
 | proxy.maxConnections | int | `16384` | Global concurrent downstream connection limit per proxy replica. |
 | proxy.networkPolicy.enabled | bool | `true` | Create proxy policies when networkPolicy.enabled is also true. |
 | proxy.networkPolicy.extraEgress | list | `[]` | Additional egress rules, for example a collector used by a custom bootstrap. |
-| proxy.networkPolicy.ingressFrom | list | `[{"namespaceSelector":{}}]` | Application ingress peers. Default accepts traffic from cluster namespaces; restrict to the Gateway implementation's data-plane pods as needed. |
+| proxy.networkPolicy.ingressFrom | list | `[{"namespaceSelector":{}}]` | Application ingress peers. Default accepts traffic from cluster namespaces; restrict to the Gateway implementation's data-plane pods as needed. An empty list grants no ingress through this policy. |
 | proxy.nodeSelector | object | `{}` | Proxy node placement. |
 | proxy.podAnnotations | object | `{}` | Proxy pod annotations. |
 | proxy.podLabels | object | `{}` | Additional proxy pod labels; selectors remain chart-owned. |
