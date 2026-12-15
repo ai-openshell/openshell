@@ -298,6 +298,17 @@ withdrawal and sandbox-attachment ownership changes independently of control-ses
 liveness. Do not claim seamless socket migration or infer external ingress readiness
 from an advertisement.
 
+For the chart-managed Envoy proxy, layer `ci/values-proxy.yaml` with local image
+and authentication overlays. Supply the application TLS Secret and a trusted
+`OU=discovery` client Secret named by `proxy.discovery.clientTlsSecretName`.
+Use the existing operator certificate issuance/renewal pattern. The chart enables
+`mtls_auth.discovery_enabled` and creates no discovery issuer or grant files.
+Select the installed GatewayClass in `proxy.gateway.className`; test through its
+data-plane Service to include the Gateway/TLSRoute path. Keep a separate test
+release and kubeconfig. Verify discovery-only identities cannot call user RPCs,
+workspace filters combine correctly, and proxy Pods have no Kubernetes API token.
+The optional proxy CPU HPA needs Metrics Server and CPU requests.
+
 ### 2. Deploy OpenShell
 
 **Iterative dev** (rebuilds on file changes, recommended during active development):

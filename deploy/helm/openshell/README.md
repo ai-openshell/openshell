@@ -271,6 +271,97 @@ The core runtime continues to default gateway routing to enabled, preserving
 Docker, Podman, and VM deployments outside this chart. Gateway service
 authentication remains independently opt-in.
 
+### Envoy application proxy
+
+Enable the discovery-driven proxy alongside the shared supervisor application
+listener. The gateway, supervisor, sandbox, and proxy images must use matching
+versions. Provision the application TLS Secret with a wildcard certificate for
+the `base_url` domain before installing:
+
+```yaml
+gatewayConfig:
+  openshell.drivers.kubernetes:
+    supervisor_topology: gateway
+  openshell.supervisor.app_listener:
+    enabled: true
+    port: 9443
+    base_url: https://services.example.com
+  openshell.drivers.kubernetes.sandbox_runtime.app_listener:
+    tls_secret_name: openshell-app-tls
+proxy:
+  enabled: true
+  discovery:
+    clientTlsSecretName: openshell-proxy-client-tls
+    workspaces: [default]
+  gateway:
+    enabled: true
+    create: true
+    className: envoy
+```
+
+Install a Gateway API implementation with TLS passthrough and the TLSRoute CRD,
+and set `className` to its GatewayClass. The chart creates a separate application
+Gateway and a wildcard TLSRoute pointing to one proxy Service. To attach to an
+existing Gateway, set `create: false`, `name`, optional `namespace`, and
+`sectionName` to its TLS passthrough listener. That Gateway must allow routes from
+the release namespace. Configure `*.services.example.com` DNS to its public
+address. The chart does not install a Gateway controller or create DNS records.
+
+```mermaid
+flowchart LR
+    Client[Application client] --> Gateway[Kubernetes Gateway: TLS passthrough]
+    Gateway -->|TLSRoute| Proxy[Envoy discovery proxy Service]
+    Proxy -->|Application TLS| Supervisor[Owning supervisor app listener]
+    Supervisor --> App[Sandbox service]
+    Control[OpenShell gateway] -. Authenticated discovery .-> Proxy
+```
+
+Application TLS terminates on supervisors; the proxy uses exact discovery SNI
+hostnames and does not process application HTTP. Application or ingress-provider
+authentication remains the operator's responsibility. Gateway-mediated routing
+keeps its independent chart default of disabled. The NetworkPolicies allow proxy
+discovery and supervisor app-port access. Restrict `proxy.networkPolicy.ingressFrom`
+to your Gateway implementation's data-plane pods when needed; its default accepts
+application traffic from cluster namespaces. Use `extraEgress` for a custom
+discovery endpoint or collector outside the chart's gateway/supervisor Pods.
+
+`proxy.discovery.workspaces` selects one or several workspaces. Set it to `[]`
+with `allWorkspaces: true` to include all current and future workspaces. These
+are consumer filters. The chart enables
+`openshell.gateway.mtls_auth.discovery_enabled`; the discovery identity may read
+snapshots and watches across the installation, with no user, operator, or
+application authority. Each replica uses one watch per selected workspace, or
+one all-workspaces watch. Size `gatewayConfig.openshell.gateway.auth.discovery`
+watch budgets for the consumer count.
+
+Supply `proxy.discovery.clientTlsSecretName`, containing `tls.crt` and `tls.key`
+for a client-authentication certificate with `OU=discovery`, signed by the
+gateway's trusted client CA. Issue and renew it using the existing
+[operator certificate process](https://docs.nvidia.com/openshell/latest/kubernetes/managing-certificates#issue-an-operator-client-certificate),
+replacing the operator OU with discovery. For cert-manager, apply the standalone
+Certificate manifest before installing the release; it can wait for the chart's
+CA Issuer to become ready. With another issuer, provision a matching trusted
+client CA using the chart's existing TLS configuration.
+
+The chart mounts the supplied Secret without `subPath`. The proxy reloads
+certificate/key files when its bounded discovery watch reconnects. Certificate
+issuance and renewal belong to cert-manager or another external issuer; the
+chart creates no discovery issuer, renewal Jobs, fingerprint grants, or extra
+gateway trust bundle. Proxy Pods have no Kubernetes API token or RBAC binding.
+
+Set `proxy.autoscaling.enabled=true` to enable the CPU HPA (requires Metrics
+Server), then size its bounds, CPU target, and `proxy.resources` together. Proxy
+replicas have independent discovery caches. `proxy.routing` bounds routes and
+per-host connections; `proxy.maxConnections` bounds total connections per replica.
+`retainStaleRoutes: true` keeps accepted installations during transient discovery
+outages; explicit withdrawal and active authorization failures still revoke them.
+
+For custom Envoy listeners, metrics, or operational settings, provide a ConfigMap
+with an `envoy.yaml` key through `proxy.bootstrapConfigMapName`. Preserve the
+configured application/readiness ports and the credential paths shown in the
+generated bootstrap. Envoy's default admin port stays on loopback and is not
+published by the Service.
+
 ### Additional destination CAs
 
 Create an operator-owned ConfigMap with a `ca.crt` key when sandboxes must reach
@@ -725,6 +816,57 @@ for peer identity policies, multi-node registrations, and authorization.
 | probes.startup.failureThreshold | int | `30` | Startup probe failure threshold before the container is killed. |
 | probes.startup.periodSeconds | int | `2` | Startup probe period, in seconds. |
 | probes.startup.timeoutSeconds | int | `1` | Startup probe timeout, in seconds. |
+| proxy.affinity | object | `{}` |  |
+| proxy.autoscaling.enabled | bool | `false` | Enable CPU-based proxy HPA (requires metrics-server). |
+| proxy.autoscaling.maxReplicas | int | `10` |  |
+| proxy.autoscaling.minReplicas | int | `2` |  |
+| proxy.autoscaling.targetCPUUtilizationPercentage | int | `70` |  |
+| proxy.bootstrapConfigMapName | string | `""` | Existing bootstrap ConfigMap with envoy.yaml, using the chart's ports and mounted credential paths. Empty generates the bootstrap. |
+| proxy.concurrency | int | `2` | Envoy worker threads; size alongside the CPU limit. |
+| proxy.discovery.allWorkspaces | bool | `false` | Watch all current and future workspaces; requires workspaces=[]. |
+| proxy.discovery.clientTlsSecretName | string | `""` | Existing TLS Secret (tls.crt/tls.key) containing a trusted OU=discovery client certificate. Required when the proxy is enabled; issuance/renewal follows the operator certificate pattern. |
+| proxy.discovery.gatewayCaSecretKey | string | `"ca.crt"` | Public gateway CA bundle key in that Secret. |
+| proxy.discovery.gatewayCaSecretName | string | `""` | Public gateway trust Secret override; defaults to server.tls.certSecretName. Only the selected public CA key is mounted. |
+| proxy.discovery.gatewayEndpoint | string | `""` | Gateway HTTPS endpoint override; defaults to the in-cluster gateway Service. |
+| proxy.discovery.workspaces | list | `["default"]` | Selected workspaces. Set [] when allWorkspaces is true. |
+| proxy.enabled | bool | `false` | Deploy the Envoy discovery proxy. Requires shared supervisors and an enabled application listener with HTTPS base_url and TLS Secret. |
+| proxy.extraEnv | list | `[]` | Additional proxy environment variables for a custom Envoy bootstrap. |
+| proxy.gateway.annotations | object | `{}` | Annotations on a chart-created Gateway. |
+| proxy.gateway.className | string | `"envoy"` | GatewayClass for a chart-created Gateway. |
+| proxy.gateway.create | bool | `false` | Create a separate application Gateway with a TLS passthrough listener. |
+| proxy.gateway.enabled | bool | `false` | Create a wildcard TLSRoute to an existing or chart-created application Gateway. Requires Gateway API TLSRoute support. |
+| proxy.gateway.name | string | `""` | Parent Gateway name; required when create=false, otherwise defaults to `<fullname>-apps`. |
+| proxy.gateway.namespace | string | `""` | Existing Gateway namespace; defaults to the release namespace. |
+| proxy.gateway.port | int | `443` | Application Gateway TLS listener port. |
+| proxy.gateway.sectionName | string | `"apps"` | TLS passthrough listener section name. |
+| proxy.image.digest | string | `""` | Immutable image digest override. |
+| proxy.image.pullPolicy | string | `""` | Image pull policy override. |
+| proxy.image.registry | string | `""` | Image registry override; defaults to global.image.registry. |
+| proxy.image.repository | string | `"ai-openshell/envoy-proxy"` | Release-matched multi-architecture Envoy/module image. |
+| proxy.image.tag | string | `""` | Image tag override; defaults to global.image.tag or Chart.appVersion. |
+| proxy.listenPort | int | `18443` | Unprivileged application TLS listen port. |
+| proxy.maxConnections | int | `16384` | Global concurrent downstream connection limit per proxy replica. |
+| proxy.networkPolicy.enabled | bool | `true` | Create proxy policies when networkPolicy.enabled is also true. |
+| proxy.networkPolicy.extraEgress | list | `[]` | Additional egress rules, for example a collector used by a custom bootstrap. |
+| proxy.networkPolicy.ingressFrom | list | `[{"namespaceSelector":{}}]` | Application ingress peers. Default accepts traffic from cluster namespaces; restrict to the Gateway implementation's data-plane pods as needed. |
+| proxy.nodeSelector | object | `{}` | Proxy node placement. |
+| proxy.podAnnotations | object | `{}` | Proxy pod annotations. |
+| proxy.podLabels | object | `{}` | Additional proxy pod labels; selectors remain chart-owned. |
+| proxy.podSecurityContext | object | `{"runAsNonRoot":true,"seccompProfile":{"type":"RuntimeDefault"}}` | Proxy pod security context. The image defaults to a non-root UID and also permits OpenShift-assigned UIDs. |
+| proxy.readinessPort | int | `19091` | Private discovery-readiness HTTP port. |
+| proxy.replicas | int | `2` | Proxy replicas when autoscaling is disabled. |
+| proxy.resources.limits.cpu | string | `"2"` |  |
+| proxy.resources.limits.memory | string | `"1Gi"` |  |
+| proxy.resources.requests.cpu | string | `"500m"` |  |
+| proxy.resources.requests.memory | string | `"256Mi"` |  |
+| proxy.routing.maxConnectionsPerHost | int | `64` | Maximum concurrent application connections per hostname. |
+| proxy.routing.maxLeaseSecs | int | `15` | Local upper bound for fresh discovery expiry hints, in seconds. |
+| proxy.routing.maxRoutes | int | `4096` | Maximum combined discovered routes per replica. |
+| proxy.routing.retainStaleRoutes | bool | `true` | Retain accepted routes during transient discovery outages. Explicit withdrawals and authorization failures still revoke routes. |
+| proxy.securityContext | object | `{"allowPrivilegeEscalation":false,"capabilities":{"drop":["ALL"]},"readOnlyRootFilesystem":true}` | Proxy container security context. |
+| proxy.service.port | int | `443` | ClusterIP Service port forwarding to the proxy TLS listener. |
+| proxy.tolerations | list | `[]` |  |
+| proxy.topologySpreadConstraints | list | `[]` |  |
 | rbac.clusterScoped.clusterRoleBindingName | string | `""` | Name for the ClusterRoleBinding. Empty uses the `<fullname>-node-reader-<release namespace>` default. |
 | rbac.clusterScoped.clusterRoleName | string | `""` | Name for the ClusterRole. Empty uses the `<fullname>-node-reader-<release namespace>` default. |
 | rbac.clusterScoped.create | bool | `true` | Create the cluster-scoped ClusterRole and ClusterRoleBinding. Disable for a namespace-admin install where a cluster-admin applies them separately; the gateway ServiceAccount name and namespace are unchanged, so a pre-created ClusterRoleBinding still matches. |

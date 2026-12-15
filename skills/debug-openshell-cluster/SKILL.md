@@ -2199,3 +2199,14 @@ loopback, link-local, unspecified, and multicast supervisor addresses. Transient
 TLS handshake alerts retain routes; certificate rejection withdraws them.
 Readiness accept failures are logged and retried. The sample bootstrap bounds
 TLS inspection to five seconds and idle TCP connections to five minutes.
+
+The Helm chart's `proxy.enabled` deploys the Envoy application proxy and enables
+`mtls_auth.discovery_enabled`. Supply a trusted discovery client certificate in
+`proxy.discovery.clientTlsSecretName`; issuance and renewal follow the operator
+certificate pattern. The chart creates no discovery issuer, grant file, or renewal
+Job. Verify the proxy ServiceAccount has no API token or RBAC binding.
+For `proxy.gateway`, check its TLS passthrough listener, wildcard TLSRoute's
+Accepted/ResolvedRefs conditions, and backend proxy Service. Supervisor
+NetworkPolicy must permit the proxy on its app port. Forward the application's
+Gateway data-plane Service for a local full-path check. The optional proxy HPA
+needs CPU requests and Metrics Server.

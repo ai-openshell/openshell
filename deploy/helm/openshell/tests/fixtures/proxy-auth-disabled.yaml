@@ -1,0 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
+gatewayConfig:
+  openshell.gateway.mtls_auth:
+    discovery_enabled: false
