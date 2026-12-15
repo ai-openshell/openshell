@@ -2107,8 +2107,8 @@ workspaces. They never fall back to user/operator access when disabled, includin
 certificates also carrying `OU=operator`. Do not send an Authorization header.
 Issuance and renewal follow the operator certificate pattern; consumers must
 adopt replacement files and reconnect. Active discovery watches check expiry.
-There is no grant file or fingerprint allowlist. Workspace selectors are query
-filters; separate workspace watches can be combined by a consumer.
+Workspace selectors are query filters; separate workspace watches can be combined
+by a consumer.
 Check `openshell.gateway.auth.discovery.max_watches` (128) and
 `max_watches_per_principal` (64) against the subscription and consumer-replica
 counts on each gateway. Discovery is Experimental: upgrade gateways, supervisors,

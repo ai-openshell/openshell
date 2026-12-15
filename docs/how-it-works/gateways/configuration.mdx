@@ -2784,8 +2784,8 @@ Workspace selectors filter results; they do not restrict the certificate's
 authority. The application listener must also be enabled for discovery to serve
 routes.
 
-The reserved discovery OU never grants user, operator, application, exec,
-forwarding, provider, or administrative access. It remains restricted when
+Discovery identities have no user, operator, application, exec, forwarding,
+provider, or administrative authority. They remain restricted when
 `discovery_enabled=false` and takes precedence over an additional `OU=operator`.
 Combining the certificate with bearer credentials is rejected. Restrict issuance
 under the trusted client CA: an accepted discovery certificate can read route
@@ -2794,17 +2794,14 @@ locations throughout the installation.
 Certificate issuance and renewal follow the
 [operator certificate pattern](/kubernetes/managing-certificates#issue-an-operator-client-certificate).
 Use `OU=discovery` and enable `discovery_enabled` instead of `operator_enabled`.
-cert-manager or an external issuer manages the certificate; the gateway does not
-issue or renew it. Consumers must adopt renewed certificate/key files and
-reconnect. There is no fingerprint mapping or per-certificate revocation list.
+cert-manager or another external issuer manages the certificate. Consumers adopt
+renewed certificate/key files and reconnect.
 Discovery requests and active watches recheck certificate expiry. Removing CA
 trust applies to new TLS handshakes; close existing connections when revoking
 trust. Disable discovery authentication and restart gateway replicas to disable
 this identity class.
 
-This experimental configuration replaces `auth.discovery_grants_file`; remove
-that setting and enable `mtls_auth.discovery_enabled` deliberately. Upgrade all
-gateway replicas together before provisioning discovery identities.
+Upgrade all gateway replicas together before provisioning discovery identities.
 
 Snapshot and watch requests reserve caller/global capacity before workspace
 lookups. Setup and each watch refresh have a ten-second deadline covering

@@ -26,14 +26,12 @@ links:
 `openshell.gateway.mtls_auth.discovery_enabled` is an explicit opt-in, defaulting
 to false. A trusted client-authentication certificate with `OU=discovery` may
 read discovery snapshots and watches across all workspaces. Workspace selectors
-filter queries; certificates have no workspace scope. The reserved identity never
-grants user, operator, or application access, including when disabled.
+filter queries. The identity is restricted to discovery RPCs, including when
+user or operator authentication is also enabled.
 
-This replaces fingerprint grant files and per-certificate workspace permissions.
 Certificate issuance and renewal follow the existing operator certificate pattern,
 using cert-manager or another external issuer. Consumers adopt replacement files
-and reconnect; discovery watches continue enforcing certificate expiry. OpenShell
-adds no separate certificate issuer or renewal controller for this role.
+and reconnect; discovery watches enforce certificate expiry.
 
 ### 2026-12-07: installation reports replace serving leases
 

@@ -187,8 +187,7 @@ instead of `OU=operator`, a dedicated Certificate/Secret name, and
 `gatewayConfig."openshell.gateway.mtls_auth".discovery_enabled=true` instead of
 `operator_enabled`. These certificates may read discovery snapshots and watches
 across all workspaces; they have no user or operator authority. Certificate
-renewal follows the same cert-manager lifecycle, without fingerprint grants or
-an OpenShell renewal job. See the
+renewal follows the same cert-manager lifecycle. See the
 [discovery configuration](/how-it-works/gateways/configuration#discovery-reader-certificates).
 
 ## Using a real Issuer for the server certificate

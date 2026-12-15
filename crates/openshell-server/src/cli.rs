@@ -1143,7 +1143,7 @@ async fn run_from_args(
     }
     if prepared.config.mtls_auth.discovery_enabled {
         info!(
-            "mTLS discovery authentication enabled (OU=discovery grants read-only discovery across all workspaces)"
+            "mTLS discovery authentication enabled (OU=discovery permits read-only discovery across all workspaces)"
         );
     }
     if has_oidc {

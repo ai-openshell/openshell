@@ -650,8 +650,8 @@ requires platform administration or a dedicated discovery identity.
 client certificates with `OU=discovery` may read snapshots and watches across
 all workspaces, using the configured TLS client CA. They never become user/operator
 principals, even when discovery authentication is disabled. Active watches recheck
-certificate expiry. Certificate issuance and renewal are managed externally, as
-for operator certificates; no fingerprint grants or per-certificate scope exist.
+certificate expiry. Certificate issuance and renewal use the same external
+management process as operator certificates.
 
 `gateway.auth.discovery.max_watches` (128) and `max_watches_per_principal` (64)
 bound concurrent watches per gateway process. Size these for the number of
