@@ -11,3 +11,4 @@ rules:
       - pr-issue-acceptance.yml:6
       - required-ci-gates.yml:7
       - review-readiness.yml:6
+      - workflow-policy.yml:3
