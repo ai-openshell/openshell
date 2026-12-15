@@ -464,7 +464,25 @@ async fn concurrent_tcp_accepts_recover_a_lost_tls_connection() {
         }
     })
     .await
-    .expect("all concurrent TCP accepts must recover");
+    .unwrap_or_else(|error| {
+        let active = *fixture.state.active.lock().unwrap();
+        let client = &fixture.source.client;
+        let recovery_in_progress = client.reconnect.try_lock().is_err();
+        let cached_transport_aborted = client.grpc_channel.try_lock().ok().and_then(|channel| {
+            channel.as_ref().map(|cached| cached.transport.is_aborted())
+        });
+        panic!(
+            "all concurrent TCP accepts must recover: {error}; events: {:?}; \
+             connections: {}; active connection: {active:?}; rejected attaches: {}; \
+             relay decisions: {}; unjoined accepts: {}; recovery in progress: {recovery_in_progress}; \
+             cached transport aborted: {cached_transport_aborted:?}",
+            fixture.state.events.lock().unwrap(),
+            fixture.state.connections.load(Ordering::Acquire),
+            fixture.state.rejected_attaches.load(Ordering::Acquire),
+            fixture.state.decisions.load(Ordering::Acquire),
+            accepts.len()
+        )
+    });
     assert_eq!(fixture.state.connections.load(Ordering::Acquire), 2);
     assert_eq!(fixture.state.decisions.load(Ordering::Acquire), ACCEPTS);
 }
