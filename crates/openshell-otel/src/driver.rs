@@ -34,6 +34,15 @@ pub struct ComputeDriverTracing {
     crate_target_prefix: &'static str,
 }
 
+/// Collector transport and resource attributes for a compute driver's provider.
+#[derive(Debug, Clone, Copy)]
+pub struct DriverProviderConfig<'a> {
+    pub transport: &'a CollectorTransport,
+    pub service_version: &'static str,
+    pub gateway_name: Option<&'a str>,
+    pub compute_driver: Option<&'a str>,
+}
+
 impl ComputeDriverTracing {
     /// `crate_target_prefix` must be the driver's Rust crate name; it routes
     /// that crate's spans to the driver's provider. Prefer
@@ -79,32 +88,43 @@ impl ComputeDriverTracing {
         gateway_name: Option<&str>,
         compute_driver: Option<&str>,
     ) -> (Option<SdkTracerProvider>, Option<SetupError>) {
-        crate::provider_for_target(endpoint.map(|endpoint| {
-            self.target(
-                endpoint,
+        self.provider_for_config(
+            endpoint,
+            DriverProviderConfig {
                 transport,
                 service_version,
                 gateway_name,
                 compute_driver,
-            )
-        }))
+            },
+        )
+    }
+
+    /// Build a provider for a configured endpoint and keep setup failures for
+    /// the caller to report after installing its subscriber.
+    #[must_use]
+    pub fn provider_for_config(
+        self,
+        endpoint: Option<&str>,
+        config: DriverProviderConfig<'_>,
+    ) -> (Option<SdkTracerProvider>, Option<SetupError>) {
+        crate::provider_for_target(endpoint.map(|endpoint| self.target(endpoint, config)))
     }
 
     fn target(
         self,
         endpoint: &str,
-        transport: &CollectorTransport,
-        service_version: &'static str,
-        gateway_name: Option<&str>,
-        compute_driver: Option<&str>,
+        config: DriverProviderConfig<'_>,
     ) -> Result<OtlpTarget, SetupError> {
         let target = OtlpTarget::new(&OtlpExportConfig {
             endpoint,
             service_name: ServiceName::Fixed(self.service_name),
-            service_version: Some(service_version),
-            resource_attributes: crate::gateway_resource_attributes(gateway_name, compute_driver),
+            service_version: Some(config.service_version),
+            resource_attributes: crate::gateway_resource_attributes(
+                config.gateway_name,
+                config.compute_driver,
+            ),
         })?;
-        Ok(target.with_transport(transport))
+        Ok(target.with_transport(config.transport))
     }
 
     pub fn layer<S>(self, provider: &SdkTracerProvider) -> crate::OtlpLayer<S>
@@ -257,12 +277,14 @@ pub fn install_driver_tracing(
     config: DriverTracingConfig<'_>,
 ) -> DriverTracingHandle {
     let (provider, setup_error) = match config.transport() {
-        Ok(transport) => descriptor.provider_for(
+        Ok(transport) => descriptor.provider_for_config(
             config.endpoint,
-            &transport,
-            config.service_version,
-            config.gateway_name,
-            Some(descriptor.compute_driver()),
+            DriverProviderConfig {
+                transport: &transport,
+                service_version: config.service_version,
+                gateway_name: config.gateway_name,
+                compute_driver: Some(descriptor.compute_driver()),
+            },
         ),
         Err(error) => (None, config.endpoint.map(|_| error)),
     };
@@ -465,10 +487,12 @@ impl DeferredDriverTracing {
         let provider = descriptor
             .target(
                 config.endpoint,
-                &transport,
-                config.service_version,
-                config.gateway_name,
-                Some(descriptor.compute_driver()),
+                DriverProviderConfig {
+                    transport: &transport,
+                    service_version: config.service_version,
+                    gateway_name: config.gateway_name,
+                    compute_driver: Some(descriptor.compute_driver()),
+                },
             )?
             .tracer_provider()?;
         let layer =

@@ -63,7 +63,22 @@ pub fn signal_url(endpoint: &str, signal_path: &str) -> Result<Uri, http::Error>
 }
 
 /// A Rustls configuration and the settings it was built from.
-type BuiltConfig = (Option<Arc<crate::OtlpTls>>, Arc<rustls::ClientConfig>);
+#[derive(Debug)]
+struct BuiltConfig {
+    settings: Option<Arc<crate::OtlpTls>>,
+    client: Arc<rustls::ClientConfig>,
+}
+
+impl BuiltConfig {
+    fn new(settings: Option<Arc<crate::OtlpTls>>, alpn: &[u8]) -> Result<Self, crate::TlsError> {
+        let mut client = crate::OtlpTls::http_config_for(settings.as_deref())?;
+        client.alpn_protocols = vec![alpn.to_vec()];
+        Ok(Self {
+            settings,
+            client: Arc::new(client),
+        })
+    }
+}
 
 /// Connects to a collector over TCP, and over TLS for an `https://` one.
 /// Each connection uses the collector's current TLS settings.
@@ -84,8 +99,7 @@ impl CollectorConnector {
         alpn: &'static [u8],
         always_tls: bool,
     ) -> Result<Self, crate::TlsError> {
-        let settings = tls.map(crate::ReloadableTls::current);
-        let config = Self::build(settings.as_deref(), alpn)?;
+        let config = BuiltConfig::new(tls.map(crate::ReloadableTls::current), alpn)?;
         let mut tcp = HttpConnector::new();
         tcp.set_connect_timeout(Some(CONNECT_TIMEOUT));
         tcp.set_keepalive(Some(TCP_KEEPALIVE_IDLE));
@@ -97,18 +111,9 @@ impl CollectorConnector {
             tcp,
             tls: tls.cloned(),
             alpn,
-            config: Arc::new(Mutex::new((settings, config))),
+            config: Arc::new(Mutex::new(config)),
             always_tls,
         })
-    }
-
-    fn build(
-        tls: Option<&crate::OtlpTls>,
-        alpn: &[u8],
-    ) -> Result<Arc<rustls::ClientConfig>, crate::TlsError> {
-        let mut config = crate::OtlpTls::http_config_for(tls)?;
-        config.alpn_protocols = vec![alpn.to_vec()];
-        Ok(Arc::new(config))
     }
 
     /// The Rustls configuration for the current TLS settings.
@@ -120,17 +125,14 @@ impl CollectorConnector {
         if let Some(tls) = &self.tls {
             let settings = tls.current();
             if !config
-                .0
+                .settings
                 .as_ref()
                 .is_some_and(|built| Arc::ptr_eq(built, &settings))
             {
-                *config = (
-                    Some(Arc::clone(&settings)),
-                    Self::build(Some(&settings), self.alpn)?,
-                );
+                *config = BuiltConfig::new(Some(settings), self.alpn)?;
             }
         }
-        Ok(Arc::clone(&config.1))
+        Ok(Arc::clone(&config.client))
     }
 }
 

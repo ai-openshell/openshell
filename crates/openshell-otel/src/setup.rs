@@ -579,7 +579,7 @@ where
 mod tests {
     use super::*;
     use crate::parse_otlp_headers;
-    use openshell_otel_test_support::spawn_trace_export;
+    use openshell_otel_test_support::{InMemorySpans, spawn_trace_export};
 
     fn config(endpoint: &str) -> OtlpExportConfig<'_> {
         OtlpExportConfig {
@@ -604,11 +604,8 @@ mod tests {
         use tracing_subscriber::layer::SubscriberExt as _;
 
         let _tracing_lock = crate::test_lock();
-        let exporter = opentelemetry_sdk::trace::InMemorySpanExporterBuilder::new().build();
-        let provider = SdkTracerProvider::builder()
-            .with_simple_exporter(exporter.clone())
-            .build();
-        let subscriber = tracing_subscriber::registry().with(layer(&provider, "guard-test"));
+        let spans = InMemorySpans::default();
+        let subscriber = tracing_subscriber::registry().with(layer(spans.provider(), "guard-test"));
 
         tracing::subscriber::with_default(subscriber, || {
             let failed =
@@ -630,7 +627,7 @@ mod tests {
             drop(succeeded);
         });
 
-        let spans = exporter.get_finished_spans().unwrap();
+        let spans = spans.finished();
         let failed = spans
             .iter()
             .find(|span| span.name == "failed-operation")
@@ -651,22 +648,16 @@ mod tests {
         use tracing_subscriber::layer::SubscriberExt as _;
 
         let _tracing_lock = crate::test_lock();
-        let gateway_exporter = opentelemetry_sdk::trace::InMemorySpanExporterBuilder::new().build();
-        let gateway_provider = SdkTracerProvider::builder()
-            .with_simple_exporter(gateway_exporter.clone())
-            .build();
-        let driver_exporter = opentelemetry_sdk::trace::InMemorySpanExporterBuilder::new().build();
-        let driver_provider = SdkTracerProvider::builder()
-            .with_simple_exporter(driver_exporter.clone())
-            .build();
+        let gateway_spans = InMemorySpans::default();
+        let driver_spans = InMemorySpans::default();
         let subscriber = tracing_subscriber::registry()
             .with(layer_excluding_target_prefix(
-                &gateway_provider,
+                gateway_spans.provider(),
                 "gateway",
                 Some("driver_target"),
             ))
             .with(layer_for_target_prefix(
-                &driver_provider,
+                driver_spans.provider(),
                 "driver",
                 "driver_target",
             ));
@@ -677,32 +668,15 @@ mod tests {
             drop(tracing::info_span!(target: "driver_target::operation", "driver.span"));
         });
 
-        gateway_provider.force_flush().unwrap();
-        driver_provider.force_flush().unwrap();
-        let gateway_spans = gateway_exporter.get_finished_spans().unwrap();
-        let driver_spans = driver_exporter.get_finished_spans().unwrap();
+        let gateway = gateway_spans.only_finished();
+        let driver = driver_spans.only_finished();
+        assert_eq!(gateway.name, "gateway.span");
+        assert_eq!(driver.name, "driver.span");
         assert_eq!(
-            gateway_spans
-                .iter()
-                .map(|span| span.name.as_ref())
-                .collect::<Vec<_>>(),
-            ["gateway.span"]
+            driver.span_context.trace_id(),
+            gateway.span_context.trace_id()
         );
-        assert_eq!(
-            driver_spans
-                .iter()
-                .map(|span| span.name.as_ref())
-                .collect::<Vec<_>>(),
-            ["driver.span"]
-        );
-        assert_eq!(
-            driver_spans[0].span_context.trace_id(),
-            gateway_spans[0].span_context.trace_id()
-        );
-        assert_eq!(
-            driver_spans[0].parent_span_id,
-            gateway_spans[0].span_context.span_id()
-        );
+        assert_eq!(driver.parent_span_id, gateway.span_context.span_id());
     }
 
     #[test]
@@ -710,20 +684,19 @@ mod tests {
         use tracing_subscriber::layer::SubscriberExt as _;
 
         let _tracing_lock = crate::test_lock();
-        let exporter = opentelemetry_sdk::trace::InMemorySpanExporterBuilder::new().build();
-        let provider = SdkTracerProvider::builder()
-            .with_simple_exporter(exporter.clone())
-            .build();
-        let subscriber = tracing_subscriber::registry()
-            .with(layer_excluding_target_prefix(&provider, "gateway", None));
+        let spans = InMemorySpans::default();
+        let subscriber = tracing_subscriber::registry().with(layer_excluding_target_prefix(
+            spans.provider(),
+            "gateway",
+            None,
+        ));
 
         tracing::subscriber::with_default(subscriber, || {
             drop(tracing::info_span!(target: "\0driver_target", "nul-prefixed.span"));
             drop(tracing::info_span!(target: "gateway_target", "gateway.span"));
         });
 
-        provider.force_flush().unwrap();
-        let spans = exporter.get_finished_spans().unwrap();
+        let spans = spans.finished();
         assert_eq!(spans.len(), 2);
         assert!(spans.iter().any(|span| span.name == "nul-prefixed.span"));
         assert!(spans.iter().any(|span| span.name == "gateway.span"));

@@ -58,8 +58,8 @@ pub use correlation::current_ocsf_trace_correlation;
 
 #[cfg(feature = "export")]
 pub use driver::{
-    ComputeDriverTracing, DeferredDriverTracing, DeferredExportConfig, DriverTracingConfig,
-    DriverTracingHandle, IN_PROCESS_COMPUTE_DRIVER_TARGET, InProcessRpcTracer,
+    ComputeDriverTracing, DeferredDriverTracing, DeferredExportConfig, DriverProviderConfig,
+    DriverTracingConfig, DriverTracingHandle, IN_PROCESS_COMPUTE_DRIVER_TARGET, InProcessRpcTracer,
     install_deferred_driver_tracing, install_driver_tracing,
 };
 #[cfg(feature = "export")]

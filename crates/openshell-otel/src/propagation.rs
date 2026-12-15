@@ -287,25 +287,19 @@ impl tonic::service::Interceptor for EnvTraceContextInterceptor {
 mod tests {
     use super::*;
     use crate::test_environment::Environment;
+    use openshell_otel_test_support::InMemorySpans;
     use tonic::service::Interceptor as _;
 
-    fn env_test_exporter() -> (
-        opentelemetry_sdk::trace::SdkTracerProvider,
-        opentelemetry_sdk::trace::InMemorySpanExporter,
-        impl tracing::Subscriber + Send + Sync,
-    ) {
+    fn env_test_exporter() -> (InMemorySpans, impl tracing::Subscriber + Send + Sync) {
         use opentelemetry::trace::TracerProvider as _;
         use tracing_subscriber::layer::SubscriberExt as _;
 
-        let exporter = opentelemetry_sdk::trace::InMemorySpanExporterBuilder::new().build();
-        let provider = opentelemetry_sdk::trace::SdkTracerProvider::builder()
-            .with_simple_exporter(exporter.clone())
-            .build();
+        let spans = InMemorySpans::default();
         // Built directly from `tracing_opentelemetry` so the test runs even
         // without the `export` feature.
         let subscriber = tracing_subscriber::registry()
-            .with(tracing_opentelemetry::layer().with_tracer(provider.tracer("env-test")));
-        (provider, exporter, subscriber)
+            .with(tracing_opentelemetry::layer().with_tracer(spans.provider().tracer("env-test")));
+        (spans, subscriber)
     }
 
     #[test]
@@ -313,7 +307,7 @@ mod tests {
         use opentelemetry::trace::TraceContextExt as _;
 
         let _tracing_lock = crate::test_lock();
-        let (_provider, exporter, subscriber) = env_test_exporter();
+        let (spans, subscriber) = env_test_exporter();
 
         let parent = tracing::subscriber::with_default(subscriber, || {
             let parent = tracing::info_span!("parent");
@@ -326,7 +320,7 @@ mod tests {
             parent.context().span().span_context().clone()
         });
 
-        let spans = exporter.get_finished_spans().unwrap();
+        let spans = spans.finished();
         let child = spans.iter().find(|span| span.name == "child").unwrap();
         assert_eq!(child.span_context.trace_id(), parent.trace_id());
         assert_eq!(child.parent_span_id, parent.span_id());
@@ -339,14 +333,14 @@ mod tests {
         Environment::new()
             .set(TRACEPARENT_ENV, format!("00-{trace_id}-{span_id}-01"))
             .run(|| {
-                let (_provider, exporter, subscriber) = env_test_exporter();
+                let (spans, subscriber) = env_test_exporter();
                 tracing::subscriber::with_default(subscriber, || {
                     let span = tracing::info_span!("child");
                     set_parent_from_environment(&span);
                 });
 
-                let spans = exporter.get_finished_spans().unwrap();
-                let child = spans.iter().find(|span| span.name == "child").unwrap();
+                let child = spans.only_finished();
+                assert_eq!(child.name, "child");
                 assert_eq!(child.span_context.trace_id().to_string(), trace_id);
                 assert_eq!(child.parent_span_id.to_string(), span_id);
             });
@@ -355,15 +349,15 @@ mod tests {
     #[test]
     fn invalid_environment_carrier_leaves_the_span_unparented() {
         let _tracing_lock = crate::test_lock();
-        let (_provider, exporter, subscriber) = env_test_exporter();
+        let (spans, subscriber) = env_test_exporter();
 
         tracing::subscriber::with_default(subscriber, || {
             let span = tracing::info_span!("orphan");
             set_parent_from_trace_context(&span, Some("invalid"), None);
         });
 
-        let spans = exporter.get_finished_spans().unwrap();
-        let orphan = spans.iter().find(|span| span.name == "orphan").unwrap();
+        let orphan = spans.only_finished();
+        assert_eq!(orphan.name, "orphan");
         assert_eq!(orphan.parent_span_id, opentelemetry::trace::SpanId::INVALID);
     }
 

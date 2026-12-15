@@ -359,7 +359,7 @@ impl OnEos for RecordGrpcStatus {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use opentelemetry_sdk::trace::{InMemorySpanExporterBuilder, SdkTracerProvider};
+    use openshell_otel_test_support::{InMemorySpans, span_attribute};
     use tracing_subscriber::layer::SubscriberExt as _;
 
     #[test]
@@ -397,11 +397,9 @@ mod tests {
     #[test]
     fn traced_stream_records_an_observed_cancelled_status() {
         let _tracing_lock = crate::test_lock();
-        let exporter = InMemorySpanExporterBuilder::new().build();
-        let provider = SdkTracerProvider::builder()
-            .with_simple_exporter(exporter.clone())
-            .build();
-        let subscriber = tracing_subscriber::registry().with(crate::layer(&provider, "test"));
+        let spans = InMemorySpans::default();
+        let subscriber =
+            tracing_subscriber::registry().with(crate::layer(spans.provider(), "test"));
 
         tracing::subscriber::with_default(subscriber, || {
             let span = tracing::info_span!(
@@ -421,29 +419,23 @@ mod tests {
                     if status.code() == tonic::Code::Cancelled
             ));
         });
-        provider.force_flush().unwrap();
-
-        let spans = exporter.get_finished_spans().unwrap();
-        assert_eq!(spans.len(), 1);
+        let span = spans.only_finished();
         assert!(matches!(
-            spans[0].status,
+            span.status,
             opentelemetry::trace::Status::Error { .. }
         ));
-        assert!(spans[0].attributes.iter().any(|attribute| {
-            attribute.key.as_str() == "rpc.response.status_code"
-                && attribute.value.to_string() == "CANCELLED"
-        }));
-        provider.shutdown().unwrap();
+        assert_eq!(
+            span_attribute(&span, "rpc.response.status_code").as_deref(),
+            Some("CANCELLED")
+        );
     }
 
     #[test]
     fn grpc_status_records_and_marks_non_ok_trailer_status() {
         let _tracing_lock = crate::test_lock();
-        let exporter = InMemorySpanExporterBuilder::new().build();
-        let provider = SdkTracerProvider::builder()
-            .with_simple_exporter(exporter.clone())
-            .build();
-        let subscriber = tracing_subscriber::registry().with(crate::layer(&provider, "test"));
+        let spans = InMemorySpans::default();
+        let subscriber =
+            tracing_subscriber::registry().with(crate::layer(spans.provider(), "test"));
         let mut trailers = http::HeaderMap::new();
         trailers.insert("grpc-status", http::HeaderValue::from_static("13"));
 
@@ -456,32 +448,27 @@ mod tests {
             );
             RecordGrpcStatus.on_eos(Some(&trailers), std::time::Duration::ZERO, &span);
         });
-        provider.force_flush().unwrap();
-
-        let spans = exporter.get_finished_spans().unwrap();
-        assert_eq!(spans.len(), 1);
+        let span = spans.only_finished();
         assert!(matches!(
-            spans[0].status,
+            span.status,
             opentelemetry::trace::Status::Error { .. }
         ));
-        assert!(spans[0].attributes.iter().any(|attribute| {
-            attribute.key.as_str() == "rpc.response.status_code"
-                && attribute.value.to_string() == "INTERNAL"
-        }));
-        assert!(spans[0].attributes.iter().any(|attribute| {
-            attribute.key.as_str() == "error.type" && attribute.value.to_string() == "INTERNAL"
-        }));
-        provider.shutdown().unwrap();
+        assert_eq!(
+            span_attribute(&span, "rpc.response.status_code").as_deref(),
+            Some("INTERNAL")
+        );
+        assert_eq!(
+            span_attribute(&span, "error.type").as_deref(),
+            Some("INTERNAL")
+        );
     }
 
     #[test]
     fn grpc_status_records_ok_without_marking_an_error() {
         let _tracing_lock = crate::test_lock();
-        let exporter = InMemorySpanExporterBuilder::new().build();
-        let provider = SdkTracerProvider::builder()
-            .with_simple_exporter(exporter.clone())
-            .build();
-        let subscriber = tracing_subscriber::registry().with(crate::layer(&provider, "test"));
+        let spans = InMemorySpans::default();
+        let subscriber =
+            tracing_subscriber::registry().with(crate::layer(spans.provider(), "test"));
 
         tracing::subscriber::with_default(subscriber, || {
             let span = tracing::info_span!(
@@ -492,35 +479,21 @@ mod tests {
             );
             record_grpc_status(&span, tonic::Code::Ok);
         });
-        provider.force_flush().unwrap();
-
-        let spans = exporter.get_finished_spans().unwrap();
-        assert_eq!(spans.len(), 1);
-        assert!(matches!(
-            spans[0].status,
-            opentelemetry::trace::Status::Unset
-        ));
-        assert!(spans[0].attributes.iter().any(|attribute| {
-            attribute.key.as_str() == "rpc.response.status_code"
-                && attribute.value.to_string() == "OK"
-        }));
-        assert!(
-            spans[0]
-                .attributes
-                .iter()
-                .all(|attribute| attribute.key.as_str() != "error.type")
+        let span = spans.only_finished();
+        assert_eq!(span.status, opentelemetry::trace::Status::Unset);
+        assert_eq!(
+            span_attribute(&span, "rpc.response.status_code").as_deref(),
+            Some("OK")
         );
-        provider.shutdown().unwrap();
+        assert_eq!(span_attribute(&span, "error.type"), None);
     }
 
     #[test]
     fn grpc_status_records_header_status_without_eos_overwrite() {
         let _tracing_lock = crate::test_lock();
-        let exporter = InMemorySpanExporterBuilder::new().build();
-        let provider = SdkTracerProvider::builder()
-            .with_simple_exporter(exporter.clone())
-            .build();
-        let subscriber = tracing_subscriber::registry().with(crate::layer(&provider, "test"));
+        let spans = InMemorySpans::default();
+        let subscriber =
+            tracing_subscriber::registry().with(crate::layer(spans.provider(), "test"));
         let response = http::Response::builder()
             .header("grpc-status", "13")
             .body(())
@@ -535,18 +508,14 @@ mod tests {
             RecordGrpcStatus.on_response(&response, std::time::Duration::ZERO, &span);
             RecordGrpcStatus.on_eos(None, std::time::Duration::ZERO, &span);
         });
-        provider.force_flush().unwrap();
-
-        let spans = exporter.get_finished_spans().unwrap();
-        assert_eq!(spans.len(), 1);
+        let span = spans.only_finished();
         assert!(matches!(
-            spans[0].status,
+            span.status,
             opentelemetry::trace::Status::Error { .. }
         ));
-        assert!(spans[0].attributes.iter().any(|attribute| {
-            attribute.key.as_str() == "rpc.response.status_code"
-                && attribute.value.to_string() == "INTERNAL"
-        }));
-        provider.shutdown().unwrap();
+        assert_eq!(
+            span_attribute(&span, "rpc.response.status_code").as_deref(),
+            Some("INTERNAL")
+        );
     }
 }

@@ -1023,12 +1023,7 @@ fn start_ocsf_export(
     let Some(config) = config else {
         return (None, None);
     };
-    let started = target(&config, settings).and_then(|target| {
-        Ok(openshell_otel::OcsfOtlp::start(
-            target.log_exporter()?,
-            target.resource().clone(),
-        ))
-    });
+    let started = target(&config, settings).and_then(|target| target.start_ocsf_export());
     match started {
         Ok(export) => (Some(export), None),
         Err(error) => (None, Some(error)),
