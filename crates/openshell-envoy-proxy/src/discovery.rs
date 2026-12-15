@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -155,15 +155,35 @@ async fn read_file(path: &Path) -> Result<Vec<u8>, Status> {
     Ok(bytes)
 }
 
+async fn client_identity_paths(cert: &Path, key: &Path) -> Result<(PathBuf, PathBuf), Status> {
+    if let (Some(parent), Some(cert_name), Some(key_name)) =
+        (cert.parent(), cert.file_name(), key.file_name())
+        && key.parent() == Some(parent)
+    {
+        match tokio::fs::read_link(parent.join("..data")).await {
+            Ok(generation) => {
+                // Kubernetes publishes immutable Secret generations by switching
+                // ..data. Resolve it once so both reads use the same generation.
+                let directory = parent.join(generation);
+                return Ok((directory.join(cert_name), directory.join(key_name)));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return Err(Status::unavailable("credential generation unavailable")),
+        }
+    }
+    Ok((cert.to_owned(), key.to_owned()))
+}
+
 async fn connect_client(cfg: &ProxyConfig) -> Result<OpenShellClient, Status> {
     let mut client_cfg = ClientConfig::new(&cfg.gateway_endpoint);
     if let Some(path) = &cfg.gateway_ca {
         client_cfg.ca_cert = Some(read_file(path).await?);
     }
     if let (Some(cert), Some(key)) = (&cfg.discovery_client_cert, &cfg.discovery_client_key) {
+        let (cert, key) = client_identity_paths(cert, key).await?;
         client_cfg.client_identity = Some(ClientIdentity::new(
-            read_file(cert).await?,
-            read_file(key).await?,
+            read_file(&cert).await?,
+            read_file(&key).await?,
         ));
     }
     OpenShellClient::connect(client_cfg)
@@ -546,6 +566,44 @@ mod tests {
                 },
             )])))
         }
+    }
+
+    #[tokio::test]
+    async fn secret_rotation_between_reads_keeps_one_identity_generation() {
+        let directory = tempfile::tempdir().unwrap();
+        for generation in ["v1", "v2"] {
+            let path = directory.path().join(generation);
+            std::fs::create_dir(&path).unwrap();
+            std::fs::write(path.join("tls.crt"), format!("cert-{generation}")).unwrap();
+            std::fs::write(path.join("tls.key"), format!("key-{generation}")).unwrap();
+        }
+        symlink("v1", directory.path().join("..data")).unwrap();
+        symlink("..data/tls.crt", directory.path().join("tls.crt")).unwrap();
+        symlink("..data/tls.key", directory.path().join("tls.key")).unwrap();
+
+        let public_cert = directory.path().join("tls.crt");
+        let public_key = directory.path().join("tls.key");
+        let (cert, key) = client_identity_paths(&public_cert, &public_key)
+            .await
+            .unwrap();
+        assert_eq!(read_file(&cert).await.unwrap(), b"cert-v1");
+        symlink("v2", directory.path().join("..data-next")).unwrap();
+        std::fs::rename(
+            directory.path().join("..data-next"),
+            directory.path().join("..data"),
+        )
+        .unwrap();
+        assert_eq!(read_file(&key).await.unwrap(), b"key-v1");
+
+        // Removing the old generation during a read is retryable, not an
+        // authentication rejection that withdraws routes.
+        std::fs::remove_dir_all(directory.path().join("v1")).unwrap();
+        assert_eq!(read_file(&key).await.unwrap_err().code(), Code::Unavailable);
+        let (cert, key) = client_identity_paths(&public_cert, &public_key)
+            .await
+            .unwrap();
+        assert_eq!(read_file(&cert).await.unwrap(), b"cert-v2");
+        assert_eq!(read_file(&key).await.unwrap(), b"key-v2");
     }
 
     #[tokio::test]
