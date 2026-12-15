@@ -423,10 +423,12 @@ host assignment stream in the shared topology. It derives the endpoint from the 
 in the host's advertised runtime address and its configured application-listener
 port. Runtime and
 application listeners must share a reachable IP. The host confirms its bound app
-port in its hello; a missing or mismatched port withholds new application installations
-without blocking sandbox assignment delivery. New installation admission requires
-the ready report's bound-port confirmation and membership to describe the same
-host connection; legacy reports cannot authorize new installations. Acknowledged
+port in its hello. The gateway persists that confirmation with the member's process
+identity and listener endpoint. Reconnects of the same process reuse confirmation
+for the same configured port, without matching control-connection timestamps.
+Legacy registrations without confirmation cannot authorize new installations.
+Changing the process or port requires a new confirmation; assignment delivery
+continues while confirmation is unavailable. Acknowledged
 installations survive control-stream interruptions. Loopback and link-local backend
 IPs, including IPv4-mapped IPv6 forms, are rejected. Supervisor credentials authorize
 this address claim; no compute-driver RPC or Kubernetes Pod/Service lookup is

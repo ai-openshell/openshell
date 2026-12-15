@@ -1052,7 +1052,7 @@ pub mod test_support {
             .unwrap()
             .unwrap();
         put_authority(state, "supervisor_pool_member", "supervisor-pool-member:host", "host", serde_json::json!({
-            "member_id": "host", "process_id": "host-process", "runtime_address": "10.0.0.7:5500", "gateway_replica": "replica", "app_endpoint": endpoint
+            "member_id": "host", "process_id": "host-process", "runtime_address": "10.0.0.7:5500", "gateway_replica": "replica", "app_endpoint": endpoint, "confirmed_app_listener_port": hello.app_listener_port
         })).await;
         put_authority(state, "supervisor_instance_assignment", &format!("assignment:{}", sandbox.object_id()), &route, serde_json::json!({
             "route": route, "sandbox_id": sandbox.object_id(), "generation": identity.runtime_generation.as_str(),
@@ -1072,7 +1072,7 @@ pub mod test_support {
         let report_name = format!("{route}:{}", identity.auth_epoch.get());
         put_authority(state, "supervisor_instance_report", &format!("supervisor-instance-report:{report_name}"), &report_name, serde_json::json!({
             "route": route, "sandbox_id": sandbox.object_id(), "member_id": "host", "process_id": "host-process", "auth_epoch": identity.auth_epoch.get(),
-            "phase": openshell_supervisor_control::proto::SandboxInstancePhase::Supervising as i32, "ready": true, "exit_code": 0, "app_listener_port": hello.app_listener_port
+            "phase": openshell_supervisor_control::proto::SandboxInstancePhase::Supervising as i32, "ready": true, "exit_code": 0
         })).await;
         route
     }

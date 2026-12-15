@@ -73,6 +73,29 @@ async fn connect_host_with_port(
     )
 }
 
+async fn forget_listener_confirmation(state: &crate::ServerState) {
+    let id = member_object_id("host");
+    let row = state
+        .store
+        .get(MEMBER_OBJECT_TYPE, &id)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut legacy: serde_json::Value = serde_json::from_slice(&row.payload).unwrap();
+    legacy
+        .as_object_mut()
+        .unwrap()
+        .remove("confirmed_app_listener_port");
+    crate::grpc::service_advertisement::test_support::put_authority(
+        state,
+        MEMBER_OBJECT_TYPE,
+        &id,
+        &row.name,
+        legacy,
+    )
+    .await;
+}
+
 #[tokio::test]
 async fn gateway_requires_host_port_confirmation_without_a_compute_driver_extension() {
     let (mut state, owner, report) = installed_fixture().await;
@@ -82,25 +105,9 @@ async fn gateway_requires_host_port_confirmation_without_a_compute_driver_extens
         .compute
         .clone()
         .with_supervisor_host(Some(controller.clone()));
-    // A gateway-first upgrade starts with a ready legacy report and a cached
-    // endpoint. No membership writer runs until explicitly refreshed below.
-    let report_id = report_object_id("pool-route:sandbox", owner.auth_epoch.unwrap().get());
-    let old_report = state
-        .store
-        .get(REPORT_OBJECT_TYPE, &report_id)
-        .await
-        .unwrap()
-        .unwrap();
-    let mut legacy: serde_json::Value = serde_json::from_slice(&old_report.payload).unwrap();
-    legacy.as_object_mut().unwrap().remove("app_listener_port");
-    crate::grpc::service_advertisement::test_support::put_authority(
-        &state,
-        REPORT_OBJECT_TYPE,
-        &report_id,
-        &old_report.name,
-        legacy,
-    )
-    .await;
+    // Preserve the legacy cached endpoint and ready report while the
+    // membership writer is paused. Neither proves a bound listener yet.
+    forget_listener_confirmation(&state).await;
     let pool = SupervisorPool::new(
         state.store.clone(),
         controller.clone(),
@@ -309,7 +316,8 @@ async fn gateway_requires_host_port_confirmation_without_a_compute_driver_extens
     // The same inbound stream remains usable; no second hello/attach is sent.
     assert!(!accepted.session_id.is_empty());
     // A consistent reconnect reuses the process binding without a driver extension.
-    let (_reconnect_tx, reconnect) = connect_host(&mut client, 3, "10.0.0.7:5500").await;
+    let (_reconnect_tx, reconnect) =
+        connect_host_with_port(&mut client, 3, "10.0.0.7:5500", 0).await;
     let mut reconnect = reconnect.unwrap();
     let Some(host_gateway_message::Payload::Accepted(reconnected)) =
         reconnect.message().await.unwrap().unwrap().payload
@@ -317,7 +325,18 @@ async fn gateway_requires_host_port_confirmation_without_a_compute_driver_extens
         panic!("consistent reconnect must succeed");
     };
     assert_ne!(accepted.session_id, reconnected.session_id);
+    // Both durable writers still describe the earlier connection. This is
+    // intentionally sufficient for the same process and confirmed listener.
+    let mut renewed_report = report.clone();
+    renewed_report.lease_sequence += 1;
+    accept(&state, &owner, &renewed_report).await.unwrap();
     pool.refresh_members().await;
+    assert_eq!(
+        member_record_for_state(&state)
+            .await
+            .confirmed_app_listener_port,
+        9443
+    );
     assert_eq!(snapshot(&state).await.routes.len(), 1);
     heartbeat.abort();
     server.abort();
@@ -445,7 +464,6 @@ async fn port_change_reconciles_discovery_after_supervisor_rollout() {
         .unwrap();
     let mut ready: ReportPayload = serde_json::from_slice(&row.payload).unwrap();
     ready.process_id.clone_from(&hello.instance_id);
-    ready.app_listener_port = hello.app_listener_port;
     ready.connected_at_ms = member.connected_at_ms;
     state
         .store
@@ -470,8 +488,9 @@ async fn port_change_reconciles_discovery_after_supervisor_rollout() {
 }
 
 #[tokio::test]
-async fn unconfirmed_listener_cannot_reuse_a_matching_cached_endpoint() {
+async fn legacy_unconfirmed_listener_cannot_reuse_a_matching_cached_endpoint() {
     let (state, _owner, _report) = installed_fixture().await;
+    forget_listener_confirmation(&state).await;
     for port in [0, 9444] {
         let hello = HostHello {
             instance_id: "host-process".into(),
@@ -558,4 +577,92 @@ async fn unsafe_cached_application_addresses_are_not_reused() {
             "{address}"
         );
     }
+}
+
+async fn member_record_for_state(state: &crate::ServerState) -> MemberPayload {
+    let row = state
+        .store
+        .get(MEMBER_OBJECT_TYPE, &member_object_id("host"))
+        .await
+        .unwrap()
+        .unwrap();
+    serde_json::from_slice(&row.payload).unwrap()
+}
+
+#[tokio::test]
+async fn confirmed_process_admits_installations_after_reconnect_to_a_slower_clock() {
+    let (state, owner, report) = installed_fixture().await;
+    let mut pool = SupervisorPool::new(
+        state.store.clone(),
+        SupervisorHostController::new(),
+        Fixture::new().await.authority,
+        state.credentials.clone(),
+        state.replica_id.clone(),
+        Arc::default(),
+        Some(9443),
+    );
+    // An expired prior membership can be replaced after failover, regardless
+    // of the next gateway's clock. The ready report still belongs to this process.
+    Arc::get_mut(&mut pool).unwrap().member_ttl = Duration::ZERO;
+    let mut member = ConnectedMember {
+        member_id: "host".into(),
+        process_id: "host-process".into(),
+        runtime_address: "10.0.0.7:5500".into(),
+        app_endpoint: Some(openshell_supervisor_control::AppListenerEndpoint {
+            host: "10.0.0.7".into(),
+            port: 9443,
+        }),
+        app_listener_port: 9443,
+        leaving: false,
+        connected_at_ms: 200,
+        node: None,
+    };
+    pool.write_member(&member).await.unwrap();
+    let report_id = report_object_id("pool-route:sandbox", owner.auth_epoch.unwrap().get());
+    let row = state
+        .store
+        .get(REPORT_OBJECT_TYPE, &report_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut ready: ReportPayload = serde_json::from_slice(&row.payload).unwrap();
+    ready.connected_at_ms = 200;
+    state
+        .store
+        .put(
+            REPORT_OBJECT_TYPE,
+            &row.id,
+            &row.name,
+            "",
+            &serde_json::to_vec(&ready).unwrap(),
+            None,
+        )
+        .await
+        .unwrap();
+    member.connected_at_ms = 100;
+    member.app_listener_port = 0;
+    member.app_endpoint = None;
+    pool.write_member(&member).await.unwrap();
+    let stored = member_record_for_state(&state).await;
+    assert_eq!(stored.connected_at_ms, 100);
+    assert_eq!(stored.confirmed_app_listener_port, 9443);
+    accept(&state, &owner, &report).await.unwrap();
+    assert_eq!(
+        snapshot(&state).await.routes[0]
+            .endpoint
+            .as_ref()
+            .unwrap()
+            .port,
+        9443
+    );
+    // A different process cannot inherit the bound-port confirmation.
+    member.process_id = "replacement-process".into();
+    pool.write_member(&member).await.unwrap();
+    assert_eq!(
+        member_record_for_state(&state)
+            .await
+            .confirmed_app_listener_port,
+        0
+    );
+    assert!(accept(&state, &owner, &report).await.is_err());
 }

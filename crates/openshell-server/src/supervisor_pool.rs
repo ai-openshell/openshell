@@ -192,6 +192,9 @@ struct MemberPayload {
     runtime_address: String,
     #[serde(default)]
     app_endpoint: Option<openshell_supervisor_control::AppListenerEndpoint>,
+    /// Bound-port confirmation belongs to this process, not its control stream.
+    #[serde(default)]
+    confirmed_app_listener_port: u32,
     #[serde(default)]
     leaving: bool,
     /// When the stream that wrote this record was accepted.
@@ -347,10 +350,6 @@ struct ReportPayload {
     route: String,
     member_id: String,
     process_id: String,
-    /// The reporting host connection's bound-port confirmation. Legacy
-    /// reports cannot authorize new application installations.
-    #[serde(default)]
-    app_listener_port: u32,
     auth_epoch: u64,
     sandbox_id: String,
     phase: i32,
@@ -643,7 +642,7 @@ async fn app_endpoint_authority_from(
     {
         return Ok(false);
     }
-    let connected_at_ms = if require_live_member {
+    if require_live_member {
         let Some(member_row) = store
             .record(MEMBER_OBJECT_TYPE, &member_object_id(&owner.member_id))
             .await?
@@ -660,16 +659,15 @@ async fn app_endpoint_authority_from(
         if member.member_id != owner.member_id
             || member.process_id != owner.process_id
             || member.leaving
+            || member.confirmed_app_listener_port == 0
+            || member.confirmed_app_listener_port != endpoint.port
             || member.app_endpoint.as_ref().is_none_or(|registered| {
                 registered.host != endpoint.host || registered.port != endpoint.port
             })
         {
             return Ok(false);
         }
-        Some(member.connected_at_ms)
-    } else {
-        None
-    };
+    }
     let Some(report_row) = store
         .record(
             REPORT_OBJECT_TYPE,
@@ -689,11 +687,7 @@ async fn app_endpoint_authority_from(
         // Readiness tracks the gateway control session. A previously accepted
         // attachment still serves while that session reconnects; only new
         // admission needs a currently accepted control session.
-        && (!require_live_member
-            || (report.ready
-                && report.app_listener_port != 0
-                && report.app_listener_port == endpoint.port
-                && connected_at_ms == Some(report.connected_at_ms)))
+        && (!require_live_member || report.ready)
         && report.phase == SandboxInstancePhase::Supervising as i32)
 }
 
@@ -1235,25 +1229,38 @@ impl SupervisorPool {
         let runtime_address = same_process.map_or(&member.runtime_address, |previous| {
             &previous.runtime_address
         });
+        let confirmed = |endpoint: &openshell_supervisor_control::AppListenerEndpoint| {
+            self.app_listener_port.map(u32::from) == Some(endpoint.port)
+                && endpoint.port != 0
+                && endpoint
+                    .host
+                    .parse()
+                    .is_ok_and(app_registration::application_ip_allowed)
+                && (member.app_listener_port == endpoint.port
+                    || (member.app_listener_port == 0
+                        && same_process.is_some_and(|previous| {
+                            previous.confirmed_app_listener_port == endpoint.port
+                                && previous.app_endpoint.as_ref() == Some(endpoint)
+                        })))
+        };
         let preserved_endpoint = same_process
             .and_then(|previous| previous.app_endpoint.clone())
-            .filter(|endpoint| {
-                self.app_listener_port.map(u32::from) == Some(endpoint.port)
-                    && endpoint.port == member.app_listener_port
-                    && endpoint
-                        .host
-                        .parse()
-                        .is_ok_and(app_registration::application_ip_allowed)
-            });
+            .filter(confirmed);
+        let app_endpoint = if *runtime_address == member.runtime_address {
+            member
+                .app_endpoint
+                .clone()
+                .filter(confirmed)
+                .or(preserved_endpoint)
+        } else {
+            preserved_endpoint
+        };
         let payload = MemberPayload {
             member_id: member.member_id.clone(),
             process_id: member.process_id.clone(),
             runtime_address: runtime_address.clone(),
-            app_endpoint: if *runtime_address == member.runtime_address {
-                member.app_endpoint.clone().or(preserved_endpoint)
-            } else {
-                preserved_endpoint
-            },
+            confirmed_app_listener_port: app_endpoint.as_ref().map_or(0, |endpoint| endpoint.port),
+            app_endpoint,
             leaving: member.leaving,
             connected_at_ms: member.connected_at_ms,
             gateway_replica: self.replica_id.clone(),
@@ -2925,7 +2932,6 @@ impl SupervisorPool {
                 route: route.clone(),
                 member_id: report.member_id,
                 process_id: report.process_id,
-                app_listener_port: report.app_listener_port,
                 auth_epoch,
                 sandbox_id: report.status.sandbox_id,
                 phase: report.status.phase,
@@ -3959,7 +3965,7 @@ mod tests {
                     port: 9443,
                 }),
                 leaving,
-                connected_at_ms: 0,
+                connected_at_ms: now_ms(),
                 node: Some(member_id.to_string()),
             })
             .await
@@ -5037,7 +5043,6 @@ mod tests {
             route: "rt-route-a000".to_string(),
             member_id: "m1".to_string(),
             process_id: process.to_string(),
-            app_listener_port: 9443,
             auth_epoch: 1,
             sandbox_id: "sandbox-a".to_string(),
             phase: 2,
@@ -5081,7 +5086,6 @@ mod tests {
                 route: route.clone(),
                 member_id: member.to_string(),
                 process_id: process.to_string(),
-                app_listener_port: 9443,
                 auth_epoch,
                 sandbox_id: "sandbox-m1-0".to_string(),
                 phase: 2,
@@ -5281,7 +5285,6 @@ mod tests {
                     route: format!("rt-filler-{index:05}"),
                     member_id: "m1".to_string(),
                     process_id: "p1".to_string(),
-                    app_listener_port: 9443,
                     auth_epoch: 1,
                     sandbox_id: "sandbox-filler".to_string(),
                     phase: 2,
@@ -5319,7 +5322,6 @@ mod tests {
                 route: route.clone(),
                 member_id: "m2".to_string(),
                 process_id: "p2".to_string(),
-                app_listener_port: 9443,
                 auth_epoch: 1,
                 sandbox_id: sandbox.clone(),
                 phase: 2,
@@ -5945,7 +5947,7 @@ mod tests {
             ("process", "10.0.0.2:5500", Some(9443), 9443, true),
             ("process", "10.0.0.1:5500", Some(9555), 9443, false),
             ("process", "10.0.0.1:5500", None, 9443, false),
-            ("process", "10.0.0.1:5500", Some(9443), 0, false),
+            ("process", "10.0.0.1:5500", Some(9443), 0, true),
             ("process", "10.0.0.1:5500", Some(9443), 9444, false),
         ]
         .into_iter()
@@ -5977,6 +5979,11 @@ mod tests {
             pool.write_member(&member).await.unwrap();
             let record = member_record(&fixture, &member.member_id).await;
             assert_eq!(record.app_endpoint.is_some(), preserved, "case {index}");
+            assert_eq!(
+                record.confirmed_app_listener_port,
+                if preserved { 9443 } else { 0 },
+                "case {index}"
+            );
             if process == "process" {
                 assert_eq!(record.runtime_address, "10.0.0.1:5500", "case {index}");
             }
@@ -6165,7 +6172,6 @@ mod tests {
         MemberReport {
             member_id: member_id.to_string(),
             process_id: process_id.to_string(),
-            app_listener_port: 9443,
             auth_epoch,
             connected_at_ms,
             status: SandboxInstanceStatus {
@@ -6355,13 +6361,12 @@ mod tests {
             route: route.clone(),
             member_id: "m1".into(),
             process_id: "p1".into(),
-            app_listener_port: 9443,
             auth_epoch: 1,
             sandbox_id: sandbox_id.clone(),
             phase: SandboxInstancePhase::Supervising as i32,
             ready: true,
             exit_code: 0,
-            connected_at_ms: member_record(&fixture, "m1").await.connected_at_ms,
+            connected_at_ms: now_ms(),
         };
         fixture.write_report(report.clone()).await;
         let mut authority = crate::persistence::object_view::ObjectView::default();
@@ -6384,31 +6389,18 @@ mod tests {
                 .await
                 .unwrap()
         );
-        for (port, connected_at_ms) in [
-            (0, report.connected_at_ms),
-            (9444, report.connected_at_ms),
-            (9443, report.connected_at_ms + 1),
-        ] {
-            fixture
-                .write_report(ReportPayload {
-                    app_listener_port: port,
-                    connected_at_ms,
-                    ..report.clone()
-                })
-                .await;
-            assert!(
-                !app_endpoint_current(&fixture.store, &sandbox, &endpoint)
-                    .await
-                    .unwrap(),
-                "admission requires port confirmation from the member's reporting connection"
-            );
-            assert!(
-                app_endpoint_attached_from(fixture.store.as_ref(), &sandbox, &endpoint)
-                    .await
-                    .unwrap(),
-                "port confirmation only gates new admission"
-            );
-        }
+        fixture
+            .write_report(ReportPayload {
+                connected_at_ms: report.connected_at_ms + 100,
+                ..report.clone()
+            })
+            .await;
+        assert!(
+            app_endpoint_current(&fixture.store, &sandbox, &endpoint)
+                .await
+                .unwrap(),
+            "a confirmed process can admit installations across control reconnects and clock skew"
+        );
         fixture
             .write_report(ReportPayload {
                 ready: false,
@@ -6737,7 +6729,6 @@ mod tests {
                     route: route.clone(),
                     member_id: "m1".to_string(),
                     process_id: "p1".to_string(),
-                    app_listener_port: 9443,
                     auth_epoch,
                     sandbox_id: "sandbox".to_string(),
                     phase: 2,
@@ -6779,7 +6770,6 @@ mod tests {
                 route: route.clone(),
                 member_id: "m1".to_string(),
                 process_id: "p1".to_string(),
-                app_listener_port: 9443,
                 auth_epoch: 2,
                 sandbox_id: "sandbox".to_string(),
                 phase: 2,
@@ -6795,7 +6785,6 @@ mod tests {
                 route: route.clone(),
                 member_id: "m1".to_string(),
                 process_id: "p1".to_string(),
-                app_listener_port: 9443,
                 auth_epoch: 2,
                 sandbox_id: "sandbox".to_string(),
                 phase: 3,

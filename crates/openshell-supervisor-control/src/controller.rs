@@ -224,8 +224,6 @@ impl std::fmt::Debug for PoolView {
 pub struct MemberReport {
     pub member_id: String,
     pub process_id: String,
-    /// Bound application port confirmed by this report's host connection.
-    pub app_listener_port: u32,
     /// Ownership term the reporting stream had applied for the route when it
     /// reported: the term of the snapshot that last installed the route on
     /// the stream, once the stream acknowledged it.
@@ -811,7 +809,6 @@ impl SupervisorHostController {
                 (status.applied_revision >= *since).then(|| MemberReport {
                     member_id: member_id.to_string(),
                     process_id: session.instance_id.clone(),
-                    app_listener_port: session.app_listener_port,
                     auth_epoch: *auth_epoch,
                     connected_at_ms: session.connected_at_ms,
                     status: instance.clone(),

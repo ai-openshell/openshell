@@ -2010,9 +2010,10 @@ ingress connectivity to the intended supervisor network.
 Reconnects of the same process reuse its persisted registration and reject a
 changed runtime address. Replacement processes register again. Installation
 reports validate against gateway assignment and attachment records. New admission
-also requires the ready report's port confirmation to match the member's host
-connection before accepting a new installation. Legacy reports cannot authorize
-new installations; existing acknowledged routes survive control-stream interruptions.
+requires the member process's persisted bound-port confirmation. Reconnects reuse
+that confirmation for the same process and configured port; connection timestamps
+need not match. Legacy registrations without confirmation cannot authorize new
+installations. Existing acknowledged routes survive control-stream interruptions.
 After a port-changing supervisor rollout, verify that discovery publishes the new
 port once the replacement registers and reports ready.
 The gateway selects the assignment through a durable lookup by immutable sandbox ID and runtime

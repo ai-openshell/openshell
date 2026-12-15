@@ -87,9 +87,10 @@ message HostHello {
   // redials the replica that last accepted it. Hosts that predate
   // HostRedirect never set it.
   bool accepts_redirect = 4;
-  // Bound application-listener port. Zero means disabled or unconfirmed.
-  // The gateway publishes application routes only when this matches its
-  // configured port; assignment delivery does not depend on the match.
+  // Bound application-listener port. Zero provides no new confirmation.
+  // The gateway retains confirmation for the same process and configured port
+  // across reconnects. A different process or port needs fresh confirmation;
+  // assignment delivery does not depend on confirmation.
   uint32 app_listener_port = 5;
 }
 
