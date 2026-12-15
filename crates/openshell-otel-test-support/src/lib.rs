@@ -9,6 +9,43 @@ mod tls;
 pub use http::{HttpExport, OtlpHttpTestServer};
 pub use tls::{AlpnRecorder, PemIdentity, ServerTls, SilentTlsListener, TestPki};
 
+/// The running collector for a test that exercises both OTLP protocols.
+pub enum OtlpTestCollector {
+    Grpc(OtlpTestServer),
+    Http(OtlpHttpTestServer),
+}
+
+impl OtlpTestCollector {
+    /// Start a TLS collector for OTLP/HTTP when `http_protobuf` is set, gRPC otherwise.
+    pub async fn start_with_tls(tls: &ServerTls, http_protobuf: bool) -> Self {
+        if http_protobuf {
+            Self::Http(OtlpHttpTestServer::start_with_tls(tls).await)
+        } else {
+            Self::Grpc(OtlpTestServer::start_with_tls(tls).await)
+        }
+    }
+
+    #[must_use]
+    pub fn endpoint(&self) -> &str {
+        match self {
+            Self::Grpc(collector) => collector.endpoint(),
+            Self::Http(collector) => collector.endpoint(),
+        }
+    }
+}
+
+/// End one span and flush the provider on a blocking thread, leaving the
+/// async runtime free to drive the collector.
+pub fn spawn_trace_export(
+    provider: openshell_otel::SdkTracerProvider,
+    span_name: &'static str,
+) -> tokio::task::JoinHandle<opentelemetry_sdk::error::OTelSdkResult> {
+    use opentelemetry::trace::{Tracer as _, TracerProvider as _};
+
+    provider.tracer("test").in_span(span_name, |_| {});
+    tokio::task::spawn_blocking(move || provider.force_flush())
+}
+
 /// Helpers for tests that exercise the supervisor's agent trace relay from
 /// the agent side: the attribution keys the relay sets and a builder for the
 /// protobuf export request an SDK would send.

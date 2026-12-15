@@ -1045,11 +1045,7 @@ fn start_trace_export(
     Option<openshell_otel::SdkTracerProvider>,
     Option<openshell_otel::SetupError>,
 ) {
-    match config.map(|config| target(&config, settings)?.tracer_provider()) {
-        None => (None, None),
-        Some(Ok(provider)) => (Some(provider), None),
-        Some(Err(error)) => (None, Some(error)),
-    }
+    openshell_otel::provider_for_target(config.as_ref().map(|config| target(config, settings)))
 }
 
 /// How one supervisor export reaches its collector.

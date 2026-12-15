@@ -8,13 +8,9 @@ use std::pin::Pin;
 
 use futures::{FutureExt as _, Stream};
 use http::Request;
-use opentelemetry::propagation::TextMapPropagator as _;
-use opentelemetry::trace::TraceContextExt as _;
-use opentelemetry_sdk::propagation::TraceContextPropagator;
 use tower_http::classify::GrpcFailureClass;
 use tower_http::trace::{GrpcMakeClassifier, MakeSpan, OnEos, OnFailure, OnResponse, TraceLayer};
 use tracing::{Instrument as _, Span};
-use tracing_opentelemetry::OpenTelemetrySpanExt as _;
 
 /// A boxed gRPC response stream.
 pub type BoxGrpcStream<T> = Pin<Box<dyn Stream<Item = Result<T, tonic::Status>> + Send + 'static>>;
@@ -48,8 +44,7 @@ where
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Option<Self::Item>> {
         let this = self.get_mut();
-        let span = this.span.clone();
-        let _entered = span.enter();
+        let _entered = this.span.enter();
         let result = Pin::new(&mut this.inner).poll_next(cx);
         if !this.finished {
             match &result {
@@ -166,8 +161,6 @@ where
     })
 }
 
-pub const COMPUTE_DRIVER_RPC_SERVICE: &str = "openshell.compute.v1.ComputeDriver";
-
 /// Low-cardinality semantic-convention identity for a compute-driver RPC.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ComputeDriverRpc {
@@ -176,77 +169,53 @@ pub struct ComputeDriverRpc {
     pub operation: &'static str,
 }
 
-impl ComputeDriverRpc {
-    const fn new(method: &'static str, operation: &'static str) -> Self {
-        Self {
-            service: COMPUTE_DRIVER_RPC_SERVICE,
-            method,
-            operation,
+// Keep the exported RPC identities and the span-name lookup in sync.
+macro_rules! compute_driver_rpcs {
+    ($($vis:vis const $name:ident = $service:literal {
+        $($rpc:ident => $method:literal),+ $(,)?
+    })+) => {
+        $($vis const $name: &str = $service;)+
+
+        /// Typed identities for every RPC in the generated compute-driver service.
+        pub mod rpc {
+            use super::ComputeDriverRpc;
+
+            $($(pub const $rpc: ComputeDriverRpc = ComputeDriverRpc {
+                service: super::$name,
+                method: $method,
+                operation: concat!($service, "/", $method),
+            };)+)+
         }
-    }
+
+        /// Maps the generated compute-driver RPC schema to low-cardinality span names.
+        pub fn compute_driver_rpc_operation(path: &str) -> Option<ComputeDriverRpc> {
+            match path.rsplit('/').next()? {
+                $($($method => Some(rpc::$rpc),)+)+
+                _ => None,
+            }
+        }
+    };
 }
 
-/// Typed identities for every RPC in the generated compute-driver service.
-pub mod rpc {
-    use super::ComputeDriverRpc;
-
-    pub const AUTHENTICATE_SANDBOX: ComputeDriverRpc = ComputeDriverRpc::new(
-        "AuthenticateSandbox",
-        "openshell.compute.v1.ComputeDriver/AuthenticateSandbox",
-    );
-    pub const GET_CAPABILITIES: ComputeDriverRpc = ComputeDriverRpc::new(
-        "GetCapabilities",
-        "openshell.compute.v1.ComputeDriver/GetCapabilities",
-    );
-    pub const VALIDATE_SANDBOX_CREATE: ComputeDriverRpc = ComputeDriverRpc::new(
-        "ValidateSandboxCreate",
-        "openshell.compute.v1.ComputeDriver/ValidateSandboxCreate",
-    );
-    pub const CREATE_SANDBOX: ComputeDriverRpc = ComputeDriverRpc::new(
-        "CreateSandbox",
-        "openshell.compute.v1.ComputeDriver/CreateSandbox",
-    );
-    pub const UPDATE_SANDBOX_CONFIGURATION: ComputeDriverRpc = ComputeDriverRpc {
-        service: "openshell.compute.v1.ComputeDriverConfigurationUpdates",
-        method: "UpdateSandboxConfiguration",
-        operation: "openshell.compute.v1.ComputeDriverConfigurationUpdates/UpdateSandboxConfiguration",
-    };
-    pub const GET_SANDBOX: ComputeDriverRpc = ComputeDriverRpc::new(
-        "GetSandbox",
-        "openshell.compute.v1.ComputeDriver/GetSandbox",
-    );
-    pub const LIST_SANDBOXES: ComputeDriverRpc = ComputeDriverRpc::new(
-        "ListSandboxes",
-        "openshell.compute.v1.ComputeDriver/ListSandboxes",
-    );
-    pub const STOP_SANDBOX: ComputeDriverRpc = ComputeDriverRpc::new(
-        "StopSandbox",
-        "openshell.compute.v1.ComputeDriver/StopSandbox",
-    );
-    pub const START_SANDBOX: ComputeDriverRpc = ComputeDriverRpc::new(
-        "StartSandbox",
-        "openshell.compute.v1.ComputeDriver/StartSandbox",
-    );
-    pub const SUSPEND_SANDBOX: ComputeDriverRpc = ComputeDriverRpc::new(
-        "SuspendSandbox",
-        "openshell.compute.v1.ComputeDriver/SuspendSandbox",
-    );
-    pub const DELETE_SANDBOX: ComputeDriverRpc = ComputeDriverRpc::new(
-        "DeleteSandbox",
-        "openshell.compute.v1.ComputeDriver/DeleteSandbox",
-    );
-    pub const WATCH_SANDBOXES: ComputeDriverRpc = ComputeDriverRpc::new(
-        "WatchSandboxes",
-        "openshell.compute.v1.ComputeDriver/WatchSandboxes",
-    );
-    pub const ENSURE_WORKSPACE: ComputeDriverRpc = ComputeDriverRpc::new(
-        "EnsureWorkspace",
-        "openshell.compute.v1.ComputeDriver/EnsureWorkspace",
-    );
-    pub const DELETE_WORKSPACE: ComputeDriverRpc = ComputeDriverRpc::new(
-        "DeleteWorkspace",
-        "openshell.compute.v1.ComputeDriver/DeleteWorkspace",
-    );
+compute_driver_rpcs! {
+    pub const COMPUTE_DRIVER_RPC_SERVICE = "openshell.compute.v1.ComputeDriver" {
+        AUTHENTICATE_SANDBOX => "AuthenticateSandbox",
+        GET_CAPABILITIES => "GetCapabilities",
+        VALIDATE_SANDBOX_CREATE => "ValidateSandboxCreate",
+        CREATE_SANDBOX => "CreateSandbox",
+        GET_SANDBOX => "GetSandbox",
+        LIST_SANDBOXES => "ListSandboxes",
+        STOP_SANDBOX => "StopSandbox",
+        START_SANDBOX => "StartSandbox",
+        SUSPEND_SANDBOX => "SuspendSandbox",
+        DELETE_SANDBOX => "DeleteSandbox",
+        WATCH_SANDBOXES => "WatchSandboxes",
+        ENSURE_WORKSPACE => "EnsureWorkspace",
+        DELETE_WORKSPACE => "DeleteWorkspace",
+    }
+    const CONFIGURATION_UPDATES_SERVICE = "openshell.compute.v1.ComputeDriverConfigurationUpdates" {
+        UPDATE_SANDBOX_CONFIGURATION => "UpdateSandboxConfiguration",
+    }
 }
 
 /// Trace every inbound compute-driver RPC at the tonic service boundary.
@@ -285,35 +254,8 @@ impl<B> MakeSpan<B> for ComputeDriverRpcSpan {
             rpc.response.status_code = tracing::field::Empty,
             error.type = tracing::field::Empty,
         );
-        let parent = TraceContextPropagator::new().extract_with_context(
-            &opentelemetry::Context::new(),
-            &crate::HeaderMapExtractor::new(request.headers()),
-        );
-        if parent.span().span_context().is_valid() {
-            let _ = span.set_parent(parent);
-        }
+        crate::set_parent_from_headers(&span, request.headers());
         span
-    }
-}
-
-/// Maps the generated compute-driver RPC schema to low-cardinality span names.
-pub fn compute_driver_rpc_operation(path: &str) -> Option<ComputeDriverRpc> {
-    match path.rsplit('/').next() {
-        Some("AuthenticateSandbox") => Some(rpc::AUTHENTICATE_SANDBOX),
-        Some("GetCapabilities") => Some(rpc::GET_CAPABILITIES),
-        Some("ValidateSandboxCreate") => Some(rpc::VALIDATE_SANDBOX_CREATE),
-        Some("CreateSandbox") => Some(rpc::CREATE_SANDBOX),
-        Some("UpdateSandboxConfiguration") => Some(rpc::UPDATE_SANDBOX_CONFIGURATION),
-        Some("GetSandbox") => Some(rpc::GET_SANDBOX),
-        Some("ListSandboxes") => Some(rpc::LIST_SANDBOXES),
-        Some("StopSandbox") => Some(rpc::STOP_SANDBOX),
-        Some("StartSandbox") => Some(rpc::START_SANDBOX),
-        Some("SuspendSandbox") => Some(rpc::SUSPEND_SANDBOX),
-        Some("DeleteSandbox") => Some(rpc::DELETE_SANDBOX),
-        Some("WatchSandboxes") => Some(rpc::WATCH_SANDBOXES),
-        Some("EnsureWorkspace") => Some(rpc::ENSURE_WORKSPACE),
-        Some("DeleteWorkspace") => Some(rpc::DELETE_WORKSPACE),
-        _ => None,
     }
 }
 

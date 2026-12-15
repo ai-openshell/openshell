@@ -20,8 +20,8 @@ mod propagation;
 pub use propagation::{
     EnvTraceContextInterceptor, HeaderMapExtractor, MetadataMapInjector, TRACEPARENT_ENV,
     TRACESTATE_ENV, TraceContextInterceptor, current_trace_context_carrier,
-    current_trace_context_environment, set_parent_from_environment, set_parent_from_trace_context,
-    trace_context_environment,
+    current_trace_context_environment, set_parent_from_environment, set_parent_from_headers,
+    set_parent_from_trace_context, trace_context_environment,
 };
 
 #[cfg(feature = "export")]
@@ -86,6 +86,11 @@ pub use transport::{OtlpHttpClient, grpc_channel, signal_url};
 
 #[cfg(feature = "export")]
 pub use setup::*;
+
+#[cfg(feature = "export")]
+fn is_exportable_span(metadata: &tracing::Metadata<'_>) -> bool {
+    metadata.is_span() && !metadata.target().starts_with("opentelemetry")
+}
 
 #[cfg(test)]
 pub(crate) fn test_lock() -> std::sync::MutexGuard<'static, ()> {
