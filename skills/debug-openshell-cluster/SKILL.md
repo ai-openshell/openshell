@@ -1395,6 +1395,8 @@ attest enforcement. Run sandboxes only in a trusted namespace
 where tenants cannot create Pods, copy OpenShell role labels, or read the
 bootstrap Secret.
 
+Dedicated supervisor Pods carry `OPENSHELL_MAIN_PROCESS_SPEC` in its `base64url:` transport form so kubelet environment expansion preserves literal shell dollar expressions. Stored JSON specs are encoded when the Pod is rendered, including during runtime recovery.
+
 The workload Pod runs `/openshell-sandbox`. It has no gateway credentials and
 no direct egress. One namespace-wide workload NetworkPolicy is created before
 the suspended Sandbox resource. It denies all workload egress and allows
