@@ -362,6 +362,8 @@ pub struct SandboxDeletePreconditions {
 pub struct DeleteSandboxResult {
     pub sandbox_id: String,
     pub outcome: openshell_core::proto::DeletionOutcome,
+    /// Labels of the deleted sandbox, when this request found it stored.
+    pub labels: HashMap<String, String>,
 }
 
 #[cfg(test)]
@@ -3936,6 +3938,7 @@ impl ComputeRuntime {
                 return Ok(DeleteSandboxResult {
                     sandbox_id: String::new(),
                     outcome: openshell_core::proto::DeletionOutcome::AlreadyAbsent,
+                    labels: HashMap::new(),
                 });
             }
             return Err(Status::not_found("sandbox not found"));
@@ -4030,8 +4033,14 @@ impl ComputeRuntime {
             return Ok(DeleteSandboxResult {
                 sandbox_id: target.sandbox_id,
                 outcome: openshell_core::proto::DeletionOutcome::Completed,
+                labels: HashMap::new(),
             });
         };
+        let labels = current
+            .metadata
+            .as_ref()
+            .map(|metadata| metadata.labels.clone())
+            .unwrap_or_default();
         if current.object_name() != target.sandbox_name {
             return Err(Status::aborted(
                 "sandbox name changed while the delete request was waiting; retry explicitly",
@@ -4079,6 +4088,7 @@ impl ComputeRuntime {
                 return Ok(DeleteSandboxResult {
                     sandbox_id: target.sandbox_id,
                     outcome: openshell_core::proto::DeletionOutcome::Accepted,
+                    labels,
                 });
             }
             BeginDelete::Started(transition) => *transition,
@@ -4135,6 +4145,7 @@ impl ComputeRuntime {
                     } else {
                         openshell_core::proto::DeletionOutcome::Accepted
                     },
+                    labels,
                 })
             }
             Err(err) => {

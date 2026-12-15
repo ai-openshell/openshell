@@ -2086,6 +2086,8 @@ pub struct SettingsPollResult {
     /// Whether this sandbox may have children: the gateway has child sandboxes
     /// on and this sandbox is not a child.
     pub child_sandboxes_enabled: bool,
+    /// Sandbox labels recorded as tags of the sandbox container.
+    pub captured_labels: HashMap<String, String>,
 }
 
 fn settings_poll_result(inner: crate::proto::GetSandboxConfigResponse) -> SettingsPollResult {
@@ -2113,6 +2115,7 @@ fn settings_poll_result(inner: crate::proto::GetSandboxConfigResponse) -> Settin
             .unwrap_or_default(),
         extension_authentication_enabled: inner.extension_authentication_enabled,
         child_sandboxes_enabled: inner.child_sandboxes_enabled,
+        captured_labels: inner.captured_labels,
     }
 }
 
@@ -2122,6 +2125,7 @@ impl From<crate::proto::SandboxConfigSnapshot> for SettingsPollResult {
     fn from(snapshot: crate::proto::SandboxConfigSnapshot) -> Self {
         settings_poll_result(crate::proto::GetSandboxConfigResponse {
             service_routes: snapshot.service_routes,
+            captured_labels: snapshot.captured_labels,
             policy: snapshot.policy,
             version: snapshot.version,
             policy_hash: snapshot.policy_hash,

@@ -100,17 +100,10 @@ and the listener uses the IP address from `--runtime-listen`. Set
 Build the gateway, supervisor, and sandbox images from the same branch so all
 three support the routed runtime connection and the assignment stream.
 `workspace` is reserved and rejected.
-Omit the field to disable it. `mise run
-e2e:kubernetes:shared-supervisor` runs the focused e2e
-(`ci/values-supervisor.yaml`). The task prepends that overlay to any
-colon-separated `OPENSHELL_E2E_KUBE_EXTRA_VALUES` list, so layer a
-workspace-mode overlay to cover managed namespaces:
-
-```bash
-OPENSHELL_E2E_KUBE_EXTRA_VALUES=deploy/helm/openshell/ci/values-workspace-managed.yaml \
-OPENSHELL_E2E_KUBE_IMAGE_PULL_SECRET=e2e-regcred \
-  mise run e2e:kubernetes:shared-supervisor
-```
+Omit the field to disable it. The `k3s-shared-supervisor` installer
+(`ci/values-supervisor.yaml`) runs the `drivers/kubernetes` `shared-supervisor`
+package: sandbox instances on the one supervisor keep their own credentials,
+policy and routes.
 
 The `k3s-spire` installer stages pinned SPIRE charts
 (`ci/values-spire-broker-stack.yaml`) and the `openshell.gateway.spiffe_broker`
@@ -519,15 +512,9 @@ public `SandboxStatus` image fields. Resume a pending operation with
 fields, following the documented request-ID semantics.
 
 
-For the opt-in application listener, build/import matching branch images and run
-`mise run e2e:kubernetes:app-listener`; see `e2e/kubernetes/app-listener/README.md`
-for image, topology, delivery-mode and takeover inputs. The task owns an isolated
-Helm release/namespace, temporary TLS material, in-cluster clients, teardown and
-evidence under `results/app-listener/`. It checks policy denial, Pod-IP ingress without app Services, shared-owner takeover, gateway-outage route retention and disabled-listener
-gateway compatibility, without discovery or a proxy. CI runs four cases under
-`test:e2e` and includes them in `Core E2E result`. Its reusable kind setup installs
-pinned Calico only for this lane; other jobs retain kindnet. Local k3s already
-enforces policy. The lower-level `verify.py` can target a predeployed release.
+The opt-in application listener's E2E checks are the
+`tests/suites/drivers/kubernetes/app-listener` suite, which CI runs on the
+tmachine `k3s-app-listener` (dedicated) and `k3s-app-listener-shared` installers.
 The kube e2e wrapper creates only one port-forward, to `svc/openshell`; it no
 longer forwards the unauthenticated health listener or runs a `/readyz` e2e
 target. `/readyz` remains covered by server unit/integration tests.
@@ -736,9 +723,9 @@ nix run .#openshell-test-runner -- run --matrix tests/suites/ci-matrix.yaml \
 
 The opt-in `deploy/helm/openshell/ci/values-app-listener.yaml` enables the
 supervisor listener at port 9443 without discovery or a proxy. Provision the
-operator TLS Secret and an ingress-client NetworkPolicy first. Follow
-`e2e/kubernetes/app-listener/README.md` for direct in-cluster verification,
-shared-member selection, and the HA follow-up checks. Keep the fixture disabled
+operator TLS Secret and an ingress-client NetworkPolicy first
+(`tests/tmachine/ansible/playbooks/k3s-app-listener-tls.yaml` shows the
+Secret). Keep the fixture disabled
 in default profiles. Dedicated and shared supervisors expose app ports on their
 Pod IPs without app Services. Select the member owning the sandbox; automatic
 owner selection belongs to the later discovery API.

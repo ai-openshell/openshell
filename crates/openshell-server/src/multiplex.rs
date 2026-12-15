@@ -376,7 +376,15 @@ impl MultiplexService {
             self.state.config.auth.discovery_grants_file.clone(),
         )
         .with_connection_source(source)
-        .with_logons(self.state.logons.clone());
+        .with_logons(self.state.logons.clone())
+        .with_captured_labels(
+            self.state
+                .config
+                .audit
+                .capture_sandbox_labels
+                .as_slice()
+                .into(),
+        );
         let caller_authenticator = self
             .state
             .config
@@ -1316,6 +1324,7 @@ pub struct AuthGrpcRouter<S> {
     discovery_grants_file: Option<std::path::PathBuf>,
     connection_source: Option<ConnectionSource>,
     logons: audit::Logons,
+    captured_labels: Arc<[String]>,
 }
 
 impl<S> AuthGrpcRouter<S> {
@@ -1349,6 +1358,7 @@ impl<S> AuthGrpcRouter<S> {
             discovery_grants_file: None,
             connection_source: None,
             logons: audit::Logons::default(),
+            captured_labels: Arc::default(),
         }
     }
 
@@ -1382,6 +1392,12 @@ impl<S> AuthGrpcRouter<S> {
     /// Share logon records with the gateway's other connections.
     fn with_logons(mut self, logons: audit::Logons) -> Self {
         self.logons = logons;
+        self
+    }
+
+    /// Record the sandbox labels with these keys in mutation records.
+    fn with_captured_labels(mut self, keys: Arc<[String]>) -> Self {
+        self.captured_labels = keys;
         self
     }
 
@@ -1575,6 +1591,7 @@ where
         let authz_policy = self.authz_policy.clone();
         let connection_source = self.connection_source;
         let logons = self.logons.clone();
+        let captured_labels = self.captured_labels.clone();
         let peer_certificate_sha256 = self.peer_certificate_sha256.clone();
         let mut inner = self.inner.clone();
 
@@ -1689,7 +1706,7 @@ where
             }
             req.extensions_mut().insert(principal.clone());
             let call = inner.ready().await?.call(req);
-            audit::with_audited_request(path, origin, &principal, call).await
+            audit::with_audited_request(path, origin, &principal, captured_labels, call).await
         })
     }
 }

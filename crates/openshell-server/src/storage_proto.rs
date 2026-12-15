@@ -256,11 +256,11 @@ mod tests {
     // The unused legacy lease message and envelope field are deprecated.
     // Peer discovery notifications now carry an explicit workspace selector.
     const PUBLIC_RPC_SCHEMA_SHA256: &str =
-        "7f6048177d8274e92aa31db488200ec4ce9899fa8575130dab7310b9ab0f8cd4";
+        "a7808aec77d83868193b53b438cf120afdb4e1ce25821ba51134a5c5ada056f5";
     // The storage.v2 refresh root adds retired handles and the first mint's
     // provider revision. All fields from the prior root retain their wire tags.
     const DURABLE_SCHEMA_SHA256: &str =
-        "a67d9cd46df5f8a1ec1c08183d7e0ca37c5840839587c9af7c5b4e38c55b10e3";
+        "d3e71c165a719efc14c5b013d75288a9bd0afd53943374f52c4362734f41ae22";
     const PUBLIC_DURABLE_OVERLAP_SHA256: &str =
         "36719727c7cb1c9fdfbd3d1db627414063faa4d28f36542b83a370476f874919";
     // Encoded with the schema that omitted stable_placeholder. Keep these
@@ -824,7 +824,7 @@ mod tests {
                 overlap_hash.as_str(),
             ),
             (
-                (372, 32),
+                (374, 32),
                 (105, 23),
                 (89, 23),
                 PUBLIC_RPC_SCHEMA_SHA256,
@@ -833,6 +833,20 @@ mod tests {
             ),
             "the public/durable schema inventory changed; review API and storage ownership, preserve prior-payload decoding, and update the reviewed fingerprints"
         );
+    }
+
+    #[test]
+    fn legacy_network_endpoint_keeps_upstream_propagation_disabled() {
+        // Encoded with c930a6d3 before NetworkEndpoint fields 28 and 29 existed.
+        let bytes = legacy_bytes("0a0f6170692e6578616d706c652e636f6d10bb031a0472657374");
+        let endpoint = openshell_core::proto::NetworkEndpoint::decode(bytes.as_slice())
+            .expect("stored network endpoint must decode");
+
+        assert_eq!(endpoint.host, "api.example.com");
+        assert_eq!(endpoint.port, 443);
+        assert_eq!(endpoint.protocol, "rest");
+        assert!(!endpoint.forward_request_id);
+        assert!(!endpoint.forward_trace_context);
     }
 
     #[test]

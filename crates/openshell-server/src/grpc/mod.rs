@@ -19,7 +19,7 @@ pub use sandbox::sync_all_children;
 mod service;
 pub mod service_advertisement;
 pub mod service_discovery;
-mod validation;
+pub mod validation;
 pub mod workspace;
 
 use openshell_core::extension_protocol::{ExtensionFamily, NegotiatedExtension};
