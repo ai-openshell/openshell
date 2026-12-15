@@ -11,7 +11,7 @@ repository = "https://github.com/ai-openshell/openshell"
 publish = false
 
 [[test]]
-name = "kubernetes-additional-ca"
+name = "kubernetes-additional-ca-retirement"
 path = "tests/additional_ca.rs"
 harness = false
 
