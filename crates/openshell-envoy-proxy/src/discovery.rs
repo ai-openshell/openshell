@@ -7,75 +7,127 @@ use std::time::Duration;
 
 use envoy_proxy_dynamic_modules_rust_sdk::{envoy_log_info, envoy_log_warn};
 use openshell_core::proto::WatchServiceRoutesRequest;
-use openshell_sdk::{AuthConfig, ClientConfig, ClientIdentity, OpenShellClient};
+use openshell_sdk::{AuthConfig, ClientConfig, ClientIdentity, OpenShellClient, SdkError};
 use tonic::{Code, Status};
 
 use crate::cache::RouteRegistry;
 use crate::config::ProxyConfig;
 
-/// Spawns a dedicated background Tokio runtime thread that keeps `registry`
-/// synchronized with `openshell.v1.ServiceDiscovery` and enforces lease expiry
-/// even during control-plane outages.
-pub fn spawn_background(cfg: ProxyConfig, registry: Arc<RouteRegistry>) {
-    std::thread::Builder::new()
+/// Kept by the filter configuration and its draining connections. The last
+/// owner stops subscriptions and releases readiness before a replacement binds.
+pub struct DiscoveryWorker {
+    cancel: Option<tokio::sync::oneshot::Sender<()>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for DiscoveryWorker {
+    fn drop(&mut self) {
+        if let Some(cancel) = self.cancel.take() {
+            let _ = cancel.send(());
+        }
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// Bind readiness before accepting an Envoy configuration.
+///
+/// A reload sharing
+/// a draining configuration's address is rejected rather than reporting the
+/// old configuration's readiness for a worker that never subscribed.
+pub fn spawn_background(
+    cfg: ProxyConfig,
+    registry: Arc<RouteRegistry>,
+) -> std::io::Result<DiscoveryWorker> {
+    let listener = cfg
+        .readiness_address
+        .map(std::net::TcpListener::bind)
+        .transpose()?;
+    if let Some(listener) = &listener {
+        listener.set_nonblocking(true)?;
+    }
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let (cancel, cancelled) = tokio::sync::oneshot::channel();
+    let thread = std::thread::Builder::new()
         .name("openshell-discovery".into())
         .spawn(move || {
-            let rt = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .expect("tokio discovery runtime");
             rt.block_on(async move {
-                let sweep_registry = registry.clone();
-                tokio::spawn(async move {
-                    let mut interval = tokio::time::interval(Duration::from_millis(200));
-                    loop {
-                        interval.tick().await;
-                        let revoked = sweep_registry.sweep_expired();
-                        if revoked > 0 {
-                            envoy_log_info!(
-                                "openshell-envoy-proxy: expired {} active connection(s)",
-                                revoked
-                            );
-                        }
-                    }
-                });
-                if let Some(address) = cfg.readiness_address {
-                    let listener = tokio::net::TcpListener::bind(address).await
-                        .expect("bind discovery readiness address");
-                    let health_registry = registry.clone();
-                    tokio::spawn(async move {
-                        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-                        let permits = Arc::new(tokio::sync::Semaphore::new(16));
-                        while let Ok((mut stream, _)) = listener.accept().await {
-                            openshell_core::net::set_tcp_nodelay_best_effort(&stream);
-                            let Ok(permit) = permits.clone().try_acquire_owned() else {continue;};
-                            let registry = health_registry.clone();
-                            tokio::spawn(async move {
-                                let _permit = permit;
-                                let mut request = [0u8; 1024];
-                                if !matches!(tokio::time::timeout(Duration::from_secs(2), stream.read(&mut request)).await, Ok(Ok(n)) if n > 0) {return;}
-                                let response = if registry.is_ready() {
-                                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK".as_slice()
-                                } else {
-                                    b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".as_slice()
-                                };
-                                let _ = tokio::time::timeout(Duration::from_secs(2), stream.write_all(response)).await;
-                            });
-                        }
-                    });
-                }
-                let mut subscriptions = tokio::task::JoinSet::new();
-                for scope in cfg.subscriptions() {
-                    subscriptions.spawn(run_loop(scope, registry.clone()));
-                }
-                while let Some(result) = subscriptions.join_next().await {
-                    if let Err(error) = result {
-                        envoy_log_warn!("openshell-envoy-proxy: discovery task stopped: {}", error);
-                    }
+                tokio::select! {
+                    _ = cancelled => {},
+                    () = run_background(cfg, registry, listener) => {},
                 }
             });
-        })
-        .expect("spawn openshell discovery thread");
+        })?;
+    Ok(DiscoveryWorker {
+        cancel: Some(cancel),
+        thread: Some(thread),
+    })
+}
+
+async fn run_background(
+    cfg: ProxyConfig,
+    registry: Arc<RouteRegistry>,
+    listener: Option<std::net::TcpListener>,
+) {
+    let sweep_registry = registry.clone();
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_millis(200));
+        loop {
+            interval.tick().await;
+            let revoked = sweep_registry.sweep_expired();
+            if revoked > 0 {
+                envoy_log_info!(
+                    "openshell-envoy-proxy: expired {} active connection(s)",
+                    revoked
+                );
+            }
+        }
+    });
+    if let Some(listener) = listener {
+        let listener =
+            tokio::net::TcpListener::from_std(listener).expect("nonblocking readiness listener");
+        let health_registry = registry.clone();
+        tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let permits = Arc::new(tokio::sync::Semaphore::new(16));
+            while let Ok((mut stream, _)) = listener.accept().await {
+                openshell_core::net::set_tcp_nodelay_best_effort(&stream);
+                let Ok(permit) = permits.clone().try_acquire_owned() else {
+                    continue;
+                };
+                let registry = health_registry.clone();
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    let mut request = [0u8; 1024];
+                    if !matches!(tokio::time::timeout(Duration::from_secs(2), stream.read(&mut request)).await, Ok(Ok(n)) if n > 0)
+                    {
+                        return;
+                    }
+                    let response = if registry.is_ready() {
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK"
+                            .as_slice()
+                    } else {
+                        b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".as_slice()
+                    };
+                    let _ =
+                        tokio::time::timeout(Duration::from_secs(2), stream.write_all(response))
+                            .await;
+                });
+            }
+        });
+    }
+    let mut subscriptions = tokio::task::JoinSet::new();
+    for scope in cfg.subscriptions() {
+        subscriptions.spawn(run_loop(scope, registry.clone()));
+    }
+    while let Some(result) = subscriptions.join_next().await {
+        if let Err(error) = result {
+            envoy_log_warn!("openshell-envoy-proxy: discovery task stopped: {}", error);
+        }
+    }
 }
 
 async fn read_file(path: &Path) -> Result<Vec<u8>, Status> {
@@ -126,7 +178,24 @@ async fn connect_client(cfg: &ProxyConfig) -> Result<OpenShellClient, Status> {
     }
     OpenShellClient::connect(client_cfg)
         .await
-        .map_err(|_| Status::unavailable("gateway connection failed"))
+        .map_err(|error| match error {
+            SdkError::Auth {
+                retryable: false, ..
+            }
+            | SdkError::Tls { .. } => Status::unauthenticated("discovery credential rejected"),
+            SdkError::InvalidConfig { .. } => {
+                Status::invalid_argument("invalid discovery client configuration")
+            }
+            _ => Status::unavailable("gateway connection failed"),
+        })
+}
+
+fn classify_watch_error(error: Status) -> Status {
+    if openshell_sdk::transport::is_definitive_transport_error(&error) {
+        Status::data_loss("discovery transport rejected credentials or returned invalid data")
+    } else {
+        error
+    }
 }
 
 async fn consume_once(cfg: &ProxyConfig, registry: &RouteRegistry) -> Result<(), Status> {
@@ -140,13 +209,15 @@ async fn consume_once(cfg: &ProxyConfig, registry: &RouteRegistry) -> Result<(),
         }),
     )
     .await
-    .map_err(|_| Status::deadline_exceeded("watch initialization timeout"))??
+    .map_err(|_| Status::deadline_exceeded("watch initialization timeout"))?
+    .map_err(classify_watch_error)?
     .into_inner();
 
     loop {
         let message = tokio::time::timeout(Duration::from_secs(70), stream.message())
             .await
-            .map_err(|_| Status::deadline_exceeded("watch stalled"))??;
+            .map_err(|_| Status::deadline_exceeded("watch stalled"))?
+            .map_err(classify_watch_error)?;
         let Some(message) = message else {
             return Ok(());
         };
@@ -209,13 +280,281 @@ async fn run_loop(cfg: ProxyConfig, registry: Arc<RouteRegistry>) {
 mod tests {
     use super::*;
     use openshell_core::proto::{
-        GetServiceRouteSnapshotRequest, GetServiceRouteSnapshotResponse, ServiceRouteSnapshot,
-        WatchServiceRoutesResponse,
+        DiscoveredServiceRoute, GetServiceRouteSnapshotRequest, GetServiceRouteSnapshotResponse,
+        ServiceRouteEndpoint, ServiceRouteSnapshot, WatchServiceRoutesResponse,
         service_discovery_server::{ServiceDiscovery, ServiceDiscoveryServer},
     };
     use rcgen::{BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa};
-    use std::{os::unix::fs::symlink, sync::Mutex};
+    use std::{
+        os::unix::fs::symlink,
+        pin::Pin,
+        sync::{
+            Mutex,
+            atomic::{AtomicU64, Ordering},
+        },
+        task::{Context, Poll},
+    };
     use tonic::{Request, Response};
+
+    struct Scheduler(Arc<AtomicU64>);
+
+    impl envoy_proxy_dynamic_modules_rust_sdk::EnvoyNetworkFilterScheduler for Scheduler {
+        fn commit(&self, _: u64) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    fn populated_registry(config: &ProxyConfig) -> (Arc<RouteRegistry>, Arc<AtomicU64>) {
+        let registry = Arc::new(RouteRegistry::new(10, 10, Duration::from_secs(15), true, 1));
+        let expiry = openshell_core::time::timestamp_from_millis(
+            i64::try_from(
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_millis(),
+            )
+            .unwrap()
+                + 10_000,
+        )
+        .unwrap();
+        registry
+            .replace_snapshot(
+                ServiceRouteSnapshot {
+                    revision: "initial".into(),
+                    routes: vec![DiscoveredServiceRoute {
+                        workspace: "default".into(),
+                        sandbox: "demo".into(),
+                        name: "web".into(),
+                        hostname: "demo.example.com".into(),
+                        installation_version: "owner".into(),
+                        endpoint: Some(ServiceRouteEndpoint {
+                            host: "127.0.0.1".into(),
+                            port: 9443,
+                        }),
+                        expires_at: Some(expiry),
+                        ..Default::default()
+                    }],
+                },
+                config,
+            )
+            .unwrap();
+        let revoked = Arc::new(AtomicU64::new(0));
+        let scheduled = revoked.clone();
+        registry
+            .checkout_and_register(1, "demo.example.com", || Box::new(Scheduler(scheduled)))
+            .unwrap();
+        (registry, revoked)
+    }
+
+    #[tokio::test]
+    async fn invalid_bearer_revokes_routes_but_network_outages_retain_them() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            tonic::transport::Server::builder()
+                .add_service(ServiceDiscoveryServer::new(LifecycleDiscovery(
+                    tokio::sync::mpsc::unbounded_channel().0,
+                )))
+                .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener))
+                .await
+                .unwrap();
+        });
+        let directory = tempfile::tempdir().unwrap();
+        let token_path = directory.path().join("token");
+        std::fs::write(&token_path, "invalid\nheader").unwrap();
+        let mut config = ProxyConfig::parse_and_validate(
+            serde_json::to_string(&serde_json::json!({
+                "gateway_endpoint": format!("http://{address}"), "allow_insecure_gateway": true,
+                "workspace": "default"
+            }))
+            .unwrap()
+            .as_bytes(),
+        )
+        .unwrap();
+        // Credential-free loopback is the production configuration contract;
+        // inject the token here to exercise SDK header validation itself.
+        config.discovery_token_file = Some(token_path);
+        let (registry, revoked) = populated_registry(&config);
+        let error = consume_once(&config, &registry).await.unwrap_err();
+        assert_eq!(error.code(), Code::Unauthenticated);
+        assert_eq!(
+            handle_discovery_error(&config, &registry, error.code()),
+            Some(1)
+        );
+        assert_eq!(revoked.load(Ordering::SeqCst), 1);
+        assert!(!registry.is_ready());
+
+        task.abort();
+        let _ = task.await;
+        config.discovery_token_file = None;
+        let (registry, revoked) = populated_registry(&config);
+        let error = consume_once(&config, &registry).await.unwrap_err();
+        assert_eq!(error.code(), Code::Unavailable);
+        assert_eq!(
+            handle_discovery_error(&config, &registry, error.code()),
+            None
+        );
+        assert_eq!(revoked.load(Ordering::SeqCst), 0);
+        assert!(registry.is_ready());
+    }
+
+    struct LifecycleDiscovery(tokio::sync::mpsc::UnboundedSender<&'static str>);
+    struct LifecycleStream {
+        events: tokio::sync::mpsc::UnboundedSender<&'static str>,
+        initial: bool,
+    }
+
+    impl tokio_stream::Stream for LifecycleStream {
+        type Item = Result<WatchServiceRoutesResponse, Status>;
+        fn poll_next(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            if std::mem::take(&mut self.initial) {
+                Poll::Ready(Some(Ok(WatchServiceRoutesResponse {
+                    snapshot: Some(ServiceRouteSnapshot {
+                        routes: vec![],
+                        revision: "ready".into(),
+                    }),
+                })))
+            } else {
+                Poll::Pending
+            }
+        }
+    }
+    impl Drop for LifecycleStream {
+        fn drop(&mut self) {
+            let _ = self.events.send("closed");
+        }
+    }
+
+    #[tonic::async_trait]
+    impl ServiceDiscovery for LifecycleDiscovery {
+        async fn get_service_route_snapshot(
+            &self,
+            _: Request<GetServiceRouteSnapshotRequest>,
+        ) -> Result<Response<GetServiceRouteSnapshotResponse>, Status> {
+            Err(Status::unimplemented("watch only"))
+        }
+        type WatchServiceRoutesStream = LifecycleStream;
+        async fn watch_service_routes(
+            &self,
+            _: Request<WatchServiceRoutesRequest>,
+        ) -> Result<Response<LifecycleStream>, Status> {
+            let _ = self.0.send("opened");
+            Ok(Response::new(LifecycleStream {
+                events: self.0.clone(),
+                initial: true,
+            }))
+        }
+    }
+
+    async fn readiness_status(address: std::net::SocketAddr) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut connection = openshell_core::net::connect_tcp_nodelay_best_effort(address)
+            .await
+            .unwrap();
+        connection
+            .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await
+            .unwrap();
+        let mut response = String::new();
+        connection.read_to_string(&mut response).await.unwrap();
+        response
+    }
+
+    #[tokio::test]
+    async fn draining_filters_keep_the_watch_until_last_owner_and_release_readiness() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (events, mut observed) = tokio::sync::mpsc::unbounded_channel();
+        let service = tokio::spawn(async move {
+            tonic::transport::Server::builder()
+                .add_service(ServiceDiscoveryServer::new(LifecycleDiscovery(events)))
+                .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener))
+                .await
+                .unwrap();
+        });
+        let readiness = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let readiness_address = readiness.local_addr().unwrap();
+        drop(readiness);
+        let config = ProxyConfig::parse_and_validate(
+            serde_json::to_string(&serde_json::json!({
+                "gateway_endpoint": format!("http://{address}"), "allow_insecure_gateway": true,
+                "workspace": "default", "readiness_address": readiness_address,
+            }))
+            .unwrap()
+            .as_bytes(),
+        )
+        .unwrap();
+        let registry = Arc::new(RouteRegistry::new(10, 10, Duration::from_secs(15), true, 1));
+        let owner = Arc::new(spawn_background(config.clone(), registry.clone()).unwrap());
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(5), observed.recv())
+                .await
+                .unwrap(),
+            Some("opened")
+        );
+        let draining_filter = owner.clone();
+        drop(owner);
+        assert!(
+            spawn_background(config.clone(), registry.clone()).is_err(),
+            "a conflicting readiness bind must reject the replacement configuration"
+        );
+        assert!(
+            observed.try_recv().is_err(),
+            "draining filters retain their watch"
+        );
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !registry.is_ready() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(
+            readiness_status(readiness_address)
+                .await
+                .starts_with("HTTP/1.1 200")
+        );
+        drop(draining_filter);
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(5), observed.recv())
+                .await
+                .unwrap(),
+            Some("closed")
+        );
+        let replacement_registry =
+            Arc::new(RouteRegistry::new(10, 10, Duration::from_secs(15), true, 1));
+        let replacement = spawn_background(config.clone(), replacement_registry.clone()).unwrap();
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(5), observed.recv())
+                .await
+                .unwrap(),
+            Some("opened")
+        );
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !replacement_registry.is_ready() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(replacement_registry.is_ready());
+        registry.clear_and_revoke(&config);
+        assert!(!registry.is_ready());
+        assert!(
+            readiness_status(readiness_address)
+                .await
+                .starts_with("HTTP/1.1 200"),
+            "replacement readiness uses its own route view"
+        );
+        drop(replacement);
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(5), observed.recv())
+                .await
+                .unwrap(),
+            Some("closed")
+        );
+        service.abort();
+    }
 
     struct Discovery(Arc<Mutex<Vec<Vec<u8>>>>);
 
@@ -336,5 +675,38 @@ mod tests {
             .unwrap();
         assert!(registry.is_ready());
         assert_eq!(*observed.lock().unwrap(), expected);
+
+        // A projected identity from an untrusted issuer is a definitive
+        // rejection, even if the TLS alert arrives with the first RPC.
+        let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
+        params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let rogue_key = openshell_crypto::pki::generate_keypair().unwrap();
+        let rogue_ca = openshell_crypto::pki::self_signed(params, &rogue_key).unwrap();
+        let key = openshell_crypto::pki::generate_keypair().unwrap();
+        let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
+        params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
+        let rejected =
+            openshell_crypto::pki::signed_by(params, &key, &rogue_ca, &rogue_key).unwrap();
+        std::fs::write(directory.path().join("v2/tls.crt"), rejected.pem()).unwrap();
+        std::fs::write(
+            directory.path().join("v2/tls.key"),
+            key.serialize_pem().unwrap(),
+        )
+        .unwrap();
+        let (registry, revoked) = populated_registry(&config);
+        let error = tokio::time::timeout(Duration::from_secs(10), consume_once(&config, &registry))
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert!(
+            matches!(error.code(), Code::Unauthenticated | Code::DataLoss),
+            "{error:?}"
+        );
+        assert_eq!(
+            handle_discovery_error(&config, &registry, error.code()),
+            Some(1)
+        );
+        assert_eq!(revoked.load(Ordering::SeqCst), 1);
+        assert!(!registry.is_ready());
     }
 }

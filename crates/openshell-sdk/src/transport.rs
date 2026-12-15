@@ -19,6 +19,60 @@ use tokio::sync::Mutex;
 use tonic::transport::{Certificate, Channel, ClientTlsConfig, Endpoint, Identity};
 use tracing::debug;
 
+/// Whether a connection failed with rejected TLS credentials or invalid data.
+///
+/// Reachability failures and interrupted handshakes remain retryable. HTTP/2
+/// erases the underlying rustls type for errors arriving after its handshake,
+/// but preserves `io::ErrorKind::InvalidData`; treat that as a hard protocol
+/// failure rather than inferring authentication from an error string.
+pub fn is_definitive_transport_error(mut error: &(dyn std::error::Error + 'static)) -> bool {
+    loop {
+        if let Some(error) = error.downcast_ref::<rustls::Error>() {
+            return matches!(
+                error,
+                rustls::Error::InvalidCertificate(_)
+                    | rustls::Error::NoCertificatesPresented
+                    | rustls::Error::AlertReceived(
+                        rustls::AlertDescription::BadCertificate
+                            | rustls::AlertDescription::UnsupportedCertificate
+                            | rustls::AlertDescription::CertificateRevoked
+                            | rustls::AlertDescription::CertificateExpired
+                            | rustls::AlertDescription::CertificateUnknown
+                            | rustls::AlertDescription::UnknownCA
+                            | rustls::AlertDescription::AccessDenied
+                            | rustls::AlertDescription::CertificateRequired
+                            | rustls::AlertDescription::DecryptError
+                    )
+            );
+        }
+        if error
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|error| error.kind() == std::io::ErrorKind::InvalidData)
+        {
+            return true;
+        }
+        // io::Error's wrapped error is not always exposed through source().
+        if let Some(inner) = error
+            .downcast_ref::<std::io::Error>()
+            .and_then(std::io::Error::get_ref)
+        {
+            error = inner;
+        } else if let Some(source) = error.source() {
+            error = source;
+        } else {
+            return false;
+        }
+    }
+}
+
+fn connection_error(error: tonic::transport::Error) -> SdkError {
+    if is_definitive_transport_error(&error) {
+        SdkError::tls("gateway rejected TLS credentials or returned invalid transport data")
+    } else {
+        SdkError::connect(format!("{error}"))
+    }
+}
+
 /// Standard endpoint settings used by every dialed connection.
 ///
 /// Centralizes timeouts and HTTP/2 keepalive so behavior is consistent across
@@ -88,7 +142,7 @@ pub async fn build_channel(config: &ClientConfig) -> Result<Channel> {
         return standard_endpoint(gateway.clone())?
             .connect()
             .await
-            .map_err(|e| SdkError::connect(format!("{e}")));
+            .map_err(connection_error);
     }
 
     if !gateway.starts_with("https://") {
@@ -103,7 +157,7 @@ pub async fn build_channel(config: &ClientConfig) -> Result<Channel> {
         return standard_endpoint(format!("http://{local_addr}"))?
             .connect()
             .await
-            .map_err(|e| SdkError::connect(format!("{e}")));
+            .map_err(connection_error);
     }
 
     // Branch 3 — insecure TLS (skip cert verification): swap the scheme to
@@ -118,7 +172,7 @@ pub async fn build_channel(config: &ClientConfig) -> Result<Channel> {
         return standard_endpoint(http_uri)?
             .connect_with_connector(connector)
             .await
-            .map_err(|e| SdkError::connect(format!("{e}")));
+            .map_err(connection_error);
     }
 
     // Branch 4 — anonymous TLS or OIDC bearer over HTTPS: pin `ca_cert` when
@@ -141,7 +195,7 @@ pub async fn build_channel(config: &ClientConfig) -> Result<Channel> {
         .map_err(|e| SdkError::tls(format!("{e}")))?
         .connect()
         .await
-        .map_err(|e| SdkError::connect(format!("{e}")))
+        .map_err(connection_error)
 }
 
 /// rustls verifier that accepts any server certificate.

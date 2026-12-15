@@ -23,6 +23,8 @@ Mount Secret directories without `subPath` so renewed files can be projected.
 The gateway bounds watches to one minute; after Kubernetes projects a renewed
 Secret, the next reconnect presents its new certificate and key without an Envoy
 restart. Existing TLS connections retain the identity used at their handshake.
+The image runs as UID/GID 65532. Make bind-mounted credential files readable by
+that identity; for Kubernetes Secret volumes, use an appropriate `fsGroup`.
 See the [gateway configuration guide](https://docs.nvidia.com/openshell/latest/how-it-works/gateways/configuration#supervisor-application-listener)
 for listener setup and discovery authentication.
 
@@ -62,6 +64,9 @@ while other healthy workspaces keep serving. All failed subscriptions make the
 proxy unready. Normal reconnects and transient outages retain readiness after
 initialization.
 Keep this endpoint private. Envoy's admin listener is loopback-only.
+Discovery watches live until their filter configuration and draining connections
+are released. A replacement configuration using an occupied readiness address
+is rejected; use a distinct address when both configurations must coexist.
 
 Size the gateway's `openshell.gateway.auth.discovery.max_watches` and
 `max_watches_per_principal` budgets for all proxy replicas and workspace watches.

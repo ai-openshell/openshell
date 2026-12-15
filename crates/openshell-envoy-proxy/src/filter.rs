@@ -55,10 +55,21 @@ pub fn new_network_filter_config_fn<EC: EnvoyNetworkFilterConfig, ENF: EnvoyNetw
         cfg.gateway_endpoint,
         cfg.subscriptions().len()
     );
-    discovery::spawn_background(cfg, registry.clone());
+    let discovery = match discovery::spawn_background(cfg, registry.clone()) {
+        Ok(worker) => Arc::new(worker),
+        Err(error) => {
+            envoy_log_error!(
+                "openshell-envoy-proxy ({}): cannot start discovery: {}",
+                filter_name,
+                error
+            );
+            return None;
+        }
+    };
 
     Some(Box::new(SandboxProxyConfig {
         registry,
+        discovery,
         accepted: envoy_filter_config
             .define_counter("openshell_proxy.connections_accepted")
             .ok(),
@@ -76,6 +87,7 @@ pub fn new_network_filter_config_fn<EC: EnvoyNetworkFilterConfig, ENF: EnvoyNetw
 
 pub struct SandboxProxyConfig {
     registry: Arc<RouteRegistry>,
+    discovery: Arc<discovery::DiscoveryWorker>,
     accepted: Option<EnvoyCounterId>,
     rejected: Option<EnvoyCounterId>,
     revoked: Option<EnvoyCounterId>,
@@ -86,6 +98,7 @@ impl<ENF: EnvoyNetworkFilter> NetworkFilterConfig<ENF> for SandboxProxyConfig {
     fn new_network_filter(&self, _envoy: &mut ENF) -> Box<dyn NetworkFilter<ENF>> {
         Box::new(SandboxProxyFilter {
             registry: self.registry.clone(),
+            _discovery: self.discovery.clone(),
             accepted: self.accepted,
             rejected: self.rejected,
             revoked: self.revoked,
@@ -98,6 +111,7 @@ impl<ENF: EnvoyNetworkFilter> NetworkFilterConfig<ENF> for SandboxProxyConfig {
 
 pub struct SandboxProxyFilter {
     registry: Arc<RouteRegistry>,
+    _discovery: Arc<discovery::DiscoveryWorker>,
     accepted: Option<EnvoyCounterId>,
     rejected: Option<EnvoyCounterId>,
     revoked: Option<EnvoyCounterId>,
