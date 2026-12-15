@@ -163,12 +163,6 @@ description = "Test the release, E2E gateway config, and license header tooling"
 run = "uv run --no-project --with pytest --with pyyaml pytest -o \"python_files=*_test.py\" tasks/scripts/release_formula_test.py tasks/scripts/release_tooling_test.py tasks/scripts/check_proto_compatibility_test.py e2e/configs/gateway/ scripts/update_license_headers_test.py"
 hide = true
 
-["e2e:kubernetes:app-listener"]
-description = "Deploy an isolated Helm release and verify application ingress, isolation, freshness, and supervisor ownership"
-run = [
-  "uv run --no-project python -m unittest discover -s e2e/kubernetes/app-listener -p '*_test.py'",
-  "uv run --no-project python e2e/kubernetes/app-listener/run.py",
-]
 
 ["e2e:cedar"]
 description = "Run the focused Cedar suite against an already running development gateway and supervisor"

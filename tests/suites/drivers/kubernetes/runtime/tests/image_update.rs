@@ -137,11 +137,19 @@ async fn delete_and_wait(sandboxes: &Api<DynamicObject>, name: &str) {
 /// Exercise real API-server immutable UID validation independently of the
 /// resourceVersion condition, after deleting and recreating the named resource.
 async fn assert_recreated_resource_rejects_stale_patch(
+    cx: &Context,
     cluster: &Cluster,
     template: &Value,
     name: &str,
 ) {
     let sandboxes = cluster.sandbox_api_in(cluster.namespace());
+    // The object lives in the shared release namespace: remove it even if an
+    // assertion below fails.
+    let cleanup = sandboxes.clone();
+    let owned = name.to_owned();
+    cx.on_cleanup(format!("delete Sandbox object {name}"), async move || {
+        kube_support::delete_ignoring_missing(&cleanup, &owned).await
+    });
     let resource: DynamicObject = serde_json::from_value(serde_json::json!({
         "apiVersion": template["apiVersion"], "kind": "Sandbox",
         "metadata": {"name": name}, "spec": template["spec"],
@@ -503,6 +511,7 @@ async fn image_update_retains_workspace_and_identity(cx: &mut Context) -> testki
 
     assert_replay(&cluster, &mut image_client, update, &updated).await;
     assert_recreated_resource_rejects_stale_patch(
+        cx,
         &cluster,
         &sandbox_resource(&cluster, id).await,
         &cx.name("uid-race"),
