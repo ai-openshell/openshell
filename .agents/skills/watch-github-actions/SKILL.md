@@ -247,8 +247,10 @@ and qualification, and keeps the notes only in the `release-notes` artifact.
 This job is advisory: a notes failure emits a warning without failing the
 prerelease run or blocking promotion. Stable publication reuses the promoted
 prerelease's `release-notes` artifact, retagged, and generates notes only when
-that preview is unavailable. The Release workflow's `Release Notes` job summary
-says which happened, and Publish waits for that job.
+that preview is unavailable. A Release dispatch can instead supply reviewed
+notes and their candidate tag; promotion rejects a candidate mismatch before
+creating the stable tag. The `Release Notes` job summary identifies the source,
+and Publish waits for that job.
 
 For `Codex Compatibility Review`, inspect its job summary and the
 `compatibility-review-run-<run-id>-attempt-<attempt>` artifact. Confirm the

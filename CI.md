@@ -432,14 +432,24 @@ reruns without overwriting earlier evidence.
 
 `release-notes.yml` uses Claude Code Action through NVIDIA Inference Hub to
 summarize PRs since the previous stable tag. Prereleases retain a `release-notes`
-artifact, with advisory failures. Stable v0.1.13 promotion of v0.1.13-pre.7
-uses the temporary notes in `.github/release-notes/v0.1.13.md`.
-Remove this override after the release. Other stable releases publish the promoted
+artifact, with advisory failures. Stable releases publish the promoted
 prerelease's preview with the prerelease tag replaced by the stable tag. If that
 preview is missing or expired, the Release workflow's notes job generates new
 notes and requires generation to succeed before publishing. That job's summary
 states whether notes were reused or regenerated. Configure the `LLM_INFERENCE_API_KEY` Actions secret and
 the `ANTHROPIC_BASE_URL` and `ANTHROPIC_MODEL` Actions variables.
+
+To supply reviewed notes from a local file for a specific candidate, dispatch
+Release with both override inputs. Release rejects a candidate mismatch before
+creating the stable tag. The notes are workflow inputs, visible in the run, and
+subject to GitHub's workflow dispatch input size limit. Prerelease tag occurrences
+in the notes are replaced with the stable tag.
+
+```shell
+gh workflow run release.yml --ref main -f tag=v0.1.13 \
+  -f notes-override-candidate=v0.1.13-pre.7 \
+  -F notes-override=@release-notes.md
+```
 
 To preview notes without building or publishing:
 

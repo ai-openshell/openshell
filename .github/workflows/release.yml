@@ -15,6 +15,14 @@ on:
         required: false
         default: false
         type: boolean
+      notes-override:
+        description: "Reviewed release notes Markdown (requires notes-override-candidate)"
+        required: false
+        type: string
+      notes-override-candidate:
+        description: "Prerelease tag described by the override notes"
+        required: false
+        type: string
 
 permissions:
   contents: read
@@ -25,8 +33,23 @@ concurrency:
   queue: max
 
 jobs:
+  validate-inputs:
+    name: Validate Release Inputs
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Validate notes override
+        env:
+          OVERRIDE_NOTES: ${{ inputs.notes-override }}
+          OVERRIDE_CANDIDATE: ${{ inputs.notes-override-candidate }}
+          NOTES_ONLY: ${{ inputs.notes-only }}
+        run: bash scripts/release-notes-override.sh validate
+
   preview-notes:
     name: Preview Release Notes
+    needs: validate-inputs
     if: ${{ inputs.notes-only }}
     permissions:
       actions: read
@@ -40,6 +63,7 @@ jobs:
 
   promote:
     name: Select Qualified Prerelease
+    needs: validate-inputs
     if: ${{ !inputs.notes-only }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -94,6 +118,13 @@ jobs:
           retention-days: 90
           if-no-files-found: error
 
+      - name: Verify notes override candidate
+        env:
+          OVERRIDE_NOTES: ${{ inputs.notes-override }}
+          OVERRIDE_CANDIDATE: ${{ inputs.notes-override-candidate }}
+          SELECTED_CANDIDATE: ${{ steps.candidate.outputs.candidate_tag }}
+        run: bash scripts/release-notes-override.sh validate-selected
+
       - name: Create stable tag at the qualified commit
         env:
           GH_TOKEN: ${{ github.token }}
@@ -135,6 +166,8 @@ jobs:
       release-tag: ${{ needs.promote.outputs.tag }}
       preview-run-id: ${{ needs.promote.outputs.qualification-run-id }}
       preview-tag: ${{ needs.promote.outputs.candidate-tag }}
+      notes-override: ${{ inputs.notes-override }}
+      notes-override-candidate: ${{ inputs.notes-override-candidate }}
     secrets:
       LLM_INFERENCE_API_KEY: ${{ secrets.LLM_INFERENCE_API_KEY }}
 

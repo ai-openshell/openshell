@@ -163,9 +163,7 @@ git worktree remove --force "$wt"
    gh run download "$RUN" -n release-notes -D "$dir/notes" && cat "$dir/notes/release-notes.md"
    ```
 
-   The v0.1.13-pre.7 candidate has a temporary stable notes override in
-   `.github/release-notes/v0.1.13.md`; review it before promoting that candidate.
-   Remove the override after release. Other notes come from each PR's "Release Notes" section. To fix them, edit the
+   The notes come from each PR's "Release Notes" section. To fix them, edit the
    PR, then preview with
    `gh workflow run release.yml --ref main -f tag="$VERSION" -f notes-only=true`.
 
@@ -173,6 +171,15 @@ git worktree remove --force "$wt"
 
    ```shell
    gh workflow run release.yml --ref main -f tag="$VERSION"
+   ```
+
+   If the candidate preview is unavailable or needs replacement, review a local
+   notes file with the candidate and supply both override inputs. Release rejects
+   a different selected candidate before creating the stable tag:
+
+   ```shell
+   gh workflow run release.yml --ref main -f tag="$VERSION" \
+     -f notes-override-candidate="$TAG" -F notes-override=@release-notes.md
    ```
 
 4. **Watch and verify.** Check that `Select Qualified Prerelease` names the
