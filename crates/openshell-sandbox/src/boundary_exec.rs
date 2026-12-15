@@ -1146,28 +1146,71 @@ mod tests {
         );
     }
 
+    fn sftp_workspace_fixture() -> tempfile::TempDir {
+        let parent = tempfile::tempdir().unwrap();
+        for (name, contents) in [("workspace", "original"), ("other", "other")] {
+            let dir = parent.path().join(name);
+            std::fs::create_dir(&dir).unwrap();
+            std::fs::write(dir.join("file"), contents).unwrap();
+        }
+        parent
+    }
+
+    async fn connect_sftp(
+        executor: &LocalBoundaryExec,
+    ) -> (russh_sftp::client::SftpSession, Arc<dyn BoundaryProcess>) {
+        let mut session = executor.exec(sftp_spec()).await.unwrap();
+        let stream = tokio::io::join(session.stdout, session.stdin.take().unwrap());
+        let client = russh_sftp::client::SftpSession::new(stream).await.unwrap();
+        (client, session.process)
+    }
+
     #[tokio::test]
     async fn sftp_keeps_the_original_workspace_across_sessions() {
-        let parent = tempfile::tempdir().unwrap();
+        let parent = sftp_workspace_fixture();
         let root = parent.path().join("workspace");
         let saved = parent.path().join("saved");
         let other = parent.path().join("other");
-        std::fs::create_dir(&root).unwrap();
-        std::fs::create_dir(&other).unwrap();
-        std::fs::write(root.join("file"), b"original").unwrap();
-        std::fs::write(other.join("file"), b"other").unwrap();
         let executor = test_executor(true, Some(&root));
         std::fs::rename(&root, &saved).unwrap();
         std::os::unix::fs::symlink(&other, &root).unwrap();
 
         for expected in [b"original", b"modified"] {
-            let mut session = executor.exec(sftp_spec()).await.unwrap();
-            let stream = tokio::io::join(session.stdout, session.stdin.take().unwrap());
-            let client = russh_sftp::client::SftpSession::new(stream).await.unwrap();
+            let (client, _process) = connect_sftp(&executor).await;
             assert_eq!(client.read("/file").await.unwrap(), expected);
             client.write("file", b"modified").await.unwrap();
             client.close().await.unwrap();
         }
+        assert_eq!(std::fs::read(saved.join("file")).unwrap(), b"modified");
+        assert_eq!(std::fs::read(other.join("file")).unwrap(), b"other");
+    }
+
+    #[tokio::test]
+    async fn sftp_absolute_paths_stay_in_the_original_workspace_after_reconnect() {
+        let parent = sftp_workspace_fixture();
+        let root = parent.path().join("workspace");
+        let saved = parent.path().join("saved");
+        let other = parent.path().join("other");
+        let executor = test_executor(true, Some(&root));
+        let absolute = root.join("file");
+        let path = absolute.to_str().unwrap();
+
+        let (client, process) = connect_sftp(&executor).await;
+        assert_eq!(client.read(path).await.unwrap(), b"original");
+        client.close().await.unwrap();
+        drop(client);
+        tokio::time::timeout(std::time::Duration::from_secs(2), process.wait())
+            .await
+            .expect("first SFTP helper exits before reconnect")
+            .unwrap();
+
+        std::fs::rename(&root, &saved).unwrap();
+        std::os::unix::fs::symlink(&other, &root).unwrap();
+
+        let (client, _process) = connect_sftp(&executor).await;
+        assert_eq!(client.read(path).await.unwrap(), b"original");
+        client.write(path, b"modified").await.unwrap();
+        client.close().await.unwrap();
         assert_eq!(std::fs::read(saved.join("file")).unwrap(), b"modified");
         assert_eq!(std::fs::read(other.join("file")).unwrap(), b"other");
     }
