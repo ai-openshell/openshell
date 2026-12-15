@@ -24,6 +24,8 @@
 
 set -euo pipefail
 
+# Keep in step with EXPECTED_SOLVER_VERSION in
+# crates/openshell-server/src/policy_analysis.rs.
 CVC5_VERSION=1.3.1
 # The source archive of the cvc5-1.3.1 tag (commit ea1b484fa54b).
 CVC5_SHA256=ce1dce7b1ba8ade0ba7937b8ad7aa6ffa1df0dd9586963ead082baa299ef32d5
@@ -104,7 +106,13 @@ for binary in "$stage/cvc5" "$stage"/cvc5-lib/*; do
     fi
   done
 done
-"$stage/cvc5" --version | grep -q "cvc5 version ${CVC5_VERSION}"
+# Captured first: under pipefail, `grep -q` closing the pipe early could fail
+# the check on a match.
+version="$("$stage/cvc5" --version)"
+if [[ "$version" != *"cvc5 version ${CVC5_VERSION}"* ]]; then
+  echo "built solver reports: ${version%%$'\n'*}" >&2
+  exit 1
+fi
 
 install -m0644 /src/COPYING "$stage/licenses/cvc5-COPYING"
 for dep in CaDiCaL SymFPU; do

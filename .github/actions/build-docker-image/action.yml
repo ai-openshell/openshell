@@ -11,6 +11,9 @@ inputs:
   binary:
     description: Binary staged in the Docker build context
     required: true
+  docker-target:
+    description: Dockerfile stage to build; defaults to the component name
+    default: ""
   extra-pattern:
     description: Glob of further artifact names staged in the Docker build context, without the architecture and target suffix; artifacts that do not exist are skipped
     default: ""
@@ -81,6 +84,7 @@ runs:
       shell: bash
       env:
         COMPONENT: ${{ inputs.component }}
+        DOCKER_TARGET: ${{ inputs.docker-target || inputs.component }}
         IMAGE_TAG: ${{ inputs.image-tag }}
         PUSH_IMAGE: ${{ inputs.push }}
       run: |
@@ -93,7 +97,7 @@ runs:
           --builder openshell \
           --platform linux/amd64,linux/arm64 \
           --file deploy/docker/Dockerfile.${COMPONENT} \
-          --target ${COMPONENT} \
+          --target "${DOCKER_TARGET}" \
           --tag ghcr.io/ai-openshell/openshell/${COMPONENT}:${IMAGE_TAG} \
           --cache-from type=gha,scope=${COMPONENT} \
           --cache-to type=gha,mode=max,scope=${COMPONENT} \

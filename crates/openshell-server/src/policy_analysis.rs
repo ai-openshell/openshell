@@ -18,7 +18,8 @@ use tracing::{info, warn};
 /// The solver executable's file name.
 const SOLVER_NAME: &str = "cvc5";
 
-/// The solver version Cedar's symbolic compiler is tested against.
+/// The solver version Cedar's symbolic compiler is tested against. Keep in
+/// step with `CVC5_VERSION` in `tasks/scripts/build-cvc5.sh`.
 const EXPECTED_SOLVER_VERSION: &str = "cvc5 version 1.3.1";
 
 /// Policy analysis for the gateway, or why there is none.
