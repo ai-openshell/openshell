@@ -1123,7 +1123,7 @@ proxy:
     sectionName: apps
     # -- GatewayClass for a chart-created Gateway.
     className: envoy
-    # -- Application Gateway TLS listener port.
-    port: 443
+    # -- Application Gateway TLS listener port; null derives it from app_listener.base_url (443 for HTTPS without a port). Override for external port mapping.
+    port: null
     # -- Annotations on a chart-created Gateway.
     annotations: {}

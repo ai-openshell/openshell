@@ -9,11 +9,20 @@
 {{- end -}}
 
 {{- define "openshell.proxyName" -}}
-{{- printf "%s-proxy" (include "openshell.fullname" .) | trunc 63 | trimSuffix "-" -}}
+{{- include "openshell.proxySuffixedName" (dict "base" (include "openshell.fullname" .) "suffix" "-proxy") -}}
+{{- end -}}
+
+{{- define "openshell.proxySuffixedName" -}}
+{{- $base := .base -}}
+{{- $room := sub 63 (len .suffix) | int -}}
+{{- if gt (len $base) $room -}}
+{{- $base = printf "%s-%s" ($base | trunc (sub $room 9 | int) | trimSuffix "-") ($base | sha256sum | trunc 8) -}}
+{{- end -}}
+{{- printf "%s%s" $base .suffix -}}
 {{- end -}}
 
 {{- define "openshell.proxySelectorLabels" -}}
-app.kubernetes.io/name: {{ printf "%s-proxy" (include "openshell.name" .) | trunc 63 | trimSuffix "-" }}
+app.kubernetes.io/name: {{ include "openshell.proxySuffixedName" (dict "base" (include "openshell.name" .) "suffix" "-proxy") }}
 app.kubernetes.io/instance: {{ .Release.Name }}
 app.kubernetes.io/component: proxy
 {{- end -}}
@@ -46,7 +55,7 @@ app.kubernetes.io/component: proxy
 {{- end -}}
 
 {{- define "openshell.proxyGatewayName" -}}
-{{- .Values.proxy.gateway.name | default (printf "%s-apps" (include "openshell.fullname" .)) -}}
+{{- .Values.proxy.gateway.name | default (include "openshell.proxySuffixedName" (dict "base" (include "openshell.fullname" .) "suffix" "-apps")) -}}
 {{- end -}}
 
 {{- define "openshell.proxyDomain" -}}
@@ -55,7 +64,25 @@ app.kubernetes.io/component: proxy
 {{- if or (ne $origin.scheme "https") (not $origin.hostname) $origin.userinfo $origin.query $origin.fragment (not (has $origin.path (list "" "/"))) -}}
 {{- fail "proxy.enabled requires an HTTPS app_listener.base_url origin" -}}
 {{- end -}}
-{{- $origin.hostname -}}
+{{- lower $origin.hostname -}}
+{{- end -}}
+
+{{- define "openshell.proxyGatewayPort" -}}
+{{- if ne .Values.proxy.gateway.port nil -}}
+{{- .Values.proxy.gateway.port -}}
+{{- else -}}
+{{- $app := include "openshell.appListenerConfig" . | fromYaml -}}
+{{- $origin := urlParse (get $app "base_url") -}}
+{{- regexFind ":[0-9]+$" $origin.host | trimPrefix ":" | default "443" -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "openshell.proxyTlsRouteApiVersion" -}}
+{{- if or (.Capabilities.APIVersions.Has "gateway.networking.k8s.io/v1/TLSRoute") (not (.Capabilities.APIVersions.Has "gateway.networking.k8s.io/v1alpha2/TLSRoute")) -}}
+gateway.networking.k8s.io/v1
+{{- else -}}
+gateway.networking.k8s.io/v1alpha2
+{{- end -}}
 {{- end -}}
 
 {{- define "openshell.validateProxy" -}}
@@ -85,7 +112,7 @@ app.kubernetes.io/component: proxy
 {{- end -}}
 {{- end -}}
 {{- if and $discovery.gatewayEndpoint (not (hasPrefix "https://" $discovery.gatewayEndpoint)) -}}{{- fail "proxy.discovery.gatewayEndpoint must use HTTPS" -}}{{- end -}}
-{{- range $name, $value := dict "listenPort" .Values.proxy.listenPort "readinessPort" .Values.proxy.readinessPort "service.port" .Values.proxy.service.port "gateway.port" .Values.proxy.gateway.port -}}
+{{- range $name, $value := dict "listenPort" .Values.proxy.listenPort "readinessPort" .Values.proxy.readinessPort "service.port" .Values.proxy.service.port "gateway.port" (include "openshell.proxyGatewayPort" .) -}}
 {{- if or (not (regexMatch `^[0-9]+$` (toString $value))) (lt (int $value) 1) (gt (int $value) 65535) -}}{{- fail (printf "proxy.%s must be a port between 1 and 65535" $name) -}}{{- end -}}
 {{- end -}}
 {{- if or (lt (int .Values.proxy.listenPort) 1024) (lt (int .Values.proxy.readinessPort) 1024) (eq (int .Values.proxy.listenPort) (int .Values.proxy.readinessPort)) (eq (int .Values.proxy.listenPort) 19901) (eq (int .Values.proxy.readinessPort) 19901) -}}

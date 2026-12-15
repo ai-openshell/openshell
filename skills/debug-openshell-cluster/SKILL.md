@@ -2210,3 +2210,9 @@ Accepted/ResolvedRefs conditions, and backend proxy Service. Supervisor
 NetworkPolicy must permit the proxy on its app port. Forward the application's
 Gateway data-plane Service for a local full-path check. The optional proxy HPA
 needs CPU requests and Metrics Server.
+Proxy enablement must not set `mtls_auth.enabled` unless the operator supplied
+it; gateway startup resolves user mTLS using the effective OIDC configuration.
+The application Gateway listener derives its port from `app_listener.base_url`
+unless `proxy.gateway.port` overrides external port mapping. Check TLSRoute
+`v1` support (Standard Gateway API v1.5+); the chart falls back to `v1alpha2`
+only if cluster API discovery advertises that version alone.

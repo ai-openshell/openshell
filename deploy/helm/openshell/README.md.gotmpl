@@ -300,13 +300,21 @@ proxy:
     className: envoy
 ```
 
-Install a Gateway API implementation with TLS passthrough and the TLSRoute CRD,
+Install a Gateway API implementation with TLS passthrough and the TLSRoute CRD
+(Standard v1.5 or later, or an older experimental bundle serving `v1alpha2`),
 and set `className` to its GatewayClass. The chart creates a separate application
 Gateway and a wildcard TLSRoute pointing to one proxy Service. To attach to an
 existing Gateway, set `create: false`, `name`, optional `namespace`, and
 `sectionName` to its TLS passthrough listener. That Gateway must allow routes from
 the release namespace. Configure `*.services.example.com` DNS to its public
 address. The chart does not install a Gateway controller or create DNS records.
+The listener port defaults to the port in `app_listener.base_url`, or 443 when
+omitted. Set `proxy.gateway.port` only when external port mapping requires a
+different listener port; it does not change advertised URLs or the backend
+Service port. The chart prefers TLSRoute `v1`, falling back to `v1alpha2` only
+when cluster API discovery advertises that version alone. Offline rendering
+defaults to `v1`; pass `--api-versions gateway.networking.k8s.io/v1alpha2/TLSRoute`
+to render for an older cluster.
 
 ```mermaid
 flowchart LR

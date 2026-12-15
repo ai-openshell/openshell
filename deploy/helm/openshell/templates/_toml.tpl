@@ -187,11 +187,6 @@ Keep this default in sync with gatewayConfig."openshell.gateway".enable_gateway_
 {{- if and (get $legacyAuth "allowUnauthenticatedUsers") (not (hasKey $config "openshell.gateway.auth")) -}}{{- $_ := set $config "openshell.gateway.auth" (dict "allow_unauthenticated_users" true) -}}{{- end -}}
 {{- if (include "openshell.proxyEnabled" .) -}}
 {{- $mtls := get $config "openshell.gateway.mtls_auth" | default (get $gateway "mtls_auth" | default dict) -}}
-{{/* Preserve the runtime's automatic user-mTLS default when adding this table. */}}
-{{- if not (or (hasKey $config "openshell.gateway.mtls_auth") (hasKey $gateway "mtls_auth")) -}}
-{{- $oidc := get $gateway "oidc" | default $oidcConfig -}}
-{{- $_ := set $mtls "enabled" (not (get $oidc "issuer")) -}}
-{{- end -}}
 {{- if and (hasKey $mtls "discovery_enabled") (ne (get $mtls "discovery_enabled") true) -}}
 {{- fail "proxy.enabled requires openshell.gateway.mtls_auth.discovery_enabled=true" -}}
 {{- end -}}

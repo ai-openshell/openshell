@@ -2627,6 +2627,12 @@ Supply `proxy.discovery.clientTlsSecretName` with a trusted `OU=discovery`
 client certificate and key. The chart enables
 `openshell.gateway.mtls_auth.discovery_enabled`, following the operator
 certificate pattern; an external issuer manages issuance and renewal.
+Enabling the proxy leaves user mTLS defaults to gateway startup, including when
+OIDC is configured through environment variables; explicit user-auth settings
+are preserved. The optional application Gateway derives its listener port from
+`app_listener.base_url` unless `proxy.gateway.port` overrides it for external
+port mapping. TLSRoute uses `v1`, or `v1alpha2` on older clusters advertising
+only that version.
 `proxy.discovery.workspaces` selects a finite set of query filters; set it to
 `[]` with `allWorkspaces=true` for all current and future workspaces. The optional
 `proxy.autoscaling` CPU HPA is independent of gateway and supervisor autoscaling.

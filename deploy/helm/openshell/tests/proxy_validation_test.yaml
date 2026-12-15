@@ -3,6 +3,13 @@ suite: discovery proxy configuration validation
 templates:
   - templates/proxy-deployment.yaml
 tests:
+  - it: rejects an explicit zero Gateway listener port
+    values: [../ci/values-proxy.yaml]
+    set:
+      proxy.gateway.port: 0
+    asserts:
+      - failedTemplate:
+          errorMessage: proxy.gateway.port must be a port between 1 and 65535
   - it: refuses a proxy without an enabled shared application listener
     set:
       proxy.enabled: true

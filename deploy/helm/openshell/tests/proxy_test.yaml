@@ -72,9 +72,9 @@ tests:
     template: templates/gateway-config.yaml
     values: [../ci/values-proxy.yaml]
     asserts:
-      - matchRegex:
+      - notMatchRegex:
           path: data['gateway.toml']
-          pattern: '(?m)^enabled = true$'
+          pattern: '(?s)\[openshell\.gateway\.mtls_auth\][^\[]*\nenabled ='
   - it: preserves the automatic mTLS user default with OIDC
     template: templates/gateway-config.yaml
     values: [../ci/values-proxy.yaml]
@@ -82,9 +82,41 @@ tests:
       server.oidc.issuer: https://id.example.com/realms/test
       server.oidc.audience: openshell
     asserts:
+      - notMatchRegex:
+          path: data['gateway.toml']
+          pattern: '(?s)\[openshell\.gateway\.mtls_auth\][^\[]*\nenabled ='
+  - it: leaves user mTLS automatic when OIDC is provided through the pod environment
+    template: templates/gateway-config.yaml
+    values: [../ci/values-proxy.yaml]
+    set:
+      server.extraEnv:
+        - name: OPENSHELL_OIDC_ISSUER
+          value: https://id.example.com/realms/test
+    asserts:
       - matchRegex:
           path: data['gateway.toml']
-          pattern: '(?m)^enabled = false$'
+          pattern: 'discovery_enabled = true'
+      - notMatchRegex:
+          path: data['gateway.toml']
+          pattern: '(?s)\[openshell\.gateway\.mtls_auth\][^\[]*\nenabled ='
+  - it: preserves explicit user and operator settings when enabling discovery
+    template: templates/gateway-config.yaml
+    values: [../ci/values-proxy.yaml]
+    set:
+      gatewayConfig:
+        openshell.gateway.mtls_auth:
+          enabled: false
+          operator_enabled: true
+    asserts:
+      - matchRegex:
+          path: data['gateway.toml']
+          pattern: '(?s)\[openshell\.gateway\.mtls_auth\][^\[]*\nenabled = false'
+      - matchRegex:
+          path: data['gateway.toml']
+          pattern: 'operator_enabled = true'
+      - matchRegex:
+          path: data['gateway.toml']
+          pattern: 'discovery_enabled = true'
   - it: passes selected workspace filters to the proxy
     template: templates/proxy-config.yaml
     values: [../ci/values-proxy.yaml]
@@ -107,6 +139,8 @@ tests:
   - it: routes the wildcard application namespace through a passthrough Gateway and TLSRoute
     template: templates/proxy-gateway.yaml
     values: [../ci/values-proxy.yaml]
+    capabilities:
+      apiVersions: [gateway.networking.k8s.io/v1/TLSRoute]
     asserts:
       - isKind:
           of: Gateway
@@ -117,6 +151,10 @@ tests:
         documentIndex: 0
       - isKind:
           of: TLSRoute
+        documentIndex: 1
+      - equal:
+          path: apiVersion
+          value: gateway.networking.k8s.io/v1
         documentIndex: 1
       - equal:
           path: spec.hostnames
@@ -131,6 +169,8 @@ tests:
   - it: supports an existing Gateway in another namespace
     template: templates/proxy-gateway.yaml
     values: [../ci/values-proxy.yaml]
+    capabilities:
+      apiVersions: [gateway.networking.k8s.io/v1/TLSRoute]
     set:
       proxy.gateway.create: false
       proxy.gateway.name: shared-apps
@@ -139,11 +179,94 @@ tests:
       - hasDocuments:
           count: 1
       - equal:
+          path: apiVersion
+          value: gateway.networking.k8s.io/v1
+      - equal:
           path: spec.parentRefs[0]
           value:
             name: shared-apps
             namespace: ingress-system
             sectionName: apps
+  - it: prefers the standard TLSRoute API when both versions are served
+    template: templates/proxy-gateway.yaml
+    values: [../ci/values-proxy.yaml]
+    capabilities:
+      apiVersions:
+        - gateway.networking.k8s.io/v1/TLSRoute
+        - gateway.networking.k8s.io/v1alpha2/TLSRoute
+    documentIndex: 1
+    asserts:
+      - equal:
+          path: apiVersion
+          value: gateway.networking.k8s.io/v1
+  - it: supports older experimental clusters that advertise only the alpha TLSRoute API
+    template: templates/proxy-gateway.yaml
+    values: [../ci/values-proxy.yaml]
+    capabilities:
+      apiVersions:
+        - gateway.networking.k8s.io/v1alpha2/TLSRoute
+    documentIndex: 1
+    asserts:
+      - equal:
+          path: apiVersion
+          value: gateway.networking.k8s.io/v1alpha2
+  - it: derives the public listener port and normalizes wildcard hostnames independently of the backend port
+    template: templates/proxy-gateway.yaml
+    values: [../ci/values-proxy.yaml]
+    set:
+      gatewayConfig:
+        openshell.supervisor.app_listener:
+          base_url: https://Services.Example.com:10443
+    asserts:
+      - equal:
+          path: spec.listeners[0].port
+          value: 10443
+        documentIndex: 0
+      - equal:
+          path: spec.listeners[0].hostname
+          value: '*.services.example.com'
+        documentIndex: 0
+      - equal:
+          path: spec.hostnames[0]
+          value: '*.services.example.com'
+        documentIndex: 1
+      - equal:
+          path: spec.rules[0].backendRefs[0].port
+          value: 443
+        documentIndex: 1
+  - it: allows an explicit listener port for external port mapping
+    template: templates/proxy-gateway.yaml
+    values: [../ci/values-proxy.yaml]
+    set:
+      proxy.gateway.port: 8443
+    documentIndex: 0
+    asserts:
+      - equal:
+          path: spec.listeners[0].port
+          value: 8443
+  - it: reserves proxy suffixes for long resource names
+    template: templates/proxy-deployment.yaml
+    values: [../ci/values-proxy.yaml]
+    set:
+      fullnameOverride: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+    documentIndex: 1
+    asserts:
+      - matchRegex:
+          path: metadata.name
+          pattern: '^a{48}-[0-9a-f]{8}-proxy$'
+      - matchRegex:
+          path: spec.template.spec.serviceAccountName
+          pattern: '^a{48}-[0-9a-f]{8}-proxy$'
+  - it: reserves proxy selector suffixes for long chart names
+    template: templates/proxy-deployment.yaml
+    values: [../ci/values-proxy.yaml]
+    set:
+      nameOverride: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+    documentIndex: 1
+    asserts:
+      - matchRegex:
+          path: spec.selector.matchLabels['app.kubernetes.io/name']
+          pattern: '^a{48}-[0-9a-f]{8}-proxy$'
   - it: exposes CPU-based autoscaling independently of gateway autoscaling
     template: templates/proxy-hpa.yaml
     values: [../ci/values-proxy.yaml]

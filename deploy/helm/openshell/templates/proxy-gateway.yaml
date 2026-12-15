@@ -18,7 +18,7 @@ spec:
   listeners:
     - name: {{ .Values.proxy.gateway.sectionName | quote }}
       hostname: {{ printf "*.%s" (include "openshell.proxyDomain" .) | quote }}
-      port: {{ .Values.proxy.gateway.port }}
+      port: {{ include "openshell.proxyGatewayPort" . }}
       protocol: TLS
       tls:
         mode: Passthrough
@@ -27,7 +27,7 @@ spec:
           from: Same
 ---
 {{- end }}
-apiVersion: gateway.networking.k8s.io/v1alpha2
+apiVersion: {{ include "openshell.proxyTlsRouteApiVersion" . }}
 kind: TLSRoute
 metadata:
   name: {{ include "openshell.proxyName" . }}
