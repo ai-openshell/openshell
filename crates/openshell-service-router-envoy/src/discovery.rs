@@ -91,32 +91,7 @@ async fn run_background(
             tokio::net::TcpListener::from_std(listener).expect("nonblocking readiness listener");
         let health_registry = registry.clone();
         tokio::spawn(async move {
-            use tokio::io::{AsyncReadExt, AsyncWriteExt};
-            let permits = Arc::new(tokio::sync::Semaphore::new(16));
-            while let Ok((mut stream, _)) = listener.accept().await {
-                openshell_core::net::set_tcp_nodelay_best_effort(&stream);
-                let Ok(permit) = permits.clone().try_acquire_owned() else {
-                    continue;
-                };
-                let registry = health_registry.clone();
-                tokio::spawn(async move {
-                    let _permit = permit;
-                    let mut request = [0u8; 1024];
-                    if !matches!(tokio::time::timeout(Duration::from_secs(2), stream.read(&mut request)).await, Ok(Ok(n)) if n > 0)
-                    {
-                        return;
-                    }
-                    let response = if registry.is_ready() {
-                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK"
-                            .as_slice()
-                    } else {
-                        b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".as_slice()
-                    };
-                    let _ =
-                        tokio::time::timeout(Duration::from_secs(2), stream.write_all(response))
-                            .await;
-                });
-            }
+            serve_readiness(|| listener.accept(), health_registry).await;
         });
     }
     let mut subscriptions = tokio::task::JoinSet::new();
@@ -130,6 +105,48 @@ async fn run_background(
                 error
             );
         }
+    }
+}
+
+async fn serve_readiness<A, F>(mut accept: A, health_registry: Arc<RouteRegistry>)
+where
+    A: FnMut() -> F,
+    F: Future<Output = std::io::Result<(tokio::net::TcpStream, std::net::SocketAddr)>>,
+{
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let permits = Arc::new(tokio::sync::Semaphore::new(16));
+    loop {
+        let (mut stream, _) = match accept().await {
+            Ok(connection) => connection,
+            Err(error) => {
+                envoy_log_warn!(
+                    "openshell-service-router-envoy: readiness accept failed: {}",
+                    error
+                );
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                continue;
+            }
+        };
+
+        openshell_core::net::set_tcp_nodelay_best_effort(&stream);
+        let Ok(permit) = permits.clone().try_acquire_owned() else {
+            continue;
+        };
+        let registry = health_registry.clone();
+        tokio::spawn(async move {
+            let _permit = permit;
+            let mut request = [0u8; 1024];
+            if !matches!(tokio::time::timeout(Duration::from_secs(2), stream.read(&mut request)).await, Ok(Ok(n)) if n > 0)
+            {
+                return;
+            }
+            let response = if registry.is_ready() {
+                b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK".as_slice()
+            } else {
+                b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".as_slice()
+            };
+            let _ = tokio::time::timeout(Duration::from_secs(2), stream.write_all(response)).await;
+        });
     }
 }
 
@@ -208,7 +225,11 @@ fn classify_watch_error(error: Status) -> Status {
     }
 }
 
-async fn consume_once(cfg: &ProxyConfig, registry: &RouteRegistry) -> Result<(), Status> {
+async fn consume_once(
+    cfg: &ProxyConfig,
+    registry: &RouteRegistry,
+    mut accepted_snapshot: impl FnMut(),
+) -> Result<(), Status> {
     let client = connect_client(cfg).await?;
     let mut grpc = client.raw_service_discovery();
     // The watch's first message is a full snapshot. Avoid collecting it twice.
@@ -237,11 +258,12 @@ async fn consume_once(cfg: &ProxyConfig, registry: &RouteRegistry) -> Result<(),
         registry
             .replace_snapshot(snapshot, cfg)
             .map_err(Status::data_loss)?;
+        accepted_snapshot();
     }
 }
 
 /// Hard errors withdraw only this subscription; transient failures keep its view.
-pub(crate) fn handle_discovery_error(
+pub fn handle_discovery_error(
     cfg: &ProxyConfig,
     registry: &RouteRegistry,
     code: Code,
@@ -261,10 +283,8 @@ pub(crate) fn handle_discovery_error(
 async fn run_loop(cfg: ProxyConfig, registry: Arc<RouteRegistry>) {
     let mut backoff = Duration::from_secs(1);
     loop {
-        match consume_once(&cfg, &registry).await {
-            Ok(()) => {
-                backoff = Duration::from_secs(1);
-            }
+        match consume_once(&cfg, &registry, || backoff = Duration::from_secs(1)).await {
+            Ok(()) => {}
             Err(err) => {
                 if let Some(revoked) = handle_discovery_error(&cfg, &registry, err.code()) {
                     envoy_log_warn!(
@@ -279,10 +299,12 @@ async fn run_loop(cfg: ProxyConfig, registry: Arc<RouteRegistry>) {
                         err.message()
                     );
                 }
-                tokio::time::sleep(backoff).await;
-                backoff = (backoff * 2).min(Duration::from_secs(30));
             }
         }
+        // Empty clean streams also back off. Any accepted snapshot resets the
+        // delay, so a healthy long-running watch reconnects promptly.
+        tokio::time::sleep(backoff).await;
+        backoff = (backoff * 2).min(Duration::from_secs(30));
     }
 }
 
@@ -338,7 +360,7 @@ mod tests {
                         hostname: "demo.example.com".into(),
                         installation_version: "owner".into(),
                         endpoint: Some(ServiceRouteEndpoint {
-                            host: "127.0.0.1".into(),
+                            host: "10.0.0.1".into(),
                             port: 9443,
                         }),
                         expires_at: Some(expiry),
@@ -363,15 +385,15 @@ mod tests {
         drop(listener);
         let config = ProxyConfig::parse_and_validate(
             serde_json::to_string(&serde_json::json!({
-                "gateway_endpoint": format!("http://{address}"), "allow_insecure_gateway": true,
-                "workspace": "default"
+                "gateway_endpoint": format!("http://{address}"),
+                "workspaces": ["default"]
             }))
             .unwrap()
             .as_bytes(),
         )
         .unwrap();
         let (registry, revoked) = populated_registry(&config);
-        let error = consume_once(&config, &registry).await.unwrap_err();
+        let error = consume_once(&config, &registry, || {}).await.unwrap_err();
         assert_eq!(error.code(), Code::Unavailable);
         assert_eq!(
             handle_discovery_error(&config, &registry, error.code()),
@@ -443,6 +465,127 @@ mod tests {
         response
     }
 
+    struct EmptyDiscovery(tokio::sync::mpsc::UnboundedSender<()>);
+
+    #[tonic::async_trait]
+    impl ServiceDiscovery for EmptyDiscovery {
+        async fn get_service_route_snapshot(
+            &self,
+            _: Request<GetServiceRouteSnapshotRequest>,
+        ) -> Result<Response<GetServiceRouteSnapshotResponse>, Status> {
+            Err(Status::unimplemented("watch only"))
+        }
+        type WatchServiceRoutesStream =
+            tokio_stream::Empty<Result<WatchServiceRoutesResponse, Status>>;
+        async fn watch_service_routes(
+            &self,
+            _: Request<WatchServiceRoutesRequest>,
+        ) -> Result<Response<Self::WatchServiceRoutesStream>, Status> {
+            let _ = self.0.send(());
+            Ok(Response::new(tokio_stream::empty()))
+        }
+    }
+
+    #[tokio::test]
+    async fn empty_clean_watch_ends_back_off_before_reconnecting() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (events, mut observed) = tokio::sync::mpsc::unbounded_channel();
+        let service = tokio::spawn(async move {
+            tonic::transport::Server::builder()
+                .add_service(ServiceDiscoveryServer::new(EmptyDiscovery(events)))
+                .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener))
+                .await
+                .unwrap();
+        });
+        let cfg = ProxyConfig::parse_and_validate(
+            serde_json::to_vec(&serde_json::json!({
+                "gateway_endpoint": format!("http://{address}"), "workspaces": ["default"]
+            }))
+            .unwrap()
+            .as_slice(),
+        )
+        .unwrap();
+        let registry = Arc::new(RouteRegistry::new(10, 10, Duration::from_secs(15), true, 1));
+        let worker = spawn_background(cfg, registry).unwrap();
+        tokio::time::timeout(Duration::from_secs(3), observed.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), observed.recv())
+                .await
+                .is_err()
+        );
+        tokio::time::timeout(Duration::from_secs(2), observed.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        drop(worker);
+        service.abort();
+    }
+
+    #[tokio::test]
+    async fn readiness_recovers_after_an_accept_error() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let cfg = ProxyConfig::parse_and_validate(
+            br#"{"gateway_endpoint":"http://127.0.0.1:1","workspaces":["default"]}"#,
+        )
+        .unwrap();
+        let registry = Arc::new(RouteRegistry::new(10, 10, Duration::from_secs(15), true, 1));
+        registry
+            .replace_snapshot(
+                ServiceRouteSnapshot {
+                    revision: "ready".into(),
+                    routes: vec![],
+                },
+                &cfg,
+            )
+            .unwrap();
+        let task = tokio::spawn(async move {
+            let fail = std::sync::atomic::AtomicBool::new(true);
+            serve_readiness(
+                || async {
+                    if fail.swap(false, Ordering::SeqCst) {
+                        Err(std::io::Error::from(std::io::ErrorKind::ConnectionAborted))
+                    } else {
+                        listener.accept().await
+                    }
+                },
+                registry,
+            )
+            .await;
+        });
+        let response = tokio::time::timeout(Duration::from_secs(3), readiness_status(address))
+            .await
+            .unwrap();
+        assert!(response.starts_with("HTTP/1.1 200"));
+        task.abort();
+    }
+
+    #[test]
+    fn wrapped_transient_tls_errors_preserve_routes_and_connections() {
+        let cfg = ProxyConfig::parse_and_validate(
+            br#"{"gateway_endpoint":"http://127.0.0.1:1","workspaces":["default"]}"#,
+        )
+        .unwrap();
+        for alert in [
+            rustls::AlertDescription::InternalError,
+            rustls::AlertDescription::HandshakeFailure,
+        ] {
+            let (registry, revoked) = populated_registry(&cfg);
+            let error = std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                rustls::Error::AlertReceived(alert),
+            );
+            let status = classify_watch_error(Status::from_error(Box::new(error)));
+            assert_eq!(handle_discovery_error(&cfg, &registry, status.code()), None);
+            assert_eq!(revoked.load(Ordering::SeqCst), 0);
+            assert!(registry.is_ready());
+        }
+    }
+
     #[tokio::test]
     async fn draining_filters_keep_the_watch_until_last_owner_and_release_readiness() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -460,8 +603,8 @@ mod tests {
         drop(readiness);
         let config = ProxyConfig::parse_and_validate(
             serde_json::to_string(&serde_json::json!({
-                "gateway_endpoint": format!("http://{address}"), "allow_insecure_gateway": true,
-                "workspace": "default", "readiness_address": readiness_address,
+                "gateway_endpoint": format!("http://{address}"),
+                "workspaces": ["default"], "readiness_address": readiness_address,
             }))
             .unwrap()
             .as_bytes(),
@@ -668,7 +811,7 @@ mod tests {
         let config = ProxyConfig::parse_and_validate(
             serde_json::to_string(&serde_json::json!({
                 "gateway_endpoint": format!("https://localhost:{}", address.port()),
-                "workspace": "default",
+                "workspaces": ["default"],
                 "gateway_ca": directory.path().join("ca.crt"),
                 "discovery_client_cert": directory.path().join("tls.crt"),
                 "discovery_client_key": directory.path().join("tls.key"),
@@ -678,10 +821,13 @@ mod tests {
         )
         .unwrap();
         let registry = RouteRegistry::new(10, 10, Duration::from_secs(15), true, 1);
-        tokio::time::timeout(Duration::from_secs(10), consume_once(&config, &registry))
-            .await
-            .unwrap()
-            .unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            consume_once(&config, &registry, || {}),
+        )
+        .await
+        .unwrap()
+        .unwrap();
         assert!(registry.is_ready());
         // Match cert-manager Secret projection: atomically replace ..data.
         symlink("v2", directory.path().join("..data-next")).unwrap();
@@ -690,10 +836,13 @@ mod tests {
             directory.path().join("..data"),
         )
         .unwrap();
-        tokio::time::timeout(Duration::from_secs(10), consume_once(&config, &registry))
-            .await
-            .unwrap()
-            .unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            consume_once(&config, &registry, || {}),
+        )
+        .await
+        .unwrap()
+        .unwrap();
         assert!(registry.is_ready());
         assert_eq!(*observed.lock().unwrap(), expected);
 
@@ -715,10 +864,13 @@ mod tests {
         )
         .unwrap();
         let (registry, revoked) = populated_registry(&config);
-        let error = tokio::time::timeout(Duration::from_secs(10), consume_once(&config, &registry))
-            .await
-            .unwrap()
-            .unwrap_err();
+        let error = tokio::time::timeout(
+            Duration::from_secs(10),
+            consume_once(&config, &registry, || {}),
+        )
+        .await
+        .unwrap()
+        .unwrap_err();
         assert!(
             matches!(error.code(), Code::Unauthenticated | Code::DataLoss),
             "{error:?}"

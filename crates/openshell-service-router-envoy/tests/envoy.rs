@@ -1,7 +1,8 @@
 // SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use std::net::SocketAddr;
+use rcgen::{BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa};
+use std::net::{SocketAddr, UdpSocket};
 use std::os::unix::fs::PermissionsExt;
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -173,15 +174,57 @@ async fn envoy_tls_passthrough() -> Result<(), Box<dyn std::error::Error>> {
         (ENVOY_IMAGE.to_string(), Some(so_abs))
     };
 
+    let bootstrap_dir = tempfile::Builder::new()
+        .prefix("openshell-envoy-")
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir()?;
+    let credentials = bootstrap_dir.path().join("discovery");
+    std::fs::create_dir(&credentials)?;
+    // The private parent protects the host files. The mounted child is readable
+    // by Envoy's unprivileged container identity.
+    std::fs::set_permissions(&credentials, std::fs::Permissions::from_mode(0o755))?;
+    let mut params = CertificateParams::new(Vec::<String>::new())?;
+    params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    let issuer_key = openshell_crypto::pki::generate_keypair()?;
+    let issuer = openshell_crypto::pki::self_signed(params, &issuer_key)?;
+    let server_key = openshell_crypto::pki::generate_keypair()?;
+    let mut params = CertificateParams::new(vec!["localhost".into()])?;
+    params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+    let server = openshell_crypto::pki::signed_by(params, &server_key, &issuer, &issuer_key)?;
+    let client_key = openshell_crypto::pki::generate_keypair()?;
+    let mut params = CertificateParams::new(Vec::<String>::new())?;
+    params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
+    let client = openshell_crypto::pki::signed_by(params, &client_key, &issuer, &issuer_key)?;
+    for (name, contents) in [
+        ("ca.crt", issuer.pem()),
+        ("tls.crt", client.pem()),
+        ("tls.key", client_key.serialize_pem()?),
+    ] {
+        let path = credentials.join(name);
+        std::fs::write(&path, contents)?;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o444))?;
+    }
+    let tls = tonic::transport::ServerTlsConfig::new()
+        .identity(tonic::transport::Identity::from_pem(
+            server.pem(),
+            server_key.serialize_pem()?,
+        ))
+        .client_ca_root(tonic::transport::Certificate::from_pem(issuer.pem()));
+    // Choosing the host interface with UDP connect sends no packets. Advertise
+    // a routable address, since production discovery rejects loopback backends.
+    let probe = UdpSocket::bind("0.0.0.0:0")?;
+    probe.connect("192.0.2.1:9")?;
+    let host_ip = probe.local_addr()?.ip();
+
     // 1. Bind two mock supervisor backends (owner-1 and owner-2).
-    let backend1 = TcpListener::bind("127.0.0.1:0").await?;
-    let backend1_addr = backend1.local_addr()?;
-    let backend2 = TcpListener::bind("127.0.0.1:0").await?;
-    let backend2_addr = backend2.local_addr()?;
+    let backend1 = TcpListener::bind("0.0.0.0:0").await?;
+    let backend1_addr = SocketAddr::new(host_ip, backend1.local_addr()?.port());
+    let backend2 = TcpListener::bind("0.0.0.0:0").await?;
+    let backend2_addr = SocketAddr::new(host_ip, backend2.local_addr()?.port());
 
     // 2. Bind mock ServiceDiscovery gRPC server.
     let discovery_listener = TcpListener::bind("127.0.0.1:0").await?;
-    let discovery_addr = discovery_listener.local_addr()?;
+    let discovery_port = discovery_listener.local_addr()?.port();
 
     let original_deadline = tokio::time::Instant::now() + Duration::from_secs(12);
     let initial = route_snapshot(
@@ -205,6 +248,8 @@ async fn envoy_tls_passthrough() -> Result<(), Box<dyn std::error::Error>> {
     let incoming = tokio_stream::wrappers::TcpListenerStream::new(discovery_listener);
     let _discovery_task = tokio::spawn(async move {
         tonic::transport::Server::builder()
+            .tls_config(tls)
+            .unwrap()
             .add_service(discovery_service)
             .serve_with_incoming(incoming)
             .await
@@ -253,7 +298,7 @@ static_resources:
                 filter_name: sandbox_sni_router
                 filter_config:
                   "@type": type.googleapis.com/google.protobuf.StringValue
-                  value: '{{"gateway_endpoint":"http://{discovery_addr}","workspace":"default","allow_insecure_gateway":true,"readiness_address":"127.0.0.1:{readiness_port}"}}'
+                  value: '{{"gateway_endpoint":"https://localhost:{discovery_port}","workspaces":["default"],"gateway_ca":"/etc/openshell/discovery/ca.crt","discovery_client_cert":"/etc/openshell/discovery/tls.crt","discovery_client_key":"/etc/openshell/discovery/tls.key","readiness_address":"127.0.0.1:{readiness_port}"}}'
             - name: envoy.filters.network.tcp_proxy
               typed_config:
                 "@type": type.googleapis.com/envoy.extensions.filters.network.tcp_proxy.v3.TcpProxy
@@ -273,10 +318,6 @@ static_resources:
 "#
     );
 
-    let bootstrap_dir = tempfile::Builder::new()
-        .prefix("openshell-envoy-")
-        .permissions(std::fs::Permissions::from_mode(0o700))
-        .tempdir()?;
     let tmp_cfg = bootstrap_dir.path().join("envoy.yaml");
     std::fs::write(&tmp_cfg, &envoy_yaml)?;
     // The private parent directory prevents host-side replacement; Envoy's
@@ -285,7 +326,7 @@ static_resources:
 
     let container_name = format!("openshell-envoy-e2e-{envoy_port}");
     println!(
-        "Starting Envoy ({envoy_image}) on 127.0.0.1:{envoy_port} (discovery={discovery_addr})..."
+        "Starting Envoy ({envoy_image}) on 127.0.0.1:{envoy_port} (discovery=https://localhost:{discovery_port})..."
     );
     let mut docker_args = vec![
         "run".to_string(),
@@ -297,6 +338,8 @@ static_resources:
         "ENVOY_DYNAMIC_MODULES_SEARCH_PATH=/usr/local/lib".to_string(),
         "-v".to_string(),
         format!("{}:/etc/envoy/envoy.yaml:ro", tmp_cfg.display()),
+        "-v".to_string(),
+        format!("{}:/etc/openshell/discovery:ro", credentials.display()),
     ];
     if let Some(so_abs) = &mounted_so {
         docker_args.push("-v".to_string());

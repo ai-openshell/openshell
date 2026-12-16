@@ -8,7 +8,8 @@ application certificates and private keys remain on the supervisor.
 
 ## Discovery and route lifetime
 
-Select one `workspace`, a finite `workspaces` array, or `all_workspaces: true`.
+Select a finite `workspaces` array (including a single entry), or
+`all_workspaces: true`.
 The finite array opens one watch per workspace and combines the views. Each
 snapshot replaces only its workspace's routes; all-workspaces mode uses one watch.
 These are consumer filters, independent of the certificate's installation-wide
@@ -28,6 +29,9 @@ The image runs as UID/GID 65532. Make bind-mounted credential files readable by
 that identity; for Kubernetes Secret volumes, use an appropriate `fsGroup`.
 See the [gateway configuration guide](https://docs.nvidia.com/openshell/latest/how-it-works/gateways/configuration#supervisor-application-listener)
 for listener setup and discovery authentication.
+The published deployment guide is tracked in
+[#6638](https://github.com/ai-openshell/openshell/issues/6638) for the first stable
+router release.
 
 Route withdrawal, installation-version changes, and endpoint changes close active
 connections. Missing workspaces, authorization failures, and invalid discovery
@@ -48,7 +52,7 @@ The module receives JSON through `filter_config` in `envoy.yaml`.
 | Field | Default | Purpose |
 | --- | --- | --- |
 | `gateway_endpoint` | required | HTTPS gateway origin |
-| `workspace` / `workspaces` / `all_workspaces` | exactly one | Discovery workspace selection |
+| `workspaces` / `all_workspaces` | exactly one | Discovery workspace selection |
 | `gateway_ca` | system trust | Gateway CA bundle path |
 | `discovery_client_cert` / `discovery_client_key` | required for HTTPS | Discovery mTLS identity paths |
 | `retain_stale_routes` | `false` | Retain previously accepted installations during outages |
@@ -56,7 +60,6 @@ The module receives JSON through `filter_config` in `envoy.yaml`.
 | `max_routes` | `4096` | Combined route limit across configured workspaces |
 | `max_lease_secs` | `15` | Local upper bound on an accepted fresh lease |
 | `readiness_address` | none | Optional HTTP endpoint reporting first valid view / hard error state |
-| `allow_insecure_gateway` | `false` | Credential-free loopback HTTP for the mock harness |
 
 Readiness waits for every subscription to return a valid view or a hard error,
 and requires at least one valid view. A workspace with a hard error is withdrawn
@@ -74,7 +77,10 @@ Size the gateway's `openshell.gateway.auth.discovery.max_watches` and
 Size Envoy's global downstream resource monitor, network connection limit, and
 upstream circuit breaker along with the module's per-host limit. Operators can
 mount a custom bootstrap file to configure listeners, limits, and deployment
-settings independently of the image.
+settings independently of the image. The sample bootstrap limits TLS inspection
+to five seconds and closes application TCP connections idle for five minutes.
+Adjust `listener_filters_timeout` and the TCP proxy `idle_timeout` for workloads
+that intentionally remain idle longer.
 
 ## Run
 

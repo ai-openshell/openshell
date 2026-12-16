@@ -2170,3 +2170,9 @@ mounted Envoy bootstrap and keep application certificates on supervisors. Match
 the loaded dynamic module ABI to the pinned Envoy image. Discovery
 readiness and the Envoy admin listener serve different purposes; keep both
 private and check an advertised application after rollout.
+Use `workspaces: [name]` for a single workspace or `all_workspaces: true`; the
+module accepts only HTTPS with a discovery client certificate. It rejects
+loopback, link-local, unspecified, and multicast supervisor addresses. Transient
+TLS handshake alerts retain routes; certificate rejection withdraws them.
+Readiness accept failures are logged and retried. The sample bootstrap bounds
+TLS inspection to five seconds and idle TCP connections to five minutes.

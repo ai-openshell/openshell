@@ -16,8 +16,6 @@ pub const DEFAULT_MAX_LEASE_SECS: u64 = 15;
 pub struct ProxyConfig {
     pub gateway_endpoint: String,
     #[serde(default)]
-    pub workspace: String,
-    #[serde(default)]
     pub workspaces: Vec<String>,
     #[serde(default)]
     pub all_workspaces: bool,
@@ -31,8 +29,6 @@ pub struct ProxyConfig {
     pub discovery_client_cert: Option<PathBuf>,
     #[serde(default)]
     pub discovery_client_key: Option<PathBuf>,
-    #[serde(default)]
-    pub allow_insecure_gateway: bool,
     #[serde(default = "default_max_connections_per_host")]
     pub max_connections_per_host: usize,
     #[serde(default = "default_max_routes")]
@@ -61,8 +57,7 @@ impl ProxyConfig {
         self.workspaces
             .iter()
             .map(|workspace| Self {
-                workspace: workspace.clone(),
-                workspaces: Vec::new(),
+                workspaces: vec![workspace.clone()],
                 ..self.clone()
             })
             .collect()
@@ -72,7 +67,7 @@ impl ProxyConfig {
         if self.all_workspaces {
             "*"
         } else {
-            &self.workspace
+            &self.workspaces[0]
         }
     }
 
@@ -81,12 +76,12 @@ impl ProxyConfig {
         if self.all_workspaces {
             all_workspaces_selector()
         } else {
-            workspace_selector(&self.workspace)
+            workspace_selector(&self.workspaces[0])
         }
     }
 
     pub fn allows_workspace(&self, name: &str) -> bool {
-        self.all_workspaces || self.workspace == name || self.workspaces.iter().any(|w| w == name)
+        self.all_workspaces || self.workspaces.iter().any(|w| w == name)
     }
 
     pub fn parse_and_validate(raw: &[u8]) -> Result<Self, String> {
@@ -108,17 +103,13 @@ impl ProxyConfig {
         {
             return Err("invalid gateway origin or workspace".to_string());
         }
-        let selections = usize::from(!self.workspace.is_empty())
-            + usize::from(!self.workspaces.is_empty())
-            + usize::from(self.all_workspaces);
-        if selections != 1
-            || (!self.workspace.is_empty() && !cache::valid_workspace(&self.workspace))
+        if self.all_workspaces != self.workspaces.is_empty()
             || self
                 .workspaces
                 .iter()
                 .any(|name| !cache::valid_workspace(name))
         {
-            return Err("select a workspace, workspaces, or all_workspaces".to_string());
+            return Err("select workspaces or all_workspaces".to_string());
         }
         if self.workspaces.len() > 64
             || self
@@ -130,25 +121,21 @@ impl ProxyConfig {
         {
             return Err("workspaces must contain at most 64 distinct names".to_string());
         }
-        if gateway.scheme() != "https" {
-            let loopback = gateway.host_str().is_some_and(|host| {
+        // Unit fixtures can use an uncredentialled loopback mock. The shipped
+        // module accepts only HTTPS and has no plaintext configuration option.
+        let unit_fixture = cfg!(test)
+            && gateway.scheme() == "http"
+            && gateway.host_str().is_some_and(|host| {
                 host == "localhost"
                     || host
                         .parse::<std::net::IpAddr>()
                         .is_ok_and(|ip| ip.is_loopback())
-            });
-            if gateway.scheme() != "http"
-                || !loopback
-                || !self.allow_insecure_gateway
-                || self.discovery_client_cert.is_some()
-                || self.discovery_client_key.is_some()
-                || self.gateway_ca.is_some()
-            {
-                return Err(
-                    "discovery requires HTTPS; plaintext is limited to credential-free loopback development"
-                        .to_string(),
-                );
-            }
+            })
+            && self.discovery_client_cert.is_none()
+            && self.discovery_client_key.is_none()
+            && self.gateway_ca.is_none();
+        if gateway.scheme() != "https" && !unit_fixture {
+            return Err("discovery requires HTTPS".to_string());
         }
         if self.discovery_client_cert.is_some() != self.discovery_client_key.is_some() {
             return Err("client certificate and key must be configured together".to_string());
@@ -181,7 +168,7 @@ mod tests {
         ] {
             let mut value = serde_json::json!({
                 "gateway_endpoint": "https://gateway.example.com",
-                "workspace": "default",
+                "workspaces": ["default"],
             });
             if let Some(cert) = cert {
                 value["discovery_client_cert"] = cert.into();
@@ -206,7 +193,7 @@ mod tests {
                 scope.selection(),
                 openshell_core::proto::workspace_selector(workspace)
             );
-            assert!(scope.workspaces.is_empty());
+            assert_eq!(scope.workspaces, [workspace]);
         }
         let all = ProxyConfig::parse_and_validate(
             br#"{"gateway_endpoint":"https://gateway.example.com","discovery_client_cert":"/client/tls.crt","discovery_client_key":"/client/tls.key","all_workspaces":true}"#,

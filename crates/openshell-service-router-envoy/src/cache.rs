@@ -222,6 +222,11 @@ impl RouteRegistry {
                 }
                 let endpoint = route.endpoint.ok_or("missing supervisor endpoint")?;
                 let host: IpAddr = endpoint.host.parse().map_err(|_| "invalid supervisor IP")?;
+                if openshell_core::net::is_always_blocked_ip(host)
+                    || host.to_canonical().is_multicast()
+                {
+                    return Err("disallowed supervisor IP");
+                }
                 let port = u16::try_from(endpoint.port)
                     .ok()
                     .filter(|p| *p != 0)
@@ -376,7 +381,7 @@ mod tests {
 
     fn test_config() -> ProxyConfig {
         ProxyConfig::parse_and_validate(
-            br#"{"gateway_endpoint":"https://gateway.example.com","discovery_client_cert":"/client/tls.crt","discovery_client_key":"/client/tls.key","workspace":"default"}"#,
+            br#"{"gateway_endpoint":"https://gateway.example.com","discovery_client_cert":"/client/tls.crt","discovery_client_key":"/client/tls.key","workspaces":["default"]}"#,
         )
         .unwrap()
     }
@@ -401,12 +406,51 @@ mod tests {
                 hostname: "demo.example.com".into(),
                 installation_version: version.into(),
                 endpoint: Some(ServiceRouteEndpoint {
-                    host: "127.0.0.1".into(),
+                    host: "10.0.0.1".into(),
                     port: 9443,
                 }),
                 expires_at: openshell_core::time::timestamp_from_millis(now_ms() + ttl_ms).ok(),
                 ..Default::default()
             }],
+        }
+    }
+
+    #[test]
+    fn unsafe_supervisor_endpoints_do_not_replace_an_accepted_view() {
+        let cfg = test_config();
+        let registry = RouteRegistry::new(64, 8, Duration::from_secs(15), true, 1);
+        registry
+            .replace_snapshot(make_snapshot("accepted", 10_000), &cfg)
+            .unwrap();
+        for host in [
+            "127.0.0.1",
+            "::1",
+            "::ffff:127.0.0.1",
+            "0.0.0.0",
+            "::",
+            "169.254.169.254",
+            "fe80::1",
+            "224.0.0.1",
+            "ff02::1",
+        ] {
+            let mut snapshot = make_snapshot("bad", 10_000);
+            snapshot.routes[0].endpoint.as_mut().unwrap().host = host.into();
+            assert!(registry.replace_snapshot(snapshot, &cfg).is_err(), "{host}");
+            assert_eq!(
+                registry.state.lock().unwrap().routes["demo.example.com"].version,
+                "accepted"
+            );
+        }
+        for host in [
+            "10.0.0.2",
+            "172.16.0.2",
+            "192.168.1.2",
+            "fd00::2",
+            "2001:db8::1",
+        ] {
+            let mut snapshot = make_snapshot("allowed", 10_000);
+            snapshot.routes[0].endpoint.as_mut().unwrap().host = host.into();
+            registry.replace_snapshot(snapshot, &cfg).unwrap();
         }
     }
 
