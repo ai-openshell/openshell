@@ -108,4 +108,18 @@ fn discovered_prefixes_replace_guard_transitions_fail_closed_and_recover() {
     assert_eq!(nat64::classify(masked_conflict), Classification::Unverified);
     assert!(is_always_blocked_ip(IpAddr::V6(masked_conflict)));
     assert!(is_internal_ip(IpAddr::V6(masked_conflict)));
+
+    // The built-in prefix alone cannot authorize fallback. An operator can
+    // explicitly configure it, subject to the same IPv4 destination checks.
+    let public = "64:ff9b::808:808".parse().unwrap();
+    let metadata = "64:ff9b::a9fe:a9fe".parse().unwrap();
+    assert_eq!(nat64::classify(public), Classification::Unverified);
+    assert!(!nat64::register_network_prefix(nat64::WELL_KNOWN_PREFIX));
+    assert!(nat64::is_unambiguously_configured(public));
+    assert_eq!(
+        nat64::classify(public),
+        Classification::Translated(Ipv4Addr::new(8, 8, 8, 8))
+    );
+    assert!(!is_always_blocked_ip(IpAddr::V6(public)));
+    assert!(is_always_blocked_ip(IpAddr::V6(metadata)));
 }

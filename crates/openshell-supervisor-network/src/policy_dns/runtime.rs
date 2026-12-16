@@ -413,10 +413,13 @@ impl Drop for PolicyDnsRuntime {
 /// otherwise `/etc/resolv.conf` is tracked dynamically so host DNS changes take
 /// effect without restarting the supervisor.
 pub(crate) fn trusted_resolver() -> Result<SocketTrustedResolver> {
-    resolve_trusted_resolver(
-        std::env::var_os(openshell_core::sandbox_env::TRUSTED_DNS_SERVER),
-        || SocketTrustedResolver::from_resolv_conf("/etc/resolv.conf"),
-    )
+    static HOST: std::sync::Mutex<Option<SocketTrustedResolver>> = std::sync::Mutex::new(None);
+    SocketTrustedResolver::for_host(&HOST, || {
+        resolve_trusted_resolver(
+            std::env::var_os(openshell_core::sandbox_env::TRUSTED_DNS_SERVER),
+            || SocketTrustedResolver::from_resolv_conf("/etc/resolv.conf"),
+        )
+    })
 }
 
 /// An explicit setting never falls back: a malformed value is an error. That

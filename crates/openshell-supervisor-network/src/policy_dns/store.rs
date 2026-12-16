@@ -53,8 +53,8 @@ pub(crate) struct PublishRequest {
     /// least one eligible endpoint, in resolver order.
     pub(crate) pinned_addresses: Vec<IpAddr>,
     /// Resolver NAT64 verification revision active when IPv6 addresses were
-    /// filtered; `None` for IPv4, host-gateway aliases, and direct test store
-    /// fixtures.
+    /// filtered, including IPv6 gateway aliases. IPv4 and direct test fixtures
+    /// have no revision.
     pub(crate) nat64_epoch: Option<u64>,
 }
 

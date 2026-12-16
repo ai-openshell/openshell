@@ -847,7 +847,6 @@ async fn configure_nat64(
             for prefix in &configured {
                 openshell_core::net::nat64::register_network_prefix(*prefix);
             }
-            openshell_core::net::nat64::mark_discovery_unverified();
             crate::policy_dns::Nat64Setup {
                 configured,
                 discovered: Vec::new(),

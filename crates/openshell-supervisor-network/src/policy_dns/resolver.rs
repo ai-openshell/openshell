@@ -23,7 +23,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UdpSocket;
@@ -347,6 +347,25 @@ struct SocketTrustedResolverInner {
 }
 
 impl SocketTrustedResolver {
+    /// Prefix classification is process-wide. All sandboxes on the same
+    /// supervisor must share the lock and epoch guarding that classification.
+    pub(super) fn for_host(
+        host: &Mutex<Option<Self>>,
+        init: impl FnOnce() -> Result<Self>,
+    ) -> Result<Self> {
+        let mut slot = host
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(resolver) = slot.as_ref() {
+            return Ok(resolver.clone());
+        }
+        // Leave the slot empty on error so a later startup can retry. Mark
+        // discovery unavailable before any successful startup can race us.
+        let resolver = init().inspect_err(|_| nat64::mark_discovery_unverified())?;
+        *slot = Some(resolver.clone());
+        Ok(resolver)
+    }
+
     pub(crate) fn new(server: SocketAddr) -> Self {
         Self::from_parts(
             vec![server],
@@ -1710,6 +1729,45 @@ pub(in crate::policy_dns) mod tests {
             probe_hits,
             task,
         }
+    }
+
+    #[tokio::test]
+    async fn shared_host_retires_verification_across_sandboxes() {
+        let _guard = crate::test_support::lock_nat64_test().await;
+        let metadata: Ipv6Addr = "3fff:7101::a9fe:a9fe".parse().unwrap();
+        let original =
+            spawn_nat64_mock(Some("3fff:7101::c000:aa".parse().unwrap()), metadata, None).await;
+        let (replacement, _, task) =
+            spawn_mock_dns(|req| Some(dns_response(req, ResponseCode::NoError, Vec::new()))).await;
+        let host = Mutex::new(None);
+        assert!(
+            SocketTrustedResolver::for_host(&host, || Err(miette::miette!("no server"))).is_err()
+        );
+        assert!(nat64::is_discovery_unverified());
+        let open = |addr| {
+            SocketTrustedResolver::for_host(&host, || Ok(SocketTrustedResolver::new(addr))).unwrap()
+        };
+        let first = open(original.addr);
+        let prefix: Nat64Prefix = "3fff:7101::/96".parse().unwrap();
+        assert_eq!(first.discover_nat64().await.unwrap(), vec![prefix]);
+        let epoch = first.nat64_epoch();
+        let blocked = || openshell_core::net::is_always_blocked_ip(IpAddr::V6(metadata));
+        assert!(blocked());
+
+        // The second sandbox starts after the host switches to a server
+        // without DNS64. Its discovery must retire the first sandbox's pins.
+        let second = open(replacement);
+        second.write_state().advance_config(
+            Arc::from([replacement]),
+            &second.0.nat64_epoch,
+            &second.0.config_epoch_tx,
+        );
+        assert!(second.discover_nat64().await.unwrap().is_empty());
+        let current = first.ensure_nat64_current().await.unwrap();
+        assert_eq!(first.with_current_nat64_epoch(epoch, blocked), None);
+        assert!(current > epoch);
+        assert_eq!(current, second.nat64_epoch());
+        task.abort();
     }
 
     #[tokio::test]

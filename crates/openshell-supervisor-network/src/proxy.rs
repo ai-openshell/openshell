@@ -4955,19 +4955,15 @@ pub(crate) fn is_host_gateway_alias(host: &str) -> bool {
 /// representation before comparison, so the invariant holds regardless of how
 /// the address is represented.
 fn is_cloud_metadata_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(_) => CLOUD_METADATA_IPS.contains(&ip),
-        IpAddr::V6(v6) => {
-            v6.to_ipv4_mapped()
-                .is_some_and(|v4| CLOUD_METADATA_IPS.contains(&IpAddr::V4(v4)))
-                || match openshell_core::net::nat64::classify(v6) {
-                    openshell_core::net::nat64::Classification::Native => false,
-                    openshell_core::net::nat64::Classification::Translated(v4) => {
-                        CLOUD_METADATA_IPS.contains(&IpAddr::V4(v4))
-                    }
-                    openshell_core::net::nat64::Classification::Unverified => true,
-                }
-        }
+    match ip.to_canonical() {
+        v4 @ IpAddr::V4(_) => CLOUD_METADATA_IPS.contains(&v4),
+        IpAddr::V6(v6) => match openshell_core::net::nat64::classify(v6) {
+            openshell_core::net::nat64::Classification::Native => false,
+            openshell_core::net::nat64::Classification::Translated(v4) => {
+                CLOUD_METADATA_IPS.contains(&IpAddr::V4(v4))
+            }
+            openshell_core::net::nat64::Classification::Unverified => true,
+        },
     }
 }
 
@@ -16781,7 +16777,11 @@ network_policies:
 
     #[test]
     fn test_is_cloud_metadata_ip_allows_other_ipv4_mapped_link_local() {
-        // Other IPv4-mapped link-local addresses are NOT metadata.
+        let _guard = crate::test_support::lock_nat64_test_blocking();
+        openshell_core::net::nat64::mark_discovery_unverified();
+        assert!(is_cloud_metadata_ip(
+            "::ffff:169.254.169.254".parse().unwrap()
+        ));
         let mapped = Ipv4Addr::new(169, 254, 1, 2).to_ipv6_mapped();
         assert!(
             !is_cloud_metadata_ip(IpAddr::V6(mapped)),

@@ -47,6 +47,8 @@ const U_OCTET: usize = 8;
 #[derive(Debug)]
 struct Nat64State {
     configured: Vec<Nat64Prefix>,
+    // The built-in prefix is trusted during an outage only if explicitly configured.
+    well_known_configured: bool,
     /// Active RFC 7050 (`ipv4only.arpa`) discovered prefixes, or `None` when
     /// unverified.
     discovered: Option<Vec<Nat64Prefix>>,
@@ -57,6 +59,7 @@ struct Nat64State {
 
 static STATE: RwLock<Nat64State> = RwLock::new(Nat64State {
     configured: Vec::new(),
+    well_known_configured: false,
     discovered: Some(Vec::new()),
     transition_guard: Vec::new(),
 });
@@ -178,16 +181,16 @@ impl std::fmt::Display for Nat64Prefix {
     }
 }
 
-/// Register a network-specific prefix for this process.
+/// Register an operator-configured prefix for this process.
 ///
-/// Registration is append-only: a prefix can only make more addresses subject
-/// to IPv4 classification, never fewer. Returns `false` when the prefix was
-/// already known.
+/// Returns `true` only for a new network-specific prefix. Explicitly configuring
+/// the well-known prefix also allows it during a discovery outage.
 pub fn register_network_prefix(prefix: Nat64Prefix) -> bool {
+    let mut state = write_state();
     if prefix == WELL_KNOWN_PREFIX {
+        state.well_known_configured = true;
         return false;
     }
-    let mut state = write_state();
     if state.configured.contains(&prefix) {
         return false;
     }
@@ -230,7 +233,8 @@ pub fn is_discovery_unverified() -> bool {
 }
 
 fn classify_configured_unambiguously(state: &Nat64State, addr: Ipv6Addr) -> Option<Ipv4Addr> {
-    if !state.configured.iter().any(|p| p.0.contains(&addr)) {
+    let explicit_well_known = state.well_known_configured && WELL_KNOWN_PREFIX.0.contains(&addr);
+    if !explicit_well_known && !state.configured.iter().any(|p| p.0.contains(&addr)) {
         return None;
     }
     let v4 = longest_embedded_ipv4(addr, &state.configured, &[])?;
@@ -367,10 +371,11 @@ mod tests {
     }
 
     #[test]
-    fn registry_is_append_only_and_ignores_the_well_known_prefix() {
+    fn registry_reports_only_new_network_specific_prefixes() {
         let nsp = prefix("2001:db8:64:1::/96");
         let addr = "2001:db8:64:1::a00:1".parse().unwrap();
         assert!(!register_network_prefix(WELL_KNOWN_PREFIX));
+        assert!(!network_prefixes().contains(&WELL_KNOWN_PREFIX));
         register_network_prefix(nsp);
         assert!(!register_network_prefix(nsp));
         assert!(network_prefixes().contains(&nsp));
