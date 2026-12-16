@@ -72,20 +72,13 @@ The sandbox protocol holds a bounded, authenticated recent-history mirror. Recov
 
 ## Kubernetes functional validation
 
-The opt-in `kubernetes_logging` E2E target checks mTLS history, follow/resume, gateway Pod replacement, same-Pod supervisor container restart, and authenticated mirror recovery after supervisor Pod replacement. It verifies recovered provenance, the recovery event, and continuity of the workload process. It requires an isolated local k3d fixture; it does not run a scale test.
+The testkit suites `drivers/kubernetes/logging` and `destructive/kubernetes-logging` check compatibility, mTLS history, follow/resume, gateway replacement, in-place supervisor restart, and authenticated mirror recovery. Recovery also verifies workload process continuity. See `TESTING.md` for the CI matrix and local gateway setup.
 
-Build the local workload fixture, then run. On ARM64 hosts, also export `DOCKER_PLATFORM=linux/arm64` for the image builds:
+For an existing disposable Helm fixture, select the gateway with `OPENSHELL_GATEWAY` and set `OPENSHELL_TEST_KUBECONFIG`, `OPENSHELL_TEST_KUBE_NAMESPACE`, `OPENSHELL_TEST_KUBE_RELEASE`, and `OPENSHELL_TEST_DISPOSABLE_GATEWAY=1`. The fixture needs TLS and the Python workload image; recovery also needs shared supervisors and a gateway port-forward that reconnects after replacement.
 
 ```shell
-CONTAINER_ENGINE=docker mise run e2e:python-image:build
-OPENSHELL_E2E_KUBE_CONTEXT='' \
-HELM_K3S_PRELOAD_SANDBOX_IMAGE=openshell/e2e-python:dev \
-OPENSHELL_E2E_KUBE_CONFORMANCE=0 \
-OPENSHELL_E2E_KUBE_TLS=1 \
-OPENSHELL_E2E_KUBE_TEST=kubernetes_logging \
-OPENSHELL_E2E_KUBERNETES_FEATURES=e2e-kubernetes-logging,e2e-host-gateway \
-OPENSHELL_E2E_KUBE_EXTRA_VALUES=deploy/helm/openshell/ci/values-supervisor.yaml:deploy/helm/openshell/ci/values-tls-port-forward.yaml \
-e2e/rust/e2e-kubernetes.sh
+mise run e2e:kubernetes:logging-compatibility
+mise run e2e:kubernetes:logging
 ```
 
-Selecting this target enables `OPENSHELL_E2E_KUBE_RESTART_PORT_FORWARD` in the harness so the client endpoint reconnects after gateway replacement. The wrapper removes its Helm release and any cluster it created.
+The local recovery helper locates the selected container across the fixture's k3d/kind nodes. Other environments must supply `OPENSHELL_TEST_KILL_CONTAINER`. These commands run against the selected fixture; they do not create or remove its Helm release or cluster.
