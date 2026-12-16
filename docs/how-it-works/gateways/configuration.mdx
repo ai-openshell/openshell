@@ -2622,6 +2622,10 @@ the gateway for discovery and forwards application TLS directly to the owning
 supervisor. Optional `proxy.gateway` settings create a separate Kubernetes Gateway
 and wildcard TLSRoute, or attach the route to an existing TLS passthrough listener.
 Provision the matching wildcard DNS record and supervisor certificate.
+For chart-created Gateways, `proxy.gateway.infrastructure` and
+`grpcRoute.gateway.infrastructure` pass through the standard Gateway API
+infrastructure settings. Set `parametersRef` to reference platform-managed
+provider configuration, including load balancer settings.
 An empty `proxy.networkPolicy.ingressFrom` list grants no application ingress
 through the proxy policy.
 

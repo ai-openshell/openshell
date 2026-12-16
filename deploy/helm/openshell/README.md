@@ -307,6 +307,11 @@ existing Gateway, set `create: false`, `name`, optional `namespace`, and
 `sectionName` to its TLS passthrough listener. That Gateway must allow routes from
 the release namespace. Configure `*.services.example.com` DNS to its public
 address. The chart does not install a Gateway controller or create DNS records.
+For chart-created Gateways, `proxy.gateway.infrastructure` and
+`grpcRoute.gateway.infrastructure` pass through the standard Gateway API
+`spec.infrastructure` field. Use `parametersRef` to select platform-managed
+provider configuration for settings such as static IPs and source ranges; the
+chart does not create the referenced resource.
 The listener port defaults to the port in `app_listener.base_url`, or 443 when
 omitted. Set `proxy.gateway.port` only when external port mapping requires a
 different listener port; it does not change advertised URLs or the backend
@@ -776,6 +781,7 @@ for peer identity policies, multi-node registrations, and authorization.
 | grpcRoute.enabled | bool | `false` | Create a Gateway API GRPCRoute for the gateway service. |
 | grpcRoute.gateway.className | string | `"eg"` | GatewayClass for a chart-created Gateway. Set this to the name exposed by your Gateway API implementation. Envoy Gateway uses "eg" in the OpenShell examples. Ignored when gateway.create is false. |
 | grpcRoute.gateway.create | bool | `false` | When true, a Gateway resource is created in the release namespace. Set to false and provide name/namespace to attach to a pre-existing Gateway. Use sectionName to select a specific listener when needed. |
+| grpcRoute.gateway.infrastructure | object | `{}` | Standard Gateway infrastructure settings, such as parametersRef to platform-managed provider configuration. Used only when creating the Gateway; the chart does not create the referenced resource. |
 | grpcRoute.gateway.listener.allowedRoutes | string | `"Same"` | "Same" restricts attached routes to the release namespace; "All" allows any namespace. |
 | grpcRoute.gateway.listener.port | int | `80` | Listener port for the generated Gateway resource. Use 443 with protocol HTTPS. |
 | grpcRoute.gateway.listener.protocol | string | `"HTTP"` | Listener protocol for the generated Gateway resource: HTTP or HTTPS. HTTPS terminates TLS at the Gateway listener; pair it with server.disableTls=true so the proxy forwards plaintext to the gateway pod, and use OIDC for client identity (the gateway never sees the client certificate). |
@@ -843,6 +849,7 @@ for peer identity policies, multi-node registrations, and authorization.
 | proxy.gateway.className | string | `"envoy"` | GatewayClass for a chart-created Gateway. |
 | proxy.gateway.create | bool | `false` | Create a separate application Gateway with a TLS passthrough listener. |
 | proxy.gateway.enabled | bool | `false` | Create a wildcard TLSRoute to an existing or chart-created application Gateway. Requires Gateway API TLSRoute support. |
+| proxy.gateway.infrastructure | object | `{}` | Standard Gateway infrastructure settings, such as parametersRef to platform-managed provider configuration. Used only when creating the Gateway; the chart does not create the referenced resource. |
 | proxy.gateway.name | string | `""` | Parent Gateway name; required when create=false, otherwise defaults to `<fullname>-apps`. |
 | proxy.gateway.namespace | string | `""` | Existing Gateway namespace; defaults to the release namespace. |
 | proxy.gateway.port | string | `nil` | Application Gateway TLS listener port; null derives it from app_listener.base_url (443 for HTTPS without a port). Override for external port mapping. |

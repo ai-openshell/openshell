@@ -308,6 +308,11 @@ existing Gateway, set `create: false`, `name`, optional `namespace`, and
 `sectionName` to its TLS passthrough listener. That Gateway must allow routes from
 the release namespace. Configure `*.services.example.com` DNS to its public
 address. The chart does not install a Gateway controller or create DNS records.
+For chart-created Gateways, `proxy.gateway.infrastructure` and
+`grpcRoute.gateway.infrastructure` pass through the standard Gateway API
+`spec.infrastructure` field. Use `parametersRef` to select platform-managed
+provider configuration for settings such as static IPs and source ranges; the
+chart does not create the referenced resource.
 The listener port defaults to the port in `app_listener.base_url`, or 443 when
 omitted. Set `proxy.gateway.port` only when external port mapping requires a
 different listener port; it does not change advertised URLs or the backend

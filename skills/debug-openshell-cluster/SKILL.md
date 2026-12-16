@@ -2210,6 +2210,11 @@ Accepted/ResolvedRefs conditions, and backend proxy Service. Supervisor
 NetworkPolicy must permit the proxy on its app port. Forward the application's
 Gateway data-plane Service for a local full-path check. The optional proxy HPA
 needs CPU requests and Metrics Server.
+For chart-created API and application Gateways, inspect
+`grpcRoute.gateway.infrastructure` and `proxy.gateway.infrastructure`. Their
+`parametersRef` selects platform-managed provider configuration; verify the
+referenced resource exists and its load balancer settings select the intended
+address and source ranges. The OpenShell chart does not create that resource.
 An empty `proxy.networkPolicy.ingressFrom` renders `spec.ingress: []`; other
 NetworkPolicies can still grant ingress because Kubernetes policies are additive.
 Proxy enablement must not set `mtls_auth.enabled` unless the operator supplied

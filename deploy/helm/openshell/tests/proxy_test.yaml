@@ -220,6 +220,23 @@ tests:
             - name: openshell-proxy
               port: 443
         template: templates/proxy-tlsroute.yaml
+  - it: references platform-managed infrastructure for a chart-created application Gateway
+    template: templates/proxy-gateway.yaml
+    values: [../ci/values-proxy.yaml]
+    set:
+      proxy.gateway.infrastructure:
+        parametersRef:
+          group: gateway.envoyproxy.io
+          kind: EnvoyProxy
+          name: application-ingress
+    asserts:
+      - equal:
+          path: spec.infrastructure
+          value:
+            parametersRef:
+              group: gateway.envoyproxy.io
+              kind: EnvoyProxy
+              name: application-ingress
   - it: supports an existing Gateway in another namespace
     template: templates/proxy-tlsroute.yaml
     values: [../ci/values-proxy.yaml]

@@ -10,6 +10,10 @@ metadata:
     {{- include "openshell.labels" . | nindent 4 }}
 spec:
   gatewayClassName: {{ .Values.grpcRoute.gateway.className }}
+  {{- with .Values.grpcRoute.gateway.infrastructure }}
+  infrastructure:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
   listeners:
     - name: {{ ternary "https" "http" (eq .Values.grpcRoute.gateway.listener.protocol "HTTPS") }}
       port: {{ .Values.grpcRoute.gateway.listener.port }}

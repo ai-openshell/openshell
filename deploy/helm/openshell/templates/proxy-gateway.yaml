@@ -14,6 +14,10 @@ metadata:
   {{- end }}
 spec:
   gatewayClassName: {{ .Values.proxy.gateway.className | quote }}
+  {{- with .Values.proxy.gateway.infrastructure }}
+  infrastructure:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
   listeners:
     - name: {{ .Values.proxy.gateway.sectionName | quote }}
       hostname: {{ printf "*.%s" (include "openshell.proxyDomain" .) | quote }}
