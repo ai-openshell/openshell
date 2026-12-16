@@ -8,8 +8,6 @@ proxy:
   enabled: true
   replicas: 1
   image:
-    registry: docker.io
-    repository: openshell/service-router-envoy
     tag: tmachine
     pullPolicy: Never
   discovery:

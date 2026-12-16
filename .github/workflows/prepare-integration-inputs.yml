@@ -115,8 +115,8 @@ jobs:
           docker save --output artifacts/images/openshell-supervisor-tmachine.tar openshell/supervisor:tmachine
 
           if [ -f crates/openshell-service-router-envoy/Cargo.toml ]; then
-            docker tag "ghcr.io/ai-openshell/openshell/service-router-envoy:${IMAGE_TAG}" openshell/service-router-envoy:tmachine
-            docker save --output artifacts/images/openshell-service-router-envoy-tmachine.tar openshell/service-router-envoy:tmachine
+            docker tag "ghcr.io/ai-openshell/openshell/service-router-envoy:${IMAGE_TAG}" quay.io/ai-openshell/service-router-envoy:tmachine
+            docker save --output artifacts/images/openshell-service-router-envoy-tmachine.tar quay.io/ai-openshell/service-router-envoy:tmachine
           fi
 
       - name: Download test inputs

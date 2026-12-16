@@ -186,7 +186,7 @@ rec {
         --platform linux/${dockerArch} \
         --file deploy/docker/Dockerfile.service-router-envoy \
         --target service-router-envoy \
-        --tag openshell/service-router-envoy:tmachine \
+        --tag quay.io/ai-openshell/service-router-envoy:tmachine \
         .
 
       mkdir -p artifacts/images
@@ -205,7 +205,7 @@ rec {
 
       docker save \
         --output artifacts/images/openshell-service-router-envoy-tmachine.tar \
-        openshell/service-router-envoy:tmachine
+        quay.io/ai-openshell/service-router-envoy:tmachine
 
       build-artifacts-test-images
     '';
