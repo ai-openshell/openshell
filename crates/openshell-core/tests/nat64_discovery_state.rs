@@ -68,6 +68,13 @@ fn discovered_prefixes_replace_guard_transitions_fail_closed_and_recover() {
     ));
     assert!(!allowed_net_contains(&allow_v6, IpAddr::V6(native_v6)));
 
+    // IPv4-mapped addresses use their own IPv6 CIDR, independent of DNS64.
+    let mapped = "::ffff:8.8.8.8".parse().unwrap();
+    let allowed = |cidr: &str| allowed_net_contains(&cidr.parse().unwrap(), mapped);
+    assert!(!allowed("8.8.8.8/32"));
+    assert!(!allowed("::ffff:8.8.8.9/128"));
+    assert!(allowed("::ffff:8.8.8.8/128"));
+
     assert_eq!(
         nat64::classify(broad_public),
         Classification::Translated(Ipv4Addr::new(104, 16, 132, 228))

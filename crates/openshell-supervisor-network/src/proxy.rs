@@ -1750,7 +1750,6 @@ async fn handle_transparent_tcp_connection(
         crate::l7::middleware::emit_middleware_uninspectable(&ctx, "transparent tcp", false);
     }
     let approved_real_ip_candidates = connector.addrs().to_vec();
-    generation_guard.ensure_current()?;
     let emit_stale_nat64 = || {
         emit_transparent_mapping_denial(
             workload_addr,
@@ -1771,6 +1770,7 @@ async fn handle_transparent_tcp_connection(
         emit_stale_nat64();
         return Ok(());
     }
+    generation_guard.ensure_current()?;
     let dial_span = egress::dial_span(&connect_span);
     let mut upstream = match dial_transparent_upstream(
         &upstream_proxy,
@@ -3778,6 +3778,10 @@ async fn handle_mediated_connection(
 
     let dial_span = egress::dial_span(&connect_span);
     let upstream_result = tokio::select! {
+        // The policy may have changed during NAT64 refresh. Check it before
+        // polling the dial future, which can immediately start a connection.
+        biased;
+        () = connect_generation_guard.wait_until_stale() => None,
         result = dial_upstream(
             &upstream_proxy,
             &host_lc,
@@ -3788,7 +3792,6 @@ async fn handle_mediated_connection(
             connector.nat64_epoch(),
         )
             .instrument(dial_span.clone()) => Some(result),
-        () = connect_generation_guard.wait_until_stale() => None,
     };
     let Some(upstream_result) = upstream_result else {
         reject_stale_connect_policy(
@@ -7704,6 +7707,9 @@ async fn handle_forward_proxy_inner<R: TrustedResolver>(
         _ => rewritten,
     };
 
+    // A refresh can yield even when it returns the same NAT64 epoch.
+    let nat64_current =
+        refresh_connector_nat64_epoch(policy_dns, connector.nat64_epoch(), connector.addrs()).await;
     if let Err(e) = forward_generation_guard.ensure_current() {
         warn!(
             host = %host_lc,
@@ -7765,8 +7771,7 @@ async fn handle_forward_proxy_inner<R: TrustedResolver>(
             )
             .await
         };
-    if !refresh_connector_nat64_epoch(policy_dns, connector.nat64_epoch(), connector.addrs()).await
-    {
+    if !nat64_current {
         deny_stale_nat64(
             client,
             middleware_session.take(),
@@ -9968,16 +9973,55 @@ process: {{ run_as_user: sandbox, run_as_group: sandbox }}
             }
         }
 
+        struct RevokeOnRefresh {
+            engine: Arc<OpaEngine>,
+            calls: Arc<std::sync::atomic::AtomicUsize>,
+        }
+
+        impl TrustedResolver for RevokeOnRefresh {
+            async fn resolve(
+                &self,
+                _: &crate::policy_dns::NormalizedName,
+                _: crate::policy_dns::AddressFamily,
+            ) -> std::result::Result<
+                crate::policy_dns::TrustedAnswer,
+                crate::policy_dns::TrustedResolveError,
+            > {
+                unreachable!("the backend supplies the gateway IP")
+            }
+
+            async fn ensure_nat64_current(
+                &self,
+            ) -> std::result::Result<u64, crate::policy_dns::TrustedResolveError> {
+                if self.calls.fetch_add(1, Ordering::AcqRel) == 1 {
+                    tokio::task::yield_now().await;
+                    self.engine
+                        .reload(
+                            include_str!("../data/sandbox-policy.rego"),
+                            &policy_with_native_executable_paths(POLICY_DNS_OPEN_POLICY),
+                        )
+                        .unwrap();
+                }
+                Ok(self.nat64_epoch())
+            }
+        }
+
+        enum Denial {
+            Destination(&'static str),
+            Policy,
+        }
+
         async fn run_case<R: TrustedResolver>(
             rego: &str,
             identity: &std::result::Result<ContractBinaryIdentity, ResolveError>,
             policy_yaml: String,
             host_header: String,
             backend_gw: Option<IpAddr>,
-            resolver: R,
-            expected_reason: &'static str,
+            make_resolver: impl FnOnce(Arc<OpaEngine>) -> R,
+            expected: Denial,
         ) {
             let engine = Arc::new(native_identity_engine(rego, &policy_yaml).unwrap());
+            let resolver = make_resolver(engine.clone());
             let dns = PolicyDnsService::new(
                 PolicyEngine::from(engine.clone()),
                 resolver,
@@ -10034,13 +10078,20 @@ process: {{ run_as_user: sandbox, run_as_group: sandbox }}
                 response_text.starts_with("HTTP/1.1 403 Forbidden\r\n"),
                 "{response_text}"
             );
-            assert!(response_text.contains("ssrf_denied"), "{response_text}");
-            let denial = denial_rx.try_recv().expect("denial emitted");
-            assert!(
-                denial.deny_reason.contains(expected_reason),
-                "{}",
-                denial.deny_reason
-            );
+            match expected {
+                Denial::Destination(reason) => {
+                    assert!(response_text.contains("ssrf_denied"), "{response_text}");
+                    let denial = denial_rx.try_recv().expect("denial emitted");
+                    assert!(
+                        denial.deny_reason.contains(reason),
+                        "{}",
+                        denial.deny_reason
+                    );
+                }
+                Denial::Policy => {
+                    assert!(response_text.contains("policy_denied"), "{response_text}");
+                }
+            }
         }
 
         let _nat64_guard = crate::test_support::lock_nat64_test().await;
@@ -10075,11 +10126,11 @@ network_policies:
             .to_string(),
             "[3fff:7602::a9fe:a9fe]:8080".to_string(),
             None,
-            StaleRefreshResolver {
+            |_| StaleRefreshResolver {
                 epoch: std::sync::atomic::AtomicU64::new(1),
                 new_prefix: "3fff:7602::/96".parse().unwrap(),
             },
-            "always-blocked address",
+            Denial::Destination("always-blocked address"),
         )
         .await;
         openshell_core::net::nat64::replace_discovered_prefixes(Vec::new());
@@ -10104,8 +10155,8 @@ network_policies:
                 .to_string(),
                 "[2001:db8:40::1]:8080".to_string(),
                 None,
-                EpochSwitchResolver::new(None, 1, None),
-                "NAT64 verification changed before forward proxy handoff",
+                |_| EpochSwitchResolver::new(None, 1, None),
+                Denial::Destination("NAT64 verification changed before forward proxy handoff"),
             )
             .await;
             return;
@@ -10129,8 +10180,8 @@ network_policies:
             gateway_policy.clone(),
             format!("host.openshell.internal:{port}"),
             Some(IpAddr::V6(Ipv6Addr::LOCALHOST)),
-            EpochSwitchResolver::new(None, 1, None),
-            "NAT64 verification changed before forward proxy handoff",
+            |_| EpochSwitchResolver::new(None, 1, None),
+            Denial::Destination("NAT64 verification changed before forward proxy handoff"),
         )
         .await;
         assert!(
@@ -10138,6 +10189,30 @@ network_policies:
                 .await
                 .is_err(),
             "stale pre-dial epoch must never initiate a TCP connection"
+        );
+
+        // Revoking the gateway during the refresh must prevent even a TCP
+        // handshake, including when the NAT64 epoch stays the same.
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        run_case(
+            rego,
+            &identity,
+            gateway_policy.clone(),
+            format!("host.openshell.internal:{port}"),
+            Some(IpAddr::V6(Ipv6Addr::LOCALHOST)),
+            |engine| RevokeOnRefresh {
+                engine,
+                calls: calls.clone(),
+            },
+            Denial::Policy,
+        )
+        .await;
+        assert_eq!(calls.load(Ordering::Acquire), 2);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(100), listener.accept())
+                .await
+                .is_err(),
+            "the upstream received TCP contact after the policy was revoked during NAT64 refresh"
         );
 
         // 3. Post-dial NAT64 transition drops the IPv6 upstream before relaying bytes.
@@ -10148,8 +10223,10 @@ network_policies:
                 gateway_policy,
                 format!("host.openshell.internal:{port}"),
                 Some(IpAddr::V6(Ipv6Addr::LOCALHOST)),
-                EpochSwitchResolver::new(None, 2, None),
-                "NAT64 verification changed while forward proxy was dialing upstream",
+                |_| EpochSwitchResolver::new(None, 2, None),
+                Denial::Destination(
+                    "NAT64 verification changed while forward proxy was dialing upstream"
+                ),
             ),
             async {
                 let (mut upstream, _) = listener.accept().await.unwrap();

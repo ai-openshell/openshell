@@ -287,6 +287,8 @@ pub fn is_internal_ip(ip: IpAddr) -> bool {
 pub fn allowed_net_contains(net: &IpNet, ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(_) => net.contains(&ip),
+        // IPv4-mapped addresses are not DNS64 translations.
+        IpAddr::V6(v6) if v6.to_ipv4_mapped().is_some() => net.contains(&ip),
         IpAddr::V6(v6) => match nat64::classify(v6) {
             nat64::Classification::Unverified => false,
             nat64::Classification::Native => net.contains(&ip),
