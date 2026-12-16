@@ -37,6 +37,7 @@ Do not rely on this file for a full inventory. The detailed public and contribut
 | `crates/openshell-policy-cedar-schema/` | Cedar policy schema | Canonical Cedar schema and entity, action, and context names; linked only with the `experimental` feature |
 | `crates/openshell-policy-cedar-adapter/` | Cedar message adapter | Cedar analysis, filesystem grants, and endpoint inventory shared by gateway and runtime composition |
 | `crates/openshell-policy-cedar-runtime/` | Cedar runtime adapter | Implements the policy runtime contracts; selected by supervisor composition with the `experimental` feature |
+| `crates/openshell-policy-cedar-analysis/` | Cedar policy analysis | Symbolic inclusion checks of Cedar policy sets with Cedar's symbolic compiler and the cvc5 solver; linked only with the gateway `experimental` feature |
 | `crates/openshell-bootstrap/` | Gateway metadata | Gateway registration metadata, auth token storage, mTLS bundle storage |
 | `crates/openshell-gateway-interceptors/` | Gateway interceptors | Intercepts and transforms configured gRPC requests at the gateway routing boundary |
 | `crates/openshell-ocsf/` | OCSF logging | OCSF v1.8.0 event types, builders, shorthand/JSONL formatters, tracing layers |
@@ -58,10 +59,10 @@ Do not rely on this file for a full inventory. The detailed public and contribut
 | `crates/openshell-driver-vault/` | Vault credential driver | In-process `CredentialDriver` backend for Vault-compatible KV storage |
 | `crates/openshell-driver-db-credstore/` | Database credential driver | In-process `CredentialDriver` backend for gateway database credential storage |
 | `crates/openshell-driver-kubernetes/` | Kubernetes compute driver | In-process `ComputeDriver` backend for K8s sandbox pods |
-| `crates/openshell-container-runtime/` | Container runtime helpers | Code used only by the desktop compute drivers (Docker, Podman, VM), starting with Podman socket discovery; moves with the drivers |
-| `crates/openshell-driver-docker/` | Docker compute driver | Gateway-launched `ComputeDriver` subprocess for local Docker sandbox containers |
-| `crates/openshell-driver-podman/` | Podman compute driver | Gateway-launched `ComputeDriver` subprocess for local Podman sandbox containers |
-| `crates/openshell-driver-vm/` | VM compute driver | Standalone libkrun-backed `ComputeDriver` subprocess (embeds its own rootfs + runtime) |
+| [`crates/openshell-driver-docker/`](https://github.com/ai-openshell/desktop/tree/main/crates/openshell-driver-docker) (`desktop` repository) | Docker compute driver | Gateway-launched `ComputeDriver` subprocess for local Docker sandbox containers |
+| [`crates/openshell-driver-podman/`](https://github.com/ai-openshell/desktop/tree/main/crates/openshell-driver-podman) (`desktop` repository) | Podman compute driver | Gateway-launched `ComputeDriver` subprocess for local Podman sandbox containers |
+| [`crates/openshell-driver-vm/`](https://github.com/ai-openshell/desktop/tree/main/crates/openshell-driver-vm) (`desktop` repository) | VM compute driver | Standalone libkrun-backed `ComputeDriver` subprocess |
+| [`crates/openshell-container-runtime/`](https://github.com/ai-openshell/desktop/tree/main/crates/openshell-container-runtime) (`desktop` repository) | Container runtime helpers | Code used only by the desktop compute drivers (Docker, Podman, VM), starting with Podman socket discovery |
 | [`crates/openshell-driver-mxc/`](https://github.com/ai-openshell/openshell/tree/windows/crates/openshell-driver-mxc) (`windows` branch) | Microsoft MXC compute driver | Native Windows ProcessContainer backend; see the Windows branch for the maintained implementation |
 | [`crates/openshell-mxc-boundary/`](https://github.com/ai-openshell/openshell/tree/windows/crates/openshell-mxc-boundary) (`windows` branch) | Windows sandbox boundary | Dedicated Windows workload boundary paired with the host supervisor |
 | `crates/openshell-prover/` | Policy prover | Policy verification and proof generation |

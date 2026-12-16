@@ -41,7 +41,7 @@ prebuilt_arches() {
 required_prebuilt_binaries() {
 	case "$1" in
 		gateway)
-			echo "openshell-gateway openshell-driver-docker openshell-driver-podman"
+			echo "openshell-gateway"
 			;;
 		sandbox)
 			echo "openshell-sandbox"
@@ -171,6 +171,14 @@ if [[ -z "${CI:-}" ]]; then
 fi
 
 ensure_prebuilt_binaries "${TARGET}"
+
+# Only a gateway built with the experimental feature uses the cvc5 solver, and
+# only the gateway-experimental target installs it. Decide from the requested
+# build mode, not from what is staged: a cvc5.tar left by an earlier
+# experimental build, or staged by hand, must not reach a stable image.
+if [[ "${TARGET}" == "gateway" && " ${EXTRA_CARGO_FEATURES:-} " == *" experimental "* ]]; then
+	DOCKER_TARGET="gateway-experimental"
+fi
 
 TAG_ARGS=()
 if [[ "${IS_FINAL_IMAGE}" == "1" ]]; then

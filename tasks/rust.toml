@@ -33,7 +33,6 @@ run = [
   # Rust 1.95 can ICE in Clippy's future_not_send check when reusing this crate's incremental state.
   "cargo clippy --workspace --all-targets --features experimental --config 'profile.dev.package.openshell-supervisor-network.incremental=false' -- -D warnings",
   "cargo clippy -p openshell-sandbox --all-targets --features perf-harness -- -D warnings",
-  "cargo clippy --manifest-path e2e/rust/Cargo.toml --all-targets -- -D warnings",
   "cargo clippy --manifest-path examples/governance-interceptor/Cargo.toml --all-targets -- -D warnings",
   "cargo clippy --manifest-path examples/supervisor-middleware-content-guard/Cargo.toml --all-targets -- -D warnings",
   "cargo clippy --manifest-path examples/isolation-backend-v8/Cargo.toml --all-targets -- -D warnings",
@@ -42,8 +41,8 @@ run = [
   "cargo clippy --manifest-path tests/runner/Cargo.toml --all-targets -- -D warnings",
   "cargo clippy --manifest-path tests/suites/conformance/Cargo.toml --workspace --all-targets -- -D warnings",
   "cargo clippy --manifest-path tests/suites/continuity/Cargo.toml --workspace --all-targets -- -D warnings",
-  "cargo clippy --manifest-path tests/suites/drivers/docker/Cargo.toml --workspace --all-targets -- -D warnings",
-  "cargo clippy --manifest-path tests/suites/drivers/podman/Cargo.toml --workspace --all-targets -- -D warnings",
+  "cargo clippy --manifest-path tests/suites/destructive/Cargo.toml --workspace --all-targets -- -D warnings",
+  "cargo clippy --manifest-path tests/suites/drivers/kubernetes/Cargo.toml --workspace --all-targets -- -D warnings",
   "cargo clippy --manifest-path tests/suites/features/Cargo.toml --workspace --all-targets -- -D warnings",
   "cargo clippy --manifest-path tests/support/Cargo.toml --all-targets -- -D warnings",
 ]
@@ -54,7 +53,6 @@ hide = true
 description = "Format Rust code"
 run = [
   "cargo fmt --all",
-  "cargo fmt --manifest-path e2e/rust/Cargo.toml --all",
   "cargo fmt --manifest-path examples/governance-interceptor/Cargo.toml --all",
   "cargo fmt --manifest-path examples/supervisor-middleware-content-guard/Cargo.toml --all",
   "cargo fmt --manifest-path examples/isolation-backend-v8/Cargo.toml --all",
@@ -63,8 +61,8 @@ run = [
   "cargo fmt --manifest-path tests/runner/Cargo.toml --all",
   "cargo fmt --manifest-path tests/suites/conformance/Cargo.toml --all",
   "cargo fmt --manifest-path tests/suites/continuity/Cargo.toml --all",
-  "cargo fmt --manifest-path tests/suites/drivers/docker/Cargo.toml --all",
-  "cargo fmt --manifest-path tests/suites/drivers/podman/Cargo.toml --all",
+  "cargo fmt --manifest-path tests/suites/destructive/Cargo.toml --all",
+  "cargo fmt --manifest-path tests/suites/drivers/kubernetes/Cargo.toml --all",
   "cargo fmt --manifest-path tests/suites/features/Cargo.toml --all",
   "cargo fmt --manifest-path tests/support/Cargo.toml --all",
 ]
@@ -74,7 +72,6 @@ hide = true
 description = "Check Rust formatting"
 run = [
   "cargo fmt --all -- --check",
-  "cargo fmt --manifest-path e2e/rust/Cargo.toml --all -- --check",
   "cargo fmt --manifest-path examples/governance-interceptor/Cargo.toml --all -- --check",
   "cargo fmt --manifest-path examples/supervisor-middleware-content-guard/Cargo.toml --all -- --check",
   "cargo fmt --manifest-path examples/isolation-backend-v8/Cargo.toml --all -- --check",
@@ -83,8 +80,8 @@ run = [
   "cargo fmt --manifest-path tests/runner/Cargo.toml --all -- --check",
   "cargo fmt --manifest-path tests/suites/conformance/Cargo.toml --all -- --check",
   "cargo fmt --manifest-path tests/suites/continuity/Cargo.toml --all -- --check",
-  "cargo fmt --manifest-path tests/suites/drivers/docker/Cargo.toml --all -- --check",
-  "cargo fmt --manifest-path tests/suites/drivers/podman/Cargo.toml --all -- --check",
+  "cargo fmt --manifest-path tests/suites/destructive/Cargo.toml --all -- --check",
+  "cargo fmt --manifest-path tests/suites/drivers/kubernetes/Cargo.toml --all -- --check",
   "cargo fmt --manifest-path tests/suites/features/Cargo.toml --all -- --check",
   "cargo fmt --manifest-path tests/support/Cargo.toml --all -- --check",
 ]
@@ -124,6 +121,10 @@ run = [
 ["rust:verify:defaults-without-telemetry"]
 description = "Verify the defaults-without-telemetry feature alias matches default minus telemetry and cannot be used additively"
 run = "tasks/scripts/verify-defaults-without-telemetry.sh"
+
+["rust:verify:no-compute-drivers"]
+description = "Verify the gateway builds without compiled compute drivers and core/server hold no driver-specific code"
+run = "tasks/scripts/verify-no-compute-drivers.sh"
 
 ["rust:verify:system-ca-roots"]
 description = "Verify system CA roots build mode compiles and excludes bundled Mozilla root crates"

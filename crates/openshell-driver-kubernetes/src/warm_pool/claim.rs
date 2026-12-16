@@ -730,6 +730,7 @@ impl KubernetesComputeDriver {
             descriptor,
             &auth,
             generate_proxy_ca_material().map_err(KubernetesDriverError::Message)?,
+            self.network_trust_bundle.as_ref(),
         )?;
         prepared
             .validate_activation(&registration)
@@ -834,7 +835,7 @@ impl KubernetesComputeDriver {
             ),
             (
                 ANNOTATION_SUPERVISOR_TOPOLOGY.into(),
-                GATEWAY_TOPOLOGY.into(),
+                shared_topology(self.config.supervisor_topology).into(),
             ),
             (ANNOTATION_SUPERVISOR_SESSION.into(), record.route()),
             (

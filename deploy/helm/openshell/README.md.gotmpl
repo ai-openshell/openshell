@@ -297,6 +297,9 @@ driver creates a separate managed ConfigMap in each target sandbox namespace
 and mounts it only in the dedicated supervisor Pod at
 `/etc/openshell/tls/additional/ca-bundle.pem`. That supervisor receives the
 path through `--additional-ca-bundle` and folds the bundle into system roots.
+With the shared supervisor topology, the driver creates no ConfigMap; each
+sandbox generation's launch material carries the bundle to the shared
+supervisor.
 The configured roots augment default destination trust. They do not configure
 the corporate proxy, OIDC, or gateway callback mTLS trust.
 
@@ -522,6 +525,10 @@ with `--reset-then-reuse-values`. When disabling it, set `supervisor.replicas`
 explicitly. Existing sandboxes stay on their owners when scaling up, and
 memory-based scaling does not guarantee spare capacity for handoff. See the
 [shared supervisor autoscaling guide](https://docs.nvidia.com/openshell/latest/kubernetes/high-availability#autoscale-shared-supervisors-by-memory).
+
+Set `supervisor_topology: node` in `gatewayConfig.openshell.drivers.kubernetes`
+to run one shared supervisor per node as a DaemonSet. See the
+[per-node supervisor guide](https://docs.nvidia.com/openshell/latest/kubernetes/high-availability#run-one-supervisor-per-node).
 
 ## Secure metrics scraping
 
