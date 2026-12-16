@@ -395,11 +395,9 @@ impl SocketTrustedResolver {
     async fn exchange(
         &self,
         server: SocketAddr,
-        name: Name,
-        record_type: RecordType,
+        query: &Query,
         attempt_timeout: Duration,
     ) -> Result<Message, ResolveError> {
-        let query = Query::query(name, record_type);
         let mut request = Message::query();
         let id = request.metadata.id;
         request.metadata.recursion_desired = true;
@@ -408,10 +406,10 @@ impl SocketTrustedResolver {
 
         let deadline = Instant::now() + attempt_timeout;
         let udp_response = self.udp_exchange(server, &wire, deadline).await?;
-        let response = parse_response(&udp_response, id, &query)?;
+        let response = parse_response(&udp_response, id, query)?;
         if response.metadata.truncation {
             let tcp_response = self.tcp_exchange(server, &wire, deadline).await?;
-            parse_response(&tcp_response, id, &query)
+            parse_response(&tcp_response, id, query)
         } else {
             Ok(response)
         }
@@ -841,13 +839,14 @@ impl SocketTrustedResolver {
 
     async fn exchange_raw(
         &self,
-        name: Name,
-        record_type: RecordType,
+        query: &Query,
+        is_alias: bool,
         servers: &mut Arc<[SocketAddr]>,
         probe_epochs: &mut ProbeEpochs,
         mode: ChainMode,
         deadline: Instant,
     ) -> Result<(Option<Message>, SocketAddr), ResolveError> {
+        let record_type = query.query_type;
         let mut last_failure = ResolveError::Timeout;
         let (mut total_attempts, mut server_idx, mut server_attempts) = (0, 0, 0);
         let mut reloaded_on_failure = false;
@@ -872,10 +871,7 @@ impl SocketTrustedResolver {
             total_attempts += 1;
             server_attempts += 1;
 
-            match self
-                .exchange(server, name.clone(), record_type, attempt_timeout)
-                .await
-            {
+            match self.exchange(server, query, attempt_timeout).await {
                 reply @ (Ok(_) | Err(ResolveError::NxDomain)) => {
                     if record_type == RecordType::AAAA {
                         self.record_aaaa_upstream_selection(server, probe_epochs, mode)?;
@@ -907,6 +903,11 @@ impl SocketTrustedResolver {
                         reloaded_on_failure = true;
                         let (fresh_servers, fresh_epochs) = self.refresh_resolv_conf(true).await;
                         if fresh_epochs.config != probe_epochs.config {
+                            // An alias belongs to the old configuration. Restart at
+                            // the original name under the same lookup deadline.
+                            if is_alias {
+                                return Err(ResolveError::UpstreamChanged);
+                            }
                             *servers = fresh_servers;
                             *probe_epochs = fresh_epochs;
                             server_idx = 0;
@@ -946,23 +947,18 @@ impl SocketTrustedResolver {
         let mut cname_hops = 0;
 
         for _ in 0..=MAX_CNAME_HOPS {
-            let config = probe_epochs.config;
             let current_key = canonical_name(&current);
+            let query = Query::query(current, family.record_type());
             let (response, server) = self
                 .exchange_raw(
-                    current.clone(),
-                    family.record_type(),
+                    &query,
+                    cname_hops != 0,
                     &mut servers,
                     probe_epochs,
                     mode,
                     deadline,
                 )
                 .await?;
-            // A retry on a new configuration must start at the original
-            // name, never at an alias supplied by the retired resolver.
-            if cname_hops != 0 && config != probe_epochs.config {
-                return Err(ResolveError::UpstreamChanged);
-            }
             let Some(response) = response else {
                 return Ok((Err(ResolveError::NxDomain), server));
             };
@@ -1750,6 +1746,85 @@ pub(in crate::policy_dns) mod tests {
             probe_hits,
             task,
         }
+    }
+
+    #[tokio::test]
+    async fn reload_during_cname_restarts_with_original_name() {
+        let _guard = crate::test_support::lock_nat64_test().await;
+        let alias_queried = Arc::new(tokio::sync::Notify::new());
+        let (old, _, old_task) = spawn_mock_dns({
+            let alias_queried = alias_queried.clone();
+            move |request| {
+                let name = &request.queries[0].name;
+                if name.to_ascii() == "db.vpn.internal." {
+                    alias_queried.notify_one();
+                    return None;
+                }
+                Some(dns_response(
+                    request,
+                    ResponseCode::NoError,
+                    vec![Record::from_rdata(
+                        name.clone(),
+                        30,
+                        RData::CNAME(CNAME(Name::from_ascii("db.vpn.internal.").unwrap())),
+                    )],
+                ))
+            }
+        })
+        .await;
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let (new, _, new_task) = spawn_mock_dns({
+            let seen = seen.clone();
+            move |request| {
+                let name = &request.queries[0].name;
+                seen.lock().unwrap().push(name.to_ascii());
+                if name.to_ascii() != "db.example." {
+                    return Some(dns_response(request, ResponseCode::Refused, Vec::new()));
+                }
+                Some(dns_response(
+                    request,
+                    ResponseCode::NoError,
+                    vec![Record::from_rdata(
+                        name.clone(),
+                        30,
+                        RData::A(A::new(203, 0, 113, 22)),
+                    )],
+                ))
+            }
+        })
+        .await;
+        let resolver = SocketTrustedResolver::with_timeout(old, Duration::from_millis(150));
+        let pending = tokio::spawn({
+            let resolver = resolver.clone();
+            async move {
+                resolver
+                    .resolve(
+                        &NormalizedName::parse("db.example").unwrap(),
+                        AddressFamily::Ipv4,
+                    )
+                    .await
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(2), alias_queried.notified())
+            .await
+            .expect("old server saw its own alias");
+        resolver.write_state().advance_config(
+            Arc::from([new]),
+            &resolver.0.nat64_epoch,
+            &resolver.0.config_epoch_tx,
+        );
+        let result = pending.await.unwrap();
+        old_task.abort();
+        new_task.abort();
+        assert_eq!(
+            *seen.lock().unwrap(),
+            ["db.example."],
+            "replacement received the retired alias: {result:?}"
+        );
+        assert_eq!(
+            result.unwrap().addresses,
+            [IpAddr::V4(Ipv4Addr::new(203, 0, 113, 22))]
+        );
     }
 
     #[tokio::test]

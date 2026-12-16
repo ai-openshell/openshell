@@ -507,8 +507,7 @@ impl ProxyHandle {
         if let Some(ref ip) = *trusted_host_gateway {
             tracing::info!(
                 %ip,
-                "Trusted host gateway detected from /etc/hosts; \
-                 host-gateway aliases exempt from SSRF always-blocked check"
+                "Recorded host gateway from /etc/hosts for destination validation"
             );
         }
         let agent_proposals = policy_local_ctx
@@ -4958,37 +4957,45 @@ pub(crate) fn is_host_gateway_alias(host: &str) -> bool {
         .any(|alias| alias.eq_ignore_ascii_case(h))
 }
 
-/// Returns `true` if `ip` is a known cloud instance metadata endpoint that
-/// must never be exempted from SSRF blocking.
+/// Block cloud metadata endpoints and addresses whose NAT64 classification
+/// is still unknown.
 ///
 /// IPv4-mapped IPv6 addresses (e.g. `::ffff:169.254.169.254`) and NAT64
 /// addresses (e.g. `64:ff9b::a9fe:a9fe`) are normalized to their embedded IPv4
 /// representation before comparison, so the invariant holds regardless of how
 /// the address is represented.
 fn is_cloud_metadata_ip(ip: IpAddr) -> bool {
-    match ip.to_canonical() {
-        v4 @ IpAddr::V4(_) => CLOUD_METADATA_IPS.contains(&v4),
-        IpAddr::V6(v6) => match openshell_core::net::nat64::classify(v6) {
-            openshell_core::net::nat64::Classification::Native => false,
-            openshell_core::net::nat64::Classification::Translated(v4) => {
-                CLOUD_METADATA_IPS.contains(&IpAddr::V4(v4))
-            }
-            openshell_core::net::nat64::Classification::Unverified => true,
-        },
-    }
+    cloud_metadata_status(ip).unwrap_or(true)
 }
 
-/// Read the proxy's own `/etc/hosts` at startup and return the IP mapped to
-/// `host.openshell.internal`, if present and safe.
-///
-/// This is called once before user code runs, so the returned value is immune
-/// to later `/etc/hosts` tampering by sandbox workloads. Returns `None` if no
-/// entry exists, the entry cannot be parsed, or the mapped IP is a cloud
-/// metadata address.
+/// Unknown while discovery is unavailable. An unknown address cannot be
+/// published or dialed, but can still be remembered for later verification.
+fn cloud_metadata_status(ip: IpAddr) -> Option<bool> {
+    use openshell_core::net::nat64::{self, Classification};
+    let canonical = match ip.to_canonical() {
+        v4 @ IpAddr::V4(_) => v4,
+        IpAddr::V6(v6) => match nat64::classify(v6) {
+            Classification::Native => return Some(false),
+            Classification::Translated(v4) => IpAddr::V4(v4),
+            Classification::Unverified => return None,
+        },
+    };
+    Some(CLOUD_METADATA_IPS.contains(&canonical))
+}
+
+/// Remember the link-local address for `host.openshell.internal` before
+/// sandbox code can change `/etc/hosts`. Reject known metadata addresses at
+/// startup. If NAT64 discovery is pending, DNS publication and connection
+/// checks must verify the saved address before use.
 #[cfg(any(target_os = "linux", test))]
 pub(crate) fn detect_trusted_host_gateway() -> Option<IpAddr> {
     let contents = std::fs::read_to_string("/etc/hosts").ok()?;
-    let ips = parse_hosts_file_for_host(&contents, "host.openshell.internal");
+    trusted_host_gateway_from_hosts(&contents)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn trusted_host_gateway_from_hosts(contents: &str) -> Option<IpAddr> {
+    let ips = parse_hosts_file_for_host(contents, "host.openshell.internal");
 
     // Multiple distinct IPs for the alias is unexpected — compute drivers
     // always inject exactly one. Warn loudly so operators can diagnose the
@@ -5008,7 +5015,9 @@ pub(crate) fn detect_trusted_host_gateway() -> Option<IpAddr> {
 
     let ip = ips.into_iter().next()?;
 
-    if is_cloud_metadata_ip(ip) {
+    // Pin only the startup file's link-local candidate. Publication and
+    // connection checks still deny it until discovery is verified.
+    if cloud_metadata_status(ip) == Some(true) {
         warn!(
             %ip,
             "host.openshell.internal resolves to a cloud metadata IP; \
@@ -10016,6 +10025,55 @@ process: {{ run_as_user: sandbox, run_as_group: sandbox }}
     #[tokio::test]
     async fn resolver_reload_recovered_literal_port() {
         check_literal_after_discovery("2001:4860:4860::8888", 6443, false).await;
+    }
+
+    #[tokio::test]
+    async fn startup_hosts_gateway_recovers_after_servfail() {
+        use crate::policy_dns::{AddressFamily, Nat64Setup};
+        let _guard = crate::test_support::lock_nat64_test().await;
+        let (resolver, task) = discovery_server(true, false).await;
+        let setup = Nat64Setup::apply(Vec::new(), &resolver).await;
+        assert!(setup.discovery_error.is_some());
+        let host = "host.openshell.internal";
+        let ip: IpAddr = "fe80::1".parse().unwrap();
+        let pin = trusted_host_gateway_from_hosts("fe80::1 host.openshell.internal\n");
+        assert!(
+            is_cloud_metadata_ip(ip),
+            "unverified IPv6 must still fail closed"
+        );
+        assert_eq!(
+            trusted_host_gateway_from_hosts("169.254.169.254 host.openshell.internal\n"),
+            None
+        );
+        assert_eq!(
+            trusted_host_gateway_from_hosts("::ffff:169.254.169.254 host.openshell.internal\n"),
+            None
+        );
+        assert_eq!(
+            trusted_host_gateway_from_hosts("fd00::1 host.openshell.internal\n"),
+            None
+        );
+        let plan = build_validation_plan(host, host, None, pin, &[], true, None).unwrap();
+        assert!(destination::filter_resolved_addresses(&plan, host, 5432, &[ip]).is_err());
+        let engine = Arc::new(
+            native_identity_engine(
+                include_str!("../data/sandbox-policy.rego"),
+                &POLICY_DNS_OPEN_POLICY.replace("db.example", host),
+            )
+            .unwrap(),
+        );
+        let dns = PolicyDnsService::new(engine, resolver.clone(), policy_dns_test_store(), pin);
+        let answer = dns
+            .answer_query(host, AddressFamily::Ipv6, std::time::Instant::now())
+            .await;
+        assert!(resolver.discover_nat64().await.unwrap().is_empty());
+        let live = trusted_host_gateway_from_hosts("fe80::1 host.openshell.internal\n");
+        assert_eq!(live, Some(ip));
+        task.abort();
+        let answer = answer
+            .unwrap_or_else(|err| panic!("startup pin {pin:?}, after recovery {live:?}: {err:?}"));
+        let mapping = dns.lookup_for_pin(answer.address, 5432).await.unwrap();
+        assert_eq!(mapping.record.pinned_addresses, [ip]);
     }
 
     #[tokio::test]
@@ -17066,6 +17124,7 @@ network_policies:
 
     #[test]
     fn test_detect_trusted_host_gateway_rejects_loopback_v6() {
+        let _guard = crate::test_support::lock_nat64_test_blocking();
         let ip = IpAddr::V6(Ipv6Addr::LOCALHOST);
         assert!(!is_cloud_metadata_ip(ip));
         assert!(!is_link_local_ip(ip));
