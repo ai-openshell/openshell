@@ -3006,6 +3006,10 @@ impl ComputeRuntime {
                     "sandbox must be Stopped, Suspended, Completed, or a failed main-process Error to start (current phase: {phase:?}){recovery_hint}"
                 )));
             }
+            // Reject before any side effect or lifecycle commit: once `Starting`
+            // and a new runtime generation are recorded, a later capability
+            // failure would leave a start that never reached the driver.
+            self.require_ui_policy_support(&current)?;
             if phase == SandboxPhase::Completed || is_failed_main_process_result(&current) {
                 self.cleanup_stopped_sandbox_sessions(&current)
                     .await
@@ -13041,6 +13045,122 @@ mod tests {
             0,
             "a recovered start must not reach a driver without the UI capability"
         );
+    }
+
+    fn persisted_ui_sandbox(id: &str, phase: SandboxPhase) -> Sandbox {
+        let mut sandbox = sandbox_with_explicit_ui(id);
+        sandbox.set_phase(phase as i32);
+        sandbox
+    }
+
+    async fn assert_rejected_ui_launch_left_the_record_untouched(
+        runtime: &ComputeRuntime,
+        driver: &ControlledDriver,
+        before: &Sandbox,
+        error: &Status,
+    ) {
+        assert_eq!(error.code(), Code::FailedPrecondition);
+        assert!(
+            error.message().contains("UI policy"),
+            "message: {}",
+            error.message()
+        );
+        let after = runtime
+            .store
+            .get_message::<Sandbox>(before.object_id())
+            .await
+            .unwrap()
+            .expect("the sandbox must still exist");
+        assert_eq!(
+            after.phase(),
+            before.phase(),
+            "a rejected launch must not record a phase change"
+        );
+        assert_eq!(
+            sandbox_runtime_generation(&after).unwrap(),
+            sandbox_runtime_generation(before).unwrap(),
+            "a rejected launch must not mint a new runtime generation"
+        );
+        assert_eq!(
+            sandbox_resource_version(&after),
+            sandbox_resource_version(before),
+            "a rejected launch must not write the record"
+        );
+        assert_eq!(
+            driver.start_calls(),
+            0,
+            "a rejected launch must not reach the driver"
+        );
+    }
+
+    #[tokio::test]
+    async fn start_of_a_persisted_ui_sandbox_without_capability_leaves_the_record_unchanged() {
+        let driver = ControlledDriver::new();
+        let runtime = test_runtime(driver.clone()).await;
+        let sandbox = persisted_ui_sandbox("sb-ui-start", SandboxPhase::Stopped);
+        runtime.store.put_message(&sandbox).await.unwrap();
+        let before = runtime
+            .store
+            .get_message::<Sandbox>(sandbox.object_id())
+            .await
+            .unwrap()
+            .unwrap();
+
+        let error = runtime
+            .start_sandbox("default", sandbox.object_name())
+            .await
+            .expect_err("a driver without the UI capability must reject the start");
+
+        assert_rejected_ui_launch_left_the_record_untouched(&runtime, &driver, &before, &error)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn resume_of_a_persisted_ui_sandbox_without_capability_leaves_the_record_unchanged() {
+        let driver = ControlledDriver::new();
+        let mut runtime = test_runtime(driver.clone()).await;
+        runtime
+            .driver_info
+            .negotiated_extension
+            .supported_capabilities
+            .push(openshell_core::extension_protocol::COMPUTE_SUSPEND_RESUME.to_string());
+        let sandbox = persisted_ui_sandbox("sb-ui-resume", SandboxPhase::Suspended);
+        runtime.store.put_message(&sandbox).await.unwrap();
+        let before = runtime
+            .store
+            .get_message::<Sandbox>(sandbox.object_id())
+            .await
+            .unwrap()
+            .unwrap();
+
+        let error = runtime
+            .resume_sandbox("default", sandbox.object_name(), false)
+            .await
+            .expect_err("a driver without the UI capability must reject the resume");
+
+        assert_rejected_ui_launch_left_the_record_untouched(&runtime, &driver, &before, &error)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn start_of_a_persisted_ui_sandbox_still_works_when_the_driver_has_the_capability() {
+        let driver = ControlledDriver::new();
+        let mut runtime = test_runtime(driver.clone()).await;
+        runtime
+            .driver_info
+            .negotiated_extension
+            .supported_capabilities
+            .push(openshell_core::extension_protocol::POLICY_UI_V1.to_string());
+        let sandbox = persisted_ui_sandbox("sb-ui-start-ok", SandboxPhase::Stopped);
+        runtime.store.put_message(&sandbox).await.unwrap();
+
+        let starting = runtime
+            .start_sandbox("default", sandbox.object_name())
+            .await
+            .expect("a driver that advertises the capability can start it");
+
+        assert_eq!(starting.phase(), SandboxPhase::Starting as i32);
+        assert_eq!(driver.start_calls(), 1);
     }
 
     #[tokio::test]
