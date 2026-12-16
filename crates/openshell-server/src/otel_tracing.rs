@@ -363,7 +363,7 @@ pub fn gateway_trace_headers(otlp: Option<&OtlpConfig>) -> Option<SecretOtlpHead
     ))
 }
 
-pub(crate) fn secret_headers(headers: http::HeaderMap) -> Option<SecretOtlpHeaders> {
+pub fn secret_headers(headers: http::HeaderMap) -> Option<SecretOtlpHeaders> {
     (!headers.is_empty())
         .then(|| SecretOtlpHeaders::new(openshell_otel::encode_otlp_headers(&headers)))
 }
@@ -428,7 +428,7 @@ impl SupervisorOtlpTls {
     }
 }
 
-pub(crate) fn collector_tls_material(tls: &openshell_otel::OtlpTls) -> Option<OtlpTlsMaterial> {
+pub fn collector_tls_material(tls: &openshell_otel::OtlpTls) -> Option<OtlpTlsMaterial> {
     let pem = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
     (!tls.is_default()).then(|| OtlpTlsMaterial {
         ca_pem: tls.ca_pem().map(pem),
