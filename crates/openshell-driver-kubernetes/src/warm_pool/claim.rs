@@ -730,6 +730,12 @@ impl KubernetesComputeDriver {
             descriptor,
             &auth,
             generate_proxy_ca_material().map_err(KubernetesDriverError::Message)?,
+            self.shared_upstream_proxy_launch(
+                &resource.namespace,
+                read_staged_upstream_proxy_ca_bundle(self.config.proxy_ca_bundle.as_deref())
+                    .await?,
+            )
+            .await?,
         )?;
         prepared
             .validate_activation(&registration)

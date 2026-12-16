@@ -101,6 +101,7 @@ fn activation(prepared: &PreparedRuntimeRegistration) -> SandboxInstanceRegistra
         .unwrap(),
         workdir: None,
         container_image: String::new(),
+        upstream_proxy: None,
         proxy_ca: openshell_supervisor_control::ProxyCaMaterial {
             certificate_pem: tls.certificate_chain_pem,
             private_key_pem: openshell_supervisor_control::SecretPem::new(tls.private_key_pem),

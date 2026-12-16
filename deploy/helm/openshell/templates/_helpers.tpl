@@ -903,7 +903,7 @@ Validate chart values that Helm would otherwise accept silently.
 {{- if ne (get $gateway "compute_driver" | default "kubernetes") "kubernetes" -}}
 {{- fail "supervisor_topology requires the kubernetes compute driver" -}}
 {{- end -}}
-{{- if or (get $kubernetes "https_proxy") (get $kubernetes "proxy_ca_bundle") (get $kubernetes "proxy_auth_secret_name") -}}
+{{- if and (eq $topology "node") (or (get $kubernetes "https_proxy") (get $kubernetes "proxy_ca_bundle") (get $kubernetes "proxy_auth_secret_name")) -}}
 {{- fail (printf "supervisor_topology=%s does not support upstream proxy settings" $topology) -}}
 {{- end -}}
 {{- if .Values.server.disableTls -}}

@@ -42,6 +42,7 @@ installers:
   k3s-shared-supervisor:      {}
   k3s-shared-supervisor-ha:   {}
   k3s-shared-supervisor-node: {}
+  k3s-shared-supervisor-proxy: {}
   k3s-shared-supervisor-scaling: {}
   k3s-spire:                  {}
   k3s-spire-node-local:       {}
@@ -141,6 +142,7 @@ rows:
   # tests. They stay so each installer still has to come up, and fixing an
   # issue only means dropping its skips.
   - { suite: destructive/kubernetes-shared-supervisor-node, environment: ubuntu-k3s,                       installer: k3s-shared-supervisor-node }
+  - { suite: features/corporate-proxy,           environment: ubuntu-k3s,                                  installer: k3s-shared-supervisor-proxy }
   - { suite: destructive/kubernetes-shared-supervisor-scaling, environment: ubuntu-k3s,                    installer: k3s-shared-supervisor-scaling }
   - { suite: destructive/kubernetes-spire,       environment: ubuntu-k3s,                                  installer: k3s-spire }
   - { suite: drivers/kubernetes/spire,           environment: ubuntu-k3s,                                  installer: k3s-spire }

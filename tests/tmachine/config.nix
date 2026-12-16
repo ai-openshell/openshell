@@ -370,6 +370,16 @@ let
         fixtures = [ "corporate-proxy" ];
         values = [ (chartValues "values-corporate-proxy.yaml") ];
       })
+      # Exercise the same proxy and CA with a gateway-managed shared supervisor.
+      (k3sInstaller {
+        name = "k3s-shared-supervisor-proxy";
+        fixtures = [ "corporate-proxy" ];
+        values = [
+          (chartValues "values-supervisor.yaml")
+          (chartValues "values-corporate-proxy.yaml")
+        ];
+        tls = true;
+      })
       # A gateway trusting an additional destination CA whose key the tests
       # read.
       (k3sInstaller {
