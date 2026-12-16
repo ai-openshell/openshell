@@ -143,6 +143,28 @@ policy invocation. Review source changes as well as manifests, extend the catalo
 when introducing a crypto library, and document every new exception here with
 its scope and migration requirement. Do not weaken the policy merely to pass CI.
 
+### Pinned SSH negotiation algorithms
+
+Both production `russh` endpoints pin an explicit `Preferred` algorithm list
+instead of `russh`'s default menu, whose effective content depends on which
+crypto backend it was compiled with: the sandbox SSH server
+(`ssh_server_init` in `openshell-supervisor-process`) and the gateway
+exec-relay client (`exec_ssh_client_config` in `openshell-server`). The two
+lists are identical and must stay in sync.
+
+The pinned set is restricted to a defensible FIPS posture: AES-GCM/CTR
+ciphers and SHA-2 MACs only; KEX limited to the ML-KEM hybrid
+(`mlkem768x25519-sha256`, acceptable under NIST IR 8547's
+hybrid-key-establishment guidance) and the NIST ECDH curves; host-key
+algorithms limited to Ed25519, ECDSA-NIST, and RSA-SHA2.
+
+Known deviation: the host keys the gateway issues are Ed25519, which is not
+an approved FIPS algorithm. Ed25519 therefore remains in the offered
+host-key list (excluding it would break the server, since `parse_host_key`
+only accepts Ed25519 host keys). Migrating host-key issuance to ECDSA-NIST
+or RSA is separate follow-up work; until then this deviation is intentional
+and contained to that list entry.
+
 ## OpenSSL and FIPS follow-up
 
 Backend capability reporting describes that backend's operations. A backend name,
