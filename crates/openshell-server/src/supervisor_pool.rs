@@ -632,6 +632,7 @@ async fn app_endpoint_authority_from(
         || assignment.sandbox_id != sandbox.object_id()
         || assignment.generation != identity.runtime_generation.as_str()
         || assignment.phase != RecordPhase::Published
+        || (assignment.workspace_scoped && assignment.workspace != sandbox.object_workspace())
     {
         return Ok(false);
     }
@@ -647,6 +648,10 @@ async fn app_endpoint_authority_from(
         || owner.sandbox_id != sandbox.object_id()
         || owner.generation != identity.runtime_generation.as_str()
         || owner.phase != OwnerPhase::Granted
+        || owner.workspace.as_deref()
+            != assignment
+                .workspace_scoped
+                .then_some(sandbox.object_workspace())
         || owner.auth_epoch != endpoint.ownership_epoch
         || owner.auth_epoch != identity.auth_epoch.get()
     {
@@ -668,6 +673,7 @@ async fn app_endpoint_authority_from(
             .map_err(|error| PersistenceError::Decode(error.to_string()))?;
         if member.member_id != owner.member_id
             || member.process_id != owner.process_id
+            || member.workspace != owner.workspace
             || member.leaving
             || member.app_endpoint.as_ref().is_none_or(|registered| {
                 registered.host != endpoint.host || registered.port != endpoint.port
@@ -785,7 +791,7 @@ fn candidates<'a>(
 
     let routes_of = |member: &LiveMember| charges.get(&member.member_id);
     let has_room = |member: &&LiveMember| {
-        workspace.is_none_or(|ws| member.workspace.as_deref() == Some(ws))
+        member.workspace.as_deref() == workspace
             && pinned.is_none_or(|pinned| {
                 member.member_id == pinned && member.node.as_deref() == Some(pinned)
             })
@@ -1285,7 +1291,9 @@ impl SupervisorPool {
         // let a reconnect rewrite that address or its verified listener.
         // The version condition below fences concurrent membership writes.
         let same_process = previous.as_ref().filter(|previous| {
-            previous.member_id == member.member_id && previous.process_id == member.process_id
+            previous.member_id == member.member_id
+                && previous.process_id == member.process_id
+                && previous.workspace == member.workspace
         });
         let runtime_address = same_process.map_or(&member.runtime_address, |previous| {
             &previous.runtime_address
@@ -1293,10 +1301,7 @@ impl SupervisorPool {
         let confirmed = |endpoint: &openshell_supervisor_control::AppListenerEndpoint| {
             self.app_listener_port.map(u32::from) == Some(endpoint.port)
                 && endpoint.port != 0
-                && endpoint
-                    .host
-                    .parse()
-                    .is_ok_and(app_registration::application_ip_allowed)
+                && app_registration::listener_matches_runtime(&endpoint.host, runtime_address)
                 && (member.app_listener_port == endpoint.port
                     || (member.app_listener_port == 0
                         && same_process.is_some_and(|previous| {
@@ -7245,6 +7250,52 @@ mod tests {
             "least-loaded placement spreads across team-a replicas"
         );
 
+        let mut sandbox = fixture
+            .store
+            .get_message::<Sandbox>("sb-a1")
+            .await
+            .unwrap()
+            .unwrap();
+        let endpoint = app_registration::endpoint(&fixture.store, &sandbox)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(endpoint.pool_route, "rt-a1-00000000");
+        assert_eq!(endpoint.port, 9443);
+        fixture
+            .write_report(ReportPayload {
+                route: endpoint.pool_route.clone(),
+                member_id: owner_a1.member_id.clone(),
+                process_id: owner_a1.process_id.clone(),
+                auth_epoch: owner_a1.auth_epoch,
+                sandbox_id: "sb-a1".into(),
+                phase: SandboxInstancePhase::Supervising as i32,
+                ready: true,
+                exit_code: 0,
+                connected_at_ms: now_ms(),
+            })
+            .await;
+        assert!(
+            app_endpoint_current(&fixture.store, &sandbox, &endpoint)
+                .await
+                .unwrap()
+        );
+
+        // Keep the route, generation and process intact. A different workspace
+        // cannot discover the listener or retain a previously acknowledged attachment.
+        sandbox.metadata.as_mut().unwrap().workspace = "team-b".into();
+        assert!(
+            app_registration::endpoint(&fixture.store, &sandbox)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            !app_endpoint_attached_from(fixture.store.as_ref(), &sandbox, &endpoint)
+                .await
+                .unwrap()
+        );
+
         // Failover in team-a: remove owner_a1's supervisor Pod. Its sandbox moves
         // ONLY to team-a's surviving supervisor, leaving team-b completely untouched.
         let dead_member = owner_a1.member_id.clone();
@@ -7313,6 +7364,23 @@ mod tests {
             fixture.owner("rt-legacy-0000").await.unwrap(),
             legacy_owner,
             "workspace topology must fence pre-existing gateway-topology instances"
+        );
+
+        // On switching back, a fresh workspace member cannot take over a
+        // gateway assignment or receive a new launch from another workspace.
+        gw_pool.reconcile_once().await.unwrap();
+        assert_eq!(fixture.owner("rt-legacy-0000").await.unwrap(), legacy_owner);
+        fixture
+            .sandbox_in_workspace("team-b", "sb-new", "generation-1", SandboxPhase::Ready)
+            .await;
+        let request = || launch("rt-new-0000000", "sb-new", "generation-1");
+        assert!(gw_pool.place_launch(request()).await.is_err());
+        assert!(fixture.owner("rt-new-0000000").await.is_none());
+        fixture.member("gw-sup-1", "p-gw1", false).await;
+        gw_pool.place_launch(request()).await.unwrap();
+        assert_eq!(
+            fixture.owner("rt-new-0000000").await.unwrap().member_id,
+            "gw-sup-1"
         );
     }
 }

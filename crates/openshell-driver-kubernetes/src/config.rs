@@ -1191,6 +1191,14 @@ impl KubernetesComputeConfig {
                     );
                 }
                 if topology == SupervisorTopology::Workspace {
+                    if self.client_tls_secret_name.trim().is_empty() {
+                        return Err("supervisor_topology=workspace requires client_tls_secret_name for the gateway CA".into());
+                    }
+                    if crate::sandbox_runtime::gateway_tls_server_name(&self.grpc_endpoint)
+                        .is_none()
+                    {
+                        return Err("supervisor_topology=workspace requires an HTTPS grpc_endpoint with a host".into());
+                    }
                     let app_port = self
                         .sandbox_runtime
                         .app_listener
@@ -1932,6 +1940,8 @@ mod tests {
         );
 
         let managed_workspace = KubernetesComputeConfig {
+            grpc_endpoint: "https://gateway.openshell.svc:8080".into(),
+            client_tls_secret_name: "openshell-client-tls".into(),
             workspace_mode: WorkspaceMode::Managed,
             supervisor_topology: Some(SupervisorTopology::Workspace),
             shared_supervisor: Some(SharedSupervisorConfig {
@@ -1944,6 +1954,29 @@ mod tests {
             ..KubernetesComputeConfig::default()
         };
         assert!(managed_workspace.validate_supervisor_topology().is_ok());
+
+        let missing_gateway_ca = KubernetesComputeConfig {
+            client_tls_secret_name: String::new(),
+            ..managed_workspace.clone()
+        };
+        assert!(
+            missing_gateway_ca
+                .validate_supervisor_topology()
+                .unwrap_err()
+                .contains("client_tls_secret_name")
+        );
+        for endpoint in ["", "http://gateway:8080", "https://"] {
+            let invalid_endpoint = KubernetesComputeConfig {
+                grpc_endpoint: endpoint.into(),
+                ..managed_workspace.clone()
+            };
+            assert!(
+                invalid_endpoint
+                    .validate_supervisor_topology()
+                    .unwrap_err()
+                    .contains("grpc_endpoint")
+            );
+        }
 
         // Workspace topology requires a distinct supervisor ServiceAccount.
         let same_sa = KubernetesComputeConfig {

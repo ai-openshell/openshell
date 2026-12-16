@@ -4137,6 +4137,7 @@ mod tests {
                     node: None,
                     workspace: None,
                     pod_name: None,
+                    pod_ip: None,
                 },
             });
             let supervisor_chain = || {

@@ -146,26 +146,38 @@ impl SupervisorHost for SupervisorHostService {
         }
         let state = self.state.clone();
         let registration_state = state.clone();
-        let (member_id, outbound) =
-            controller
-                .attach_with_app_endpoint(
-                    identity,
-                    request.into_inner(),
-                    |member_id, accepts_redirect| host_home(&state, member_id, accepts_redirect),
-                    |hello| {
-                        let state = &state;
-                        async move {
-                            crate::supervisor_pool::app_registration::cached(state, &hello).await
-                        }
-                    },
-                    move |hello| {
-                        let state = registration_state.clone();
-                        async move {
-                            crate::supervisor_pool::app_registration::register(&state, &hello).await
-                        }
-                    },
-                )
-                .await?;
+        let workspace = identity.workspace.clone();
+        let registration_workspace = workspace.clone();
+        let (member_id, outbound) = controller
+            .attach_with_app_endpoint(
+                identity,
+                request.into_inner(),
+                |member_id, accepts_redirect| host_home(&state, member_id, accepts_redirect),
+                |hello| {
+                    let state = &state;
+                    async move {
+                        crate::supervisor_pool::app_registration::cached(
+                            state,
+                            &hello,
+                            workspace.as_deref(),
+                        )
+                        .await
+                    }
+                },
+                move |hello| {
+                    let state = registration_state.clone();
+                    let workspace = registration_workspace.clone();
+                    async move {
+                        crate::supervisor_pool::app_registration::register(
+                            &state,
+                            &hello,
+                            workspace.as_deref(),
+                        )
+                        .await
+                    }
+                },
+            )
+            .await?;
         let outbound = async_stream::stream! {
             let mut outbound = outbound;
             let mut tick = tokio::time::interval(state.supervisor_session_config.interval());

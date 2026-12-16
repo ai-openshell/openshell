@@ -57,6 +57,8 @@ pub struct ResolvedGatewayPeerIdentity {
     pub pod_uid: String,
     /// `spec.nodeName` of the live Pod; `None` while it is unscheduled.
     pub node_name: Option<String>,
+    /// Primary address reported by the same Pod whose UID was verified.
+    pub pod_ip: Option<std::net::IpAddr>,
 }
 
 #[async_trait]
@@ -302,6 +304,10 @@ impl PodTokenReviewVerifier {
             pod_name: identity.pod_name,
             pod_uid: identity.pod_uid,
             node_name,
+            pod_ip: pod
+                .status
+                .and_then(|status| status.pod_ip)
+                .and_then(|ip| ip.parse().ok()),
         }))
     }
 }
@@ -1037,6 +1043,7 @@ mod tests {
                 pod_name: "openshell-0".to_string(),
                 pod_uid: "uid-a".to_string(),
                 node_name: None,
+                pod_ip: None,
             },
         ))));
         let auth = PeerServiceAccountAuthenticator::new(resolver);
@@ -1062,6 +1069,7 @@ mod tests {
                 pod_name: "openshell-0".to_string(),
                 pod_uid: "uid-a".to_string(),
                 node_name: None,
+                pod_ip: None,
             },
         ))));
         let auth = PeerServiceAccountAuthenticator::new(resolver.clone());
@@ -1094,6 +1102,7 @@ mod tests {
             pod_name: "openshell-0".to_string(),
             pod_uid: "uid-a".to_string(),
             node_name: None,
+            pod_ip: None,
         }
     }
 
@@ -1211,6 +1220,7 @@ mod tests {
                 pod_name: "sup-0".to_string(),
                 pod_uid: "uid-0".to_string(),
                 node_name: Some("node-1".to_string()),
+                pod_ip: Some("10.0.0.7".parse().unwrap()),
             })),
             seen: Mutex::new(Vec::new()),
         });

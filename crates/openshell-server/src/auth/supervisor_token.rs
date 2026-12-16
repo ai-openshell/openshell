@@ -25,7 +25,9 @@ use super::authenticator::{
     AuthFailureReason, AuthMechanism, AuthRejection, Authentication, Authenticator,
     bearer_credential,
 };
-use super::peer::{GatewayPeerIdentityResolver, WorkspaceSupervisorIdentityResolver};
+use super::peer::{
+    GatewayPeerIdentityResolver, ResolvedGatewayPeerIdentity, WorkspaceSupervisorIdentityResolver,
+};
 use super::principal::{Principal, SupervisorPrincipal};
 use super::sandbox_jwt::SandboxSessionJwtAuthority;
 
@@ -80,14 +82,14 @@ impl SupervisorTokenAuthenticator {
     }
 
     /// Resolve the pod identity accompanying a verified supervisor token.
-    /// Returns `(node, pod_name, identity_exp)`. Resolved only after the
+    /// Returns the verified Pod and token expiry. Resolved only after the
     /// supervisor token verified, so callers without it can't trigger a
     /// `TokenReview`.
     async fn resolve_identity(
         &self,
         headers: &http::HeaderMap,
         workspace: Option<&str>,
-    ) -> Result<Option<(Option<String>, Option<String>, Option<i64>)>, AuthRejection> {
+    ) -> Result<Option<(ResolvedGatewayPeerIdentity, Option<i64>)>, AuthRejection> {
         let refuse = |reason, message: &str| {
             AuthRejection::new(
                 AuthMechanism::SupervisorToken,
@@ -132,11 +134,7 @@ impl SupervisorTokenAuthenticator {
                         "supervisor identity token is invalid",
                     )
                 })?;
-            return Ok(Some((
-                identity.node_name,
-                Some(identity.pod_name),
-                openshell_core::jwt::parse_exp_secs(token),
-            )));
+            return Ok(Some((identity, openshell_core::jwt::parse_exp_secs(token))));
         }
 
         if workspace.is_some() {
@@ -183,18 +181,14 @@ impl SupervisorTokenAuthenticator {
                     "supervisor identity token is invalid",
                 )
             })?;
-        let node = identity.node_name.ok_or_else(|| {
-            refuse(
+        if identity.node_name.is_none() {
+            return Err(refuse(
                 AuthFailureReason::InvalidCredential,
                 "supervisor identity token names an unscheduled pod",
-            )
-        })?;
+            ));
+        }
         // The resolver verified this token, so its `exp` is the API server's.
-        Ok(Some((
-            Some(node),
-            Some(identity.pod_name),
-            openshell_core::jwt::parse_exp_secs(token),
-        )))
+        Ok(Some((identity, openshell_core::jwt::parse_exp_secs(token))))
     }
 }
 
@@ -230,13 +224,13 @@ impl Authenticator for SupervisorTokenAuthenticator {
         // the Pod that proved the node or workspace identity.
         let expires_at = identity
             .as_ref()
-            .and_then(|(_, _, identity_expires_at)| *identity_expires_at)
+            .and_then(|(_, identity_expires_at)| *identity_expires_at)
             .map_or(authenticated.expires_at, |identity_expires_at| {
                 authenticated.expires_at.min(identity_expires_at)
             });
-        let (node, pod_name) = match identity {
-            Some((node, pod_name, _)) => (node, pod_name),
-            None => (None, None),
+        let (node, pod_name, pod_ip) = match identity {
+            Some((pod, _)) => (pod.node_name, Some(pod.pod_name), pod.pod_ip),
+            None => (None, None, None),
         };
         Ok(Authentication::Accepted(Principal::Supervisor(
             SupervisorPrincipal {
@@ -247,6 +241,7 @@ impl Authenticator for SupervisorTokenAuthenticator {
                     node,
                     workspace: authenticated.workspace,
                     pod_name,
+                    pod_ip,
                 },
             },
         )))
@@ -295,10 +290,11 @@ mod tests {
 
     fn resolving(node_name: Option<&str>) -> Arc<FakeGatewayPeerResolver> {
         Arc::new(FakeGatewayPeerResolver::returning(Ok(Some(
-            crate::auth::peer::ResolvedGatewayPeerIdentity {
+            ResolvedGatewayPeerIdentity {
                 pod_name: "openshell-supervisor-abc".to_string(),
                 pod_uid: "uid".to_string(),
                 node_name: node_name.map(ToString::to_string),
+                pod_ip: None,
             },
         ))))
     }
@@ -522,10 +518,11 @@ mod tests {
 
         let resolver = Arc::new(FakeWorkspaceSupervisorIdentityResolver::for_workspace(
             "team-a",
-            Ok(Some(crate::auth::peer::ResolvedGatewayPeerIdentity {
+            Ok(Some(ResolvedGatewayPeerIdentity {
                 pod_name: "openshell-supervisor-0".to_string(),
                 pod_uid: "uid-a".to_string(),
                 node_name: Some("node-1".to_string()),
+                pod_ip: Some("10.0.0.7".parse().unwrap()),
             })),
         ));
         let authenticator = SupervisorTokenAuthenticator::new(gateway.clone())
@@ -539,6 +536,10 @@ mod tests {
         {
             Authentication::Accepted(Principal::Supervisor(supervisor)) => {
                 assert_eq!(supervisor.identity.workspace.as_deref(), Some("team-a"));
+                assert_eq!(
+                    supervisor.identity.pod_ip,
+                    Some("10.0.0.7".parse().unwrap())
+                );
                 assert_eq!(
                     supervisor.identity.pod_name.as_deref(),
                     Some("openshell-supervisor-0")

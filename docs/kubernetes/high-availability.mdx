@@ -818,7 +818,11 @@ supervisor:
 Each workspace receives its own supervisor `ServiceAccount`, workspace-scoped
 token `Secret`, gateway CA copy, `Service`, `Deployment`, `PodDisruptionBudget`
 (when `supervisor.podDisruptionBudget.enabled` is `true`), and same-namespace
-`NetworkPolicy`.
+`NetworkPolicy` (when `networkPolicy.enabled` is `true`). If you disable either
+setting, the gateway removes the corresponding resource the next time it
+reconciles that workspace after the upgrade. It leaves resources owned by
+other workspaces or applications alone.
+
 The supervisor's Pod-bound token proves its managed namespace and required
 labels, and its session JWT is bound to that workspace, so a supervisor in one
 workspace cannot claim or serve sandboxes in another workspace.

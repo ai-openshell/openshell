@@ -3990,6 +3990,30 @@ impl KubernetesComputeDriver {
                     "the shared supervisor Service selects no Pods".to_string(),
                 )
             })?;
+        // The Service selector becomes part of the workload egress policy.
+        // A cached reconciliation does not prove that the Service is still ours.
+        if self.config.supervisor_topology == Some(SupervisorTopology::Workspace) {
+            use crate::workspace_supervisor::is_owned_by_workspace_supervisor;
+            let gateway = &self.config.gateway_id;
+            let workspace = sandbox_namespace
+                .strip_prefix(&managed_namespace_prefix(gateway))
+                .filter(|name| is_dns_1123_label(name))
+                .ok_or_else(|| {
+                    KubernetesDriverError::Precondition(
+                        "workspace supervisor Service requires a managed namespace".into(),
+                    )
+                })?;
+            if !is_owned_by_workspace_supervisor(
+                service.metadata.labels.as_ref(),
+                gateway,
+                workspace,
+            ) || !is_owned_by_workspace_supervisor(Some(&selector), gateway, workspace)
+            {
+                return Err(KubernetesDriverError::Precondition(
+                    "supervisor Service and selector must belong to this workspace".into(),
+                ));
+            }
+        }
         let address: std::net::IpAddr = spec
             .cluster_ip
             .filter(|ip| ip != "None")
@@ -6006,6 +6030,12 @@ impl KubernetesComputeDriver {
                         namespace,
                         sandbox_id,
                         generation,
+                        workspace_scoped: object
+                            .metadata
+                            .annotations
+                            .as_ref()
+                            .and_then(|a| a.get(ANNOTATION_SUPERVISOR_TOPOLOGY))
+                            .is_some_and(|s| s == crate::shared_supervisor::WORKSPACE_TOPOLOGY),
                         warm: warm_pool::requires_gateway_recovery(object),
                     },
                 })
@@ -6033,6 +6063,15 @@ impl KubernetesComputeDriver {
             // Missing gateway state is an error, never a workspace Secret fallback.
             return Err(KubernetesDriverError::Precondition(
                 "warm runtime assignment is missing from gateway persistence".into(),
+            ));
+        }
+        // Keep the route in the recovery list for pruning, but never recreate
+        // an assignment under a different workspace boundary.
+        if record.workspace_scoped
+            != (self.config.supervisor_topology == Some(SupervisorTopology::Workspace))
+        {
+            return Err(KubernetesDriverError::Precondition(
+                "shared supervisor recovery cannot change workspace scope".into(),
             ));
         }
         let names = SandboxRuntimeNames::for_generation(&record.sandbox_id, &record.generation);
@@ -6753,6 +6792,7 @@ fn sandbox_runtime_bootstrap_completion_patch(resource_version: &str) -> serde_j
 /// generation's supervisor Secret, read back by recovery.
 #[derive(Clone)]
 struct SharedInstanceSecretRecord {
+    workspace_scoped: bool,
     namespace: String,
     sandbox_id: String,
     generation: String,

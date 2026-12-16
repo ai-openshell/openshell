@@ -154,9 +154,8 @@ rules:
   {{- $supervisorName := include "openshell.supervisorName" . }}
   {{- $workspaceSupervisorSecrets := include "openshell.workspaceSupervisorSecretNames" . | fromJsonArray }}
   # Per-workspace shared supervisor lifecycle in managed workspace namespaces.
-  # Read/patch access is restricted by exact resourceNames so the gateway never
-  # lists or patches arbitrary Deployments, Services, Secrets, PDBs, or
-  # NetworkPolicies outside the fixed supervisor names.
+  # Restrict changes to fixed supervisor names. Disabling a PDB or policy
+  # replaces patch access with permission to delete the old object.
   - apiGroups:
       - apps
     resources:
@@ -191,13 +190,15 @@ rules:
     verbs:
       - get
       - patch
-  {{- if eq (include "openshell.supervisorPodDisruptionBudgetEnabled" .) "true" }}
+  {{- $pdbEnabled := eq (include "openshell.supervisorPodDisruptionBudgetEnabled" .) "true" }}
+  {{- if $pdbEnabled }}
   - apiGroups:
       - policy
     resources:
       - poddisruptionbudgets
     verbs:
       - create
+  {{- end }}
   - apiGroups:
       - policy
     resources:
@@ -206,9 +207,7 @@ rules:
       - {{ $supervisorName | quote }}
     verbs:
       - get
-      - patch
-  {{- end }}
-  {{- if .Values.networkPolicy.enabled }}
+      - {{ ternary "patch" "delete" $pdbEnabled }}
   - apiGroups:
       - networking.k8s.io
     resources:
@@ -216,8 +215,7 @@ rules:
     resourceNames:
       - {{ $supervisorName | quote }}
     verbs:
-      - patch
-  {{- end }}
+      - {{ ternary "patch" "delete" (.Values.networkPolicy.enabled | default false) }}
   {{- end }}
   {{- end }}
 {{- end }}

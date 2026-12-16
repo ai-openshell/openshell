@@ -562,9 +562,11 @@ the background without blocking sandbox startup or token issuance. Changing the
 listener port requires replacement dedicated Pods, not just container restarts;
 discovery withholds registrations with an outdated port. The router's
 NetworkPolicy must select dedicated Pods by `openshell.ai/component=supervisor`
-and `openshell.ai/gateway-id`; shared Pods use the chart's supervisor selectors.
-In managed/operator workspace namespaces, allow proxy ingress on the app port
-in those namespaces as well.
+and `openshell.ai/gateway-id`. Gateway and node pools use the chart's supervisor
+selectors in the release namespace. For workspace pools, check that proxy
+egress targets `openshell.ai/component=workspace-supervisor` Pods with the
+same gateway ID in managed namespaces. Allow proxy ingress on the app port
+in each managed or operator namespace where supervisors run.
 
 If a gateway, supervisor, or sandbox pod shows `ImagePullBackOff`, verify that
 the nodes can reach `quay.io/ai-openshell`, or the mirror set in
@@ -1649,7 +1651,10 @@ Instead, the Kubernetes driver reconciles a per-workspace `ServiceAccount`,
 token `Secret`, `Service`, `Deployment`, `PodDisruptionBudget` (when
 `supervisor.podDisruptionBudget.enabled` is `true`), and same-namespace
 `NetworkPolicy` inside each managed workspace namespace
-(`openshell-<gateway-id>-<workspace>`). Each supervisor's member ID is
+(`openshell-<gateway-id>-<workspace>`). If a disabled budget or policy remains
+after the gateway reconciles the workspace, check the ownership labels and
+the gateway's permission to delete that specific resource name.
+Each supervisor's member ID is
 `<workspace>/<pod-name>` and its JWT is scoped to that workspace; see the
 [per-workspace supervisor guide](https://docs.nvidia.com/openshell/latest/kubernetes/high-availability#run-one-supervisor-per-workspace).
 
@@ -2044,9 +2049,17 @@ attachment shutdown.
 Both discovery RPCs return `FAILED_PRECONDITION` while the app listener is disabled.
 
 Experimental service discovery supports dedicated supervisors and shared
-supervisors (`supervisor_topology = "gateway"` or `"node"`).
-For shared supervisors upgrading from per-sandbox endpoint resolution, recreate existing sandboxes:
-restarting gateways or supervisors does not add the required assignment lookups.
+supervisors (`supervisor_topology = "gateway"`, `"node"`, or `"workspace"`).
+
+For workspace pools, check that the advertised IP matches the authenticated
+Pod IP and that the member ID is `<workspace>/<pod_name>`. Verify the TLS
+Secret in the driver namespace and its copy in the workspace namespace.
+The default workspace policy allows only the runtime port. Check for a
+separate ingress rule that lets the intended clients reach the app port.
+
+If you upgrade shared supervisors from per-sandbox endpoint resolution, recreate
+existing sandboxes. Restarting gateways or supervisors does not add the required
+assignment lookups.
 During an HA rolling upgrade, sandboxes created by old gateway replicas also lack
 those lookups. Finish upgrading every gateway replica, then recreate affected
 sandboxes before diagnosing missing routes as listener-registration failures.
