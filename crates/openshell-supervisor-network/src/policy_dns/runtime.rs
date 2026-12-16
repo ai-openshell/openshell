@@ -423,6 +423,8 @@ pub(crate) fn trusted_resolver_from_resolv_conf() -> Result<SocketAddr> {
 }
 
 fn resolver_from_resolv_conf_contents(contents: &str) -> Result<SocketAddr> {
+    // The first unscoped link-local nameserver that was skipped, kept so the error can name it.
+    let mut skipped_link_local = None;
     for line in contents.lines() {
         let line = line.split('#').next().unwrap_or_default();
         let mut fields = line.split_whitespace();
@@ -437,10 +439,22 @@ fn resolver_from_resolv_conf_contents(contents: &str) -> Result<SocketAddr> {
             // Same rule as the explicit setting: skip an unscoped link-local nameserver
             // and keep looking, so a later usable nameserver still wins.
             if is_unscoped_link_local(address) {
+                skipped_link_local.get_or_insert(ip);
                 continue;
             }
             return Ok(address);
         }
+    }
+    if let Some(ip) = skipped_link_local {
+        // The file does have a literal nameserver; it was rejected for the missing scope, so
+        // saying that none is configured would send the operator looking for the wrong problem.
+        return Err(miette::miette!(
+            "the nameserver {ip} in supervisor /etc/resolv.conf is an IPv6 link-local address \
+             and needs an interface scope, and no other usable nameserver is listed. Add a \
+             nameserver with an IPv4 or global IPv6 address to /etc/resolv.conf, or set {} to \
+             the scoped address, for example [{ip}%5]:53 (5 is an interface index)",
+            openshell_core::sandbox_env::TRUSTED_DNS_SERVER
+        ));
     }
     Err(miette::miette!(
         "no literal nameserver is configured in supervisor /etc/resolv.conf"
@@ -580,7 +594,36 @@ mod tests {
 
     #[test]
     fn resolv_conf_with_only_an_unscoped_link_local_nameserver_is_an_error() {
-        assert!(resolver_from_resolv_conf_contents("nameserver fe80::1\n").is_err());
+        let message = resolver_from_resolv_conf_contents("nameserver fe80::1\n")
+            .unwrap_err()
+            .to_string();
+
+        // The error names the rejected nameserver and the missing scope, and says what to do,
+        // instead of claiming that no nameserver is configured.
+        assert!(message.contains("fe80::1"), "{message}");
+        assert!(message.contains("interface scope"), "{message}");
+        assert!(
+            message.contains(openshell_core::sandbox_env::TRUSTED_DNS_SERVER),
+            "{message}"
+        );
+        assert!(message.contains("[fe80::1%5]:53"), "{message}");
+        assert!(!message.contains("no literal nameserver"), "{message}");
+    }
+
+    #[test]
+    fn resolv_conf_without_any_nameserver_still_reports_that_none_is_configured() {
+        // Control: the scope message is only for a rejected link-local nameserver.
+        for contents in [
+            "",
+            "# no nameservers\nsearch example.test\n",
+            "nameserver ns.test\n",
+        ] {
+            let message = resolver_from_resolv_conf_contents(contents)
+                .unwrap_err()
+                .to_string();
+            assert!(message.contains("no literal nameserver"), "{message}");
+            assert!(!message.contains("interface scope"), "{message}");
+        }
     }
 
     #[test]
