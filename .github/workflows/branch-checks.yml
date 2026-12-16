@@ -44,7 +44,10 @@ jobs:
           fi
           test -n "$BASE_SHA"
           changed=$(git diff --name-only "$BASE_SHA...HEAD" -- \
-            crates/ proto/ Cargo.toml Cargo.lock deny.toml .cargo/ .config/nextest.toml \
+            crates/openshell-service-router-envoy/ crates/openshell-sdk/ \
+            crates/openshell-core/ crates/openshell-crypto/ crates/openshell-extension-core/ \
+            crates/openshell-policy-schema/ crates/openshell-spiffe/ \
+            proto/ Cargo.toml Cargo.lock deny.toml .cargo/ .config/nextest.toml \
             flake.nix flake.lock nix/ mise.toml mise.lock rust-toolchain.toml \
             'deploy/docker/Dockerfile.service-router-envoy*' tasks/scripts/ \
             .github/actions/ .github/workflows/branch-checks.yml \
