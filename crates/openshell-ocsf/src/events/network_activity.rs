@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::enums::{ActionId, DispositionId};
 use crate::events::base_event::BaseEventData;
-use crate::objects::{Actor, ConnectionInfo, Endpoint, FirewallRule};
+use crate::objects::{Actor, ConnectionInfo, Endpoint, FirewallRule, NetworkTraffic};
 
 /// OCSF Network Activity Event [4001].
 ///
@@ -42,6 +42,10 @@ pub struct NetworkActivityEvent {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub connection_info: Option<ConnectionInfo>,
 
+    /// Totals since the connection opened.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cumulative_traffic: Option<NetworkTraffic>,
+
     /// Action (Security Control profile).
     #[serde(rename = "action_id", default, skip_serializing_if = "Option::is_none")]
     pub action: Option<ActionId>,
@@ -74,6 +78,7 @@ impl Serialize for NetworkActivityEvent {
         insert_optional!(obj, "actor", self.actor);
         insert_optional!(obj, "firewall_rule", self.firewall_rule);
         insert_optional!(obj, "connection_info", self.connection_info);
+        insert_optional!(obj, "cumulative_traffic", self.cumulative_traffic);
         insert_enum_pair!(obj, "action", self.action);
         insert_enum_pair!(obj, "disposition", self.disposition);
         insert_optional!(
@@ -115,6 +120,7 @@ mod tests {
             actor: None,
             firewall_rule: Some(FirewallRule::new("default-egress", "mechanistic")),
             connection_info: None,
+            cumulative_traffic: None,
             action: Some(ActionId::Allowed),
             disposition: Some(DispositionId::Allowed),
             is_src_dst_assignment_known: Some(true),

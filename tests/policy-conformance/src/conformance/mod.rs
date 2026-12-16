@@ -901,7 +901,7 @@ impl PreparedRelay {
         route_selected: bool,
         mut client: tokio::io::DuplexStream,
         mut upstream: tokio::io::DuplexStream,
-    ) -> tokio::task::JoinHandle<miette::Result<()>> {
+    ) -> tokio::task::JoinHandle<miette::Result<crate::l7::relay::RelayEnd>> {
         tokio::spawn(async move {
             if route_selected || self.configs.len() > 1 {
                 crate::l7::relay::relay_with_route_selection(

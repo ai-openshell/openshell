@@ -7,7 +7,7 @@ use crate::builders::{CommonFields, ContextRef};
 use crate::enums::{ActionId, ActivityId, DispositionId};
 use crate::events::EventClass;
 use crate::events::{NetworkActivityEvent, OcsfEvent};
-use crate::objects::{Actor, ConnectionInfo, Endpoint, FirewallRule};
+use crate::objects::{Actor, ConnectionInfo, Endpoint, FirewallRule, NetworkTraffic};
 
 /// Builder for Network Activity [4001] events.
 pub struct NetworkActivityBuilder<'a, EndpointState = MissingNetworkEndpoint> {
@@ -22,6 +22,8 @@ pub struct NetworkActivityBuilder<'a, EndpointState = MissingNetworkEndpoint> {
     actor: Option<Actor>,
     firewall_rule: Option<FirewallRule>,
     connection_info: Option<ConnectionInfo>,
+    time_range: Option<(i64, i64)>,
+    cumulative_traffic: Option<NetworkTraffic>,
     endpoint_state: std::marker::PhantomData<EndpointState>,
 }
 
@@ -56,6 +58,8 @@ impl<'a> NetworkActivityBuilder<'a, MissingNetworkEndpoint> {
             actor: None,
             firewall_rule: None,
             connection_info: None,
+            time_range: None,
+            cumulative_traffic: None,
             endpoint_state: std::marker::PhantomData,
         }
     }
@@ -109,6 +113,8 @@ impl<'a, EndpointState> NetworkActivityBuilder<'a, EndpointState> {
             actor: self.actor,
             firewall_rule: self.firewall_rule,
             connection_info: self.connection_info,
+            time_range: self.time_range,
+            cumulative_traffic: self.cumulative_traffic,
             endpoint_state: std::marker::PhantomData,
         }
     }
@@ -129,8 +135,23 @@ impl<'a, EndpointState> NetworkActivityBuilder<'a, EndpointState> {
             actor: self.actor,
             firewall_rule: self.firewall_rule,
             connection_info: self.connection_info,
+            time_range: self.time_range,
+            cumulative_traffic: self.cumulative_traffic,
             endpoint_state: std::marker::PhantomData,
         }
+    }
+
+    /// Set the connection lifetime (milliseconds since epoch).
+    #[must_use]
+    pub fn time_range(mut self, start_ms: i64, end_ms: i64) -> Self {
+        self.time_range = Some((start_ms, end_ms));
+        self
+    }
+
+    #[must_use]
+    pub fn cumulative_traffic(mut self, traffic: NetworkTraffic) -> Self {
+        self.cumulative_traffic = Some(traffic);
+        self
     }
 
     #[must_use]
@@ -197,13 +218,16 @@ impl NetworkActivityBuilder<'_, HasNetworkEndpoint> {
             self.ctx
                 .metadata(&["security_control", "network_proxy", "container", "host"]);
 
-        let base = self.ctx.base_event(
+        let mut base = self.ctx.base_event(
             EventClass::NetworkActivity,
             self.activity.as_u8(),
             &activity_name,
             metadata,
             self.common,
         );
+        if let Some((start_ms, end_ms)) = self.time_range {
+            base.set_time_range(start_ms, end_ms);
+        }
 
         let mut actor = self.actor;
         self.ctx.attribute_actor(&mut actor);
@@ -215,6 +239,7 @@ impl NetworkActivityBuilder<'_, HasNetworkEndpoint> {
             actor,
             firewall_rule: self.firewall_rule,
             connection_info: self.connection_info,
+            cumulative_traffic: self.cumulative_traffic,
             action: self.action,
             disposition: self.disposition,
             is_src_dst_assignment_known: Some(true),
@@ -227,7 +252,7 @@ mod tests {
     use super::*;
     use crate::builders::test_sandbox_context;
     use crate::enums::{SeverityId, StatusId};
-    use crate::objects::Process;
+    use crate::objects::{NetworkTraffic, Process};
 
     #[test]
     fn test_network_activity_builder() {
@@ -280,5 +305,49 @@ mod tests {
         assert_eq!(json["firewall_rule"]["version"], "4");
         openshell_ocsf_validate::validate_event(&json)
             .unwrap_or_else(|e| panic!("firewall_rule.version must stay schema-valid: {e}"));
+    }
+
+    #[test]
+    fn close_reports_connection_uid_lifetime_and_cumulative_traffic() {
+        let ctx = test_sandbox_context();
+        let event = NetworkActivityBuilder::new(&ctx)
+            .activity(ActivityId::Close)
+            .status(StatusId::Success)
+            .dst_endpoint(Endpoint::from_domain("api.example.com", 443))
+            .connection_info(ConnectionInfo::new("tcp").with_uid("conn-1"))
+            .time_range(1_000, 3_500)
+            .cumulative_traffic(NetworkTraffic::new(2_048, 512))
+            .message("CLOSE api.example.com:443")
+            .build();
+
+        let json = event.to_json().unwrap();
+        assert_eq!(json["activity_name"], "Close");
+        assert_eq!(json["type_uid"], 400_102);
+        assert_eq!(json["connection_info"]["uid"], "conn-1");
+        assert_eq!(json["start_time"], 1_000);
+        assert_eq!(json["end_time"], 3_500);
+        assert_eq!(json["duration"], 2_500);
+        assert_eq!(json["cumulative_traffic"]["bytes_in"], 2_048);
+        assert_eq!(json["cumulative_traffic"]["bytes_out"], 512);
+        assert_eq!(json["cumulative_traffic"]["bytes"], 2_560);
+        assert!(json.get("traffic").is_none());
+        openshell_ocsf_validate::validate_event(&json)
+            .unwrap_or_else(|e| panic!("Close must be schema-valid: {e}"));
+    }
+
+    #[test]
+    fn events_without_a_time_range_omit_lifetime_fields() {
+        let ctx = test_sandbox_context();
+        let json = NetworkActivityBuilder::new(&ctx)
+            .activity(ActivityId::Open)
+            .dst_endpoint(Endpoint::from_domain("api.example.com", 443))
+            .connection_info(ConnectionInfo::new("tcp"))
+            .build()
+            .to_json()
+            .unwrap();
+        for field in ["start_time", "end_time", "duration", "cumulative_traffic"] {
+            assert!(json.get(field).is_none(), "{field} must be omitted");
+        }
+        assert!(json["connection_info"].get("uid").is_none());
     }
 }

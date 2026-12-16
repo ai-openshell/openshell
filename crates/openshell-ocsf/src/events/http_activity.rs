@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::enums::{ActionId, DispositionId};
 use crate::events::base_event::BaseEventData;
-use crate::objects::{Actor, Endpoint, FirewallRule, HttpRequest, HttpResponse};
+use crate::objects::{Actor, ConnectionInfo, Endpoint, FirewallRule, HttpRequest, HttpResponse};
 
 /// OCSF HTTP Activity Event [4002].
 ///
@@ -61,6 +61,10 @@ pub struct HttpActivityEvent {
     /// Observation point ID (v1.6.0+).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub observation_point_id: Option<u8>,
+
+    /// The connection the request travelled on.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub connection_info: Option<ConnectionInfo>,
 }
 
 impl Serialize for HttpActivityEvent {
@@ -82,6 +86,7 @@ impl Serialize for HttpActivityEvent {
         insert_enum_pair!(obj, "action", self.action);
         insert_enum_pair!(obj, "disposition", self.disposition);
         insert_optional!(obj, "observation_point_id", self.observation_point_id);
+        insert_optional!(obj, "connection_info", self.connection_info);
 
         base_val.serialize(serializer)
     }
@@ -123,6 +128,7 @@ mod tests {
             action: Some(ActionId::Allowed),
             disposition: Some(DispositionId::Allowed),
             observation_point_id: None,
+            connection_info: None,
         };
 
         let json = serde_json::to_value(&event).unwrap();

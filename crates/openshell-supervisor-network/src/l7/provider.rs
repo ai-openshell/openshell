@@ -19,8 +19,9 @@ use tokio::io::{AsyncRead, AsyncWrite};
 pub enum RelayOutcome {
     /// Connection is reusable for further HTTP requests (keep-alive).
     Reusable,
-    /// Connection was consumed (e.g. read-until-EOF or `Connection: close`).
-    Consumed,
+    /// Connection can carry no further requests, and why it ended: framing
+    /// or the peers closing it, or the supervisor refusing to continue.
+    Consumed(crate::l7::relay::RelayEnd),
     /// Server responded with 101 Switching Protocols.
     /// The connection has been upgraded (e.g. to WebSocket) and must be
     /// relayed as raw bidirectional TCP from this point forward.

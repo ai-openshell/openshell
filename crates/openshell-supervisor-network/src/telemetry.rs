@@ -7,8 +7,32 @@ use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
-use openshell_ocsf::{ActionId, HttpActivityEvent, OcsfEvent};
+use openshell_ocsf::{ActionId, ConnectionInfo, HttpActivityEvent, OcsfEvent};
 use tracing_opentelemetry::OpenTelemetrySpanExt;
+
+tokio::task_local! {
+    static CONNECTION_UID: String;
+}
+
+/// Run `operation`, joining the Network and HTTP Activity records it emits to
+/// the connection `uid`.
+pub async fn in_connection<F: Future>(uid: String, operation: F) -> F::Output {
+    CONNECTION_UID.scope(uid, operation).await
+}
+
+fn stamp_connection(event: &mut OcsfEvent) {
+    let _ = CONNECTION_UID.try_with(|uid| {
+        let info = match event {
+            OcsfEvent::NetworkActivity(event) => &mut event.connection_info,
+            OcsfEvent::HttpActivity(event) => &mut event.connection_info,
+            _ => return,
+        };
+        let info = info.get_or_insert_with(|| ConnectionInfo::new("tcp"));
+        if info.uid.is_none() {
+            info.uid = Some(uid.clone());
+        }
+    });
+}
 
 /// Emit one egress event, entering an INFO deny span if it is denied HTTP Activity.
 macro_rules! egress_emit {
@@ -62,7 +86,8 @@ pub fn emit_decision(events: impl IntoIterator<Item = OcsfEvent>, parent: Option
         None
     };
     let emit = || {
-        for event in events {
+        for mut event in events {
+            stamp_connection(&mut event);
             openshell_ocsf::ocsf_emit!(event);
         }
     };
@@ -81,7 +106,8 @@ pub fn emit_inspected_decision(
     parent: Option<&tracing::Span>,
 ) {
     let emit = || {
-        for event in events {
+        for mut event in events {
+            stamp_connection(&mut event);
             openshell_ocsf::ocsf_emit!(event);
         }
     };

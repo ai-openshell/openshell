@@ -45,6 +45,7 @@ use openshell_ocsf::{
 #[cfg(test)]
 use std::collections::BTreeMap;
 use std::collections::HashSet;
+use std::ops::ControlFlow;
 use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tracing::{debug, warn};
@@ -57,6 +58,48 @@ mod token_grant_ownership_tests;
 mod upstream_close_tests;
 
 const CONNECTION_READ_AHEAD_BYTES: usize = 8 * 1024;
+
+/// How a relay stopped without an error.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RelayEnd {
+    /// The workload or the destination ended the connection.
+    Closed,
+    /// The supervisor ended it because policy changed.
+    PolicyChanged,
+    /// The supervisor ended it for the given reason, such as a refused request
+    /// or a failure it handled.
+    Stopped(String),
+}
+
+const REQUEST_AUTHORITY_MISMATCH: &str =
+    "request authority does not match the authorized tunnel endpoint";
+const CREDENTIAL_RESOLUTION_FAILED: &str = "request credential could not be resolved";
+const CREDENTIAL_PREPARATION_FAILED: &str = "request credential could not be prepared";
+const POLICY_DENIED: &str = "request denied by policy";
+const AMBIGUOUS_QUERY_REJECTED: &str = "ambiguous REST query rejected";
+pub(crate) const MCP_REQUEST_REJECTED: &str = "MCP request rejected";
+pub(crate) const UPSTREAM_HTTP_FAILURE: &str = "upstream HTTP transport failure";
+pub(crate) const UNREQUESTED_UPGRADE: &str =
+    "upstream switched protocols without an upgrade request";
+pub(crate) const GRAPHQL_CONTENT_TYPE_REJECTED: &str = "GraphQL request content type rejected";
+pub(crate) const RESPONSE_DENIED_BY_MIDDLEWARE: &str = "response denied by middleware";
+pub(crate) const RESPONSE_MIDDLEWARE_FAILED: &str = "response middleware failed";
+pub(crate) const RESPONSE_IDLE_TIMEOUT: &str = "HTTP response body idle timeout";
+const UNEXPECTED_UPGRADE: &str = "unexpected protocol upgrade on a per-request L7 endpoint";
+
+impl RelayEnd {
+    pub(crate) fn stopped(detail: impl Into<String>) -> Self {
+        Self::Stopped(detail.into())
+    }
+}
+
+fn middleware_stop(denied: bool) -> RelayEnd {
+    if denied {
+        RelayEnd::stopped("request denied by middleware")
+    } else {
+        RelayEnd::stopped("request middleware failed")
+    }
+}
 
 /// Context for L7 request policy evaluation.
 #[derive(Clone)]
@@ -831,7 +874,7 @@ async fn forward_inspected_request<C, U>(
     upstream: &mut U,
     ctx: &mut L7EvalContext,
     forwarding: InspectedForwarding<'_>,
-) -> Result<Option<RelayOutcome>>
+) -> Result<ControlFlow<RelayEnd, RelayOutcome>>
 where
     C: AsyncRead + AsyncWrite + Unpin,
     U: AsyncRead + AsyncWrite + Unpin,
@@ -893,7 +936,9 @@ where
                 write_bad_gateway_response(client, correlation.map(RequestCorrelation::request_id))
                     .await?;
             }
-            return Ok(None);
+            return Ok(ControlFlow::Break(RelayEnd::stopped(
+                CREDENTIAL_PREPARATION_FAILED,
+            )));
         }
     };
     *ctx = grant_ctx;
@@ -970,7 +1015,7 @@ async fn relay_http_request_with_credential_rejection<C, U>(
     options: crate::l7::rest::RelayRequestOptions<'_>,
     ctx: &L7EvalContext,
     response_middleware: Option<crate::l7::rest::HttpResponseMiddlewareRelay<'_>>,
-) -> Result<Option<RelayOutcome>>
+) -> Result<ControlFlow<RelayEnd, RelayOutcome>>
 where
     C: AsyncRead + AsyncWrite + Unpin,
     U: AsyncRead + AsyncWrite + Unpin,
@@ -1058,7 +1103,7 @@ async fn relay_http_request_with_credential_rejection_observed<C, U>(
     ctx: &L7EvalContext,
     response_middleware: Option<crate::l7::rest::HttpResponseMiddlewareRelay<'_>>,
     instrumentation: RelayHttpInstrumentation<'_>,
-) -> Result<Option<RelayOutcome>>
+) -> Result<ControlFlow<RelayEnd, RelayOutcome>>
 where
     C: AsyncRead + AsyncWrite + Unpin,
     U: AsyncRead + AsyncWrite + Unpin,
@@ -1089,7 +1134,7 @@ async fn relay_http_request_with_body_observed<C, U>(
     live_body: Option<&mut crate::l7::middleware::RequestBodyStream>,
     response_middleware: Option<crate::l7::rest::HttpResponseMiddlewareRelay<'_>>,
     instrumentation: RelayHttpInstrumentation<'_>,
-) -> Result<Option<RelayOutcome>>
+) -> Result<ControlFlow<RelayEnd, RelayOutcome>>
 where
     C: AsyncRead + AsyncWrite + Unpin,
     U: AsyncRead + AsyncWrite + Unpin,
@@ -1136,13 +1181,15 @@ where
         .await
     };
     match result {
-        Ok(outcome) => Ok(Some(outcome)),
+        Ok(outcome) => Ok(ControlFlow::Continue(outcome)),
         Err(report) => {
             if let Some(failure) = report.downcast_ref::<crate::l7::rest::LiveRequestFailure>() {
                 let _ = upstream.shutdown().await;
                 reject_live_request_body(client, ctx, request, failure, observer, correlation)
                     .await?;
-                return Ok(None);
+                return Ok(ControlFlow::Break(RelayEnd::stopped(
+                    "streamed request body was not delivered",
+                )));
             }
             if let Some(error) = report.downcast_ref::<crate::l7::rest::UpstreamHttpError>() {
                 if let Some(correlation) = correlation {
@@ -1165,7 +1212,9 @@ where
                 {
                     correlation.record_response_status(502);
                 }
-                Ok(Some(RelayOutcome::Consumed))
+                Ok(ControlFlow::Continue(RelayOutcome::Consumed(
+                    RelayEnd::stopped(UPSTREAM_HTTP_FAILURE),
+                )))
             } else if let Some(error) = report.downcast_ref::<secrets::body::BodyCredentialError>()
             {
                 // Body classification includes credentials for other destinations,
@@ -1176,7 +1225,9 @@ where
                 }
                 let _ = upstream.shutdown().await;
                 reject_body_credential(client, *error, ctx, correlation).await?;
-                Ok(None)
+                Ok(ControlFlow::Break(RelayEnd::stopped(
+                    "request body credential denied",
+                )))
             } else if let Some(error) = report.downcast_ref::<secrets::UnresolvedPlaceholderError>()
             {
                 if let Some(observer) = observer {
@@ -1184,7 +1235,9 @@ where
                 }
                 reject_credential_resolution(client, ctx, &request.action, error, correlation)
                     .await?;
-                Ok(None)
+                Ok(ControlFlow::Break(RelayEnd::stopped(
+                    CREDENTIAL_RESOLUTION_FAILED,
+                )))
             } else if report
                 .downcast_ref::<crate::l7::rest::CredentialUnavailableError>()
                 .is_some()
@@ -1506,14 +1559,14 @@ async fn deny_unsupported_upgrade_if_requested<C>(
     observer: Option<&EndpointObserver>,
     client: &mut C,
     correlation: Option<&RequestCorrelation>,
-) -> Result<bool>
+) -> Result<Option<&'static str>>
 where
     C: AsyncRead + AsyncWrite + Unpin + Send,
 {
     let Some(detail) =
         crate::l7::rest::unsupported_upgrade_detail(&req.raw_header, config.protocol)
     else {
-        return Ok(false);
+        return Ok(None);
     };
 
     if let Some(observer) = observer {
@@ -1540,7 +1593,7 @@ where
         crate::l7::rest::send_json_response(&ctx.policy_name, body, client, "403 Forbidden")
             .await?;
     }
-    Ok(true)
+    Ok(Some(detail))
 }
 
 /// Run protocol-aware L7 inspection on a tunnel.
@@ -1556,7 +1609,7 @@ pub async fn relay_with_inspection<C, U>(
     client: &mut C,
     upstream: &mut U,
     ctx: &L7EvalContext,
-) -> Result<()>
+) -> Result<RelayEnd>
 where
     C: AsyncRead + AsyncWrite + Unpin + Send,
     U: AsyncRead + AsyncWrite + Unpin + Send,
@@ -1579,7 +1632,7 @@ where
         L7Protocol::Graphql => relay_graphql(config, &engine, client, upstream, ctx).await,
         L7Protocol::Sql => {
             if close_if_stale(engine.generation_guard(), ctx) {
-                return Ok(());
+                return Ok(RelayEnd::PolicyChanged);
             }
             // The SQL relay is not implemented, so a matching middleware
             // chain can never inspect this stream: gate it like any other
@@ -1588,7 +1641,9 @@ where
             match uninspectable_traffic_gate(&chain) {
                 UninspectableTrafficGate::Deny => {
                     emit_middleware_uninspectable(ctx, "sql passthrough", true);
-                    return Ok(());
+                    return Ok(RelayEnd::stopped(
+                        "sql passthrough cannot be inspected by required middleware",
+                    ));
                 }
                 UninspectableTrafficGate::BypassWithFinding => {
                     emit_middleware_uninspectable(ctx, "sql passthrough", false);
@@ -1608,7 +1663,7 @@ where
             tokio::io::copy_bidirectional(client, upstream)
                 .await
                 .into_diagnostic()?;
-            Ok(())
+            Ok(RelayEnd::Closed)
         }
         L7Protocol::JsonRpc | L7Protocol::Mcp => {
             relay_jsonrpc(config, &engine, client, upstream, ctx).await
@@ -1626,7 +1681,7 @@ pub async fn relay_with_route_selection<C, U>(
     client: &mut C,
     upstream: &mut U,
     ctx: &L7EvalContext,
-) -> Result<()>
+) -> Result<RelayEnd>
 where
     C: AsyncRead + AsyncWrite + Unpin + Send,
     U: AsyncRead + AsyncWrite + Unpin + Send,
@@ -1643,7 +1698,7 @@ async fn relay_with_route_selection_inner<C, U>(
     client: &mut C,
     upstream: &mut U,
     ctx: &L7EvalContext,
-) -> Result<()>
+) -> Result<RelayEnd>
 where
     C: AsyncRead + AsyncWrite + Unpin + Send,
     U: AsyncRead + AsyncWrite + Unpin + Send,
@@ -1665,7 +1720,7 @@ where
 
     loop {
         if close_if_stale(engine.generation_guard(), ctx) {
-            return Ok(());
+            return Ok(RelayEnd::PolicyChanged);
         }
 
         // Wait for a request before capturing its observation authority. A
@@ -1677,8 +1732,11 @@ where
             ctx,
         )
         .await?;
-        if ready.is_none() || close_if_stale(engine.generation_guard(), ctx) {
-            return Ok(());
+        if let ControlFlow::Break(end) = ready {
+            return Ok(end);
+        }
+        if close_if_stale(engine.generation_guard(), ctx) {
+            return Ok(RelayEnd::PolicyChanged);
         }
 
         // Pin observation authority before parsing can await or a later
@@ -1689,22 +1747,24 @@ where
             .and_then(EndpointObservationSender::capture);
         let mut req =
             match parse_next_http_request(provider.parse_request(client), upstream, ctx).await {
-                Ok(Some(req)) => req,
-                Ok(None) => return Ok(()),
+                Ok(ControlFlow::Continue(req)) => req,
+                Ok(ControlFlow::Break(end)) => return Ok(end),
                 Err(e) => {
-                    if is_benign_connection_error(&e) {
+                    let end = if is_benign_connection_error(&e) {
                         debug!(
                             host = %ctx.host,
                             port = ctx.port,
                             error = %e,
                             "L7 route-selected connection closed"
                         );
+                        RelayEnd::Closed
                     } else {
                         let detail =
                             parse_rejection_detail(&e.to_string(), ParseRejectionMode::L7Endpoint);
                         emit_parse_rejection(ctx, &detail, "l7");
-                    }
-                    return Ok(());
+                        RelayEnd::Stopped(detail)
+                    };
+                    return Ok(end);
                 }
             };
         let correlation = RequestCorrelation::new(&req, ctx);
@@ -1713,7 +1773,7 @@ where
             reject_request_authority_mismatch(client, ctx, &req.action, Some(&correlation))
                 .await
                 .map_err(&capture_error)?;
-            return Ok(());
+            return Ok(RelayEnd::stopped(REQUEST_AUTHORITY_MISMATCH));
         }
 
         let route_target = match secrets::redact_target_for_policy(&req.target) {
@@ -1722,7 +1782,7 @@ where
                 reject_credential_resolution(client, ctx, &req.action, &error, Some(&correlation))
                     .await
                     .map_err(&capture_error)?;
-                return Ok(());
+                return Ok(RelayEnd::stopped(CREDENTIAL_RESOLUTION_FAILED));
             }
         };
         let Some(config) = select_l7_config_for_path(configs, &route_target) else {
@@ -1753,7 +1813,7 @@ where
                 )
                 .await
                 .map_err(&capture_error)?;
-            return Ok(());
+            return Ok(RelayEnd::stopped(reason));
         };
         correlation.inspection(|timer| timer.select_inspector(config.protocol));
         let observer = EndpointObserver::begin_captured(
@@ -1794,9 +1854,9 @@ where
                 )
                 .await
                 .map_err(&capture_error)?;
-            return Ok(());
+            return Ok(RelayEnd::stopped(detail));
         }
-        if deny_unsupported_upgrade_if_requested(
+        if let Some(detail) = deny_unsupported_upgrade_if_requested(
             &req,
             config,
             ctx,
@@ -1807,7 +1867,7 @@ where
         .await
         .map_err(&capture_error)?
         {
-            return Ok(());
+            return Ok(RelayEnd::stopped(detail));
         }
 
         let graphql_info = if config.protocol == L7Protocol::Graphql {
@@ -1820,7 +1880,7 @@ where
             {
                 Ok(info) => Some(info),
                 Err(e) => {
-                    if is_benign_connection_error(&e) {
+                    let end = if is_benign_connection_error(&e) {
                         correlation.finish_inspection(Outcome::Cancelled);
                         debug!(
                             host = %ctx.host,
@@ -1828,6 +1888,7 @@ where
                             error = %e,
                             "GraphQL L7 connection closed"
                         );
+                        RelayEnd::Closed
                     } else {
                         let detail =
                             parse_rejection_detail(&e.to_string(), ParseRejectionMode::L7Endpoint);
@@ -1836,8 +1897,9 @@ where
                             correlation.record_outcome(HttpOutcome::Denied);
                         }
                         emit_parse_rejection(ctx, &detail, "l7-graphql");
-                    }
-                    return Ok(());
+                        RelayEnd::Stopped(detail)
+                    };
+                    return Ok(end);
                 }
             }
         } else {
@@ -1855,7 +1917,7 @@ where
             {
                 Ok(info) => Some(info),
                 Err(e) => {
-                    if is_benign_connection_error(&e) {
+                    let end = if is_benign_connection_error(&e) {
                         correlation.finish_inspection(Outcome::Cancelled);
                         debug!(
                             host = %ctx.host,
@@ -1863,14 +1925,16 @@ where
                             error = %e,
                             "JSON-RPC L7 connection closed"
                         );
+                        RelayEnd::Closed
                     } else {
                         let detail =
                             parse_rejection_detail(&e.to_string(), ParseRejectionMode::L7Endpoint);
                         correlation.finish_inspection(Outcome::Denied);
                         correlation.record_outcome(HttpOutcome::Denied);
                         emit_parse_rejection(ctx, &detail, "l7-jsonrpc");
-                    }
-                    return Ok(());
+                        RelayEnd::Stopped(detail)
+                    };
+                    return Ok(end);
                 }
             }
         } else {
@@ -1878,7 +1942,7 @@ where
         };
 
         if close_if_stale(engine.generation_guard(), ctx) {
-            return Ok(());
+            return Ok(RelayEnd::PolicyChanged);
         }
 
         let redacted_target = match secrets::redact_target_for_policy(&req.target) {
@@ -1890,7 +1954,7 @@ where
                 reject_credential_resolution(client, ctx, &req.action, &error, Some(&correlation))
                     .await
                     .map_err(&capture_error)?;
-                return Ok(());
+                return Ok(RelayEnd::stopped(CREDENTIAL_RESOLUTION_FAILED));
             }
         };
 
@@ -1908,7 +1972,7 @@ where
             .await
             .map_err(&capture_error)?
             else {
-                return Ok(());
+                return Ok(RelayEnd::stopped(MCP_REQUEST_REJECTED));
             };
             jsonrpc_info = Some(inspected);
         }
@@ -1936,7 +2000,7 @@ where
                 )
                 .await
                 .map_err(&capture_error)?;
-            return Ok(());
+            return Ok(RelayEnd::stopped(reason));
         }
 
         if config.protocol == L7Protocol::Rest
@@ -1952,7 +2016,7 @@ where
             .await
             .map_err(&capture_error)?
         {
-            return Ok(());
+            return Ok(RelayEnd::stopped(AMBIGUOUS_QUERY_REJECTED));
         }
         let hard_deny_reason = l7_request_hard_deny_reason(config.protocol, &request_info);
         let force_deny = hard_deny_reason.is_some();
@@ -1971,7 +2035,7 @@ where
         let allowed = decision.allowed;
 
         if close_if_stale(engine.generation_guard(), ctx) {
-            return Ok(());
+            return Ok(RelayEnd::PolicyChanged);
         }
 
         let decision_str = match (allowed, config.enforcement) {
@@ -2047,7 +2111,7 @@ where
                     )
                     .await
                     .map_err(&capture_error)?;
-                    return Ok(());
+                    return Ok(RelayEnd::stopped("request middleware timed out"));
                 }
                 MiddlewareApplyResult::Denied {
                     denial,
@@ -2076,7 +2140,7 @@ where
                     )
                     .await
                     .map_err(&capture_error)?;
-                    return Ok(());
+                    return Ok(middleware_stop(denial.is_some()));
                 }
                 MiddlewareApplyResult::AdmissionExhausted => {
                     correlation.reject_inspection(
@@ -2100,7 +2164,7 @@ where
                     )
                     .await
                     .map_err(&capture_error)?;
-                    return Ok(());
+                    return Ok(RelayEnd::stopped("request middleware admission exhausted"));
                 }
             };
             let mut middleware_session = if let Some(chain) = websocket_chain.as_deref() {
@@ -2135,7 +2199,7 @@ where
                         write_bad_gateway_response(client, Some(correlation.request_id()))
                             .await
                             .map_err(&capture_error)?;
-                        return Ok(());
+                        return Ok(RelayEnd::stopped("websocket middleware preflight failed"));
                     }
                 };
                 crate::l7::middleware::emit_websocket_preflight_events(ctx, &preflight);
@@ -2163,7 +2227,7 @@ where
                     )
                     .await
                     .map_err(&capture_error)?;
-                    return Ok(());
+                    return Ok(middleware_stop(preflight.denial.is_some()));
                 }
                 preflight.session
             } else {
@@ -2191,14 +2255,14 @@ where
             .await;
             let ctx = &forwarding_ctx;
             let outcome_result = match outcome_result {
-                Ok(Some(outcome)) => Ok(outcome),
-                Ok(None) => {
+                Ok(ControlFlow::Continue(outcome)) => Ok(outcome),
+                Ok(ControlFlow::Break(end)) => {
                     if let Some(session) = middleware_session.take() {
                         session
                             .end(openshell_core::proto::MiddlewareSessionEndReason::Cancellation)
                             .await;
                     }
-                    return Ok(());
+                    return Ok(end);
                 }
                 Err(error) => Err(error),
             };
@@ -2222,13 +2286,13 @@ where
                             .await;
                     }
                 }
-                RelayOutcome::Consumed => {
+                RelayOutcome::Consumed(end) => {
                     if let Some(session) = middleware_session.take() {
                         session
                             .end(openshell_core::proto::MiddlewareSessionEndReason::UpstreamFailure)
                             .await;
                     }
-                    return Ok(());
+                    return Ok(end);
                 }
                 RelayOutcome::Upgraded {
                     overflow,
@@ -2254,7 +2318,7 @@ where
                                 .end(openshell_core::proto::MiddlewareSessionEndReason::ProtocolError)
                                 .await;
                         }
-                        return Ok(());
+                        return Ok(RelayEnd::stopped(UNEXPECTED_UPGRADE));
                     }
                     let mut options = upgrade_options(
                         config,
@@ -2296,7 +2360,7 @@ where
                 )
                 .await
                 .map_err(&capture_error)?;
-            return Ok(());
+            return Ok(RelayEnd::stopped(POLICY_DENIED));
         }
     }
 }
@@ -2476,7 +2540,7 @@ pub(crate) async fn handle_upgrade<C, U>(
     host: &str,
     port: u16,
     mut options: UpgradeRelayOptions<'_>,
-) -> Result<()>
+) -> Result<RelayEnd>
 where
     C: AsyncRead + AsyncWrite + Unpin + Send,
     U: AsyncRead + AsyncWrite + Unpin + Send,
@@ -2499,7 +2563,7 @@ where
             session.end(reason).await;
         }
         send_websocket_close(client, upstream, 1008).await;
-        return Ok(());
+        return Ok(RelayEnd::stopped("websocket session refused by middleware"));
     }
     let use_websocket_relay = options.websocket_request
         && (options.websocket.message_policy.inspects_messages()
@@ -2584,7 +2648,8 @@ where
                 deny_uninspected_credentials: options.websocket.deny_uninspected_credentials,
             },
         )
-        .await;
+        .await
+        .map(|()| RelayEnd::Closed);
     }
     if !overflow.is_empty() {
         client.write_all(&overflow).await.into_diagnostic()?;
@@ -2593,7 +2658,7 @@ where
     tokio::io::copy_bidirectional(client, upstream)
         .await
         .into_diagnostic()?;
-    Ok(())
+    Ok(RelayEnd::Closed)
 }
 
 async fn ensure_upgrade_generation_current<C, U>(
@@ -2711,7 +2776,7 @@ async fn relay_rest<C, U>(
     client: &mut C,
     upstream: &mut U,
     ctx: &L7EvalContext,
-) -> Result<()>
+) -> Result<RelayEnd>
 where
     C: AsyncRead + AsyncWrite + Unpin + Send,
     U: AsyncRead + AsyncWrite + Unpin + Send,
@@ -2728,7 +2793,7 @@ async fn relay_rest_inner<C, U>(
     client: &mut C,
     upstream: &mut U,
     ctx: &L7EvalContext,
-) -> Result<()>
+) -> Result<RelayEnd>
 where
     C: AsyncRead + AsyncWrite + Unpin + Send,
     U: AsyncRead + AsyncWrite + Unpin + Send,
@@ -2743,7 +2808,7 @@ where
         });
     loop {
         if close_if_stale(engine.generation_guard(), ctx) {
-            return Ok(());
+            return Ok(RelayEnd::PolicyChanged);
         }
 
         let observation_context = ctx
@@ -2754,22 +2819,24 @@ where
         // Parse one HTTP request from client
         let req = match parse_next_http_request(provider.parse_request(client), upstream, ctx).await
         {
-            Ok(Some(req)) => req,
-            Ok(None) => return Ok(()), // The HTTP connection is no longer reusable.
+            Ok(ControlFlow::Continue(req)) => req,
+            Ok(ControlFlow::Break(end)) => return Ok(end), // The HTTP connection is no longer reusable.
             Err(e) => {
-                if is_benign_connection_error(&e) {
+                let end = if is_benign_connection_error(&e) {
                     debug!(
                         host = %ctx.host,
                         port = ctx.port,
                         error = %e,
                         "L7 connection closed"
                     );
+                    RelayEnd::Closed
                 } else {
                     let detail =
                         parse_rejection_detail(&e.to_string(), ParseRejectionMode::L7Endpoint);
                     emit_parse_rejection(ctx, &detail, "l7");
-                }
-                return Ok(()); // Close connection on parse error
+                    RelayEnd::Stopped(detail)
+                };
+                return Ok(end); // Close connection on parse error
             }
         };
         let correlation = RequestCorrelation::new(&req, ctx);
@@ -2779,9 +2846,9 @@ where
             reject_request_authority_mismatch(client, ctx, &req.action, Some(&correlation))
                 .await
                 .map_err(&capture_error)?;
-            return Ok(());
+            return Ok(RelayEnd::stopped(REQUEST_AUTHORITY_MISMATCH));
         }
-        if deny_unsupported_upgrade_if_requested(
+        if let Some(detail) = deny_unsupported_upgrade_if_requested(
             &req,
             config,
             ctx,
@@ -2792,11 +2859,11 @@ where
         .await
         .map_err(&capture_error)?
         {
-            return Ok(());
+            return Ok(RelayEnd::stopped(detail));
         }
 
         if close_if_stale(engine.generation_guard(), ctx) {
-            return Ok(());
+            return Ok(RelayEnd::PolicyChanged);
         }
 
         // Redact placeholder syntax before OPA evaluation without consulting
@@ -2807,7 +2874,7 @@ where
                 reject_credential_resolution(client, ctx, &req.action, &error, Some(&correlation))
                     .await
                     .map_err(&capture_error)?;
-                return Ok(());
+                return Ok(RelayEnd::stopped(CREDENTIAL_RESOLUTION_FAILED));
             }
         };
 
@@ -2836,7 +2903,7 @@ where
                 )
                 .await
                 .map_err(&capture_error)?;
-            return Ok(());
+            return Ok(RelayEnd::stopped(reason));
         }
 
         // Evaluate L7 policy via Rego (using redacted target)
@@ -2853,7 +2920,7 @@ where
             .await
             .map_err(&capture_error)?
         {
-            return Ok(());
+            return Ok(RelayEnd::stopped(AMBIGUOUS_QUERY_REJECTED));
         }
         let decision = correlation
             .run_stage_sync(
@@ -2870,7 +2937,7 @@ where
         } = decision;
 
         if close_if_stale(engine.generation_guard(), ctx) {
-            return Ok(());
+            return Ok(RelayEnd::PolicyChanged);
         }
 
         // Check if this is an upgrade request for logging purposes.
@@ -2970,7 +3037,7 @@ where
                     )
                     .await
                     .map_err(&capture_error)?;
-                    return Ok(());
+                    return Ok(RelayEnd::stopped("request middleware timed out"));
                 }
                 MiddlewareApplyResult::Denied {
                     denial,
@@ -2996,7 +3063,7 @@ where
                     )
                     .await
                     .map_err(&capture_error)?;
-                    return Ok(());
+                    return Ok(middleware_stop(denial.is_some()));
                 }
                 MiddlewareApplyResult::AdmissionExhausted => {
                     correlation.reject_inspection(
@@ -3020,7 +3087,7 @@ where
                     )
                     .await
                     .map_err(&capture_error)?;
-                    return Ok(());
+                    return Ok(RelayEnd::stopped("request middleware admission exhausted"));
                 }
             };
             let mut middleware_session = if let Some(chain) = websocket_chain.as_deref() {
@@ -3055,7 +3122,7 @@ where
                         write_bad_gateway_response(client, Some(correlation.request_id()))
                             .await
                             .map_err(&capture_error)?;
-                        return Ok(());
+                        return Ok(RelayEnd::stopped("websocket middleware preflight failed"));
                     }
                 };
                 crate::l7::middleware::emit_websocket_preflight_events(ctx, &preflight);
@@ -3083,7 +3150,7 @@ where
                     )
                     .await
                     .map_err(&capture_error)?;
-                    return Ok(());
+                    return Ok(middleware_stop(preflight.denial.is_some()));
                 }
                 preflight.session
             } else {
@@ -3111,14 +3178,14 @@ where
             .await;
             let ctx = &forwarding_ctx;
             let outcome_result = match outcome_result {
-                Ok(Some(outcome)) => Ok(outcome),
-                Ok(None) => {
+                Ok(ControlFlow::Continue(outcome)) => Ok(outcome),
+                Ok(ControlFlow::Break(end)) => {
                     if let Some(session) = middleware_session.take() {
                         session
                             .end(openshell_core::proto::MiddlewareSessionEndReason::Cancellation)
                             .await;
                     }
-                    return Ok(());
+                    return Ok(end);
                 }
                 Err(error) => Err(error),
             };
@@ -3140,7 +3207,7 @@ where
                             .await;
                     }
                 }
-                RelayOutcome::Consumed => {
+                RelayOutcome::Consumed(end) => {
                     if let Some(session) = middleware_session.take() {
                         session
                             .end(openshell_core::proto::MiddlewareSessionEndReason::UpstreamFailure)
@@ -3151,7 +3218,7 @@ where
                         port = ctx.port,
                         "Upstream connection not reusable, closing L7 relay"
                     );
-                    return Ok(());
+                    return Ok(end);
                 }
                 RelayOutcome::Upgraded {
                     overflow,
@@ -3162,7 +3229,7 @@ where
                         if let Some(session) = middleware_session.take() {
                             session.end(openshell_core::proto::MiddlewareSessionEndReason::ProtocolError).await;
                         }
-                        return Ok(());
+                        return Ok(RelayEnd::stopped(UNEXPECTED_UPGRADE));
                     }
                     let mut options = upgrade_options(
                         config,
@@ -3201,7 +3268,7 @@ where
                 )
                 .await
                 .map_err(&capture_error)?;
-            return Ok(());
+            return Ok(RelayEnd::stopped(POLICY_DENIED));
         }
     }
 }
@@ -3286,7 +3353,7 @@ async fn relay_jsonrpc<C, U>(
     client: &mut C,
     upstream: &mut U,
     ctx: &L7EvalContext,
-) -> Result<()>
+) -> Result<RelayEnd>
 where
     C: AsyncRead + AsyncWrite + Unpin + Send,
     U: AsyncRead + AsyncWrite + Unpin + Send,
@@ -3317,7 +3384,7 @@ async fn relay_jsonrpc_inner<C, U>(
     client: &mut C,
     upstream: &mut U,
     ctx: &L7EvalContext,
-) -> Result<()>
+) -> Result<RelayEnd>
 where
     C: AsyncRead + AsyncWrite + Unpin + Send,
     U: AsyncRead + AsyncWrite + Unpin + Send,
@@ -3332,7 +3399,7 @@ where
     let client = &mut client_buffer;
     loop {
         if close_if_stale(engine.generation_guard(), ctx) {
-            return Ok(());
+            return Ok(RelayEnd::PolicyChanged);
         }
 
         let ready = parse_next_http_request(
@@ -3341,8 +3408,11 @@ where
             ctx,
         )
         .await?;
-        if ready.is_none() || close_if_stale(engine.generation_guard(), ctx) {
-            return Ok(());
+        if let ControlFlow::Break(end) = ready {
+            return Ok(end);
+        }
+        if close_if_stale(engine.generation_guard(), ctx) {
+            return Ok(RelayEnd::PolicyChanged);
         }
 
         // Body inspection may await the caller while policy or provider state
@@ -3392,22 +3462,24 @@ where
         )
         .await
         {
-            Ok(Some(parsed)) => parsed,
-            Ok(None) => return Ok(()),
+            Ok(ControlFlow::Continue(parsed)) => parsed,
+            Ok(ControlFlow::Break(end)) => return Ok(end),
             Err(e) => {
-                if is_benign_connection_error(&e) {
+                let end = if is_benign_connection_error(&e) {
                     debug!(
                         host = %ctx.host,
                         port = ctx.port,
                         error = %e,
                         "JSON-RPC L7 connection closed"
                     );
+                    RelayEnd::Closed
                 } else {
                     let detail =
                         parse_rejection_detail(&e.to_string(), ParseRejectionMode::L7Endpoint);
                     emit_parse_rejection(ctx, &detail, jsonrpc_engine_type(config.protocol));
-                }
-                return Ok(());
+                    RelayEnd::Stopped(detail)
+                };
+                return Ok(end);
             }
         };
 
@@ -3429,9 +3501,9 @@ where
             reject_request_authority_mismatch(client, ctx, &req.action, Some(&correlation))
                 .await
                 .map_err(&capture_error)?;
-            return Ok(());
+            return Ok(RelayEnd::stopped(REQUEST_AUTHORITY_MISMATCH));
         }
-        if deny_unsupported_upgrade_if_requested(
+        if let Some(detail) = deny_unsupported_upgrade_if_requested(
             &req,
             config,
             ctx,
@@ -3442,10 +3514,10 @@ where
         .await
         .map_err(&capture_error)?
         {
-            return Ok(());
+            return Ok(RelayEnd::stopped(detail));
         }
         if close_if_stale(engine.generation_guard(), ctx) {
-            return Ok(());
+            return Ok(RelayEnd::PolicyChanged);
         }
 
         let redacted_target = match secrets::redact_target_for_policy(&req.target) {
@@ -3457,7 +3529,7 @@ where
                 reject_credential_resolution(client, ctx, &req.action, &error, Some(&correlation))
                     .await
                     .map_err(&capture_error)?;
-                return Ok(());
+                return Ok(RelayEnd::stopped(CREDENTIAL_RESOLUTION_FAILED));
             }
         };
 
@@ -3474,7 +3546,7 @@ where
         .await
         .map_err(&capture_error)?
         else {
-            return Ok(());
+            return Ok(RelayEnd::stopped(MCP_REQUEST_REJECTED));
         };
 
         let request_info = L7RequestInfo {
@@ -3514,7 +3586,7 @@ where
         } = decision;
 
         if close_if_stale(engine.generation_guard(), ctx) {
-            return Ok(());
+            return Ok(RelayEnd::PolicyChanged);
         }
 
         let decision_str = match (allowed, config.enforcement) {
@@ -3607,7 +3679,7 @@ where
                     )
                     .await
                     .map_err(&capture_error)?;
-                    return Ok(());
+                    return Ok(RelayEnd::stopped("request middleware timed out"));
                 }
                 MiddlewareApplyResult::Denied {
                     denial,
@@ -3636,7 +3708,7 @@ where
                     )
                     .await
                     .map_err(&capture_error)?;
-                    return Ok(());
+                    return Ok(middleware_stop(denial.is_some()));
                 }
                 MiddlewareApplyResult::AdmissionExhausted => {
                     correlation.reject_inspection(
@@ -3660,11 +3732,11 @@ where
                     )
                     .await
                     .map_err(&capture_error)?;
-                    return Ok(());
+                    return Ok(RelayEnd::stopped("request middleware admission exhausted"));
                 }
             };
             let mut forwarding_ctx = ctx.clone();
-            let Some(outcome) = forward_inspected_request(
+            let outcome = match forward_inspected_request(
                 req,
                 client,
                 upstream,
@@ -3683,21 +3755,22 @@ where
             )
             .await
             .map_err(&capture_error)?
-            else {
-                return Ok(());
+            {
+                ControlFlow::Continue(outcome) => outcome,
+                ControlFlow::Break(end) => return Ok(end),
             };
             match outcome {
                 RelayOutcome::Reusable => {}
-                RelayOutcome::Consumed => {
+                RelayOutcome::Consumed(end) => {
                     debug!(
                         host = %ctx.host,
                         port = ctx.port,
                         "Upstream connection not reusable, closing JSON-RPC L7 relay"
                     );
-                    return Ok(());
+                    return Ok(end);
                 }
                 RelayOutcome::Upgraded { .. } => {
-                    return Ok(());
+                    return Ok(RelayEnd::stopped(UNEXPECTED_UPGRADE));
                 }
             }
         } else {
@@ -3721,7 +3794,7 @@ where
                 )
                 .await
                 .map_err(&capture_error)?;
-            return Ok(());
+            return Ok(RelayEnd::stopped(POLICY_DENIED));
         }
     }
 }
@@ -3732,7 +3805,7 @@ async fn relay_graphql<C, U>(
     client: &mut C,
     upstream: &mut U,
     ctx: &L7EvalContext,
-) -> Result<()>
+) -> Result<RelayEnd>
 where
     C: AsyncRead + AsyncWrite + Unpin + Send,
     U: AsyncRead + AsyncWrite + Unpin + Send,
@@ -3749,7 +3822,7 @@ async fn relay_graphql_inner<C, U>(
     client: &mut C,
     upstream: &mut U,
     ctx: &L7EvalContext,
-) -> Result<()>
+) -> Result<RelayEnd>
 where
     C: AsyncRead + AsyncWrite + Unpin + Send,
     U: AsyncRead + AsyncWrite + Unpin + Send,
@@ -3762,7 +3835,7 @@ where
 
     loop {
         if close_if_stale(engine.generation_guard(), ctx) {
-            return Ok(());
+            return Ok(RelayEnd::PolicyChanged);
         }
 
         let observation_context = ctx
@@ -3775,22 +3848,24 @@ where
         // must not wait for a body or depend on its inspection size limit.
         let mut req =
             match parse_next_http_request(provider.parse_request(client), upstream, ctx).await {
-                Ok(Some(req)) => req,
-                Ok(None) => return Ok(()),
+                Ok(ControlFlow::Continue(req)) => req,
+                Ok(ControlFlow::Break(end)) => return Ok(end),
                 Err(e) => {
-                    if is_benign_connection_error(&e) {
+                    let end = if is_benign_connection_error(&e) {
                         debug!(
                             host = %ctx.host,
                             port = ctx.port,
                             error = %e,
                             "GraphQL L7 connection closed"
                         );
+                        RelayEnd::Closed
                     } else {
                         let detail =
                             parse_rejection_detail(&e.to_string(), ParseRejectionMode::L7Endpoint);
                         emit_parse_rejection(ctx, &detail, "l7-graphql");
-                    }
-                    return Ok(());
+                        RelayEnd::Stopped(detail)
+                    };
+                    return Ok(end);
                 }
             };
         let correlation = RequestCorrelation::new(&req, ctx);
@@ -3801,9 +3876,9 @@ where
             reject_request_authority_mismatch(client, ctx, &req.action, Some(&correlation))
                 .await
                 .map_err(&capture_error)?;
-            return Ok(());
+            return Ok(RelayEnd::stopped(REQUEST_AUTHORITY_MISMATCH));
         }
-        if deny_unsupported_upgrade_if_requested(
+        if let Some(detail) = deny_unsupported_upgrade_if_requested(
             &req,
             config,
             ctx,
@@ -3814,7 +3889,7 @@ where
         .await
         .map_err(&capture_error)?
         {
-            return Ok(());
+            return Ok(RelayEnd::stopped(detail));
         }
 
         let graphql_info = match crate::l7::graphql::inspect_graphql_request(
@@ -3826,7 +3901,7 @@ where
         {
             Ok(info) => info,
             Err(e) => {
-                if is_benign_connection_error(&e) {
+                let end = if is_benign_connection_error(&e) {
                     correlation.finish_inspection(Outcome::Cancelled);
                     debug!(
                         host = %ctx.host,
@@ -3834,14 +3909,16 @@ where
                         error = %e,
                         "GraphQL L7 connection closed"
                     );
+                    RelayEnd::Closed
                 } else {
                     let detail =
                         parse_rejection_detail(&e.to_string(), ParseRejectionMode::L7Endpoint);
                     correlation.finish_inspection(Outcome::Denied);
                     correlation.record_outcome(HttpOutcome::Denied);
                     emit_parse_rejection(ctx, &detail, "l7-graphql");
-                }
-                return Ok(());
+                    RelayEnd::Stopped(detail)
+                };
+                return Ok(end);
             }
         };
 
@@ -3852,11 +3929,11 @@ where
             reject_request_authority_mismatch(client, ctx, &req.action, Some(&correlation))
                 .await
                 .map_err(&capture_error)?;
-            return Ok(());
+            return Ok(RelayEnd::stopped(REQUEST_AUTHORITY_MISMATCH));
         }
 
         if close_if_stale(engine.generation_guard(), ctx) {
-            return Ok(());
+            return Ok(RelayEnd::PolicyChanged);
         }
 
         let redacted_target = match secrets::redact_target_for_policy(&req.target) {
@@ -3865,7 +3942,7 @@ where
                 reject_credential_resolution(client, ctx, &req.action, &error, Some(&correlation))
                     .await
                     .map_err(&capture_error)?;
-                return Ok(());
+                return Ok(RelayEnd::stopped(CREDENTIAL_RESOLUTION_FAILED));
             }
         };
 
@@ -3902,7 +3979,7 @@ where
         } = decision;
 
         if close_if_stale(engine.generation_guard(), ctx) {
-            return Ok(());
+            return Ok(RelayEnd::PolicyChanged);
         }
 
         let decision_str = match (allowed, config.enforcement) {
@@ -3996,7 +4073,7 @@ where
                     )
                     .await
                     .map_err(&capture_error)?;
-                    return Ok(());
+                    return Ok(RelayEnd::stopped("request middleware timed out"));
                 }
                 MiddlewareApplyResult::Denied {
                     denial,
@@ -4022,7 +4099,7 @@ where
                     )
                     .await
                     .map_err(&capture_error)?;
-                    return Ok(());
+                    return Ok(middleware_stop(denial.is_some()));
                 }
                 MiddlewareApplyResult::AdmissionExhausted => {
                     correlation.reject_inspection(
@@ -4046,11 +4123,11 @@ where
                     )
                     .await
                     .map_err(&capture_error)?;
-                    return Ok(());
+                    return Ok(RelayEnd::stopped("request middleware admission exhausted"));
                 }
             };
             let mut forwarding_ctx = ctx.clone();
-            let Some(outcome) = forward_inspected_request(
+            let outcome = match forward_inspected_request(
                 req,
                 client,
                 upstream,
@@ -4069,18 +4146,19 @@ where
             )
             .await
             .map_err(&capture_error)?
-            else {
-                return Ok(());
+            {
+                ControlFlow::Continue(outcome) => outcome,
+                ControlFlow::Break(end) => return Ok(end),
             };
             match outcome {
                 RelayOutcome::Reusable => {}
-                RelayOutcome::Consumed => {
+                RelayOutcome::Consumed(end) => {
                     debug!(
                         host = %ctx.host,
                         port = ctx.port,
                         "Upstream connection not reusable, closing GraphQL L7 relay"
                     );
-                    return Ok(());
+                    return Ok(end);
                 }
                 RelayOutcome::Upgraded { .. } => {
                     // GraphQL rules apply to individual HTTP requests. No
@@ -4095,7 +4173,7 @@ where
                         port = ctx.port,
                         "closing GraphQL connection after unexpected protocol upgrade"
                     );
-                    return Ok(());
+                    return Ok(RelayEnd::stopped(UNEXPECTED_UPGRADE));
                 }
             }
         } else {
@@ -4116,7 +4194,7 @@ where
                 )
                 .await
                 .map_err(&capture_error)?;
-            return Ok(());
+            return Ok(RelayEnd::stopped(POLICY_DENIED));
         }
     }
 }
@@ -4722,7 +4800,7 @@ async fn parse_next_http_request<T, F, U>(
     request: F,
     upstream: &mut U,
     ctx: &L7EvalContext,
-) -> Result<Option<T>>
+) -> Result<ControlFlow<RelayEnd, T>>
 where
     F: Future<Output = Result<Option<T>>>,
     U: AsyncRead + Unpin,
@@ -4730,41 +4808,20 @@ where
     let mut byte = [0u8; 1];
     tokio::select! {
         biased;
-        request = request => request,
-        result = upstream.read(&mut byte) => {
-            emit_idle_upstream_close(ctx, result);
-            Ok(None)
-        }
+        request = request => Ok(request?.map_or(ControlFlow::Break(RelayEnd::Closed), ControlFlow::Continue)),
+        result = upstream.read(&mut byte) => Ok(ControlFlow::Break(idle_upstream_end(ctx, result))),
     }
 }
 
-fn emit_idle_upstream_close(ctx: &L7EvalContext, result: std::io::Result<usize>) {
-    let (detail, status, severity) = match result {
+fn idle_upstream_end(ctx: &L7EvalContext, result: std::io::Result<usize>) -> RelayEnd {
+    match result {
         Ok(0) => {
             debug!(host = %ctx.host, port = ctx.port, "HTTP upstream closed while idle");
-            return;
+            RelayEnd::Closed
         }
-        Ok(_) => (
-            "HTTP upstream sent unsolicited data while idle",
-            StatusId::Failure,
-            SeverityId::Low,
-        ),
-        Err(_) => (
-            "HTTP upstream failed while idle",
-            StatusId::Failure,
-            SeverityId::Low,
-        ),
-    };
-    let event = NetworkActivityBuilder::new(openshell_ocsf::ctx::ctx())
-        .activity(ActivityId::Close)
-        .action(ActionId::Allowed)
-        .disposition(DispositionId::Allowed)
-        .severity(severity)
-        .status(status)
-        .dst_endpoint(Endpoint::from_domain(&ctx.host, ctx.port))
-        .message(detail)
-        .build();
-    egress_emit!(event);
+        Ok(_) => RelayEnd::stopped("HTTP upstream sent unsolicited data while idle"),
+        Err(_) => RelayEnd::stopped("HTTP upstream failed while idle"),
+    }
 }
 
 /// Relay HTTP traffic with credential injection only (no L7 OPA evaluation).
@@ -4781,7 +4838,7 @@ pub async fn relay_passthrough_with_credentials<C, U>(
     ctx: &L7EvalContext,
     generation_guard: &PolicyGenerationGuard,
     middleware: Option<&PassthroughMiddleware<'_>>,
-) -> Result<()>
+) -> Result<RelayEnd>
 where
     C: AsyncRead + AsyncWrite + Unpin + Send,
     U: AsyncRead + AsyncWrite + Unpin + Send,
@@ -4802,7 +4859,7 @@ async fn relay_passthrough_with_credentials_inner<C, U>(
     ctx: &L7EvalContext,
     generation_guard: &PolicyGenerationGuard,
     middleware: Option<&PassthroughMiddleware<'_>>,
-) -> Result<()>
+) -> Result<RelayEnd>
 where
     C: AsyncRead + AsyncWrite + Unpin + Send,
     U: AsyncRead + AsyncWrite + Unpin + Send,
@@ -4813,10 +4870,11 @@ where
     // `allow_encoded_slash` opt-in applies.
     let provider = crate::l7::rest::RestProvider::default();
     let mut request_count: u64 = 0;
+    let mut completed = RelayEnd::Closed;
     let mut grant_ctx = ctx.clone();
     loop {
         if close_if_stale(generation_guard, ctx) {
-            return Ok(());
+            return Ok(RelayEnd::PolicyChanged);
         }
 
         let observation_context = ctx
@@ -4840,8 +4898,12 @@ where
             }
         };
         let req = match parse_next_http_request(parsed, upstream, ctx).await {
-            Ok(Some(req)) => req,
-            Ok(None) => break, // The HTTP connection is no longer reusable.
+            Ok(ControlFlow::Continue(req)) => req,
+            // The HTTP connection is no longer reusable.
+            Ok(ControlFlow::Break(end)) => {
+                completed = end;
+                break;
+            }
             Err(e) => {
                 if is_benign_connection_error(&e) {
                     break;
@@ -4849,7 +4911,7 @@ where
                 let detail =
                     parse_rejection_detail(&e.to_string(), ParseRejectionMode::Passthrough);
                 emit_parse_rejection(ctx, &detail, "http-parser");
-                return Ok(());
+                return Ok(RelayEnd::Stopped(detail));
             }
         };
         let correlation = if inspected {
@@ -4863,10 +4925,10 @@ where
             reject_request_authority_mismatch(client, ctx, &req.action, receipt)
                 .await
                 .map_err(&capture_error)?;
-            return Ok(());
+            return Ok(RelayEnd::stopped(REQUEST_AUTHORITY_MISMATCH));
         }
         if close_if_stale(generation_guard, ctx) {
-            return Ok(());
+            return Ok(RelayEnd::PolicyChanged);
         }
 
         if generation_guard.captured_generation() != selected_generation
@@ -4878,7 +4940,7 @@ where
             if let Some(Ok(Some((chain, _)))) = &middleware_selection
                 && chain.is_empty() == inspected
             {
-                return Ok(());
+                return Ok(RelayEnd::PolicyChanged);
             }
         }
 
@@ -4891,7 +4953,7 @@ where
                 reject_credential_resolution(client, ctx, &req.action, &error, receipt)
                     .await
                     .map_err(&capture_error)?;
-                return Ok(());
+                return Ok(RelayEnd::stopped(CREDENTIAL_RESOLUTION_FAILED));
             }
         };
 
@@ -4924,7 +4986,7 @@ where
             // Stop if the tunnel's policy is stale or, for a live selection,
             // the middleware changed between the selection and the check.
             let Some((chain, runner)) = selection.map_err(&capture_error)? else {
-                return Ok(());
+                return Ok(RelayEnd::PolicyChanged);
             };
             let exchange = crate::l7::middleware::HttpMiddlewareExchange::new(
                 request_id.clone(),
@@ -4961,7 +5023,7 @@ where
                     )
                     .await
                     .map_err(&capture_error)?;
-                    return Ok(());
+                    return Ok(RelayEnd::stopped("request middleware timed out"));
                 }
                 MiddlewareApplyResult::Denied {
                     denial,
@@ -4987,7 +5049,7 @@ where
                     )
                     .await
                     .map_err(&capture_error)?;
-                    return Ok(());
+                    return Ok(middleware_stop(denial.is_some()));
                 }
                 MiddlewareApplyResult::AdmissionExhausted => {
                     correlation.reject_inspection(
@@ -5011,7 +5073,7 @@ where
                     )
                     .await
                     .map_err(&capture_error)?;
-                    return Ok(());
+                    return Ok(RelayEnd::stopped("request middleware admission exhausted"));
                 }
             };
             response_selection = Some(exchange);
@@ -5049,7 +5111,7 @@ where
             write_bad_gateway_response(client, Some(&request_id))
                 .await
                 .map_err(&capture_error)?;
-            return Ok(());
+            return Ok(RelayEnd::stopped(CREDENTIAL_PREPARATION_FAILED));
         };
         let ctx = &grant_ctx;
         if let Some(body) = live_body.as_deref_mut() {
@@ -5065,7 +5127,7 @@ where
         // Forward request with credential rewriting and relay the response.
         // relay_http_request_with_resolver handles both directions: it sends
         // the request upstream and reads the response back to the client.
-        let Some(outcome) = relay_http_request_with_body_observed(
+        let outcome = match relay_http_request_with_body_observed(
             &req_with_auth,
             client,
             upstream,
@@ -5086,13 +5148,17 @@ where
         )
         .await
         .map_err(&capture_error)?
-        else {
-            return Ok(());
+        {
+            ControlFlow::Continue(outcome) => outcome,
+            ControlFlow::Break(end) => return Ok(end),
         };
 
         match outcome {
             RelayOutcome::Reusable => {} // continue loop
-            RelayOutcome::Consumed => break,
+            RelayOutcome::Consumed(end) => {
+                completed = end;
+                break;
+            }
             RelayOutcome::Upgraded { overflow, .. } => {
                 return handle_upgrade(
                     client,
@@ -5117,7 +5183,7 @@ where
         "Credential injection relay completed"
     );
 
-    Ok(())
+    Ok(completed)
 }
 
 /// Write the generic empty `502`. A refused token grant passes its request ID,
@@ -5298,7 +5364,7 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(outcome.is_none());
+        assert!(outcome.is_break());
         drop(client);
         let mut response = String::new();
         caller.read_to_string(&mut response).await.unwrap();
@@ -5397,7 +5463,7 @@ mod tests {
         if disconnect_client {
             assert!(outcome.is_err());
         } else {
-            assert!(outcome.expect("reject body locally").is_none());
+            assert!(outcome.expect("reject body locally").is_break());
         }
         drop(client);
         if let Some(mut caller) = caller {
@@ -5762,7 +5828,7 @@ mod tests {
         )
         .await
         .expect("typed credential denial");
-        assert!(outcome.is_none());
+        assert!(outcome.is_break());
         drop(client);
         drop(upstream);
 
@@ -6077,7 +6143,7 @@ mod tests {
                 )
                 .await
                 .unwrap();
-                assert!(outcome.is_none());
+                assert!(outcome.is_break());
                 drop(client);
                 drop(upstream);
                 let mut response = String::new();
@@ -13166,7 +13232,7 @@ network_policies:
         F: FnOnce(
             tokio::io::DuplexStream,
             tokio::io::DuplexStream,
-        ) -> tokio::task::JoinHandle<Result<()>>,
+        ) -> tokio::task::JoinHandle<Result<RelayEnd>>,
     {
         let (mut app, relay_client) = tokio::io::duplex(8192);
         let (relay_upstream, mut upstream) = tokio::io::duplex(8192);
@@ -13410,6 +13476,7 @@ network_policies:
             deny_unsupported_upgrade_if_requested(&request, config, &ctx, None, &mut client, None)
                 .await
                 .unwrap()
+                .is_some()
         );
         let events = capture.json_events();
         assert!(
@@ -16525,7 +16592,7 @@ network_policies:
         )
         .await
         .unwrap();
-        assert!(matches!(outcome, RelayOutcome::Consumed));
+        assert!(matches!(outcome, RelayOutcome::Consumed(_)));
         drop(relay_client);
         drop(relay_upstream);
         let mut response = String::new();

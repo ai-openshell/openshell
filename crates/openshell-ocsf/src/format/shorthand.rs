@@ -262,8 +262,25 @@ impl OcsfEvent {
                     .as_ref()
                     .map(|r| format!(" [policy:{} engine:{}]", r.name, r.rule_type))
                     .unwrap_or_default();
-                // For denied events, surface the reason from status_detail
-                let reason_ctx = if action == "DENIED" {
+                let traffic_ctx = e
+                    .cumulative_traffic
+                    .as_ref()
+                    .map(|traffic| {
+                        let duration = e
+                            .base
+                            .duration
+                            .map(|ms| format!(" duration_ms:{ms}"))
+                            .unwrap_or_default();
+                        format!(
+                            " [bytes_in:{} bytes_out:{}{duration}]",
+                            traffic.bytes_in, traffic.bytes_out
+                        )
+                    })
+                    .unwrap_or_default();
+                // For denied events and interrupted connections, surface the reason
+                let reason_ctx = if action == "DENIED"
+                    || e.base.status == Some(crate::enums::StatusId::Failure)
+                {
                     reason_tag(&e.base)
                 } else {
                     String::new()
@@ -298,7 +315,9 @@ impl OcsfEvent {
                 } else {
                     String::new()
                 };
-                format!("NET:{activity} {sev}{detail}{rule_ctx}{reason_ctx}{message_ctx}")
+                format!(
+                    "NET:{activity} {sev}{detail}{rule_ctx}{traffic_ctx}{reason_ctx}{message_ctx}"
+                )
             }
 
             Self::HttpActivity(e) => {
@@ -639,7 +658,7 @@ impl OcsfEvent {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::enums::{ActionId, ConfidenceId, DispositionId, LaunchTypeId, StateId};
+    use crate::enums::{ActionId, ConfidenceId, DispositionId, LaunchTypeId, StateId, StatusId};
     use crate::events::EventClass;
     use crate::events::base_event::BaseEventData;
     use crate::events::{
@@ -712,6 +731,7 @@ mod tests {
             actor: Some(Actor::process(Process::new("python3", 42))),
             firewall_rule: Some(FirewallRule::new("default-egress", "mechanistic")),
             connection_info: None,
+            cumulative_traffic: None,
             action: Some(ActionId::Allowed),
             disposition: Some(DispositionId::Allowed),
             is_src_dst_assignment_known: None,
@@ -738,6 +758,7 @@ mod tests {
             actor: Some(Actor::process(Process::new("node", 1234))),
             firewall_rule: Some(FirewallRule::new("bypass-detect", "nftables")),
             connection_info: Some(ConnectionInfo::new("tcp")),
+            cumulative_traffic: None,
             action: Some(ActionId::Denied),
             disposition: Some(DispositionId::Blocked),
             is_src_dst_assignment_known: Some(true),
@@ -747,6 +768,45 @@ mod tests {
         assert_eq!(
             shorthand,
             "NET:REFUSE [MED] DENIED node(1234) -> 93.184.216.34:443/tcp [policy:bypass-detect engine:nftables]"
+        );
+    }
+
+    fn close_event(status: StatusId, detail: Option<&str>) -> OcsfEvent {
+        let mut base = base(EventClass::NetworkActivity, 2, "Close");
+        base.set_time_range(1_742_047_197_500, 1_742_047_200_000);
+        base.set_status(status);
+        if let Some(detail) = detail {
+            base.set_status_detail(detail);
+        }
+        base.set_message("CLOSE api.example.com:443");
+        OcsfEvent::NetworkActivity(NetworkActivityEvent {
+            base,
+            src_endpoint: None,
+            dst_endpoint: Some(Endpoint::from_domain("api.example.com", 443)),
+            proxy_endpoint: None,
+            actor: Some(Actor::process(Process::new("python3", 42))),
+            firewall_rule: Some(FirewallRule::new("default-egress", "opa")),
+            connection_info: Some(ConnectionInfo::new("tcp").with_uid("conn-1")),
+            cumulative_traffic: Some(NetworkTraffic::new(2_048, 512)),
+            action: None,
+            disposition: None,
+            is_src_dst_assignment_known: None,
+        })
+    }
+
+    #[test]
+    fn test_network_close_shorthand_reports_totals() {
+        assert_eq!(
+            close_event(StatusId::Success, None).format_shorthand(),
+            "NET:CLOSE [INFO] python3(42) -> api.example.com:443/tcp [policy:default-egress engine:opa] [bytes_in:2048 bytes_out:512 duration_ms:2500]"
+        );
+    }
+
+    #[test]
+    fn test_network_close_shorthand_reports_interruption_reason() {
+        assert_eq!(
+            close_event(StatusId::Failure, Some("policy changed")).format_shorthand(),
+            "NET:CLOSE [INFO] python3(42) -> api.example.com:443/tcp [policy:default-egress engine:opa] [bytes_in:2048 bytes_out:512 duration_ms:2500] [reason:policy changed]"
         );
     }
 
@@ -767,6 +827,7 @@ mod tests {
             action: Some(ActionId::Allowed),
             disposition: None,
             observation_point_id: None,
+            connection_info: None,
         });
 
         let shorthand = event.format_shorthand();
@@ -796,6 +857,7 @@ mod tests {
             action: Some(ActionId::Allowed),
             disposition: Some(DispositionId::Allowed),
             observation_point_id: None,
+            connection_info: None,
         });
 
         let shorthand = event.format_shorthand();
@@ -826,6 +888,7 @@ mod tests {
             action: Some(ActionId::Allowed),
             disposition: Some(DispositionId::Allowed),
             observation_point_id: None,
+            connection_info: None,
         });
 
         let shorthand = event.format_shorthand();
@@ -852,6 +915,7 @@ mod tests {
             action: Some(ActionId::Denied),
             disposition: Some(DispositionId::Blocked),
             observation_point_id: None,
+            connection_info: None,
         });
 
         let denied_shorthand = denied_event.format_shorthand();
@@ -876,6 +940,7 @@ mod tests {
             actor: Some(Actor::process(Process::new("curl", 1618))),
             firewall_rule: Some(FirewallRule::new("-", "ssrf")),
             connection_info: None,
+            cumulative_traffic: None,
             action: Some(ActionId::Denied),
             disposition: Some(DispositionId::Blocked),
             is_src_dst_assignment_known: None,
@@ -902,6 +967,7 @@ mod tests {
             actor: Some(Actor::process(Process::new("python3", 42))),
             firewall_rule: Some(FirewallRule::new("default-egress", "mechanistic")),
             connection_info: None,
+            cumulative_traffic: None,
             action: Some(ActionId::Allowed),
             disposition: Some(DispositionId::Allowed),
             is_src_dst_assignment_known: None,
@@ -928,6 +994,7 @@ mod tests {
             actor: None,
             firewall_rule: None,
             connection_info: None,
+            cumulative_traffic: None,
             action: None,
             disposition: None,
             is_src_dst_assignment_known: None,
@@ -961,6 +1028,7 @@ mod tests {
             action: Some(ActionId::Denied),
             disposition: Some(DispositionId::Blocked),
             observation_point_id: None,
+            connection_info: None,
         });
 
         let shorthand = event.format_shorthand();
@@ -987,6 +1055,7 @@ mod tests {
             actor: None,
             firewall_rule: None,
             connection_info: None,
+            cumulative_traffic: None,
             action: Some(ActionId::Denied),
             disposition: Some(DispositionId::Blocked),
             is_src_dst_assignment_known: None,
@@ -1080,6 +1149,7 @@ mod tests {
             action: Some(ActionId::Allowed),
             disposition: None,
             observation_point_id: None,
+            connection_info: None,
         });
 
         let shorthand = event.format_shorthand();
@@ -1284,7 +1354,7 @@ mod tests {
     #[test]
     fn test_lifecycle_shorthand() {
         let mut b = base(EventClass::ApplicationLifecycle, 3, "Start");
-        b.set_status(crate::enums::StatusId::Success);
+        b.set_status(StatusId::Success);
         let event = OcsfEvent::ApplicationLifecycle(ApplicationLifecycleEvent {
             base: b,
             app: Product {

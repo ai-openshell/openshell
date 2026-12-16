@@ -752,9 +752,8 @@ where
                         Ok(RelayOutcome::Reusable) => {
                             finish_response(&mut client_writer, true).await
                         }
-                        Ok(RelayOutcome::Consumed | RelayOutcome::Upgraded { .. }) => {
-                            Ok(RelayOutcome::Consumed)
-                        }
+                        Ok(RelayOutcome::Consumed(end)) => Ok(RelayOutcome::Consumed(end)),
+                        Ok(RelayOutcome::Upgraded { .. }) => Ok(RelayOutcome::Consumed(RelayEnd::Closed)),
                         Err(_) => Err(error),
                     };
                 }
@@ -785,9 +784,8 @@ where
             let _ = upstream_writer.shutdown().await;
             match responded? {
                 RelayOutcome::Reusable => finish_response(&mut client_writer, true).await,
-                RelayOutcome::Consumed | RelayOutcome::Upgraded { .. } => {
-                    Ok(RelayOutcome::Consumed)
-                }
+                RelayOutcome::Consumed(end) => Ok(RelayOutcome::Consumed(end)),
+                RelayOutcome::Upgraded { .. } => Ok(RelayOutcome::Consumed(RelayEnd::Closed)),
             }
         }
     }

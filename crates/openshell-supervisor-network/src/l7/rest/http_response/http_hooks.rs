@@ -238,7 +238,9 @@ where
             .await?;
         }
         return Ok(if preflight.denial.is_some() {
-            ResponseMiddlewareResult::Relayed(Some(RelayOutcome::Consumed))
+            ResponseMiddlewareResult::Relayed(Some(RelayOutcome::Consumed(RelayEnd::stopped(
+                RESPONSE_DENIED_BY_MIDDLEWARE,
+            ))))
         } else {
             ResponseMiddlewareResult::Failed("middleware_response_preflight")
         });
@@ -342,7 +344,7 @@ where
             }
             Ok(())
         };
-        let relayed = tokio::try_join!(feed, write).map(drop);
+        let relayed = tokio::try_join!(feed, write).map(|(idle_timed_out, ())| idle_timed_out);
         if let Err(error) = &relayed {
             let _ = abort.send(error.end_reason());
         }
@@ -352,7 +354,7 @@ where
     let framing = writer.framing;
 
     let failure = match (finish, relayed) {
-        (Ok(finish), Ok(())) => {
+        (Ok(finish), Ok(idle_timed_out)) => {
             emit_http_response_stage_events(
                 response_correlation,
                 middleware.policy_name,
@@ -370,16 +372,16 @@ where
                 })?;
             }
             record_allowed_response(response_correlation);
-            return Ok(ResponseMiddlewareResult::Relayed(Some(
-                if server_wants_close
-                    || framing == Some(OutputFraming::CloseDelimited)
-                    || (matches!(body_length, BodyLength::None) && event_stream)
-                {
-                    RelayOutcome::Consumed
-                } else {
-                    RelayOutcome::Reusable
-                },
-            )));
+            return Ok(ResponseMiddlewareResult::Relayed(Some(if idle_timed_out {
+                RelayOutcome::Consumed(RelayEnd::stopped(RESPONSE_IDLE_TIMEOUT))
+            } else if server_wants_close
+                || framing == Some(OutputFraming::CloseDelimited)
+                || (matches!(body_length, BodyLength::None) && event_stream)
+            {
+                RelayOutcome::Consumed(RelayEnd::Closed)
+            } else {
+                RelayOutcome::Reusable
+            })));
         }
         (Err(failure), relayed) => {
             emit_http_response_stage_events(
@@ -391,7 +393,7 @@ where
             );
             match relayed {
                 // The stages failed or rejected the response.
-                Ok(()) => Ok(failure),
+                Ok(_) => Ok(failure),
                 Err(error) => Err(error),
             }
         }
@@ -505,7 +507,9 @@ where
                 .await?;
             }
             Ok(if failure.denial.is_some() {
-                ResponseMiddlewareResult::Relayed(Some(RelayOutcome::Consumed))
+                ResponseMiddlewareResult::Relayed(Some(RelayOutcome::Consumed(RelayEnd::stopped(
+                    RESPONSE_DENIED_BY_MIDDLEWARE,
+                ))))
             } else {
                 ResponseMiddlewareResult::Failed("middleware_response_finalize")
             })
@@ -520,6 +524,7 @@ fn record_relay_error(correlation: Option<&RequestCorrelation>, error: &BodyRela
 
 /// Feed the upstream body to the stages in units of at most `limit` bytes.
 /// Upstream silence is never a failure: a stream ends when its framing ends.
+/// Returns whether the idle timeout ended a close-delimited body.
 #[allow(clippy::too_many_arguments)]
 async fn feed_response_body<R: AsyncRead + Unpin>(
     reader: &mut BufferedResponseReader<'_, R>,
@@ -530,7 +535,8 @@ async fn feed_response_body<R: AsyncRead + Unpin>(
     generation_guard: Option<&PolicyGenerationGuard>,
     connection_nominated: &[String],
     input: mpsc::Sender<HttpBodyInput>,
-) -> std::result::Result<(), BodyRelayError> {
+) -> std::result::Result<bool, BodyRelayError> {
+    let mut idle_timed_out = false;
     let current = || {
         generation_guard
             .map_or(Ok(()), PolicyGenerationGuard::ensure_current)
@@ -610,10 +616,13 @@ async fn feed_response_body<R: AsyncRead + Unpin>(
                     // event stream ends the body, as for an uninspected response.
                     let unit = if event_stream {
                         read.await
+                    } else if let Ok(unit) =
+                        tokio::time::timeout(RELAY_EOF_IDLE_TIMEOUT, read).await
+                    {
+                        unit
                     } else {
-                        tokio::time::timeout(RELAY_EOF_IDLE_TIMEOUT, read)
-                            .await
-                            .unwrap_or(Ok(None))
+                        idle_timed_out = true;
+                        Ok(None)
                     }
                     .map_err(BodyRelayError::Upstream)?;
                     let Some(unit) = unit else {
@@ -632,10 +641,11 @@ async fn feed_response_body<R: AsyncRead + Unpin>(
         Ok(())
     };
     // The stages may stop while the upstream is silent.
-    tokio::select! {
+    let result = tokio::select! {
         result = feed => result,
         () = input.closed() => Ok(()),
-    }
+    };
+    result.map(|()| idle_timed_out)
 }
 
 async fn read_trailer_fields<R: AsyncRead + Unpin>(

@@ -181,7 +181,9 @@ where
     // upgraded protocol and must be forwarded before switching.
     if status_code == 101 {
         if !options.client_requested_upgrade {
-            return Ok(RelayOutcome::Consumed);
+            return Ok(RelayOutcome::Consumed(RelayEnd::stopped(
+                UNREQUESTED_UPGRADE,
+            )));
         }
         let (websocket_permessage_deflate, websocket_subprotocol) = validate_websocket_response(
             &header_str,
@@ -221,10 +223,11 @@ where
         ))
         .await?
     {
-        return if matches!(outcome, RelayOutcome::Consumed) {
-            finish_response(client, true).await
-        } else {
-            Ok(outcome)
+        return match outcome {
+            RelayOutcome::Consumed(end) => finish_response(client, true)
+                .await
+                .map(|_| RelayOutcome::Consumed(end)),
+            outcome => Ok(outcome),
         };
     }
 
@@ -260,15 +263,16 @@ where
                 client.write_all(overflow).await.into_diagnostic()?;
                 client.flush().await.into_diagnostic()?;
             }
-            if event_stream {
+            let end = if event_stream {
                 relay_until_eof_without_idle_timeout(upstream, client).await?;
+                RelayEnd::Closed
             } else {
-                relay_until_eof(upstream, client).await?;
-            }
+                relay_until_eof(upstream, client).await?
+            };
             client.flush().await.into_diagnostic()?;
             client.shutdown().await.into_diagnostic()?;
             record_allowed_response(options.correlation);
-            return Ok(RelayOutcome::Consumed);
+            return Ok(RelayOutcome::Consumed(end));
         }
         // No Connection: close — an HTTP/1.1 keep-alive server that omits
         // framing headers has an empty body.  Forward headers and continue
@@ -488,7 +492,7 @@ where
     client.flush().await.into_diagnostic()?;
     if close {
         client.shutdown().await.into_diagnostic()?;
-        Ok(RelayOutcome::Consumed)
+        Ok(RelayOutcome::Consumed(RelayEnd::Closed))
     } else {
         Ok(RelayOutcome::Reusable)
     }
@@ -569,7 +573,9 @@ where
     }?;
     Ok(match response {
         ResponseMiddlewareResult::Relayed(outcome) => outcome,
-        ResponseMiddlewareResult::Failed(_) => Some(RelayOutcome::Consumed),
+        ResponseMiddlewareResult::Failed(_) => Some(RelayOutcome::Consumed(RelayEnd::stopped(
+            RESPONSE_MIDDLEWARE_FAILED,
+        ))),
     })
 }
 
@@ -790,7 +796,9 @@ where
             .await?;
         }
         return Ok(if preflight.denial.is_some() {
-            ResponseMiddlewareResult::Relayed(Some(RelayOutcome::Consumed))
+            ResponseMiddlewareResult::Relayed(Some(RelayOutcome::Consumed(RelayEnd::stopped(
+                RESPONSE_DENIED_BY_MIDDLEWARE,
+            ))))
         } else {
             ResponseMiddlewareResult::Failed("response_middleware_preflight")
         });
@@ -900,7 +908,7 @@ where
         record_allowed_response(response_correlation);
         return Ok(ResponseMiddlewareResult::Relayed(Some(
             if server_wants_close {
-                RelayOutcome::Consumed
+                RelayOutcome::Consumed(RelayEnd::Closed)
             } else {
                 RelayOutcome::Reusable
             },
@@ -950,6 +958,7 @@ where
     }
 
     let mut reader = BufferedResponseReader::new(upstream, &buffered[header_end..]);
+    let mut idle_timed_out = false;
     let body_result = relay_normalized_response_body(
         &mut reader,
         &mut session,
@@ -967,6 +976,7 @@ where
         status_code,
         &connection_nominated_headers,
         response_correlation,
+        &mut idle_timed_out,
     )
     .await;
     let trailers = match body_result {
@@ -1054,7 +1064,9 @@ where
             }
             return Ok(
                 if middleware_stop.is_some_and(|stop| stop.failure.denial.is_some()) {
-                    ResponseMiddlewareResult::Relayed(Some(RelayOutcome::Consumed))
+                    ResponseMiddlewareResult::Relayed(Some(RelayOutcome::Consumed(
+                        RelayEnd::stopped(RESPONSE_DENIED_BY_MIDDLEWARE),
+                    )))
                 } else {
                     ResponseMiddlewareResult::Failed("response_middleware_body")
                 },
@@ -1135,7 +1147,9 @@ where
                 .await?;
             }
             return Ok(if error.denial.is_some() {
-                ResponseMiddlewareResult::Relayed(Some(RelayOutcome::Consumed))
+                ResponseMiddlewareResult::Relayed(Some(RelayOutcome::Consumed(RelayEnd::stopped(
+                    RESPONSE_DENIED_BY_MIDDLEWARE,
+                ))))
             } else {
                 ResponseMiddlewareResult::Failed("response_middleware_finish")
             });
@@ -1213,16 +1227,16 @@ where
     }
     client.flush().await.into_diagnostic()?;
     record_allowed_response(response_correlation);
-    Ok(ResponseMiddlewareResult::Relayed(Some(
-        if server_wants_close
-            || (committed && close_delimited_output)
-            || (matches!(body_length, BodyLength::None) && event_stream)
-        {
-            RelayOutcome::Consumed
-        } else {
-            RelayOutcome::Reusable
-        },
-    )))
+    Ok(ResponseMiddlewareResult::Relayed(Some(if idle_timed_out {
+        RelayOutcome::Consumed(RelayEnd::stopped(RESPONSE_IDLE_TIMEOUT))
+    } else if server_wants_close
+        || (committed && close_delimited_output)
+        || (matches!(body_length, BodyLength::None) && event_stream)
+    {
+        RelayOutcome::Consumed(RelayEnd::Closed)
+    } else {
+        RelayOutcome::Reusable
+    })))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1259,7 +1273,7 @@ where
     if is_bodiless_response(request_method, status_code) {
         client.flush().await.into_diagnostic()?;
         return Ok(if server_wants_close {
-            RelayOutcome::Consumed
+            RelayOutcome::Consumed(RelayEnd::Closed)
         } else {
             RelayOutcome::Reusable
         });
@@ -1289,13 +1303,14 @@ where
             if !overflow.is_empty() {
                 client.write_all(overflow).await.into_diagnostic()?;
             }
-            if event_stream {
+            let end = if event_stream {
                 relay_until_eof_without_idle_timeout(upstream, client).await?;
+                RelayEnd::Closed
             } else {
-                relay_until_eof(upstream, client).await?;
-            }
+                relay_until_eof(upstream, client).await?
+            };
             client.flush().await.into_diagnostic()?;
-            return Ok(RelayOutcome::Consumed);
+            return Ok(RelayOutcome::Consumed(end));
         }
         BodyLength::None => {
             if !overflow.is_empty() {
@@ -1305,7 +1320,7 @@ where
     }
     client.flush().await.into_diagnostic()?;
     Ok(if server_wants_close {
-        RelayOutcome::Consumed
+        RelayOutcome::Consumed(RelayEnd::Closed)
     } else {
         RelayOutcome::Reusable
     })
@@ -1902,6 +1917,7 @@ async fn relay_normalized_response_body<R, C>(
     status_code: u16,
     connection_nominated_headers: &[String],
     correlation: Option<&RequestCorrelation>,
+    idle_timed_out: &mut bool,
 ) -> Result<Vec<HttpHeader>>
 where
     R: AsyncRead + Unpin,
@@ -2073,6 +2089,7 @@ where
                     if whole_deadline.is_some_and(|d| d <= tokio::time::Instant::now()) {
                         expire_whole_body_deadline(session, client, &mut framing).await?;
                     } else if pending.is_empty() {
+                        *idle_timed_out = true;
                         return Ok(Vec::new());
                     } else {
                         flush_normalized_response_bytes(
@@ -3089,7 +3106,7 @@ mod tests {
         .await
         .expect("middleware denial response");
 
-        assert!(matches!(outcome, RelayOutcome::Consumed));
+        assert!(matches!(outcome, RelayOutcome::Consumed(_)));
         assert!(client.starts_with(b"HTTP/1.1 403 Forbidden\r\n"));
         assert!(
             String::from_utf8_lossy(&client)
@@ -3197,7 +3214,7 @@ mod tests {
             ))
             .await
             .expect("local failure response is delivered");
-            assert!(matches!(outcome, RelayOutcome::Consumed));
+            assert!(matches!(outcome, RelayOutcome::Consumed(_)));
             assert!(client.starts_with(b"HTTP/1.1 502 Bad Gateway\r\n"));
         }))
         .await;
