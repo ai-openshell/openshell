@@ -2337,6 +2337,7 @@ dependencies = [
  "prost",
  "prost-types",
  "protoc-bin-vendored",
+ "regex",
  "rustix 1.1.6",
  "rustls",
  "serde",
