@@ -51,8 +51,9 @@ rustls-native-certs = "0.8"
 # the direct ssh-key 0.7.0 dependency on curve25519-dalek in russh 0.66.2.
 # Keep the SSH algorithms from russh 0.65. The 0.66 defaults also enable
 # ML-DSA keys and ML-KEM with NIST curves.
+# No default backend: server's aws-lc/openssl features forward the selection.
 russh = { version = "=0.66.0", default-features = false, features = [
-    "aws-lc-rs", "flate2",
+    "flate2",
     "cipher-aes-cbc", "cipher-aes-ctr", "cipher-aes-gcm",
     "kex-dh", "kex-ecdh", "kex-mlkem",
     "key-ecdsa", "key-rsa", "key-encryption", "hash-sha1",

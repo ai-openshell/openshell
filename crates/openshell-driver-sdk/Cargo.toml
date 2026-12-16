@@ -16,7 +16,9 @@ repository.workspace = true
 # ai-openshell/desktop (#5200, #6167); they inherit their executable backend
 # here. Every consumer of this crate is an executable, so no embedder's
 # selection is overridden.
-default = ["openshell-crypto/aws-lc"]
+default = ["aws-lc"]
+aws-lc = ["openshell-crypto/aws-lc"]
+openssl = ["openshell-crypto/openssl"]
 
 [dependencies]
 http = { workspace = true }
