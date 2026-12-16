@@ -9883,6 +9883,54 @@ process: {{ run_as_user: sandbox, run_as_group: sandbox }}
         }
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn guarded_connect_retries_unsupported_family_only_while_epoch_is_current() {
+        let _guard = crate::test_support::lock_nat64_test().await;
+        let engine = Arc::new(
+            native_identity_engine(
+                include_str!("../data/sandbox-policy.rego"),
+                POLICY_DNS_OPEN_POLICY,
+            )
+            .unwrap(),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ipv4 = listener.local_addr().unwrap();
+        let ipv6 = "[::1]:80".parse().unwrap();
+        let attempts = std::cell::RefCell::new(Vec::new());
+        let dial = async |addr: SocketAddr| {
+            attempts.borrow_mut().push(addr);
+            if addr.is_ipv6() {
+                return Err(std::io::Error::from_raw_os_error(libc::EAFNOSUPPORT));
+            }
+            tokio::net::TcpSocket::new_v4()?.connect(addr).await
+        };
+        let service = |switch_on_call| {
+            PolicyDnsService::new(
+                engine.clone(),
+                EpochSwitchResolver::new(None, switch_on_call, None),
+                policy_dns_test_store(),
+                None,
+            )
+        };
+        let addrs = [ipv6, ipv4];
+        let dns = service(usize::MAX);
+        let stream = destination::connect_each_guarded(&addrs, &dns, 1, &dial)
+            .await
+            .unwrap();
+        assert_eq!(stream.peer_addr().unwrap(), ipv4);
+        assert!(stream.nodelay().unwrap());
+        assert_eq!(attempts.take(), addrs);
+
+        // The resolver changes after the first error, before the IPv4 dial.
+        let revoked = service(2);
+        assert!(matches!(
+            destination::connect_each_guarded(&addrs, &revoked, 1, &dial).await,
+            Err(GuardedConnectError::StaleNat64)
+        ));
+        assert_eq!(attempts.take(), [ipv6]);
+    }
+
     #[tokio::test]
     async fn pinned_transparent_plan_refuses_nat64_epoch_change_during_validation() {
         let _nat64_guard = crate::test_support::lock_nat64_test().await;

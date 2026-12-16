@@ -463,14 +463,27 @@ pub(crate) async fn connect_addrs_guarded<R: TrustedResolver>(
             .await
             .map_err(GuardedConnectError::Io);
     };
-    let mut last_err = None;
-    for &addr in addrs {
+    connect_each_guarded(addrs, service, expected, async |addr| {
+        // Socket creation can fail for just one family. Treat it like a
+        // failed connect so another validated address can still succeed.
         let socket = match addr {
             SocketAddr::V4(_) => TcpSocket::new_v4(),
             SocketAddr::V6(_) => TcpSocket::new_v6(),
-        }
-        .map_err(GuardedConnectError::Io)?;
-        let mut connect_fut = Box::pin(socket.connect(addr));
+        }?;
+        socket.connect(addr).await
+    })
+    .await
+}
+
+pub(super) async fn connect_each_guarded<R: TrustedResolver>(
+    addrs: &[SocketAddr],
+    service: &PolicyDnsService<R>,
+    expected: u64,
+    dial: impl AsyncFn(SocketAddr) -> std::io::Result<TcpStream>,
+) -> Result<TcpStream, GuardedConnectError> {
+    let mut last_err = None;
+    for &addr in addrs {
+        let mut connect_fut = std::pin::pin!(dial(addr));
         let mut started = false;
         let result = std::future::poll_fn(|cx| {
             if !started {
