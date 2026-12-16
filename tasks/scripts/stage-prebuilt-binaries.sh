@@ -147,15 +147,27 @@ patch_workspace_version() {
   cargo_toml_backup="$(mktemp)"
   cp "$cargo_toml" "$cargo_toml_backup"
   restore_cargo_toml=1
-  sed -E '/^\[workspace\.package\]/,/^\[/{s/^version[[:space:]]*=[[:space:]]*".*"/version = "'"${OPENSHELL_CARGO_VERSION}"'"/}' \
+  sed -E '/^\[workspace\.package\]/,/^\[/{s/^version[[:space:]]*=[[:space:]]*".*"/version = "'"${OPENSHELL_CARGO_VERSION}"'"/;}' \
     "$cargo_toml" >"${cargo_toml}.updated"
   mv "${cargo_toml}.updated" "$cargo_toml"
+  router_cargo_toml="${ROOT}/crates/openshell-service-router-envoy/Cargo.toml"
+  if [[ -f "$router_cargo_toml" ]]; then
+    router_cargo_toml_backup="$(mktemp)"
+    cp "$router_cargo_toml" "$router_cargo_toml_backup"
+    sed -E 's/^version[[:space:]]*=[[:space:]]*"[^"]*"/version = "'"${OPENSHELL_CARGO_VERSION}"'"/' \
+      "$router_cargo_toml" >"${router_cargo_toml}.updated"
+    mv "${router_cargo_toml}.updated" "$router_cargo_toml"
+  fi
 }
 
 restore_workspace_version() {
   if [[ "${restore_cargo_toml:-0}" == "1" ]]; then
     cp "$cargo_toml_backup" "$cargo_toml"
     rm -f "$cargo_toml_backup"
+    if [[ -n "${router_cargo_toml_backup:-}" ]]; then
+      cp "$router_cargo_toml_backup" "$router_cargo_toml"
+      rm -f "$router_cargo_toml_backup"
+    fi
   fi
 }
 
@@ -173,11 +185,16 @@ build_component_for_arch() {
   local binary_path
   local cargo_output_dir
   local build_rustflags
+  local manifest="${ROOT}/Cargo.toml"
 
   resolve_component "$component"
   target="$(target_triple "$arch" "$target_libc")"
   stage="${ROOT}/deploy/docker/.build/prebuilt-binaries/${arch}"
   features="${EXTRA_CARGO_FEATURES:-}"
+  if [[ "$component" == service-router-envoy ]]; then
+    manifest="${ROOT}/crates/openshell-service-router-envoy/Cargo.toml"
+    features=""
+  fi
   if [[ "$component" == "gateway" ]]; then
     features="${features} vendored-z3"
   fi
@@ -224,6 +241,7 @@ build_component_for_arch() {
     --release
     --target "$build_target"
     -p "$crate"
+    --manifest-path "$manifest"
   )
   if [[ "$artifact_kind" == lib ]]; then
     args+=(--lib)
@@ -248,7 +266,7 @@ build_component_for_arch() {
     CARGO_INCREMENTAL=0 mise x -- ${cargo_env[@]+"${cargo_env[@]}"} "${cargo_subcommand[@]}" "${args[@]}"
   )
 
-  cargo_output_dir="$(cd "$ROOT" && mise x -- cargo metadata --format-version=1 --no-deps | jq -er '.target_directory')"
+  cargo_output_dir="$(cd "$ROOT" && mise x -- cargo metadata --manifest-path "$manifest" --format-version=1 --no-deps | jq -er '.target_directory')"
   binary_path="${cargo_output_dir}/${target}/release/${binary}"
   if [[ "$target_libc" == "gnu" ]]; then
     "$SCRIPT_DIR/verify-glibc-symbols.sh" "$glibc_floor" "$binary_path"

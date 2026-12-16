@@ -2170,6 +2170,8 @@ mounted Envoy bootstrap and keep application certificates on supervisors. Match
 the loaded dynamic module ABI to the pinned Envoy image. Discovery
 readiness and the Envoy admin listener serve different purposes; keep both
 private and check an advertised application after rollout.
+For source builds and Linux component tests, follow the router crate README;
+the router uses a separate Cargo workspace.
 Use `workspaces: [name]` for a single workspace or `all_workspaces: true`; the
 module accepts only HTTPS with a discovery client certificate. It rejects
 loopback, link-local, unspecified, and multicast supervisor addresses. Transient

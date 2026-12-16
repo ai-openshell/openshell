@@ -167,7 +167,8 @@ jobs:
       - uses: ./.github/actions/setup-rust
         if: hashFiles('crates/openshell-service-router-envoy/Cargo.toml') != ''
         with:
-          cache-key: rust-checks-v2
+          cache-key: service-router-envoy-v1
+          workspaces: crates/openshell-service-router-envoy -> target
       - uses: ./.github/actions/build-service-router-envoy
         if: hashFiles('crates/openshell-service-router-envoy/Cargo.toml') != ''
         with:

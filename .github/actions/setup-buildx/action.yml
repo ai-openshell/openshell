@@ -12,20 +12,6 @@ inputs:
 runs:
   using: composite
   steps:
-    # Shell-based Buildx invocations need the runtime environment that GitHub
-    # otherwise supplies only to JavaScript actions.
-    - name: Expose GitHub Actions cache runtime
-      uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
-      with:
-        script: |
-          for (const name of ['ACTIONS_RESULTS_URL', 'ACTIONS_RUNTIME_TOKEN']) {
-            const value = process.env[name];
-            if (!value) throw new Error(`${name} is unavailable`);
-            if (name === 'ACTIONS_RUNTIME_TOKEN') core.setSecret(value);
-            core.exportVariable(name, value);
-          }
-          core.exportVariable('ACTIONS_CACHE_SERVICE_V2', 'true');
-
     - name: Set up Docker Buildx (local)
       uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       with:

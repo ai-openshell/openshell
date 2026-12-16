@@ -104,9 +104,10 @@ The SDK revision in `Cargo.toml` and the Envoy digest in
 `deploy/docker/Dockerfile.service-router-envoy` pin one module ABI. Update them together.
 The build tasks compile the Linux module against glibc 2.28 for the selected
 architecture and stage it in `deploy/docker/.build/prebuilt-binaries/<arch>/`.
+The router is a separate Cargo workspace. Build and test it with `--manifest-path`.
 
 ```shell
-cargo test --locked -p openshell-service-router-envoy --lib
+cargo test --locked --manifest-path crates/openshell-service-router-envoy/Cargo.toml --lib
 PREBUILT_ARCH=amd64 DOCKER_PLATFORM=linux/amd64 mise run build:docker:service-router-envoy
 PREBUILT_ARCH=arm64 DOCKER_PLATFORM=linux/arm64 mise run build:docker:service-router-envoy
 ```
@@ -119,9 +120,12 @@ renewal past the original expiry, owner takeover, and withdrawal.
 
 ```shell
 OPENSHELL_SERVICE_ROUTER_ENVOY_TEST_IMAGE=openshell/service-router-envoy:dev \
-  cargo test --locked -p openshell-service-router-envoy --test envoy -- --ignored --nocapture
+  cargo test --locked --manifest-path crates/openshell-service-router-envoy/Cargo.toml --test envoy -- --ignored --nocapture
 ```
 
 To test a prebuilt Linux module against the pinned upstream Envoy image, set
 `OPENSHELL_SERVICE_ROUTER_ENVOY_TEST_MODULE` to its absolute path instead. The test needs
-Docker host networking.
+Docker host networking on Linux and a routable host interface. Network tests fail
+immediately on other hosts; run them inside a Linux environment. The shipped
+bootstrap validation test also runs on macOS. Each network test starts its own
+Envoy instance and uses dynamically assigned listener ports.

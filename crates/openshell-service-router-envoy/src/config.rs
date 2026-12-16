@@ -121,26 +121,13 @@ impl ProxyConfig {
         {
             return Err("workspaces must contain at most 64 distinct names".to_string());
         }
-        // Unit fixtures can use an uncredentialled loopback mock. The shipped
-        // module accepts only HTTPS and has no plaintext configuration option.
-        let unit_fixture = cfg!(test)
-            && gateway.scheme() == "http"
-            && gateway.host_str().is_some_and(|host| {
-                host == "localhost"
-                    || host
-                        .parse::<std::net::IpAddr>()
-                        .is_ok_and(|ip| ip.is_loopback())
-            })
-            && self.discovery_client_cert.is_none()
-            && self.discovery_client_key.is_none()
-            && self.gateway_ca.is_none();
-        if gateway.scheme() != "https" && !unit_fixture {
+        if gateway.scheme() != "https" {
             return Err("discovery requires HTTPS".to_string());
         }
         if self.discovery_client_cert.is_some() != self.discovery_client_key.is_some() {
             return Err("client certificate and key must be configured together".to_string());
         }
-        if gateway.scheme() == "https" && self.discovery_client_cert.is_none() {
+        if self.discovery_client_cert.is_none() {
             return Err("HTTPS discovery requires a client certificate and key".to_string());
         }
         if self.max_connections_per_host == 0
@@ -157,6 +144,23 @@ impl ProxyConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plaintext_discovery_is_rejected_with_or_without_credentials() {
+        for credentials in [false, true] {
+            let mut config = serde_json::json!({
+                "gateway_endpoint": "http://127.0.0.1:8080",
+                "workspaces": ["default"],
+            });
+            if credentials {
+                config["discovery_client_cert"] = "/client/tls.crt".into();
+                config["discovery_client_key"] = "/client/tls.key".into();
+            }
+            assert!(
+                ProxyConfig::parse_and_validate(&serde_json::to_vec(&config).unwrap()).is_err()
+            );
+        }
+    }
 
     #[test]
     fn https_discovery_requires_a_complete_client_identity() {

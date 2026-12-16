@@ -840,13 +840,14 @@ are outside this preparation retry.
 ### Envoy service router images
 
 Branch Checks builds the `openshell-service-router-envoy` dynamic module and runs its real-Envoy
-component test on native amd64 and arm64 runners. These tests run without a live
+component tests on native amd64 and arm64 runners when router inputs change.
+Merge groups and manual runs always check the router. These tests run without a live
 gateway or cluster. The module carries cargo-auditable metadata and uses the
 pinned Envoy image ABI and glibc 2.28 floor. The regular image pipeline publishes
 and signs `service-router-envoy` alongside the gateway, sandbox, and supervisor images.
 
-Image checks read the release pipeline's `service-router-envoy` GHA layer cache and their own
-architecture-specific cache. They write separate `service-router-envoy-amd64`
-and `service-router-envoy-arm64` scopes so parallel builds do not overwrite each
-other. The shared Buildx setup exports the masked Actions runtime credentials
-needed by shell-based builds and selects cache API v2.
+The router has a separate Cargo workspace and Linux-only `service-router-envoy-v1`
+cache, seeded by `rust-cache.yml` with release and test artifacts. Its image jobs
+restore `service-router-envoy-amd64` or `service-router-envoy-arm64` layers from
+the same workflow. PR jobs only read these caches. Docker build actions keep
+cache credentials within the image-build step; `setup-buildx` exports none.

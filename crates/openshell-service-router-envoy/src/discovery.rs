@@ -383,13 +383,9 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         drop(listener);
+        let pki = crate::test_pki::TestPki::new();
         let config = ProxyConfig::parse_and_validate(
-            serde_json::to_string(&serde_json::json!({
-                "gateway_endpoint": format!("http://{address}"),
-                "workspaces": ["default"]
-            }))
-            .unwrap()
-            .as_bytes(),
+            &serde_json::to_vec(&pki.config(address.port())).unwrap(),
         )
         .unwrap();
         let (registry, revoked) = populated_registry(&config);
@@ -491,19 +487,21 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let (events, mut observed) = tokio::sync::mpsc::unbounded_channel();
+        let pki = crate::test_pki::TestPki::new();
+        let tls = pki.server_tls();
         let service = tokio::spawn(async move {
             tonic::transport::Server::builder()
+                .tls_config(tls)
+                .unwrap()
                 .add_service(ServiceDiscoveryServer::new(EmptyDiscovery(events)))
                 .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener))
                 .await
                 .unwrap();
         });
         let cfg = ProxyConfig::parse_and_validate(
-            serde_json::to_vec(&serde_json::json!({
-                "gateway_endpoint": format!("http://{address}"), "workspaces": ["default"]
-            }))
-            .unwrap()
-            .as_slice(),
+            serde_json::to_vec(&pki.config(address.port()))
+                .unwrap()
+                .as_slice(),
         )
         .unwrap();
         let registry = Arc::new(RouteRegistry::new(10, 10, Duration::from_secs(15), true, 1));
@@ -529,10 +527,9 @@ mod tests {
     async fn readiness_recovers_after_an_accept_error() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
-        let cfg = ProxyConfig::parse_and_validate(
-            br#"{"gateway_endpoint":"http://127.0.0.1:1","workspaces":["default"]}"#,
-        )
-        .unwrap();
+        let pki = crate::test_pki::TestPki::new();
+        let cfg =
+            ProxyConfig::parse_and_validate(&serde_json::to_vec(&pki.config(1)).unwrap()).unwrap();
         let registry = Arc::new(RouteRegistry::new(10, 10, Duration::from_secs(15), true, 1));
         registry
             .replace_snapshot(
@@ -566,10 +563,9 @@ mod tests {
 
     #[test]
     fn wrapped_transient_tls_errors_preserve_routes_and_connections() {
-        let cfg = ProxyConfig::parse_and_validate(
-            br#"{"gateway_endpoint":"http://127.0.0.1:1","workspaces":["default"]}"#,
-        )
-        .unwrap();
+        let pki = crate::test_pki::TestPki::new();
+        let cfg =
+            ProxyConfig::parse_and_validate(&serde_json::to_vec(&pki.config(1)).unwrap()).unwrap();
         for alert in [
             rustls::AlertDescription::InternalError,
             rustls::AlertDescription::HandshakeFailure,
@@ -591,8 +587,12 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let (events, mut observed) = tokio::sync::mpsc::unbounded_channel();
+        let pki = crate::test_pki::TestPki::new();
+        let tls = pki.server_tls();
         let service = tokio::spawn(async move {
             tonic::transport::Server::builder()
+                .tls_config(tls)
+                .unwrap()
                 .add_service(ServiceDiscoveryServer::new(LifecycleDiscovery(events)))
                 .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener))
                 .await
@@ -601,15 +601,10 @@ mod tests {
         let readiness = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let readiness_address = readiness.local_addr().unwrap();
         drop(readiness);
-        let config = ProxyConfig::parse_and_validate(
-            serde_json::to_string(&serde_json::json!({
-                "gateway_endpoint": format!("http://{address}"),
-                "workspaces": ["default"], "readiness_address": readiness_address,
-            }))
-            .unwrap()
-            .as_bytes(),
-        )
-        .unwrap();
+        let mut config = pki.config(address.port());
+        config["readiness_address"] = readiness_address.to_string().into();
+        let config =
+            ProxyConfig::parse_and_validate(&serde_json::to_vec(&config).unwrap()).unwrap();
         let registry = Arc::new(RouteRegistry::new(10, 10, Duration::from_secs(15), true, 1));
         let owner = Arc::new(spawn_background(config.clone(), registry.clone()).unwrap());
         assert_eq!(
