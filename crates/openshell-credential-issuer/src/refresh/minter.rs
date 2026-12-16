@@ -288,6 +288,7 @@ pub trait TokenMinter: Send + Sync {
 struct OAuth2RefreshToken;
 struct OAuth2ClientCredentials;
 struct GoogleServiceAccountJwt;
+#[cfg(feature = "aws-sts")]
 struct AwsStsAssumeRole;
 struct GithubAppInstallation;
 
@@ -320,6 +321,7 @@ impl TokenMinter for GoogleServiceAccountJwt {
 }
 
 #[async_trait]
+#[cfg(feature = "aws-sts")]
 impl TokenMinter for AwsStsAssumeRole {
     async fn mint(&self, request: &MintRequest) -> Result<MintedCredential, RefreshFailure> {
         mint_aws_sts_assume_role(request).await
@@ -328,15 +330,29 @@ impl TokenMinter for AwsStsAssumeRole {
 
 /// Immutable built-in-only registry. There is deliberately no registration API.
 pub struct BuiltInMinterRegistry {
-    entries: [(&'static str, &'static dyn TokenMinter); 5],
+    entries: &'static [(&'static str, &'static dyn TokenMinter)],
 }
 
+// `aws_sts_assume_role` stays a valid wire value either way (it is a
+// protobuf enum variant); without `aws-sts` it is simply absent from this
+// registry, so `mint_credential` falls through to its existing "cannot be
+// minted by the gateway" error instead of pulling aws-config/aws-sdk-sts.
+#[cfg(feature = "aws-sts")]
 static BUILT_IN_MINTERS: BuiltInMinterRegistry = BuiltInMinterRegistry {
-    entries: [
+    entries: &[
         ("oauth2_refresh_token", &OAuth2RefreshToken),
         ("oauth2_client_credentials", &OAuth2ClientCredentials),
         ("google_service_account_jwt", &GoogleServiceAccountJwt),
         ("aws_sts_assume_role", &AwsStsAssumeRole),
+        ("github_app_installation", &GithubAppInstallation),
+    ],
+};
+#[cfg(not(feature = "aws-sts"))]
+static BUILT_IN_MINTERS: BuiltInMinterRegistry = BuiltInMinterRegistry {
+    entries: &[
+        ("oauth2_refresh_token", &OAuth2RefreshToken),
+        ("oauth2_client_credentials", &OAuth2ClientCredentials),
+        ("google_service_account_jwt", &GoogleServiceAccountJwt),
         ("github_app_installation", &GithubAppInstallation),
     ],
 };
@@ -469,6 +485,7 @@ async fn mint_google_service_account_jwt(
     .await
 }
 
+#[cfg(feature = "aws-sts")]
 async fn mint_aws_sts_assume_role(state: &MintRequest) -> Result<MintedCredential, RefreshFailure> {
     // The STS client does not enforce workspace-secret endpoint constraints.
     if !state.secret_endpoint_allowlists.is_empty() {
