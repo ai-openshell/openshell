@@ -13,7 +13,6 @@ rust-version.workspace = true
 [dependencies]
 openshell-policy-runtime-interface = { path = "../openshell-policy-runtime-interface" }
 openshell-sandbox-backend = { path = "../openshell-sandbox-backend" }
-sha2 = { workspace = true }
 openshell-binary-identity = { path = "../openshell-binary-identity" }
 openshell-crypto = { workspace = true }
 openshell-core = { path = "../openshell-core", features = ["oauth"] }
