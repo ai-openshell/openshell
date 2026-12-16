@@ -320,6 +320,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "async-recursion"
+version = "1.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4f8abc12baad266b1c8cec146854c195b5864b4221d4b2ca7296a7ae82d9e451"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.5",
+]
+
+[[package]]
 name = "async-stream"
 version = "0.3.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1132,6 +1143,26 @@ dependencies = [
  "pretty",
  "regex",
  "smol_str",
+]
+
+[[package]]
+name = "cedar-policy-symcc"
+version = "0.7.0"
+source = "git+https://github.com/ai-openshell/cedar.git?rev=3cba25c85a1aca0cfb74f9a59426122c11c18280#3cba25c85a1aca0cfb74f9a59426122c11c18280"
+dependencies = [
+ "async-recursion",
+ "cedar-policy",
+ "cedar-policy-core",
+ "chrono",
+ "itertools 0.15.0",
+ "miette",
+ "nonempty",
+ "num-bigint 0.5.1",
+ "num-traits",
+ "ref-cast",
+ "smol_str",
+ "thiserror 2.0.20",
+ "tokio",
 ]
 
 [[package]]
@@ -4025,9 +4056,9 @@ dependencies = [
 
 [[package]]
 name = "mime"
-version = "0.3.17"
+version = "0.3.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6877bb514081ee2a7ff5ef9de3281f14a4dd4bceac4c09388074a6b5df8a139a"
+checksum = "d5848f5a9e8117cf94f2f90faac24a87ff81600ff8628c1e3deaab572e76bfa1"
 
 [[package]]
 name = "minimal-lexical"
@@ -4727,6 +4758,7 @@ version = "0.0.0"
 dependencies = [
  "http 1.4.0",
  "prost",
+ "prost-types",
  "protoc-bin-vendored",
  "tokio",
  "tokio-stream",
@@ -4771,6 +4803,7 @@ dependencies = [
  "openshell-crypto",
  "openshell-driver-launch",
  "openshell-otel",
+ "prost-types",
  "serde",
  "serde_json",
  "tempfile",
@@ -4938,6 +4971,7 @@ dependencies = [
  "tokio",
  "tonic",
  "tower-http 0.6.8",
+ "tower-service",
  "tracing",
  "tracing-opentelemetry",
  "tracing-subscriber",
@@ -5008,6 +5042,20 @@ dependencies = [
  "miette",
  "openshell-core",
  "openshell-policy-cedar",
+]
+
+[[package]]
+name = "openshell-policy-cedar-analysis"
+version = "0.0.0"
+dependencies = [
+ "cedar-policy",
+ "cedar-policy-symcc",
+ "miette",
+ "openshell-policy-cedar",
+ "openshell-policy-cedar-schema",
+ "thiserror 2.0.20",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -5284,6 +5332,7 @@ dependencies = [
  "openshell-otel",
  "openshell-otel-test-support",
  "openshell-policy",
+ "openshell-policy-cedar-analysis",
  "openshell-prover",
  "openshell-providers",
  "openshell-sdk",
@@ -5508,6 +5557,7 @@ dependencies = [
  "metrics",
  "metrics-exporter-prometheus",
  "miette",
+ "mime",
  "nix 0.29.0",
  "noyalib",
  "openshell-binary-identity",

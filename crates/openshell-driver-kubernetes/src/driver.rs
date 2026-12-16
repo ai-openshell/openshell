@@ -63,12 +63,13 @@ use openshell_core::progress::{
 };
 use openshell_core::proto::compute::v1::{
     CpuResourceCapabilities, DriverCondition as SandboxCondition,
-    DriverPlatformEvent as PlatformEvent, DriverSandbox as Sandbox,
-    DriverSandboxSpec as SandboxSpec, DriverSandboxStatus as SandboxStatus,
-    DriverSandboxTemplate as SandboxTemplate, GetCapabilitiesResponse, GpuResourceCapabilities,
-    GpuResourceRequirements, MemoryResourceCapabilities, ResourceCapabilities,
-    WatchSandboxesDeletedEvent, WatchSandboxesEvent, WatchSandboxesPlatformEvent,
-    WatchSandboxesSandboxEvent, watch_sandboxes_event,
+    DriverPlatformEvent as PlatformEvent, DriverRuntimeTermination, DriverRuntimeTerminationCause,
+    DriverSandbox as Sandbox, DriverSandboxSpec as SandboxSpec,
+    DriverSandboxStatus as SandboxStatus, DriverSandboxTemplate as SandboxTemplate,
+    GetCapabilitiesResponse, GpuResourceCapabilities, GpuResourceRequirements,
+    MemoryResourceCapabilities, ResourceCapabilities, WatchSandboxesDeletedEvent,
+    WatchSandboxesEvent, WatchSandboxesPlatformEvent, WatchSandboxesSandboxEvent,
+    watch_sandboxes_event,
 };
 use openshell_core::proto_struct::{from_struct, value_to_json};
 use openshell_isolation_interface::contract::ResolvedWorkloadIdentity;
@@ -121,6 +122,9 @@ const SANDBOX_RUNTIME_LAUNCH_FAILURE_HOLD: Duration = Duration::from_secs(30);
 const ANNOTATION_SANDBOX_RUNTIME_GENERATION: &str = "openshell.ai/sandbox-runtime-generation";
 const ANNOTATION_SANDBOX_RUNTIME_READINESS: &str = "openshell.ai/sandbox-runtime-readiness";
 const ANNOTATION_SANDBOX_RUNTIME_WORKLOAD_UID: &str = "openshell.ai/sandbox-runtime-workload-uid";
+/// Gateway runtime generation the bound workload Pod was launched for.
+const ANNOTATION_SANDBOX_RUNTIME_WORKLOAD_GATEWAY_GENERATION: &str =
+    "openshell.ai/sandbox-runtime-workload-gateway-generation";
 const ANNOTATION_SANDBOX_RUNTIME_SUPERVISOR_UID: &str =
     "openshell.ai/sandbox-runtime-supervisor-uid";
 const ANNOTATION_SANDBOX_RUNTIME_MAIN_PROCESS_SPEC: &str =
@@ -148,9 +152,10 @@ const ANNOTATION_ADDITIONAL_CA_GENERATION: &str = "openshell.ai/additional-ca-ge
 const ADDITIONAL_CA_CONFIG_MAP_PREFIX: &str = "openshell-additional-ca-";
 const ADDITIONAL_CA_DATA_KEY: &str = "ca.crt";
 
-/// A validated immutable `ConfigMap` generation selected for a supervisor Pod.
-/// This contains only an object name and non-secret digest; PEM bytes remain in
-/// the API object and are never copied into a workload template or Secret.
+/// A validated immutable `ConfigMap` generation selected for a dedicated
+/// supervisor Pod. This contains only an object name and non-secret digest;
+/// PEM bytes remain in the API object and are never copied into a workload
+/// template. Shared generations carry the public PEM in their launch material.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct NetworkAdditionalCaConfigMap {
     name: String,
@@ -1304,6 +1309,8 @@ impl KubernetesComputeDriver {
         config: KubernetesComputeConfig,
         shutdown_rx: tokio::sync::watch::Receiver<bool>,
         supervision: SharedSupervision,
+        network_trust_bundle: Option<NetworkSupervisorTrustBundle>,
+        supervisor_otlp_launch_bytes: usize,
     ) -> Result<Self, KubernetesDriverError> {
         if config.shared_supervisor.is_none() {
             return Err(KubernetesDriverError::Precondition(
@@ -1311,10 +1318,11 @@ impl KubernetesComputeDriver {
                     .to_string(),
             ));
         }
-        // The gateway refuses the additional destination CA under the shared
-        // supervisor topology fail-closed, so no trust bundle reaches this
-        // constructor.
-        Self::build(config, shutdown_rx, Some(supervision), None).await
+        validate_shared_network_trust_bundle(
+            network_trust_bundle.as_ref(),
+            supervisor_otlp_launch_bytes,
+        )?;
+        Self::build(config, shutdown_rx, Some(supervision), network_trust_bundle).await
     }
 
     async fn build(
@@ -2429,102 +2437,6 @@ impl KubernetesComputeDriver {
             ));
         }
         Ok(())
-    }
-
-    pub async fn supervisor_app_endpoint(
-        &self,
-        member_id: &str,
-        runtime_address: &str,
-    ) -> Result<
-        Option<openshell_core::proto::compute::v1::SupervisorAppEndpoint>,
-        KubernetesDriverError,
-    > {
-        if !self.config.sandbox_runtime.app_listener.common.enabled {
-            return Ok(None);
-        }
-        let Some(shared) = &self.shared_supervisor else {
-            return Ok(None);
-        };
-        let runtime_address = runtime_address
-            .parse::<std::net::SocketAddr>()
-            .map_err(|_| {
-                KubernetesDriverError::Precondition("invalid supervisor runtime address".into())
-            })?;
-        let Some(pod) =
-            Api::<Pod>::namespaced(self.client.clone(), &shared.config().service_namespace)
-                .get_opt(member_id)
-                .await
-                .map_err(KubernetesDriverError::from_kube)?
-        else {
-            return Ok(None);
-        };
-        let service =
-            Api::<Service>::namespaced(self.client.clone(), &shared.config().service_namespace)
-                .get(&shared.config().service_name)
-                .await
-                .map_err(KubernetesDriverError::from_kube)?;
-        let Some(selector) = service
-            .spec
-            .as_ref()
-            .and_then(|spec| spec.selector.as_ref())
-            .filter(|selector| !selector.is_empty())
-        else {
-            return Ok(None);
-        };
-        if !selector.iter().all(|(key, value)| {
-            pod.metadata
-                .labels
-                .as_ref()
-                .and_then(|labels| labels.get(key))
-                == Some(value)
-        }) || pod.metadata.deletion_timestamp.is_some()
-            || pod.metadata.uid.is_none()
-        {
-            return Ok(None);
-        }
-        let app_port = u32::from(self.config.sandbox_runtime.app_listener.common.port);
-        if !pod
-            .spec
-            .as_ref()
-            .and_then(|spec| {
-                spec.containers
-                    .iter()
-                    .find(|container| container.name == "supervisor")
-            })
-            .is_some_and(|container| {
-                container.ports.as_ref().is_some_and(|ports| {
-                    ports.iter().any(|port| {
-                        port.name.as_deref() == Some("app")
-                            && u32::try_from(port.container_port).ok() == Some(app_port)
-                    })
-                }) && container.env.as_ref().is_some_and(|env| {
-                    env.iter().any(|entry| {
-                        entry.name == "OPENSHELL_APP_LISTENER_ENABLED"
-                            && entry.value.as_deref() == Some("true")
-                    })
-                })
-            })
-        {
-            return Ok(None);
-        }
-        let Some(status) = pod
-            .status
-            .filter(|status| status.phase.as_deref() == Some("Running"))
-        else {
-            return Ok(None);
-        };
-        let Some(host) = status
-            .pod_ip
-            .filter(|host| host.parse::<std::net::IpAddr>().ok() == Some(runtime_address.ip()))
-        else {
-            return Ok(None);
-        };
-        Ok(Some(
-            openshell_core::proto::compute::v1::SupervisorAppEndpoint {
-                host,
-                port: app_port,
-            },
-        ))
     }
 
     pub async fn get_sandbox(&self, sandbox_id: &str) -> Result<Option<Sandbox>, String> {
@@ -4027,6 +3939,8 @@ impl KubernetesComputeDriver {
         })?;
         let mut annotations = serde_json::json!({
             ANNOTATION_SANDBOX_RUNTIME_WORKLOAD_UID: workload_pod_uid.clone(),
+            ANNOTATION_SANDBOX_RUNTIME_WORKLOAD_GATEWAY_GENERATION:
+                launch_authentication.supervisor.runtime_generation.to_string(),
             ANNOTATION_SANDBOX_RUNTIME_NETWORK_POLICY_UID: fence_uid.clone(),
             ANNOTATION_SANDBOX_RUNTIME_NETWORK_POLICY_GENERATION: fence_generation.to_string(),
         });
@@ -4417,8 +4331,7 @@ impl KubernetesComputeDriver {
                 .await?;
                 // A restarted generation must revalidate immediately before
                 // resuming the gated supervisor as well as before creating
-                // it. The shared topology never carries an additional CA:
-                // the gateway refuses that combination fail-closed.
+                // it.
                 self.ensure_network_additional_ca_config_map(namespace)
                     .await?;
                 remove_scheduling_gates(&pods, &names.supervisor_pod).await?;
@@ -4431,6 +4344,7 @@ impl KubernetesComputeDriver {
                     runtime_descriptor,
                     launch_authentication,
                     proxy_ca,
+                    self.network_trust_bundle.as_ref(),
                 )?;
                 // The coordinator persists the launch material with the
                 // generation before it assigns the instance, so a restarted
@@ -4790,9 +4704,12 @@ impl KubernetesComputeDriver {
         // Validate the current gateway generation before touching a stopped
         // sandbox's stale companion. This detects equal-generation
         // delete/recreate tampering before a supervisor can be created or
-        // released, while running supervisors remain untouched.
-        self.ensure_network_additional_ca_config_map(&namespace)
-            .await?;
+        // released, while running supervisors remain untouched. Shared
+        // generations carry the bundle in their launch material instead.
+        if placement == SupervisorPlacement::Dedicated {
+            self.ensure_network_additional_ca_config_map(&namespace)
+                .await?;
+        }
         let mut stale_generations = sandbox_runtime_generation(&object).as_slice().to_vec();
         stale_generations.push(generation.as_str());
         self.delete_sandbox_runtime_supervisor(sandbox_id, &namespace, &stale_generations)
@@ -6516,6 +6433,33 @@ struct SharedInstanceSecretRecord {
     warm: bool,
 }
 
+/// Check at startup that the additional CA and the supervisor OTLP headers and
+/// TLS files, JSON-encoded as in each launch bundle, leave room for the
+/// per-generation launch data.
+fn validate_shared_network_trust_bundle(
+    bundle: Option<&NetworkSupervisorTrustBundle>,
+    supervisor_otlp_launch_bytes: usize,
+) -> Result<(), KubernetesDriverError> {
+    let limit = openshell_supervisor_control::MAX_SHARED_TRUST_MATERIAL_BYTES;
+    let Some(bundle) = bundle else {
+        return Ok(());
+    };
+    let encoded_ca = std::str::from_utf8(bundle.pem())
+        .ok()
+        .and_then(|pem| serde_json::to_vec(pem).ok())
+        .ok_or_else(|| {
+            KubernetesDriverError::Precondition("additional_ca_bundle is not UTF-8 PEM".to_string())
+        })?
+        .len();
+    let total = encoded_ca.saturating_add(supervisor_otlp_launch_bytes);
+    if total > limit {
+        return Err(KubernetesDriverError::Precondition(format!(
+            "additional_ca_bundle and the supervisor OTLP headers and TLS files take {total} bytes of shared launch data, more than the {limit}-byte limit with a shared supervisor topology"
+        )));
+    }
+    Ok(())
+}
+
 /// Launch material of one shared-supervisor sandbox instance, taken from the
 /// generation's own Sandbox resource and gateway-issued credentials. The
 /// coordinator validates, encodes, persists, and assigns it.
@@ -6526,7 +6470,17 @@ fn shared_instance_registration(
     runtime_descriptor: openshell_sandbox_backend::boundary_protocol::SandboxRuntimeDescriptor,
     launch_authentication: &openshell_core::jwt::SandboxLaunchAuthentication,
     proxy_ca: crate::sandbox_runtime::ProxyCaMaterial,
+    network_trust_bundle: Option<&NetworkSupervisorTrustBundle>,
 ) -> Result<SandboxInstanceRegistration, KubernetesDriverError> {
+    let additional_ca_bundle = network_trust_bundle
+        .map(|bundle| {
+            String::from_utf8(bundle.pem().to_vec()).map_err(|_| {
+                KubernetesDriverError::Precondition(
+                    "the network supervisor additional destination CA is not UTF-8 PEM".to_string(),
+                )
+            })
+        })
+        .transpose()?;
     Ok(SandboxInstanceRegistration {
         route: route.to_string(),
         sandbox_id: sandbox_id.to_string(),
@@ -6559,6 +6513,7 @@ fn shared_instance_registration(
             certificate_pem: proxy_ca.certificate_pem,
             private_key_pem: openshell_supervisor_control::SecretPem::new(proxy_ca.private_key_pem),
         },
+        additional_ca_bundle,
         trace_context: RegistrationTraceContext::current(),
     })
 }
@@ -7766,32 +7721,82 @@ async fn sandbox_runtime_workload_generation_matches(
     pod_name: &str,
     sandbox: &DynamicObject,
 ) -> SandboxRuntimeControlAvailability {
+    sandbox_runtime_workload_pod(client, namespace, pod_name, sandbox)
+        .await
+        .0
+}
+
+/// Read the workload Pod of the generation bound to `sandbox`. The Pod is
+/// returned only when its UID matches that generation.
+async fn sandbox_runtime_workload_pod(
+    client: &Client,
+    namespace: &str,
+    pod_name: &str,
+    sandbox: &DynamicObject,
+) -> (SandboxRuntimeControlAvailability, Option<Pod>) {
     let Some(expected_uid) = sandbox
         .metadata
         .annotations
         .as_ref()
         .and_then(|annotations| annotations.get(ANNOTATION_SANDBOX_RUNTIME_WORKLOAD_UID))
     else {
-        return SandboxRuntimeControlAvailability::Unavailable;
+        return (SandboxRuntimeControlAvailability::Unavailable, None);
     };
     let pods = Api::<Pod>::namespaced(client.clone(), namespace);
     match tokio::time::timeout(KUBE_API_TIMEOUT, pods.get_opt(pod_name)).await {
         Ok(Ok(Some(pod))) if pod.metadata.uid.as_deref() == Some(expected_uid.as_str()) => {
-            SandboxRuntimeControlAvailability::Available
+            (SandboxRuntimeControlAvailability::Available, Some(pod))
         }
-        Ok(Ok(_)) => SandboxRuntimeControlAvailability::Unavailable,
+        Ok(Ok(_)) => (SandboxRuntimeControlAvailability::Unavailable, None),
         Ok(Err(error)) => {
             warn!(pod = pod_name, %error, "could not verify sandbox-runtime workload generation");
-            SandboxRuntimeControlAvailability::Unknown
+            (SandboxRuntimeControlAvailability::Unknown, None)
         }
         Err(_) => {
             warn!(
                 pod = pod_name,
                 "timed out checking sandbox-runtime workload generation"
             );
-            SandboxRuntimeControlAvailability::Unknown
+            (SandboxRuntimeControlAvailability::Unknown, None)
         }
     }
+}
+
+/// Final state of the workload's agent container. A Pod being deleted is a
+/// lifecycle transition, not a runtime termination.
+fn workload_runtime_termination(pod: &Pod) -> Option<DriverRuntimeTermination> {
+    if pod.metadata.deletion_timestamp.is_some() {
+        return None;
+    }
+    let status = pod.status.as_ref()?;
+    let terminated = status
+        .container_statuses
+        .as_ref()?
+        .iter()
+        .find(|container| container.name == "agent")?
+        .state
+        .as_ref()?
+        .terminated
+        .as_ref()?;
+    let container_reason = terminated.reason.as_deref().unwrap_or_default();
+    let pod_reason = status.reason.as_deref().unwrap_or_default();
+    let (cause, reason) = if container_reason == "OOMKilled" {
+        (DriverRuntimeTerminationCause::OutOfMemory, container_reason)
+    } else if pod_reason == "Evicted" {
+        (DriverRuntimeTerminationCause::Evicted, pod_reason)
+    } else {
+        (DriverRuntimeTerminationCause::Exited, container_reason)
+    };
+    Some(DriverRuntimeTermination {
+        cause: cause as i32,
+        exit_code: terminated.exit_code,
+        reason: reason.to_string(),
+        finished_at: terminated
+            .finished_at
+            .as_ref()
+            .and_then(|time| time.0.to_string().parse().ok()),
+        generation: String::new(),
+    })
 }
 
 async fn sandbox_runtime_supervisor_generation_matches(
@@ -7858,7 +7863,7 @@ async fn sandbox_from_object_with_sandbox_runtime_readiness(
             &sandbox_id,
             &obj,
         ));
-        let workload_generation = Box::pin(sandbox_runtime_workload_generation_matches(
+        let workload_generation = Box::pin(sandbox_runtime_workload_pod(
             client,
             &object_namespace,
             &name,
@@ -7870,8 +7875,25 @@ async fn sandbox_from_object_with_sandbox_runtime_readiness(
             &sandbox_id,
             &obj,
         ));
-        let (dependencies, workload_generation, supervisor_generation) =
+        let (dependencies, (workload_generation, workload_pod), supervisor_generation) =
             tokio::join!(dependencies, workload_generation, supervisor_generation);
+        if let Some(status) = sandbox.status.as_mut() {
+            status.runtime_termination = workload_pod
+                .as_ref()
+                .and_then(workload_runtime_termination)
+                .map(|termination| DriverRuntimeTermination {
+                    generation: obj
+                        .metadata
+                        .annotations
+                        .as_ref()
+                        .and_then(|annotations| {
+                            annotations.get(ANNOTATION_SANDBOX_RUNTIME_WORKLOAD_GATEWAY_GENERATION)
+                        })
+                        .cloned()
+                        .unwrap_or_default(),
+                    ..termination
+                });
+        }
         // A transient API read failure is not evidence that the running
         // boundary disappeared. Preserve the CR's published readiness for
         // Unknown and let periodic reconciliation retry.
@@ -9823,6 +9845,7 @@ fn sandbox_runtime_suspension_completion_patch(resource_version: &str) -> serde_
                 ANNOTATION_SANDBOX_RUNTIME_BOOTSTRAP_SESSION: serde_json::Value::Null,
                 ANNOTATION_SANDBOX_RUNTIME_GENERATION: serde_json::Value::Null,
                 ANNOTATION_SANDBOX_RUNTIME_WORKLOAD_UID: serde_json::Value::Null,
+                ANNOTATION_SANDBOX_RUNTIME_WORKLOAD_GATEWAY_GENERATION: serde_json::Value::Null,
                 ANNOTATION_SANDBOX_RUNTIME_SUPERVISOR_UID: serde_json::Value::Null,
                 ANNOTATION_SUPERVISOR_TOPOLOGY: serde_json::Value::Null,
                 ANNOTATION_SUPERVISOR_SESSION: serde_json::Value::Null,
@@ -11399,6 +11422,67 @@ mod tests {
             digest,
             PathBuf::from(format!("/gateway-state/{gateway_id}.crt")),
         )
+    }
+
+    #[test]
+    fn shared_topology_bounds_the_additional_ca_bundle() {
+        let limit = openshell_supervisor_control::MAX_SHARED_TRUST_MATERIAL_BYTES;
+        let bundle = |pem: Vec<u8>| {
+            NetworkSupervisorTrustBundle::new(
+                pem,
+                1,
+                "sha256:fixture",
+                PathBuf::from("/gateway-state/ca.crt"),
+            )
+        };
+        let bundle_of = |len: usize| bundle(vec![b'a'; len]);
+        let refused = |result: Result<(), KubernetesDriverError>| {
+            matches!(result, Err(KubernetesDriverError::Precondition(message))
+                if message.contains("additional_ca_bundle"))
+        };
+        // The JSON string quotes take two bytes of the budget.
+        let quotes = 2;
+
+        assert!(validate_shared_network_trust_bundle(None, 0).is_ok());
+        assert!(validate_shared_network_trust_bundle(None, limit + 1).is_ok());
+        assert!(validate_shared_network_trust_bundle(Some(&bundle_of(limit - quotes)), 0).is_ok());
+        assert!(refused(validate_shared_network_trust_bundle(
+            Some(&bundle_of(limit - quotes + 1)),
+            0
+        )));
+        assert!(refused(validate_shared_network_trust_bundle(
+            Some(&bundle_of(limit - quotes - 10)),
+            11
+        )));
+        assert!(refused(validate_shared_network_trust_bundle(
+            Some(&bundle(vec![0xff; 16])),
+            0
+        )));
+    }
+
+    #[test]
+    fn shared_topology_budgets_the_encoded_additional_ca_bundle() {
+        let limit = openshell_supervisor_control::MAX_SHARED_TRUST_MATERIAL_BYTES;
+        let bundle = |pem: Vec<u8>| {
+            NetworkSupervisorTrustBundle::new(
+                pem,
+                1,
+                "sha256:fixture",
+                PathBuf::from("/gateway-state/ca.crt"),
+            )
+        };
+
+        // Each newline encodes as two bytes, so a bundle within the raw cap
+        // can exceed it once encoded.
+        let newlines = bundle(vec![b'\n'; limit / 2]);
+        assert!(newlines.pem().len() <= limit);
+        assert!(validate_shared_network_trust_bundle(Some(&newlines), 0).is_err());
+
+        // A CA within the raw cap with roughly 24 KiB of headers on each of
+        // the three supervisor exports.
+        let ca = bundle(vec![b'a'; 185 * 1024]);
+        assert!(validate_shared_network_trust_bundle(Some(&ca), 0).is_ok());
+        assert!(validate_shared_network_trust_bundle(Some(&ca), 3 * 24 * 1024).is_err());
     }
 
     #[test]
@@ -16701,6 +16785,7 @@ mod tests {
             ANNOTATION_SANDBOX_RUNTIME_BOOTSTRAP_SESSION,
             ANNOTATION_SANDBOX_RUNTIME_GENERATION,
             ANNOTATION_SANDBOX_RUNTIME_WORKLOAD_UID,
+            ANNOTATION_SANDBOX_RUNTIME_WORKLOAD_GATEWAY_GENERATION,
             ANNOTATION_SANDBOX_RUNTIME_SUPERVISOR_UID,
             ANNOTATION_SANDBOX_RUNTIME_NETWORK_POLICY_UID,
             ANNOTATION_SANDBOX_RUNTIME_NETWORK_POLICY_GENERATION,
@@ -16809,6 +16894,92 @@ mod tests {
             "stop".to_string(),
         );
         assert!(!sandbox_runtime_bootstrap_is_ready_to_complete(&sandbox));
+    }
+
+    fn workload_pod(status: serde_json::Value) -> Pod {
+        serde_json::from_value(serde_json::json!({
+            "metadata": {"name": "sb", "uid": "workload-uid"},
+            "status": status,
+        }))
+        .expect("valid pod")
+    }
+
+    #[test]
+    fn workload_runtime_termination_reports_an_oom_killed_agent() {
+        let pod = workload_pod(serde_json::json!({
+            "phase": "Failed",
+            "containerStatuses": [{
+                "name": "agent", "image": "i", "imageID": "", "ready": false, "restartCount": 0,
+                "state": {"terminated": {
+                    "exitCode": 137, "reason": "OOMKilled", "finishedAt": "2026-12-10T12:00:05Z"
+                }}
+            }]
+        }));
+        let termination = workload_runtime_termination(&pod).expect("termination");
+        assert_eq!(
+            termination.cause,
+            DriverRuntimeTerminationCause::OutOfMemory as i32
+        );
+        assert_eq!(termination.exit_code, 137);
+        assert_eq!(termination.reason, "OOMKilled");
+        assert_eq!(
+            termination.finished_at.map(|time| time.seconds),
+            Some(1_796_904_005)
+        );
+    }
+
+    #[test]
+    fn workload_runtime_termination_classifies_evictions_and_exits() {
+        let terminated = |exit_code: i32| {
+            serde_json::json!([{
+                "name": "agent", "image": "i", "imageID": "", "ready": false, "restartCount": 0,
+                "state": {"terminated": {"exitCode": exit_code, "reason": "Error"}}
+            }])
+        };
+        let evicted = workload_pod(serde_json::json!({
+            "phase": "Failed", "reason": "Evicted", "containerStatuses": terminated(143)
+        }));
+        let termination = workload_runtime_termination(&evicted).expect("termination");
+        assert_eq!(
+            termination.cause,
+            DriverRuntimeTerminationCause::Evicted as i32
+        );
+
+        let exited = workload_pod(serde_json::json!({
+            "phase": "Failed", "containerStatuses": terminated(1)
+        }));
+        let termination = workload_runtime_termination(&exited).expect("termination");
+        assert_eq!(
+            termination.cause,
+            DriverRuntimeTerminationCause::Exited as i32
+        );
+        assert_eq!(termination.exit_code, 1);
+    }
+
+    #[test]
+    fn workload_runtime_termination_ignores_running_and_deleted_pods() {
+        let running = workload_pod(serde_json::json!({
+            "phase": "Running",
+            "containerStatuses": [{
+                "name": "agent", "image": "i", "imageID": "", "ready": true, "restartCount": 0,
+                "state": {"running": {"startedAt": "2026-12-03T12:00:00Z"}}
+            }]
+        }));
+        assert!(workload_runtime_termination(&running).is_none());
+
+        let mut deleted = workload_pod(serde_json::json!({
+            "phase": "Failed",
+            "containerStatuses": [{
+                "name": "agent", "image": "i", "imageID": "", "ready": false, "restartCount": 0,
+                "state": {"terminated": {"exitCode": 143}}
+            }]
+        }));
+        assert!(workload_runtime_termination(&deleted).is_some());
+        deleted.metadata.deletion_timestamp =
+            Some(k8s_openapi::apimachinery::pkg::apis::meta::v1::Time(
+                "2026-12-03T12:00:00Z".parse().unwrap(),
+            ));
+        assert!(workload_runtime_termination(&deleted).is_none());
     }
 
     #[test]
@@ -17038,7 +17209,3 @@ mod tests {
 
     include!("lifecycle_tests.rs");
 }
-
-#[cfg(test)]
-#[path = "app_endpoint_lookup_tests.rs"]
-mod app_endpoint_lookup_tests;
