@@ -379,6 +379,40 @@ pub fn write_ca_files(
     Ok((ca_cert_path, combined_path))
 }
 
+/// Write the trust bundle without the system root certificates.
+///
+/// Holds `configured_cas` (the operator-configured CAs already folded into the
+/// combined bundle, which may be empty) followed by the sandbox CA. It is
+/// written beside the combined bundle so the sandbox boundary runtime can send
+/// it instead when the combined bundle would push `StartAgent` over the control
+/// frame limit. Nothing is written when `system_roots_present` is false,
+/// because the combined bundle is then already this one; a file left by an
+/// earlier run is removed so the runtime cannot pick up stale CAs.
+pub fn write_ca_bundle_without_system_roots(
+    ca: &SandboxCa,
+    output_dir: &Path,
+    configured_cas: &str,
+    system_roots_present: bool,
+) -> Result<Option<PathBuf>> {
+    let path = output_dir
+        .join(openshell_sandbox_backend::boundary_protocol::CA_BUNDLE_WITHOUT_SYSTEM_ROOTS_FILE);
+    if !system_roots_present {
+        match std::fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error).into_diagnostic(),
+        }
+        return Ok(None);
+    }
+    let mut bundle = configured_cas.to_string();
+    if !bundle.is_empty() && !bundle.ends_with('\n') {
+        bundle.push('\n');
+    }
+    bundle.push_str(ca.cert_pem());
+    write_tls_output(&path, bundle.as_bytes())?;
+    Ok(Some(path))
+}
+
 fn write_tls_output(path: &Path, contents: &[u8]) -> Result<()> {
     match std::fs::symlink_metadata(path) {
         Ok(metadata) if metadata.file_type().is_symlink() => {
@@ -818,6 +852,76 @@ mod tests {
             CertificateDer::pem_reader_iter(&mut reader).any(|r| r.is_ok()),
             "bundle should contain at least one cert",
         );
+    }
+
+    #[test]
+    fn bundle_without_system_roots_keeps_configured_cas_and_the_sandbox_ca() {
+        let ca = SandboxCa::generate().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let roots = generate_ca_pem();
+        let configured = generate_ca_pem();
+        let combined = format!("{roots}\n{configured}");
+        let (_, bundle_path) = write_ca_files(&ca, dir.path(), &combined).unwrap();
+
+        let reduced_path =
+            write_ca_bundle_without_system_roots(&ca, dir.path(), &combined[roots.len()..], true)
+                .unwrap()
+                .expect("a reduced bundle is written when system roots are present");
+
+        assert_eq!(
+            reduced_path,
+            bundle_path.with_file_name(
+                openshell_sandbox_backend::boundary_protocol::CA_BUNDLE_WITHOUT_SYSTEM_ROOTS_FILE
+            ),
+            "the runtime looks for the reduced bundle beside the combined one"
+        );
+        let reduced = std::fs::read_to_string(reduced_path).unwrap();
+        assert!(
+            !reduced.contains(roots.trim()),
+            "system roots must be left out"
+        );
+        assert!(
+            reduced.contains(configured.trim()),
+            "configured CA must be kept"
+        );
+        assert!(
+            reduced.ends_with(ca.cert_pem()),
+            "the sandbox CA must come last"
+        );
+        let mut reader = BufReader::new(reduced.as_bytes());
+        assert_eq!(
+            CertificateDer::pem_reader_iter(&mut reader)
+                .flatten()
+                .count(),
+            2
+        );
+    }
+
+    #[test]
+    fn bundle_without_system_roots_is_not_written_when_there_are_no_system_roots() {
+        let ca = SandboxCa::generate().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+
+        assert_eq!(
+            write_ca_bundle_without_system_roots(&ca, dir.path(), "", false).unwrap(),
+            None
+        );
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn bundle_without_system_roots_removes_a_stale_file_from_an_earlier_run() {
+        let ca = SandboxCa::generate().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let stale = write_ca_bundle_without_system_roots(&ca, dir.path(), &generate_ca_pem(), true)
+            .unwrap()
+            .expect("written when system roots are present");
+
+        assert_eq!(
+            write_ca_bundle_without_system_roots(&ca, dir.path(), "", false).unwrap(),
+            None
+        );
+        assert!(!stale.exists(), "the stale reduced bundle must be removed");
     }
 
     /// Helper: generate `count` self-signed CAs and return their DER encodings.

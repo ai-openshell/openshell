@@ -669,18 +669,51 @@ fn pc_oneshot_in_policy_write_succeeds() {
 #[tokio::test]
 #[ignore = "requires real wxc-exec and outbound HTTPS"]
 async fn pc_https_egress_reads_injected_ca_bundle() {
+    let Some(peer_certificate) = run_https_egress("pc-https-ca", NetworkTlsMode::Unspecified).await
+    else {
+        return;
+    };
+    assert!(
+        peer_certificate.contains("OpenShell Sandbox CA"),
+        "HTTPS response must use a certificate issued by the host proxy CA"
+    );
+}
+
+/// Run the same request against an endpoint with `tls: skip`. The proxy relays
+/// the connection without terminating it, so curl sees the real server
+/// certificate chain and, trusting only the injected bundle, verifies it only
+/// if the bundle holds the Windows system roots. This is the control for the
+/// terminated case above: without the system roots in the bundle curl fails
+/// with a certificate verification error and the sandbox ends in `ExecFailed`.
+#[tokio::test]
+#[ignore = "requires real wxc-exec and outbound HTTPS"]
+async fn pc_https_egress_tls_skip_verifies_with_system_roots_in_injected_bundle() {
+    let Some(peer_certificate) = run_https_egress("pc-https-skip", NetworkTlsMode::Skip).await
+    else {
+        return;
+    };
+    assert!(
+        !peer_certificate.contains("OpenShell Sandbox CA"),
+        "a tls: skip endpoint must present the upstream certificate, not the host proxy CA"
+    );
+}
+
+/// Create a sandbox whose workload fetches `https://example.com/` with curl
+/// trusting only the injected bundle, and return the peer certificate chain
+/// curl reported, or `None` when the host cannot run the test.
+async fn run_https_egress(sandbox_id: &str, tls: NetworkTlsMode) -> Option<String> {
     let Some(wxc) = wxc_path() else {
         eprintln!("SKIP: wxc-exec not found");
-        return;
+        return None;
     };
 
     if let Err(reason) = probe_processcontainer(&wxc) {
         eprintln!("SKIP: processcontainer not live: {reason}");
-        return;
+        return None;
     }
     if let Err(reason) = probe_processcontainer_proxy(&wxc) {
         eprintln!("SKIP: processcontainer network.proxy not live: {reason}");
-        return;
+        return None;
     }
 
     let system_root = std::env::var("SYSTEMROOT").expect("SYSTEMROOT must be set on Windows");
@@ -688,7 +721,7 @@ async fn pc_https_egress_reads_injected_ca_bundle() {
     let curl = PathBuf::from(system_root).join("System32").join("curl.exe");
     if !curl.exists() {
         eprintln!("SKIP: Windows curl.exe not found at {}", curl.display());
-        return;
+        return None;
     }
 
     let output_dir = tempfile::tempdir().expect("HTTPS output directory");
@@ -732,10 +765,20 @@ async fn pc_https_egress_reads_injected_ca_bundle() {
                 endpoints: vec![NetworkEndpoint {
                     host: "example.com".to_string(),
                     ports: vec![443],
-                    protocol: "rest".to_string(),
-                    tls: NetworkTlsMode::Unspecified as i32,
+                    // A `tls: skip` endpoint is an L4 allow; L7 rules would be
+                    // ignored and draw a policy warning.
+                    protocol: if tls == NetworkTlsMode::Skip {
+                        String::new()
+                    } else {
+                        "rest".to_string()
+                    },
+                    tls: tls as i32,
                     enforcement: NetworkEnforcementMode::Enforce as i32,
-                    access: NetworkAccessPreset::ReadOnly as i32,
+                    access: if tls == NetworkTlsMode::Skip {
+                        NetworkAccessPreset::Unspecified as i32
+                    } else {
+                        NetworkAccessPreset::ReadOnly as i32
+                    },
                     ..Default::default()
                 }],
                 binaries: vec![NetworkBinary { path: cmd_string }],
@@ -744,8 +787,8 @@ async fn pc_https_egress_reads_injected_ca_bundle() {
         ..Default::default()
     };
     let sandbox = DriverSandbox {
-        id: "pc-https-ca".to_string(),
-        name: "pc-https-ca".to_string(),
+        id: sandbox_id.to_string(),
+        name: sandbox_id.to_string(),
         spec: Some(DriverSandboxSpec {
             template: Some(DriverSandboxTemplate {
                 driver_config: Some(
@@ -775,7 +818,7 @@ async fn pc_https_egress_reads_injected_ca_bundle() {
 
     let mut terminal_condition = None;
     for _ in 0..600 {
-        if let Some(observed) = backend.get_sandbox("pc-https-ca").await
+        if let Some(observed) = backend.get_sandbox(sandbox_id).await
             && let Some(condition) = observed
                 .status
                 .and_then(|status| status.conditions.into_iter().find(|c| c.r#type == "Ready"))
@@ -804,12 +847,7 @@ async fn pc_https_egress_reads_injected_ca_bundle() {
             > 0,
         "HTTPS response should not be empty"
     );
-    let peer_certificate =
-        std::fs::read_to_string(certificate_path).expect("curl peer certificate output");
-    assert!(
-        peer_certificate.contains("OpenShell Sandbox CA"),
-        "HTTPS response must use a certificate issued by the host proxy CA"
-    );
+    Some(std::fs::read_to_string(certificate_path).expect("curl peer certificate output"))
 }
 
 /// Write to a path OUTSIDE the granted dir; assert exit non-zero and file absent.
