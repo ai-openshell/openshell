@@ -1072,13 +1072,13 @@ proxy:
     maxLeaseSecs: 15
   # -- Existing bootstrap ConfigMap with envoy.yaml, using the chart's ports and mounted credential paths. Empty generates the bootstrap.
   bootstrapConfigMapName: ""
-  resources:
-    requests:
-      cpu: 500m
-      memory: 256Mi
-    limits:
-      cpu: "2"
-      memory: 1Gi
+  # -- Proxy container resources, unset by default. Size for application traffic, connections, and route count.
+  # An initial deployment can start with these requests, then tune from measurements:
+  # requests:
+  #   cpu: 500m
+  #   memory: 256Mi
+  # Set limits to suit the deployment. CPU autoscaling requires requests.cpu.
+  resources: {}
   autoscaling:
     # -- Enable CPU-based proxy HPA (requires metrics-server).
     enabled: false

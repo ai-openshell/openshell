@@ -338,6 +338,7 @@ tests:
       proxy.autoscaling.enabled: true
       proxy.autoscaling.minReplicas: 3
       proxy.autoscaling.maxReplicas: 8
+      proxy.resources.requests.cpu: 500m
     asserts:
       - equal:
           path: spec.scaleTargetRef.name
@@ -348,3 +349,23 @@ tests:
       - equal:
           path: spec.metrics[0].resource.target.averageUtilization
           value: 70
+  - it: leaves proxy resource requests and limits to the deployer
+    template: templates/proxy-deployment.yaml
+    values: [../ci/values-proxy.yaml]
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].resources
+          value: {}
+  - it: preserves explicitly configured proxy resources
+    template: templates/proxy-deployment.yaml
+    values: [../ci/values-proxy.yaml]
+    set:
+      proxy.resources:
+        requests: {cpu: 750m, memory: 512Mi}
+        limits: {memory: 2Gi}
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].resources
+          value:
+            requests: {cpu: 750m, memory: 512Mi}
+            limits: {memory: 2Gi}

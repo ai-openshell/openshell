@@ -2209,7 +2209,8 @@ For `proxy.gateway`, check its TLS passthrough listener, wildcard TLSRoute's
 Accepted/ResolvedRefs conditions, and backend proxy Service. Supervisor
 NetworkPolicy must permit the proxy on its app port. Forward the application's
 Gateway data-plane Service for a local full-path check. The optional proxy HPA
-needs CPU requests and Metrics Server.
+needs CPU requests and Metrics Server. Proxy resources default to `{}`; set
+`proxy.resources.requests.cpu` when enabling its CPU HPA.
 For chart-created API and application Gateways, inspect
 `grpcRoute.gateway.infrastructure` and `proxy.gateway.infrastructure`. Their
 `parametersRef` selects platform-managed provider configuration; verify the

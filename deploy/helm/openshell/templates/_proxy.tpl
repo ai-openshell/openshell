@@ -114,7 +114,7 @@ app.kubernetes.io/component: proxy
 {{- if or (not (regexMatch `^[0-9]+$` (toString $value))) (lt (int $value) 1) -}}{{- fail (printf "proxy.%s must be a positive integer" $name) -}}{{- end -}}
 {{- end -}}
 {{- if .Values.proxy.autoscaling.enabled -}}
-{{- if or (lt (int .Values.proxy.autoscaling.minReplicas) 1) (lt (int .Values.proxy.autoscaling.maxReplicas) (int .Values.proxy.autoscaling.minReplicas)) (lt (int .Values.proxy.autoscaling.targetCPUUtilizationPercentage) 1) (not .Values.proxy.resources.requests.cpu) -}}
+{{- if or (lt (int .Values.proxy.autoscaling.minReplicas) 1) (lt (int .Values.proxy.autoscaling.maxReplicas) (int .Values.proxy.autoscaling.minReplicas)) (lt (int .Values.proxy.autoscaling.targetCPUUtilizationPercentage) 1) (not (dig "requests" "cpu" "" .Values.proxy.resources)) -}}
 {{- fail "proxy autoscaling requires positive replica/CPU targets, maxReplicas >= minReplicas, and a CPU request" -}}
 {{- end -}}
 {{- end -}}

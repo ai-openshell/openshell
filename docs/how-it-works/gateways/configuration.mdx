@@ -2657,6 +2657,8 @@ only that version.
 `proxy.discovery.workspaces` selects a finite set of query filters; set it to
 `[]` with `allWorkspaces=true` for all current and future workspaces. The optional
 `proxy.autoscaling` CPU HPA is independent of gateway and supervisor autoscaling.
+Proxy resources are unset by default; configure `proxy.resources` for your
+deployment and set a CPU request before enabling CPU autoscaling.
 See the [chart configuration](https://github.com/ai-openshell/openshell/tree/main/deploy/helm/openshell#envoy-application-proxy)
 for prerequisites, certificate provisioning, connection budgets, and custom
 Envoy configuration.

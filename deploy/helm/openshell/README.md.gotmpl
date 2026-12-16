@@ -392,7 +392,9 @@ chart creates no discovery issuer, renewal Jobs, fingerprint grants, or extra
 gateway trust bundle. Proxy Pods have no Kubernetes API token or RBAC binding.
 
 Set `proxy.autoscaling.enabled=true` to enable the CPU HPA (requires Metrics
-Server), then size its bounds, CPU target, and `proxy.resources` together. Proxy
+Server). Set `proxy.resources.requests.cpu` explicitly, then size the bounds,
+CPU target, and resources together. Proxy resources are unset by default; the
+values comments suggest initial requests to tune from measurements. Proxy
 replicas have independent discovery caches. `proxy.routing` bounds routes and
 per-host connections; `proxy.maxConnections` bounds total connections per replica.
 `retainStaleRoutes: true` keeps accepted installations during transient discovery

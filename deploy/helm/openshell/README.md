@@ -391,7 +391,9 @@ chart creates no discovery issuer, renewal Jobs, fingerprint grants, or extra
 gateway trust bundle. Proxy Pods have no Kubernetes API token or RBAC binding.
 
 Set `proxy.autoscaling.enabled=true` to enable the CPU HPA (requires Metrics
-Server), then size its bounds, CPU target, and `proxy.resources` together. Proxy
+Server). Set `proxy.resources.requests.cpu` explicitly, then size the bounds,
+CPU target, and resources together. Proxy resources are unset by default; the
+values comments suggest initial requests to tune from measurements. Proxy
 replicas have independent discovery caches. `proxy.routing` bounds routes and
 per-host connections; `proxy.maxConnections` bounds total connections per replica.
 `retainStaleRoutes: true` keeps accepted installations during transient discovery
@@ -898,10 +900,7 @@ for peer identity policies, multi-node registrations, and authorization.
 | proxy.podSecurityContext | object | `{"runAsNonRoot":true,"seccompProfile":{"type":"RuntimeDefault"}}` | Proxy pod security context. The image defaults to a non-root UID and also permits OpenShift-assigned UIDs. |
 | proxy.readinessPort | int | `19091` | Private discovery-readiness HTTP port. |
 | proxy.replicas | int | `2` | Proxy replicas when autoscaling is disabled. |
-| proxy.resources.limits.cpu | string | `"2"` |  |
-| proxy.resources.limits.memory | string | `"1Gi"` |  |
-| proxy.resources.requests.cpu | string | `"500m"` |  |
-| proxy.resources.requests.memory | string | `"256Mi"` |  |
+| proxy.resources | object | `{}` | Proxy container resources, unset by default. Size for application traffic, connections, and route count. An initial deployment can start with these requests, then tune from measurements: requests:   cpu: 500m   memory: 256Mi Set limits to suit the deployment. CPU autoscaling requires requests.cpu. |
 | proxy.routing.maxConnectionsPerHost | int | `64` | Maximum concurrent application connections per hostname. |
 | proxy.routing.maxLeaseSecs | int | `15` | Local upper bound for fresh discovery expiry hints, in seconds. |
 | proxy.routing.maxRoutes | int | `4096` | Maximum combined discovered routes per replica. |
