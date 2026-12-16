@@ -467,11 +467,19 @@ pub enum BoundaryListener {
     RuntimeInitiatedUnix {
         socket_path: PathBuf,
         tls: SandboxTlsServerConfig,
+        /// Route handle sent before TLS to a supervisor shared by several
+        /// sandbox instances. Absent for a dedicated supervisor.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        route: Option<String>,
     },
     /// Dial the host supervisor through the VM's vsock device.
     RuntimeInitiatedVsock {
         host_port: u32,
         tls: SandboxTlsServerConfig,
+        /// Route handle sent before TLS to a supervisor shared by several
+        /// sandbox instances. Absent for a dedicated supervisor.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        route: Option<String>,
     },
 }
 

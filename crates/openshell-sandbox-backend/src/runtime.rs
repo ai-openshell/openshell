@@ -4631,7 +4631,7 @@ mod tests {
         // Real socket/TLS progress uses a normal clock; virtual time is only
         // needed to cross the long bootstrap and recovery deadlines.
         tokio::time::resume();
-        let address = router.local_addr();
+        let address = router.local_addr().unwrap();
         let runtime = tokio::spawn(async move {
             let mut stream = openshell_core::net::connect_tcp_nodelay_best_effort(address)
                 .await

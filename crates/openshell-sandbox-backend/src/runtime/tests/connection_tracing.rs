@@ -7,6 +7,8 @@ use std::collections::BTreeMap;
 use std::future::Future;
 #[cfg(unix)]
 use std::future::poll_fn;
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt as _;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tracing::Instrument as _;
@@ -201,6 +203,8 @@ async fn connection_span_covers_authenticated_wait_and_cached_reuse() {
         let mut descriptor =
             tls_runtime_descriptor("127.0.0.1:1".parse().unwrap(), certificate.client_tls);
         let mut router = None;
+        #[cfg(unix)]
+        let mut socket_dir = None;
         let attempts = Arc::new(AtomicUsize::new(0));
         let runtime: Pin<Box<dyn Future<Output = BoundaryDuplexStream> + Send>>;
         let transport = match kind {
@@ -238,7 +242,13 @@ async fn connection_span_covers_authenticated_wait_and_cached_reuse() {
             }
             #[cfg(unix)]
             "runtime_initiated" => {
-                let socket_path = PathBuf::from(format!("/tmp/ost-{}.sock", uuid::Uuid::new_v4()));
+                let dir = tempfile::Builder::new()
+                    .prefix("ost-")
+                    .permissions(std::fs::Permissions::from_mode(0o700))
+                    .tempdir_in("/tmp")
+                    .unwrap();
+                let socket_path = dir.path().join("c.sock");
+                socket_dir = Some(dir);
                 descriptor.transport = SandboxTransport::RuntimeInitiatedUnix {
                     socket_path: socket_path.clone(),
                 };
@@ -254,7 +264,7 @@ async fn connection_span_covers_authenticated_wait_and_cached_reuse() {
                 let listener =
                     crate::runtime_routed::RuntimeRouter::bind("127.0.0.1:0".parse().unwrap())
                         .unwrap();
-                let address = listener.local_addr();
+                let address = listener.local_addr().unwrap();
                 let route = crate::runtime_routed::new_route_handle();
                 descriptor.transport = SandboxTransport::RuntimeInitiatedRouted {
                     authority: "sandbox.test".to_string(),
@@ -344,6 +354,8 @@ async fn connection_span_covers_authenticated_wait_and_cached_reuse() {
         server.abort();
         drop(client);
         drop(router);
+        #[cfg(unix)]
+        drop(socket_dir);
     }
 }
 
@@ -353,7 +365,12 @@ async fn slow_discovery_exports_one_successful_connect_span() {
     let _tracing_lock = tracing_test_lock().await;
     for runtime_initiated in [false, true] {
         let certificate = test_certificate();
-        let socket_path = PathBuf::from(format!("/tmp/ost-{}.sock", uuid::Uuid::new_v4()));
+        let socket_dir = tempfile::Builder::new()
+            .prefix("ost-")
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir_in("/tmp")
+            .unwrap();
+        let socket_path = socket_dir.path().join("c.sock");
         let mut descriptor =
             tls_runtime_descriptor("127.0.0.1:1".parse().unwrap(), certificate.client_tls);
         descriptor.transport = if runtime_initiated {
@@ -429,10 +446,15 @@ async fn slow_discovery_exports_one_successful_connect_span() {
 async fn connection_span_closes_on_error_and_cancellation() {
     let _tracing_lock = tracing_test_lock().await;
     let certificate = test_certificate();
+    let socket_dir = tempfile::Builder::new()
+        .prefix("ost-")
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir_in("/tmp")
+        .unwrap();
     let mut descriptor =
         tls_runtime_descriptor("127.0.0.1:1".parse().unwrap(), certificate.client_tls);
     descriptor.transport = SandboxTransport::RuntimeInitiatedUnix {
-        socket_path: PathBuf::from(format!("/tmp/ost-{}.sock", uuid::Uuid::new_v4())),
+        socket_path: socket_dir.path().join("c.sock"),
     };
     let transport = BoundaryTransport::for_descriptor(&descriptor).unwrap();
     let spans = ConnectionSpans::default();

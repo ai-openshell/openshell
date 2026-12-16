@@ -333,11 +333,44 @@ impl Routes {
     }
 }
 
+/// Where a [`RuntimeRouter`] accepts runtime-initiated Sandbox Protocol
+/// connections.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RuntimeListen {
+    Tcp(SocketAddr),
+    #[cfg(unix)]
+    Unix(std::path::PathBuf),
+    /// Linux host `AF_VSOCK` port. Pass `0` to let the kernel assign an
+    /// ephemeral port; read the bound port back from [`RuntimeRouter::vsock_port`].
+    #[cfg(target_os = "linux")]
+    Vsock(u32),
+}
+
+impl From<SocketAddr> for RuntimeListen {
+    fn from(address: SocketAddr) -> Self {
+        Self::Tcp(address)
+    }
+}
+
+impl std::fmt::Display for RuntimeListen {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Tcp(address) => write!(formatter, "{address}"),
+            #[cfg(unix)]
+            Self::Unix(path) => write!(formatter, "unix:{}", path.display()),
+            #[cfg(target_os = "linux")]
+            Self::Vsock(port) => write!(formatter, "vsock:{port}"),
+        }
+    }
+}
+
 /// Shared listener that routes runtime connections to registered sandbox
 /// instances.
 pub struct RuntimeRouter {
     routes: Arc<Mutex<Routes>>,
-    local_addr: SocketAddr,
+    endpoint: RuntimeListen,
+    #[cfg(unix)]
+    _unix_guard: Option<crate::runtime_listener::UnixSocketGuard>,
     accept_task: tokio::task::AbortHandle,
 }
 
@@ -345,39 +378,155 @@ impl std::fmt::Debug for RuntimeRouter {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("RuntimeRouter")
-            .field("local_addr", &self.local_addr)
+            .field("endpoint", &self.endpoint)
             .finish_non_exhaustive()
     }
 }
 
 impl RuntimeRouter {
     /// Bind `listen` and start routing authenticated runtime connections.
+    pub fn bind_listen(listen: &RuntimeListen) -> Result<Arc<Self>, BackendError> {
+        match listen {
+            RuntimeListen::Tcp(address) => Self::bind(*address),
+            #[cfg(unix)]
+            RuntimeListen::Unix(path) => Self::bind_unix(path),
+            #[cfg(target_os = "linux")]
+            RuntimeListen::Vsock(port) => Self::bind_vsock(*port),
+        }
+    }
+
+    /// Bind `listen` and start routing authenticated runtime connections.
     pub fn bind(listen: SocketAddr) -> Result<Arc<Self>, BackendError> {
-        let runtime = tokio::runtime::Handle::try_current().map_err(|_| {
-            BackendError::Unavailable("runtime router requires a Tokio runtime".into())
-        })?;
+        let runtime = Self::runtime_handle()?;
         let _entered = runtime.enter();
-        let listener = bind_tcp(listen).map_err(|error| {
+        let listener = crate::runtime_listener::bind_tcp(listen, 128).map_err(|error| {
             BackendError::Unavailable(format!("runtime router listener: {error}"))
         })?;
         let local_addr = listener.local_addr().map_err(|error| {
             BackendError::Unavailable(format!("runtime router listener: {error}"))
         })?;
+        tracing::info!(%local_addr, "Routed runtime-initiated Sandbox Protocol listener ready");
+        Ok(Self::start(
+            &runtime,
+            listener,
+            RuntimeListen::Tcp(local_addr),
+            #[cfg(unix)]
+            None,
+        ))
+    }
+
+    /// Bind a Unix domain socket at `path` and start routing authenticated
+    /// runtime connections.
+    #[cfg(unix)]
+    pub fn bind_unix(path: &std::path::Path) -> Result<Arc<Self>, BackendError> {
+        let runtime = Self::runtime_handle()?;
+        let _entered = runtime.enter();
+        let (listener, guard) =
+            crate::runtime_listener::bind_unix_socket(path).map_err(|error| {
+                BackendError::Unavailable(format!(
+                    "runtime router unix listener {}: {error}",
+                    path.display()
+                ))
+            })?;
+        let socket_path = path.to_path_buf();
+        tracing::info!(
+            socket = %socket_path.display(),
+            "Routed runtime-initiated Sandbox Protocol Unix listener ready"
+        );
+        Ok(Self::start(
+            &runtime,
+            listener,
+            RuntimeListen::Unix(socket_path),
+            Some(guard),
+        ))
+    }
+
+    /// Bind a Linux host `AF_VSOCK` listener on `port` (`0` selects an
+    /// ephemeral port) and start routing authenticated runtime connections.
+    #[cfg(target_os = "linux")]
+    pub fn bind_vsock(port: u32) -> Result<Arc<Self>, BackendError> {
+        if port == u32::MAX {
+            return Err(BackendError::Descriptor(
+                "invalid vsock listen port".to_string(),
+            ));
+        }
+        let runtime = Self::runtime_handle()?;
+        let _entered = runtime.enter();
+        let (listener, bound_port) = crate::runtime_listener::VsockListener::bind(port, None)
+            .map_err(|error| {
+                BackendError::Unavailable(format!("runtime router vsock listener {port}: {error}"))
+            })?;
+        tracing::info!(
+            port = bound_port,
+            "Routed runtime-initiated Sandbox Protocol vsock listener ready"
+        );
+        Ok(Self::start(
+            &runtime,
+            listener,
+            RuntimeListen::Vsock(bound_port),
+            None,
+        ))
+    }
+
+    fn runtime_handle() -> Result<tokio::runtime::Handle, BackendError> {
+        tokio::runtime::Handle::try_current().map_err(|_| {
+            BackendError::Unavailable("runtime router requires a Tokio runtime".into())
+        })
+    }
+
+    fn start<L: RuntimeListener>(
+        runtime: &tokio::runtime::Handle,
+        listener: L,
+        endpoint: RuntimeListen,
+        #[cfg(unix)] unix_guard: Option<crate::runtime_listener::UnixSocketGuard>,
+    ) -> Arc<Self> {
         let routes = Arc::new(Mutex::new(Routes::default()));
         let accept_task = runtime
             .spawn(accept_loop(listener, routes.clone()).with_current_subscriber())
             .abort_handle();
-        tracing::info!(%local_addr, "Routed runtime-initiated Sandbox Protocol listener ready");
-        Ok(Arc::new(Self {
+        Arc::new(Self {
             routes,
-            local_addr,
+            endpoint,
+            #[cfg(unix)]
+            _unix_guard: unix_guard,
             accept_task,
-        }))
+        })
     }
 
     #[must_use]
-    pub fn local_addr(&self) -> SocketAddr {
-        self.local_addr
+    pub fn endpoint(&self) -> &RuntimeListen {
+        &self.endpoint
+    }
+
+    #[must_use]
+    pub fn local_addr(&self) -> Option<SocketAddr> {
+        match &self.endpoint {
+            RuntimeListen::Tcp(address) => Some(*address),
+            #[cfg(unix)]
+            RuntimeListen::Unix(_) => None,
+            #[cfg(target_os = "linux")]
+            RuntimeListen::Vsock(_) => None,
+        }
+    }
+
+    #[cfg(unix)]
+    #[must_use]
+    pub fn unix_path(&self) -> Option<&std::path::Path> {
+        match &self.endpoint {
+            RuntimeListen::Unix(path) => Some(path.as_path()),
+            RuntimeListen::Tcp(_) => None,
+            #[cfg(target_os = "linux")]
+            RuntimeListen::Vsock(_) => None,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[must_use]
+    pub fn vsock_port(&self) -> Option<u32> {
+        match &self.endpoint {
+            RuntimeListen::Vsock(port) => Some(*port),
+            RuntimeListen::Tcp(_) | RuntimeListen::Unix(_) => None,
+        }
     }
 
     /// Accept connections for `handle`, authenticated with `tls`. A handle
@@ -544,29 +693,52 @@ fn lock(routes: &Mutex<Routes>) -> std::sync::MutexGuard<'_, Routes> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-fn bind_tcp(address: SocketAddr) -> std::io::Result<tokio::net::TcpListener> {
-    let socket = socket2::Socket::new(
-        socket2::Domain::for_address(address),
-        socket2::Type::STREAM,
-        Some(socket2::Protocol::TCP),
-    )?;
-    socket.set_reuse_address(true)?;
-    socket.set_nonblocking(true)?;
-    socket.bind(&address.into())?;
-    socket.listen(128)?;
-    tokio::net::TcpListener::from_std(socket.into())
+/// A listener the router accepts runtime connections from.
+trait RuntimeListener: Send + 'static {
+    type Stream: AsyncRead + AsyncWrite + Unpin + Send + 'static;
+
+    fn accept_runtime(&self) -> impl Future<Output = std::io::Result<Self::Stream>> + Send;
+}
+
+impl RuntimeListener for tokio::net::TcpListener {
+    type Stream = tokio::net::TcpStream;
+
+    async fn accept_runtime(&self) -> std::io::Result<Self::Stream> {
+        let (stream, _) = self.accept().await?;
+        openshell_core::net::set_tcp_nodelay_best_effort(&stream);
+        crate::runtime::enable_boundary_tcp_keepalive(&stream);
+        Ok(stream)
+    }
+}
+
+#[cfg(unix)]
+impl RuntimeListener for tokio::net::UnixListener {
+    type Stream = tokio::net::UnixStream;
+
+    async fn accept_runtime(&self) -> std::io::Result<Self::Stream> {
+        self.accept().await.map(|(stream, _)| stream)
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl RuntimeListener for crate::runtime_listener::VsockListener {
+    type Stream = tokio::net::UnixStream;
+
+    async fn accept_runtime(&self) -> std::io::Result<Self::Stream> {
+        self.accept().await
+    }
 }
 
 /// Route each accepted socket within global and per-handle handshake bounds.
-async fn accept_loop(listener: tokio::net::TcpListener, routes: Arc<Mutex<Routes>>) {
+async fn accept_loop<L: RuntimeListener>(listener: L, routes: Arc<Mutex<Routes>>) {
     let pending = Arc::new(Semaphore::new(MAX_PENDING_HANDSHAKES));
     // Owned here so aborting the listener also cancels pending handshakes.
     let mut handshakes = tokio::task::JoinSet::new();
     loop {
         tokio::select! {
-            accepted = listener.accept() => {
+            accepted = listener.accept_runtime() => {
                 let stream = match accepted {
-                    Ok((stream, _)) => stream,
+                    Ok(stream) => stream,
                     Err(error) => {
                         // Descriptor exhaustion and similar errors are transient.
                         tracing::warn!(%error, "routed runtime accept failed");
@@ -578,8 +750,6 @@ async fn accept_loop(listener: tokio::net::TcpListener, routes: Arc<Mutex<Routes
                     tracing::debug!("routed runtime handshake limit reached; closing connection");
                     continue;
                 };
-                openshell_core::net::set_tcp_nodelay_best_effort(&stream);
-                crate::runtime::enable_boundary_tcp_keepalive(&stream);
                 let routes = routes.clone();
                 handshakes.spawn(async move {
                     if let Err(error) = route_connection(stream, &routes, permit).await {
@@ -592,11 +762,14 @@ async fn accept_loop(listener: tokio::net::TcpListener, routes: Arc<Mutex<Routes
     }
 }
 
-async fn route_connection(
-    mut stream: tokio::net::TcpStream,
+async fn route_connection<S>(
+    mut stream: S,
     routes: &Mutex<Routes>,
     _listener_permit: OwnedSemaphorePermit,
-) -> Result<(), String> {
+) -> Result<(), String>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
     let deadline = tokio::time::Instant::now() + HANDSHAKE_TIMEOUT;
     let (version, handle) = tokio::time::timeout_at(deadline, read_route_preface(&mut stream))
         .await
@@ -784,8 +957,8 @@ impl AsyncWrite for PrefixedStream {
 }
 
 /// Write one version 2 reply within the handshake deadline.
-async fn send_reply(
-    stream: &mut tokio::net::TcpStream,
+async fn send_reply<S: AsyncWrite + Unpin>(
+    stream: &mut S,
     deadline: tokio::time::Instant,
     reply: &[u8],
 ) -> Result<(), String> {
@@ -834,9 +1007,10 @@ mod tests {
         let router = tracing::subscriber::with_default(subscriber, || {
             RuntimeRouter::bind("127.0.0.1:0".parse().unwrap()).unwrap()
         });
-        let stream = openshell_core::net::connect_tcp_nodelay_best_effort(router.local_addr())
-            .await
-            .unwrap();
+        let stream =
+            openshell_core::net::connect_tcp_nodelay_best_effort(router.local_addr().unwrap())
+                .await
+                .unwrap();
         drop(stream);
         tokio::time::timeout(Duration::from_secs(5), async {
             while !captured.load(Ordering::Acquire) {
@@ -869,10 +1043,10 @@ mod tests {
         (stream, reply)
     }
 
-    async fn serve_tls(
-        stream: tokio::net::TcpStream,
+    async fn serve_tls<S: AsyncRead + AsyncWrite + Unpin>(
+        stream: S,
         identity: &SandboxTlsMaterial,
-    ) -> std::io::Result<tokio_rustls::server::TlsStream<tokio::net::TcpStream>> {
+    ) -> std::io::Result<tokio_rustls::server::TlsStream<S>> {
         let mut config = rustls::ServerConfig::builder_with_provider(
             openshell_crypto::tls::configuration_provider(),
         )
@@ -930,7 +1104,7 @@ mod tests {
         assert!(!registration.has_parked_connection());
         // Dead spares must not fill the queue and prevent a reconnect.
         for _ in 0..4 {
-            let mut runtime = runtime_dial(router.local_addr(), &route, &identity)
+            let mut runtime = runtime_dial(router.local_addr().unwrap(), &route, &identity)
                 .await
                 .unwrap();
             wait_parked(&registration, true).await;
@@ -938,7 +1112,7 @@ mod tests {
             drop(runtime);
             wait_parked(&registration, false).await;
         }
-        let mut runtime = runtime_dial(router.local_addr(), &route, &identity)
+        let mut runtime = runtime_dial(router.local_addr().unwrap(), &route, &identity)
             .await
             .unwrap();
         runtime.write_all(b"early HTTP/2 settings").await.unwrap();
@@ -961,13 +1135,13 @@ mod tests {
             generate_sandbox_tls_material(openshell_core::SandboxSessionId::new()).unwrap();
         let route = new_route_handle();
         let registration = router.register(&route, &client_tls(&identity)).unwrap();
-        let mut runtime = runtime_dial(router.local_addr(), &route, &identity)
+        let mut runtime = runtime_dial(router.local_addr().unwrap(), &route, &identity)
             .await
             .unwrap();
         wait_parked(&registration, true).await;
         let _ = runtime.write_all(&vec![1; 65 * 1024]).await;
         wait_parked(&registration, false).await;
-        let mut runtime = runtime_dial(router.local_addr(), &route, &identity)
+        let mut runtime = runtime_dial(router.local_addr().unwrap(), &route, &identity)
             .await
             .unwrap();
         wait_parked(&registration, true).await;
@@ -997,7 +1171,7 @@ mod tests {
     #[tokio::test]
     async fn routes_only_authenticated_runtimes_to_their_own_live_instance() {
         let router = RuntimeRouter::bind("127.0.0.1:0".parse().unwrap()).unwrap();
-        let address = router.local_addr();
+        let address = router.local_addr().unwrap();
         let alpha = generate_sandbox_tls_material(openshell_core::SandboxSessionId::new()).unwrap();
         let beta = generate_sandbox_tls_material(openshell_core::SandboxSessionId::new()).unwrap();
         let (alpha_route, beta_route) = (new_route_handle(), new_route_handle());
@@ -1046,7 +1220,7 @@ mod tests {
     #[tokio::test]
     async fn negotiated_runtimes_are_accepted_redirected_or_refused_by_route_directory() {
         let router = RuntimeRouter::bind("127.0.0.1:0".parse().unwrap()).unwrap();
-        let address = router.local_addr();
+        let address = router.local_addr().unwrap();
         let identity =
             generate_sandbox_tls_material(openshell_core::SandboxSessionId::new()).unwrap();
         let tls = client_tls(&identity);
@@ -1145,7 +1319,7 @@ mod tests {
         }
 
         let router = RuntimeRouter::bind("127.0.0.1:0".parse().unwrap()).unwrap();
-        let address = router.local_addr();
+        let address = router.local_addr().unwrap();
         let identity =
             generate_sandbox_tls_material(openshell_core::SandboxSessionId::new()).unwrap();
         let tls = client_tls(&identity);
@@ -1203,7 +1377,7 @@ mod tests {
         }
 
         let router = RuntimeRouter::bind("127.0.0.1:0".parse().unwrap()).unwrap();
-        let address = router.local_addr();
+        let address = router.local_addr().unwrap();
         let identity =
             generate_sandbox_tls_material(openshell_core::SandboxSessionId::new()).unwrap();
         let tls = client_tls(&identity);
@@ -1325,5 +1499,112 @@ mod tests {
         ] {
             assert!(negotiate_scripted(malformed).await.0.is_err());
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unix_router_multiplexes_pinned_routes_and_cleans_up_socket() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        // Keep the fixture under /tmp with a short basename so it stays well
+        // below Darwin's 104-byte sockaddr_un.sun_path limit under long TMPDIRs.
+        let root = tempfile::Builder::new()
+            .prefix("os-rt-")
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir_in("/tmp")
+            .unwrap();
+
+        // A replaceable sibling directory must be rejected before socket creation.
+        let replaceable = root.path().join("rw");
+        std::fs::create_dir(&replaceable).unwrap();
+        std::fs::set_permissions(&replaceable, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let rejected_socket = replaceable.join("c.sock");
+        assert!(RuntimeRouter::bind_unix(&rejected_socket).is_err());
+        assert!(std::fs::symlink_metadata(&rejected_socket).is_err());
+
+        // A protected sibling directory binds, routes pinned TLS sessions, and cleans up.
+        let protected = root.path().join("ok");
+        std::fs::create_dir(&protected).unwrap();
+        std::fs::set_permissions(&protected, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let socket_path = protected.join("c.sock");
+        let router = RuntimeRouter::bind_unix(&socket_path).unwrap();
+        assert_eq!(router.unix_path(), Some(socket_path.as_path()));
+        assert_eq!(router.local_addr(), None);
+
+        // Symlinked parent directories and symlinked socket paths are rejected.
+        let link_parent = root.path().join("lp");
+        std::os::unix::fs::symlink(&protected, &link_parent).unwrap();
+        assert!(RuntimeRouter::bind_unix(&link_parent.join("c.sock")).is_err());
+        let link_socket = protected.join("l.sock");
+        std::os::unix::fs::symlink(&socket_path, &link_socket).unwrap();
+        assert!(RuntimeRouter::bind_unix(&link_socket).is_err());
+
+        let route_a = new_route_handle();
+        let route_b = new_route_handle();
+        let identity_a =
+            generate_sandbox_tls_material(openshell_core::SandboxSessionId::new()).unwrap();
+        let identity_b =
+            generate_sandbox_tls_material(openshell_core::SandboxSessionId::new()).unwrap();
+        let client_a = client_tls(&identity_a);
+        let client_b = client_tls(&identity_b);
+        let reg_a = router.register(&route_a, &client_a).unwrap();
+        let reg_b = router.register(&route_b, &client_b).unwrap();
+
+        // Presenting route_a with identity_b's cert must fail the pinned TLS handshake.
+        let mut spoofed = tokio::net::UnixStream::connect(&socket_path).await.unwrap();
+        spoofed
+            .write_all(&encode_route_preface(&route_a).unwrap())
+            .await
+            .unwrap();
+        assert!(serve_tls(spoofed, &identity_b).await.is_err());
+
+        // Valid route_a and route_b both multiplex cleanly over the single Unix socket.
+        for (route, identity, client_cfg, reg, payload) in [
+            (
+                &route_a,
+                &identity_a,
+                &client_a,
+                &reg_a,
+                b"alpha".as_slice(),
+            ),
+            (
+                &route_b,
+                &identity_b,
+                &client_b,
+                &reg_b,
+                b"bravo".as_slice(),
+            ),
+        ] {
+            let mut client = tokio::net::UnixStream::connect(&socket_path).await.unwrap();
+            client
+                .write_all(&encode_route_preface(route).unwrap())
+                .await
+                .unwrap();
+            let (runtime_tls, supervisor_tls) = tokio::join!(
+                serve_tls(client, identity),
+                tokio::time::timeout(Duration::from_secs(5), reg.accept(client_cfg))
+            );
+            let mut runtime_tls = runtime_tls.unwrap();
+            let mut supervisor_tls = supervisor_tls.unwrap().unwrap();
+            runtime_tls.write_all(payload).await.unwrap();
+            let mut buf = vec![0_u8; payload.len()];
+            supervisor_tls.read_exact(&mut buf).await.unwrap();
+            assert_eq!(buf, payload);
+        }
+
+        drop(reg_a);
+        drop(reg_b);
+        drop(router);
+        assert!(std::fs::symlink_metadata(&socket_path).is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn vsock_router_rejects_invalid_port_and_formats_endpoint() {
+        assert_eq!(RuntimeListen::Vsock(5000).to_string(), "vsock:5000");
+        assert!(matches!(
+            RuntimeRouter::bind_vsock(u32::MAX),
+            Err(BackendError::Descriptor(_))
+        ));
     }
 }

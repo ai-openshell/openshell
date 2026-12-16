@@ -8,7 +8,6 @@
 //! and every request still carries the Sandbox Protocol bearer token. A peer
 //! address is never trusted.
 
-use std::net::SocketAddr;
 use std::time::Duration;
 
 use openshell_isolation_interface::contract::{BackendError, BoundaryDuplexStream};
@@ -54,16 +53,24 @@ impl RuntimeInitiatedListener {
             .validate()
             .map_err(|error| BackendError::Descriptor(error.into()))?;
         let listener = match &descriptor.transport {
-            SandboxTransport::RuntimeInitiatedTcp { listen_address, .. } => {
-                Listener::Tcp(bind_tcp(*listen_address).map_err(unavailable)?)
-            }
+            SandboxTransport::RuntimeInitiatedTcp { listen_address, .. } => Listener::Tcp(
+                crate::runtime_listener::bind_tcp(*listen_address, 64).map_err(unavailable)?,
+            ),
             #[cfg(unix)]
             SandboxTransport::RuntimeInitiatedUnix { socket_path } => {
-                Listener::bind_unix(socket_path).map_err(unavailable)?
+                let (listener, guard) =
+                    crate::runtime_listener::bind_unix_socket(socket_path).map_err(unavailable)?;
+                Listener::Unix {
+                    listener,
+                    _guard: guard,
+                }
             }
             #[cfg(target_os = "linux")]
             SandboxTransport::RuntimeInitiatedVsock { guest_cid, port } => {
-                Listener::bind_vsock(*guest_cid, *port).map_err(unavailable)?
+                let (listener, _) =
+                    crate::runtime_listener::VsockListener::bind(*port, Some(*guest_cid))
+                        .map_err(unavailable)?;
+                Listener::Vsock(listener)
             }
             _ => {
                 return Err(BackendError::Descriptor(
@@ -114,19 +121,6 @@ impl Drop for RuntimeInitiatedListener {
     fn drop(&mut self) {
         self.accept_task.abort();
     }
-}
-
-fn bind_tcp(address: SocketAddr) -> std::io::Result<tokio::net::TcpListener> {
-    let socket = socket2::Socket::new(
-        socket2::Domain::for_address(address),
-        socket2::Type::STREAM,
-        Some(socket2::Protocol::TCP),
-    )?;
-    socket.set_reuse_address(true)?;
-    socket.set_nonblocking(true)?;
-    socket.bind(&address.into())?;
-    socket.listen(64)?;
-    tokio::net::TcpListener::from_std(socket.into())
 }
 
 /// Authenticate peers concurrently, bounded in count and time, and queue only
@@ -193,78 +187,13 @@ enum Listener {
     #[cfg(unix)]
     Unix {
         listener: tokio::net::UnixListener,
-        path: std::path::PathBuf,
-        inode: u64,
+        _guard: crate::runtime_listener::UnixSocketGuard,
     },
     #[cfg(target_os = "linux")]
-    Vsock {
-        listener: tokio::io::unix::AsyncFd<socket2::Socket>,
-        guest_cid: u32,
-    },
+    Vsock(crate::runtime_listener::VsockListener),
 }
 
 impl Listener {
-    #[cfg(unix)]
-    fn bind_unix(path: &std::path::Path) -> std::io::Result<Self> {
-        use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
-        // The driver owns the containing directory. Never replace a live socket,
-        // another user's inode, or a non-socket (including symlinks).
-        match std::fs::symlink_metadata(path) {
-            Ok(metadata) => {
-                if !metadata.file_type().is_socket()
-                    || metadata.uid() != rustix::process::geteuid().as_raw()
-                {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::PermissionDenied,
-                        "refusing to replace unowned control socket",
-                    ));
-                }
-                let probe =
-                    socket2::Socket::new(socket2::Domain::UNIX, socket2::Type::STREAM, None)?;
-                probe.set_nonblocking(true)?;
-                match probe.connect(&socket2::SockAddr::unix(path)?) {
-                    Err(error) if error.kind() == std::io::ErrorKind::ConnectionRefused => {
-                        std::fs::remove_file(path)?;
-                    }
-                    _ => {
-                        return Err(std::io::Error::new(
-                            std::io::ErrorKind::AddrInUse,
-                            "control socket is still active",
-                        ));
-                    }
-                }
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
-        }
-        let listener = tokio::net::UnixListener::bind(path)?;
-        // Runtime and supervisor can have different UIDs. TLS pins the runtime;
-        // the protected mount path is inaccessible to workload code.
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o666))?;
-        let inode = std::fs::symlink_metadata(path)?.ino();
-        Ok(Self::Unix {
-            listener,
-            path: path.into(),
-            inode,
-        })
-    }
-
-    #[cfg(target_os = "linux")]
-    fn bind_vsock(guest_cid: u32, port: u32) -> std::io::Result<Self> {
-        let socket = socket2::Socket::new(socket2::Domain::VSOCK, socket2::Type::STREAM, None)?;
-        socket.set_nonblocking(true)?;
-        socket.bind(&socket2::SockAddr::vsock(libc::VMADDR_CID_ANY, port))?;
-        socket.listen(64)?;
-        // SAFETY: `socket` owns a valid descriptor and is moved into AsyncFd.
-        // The descriptor is never closed or replaced while registered.
-        #[allow(unsafe_code)]
-        let listener = unsafe { tokio::io::unix::AsyncFd::register(socket)? };
-        Ok(Self::Vsock {
-            listener,
-            guest_cid,
-        })
-    }
-
     async fn accept(&self) -> std::io::Result<BoundaryDuplexStream> {
         match self {
             Self::Tcp(listener) => {
@@ -276,38 +205,7 @@ impl Listener {
             #[cfg(unix)]
             Self::Unix { listener, .. } => Ok(Box::new(listener.accept().await?.0)),
             #[cfg(target_os = "linux")]
-            Self::Vsock {
-                listener,
-                guest_cid,
-            } => loop {
-                let mut ready = listener.readable().await?;
-                match ready.try_io(|fd| fd.get_ref().accept()) {
-                    Ok(Ok((socket, address))) => {
-                        if address.as_vsock_address().map(|(cid, _)| cid) != Some(*guest_cid) {
-                            continue;
-                        }
-                        socket.set_nonblocking(true)?;
-                        let stream = tokio::net::UnixStream::from_std(
-                            std::os::unix::net::UnixStream::from(socket),
-                        )?;
-                        return Ok(Box::new(stream));
-                    }
-                    Ok(Err(error)) => return Err(error),
-                    Err(_) => {}
-                }
-            },
-        }
-    }
-}
-
-impl Drop for Listener {
-    fn drop(&mut self) {
-        #[cfg(unix)]
-        if let Self::Unix { path, inode, .. } = self {
-            use std::os::unix::fs::MetadataExt;
-            if std::fs::symlink_metadata(&*path).is_ok_and(|metadata| metadata.ino() == *inode) {
-                let _ = std::fs::remove_file(path);
-            }
+            Self::Vsock(listener) => Ok(Box::new(listener.accept().await?)),
         }
     }
 }

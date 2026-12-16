@@ -40,6 +40,7 @@ use openshell_core::proto::supervisor_host::v1::{
 };
 use openshell_extension_core::BearerTokenSlot;
 use openshell_sandbox_backend::BoundaryTakeover;
+pub use openshell_sandbox_backend::runtime_routed::RuntimeListen;
 use openshell_sandbox_backend::runtime_routed::{ResolveRoute, RuntimeRouter};
 use openshell_supervisor_control::{
     PoolLimits, SandboxInstancePhaseReport, SandboxInstanceRegistration,
@@ -243,7 +244,7 @@ pub struct SharedHostConfig {
     /// Private directory for per-instance files (`--session-root`).
     pub instance_root: PathBuf,
     /// Listener for runtime-initiated Sandbox Protocol connections.
-    pub runtime_listen: SocketAddr,
+    pub runtime_listen: RuntimeListen,
     /// Time a withdrawn sandbox instance may take to stop its workload.
     pub removal_grace: Duration,
     /// Initial boundary attachment and image-policy discovery budget.
@@ -391,7 +392,7 @@ impl SharedHost {
             .transpose()?
             .map(crate::app_listener::BoundListener::start);
         let host = SandboxInstanceHost::new(config.instance_root)?;
-        let router = RuntimeRouter::bind(config.runtime_listen)
+        let router = RuntimeRouter::bind_listen(&config.runtime_listen)
             .map_err(|error| miette::miette!("{error}"))?;
         let route_lookups = Arc::new(RouteLookups::default());
         router.set_resolver(route_lookups.clone());
@@ -487,9 +488,15 @@ impl SharedHost {
         self.host.relinquish_all().await;
     }
 
-    /// Address of the routed runtime listener.
+    /// Listener endpoint of the routed runtime listener.
     #[must_use]
-    pub fn runtime_addr(&self) -> SocketAddr {
+    pub fn runtime_endpoint(&self) -> &RuntimeListen {
+        self.router.endpoint()
+    }
+
+    /// TCP address of the routed runtime listener, when bound to TCP.
+    #[must_use]
+    pub fn runtime_addr(&self) -> Option<SocketAddr> {
         self.router.local_addr()
     }
 
@@ -1178,16 +1185,24 @@ fn write_additional_ca_bundle(dir: &Path, pem: Option<&str>) -> Result<Option<St
     Ok(Some(path.to_string_lossy().into_owned()))
 }
 
+/// Where [`GatewayLink`] obtains the rotating gateway-minted supervisor token.
+pub enum TokenSource {
+    /// Read from a host or mounted file on each connection attempt.
+    File(PathBuf),
+    /// Read from an in-memory watch channel updated by the caller (for example
+    /// streamed over a private inherited pipe from a parent process).
+    Watch(watch::Receiver<Option<openshell_core::jwt::SecretJwt>>),
+}
+
 /// How the host reaches the gateway's supervisor host service.
 pub struct GatewayLink {
     /// Gateway gRPC endpoint; must be `https`, since the supervisor token is
     /// a bearer. Server-authenticated TLS follows the sandbox instance
     /// conventions (`OPENSHELL_TLS_CA`, `OPENSHELL_GATEWAY_TLS_SERVER_NAME`).
     pub endpoint: String,
-    /// File holding the gateway-minted supervisor token. It is read on every
-    /// connection attempt, so the gateway's renewals take effect at the next
-    /// reconnect without a restart.
-    pub token_file: PathBuf,
+    /// Source of the gateway-minted supervisor token. Read on every connection
+    /// attempt so renewals take effect on reconnect without a restart.
+    pub token_source: TokenSource,
     /// Sizes the stream's message bounds; the host's limits.
     pub limits: PoolLimits,
     /// File holding this Pod's projected `ServiceAccount` token, which proves
@@ -1217,16 +1232,23 @@ impl GatewayLink {
     }
 
     /// Read the current supervisor token. A missing, empty, malformed, or
-    /// already expired token is an error; the gateway keeps the file fresh,
+    /// already expired token is an error; the gateway keeps the source fresh,
     /// so the caller retries later.
     fn read_token(&self) -> Result<BearerTokenSlot> {
         use miette::{IntoDiagnostic as _, WrapErr as _};
 
-        let contents = std::fs::read_to_string(&self.token_file)
-            .into_diagnostic()
-            .wrap_err_with(|| format!("read supervisor token {}", self.token_file.display()))?;
-        let token = openshell_core::jwt::SecretJwt::parse(contents.trim())
-            .map_err(|_| miette::miette!("the supervisor token file holds no token yet"))?;
+        let token = match &self.token_source {
+            TokenSource::File(path) => {
+                let contents = std::fs::read_to_string(path)
+                    .into_diagnostic()
+                    .wrap_err_with(|| format!("read supervisor token {}", path.display()))?;
+                openshell_core::jwt::SecretJwt::parse(contents.trim())
+                    .map_err(|_| miette::miette!("the supervisor token file holds no token yet"))?
+            }
+            TokenSource::Watch(rx) => rx.borrow().clone().ok_or_else(|| {
+                miette::miette!("the supervisor token channel holds no token yet")
+            })?,
+        };
         let expires_at = openshell_core::jwt::parse_exp_secs(token.expose_secret())
             .ok_or_else(|| miette::miette!("the supervisor token is not an expiring JWT"))?;
         let now = SystemTime::now()
@@ -2031,7 +2053,7 @@ mod tests {
         let host = SharedHost::start(SharedHostConfig {
             gateway_endpoint: "https://gateway.invalid".to_string(),
             instance_root: root.path().join("instances"),
-            runtime_listen: "127.0.0.1:0".parse().unwrap(),
+            runtime_listen: RuntimeListen::Tcp("127.0.0.1:0".parse().unwrap()),
             removal_grace: Duration::from_secs(10),
             attach_request_timeout: Duration::from_mins(5),
             pool: PoolIdentity {
@@ -2075,7 +2097,7 @@ mod tests {
             let host = SharedHost::start(SharedHostConfig {
                 gateway_endpoint: "https://gateway.invalid".to_string(),
                 instance_root: root.path().join("instances"),
-                runtime_listen: "127.0.0.1:0".parse().unwrap(),
+                runtime_listen: RuntimeListen::Tcp("127.0.0.1:0".parse().unwrap()),
                 removal_grace: Duration::from_secs(10),
                 attach_request_timeout: Duration::from_mins(5),
                 pool: PoolIdentity {
@@ -2098,7 +2120,7 @@ mod tests {
         let host = SharedHost::start(SharedHostConfig {
             gateway_endpoint: "https://gateway.invalid".to_string(),
             instance_root: root.path().join("instances"),
-            runtime_listen: "127.0.0.1:0".parse().unwrap(),
+            runtime_listen: RuntimeListen::Tcp("127.0.0.1:0".parse().unwrap()),
             removal_grace: Duration::from_secs(10),
             attach_request_timeout: Duration::from_mins(5),
             pool: PoolIdentity {
@@ -2223,7 +2245,7 @@ mod tests {
         let host = SharedHost::start(SharedHostConfig {
             gateway_endpoint: "https://gateway.invalid".to_string(),
             instance_root: root.path().join("instances"),
-            runtime_listen: "127.0.0.1:0".parse().unwrap(),
+            runtime_listen: RuntimeListen::Tcp("127.0.0.1:0".parse().unwrap()),
             removal_grace: Duration::from_secs(10),
             attach_request_timeout: Duration::from_mins(5),
             pool: PoolIdentity {
@@ -2323,7 +2345,7 @@ mod tests {
         let host = SharedHost::start(SharedHostConfig {
             gateway_endpoint: "https://gateway.invalid".to_string(),
             instance_root: root.path().join("instances"),
-            runtime_listen: "127.0.0.1:0".parse().unwrap(),
+            runtime_listen: RuntimeListen::Tcp("127.0.0.1:0".parse().unwrap()),
             removal_grace: Duration::from_secs(10),
             attach_request_timeout: Duration::from_mins(5),
             pool: PoolIdentity {
@@ -2412,7 +2434,7 @@ mod tests {
         );
         assert!(kept_stops.try_recv().is_err());
         let mut stream =
-            openshell_core::net::connect_tcp_nodelay_best_effort(host.router.local_addr())
+            openshell_core::net::connect_tcp_nodelay_best_effort(host.router.local_addr().unwrap())
                 .await
                 .unwrap();
         assert_eq!(
@@ -2619,7 +2641,7 @@ mod tests {
         let host = SharedHost::start(SharedHostConfig {
             gateway_endpoint: "https://gateway.invalid".to_string(),
             instance_root: root.path().join("instances"),
-            runtime_listen: "127.0.0.1:0".parse().unwrap(),
+            runtime_listen: RuntimeListen::Tcp("127.0.0.1:0".parse().unwrap()),
             removal_grace: Duration::from_secs(10),
             attach_request_timeout: Duration::from_mins(5),
             pool: PoolIdentity {
@@ -3100,7 +3122,7 @@ mod tests {
         let host = SharedHost::start(SharedHostConfig {
             gateway_endpoint: "https://gateway.invalid".to_string(),
             instance_root: root.path().join("instances"),
-            runtime_listen: "127.0.0.1:0".parse().unwrap(),
+            runtime_listen: RuntimeListen::Tcp("127.0.0.1:0".parse().unwrap()),
             removal_grace: Duration::from_secs(10),
             attach_request_timeout: Duration::from_mins(5),
             pool: PoolIdentity {
@@ -3360,5 +3382,37 @@ mod tests {
                 Err(ControlError::Invalid(_))
             ));
         }
+    }
+
+    #[test]
+    fn watch_token_source_reads_fresh_and_rejects_missing_or_expired() {
+        // {"alg":"EdDSA","typ":"JWT"}
+        const HEADER: &str = "eyJhbGciOiJFZERTQSIsInR5cCI6IkpXVCJ9";
+        // {"exp":1}
+        const EXPIRED_CLAIMS: &str = "eyJleHAiOjF9";
+        // {"exp":9999999999}
+        const FUTURE_EXP: i64 = 9_999_999_999;
+        const FUTURE_CLAIMS: &str = "eyJleHAiOjk5OTk5OTk5OTl9";
+
+        let (tx, rx) = watch::channel(None);
+        let link = GatewayLink {
+            endpoint: "https://127.0.0.1:443".to_string(),
+            token_source: TokenSource::Watch(rx),
+            limits: PoolLimits::new(1, 1).expect("limits"),
+            identity_token_file: None,
+        };
+        assert!(link.read_token().is_err(), "empty watch must be rejected");
+
+        let expired =
+            openshell_core::jwt::SecretJwt::parse(format!("{HEADER}.{EXPIRED_CLAIMS}.sig"))
+                .expect("valid jwt shape");
+        tx.send(Some(expired)).expect("send expired");
+        assert!(link.read_token().is_err(), "expired jwt must be rejected");
+
+        let fresh = openshell_core::jwt::SecretJwt::parse(format!("{HEADER}.{FUTURE_CLAIMS}.sig"))
+            .expect("valid jwt shape");
+        tx.send(Some(fresh)).expect("send fresh");
+        let slot = link.read_token().expect("fresh jwt should be accepted");
+        assert_eq!(slot.expires_at_ms(), Some(FUTURE_EXP.saturating_mul(1000)));
     }
 }
