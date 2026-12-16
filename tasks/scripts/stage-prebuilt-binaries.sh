@@ -130,7 +130,6 @@ resolve_component() {
       binary=libopenshell_service_router_envoy.so
       artifact_kind=lib
       target_libc=gnu
-      glibc_floor=2.35
       ;;
     *)
       echo "unsupported binary component: $1" >&2

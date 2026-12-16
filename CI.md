@@ -842,5 +842,5 @@ are outside this preparation retry.
 Branch Checks builds the `openshell-service-router-envoy` dynamic module and runs its real-Envoy
 component test on native amd64 and arm64 runners. These tests run without a live
 gateway or cluster. The module carries cargo-auditable metadata and uses the
-pinned Envoy image ABI and glibc 2.35 floor. The regular image pipeline publishes
+pinned Envoy image ABI and glibc 2.28 floor. The regular image pipeline publishes
 and signs `service-router-envoy` alongside the gateway, sandbox, and supervisor images.

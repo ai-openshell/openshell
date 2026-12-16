@@ -96,7 +96,7 @@ docker run --rm -p 18443:18443 \
 
 The SDK revision in `Cargo.toml` and the Envoy digest in
 `deploy/docker/Dockerfile.service-router-envoy` pin one module ABI. Update them together.
-The build tasks compile the Linux module against glibc 2.35 for the selected
+The build tasks compile the Linux module against glibc 2.28 for the selected
 architecture and stage it in `deploy/docker/.build/prebuilt-binaries/<arch>/`.
 
 ```shell

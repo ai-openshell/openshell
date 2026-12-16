@@ -39,7 +39,7 @@ runs:
       run: |
         cargo auditable build --release --target "$MODULE_TRIPLE" -p openshell-service-router-envoy --lib
         module="target/${MODULE_TRIPLE}/release/libopenshell_service_router_envoy.so"
-        tasks/scripts/verify-glibc-symbols.sh 2.35 "$module"
+        tasks/scripts/verify-glibc-symbols.sh 2.28 "$module"
         install -Dm0755 "$module" "deploy/docker/.build/prebuilt-binaries/${MODULE_ARCH}/libopenshell_service_router_envoy.so"
 
     - name: Verify Rust dependency metadata
