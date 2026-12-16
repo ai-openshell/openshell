@@ -4,10 +4,25 @@
 //! Rustls adapter. Explicit configurations use this provider. Library callers
 //! may retain an embedder's process default; that default is not attested here.
 
+mod server_chain;
 pub mod spiffe;
+
+pub use server_chain::check_server_chain_replacement;
 
 use rustls::crypto::{CryptoProvider, WebPkiSupportedAlgorithms};
 use std::sync::Arc;
+
+#[cfg(test)]
+fn init_test_crypto() {
+    #[cfg(all(feature = "openssl", not(feature = "aws-lc")))]
+    {
+        static INSTALL: std::sync::Once = std::sync::Once::new();
+        INSTALL.call_once(|| {
+            crate::install_default_context(crate::CryptoContext::new(Box::new(crate::OpenSsl)))
+                .unwrap();
+        });
+    }
+}
 
 /// Construct the application's TLS provider without changing the process default.
 #[must_use]

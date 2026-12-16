@@ -184,9 +184,7 @@ mod tests {
     fn certificate_verification_requires_trust_validity_and_one_authorized_uri() {
         use crate::pki;
 
-        #[cfg(all(feature = "openssl", not(feature = "aws-lc")))]
-        crate::install_default_context(crate::CryptoContext::new(Box::new(crate::OpenSsl)))
-            .unwrap();
+        crate::tls::init_test_crypto();
 
         let ca_key = pki::generate_keypair().unwrap();
         let mut ca_params = rcgen::CertificateParams::default();

@@ -2624,7 +2624,20 @@ rejection reason and configuration revision.
 On Kubernetes, provide a TLS Secret with `tls.crt` and `tls.key` matching
 `*.services.example.com` in each supervisor namespace, and allow your ingress
 clients to reach the app port through NetworkPolicy. The driver mounts the Secret
-only in supervisor containers. Restart supervisors after changing certificates.
+only in supervisor containers.
+
+To renew the certificate, update `tls.crt` and `tls.key` in the same Secret.
+Put the leaf certificate first in `tls.crt`, followed by the intermediate
+certificates your clients need. After the kubelet projects the update, the
+supervisor reads both files from the same generation. It checks the key and
+supplied certificate chain, including whether the update omits an intermediate
+known from the active chain. Clients verify the hostname and use their own
+trust roots.
+
+New TLS handshakes use the replacement certificate after it passes these checks.
+Existing connections continue. If the files are unreadable or validation fails,
+the supervisor logs a warning for the app listener and keeps the previous pair.
+
 Service discovery is experimental and supports only shared supervisors
 (`supervisor_topology = "gateway"`).
 In the shared topology, each supervisor registers its application endpoint through
