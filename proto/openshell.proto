@@ -44,6 +44,17 @@ service OpenShell {
     };
   }
 
+  // Report the public image-mount capability for the selected compute driver.
+  // This deliberately excludes operator admission policy and digest approvals.
+  rpc GetSandboxCapabilities(GetSandboxCapabilitiesRequest)
+      returns (GetSandboxCapabilitiesResponse) {
+    option (openshell.options.v1.authorization) = {
+      auth_mode: "bearer"
+      scope: "sandbox:read"
+      workspace_role: "user"
+    };
+  }
+
   // Create a new sandbox.
   rpc CreateSandbox(CreateSandboxRequest) returns (SandboxResponse) {
     option (openshell.options.v1.authorization) = {
@@ -1128,6 +1139,17 @@ message GetGatewayInfoResponse {
   repeated NegotiatedExtensionInfo extensions = 4;
 }
 
+// Query the feature support relevant to sandbox creation in one workspace.
+message GetSandboxCapabilitiesRequest {
+  openshell.datamodel.v1.WorkspaceSelector workspace_scope = 1;
+}
+
+// Public sandbox feature support. Does not expose operator configuration.
+message GetSandboxCapabilitiesResponse {
+  bool gateway_supports_image_mounts = 1;
+  bool selected_driver_supports_image_mounts = 2;
+}
+
 enum ExtensionKind {
   EXTENSION_KIND_UNSPECIFIED = 0;
   EXTENSION_KIND_COMPUTE_DRIVER = 1;
@@ -1308,6 +1330,9 @@ message SandboxTemplate {
   // forwards only that inner Struct to DriverSandboxTemplate.driver_config.
   // The selected driver owns nested schema validation.
   google.protobuf.Struct driver_config = 11;
+  // Read-only digest-pinned OCI image content attached for the sandbox
+  // lifetime. The effective filesystem policy must already allow access.
+  repeated openshell.datamodel.v1.ImageMount image_mounts = 12;
 }
 
 // Reusable named sandbox workload template resource.
@@ -1339,6 +1364,9 @@ message SandboxWorkloadConfig {
   map<string, string> environment = 2;
   // Portable resource requirements for sandboxes created from this workload.
   SandboxResources resources = 3;
+  // Read-only digest-pinned OCI image content attached for the sandbox
+  // lifetime. The effective filesystem policy must already allow access.
+  repeated openshell.datamodel.v1.ImageMount image_mounts = 4;
 }
 
 message SandboxResources {

@@ -37,12 +37,14 @@ pub mod gpu;
 pub mod grpc_client;
 pub mod host_pattern;
 pub mod image;
+pub mod image_mounts;
 pub mod isolation_registration;
 pub mod jwt;
 pub mod local_api_socket;
 pub mod mcp;
 pub mod metadata;
 pub mod middleware;
+pub mod names;
 pub mod net;
 pub mod network_trust;
 #[cfg(feature = "oauth")]

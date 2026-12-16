@@ -30,9 +30,9 @@ sandboxes. Testkit doesn't install the gateway or its dependencies.
   four nextest workers in CI, except on the VM host lane.
 - **Feature suites** check behavior that needs a service or gateway setting,
   such as Keycloak. Each feature is a package in the `features` workspace.
-- **Driver suites** check behavior specific to one compute driver. The Docker,
-  Podman and VM driver suites live in `ai-openshell/desktop`
-  (`tests/suites/drivers`), with the drivers.
+- **Driver suites** check behavior specific to one compute driver. Kubernetes
+  driver suites live here in `tests/suites/drivers/kubernetes`; Docker, Podman
+  and VM driver suites live in `ai-openshell/desktop` with those drivers.
 
 See [Where a new test goes](#where-a-new-test-goes) before adding coverage.
 
@@ -501,7 +501,7 @@ against published core gateways.
 |---|---|
 | A public contract that applies to every driver | `tests/suites/conformance` |
 | A service or fixed gateway setting | `tests/suites/features/<name>`; add a tmachine add-on if the setup is missing (see [Adding a feature suite](#adding-a-feature-suite)) |
-| Driver-specific behavior | `tests/suites/drivers/<driver>` in `ai-openshell/desktop`. |
+| Driver-specific behavior | `tests/suites/drivers/<driver>` beside the driver: here for Kubernetes, in `ai-openshell/desktop` for Docker, Podman and VM. |
 | State that must survive a restart or upgrade | [Continuity suites](#continuity-suites-testssuitescontinuity) if the runner can apply the disruption between test phases. |
 | To change the gateway for every sandbox: global settings, scaling, restarts, upgrades | [Destructive suites](#destructive-suites-testssuitesdestructive) |
 
@@ -571,6 +571,8 @@ and `k3s-credentials-vault`, `spire` on `k3s-spire`, `shared-supervisor` on
 `k3s-shared-supervisor`, `trace-export` on `k3s-otlp`, whose collector the
 gateway exports its traces to, `additional-ca` on `k3s-additional-ca` and
 `k3s-additional-ca-shared`,
+`image-mounts` on `k3s-image-mounts` and `k3s-image-mounts-v1alpha1`, which
+apply the suite's narrow admission policy,
 `app-listener` on `k3s-app-listener` and `k3s-app-listener-push` (dedicated
 supervisors with poll and push delivery) and `k3s-app-listener-shared` (a
 shared supervisor pool), and `app-listener-disabled` on
@@ -598,6 +600,15 @@ network.
 nix run .#openshell-test-runner -- run \
   --environment ubuntu-k3s --installer k3s-workspace-managed \
   --family drivers/kubernetes --package workspace-managed
+```
+
+Run the focused image-mount suite with the admission policy and Agent Sandbox
+API version selected by its installer:
+
+```shell
+nix run .#openshell-test-runner -- run --matrix tests/suites/ci-matrix.yaml \
+  --suite drivers/kubernetes/image-mounts --environment ubuntu-k3s \
+  --installer k3s-image-mounts
 ```
 
 Each `fedora-podman-{rootful,rootless}-userns-<mode>` environment configures
