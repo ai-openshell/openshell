@@ -767,6 +767,43 @@ impl OpenShellClient {
         })
     }
 
+    /// Stream the current sandbox status and subsequent snapshots in the default workspace.
+    ///
+    /// Snapshots can skip intermediate states and have no replay cursor. Drop the
+    /// stream to stop watching. After a stream error, start a new watch to receive
+    /// the current snapshot.
+    pub fn watch_sandbox_status(&self, name: &str) -> impl Stream<Item = Result<SandboxRef>> + '_ {
+        self.watch_sandbox_status_in("default", name)
+    }
+
+    fn watch_sandbox_status_in(
+        &self,
+        workspace: &str,
+        name: &str,
+    ) -> impl Stream<Item = Result<SandboxRef>> + use<'_> {
+        let request = proto::WatchSandboxRequest {
+            sandbox: name.to_string(),
+            workspace_scope: Some(proto::workspace_selector(workspace)),
+            follow_status: true,
+            ..Default::default()
+        };
+        async_stream::try_stream! {
+            let mut stream = self
+                .unary(|mut grpc| {
+                    let request = request.clone();
+                    async move { grpc.watch_sandbox(request).await }
+                })
+                .await?;
+            while let Some(item) = stream.next().await {
+                if let Some(proto::sandbox_stream_event::Payload::Sandbox(sandbox)) =
+                    item.map_err(map_status)?.payload
+                {
+                    yield SandboxRef::from_proto(sandbox);
+                }
+            }
+        }
+    }
+
     /// Watch a sandbox's logs and platform events with loss-aware resume.
     ///
     /// Reconnects transparently on transient stream errors, resuming from the
@@ -1750,6 +1787,13 @@ impl WorkspaceScopedClient {
             stdout,
             stderr,
         })
+    }
+
+    /// Stream status snapshots in this workspace.
+    ///
+    /// See [`OpenShellClient::watch_sandbox_status`] for stream behavior.
+    pub fn watch_sandbox_status(&self, name: &str) -> impl Stream<Item = Result<SandboxRef>> + '_ {
+        self.client.watch_sandbox_status_in(&self.workspace, name)
     }
 
     /// Watch a sandbox's logs and platform events with loss-aware resume.
