@@ -308,6 +308,8 @@ const HELP_TEMPLATE: &str = "\
   settings:    Manage sandbox and global settings
   provider:    Manage provider configuration
   profile:     Browse and manage profiles
+  workspace:   Manage workspaces
+  secret:      Manage workspace secrets
 
 \x1b[1mGATEWAY COMMANDS\x1b[0m
   gateway:     Manage gateways
@@ -319,7 +321,6 @@ const HELP_TEMPLATE: &str = "\
   term:        Launch the OpenShell interactive TUI
   completions: Generate shell completions
   ssh-proxy:   SSH proxy (used by ProxyCommand)
-  help:        Print this message or the help of the given subcommand(s)
 
 \x1b[1mFLAGS\x1b[0m
 {options}
@@ -5806,6 +5807,30 @@ mod tests {
                     "./profiles"
                 ])
                 .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn root_help_lists_exactly_the_real_commands() {
+        let root = Cli::command();
+        let help = HELP_TEMPLATE
+            .split("\x1b[1mFLAGS")
+            .next()
+            .expect("help sections");
+        let listed: Vec<&str> = help
+            .lines()
+            .filter_map(|line| line.strip_prefix("  ")?.split_once(':'))
+            .map(|(name, _)| name)
+            .collect();
+        for name in &listed {
+            assert!(root.find_subcommand(name).is_some(), "unknown {name}");
+        }
+        for command in root.get_subcommands().filter(|c| !c.is_hide_set()) {
+            assert!(
+                listed.contains(&command.get_name()),
+                "root help omits {}",
+                command.get_name()
             );
         }
     }
