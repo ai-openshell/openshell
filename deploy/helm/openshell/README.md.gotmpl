@@ -400,7 +400,9 @@ per-host connections; `proxy.maxConnections` bounds total connections per replic
 `retainStaleRoutes: true` keeps accepted installations during transient discovery
 outages; explicit withdrawal and active authorization failures still revoke them.
 
-For custom Envoy listeners, metrics, or operational settings, provide a ConfigMap
+The generated bootstrap limits TLS inspection to five seconds and application
+TCP idleness to five minutes. For different timeouts, custom listeners, metrics,
+or other operational settings, provide a ConfigMap
 with an `envoy.yaml` key through `proxy.bootstrapConfigMapName`. Preserve the
 configured application/readiness ports and the credential paths shown in the
 generated bootstrap. Envoy's default admin port stays on loopback and is not

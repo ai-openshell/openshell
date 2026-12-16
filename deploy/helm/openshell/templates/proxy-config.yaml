@@ -35,6 +35,8 @@ data:
             socket_address:
               address: 0.0.0.0
               port_value: {{ .Values.proxy.listenPort }}
+          listener_filters_timeout: 5s
+          continue_on_listener_filters_timeout: false
           listener_filters:
             - name: envoy.filters.listener.tls_inspector
               typed_config:
@@ -54,6 +56,7 @@ data:
                   typed_config:
                     "@type": type.googleapis.com/envoy.extensions.filters.network.tcp_proxy.v3.TcpProxy
                     stat_prefix: sandbox_passthrough
+                    idle_timeout: 300s
                     cluster: supervisor_original_dst
       clusters:
         - name: supervisor_original_dst
