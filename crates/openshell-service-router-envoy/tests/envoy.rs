@@ -320,7 +320,7 @@ static_resources:
         _bootstrap_dir: bootstrap_dir,
     };
 
-    // Readiness requires the initial discovery snapshot, not just a bound listener.
+    // Wait for both the initial discovery snapshot and Envoy's bound listener.
     let envoy_addr: SocketAddr = format!("127.0.0.1:{envoy_port}").parse()?;
     let readiness_addr: SocketAddr = format!("127.0.0.1:{readiness_port}").parse()?;
     tokio::time::timeout(Duration::from_secs(10), async {
@@ -333,7 +333,11 @@ static_resources:
                     .await?;
                 let mut response = Vec::new();
                 stream.read_to_end(&mut response).await?;
-                if response.starts_with(b"HTTP/1.1 200 ") {
+                if response.starts_with(b"HTTP/1.1 200 ")
+                    && openshell_core::net::connect_tcp_nodelay_best_effort(envoy_addr)
+                        .await
+                        .is_ok()
+                {
                     return Ok::<(), std::io::Error>(());
                 }
             }
