@@ -764,7 +764,7 @@ Maintainers should add ready PRs to the queue rather than pressing a direct merg
 | `.github/workflows/package-release-binaries.yml` | Packages raw build artifacts into release tarballs without rebuilding them. |
 | `.github/workflows/helm-lint.yml` | Helm chart validation. PRs skip lint jobs unless Helm inputs changed; merge groups always validate Helm because they represent the final integration state. |
 | `.github/actions/setup-nix/action.yml` | Installs Nix and configures the OpenShell Cachix cache, using read-only cache access when no authentication token is available. |
-| `.github/actions/setup-rust/action.yml` | Restores the Rust target and registry cache. Other branches can restore only their own caches and `main`'s, and every branch shares the repository's 10 GB cache quota, so it saves only when a caller sets `save-cache` and the job runs on `main`. `rust-cache.yml` is the only caller that sets it. Release binary builds are not cached: their per-binary caches exceeded the quota and were evicted before the next build. |
+| `.github/actions/setup-rust/action.yml` | Restores the Rust target and registry cache. Other branches can restore only their own caches and `main`'s, and every branch shares the repository's 10 GB cache quota, so it saves only when a caller sets `save-cache` and the job runs on `main`. `rust-cache.yml` is the only caller that sets it. Release binaries have no separate caches: their per-binary caches exceeded the quota and were evicted before the next build. The Envoy module restores the shared `rust-checks-v2` cache. |
 | `.github/workflows/rust-cache.yml` | Builds the Branch Checks test targets on each push to `main` to save the `rust-checks` cache that PRs and merge groups restore. Skips the build when the cache already matches. Also saves the mise cache that E2E jobs restore, so those jobs download mise and its tools from GitHub only when a PR changes them. |
 | `.github/workflows/required-ci-gates.yml` | Posts required PR-head and merge-group statuses for gated CI workflows, including for fork PRs. This is what branch protection and merge queue should require. |
 | `.github/workflows/review-readiness.yml` | Labels newly opened accepted-work PRs using the shared read-only acceptance library, including drafts; routes matching reviewers when a PR is ready and classified. |
@@ -844,3 +844,12 @@ component test on native amd64 and arm64 runners. These tests run without a live
 gateway or cluster. The module carries cargo-auditable metadata and uses the
 pinned Envoy image ABI and glibc 2.28 floor. The regular image pipeline publishes
 and signs `service-router-envoy` alongside the gateway, sandbox, and supervisor images.
+
+Router checks and release module builds restore the main-seeded `rust-checks-v2`
+cache. This reuses the Cargo registry, Git checkouts, and compatible build
+artifacts; it does not create a separate release-profile cache. Image checks read
+the release pipeline's `service-router-envoy` GHA layer cache and their own
+architecture-specific cache. They write separate `service-router-envoy-amd64`
+and `service-router-envoy-arm64` scopes so parallel builds do not overwrite each
+other. The shared Buildx setup exports the masked Actions runtime credentials
+needed by shell-based builds and selects cache API v2.

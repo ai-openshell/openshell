@@ -135,6 +135,12 @@ Inspect the module build, dependency-metadata verification, and smoke-test steps
 separately. A module load failure usually indicates an SDK/runtime ABI or libc mismatch.
 CI builds the module with the Nix release toolchain and `cargo auditable`;
 the workstation staging task separately uses Zig for cross-compilation.
+Router checks and release module builds restore `rust-checks-v2`, seeded by
+`rust-cache.yml` on main; release-profile artifacts can still require rebuilding.
+Image checks read the release `service-router-envoy` GHA scope plus their own
+architecture-specific scope, and write only their own scope. For cache failures,
+inspect the shared Buildx action's runtime export and BuildKit cache import/export
+logs; the backend uses cache API v2.
 
 For Branch Checks `Reviewer Roster` failures, the log lists non-collaborators in
 `REVIEWERS.md`. Remove those entries or arrange repository access before rerunning.

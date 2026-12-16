@@ -143,6 +143,9 @@ jobs:
 
   service-router-envoy:
     name: Envoy service router module (${{ matrix.arch }})
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: "0"
     strategy:
       matrix:
         include:
@@ -161,6 +164,10 @@ jobs:
         with:
           prepare-shell: "true"
           cachix-auth-token: ${{ secrets.CACHIX_AUTH_TOKEN }}
+      - uses: ./.github/actions/setup-rust
+        if: hashFiles('crates/openshell-service-router-envoy/Cargo.toml') != ''
+        with:
+          cache-key: rust-checks-v2
       - uses: ./.github/actions/build-service-router-envoy
         if: hashFiles('crates/openshell-service-router-envoy/Cargo.toml') != ''
         with:
