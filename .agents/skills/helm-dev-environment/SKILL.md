@@ -582,6 +582,19 @@ KUBECONFIG=kubeconfig helm upgrade openshell deploy/helm/openshell \
 
 Use the IP that pods in that cluster use to reach listeners on the test host.
 
+### API TLS passthrough
+
+To preserve API client certificates, enable `grpcRoute` and set
+`grpcRoute.gateway.listener.protocol=TLS`, listener port 443, and explicit
+`grpcRoute.hostnames`. The chart creates a TLSRoute rather than a GRPCRoute;
+the selected controller must support TLS passthrough and TLSRoute. Keep
+`server.disableTls=false` and serve a certificate covering the API hostname.
+Use `grpcRoute.gateway.create=true` for a chart-owned Gateway, or select an
+existing Gateway and its TLS listener with name, namespace, and sectionName.
+Do not combine passthrough with BackendTLSPolicy or header-based replica routing.
+For local public-port testing, arrange a k3d mapping or port-forward for the
+Gateway's TLS listener; the default local mapping exposes only port 80.
+
 ### BackendTLSPolicy (end-to-end TLS)
 
 To enable end-to-end TLS between the Gateway proxy and the gateway pod, add

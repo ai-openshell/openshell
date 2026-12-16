@@ -271,6 +271,34 @@ The core runtime continues to default gateway routing to enabled, preserving
 Docker, Podman, and VM deployments outside this chart. Gateway service
 authentication remains independently opt-in.
 
+### API TLS passthrough
+
+To preserve client-certificate authentication through a Kubernetes Gateway, use
+TLS passthrough for API ingress. The OpenShell gateway terminates TLS and must
+serve a certificate covering the configured hostnames:
+
+```yaml
+grpcRoute:
+  enabled: true
+  hostnames: [openshell.example.com]
+  gateway:
+    create: true
+    name: openshell-ingress
+    className: eg
+    listener:
+      protocol: TLS
+      port: 443
+```
+
+This creates a TLS passthrough Gateway and a TLSRoute to the OpenShell Service.
+For an existing Gateway, use `create: false`, its name and namespace, and
+`sectionName` for its TLS passthrough listener; keep `listener.protocol: TLS` to
+select TLSRoute. Requires TLSRoute support, `server.disableTls=false`, and
+explicit hostnames. Do not enable `grpcRoute.backendTLSPolicy` or
+`grpcRoute.replicaRouting`: ingress cannot inspect encrypted request headers.
+TLS credentials and authentication settings remain on the OpenShell gateway.
+HTTP and HTTPS listener modes continue to use GRPCRoute.
+
 ### Envoy application proxy
 
 Enable the discovery-driven proxy alongside the shared supervisor application
@@ -778,18 +806,18 @@ for peer identity policies, multi-node registrations, and authorization.
 | grpcRoute.backendTLSPolicy.caCertificateConfigMapName | string | `""` | Name of the ConfigMap containing the CA certificate (key: ca.crt) used to validate the gateway pod's TLS certificate. Defaults to `<fullname>-backend-ca` when empty. The certgen hook auto-creates this: with pkiInitJob (default), immediately on install/upgrade; with cert-manager, the hook polls for pkiInitJob.timeoutSeconds seconds waiting for cert-manager to issue the server certificate, then creates the ConfigMap. A single install usually succeeds; if cert-manager takes longer, increase pkiInitJob.timeoutSeconds. By default (pkiInitJob.failOnTimeout=true), the install fails if the timeout is reached; set failOnTimeout=false to allow the install to succeed and run `helm upgrade` after the certificate is issued. |
 | grpcRoute.backendTLSPolicy.enabled | bool | `false` | Create a BackendTLSPolicy resource for end-to-end TLS between the Gateway proxy and the OpenShell gateway pod. The traffic flow is: client → HTTPS → Gateway (terminate) → TLS (re-encrypt) → gateway pod. Requires server.disableTls=false and server.tls.enableMtls=false. The certgen hook auto-creates the backend CA ConfigMap. |
 | grpcRoute.backendTLSPolicy.hostname | string | `""` | Hostname the Gateway proxy validates against the backend's TLS certificate SAN. Defaults to the service FQDN (`<fullname>.<namespace>.svc.cluster.local`) when empty, which matches the SAN included by both cert-manager and the pkiInitJob. |
-| grpcRoute.enabled | bool | `false` | Create a Gateway API GRPCRoute for the gateway service. |
+| grpcRoute.enabled | bool | `false` | Create a Gateway API route for the gateway service: GRPCRoute by default, or TLSRoute when gateway.listener.protocol=TLS. |
 | grpcRoute.gateway.className | string | `"eg"` | GatewayClass for a chart-created Gateway. Set this to the name exposed by your Gateway API implementation. Envoy Gateway uses "eg" in the OpenShell examples. Ignored when gateway.create is false. |
 | grpcRoute.gateway.create | bool | `false` | When true, a Gateway resource is created in the release namespace. Set to false and provide name/namespace to attach to a pre-existing Gateway. Use sectionName to select a specific listener when needed. |
 | grpcRoute.gateway.infrastructure | object | `{}` | Standard Gateway infrastructure settings, such as parametersRef to platform-managed provider configuration. Used only when creating the Gateway; the chart does not create the referenced resource. |
 | grpcRoute.gateway.listener.allowedRoutes | string | `"Same"` | "Same" restricts attached routes to the release namespace; "All" allows any namespace. |
-| grpcRoute.gateway.listener.port | int | `80` | Listener port for the generated Gateway resource. Use 443 with protocol HTTPS. |
-| grpcRoute.gateway.listener.protocol | string | `"HTTP"` | Listener protocol for the generated Gateway resource: HTTP or HTTPS. HTTPS terminates TLS at the Gateway listener; pair it with server.disableTls=true so the proxy forwards plaintext to the gateway pod, and use OIDC for client identity (the gateway never sees the client certificate). |
+| grpcRoute.gateway.listener.port | int | `80` | Listener port for the generated Gateway resource. Use 443 with protocol HTTPS or TLS. |
+| grpcRoute.gateway.listener.protocol | string | `"HTTP"` | API listener protocol: HTTP or HTTPS creates a GRPCRoute; TLS creates a TLSRoute with passthrough to the OpenShell gateway, preserving client certificates. HTTPS terminates TLS at the Gateway listener; pair it with server.disableTls=true so the proxy forwards plaintext to the gateway pod, and use OIDC for client identity (the gateway never sees the client certificate). TLS requires server.disableTls=false, explicit hostnames, and a server certificate covering those hostnames. BackendTLSPolicy and header-based replicaRouting cannot be combined with TLS passthrough. |
 | grpcRoute.gateway.listener.tls.certificateRefs | list | `[]` | certificateRefs for the HTTPS listener. Required when protocol is HTTPS. Each entry needs a `name` pointing at a kubernetes.io/tls Secret in the Gateway's namespace. May reference a cert-manager-issued Secret or the existing openshell-server-tls Secret (its SANs must include the external hostname). |
 | grpcRoute.gateway.name | string | `""` | Name of the Gateway resource. Defaults to `<fullname>`. Set a distinct name when the selected controller creates a proxy Service with the Gateway name. When gateway.create is false, set this to the name of the existing Gateway. |
 | grpcRoute.gateway.namespace | string | `""` | Namespace of the Gateway referenced by the GRPCRoute parentRef. Defaults to the release namespace. A chart-created Gateway always resides in the release namespace. |
 | grpcRoute.gateway.sectionName | string | `""` | Listener name on an existing Gateway. Leave empty to let Gateway API listener matching select compatible listeners. |
-| grpcRoute.hostnames | list | `[]` | Hostnames the GRPCRoute matches on. Leave empty to match all hosts. |
+| grpcRoute.hostnames | list | `[]` | Hostnames the API route matches on. Required for TLS passthrough; otherwise leave empty to match all hosts. |
 | grpcRoute.replicaRouting.enabled | bool | `false` | Route requests carrying an `x-openshell-replica` header straight to that gateway replica. The CLI sets the header on long-lived sandbox connections (SSH, port forwards, exec) using the owner the gateway reports, so they skip the relay through a peer replica. Renders one Service per replica. Requires workload.kind=statefulset, workload.allowMultiReplicaStatefulSet=true, and at most 15 replicas. |
 | imagePullSecrets | list | `[]` | Image pull secrets attached to gateway and helper pods. |
 | metrics.enabled | bool | `true` | Enable the dedicated Prometheus metrics listener and its container and Service ports. |

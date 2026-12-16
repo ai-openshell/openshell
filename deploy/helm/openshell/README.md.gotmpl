@@ -272,6 +272,34 @@ The core runtime continues to default gateway routing to enabled, preserving
 Docker, Podman, and VM deployments outside this chart. Gateway service
 authentication remains independently opt-in.
 
+### API TLS passthrough
+
+To preserve client-certificate authentication through a Kubernetes Gateway, use
+TLS passthrough for API ingress. The OpenShell gateway terminates TLS and must
+serve a certificate covering the configured hostnames:
+
+```yaml
+grpcRoute:
+  enabled: true
+  hostnames: [openshell.example.com]
+  gateway:
+    create: true
+    name: openshell-ingress
+    className: eg
+    listener:
+      protocol: TLS
+      port: 443
+```
+
+This creates a TLS passthrough Gateway and a TLSRoute to the OpenShell Service.
+For an existing Gateway, use `create: false`, its name and namespace, and
+`sectionName` for its TLS passthrough listener; keep `listener.protocol: TLS` to
+select TLSRoute. Requires TLSRoute support, `server.disableTls=false`, and
+explicit hostnames. Do not enable `grpcRoute.backendTLSPolicy` or
+`grpcRoute.replicaRouting`: ingress cannot inspect encrypted request headers.
+TLS credentials and authentication settings remain on the OpenShell gateway.
+HTTP and HTTPS listener modes continue to use GRPCRoute.
+
 ### Envoy application proxy
 
 Enable the discovery-driven proxy alongside the shared supervisor application

@@ -911,16 +911,16 @@ certManager:
   serverIpAddresses:
     - 127.0.0.1
 
-# Kubernetes Gateway API - GRPCRoute and Gateway resources.
+# Kubernetes Gateway API - API route and Gateway resources.
 # Requires a Gateway API controller in the cluster. OpenShell tests the
 # examples with Envoy Gateway, which can be installed via skaffold.yaml or
 # independently:
 #   helm install eg oci://docker.io/envoyproxy/gateway-helm \
 #     --version v1.4.1 -n envoy-gateway-system --create-namespace
 grpcRoute:
-  # -- Create a Gateway API GRPCRoute for the gateway service.
+  # -- Create a Gateway API route for the gateway service: GRPCRoute by default, or TLSRoute when gateway.listener.protocol=TLS.
   enabled: false
-  # -- Hostnames the GRPCRoute matches on. Leave empty to match all hosts.
+  # -- Hostnames the API route matches on. Required for TLS passthrough; otherwise leave empty to match all hosts.
   hostnames: []
   gateway:
     # -- When true, a Gateway resource is created in the release namespace.
@@ -945,15 +945,18 @@ grpcRoute:
     # -- Listener name on an existing Gateway. Leave empty to let Gateway API
     # listener matching select compatible listeners.
     sectionName: ""
-    # Listener settings (only used when gateway.create is true).
+    # Listener settings for chart-created Gateways. protocol also selects the
+    # route kind when attaching to an existing Gateway.
     listener:
-      # -- Listener port for the generated Gateway resource. Use 443 with protocol HTTPS.
+      # -- Listener port for the generated Gateway resource. Use 443 with protocol HTTPS or TLS.
       port: 80
-      # -- Listener protocol for the generated Gateway resource: HTTP or HTTPS.
+      # -- API listener protocol: HTTP or HTTPS creates a GRPCRoute; TLS creates a TLSRoute with passthrough to the OpenShell gateway, preserving client certificates.
       # HTTPS terminates TLS at the Gateway listener; pair it with
       # server.disableTls=true so the proxy forwards plaintext to the gateway
       # pod, and use OIDC for client identity (the gateway never sees the client
-      # certificate).
+      # certificate). TLS requires server.disableTls=false, explicit hostnames,
+      # and a server certificate covering those hostnames. BackendTLSPolicy and
+      # header-based replicaRouting cannot be combined with TLS passthrough.
       protocol: HTTP
       # -- "Same" restricts attached routes to the release namespace; "All" allows any namespace.
       allowedRoutes: Same

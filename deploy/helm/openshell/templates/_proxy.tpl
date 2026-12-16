@@ -77,14 +77,6 @@ app.kubernetes.io/component: proxy
 {{- end -}}
 {{- end -}}
 
-{{- define "openshell.proxyTlsRouteApiVersion" -}}
-{{- if or (.Capabilities.APIVersions.Has "gateway.networking.k8s.io/v1/TLSRoute") (not (.Capabilities.APIVersions.Has "gateway.networking.k8s.io/v1alpha2/TLSRoute")) -}}
-gateway.networking.k8s.io/v1
-{{- else -}}
-gateway.networking.k8s.io/v1alpha2
-{{- end -}}
-{{- end -}}
-
 {{- define "openshell.validateProxy" -}}
 {{- if (include "openshell.proxyEnabled" .) -}}
 {{- $app := include "openshell.appListenerConfig" . | fromYaml -}}

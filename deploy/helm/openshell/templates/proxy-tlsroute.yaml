@@ -1,7 +1,7 @@
 {{/* SPDX-License-Identifier: Apache-2.0 */}}
 {{- if and (include "openshell.proxyEnabled" .) .Values.proxy.gateway.enabled }}
 {{- include "openshell.validateProxy" . }}
-apiVersion: {{ include "openshell.proxyTlsRouteApiVersion" . }}
+apiVersion: {{ include "openshell.tlsRouteApiVersion" . }}
 kind: TLSRoute
 metadata:
   name: {{ include "openshell.proxyName" . }}

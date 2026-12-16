@@ -2587,6 +2587,21 @@ The command reports each selected executable path and version. Each tool receive
 
 Other drivers do not require these VM tools. A VM configuration table alone does not select the VM driver. When a remote driver socket is configured, preflight reports that host tool checks were not performed; run the check on that host in the driver service's environment with a local VM configuration.
 
+## Kubernetes API TLS passthrough
+
+To preserve client-certificate authentication through a Kubernetes Gateway,
+enable `grpcRoute` and set `grpcRoute.gateway.listener.protocol=TLS`,
+`grpcRoute.gateway.listener.port=443`, and `grpcRoute.hostnames` to the public
+API hostname. Set `grpcRoute.gateway.create=true` to create the Gateway, or
+provide an existing Gateway name, namespace, and listener `sectionName`.
+The chart creates a TLSRoute instead of a GRPCRoute. Your Gateway API
+implementation must support TLSRoute and TLS passthrough.
+
+Keep `server.disableTls=false`. The OpenShell gateway terminates TLS, serves the
+certificate covering the public hostname, and authenticates client certificates.
+Do not enable `grpcRoute.backendTLSPolicy` or `grpcRoute.replicaRouting` in this
+mode. HTTP and HTTPS listener modes retain their existing GRPCRoute behavior.
+
 ## Supervisor application listener
 
 The supported `quay.io/ai-openshell/service-router-envoy:<version>` image consumes
