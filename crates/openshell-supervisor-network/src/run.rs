@@ -606,7 +606,7 @@ pub async fn run_networking(
             runtime
                 .config
                 .with_ipv6_egress(ipv6_egress.enabled)
-                .with_resolver(shared_resolver),
+                .with_resolver(shared_resolver.clone()),
             policy_dns_engine_ready_rx,
         )?;
         (
@@ -662,6 +662,11 @@ pub async fn run_networking(
             miette::miette!("Proxy mode requires a network policy engine (OPA or Cedar)")
         })?;
 
+        let proxy_policy_dns = crate::policy_dns::PolicyDnsService::for_proxy(
+            proxy_policy_dns,
+            &active_network_engine,
+            shared_resolver,
+        )?;
         let proxy_handle = ProxyHandle::start_with_bind_addr(
             proxy_policy,
             bind_addr,

@@ -115,6 +115,41 @@ impl PolicyDnsRuntimeConfig {
     fn upstream(&self) -> Result<SocketTrustedResolver> {
         self.resolver.clone().map_or_else(trusted_resolver, Ok)
     }
+
+    fn service(
+        self,
+        policy: PolicyEngine,
+        resolver: SocketTrustedResolver,
+        trusted_host_gateway: Option<IpAddr>,
+    ) -> Result<Arc<PolicyDnsService>> {
+        let config = StoreConfig::new(self.pools, MAX_MAPPINGS)
+            .map_err(|error| miette::miette!(error.to_string()))?;
+        Ok(Arc::new(PolicyDnsService::new(
+            policy,
+            resolver,
+            Arc::new(ResolvedEndpointStore::new(config)),
+            trusted_host_gateway,
+        )))
+    }
+}
+
+impl PolicyDnsService {
+    /// Explicit proxies also need fresh NAT64 verification. Without a DNS
+    /// runtime, use the startup resolver without binding any DNS listeners.
+    pub(crate) fn for_proxy(
+        runtime_service: Option<Arc<Self>>,
+        policy: &PolicyEngine,
+        resolver: Option<SocketTrustedResolver>,
+    ) -> Result<Option<Arc<Self>>> {
+        if runtime_service.is_some() {
+            return Ok(runtime_service);
+        }
+        resolver
+            .map(|resolver| {
+                PolicyDnsRuntimeConfig::for_epoch(0)?.service(policy.clone(), resolver, None)
+            })
+            .transpose()
+    }
 }
 
 fn startup_ready_event(
@@ -207,16 +242,8 @@ impl PolicyDnsRuntime {
         let resolver = config.upstream()?;
         let upstream_servers = resolver.servers_snapshot();
         let ipv6_egress = config.ipv6_egress;
-        let store = Arc::new(ResolvedEndpointStore::new(
-            StoreConfig::new(config.pools, MAX_MAPPINGS)
-                .map_err(|error| miette::miette!(error.to_string()))?,
-        ));
-        let service = Arc::new(PolicyDnsService::new(
-            policy,
-            resolver,
-            store.clone(),
-            trusted_host_gateway,
-        ));
+        let service = config.service(policy, resolver, trusted_host_gateway)?;
+        let store = service.store.clone();
         let dns_service = service.clone();
         let task = tokio::spawn(async move {
             if engine_ready.wait_for(|ready| *ready).await.is_err() {
@@ -297,16 +324,8 @@ impl PolicyDnsRuntime {
         let resolver = config.upstream()?;
         let upstream_servers = resolver.servers_snapshot();
         let ipv6_egress = config.ipv6_egress;
-        let store = Arc::new(ResolvedEndpointStore::new(
-            StoreConfig::new(config.pools, MAX_MAPPINGS)
-                .map_err(|error| miette::miette!(error.to_string()))?,
-        ));
-        let service = Arc::new(PolicyDnsService::new(
-            policy,
-            resolver,
-            store.clone(),
-            trusted_host_gateway,
-        ));
+        let service = config.service(policy, resolver, trusted_host_gateway)?;
+        let store = service.store.clone();
         let address = udp.local_addr().into_diagnostic()?;
 
         let udp_service = service.clone();
@@ -863,6 +882,7 @@ network_policies:
                 Ok(TrustedAnswer {
                     addresses: vec!["2001:db8:44::1".parse().unwrap()],
                     ttl: std::time::Duration::from_mins(1),
+                    config_epoch: None,
                     nat64_epoch: Some(1),
                 })
             }

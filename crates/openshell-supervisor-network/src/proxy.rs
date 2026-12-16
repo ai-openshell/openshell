@@ -183,9 +183,7 @@ async fn validate_destination_with_nat64<R: TrustedResolver>(
             "NAT64 verification could not be confirmed before destination validation".to_string(),
         )
     };
-    let host_is_ipv6_literal = request
-        .host
-        .trim_matches(|c| c == '[' || c == ']')
+    let host_is_ipv6_literal = normalize_host_lookup_key(request.host)
         .parse::<std::net::Ipv6Addr>()
         .is_ok();
     let (mut pre_epoch, mut pre_refresh_status) = match policy_dns {
@@ -1285,6 +1283,16 @@ pub(crate) fn connect_destination_outcome_for_test(
         }
         destination::AddressAuthorization::ExplicitAllowedIps(networks) => {
             validate_allowed_ips_for_resolved_addrs(host, port, &addrs, networks)
+        }
+        destination::AddressAuthorization::PublicIpLiteral(ip) => {
+            reject_internal_resolved_addrs(host, &addrs).and_then(|()| {
+                validate_allowed_ips_for_resolved_addrs(
+                    host,
+                    port,
+                    &addrs,
+                    &[ipnet::IpNet::from(*ip)],
+                )
+            })
         }
         destination::AddressAuthorization::ImplicitIpLiteral(ip) => {
             validate_allowed_ips_for_resolved_addrs(host, port, &addrs, &[ipnet::IpNet::from(*ip)])
@@ -9832,6 +9840,7 @@ process: {{ run_as_user: sandbox, run_as_group: sandbox }}
             Ok(crate::policy_dns::TrustedAnswer {
                 addresses: vec![answer],
                 ttl: std::time::Duration::from_mins(1),
+                config_epoch: None,
                 nat64_epoch: Some(self.epoch.load(Ordering::Acquire)),
             })
         }
@@ -9912,6 +9921,147 @@ process: {{ run_as_user: sandbox, run_as_group: sandbox }}
                 MappingLookupError::InvalidMapping
             ))
         ));
+    }
+
+    async fn discovery_server(
+        start_failed: bool,
+        translated: bool,
+    ) -> (SocketTrustedResolver, JoinHandle<()>) {
+        use crate::policy_dns::{dns_response, spawn_mock_dns};
+        use hickory_proto::op::ResponseCode;
+        use hickory_proto::rr::{RData, Record, rdata::AAAA};
+        let fail = AtomicBool::new(start_failed);
+        let (addr, _, server) = spawn_mock_dns(move |req| {
+            assert_eq!(req.queries[0].name.to_ascii(), "ipv4only.arpa.");
+            if fail.swap(false, Ordering::AcqRel) {
+                return Some(dns_response(req, ResponseCode::ServFail, vec![]));
+            }
+            let records = if translated {
+                vec![Record::from_rdata(
+                    req.queries[0].name.clone(),
+                    120,
+                    RData::AAAA(AAAA("3fff:7608::c000:aa".parse().unwrap())),
+                )]
+            } else {
+                vec![]
+            };
+            Some(dns_response(req, ResponseCode::NoError, records))
+        })
+        .await;
+        (SocketTrustedResolver::new(addr), server)
+    }
+
+    async fn check_literal_after_discovery(host: &str, port: u16, translated: bool) {
+        use openshell_core::net::nat64;
+        let _guard = crate::test_support::lock_nat64_test().await;
+        nat64::replace_discovered_prefixes(Vec::new());
+        if !translated {
+            nat64::mark_discovery_unverified();
+        }
+        let plan = build_validation_plan(host, host, None, None, &[], false, None).unwrap();
+        let (resolver, task) = discovery_server(false, translated).await;
+        let engine = Arc::new(
+            native_identity_engine(
+                include_str!("../data/sandbox-policy.rego"),
+                POLICY_DNS_OPEN_POLICY,
+            )
+            .unwrap(),
+        );
+        let service = PolicyDnsService::new(engine, resolver, policy_dns_test_store(), None);
+        let denied = validate_destination_with_nat64(
+            DestinationRequest {
+                host,
+                port,
+                sandbox_entrypoint_pid: 0,
+                plan: &plan,
+            },
+            Some(&service),
+            None,
+            false,
+        )
+        .await
+        .is_err();
+        assert!(!nat64::is_discovery_unverified());
+        if translated {
+            assert_eq!(
+                nat64::embedded_ipv4(host.parse().unwrap()),
+                Some(Ipv4Addr::new(10, 0, 0, 5))
+            );
+        }
+        let fresh = build_validation_plan(host, host, None, None, &[], false, None);
+        if let Ok(fresh) = fresh {
+            assert!(
+                validate_destination(DestinationRequest {
+                    host,
+                    port,
+                    sandbox_entrypoint_pid: 0,
+                    plan: &fresh
+                })
+                .await
+                .is_err()
+            );
+        }
+        task.abort();
+        assert!(
+            denied,
+            "a plan made before discovery accepted {host}:{port} while the fresh plan denied it"
+        );
+    }
+
+    #[tokio::test]
+    async fn resolver_reload_translated_private_literal() {
+        check_literal_after_discovery("3fff:7608::a00:5", 443, true).await;
+    }
+
+    #[tokio::test]
+    async fn resolver_reload_recovered_literal_port() {
+        check_literal_after_discovery("2001:4860:4860::8888", 6443, false).await;
+    }
+
+    #[tokio::test]
+    async fn resolver_reload_standalone_dns_recovery() {
+        use crate::policy_dns::Nat64Setup;
+        let _guard = crate::test_support::lock_nat64_test().await;
+        let (resolver, task) = discovery_server(true, false).await;
+        let setup = Nat64Setup::apply(Vec::new(), &resolver).await;
+        assert!(setup.discovery_error.is_some());
+        assert!(openshell_core::net::nat64::is_discovery_unverified());
+        let host = "2001:4860:4860::8888";
+        let engine = PolicyEngine::from(Arc::new(
+            native_identity_engine(
+                include_str!("../data/sandbox-policy.rego"),
+                POLICY_DNS_OPEN_POLICY,
+            )
+            .unwrap(),
+        ));
+        let service = PolicyDnsService::for_proxy(None, &engine, Some(resolver.clone())).unwrap();
+        let validate = || async {
+            let plan = build_validation_plan(host, host, None, None, &[], true, None).unwrap();
+            validate_destination_with_nat64::<SocketTrustedResolver>(
+                DestinationRequest {
+                    host,
+                    port: 443,
+                    sandbox_entrypoint_pid: 0,
+                    plan: &plan,
+                },
+                service.as_deref(),
+                None,
+                false,
+            )
+            .await
+            .is_ok()
+        };
+        let recovered = validate().await;
+        assert!(resolver.discover_nat64().await.unwrap().is_empty());
+        assert!(
+            validate().await,
+            "manual discovery should restore native IPv6"
+        );
+        task.abort();
+        assert!(
+            recovered,
+            "the proxy with no policy DNS runtime did not reprobe after SERVFAIL"
+        );
     }
 
     #[tokio::test]

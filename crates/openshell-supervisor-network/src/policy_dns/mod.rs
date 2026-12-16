@@ -17,6 +17,9 @@
     reason = "the policy DNS boundary retains metrics and helpers for later runtime integrations"
 )]
 
+#[cfg(test)]
+pub(crate) use resolver::tests::{dns_response, spawn_mock_dns};
+
 mod egress;
 mod name;
 mod resolver;
@@ -376,6 +379,7 @@ impl<R: TrustedResolver> PolicyDnsService<R> {
             TrustedAnswer {
                 addresses: vec![address],
                 ttl: MAX_MAPPING_TTL,
+                config_epoch: None,
                 nat64_epoch,
             }
         } else {
@@ -410,7 +414,7 @@ impl<R: TrustedResolver> PolicyDnsService<R> {
             family,
             &endpoint_context,
             snapshot.generation,
-            nat64_epoch,
+            Some(&trusted_answer),
             |current_generation| {
                 let (pinned_addresses, ports) = filter_eligible_addresses(
                     &eligible,
@@ -490,8 +494,8 @@ impl<R: TrustedResolver> PolicyDnsService<R> {
         })
     }
 
-    /// Publish only while `policy_generation` and any IPv6 `nat64_epoch` are
-    /// current. The store rejects invalid or stale mappings, exhausted
+    /// Publish only while the policy and resolver generations are current.
+    /// The store rejects invalid or stale mappings, exhausted
     /// capacity, and a poisoned lock; every rejection stays observable.
     fn publish_guarded<T>(
         &self,
@@ -499,11 +503,26 @@ impl<R: TrustedResolver> PolicyDnsService<R> {
         family: AddressFamily,
         endpoint_context: &[PolicyEndpointId],
         policy_generation: u64,
-        nat64_epoch: Option<u64>,
+        answer: Option<&TrustedAnswer>,
         publish: impl FnOnce(u64) -> Result<T, PolicyDnsError>,
     ) -> Result<T, PolicyDnsError> {
+        // A reload also advances the NAT64 epoch. Hold one resolver read
+        // lock through publication, without coupling IPv4 to IPv6 probes.
         let guarded = |current_generation| {
-            self.with_current_nat64_epoch(nat64_epoch, || publish(current_generation))
+            let commit = || publish(current_generation);
+            match (family, answer) {
+                (
+                    AddressFamily::Ipv4,
+                    Some(TrustedAnswer {
+                        config_epoch: Some(epoch),
+                        ..
+                    }),
+                ) => self.resolver.with_current_config_epoch(*epoch, commit),
+                (AddressFamily::Ipv6, Some(answer)) => {
+                    self.with_current_nat64_epoch(answer.nat64_epoch, commit)
+                }
+                _ => Some(commit()),
+            }
         };
         match self
             .policy
@@ -918,6 +937,7 @@ pub(crate) fn test_service_with_gateway(
             Ok(TrustedAnswer {
                 addresses: self.0.clone(),
                 ttl: MAX_MAPPING_TTL,
+                config_epoch: None,
                 nat64_epoch: None,
             })
         }
@@ -992,6 +1012,7 @@ mod tests {
                 answer: TrustedAnswer {
                     addresses,
                     ttl: Duration::from_mins(5),
+                    config_epoch: None,
                     nat64_epoch: None,
                 },
             },
@@ -1026,6 +1047,11 @@ mod tests {
                 .await,
             Err(PolicyDnsError::Resolver(resolver::ResolveError::NoData))
         ));
+    }
+
+    pub(super) fn service_with_resolver(resolver: SocketTrustedResolver) -> PolicyDnsService {
+        let base = service(BASE_POLICY, vec![]);
+        PolicyDnsService::new(base.policy, resolver, base.store, None)
     }
 
     const BASE_POLICY: &str = r"
@@ -1064,6 +1090,7 @@ process: { run_as_user: sandbox, run_as_group: sandbox }
         TrustedAnswer {
             addresses: addresses.iter().map(|ip| ip.parse().unwrap()).collect(),
             ttl: Duration::ZERO,
+            config_epoch: None,
             nat64_epoch: None,
         }
     }
@@ -2097,6 +2124,7 @@ process: { run_as_user: sandbox, run_as_group: sandbox }
             Ok(TrustedAnswer {
                 addresses: vec!["8.8.8.8".parse().unwrap()],
                 ttl: Duration::ZERO,
+                config_epoch: None,
                 nat64_epoch: None,
             })
         }
@@ -2143,6 +2171,7 @@ process: { run_as_user: sandbox, run_as_group: sandbox }
                 answer: TrustedAnswer {
                     addresses: vec!["8.8.4.4".parse().unwrap()],
                     ttl: Duration::from_secs(10),
+                    config_epoch: None,
                     nat64_epoch: None,
                 },
             },
@@ -2285,6 +2314,7 @@ process: { run_as_user: sandbox, run_as_group: sandbox }
                 answer: TrustedAnswer {
                     addresses: vec!["8.8.8.8".parse().unwrap()],
                     ttl: Duration::from_mins(5),
+                    config_epoch: None,
                     nat64_epoch: None,
                 },
             },
@@ -2436,6 +2466,7 @@ process: { run_as_user: sandbox, run_as_group: sandbox }
             Ok(TrustedAnswer {
                 addresses: vec![*self.answer.lock().unwrap()],
                 ttl: self.ttl,
+                config_epoch: None,
                 nat64_epoch: Some(captured),
             })
         }

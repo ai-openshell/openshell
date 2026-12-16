@@ -34,6 +34,9 @@ pub(crate) enum AddressAuthorization {
     ExplicitAllowedIps(Vec<IpNet>),
     ExactDeclaredHost,
     ImplicitIpLiteral(IpAddr),
+    /// A wildcard can only admit this literal while it remains public.
+    /// NAT64 discovery can change that classification after planning.
+    PublicIpLiteral(IpAddr),
     TrustedGatewayAlias {
         expected_ip: IpAddr,
     },
@@ -147,11 +150,12 @@ pub(crate) fn build_validation_plan(
         AddressAuthorization::ExplicitAllowedIps(parse_allowed_ips(raw_allowed_ips).map_err(
             |reason| DestinationDenial::new(DestinationDenialKind::InvalidAllowedIps, reason),
         )?)
-    } else if let Some(ip) = implicit_allowed_ips_for_ip_host(host)
-        .first()
-        .and_then(|raw| raw.parse::<IpAddr>().ok())
+    } else if !exact_declared_endpoint_host
+        && let Ok(ip) = normalize_host_lookup_key(host).parse::<IpAddr>()
     {
-        if is_internal_ip(ip) && !exact_declared_endpoint_host {
+        // IPv4 classification is static. Defer IPv6 until the current
+        // resolver has verified its translation prefixes.
+        if ip.is_ipv4() && is_internal_ip(ip) {
             return Err(DestinationDenial::new(
                 DestinationDenialKind::InternalAddress,
                 format!(
@@ -159,6 +163,11 @@ pub(crate) fn build_validation_plan(
                 ),
             ));
         }
+        AddressAuthorization::PublicIpLiteral(ip)
+    } else if let Some(ip) = implicit_allowed_ips_for_ip_host(host)
+        .first()
+        .and_then(|raw| raw.parse::<IpAddr>().ok())
+    {
         AddressAuthorization::ImplicitIpLiteral(ip)
     } else if exact_declared_endpoint_host {
         AddressAuthorization::ExactDeclaredHost
@@ -280,6 +289,7 @@ pub(crate) fn filter_resolved_addresses(
         AddressAuthorization::ExplicitAllowedIps(_)
         | AddressAuthorization::ImplicitIpLiteral(_) => (DestinationDenialKind::AllowedIps, true),
         AddressAuthorization::ExactDeclaredHost => (DestinationDenialKind::DeclaredEndpoint, true),
+        AddressAuthorization::PublicIpLiteral(_) => (DestinationDenialKind::InternalAddress, true),
         AddressAuthorization::DefaultPublicOnly => (DestinationDenialKind::InternalAddress, false),
         AddressAuthorization::PinnedResolved(_) => (DestinationDenialKind::AllowedIps, false),
         AddressAuthorization::Policy(policy) => (
@@ -299,9 +309,13 @@ pub(crate) fn filter_resolved_addresses(
     let mut first_rejection = None;
     for &ip in resolved_ips {
         let rejection = match &plan.address_authorization {
-            AddressAuthorization::DefaultPublicOnly if is_internal_ip(ip) => Some(format!(
-                "{host} resolves to internal address {ip}, connection rejected"
-            )),
+            AddressAuthorization::DefaultPublicOnly | AddressAuthorization::PublicIpLiteral(_)
+                if is_internal_ip(ip) =>
+            {
+                Some(format!(
+                    "{host} resolves to internal address {ip}, connection rejected"
+                ))
+            }
             AddressAuthorization::ExplicitAllowedIps(networks) => {
                 if is_always_blocked_ip(ip) {
                     Some(format!(
@@ -318,7 +332,8 @@ pub(crate) fn filter_resolved_addresses(
                     None
                 }
             }
-            AddressAuthorization::ImplicitIpLiteral(expected_ip) => {
+            AddressAuthorization::ImplicitIpLiteral(expected_ip)
+            | AddressAuthorization::PublicIpLiteral(expected_ip) => {
                 if is_always_blocked_ip(ip) {
                     Some(format!(
                         "{host} resolves to always-blocked address {ip}, connection rejected"
@@ -556,6 +571,10 @@ pub(crate) async fn validate_destination(
                 .map_err(|error| {
                     DestinationDenial::from_check(error, DestinationDenialKind::AllowedIps)
                 })?
+        }
+        AddressAuthorization::PublicIpLiteral(ip) => {
+            filter_resolved_addresses(plan, host, port, &[*ip])?;
+            vec![SocketAddr::new(*ip, port)]
         }
         AddressAuthorization::ImplicitIpLiteral(ip) => {
             let network = IpNet::from(*ip);

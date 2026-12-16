@@ -76,6 +76,9 @@ impl AddressFamily {
 pub(crate) struct TrustedAnswer {
     pub(crate) addresses: Vec<IpAddr>,
     pub(crate) ttl: Duration,
+    /// Configuration that supplied the answer. Backend-pinned addresses and
+    /// fixed test resolvers do not depend on the host nameserver list.
+    pub(crate) config_epoch: Option<u64>,
     /// Resolver NAT64 verification revision active when an IPv6 answer was
     /// verified; `None` for IPv4 and fixed test mocks.
     pub(crate) nat64_epoch: Option<u64>,
@@ -154,6 +157,12 @@ pub(crate) trait TrustedResolver: Send + Sync {
 
     fn nat64_epoch(&self) -> u64 {
         0
+    }
+
+    /// Only a resolver that can check its configuration can publish a
+    /// versioned IPv4 answer. Fixed resolvers return unversioned answers.
+    fn with_current_config_epoch<T>(&self, _expected: u64, _f: impl FnOnce() -> T) -> Option<T> {
+        None
     }
 
     /// Execute `f` only while `expected` remains the active NAT64 verification
@@ -937,6 +946,7 @@ impl SocketTrustedResolver {
         let mut cname_hops = 0;
 
         for _ in 0..=MAX_CNAME_HOPS {
+            let config = probe_epochs.config;
             let current_key = canonical_name(&current);
             let (response, server) = self
                 .exchange_raw(
@@ -948,6 +958,11 @@ impl SocketTrustedResolver {
                     deadline,
                 )
                 .await?;
+            // A retry on a new configuration must start at the original
+            // name, never at an alias supplied by the retired resolver.
+            if cname_hops != 0 && config != probe_epochs.config {
+                return Err(ResolveError::UpstreamChanged);
+            }
             let Some(response) = response else {
                 return Ok((Err(ResolveError::NxDomain), server));
             };
@@ -967,6 +982,7 @@ impl SocketTrustedResolver {
                         Ok(TrustedAnswer {
                             addresses,
                             ttl: Duration::from_secs(u64::from(chain_ttl.min(address_ttl))),
+                            config_epoch: Some(probe_epochs.config),
                             nat64_epoch: None,
                         }),
                         server,
@@ -1070,6 +1086,11 @@ impl TrustedResolver for SocketTrustedResolver {
         self.refresh_and_ensure_nat64(true)
             .await
             .map(|(epoch, _)| epoch)
+    }
+
+    fn with_current_config_epoch<T>(&self, expected: u64, f: impl FnOnce() -> T) -> Option<T> {
+        let state = self.read_state();
+        (state.config_epoch == expected).then(f)
     }
 
     fn nat64_epoch(&self) -> u64 {
@@ -1453,7 +1474,7 @@ pub(in crate::policy_dns) mod tests {
         (addr, hits, task)
     }
 
-    pub(in crate::policy_dns) async fn spawn_mock_dns<F>(
+    pub(crate) async fn spawn_mock_dns<F>(
         handler: F,
     ) -> (SocketAddr, Arc<AtomicUsize>, tokio::task::JoinHandle<()>)
     where
@@ -1462,7 +1483,7 @@ pub(in crate::policy_dns) mod tests {
         spawn_async_mock_dns(move |request| std::future::ready(handler(&request))).await
     }
 
-    pub(in crate::policy_dns) fn dns_response(
+    pub(crate) fn dns_response(
         request: &Message,
         code: ResponseCode,
         records: Vec<Record>,
@@ -1729,6 +1750,87 @@ pub(in crate::policy_dns) mod tests {
             probe_hits,
             task,
         }
+    }
+
+    #[tokio::test]
+    async fn resolver_reload_rejects_delayed_a_from_retired_server() {
+        use crate::policy_dns::tests::service_with_resolver;
+        let _guard = crate::test_support::lock_nat64_test().await;
+        let arrived = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let respond = |req: &Message, suffix: u8| {
+            dns_response(
+                req,
+                ResponseCode::NoError,
+                vec![Record::from_rdata(
+                    req.queries[0].name.clone(),
+                    30,
+                    RData::A(A::new(203, 0, 113, suffix)),
+                )],
+            )
+        };
+        let (old, _, task1) = spawn_async_mock_dns({
+            let arrived = arrived.clone();
+            let release = release.clone();
+            move |req| {
+                let arrived = arrived.clone();
+                let release = release.clone();
+                async move {
+                    arrived.notify_one();
+                    release.notified().await;
+                    Some(respond(&req, 11))
+                }
+            }
+        })
+        .await;
+        let (new, _, task2) = spawn_mock_dns(move |req| Some(respond(req, 22))).await;
+        let resolver = SocketTrustedResolver::new(old);
+        let service = Arc::new(service_with_resolver(resolver.clone()));
+        let first = tokio::spawn({
+            let dns = service.clone();
+            async move {
+                dns.answer_query("db.example", AddressFamily::Ipv4, std::time::Instant::now())
+                    .await
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(2), arrived.notified())
+            .await
+            .expect("first DNS query");
+        resolver.write_state().advance_config(
+            Arc::from([new]),
+            &resolver.0.nat64_epoch,
+            &resolver.0.config_epoch_tx,
+        );
+        let second = service
+            .answer_query("db.example", AddressFamily::Ipv4, std::time::Instant::now())
+            .await
+            .unwrap();
+        let expected: IpAddr = "203.0.113.22".parse().unwrap();
+        assert_eq!(
+            service
+                .lookup_for_pin(second.address, 5432)
+                .await
+                .unwrap()
+                .record
+                .pinned_addresses,
+            [expected]
+        );
+        release.notify_one();
+        let late = first.await.unwrap();
+        let pin = service.lookup_for_pin(second.address, 5432).await.unwrap();
+        task1.abort();
+        task2.abort();
+        assert!(matches!(
+            late,
+            Err(crate::policy_dns::PolicyDnsError::Resolver(
+                ResolveError::UpstreamChanged
+            ))
+        ));
+        assert_eq!(
+            pin.record.pinned_addresses,
+            [expected],
+            "late A from retired server replaced the new mapping"
+        );
     }
 
     #[tokio::test]

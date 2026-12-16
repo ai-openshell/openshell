@@ -260,6 +260,7 @@ mod tests {
                     AddressFamily::Ipv6 => vec!["2001:4860:4860::8888".parse().unwrap()],
                 },
                 ttl: Duration::from_secs(10),
+                config_epoch: None,
                 nat64_epoch: None,
             })
         }
