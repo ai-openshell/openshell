@@ -49,6 +49,15 @@ pub enum CryptoError {
 /// Module status, scoped to this backend's operations, not the deployment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FipsState {
+    /// The backend's default library context reports the FIPS provider active
+    /// for default-property operations. This is the provider's own report; it
+    /// is not a substitute for the deployment evidence `CRYPTO.md` documents
+    /// as still required.
+    Active,
+    /// The backend's default library context does not have the FIPS provider
+    /// active. Cryptographic operations still succeed; they are simply not in
+    /// a validated mode.
+    Inactive,
     /// No validated operating mode is asserted.
     NotVerified,
 }
@@ -156,12 +165,15 @@ impl CryptoContext {
         self.backend.as_ref()
     }
 
-    /// Verify the backend's limited posture. Strict FIPS is deliberately unsupported.
+    /// Verify the backend's limited posture. A strict request fails closed
+    /// unless the backend itself reports its FIPS provider as active;
+    /// `FipsState::NotVerified` is never sufficient for a strict request.
     pub fn verify_posture(&self, require_fips: bool) -> Result<Capabilities, CryptoError> {
-        if require_fips {
+        let capabilities = self.backend.capabilities();
+        if require_fips && capabilities.fips != FipsState::Active {
             return Err(CryptoError::UnsupportedPosture);
         }
-        Ok(self.backend.capabilities())
+        Ok(capabilities)
     }
 }
 

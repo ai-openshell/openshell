@@ -48,6 +48,12 @@ products=$(cargo metadata --locked --no-deps --format-version 1 | jq -r '.worksp
 for product in $products; do
   for mode in default minimal; do
     if [[ "$product" == openshell-driver-vm && "$mode" == minimal ]]; then continue; fi
+    # The gateway and the launched drivers select their crypto backend through
+    # a default feature (the crypto-aws-lc/crypto-openssl toggle); a
+    # --no-default-features build of them is not a shippable configuration and
+    # legitimately carries no backend. The default-mode check below locks the
+    # backend for the configurations that ship.
+    if [[ "$mode" == minimal ]] && [[ "$product" == openshell-gateway || "$product" == openshell-driver-kubernetes || "$product" == openshell-driver-kubernetes-secrets || "$product" == openshell-driver-vault || "$product" == openshell-driver-mxc || "$product" == openshell-driver-sdk ]]; then continue; fi
     args=(--locked -p "$product")
     if [[ "$mode" == minimal ]]; then args+=(--no-default-features); fi
     tree=$(cargo tree "${args[@]}" --edges normal,build --target all --prefix none --format '{p} {f}')
