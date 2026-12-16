@@ -86,32 +86,32 @@ let
       '';
 
   ubuntuCloudImage = pkgs.fetchurl {
-    name = "ubuntu-24.04-server-cloudimg-${ubuntuArchitecture}.img";
-    url = "https://cloud-images.ubuntu.com/releases/noble/release-20260826/ubuntu-24.04-server-cloudimg-${ubuntuArchitecture}.img";
+    name = "ubuntu-26.04-server-cloudimg-${ubuntuArchitecture}.img";
+    url = "https://cloud-images.ubuntu.com/releases/resolute/release-20261129/ubuntu-26.04-server-cloudimg-${ubuntuArchitecture}.img";
     sha256 =
       if isAarch64 then
-        "sha256-r6E5usbyYpweHy+PNCFfOprZd5gBvLlFUhuhpFAWdD8="
+        "sha256-rLMRqTQ7Ej6rCU/9K8Ibop3qlqOdQPJPCv8/7vFJKok="
       else
-        "0c0f7yvcjr9f7y9i31py7i610c3g20n8xqkbz8jk91c0byxq9znh";
+        "sha256-KObP5woZXCYnEEYvgEdjn3lItIrctKPxQX/hpThQq20=";
   };
 
   fedoraCloudImage = pkgs.fetchurl {
-    name = "Fedora-Cloud-Base-Generic-44-1.7.${architecture}.qcow2";
-    url = "https://download.fedoraproject.org/pub/fedora/linux/releases/44/Cloud/${architecture}/images/Fedora-Cloud-Base-Generic-44-1.7.${architecture}.qcow2";
+    name = "Fedora-Cloud-Base-Generic-45-1.4.${architecture}.qcow2";
+    url = "https://download.fedoraproject.org/pub/fedora/linux/releases/45/Cloud/${architecture}/images/Fedora-Cloud-Base-Generic-45-1.4.${architecture}.qcow2";
     hash =
       if isAarch64 then
-        "sha256-VcYKO4DTYWoIcFr9BFnnX+nwPFSrp6RuQAKkGnL6DVs="
+        "sha256-FjKsyLwU1FtslZagrMcbBw03SNGr3PGlGb5cmDuwKGw="
       else
-        "sha256-KGgP5bNxpaguv0OjGSbghqFo5ZlJ0DlpxQk+cHH5C38=";
+        "sha256-UL3F5w9qJPVAky0VQRwcaun8+kD7mQ2HbYPFzII7KtA=";
   };
 
   ubuntu = mkProvisionedImage {
-    name = "ubuntu-24.04-${ubuntuArchitecture}-cloud-provisioned.qcow2";
+    name = "ubuntu-26.04-${ubuntuArchitecture}-cloud-provisioned.qcow2";
     baseImage = ubuntuCloudImage;
   };
 
   fedora = mkProvisionedImage {
-    name = "fedora-44-${architecture}-cloud-provisioned.qcow2";
+    name = "fedora-45-${architecture}-cloud-provisioned.qcow2";
     baseImage = fedoraCloudImage;
   };
 in
