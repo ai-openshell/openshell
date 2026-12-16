@@ -44,6 +44,13 @@ pub trait ResolvedAddressPolicy: fmt::Debug + Send + Sync {
     fn ip_constrained(&self) -> bool;
     /// Trusted gateway aliases bypass provider ranges, but still need policy permission.
     fn allows_gateway(&self, ip: IpAddr) -> std::result::Result<bool, String>;
+    /// Apply the transparent connection's address and provider rules to an
+    /// exact backend gateway after networking has checked the startup pin.
+    fn pinned_gateway_rejection(&self, host: &str, ip: IpAddr) -> Option<String> {
+        Some(format!(
+            "Policy cannot verify the pinned gateway {ip} for {host}"
+        ))
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -64,6 +71,9 @@ impl DestinationPolicy {
     }
     pub fn allows_gateway(&self, ip: IpAddr) -> std::result::Result<bool, String> {
         self.0.allows_gateway(ip)
+    }
+    pub fn pinned_gateway_rejection(&self, host: &str, ip: IpAddr) -> Option<String> {
+        self.0.pinned_gateway_rejection(host, ip)
     }
 }
 

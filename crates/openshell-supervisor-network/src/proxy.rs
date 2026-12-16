@@ -208,7 +208,32 @@ async fn validate_destination_with_nat64<R: TrustedResolver>(
                 Ok(epoch) => {
                     pre_epoch = Some(epoch);
                     pre_refresh_status = Some(true);
-                    validate_destination(request).await?
+                    // Explicit proxy requests have no synthetic mapping. Apply
+                    // the same backend, metadata and port checks under the
+                    // startup epoch before handing the pin to the connector.
+                    if let destination::AddressAuthorization::BackendPinnedGateway(ip) =
+                        request.plan.address_authorization
+                        && service.startup_gateway(pre_epoch) == Some(ip)
+                    {
+                        service
+                            .with_current_nat64_epoch(pre_epoch, || {
+                                destination::filter_mapping_addresses(
+                                    request.plan,
+                                    request.host,
+                                    request.port,
+                                    &[ip],
+                                    Some(ip),
+                                )
+                            })
+                            .ok_or_else(nat64_unavailable)??;
+                        destination::UpstreamConnector::new(
+                            request.host,
+                            request.port,
+                            vec![SocketAddr::new(ip, request.port)],
+                        )
+                    } else {
+                        validate_destination(request).await?
+                    }
                 }
                 Err(_) => return Err(denial),
             }
@@ -1452,7 +1477,12 @@ async fn pinned_transparent_plan<R: TrustedResolver>(
             .lookup_for_pin(destination.ip(), destination.port())
             .await?;
         let nat64_epoch = lookup.record.nat64_epoch;
-        let startup_gateway = dns.startup_gateway(nat64_epoch);
+        let startup_gateway = match plan.address_authorization {
+            destination::AddressAuthorization::BackendPinnedGateway(ip) => {
+                dns.startup_gateway(nat64_epoch).filter(|&pin| pin == ip)
+            }
+            _ => None,
+        };
         let validated = dns.with_current_nat64_epoch(nat64_epoch, || {
             if std::time::Instant::now() >= lookup.record.expires_at {
                 return Err(MappingLookupError::Expired);
@@ -1467,6 +1497,7 @@ async fn pinned_transparent_plan<R: TrustedResolver>(
                 decision,
                 destination.port(),
                 addresses,
+                startup_gateway,
             ))
             .map(|plan| PinnedTransparentPlan { plan, nat64_epoch })
             .map_err(|_| MappingLookupError::InvalidMapping)
@@ -1483,7 +1514,10 @@ fn policy_admitted_addresses(
     decision: &EgressDecision,
     port: u16,
     addresses: Vec<IpAddr>,
+    startup_gateway: Option<IpAddr>,
 ) -> Vec<IpAddr> {
+    use openshell_core::net::nat64::{self, Classification};
+
     let Some(policy) = decision.endpoint.destination_policy.as_ref() else {
         return addresses;
     };
@@ -1496,7 +1530,23 @@ fn policy_admitted_addresses(
     addresses
         .into_iter()
         .filter(|ip| {
-            let rejection = destination::policy_address_rejection(policy, host, *ip);
+            // The mapping checked the exact backend pin, port and all metadata
+            // encodings under the startup epoch. Keep every policy constraint
+            // without treating failed discovery alone as a gateway denial.
+            let rejection = if startup_gateway == Some(*ip)
+                && let IpAddr::V6(v6) = *ip
+                && decision.endpoint.exact_declared_host
+                && is_host_gateway_alias(host)
+                && !v6.is_loopback()
+                && !v6.is_unspecified()
+                && !v6.is_unicast_link_local()
+                && v6.to_ipv4_mapped().is_none()
+                && matches!(nat64::classify(v6), Classification::Unverified)
+            {
+                policy.pinned_gateway_rejection(host, *ip)
+            } else {
+                destination::policy_address_rejection(policy, host, *ip)
+            };
             if let Some(reason) = &rejection {
                 debug!(host, %ip, reason, "Policy destination rules dropped a pinned address");
             }
@@ -10139,6 +10189,30 @@ process: {{ run_as_user: sandbox, run_as_group: sandbox }}
         );
         let epoch = pinned.nat64_epoch.unwrap();
         let addrs = [SocketAddr::new(gateway, 8080)];
+        let explicit = DestinationRequest {
+            host,
+            port: 8080,
+            sandbox_entrypoint_pid: 0,
+            plan: decision.endpoint.destination.as_ref().unwrap(),
+        };
+        let connector = validate_destination_with_nat64(explicit, Some(&dns), None, false)
+            .await
+            .expect("explicit proxy requests must honor the same backend pin");
+        assert_eq!(connector.addrs(), &addrs);
+        assert_eq!(connector.nat64_epoch(), Some(epoch));
+        assert!(
+            validate_destination_with_nat64(
+                DestinationRequest {
+                    port: 10250,
+                    ..explicit
+                },
+                Some(&dns),
+                None,
+                false,
+            )
+            .await
+            .is_err()
+        );
         assert!(refresh_connector_nat64_epoch(Some(&dns), Some(epoch), &addrs).await);
         recovered.store(true, Ordering::Release);
         assert!(resolver.discover_nat64().await.unwrap().is_empty());
@@ -10153,6 +10227,113 @@ process: {{ run_as_user: sandbox, run_as_group: sandbox }}
         assert_ne!(fresh.nat64_epoch, Some(epoch));
         assert_eq!(fresh.plan, pinned.plan);
         task.abort();
+    }
+
+    #[cfg(feature = "experimental")]
+    #[tokio::test]
+    async fn cedar_startup_gateway_pin_survives_discovery_servfail() {
+        use crate::policy_dns::{
+            AddressFamily, GatewayPin, NormalizedName, startup_servfail_resolver,
+        };
+
+        let _guard = crate::test_support::lock_nat64_test().await;
+        let gateway: IpAddr = "fd00:10::5054:ff:fe12:3456".parse().unwrap();
+        let host = "host.openshell.internal";
+        let endpoint = r#"(
+    principal is Sandbox::Process,
+    action == Sandbox::Action::"NetworkConnect",
+    resource == Sandbox::NetworkEndpoint::"host.openshell.internal:8080"
+)"#;
+        let condition = r#"when { context has destination_ip &&
+    context.destination_ip.isInRange(ip("fd00:10::5054:ff:fe12:3456/128")) }"#;
+        let permit = format!("permit {endpoint};");
+        let restricted = format!("permit {endpoint} {condition};");
+        let conflicting = restricted.replace("3456/128", "3457/128");
+        for (source, gateway_allowed, pin_allowed) in [
+            (
+                format!("{permit} forbid {endpoint} {condition};"),
+                false,
+                false,
+            ),
+            (format!("{restricted} {conflicting}"), true, false),
+            (permit, true, true),
+            (restricted, true, true),
+        ] {
+            let (resolver, backup, tasks) = startup_servfail_resolver().await;
+            let cedar =
+                Arc::new(crate::cedar_only::CedarOnlyEngine::from_policy_str(&source).unwrap());
+            let engine = PolicyEngine::from(Arc::clone(&cedar));
+            let dns = PolicyDnsService::new(
+                engine.clone(),
+                resolver.clone(),
+                policy_dns_test_store(),
+                Some(GatewayPin::Backend(gateway)),
+            );
+            let answer = dns
+                .answer_query(host, AddressFamily::Ipv6, std::time::Instant::now())
+                .await
+                .expect("the backend gateway alias should have a synthetic AAAA address");
+            let target = SocketAddr::new(answer.address, 8080);
+            let (open, _) = staged_curl_open(target, cedar.current_generation());
+            let mut decision = authorize_supplied_identity(
+                &engine,
+                &BinaryIdentityCache::new(),
+                EgressIntent::transparent_tcp(host.to_string(), 8080),
+                &open.binary_identity,
+            );
+            assert!(matches!(decision.action, NetworkAction::Allow { .. }));
+            let policy = decision.endpoint.destination_policy.as_ref().unwrap();
+            assert_eq!(policy.allows_gateway(gateway).unwrap(), gateway_allowed);
+            let hydrated = hydrate_destination_plan(&mut decision, Some(gateway), None);
+            assert_eq!(hydrated.is_ok(), gateway_allowed, "{source}");
+            if !pin_allowed {
+                if gateway_allowed {
+                    assert_eq!(
+                        pinned_transparent_plan(&dns, target, &decision).await,
+                        Err(MappingLookupError::InvalidMapping)
+                    );
+                }
+                for task in tasks {
+                    task.abort();
+                }
+                continue;
+            }
+            let pinned = pinned_transparent_plan(&dns, target, &decision)
+                .await
+                .unwrap_or_else(|e| panic!("Cedar permit {source} lost its gateway: {e:?}"));
+            assert_eq!(
+                pinned.plan.address_authorization,
+                destination::AddressAuthorization::PinnedResolved(vec![gateway])
+            );
+
+            // A real A lookup promotes the backup. Its discovery also fails,
+            // so neither the old pin nor a fresh one may reach the gateway.
+            resolver
+                .resolve(
+                    &NormalizedName::parse("svc.example").unwrap(),
+                    AddressFamily::Ipv4,
+                )
+                .await
+                .unwrap();
+            assert_eq!(resolver.servers_snapshot()[0], backup);
+            assert!(matches!(
+                connect_addrs_guarded(
+                    &[SocketAddr::new(gateway, 8080)],
+                    Some(&dns),
+                    pinned.nat64_epoch
+                )
+                .await,
+                Err(GuardedConnectError::StaleNat64)
+            ));
+            assert!(
+                pinned_transparent_plan(&dns, target, &decision)
+                    .await
+                    .is_err()
+            );
+            for task in tasks {
+                task.abort();
+            }
+        }
     }
 
     #[tokio::test]

@@ -17,6 +17,8 @@
     reason = "the policy DNS boundary retains metrics and helpers for later runtime integrations"
 )]
 
+#[cfg(all(test, feature = "experimental"))]
+pub(crate) use resolver::tests::startup_servfail_resolver;
 #[cfg(test)]
 pub(crate) use resolver::tests::{dns_response, spawn_mock_dns};
 

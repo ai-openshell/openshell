@@ -418,12 +418,20 @@ impl SocketTrustedResolver {
 
         let deadline = Instant::now() + attempt_timeout;
         let udp_response = self.udp_exchange(server, &wire, deadline).await?;
-        let response = parse_response(&udp_response, id, query)?;
+        let mut response = parse_response(&udp_response, id, query)?;
+        // A truncated negative reply cannot establish the absence of a
+        // NAT64 prefix. Only interpret the code on a complete response.
         if response.metadata.truncation {
             let tcp_response = self.tcp_exchange(server, &wire, deadline).await?;
-            parse_response(&tcp_response, id, query)
-        } else {
-            Ok(response)
+            response = parse_response(&tcp_response, id, query)?;
+            if response.metadata.truncation {
+                return Err(ResolveError::Malformed);
+            }
+        }
+        match response.metadata.response_code {
+            ResponseCode::NoError => Ok(response),
+            ResponseCode::NXDomain => Err(ResolveError::NxDomain),
+            code => Err(ResolveError::Response(code)),
         }
     }
 
@@ -860,8 +868,8 @@ impl SocketTrustedResolver {
 
     async fn exchange_raw(
         &self,
-        query: &Query,
-        is_alias: bool,
+        query: &mut Query,
+        original: &NormalizedName,
         servers: &mut Arc<[SocketAddr]>,
         probe_epochs: &mut ProbeEpochs,
         mode: ChainMode,
@@ -927,7 +935,7 @@ impl SocketTrustedResolver {
                         if fresh_epochs.config != probe_epochs.config {
                             // An alias belongs to the old configuration. Restart at
                             // the original name under the same lookup deadline.
-                            if is_alias {
+                            if query.name != original.as_absolute_name() {
                                 return Err(ResolveError::UpstreamChanged);
                             }
                             *servers = fresh_servers;
@@ -940,6 +948,12 @@ impl SocketTrustedResolver {
                     if server_attempts >= ATTEMPTS_PER_SERVER {
                         server_idx += 1;
                         server_attempts = 0;
+                        // The replacement resolver may not know this server's
+                        // alias. Its negative reply must describe the original
+                        // name, especially for an ipv4only.arpa probe.
+                        if server_idx < servers.len() {
+                            query.name = original.as_absolute_name();
+                        }
                     }
                 }
                 Err(error) => {
@@ -970,22 +984,22 @@ impl SocketTrustedResolver {
 
         for _ in 0..=MAX_CNAME_HOPS {
             let current_key = canonical_name(&current);
-            let query = Query::query(current, family.record_type());
+            let mut query = Query::query(current, family.record_type());
             let (response, server) = self
-                .exchange_raw(
-                    &query,
-                    cname_hops != 0,
-                    &mut servers,
-                    probe_epochs,
-                    mode,
-                    deadline,
-                )
+                .exchange_raw(&mut query, name, &mut servers, probe_epochs, mode, deadline)
                 .await?;
             let Some(response) = response else {
                 return Ok((Err(ResolveError::NxDomain), server));
             };
             let parsed = parse_answer_records(&response, family);
-            let mut cursor = current_key;
+            let mut cursor = canonical_name(&query.name);
+            if cursor != current_key {
+                // Drop the previous resolver's chain but keep the global
+                // hop limit, retry budget and absolute lookup deadline.
+                visited.clear();
+                visited.insert(cursor.clone());
+                chain_ttl = u32::MAX;
+            }
 
             loop {
                 if let Some(records) = parsed.addresses.get(&cursor) {
@@ -1204,11 +1218,7 @@ fn parse_response(wire: &[u8], id: u16, query: &Query) -> Result<Message, Resolv
     {
         return Err(ResolveError::Malformed);
     }
-    match response.metadata.response_code {
-        ResponseCode::NoError => Ok(response),
-        ResponseCode::NXDomain => Err(ResolveError::NxDomain),
-        code => Err(ResolveError::Response(code)),
-    }
+    Ok(response)
 }
 
 struct ParsedRecords {
@@ -1359,6 +1369,7 @@ pub(in crate::policy_dns) mod tests {
             let request = Message::from_vec(&wire[..length]).unwrap();
             let mut response = Message::response(request.metadata.id, OpCode::Query);
             response.metadata.truncation = true;
+            response.metadata.response_code = ResponseCode::NXDomain;
             response.queries = request.queries;
             udp.send_to(&response.to_vec().unwrap(), peer)
                 .await
@@ -1405,6 +1416,42 @@ pub(in crate::policy_dns) mod tests {
         assert_eq!(answer.ttl, Duration::from_secs(12));
         udp_task.await.unwrap();
         tcp_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn truncated_tcp_cannot_clear_nat64_verification_guards() {
+        let _guard = crate::test_support::lock_nat64_test().await;
+        let (udp, tcp, server) = bind_dns_test_server().await;
+        let task = tokio::spawn(async move {
+            let mut wire = [0u8; MAX_DNS_MESSAGE_BYTES];
+            let (length, peer) = udp.recv_from(&mut wire).await.unwrap();
+            let request = Message::from_vec(&wire[..length]).unwrap();
+            let mut response = dns_response(&request, ResponseCode::NoError, vec![]);
+            response.metadata.truncation = true;
+            let reply = response.to_vec().unwrap();
+            udp.send_to(&reply, peer).await.unwrap();
+
+            // An incomplete TCP response is not proof that the network
+            // has no NAT64 prefix, even when its answer section is empty.
+            let (mut stream, _) = tcp.accept().await.unwrap();
+            set_tcp_nodelay_best_effort(&stream);
+            let len = usize::from(stream.read_u16().await.unwrap());
+            stream.read_exact(&mut wire[..len]).await.unwrap();
+            stream
+                .write_u16(u16::try_from(reply.len()).unwrap())
+                .await
+                .unwrap();
+            stream.write_all(&reply).await.unwrap();
+        });
+        nat64::replace_discovered_prefixes(vec!["3fff:7101::/96".parse().unwrap()]);
+        let resolver = SocketTrustedResolver::new(server);
+        let result = resolver.discover_nat64().await;
+        task.await.unwrap();
+        assert!(matches!(result, Err(ResolveError::Malformed)), "{result:?}");
+        assert!(nat64::is_discovery_unverified());
+        assert!(openshell_core::net::is_always_blocked_ip(
+            "3fff:7101::a9fe:a9fe".parse().unwrap()
+        ));
     }
 
     #[tokio::test]
@@ -1777,6 +1824,71 @@ pub(in crate::policy_dns) mod tests {
             probe_hits,
             task,
         }
+    }
+
+    #[tokio::test]
+    async fn failover_during_cname_restarts_discovery_at_original_name() {
+        let _guard = crate::test_support::lock_nat64_test().await;
+        let (primary, _, primary_task) = spawn_mock_dns(|request| {
+            let name = &request.queries[0].name;
+            (name.to_ascii() == "ipv4only.arpa.").then(|| {
+                dns_response(
+                    request,
+                    ResponseCode::NoError,
+                    vec![Record::from_rdata(
+                        name.clone(),
+                        30,
+                        RData::CNAME(CNAME(Name::from_ascii("primary.local.").unwrap())),
+                    )],
+                )
+            })
+        })
+        .await;
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let (backup, _, backup_task) = spawn_mock_dns({
+            let seen = seen.clone();
+            move |request| {
+                let name = &request.queries[0].name;
+                seen.lock().unwrap().push(name.to_ascii());
+                let address = match name.to_ascii().as_str() {
+                    "ipv4only.arpa." => "3fff:7101::c000:aa",
+                    "svc.example." => "3fff:7101::a9fe:a9fe",
+                    _ => return Some(dns_response(request, ResponseCode::NXDomain, vec![])),
+                };
+                Some(dns_response(
+                    request,
+                    ResponseCode::NoError,
+                    vec![Record::from_rdata(
+                        name.clone(),
+                        60,
+                        RData::AAAA(AAAA(address.parse().unwrap())),
+                    )],
+                ))
+            }
+        })
+        .await;
+        let resolver = SocketTrustedResolver::from_parts(
+            vec![primary, backup],
+            None,
+            None,
+            Duration::from_millis(50),
+            Duration::from_millis(400),
+        );
+        let prefixes = resolver.discover_nat64().await.unwrap();
+        let answer = resolver
+            .resolve(
+                &NormalizedName::parse("svc.example").unwrap(),
+                AddressFamily::Ipv6,
+            )
+            .await
+            .unwrap();
+        assert_eq!(*seen.lock().unwrap(), ["ipv4only.arpa.", "svc.example."]);
+        assert_eq!(prefixes, ["3fff:7101::/96".parse::<Nat64Prefix>().unwrap()]);
+        assert!(openshell_core::net::is_always_blocked_ip(
+            answer.addresses[0]
+        ));
+        primary_task.abort();
+        backup_task.abort();
     }
 
     #[tokio::test]
@@ -2703,9 +2815,11 @@ pub(in crate::policy_dns) mod tests {
         fallback_task.abort();
     }
 
-    #[tokio::test]
-    async fn startup_servfail_pin_is_retired_on_real_failover() {
-        let _guard = crate::test_support::lock_nat64_test().await;
+    pub(crate) async fn startup_servfail_resolver() -> (
+        SocketTrustedResolver,
+        SocketAddr,
+        [tokio::task::JoinHandle<()>; 2],
+    ) {
         let (primary, _, task1) = spawn_mock_dns(|req| {
             (req.queries[0].query_type == RecordType::AAAA)
                 .then(|| dns_response(req, ResponseCode::ServFail, vec![]))
@@ -2736,6 +2850,13 @@ pub(in crate::policy_dns) mod tests {
             Duration::from_millis(400),
         );
         assert!(resolver.discover_nat64().await.is_err());
+        (resolver, backup, [task1, task2])
+    }
+
+    #[tokio::test]
+    async fn startup_servfail_pin_is_retired_on_real_failover() {
+        let _guard = crate::test_support::lock_nat64_test().await;
+        let (resolver, backup, [task1, task2]) = startup_servfail_resolver().await;
         let epoch = resolver.ensure_nat64_current().await.unwrap();
         assert_eq!(resolver.startup_servfail_epoch(), Some(epoch));
         resolver

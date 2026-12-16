@@ -773,13 +773,15 @@ mod tests {
             super::super::policy_admitted_addresses(
                 &decision,
                 443,
-                vec![loopback, public, metadata, private]
+                vec![loopback, public, metadata, private],
+                None
             ),
             vec![public, private]
         );
         decision.intent.destination.host = "10.1.2.3".into();
         assert!(
-            super::super::policy_admitted_addresses(&decision, 10250, vec![private]).is_empty()
+            super::super::policy_admitted_addresses(&decision, 10250, vec![private], None)
+                .is_empty()
         );
     }
 
