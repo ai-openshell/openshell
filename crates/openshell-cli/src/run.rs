@@ -8,7 +8,7 @@ pub use crate::commands::common::{
     parse_key_value_pairs, parse_secret_material_env_pairs, warn_credential_env_vars,
 };
 use crate::commands::common::{
-    ProvisioningDisplay, ProvisioningStep, confirm_global_setting_delete,
+    ProvisioningDisplay, ProvisioningStep, SchedulingProgress, confirm_global_setting_delete,
     confirm_global_setting_takeover, format_epoch_ms, format_optional_epoch_ms,
     format_setting_value, format_timestamp, handle_platform_progress_event,
     is_provisioning_progress_event, non_empty_or, parse_cli_setting_value, parse_duration_to_ms,
@@ -150,6 +150,14 @@ impl ProgressOutput {
 
     fn is_plain(&self) -> bool {
         matches!(self, Self::Plain)
+    }
+}
+
+fn update_provisioning_blocker(last: &mut Option<String>, previous: &Sandbox, current: &Sandbox) {
+    let message = provisioning_blocker_message(current.status.as_ref());
+    // Keep the last diagnostic across sparse updates, except for a resolved scheduling wait.
+    if message.is_some() || unscheduled_pod_condition(previous).is_some() {
+        *last = message;
     }
 }
 
@@ -1397,10 +1405,7 @@ pub async fn sandbox_create(
     let mut provisional_container_exit_deadline: Option<Instant> = None;
     // Track whether we saw the gateway become ready (from log messages).
     let mut saw_gateway_ready = false;
-    // Deduplicate repeated scheduling wait notices across Pod status snapshots
-    // and FailedScheduling events in plain output, and clear waiting state when
-    // scheduling succeeds even when no Kubernetes Event stream is attached.
-    let mut last_scheduling_notice: Option<String> = None;
+    let mut scheduling = SchedulingProgress::default();
 
     loop {
         // Timeout only when provisioning goes idle. VM first-create can spend
@@ -1458,10 +1463,8 @@ pub async fn sandbox_create(
             Some(openshell_core::proto::sandbox_stream_event::Payload::Sandbox(s)) => {
                 let phase = SandboxPhase::try_from(s.phase()).unwrap_or(SandboxPhase::Unknown);
                 last_phase = s.phase();
+                update_provisioning_blocker(&mut last_condition_message, &last_sandbox, &s);
                 last_sandbox = s.clone();
-                if let Some(message) = provisioning_blocker_message(s.status.as_ref()) {
-                    last_condition_message = Some(message);
-                }
 
                 let main_process_result = has_main_process_result(&s);
                 if matches!(
@@ -1507,50 +1510,19 @@ pub async fn sandbox_create(
                     break;
                 }
 
-                if phase == SandboxPhase::Provisioning {
-                    if let Some(condition) = unscheduled_pod_condition(&s) {
-                        let notice = if condition.message.trim().is_empty() {
-                            condition.reason.trim()
-                        } else {
-                            condition.message.trim()
-                        };
-                        let notice_changed = last_scheduling_notice.as_deref() != Some(notice);
-                        match &mut display {
-                            ProgressOutput::Interactive(d) => {
-                                if d.active_label()
-                                    == ProvisioningStep::RequestingSandbox.active_label()
-                                    || d.active_label()
-                                        == ProvisioningStep::WaitingToSchedule.active_label()
-                                {
-                                    d.set_active_step(ProvisioningStep::WaitingToSchedule);
-                                    if !notice.is_empty() {
-                                        d.set_active_detail(notice);
-                                    }
-                                }
-                            }
-                            ProgressOutput::Plain => {
-                                if notice_changed {
-                                    print_plain_step(
-                                        provision_start,
-                                        ProvisioningStep::WaitingToSchedule,
-                                        Some(notice),
-                                    );
-                                }
-                            }
-                            ProgressOutput::Silent => {}
-                        }
-                        if notice_changed {
-                            last_scheduling_notice = Some(notice.to_string());
-                        }
-                    } else if last_scheduling_notice.is_some() {
-                        last_scheduling_notice = None;
-                        if let Some(d) = display.as_interactive_mut()
-                            && d.active_label()
-                                == ProvisioningStep::WaitingToSchedule.active_label()
-                        {
-                            d.set_active_step(ProvisioningStep::RequestingSandbox);
-                        }
+                let notice = unscheduled_pod_condition(&s).map(|condition| {
+                    let message = condition.message.trim();
+                    if message.is_empty() {
+                        condition.reason.trim()
+                    } else {
+                        message
                     }
+                });
+                if let Some(d) = display.as_interactive_mut() {
+                    d.set_scheduling_notice(notice);
+                } else if display.is_plain() && scheduling.update_notice(notice) && notice.is_some()
+                {
+                    print_plain_step(provision_start, ProvisioningStep::WaitingToSchedule, notice);
                 }
             }
             Some(openshell_core::proto::sandbox_stream_event::Payload::Log(line)) => {
@@ -1560,34 +1532,10 @@ pub async fn sandbox_create(
                 }
             }
             Some(openshell_core::proto::sandbox_stream_event::Payload::Event(ev)) => {
-                let extends_timeout = is_provisioning_progress_event(&ev);
-                if ev
-                    .metadata
-                    .get(openshell_core::progress::PROGRESS_COMPLETE_STEP_KEY)
-                    .is_some_and(|step| {
-                        step == openshell_core::progress::PROGRESS_STEP_REQUESTING_SANDBOX
-                    })
-                {
-                    last_scheduling_notice = None;
-                }
-                let duplicate_plain_scheduling_notice =
-                    if openshell_core::progress::is_waiting_to_schedule_event(&ev) {
-                        let notice = ev
-                            .metadata
-                            .get(openshell_core::progress::PROGRESS_ACTIVE_DETAIL_KEY)
-                            .filter(|detail| !detail.is_empty())
-                            .map_or_else(|| ev.message.trim(), String::as_str);
-                        let notice_changed = last_scheduling_notice.as_deref() != Some(notice);
-                        if notice_changed {
-                            last_scheduling_notice = Some(notice.to_string());
-                        }
-                        display.is_plain() && !notice_changed
-                    } else {
-                        false
-                    };
-                if duplicate_plain_scheduling_notice {
+                if scheduling.skip_event(&ev, display.is_plain()) {
                     continue;
                 }
+                let extends_timeout = is_provisioning_progress_event(&ev);
                 // Silent mode suppresses all progress output; only update
                 // the deadline when applicable.
                 let handled = match &mut display {
@@ -9528,6 +9476,34 @@ mod tests {
             ..Default::default()
         };
         assert!(!format_sandbox_list_phase(&normal_provisioning).contains("Unschedulable"));
+    }
+
+    #[test]
+    fn cleared_scheduling_wait_is_not_reported_on_a_later_timeout() {
+        let mut sandbox = Sandbox {
+            status: Some(SandboxStatus {
+                phase: SandboxPhase::Provisioning as i32,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let bound = sandbox.clone();
+        sandbox
+            .status
+            .as_mut()
+            .unwrap()
+            .conditions
+            .push(SandboxCondition {
+                r#type: "PodScheduled".into(),
+                status: "False".into(),
+                reason: "Unschedulable".into(),
+                message: "insufficient memory".into(),
+                ..Default::default()
+            });
+        let mut last = provisioning_blocker_message(sandbox.status.as_ref());
+        assert!(last.is_some());
+        super::update_provisioning_blocker(&mut last, &sandbox, &bound);
+        assert!(last.is_none());
     }
 
     #[test]

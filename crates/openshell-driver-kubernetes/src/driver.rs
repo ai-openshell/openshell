@@ -8172,9 +8172,9 @@ fn apply_pod_scheduling_conditions(
             .conditions
             .retain(|existing| existing.r#type != CONDITION_POD_SCHEDULED);
         status.conditions.push(condition);
-    } else if (workload_scheduled || supervisor_pod.is_some_and(pod_is_scheduled))
-        && let Some(status) = sandbox.status.as_mut()
-    {
+    } else if workload_scheduled || supervisor_pod.is_some_and(pod_is_scheduled) {
+        // A missing status tells the gateway to keep the previous scheduling wait.
+        let status = sandbox.status.get_or_insert_with(Default::default);
         status.conditions.retain(|existing| {
             !(existing.r#type == CONDITION_POD_SCHEDULED
                 && existing.status.eq_ignore_ascii_case("false"))
@@ -8424,7 +8424,7 @@ fn map_kube_event_to_platform(
     if involved_kind == "Pod"
         && matches!(
             obj.reason.as_deref(),
-            Some("FailedScheduling" | "Scheduled")
+            Some("FailedScheduling" | "Scheduled" | "Pulling" | "Pulled")
         )
         && let Some(uid) = watch_targets
             .get(&sandbox_id)
@@ -14351,7 +14351,7 @@ mod tests {
             &sandbox,
         );
         let mut event = kube_event;
-        for reason in ["FailedScheduling", "Scheduled"] {
+        for reason in ["FailedScheduling", "Scheduled", "Pulling", "Pulled"] {
             event.reason = Some(reason.into());
             for name in ["annotated-workload-pod", "sb-cr-name"] {
                 event.involved_object.name = Some(name.into());
@@ -14573,6 +14573,8 @@ mod tests {
             ..Default::default()
         };
 
+        // Each driver refresh starts with a fresh read of the Sandbox CR.
+        let mut next_snapshot = sandbox.clone();
         // Attaches PodScheduled=False even when status starts absent.
         apply_pod_scheduling_conditions(
             &mut sandbox,
@@ -14621,6 +14623,21 @@ mod tests {
         assert_eq!(
             sandbox.status.as_ref().expect("status present").conditions,
             []
+        );
+
+        // None tells the gateway to reuse the old status, including the wait.
+        apply_pod_scheduling_conditions(
+            &mut next_snapshot,
+            None,
+            pod_is_scheduled(&scheduled_workload),
+            None,
+        );
+        assert!(
+            next_snapshot
+                .status
+                .expect("explicit status after binding")
+                .conditions
+                .is_empty()
         );
     }
 

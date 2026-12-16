@@ -33,6 +33,7 @@ use crate::tracing_bus::TracingLogBus;
 use futures::{Stream, StreamExt};
 #[cfg(any(unix, windows))]
 use hyper_util::rt::TokioIo;
+use openshell_core::driver_utils::CONDITION_POD_SCHEDULED;
 use openshell_core::extension_protocol::{
     ExtensionFamily, NegotiatedExtension, gateway_metadata, negotiate,
 };
@@ -9213,6 +9214,13 @@ fn driver_snapshot_confirms_stopping(incoming: &DriverSandbox) -> bool {
 }
 
 fn ensure_supervisor_ready_status(status: &mut Option<SandboxStatus>) {
+    // The supervisor can connect before the driver reports that the pod bound.
+    if let Some(status) = status {
+        status.conditions.retain(|condition| {
+            !(condition.r#type == CONDITION_POD_SCHEDULED
+                && condition.status.eq_ignore_ascii_case("false"))
+        });
+    }
     upsert_ready_condition(
         status,
         SandboxCondition {
@@ -18855,7 +18863,19 @@ mod tests {
     #[tokio::test]
     async fn supervisor_session_connected_promotes_store_state_without_driver_refresh() {
         let runtime = test_runtime(Arc::new(TestDriver::default())).await;
-        let sandbox = sandbox_record("sb-1", "sandbox-a", SandboxPhase::Provisioning);
+        let mut sandbox = sandbox_record("sb-1", "sandbox-a", SandboxPhase::Provisioning);
+        sandbox
+            .status
+            .as_mut()
+            .unwrap()
+            .conditions
+            .push(SandboxCondition {
+                r#type: "PodScheduled".into(),
+                status: "False".into(),
+                reason: "Unschedulable".into(),
+                message: "0/4 nodes are available: 4 Insufficient cpu.".into(),
+                ..Default::default()
+            });
         runtime.store.put_message(&sandbox).await.unwrap();
 
         runtime
@@ -18873,6 +18893,9 @@ mod tests {
             SandboxPhase::try_from(stored.phase()).unwrap(),
             SandboxPhase::Ready
         );
+        assert!(!stored.status.unwrap().conditions.iter().any(|condition| {
+            condition.r#type == "PodScheduled" && condition.status == "False"
+        }));
     }
 
     #[tokio::test]

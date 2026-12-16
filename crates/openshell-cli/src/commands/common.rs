@@ -304,6 +304,8 @@ pub struct ProvisioningDisplay {
     active_label: String,
     /// Detail text shown next to the active step (e.g. image name).
     active_detail: String,
+    /// A live scheduling condition can refer to a different pod than the workload.
+    scheduling_notice: Option<String>,
     /// When the current active step started (for elapsed time).
     step_start: Instant,
 }
@@ -336,6 +338,7 @@ impl ProvisioningDisplay {
                 .active_label()
                 .to_string(),
             active_detail: String::new(),
+            scheduling_notice: None,
             step_start: now,
         }
     }
@@ -383,7 +386,25 @@ impl ProvisioningDisplay {
 
     /// Return the currently active step label shown on the spinner.
     pub fn active_label(&self) -> &str {
-        &self.active_label
+        if self.scheduling_notice.is_some() {
+            ProvisioningStep::WaitingToSchedule.active_label()
+        } else {
+            &self.active_label
+        }
+    }
+
+    /// A dedicated supervisor can still be pending after the workload starts pulling.
+    /// Keep recording workload progress so clearing the condition restores that step.
+    pub fn set_scheduling_notice(&mut self, notice: Option<&str>) {
+        if notice.is_none()
+            && self.active_label == ProvisioningStep::WaitingToSchedule.active_label()
+        {
+            self.scheduling_notice = None;
+            self.set_active_step(ProvisioningStep::RequestingSandbox);
+        } else if self.scheduling_notice.as_deref() != notice {
+            self.scheduling_notice = notice.map(str::to_owned);
+            self.update_spinner();
+        }
     }
 
     /// Set the active step from a known provisioning step enum.
@@ -398,10 +419,14 @@ impl ProvisioningDisplay {
     }
 
     fn update_spinner(&self) {
-        let msg = if self.active_detail.is_empty() {
-            self.active_label.clone()
+        let detail = self
+            .scheduling_notice
+            .as_deref()
+            .unwrap_or(&self.active_detail);
+        let msg = if detail.is_empty() {
+            self.active_label().to_owned()
         } else {
-            format!("{} {}", self.active_label, self.active_detail.dimmed())
+            format!("{} {}", self.active_label(), detail.dimmed())
         };
         self.spinner.set_message(msg);
     }
@@ -453,6 +478,46 @@ pub fn print_plain_step(provision_start: Instant, step: ProvisioningStep, detail
     match detail.filter(|detail| !detail.is_empty()) {
         Some(detail) => println!("{} {} {}", ts.dimmed(), label, detail),
         None => println!("{} {}", ts.dimmed(), label),
+    }
+}
+
+/// The workload event stream can replay old failures after the pod binds.
+/// Current snapshots may still report an unschedulable dedicated supervisor.
+#[derive(Default)]
+pub struct SchedulingProgress {
+    workload_bound: bool,
+    last_notice: Option<String>,
+}
+
+impl SchedulingProgress {
+    pub fn update_notice(&mut self, notice: Option<&str>) -> bool {
+        if self.last_notice.as_deref() == notice {
+            return false;
+        }
+        self.last_notice = notice.map(str::to_owned);
+        true
+    }
+
+    pub fn skip_event(&mut self, event: &PlatformEvent, plain: bool) -> bool {
+        if !self.workload_bound
+            && event.source == "kubernetes"
+            && matches!(event.reason.as_str(), "Scheduled" | "Pulling" | "Pulled")
+        {
+            self.workload_bound = true;
+            self.last_notice = None;
+        }
+        if !is_waiting_to_schedule_event(event) {
+            return false;
+        }
+        if self.workload_bound && event.source == "kubernetes" {
+            return true;
+        }
+        let notice = event
+            .metadata
+            .get(PROGRESS_ACTIVE_DETAIL_KEY)
+            .filter(|detail| !detail.is_empty())
+            .map_or_else(|| event.message.trim(), |detail| detail.trim());
+        plain && !self.update_notice(Some(notice))
     }
 }
 
@@ -1431,6 +1496,61 @@ mod tests {
         );
         assert_eq!(display.active_detail, "");
         display.clear();
+    }
+
+    #[test]
+    fn pending_supervisor_overrides_workload_progress_until_snapshot_clears() {
+        for snapshot_first in [false, true] {
+            let mut d = ProvisioningDisplay::new();
+            let scheduled = platform_event("Scheduled", Some(PROGRESS_STEP_PULLING_IMAGE), None);
+            let notice = "0/4 nodes are available: 4 Insufficient cpu.";
+            if snapshot_first {
+                d.set_scheduling_notice(Some(notice));
+            }
+            handle_platform_progress_event(&scheduled, Some(&mut d), Instant::now());
+            if !snapshot_first {
+                d.set_scheduling_notice(Some(notice));
+            }
+            assert_eq!(
+                d.active_label(),
+                ProvisioningStep::WaitingToSchedule.active_label()
+            );
+            assert!(d.spinner.message().contains(notice));
+            let pulled = platform_event("Pulled", Some(PROGRESS_STEP_STARTING_SANDBOX), None);
+            handle_platform_progress_event(&pulled, Some(&mut d), Instant::now());
+            assert!(d.spinner.message().contains(notice));
+            d.set_scheduling_notice(None);
+            assert_eq!(
+                d.active_label(),
+                ProvisioningStep::StartingSandbox.active_label()
+            );
+            assert!(!d.spinner.message().contains(notice));
+            d.clear();
+        }
+    }
+
+    #[test]
+    fn replayed_scheduling_failure_cannot_undo_workload_binding() {
+        for plain in [false, true] {
+            for reason in ["Scheduled", "Pulling", "Pulled"] {
+                let mut progress = SchedulingProgress::default();
+                let failure = platform_event(
+                    "FailedScheduling",
+                    Some(PROGRESS_STEP_WAITING_TO_SCHEDULE),
+                    Some("insufficient memory"),
+                );
+                assert!(!progress.skip_event(&failure, plain));
+                assert_eq!(progress.skip_event(&failure, plain), plain);
+                let step = if reason == "Pulled" {
+                    PROGRESS_STEP_STARTING_SANDBOX
+                } else {
+                    PROGRESS_STEP_PULLING_IMAGE
+                };
+                assert!(!progress.skip_event(&platform_event(reason, Some(step), None), plain));
+                assert!(progress.skip_event(&failure, plain));
+                assert!(progress.update_notice(Some("Insufficient cpu")));
+            }
+        }
     }
 
     #[test]
