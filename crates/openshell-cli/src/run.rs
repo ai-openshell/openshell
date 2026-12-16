@@ -3544,7 +3544,23 @@ pub async fn sandbox_list(
 
     // Print rows
     for sandbox in sandboxes {
-        let phase_display = format_sandbox_list_phase(&sandbox);
+        let phase = phase_name(sandbox.phase());
+        let phase_colored = match SandboxPhase::try_from(sandbox.phase()) {
+            Ok(SandboxPhase::Ready | SandboxPhase::Completed) => phase.green().to_string(),
+            Ok(SandboxPhase::Error) => phase.red().to_string(),
+            Ok(SandboxPhase::Stopped)
+                if sandbox
+                    .status
+                    .as_ref()
+                    .is_some_and(|status| status.exit_code.is_some()) =>
+            {
+                phase.red().to_string()
+            }
+            Ok(SandboxPhase::Provisioning | SandboxPhase::Suspending) => phase.yellow().to_string(),
+            Ok(SandboxPhase::Deleting | SandboxPhase::Suspended) => phase.dimmed().to_string(),
+            _ => phase.to_string(),
+        };
+        let phase_display = format_sandbox_list_phase(phase_colored, &sandbox);
         let created = format_epoch_ms(
             sandbox
                 .metadata
@@ -3572,23 +3588,7 @@ pub async fn sandbox_list(
     Ok(())
 }
 
-fn format_sandbox_list_phase(sandbox: &Sandbox) -> String {
-    let phase = phase_name(sandbox.phase());
-    let phase_colored = match SandboxPhase::try_from(sandbox.phase()) {
-        Ok(SandboxPhase::Ready | SandboxPhase::Completed) => phase.green().to_string(),
-        Ok(SandboxPhase::Error) => phase.red().to_string(),
-        Ok(SandboxPhase::Stopped)
-            if sandbox
-                .status
-                .as_ref()
-                .is_some_and(|status| status.exit_code.is_some()) =>
-        {
-            phase.red().to_string()
-        }
-        Ok(SandboxPhase::Provisioning | SandboxPhase::Suspending) => phase.yellow().to_string(),
-        Ok(SandboxPhase::Deleting | SandboxPhase::Suspended) => phase.dimmed().to_string(),
-        _ => phase.to_string(),
-    };
+fn format_sandbox_list_phase(phase_colored: String, sandbox: &Sandbox) -> String {
     if let Some(summary) = unscheduled_condition_summary(sandbox) {
         format!("{phase_colored} {}", format!("({summary})").dimmed())
     } else {
@@ -7871,6 +7871,7 @@ mod tests {
         service_endpoint_to_json, service_status_error, service_url_for_gateway,
         workspace_member_to_json,
     };
+    use crate::commands::common::pending_sandbox;
     use openshell_core::proto::TcpForwardFrame;
 
     /// A Cedar policy with every field the policy API sets alongside it.
@@ -9444,62 +9445,26 @@ mod tests {
 
     #[test]
     fn format_sandbox_list_phase_surfaces_unschedulable_reason() {
-        use super::format_sandbox_list_phase;
-        use openshell_core::proto::SandboxPhase;
-
-        let unschedulable = Sandbox {
-            status: Some(SandboxStatus {
-                phase: SandboxPhase::Provisioning as i32,
-                conditions: vec![SandboxCondition {
-                    r#type: "PodScheduled".to_string(),
-                    status: "False".to_string(),
-                    reason: "Unschedulable".to_string(),
-                    message: "Waiting for cluster capacity or a compatible node".to_string(),
-                    transition_time: None,
-                }],
-                ..Default::default()
-            }),
-            ..Default::default()
+        let mut sandbox = pending_sandbox("Waiting for cluster capacity or a compatible node");
+        let render = |sb: &Sandbox| {
+            super::format_sandbox_list_phase(super::phase_name(sb.phase()).to_string(), sb)
         };
-        let rendered = format_sandbox_list_phase(&unschedulable);
+        let rendered = render(&sandbox);
         assert!(rendered.contains("Provisioning"));
         assert!(
             rendered.contains("(Unschedulable: Waiting for cluster capacity or a compatible node)"),
             "expected unschedulable summary in rendered phase: {rendered}"
         );
 
-        let normal_provisioning = Sandbox {
-            status: Some(SandboxStatus {
-                phase: SandboxPhase::Provisioning as i32,
-                ..Default::default()
-            }),
-            ..Default::default()
-        };
-        assert!(!format_sandbox_list_phase(&normal_provisioning).contains("Unschedulable"));
+        sandbox.status.as_mut().unwrap().conditions.clear();
+        assert_eq!(render(&sandbox), "Provisioning");
     }
 
     #[test]
     fn cleared_scheduling_wait_is_not_reported_on_a_later_timeout() {
-        let mut sandbox = Sandbox {
-            status: Some(SandboxStatus {
-                phase: SandboxPhase::Provisioning as i32,
-                ..Default::default()
-            }),
-            ..Default::default()
-        };
-        let bound = sandbox.clone();
-        sandbox
-            .status
-            .as_mut()
-            .unwrap()
-            .conditions
-            .push(SandboxCondition {
-                r#type: "PodScheduled".into(),
-                status: "False".into(),
-                reason: "Unschedulable".into(),
-                message: "insufficient memory".into(),
-                ..Default::default()
-            });
+        let sandbox = pending_sandbox("insufficient memory");
+        let mut bound = sandbox.clone();
+        bound.status.as_mut().unwrap().conditions.clear();
         let mut last = provisioning_blocker_message(sandbox.status.as_ref());
         assert!(last.is_some());
         super::update_provisioning_blocker(&mut last, &sandbox, &bound);

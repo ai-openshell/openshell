@@ -16,7 +16,8 @@ use openshell_core::progress::{
     is_waiting_to_schedule_event,
 };
 use openshell_core::proto::{
-    PlatformEvent, SandboxPhase, SandboxPolicy, SettingValue, setting_value,
+    PlatformEvent, Sandbox, SandboxCondition, SandboxPhase, SandboxPolicy, SandboxStatus,
+    SettingValue, setting_value,
 };
 use openshell_core::settings::{self, SettingValueKind};
 use std::collections::HashMap;
@@ -618,10 +619,7 @@ pub fn is_provisioning_progress_event(event: &PlatformEvent) -> bool {
 // Sandbox header
 // ---------------------------------------------------------------------------
 
-pub fn print_sandbox_header(
-    sandbox: &openshell_core::proto::Sandbox,
-    display: Option<&ProvisioningDisplay>,
-) {
+pub fn print_sandbox_header(sandbox: &Sandbox, display: Option<&ProvisioningDisplay>) {
     use openshell_core::ObjectName;
 
     let lines = [
@@ -657,48 +655,37 @@ pub fn print_sandbox_header(
 /// scheduler's "0/N nodes are available" message) is preferred because the
 /// `Ready` condition may be replaced by a less specific reason such as
 /// `ConfigurationPending` while the pod cannot be placed.
-pub fn provisioning_blocker_message(
-    status: Option<&openshell_core::proto::SandboxStatus>,
-) -> Option<String> {
-    let conditions = &status?.conditions;
-    let false_condition_message = |condition_type: &str| {
-        conditions
-            .iter()
-            .filter(|condition| {
-                condition.r#type == condition_type && condition.status.eq_ignore_ascii_case("false")
-            })
-            .find_map(condition_summary)
-    };
-
-    false_condition_message(CONDITION_POD_SCHEDULED).or_else(|| false_condition_message("Ready"))
+pub fn provisioning_blocker_message(status: Option<&SandboxStatus>) -> Option<String> {
+    let status = status?;
+    [CONDITION_POD_SCHEDULED, "Ready"]
+        .into_iter()
+        .find_map(|kind| false_conditions(status, kind).find_map(condition_summary))
 }
 
-/// Return the failing `PodScheduled` condition while a sandbox is still `Provisioning`.
-pub fn unscheduled_pod_condition(
-    sandbox: &openshell_core::proto::Sandbox,
-) -> Option<&openshell_core::proto::SandboxCondition> {
+fn false_conditions<'a>(
+    status: &'a SandboxStatus,
+    kind: &'a str,
+) -> impl Iterator<Item = &'a SandboxCondition> {
+    status.conditions.iter().filter(move |condition| {
+        condition.r#type == kind && condition.status.eq_ignore_ascii_case("false")
+    })
+}
+
+pub fn unscheduled_pod_condition(sandbox: &Sandbox) -> Option<&SandboxCondition> {
     if sandbox.phase() != SandboxPhase::Provisioning as i32 {
         return None;
     }
-    sandbox
-        .status
-        .as_ref()?
-        .conditions
-        .iter()
-        .find(|condition| {
-            condition.r#type == CONDITION_POD_SCHEDULED
-                && condition.status.eq_ignore_ascii_case("false")
-        })
+    false_conditions(sandbox.status.as_ref()?, CONDITION_POD_SCHEDULED).next()
 }
 
 /// Single-line summary of why a `Provisioning` sandbox is waiting to be scheduled.
-pub fn unscheduled_condition_summary(sandbox: &openshell_core::proto::Sandbox) -> Option<String> {
+pub fn unscheduled_condition_summary(sandbox: &Sandbox) -> Option<String> {
     let condition = unscheduled_pod_condition(sandbox)?;
     let summary = condition_summary(condition)?;
     Some(summary.replace(['\r', '\n'], " "))
 }
 
-fn condition_summary(condition: &openshell_core::proto::SandboxCondition) -> Option<String> {
+fn condition_summary(condition: &SandboxCondition) -> Option<String> {
     if condition.message.is_empty() {
         if condition.reason.is_empty() {
             None
@@ -1300,6 +1287,24 @@ pub fn scrub_git_env(command: &mut Command) -> &mut Command {
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
+pub fn pending_sandbox(message: &str) -> Sandbox {
+    Sandbox {
+        status: Some(SandboxStatus {
+            phase: SandboxPhase::Provisioning as i32,
+            conditions: vec![SandboxCondition {
+                r#type: CONDITION_POD_SCHEDULED.into(),
+                status: "False".into(),
+                reason: "Unschedulable".into(),
+                message: message.into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1418,64 +1423,51 @@ mod tests {
         display.clear();
     }
 
-    fn platform_event(
-        reason: &str,
-        step: Option<&'static str>,
-        detail: Option<&str>,
-    ) -> PlatformEvent {
-        let mut metadata = HashMap::new();
-        if let Some(step) = step {
-            openshell_core::progress::mark_progress_active(&mut metadata, step);
+    fn platform_event(reason: &str, detail: &str) -> PlatformEvent {
+        let step = match reason {
+            "FailedScheduling" => PROGRESS_STEP_WAITING_TO_SCHEDULE,
+            "Scheduled" | "Pulling" => PROGRESS_STEP_PULLING_IMAGE,
+            "Pulled" => PROGRESS_STEP_STARTING_SANDBOX,
+            _ => panic!("unsupported test event {reason}"),
+        };
+        let mut event = PlatformEvent {
+            source: "kubernetes".into(),
+            reason: reason.into(),
+            message: detail.into(),
+            ..Default::default()
+        };
+        openshell_core::progress::mark_progress_active(&mut event.metadata, step);
+        if !detail.is_empty() {
+            openshell_core::progress::mark_progress_detail(&mut event.metadata, detail);
         }
-        if let Some(detail) = detail {
-            openshell_core::progress::mark_progress_detail(&mut metadata, detail);
-        }
-        PlatformEvent {
-            source: "kubernetes".to_string(),
-            reason: reason.to_string(),
-            message: detail.unwrap_or_default().to_string(),
-            metadata,
-            ..PlatformEvent::default()
-        }
+        event
     }
 
     #[test]
     fn waiting_to_schedule_updates_display_without_resetting_elapsed_and_clears_on_scheduled() {
         let mut display = ProvisioningDisplay::new();
-        let mem = "0/3 nodes are available: 3 Insufficient memory.";
-        let cpu = "0/3 nodes are available: 3 Insufficient cpu.";
+        let mut wait_started = None;
+        for detail in [
+            "0/3 nodes are available: 3 Insufficient memory.",
+            "0/3 nodes are available: 3 Insufficient cpu.",
+        ] {
+            assert!(handle_platform_progress_event(
+                &platform_event("FailedScheduling", detail),
+                Some(&mut display),
+                Instant::now()
+            ));
+            assert_eq!(
+                display.active_label(),
+                ProvisioningStep::WaitingToSchedule.active_label()
+            );
+            assert_eq!(display.active_detail, detail);
+            assert_eq!(
+                display.step_start,
+                *wait_started.get_or_insert(display.step_start)
+            );
+        }
 
-        let first = platform_event(
-            "FailedScheduling",
-            Some(PROGRESS_STEP_WAITING_TO_SCHEDULE),
-            Some(mem),
-        );
-        assert!(handle_platform_progress_event(
-            &first,
-            Some(&mut display),
-            Instant::now()
-        ));
-        assert_eq!(
-            display.active_label(),
-            ProvisioningStep::WaitingToSchedule.active_label()
-        );
-        assert_eq!(display.active_detail, mem);
-        let wait_started = display.step_start;
-
-        let second = platform_event(
-            "FailedScheduling",
-            Some(PROGRESS_STEP_WAITING_TO_SCHEDULE),
-            Some(cpu),
-        );
-        assert!(handle_platform_progress_event(
-            &second,
-            Some(&mut display),
-            Instant::now()
-        ));
-        assert_eq!(display.step_start, wait_started);
-        assert_eq!(display.active_detail, cpu);
-
-        let mut scheduled = platform_event("Scheduled", Some(PROGRESS_STEP_PULLING_IMAGE), None);
+        let mut scheduled = platform_event("Scheduled", "");
         openshell_core::progress::mark_progress_complete(
             &mut scheduled.metadata,
             PROGRESS_STEP_REQUESTING_SANDBOX,
@@ -1502,7 +1494,7 @@ mod tests {
     fn pending_supervisor_overrides_workload_progress_until_snapshot_clears() {
         for snapshot_first in [false, true] {
             let mut d = ProvisioningDisplay::new();
-            let scheduled = platform_event("Scheduled", Some(PROGRESS_STEP_PULLING_IMAGE), None);
+            let scheduled = platform_event("Scheduled", "");
             let notice = "0/4 nodes are available: 4 Insufficient cpu.";
             if snapshot_first {
                 d.set_scheduling_notice(Some(notice));
@@ -1516,7 +1508,7 @@ mod tests {
                 ProvisioningStep::WaitingToSchedule.active_label()
             );
             assert!(d.spinner.message().contains(notice));
-            let pulled = platform_event("Pulled", Some(PROGRESS_STEP_STARTING_SANDBOX), None);
+            let pulled = platform_event("Pulled", "");
             handle_platform_progress_event(&pulled, Some(&mut d), Instant::now());
             assert!(d.spinner.message().contains(notice));
             d.set_scheduling_notice(None);
@@ -1534,19 +1526,10 @@ mod tests {
         for plain in [false, true] {
             for reason in ["Scheduled", "Pulling", "Pulled"] {
                 let mut progress = SchedulingProgress::default();
-                let failure = platform_event(
-                    "FailedScheduling",
-                    Some(PROGRESS_STEP_WAITING_TO_SCHEDULE),
-                    Some("insufficient memory"),
-                );
+                let failure = platform_event("FailedScheduling", "insufficient memory");
                 assert!(!progress.skip_event(&failure, plain));
                 assert_eq!(progress.skip_event(&failure, plain), plain);
-                let step = if reason == "Pulled" {
-                    PROGRESS_STEP_STARTING_SANDBOX
-                } else {
-                    PROGRESS_STEP_PULLING_IMAGE
-                };
-                assert!(!progress.skip_event(&platform_event(reason, Some(step), None), plain));
+                assert!(!progress.skip_event(&platform_event(reason, ""), plain));
                 assert!(progress.skip_event(&failure, plain));
                 assert!(progress.update_notice(Some("Insufficient cpu")));
             }
@@ -1555,41 +1538,22 @@ mod tests {
 
     #[test]
     fn waiting_to_schedule_events_do_not_extend_provisioning_idle_timeout() {
-        assert!(!is_provisioning_progress_event(&platform_event(
+        let mut failure = platform_event(
             "FailedScheduling",
-            Some(PROGRESS_STEP_WAITING_TO_SCHEDULE),
-            Some("Waiting for cluster capacity or a compatible node"),
-        )));
-        assert!(!is_provisioning_progress_event(&platform_event(
-            "FailedScheduling",
-            None,
-            None
-        )));
+            "Waiting for cluster capacity or a compatible node",
+        );
+        assert!(!is_provisioning_progress_event(&failure));
+        failure.metadata.clear();
+        failure.message.clear();
+        assert!(!is_provisioning_progress_event(&failure));
         assert!(is_provisioning_progress_event(&platform_event(
-            "Pulling",
-            Some(PROGRESS_STEP_PULLING_IMAGE),
-            None,
+            "Pulling", ""
         )));
     }
 
     #[test]
     fn unscheduled_condition_summary_only_applies_to_provisioning_sandboxes() {
-        use openshell_core::proto::{Sandbox, SandboxCondition, SandboxStatus};
-
-        let mut sandbox = Sandbox {
-            status: Some(SandboxStatus {
-                phase: SandboxPhase::Provisioning as i32,
-                conditions: vec![SandboxCondition {
-                    r#type: CONDITION_POD_SCHEDULED.to_string(),
-                    status: "False".to_string(),
-                    reason: "Unschedulable".to_string(),
-                    message: "0/3 nodes are available:\n3 Insufficient memory.".to_string(),
-                    transition_time: None,
-                }],
-                ..Default::default()
-            }),
-            ..Default::default()
-        };
+        let mut sandbox = pending_sandbox("0/3 nodes are available:\n3 Insufficient memory.");
         assert_eq!(
             unscheduled_condition_summary(&sandbox).as_deref(),
             Some("Unschedulable: 0/3 nodes are available: 3 Insufficient memory.")
