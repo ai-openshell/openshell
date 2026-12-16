@@ -500,7 +500,9 @@ fn report_boundary_resumed(
 }
 
 use openshell_core::denial::DenialEvent;
-use openshell_core::policy::{NetworkMode, NetworkPolicy, ProxyPolicy, SandboxPolicy};
+use openshell_core::policy::{
+    FilesystemPolicy, NetworkMode, NetworkPolicy, ProxyPolicy, SandboxPolicy,
+};
 use openshell_core::proposals::AgentProposals;
 use openshell_core::proto::ProviderReadinessReason;
 use openshell_core::provider_credentials::ProviderCredentialState;
@@ -1411,6 +1413,17 @@ pub async fn run_sandbox_instance(
         )
         .instrument(tracing::info_span!(parent: &startup, "supervisor.boundary.attach"))
         .await?;
+    if bound.is_takeover() && loaded_policy_origin.gateway_supplies_proxy_paths() {
+        let retained = bound.takeover_bound_policy().ok_or_else(|| {
+            miette::miette!(
+                "the boundary did not report its bound filesystem permissions during takeover"
+            )
+        })?;
+        validate_attached_filesystem(
+            &SandboxPolicy::from(retained.clone()).filesystem,
+            &policy.filesystem,
+        )?;
+    }
     info!(backend = %admitted_backend_name, "Isolation boundary attached");
     let remote_boundary = (bound, admitted_backend_name, ca_file_paths);
 
@@ -1718,6 +1731,7 @@ pub async fn run_sandbox_instance(
             sandbox: poll_sandbox,
             engine: poll_engine,
             loaded_policy_origin,
+            startup_filesystem: policy.filesystem.clone(),
             vm_identity: vm_policy_identity,
             entrypoint_pid: poll_pid,
             interval_secs: poll_interval_secs,
@@ -2271,11 +2285,15 @@ async fn flush_activity_to_gateway(
 // ============================================================================
 
 /// Versioned policy capabilities compiled into this supervisor.
-fn supported_policy_capabilities() -> Vec<String> {
-    openshell_core::extension_protocol::capabilities_if(
-        openshell_core::extension_protocol::POLICY_CEDAR_V1,
-        cfg!(feature = "experimental"),
-    )
+#[must_use]
+pub fn supported_policy_capabilities() -> Vec<String> {
+    use openshell_core::extension_protocol::{POLICY_CEDAR_V1, POLICY_PROXY_FILESYSTEM_V1};
+
+    let mut capabilities = vec![POLICY_PROXY_FILESYSTEM_V1.to_string()];
+    if cfg!(feature = "experimental") {
+        capabilities.push(POLICY_CEDAR_V1.to_string());
+    }
+    capabilities
 }
 
 /// Minimum read-only paths required for a proxy-mode sandbox child process to
@@ -3157,9 +3175,10 @@ async fn load_policy_with_gateway(
                         continue;
                     }
                 };
-                // Enrich before syncing so the gateway baseline includes
-                // baseline paths from the start.
-                enrich_proto_baseline_paths(&mut discovered);
+                // The gateway composes declared paths after it receives the image policy.
+                if !snapshot.gateway_supplies_proxy_paths {
+                    enrich_proto_baseline_paths(&mut discovered);
+                }
                 strip_proto_provider_policy_entries(&mut discovered);
                 // Sync and re-fetch over a single connection to avoid extra
                 // TLS handshakes.
@@ -3214,17 +3233,12 @@ async fn load_policy_with_gateway(
                 }
             };
 
-            // Ensure baseline filesystem paths are present for proxy-mode
-            // sandboxes.  If the policy was enriched, sync the updated version
-            // back to the gateway so users can see the effective policy. Only
-            // a sandbox-sourced policy is written back. The gateway refuses
-            // every sandbox policy write while a global policy is active, so a
-            // global policy keeps the added paths in this process only.
-            // A Cedar-authored policy's Landlock grants come from the Cedar
-            // text, not `filesystem`, so its baseline paths are added after
-            // extraction in `prepare_startup_configuration` instead.
-            let enriched =
-                !proto_policy.is_cedar() && enrich_proto_baseline_paths(&mut proto_policy);
+            // Legacy YAML policies get Linux proxy paths here. A legacy global
+            // policy keeps these local because global policy blocks sandbox writes.
+            // Cedar derives its filesystem permissions during startup preparation.
+            let enriched = !snapshot.gateway_supplies_proxy_paths
+                && !proto_policy.is_cedar()
+                && enrich_proto_baseline_paths(&mut proto_policy);
             let sync_policy = proto_sync_payload_for_enriched_policy(&proto_policy, enriched)
                 .filter(|_| snapshot.policy_source == openshell_core::proto::PolicySource::Sandbox);
             if let Some(sync_policy) = sync_policy {
@@ -3530,11 +3544,9 @@ fn prepare_startup_configuration(
     let mut process_policy = SandboxPolicy::try_from(policy.clone())?;
     let filesystem = engine.effective_filesystem(policy)?;
     process_policy.filesystem = filesystem.filesystem.map(Into::into).unwrap_or_default();
-    // Same baseline a YAML policy gets, under the same condition: YAML adds
-    // it to its own `filesystem` section only when the policy has network
-    // rules (`enrich_proto_baseline_paths`), and derived grants get it only
-    // when the policy can permit `NetworkConnect`.
-    if filesystem.needs_proxy_baseline {
+    // Legacy Cedar policies that permit NetworkConnect get Linux paths after
+    // extraction. The gateway includes negotiated grants in the effective policy.
+    if filesystem.needs_proxy_baseline && !snapshot.gateway_supplies_proxy_paths {
         enrich_sandbox_baseline_paths(&mut process_policy);
     }
     let credentials = prepare_provider_environment(provider)?;
@@ -3782,6 +3794,7 @@ async fn reload_gateway_policy_runtime(
         entrypoint_pid,
         middleware,
         None,
+        None,
         || {},
     )
     .await
@@ -3793,6 +3806,7 @@ async fn reload_gateway_configuration_runtime(
     entrypoint_pid: u32,
     middleware: MiddlewareReloadContext<'_>,
     vm_identity: Option<VmPolicyIdentity>,
+    startup_filesystem: Option<&FilesystemPolicy>,
     commit_credentials: impl FnOnce(),
 ) -> std::result::Result<PolicyGenerationGuard, GatewayRuntimeReloadError> {
     if let (Some(identity), Some(policy)) = (vm_identity, policy) {
@@ -3810,6 +3824,17 @@ async fn reload_gateway_configuration_runtime(
             miette::miette!("runtime reload requires a policy payload but none was returned"),
         ));
     };
+    if let Some(installed) = startup_filesystem {
+        let desired = openshell_policy::effective_filesystem(policy)
+            .map_err(|error| {
+                GatewayRuntimeReloadError::PolicyValidation(miette::miette!("{error}"))
+            })?
+            .filesystem
+            .map(Into::into)
+            .unwrap_or_default();
+        validate_attached_filesystem(installed, &desired)
+            .map_err(GatewayRuntimeReloadError::PolicyValidation)?;
+    }
     let staged = engine
         .stage(policy, entrypoint_pid)
         .map_err(GatewayRuntimeReloadError::PolicyValidation)?;
@@ -3824,6 +3849,43 @@ async fn reload_gateway_configuration_runtime(
             commit_credentials.take().expect("commit runs once")();
         })
         .map_err(GatewayRuntimeReloadError::PolicyValidation)
+}
+
+/// The isolation backend applies filesystem access at attach. A network policy
+/// reload can change a proxy grant even if the authored filesystem stays the same.
+fn validate_attached_filesystem(
+    installed: &FilesystemPolicy,
+    desired: &FilesystemPolicy,
+) -> Result<()> {
+    use openshell_core::proto::FilesystemPolicy as ProtoFilesystemPolicy;
+    use openshell_policy::covers_filesystem_grants;
+    let policy_paths = |paths: &[std::path::PathBuf]| -> Result<Vec<String>> {
+        paths
+            .iter()
+            .map(|path| {
+                path.to_str()
+                    .map(str::to_owned)
+                    .ok_or_else(|| miette::miette!("the boundary reported a non-UTF-8 policy path"))
+            })
+            .collect()
+    };
+    let grants = |policy: &FilesystemPolicy| -> Result<ProtoFilesystemPolicy> {
+        Ok(ProtoFilesystemPolicy {
+            read_only: policy_paths(&policy.read_only)?,
+            read_write: policy_paths(&policy.read_write)?,
+            include_workdir: policy.include_workdir,
+        })
+    };
+    let installed = grants(installed)?;
+    let desired = grants(desired)?;
+    if !covers_filesystem_grants(&installed, &desired)
+        || !covers_filesystem_grants(&desired, &installed)
+    {
+        return Err(miette::miette!(
+            "restart the sandbox to apply changed filesystem permissions"
+        ));
+    }
+    Ok(())
 }
 
 /// Connects the middleware services a reload delivers.
@@ -3883,6 +3945,7 @@ struct LoadedPolicyRevision {
     policy_source: openshell_core::proto::PolicySource,
     admission_instance_id: Option<String>,
     provider_env_revision: u64,
+    gateway_supplies_proxy_paths: bool,
 }
 
 /// Identifies where the policy currently loaded into OPA came from.
@@ -3903,6 +3966,10 @@ enum LoadedPolicyOrigin {
 }
 
 impl LoadedPolicyOrigin {
+    fn gateway_supplies_proxy_paths(&self) -> bool {
+        matches!(self, Self::Gateway { revision: Some(revision), .. } if revision.gateway_supplies_proxy_paths)
+    }
+
     fn allows_gateway_policy_reload(&self) -> bool {
         matches!(self, Self::Gateway { .. })
     }
@@ -3927,6 +3994,7 @@ impl LoadedPolicyRevision {
             policy_source: snapshot.policy_source,
             admission_instance_id: None,
             provider_env_revision: snapshot.provider_env_revision,
+            gateway_supplies_proxy_paths: snapshot.gateway_supplies_proxy_paths,
         }
     }
 }
@@ -4025,6 +4093,7 @@ fn initial_policy_ack_candidate(
     let loaded = loaded?;
     if !canonical.configuration_admitted
         || canonical.provider_env_revision != loaded.provider_env_revision
+        || canonical.gateway_supplies_proxy_paths != loaded.gateway_supplies_proxy_paths
     {
         return None;
     }
@@ -4471,6 +4540,8 @@ struct PolicyPollLoopContext {
     /// explicit local-file override from an unbound gateway revision so the
     /// former is never replaced by policy polling.
     loaded_policy_origin: LoadedPolicyOrigin,
+    /// Immutable permissions supplied to the isolation backend at attach.
+    startup_filesystem: FilesystemPolicy,
     /// Immutable VM overlay identity, also enforced for global policy updates.
     vm_identity: Option<VmPolicyIdentity>,
     entrypoint_pid: Arc<AtomicU32>,
@@ -5461,6 +5532,7 @@ network_policies:
     ) -> openshell_core::grpc_client::SettingsPollResult {
         openshell_core::grpc_client::SettingsPollResult {
             service_routes: Vec::new(),
+            gateway_supplies_proxy_paths: false,
             policy,
             version,
             policy_hash: format!("hash-v{version}"),
@@ -5770,6 +5842,7 @@ network_policies:
                 uid: 1000,
                 gid: 1001,
             }),
+            None,
             || {
                 committed.store(true, Ordering::SeqCst);
             },
@@ -6142,11 +6215,14 @@ network_policies:
                 );
             }
             let version = desired.version + 1;
-            *desired = settings_poll_result(
-                Some(policy.clone()),
-                version,
-                openshell_core::proto::PolicySource::Sandbox,
-            );
+            *desired = openshell_core::grpc_client::SettingsPollResult {
+                gateway_supplies_proxy_paths: desired.gateway_supplies_proxy_paths,
+                ..settings_poll_result(
+                    Some(policy.clone()),
+                    version,
+                    openshell_core::proto::PolicySource::Sandbox,
+                )
+            };
             Ok(desired.clone())
         }
         async fn report(
@@ -6720,6 +6796,58 @@ network_policies:
     }
 
     // Baseline enrichment adds host paths that only exist on Unix.
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn gateway_proxy_filesystem_preserves_image_policy_through_startup() {
+        let mut image_policy = proto_tcp_policy_fixture();
+        image_policy.filesystem = Some(openshell_core::proto::FilesystemPolicy {
+            read_only: vec!["/image-only".into()],
+            ..Default::default()
+        });
+        let (calls, _observed) = tokio::sync::mpsc::unbounded_channel();
+        let gateway = WriteRefusingStartupGateway {
+            desired: Arc::new(std::sync::Mutex::new(
+                openshell_core::grpc_client::SettingsPollResult {
+                    gateway_supplies_proxy_paths: true,
+                    ..unset_policy_snapshot()
+                },
+            )),
+            refusals: Arc::default(),
+            repair_after_refusal: None,
+            rejection_report_errors: Arc::default(),
+            calls,
+        };
+        let bundle = timeout(
+            Duration::from_mins(1),
+            load_policy_with_gateway(
+                Some("sandbox-id".into()),
+                Some("sandbox".into()),
+                Some(test_gateway()),
+                None,
+                None,
+                &openshell_extension_core::ExtensionCredentialStore::new(),
+                LocalPolicyIdentity::Required,
+                None,
+                Some(ImagePolicyDiscovery::Policy(Box::new(image_policy.clone()))),
+                &gateway,
+            ),
+        )
+        .await
+        .expect("startup must accept an empty backend declaration")
+        .unwrap();
+        assert_eq!(
+            gateway.desired.lock().unwrap().version,
+            1,
+            "only the initial image policy is uploaded"
+        );
+        assert_eq!(bundle.proto, Some(image_policy));
+        assert_eq!(
+            bundle.policy.filesystem.read_only,
+            [std::path::PathBuf::from("/image-only")]
+        );
+        assert!(bundle.policy.filesystem.read_write.is_empty());
+    }
+
     #[cfg(unix)]
     #[tokio::test(start_paused = true)]
     async fn startup_policy_write_refusal_global_policy_skips_baseline_write_back() {
@@ -7412,6 +7540,7 @@ permit (principal, action == Sandbox::Action::"NetworkConnect",
                 connector: &default_middleware_connector(),
             },
             None,
+            None,
             || {},
         )
         .await
@@ -7510,6 +7639,7 @@ permit (principal, action == Sandbox::Action::"NetworkConnect",
                 connector: &default_middleware_connector(),
             },
             None,
+            None,
             || committed.store(true, Ordering::SeqCst),
         )
         .await
@@ -7545,6 +7675,7 @@ permit (principal, action == Sandbox::Action::"NetworkConnect",
                 registry_changed: true,
                 connector: &default_middleware_connector(),
             },
+            None,
             None,
             || {},
         )
@@ -7657,21 +7788,21 @@ permit (principal, action == Sandbox::Action::"NetworkConnect",
     }
 
     #[cfg(feature = "experimental")]
-    /// As YAML adds baseline paths only to a policy with network rules, a
-    /// Cedar policy gets them only when it can permit `NetworkConnect`.
+    /// Legacy Cedar gets Linux paths for network permits. An opted-in backend uses the admitted source.
     #[test]
     #[cfg_attr(
         target_os = "windows",
         ignore = "the baseline runtime paths are Unix paths that do not exist on a Windows host"
     )]
     fn cedar_baseline_paths_follow_network_permits() {
-        let landlock_paths = |source: &str| {
+        let landlock_paths = |source: &str, gateway_supplies_proxy_paths| {
             let policy = cedar_proto_policy(source);
-            let snapshot = settings_poll_result(
+            let mut snapshot = settings_poll_result(
                 Some(policy.clone()),
                 1,
                 openshell_core::proto::PolicySource::Sandbox,
             );
+            snapshot.gateway_supplies_proxy_paths = gateway_supplies_proxy_paths;
             let (_, process_policy, _) =
                 prepare_startup_configuration(&snapshot, &policy, &startup_provider(0))
                     .expect("Cedar startup configuration");
@@ -7684,12 +7815,17 @@ permit (principal, action == Sandbox::Action::"NetworkConnect",
             resource in Sandbox::FilesystemPath::"/srv"
         );"#;
 
-        let filesystem = landlock_paths(file_only);
+        let filesystem = landlock_paths(file_only, false);
         assert_eq!(filesystem.read_only, [std::path::PathBuf::from("/srv")]);
         assert!(!filesystem.read_write.contains(&tmp), "{filesystem:?}");
 
-        let filesystem = landlock_paths(&format!("{file_only}\n{CEDAR_RELOAD_POLICY}"));
+        let with_network = format!("{file_only}\n{CEDAR_RELOAD_POLICY}");
+        let filesystem = landlock_paths(&with_network, false);
         assert!(filesystem.read_write.contains(&tmp), "{filesystem:?}");
+
+        let filesystem = landlock_paths(&with_network, true);
+        assert_eq!(filesystem.read_only, [std::path::PathBuf::from("/srv")]);
+        assert!(filesystem.read_write.is_empty(), "{filesystem:?}");
     }
 
     #[cfg(feature = "experimental")]

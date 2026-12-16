@@ -255,8 +255,10 @@ mod tests {
     // control protocols without changing durable schemas or discovery fields.
     // The unused legacy lease message and envelope field are deprecated.
     // Peer discovery notifications now carry an explicit workspace selector.
+    // Proxy filesystem source sections extend the public configuration snapshot
+    // and polling response. The driver supplies its baseline on a separate RPC.
     const PUBLIC_RPC_SCHEMA_SHA256: &str =
-        "96fb6db1940940014421958e0936f496a0ff118b0c7e7a2af1283b6ec7479806";
+        "f03c6852b3aac8f0bf15e11cef7a056ff3445341027cda4e4bcce69845af4ad2";
     // The storage.v2 refresh root adds retired handles and the first mint's
     // provider revision. All fields from the prior root retain their wire tags.
     const DURABLE_SCHEMA_SHA256: &str =
@@ -753,7 +755,7 @@ mod tests {
         }
         assert_eq!(
             compiled_method_count,
-            124 + PROVIDER_READINESS_RPC_SIGNATURES.len()
+            125 + PROVIDER_READINESS_RPC_SIGNATURES.len()
                 + PEER_OWNER_RPC_SIGNATURES.len()
                 + PEER_CONFIG_RPC_SIGNATURES.len()
                 + isolation_methods.len()
@@ -824,7 +826,7 @@ mod tests {
                 overlap_hash.as_str(),
             ),
             (
-                (373, 32),
+                (374, 32),
                 (104, 23),
                 (88, 23),
                 PUBLIC_RPC_SCHEMA_SHA256,

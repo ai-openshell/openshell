@@ -2060,6 +2060,8 @@ pub struct CachedOpenShellClient {
 #[derive(Clone, Debug)]
 pub struct SettingsPollResult {
     pub service_routes: Vec<crate::proto::SandboxServiceRoute>,
+    /// The gateway composed the backend's proxy grants, even if the source was empty.
+    pub gateway_supplies_proxy_paths: bool,
     pub configuration_instance_id: String,
     pub configuration_admitted: bool,
     pub configuration_error: String,
@@ -2090,6 +2092,7 @@ pub struct SettingsPollResult {
 fn settings_poll_result(inner: crate::proto::GetSandboxConfigResponse) -> SettingsPollResult {
     SettingsPollResult {
         service_routes: inner.service_routes,
+        gateway_supplies_proxy_paths: inner.proxy_filesystem_source.is_some(),
         configuration_instance_id: inner.configuration_instance_id,
         configuration_admitted: inner.configuration_admitted,
         configuration_error: inner.configuration_error,
@@ -2122,6 +2125,7 @@ impl From<crate::proto::SandboxConfigSnapshot> for SettingsPollResult {
         settings_poll_result(crate::proto::GetSandboxConfigResponse {
             service_routes: snapshot.service_routes,
             captured_labels: snapshot.captured_labels,
+            proxy_filesystem_source: snapshot.proxy_filesystem_source,
             policy: snapshot.policy,
             version: snapshot.version,
             policy_hash: snapshot.policy_hash,
@@ -2189,6 +2193,7 @@ mod settings_poll_tests {
     fn delivered_sandbox_snapshot_uses_the_polling_projection() {
         let result = super::SettingsPollResult::from(crate::proto::SandboxConfigSnapshot {
             version: 7,
+            proxy_filesystem_source: Some(crate::proto::ProxyFilesystemPolicySource::default()),
             policy_hash: "hash-7".to_string(),
             config_revision: 42,
             provider_env_revision: 9,
@@ -2197,6 +2202,7 @@ mod settings_poll_tests {
             ..Default::default()
         });
         assert_eq!(result.version, 7);
+        assert!(result.gateway_supplies_proxy_paths);
         assert_eq!(result.policy_hash, "hash-7");
         assert_eq!(result.config_revision, 42);
         assert_eq!(result.provider_env_revision, 9);
