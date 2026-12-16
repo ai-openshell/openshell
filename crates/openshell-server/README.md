@@ -25,6 +25,21 @@ The gateway-facing token keeps its ordinary logical identity claims, with a new
 lineage that revokes the proposed launch's token. A fresh start clears the prepared
 identity and resumes the ordinary session derivation.
 
+## Gateway session transfers
+
+`supervisor_spread` uses durable member placement and capacity charges to pace
+idle shared-host transfers after gateway membership stabilizes. Hosts keep their
+physical supervisor and sandbox ownership terms. Dedicated sessions instead
+follow the gateway ring. Both paths use the session registry's idle handoff
+barrier, which fences relay/configuration admission before queuing redirects.
+Session cleanup retains the old owner record while the replacement publishes.
+
+`supervisor_drain` tracks relay setup and both transport halves with one shared
+lease, including relays opened through another gateway. Moving a control session
+does not cancel those transports. Gateway shutdown closes ownership admission,
+leaves placement, hands off control sessions, then waits for relay leases within
+the configured deadline before ending the runtime.
+
 ## Shared supervisor pool
 
 The `SharedSupervision` the gateway hands a compute driver that asks for it
@@ -643,14 +658,15 @@ until the supervisor acknowledges the replacement. Hash inputs and encoding are
 shared with gateway-mediated routing in `openshell-core::app_listener`.
 
 Discovery accepts an explicit workspace or the existing all-workspaces selector;
-omission fails. Consumers of a finite grant open one watch per granted workspace
-and combine the resulting views, replacing only the updated workspace's routes.
-Workspace users retain role/scope/membership authorization for every requested
-workspace; all-workspaces access requires platform administration or a dedicated
-certificate grant. Discovery certificates carry `OU=discovery`, use the configured
-TLS client CA, and receive authority only through the operator-managed fingerprint
-mapping at `gateway.auth.discovery_grants_file`. They never become user/operator
-principals. Certificate expiry and grant removal are rechecked on active watches.
+omission fails. Consumers may combine separate workspace watches as query filters.
+Workspace users retain role/scope/membership authorization; all-workspaces access
+requires platform administration or a dedicated discovery identity.
+`gateway.mtls_auth.discovery_enabled` defaults to false. When enabled, verified
+client certificates with `OU=discovery` may read snapshots and watches across
+all workspaces, using the configured TLS client CA. They never become user/operator
+principals, even when discovery authentication is disabled. Active watches recheck
+certificate expiry. Certificate issuance and renewal use the same external
+management process as operator certificates.
 
 `gateway.auth.discovery.max_watches` (128) and `max_watches_per_principal` (64)
 bound concurrent watches per gateway process. Size these for the number of
