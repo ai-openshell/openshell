@@ -410,6 +410,9 @@ IP with its configured application-listener port and binds it to the host proces
 The Kubernetes compute driver does not resolve application endpoints or perform
 Pod/Service lookups for registration. Assignment ownership and attachment reports
 continue to control which services each supervisor can advertise.
+In workspace topology, the gateway checks the advertised IP against the Pod IP
+from the same workspace identity check. A supervisor can only register or reuse
+a listener for its own workspace.
 
 With `supervisor_topology = "gateway"`, each new runtime
 generation becomes a sandbox instance on one supervisor process that Helm
@@ -550,8 +553,9 @@ scheduled on the node it claims as its pool member ID.
 
 #### Workspace topology
 
-`supervisor_topology = "workspace"` requires `workspace_mode = "managed"` and
-reconciles an isolated shared supervisor pool inside each managed workspace
+Set `workspace_mode = "managed"`, an HTTPS `grpc_endpoint` and
+`client_tls_secret_name` for the gateway CA. With `supervisor_topology = "workspace"`,
+the driver reconciles an isolated shared supervisor pool inside each managed workspace
 namespace (`openshell-{gateway_id}-{workspace}`). The driver binds pool members
 to workspaces (`bind_members_to_workspaces`) with member IDs of the form
 `<workspace>/<pod_name>`.

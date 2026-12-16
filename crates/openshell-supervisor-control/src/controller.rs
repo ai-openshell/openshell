@@ -96,6 +96,8 @@ pub struct HostIdentity {
     pub workspace: Option<String>,
     /// Pod name proven by the host's projected `ServiceAccount` token.
     pub pod_name: Option<String>,
+    /// Primary IP of the authenticated workspace Pod, also used for its runtime.
+    pub pod_ip: Option<std::net::IpAddr>,
 }
 
 /// Metadata header carrying a host's pod-bound projected `ServiceAccount`
@@ -1166,7 +1168,7 @@ impl SupervisorHostController {
         let Some(member) = &hello.member else {
             return Err(Status::failed_precondition(MISSING_MEMBER));
         };
-        validate_member(member).map_err(Status::invalid_argument)?;
+        let runtime_ip = validate_member(member).map_err(Status::invalid_argument)?;
         if self.members_bound_to_nodes() {
             validate_node(identity.node.as_deref(), &member.member_id)?;
         }
@@ -1176,6 +1178,13 @@ impl SupervisorHostController {
                 identity.pod_name.as_deref(),
                 &member.member_id,
             )?;
+            // Both the runtime and application listener use this address. Check it
+            // before a redirect, cache lookup, or session can use the hello.
+            if identity.pod_ip != Some(runtime_ip) {
+                return Err(Status::permission_denied(
+                    "workspace supervisor address does not match its authenticated pod",
+                ));
+            }
         } else if identity.workspace.is_some() {
             return Err(Status::permission_denied(
                 "workspace-scoped supervisor tokens require supervisor_topology=workspace",
@@ -1486,11 +1495,10 @@ impl SupervisorHostController {
             .view
             .owners
             .get(&route)
-            .filter(|owner| workspace.is_none_or(|ws| owner.workspace.as_deref() == Some(ws)))
+            .filter(|owner| owner.workspace.as_deref() == workspace)
             .and_then(|owner| {
                 pool.view.members.iter().find(|member| {
-                    member.member_id == owner.member_id
-                        && workspace.is_none_or(|ws| member.workspace.as_deref() == Some(ws))
+                    member.member_id == owner.member_id && member.workspace.as_deref() == workspace
                 })
             })
             .map(|member| member.runtime_address.clone())
@@ -1840,7 +1848,7 @@ fn validate_workspace_member(
 }
 
 /// Check a pool member's identity, naming the setting that is wrong.
-fn validate_member(member: &PoolMember) -> Result<(), &'static str> {
+fn validate_member(member: &PoolMember) -> Result<std::net::IpAddr, &'static str> {
     let valid = |value: &str| {
         !value.is_empty() && value.len() <= 253 && !value.chars().any(char::is_whitespace)
     };
@@ -1850,17 +1858,14 @@ fn validate_member(member: &PoolMember) -> Result<(), &'static str> {
 OPENSHELL_SUPERVISOR_POOL_MEMBER_ID to a stable member ID",
         );
     }
-    if member
+    member
         .runtime_address
         .parse::<std::net::SocketAddr>()
-        .is_err()
-    {
-        return Err(
+        .map(|address| address.ip())
+        .map_err(|_| {
             "the shared supervisor's pool member runtime address is invalid; set \
-OPENSHELL_SUPERVISOR_POOL_ADVERTISE_IP to an IP reachable from sandbox runtimes",
-        );
-    }
-    Ok(())
+OPENSHELL_SUPERVISOR_POOL_ADVERTISE_IP to an IP reachable from sandbox runtimes"
+        })
 }
 
 fn unix_millis() -> i64 {
@@ -2431,6 +2436,7 @@ mod tests {
             node: None,
             workspace: None,
             pod_name: None,
+            pod_ip: None,
         }
     }
 
@@ -3059,7 +3065,10 @@ mod tests {
     #[test]
     fn pool_member_identities_name_the_setting_to_fix() {
         let member = member_hello("m1", "p1", 1).member.unwrap();
-        assert_eq!(validate_member(&member), Ok(()));
+        assert_eq!(
+            validate_member(&member).unwrap(),
+            "10.0.0.2".parse::<std::net::IpAddr>().unwrap()
+        );
         for (broken, setting) in [
             (
                 PoolMember {
@@ -3138,6 +3147,7 @@ mod tests {
             node: None,
             workspace: Some(ws.to_string()),
             pod_name: Some(pod.to_string()),
+            pod_ip: Some("10.0.0.12".parse().unwrap()),
         };
 
         let (session_a, mut superseded_a) = controller
@@ -3192,6 +3202,17 @@ mod tests {
         let snap_b = controller.snapshot(session_b).unwrap();
         assert_eq!(routes(&snap_b), vec!["rt-b"]);
 
+        // A gateway or node session has no workspace. It must not see
+        // workspace records left in the store during a topology switch.
+        for route in ["rt-a", "rt-untagged"] {
+            assert!(
+                controller
+                    .route_owner(route.into())
+                    .runtime_address
+                    .is_empty()
+            );
+        }
+
         // Route lookups are strictly scoped to the caller's workspace.
         assert_eq!(
             controller
@@ -3242,36 +3263,48 @@ mod tests {
         let ws_controller = SupervisorHostController::new();
         ws_controller.bind_members_to_workspaces();
 
-        let bad_identity = HostIdentity {
+        let ws_identity = HostIdentity {
             subject: "openshell-supervisor:test:workspace:team-a".to_string(),
             token_id: "t1".to_string(),
             expires_at: i64::MAX,
             node: None,
             workspace: Some("team-a".to_string()),
             pod_name: Some("sup-0".to_string()),
+            pod_ip: Some("10.0.0.12".parse().unwrap()),
         };
-        let err = ws_controller
+        for (member, pod_ip) in [
+            ("team-b/sup-0", ws_identity.pod_ip),
+            ("team-a/sup-0", Some("10.0.0.99".parse().unwrap())),
+            ("team-a/sup-0", None),
+        ] {
+            let err = ws_controller
+                .attach_stream_with_app_endpoint(
+                    HostIdentity {
+                        pod_ip,
+                        ..ws_identity.clone()
+                    },
+                    send_hello(member),
+                    |_, _| None,
+                    |_| std::future::ready(Ok(None)),
+                    |_| std::future::ready(Ok(None)),
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(err.code(), tonic::Code::PermissionDenied);
+        }
+        ws_controller
             .attach_stream_with_app_endpoint(
-                bad_identity,
-                send_hello("team-b/sup-0"),
+                ws_identity.clone(),
+                send_hello("team-a/sup-0"),
                 |_, _| None,
                 |_| std::future::ready(Ok(None)),
                 |_| std::future::ready(Ok(None)),
             )
             .await
-            .unwrap_err();
-        assert_eq!(err.code(), tonic::Code::PermissionDenied);
+            .unwrap();
 
         // A workspace-scoped identity is refused on a non-workspace controller.
         let gateway_controller = SupervisorHostController::new();
-        let ws_identity = HostIdentity {
-            subject: "openshell-supervisor:test:workspace:team-a".to_string(),
-            token_id: "t2".to_string(),
-            expires_at: i64::MAX,
-            node: None,
-            workspace: Some("team-a".to_string()),
-            pod_name: Some("sup-0".to_string()),
-        };
         let err = gateway_controller
             .attach_stream_with_app_endpoint(
                 ws_identity,

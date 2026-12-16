@@ -233,7 +233,7 @@ impl SharedSupervisor {
             move |credential| {
                 let secrets = secrets.clone();
                 let name = name.clone();
-                async move { write_token_secret(&secrets, &name, &credential).await }
+                async move { write_token_secret(&secrets, &name, &credential, None).await }
             },
         ));
     }
@@ -374,13 +374,14 @@ impl SharedSupervisor {
         }
 
         for (workspace, namespace) in live_workspaces {
-            if self.workspace_token_fresh(&workspace) {
-                continue;
-            }
             let secrets = Api::<Secret>::namespaced(client.clone(), &namespace);
             let existing = match secrets.get_opt(&self.config.token_secret_name).await {
                 Ok(Some(secret)) => secret,
-                Ok(None) => continue,
+                Ok(None) => {
+                    // Let the next launch recreate the missing token Secret.
+                    self.untrack_workspace(&workspace);
+                    continue;
+                }
                 Err(error) => {
                     warn!(
                         workspace = %workspace,
@@ -396,6 +397,7 @@ impl SharedSupervisor {
                 gateway_id,
                 &workspace,
             ) {
+                self.untrack_workspace(&workspace);
                 warn!(
                     workspace = %workspace,
                     namespace = %namespace,
@@ -405,6 +407,11 @@ impl SharedSupervisor {
                 continue;
             }
 
+            // A cached expiry can outlive the mounted Secret or its token key.
+            let has_token = workspace_token_present(&existing);
+            if has_token && self.workspace_token_fresh(&workspace) {
+                continue;
+            }
             let tracked = {
                 let guard = self
                     .workspace_tokens
@@ -412,7 +419,7 @@ impl SharedSupervisor {
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 guard.contains_key(&workspace)
             };
-            if !tracked {
+            if has_token && !tracked {
                 let recorded_expiry = existing
                     .metadata
                     .annotations
@@ -427,6 +434,15 @@ impl SharedSupervisor {
                 }
             }
 
+            let Some(version) = existing.metadata.resource_version.filter(|v| !v.is_empty()) else {
+                warn!(
+                    workspace = %workspace,
+                    namespace = %namespace,
+                    secret = %self.config.token_secret_name,
+                    "skipping workspace supervisor token refresh for Secret without resourceVersion"
+                );
+                continue;
+            };
             let credential = match self
                 .supervision
                 .controller()
@@ -442,7 +458,14 @@ impl SharedSupervisor {
                     continue;
                 }
             };
-            match write_token_secret(&secrets, &self.config.token_secret_name, &credential).await {
+            match write_token_secret(
+                &secrets,
+                &self.config.token_secret_name,
+                &credential,
+                Some(version),
+            )
+            .await
+            {
                 Ok(()) => {
                     self.record_workspace_token(&workspace, &namespace, credential.expires_at);
                 }
@@ -468,15 +491,25 @@ impl SharedSupervisor {
     }
 }
 
+pub fn workspace_token_present(secret: &Secret) -> bool {
+    secret
+        .data
+        .as_ref()
+        .and_then(|data| data.get(TOKEN_SECRET_KEY))
+        .is_some_and(|token| !token.0.is_empty())
+}
+
 /// Replace the token in an existing supervisor token Secret. The error names
 /// what an operator must restore when the write cannot succeed on its own.
-pub async fn write_token_secret(
+async fn write_token_secret(
     secrets: &Api<Secret>,
     name: &str,
     credential: &SupervisorCredential,
+    resource_version: Option<String>,
 ) -> Result<(), String> {
     let secret = Secret {
         metadata: ObjectMeta {
+            resource_version,
             annotations: Some(BTreeMap::from([(
                 ANNOTATION_TOKEN_EXPIRES_AT.to_string(),
                 credential.expires_at.to_string(),
