@@ -78,9 +78,11 @@ from sandbox runtimes)",
             openshell_core::sandbox_env::TLS_CA
         ));
     }
-    let otlp = args.metrics.otlp_config(args.gateway_name.as_deref(), || {
-        metrics_instance_id(&gateway_authority, &pool.member_id)
-    })?;
+    let otlp = args
+        .metrics
+        .otlp_config(args.gateway_name.as_deref(), None, || {
+            metrics_instance_id(&gateway_authority, &pool.member_id)
+        })?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -129,7 +131,7 @@ from sandbox runtimes)",
             identity_token_file,
         };
         let metrics = Exporters::start(
-            args.metrics.bind_address(Some(runtime_listen)),
+            args.metrics.bind_address(Some(runtime_listen), None),
             otlp.as_ref(),
         )
         .await?;
