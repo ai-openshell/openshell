@@ -155,6 +155,12 @@ pub(crate) trait TrustedResolver: Send + Sync {
         std::future::ready(Ok(self.nat64_epoch()))
     }
 
+    /// Only a failed probe on the original upstream, before any verification,
+    /// can qualify a backend pin for the startup metadata check.
+    fn startup_servfail_epoch(&self) -> Option<u64> {
+        None
+    }
+
     fn nat64_epoch(&self) -> u64 {
         0
     }
@@ -210,6 +216,8 @@ struct ResolverState {
     /// Incremented whenever the configured upstream server list changes.
     config_epoch: u64,
     active_server: Option<SocketAddr>,
+    /// Retired permanently on success, reload, or a different upstream.
+    startup_server: Option<SocketAddr>,
     verified_until: Option<Instant>,
     unverified_retry_until: Option<Instant>,
     discovered_prefixes: Vec<Nat64Prefix>,
@@ -236,6 +244,9 @@ impl ResolverState {
             || self.verified_until.is_some()
             || !self.discovered_prefixes.is_empty();
         let switched_server = next_active.is_some() && self.active_server != next_active;
+        if next_active.is_some() && next_active != self.startup_server {
+            self.startup_server = None;
+        }
         nat64::mark_discovery_unverified();
         if next_active.is_some() || was_verified {
             self.active_server = next_active;
@@ -265,6 +276,7 @@ impl ResolverState {
         nat64_epoch: &AtomicU64,
         config_epoch_tx: &tokio::sync::watch::Sender<u64>,
     ) {
+        self.startup_server = None;
         self.servers = servers;
         self.config_epoch = self.config_epoch.saturating_add(1);
         nat64::mark_discovery_unverified();
@@ -515,6 +527,7 @@ impl SocketTrustedResolver {
             nat64_epoch: AtomicU64::new(1),
             config_epoch_tx: tokio::sync::watch::channel(1).0,
             state: RwLock::new(ResolverState {
+                startup_server: servers.first().copied(),
                 servers: servers.into(),
                 fingerprint,
                 last_stat_at,
@@ -722,6 +735,7 @@ impl SocketTrustedResolver {
                 let changed = state.active_server != answered_server
                     || state.discovered_prefixes != prefixes
                     || nat64::is_discovery_unverified();
+                state.startup_server = None;
                 state.discovered_prefixes.clone_from(&prefixes);
                 nat64::replace_discovered_prefixes(prefixes);
                 state.active_server = answered_server;
@@ -735,6 +749,13 @@ impl SocketTrustedResolver {
                 Ok((epoch, None))
             }
             Err(error) => {
+                if !matches!(error, ResolveError::Response(ResponseCode::ServFail))
+                    && state.startup_server.take().is_some()
+                {
+                    // Revoke outstanding startup pins even if discovery was
+                    // already unverified and the server did not change.
+                    self.0.nat64_epoch.fetch_add(1, Ordering::AcqRel);
+                }
                 let epoch = state.invalidate_nat64(answered_server, &self.0.nat64_epoch);
                 // A failed startup probe must not suppress the first live lookup.
                 // Back off only after an on-demand probe has also failed.
@@ -892,6 +913,7 @@ impl SocketTrustedResolver {
                                 let _ =
                                     state.invalidate_on_server_switch(server, &self.0.nat64_epoch);
                             }
+                            state.startup_server = None;
                             state.servers = Arc::clone(servers);
                         }
                     }
@@ -1087,6 +1109,15 @@ impl TrustedResolver for SocketTrustedResolver {
     fn with_current_config_epoch<T>(&self, expected: u64, f: impl FnOnce() -> T) -> Option<T> {
         let state = self.read_state();
         (state.config_epoch == expected).then(f)
+    }
+
+    fn startup_servfail_epoch(&self) -> Option<u64> {
+        let state = self.read_state();
+        (state.startup_server.is_some()
+            && state.active_server == state.startup_server
+            && state.unverified_retry_until.is_some()
+            && nat64::is_discovery_unverified())
+        .then(|| self.0.nat64_epoch.load(Ordering::Acquire))
     }
 
     fn nat64_epoch(&self) -> u64 {
@@ -2670,6 +2701,57 @@ pub(in crate::policy_dns) mod tests {
         same_task.abort();
         silent_task.abort();
         fallback_task.abort();
+    }
+
+    #[tokio::test]
+    async fn startup_servfail_pin_is_retired_on_real_failover() {
+        let _guard = crate::test_support::lock_nat64_test().await;
+        let (primary, _, task1) = spawn_mock_dns(|req| {
+            (req.queries[0].query_type == RecordType::AAAA)
+                .then(|| dns_response(req, ResponseCode::ServFail, vec![]))
+        })
+        .await;
+        let (backup, _, task2) = spawn_mock_dns(|req| {
+            let query = &req.queries[0];
+            Some(if query.query_type == RecordType::A {
+                dns_response(
+                    req,
+                    ResponseCode::NoError,
+                    vec![Record::from_rdata(
+                        query.name.clone(),
+                        60,
+                        RData::A(A::new(203, 0, 113, 7)),
+                    )],
+                )
+            } else {
+                dns_response(req, ResponseCode::ServFail, vec![])
+            })
+        })
+        .await;
+        let resolver = SocketTrustedResolver::from_parts(
+            vec![primary, backup],
+            None,
+            None,
+            Duration::from_millis(40),
+            Duration::from_millis(400),
+        );
+        assert!(resolver.discover_nat64().await.is_err());
+        let epoch = resolver.ensure_nat64_current().await.unwrap();
+        assert_eq!(resolver.startup_servfail_epoch(), Some(epoch));
+        resolver
+            .resolve(
+                &NormalizedName::parse("svc.example").unwrap(),
+                AddressFamily::Ipv4,
+            )
+            .await
+            .unwrap();
+        assert_eq!(resolver.servers_snapshot()[0], backup);
+        assert_ne!(resolver.ensure_nat64_current().await.unwrap(), epoch);
+        assert!(resolver.startup_servfail_epoch().is_none());
+        assert!(resolver.with_current_nat64_epoch(epoch, || ()).is_none());
+        assert!(nat64::is_discovery_unverified());
+        task1.abort();
+        task2.abort();
     }
 
     #[tokio::test]

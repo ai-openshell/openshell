@@ -20,7 +20,7 @@ use super::name::NormalizedName;
 use super::resolver::AddressFamily;
 use crate::proxy::destination::{
     DestinationRequest, DestinationValidationPlan, UpstreamConnector, build_pinned_validation_plan,
-    filter_resolved_addresses, validate_destination,
+    filter_mapping_addresses, validate_destination,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -101,14 +101,23 @@ impl MappingLookup {
         &self,
         plan: &DestinationValidationPlan,
     ) -> Result<DestinationValidationPlan, MappingLookupError> {
+        self.pinned_plan_for_gateway(plan, None)
+    }
+
+    pub(crate) fn pinned_plan_for_gateway(
+        &self,
+        plan: &DestinationValidationPlan,
+        startup_gateway: Option<IpAddr>,
+    ) -> Result<DestinationValidationPlan, MappingLookupError> {
         if self.record.is_observation() {
             return Err(MappingLookupError::EndpointMismatch);
         }
-        let addresses = filter_resolved_addresses(
+        let addresses = filter_mapping_addresses(
             plan,
             self.record.normalized_name.as_str(),
             self.port,
             &self.record.pinned_addresses,
+            startup_gateway,
         )
         .map_err(|_| MappingLookupError::InvalidMapping)?;
         build_pinned_validation_plan(addresses).map_err(|_| MappingLookupError::InvalidMapping)

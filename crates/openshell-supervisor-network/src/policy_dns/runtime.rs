@@ -6,6 +6,7 @@
 #[cfg(test)]
 use openshell_sandbox_backend::test_support as rpc_test;
 
+use crate::policy_dns::GatewayPin;
 use crate::policy_dns::resolver::{MAX_DNS_MESSAGE_BYTES, is_usable_resolver_ip};
 use crate::policy_dns::store::{ResolvedEndpointStore, StoreConfig, SyntheticPools};
 use crate::policy_dns::{POLICY_LOCAL_ADDRESS, PolicyDnsService, SocketTrustedResolver, wire};
@@ -120,7 +121,7 @@ impl PolicyDnsRuntimeConfig {
         self,
         policy: PolicyEngine,
         resolver: SocketTrustedResolver,
-        trusted_host_gateway: Option<IpAddr>,
+        trusted_host_gateway: Option<GatewayPin>,
     ) -> Result<Arc<PolicyDnsService>> {
         let config = StoreConfig::new(self.pools, MAX_MAPPINGS)
             .map_err(|error| miette::miette!(error.to_string()))?;
@@ -242,7 +243,11 @@ impl PolicyDnsRuntime {
         let resolver = config.upstream()?;
         let upstream_servers = resolver.servers_snapshot();
         let ipv6_egress = config.ipv6_egress;
-        let service = config.service(policy, resolver, trusted_host_gateway)?;
+        let service = config.service(
+            policy,
+            resolver,
+            trusted_host_gateway.map(GatewayPin::Backend),
+        )?;
         let store = service.store.clone();
         let dns_service = service.clone();
         let task = tokio::spawn(async move {
@@ -324,7 +329,11 @@ impl PolicyDnsRuntime {
         let resolver = config.upstream()?;
         let upstream_servers = resolver.servers_snapshot();
         let ipv6_egress = config.ipv6_egress;
-        let service = config.service(policy, resolver, trusted_host_gateway)?;
+        let service = config.service(
+            policy,
+            resolver,
+            trusted_host_gateway.map(GatewayPin::Hosts),
+        )?;
         let store = service.store.clone();
         let address = udp.local_addr().into_diagnostic()?;
 
@@ -823,31 +832,53 @@ network_policies:
             let store = Arc::new(ResolvedEndpointStore::new(
                 StoreConfig::new(config.pools, MAX_MAPPINGS).unwrap(),
             ));
-            let service = PolicyDnsService::new(policy, resolver, store, Some(gateway));
-            let bytes = handle_mediated_query(
-                &service,
-                DnsTransport::Udp,
-                &wire,
-                true,
-                tokio::time::Instant::now() + Duration::from_secs(1),
-            )
-            .await
-            .unwrap();
-            let response = Message::from_vec(&bytes).unwrap();
-            if recovered {
+            let service =
+                PolicyDnsService::new(policy, resolver, store, Some(GatewayPin::Backend(gateway)));
+            let mut framed = u16::try_from(wire.len()).unwrap().to_be_bytes().to_vec();
+            framed.extend_from_slice(&wire);
+            let mut synthetic = None;
+            for (transport, request, offset) in [
+                (DnsTransport::Udp, &wire, 0),
+                (DnsTransport::Tcp, &framed, 2),
+            ] {
+                let bytes = handle_mediated_query(
+                    &service,
+                    transport,
+                    request,
+                    true,
+                    tokio::time::Instant::now() + Duration::from_secs(1),
+                )
+                .await
+                .unwrap();
+                if offset == 2 {
+                    assert_eq!(
+                        usize::from(u16::from_be_bytes([bytes[0], bytes[1]])),
+                        bytes.len() - 2
+                    );
+                }
+                let response = Message::from_vec(&bytes[offset..]).unwrap();
                 assert_eq!(response.metadata.response_code, ResponseCode::NoError);
                 let RData::AAAA(AAAA(address)) = response.answers[0].data else {
                     panic!("expected a synthetic IPv6 gateway address");
                 };
                 assert!(config.ipv6_cidr.contains(&address));
+                assert_eq!(*synthetic.get_or_insert(address), address);
                 let pinned = service.lookup_for_pin(address.into(), 8080).await.unwrap();
                 assert_eq!(pinned.record.pinned_addresses, [gateway]);
                 assert_eq!(pinned.record.nat64_epoch, Some(service.nat64_epoch()));
-                assert_eq!(hits.load(Ordering::Acquire), 2);
-            } else {
-                assert_eq!(response.metadata.response_code, ResponseCode::ServFail);
-                assert!(response.answers.is_empty());
             }
+            assert_eq!(
+                openshell_core::net::nat64::is_discovery_unverified(),
+                !recovered
+            );
+            assert_eq!(hits.load(Ordering::Acquire), 2);
+            let address = IpAddr::V6(synthetic.unwrap());
+            let stale = service.lookup_for_pin(address, 8080).await.unwrap();
+            service.store().expire(stale.record.expires_at).unwrap();
+            let refreshed = service.lookup_for_pin(address, 8080).await.unwrap();
+            assert!(refreshed.record.mapping_generation > stale.record.mapping_generation);
+            assert_eq!(refreshed.record.pinned_addresses, [gateway]);
+            assert_eq!(refreshed.record.nat64_epoch, Some(service.nat64_epoch()));
             task.abort();
         }
     }

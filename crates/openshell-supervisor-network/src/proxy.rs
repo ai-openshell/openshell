@@ -1452,11 +1452,12 @@ async fn pinned_transparent_plan<R: TrustedResolver>(
             .lookup_for_pin(destination.ip(), destination.port())
             .await?;
         let nat64_epoch = lookup.record.nat64_epoch;
+        let startup_gateway = dns.startup_gateway(nat64_epoch);
         let validated = dns.with_current_nat64_epoch(nat64_epoch, || {
             if std::time::Instant::now() >= lookup.record.expires_at {
                 return Err(MappingLookupError::Expired);
             }
-            let pinned = lookup.pinned_plan(plan)?;
+            let pinned = lookup.pinned_plan_for_gateway(plan, startup_gateway)?;
             let destination::AddressAuthorization::PinnedResolved(addresses) =
                 pinned.address_authorization
             else {
@@ -4955,6 +4956,18 @@ pub(crate) fn is_host_gateway_alias(host: &str) -> bool {
     HOST_GATEWAY_ALIASES
         .iter()
         .any(|alias| alias.eq_ignore_ascii_case(h))
+}
+
+/// A failed startup probe tells us nothing about the translator. Reject
+/// any backend pin that could reach metadata under any RFC 6052 layout.
+fn backend_pin_excludes_metadata(ip: IpAddr) -> bool {
+    let IpAddr::V6(v6) = ip else {
+        return false;
+    };
+    !CLOUD_METADATA_IPS.contains(&ip.to_canonical())
+        && v6 != std::net::Ipv6Addr::new(0xfd00, 0xec2, 0, 0, 0, 0, 0, 0x254)
+        && !openshell_core::net::nat64::Nat64Prefix::possible_ipv4_destinations(v6)
+            .any(|v4| CLOUD_METADATA_IPS.contains(&IpAddr::V4(v4)))
 }
 
 /// Block cloud metadata endpoints and addresses whose NAT64 classification
@@ -10028,6 +10041,73 @@ process: {{ run_as_user: sandbox, run_as_group: sandbox }}
     }
 
     #[tokio::test]
+    async fn startup_gateway_pin_rechecks_authorization_and_epoch_before_dial() {
+        use crate::policy_dns::{AddressFamily, GatewayPin, dns_response, spawn_mock_dns};
+        use hickory_proto::op::ResponseCode;
+        let _guard = crate::test_support::lock_nat64_test().await;
+        let recovered = Arc::new(AtomicBool::new(false));
+        let ready = recovered.clone();
+        let (server, _, task) = spawn_mock_dns(move |request| {
+            assert_eq!(request.queries[0].name.to_ascii(), "ipv4only.arpa.");
+            let status = if ready.load(Ordering::Acquire) {
+                ResponseCode::NoError
+            } else {
+                ResponseCode::ServFail
+            };
+            Some(dns_response(request, status, vec![]))
+        })
+        .await;
+        let resolver = SocketTrustedResolver::new(server);
+        assert!(resolver.discover_nat64().await.is_err());
+        let engine = Arc::new(
+            native_identity_engine(
+                include_str!("../data/sandbox-policy.rego"),
+                HOST_GATEWAY_CURL_POLICY,
+            )
+            .unwrap(),
+        );
+        let host = "host.openshell.internal";
+        let gateway: IpAddr = "fd00:10::5054:ff:fe12:3456".parse().unwrap();
+        let dns = PolicyDnsService::new(
+            engine.clone(),
+            resolver.clone(),
+            policy_dns_test_store(),
+            Some(GatewayPin::Backend(gateway)),
+        );
+        let answer = dns
+            .answer_query(host, AddressFamily::Ipv6, std::time::Instant::now())
+            .await
+            .unwrap();
+        let target = SocketAddr::new(answer.address, 8080);
+        let mut decision = direct_decision(&engine, host, 8080);
+        assert!(matches!(decision.action, NetworkAction::Allow { .. }));
+        hydrate_destination_plan(&mut decision, Some(gateway), None).unwrap();
+        let pinned = pinned_transparent_plan(&dns, target, &decision)
+            .await
+            .unwrap();
+        assert_eq!(
+            pinned.plan.address_authorization,
+            destination::AddressAuthorization::PinnedResolved(vec![gateway])
+        );
+        let epoch = pinned.nat64_epoch.unwrap();
+        let addrs = [SocketAddr::new(gateway, 8080)];
+        assert!(refresh_connector_nat64_epoch(Some(&dns), Some(epoch), &addrs).await);
+        recovered.store(true, Ordering::Release);
+        assert!(resolver.discover_nat64().await.unwrap().is_empty());
+        assert!(!refresh_connector_nat64_epoch(Some(&dns), Some(epoch), &addrs).await);
+        assert!(matches!(
+            connect_addrs_guarded(&addrs, Some(&dns), Some(epoch)).await,
+            Err(GuardedConnectError::StaleNat64)
+        ));
+        let fresh = pinned_transparent_plan(&dns, target, &decision)
+            .await
+            .unwrap();
+        assert_ne!(fresh.nat64_epoch, Some(epoch));
+        assert_eq!(fresh.plan, pinned.plan);
+        task.abort();
+    }
+
+    #[tokio::test]
     async fn startup_hosts_gateway_recovers_after_servfail() {
         use crate::policy_dns::{AddressFamily, Nat64Setup};
         let _guard = crate::test_support::lock_nat64_test().await;
@@ -10062,7 +10142,12 @@ process: {{ run_as_user: sandbox, run_as_group: sandbox }}
             )
             .unwrap(),
         );
-        let dns = PolicyDnsService::new(engine, resolver.clone(), policy_dns_test_store(), pin);
+        let dns = PolicyDnsService::new(
+            engine,
+            resolver.clone(),
+            policy_dns_test_store(),
+            pin.map(crate::policy_dns::GatewayPin::Hosts),
+        );
         let answer = dns
             .answer_query(host, AddressFamily::Ipv6, std::time::Instant::now())
             .await;

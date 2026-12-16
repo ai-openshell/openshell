@@ -781,7 +781,13 @@ upstreams cannot shadow the active translator. When automatic `ipv4only.arpa`
 discovery cannot complete, addresses covered unambiguously by an explicitly
 configured `nat64_prefixes` entry still go through normal destination filtering,
 while unverified IPv6 addresses fail closed (including addresses overlapping a
-previously discovered prefix). If your network uses a
+previously discovered prefix). If the original resolver returns `SERVFAIL`
+at startup, a sandbox can still use the exact host gateway address supplied
+by its isolation backend when no supported NAT64 layout can translate it to
+cloud metadata. This exception ends when discovery succeeds or the upstream
+changes. It never applies to addresses from `/etc/hosts`.
+
+If your network uses a
 prefix that cannot be discovered, list it in the driver's `nat64_prefixes`
 setting.
 

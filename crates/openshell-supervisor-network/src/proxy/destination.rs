@@ -281,6 +281,18 @@ pub(crate) fn filter_resolved_addresses(
     port: u16,
     resolved_ips: &[IpAddr],
 ) -> Result<Vec<IpAddr>, DestinationDenial> {
+    filter_mapping_addresses(plan, host, port, resolved_ips, None)
+}
+
+/// Only a mapping protected by the startup epoch may supply a backend pin.
+/// Literal, hosts-file and independently resolved destinations stay closed.
+pub(crate) fn filter_mapping_addresses(
+    plan: &DestinationValidationPlan,
+    host: &str,
+    port: u16,
+    resolved_ips: &[IpAddr],
+    startup_gateway: Option<IpAddr>,
+) -> Result<Vec<IpAddr>, DestinationDenial> {
     let (kind, control_plane_blocked) = match &plan.address_authorization {
         AddressAuthorization::TrustedGatewayAlias { .. }
         | AddressAuthorization::BackendPinnedGateway(_) => {
@@ -368,7 +380,10 @@ pub(crate) fn filter_resolved_addresses(
                 }
             }
             AddressAuthorization::BackendPinnedGateway(expected_ip) => {
-                if is_cloud_metadata_ip(ip) {
+                let safe_startup_pin = startup_gateway == Some(ip)
+                    && is_host_gateway_alias(host)
+                    && super::backend_pin_excludes_metadata(ip);
+                if is_cloud_metadata_ip(ip) && !safe_startup_pin {
                     Some(format!(
                         "{host} resolves to cloud metadata address {ip}, connection rejected"
                     ))
@@ -824,6 +839,52 @@ mod tests {
             .expect("declared loopback must remain denied");
 
         assert_eq!(denial.kind, DestinationDenialKind::DeclaredEndpoint);
+    }
+
+    #[tokio::test]
+    async fn startup_gateway_pin_excludes_metadata_and_unrelated_destinations() {
+        let _guard = crate::test_support::lock_nat64_test().await;
+        openshell_core::net::nat64::mark_discovery_unverified();
+        let host = "host.openshell.internal";
+        let gateway = "fd00:10::5054:ff:fe12:3456".parse::<IpAddr>().unwrap();
+        let backend =
+            |ip| build_validation_plan(host, host, Some(ip), None, &[], true, None).unwrap();
+        let plan = backend(gateway);
+        let filter = |plan: &DestinationValidationPlan, name: &str, port, ip, pin| {
+            filter_mapping_addresses(plan, name, port, &[ip], Some(pin))
+        };
+        assert_eq!(
+            filter(&plan, host, 8080, gateway, gateway).unwrap(),
+            [gateway]
+        );
+        assert!(filter(&plan, host, 6443, gateway, gateway).is_err());
+        assert!(filter(&plan, "other.example", 8080, gateway, gateway).is_err());
+        let other: IpAddr = "fd00:10::2".parse().unwrap();
+        assert!(filter(&plan, host, 8080, gateway, other).is_err());
+        assert!(filter(&plan, host, 8080, other, other).is_err());
+        let local = "fe80::1".parse().unwrap();
+        let hosts = build_validation_plan(host, host, None, Some(local), &[], true, None).unwrap();
+        assert!(filter(&hosts, host, 8080, local, local).is_err());
+        for raw in ["169.254.169.254", "::ffff:169.254.169.254", "fd00:ec2::254"] {
+            let ip = raw.parse().unwrap();
+            assert!(filter(&backend(ip), host, 8080, ip, ip).is_err(), "{ip}");
+        }
+        // Nonzero reserved octets and suffixes must not hide metadata.
+        for positions in [
+            [4, 5, 6, 7],
+            [5, 6, 7, 9],
+            [6, 7, 9, 10],
+            [7, 9, 10, 11],
+            [9, 10, 11, 12],
+            [12, 13, 14, 15],
+        ] {
+            let mut bytes = [0x37; 16];
+            for (index, octet) in positions.into_iter().zip([169, 254, 169, 254]) {
+                bytes[index] = octet;
+            }
+            let ip = IpAddr::from(bytes);
+            assert!(filter(&backend(ip), host, 8080, ip, ip).is_err(), "{ip}");
+        }
     }
 
     #[tokio::test]

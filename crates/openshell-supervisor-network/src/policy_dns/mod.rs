@@ -39,7 +39,7 @@ pub(crate) use store::{
 
 use crate::policy_engine::PolicyEngine;
 use crate::proxy::destination::{
-    DestinationDenialKind, build_validation_plan, filter_resolved_addresses,
+    DestinationDenialKind, build_validation_plan, filter_mapping_addresses,
 };
 use crate::proxy::is_host_gateway_alias;
 use crate::telemetry::egress_emit;
@@ -88,6 +88,20 @@ pub(crate) enum PolicyDnsError {
     Policy(String),
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum GatewayPin {
+    Backend(IpAddr),
+    Hosts(IpAddr),
+}
+
+impl GatewayPin {
+    fn address(self) -> IpAddr {
+        match self {
+            Self::Backend(ip) | Self::Hosts(ip) => ip,
+        }
+    }
+}
+
 /// Policy-gated DNS evaluator and synthetic mapping publisher.
 ///
 /// No socket is bound by this type. A later runtime adapter owns listener and
@@ -96,7 +110,7 @@ pub(crate) struct PolicyDnsService<R = SocketTrustedResolver> {
     policy: PolicyEngine,
     resolver: R,
     store: Arc<ResolvedEndpointStore>,
-    trusted_host_gateway: Option<IpAddr>,
+    trusted_host_gateway: Option<GatewayPin>,
     refreshes: Mutex<BTreeMap<IpAddr, RefreshLock>>,
 }
 
@@ -128,7 +142,7 @@ impl<R: TrustedResolver> PolicyDnsService<R> {
         policy: impl Into<PolicyEngine>,
         resolver: R,
         store: Arc<ResolvedEndpointStore>,
-        trusted_host_gateway: Option<IpAddr>,
+        trusted_host_gateway: Option<GatewayPin>,
     ) -> Self {
         Self {
             policy: policy.into(),
@@ -149,6 +163,15 @@ impl<R: TrustedResolver> PolicyDnsService<R> {
 
     pub(crate) async fn ensure_nat64_current(&self) -> Result<u64, resolver::ResolveError> {
         self.resolver.ensure_nat64_current().await
+    }
+
+    /// Obtain the candidate before taking the epoch guard. Callers use
+    /// it only inside that guard, never across a resolver transition.
+    pub(crate) fn startup_gateway(&self, epoch: Option<u64>) -> Option<IpAddr> {
+        let GatewayPin::Backend(ip) = self.trusted_host_gateway? else {
+            return None;
+        };
+        (ip.is_ipv6() && self.resolver.startup_servfail_epoch()? == epoch?).then_some(ip)
     }
 
     pub(crate) fn with_current_nat64_epoch<T>(
@@ -366,9 +389,10 @@ impl<R: TrustedResolver> PolicyDnsService<R> {
         let trusted_answer = if is_host_gateway_alias(normalized_name.as_str()) {
             let address = self
                 .trusted_host_gateway
+                .map(GatewayPin::address)
                 .filter(|address| family.accepts(*address))
                 .ok_or(PolicyDnsError::NoValidAddress)?;
-            // The backend pins the gateway, so its name never goes to DNS.
+            // A gateway pin comes from the backend or the startup hosts file.
             // Its IPv6 address still needs current NAT64 classification for
             // the metadata check and for later connections to this mapping.
             let nat64_epoch = if address.is_ipv6() {
@@ -409,6 +433,7 @@ impl<R: TrustedResolver> PolicyDnsService<R> {
         let nat64_epoch = (family == AddressFamily::Ipv6)
             .then_some(trusted_answer.nat64_epoch)
             .flatten();
+        let startup_gateway = self.startup_gateway(nat64_epoch);
         let (record, ports) = self.publish_guarded(
             &normalized_name,
             family,
@@ -420,6 +445,7 @@ impl<R: TrustedResolver> PolicyDnsService<R> {
                     &eligible,
                     &normalized_name,
                     &trusted_answer.addresses,
+                    startup_gateway,
                 );
                 if pinned_addresses.is_empty() {
                     return Err(PolicyDnsError::NoValidAddress);
@@ -612,6 +638,7 @@ fn filter_eligible_addresses(
     eligible: &[EligibleEndpoint],
     normalized_name: &NormalizedName,
     addresses: &[IpAddr],
+    startup_gateway: Option<IpAddr>,
 ) -> (Vec<IpAddr>, BTreeSet<u16>) {
     // Pin every answer some eligible endpoint permits on one of its ports.
     // Each connection is filtered again through its own endpoint's rules.
@@ -619,11 +646,12 @@ fn filter_eligible_addresses(
     let mut ports = BTreeSet::new();
     for endpoint in eligible {
         for &port in &endpoint.ports {
-            let Ok(allowed) = filter_resolved_addresses(
+            let Ok(allowed) = filter_mapping_addresses(
                 &endpoint.destination_plan,
                 normalized_name.as_str(),
                 port,
                 addresses,
+                startup_gateway,
             ) else {
                 continue;
             };
@@ -644,7 +672,7 @@ fn filter_eligible_addresses(
 fn eligible_endpoints(
     endpoints: &[crate::policy_types::MatchedEndpoint],
     name: &NormalizedName,
-    trusted_host_gateway: Option<IpAddr>,
+    trusted_host_gateway: Option<GatewayPin>,
 ) -> Result<Vec<EligibleEndpoint>, PolicyDnsError> {
     let mut eligible = Vec::new();
     for endpoint in endpoints {
@@ -669,11 +697,16 @@ fn eligible_endpoints(
         let exact_declared_host = !pattern.contains('*')
             && pattern == name.as_str()
             && !endpoint.endpoint.advisor_proposed;
+        let (backend, hosts) = match trusted_host_gateway {
+            Some(GatewayPin::Backend(ip)) => (Some(ip), None),
+            Some(GatewayPin::Hosts(ip)) => (None, Some(ip)),
+            None => (None, None),
+        };
         let destination_plan = match build_validation_plan(
             name.as_str(),
             name.as_str(),
-            trusted_host_gateway,
-            None,
+            backend,
+            hosts,
             &raw_allowed_ips,
             exact_declared_host,
             None,
@@ -947,7 +980,7 @@ pub(crate) fn test_service_with_gateway(
         policy,
         FixedResolver(addresses),
         store,
-        trusted_host_gateway,
+        trusted_host_gateway.map(GatewayPin::Backend),
     )
 }
 
@@ -1019,7 +1052,7 @@ mod tests {
             Arc::new(ResolvedEndpointStore::new(
                 StoreConfig::new(pools, 16).unwrap(),
             )),
-            trusted_host_gateway,
+            trusted_host_gateway.map(GatewayPin::Backend),
         );
         (policy, service)
     }

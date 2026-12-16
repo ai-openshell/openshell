@@ -145,6 +145,15 @@ impl Nat64Prefix {
         Some(Ipv4Addr::from(v4))
     }
 
+    /// All IPv4 destinations a translator could reach when its prefix is
+    /// unknown. Include noncanonical reserved bits just as in `embedded_ipv4`.
+    pub fn possible_ipv4_destinations(addr: Ipv6Addr) -> impl Iterator<Item = Ipv4Addr> {
+        PREFIX_LENGTHS.into_iter().filter_map(move |len| {
+            let prefix = Self(Ipv6Net::new(addr, len).ok()?.trunc());
+            prefix.embedded_ipv4(addr)
+        })
+    }
+
     /// Derive the prefix from one AAAA answer for `ipv4only.arpa`
     /// (RFC 7050 §3). Returns `None` when the answer does not embed a
     /// well-known `ipv4only.arpa` address at any RFC 6052 position.
