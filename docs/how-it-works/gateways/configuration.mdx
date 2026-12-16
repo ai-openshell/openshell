@@ -1178,7 +1178,7 @@ For Helm, set `gatewayConfig."openshell.gateway.otlp.metrics".enabled: true`.
 
 ### Dedicated Supervisor Metrics
 
-Set `[openshell.supervisor.metrics]` in `gateway.toml` to configure the metrics exporters for dedicated supervisors at launch. In Helm, put each table under `gatewayConfig` as `openshell.supervisor.metrics` and `openshell.supervisor.metrics.otlp`. Enable gateway launch signing and use matching gateway, driver, and supervisor builds that support this launch setting.
+Set `[openshell.supervisor.metrics]` in `gateway.toml` to configure the metrics exporters for dedicated supervisors at launch. Enable gateway launch signing and use matching gateway, driver, and supervisor builds that support this launch setting.
 
 ```toml
 [openshell.supervisor.metrics]
