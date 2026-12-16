@@ -269,23 +269,17 @@ impl openshell_server::ComputeDriverFactory for KubernetesFactory {
         config.supervisor_gateway_name = Some(context.gateway_name().to_string());
         // With the gateway supervisor topology, the gateway owns the shared
         // supervisor's assignments and token; the driver adapts them to
-        // Kubernetes objects. The experimental shared supervisor topology
-        // does not support the network supervisor additional destination CA;
-        // refuse the combination fail-closed rather than silently
-        // supervising generations without the operator's trust bundle.
+        // Kubernetes objects.
         let network_trust = context.network_trust_bundle().cloned();
         let driver = if config.shared_supervisor.is_some() {
-            if network_trust.is_some() {
-                return Err(openshell_core::Error::execution(
-                    "the experimental shared supervisor topology does not support the \
-                     network supervisor additional destination CA"
-                        .to_string(),
-                ));
-            }
             openshell_driver_kubernetes::KubernetesComputeDriver::with_shared_supervision(
                 config,
                 context.shutdown_receiver(),
                 context.shared_supervision(),
+                network_trust,
+                context
+                    .otlp_config()
+                    .map_or(0, OtlpConfig::supervisor_launch_bytes),
             )
             .await
         } else if context.gateway_tls_enabled() && context.gateway_launch_signing_enabled() {
@@ -308,7 +302,6 @@ impl openshell_server::ComputeDriverFactory for KubernetesFactory {
         let driver = std::sync::Arc::new(
             openshell_driver_kubernetes::ComputeDriverService::new_in_process(driver),
         );
-        context.register_app_endpoints(driver.clone())?;
         Ok((
             openshell_server::ComputeDriverInstance::InProcess(driver.clone()),
             Some(driver),
@@ -367,6 +360,17 @@ fn kubernetes_config(
     }
     if let Ok(storage_class) = std::env::var("OPENSHELL_K8S_WORKSPACE_STORAGE_CLASS") {
         config.workspace_storage_class = storage_class;
+    }
+    if let Ok(volume) = std::env::var("OPENSHELL_K8S_WORKSPACE_VOLUME") {
+        config.workspace_volume = volume.parse().map_err(|err: String| {
+            openshell_core::Error::config(format!("invalid OPENSHELL_K8S_WORKSPACE_VOLUME: {err}"))
+        })?;
+    }
+    if let Ok(max_size) = std::env::var("OPENSHELL_K8S_WORKSPACE_MAX_STORAGE_SIZE") {
+        config.workspace_max_storage_size = max_size;
+    }
+    if let Ok(value) = std::env::var("OPENSHELL_K8S_WORKSPACE_REQUEST_EPHEMERAL_STORAGE") {
+        config.workspace_request_ephemeral_storage = value == "true";
     }
     Ok(config)
 }

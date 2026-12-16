@@ -85,8 +85,7 @@ detect_arches() {
 components_for_target() {
   case "$1" in
     gateway)
-      # The gateway image launches Docker and Podman as subprocesses.
-      echo "gateway driver-docker driver-podman"
+      echo "gateway"
       ;;
     sandbox)
       echo "sandbox"
@@ -95,7 +94,7 @@ components_for_target() {
       echo "supervisor"
       ;;
     all)
-      echo "gateway driver-docker driver-podman sandbox supervisor"
+      echo "gateway sandbox supervisor"
       ;;
     *)
       usage
@@ -109,16 +108,6 @@ resolve_component() {
     gateway)
       crate=openshell-gateway
       binary=openshell-gateway
-      target_libc=gnu
-      ;;
-    driver-docker)
-      crate=openshell-driver-docker
-      binary=openshell-driver-docker
-      target_libc=gnu
-      ;;
-    driver-podman)
-      crate=openshell-driver-podman
-      binary=openshell-driver-podman
       target_libc=gnu
       ;;
     sandbox)
@@ -180,9 +169,6 @@ build_component_for_arch() {
   features="${EXTRA_CARGO_FEATURES:-}"
   if [[ "$component" == "gateway" ]]; then
     features="${features} vendored-z3"
-  elif [[ "$component" == driver-* ]]; then
-    # The drivers define neither feature.
-    features=""
   fi
   current_host_os="$(host_os)"
   current_host_arch="$(host_arch)"
@@ -296,3 +282,25 @@ for arch in "${arches[@]}"; do
     build_component_for_arch "$component" "$arch"
   done
 done
+
+# Only a gateway built with the experimental feature uses the cvc5 solver, so
+# only its image carries it. Building cvc5 takes minutes, so it is opt-in; it
+# is rebuilt when build-cvc5.sh changes. A stable gateway drops any solver an
+# earlier experimental staging left behind, since the image installs whatever
+# is staged.
+if [[ " ${components[*]} " == *" gateway "* ]]; then
+  experimental_gateway=0
+  if [[ " ${EXTRA_CARGO_FEATURES:-} " == *" experimental "* ]]; then
+    experimental_gateway=1
+  fi
+  for arch in "${arches[@]}"; do
+    cvc5_tar="${ROOT}/deploy/docker/.build/prebuilt-binaries/${arch}/cvc5.tar"
+    if [[ "$experimental_gateway" == "0" ]]; then
+      rm -f "$cvc5_tar"
+    elif [[ "${OPENSHELL_BUILD_CVC5:-0}" == "1" ]] \
+      && [[ ! -f "$cvc5_tar" || "$SCRIPT_DIR/build-cvc5.sh" -nt "$cvc5_tar" ]]; then
+      mkdir -p "$(dirname "$cvc5_tar")"
+      "$SCRIPT_DIR/build-cvc5.sh" "$arch" "$cvc5_tar"
+    fi
+  done
+fi

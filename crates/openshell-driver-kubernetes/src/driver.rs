@@ -6,8 +6,8 @@
 use crate::config::{
     DEFAULT_SANDBOX_SERVICE_ACCOUNT_NAME, DEFAULT_SANDBOX_UID, DEFAULT_WORKSPACE_STORAGE_SIZE,
     KubernetesComputeConfig, KubernetesControlConnection, OperatorNamespaceAllowlist,
-    SupervisorTopology, WorkspaceMode, is_dns_1123_label, managed_namespace,
-    managed_namespace_prefix, validate_managed_namespace_name,
+    SupervisorTopology, WorkspaceMode, WorkspaceVolume, is_dns_1123_label, managed_namespace,
+    managed_namespace_prefix, parse_quantity_bytes, validate_managed_namespace_name,
 };
 use crate::isolation::{
     BOUNDARY_PAIR_LABEL, BOUNDARY_ROLE_LABEL, KubernetesControlPath,
@@ -63,12 +63,13 @@ use openshell_core::progress::{
 };
 use openshell_core::proto::compute::v1::{
     CpuResourceCapabilities, DriverCondition as SandboxCondition,
-    DriverPlatformEvent as PlatformEvent, DriverSandbox as Sandbox,
-    DriverSandboxSpec as SandboxSpec, DriverSandboxStatus as SandboxStatus,
-    DriverSandboxTemplate as SandboxTemplate, GetCapabilitiesResponse, GpuResourceCapabilities,
-    GpuResourceRequirements, MemoryResourceCapabilities, ResourceCapabilities,
-    WatchSandboxesDeletedEvent, WatchSandboxesEvent, WatchSandboxesPlatformEvent,
-    WatchSandboxesSandboxEvent, watch_sandboxes_event,
+    DriverPlatformEvent as PlatformEvent, DriverRuntimeTermination, DriverRuntimeTerminationCause,
+    DriverSandbox as Sandbox, DriverSandboxSpec as SandboxSpec,
+    DriverSandboxStatus as SandboxStatus, DriverSandboxTemplate as SandboxTemplate,
+    GetCapabilitiesResponse, GpuResourceCapabilities, GpuResourceRequirements,
+    MemoryResourceCapabilities, ResourceCapabilities, WatchSandboxesDeletedEvent,
+    WatchSandboxesEvent, WatchSandboxesPlatformEvent, WatchSandboxesSandboxEvent,
+    watch_sandboxes_event,
 };
 use openshell_core::proto_struct::{from_struct, value_to_json};
 use openshell_isolation_interface::contract::ResolvedWorkloadIdentity;
@@ -121,6 +122,9 @@ const SANDBOX_RUNTIME_LAUNCH_FAILURE_HOLD: Duration = Duration::from_secs(30);
 const ANNOTATION_SANDBOX_RUNTIME_GENERATION: &str = "openshell.ai/sandbox-runtime-generation";
 const ANNOTATION_SANDBOX_RUNTIME_READINESS: &str = "openshell.ai/sandbox-runtime-readiness";
 const ANNOTATION_SANDBOX_RUNTIME_WORKLOAD_UID: &str = "openshell.ai/sandbox-runtime-workload-uid";
+/// Gateway runtime generation the bound workload Pod was launched for.
+const ANNOTATION_SANDBOX_RUNTIME_WORKLOAD_GATEWAY_GENERATION: &str =
+    "openshell.ai/sandbox-runtime-workload-gateway-generation";
 const ANNOTATION_SANDBOX_RUNTIME_SUPERVISOR_UID: &str =
     "openshell.ai/sandbox-runtime-supervisor-uid";
 const ANNOTATION_SANDBOX_RUNTIME_MAIN_PROCESS_SPEC: &str =
@@ -148,9 +152,10 @@ const ANNOTATION_ADDITIONAL_CA_GENERATION: &str = "openshell.ai/additional-ca-ge
 const ADDITIONAL_CA_CONFIG_MAP_PREFIX: &str = "openshell-additional-ca-";
 const ADDITIONAL_CA_DATA_KEY: &str = "ca.crt";
 
-/// A validated immutable `ConfigMap` generation selected for a supervisor Pod.
-/// This contains only an object name and non-secret digest; PEM bytes remain in
-/// the API object and are never copied into a workload template or Secret.
+/// A validated immutable `ConfigMap` generation selected for a dedicated
+/// supervisor Pod. This contains only an object name and non-secret digest;
+/// PEM bytes remain in the API object and are never copied into a workload
+/// template. Shared generations carry the public PEM in their launch material.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct NetworkAdditionalCaConfigMap {
     name: String,
@@ -801,6 +806,16 @@ struct KubernetesSandboxDriverConfig {
     pod: KubernetesPodDriverConfig,
     containers: KubernetesDriverContainersConfig,
     volumes: Vec<KubernetesDriverVolumeConfig>,
+    /// Per-sandbox override of the gateway-wide `workspace_volume`. `None`
+    /// (unset) uses the gateway default. Only honoured on gateways that enable
+    /// `allow_driver_config`.
+    #[serde(default)]
+    workspace_volume: Option<WorkspaceVolume>,
+    /// Per-sandbox override of the workspace size — the `emptyDir` `sizeLimit`
+    /// or the PVC storage request. `None` uses `workspace_default_storage_size`.
+    /// Rejected when it exceeds the gateway `workspace_max_storage_size`.
+    #[serde(default)]
+    workspace_storage_size: Option<String>,
 }
 
 impl KubernetesSandboxDriverConfig {
@@ -1148,6 +1163,15 @@ const WORKSPACE_VOLUME_NAME: &str = "workspace";
 /// contents into the PVC before the agent starts.
 const WORKSPACE_MOUNT_PATH: &str = "/sandbox";
 
+/// Directory on the workspace PVC that the agent container mounts at
+/// `/sandbox`.  The provisioner decides the owner and mode of the PVC root
+/// (local-path creates it root-owned with mode `0777`), and the non-root
+/// init container cannot change them, so the init container creates this
+/// directory owned by the sandbox identity with mode `0700`, as the Docker
+/// and Podman drivers create `/sandbox`.  `openshell-sandbox
+/// seed-private-workspace` uses the same name.
+const WORKSPACE_SUB_PATH: &str = "sandbox";
+
 /// Mount path for the workspace PVC in the **init** container.  A temporary
 /// path so the init container can see the image's original `/sandbox` and
 /// copy it into the PVC.
@@ -1285,6 +1309,8 @@ impl KubernetesComputeDriver {
         config: KubernetesComputeConfig,
         shutdown_rx: tokio::sync::watch::Receiver<bool>,
         supervision: SharedSupervision,
+        network_trust_bundle: Option<NetworkSupervisorTrustBundle>,
+        supervisor_otlp_launch_bytes: usize,
     ) -> Result<Self, KubernetesDriverError> {
         if config.shared_supervisor.is_none() {
             return Err(KubernetesDriverError::Precondition(
@@ -1292,10 +1318,11 @@ impl KubernetesComputeDriver {
                     .to_string(),
             ));
         }
-        // The gateway refuses the additional destination CA under the shared
-        // supervisor topology fail-closed, so no trust bundle reaches this
-        // constructor.
-        Self::build(config, shutdown_rx, Some(supervision), None).await
+        validate_shared_network_trust_bundle(
+            network_trust_bundle.as_ref(),
+            supervisor_otlp_launch_bytes,
+        )?;
+        Self::build(config, shutdown_rx, Some(supervision), network_trust_bundle).await
     }
 
     async fn build(
@@ -1319,6 +1346,9 @@ impl KubernetesComputeDriver {
             .map_err(KubernetesDriverError::Precondition)?;
         config
             .validate_workspace_mode()
+            .map_err(KubernetesDriverError::Precondition)?;
+        config
+            .validate_workspace_sizes()
             .map_err(KubernetesDriverError::Precondition)?;
         config
             .validate_provider_spiffe_workload_api_socket_path()
@@ -2329,13 +2359,7 @@ impl KubernetesComputeDriver {
             .config
             .namespace_for_workspace(&sandbox.workspace, self.operator_allowlist.as_ref())
             .map_err(tonic::Status::failed_precondition)?;
-        let params = SandboxPodParams {
-            default_image: &self.config.default_image,
-            image_pull_secrets: &self.config.image_pull_secrets,
-            default_runtime_class_name: &self.config.default_runtime_class_name,
-            service_account_name: &self.config.service_account_name,
-            ..Default::default()
-        };
+        let params = self.admission_pod_params();
         let rendered = sandbox_to_k8s_spec(sandbox.spec.as_ref(), &params)
             .map_err(tonic::Status::invalid_argument)?;
         crate::resource_admission::admit(
@@ -2347,6 +2371,22 @@ impl KubernetesComputeDriver {
             params.sandbox_secret_name,
         )
         .await
+    }
+
+    /// Render inputs for admission. Workspace settings must match creation so
+    /// a per-sandbox size accepted at creation is not rejected here.
+    fn admission_pod_params(&self) -> SandboxPodParams<'_> {
+        SandboxPodParams {
+            default_image: &self.config.default_image,
+            image_pull_secrets: &self.config.image_pull_secrets,
+            default_runtime_class_name: &self.config.default_runtime_class_name,
+            service_account_name: &self.config.service_account_name,
+            workspace_default_storage_size: self.config.effective_workspace_default_storage_size(),
+            workspace_volume: self.config.workspace_volume,
+            workspace_max_storage_size: self.config.effective_workspace_max_storage_size(),
+            workspace_request_ephemeral_storage: self.config.workspace_request_ephemeral_storage,
+            ..Default::default()
+        }
     }
 
     async fn admit_stored_resources(&self, object: &DynamicObject) -> Result<(), tonic::Status> {
@@ -2397,102 +2437,6 @@ impl KubernetesComputeDriver {
             ));
         }
         Ok(())
-    }
-
-    pub async fn supervisor_app_endpoint(
-        &self,
-        member_id: &str,
-        runtime_address: &str,
-    ) -> Result<
-        Option<openshell_core::proto::compute::v1::SupervisorAppEndpoint>,
-        KubernetesDriverError,
-    > {
-        if !self.config.sandbox_runtime.app_listener.common.enabled {
-            return Ok(None);
-        }
-        let Some(shared) = &self.shared_supervisor else {
-            return Ok(None);
-        };
-        let runtime_address = runtime_address
-            .parse::<std::net::SocketAddr>()
-            .map_err(|_| {
-                KubernetesDriverError::Precondition("invalid supervisor runtime address".into())
-            })?;
-        let Some(pod) =
-            Api::<Pod>::namespaced(self.client.clone(), &shared.config().service_namespace)
-                .get_opt(member_id)
-                .await
-                .map_err(KubernetesDriverError::from_kube)?
-        else {
-            return Ok(None);
-        };
-        let service =
-            Api::<Service>::namespaced(self.client.clone(), &shared.config().service_namespace)
-                .get(&shared.config().service_name)
-                .await
-                .map_err(KubernetesDriverError::from_kube)?;
-        let Some(selector) = service
-            .spec
-            .as_ref()
-            .and_then(|spec| spec.selector.as_ref())
-            .filter(|selector| !selector.is_empty())
-        else {
-            return Ok(None);
-        };
-        if !selector.iter().all(|(key, value)| {
-            pod.metadata
-                .labels
-                .as_ref()
-                .and_then(|labels| labels.get(key))
-                == Some(value)
-        }) || pod.metadata.deletion_timestamp.is_some()
-            || pod.metadata.uid.is_none()
-        {
-            return Ok(None);
-        }
-        let app_port = u32::from(self.config.sandbox_runtime.app_listener.common.port);
-        if !pod
-            .spec
-            .as_ref()
-            .and_then(|spec| {
-                spec.containers
-                    .iter()
-                    .find(|container| container.name == "supervisor")
-            })
-            .is_some_and(|container| {
-                container.ports.as_ref().is_some_and(|ports| {
-                    ports.iter().any(|port| {
-                        port.name.as_deref() == Some("app")
-                            && u32::try_from(port.container_port).ok() == Some(app_port)
-                    })
-                }) && container.env.as_ref().is_some_and(|env| {
-                    env.iter().any(|entry| {
-                        entry.name == "OPENSHELL_APP_LISTENER_ENABLED"
-                            && entry.value.as_deref() == Some("true")
-                    })
-                })
-            })
-        {
-            return Ok(None);
-        }
-        let Some(status) = pod
-            .status
-            .filter(|status| status.phase.as_deref() == Some("Running"))
-        else {
-            return Ok(None);
-        };
-        let Some(host) = status
-            .pod_ip
-            .filter(|host| host.parse::<std::net::IpAddr>().ok() == Some(runtime_address.ip()))
-        else {
-            return Ok(None);
-        };
-        Ok(Some(
-            openshell_core::proto::compute::v1::SupervisorAppEndpoint {
-                host,
-                port: app_port,
-            },
-        ))
     }
 
     pub async fn get_sandbox(&self, sandbox_id: &str) -> Result<Option<Sandbox>, String> {
@@ -2736,7 +2680,10 @@ impl KubernetesComputeDriver {
             service_account_name: &self.config.service_account_name,
             sandbox_id: &sandbox.id,
             enable_user_namespaces: self.config.enable_user_namespaces,
-            workspace_default_storage_size: &self.config.workspace_default_storage_size,
+            workspace_default_storage_size: self.config.effective_workspace_default_storage_size(),
+            workspace_volume: self.config.workspace_volume,
+            workspace_max_storage_size: self.config.effective_workspace_max_storage_size(),
+            workspace_request_ephemeral_storage: self.config.workspace_request_ephemeral_storage,
             workspace_storage_class: &self.config.workspace_storage_class,
             default_runtime_class_name: &self.config.default_runtime_class_name,
             sandbox_uid: resolved_user_id,
@@ -3992,6 +3939,8 @@ impl KubernetesComputeDriver {
         })?;
         let mut annotations = serde_json::json!({
             ANNOTATION_SANDBOX_RUNTIME_WORKLOAD_UID: workload_pod_uid.clone(),
+            ANNOTATION_SANDBOX_RUNTIME_WORKLOAD_GATEWAY_GENERATION:
+                launch_authentication.supervisor.runtime_generation.to_string(),
             ANNOTATION_SANDBOX_RUNTIME_NETWORK_POLICY_UID: fence_uid.clone(),
             ANNOTATION_SANDBOX_RUNTIME_NETWORK_POLICY_GENERATION: fence_generation.to_string(),
         });
@@ -4382,8 +4331,7 @@ impl KubernetesComputeDriver {
                 .await?;
                 // A restarted generation must revalidate immediately before
                 // resuming the gated supervisor as well as before creating
-                // it. The shared topology never carries an additional CA:
-                // the gateway refuses that combination fail-closed.
+                // it.
                 self.ensure_network_additional_ca_config_map(namespace)
                     .await?;
                 remove_scheduling_gates(&pods, &names.supervisor_pod).await?;
@@ -4396,6 +4344,7 @@ impl KubernetesComputeDriver {
                     runtime_descriptor,
                     launch_authentication,
                     proxy_ca,
+                    self.network_trust_bundle.as_ref(),
                 )?;
                 // The coordinator persists the launch material with the
                 // generation before it assigns the instance, so a restarted
@@ -4755,9 +4704,12 @@ impl KubernetesComputeDriver {
         // Validate the current gateway generation before touching a stopped
         // sandbox's stale companion. This detects equal-generation
         // delete/recreate tampering before a supervisor can be created or
-        // released, while running supervisors remain untouched.
-        self.ensure_network_additional_ca_config_map(&namespace)
-            .await?;
+        // released, while running supervisors remain untouched. Shared
+        // generations carry the bundle in their launch material instead.
+        if placement == SupervisorPlacement::Dedicated {
+            self.ensure_network_additional_ca_config_map(&namespace)
+                .await?;
+        }
         let mut stale_generations = sandbox_runtime_generation(&object).as_slice().to_vec();
         stale_generations.push(generation.as_str());
         self.delete_sandbox_runtime_supervisor(sandbox_id, &namespace, &stale_generations)
@@ -6481,6 +6433,33 @@ struct SharedInstanceSecretRecord {
     warm: bool,
 }
 
+/// Check at startup that the additional CA and the supervisor OTLP headers and
+/// TLS files, JSON-encoded as in each launch bundle, leave room for the
+/// per-generation launch data.
+fn validate_shared_network_trust_bundle(
+    bundle: Option<&NetworkSupervisorTrustBundle>,
+    supervisor_otlp_launch_bytes: usize,
+) -> Result<(), KubernetesDriverError> {
+    let limit = openshell_supervisor_control::MAX_SHARED_TRUST_MATERIAL_BYTES;
+    let Some(bundle) = bundle else {
+        return Ok(());
+    };
+    let encoded_ca = std::str::from_utf8(bundle.pem())
+        .ok()
+        .and_then(|pem| serde_json::to_vec(pem).ok())
+        .ok_or_else(|| {
+            KubernetesDriverError::Precondition("additional_ca_bundle is not UTF-8 PEM".to_string())
+        })?
+        .len();
+    let total = encoded_ca.saturating_add(supervisor_otlp_launch_bytes);
+    if total > limit {
+        return Err(KubernetesDriverError::Precondition(format!(
+            "additional_ca_bundle and the supervisor OTLP headers and TLS files take {total} bytes of shared launch data, more than the {limit}-byte limit with a shared supervisor topology"
+        )));
+    }
+    Ok(())
+}
+
 /// Launch material of one shared-supervisor sandbox instance, taken from the
 /// generation's own Sandbox resource and gateway-issued credentials. The
 /// coordinator validates, encodes, persists, and assigns it.
@@ -6491,7 +6470,17 @@ fn shared_instance_registration(
     runtime_descriptor: openshell_sandbox_backend::boundary_protocol::SandboxRuntimeDescriptor,
     launch_authentication: &openshell_core::jwt::SandboxLaunchAuthentication,
     proxy_ca: crate::sandbox_runtime::ProxyCaMaterial,
+    network_trust_bundle: Option<&NetworkSupervisorTrustBundle>,
 ) -> Result<SandboxInstanceRegistration, KubernetesDriverError> {
+    let additional_ca_bundle = network_trust_bundle
+        .map(|bundle| {
+            String::from_utf8(bundle.pem().to_vec()).map_err(|_| {
+                KubernetesDriverError::Precondition(
+                    "the network supervisor additional destination CA is not UTF-8 PEM".to_string(),
+                )
+            })
+        })
+        .transpose()?;
     Ok(SandboxInstanceRegistration {
         route: route.to_string(),
         sandbox_id: sandbox_id.to_string(),
@@ -6524,6 +6513,7 @@ fn shared_instance_registration(
             certificate_pem: proxy_ca.certificate_pem,
             private_key_pem: openshell_supervisor_control::SecretPem::new(proxy_ca.private_key_pem),
         },
+        additional_ca_bundle,
         trace_context: RegistrationTraceContext::current(),
     })
 }
@@ -7731,32 +7721,82 @@ async fn sandbox_runtime_workload_generation_matches(
     pod_name: &str,
     sandbox: &DynamicObject,
 ) -> SandboxRuntimeControlAvailability {
+    sandbox_runtime_workload_pod(client, namespace, pod_name, sandbox)
+        .await
+        .0
+}
+
+/// Read the workload Pod of the generation bound to `sandbox`. The Pod is
+/// returned only when its UID matches that generation.
+async fn sandbox_runtime_workload_pod(
+    client: &Client,
+    namespace: &str,
+    pod_name: &str,
+    sandbox: &DynamicObject,
+) -> (SandboxRuntimeControlAvailability, Option<Pod>) {
     let Some(expected_uid) = sandbox
         .metadata
         .annotations
         .as_ref()
         .and_then(|annotations| annotations.get(ANNOTATION_SANDBOX_RUNTIME_WORKLOAD_UID))
     else {
-        return SandboxRuntimeControlAvailability::Unavailable;
+        return (SandboxRuntimeControlAvailability::Unavailable, None);
     };
     let pods = Api::<Pod>::namespaced(client.clone(), namespace);
     match tokio::time::timeout(KUBE_API_TIMEOUT, pods.get_opt(pod_name)).await {
         Ok(Ok(Some(pod))) if pod.metadata.uid.as_deref() == Some(expected_uid.as_str()) => {
-            SandboxRuntimeControlAvailability::Available
+            (SandboxRuntimeControlAvailability::Available, Some(pod))
         }
-        Ok(Ok(_)) => SandboxRuntimeControlAvailability::Unavailable,
+        Ok(Ok(_)) => (SandboxRuntimeControlAvailability::Unavailable, None),
         Ok(Err(error)) => {
             warn!(pod = pod_name, %error, "could not verify sandbox-runtime workload generation");
-            SandboxRuntimeControlAvailability::Unknown
+            (SandboxRuntimeControlAvailability::Unknown, None)
         }
         Err(_) => {
             warn!(
                 pod = pod_name,
                 "timed out checking sandbox-runtime workload generation"
             );
-            SandboxRuntimeControlAvailability::Unknown
+            (SandboxRuntimeControlAvailability::Unknown, None)
         }
     }
+}
+
+/// Final state of the workload's agent container. A Pod being deleted is a
+/// lifecycle transition, not a runtime termination.
+fn workload_runtime_termination(pod: &Pod) -> Option<DriverRuntimeTermination> {
+    if pod.metadata.deletion_timestamp.is_some() {
+        return None;
+    }
+    let status = pod.status.as_ref()?;
+    let terminated = status
+        .container_statuses
+        .as_ref()?
+        .iter()
+        .find(|container| container.name == "agent")?
+        .state
+        .as_ref()?
+        .terminated
+        .as_ref()?;
+    let container_reason = terminated.reason.as_deref().unwrap_or_default();
+    let pod_reason = status.reason.as_deref().unwrap_or_default();
+    let (cause, reason) = if container_reason == "OOMKilled" {
+        (DriverRuntimeTerminationCause::OutOfMemory, container_reason)
+    } else if pod_reason == "Evicted" {
+        (DriverRuntimeTerminationCause::Evicted, pod_reason)
+    } else {
+        (DriverRuntimeTerminationCause::Exited, container_reason)
+    };
+    Some(DriverRuntimeTermination {
+        cause: cause as i32,
+        exit_code: terminated.exit_code,
+        reason: reason.to_string(),
+        finished_at: terminated
+            .finished_at
+            .as_ref()
+            .and_then(|time| time.0.to_string().parse().ok()),
+        generation: String::new(),
+    })
 }
 
 async fn sandbox_runtime_supervisor_generation_matches(
@@ -7823,7 +7863,7 @@ async fn sandbox_from_object_with_sandbox_runtime_readiness(
             &sandbox_id,
             &obj,
         ));
-        let workload_generation = Box::pin(sandbox_runtime_workload_generation_matches(
+        let workload_generation = Box::pin(sandbox_runtime_workload_pod(
             client,
             &object_namespace,
             &name,
@@ -7835,8 +7875,25 @@ async fn sandbox_from_object_with_sandbox_runtime_readiness(
             &sandbox_id,
             &obj,
         ));
-        let (dependencies, workload_generation, supervisor_generation) =
+        let (dependencies, (workload_generation, workload_pod), supervisor_generation) =
             tokio::join!(dependencies, workload_generation, supervisor_generation);
+        if let Some(status) = sandbox.status.as_mut() {
+            status.runtime_termination = workload_pod
+                .as_ref()
+                .and_then(workload_runtime_termination)
+                .map(|termination| DriverRuntimeTermination {
+                    generation: obj
+                        .metadata
+                        .annotations
+                        .as_ref()
+                        .and_then(|annotations| {
+                            annotations.get(ANNOTATION_SANDBOX_RUNTIME_WORKLOAD_GATEWAY_GENERATION)
+                        })
+                        .cloned()
+                        .unwrap_or_default(),
+                    ..termination
+                });
+        }
         // A transient API read failure is not evidence that the running
         // boundary disappeared. Preserve the CR's published readiness for
         // Unknown and let periodic reconciliation retry.
@@ -8402,18 +8459,24 @@ fn apply_supervisor_sandbox_runtime_boundary(
 /// Apply workspace persistence transforms to an already-built pod template.
 ///
 /// This injects:
-///   1. A volume mount on the agent container at `/sandbox`.
-///   2. An init container (same image) that seeds the PVC with the image's
-///      original `/sandbox` contents on first use.
+///   1. A volume mount on the agent container at `/sandbox`.  With a
+///      `workspace_owner`, it mounts the volume's `WORKSPACE_SUB_PATH`
+///      directory rather than the volume root.
+///   2. An init container (same image) that seeds `/sandbox` with the image's
+///      original contents on first use.
 ///
-/// The PVC volume itself is **not** added here — the Sandbox CRD controller
-/// automatically creates a volume for each entry in `volumeClaimTemplates`
-/// (following the `StatefulSet` convention).  Adding one here would create a
-/// duplicate volume name and fail pod validation.
+/// In `persistent_volume_claim` mode the backing volume itself is **not** added
+/// here — the Sandbox CRD controller creates a volume for each entry in
+/// `volumeClaimTemplates` (following the `StatefulSet` convention). Adding one
+/// here would create a duplicate volume name and fail pod validation.
 ///
-/// The init container mounts the PVC at a temporary path so it can still see
-/// the image's `/sandbox` directory.  It checks for a sentinel file and skips
-/// the copy if the PVC was already initialised.
+/// In `empty_dir` mode there is no claim template, so this adds a size-capped
+/// pod-level `emptyDir` volume. The `emptyDir` is empty on every pod start, so
+/// the init container always re-seeds it from the image.
+///
+/// The init container mounts the volume at a temporary path so it can still see
+/// the image's `/sandbox` directory. It checks for a sentinel file and skips
+/// the copy if the volume was already initialised.
 #[allow(clippy::similar_names)]
 fn apply_workspace_persistence(
     pod_template: &mut serde_json::Value,
@@ -8421,6 +8484,7 @@ fn apply_workspace_persistence(
     image_pull_policy: Option<crate::KubernetesImagePullPolicy>,
     sandbox_gid: Option<u32>,
     workspace_owner: Option<(u32, u32)>,
+    workspace: &ResolvedWorkspace,
 ) {
     let Some(spec) = pod_template.get_mut("spec").and_then(|v| v.as_object_mut()) else {
         return;
@@ -8434,6 +8498,24 @@ fn apply_workspace_persistence(
             .or_insert_with(|| serde_json::json!({}));
         if let Some(pod_sc_obj) = pod_sc.as_object_mut() {
             pod_sc_obj.insert("fsGroup".to_string(), serde_json::json!(sandbox_gid));
+        }
+    }
+
+    // In empty_dir mode, declare the size-capped workspace volume directly on
+    // the pod spec (kubelet allocates a per-pod `emptyDir` at pod start). In
+    // persistent_volume_claim mode the volume is instead injected by the
+    // agent-sandbox controller from `volumeClaimTemplates`, so adding one here
+    // would duplicate the volume name.
+    if workspace.volume == WorkspaceVolume::EmptyDir {
+        let volumes = spec
+            .entry("volumes")
+            .or_insert_with(|| serde_json::json!([]))
+            .as_array_mut();
+        if let Some(volumes) = volumes {
+            volumes.push(serde_json::json!({
+                "name": WORKSPACE_VOLUME_NAME,
+                "emptyDir": { "sizeLimit": workspace.size }
+            }));
         }
     }
 
@@ -8455,10 +8537,25 @@ fn apply_workspace_persistence(
                 .or_insert_with(|| serde_json::json!([]))
                 .as_array_mut();
             if let Some(volume_mounts) = volume_mounts {
-                volume_mounts.push(serde_json::json!({
+                let mut mount = serde_json::json!({
                     "name": WORKSPACE_VOLUME_NAME,
                     "mountPath": WORKSPACE_MOUNT_PATH
-                }));
+                });
+                if workspace_owner.is_some() {
+                    mount["subPath"] = serde_json::json!(WORKSPACE_SUB_PATH);
+                }
+                volume_mounts.push(mount);
+            }
+            if workspace.volume == WorkspaceVolume::EmptyDir && workspace.request_ephemeral_storage
+            {
+                let resources = container
+                    .entry("resources")
+                    .or_insert_with(|| serde_json::json!({}));
+                apply_resource_quantity_map(
+                    resources,
+                    "requests",
+                    &BTreeMap::from([("ephemeral-storage".to_string(), workspace.size.clone())]),
+                );
             }
         }
     }
@@ -8503,7 +8600,7 @@ fn apply_workspace_persistence(
             serde_json::json!({
                 "name": WORKSPACE_INIT_CONTAINER_NAME,
                 "image": image,
-                "command": [format!("{SANDBOX_RUNTIME_MOUNT_PATH}/openshell-sandbox"), "seed-workspace"],
+                "command": [format!("{SANDBOX_RUNTIME_MOUNT_PATH}/openshell-sandbox"), "seed-private-workspace"],
                 "securityContext": {
                     "runAsUser": uid,
                     "runAsGroup": gid,
@@ -8573,6 +8670,63 @@ fn default_workspace_volume_claim_templates(
     }])
 }
 
+/// The workspace backing and size resolved for a specific sandbox, after
+/// applying any per-sandbox `driver_config` override on top of the
+/// gateway-wide defaults.
+struct ResolvedWorkspace {
+    volume: WorkspaceVolume,
+    size: String,
+    request_ephemeral_storage: bool,
+}
+
+/// Resolve the effective workspace backing and size for a sandbox.
+///
+/// A per-sandbox `driver_config` value wins over the gateway default. A
+/// per-sandbox `workspace_storage_size` is rejected when it exceeds the gateway
+/// `workspace_max_storage_size`, so a caller cannot claim an unbounded
+/// `emptyDir` (and starve the node) or an oversized PVC.
+fn resolve_workspace(
+    driver_config: &KubernetesSandboxDriverConfig,
+    params: &SandboxPodParams<'_>,
+) -> Result<ResolvedWorkspace, String> {
+    let volume = driver_config
+        .workspace_volume
+        .unwrap_or(params.workspace_volume);
+
+    let default_size = if params.workspace_default_storage_size.is_empty() {
+        DEFAULT_WORKSPACE_STORAGE_SIZE
+    } else {
+        params.workspace_default_storage_size
+    };
+
+    let size = match driver_config
+        .workspace_storage_size
+        .as_deref()
+        .map(str::trim)
+    {
+        Some(requested) => {
+            let requested_bytes = parse_quantity_bytes(requested)
+                .map_err(|err| format!("workspace_storage_size: {err}"))?;
+            let max_bytes = parse_quantity_bytes(params.workspace_max_storage_size)
+                .map_err(|err| format!("workspace_max_storage_size: {err}"))?;
+            if requested_bytes > max_bytes {
+                return Err(format!(
+                    "workspace_storage_size '{requested}' exceeds the gateway maximum '{}'",
+                    params.workspace_max_storage_size
+                ));
+            }
+            requested.to_string()
+        }
+        None => default_size.to_string(),
+    };
+
+    Ok(ResolvedWorkspace {
+        volume,
+        size,
+        request_ephemeral_storage: params.workspace_request_ephemeral_storage,
+    })
+}
+
 /// Parameters shared by `sandbox_to_k8s_spec` and `sandbox_template_to_k8s`.
 #[allow(clippy::struct_excessive_bools)]
 struct SandboxPodParams<'a> {
@@ -8585,6 +8739,13 @@ struct SandboxPodParams<'a> {
     sandbox_id: &'a str,
     enable_user_namespaces: bool,
     workspace_default_storage_size: &'a str,
+    /// Gateway-wide default workspace backing. Overridable per-sandbox via
+    /// `driver_config.kubernetes.workspace_volume`.
+    workspace_volume: WorkspaceVolume,
+    /// Ceiling for a per-sandbox `workspace_storage_size` override.
+    workspace_max_storage_size: &'a str,
+    /// Request `ephemeral-storage` equal to an `empty_dir` workspace's size.
+    workspace_request_ephemeral_storage: bool,
     workspace_storage_class: &'a str,
     default_runtime_class_name: &'a str,
     /// Resolved sandbox UID for supervisor `runAsUser` and env var.
@@ -8609,6 +8770,9 @@ impl Default for SandboxPodParams<'_> {
             sandbox_id: "",
             enable_user_namespaces: false,
             workspace_default_storage_size: DEFAULT_WORKSPACE_STORAGE_SIZE,
+            workspace_volume: WorkspaceVolume::PersistentVolumeClaim,
+            workspace_max_storage_size: crate::config::DEFAULT_WORKSPACE_MAX_STORAGE_SIZE,
+            workspace_request_ephemeral_storage: false,
             workspace_storage_class: "",
             default_runtime_class_name: "",
             sandbox_uid: DEFAULT_SANDBOX_UID,
@@ -8650,10 +8814,11 @@ fn sandbox_to_k8s_spec(
     params: &SandboxPodParams<'_>,
 ) -> Result<serde_json::Value, String> {
     let driver_config = kubernetes_driver_config_for_spec(spec)?;
+    let workspace = resolve_workspace(&driver_config, params)?;
     let mut root = serde_json::Map::new();
 
     // Determine early whether OpenShell should inject its default workspace
-    // PVC. Explicit Kubernetes driver-config mounts under /sandbox/ take
+    // volume. Explicit Kubernetes driver-config mounts under /sandbox/ take
     // ownership of workspace persistence.
     // We need this flag before building the podTemplate because the workspace
     // persistence transforms are applied inside sandbox_template_to_k8s.
@@ -8671,6 +8836,7 @@ fn sandbox_to_k8s_spec(
                     &pod_env,
                     &driver_config,
                     inject_workspace,
+                    &workspace,
                     params,
                 ),
             );
@@ -8683,11 +8849,15 @@ fn sandbox_to_k8s_spec(
         }
     }
 
-    if inject_workspace {
+    // The workspace PVC is declared via `volumeClaimTemplates` only in
+    // persistent_volume_claim mode. In empty_dir mode the `emptyDir` volume is
+    // instead added to the podTemplate by `apply_workspace_persistence`, so the
+    // Sandbox CR carries no claim template and needs no StorageClass.
+    if inject_workspace && workspace.volume == WorkspaceVolume::PersistentVolumeClaim {
         root.insert(
             "volumeClaimTemplates".to_string(),
             default_workspace_volume_claim_templates(
-                params.workspace_default_storage_size,
+                &workspace.size,
                 params.workspace_storage_class,
             ),
         );
@@ -8704,6 +8874,7 @@ fn sandbox_to_k8s_spec(
                 &pod_env,
                 &driver_config,
                 inject_workspace,
+                &workspace,
                 params,
             ),
         );
@@ -8725,12 +8896,15 @@ fn sandbox_template_to_k8s(
     let gpu_requirements = gpu.then_some(GpuResourceRequirements { count: None });
     let driver_config = KubernetesSandboxDriverConfig::from_template(template)
         .expect("test Kubernetes driver_config should be valid");
+    let workspace = resolve_workspace(&driver_config, params)
+        .expect("test workspace resolution should succeed");
     sandbox_template_to_k8s_with_validated_config(
         template,
         gpu_requirements.as_ref(),
         spec_environment,
         &driver_config,
         inject_workspace,
+        &workspace,
         params,
     )
 }
@@ -8745,12 +8919,15 @@ fn sandbox_template_to_k8s_with_gpu_requirements(
 ) -> serde_json::Value {
     let driver_config = KubernetesSandboxDriverConfig::from_template(template)
         .expect("test Kubernetes driver_config should be valid");
+    let workspace = resolve_workspace(&driver_config, params)
+        .expect("test workspace resolution should succeed");
     sandbox_template_to_k8s_with_validated_config(
         template,
         gpu_requirements,
         spec_environment,
         &driver_config,
         inject_workspace,
+        &workspace,
         params,
     )
 }
@@ -8761,6 +8938,7 @@ fn sandbox_template_to_k8s_with_validated_config(
     spec_environment: &std::collections::HashMap<String, String>,
     driver_config: &KubernetesSandboxDriverConfig,
     inject_workspace: bool,
+    workspace: &ResolvedWorkspace,
     params: &SandboxPodParams<'_>,
 ) -> serde_json::Value {
     let mut metadata = serde_json::Map::new();
@@ -8922,9 +9100,11 @@ fn sandbox_template_to_k8s_with_validated_config(
 
     apply_supervisor_sandbox_runtime_boundary(&mut result, params);
 
-    // Inject workspace persistence (init container + PVC volume mount) so
-    // that /sandbox data survives pod rescheduling. Skipped when the user
-    // provides custom storage through driver_config.
+    // Inject workspace persistence (init container + volume mount) so that
+    // /sandbox is seeded from the image on pod start. Skipped when the user
+    // provides custom storage through driver_config. In empty_dir mode the
+    // pod-level `emptyDir` volume is added here; in persistent_volume_claim
+    // mode the controller injects it from `volumeClaimTemplates`.
     if inject_workspace {
         apply_workspace_persistence(
             &mut result,
@@ -8932,6 +9112,7 @@ fn sandbox_template_to_k8s_with_validated_config(
             params.image_pull_policy,
             None,
             Some((params.sandbox_uid, params.sandbox_gid)),
+            workspace,
         );
     }
 
@@ -9664,6 +9845,7 @@ fn sandbox_runtime_suspension_completion_patch(resource_version: &str) -> serde_
                 ANNOTATION_SANDBOX_RUNTIME_BOOTSTRAP_SESSION: serde_json::Value::Null,
                 ANNOTATION_SANDBOX_RUNTIME_GENERATION: serde_json::Value::Null,
                 ANNOTATION_SANDBOX_RUNTIME_WORKLOAD_UID: serde_json::Value::Null,
+                ANNOTATION_SANDBOX_RUNTIME_WORKLOAD_GATEWAY_GENERATION: serde_json::Value::Null,
                 ANNOTATION_SANDBOX_RUNTIME_SUPERVISOR_UID: serde_json::Value::Null,
                 ANNOTATION_SUPERVISOR_TOPOLOGY: serde_json::Value::Null,
                 ANNOTATION_SUPERVISOR_SESSION: serde_json::Value::Null,
@@ -11243,6 +11425,67 @@ mod tests {
     }
 
     #[test]
+    fn shared_topology_bounds_the_additional_ca_bundle() {
+        let limit = openshell_supervisor_control::MAX_SHARED_TRUST_MATERIAL_BYTES;
+        let bundle = |pem: Vec<u8>| {
+            NetworkSupervisorTrustBundle::new(
+                pem,
+                1,
+                "sha256:fixture",
+                PathBuf::from("/gateway-state/ca.crt"),
+            )
+        };
+        let bundle_of = |len: usize| bundle(vec![b'a'; len]);
+        let refused = |result: Result<(), KubernetesDriverError>| {
+            matches!(result, Err(KubernetesDriverError::Precondition(message))
+                if message.contains("additional_ca_bundle"))
+        };
+        // The JSON string quotes take two bytes of the budget.
+        let quotes = 2;
+
+        assert!(validate_shared_network_trust_bundle(None, 0).is_ok());
+        assert!(validate_shared_network_trust_bundle(None, limit + 1).is_ok());
+        assert!(validate_shared_network_trust_bundle(Some(&bundle_of(limit - quotes)), 0).is_ok());
+        assert!(refused(validate_shared_network_trust_bundle(
+            Some(&bundle_of(limit - quotes + 1)),
+            0
+        )));
+        assert!(refused(validate_shared_network_trust_bundle(
+            Some(&bundle_of(limit - quotes - 10)),
+            11
+        )));
+        assert!(refused(validate_shared_network_trust_bundle(
+            Some(&bundle(vec![0xff; 16])),
+            0
+        )));
+    }
+
+    #[test]
+    fn shared_topology_budgets_the_encoded_additional_ca_bundle() {
+        let limit = openshell_supervisor_control::MAX_SHARED_TRUST_MATERIAL_BYTES;
+        let bundle = |pem: Vec<u8>| {
+            NetworkSupervisorTrustBundle::new(
+                pem,
+                1,
+                "sha256:fixture",
+                PathBuf::from("/gateway-state/ca.crt"),
+            )
+        };
+
+        // Each newline encodes as two bytes, so a bundle within the raw cap
+        // can exceed it once encoded.
+        let newlines = bundle(vec![b'\n'; limit / 2]);
+        assert!(newlines.pem().len() <= limit);
+        assert!(validate_shared_network_trust_bundle(Some(&newlines), 0).is_err());
+
+        // A CA within the raw cap with roughly 24 KiB of headers on each of
+        // the three supervisor exports.
+        let ca = bundle(vec![b'a'; 185 * 1024]);
+        assert!(validate_shared_network_trust_bundle(Some(&ca), 0).is_ok());
+        assert!(validate_shared_network_trust_bundle(Some(&ca), 3 * 24 * 1024).is_err());
+    }
+
+    #[test]
     fn destination_trust_config_map_is_immutable_content_addressed_and_retained() {
         let digest = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
         let bundle = network_trust_bundle("gateway-a", digest);
@@ -11602,6 +11845,14 @@ mod tests {
         params: &SandboxPodParams<'_>,
     ) -> serde_json::Value {
         sandbox_to_k8s_spec(spec, params).expect("test Kubernetes driver_config should be valid")
+    }
+
+    fn pvc_test_workspace() -> ResolvedWorkspace {
+        ResolvedWorkspace {
+            volume: WorkspaceVolume::PersistentVolumeClaim,
+            size: DEFAULT_WORKSPACE_STORAGE_SIZE.to_string(),
+            request_ephemeral_storage: false,
+        }
     }
 
     fn kube_api_error(code: u16, message: &str) -> KubeError {
@@ -13694,11 +13945,23 @@ mod tests {
             workspace_init["command"],
             serde_json::json!([
                 format!("{SANDBOX_RUNTIME_MOUNT_PATH}/openshell-sandbox"),
-                "seed-workspace"
+                "seed-private-workspace"
             ])
         );
         assert_eq!(workspace_init["securityContext"]["runAsUser"], 1500);
         assert_eq!(workspace_init["imagePullPolicy"], "Always");
+        let workspace_mount = agent["volumeMounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|mount| mount["name"] == WORKSPACE_VOLUME_NAME)
+            .unwrap();
+        assert_eq!(workspace_mount["mountPath"], WORKSPACE_MOUNT_PATH);
+        assert_eq!(workspace_mount["subPath"], WORKSPACE_SUB_PATH);
+        assert_eq!(
+            workspace_init["volumeMounts"][0],
+            serde_json::json!({"name": WORKSPACE_VOLUME_NAME, "mountPath": WORKSPACE_INIT_MOUNT_PATH})
+        );
         assert_eq!(
             workspace_init["securityContext"]["capabilities"],
             serde_json::json!({"drop": ["ALL"]})
@@ -14151,6 +14414,7 @@ mod tests {
             Some(crate::KubernetesImagePullPolicy::IfNotPresent),
             Some(1000), // sandbox_gid
             None,
+            &pvc_test_workspace(),
         );
 
         // Init container
@@ -14211,6 +14475,7 @@ mod tests {
             Some(crate::KubernetesImagePullPolicy::IfNotPresent),
             Some(1000),
             None,
+            &pvc_test_workspace(),
         );
 
         let init_image = pod_template["spec"]["initContainers"][0]["image"]
@@ -14239,6 +14504,7 @@ mod tests {
             Some(crate::KubernetesImagePullPolicy::Always),
             Some(1000),
             None,
+            &pvc_test_workspace(),
         );
 
         let cmd = pod_template["spec"]["initContainers"][0]["command"]
@@ -14295,6 +14561,327 @@ mod tests {
             !has_workspace_mount,
             "workspace mount must NOT be present when inject_workspace is false"
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // empty_dir workspace volume tests
+    // -----------------------------------------------------------------------
+
+    fn empty_dir_params<'a>() -> SandboxPodParams<'a> {
+        SandboxPodParams {
+            workspace_volume: WorkspaceVolume::EmptyDir,
+            ..SandboxPodParams::default()
+        }
+    }
+
+    #[test]
+    fn empty_dir_omits_volume_claim_templates_and_declares_sized_emptydir() {
+        let spec = SandboxSpec {
+            template: Some(SandboxTemplate::default()),
+            ..SandboxSpec::default()
+        };
+        let cr = sandbox_to_k8s_spec_for_test(Some(&spec), &empty_dir_params());
+
+        assert!(
+            cr["spec"].get("volumeClaimTemplates").is_none(),
+            "empty_dir must not emit volumeClaimTemplates on the Sandbox CR"
+        );
+
+        let volumes = cr["spec"]["podTemplate"]["spec"]["volumes"]
+            .as_array()
+            .expect("podTemplate must declare pod-level volumes");
+        let workspace = volumes
+            .iter()
+            .find(|v| v["name"] == WORKSPACE_VOLUME_NAME)
+            .expect("empty_dir workspace volume must exist");
+        assert_eq!(
+            workspace["emptyDir"]["sizeLimit"], DEFAULT_WORKSPACE_STORAGE_SIZE,
+            "emptyDir must be capped at the default workspace size"
+        );
+        assert!(
+            workspace["emptyDir"].get("medium").is_none(),
+            "workspace emptyDir must be disk-backed, not tmpfs"
+        );
+    }
+
+    #[test]
+    fn empty_dir_still_seeds_via_init_container() {
+        let spec = SandboxSpec {
+            template: Some(SandboxTemplate::default()),
+            ..SandboxSpec::default()
+        };
+        let cr = sandbox_to_k8s_spec_for_test(Some(&spec), &empty_dir_params());
+
+        let init_containers = cr["spec"]["podTemplate"]["spec"]["initContainers"]
+            .as_array()
+            .expect("empty_dir must still run init containers");
+        assert!(
+            init_containers
+                .iter()
+                .any(|c| c["name"] == WORKSPACE_INIT_CONTAINER_NAME),
+            "empty_dir must still run the workspace-init container so /sandbox is seeded"
+        );
+    }
+
+    #[test]
+    fn default_pvc_mode_declares_no_pod_level_workspace_volume() {
+        let spec = SandboxSpec {
+            template: Some(SandboxTemplate::default()),
+            ..SandboxSpec::default()
+        };
+        let cr = sandbox_to_k8s_spec_for_test(Some(&spec), &SandboxPodParams::default());
+
+        let vcts = cr["spec"]["volumeClaimTemplates"]
+            .as_array()
+            .expect("PVC mode must emit volumeClaimTemplates");
+        assert_eq!(vcts[0]["metadata"]["name"], WORKSPACE_VOLUME_NAME);
+
+        // The pod-level workspace volume is injected by the controller from the
+        // claim template, not by apply_workspace_persistence.
+        let has_pod_volume = cr["spec"]["podTemplate"]["spec"]["volumes"]
+            .as_array()
+            .is_some_and(|vols| vols.iter().any(|v| v["name"] == WORKSPACE_VOLUME_NAME));
+        assert!(
+            !has_pod_volume,
+            "PVC mode must not declare a pod-level workspace volume"
+        );
+    }
+
+    #[test]
+    fn per_sandbox_empty_dir_overrides_gateway_pvc_default() {
+        let template = SandboxTemplate {
+            driver_config: Some(json_struct(
+                serde_json::json!({ "workspace_volume": "empty_dir" }),
+            )),
+            ..SandboxTemplate::default()
+        };
+        let spec = SandboxSpec {
+            template: Some(template),
+            ..SandboxSpec::default()
+        };
+        // Gateway default is PVC.
+        let cr = sandbox_to_k8s_spec_for_test(Some(&spec), &SandboxPodParams::default());
+
+        assert!(
+            cr["spec"].get("volumeClaimTemplates").is_none(),
+            "per-sandbox empty_dir must override the gateway PVC default"
+        );
+        let has_pod_volume = cr["spec"]["podTemplate"]["spec"]["volumes"]
+            .as_array()
+            .is_some_and(|vols| {
+                vols.iter()
+                    .any(|v| v["name"] == WORKSPACE_VOLUME_NAME && v["emptyDir"].is_object())
+            });
+        assert!(
+            has_pod_volume,
+            "per-sandbox empty_dir must render an emptyDir workspace volume"
+        );
+    }
+
+    #[test]
+    fn per_sandbox_pvc_overrides_gateway_empty_dir_default() {
+        let template = SandboxTemplate {
+            driver_config: Some(json_struct(
+                serde_json::json!({ "workspace_volume": "persistent_volume_claim" }),
+            )),
+            ..SandboxTemplate::default()
+        };
+        let spec = SandboxSpec {
+            template: Some(template),
+            ..SandboxSpec::default()
+        };
+        let cr = sandbox_to_k8s_spec_for_test(Some(&spec), &empty_dir_params());
+
+        assert!(
+            cr["spec"]["volumeClaimTemplates"].is_array(),
+            "per-sandbox persistent_volume_claim must override the gateway empty_dir default"
+        );
+    }
+
+    fn agent_ephemeral_storage_request(cr: &serde_json::Value) -> Option<String> {
+        cr["spec"]["podTemplate"]["spec"]["containers"]
+            .as_array()?
+            .iter()
+            .find(|c| c["name"] == "agent")?["resources"]["requests"]["ephemeral-storage"]
+            .as_str()
+            .map(str::to_string)
+    }
+
+    #[test]
+    fn empty_dir_requests_ephemeral_storage_only_when_opted_in() {
+        let spec = SandboxSpec {
+            template: Some(SandboxTemplate::default()),
+            ..SandboxSpec::default()
+        };
+        let cr = sandbox_to_k8s_spec_for_test(Some(&spec), &empty_dir_params());
+        assert_eq!(agent_ephemeral_storage_request(&cr), None);
+
+        let opted_in = SandboxPodParams {
+            workspace_request_ephemeral_storage: true,
+            ..empty_dir_params()
+        };
+        let cr = sandbox_to_k8s_spec_for_test(Some(&spec), &opted_in);
+        assert_eq!(
+            agent_ephemeral_storage_request(&cr).as_deref(),
+            Some(DEFAULT_WORKSPACE_STORAGE_SIZE)
+        );
+
+        let pvc_opted_in = SandboxPodParams {
+            workspace_request_ephemeral_storage: true,
+            ..SandboxPodParams::default()
+        };
+        let cr = sandbox_to_k8s_spec_for_test(Some(&spec), &pvc_opted_in);
+        assert_eq!(agent_ephemeral_storage_request(&cr), None);
+    }
+
+    #[test]
+    fn explicit_agent_ephemeral_storage_request_wins_over_workspace_size() {
+        let template = SandboxTemplate {
+            driver_config: Some(json_struct(serde_json::json!({
+                "containers": {"agent": {"resources": {"requests": {"ephemeral-storage": "1Gi"}}}}
+            }))),
+            ..SandboxTemplate::default()
+        };
+        let spec = SandboxSpec {
+            template: Some(template),
+            ..SandboxSpec::default()
+        };
+        let params = SandboxPodParams {
+            workspace_request_ephemeral_storage: true,
+            ..empty_dir_params()
+        };
+        let cr = sandbox_to_k8s_spec_for_test(Some(&spec), &params);
+        assert_eq!(agent_ephemeral_storage_request(&cr).as_deref(), Some("1Gi"));
+    }
+
+    #[test]
+    fn per_sandbox_storage_size_sets_emptydir_size_limit() {
+        let template = SandboxTemplate {
+            driver_config: Some(json_struct(serde_json::json!({
+                "workspace_volume": "empty_dir",
+                "workspace_storage_size": "5Gi"
+            }))),
+            ..SandboxTemplate::default()
+        };
+        let spec = SandboxSpec {
+            template: Some(template),
+            ..SandboxSpec::default()
+        };
+        let cr = sandbox_to_k8s_spec_for_test(Some(&spec), &empty_dir_params());
+
+        let volumes = cr["spec"]["podTemplate"]["spec"]["volumes"]
+            .as_array()
+            .expect("podTemplate must declare pod-level volumes");
+        let workspace = volumes
+            .iter()
+            .find(|v| v["name"] == WORKSPACE_VOLUME_NAME)
+            .expect("workspace volume must exist");
+        assert_eq!(workspace["emptyDir"]["sizeLimit"], "5Gi");
+    }
+
+    #[test]
+    fn per_sandbox_storage_size_sets_pvc_request() {
+        let template = SandboxTemplate {
+            driver_config: Some(json_struct(
+                serde_json::json!({ "workspace_storage_size": "7Gi" }),
+            )),
+            ..SandboxTemplate::default()
+        };
+        let spec = SandboxSpec {
+            template: Some(template),
+            ..SandboxSpec::default()
+        };
+        let cr = sandbox_to_k8s_spec_for_test(Some(&spec), &SandboxPodParams::default());
+
+        let vcts = cr["spec"]["volumeClaimTemplates"]
+            .as_array()
+            .expect("PVC mode must emit volumeClaimTemplates");
+        assert_eq!(vcts[0]["spec"]["resources"]["requests"]["storage"], "7Gi");
+    }
+
+    #[test]
+    fn per_sandbox_storage_size_is_trimmed_and_zero_is_rejected() {
+        let spec_with = |size: &str| SandboxSpec {
+            template: Some(SandboxTemplate {
+                driver_config: Some(json_struct(serde_json::json!({
+                    "workspace_volume": "empty_dir",
+                    "workspace_storage_size": size
+                }))),
+                ..SandboxTemplate::default()
+            }),
+            ..SandboxSpec::default()
+        };
+        let cr = sandbox_to_k8s_spec_for_test(Some(&spec_with(" 5Gi ")), &empty_dir_params());
+        let volume = cr["spec"]["podTemplate"]["spec"]["volumes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|v| v["name"] == WORKSPACE_VOLUME_NAME)
+            .unwrap()
+            .clone();
+        assert_eq!(volume["emptyDir"]["sizeLimit"], "5Gi");
+
+        for invalid in ["0", "1e3"] {
+            let err = sandbox_to_k8s_spec(Some(&spec_with(invalid)), &empty_dir_params())
+                .expect_err("invalid workspace size must be rejected");
+            assert!(err.contains("workspace_storage_size"), "{err}");
+        }
+    }
+
+    #[tokio::test]
+    async fn admission_render_uses_gateway_workspace_settings() {
+        let driver = KubernetesComputeDriver::new_for_test(KubernetesComputeConfig {
+            workspace_volume: WorkspaceVolume::EmptyDir,
+            workspace_max_storage_size: "50Gi".to_string(),
+            ..Default::default()
+        });
+        let template = SandboxTemplate {
+            driver_config: Some(json_struct(
+                serde_json::json!({ "workspace_storage_size": "20Gi" }),
+            )),
+            ..SandboxTemplate::default()
+        };
+        let spec = SandboxSpec {
+            template: Some(template),
+            ..SandboxSpec::default()
+        };
+        let cr = sandbox_to_k8s_spec(Some(&spec), &driver.admission_pod_params())
+            .expect("a size under the gateway maximum must pass admission rendering");
+        assert!(cr["spec"].get("volumeClaimTemplates").is_none());
+    }
+
+    #[test]
+    fn per_sandbox_storage_size_above_max_is_rejected() {
+        let template = SandboxTemplate {
+            driver_config: Some(json_struct(
+                serde_json::json!({ "workspace_storage_size": "50Gi" }),
+            )),
+            ..SandboxTemplate::default()
+        };
+        let spec = SandboxSpec {
+            template: Some(template),
+            ..SandboxSpec::default()
+        };
+        // Default max is 10Gi.
+        let err = sandbox_to_k8s_spec(Some(&spec), &SandboxPodParams::default())
+            .expect_err("a size above the gateway maximum must be rejected");
+        assert!(
+            err.contains("exceeds the gateway maximum"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn driver_config_rejects_unknown_workspace_volume() {
+        let template = SandboxTemplate {
+            driver_config: Some(json_struct(
+                serde_json::json!({ "workspace_volume": "tmpfs" }),
+            )),
+            ..SandboxTemplate::default()
+        };
+        let err = KubernetesSandboxDriverConfig::from_template(&template)
+            .expect_err("unknown workspace_volume must be rejected");
+        assert!(err.contains("unknown variant"), "unexpected error: {err}");
     }
 
     // -----------------------------------------------------------------------
@@ -16198,6 +16785,7 @@ mod tests {
             ANNOTATION_SANDBOX_RUNTIME_BOOTSTRAP_SESSION,
             ANNOTATION_SANDBOX_RUNTIME_GENERATION,
             ANNOTATION_SANDBOX_RUNTIME_WORKLOAD_UID,
+            ANNOTATION_SANDBOX_RUNTIME_WORKLOAD_GATEWAY_GENERATION,
             ANNOTATION_SANDBOX_RUNTIME_SUPERVISOR_UID,
             ANNOTATION_SANDBOX_RUNTIME_NETWORK_POLICY_UID,
             ANNOTATION_SANDBOX_RUNTIME_NETWORK_POLICY_GENERATION,
@@ -16306,6 +16894,92 @@ mod tests {
             "stop".to_string(),
         );
         assert!(!sandbox_runtime_bootstrap_is_ready_to_complete(&sandbox));
+    }
+
+    fn workload_pod(status: serde_json::Value) -> Pod {
+        serde_json::from_value(serde_json::json!({
+            "metadata": {"name": "sb", "uid": "workload-uid"},
+            "status": status,
+        }))
+        .expect("valid pod")
+    }
+
+    #[test]
+    fn workload_runtime_termination_reports_an_oom_killed_agent() {
+        let pod = workload_pod(serde_json::json!({
+            "phase": "Failed",
+            "containerStatuses": [{
+                "name": "agent", "image": "i", "imageID": "", "ready": false, "restartCount": 0,
+                "state": {"terminated": {
+                    "exitCode": 137, "reason": "OOMKilled", "finishedAt": "2026-12-10T12:00:05Z"
+                }}
+            }]
+        }));
+        let termination = workload_runtime_termination(&pod).expect("termination");
+        assert_eq!(
+            termination.cause,
+            DriverRuntimeTerminationCause::OutOfMemory as i32
+        );
+        assert_eq!(termination.exit_code, 137);
+        assert_eq!(termination.reason, "OOMKilled");
+        assert_eq!(
+            termination.finished_at.map(|time| time.seconds),
+            Some(1_796_904_005)
+        );
+    }
+
+    #[test]
+    fn workload_runtime_termination_classifies_evictions_and_exits() {
+        let terminated = |exit_code: i32| {
+            serde_json::json!([{
+                "name": "agent", "image": "i", "imageID": "", "ready": false, "restartCount": 0,
+                "state": {"terminated": {"exitCode": exit_code, "reason": "Error"}}
+            }])
+        };
+        let evicted = workload_pod(serde_json::json!({
+            "phase": "Failed", "reason": "Evicted", "containerStatuses": terminated(143)
+        }));
+        let termination = workload_runtime_termination(&evicted).expect("termination");
+        assert_eq!(
+            termination.cause,
+            DriverRuntimeTerminationCause::Evicted as i32
+        );
+
+        let exited = workload_pod(serde_json::json!({
+            "phase": "Failed", "containerStatuses": terminated(1)
+        }));
+        let termination = workload_runtime_termination(&exited).expect("termination");
+        assert_eq!(
+            termination.cause,
+            DriverRuntimeTerminationCause::Exited as i32
+        );
+        assert_eq!(termination.exit_code, 1);
+    }
+
+    #[test]
+    fn workload_runtime_termination_ignores_running_and_deleted_pods() {
+        let running = workload_pod(serde_json::json!({
+            "phase": "Running",
+            "containerStatuses": [{
+                "name": "agent", "image": "i", "imageID": "", "ready": true, "restartCount": 0,
+                "state": {"running": {"startedAt": "2026-12-03T12:00:00Z"}}
+            }]
+        }));
+        assert!(workload_runtime_termination(&running).is_none());
+
+        let mut deleted = workload_pod(serde_json::json!({
+            "phase": "Failed",
+            "containerStatuses": [{
+                "name": "agent", "image": "i", "imageID": "", "ready": false, "restartCount": 0,
+                "state": {"terminated": {"exitCode": 143}}
+            }]
+        }));
+        assert!(workload_runtime_termination(&deleted).is_some());
+        deleted.metadata.deletion_timestamp =
+            Some(k8s_openapi::apimachinery::pkg::apis::meta::v1::Time(
+                "2026-12-03T12:00:00Z".parse().unwrap(),
+            ));
+        assert!(workload_runtime_termination(&deleted).is_none());
     }
 
     #[test]
@@ -16535,7 +17209,3 @@ mod tests {
 
     include!("lifecycle_tests.rs");
 }
-
-#[cfg(test)]
-#[path = "app_endpoint_lookup_tests.rs"]
-mod app_endpoint_lookup_tests;

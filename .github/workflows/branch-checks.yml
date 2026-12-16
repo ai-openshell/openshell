@@ -220,7 +220,7 @@ jobs:
             sdk/conformance/oauth-client-credentials.json
             sdk/conformance/oidc-token-bundle.json
           exclude: >-
-            target/* e2e/rust/target/* plans/* architecture/plans/*
+            target/* plans/* architecture/plans/*
             .cache/* .venv/*
             .github/* .agents/* .claude/* :(glob)**/node_modules/**
             .gitlab-ci.yml */.gitlab-ci.yml
@@ -270,7 +270,6 @@ jobs:
         shell: nix develop -c bash -euo pipefail {0}
         run: |
           cargo fmt --all -- --check
-          cargo fmt --manifest-path e2e/rust/Cargo.toml --all -- --check
           cargo fmt --manifest-path examples/governance-interceptor/Cargo.toml --all -- --check
           cargo fmt --manifest-path examples/supervisor-middleware-content-guard/Cargo.toml --all -- --check
           cargo fmt --manifest-path examples/isolation-backend-v8/Cargo.toml --all -- --check
@@ -279,9 +278,8 @@ jobs:
           cargo fmt --manifest-path tests/runner/Cargo.toml --all -- --check
           cargo fmt --manifest-path tests/suites/conformance/Cargo.toml --all -- --check
           cargo fmt --manifest-path tests/suites/continuity/Cargo.toml --all -- --check
-          cargo fmt --manifest-path tests/suites/drivers/docker/Cargo.toml --all -- --check
+          cargo fmt --manifest-path tests/suites/destructive/Cargo.toml --all -- --check
           cargo fmt --manifest-path tests/suites/drivers/kubernetes/Cargo.toml --all -- --check
-          cargo fmt --manifest-path tests/suites/drivers/podman/Cargo.toml --all -- --check
           cargo fmt --manifest-path tests/suites/features/Cargo.toml --all -- --check
           cargo fmt --manifest-path tests/support/Cargo.toml --all -- --check
 
@@ -320,9 +318,10 @@ jobs:
             system: x86_64-linux
           - runner: openshell-hosted-arm64-16
             system: aarch64-linux
-        # Add the consolidated macOS row only in the merge queue or on manual dispatch.
+        # Add the consolidated macOS row only on manual dispatch, so merge groups
+        # never wait for scarce macOS runners.
         include: >-
-          ${{ fromJSON((github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch')
+          ${{ fromJSON(github.event_name == 'workflow_dispatch'
             && '[{
               "platform": {"runner":"macos-15-xlarge","system":"aarch64-darwin"},
               "suite": {"label":"checks","checks":["build_modes","lint","test"]},
@@ -387,7 +386,6 @@ jobs:
           CARGO_TARGET_DIR: ${{ github.workspace }}/target
         run: |
           cargo clippy --locked --workspace --all-targets --features experimental -- -D warnings
-          cargo clippy --locked --manifest-path e2e/rust/Cargo.toml --all-targets -- -D warnings
           cargo clippy --locked --manifest-path examples/governance-interceptor/Cargo.toml --all-targets -- -D warnings
           cargo clippy --locked --manifest-path examples/supervisor-middleware-content-guard/Cargo.toml --all-targets -- -D warnings
           cargo clippy --locked --manifest-path examples/isolation-backend-v8/Cargo.toml --all-targets -- -D warnings
@@ -396,9 +394,8 @@ jobs:
           cargo clippy --locked --manifest-path tests/runner/Cargo.toml --all-targets -- -D warnings
           cargo clippy --locked --manifest-path tests/suites/conformance/Cargo.toml --workspace --all-targets -- -D warnings
           cargo clippy --locked --manifest-path tests/suites/continuity/Cargo.toml --workspace --all-targets -- -D warnings
-          cargo clippy --locked --manifest-path tests/suites/drivers/docker/Cargo.toml --workspace --all-targets -- -D warnings
+          cargo clippy --locked --manifest-path tests/suites/destructive/Cargo.toml --workspace --all-targets -- -D warnings
           cargo clippy --locked --manifest-path tests/suites/drivers/kubernetes/Cargo.toml --workspace --all-targets -- -D warnings
-          cargo clippy --locked --manifest-path tests/suites/drivers/podman/Cargo.toml --workspace --all-targets -- -D warnings
           cargo clippy --locked --manifest-path tests/suites/features/Cargo.toml --workspace --all-targets -- -D warnings
           cargo clippy --locked --manifest-path tests/support/Cargo.toml --all-targets -- -D warnings
 
@@ -541,6 +538,10 @@ jobs:
           cargo nextest run --locked --profile ci -p openshell-gateway --all-targets --no-default-features --features driver-launcher
           cargo nextest run --locked --profile ci -p openshell-gateway --all-targets --no-default-features --features compute-driver-kubernetes
 
+      - name: Verify driver-free gateway boundary
+        shell: nix develop -c bash -euo pipefail {0}
+        run: tasks/scripts/verify-no-compute-drivers.sh
+
   rust-gateway-extended-features:
     name: Rust gateway extended features
     runs-on: openshell-hosted-amd64-16
@@ -595,11 +596,6 @@ jobs:
 
       - name: Test Python scripts
         run: mise run test:python-scripts
-
-      - name: Test local gateway configuration helpers
-        run: |
-          bash tasks/scripts/test-gateway-pull-policy.sh
-          bash tasks/scripts/test-gateway-config.sh
 
       - name: Test release qualification summary
         run: mise run test:qualification-summary

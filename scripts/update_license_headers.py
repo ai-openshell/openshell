@@ -59,7 +59,6 @@ FILE_COMMENT_STYLES: dict[str, str] = {
 # Some consumer formats do not support comments. Keep SPDX data in
 # REUSE-compatible sidecars so these files remain valid inputs.
 SIDECAR_LICENSE_FILES: set[str] = {
-    "deploy/deb/control.in",
     "scripts/keycloak-realm.json",
     "sdk/conformance/oauth-client-credentials.json",
     "sdk/conformance/oidc-token-bundle.json",
@@ -68,7 +67,6 @@ SIDECAR_LICENSE_FILES: set[str] = {
 # Directories to skip entirely (relative to repo root).
 EXCLUDE_DIRS: set[str] = {
     "target",
-    "e2e/rust/target",
     "plans",
     "architecture/plans",
     "scripts/lint-mermaid/node_modules",
