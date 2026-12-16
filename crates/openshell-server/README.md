@@ -25,6 +25,21 @@ The gateway-facing token keeps its ordinary logical identity claims, with a new
 lineage that revokes the proposed launch's token. A fresh start clears the prepared
 identity and resumes the ordinary session derivation.
 
+## Gateway session transfers
+
+`supervisor_spread` uses durable member placement and capacity charges to pace
+idle shared-host transfers after gateway membership stabilizes. Hosts keep their
+physical supervisor and sandbox ownership terms. Dedicated sessions instead
+follow the gateway ring. Both paths use the session registry's idle handoff
+barrier, which fences relay/configuration admission before queuing redirects.
+Session cleanup retains the old owner record while the replacement publishes.
+
+`supervisor_drain` tracks relay setup and both transport halves with one shared
+lease, including relays opened through another gateway. Moving a control session
+does not cancel those transports. Gateway shutdown closes ownership admission,
+leaves placement, hands off control sessions, then waits for relay leases within
+the configured deadline before ending the runtime.
+
 ## Shared supervisor pool
 
 The `SharedSupervision` the gateway hands a compute driver that asks for it
@@ -418,48 +433,45 @@ renewal. The gateway checks declarations, configuration-instance and runtime
 identity, current session ownership, and the registered app endpoint
 under the sandbox mutation guard before acknowledging durable acceptance.
 
-The private `ComputeDriverAppEndpoints` extension resolves application endpoints
-separately from ordinary `GetSandbox` observation. A shared host registers its
-listener through `ResolveSupervisorAppEndpoint` after its assignment stream
-is accepted. The gateway persists the driver-validated address with the member's
-process identity and reuses it on reconnects from that process. A replacement
-process must register again. Registration failure leaves host capacity available
-and delays application publication while the gateway retries. Retries end with
-the host session, and late results cannot update a replacement session.
-Expired membership records retain their registration while assignments still
-charge that member; unused records remain eligible for normal pool cleanup.
+The gateway registers supervisor application endpoints through the authenticated
+host assignment stream in the shared topology. It derives the endpoint from the IP
+in the host's advertised runtime address and its configured application-listener
+port. Runtime and
+application listeners must share a reachable IP. The host confirms its bound app
+port in its hello. The gateway persists that confirmation with the member's process
+identity and listener endpoint. Reconnects of the same process reuse confirmation
+for the same configured port, without matching control-connection timestamps.
+Changing the process or port requires a new confirmation; assignment delivery
+continues while confirmation is unavailable. Acknowledged
+installations survive control-stream interruptions. Loopback and link-local backend
+IPs, including IPv4-mapped IPv6 forms, are rejected. Supervisor credentials authorize
+this address claim; no compute-driver RPC or Kubernetes Pod/Service lookup is
+involved. Keep supervisor credentials outside workloads and restrict connectivity
+to the intended supervisor network.
+
+The gateway persists the address with the member's process identity and reuses it
+on reconnects from that process. A process cannot change its runtime address.
+Replacement processes register again. Expired membership records retain their
+registration while assignments still charge that member; unused records remain
+eligible for normal pool cleanup.
 
 The gateway resolves the assignment from the authenticated sandbox's immutable
 ID and runtime generation. A durable `supervisor_application_assignment` lookup
 is published and withdrawn atomically with the assignment, including warm
-activation. Installation reports contain their installed configuration without
-an assignment handle. The gateway joins the derived assignment, its ownership
-term, the host's acknowledged attachment, and the registered listener without
-resolving the Kubernetes Sandbox resource. Runtime
-and ingress addresses are separate facts. Kubernetes currently validates the
-listener against the supervisor Pod and Service during host registration.
-The endpoint RPC accepts a member ID and runtime address, and returns the
-trusted listener's host and port with those coordinates echoed. Assignment and
-sandbox authority are established by the gateway. Unsupported drivers return
-`UNIMPLEMENTED`; an absent endpoint prevents application publication.
-In-process factories register the extension with
-`ComputeDriverBuildContext::register_app_endpoints`; standalone drivers register
-it on their existing endpoint. Supervisors cannot supply backend addresses.
+activation. Installation reports contain installed configuration without an
+assignment handle. The gateway joins the derived assignment, its ownership term,
+the host's acknowledged attachment, and the registered listener. Workload compute
+drivers do not participate in supervisor application endpoint registration.
 
 ```mermaid
 flowchart TB
     subgraph Control[Control plane]
         Host[Shared supervisor host]
         Gateway[Gateway]
-        Driver[Kubernetes compute driver]
-        Kube[Kubernetes API: supervisor Pod and Service]
         Store[(Gateway DB: registrations, generation-scoped assignments and installations)]
         Consumer[Discovery consumer]
-        Host -->|Authenticated host attach and installation reports| Gateway
+        Host -->|Authenticated host attach, runtime IP and installation reports| Gateway
         Gateway -->|Desired assignments and service configuration| Host
-        Gateway -->|ResolveSupervisorAppEndpoint: member ID and runtime address, at registration| Driver
-        Driver -->|Validate listener infrastructure| Kube
-        Driver -->|Trusted listener host and port| Gateway
         Gateway <-->|Resolve sandbox ID and generation and validate attachment evidence| Store
         Gateway -->|ServiceDiscovery snapshots and watch| Consumer
     end
@@ -646,14 +658,15 @@ until the supervisor acknowledges the replacement. Hash inputs and encoding are
 shared with gateway-mediated routing in `openshell-core::app_listener`.
 
 Discovery accepts an explicit workspace or the existing all-workspaces selector;
-omission fails. Consumers of a finite grant open one watch per granted workspace
-and combine the resulting views, replacing only the updated workspace's routes.
-Workspace users retain role/scope/membership authorization for every requested
-workspace; all-workspaces access requires platform administration or a dedicated
-certificate grant. Discovery certificates carry `OU=discovery`, use the configured
-TLS client CA, and receive authority only through the operator-managed fingerprint
-mapping at `gateway.auth.discovery_grants_file`. They never become user/operator
-principals. Certificate expiry and grant removal are rechecked on active watches.
+omission fails. Consumers may combine separate workspace watches as query filters.
+Workspace users retain role/scope/membership authorization; all-workspaces access
+requires platform administration or a dedicated discovery identity.
+`gateway.mtls_auth.discovery_enabled` defaults to false. When enabled, verified
+client certificates with `OU=discovery` may read snapshots and watches across
+all workspaces, using the configured TLS client CA. They never become user/operator
+principals, even when discovery authentication is disabled. Active watches recheck
+certificate expiry. Certificate issuance and renewal use the same external
+management process as operator certificates.
 
 `gateway.auth.discovery.max_watches` (128) and `max_watches_per_principal` (64)
 bound concurrent watches per gateway process. Size these for the number of
