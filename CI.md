@@ -847,7 +847,8 @@ pinned Envoy image ABI and glibc 2.28 floor. The regular image pipeline publishe
 and signs `service-router-envoy` alongside the gateway, sandbox, and supervisor images.
 
 The router has a separate Cargo workspace and Linux-only `service-router-envoy-v1`
-cache, seeded by `rust-cache.yml` with release and test artifacts. Its image jobs
-restore `service-router-envoy-amd64` or `service-router-envoy-arm64` layers from
-the same workflow. PR jobs only read these caches. Docker build actions keep
-cache credentials within the image-build step; `setup-buildx` exports none.
+cache, seeded by `rust-cache.yml` with release and test artifacts on cache misses.
+PR jobs only read this cache. Single-architecture Branch Checks image builds use
+Docker's default builder through the normal build task. Multi-architecture release
+builds use Buildx and its image cache; cache credentials stay within the image-build
+action, and `setup-buildx` exports none.

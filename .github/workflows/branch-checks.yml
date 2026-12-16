@@ -96,21 +96,14 @@ jobs:
         with:
           arch: ${{ matrix.arch }}
           upload-artifact: "false"
-      - uses: ./.github/actions/setup-buildx
       - name: Build image
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
+        shell: nix develop -c bash -euo pipefail {0}
         env:
-          DOCKER_BUILD_RECORD_UPLOAD: "false"
-        with:
-          context: .
-          builder: openshell
-          file: deploy/docker/Dockerfile.service-router-envoy
-          target: service-router-envoy
-          platforms: linux/${{ matrix.arch }}
-          tags: openshell/service-router-envoy:ci
-          load: true
-          provenance: false
-          cache-from: type=gha,version=2,scope=service-router-envoy-${{ matrix.arch }}
+          CONTAINER_ENGINE: docker
+          DOCKER_BUILDER: default
+          DOCKER_PLATFORM: linux/${{ matrix.arch }}
+          IMAGE_TAG: ci
+        run: mise run build:docker:service-router-envoy
       - name: Test real Envoy image
         shell: nix develop -c bash -euo pipefail {0}
         env:
