@@ -55,6 +55,8 @@ jobs:
           operations-per-run: 300
           sort-by: updated
 
+          exempt-pr-labels: lifecycle:frozen,state:frozen,roadmap
+
           stale-pr-message: >
             This pull request has had no activity for 14 days and is now marked stale.
             It may be closed in 14 days if there is no further activity.
