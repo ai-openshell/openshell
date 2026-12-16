@@ -32,7 +32,7 @@ prost-reflect = { version = "0.16.5", features = ["serde"] }
 axum = { version = "0.8", features = ["ws"] }
 tower = "0.5"
 tower-http = { version = "0.6", features = ["cors", "trace", "request-id"] }
-hyper = { version = "1.6", features = ["full"] }
+hyper = { version = "1.13.1", features = ["full"] }
 hyper-util = { version = "0.1", features = ["tokio", "server-auto"] }
 http = "1.2"
 http-body = "1.0"
