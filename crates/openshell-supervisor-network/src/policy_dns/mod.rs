@@ -365,10 +365,18 @@ impl<R: TrustedResolver> PolicyDnsService<R> {
                 .trusted_host_gateway
                 .filter(|address| family.accepts(*address))
                 .ok_or(PolicyDnsError::NoValidAddress)?;
+            // The backend pins the gateway, so its name never goes to DNS.
+            // Its IPv6 address still needs current NAT64 classification for
+            // the metadata check and for later connections to this mapping.
+            let nat64_epoch = if address.is_ipv6() {
+                Some(self.resolver.ensure_nat64_current().await?)
+            } else {
+                None
+            };
             TrustedAnswer {
                 addresses: vec![address],
                 ttl: MAX_MAPPING_TTL,
-                nat64_epoch: None,
+                nat64_epoch,
             }
         } else {
             match self

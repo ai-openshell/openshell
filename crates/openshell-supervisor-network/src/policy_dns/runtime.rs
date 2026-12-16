@@ -750,6 +750,87 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn ipv6_gateway_alias_rechecks_failed_startup_discovery_before_publishing() {
+        use crate::policy_dns::resolver::tests::{dns_response, spawn_mock_dns};
+        use hickory_proto::op::{Message, Query, ResponseCode};
+        use hickory_proto::rr::{Name, RData, RecordType, rdata::AAAA};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+
+        let _guard = crate::test_support::lock_nat64_test().await;
+        let gateway: IpAddr = "fd00:10::5054:ff:fe12:3456".parse().unwrap();
+        let mut query = Message::query();
+        query.add_query(Query::query(
+            Name::from_ascii("host.openshell.internal.").unwrap(),
+            RecordType::AAAA,
+        ));
+        let wire = query.to_vec().unwrap();
+
+        for recovered in [false, true] {
+            let ready = Arc::new(AtomicBool::new(false));
+            let upstream = Arc::clone(&ready);
+            let (server, hits, task) = spawn_mock_dns(move |request| {
+                // The gateway is pinned by the backend. Only discovery may go upstream.
+                assert_eq!(request.queries[0].name.to_ascii(), "ipv4only.arpa.");
+                let code = if upstream.load(Ordering::Acquire) {
+                    ResponseCode::NoError
+                } else {
+                    ResponseCode::ServFail
+                };
+                Some(dns_response(request, code, Vec::new()))
+            })
+            .await;
+            let resolver = SocketTrustedResolver::new(server);
+            assert!(resolver.discover_nat64().await.is_err());
+            ready.store(recovered, Ordering::Release);
+            let config = PolicyDnsRuntimeConfig::for_epoch(0).unwrap();
+            let policy = PolicyEngine::from(Arc::new(
+                crate::opa::OpaEngine::from_strings(
+                    include_str!("../../data/sandbox-policy.rego"),
+                    r"
+network_policies:
+  gateway:
+    name: gateway
+    endpoints:
+      - { host: host.openshell.internal, port: 8080, protocol: tcp }
+    binaries: [{ path: /usr/bin/python3 }]
+",
+                )
+                .unwrap(),
+            ));
+            let store = Arc::new(ResolvedEndpointStore::new(
+                StoreConfig::new(config.pools, MAX_MAPPINGS).unwrap(),
+            ));
+            let service = PolicyDnsService::new(policy, resolver, store, Some(gateway));
+            let bytes = handle_mediated_query(
+                &service,
+                DnsTransport::Udp,
+                &wire,
+                true,
+                tokio::time::Instant::now() + Duration::from_secs(1),
+            )
+            .await
+            .unwrap();
+            let response = Message::from_vec(&bytes).unwrap();
+            if recovered {
+                assert_eq!(response.metadata.response_code, ResponseCode::NoError);
+                let RData::AAAA(AAAA(address)) = response.answers[0].data else {
+                    panic!("expected a synthetic IPv6 gateway address");
+                };
+                assert!(config.ipv6_cidr.contains(&address));
+                let pinned = service.lookup_for_pin(address.into(), 8080).await.unwrap();
+                assert_eq!(pinned.record.pinned_addresses, [gateway]);
+                assert_eq!(pinned.record.nat64_epoch, Some(service.nat64_epoch()));
+                assert_eq!(hits.load(Ordering::Acquire), 2);
+            } else {
+                assert_eq!(response.metadata.response_code, ResponseCode::ServFail);
+                assert!(response.answers.is_empty());
+            }
+            task.abort();
+        }
+    }
+
+    #[tokio::test]
     async fn handle_mediated_query_reserves_headroom_for_configured_fallback() {
         use crate::policy_dns::{
             AddressFamily, NormalizedName, TrustedAnswer, TrustedResolveError,

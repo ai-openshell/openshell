@@ -765,7 +765,9 @@ is briefly empty or unreadable, OpenShell keeps the last valid server list. Each
 lookup retries timeouts and transport errors within a bounded deadline, rechecks
 `/etc/resolv.conf` once on failure, and falls back to the next configured server
 while returning explicit DNS responses such as `NXDOMAIN` or `REFUSED`
-immediately. Set `OPENSHELL_TRUSTED_DNS_SERVER` to pin a single upstream
+immediately. After failover, the supervisor uses the responding server for
+subsequent lookups until that server fails or the resolver configuration reloads.
+Set `OPENSHELL_TRUSTED_DNS_SERVER` to pin a single upstream
 resolver instead of tracking `/etc/resolv.conf`. Sandbox configuration logs
 record the active upstream servers at startup and whenever `/etc/resolv.conf`
 changes them.

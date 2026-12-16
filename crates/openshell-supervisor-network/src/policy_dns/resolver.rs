@@ -6,7 +6,7 @@
 //! Tracks up to [`MAX_UPSTREAM_SERVERS`] usable literal `nameserver` entries
 //! from `/etc/resolv.conf` (reloading on metadata change while retaining the
 //! last valid list) or an explicitly pinned resolver, retries timeouts and
-//! transport failures primary-first within a bounded shared lookup deadline,
+//! transport failures within a shared deadline, prefers a responsive fallback,
 //! and caches RFC 7050 (`ipv4only.arpa`) NAT64 discovery per
 //! `(generation, active_server)`.
 
@@ -77,7 +77,7 @@ pub(crate) struct TrustedAnswer {
     pub(crate) addresses: Vec<IpAddr>,
     pub(crate) ttl: Duration,
     /// Resolver NAT64 verification revision active when an IPv6 answer was
-    /// verified; `None` for IPv4, host-gateway aliases, and fixed test mocks.
+    /// verified; `None` for IPv4 and fixed test mocks.
     pub(crate) nat64_epoch: Option<u64>,
 }
 
@@ -309,7 +309,9 @@ impl ResolverState {
         }
         let server_matches = match pinned {
             Some((server, _)) => self.active_server == Some(server),
-            None => self.active_server.is_some(),
+            None => self
+                .active_server
+                .is_some_and(|active| self.servers.first() == Some(&active)),
         };
         if !server_matches {
             return Ok(false);
@@ -708,7 +710,9 @@ impl SocketTrustedResolver {
             }
             Err(error) => {
                 let epoch = state.invalidate_nat64(answered_server, &self.0.nat64_epoch);
-                if state.active_server.is_some() {
+                // A failed startup probe must not suppress the first live lookup.
+                // Back off only after an on-demand probe has also failed.
+                if allow_unverified_cooldown && state.active_server.is_some() {
                     state.unverified_retry_until = Some(Instant::now() + MIN_NAT64_CACHE_TTL);
                 }
                 Ok((epoch, Some(error)))
@@ -825,7 +829,14 @@ impl SocketTrustedResolver {
             if remaining.is_zero() {
                 return Err(ResolveError::Timeout);
             }
-            let attempt_timeout = self.0.exchange_timeout.min(remaining);
+            // Reserve a share for every remaining attempt, even with three
+            // servers or a shortened mediation budget. A fast failure leaves
+            // its unused time for the next attempt.
+            let attempts_left = ((servers.len() - server_idx) * ATTEMPTS_PER_SERVER
+                - server_attempts)
+                .min(MAX_TOTAL_ATTEMPTS - total_attempts);
+            let share = remaining / u32::try_from(attempts_left).expect("bounded DNS attempts");
+            let attempt_timeout = self.0.exchange_timeout.min(share);
             let server = servers[server_idx];
             if record_type == RecordType::AAAA && server_attempts == 0 {
                 self.record_aaaa_upstream_selection(server, probe_epochs, mode)?;
@@ -837,17 +848,30 @@ impl SocketTrustedResolver {
                 .exchange(server, name.clone(), record_type, attempt_timeout)
                 .await
             {
-                Ok(message) => {
+                reply @ (Ok(_) | Err(ResolveError::NxDomain)) => {
                     if record_type == RecordType::AAAA {
                         self.record_aaaa_upstream_selection(server, probe_epochs, mode)?;
                     }
-                    return Ok((Some(message), server));
-                }
-                Err(ResolveError::NxDomain) => {
-                    if record_type == RecordType::AAAA {
-                        self.record_aaaa_upstream_selection(server, probe_epochs, mode)?;
+                    if server_idx != 0 {
+                        // Keep CNAME hops on the responding server. Promote it for
+                        // later lookups only if no reload or concurrent failover
+                        // has replaced the snapshot we started with.
+                        let mut state = self.write_state();
+                        let current = state.config_epoch == probe_epochs.config
+                            && Arc::ptr_eq(&state.servers, servers);
+                        Arc::make_mut(servers).rotate_left(server_idx);
+                        if current {
+                            // A queries do not select an AAAA upstream before sending.
+                            // Retire any previous verification before exposing the
+                            // new preference to IPv6 pins or gateway lookups.
+                            if record_type == RecordType::A && state.active_server.is_some() {
+                                let _ =
+                                    state.invalidate_on_server_switch(server, &self.0.nat64_epoch);
+                            }
+                            state.servers = Arc::clone(servers);
+                        }
                     }
-                    return Ok((None, server));
+                    return Ok((reply.ok(), server));
                 }
                 Err(error @ (ResolveError::Timeout | ResolveError::Io(_))) => {
                     last_failure = error;
@@ -996,10 +1020,7 @@ impl TrustedResolver for SocketTrustedResolver {
                     .ensure_nat64(Some((server, probe_epochs.config)), Some(deadline), true)
                     .await
                 {
-                    Ok((epoch, _)) => {
-                        answer.nat64_epoch = Some(epoch);
-                    }
-                    Err(ResolveError::Timeout) => {
+                    Ok((_, Some(ResolveError::Timeout))) | Err(ResolveError::Timeout) => {
                         if let Some(epoch) = self.configured_fallback_epoch(
                             server,
                             probe_epochs.config,
@@ -1009,6 +1030,9 @@ impl TrustedResolver for SocketTrustedResolver {
                         } else {
                             return Err(ResolveError::Timeout);
                         }
+                    }
+                    Ok((epoch, _)) => {
+                        answer.nat64_epoch = Some(epoch);
                     }
                     Err(ResolveError::UpstreamChanged)
                         if attempt < 2 && Instant::now() < deadline =>
@@ -2299,9 +2323,8 @@ pub(in crate::policy_dns) mod tests {
         })
         .await;
 
-        // Failover from silent_primary spends 2 * 35ms = 70ms, leaving 30ms
-        // (< 70ms needed for two ipv4only.arpa attempts) so discovery hits the
-        // lookup deadline while unverified.
+        // Two of four attempts go to the silent primary, leaving less
+        // than two full exchanges for the pinned discovery probe.
         let resolver = SocketTrustedResolver::from_parts(
             vec![silent_primary, fallback_srv],
             None,
@@ -2412,5 +2435,284 @@ pub(in crate::policy_dns) mod tests {
         same_task.abort();
         silent_task.abort();
         fallback_task.abort();
+    }
+
+    #[tokio::test]
+    async fn sustained_primary_outage_keeps_backup_nat64_and_connections_available() {
+        let _guard = crate::test_support::lock_nat64_test().await;
+        let svc = NormalizedName::parse("svc.example").unwrap();
+        let alias = NormalizedName::parse("alias.example").unwrap();
+        let p1: Nat64Prefix = "3fff:7540:1::/96".parse().unwrap();
+        let p2: Nat64Prefix = "3fff:7540:2::/96".parse().unwrap();
+
+        let primary_silent = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let backup_silent = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+        let primary_flag = Arc::clone(&primary_silent);
+        let (primary_addr, primary_hits, primary_task) = spawn_mock_dns(move |req| {
+            if primary_flag.load(Ordering::Acquire) {
+                return None;
+            }
+            let query = &req.queries[0];
+            let qname = query.name.to_ascii().to_ascii_lowercase();
+            let rdata = match (qname.as_str(), query.query_type) {
+                ("ipv4only.arpa.", RecordType::AAAA) => {
+                    RData::AAAA(AAAA("3fff:7540:1::c000:aa".parse().unwrap()))
+                }
+                ("svc.example.", RecordType::AAAA) => {
+                    RData::AAAA(AAAA("3fff:7540:1::6810:84e5".parse().unwrap()))
+                }
+                ("svc.example.", RecordType::A) => RData::A(A::new(203, 0, 113, 11)),
+                _ => return Some(dns_response(req, ResponseCode::NXDomain, Vec::new())),
+            };
+            Some(dns_response(
+                req,
+                ResponseCode::NoError,
+                vec![Record::from_rdata(query.name.clone(), 120, rdata)],
+            ))
+        })
+        .await;
+
+        let backup_flag = Arc::clone(&backup_silent);
+        let (backup_addr, backup_hits, backup_task) = spawn_mock_dns(move |req| {
+            if backup_flag.load(Ordering::Acquire) {
+                return None;
+            }
+            let query = &req.queries[0];
+            let qname = query.name.to_ascii().to_ascii_lowercase();
+            let rdata = match (qname.as_str(), query.query_type) {
+                ("ipv4only.arpa.", RecordType::AAAA) => {
+                    RData::AAAA(AAAA("3fff:7540:2::c000:aa".parse().unwrap()))
+                }
+                ("alias.example.", RecordType::A | RecordType::AAAA) => {
+                    RData::CNAME(CNAME(Name::from_ascii("svc.example.").unwrap()))
+                }
+                ("svc.example.", RecordType::AAAA) => {
+                    RData::AAAA(AAAA("3fff:7540:2::6810:84e5".parse().unwrap()))
+                }
+                ("svc.example.", RecordType::A) => RData::A(A::new(203, 0, 113, 22)),
+                _ => return Some(dns_response(req, ResponseCode::NXDomain, Vec::new())),
+            };
+            Some(dns_response(
+                req,
+                ResponseCode::NoError,
+                vec![Record::from_rdata(query.name.clone(), 120, rdata)],
+            ))
+        })
+        .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("resolv.conf");
+        std::fs::write(&path, "nameserver 192.0.2.1\nnameserver 192.0.2.2\n").unwrap();
+        let metadata = std::fs::metadata(&path).unwrap();
+        // Match the production 1:4 exchange-to-lookup timeout ratio (2s / 8s).
+        let resolver = SocketTrustedResolver::from_parts(
+            vec![primary_addr, backup_addr],
+            Some(path.clone()),
+            Some(FileFingerprint::from_metadata(&metadata)),
+            Duration::from_millis(35),
+            Duration::from_millis(140),
+        );
+
+        // Initial discovery fails over from the silent primary to the backup.
+        assert_eq!(resolver.discover_nat64().await.unwrap(), vec![p2]);
+        let epoch1 = resolver.nat64_epoch();
+        assert!(!nat64::is_discovery_unverified());
+        let primary_hits_after_failover = primary_hits.load(Ordering::Acquire);
+        assert_eq!(primary_hits_after_failover, ATTEMPTS_PER_SERVER);
+
+        // Lookups, CNAME hops and discovery refreshes should all use the
+        // responding server without invalidating existing connections.
+        let aaaa = resolver.resolve(&svc, AddressFamily::Ipv6).await.unwrap();
+        assert_eq!(aaaa.nat64_epoch, Some(epoch1));
+        assert_eq!(resolver.nat64_epoch(), epoch1);
+        assert!(!nat64::is_discovery_unverified());
+        assert_eq!(
+            primary_hits.load(Ordering::Acquire),
+            primary_hits_after_failover
+        );
+
+        let a = resolver.resolve(&svc, AddressFamily::Ipv4).await.unwrap();
+        assert_eq!(a.addresses, [IpAddr::V4(Ipv4Addr::new(203, 0, 113, 22))]);
+        assert_eq!(
+            primary_hits.load(Ordering::Acquire),
+            primary_hits_after_failover
+        );
+
+        let cname_aaaa = resolver.resolve(&alias, AddressFamily::Ipv6).await.unwrap();
+        assert_eq!(cname_aaaa.nat64_epoch, Some(epoch1));
+        assert_eq!(
+            primary_hits.load(Ordering::Acquire),
+            primary_hits_after_failover
+        );
+
+        let (c1, c2) = tokio::join!(
+            resolver.resolve(&svc, AddressFamily::Ipv6),
+            resolver.resolve(&alias, AddressFamily::Ipv6),
+        );
+        assert_eq!(c1.unwrap().nat64_epoch, Some(epoch1));
+        assert_eq!(c2.unwrap().nat64_epoch, Some(epoch1));
+        assert_eq!(
+            resolver.with_current_nat64_epoch(epoch1, || true),
+            Some(true)
+        );
+        assert_eq!(
+            primary_hits.load(Ordering::Acquire),
+            primary_hits_after_failover
+        );
+
+        resolver.write_state().verified_until = Some(Instant::now() - Duration::from_secs(1));
+        assert_eq!(resolver.ensure_nat64_current().await.unwrap(), epoch1);
+        assert!(!nat64::is_discovery_unverified());
+        assert_eq!(
+            primary_hits.load(Ordering::Acquire),
+            primary_hits_after_failover
+        );
+
+        // When the backup fails and the primary has recovered, lookup wraps
+        //    around to primary, re-verifies primary's prefix, and stays on primary.
+        primary_silent.store(false, Ordering::Release);
+        backup_silent.store(true, Ordering::Release);
+        let recovered = resolver.resolve(&svc, AddressFamily::Ipv6).await.unwrap();
+        let epoch2 = resolver.nat64_epoch();
+        assert!(epoch2 > epoch1);
+        assert_eq!(recovered.nat64_epoch, Some(epoch2));
+        assert_eq!(resolver.read_state().discovered_prefixes, vec![p1]);
+        assert!(!nat64::is_discovery_unverified());
+
+        let backup_hits_after_failback = backup_hits.load(Ordering::Acquire);
+        let steady_primary = resolver.resolve(&svc, AddressFamily::Ipv6).await.unwrap();
+        assert_eq!(steady_primary.nat64_epoch, Some(epoch2));
+        assert_eq!(
+            backup_hits.load(Ordering::Acquire),
+            backup_hits_after_failback
+        );
+
+        // An A response can also promote a fallback. A cached IPv6 mapping
+        // must lose its verification before an alias lookup or dial uses it.
+        primary_silent.store(true, Ordering::Release);
+        backup_silent.store(false, Ordering::Release);
+        let switched = resolver.resolve(&svc, AddressFamily::Ipv4).await.unwrap();
+        assert_eq!(
+            switched.addresses,
+            [IpAddr::V4(Ipv4Addr::new(203, 0, 113, 22))]
+        );
+        assert_eq!(resolver.with_current_nat64_epoch(epoch2, || true), None);
+        assert!(nat64::is_discovery_unverified());
+        let refreshed = resolver.ensure_nat64_current().await.unwrap();
+        assert!(refreshed > epoch2);
+        assert_eq!(resolver.read_state().discovered_prefixes, vec![p2]);
+        assert!(!nat64::is_discovery_unverified());
+
+        // A configuration reload restores the order from the file.
+        write_resolv_conf_atomic(
+            &path,
+            "nameserver 192.0.2.2\nnameserver 192.0.2.1\n# reload\n",
+        );
+        let (reloaded_servers, reloaded_epochs) = resolver.refresh_resolv_conf(true).await;
+        assert!(reloaded_epochs.config > 1);
+        assert_eq!(
+            reloaded_servers[0],
+            "192.0.2.2:53".parse::<SocketAddr>().unwrap()
+        );
+
+        primary_task.abort();
+        backup_task.abort();
+    }
+
+    #[tokio::test]
+    async fn fallback_nxdomain_keeps_negative_nat64_discovery_current() {
+        let _guard = crate::test_support::lock_nat64_test().await;
+        let (silent, hits, silent_task) = spawn_mock_dns(|_| None).await;
+        let (backup, backup_hits, backup_task) =
+            spawn_mock_dns(|req| Some(dns_response(req, ResponseCode::NXDomain, Vec::new()))).await;
+        let resolver = SocketTrustedResolver::from_parts(
+            vec![silent, backup],
+            None,
+            None,
+            Duration::from_millis(35),
+            Duration::from_millis(140),
+        );
+
+        assert!(resolver.discover_nat64().await.unwrap().is_empty());
+        let verified = resolver.nat64_epoch();
+        assert_eq!(resolver.ensure_nat64_current().await.unwrap(), verified);
+        assert!(!nat64::is_discovery_unverified());
+        assert_eq!(hits.load(Ordering::Acquire), ATTEMPTS_PER_SERVER);
+        assert_eq!(backup_hits.load(Ordering::Acquire), 1);
+        silent_task.abort();
+        backup_task.abort();
+    }
+
+    #[tokio::test]
+    async fn three_server_failover_reaches_third_server_within_default_timeout_ratio() {
+        let name = NormalizedName::parse("third.example").unwrap();
+        let (silent1, hits1, task1) = spawn_mock_dns(|_| None).await;
+        let (silent2, hits2, task2) = spawn_mock_dns(|_| None).await;
+        let (healthy3, hits3, task3) = spawn_mock_dns(|req| {
+            let query = &req.queries[0];
+            let data = match query.name.to_ascii().as_str() {
+                "first.example." => {
+                    RData::CNAME(CNAME(Name::from_ascii("second.example.").unwrap()))
+                }
+                "second.example." => {
+                    RData::CNAME(CNAME(Name::from_ascii("third.example.").unwrap()))
+                }
+                _ => RData::A(A::new(203, 0, 113, 33)),
+            };
+            Some(dns_response(
+                req,
+                ResponseCode::NoError,
+                vec![Record::from_rdata(query.name.clone(), 60, data)],
+            ))
+        })
+        .await;
+
+        // Exact 1:4 exchange-to-lookup timeout ratio matching DEFAULT_EXCHANGE_TIMEOUT (2s)
+        // and DEFAULT_LOOKUP_TIMEOUT (8s).
+        let resolver = SocketTrustedResolver::from_parts(
+            vec![silent1, silent2, healthy3],
+            None,
+            None,
+            Duration::from_millis(35),
+            Duration::from_millis(140),
+        );
+
+        let first = resolver.resolve(&name, AddressFamily::Ipv4).await.unwrap();
+        assert_eq!(
+            first.addresses,
+            [IpAddr::V4(Ipv4Addr::new(203, 0, 113, 33))]
+        );
+        assert_eq!(hits3.load(Ordering::Acquire), 1);
+
+        assert_eq!(hits1.load(Ordering::Acquire), ATTEMPTS_PER_SERVER);
+        assert_eq!(hits2.load(Ordering::Acquire), ATTEMPTS_PER_SERVER);
+        let second = resolver.resolve(&name, AddressFamily::Ipv4).await.unwrap();
+        assert_eq!(
+            second.addresses,
+            [IpAddr::V4(Ipv4Addr::new(203, 0, 113, 33))]
+        );
+        assert_eq!(hits1.load(Ordering::Acquire), ATTEMPTS_PER_SERVER);
+        assert_eq!(hits2.load(Ordering::Acquire), ATTEMPTS_PER_SERVER);
+        assert_eq!(hits3.load(Ordering::Acquire), 2);
+
+        // Start cold so the first CNAME itself has to fail over.
+        let cold = SocketTrustedResolver::from_parts(
+            vec![silent1, silent2, healthy3],
+            None,
+            None,
+            Duration::from_millis(35),
+            Duration::from_millis(140),
+        );
+        let alias = NormalizedName::parse("first.example").unwrap();
+        let chained = cold.resolve(&alias, AddressFamily::Ipv4).await.unwrap();
+        assert_eq!(chained.addresses, first.addresses);
+        assert_eq!(hits1.load(Ordering::Acquire), 2 * ATTEMPTS_PER_SERVER);
+        assert_eq!(hits2.load(Ordering::Acquire), 2 * ATTEMPTS_PER_SERVER);
+        assert_eq!(hits3.load(Ordering::Acquire), 5);
+
+        task1.abort();
+        task2.abort();
+        task3.abort();
     }
 }
