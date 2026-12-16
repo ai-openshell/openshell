@@ -95,6 +95,18 @@ pub fn validate_open(
 /// The checks are the same: the request must name `backend_name` and the
 /// launch's session, and its runtime descriptor must match the provisioned
 /// boundary and the authenticated principal's sandbox.
+///
+/// `backend_name` is the backend's own identity, taken from the server's
+/// configuration. Never pass `request.backend_name`: the request comes from
+/// the caller, so the name check would then always succeed.
+///
+/// As with [`validate_open`], the caller must first authenticate the bearer
+/// with `SandboxProtocolAuthenticator` and pass the resulting `principal`.
+///
+/// This helper expects `request.driver_descriptor` to hold this crate's
+/// [`SandboxRuntimeDescriptor`] as JSON. A registered driver can send its own
+/// descriptor format; this helper rejects it with `InvalidArgument`, so such a
+/// backend must parse and check its own descriptor instead.
 pub fn validate_open_for_backend(
     request: &OpenBoundaryRequest,
     config: &BoundaryConfig,
