@@ -380,10 +380,11 @@ mutation_replay_window_seconds = 86400
 # "retain_last_valid" only when availability takes priority.
 policy_validation_failure_mode = "fail_closed"
 
-# How supervisors receive configuration. "poll" keeps periodic polling.
-# "push" sends configuration over the supervisor session to supervisors that
-# apply it; supervisors that do not support streamed configuration keep polling.
-config_delivery_mode = "poll"
+# How supervisors receive configuration. "push" (the default) sends
+# configuration over the supervisor session to supervisors that apply it;
+# supervisors that do not support streamed configuration keep polling.
+# "poll" keeps periodic polling for every supervisor.
+config_delivery_mode = "push"
 
 # Subject Alternative Names baked into the gateway server certificate.
 # Wildcard DNS SANs (e.g. "*.dev.openshell.localhost") also enable sandbox
