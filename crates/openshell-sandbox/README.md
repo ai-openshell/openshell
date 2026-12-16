@@ -62,10 +62,13 @@ pointing at the relay address, `OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf`, and
 `none` for `OTEL_EXPORTER_OTLP_COMPRESSION` and the traces, logs, and metrics
 compression variables, and removes any inherited traces, logs, or
 metrics endpoint variable. These defaults apply after the provider
-variables. If the creation request or a per-exec environment names a generic
-or signal-specific OTLP endpoint, the runtime injects nothing, and the
-workload exports to that endpoint under the sandbox's network policy. An
-endpoint in the image `ENV` does the same for the main process; exec children
+variables. If the creation request or a per-exec environment names the generic
+OTLP endpoint, the runtime injects nothing, and the workload exports to that
+endpoint under the sandbox's network policy. A traces, logs, or metrics
+endpoint leaves out the default for that signal only: the other signals still
+go to the relay with the relay protocol and compression set per signal, and the
+named signal keeps its own settings. An endpoint in the image `ENV` does the
+same for the main process; exec children
 start from a cleared environment (`ChildEnvironment::Cleared`), never see the
 image's endpoint, and still get the relay default.
 

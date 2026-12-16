@@ -1528,8 +1528,8 @@ mod tests {
             "the relay address must not appear: {variables:?}"
         );
 
-        // The creation request names its own endpoint: every caller value
-        // stays as declared and nothing points at the relay.
+        // The creation request names its own traces endpoint: every caller
+        // value stays as declared.
         let variables = probe(
             HashMap::from([
                 (
@@ -1555,13 +1555,23 @@ mod tests {
             get(&variables, OTEL_EXPORTER_OTLP_TRACES_COMPRESSION).as_deref(),
             Some("gzip")
         );
-        assert!(
-            !variables.contains_key(OTEL_EXPORTER_OTLP_ENDPOINT),
-            "nothing is injected when the caller named an endpoint: {variables:?}"
+        // Only the signal the caller named is left out; logs and metrics
+        // still reach the relay and keep the relay's protocol and compression.
+        assert_eq!(
+            get(&variables, OTEL_EXPORTER_OTLP_ENDPOINT).as_deref(),
+            Some(OTLP_RELAY_ENDPOINT),
+            "unnamed signals use the relay: {variables:?}"
         );
+        for key in [
+            OTEL_EXPORTER_OTLP_LOGS_COMPRESSION,
+            OTEL_EXPORTER_OTLP_METRICS_COMPRESSION,
+        ] {
+            assert_eq!(get(&variables, key).as_deref(), Some("none"), "{key}");
+        }
         assert!(
-            !variables.values().any(|value| value.contains("192.0.0.8")),
-            "the relay address must not appear: {variables:?}"
+            !variables.contains_key(OTEL_EXPORTER_OTLP_LOGS_ENDPOINT)
+                && !variables.contains_key(OTEL_EXPORTER_OTLP_METRICS_ENDPOINT),
+            "no signal-specific endpoint is injected: {variables:?}"
         );
     }
 
