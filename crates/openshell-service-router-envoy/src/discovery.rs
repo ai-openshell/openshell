@@ -201,7 +201,7 @@ async fn connect_client(cfg: &ProxyConfig) -> Result<OpenShellClient, Status> {
 }
 
 fn classify_watch_error(error: Status) -> Status {
-    if openshell_sdk::transport::is_definitive_transport_error(&error) {
+    if SdkError::from_status(error.clone()).is_definitive_transport_error() {
         Status::data_loss("discovery transport rejected credentials or returned invalid data")
     } else {
         error
