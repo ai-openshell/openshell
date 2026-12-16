@@ -370,7 +370,8 @@ impl ProvisioningDisplay {
 
     /// Set the active (in-progress) step shown on the spinner.
     pub fn set_active(&mut self, label: &str) {
-        if self.active_label == label {
+        if self.active_label == label && label == ProvisioningStep::WaitingToSchedule.active_label()
+        {
             return;
         }
         self.active_label = label.to_string();
@@ -1299,6 +1300,17 @@ mod tests {
             parse_duration_to_ms(&format!("{max_hours}h")).expect("parse"),
             max_hours * 3_600_000
         );
+    }
+
+    #[test]
+    fn requesting_sandbox_renders_the_initial_spinner_label() {
+        let mut display = ProvisioningDisplay::new();
+        display.set_active_step(ProvisioningStep::RequestingSandbox);
+        assert_eq!(
+            display.spinner.message(),
+            ProvisioningStep::RequestingSandbox.active_label()
+        );
+        display.clear();
     }
 
     #[test]

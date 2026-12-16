@@ -154,9 +154,10 @@ const ANNOTATION_ADDITIONAL_CA_GENERATION: &str = "openshell.ai/additional-ca-ge
 const ADDITIONAL_CA_CONFIG_MAP_PREFIX: &str = "openshell-additional-ca-";
 const ADDITIONAL_CA_DATA_KEY: &str = "ca.crt";
 
-/// A validated immutable `ConfigMap` generation selected for a supervisor Pod.
-/// This contains only an object name and non-secret digest; PEM bytes remain in
-/// the API object and are never copied into a workload template or Secret.
+/// A validated immutable `ConfigMap` generation selected for a dedicated
+/// supervisor Pod. This contains only an object name and non-secret digest;
+/// PEM bytes remain in the API object and are never copied into a workload
+/// template. Shared generations carry the public PEM in their launch material.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct NetworkAdditionalCaConfigMap {
     name: String,
@@ -1310,6 +1311,8 @@ impl KubernetesComputeDriver {
         config: KubernetesComputeConfig,
         shutdown_rx: tokio::sync::watch::Receiver<bool>,
         supervision: SharedSupervision,
+        network_trust_bundle: Option<NetworkSupervisorTrustBundle>,
+        supervisor_otlp_launch_bytes: usize,
     ) -> Result<Self, KubernetesDriverError> {
         if config.shared_supervisor.is_none() {
             return Err(KubernetesDriverError::Precondition(
@@ -1317,10 +1320,11 @@ impl KubernetesComputeDriver {
                     .to_string(),
             ));
         }
-        // The gateway refuses the additional destination CA under the shared
-        // supervisor topology fail-closed, so no trust bundle reaches this
-        // constructor.
-        Self::build(config, shutdown_rx, Some(supervision), None).await
+        validate_shared_network_trust_bundle(
+            network_trust_bundle.as_ref(),
+            supervisor_otlp_launch_bytes,
+        )?;
+        Self::build(config, shutdown_rx, Some(supervision), network_trust_bundle).await
     }
 
     async fn build(
@@ -4329,8 +4333,7 @@ impl KubernetesComputeDriver {
                 .await?;
                 // A restarted generation must revalidate immediately before
                 // resuming the gated supervisor as well as before creating
-                // it. The shared topology never carries an additional CA:
-                // the gateway refuses that combination fail-closed.
+                // it.
                 self.ensure_network_additional_ca_config_map(namespace)
                     .await?;
                 remove_scheduling_gates(&pods, &names.supervisor_pod).await?;
@@ -4343,6 +4346,7 @@ impl KubernetesComputeDriver {
                     runtime_descriptor,
                     launch_authentication,
                     proxy_ca,
+                    self.network_trust_bundle.as_ref(),
                 )?;
                 // The coordinator persists the launch material with the
                 // generation before it assigns the instance, so a restarted
@@ -4702,9 +4706,12 @@ impl KubernetesComputeDriver {
         // Validate the current gateway generation before touching a stopped
         // sandbox's stale companion. This detects equal-generation
         // delete/recreate tampering before a supervisor can be created or
-        // released, while running supervisors remain untouched.
-        self.ensure_network_additional_ca_config_map(&namespace)
-            .await?;
+        // released, while running supervisors remain untouched. Shared
+        // generations carry the bundle in their launch material instead.
+        if placement == SupervisorPlacement::Dedicated {
+            self.ensure_network_additional_ca_config_map(&namespace)
+                .await?;
+        }
         let mut stale_generations = sandbox_runtime_generation(&object).as_slice().to_vec();
         stale_generations.push(generation.as_str());
         self.delete_sandbox_runtime_supervisor(sandbox_id, &namespace, &stale_generations)
@@ -6264,7 +6271,7 @@ impl KubernetesComputeDriver {
         tokio::spawn(async move {
             let mut sandbox_name_to_id = std::collections::HashMap::<String, String>::new();
             let mut agent_pod_to_id = std::collections::HashMap::<String, String>::new();
-            let mut sandbox_id_to_kube_name = std::collections::HashMap::<String, String>::new();
+            let mut watch_targets = std::collections::HashMap::new();
             let mut last_scheduling_notice = std::collections::HashMap::<String, String>::new();
             let mut scheduling_refreshes =
                 std::collections::HashMap::<String, tokio::task::JoinHandle<()>>::new();
@@ -6279,6 +6286,7 @@ impl KubernetesComputeDriver {
                                 handle.abort();
                             }
                             let annotated_pod = annotated_workload_pod_name(&obj);
+                            let workload_uid = recorded_workload_uid(&obj).map(str::to_owned);
                             if let Ok((kube_name, sandbox)) = sandbox_from_object_with_sandbox_runtime_readiness(&readiness_client, readiness_shared.as_ref(), &namespace, obj).await {
                                 if has_condition_with_status(&sandbox, "Ready", "true") {
                                     last_scheduling_notice.remove(&sandbox.id);
@@ -6286,9 +6294,10 @@ impl KubernetesComputeDriver {
                                 update_indexes(
                                     &mut sandbox_name_to_id,
                                     &mut agent_pod_to_id,
-                                    &mut sandbox_id_to_kube_name,
+                                    &mut watch_targets,
                                     &kube_name,
                                     annotated_pod.as_deref(),
+                                    workload_uid,
                                     &sandbox,
                                 );
                                 let event = WatchSandboxesEvent {
@@ -6308,7 +6317,7 @@ impl KubernetesComputeDriver {
                                 remove_indexes(
                                     &mut sandbox_name_to_id,
                                     &mut agent_pod_to_id,
-                                    &mut sandbox_id_to_kube_name,
+                                    &mut watch_targets,
                                     &sandbox_id,
                                 );
                                 last_scheduling_notice.remove(&sandbox_id);
@@ -6345,6 +6354,7 @@ impl KubernetesComputeDriver {
                             if let Some((sandbox_id, platform_event)) = map_kube_event_to_platform(
                                 &sandbox_name_to_id,
                                 &agent_pod_to_id,
+                                &watch_targets,
                                 &obj,
                             ) {
                                 let should_refresh = is_live
@@ -6381,15 +6391,14 @@ impl KubernetesComputeDriver {
                                 // Sandbox CR, so refresh the snapshot off the watcher loop on
                                 // scheduling transitions instead of waiting for periodic reconcile.
                                 if should_refresh
-                                    && let Some(kube_name) =
-                                        sandbox_id_to_kube_name.get(&sandbox_id).cloned()
+                                    && let Some(target) = watch_targets.get(&sandbox_id)
                                 {
                                     let handle = spawn_sandbox_scheduling_refresh(
                                         sandbox_refresh_api.clone(),
                                         readiness_client.clone(),
                                         readiness_shared.clone(),
                                         namespace.clone(),
-                                        kube_name,
+                                        target.kube_name.clone(),
                                         tx.clone(),
                                     );
                                     if let Some(prev) =
@@ -6541,6 +6550,33 @@ struct SharedInstanceSecretRecord {
     warm: bool,
 }
 
+/// Check at startup that the additional CA and the supervisor OTLP headers and
+/// TLS files, JSON-encoded as in each launch bundle, leave room for the
+/// per-generation launch data.
+fn validate_shared_network_trust_bundle(
+    bundle: Option<&NetworkSupervisorTrustBundle>,
+    supervisor_otlp_launch_bytes: usize,
+) -> Result<(), KubernetesDriverError> {
+    let limit = openshell_supervisor_control::MAX_SHARED_TRUST_MATERIAL_BYTES;
+    let Some(bundle) = bundle else {
+        return Ok(());
+    };
+    let encoded_ca = std::str::from_utf8(bundle.pem())
+        .ok()
+        .and_then(|pem| serde_json::to_vec(pem).ok())
+        .ok_or_else(|| {
+            KubernetesDriverError::Precondition("additional_ca_bundle is not UTF-8 PEM".to_string())
+        })?
+        .len();
+    let total = encoded_ca.saturating_add(supervisor_otlp_launch_bytes);
+    if total > limit {
+        return Err(KubernetesDriverError::Precondition(format!(
+            "additional_ca_bundle and the supervisor OTLP headers and TLS files take {total} bytes of shared launch data, more than the {limit}-byte limit with a shared supervisor topology"
+        )));
+    }
+    Ok(())
+}
+
 /// Launch material of one shared-supervisor sandbox instance, taken from the
 /// generation's own Sandbox resource and gateway-issued credentials. The
 /// coordinator validates, encodes, persists, and assigns it.
@@ -6551,7 +6587,17 @@ fn shared_instance_registration(
     runtime_descriptor: openshell_sandbox_backend::boundary_protocol::SandboxRuntimeDescriptor,
     launch_authentication: &openshell_core::jwt::SandboxLaunchAuthentication,
     proxy_ca: crate::sandbox_runtime::ProxyCaMaterial,
+    network_trust_bundle: Option<&NetworkSupervisorTrustBundle>,
 ) -> Result<SandboxInstanceRegistration, KubernetesDriverError> {
+    let additional_ca_bundle = network_trust_bundle
+        .map(|bundle| {
+            String::from_utf8(bundle.pem().to_vec()).map_err(|_| {
+                KubernetesDriverError::Precondition(
+                    "the network supervisor additional destination CA is not UTF-8 PEM".to_string(),
+                )
+            })
+        })
+        .transpose()?;
     Ok(SandboxInstanceRegistration {
         route: route.to_string(),
         sandbox_id: sandbox_id.to_string(),
@@ -6584,6 +6630,7 @@ fn shared_instance_registration(
             certificate_pem: proxy_ca.certificate_pem,
             private_key_pem: openshell_supervisor_control::SecretPem::new(proxy_ca.private_key_pem),
         },
+        additional_ca_bundle,
         trace_context: RegistrationTraceContext::current(),
     })
 }
@@ -7804,17 +7851,12 @@ async fn sandbox_runtime_workload_pod(
     pod_name: &str,
     sandbox: &DynamicObject,
 ) -> (SandboxRuntimeControlAvailability, Option<Pod>) {
-    let Some(expected_uid) = sandbox
-        .metadata
-        .annotations
-        .as_ref()
-        .and_then(|annotations| annotations.get(ANNOTATION_SANDBOX_RUNTIME_WORKLOAD_UID))
-    else {
+    let Some(expected_uid) = recorded_workload_uid(sandbox) else {
         return (SandboxRuntimeControlAvailability::Unavailable, None);
     };
     let pods = Api::<Pod>::namespaced(client.clone(), namespace);
     match tokio::time::timeout(KUBE_API_TIMEOUT, pods.get_opt(pod_name)).await {
-        Ok(Ok(Some(pod))) if pod.metadata.uid.as_deref() == Some(expected_uid.as_str()) => {
+        Ok(Ok(Some(pod))) if pod.metadata.uid.as_deref() == Some(expected_uid) => {
             (SandboxRuntimeControlAvailability::Available, Some(pod))
         }
         Ok(Ok(_)) => (SandboxRuntimeControlAvailability::Unavailable, None),
@@ -7897,7 +7939,7 @@ async fn sandbox_runtime_supervisor_generation_matches(
         Ok(Ok(Some(pod))) if pod.metadata.uid.as_deref() == Some(expected_uid.as_str()) => {
             (SandboxRuntimeControlAvailability::Available, Some(pod))
         }
-        Ok(Ok(pod)) => (SandboxRuntimeControlAvailability::Unavailable, pod),
+        Ok(Ok(_)) => (SandboxRuntimeControlAvailability::Unavailable, None),
         Ok(Err(error)) => {
             warn!(pod = names.supervisor_pod, %error, "could not verify sandbox-runtime supervisor generation");
             (SandboxRuntimeControlAvailability::Unknown, None)
@@ -7971,11 +8013,7 @@ async fn sandbox_from_object_with_sandbox_runtime_readiness(
         }
         let annotations = obj.metadata.annotations.as_ref();
         let workload_lookup = if workload_pod_name(&obj, &name, &sandbox) == name {
-            (
-                annotations
-                    .is_some_and(|a| a.contains_key(ANNOTATION_SANDBOX_RUNTIME_WORKLOAD_UID)),
-                workload_pod,
-            )
+            (recorded_workload_uid(&obj).is_some(), workload_pod)
         } else {
             (false, None)
         };
@@ -8010,6 +8048,14 @@ async fn sandbox_from_object_with_sandbox_runtime_readiness(
     ))
     .await;
     Ok((name, sandbox))
+}
+
+fn recorded_workload_uid(obj: &DynamicObject) -> Option<&str> {
+    obj.metadata
+        .annotations
+        .as_ref()?
+        .get(ANNOTATION_SANDBOX_RUNTIME_WORKLOAD_UID)
+        .map(String::as_str)
 }
 
 fn annotated_workload_pod_name(obj: &DynamicObject) -> Option<String> {
@@ -8177,7 +8223,9 @@ async fn enrich_sandbox_pod_scheduling(
         prefetched_workload
     } else {
         let pod_name = workload_pod_name(obj, kube_name, sandbox);
-        fetch_pod_best_effort(&pods, &pod_name).await
+        fetch_pod_best_effort(&pods, &pod_name).await.filter(|pod| {
+            recorded_workload_uid(obj).is_none_or(|uid| pod.metadata.uid.as_deref() == Some(uid))
+        })
     };
     let workload_unschedulable = workload_pod.as_ref().and_then(pod_unschedulable_condition);
     let supervisor_pod = if workload_unschedulable.is_none()
@@ -8308,17 +8356,29 @@ fn sandbox_runtime_should_run(obj: &DynamicObject) -> bool {
         .is_none_or(|replicas| replicas > 0)
 }
 
+struct SandboxWatchTarget {
+    kube_name: String,
+    workload_uid: Option<String>,
+}
+
 fn update_indexes(
     sandbox_name_to_id: &mut std::collections::HashMap<String, String>,
     agent_pod_to_id: &mut std::collections::HashMap<String, String>,
-    sandbox_id_to_kube_name: &mut std::collections::HashMap<String, String>,
+    watch_targets: &mut std::collections::HashMap<String, SandboxWatchTarget>,
     kube_name: &str,
     annotated_pod_name: Option<&str>,
+    workload_uid: Option<String>,
     sandbox: &Sandbox,
 ) {
     if !kube_name.is_empty() {
         sandbox_name_to_id.insert(kube_name.to_string(), sandbox.id.clone());
-        sandbox_id_to_kube_name.insert(sandbox.id.clone(), kube_name.to_string());
+        watch_targets.insert(
+            sandbox.id.clone(),
+            SandboxWatchTarget {
+                kube_name: kube_name.to_string(),
+                workload_uid,
+            },
+        );
     }
     if let Some(pod_name) = annotated_pod_name.filter(|name| !name.is_empty()) {
         agent_pod_to_id.insert(pod_name.to_string(), sandbox.id.clone());
@@ -8333,17 +8393,18 @@ fn update_indexes(
 fn remove_indexes(
     sandbox_name_to_id: &mut std::collections::HashMap<String, String>,
     agent_pod_to_id: &mut std::collections::HashMap<String, String>,
-    sandbox_id_to_kube_name: &mut std::collections::HashMap<String, String>,
+    watch_targets: &mut std::collections::HashMap<String, SandboxWatchTarget>,
     sandbox_id: &str,
 ) {
     sandbox_name_to_id.retain(|_, value| value != sandbox_id);
     agent_pod_to_id.retain(|_, value| value != sandbox_id);
-    sandbox_id_to_kube_name.remove(sandbox_id);
+    watch_targets.remove(sandbox_id);
 }
 
 fn map_kube_event_to_platform(
     sandbox_name_to_id: &std::collections::HashMap<String, String>,
     agent_pod_to_id: &std::collections::HashMap<String, String>,
+    watch_targets: &std::collections::HashMap<String, SandboxWatchTarget>,
     obj: &KubeEventObj,
 ) -> Option<(String, PlatformEvent)> {
     let involved = obj.involved_object.clone();
@@ -8358,6 +8419,20 @@ fn map_kube_event_to_platform(
             .or_else(|| agent_pod_to_id.get(&involved_name).cloned())?,
         _ => return None,
     };
+
+    // Pod names can be reused, and the event watch can replay old generations.
+    if involved_kind == "Pod"
+        && matches!(
+            obj.reason.as_deref(),
+            Some("FailedScheduling" | "Scheduled")
+        )
+        && let Some(uid) = watch_targets
+            .get(&sandbox_id)
+            .and_then(|target| target.workload_uid.as_ref())
+        && involved.uid.as_ref() != Some(uid)
+    {
+        return None;
+    }
 
     let ts = obj
         .last_timestamp
@@ -11735,6 +11810,67 @@ mod tests {
     }
 
     #[test]
+    fn shared_topology_bounds_the_additional_ca_bundle() {
+        let limit = openshell_supervisor_control::MAX_SHARED_TRUST_MATERIAL_BYTES;
+        let bundle = |pem: Vec<u8>| {
+            NetworkSupervisorTrustBundle::new(
+                pem,
+                1,
+                "sha256:fixture",
+                PathBuf::from("/gateway-state/ca.crt"),
+            )
+        };
+        let bundle_of = |len: usize| bundle(vec![b'a'; len]);
+        let refused = |result: Result<(), KubernetesDriverError>| {
+            matches!(result, Err(KubernetesDriverError::Precondition(message))
+                if message.contains("additional_ca_bundle"))
+        };
+        // The JSON string quotes take two bytes of the budget.
+        let quotes = 2;
+
+        assert!(validate_shared_network_trust_bundle(None, 0).is_ok());
+        assert!(validate_shared_network_trust_bundle(None, limit + 1).is_ok());
+        assert!(validate_shared_network_trust_bundle(Some(&bundle_of(limit - quotes)), 0).is_ok());
+        assert!(refused(validate_shared_network_trust_bundle(
+            Some(&bundle_of(limit - quotes + 1)),
+            0
+        )));
+        assert!(refused(validate_shared_network_trust_bundle(
+            Some(&bundle_of(limit - quotes - 10)),
+            11
+        )));
+        assert!(refused(validate_shared_network_trust_bundle(
+            Some(&bundle(vec![0xff; 16])),
+            0
+        )));
+    }
+
+    #[test]
+    fn shared_topology_budgets_the_encoded_additional_ca_bundle() {
+        let limit = openshell_supervisor_control::MAX_SHARED_TRUST_MATERIAL_BYTES;
+        let bundle = |pem: Vec<u8>| {
+            NetworkSupervisorTrustBundle::new(
+                pem,
+                1,
+                "sha256:fixture",
+                PathBuf::from("/gateway-state/ca.crt"),
+            )
+        };
+
+        // Each newline encodes as two bytes, so a bundle within the raw cap
+        // can exceed it once encoded.
+        let newlines = bundle(vec![b'\n'; limit / 2]);
+        assert!(newlines.pem().len() <= limit);
+        assert!(validate_shared_network_trust_bundle(Some(&newlines), 0).is_err());
+
+        // A CA within the raw cap with roughly 24 KiB of headers on each of
+        // the three supervisor exports.
+        let ca = bundle(vec![b'a'; 185 * 1024]);
+        assert!(validate_shared_network_trust_bundle(Some(&ca), 0).is_ok());
+        assert!(validate_shared_network_trust_bundle(Some(&ca), 3 * 24 * 1024).is_err());
+    }
+
+    #[test]
     fn destination_trust_config_map_is_immutable_content_addressed_and_retained() {
         let digest = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
         let bundle = network_trust_bundle("gateway-a", digest);
@@ -14153,7 +14289,7 @@ mod tests {
 
     #[test]
     fn map_kube_event_to_platform_matches_annotated_workload_pod_name() {
-        let (mut names, mut pods, mut kube_names) = (
+        let (mut names, mut pods, mut targets) = (
             std::collections::HashMap::new(),
             std::collections::HashMap::new(),
             std::collections::HashMap::new(),
@@ -14165,9 +14301,10 @@ mod tests {
         update_indexes(
             &mut names,
             &mut pods,
-            &mut kube_names,
+            &mut targets,
             "sb-cr-name",
             Some("annotated-workload-pod"),
+            None,
             &sandbox,
         );
 
@@ -14180,18 +14317,61 @@ mod tests {
         }))
         .expect("valid kube event");
 
-        let (sandbox_id, ev) =
-            map_kube_event_to_platform(&names, &pods, &kube_event).expect("event should map");
+        let (sandbox_id, ev) = map_kube_event_to_platform(&names, &pods, &targets, &kube_event)
+            .expect("event should map");
         assert_eq!(sandbox_id, "sb-123");
         assert_eq!(ev.reason, "FailedScheduling");
         assert_eq!(ev.message, "0/2 nodes are available: 2 Insufficient cpu.");
         assert_eq!(
-            kube_names.get("sb-123").map(String::as_str),
+            targets
+                .get("sb-123")
+                .map(|target| target.kube_name.as_str()),
             Some("sb-cr-name")
         );
 
-        remove_indexes(&mut names, &mut pods, &mut kube_names, "sb-123");
-        assert!(names.is_empty() && pods.is_empty() && kube_names.is_empty());
+        let mut obj = sandbox_cr("sb-cr-name");
+        obj.metadata.annotations = Some(BTreeMap::from([
+            (
+                SANDBOX_POD_NAME_ANNOTATION.into(),
+                "annotated-workload-pod".into(),
+            ),
+            (
+                ANNOTATION_SANDBOX_RUNTIME_WORKLOAD_UID.into(),
+                "current".into(),
+            ),
+        ]));
+        let annotated_pod = annotated_workload_pod_name(&obj);
+        update_indexes(
+            &mut names,
+            &mut pods,
+            &mut targets,
+            "sb-cr-name",
+            annotated_pod.as_deref(),
+            recorded_workload_uid(&obj).map(str::to_owned),
+            &sandbox,
+        );
+        let mut event = kube_event;
+        for reason in ["FailedScheduling", "Scheduled"] {
+            event.reason = Some(reason.into());
+            for name in ["annotated-workload-pod", "sb-cr-name"] {
+                event.involved_object.name = Some(name.into());
+                for (uid, expected) in [
+                    (Some("other"), false),
+                    (None, false),
+                    (Some("current"), true),
+                ] {
+                    event.involved_object.uid = uid.map(str::to_string);
+                    assert_eq!(
+                        map_kube_event_to_platform(&names, &pods, &targets, &event).is_some(),
+                        expected,
+                        "{reason} for {name} with UID {uid:?}"
+                    );
+                }
+            }
+        }
+
+        remove_indexes(&mut names, &mut pods, &mut targets, "sb-123");
+        assert!(names.is_empty() && pods.is_empty() && targets.is_empty());
     }
 
     fn pod_with(
@@ -14231,6 +14411,85 @@ mod tests {
                 "Sandbox",
             )),
         )
+    }
+
+    fn scheduling_client() -> Client {
+        Client::new(
+            tower::service_fn(|request: http::Request<kube::client::Body>| async move {
+                let name = request.uri().path().rsplit('/').next().unwrap();
+                let mut pod = pod_with(
+                    name,
+                    None,
+                    "Pending",
+                    "False",
+                    Some(("Unschedulable", "Insufficient memory")),
+                );
+                pod.metadata.uid = Some("current".into());
+                Ok::<_, std::convert::Infallible>(kube_test_response(
+                    http::StatusCode::OK,
+                    serde_json::to_value(pod).unwrap(),
+                ))
+            }),
+            "openshell",
+        )
+    }
+
+    #[tokio::test]
+    async fn scheduling_excludes_replacement_supervisor_pods() {
+        let client = scheduling_client();
+        let mut obj = sandbox_cr("sandbox");
+        for (uid, matches) in [("current", true), ("previous", false)] {
+            obj.metadata.annotations = Some(BTreeMap::from([(
+                ANNOTATION_SANDBOX_RUNTIME_SUPERVISOR_UID.into(),
+                uid.into(),
+            )]));
+            let (availability, pod) = sandbox_runtime_supervisor_generation_matches(
+                &client,
+                "openshell",
+                "sandbox",
+                &obj,
+            )
+            .await;
+            assert_eq!(
+                availability == SandboxRuntimeControlAvailability::Available,
+                matches
+            );
+            assert_eq!(pod.is_some(), matches);
+        }
+    }
+
+    #[tokio::test]
+    async fn scheduling_checks_annotated_workload_uid_when_recorded() {
+        let client = scheduling_client();
+        for (uid, expected) in [
+            (None, true),
+            (Some("current"), true),
+            (Some("previous"), false),
+        ] {
+            let mut obj = sandbox_cr("sandbox");
+            let mut annotations =
+                BTreeMap::from([(SANDBOX_POD_NAME_ANNOTATION.into(), "workload".into())]);
+            if let Some(uid) = uid {
+                annotations.insert(ANNOTATION_SANDBOX_RUNTIME_WORKLOAD_UID.into(), uid.into());
+            }
+            obj.metadata.annotations = Some(annotations);
+            let mut sandbox = Sandbox::default();
+            enrich_sandbox_pod_scheduling(
+                &client,
+                "openshell",
+                "sandbox",
+                &obj,
+                &mut sandbox,
+                (false, None),
+                (false, None),
+            )
+            .await;
+            assert_eq!(
+                has_condition_with_status(&sandbox, CONDITION_POD_SCHEDULED, "False"),
+                expected,
+                "recorded UID: {uid:?}"
+            );
+        }
     }
 
     #[test]
