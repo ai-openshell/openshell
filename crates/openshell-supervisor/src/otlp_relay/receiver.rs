@@ -115,7 +115,7 @@ impl OtlpConnectionServer {
         self.accepting.store(false, Ordering::SeqCst);
     }
 
-    /// Drops the buffer sender so the export task observes end of input once
+    /// Drops the buffer sender so the export workers observe end of input once
     /// the buffer drains. Requests still in flight answer 503.
     pub fn close_buffer(&self) {
         lock(&self.buffer_tx).take();

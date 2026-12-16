@@ -310,6 +310,11 @@ impl Decoder for ResponseDecoder {
 /// Collector doubles shared with the lifecycle tests in the parent module.
 #[cfg(test)]
 pub mod test_util {
+    use bytes::Bytes;
+    use http_body_util::BodyExt as _;
+
+    use super::Signal;
+
     /// A loopback listener that accepts TCP connections and never answers,
     /// so an export's HTTP/2 PING goes unanswered. Deterministic on every
     /// platform, unlike an unroutable address.
@@ -338,6 +343,64 @@ pub mod test_util {
     }
 
     impl Drop for SilentCollector {
+        fn drop(&mut self) {
+            self.task.abort();
+        }
+    }
+
+    /// A loopback OTLP/HTTP collector that answers 200 to every request
+    /// except log exports, which it receives and never answers. Each request
+    /// path is sent on `requests` once its body is in.
+    pub struct LogsHangCollector {
+        pub endpoint: String,
+        pub requests: tokio::sync::mpsc::UnboundedReceiver<String>,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    impl LogsHangCollector {
+        pub async fn start() -> Self {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let endpoint = format!("http://{}", listener.local_addr().unwrap());
+            let (tx, requests) = tokio::sync::mpsc::unbounded_channel();
+            let task = tokio::spawn(async move {
+                loop {
+                    let Ok((stream, _)) = listener.accept().await else {
+                        continue;
+                    };
+                    let tx = tx.clone();
+                    tokio::spawn(async move {
+                        let service = hyper::service::service_fn(
+                            move |request: http::Request<hyper::body::Incoming>| {
+                                let tx = tx.clone();
+                                async move {
+                                    let path = request.uri().path().to_string();
+                                    request.into_body().collect().await?;
+                                    let hang = path == Signal::Logs.http_path();
+                                    let _ = tx.send(path);
+                                    if hang {
+                                        std::future::pending::<()>().await;
+                                    }
+                                    Ok::<_, hyper::Error>(http::Response::new(
+                                        http_body_util::Full::new(Bytes::new()),
+                                    ))
+                                }
+                            },
+                        );
+                        let _ = hyper::server::conn::http1::Builder::new()
+                            .serve_connection(hyper_util::rt::TokioIo::new(stream), service)
+                            .await;
+                    });
+                }
+            });
+            Self {
+                endpoint,
+                requests,
+                task,
+            }
+        }
+    }
+
+    impl Drop for LogsHangCollector {
         fn drop(&mut self) {
             self.task.abort();
         }

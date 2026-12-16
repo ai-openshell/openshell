@@ -30,7 +30,7 @@ use openshell_supervisor_network::proxy::{
     ReservedDestination, ReservedStreamFuture, ReservedStreamHandler,
 };
 use tokio::sync::watch;
-use tokio::task::JoinHandle;
+use tokio::task::{JoinError, JoinHandle, JoinSet};
 use tracing::{info, warn};
 
 use self::buffer::new_buffer;
@@ -38,7 +38,7 @@ use self::exporter::Exporter;
 use self::receiver::{OtlpConnectionServer, ReceiverHandle};
 
 /// An OTLP signal the relay forwards.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Signal {
     Traces,
     Logs,
@@ -99,8 +99,9 @@ pub const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
 /// [`MAX_BODY_BYTES`] (32 MiB); and the working set of the
 /// [`ENRICHMENT_CONCURRENCY`] enrichments in progress, each about twice the
 /// body plus at most about 1 MiB of decoded resource elements (about
-/// 12 MiB). On top of that, the export task holds the batch it took from
-/// the buffer and tonic encodes a copy of it, one batch each (about 4 MiB).
+/// 12 MiB). On top of that, each of the two export workers (traces, and
+/// logs and metrics) holds the batch it took from the buffer and tonic
+/// encodes a copy of it, one batch each (about 8 MiB).
 /// Every allocation is sized to its content before it is held.
 pub const MAX_ENRICHED_BYTES: usize =
     MAX_BODY_BYTES + enrichment::MAX_RESOURCE_SPANS * enrichment::ATTRIBUTION_BYTES_PER_ENTRY;
@@ -119,8 +120,9 @@ pub const MAX_CONCURRENT_CONNECTIONS: usize = 16;
 pub const ENRICHMENT_CONCURRENCY: usize = 2;
 /// Number of enriched trace batches held between receipt and export. Logs
 /// and metrics each get a quarter of it in a buffer of their own, so a chatty
-/// signal cannot fill the others' buffers; the export task drains them in
-/// random order, except that traces go first once the relay shuts down.
+/// signal cannot fill the others' buffers. Traces have an export worker of
+/// their own, so a slow logs or metrics export cannot hold them up; the other
+/// worker drains logs and metrics in random order.
 pub const BUFFER_CAPACITY: usize = 32;
 /// Deadline for one export attempt to the collector.
 pub const EXPORT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -378,14 +380,14 @@ impl std::error::Error for StartError {}
 pub struct OtlpRelay {
     server: Arc<OtlpConnectionServer>,
     receiver: Option<ReceiverHandle>,
-    export_task: JoinHandle<()>,
+    export_tasks: JoinSet<()>,
     summary_task: JoinHandle<()>,
     counters: Arc<RelayCounters>,
 }
 
 impl Drop for OtlpRelay {
     fn drop(&mut self) {
-        self.export_task.abort();
+        self.export_tasks.abort_all();
         self.summary_task.abort();
         // A lifecycle path that drops the relay without `shutdown` discards
         // whatever is still buffered or in flight; count it so the final
@@ -547,7 +549,7 @@ pub fn activate(
 }
 
 /// Builds the relay around a prepared exporter. `export_gate`, when given,
-/// holds the export task until it reads `true`; tests use it to keep batches
+/// holds the export tasks until it reads `true`; tests use it to keep batches
 /// buffered.
 fn assemble(
     exporter: Exporter,
@@ -556,16 +558,21 @@ fn assemble(
 ) -> (OtlpRelay, ReservedDestination) {
     let counters = Arc::new(RelayCounters::default());
     let (buffer_tx, mut buffer_rx) = new_buffer(BUFFER_CAPACITY);
+    let trace_rx = buffer_rx.split_off_traces();
     let (server, receiver) =
         OtlpConnectionServer::new(buffer_tx, sandbox_id, Arc::clone(&counters));
 
-    let export_task = tokio::spawn({
+    let exporter = Arc::new(exporter);
+    let mut export_tasks = JoinSet::new();
+    for mut queue in [trace_rx, buffer_rx] {
+        let exporter = Arc::clone(&exporter);
         let counters = Arc::clone(&counters);
-        async move {
+        let export_gate = export_gate.clone();
+        export_tasks.spawn(async move {
             if let Some(mut gate) = export_gate {
                 let _ = gate.wait_for(|open| *open).await;
             }
-            while let Some((signal, batch)) = buffer_rx.recv().await {
+            while let Some((signal, batch)) = queue.recv().await {
                 match exporter.export(signal, batch).await {
                     Ok(()) => counters.record_export_success(signal),
                     Err(error) => {
@@ -573,8 +580,8 @@ fn assemble(
                     }
                 }
             }
-        }
-    });
+        });
+    }
     let summary_task = tokio::spawn(summary_loop(Arc::clone(&counters)));
 
     let reserved = ReservedDestination {
@@ -584,7 +591,7 @@ fn assemble(
     let relay = OtlpRelay {
         server,
         receiver: Some(receiver),
-        export_task,
+        export_tasks,
         summary_task,
         counters,
     };
@@ -612,6 +619,15 @@ async fn summary_loop(counters: Arc<RelayCounters>) {
             counters.log_summary();
         }
     }
+}
+
+/// Waits for every export worker to finish, stopping at the first one that
+/// ended abnormally.
+async fn join_exports(tasks: &mut JoinSet<()>) -> Result<(), JoinError> {
+    while let Some(result) = tasks.join_next().await {
+        result?;
+    }
+    Ok(())
 }
 
 fn elapsed_ms(since: Instant) -> u64 {
@@ -675,8 +691,7 @@ impl OtlpRelay {
         self.server.close_buffer();
 
         if self.counters.collector_down() {
-            self.export_task.abort();
-            let _ = (&mut self.export_task).await;
+            self.export_tasks.shutdown().await;
             let discarded = self.counters.discard_pending();
             if discarded > 0 {
                 warn!(
@@ -690,7 +705,7 @@ impl OtlpRelay {
         }
 
         let remaining = flush_bound.saturating_sub(started.elapsed());
-        match tokio::time::timeout(remaining, &mut self.export_task).await {
+        match tokio::time::timeout(remaining, join_exports(&mut self.export_tasks)).await {
             Ok(Ok(())) => {
                 info!(
                     flushed = self.counters.snapshot().exported - exported_before,
@@ -699,6 +714,7 @@ impl OtlpRelay {
                 );
             }
             Ok(Err(join_error)) => {
+                self.export_tasks.shutdown().await;
                 let discarded = self.counters.discard_pending();
                 warn!(
                     %join_error,
@@ -710,8 +726,7 @@ impl OtlpRelay {
                 // Let the cancellation land before reading the counters, so
                 // an export that completed in the meantime is not counted as
                 // discarded.
-                self.export_task.abort();
-                let _ = (&mut self.export_task).await;
+                self.export_tasks.shutdown().await;
                 let discarded = self.counters.discard_pending();
                 warn!(
                     discarded,
@@ -738,7 +753,7 @@ mod tests {
         encoded_request, encoded_request_with_large_span, logs_and_metrics_requests,
     };
     use super::enrichment::{SANDBOX_ID_KEY, SOURCE_KEY, SOURCE_VALUE};
-    use super::exporter::test_util::SilentCollector;
+    use super::exporter::test_util::{LogsHangCollector, SilentCollector};
     use super::receiver::test_util::{connect, read_head, request, send};
     use super::*;
 
@@ -1696,6 +1711,38 @@ mod tests {
         let summaries = logs.events(tracing::Level::INFO, "OTLP relay summary");
         assert_eq!(summaries.len(), 1, "exported batches get a final summary");
         assert_eq!(summaries[0].field("traces_exported"), Some(3));
+    }
+
+    #[tokio::test]
+    async fn a_hanging_logs_export_does_not_hold_up_traces_at_shutdown() {
+        let _guard = LogCapture::default().install();
+        let mut collector = LogsHangCollector::start().await;
+        let exporter = Exporter::new(
+            &collector.endpoint,
+            OtlpProtocol::HttpProtobuf,
+            http::HeaderMap::new(),
+            None,
+        )
+        .unwrap();
+        let (relay, _reserved) = assemble(exporter, "sb-test".into(), None);
+        let counters = Arc::clone(&relay.counters);
+
+        let (logs, _) = logs_and_metrics_requests();
+        let mut client = connect(&relay.server);
+        let body = logs.encode_to_vec();
+        let response = send(&mut client, &request("POST", "/v1/logs", PROTOBUF, &body)).await;
+        assert_eq!(response.status, 200);
+        assert_eq!(collector.requests.recv().await.unwrap(), "/v1/logs");
+        assert_eq!(post(&relay, "last-span").await, 200);
+
+        let bound = Duration::from_secs(1);
+        let started = Instant::now();
+        relay.shutdown(bound).await;
+        assert!(started.elapsed() < bound + Duration::from_secs(1));
+
+        assert_eq!(collector.requests.recv().await.unwrap(), "/v1/traces");
+        assert_eq!(counters.counts(Signal::Traces).snapshot().exported, 1);
+        assert_eq!(counters.counts(Signal::Logs).snapshot().export_failures, 1);
     }
 
     #[tokio::test]

@@ -2,13 +2,15 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Bounded buffers of enriched, encoded batches between the receiver and the
-//! export task, one per signal.
+//! export workers, one per signal.
 //!
 //! Sending never blocks and never drops silently: a full buffer surfaces as
 //! [`BufferFull`] so the receiver can answer 503 and the agent SDK retries.
 
 use bytes::Bytes;
 use tokio::sync::mpsc;
+use tokio_stream::wrappers::ReceiverStream;
+use tokio_stream::{StreamExt as _, StreamMap};
 
 use super::Signal;
 
@@ -17,7 +19,7 @@ use super::Signal;
 pub enum SendError {
     /// Capacity reached; the batch was not buffered.
     BufferFull,
-    /// The export task is gone; the batch was not buffered.
+    /// The export worker is gone; the batch was not buffered.
     BufferClosed,
 }
 
@@ -34,7 +36,7 @@ impl std::error::Error for SendError {}
 
 /// Producer side, held by the receiver.
 /// Not `Clone`: the receiver holds the only sender, so closing the buffer
-/// at shutdown ends the export task's input.
+/// at shutdown ends the export workers' input.
 pub struct BatchSender {
     queues: [mpsc::Sender<Bytes>; Signal::ALL.len()],
 }
@@ -51,31 +53,28 @@ impl BatchSender {
     }
 }
 
-/// Consumer side, held by the export task.
+/// Consumer side, held by an export worker.
 pub struct BatchReceiver {
-    queues: [mpsc::Receiver<Bytes>; Signal::ALL.len()],
+    queues: StreamMap<Signal, ReceiverStream<Bytes>>,
 }
 
 impl BatchReceiver {
     /// Next buffered batch, or `None` once every sender has been dropped and
-    /// the buffer is drained. When several signals are waiting, tokio picks
-    /// one at random, so none starves; arrival order holds within a signal.
-    /// Once the sender is gone the buffer is being flushed against a deadline,
-    /// so buffered traces go first and a slow logs or metrics export cannot
-    /// use up the time they need.
+    /// the buffer is drained. When several signals are waiting, one is picked
+    /// at random, so none starves; arrival order holds within a signal.
     pub async fn recv(&mut self) -> Option<(Signal, Bytes)> {
-        let [traces, logs, metrics] = &mut self.queues;
-        if traces.is_closed()
-            && let Ok(batch) = traces.try_recv()
-        {
-            return Some((Signal::Traces, batch));
+        self.queues.next().await
+    }
+
+    /// Moves the trace queue into a receiver of its own and leaves logs and
+    /// metrics in `self`, so separate export workers can serve them and a slow
+    /// logs or metrics export cannot hold up traces.
+    pub fn split_off_traces(&mut self) -> Self {
+        let mut queues = StreamMap::new();
+        if let Some(traces) = self.queues.remove(&Signal::Traces) {
+            queues.insert(Signal::Traces, traces);
         }
-        tokio::select! {
-            Some(batch) = traces.recv() => Some((Signal::Traces, batch)),
-            Some(batch) = logs.recv() => Some((Signal::Logs, batch)),
-            Some(batch) = metrics.recv() => Some((Signal::Metrics, batch)),
-            else => None,
-        }
+        Self { queues }
     }
 }
 
@@ -100,7 +99,11 @@ pub fn new_buffer(capacity: usize) -> (BatchSender, BatchReceiver) {
             queues: senders.try_into().expect("one queue per signal"),
         },
         BatchReceiver {
-            queues: receivers.try_into().expect("one queue per signal"),
+            queues: Signal::ALL
+                .into_iter()
+                .zip(receivers)
+                .map(|(signal, queue)| (signal, ReceiverStream::new(queue)))
+                .collect(),
         },
     )
 }
@@ -181,23 +184,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn traces_drain_first_once_the_sender_drops() {
+    async fn split_off_traces_separates_traces_from_logs_and_metrics() {
         let (tx, mut rx) = new_buffer(32);
-        for signal in [Signal::Logs, Signal::Metrics] {
-            for _ in 0..8 {
-                tx.try_send(signal, Bytes::from_static(b"x")).unwrap();
-            }
+        let mut traces = rx.split_off_traces();
+        for signal in [T, Signal::Logs, Signal::Metrics] {
+            tx.try_send(signal, Bytes::from_static(b"x")).unwrap();
         }
-        for _ in 0..32 {
-            tx.try_send(T, Bytes::from_static(b"t")).unwrap();
-        }
+        assert_eq!(traces.recv().await.unwrap().0, T);
+        let mut others = [rx.recv().await.unwrap().0, rx.recv().await.unwrap().0];
+        others.sort_by_key(|signal| signal.index());
+        assert_eq!(others, [Signal::Logs, Signal::Metrics]);
         drop(tx);
-        for _ in 0..32 {
-            assert_eq!(rx.recv().await.unwrap().0, T);
-        }
-        for _ in 0..16 {
-            assert_ne!(rx.recv().await.unwrap().0, T);
-        }
+        assert!(traces.recv().await.is_none());
         assert!(rx.recv().await.is_none());
     }
 
