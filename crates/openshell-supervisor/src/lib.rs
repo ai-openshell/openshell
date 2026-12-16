@@ -1587,10 +1587,11 @@ pub async fn run_sandbox_instance(
             .or_else(|| sandbox_id.clone())
             .unwrap_or_default();
         let agg_gateway = gateway.clone();
-        let flush_interval_secs: u64 = std::env::var("OPENSHELL_DENIAL_FLUSH_INTERVAL_SECS")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(10);
+        let flush_interval_secs = denial_aggregator::denial_flush_interval_secs_from_env(
+            std::env::var("OPENSHELL_DENIAL_FLUSH_INTERVAL_SECS")
+                .ok()
+                .as_deref(),
+        );
 
         let aggregator = denial_aggregator::DenialAggregator::new(rx, flush_interval_secs);
         let denial_workspace_gate = workspace_rx.clone();
