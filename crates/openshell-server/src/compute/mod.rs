@@ -8821,6 +8821,10 @@ fn apply_driver_snapshot(
                     message = %condition.message,
                     "Sandbox failed to become ready"
                 );
+                // Snapshots for a sandbox already in Error return early above,
+                // so this runs once per transition into Error.
+                emit_sandbox_stopped_event(&incoming.id, sandbox_name, old_phase, condition);
+                break;
             }
         }
     }
@@ -8832,6 +8836,46 @@ fn apply_driver_snapshot(
     sandbox.set_phase(phase as i32);
     sandbox.set_current_policy_version(cpv);
     apply_configuration_readiness(sandbox);
+}
+
+/// Export a sandbox's terminal transition into `Error` as a gateway OCSF
+/// Application Lifecycle Stop event.
+///
+/// The supervisor is a sandbox's event source, so when it is lost (the VM
+/// exited or the guest link was cut) only the gateway can report it.
+fn emit_sandbox_stopped_event(
+    sandbox_id: &str,
+    sandbox_name: &str,
+    old_phase: SandboxPhase,
+    condition: &SandboxCondition,
+) {
+    use openshell_ocsf::{ActivityId, AppLifecycleBuilder, SeverityId, StatusId, ocsf_emit};
+
+    // A sandbox that was running has lost supervision; one that never became
+    // ready failed to start.
+    let severity = if old_phase == SandboxPhase::Ready {
+        SeverityId::High
+    } else {
+        SeverityId::Medium
+    };
+    let ctx = crate::gateway_ocsf::context(sandbox_id, sandbox_name);
+    let mut message = format!(
+        "sandbox entered Error from {old_phase:?}: {}",
+        condition.reason
+    );
+    if !condition.message.is_empty() {
+        message.push_str(": ");
+        message.push_str(&condition.message);
+    }
+    ocsf_emit!(
+        AppLifecycleBuilder::new(&ctx)
+            .activity(ActivityId::Fail) // lifecycle label = "Stop"
+            .severity(severity)
+            .status(StatusId::Failure)
+            .status_detail(condition.reason.clone())
+            .message(message)
+            .build()
+    );
 }
 
 /// Whether the canonical main process was running and has no result yet, so a
@@ -14354,6 +14398,88 @@ mod tests {
                 .iter()
                 .any(|condition| { condition.r#type == "Ready" && condition.status == "True" })
         );
+    }
+
+    fn failed_driver_sandbox(id: &str, name: &str, reason: &str) -> DriverSandbox {
+        let mut sandbox = ready_driver_sandbox(id, name);
+        let condition = &mut sandbox.status.as_mut().unwrap().conditions[0];
+        condition.status = "False".to_string();
+        condition.reason = reason.to_string();
+        condition.message = "guest link lost".to_string();
+        sandbox
+    }
+
+    fn lifecycle_stop_events(
+        capture: &openshell_ocsf::test_support::OcsfCapture,
+    ) -> Vec<serde_json::Value> {
+        capture
+            .json_events()
+            .into_iter()
+            .filter(|event| event["class_uid"] == 6002)
+            .collect()
+    }
+
+    #[test]
+    fn supervision_loss_emits_one_ocsf_stop_event_per_transition() {
+        let capture = openshell_ocsf::test_support::OcsfCapture::default();
+        let _guard = capture.install();
+        let mut sandbox = sandbox_record("sandbox-id", "sandbox-name", SandboxPhase::Ready);
+        let incoming = failed_driver_sandbox("sandbox-id", "sandbox-name", "SupervisionEnded");
+
+        apply_driver_snapshot(&mut sandbox, &incoming, false, true);
+        assert_eq!(sandbox.phase(), SandboxPhase::Error as i32);
+
+        let events = lifecycle_stop_events(&capture);
+        assert_eq!(events.len(), 1, "one event for the transition: {events:?}");
+        let event = &events[0];
+        assert_eq!(event["activity_name"], "Stop");
+        assert_eq!(event["status"], "Failure");
+        assert_eq!(event["status_detail"], "SupervisionEnded");
+        assert_eq!(event["severity"], "High");
+        assert_eq!(event["unmapped"]["sandbox_id"], "sandbox-id");
+        assert_eq!(event["unmapped"]["sandbox_name"], "sandbox-name");
+        assert_eq!(event["metadata"]["product"]["name"], "OpenShell Gateway");
+        assert_eq!(
+            event["message"],
+            "sandbox entered Error from Ready: SupervisionEnded: guest link lost"
+        );
+
+        // Later snapshots while the sandbox stays in Error add nothing.
+        apply_driver_snapshot(&mut sandbox, &incoming, false, true);
+        let vm_exited = failed_driver_sandbox("sandbox-id", "sandbox-name", "VmExited");
+        apply_driver_snapshot(&mut sandbox, &vm_exited, false, true);
+        assert_eq!(sandbox.phase(), SandboxPhase::Error as i32);
+        assert_eq!(lifecycle_stop_events(&capture).len(), 1);
+    }
+
+    #[test]
+    fn startup_failure_emits_medium_severity_stop_event() {
+        let capture = openshell_ocsf::test_support::OcsfCapture::default();
+        let _guard = capture.install();
+        let mut sandbox = sandbox_record("sandbox-id", "sandbox-name", SandboxPhase::Provisioning);
+        let incoming = failed_driver_sandbox("sandbox-id", "sandbox-name", "VmExited");
+
+        apply_driver_snapshot(&mut sandbox, &incoming, false, true);
+
+        assert_eq!(sandbox.phase(), SandboxPhase::Error as i32);
+        let events = lifecycle_stop_events(&capture);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["severity"], "Medium");
+        assert_eq!(events[0]["status_detail"], "VmExited");
+    }
+
+    #[test]
+    fn transient_not_ready_reason_emits_no_ocsf_stop_event() {
+        let capture = openshell_ocsf::test_support::OcsfCapture::default();
+        let _guard = capture.install();
+        let mut sandbox = sandbox_record("sandbox-id", "sandbox-name", SandboxPhase::Provisioning);
+        let incoming =
+            failed_driver_sandbox("sandbox-id", "sandbox-name", "SupervisorNotConnected");
+
+        apply_driver_snapshot(&mut sandbox, &incoming, false, true);
+
+        assert_ne!(sandbox.phase(), SandboxPhase::Error as i32);
+        assert!(lifecycle_stop_events(&capture).is_empty());
     }
 
     fn sandbox_watch_event(sandbox: DriverSandbox) -> WatchSandboxesEvent {
