@@ -793,6 +793,72 @@ mod tests {
         );
     }
 
+    fn session_authority() -> SandboxSessionJwtAuthority {
+        let material = generate_jwt_key().unwrap();
+        SandboxSessionJwtAuthority::from_pem(
+            material.signing_key_pem.as_bytes(),
+            material.public_key_pem.as_bytes(),
+            material.kid,
+            "test-gateway",
+            Some(Duration::from_mins(15)),
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn only_verified_session_rejections_name_their_sandbox() {
+        let authority = Arc::new(session_authority());
+        let store = Arc::new(
+            crate::persistence::Store::connect("sqlite::memory:")
+                .await
+                .expect("store"),
+        );
+        let authenticator = SandboxSessionJwtAuthenticator::new(authority.clone(), store);
+        let identity = crate::auth::sandbox_session::PersistedSandboxIdentity::new().unwrap();
+        let headers = |token: &str| {
+            let mut headers = http::HeaderMap::new();
+            headers.insert(
+                http::header::AUTHORIZATION,
+                format!("Bearer {token}").parse().unwrap(),
+            );
+            headers
+        };
+        let path = "/openshell.v1.OpenShell/GetSandboxConfig";
+
+        // A genuine token for a sandbox that no longer exists.
+        let deleted = authority
+            .mint_persisted_launch("sandbox-a", &identity)
+            .unwrap();
+        let Err(rejection) = authenticator
+            .authenticate(
+                &headers(deleted.supervisor.gateway_token.expose_secret()),
+                path,
+            )
+            .await
+        else {
+            panic!("a deleted sandbox's token must be rejected");
+        };
+        assert_eq!(rejection.reason, AuthFailureReason::UnknownIdentity);
+        assert_eq!(rejection.verified_sandbox_id.as_deref(), Some("sandbox-a"));
+
+        // A token naming the same sandbox, signed by a key the gateway does
+        // not trust, must not attribute its failure to that sandbox.
+        let forged = session_authority()
+            .mint_persisted_launch("sandbox-a", &identity)
+            .unwrap();
+        let Err(rejection) = authenticator
+            .authenticate(
+                &headers(forged.supervisor.gateway_token.expose_secret()),
+                path,
+            )
+            .await
+        else {
+            panic!("a forged token must be rejected");
+        };
+        assert_eq!(rejection.reason, AuthFailureReason::InvalidCredential);
+        assert_eq!(rejection.verified_sandbox_id, None);
+    }
+
     #[test]
     fn session_verification_errors_map_to_reason_categories() {
         for (error, reason) in [
