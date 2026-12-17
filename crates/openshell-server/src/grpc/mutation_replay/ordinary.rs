@@ -31,7 +31,7 @@ use openshell_core::proto::{
 use openshell_core::proto::{
     CreateSecretRequest, DeleteSecretRequest, DeleteSecretResponse,
     InlineProviderRefreshSecretsRequest, InlineProviderRefreshSecretsResponse, SecretResponse,
-    UpdateSecretRequest,
+    SetSecretRefreshUseRequest, UpdateSecretRequest,
 };
 use openshell_core::{GetResourceVersion, ObjectId};
 use prost::Message;
@@ -49,8 +49,7 @@ use crate::auth::workspace_authz::{
 use crate::grpc::{policy, provider, sandbox, secret, service};
 use crate::persistence::{ObjectType, SetResourceVersion, Store};
 use crate::storage_proto::{
-    StoredProviderCredentialRefreshStateV2 as StoredProviderCredentialRefreshState,
-    StoredProviderProfile, StoredWorkspaceSecret,
+    StoredProviderCredentialRefreshState, StoredProviderProfile, StoredWorkspaceSecret,
 };
 use crate::{ServerState, config_update_operation};
 
@@ -623,7 +622,9 @@ sandbox_scoped_mutation!(
         Ok(ServiceEndpointResponse {
             application_url,
             gateway_url: gateway_url.unwrap_or_else(|| url.clone()),
-            endpoint: Some(reference.restore(store).await?),
+            endpoint: Some(service::service_response_endpoint(
+                reference.restore(store).await?,
+            )),
             url,
         })
     }
@@ -768,6 +769,25 @@ scoped_mutation!(
     "UpdateSecret",
     secret::handle_update_secret,
     Admin,
+    secret_receipt,
+    restore_secret
+);
+mutation!(
+    SetSecretRefreshUseRequest,
+    SecretResponse,
+    "SetSecretRefreshUse",
+    secret::handle_set_secret_refresh_use,
+    async |req: &SetSecretRefreshUseRequest, state: &ServerState, principal: &Principal| {
+        // Reject non-operators before any workspace lookup, as the handler does.
+        crate::auth::guard::require_operator_principal(Some(principal))?;
+        selected_scope(
+            state,
+            principal,
+            req.workspace_scope.as_ref(),
+            MinWorkspaceRole::Admin,
+        )
+        .await
+    },
     secret_receipt,
     restore_secret
 );

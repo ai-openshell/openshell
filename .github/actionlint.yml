@@ -3,6 +3,8 @@
 
 self-hosted-runner:
   labels:
+    - openshell-hosted-amd64-16
+    - openshell-hosted-arm64-16
     - ubuntu-26.04
     - windows-arm64
 
@@ -10,7 +12,3 @@ paths:
   .github/workflows/windows-msvc.yml:
     ignore:
       - 'constant expression "false" in condition'
-  # Kept in the tree but no longer called: GitHub-hosted runners have no GPUs.
-  .github/workflows/e2e-gpu-test.yaml:
-    ignore:
-      - 'label ".+-gpu-.+" is unknown'

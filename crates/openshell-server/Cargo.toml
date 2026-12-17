@@ -20,6 +20,7 @@ openshell-gateway-interceptors = { path = "../openshell-gateway-interceptors" }
 openshell-ocsf = { path = "../openshell-ocsf" }
 openshell-otel = { path = "../openshell-otel" }
 openshell-policy = { path = "../openshell-policy" }
+openshell-policy-cedar-analysis = { path = "../openshell-policy-cedar-analysis", optional = true }
 openshell-prover = { path = "../openshell-prover" }
 openshell-providers = { path = "../openshell-providers" }
 openshell-spiffe = { path = "../openshell-spiffe" }
@@ -68,7 +69,7 @@ clap = { workspace = true }
 miette = { workspace = true }
 thiserror = { workspace = true }
 anyhow = { workspace = true }
-chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+jiff = { workspace = true }
 
 # Logging
 tracing = { workspace = true }
@@ -83,7 +84,7 @@ tracing-opentelemetry = { workspace = true }
 # Metrics
 metrics = { workspace = true }
 metrics-exporter-prometheus = { workspace = true }
-metrics-util = { workspace = true, features = ["registry"] }
+metrics-util = { workspace = true }
 
 # Utilities
 base64 = { workspace = true }
@@ -92,6 +93,7 @@ bytes = { workspace = true }
 pin-project-lite = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+serde_path_to_error = { workspace = true }
 toml = { workspace = true }
 tokio-stream = { workspace = true }
 sqlx = { workspace = true }
@@ -107,7 +109,7 @@ async-stream = "0.3"
 url = { workspace = true }
 glob = { workspace = true }
 hex = "0.4"
-russh = "0.65.2"
+russh = { workspace = true }
 rand = { workspace = true }
 rand-ssh = { package = "rand", version = "0.10" }
 petname = "2"
@@ -120,6 +122,8 @@ notify = "8"
 
 [features]
 default = ["telemetry"]
+# Opt-in bundle for experimental features; stable builds leave it off.
+experimental = ["openshell-policy/experimental", "dep:openshell-policy-cedar-analysis"]
 ## Compile in anonymous telemetry emission (forwards to openshell-core/telemetry).
 ## On by default; build with `--no-default-features` for a telemetry-free gateway
 ## that contains no telemetry endpoint, HTTP client, or emission code.
@@ -132,7 +136,13 @@ test-support = ["dep:tonic-prost", "openshell-credential-issuer/test-support"]
 tonic-prost-build = { workspace = true }
 protoc-bin-vendored = { workspace = true }
 
+[target.'cfg(target_os = "windows")'.dependencies]
+# Reads the owner of a named pipe and the account this process runs as, so the
+# gateway talks only to a driver pipe owned by its own account.
+windows = { workspace = true, features = ["Win32_Security_Authorization", "Win32_System_Threading"] }
+
 [dev-dependencies]
+openshell-sdk = { path = "../openshell-sdk" }
 openshell-credential-issuer = { path = "../openshell-credential-issuer", features = ["test-support"] }
 tracing-core = "0.1"
 rustls-pki-types = "1.9"

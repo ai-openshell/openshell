@@ -14,10 +14,6 @@ Monitor GitHub Actions workflow runs using the `gh` CLI.
 - The `gh` CLI must be authenticated (`gh auth status`)
 - You must be in a git repository with a GitHub remote
 
-## SDK migration failures
-
-`TypeScript SDK Freeze` rejects additions and modifications under `sdk/typescript/` in pull requests, except the re-export stub's files. Move those changes to [ai-openshell/sdk-typescript](https://github.com/ai-openshell/sdk-typescript). Core proto changes need no regenerated TypeScript bindings. Deletions are allowed for removal. The job skips merge groups, matching `Python SDK Freeze`.
-
 ## Quick Status Check
 
 List recent workflow runs for the current branch:
@@ -133,19 +129,41 @@ gh run list --json databaseId,status,headBranch,url --jq '.[] | {id: .databaseId
 
 ## View Job Logs
 
+`Envoy service router image (amd64)` and `Envoy service router image (arm64)` in Branch Checks
+build the auditable module and image, then run the real-Envoy component test.
+Inspect the module build, dependency-metadata verification, and smoke-test steps
+separately. A module load failure usually indicates an SDK/runtime ABI or libc mismatch.
+CI builds the module with the Nix release toolchain and `cargo auditable`;
+the workstation staging task separately uses Zig for cross-compilation.
+Router jobs are path-gated on PRs and always run on merge groups/manual dispatch.
+They use a separate Cargo workspace and restore the Rust cache seeded on main
+when its dependency key changes. PR image checks use the normal build task with
+Docker's default builder; inspect its base-image pull and image-load output.
+Multi-architecture release builds use Buildx and its image cache;
+`setup-buildx` must not export the runtime token. See `CI.md#envoy-service-router-images`
+for the cache and builder configuration.
+
 For Branch Checks `Reviewer Roster` failures, the log lists non-collaborators in
 `REVIEWERS.md`. Remove those entries or arrange repository access before rerunning.
 Lookup errors fail the check rather than treating missing results as eligibility.
 
-For Kubernetes app-listener E2E failures during kind setup, inspect the uploaded
-`results/app-listener/cni-setup/` evidence. It includes node and Calico pod
-descriptions, events, and current/previous container logs. A CNI rollout timeout
-occurs before the listener tests run; use these diagnostics to distinguish image
-pulls, init failures, and readiness failures.
+App-listener E2E uses the testkit suites `drivers/kubernetes/app-listener` and
+`drivers/kubernetes/app-listener-disabled`. Their rows in
+`tests/suites/ci-matrix.yaml` cover dedicated poll/push and shared supervisors,
+including explicitly disabled listeners. Inspect the corresponding
+`e2e-results-drivers-kubernetes-app-listener[-disabled]-ubuntu-k3s-<installer>`
+artifact for nextest results and guest diagnostics.
 
-For tmachine Kubernetes conformance failures, inspect the `e2e-results-conformance-conformance-ubuntu-k3s-*` artifact. Its `diagnostics/` holds the K3s report with Agent Sandbox controller state, leader leases, events, and current and previous controller logs. The k3s installers check reconciliation after guest boot with a temporary scheduling-gated Sandbox probe, so a failed probe fails provisioning before any test runs. Distinguish a failed controller probe from a failed conformance scenario; gateway connectivity and controller Deployment availability do not prove reconciliation works.
+If no conformance or listener test jobs start, inspect `Select E2E suites` first.
+An `unexpected argument '--kubernetes-driver'` failure means the reusable workflow
+and candidate test runner disagree. Compare the workflow revision in the job's
+`Uses` line with the `source-sha` it checks out. PR workflows can come from the
+prospective merge tree while runner code comes from the branch head; rebase onto
+the current target to align them, then verify the matrix command before rerunning.
 
-For the `e2e-suites` lane (`.github/workflows/e2e-suites.yml`), the last lines of the job log give the runner's result: PASS, FAIL (exit 1) after the end of the nextest log (which names the failed tests), or ERROR (exit 2) with the step that broke. FAIL and ERROR also appear as annotations on the run's summary page. Then inspect the `e2e-results-<family>-<package>-<environment>-<installer>` artifact, which holds `junit.xml`, `nextest.log` and, after a failure, the guest's `diagnostics/`.
+For tmachine Kubernetes conformance failures, inspect the `e2e-results-conformance-ubuntu-k3s-*` artifact. Its `diagnostics/` holds the K3s report with Agent Sandbox controller state, leader leases, events, and current and previous controller logs. The k3s installers check reconciliation after guest boot with a temporary scheduling-gated Sandbox probe, so a failed probe fails provisioning before any test runs. Distinguish a failed controller probe from a failed conformance scenario; gateway connectivity and controller Deployment availability do not prove reconciliation works.
+
+For the `e2e-suites` lane (`.github/workflows/e2e-suites.yml`), the last lines of the job log give the runner's result: PASS, FAIL (exit 1) after the end of the nextest log (which names the failed tests), or ERROR (exit 2) with the step that broke. FAIL and ERROR also appear as annotations on the run's summary page. Then inspect the `e2e-results-<suite>-<environment>-<installer>` artifact (the suite's name from `tests/suites/ci-matrix.yaml`, with `/` as `-`), which holds `junit.xml`, `nextest.log` and, after a failure, the guest's `diagnostics/`.
 
 `Pre-release` runs Codex Security as a separate advisory qualification job.
 It scans the exact prerelease tag against the previous stable release. Findings
@@ -194,7 +212,7 @@ entering mise; they do not require sccache. For OpenSSL backend and dynamic-link
 checks, use `nix develop .#crypto` from outside the default shell. The release
 toolchains in the default shell expose an unprefixed system AWS-LC that conflicts
 with OpenSSL. The crypto shell uses native OpenSSL and Cargo's symbol-prefixed
-AWS-LC build for dual-backend tests.
+AWS-LC build for dual-backend tests, and writes its artifacts under `target/crypto`.
 
 For `Protobuf Compatibility`, check the logged train and comparison baseline.
 Branch Checks compares the prospective merge tree with its target; release qualification
@@ -203,7 +221,11 @@ the shared `check-protobuf-compatibility` action with `nix run .#check-protobuf-
 During `0.x`, a minor train permits compatibility findings
 as warnings; a patch train or no active train rejects them. Compare the current
 train's version with the latest stable release; commit messages are irrelevant.
-Compilation, baseline, and tool errors remain fatal. The `protobuf_compatibility` suite participates in
+Compilation, baseline, and tool errors remain fatal.
+The checker explicitly accepts the seven reserved field removals from the
+version-locked experimental application-endpoint migration (#6363); additional
+removals and wire-type changes still fail. See `CI.md` for the scope.
+The `protobuf_compatibility` suite participates in
 the `release-tag-v1` qualification profile. Pre-release calls the reusable
 `release-qualification.yml` workflow after building, in parallel with publication. Release
 selects the latest passing prerelease for the requested version and branch,
@@ -231,8 +253,9 @@ This runs the same
 `release-notes.yml` generator as stable publication and retains the `release-notes`
 artifact. Promotion, tag creation, builds, qualification, and publication are
 skipped. Check the `Prepare release notes` step before diagnosing model or
-GitHub API failures; it requires `LLM_INFERENCE_API_KEY`, `ANTHROPIC_BASE_URL`, and
-`ANTHROPIC_MODEL` in the repository Actions settings.
+GitHub API failures. Generation prefers `LLM_INFERENCE_OAUTH_TOKEN` for direct
+Anthropic access. Without it, check `LLM_INFERENCE_API_KEY`, `ANTHROPIC_BASE_URL`,
+and `ANTHROPIC_MODEL` in the repository Actions settings.
 
 Pre-release also runs `release-notes.yml` after building, alongside publication
 and qualification, and keeps the notes only in the `release-notes` artifact.

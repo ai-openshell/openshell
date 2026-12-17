@@ -3,7 +3,7 @@
 
 //! Supervisor-direct OTLP relay for agent traces, logs, and metrics.
 //!
-//! A sandboxed agent exports OTLP/HTTP protobuf to the reserved
+//! A sandboxed agent exports OTLP over HTTP/protobuf or gRPC to the reserved
 //! address [`openshell_core::sandbox_env::OTLP_RELAY_ADDR`]. The sandbox
 //! broker stages that connection to the supervisor, the network proxy hands
 //! the stream to [`receiver::OtlpConnectionServer`], and the accepted batch
@@ -53,6 +53,14 @@ impl Signal {
         Self::ALL
             .into_iter()
             .find(|signal| signal.http_path() == path)
+    }
+
+    /// The signal an OTLP/gRPC `Export` method path carries.
+    pub fn from_grpc_path(path: &str) -> Option<Self> {
+        let service = path.strip_prefix('/')?.strip_suffix("/Export")?;
+        Self::ALL
+            .into_iter()
+            .find(|signal| signal.grpc_service() == service)
     }
 
     /// OTLP/HTTP export path, also the suffix under the collector endpoint.
@@ -105,12 +113,15 @@ pub const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
 /// Every allocation is sized to its content before it is held.
 pub const MAX_ENRICHED_BYTES: usize =
     MAX_BODY_BYTES + enrichment::MAX_RESOURCE_SPANS * enrichment::ATTRIBUTION_BYTES_PER_ENTRY;
-/// How long a connection may idle before a complete request header arrives.
+/// How long an HTTP/1.1 request may take to deliver its complete header.
 pub const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a connection may stay open with no request in progress.
+pub const IDLE_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long a request may take to deliver its body once the headers are in,
 /// so a stalled sender cannot hold a connection slot indefinitely.
 pub const BODY_READ_TIMEOUT: Duration = Duration::from_secs(30);
-/// Maximum number of receiver connections served at once.
+/// Maximum number of receiver connections served at once. Each serves one
+/// request at a time, over HTTP/1.1 or HTTP/2.
 pub const MAX_CONCURRENT_CONNECTIONS: usize = 16;
 /// Requests enriched at the same time.
 ///
@@ -126,7 +137,7 @@ pub const ENRICHMENT_CONCURRENCY: usize = 2;
 pub const BUFFER_CAPACITY: usize = 32;
 /// Deadline for one export attempt to the collector.
 pub const EXPORT_TIMEOUT: Duration = Duration::from_secs(5);
-/// Bound on the graceful shutdown of in-flight receiver connections.
+/// Bound on the graceful close of a receiver connection, at idle or shutdown.
 pub const RECEIVER_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 /// Overall bound on flushing buffered batches before the exit report.
 pub const FLUSH_TIMEOUT: Duration = Duration::from_secs(5);
@@ -344,13 +355,12 @@ pub struct OtlpRelayConfig {
 /// The relay could not be started; it stays inactive.
 #[derive(Debug)]
 pub enum StartError {
-    /// The collector endpoint is empty or not a URI, judged the same way as
-    /// for the supervisor's own exporter.
+    /// The collector endpoint is empty, not an `http` or `https` URI, or
+    /// carries credentials, judged the same way as for the supervisor's own
+    /// exporter.
     InvalidEndpoint(openshell_otel::SetupError),
     /// The exporter could not be set up for the endpoint.
     Transport(exporter::EndpointError),
-    /// The collector endpoint uses a scheme other than `http` or `https`.
-    UnsupportedScheme(String),
     /// The TLS material from the launch bundle is unusable.
     Tls(openshell_otel::TlsError),
     /// TLS material was given for an `http` endpoint.
@@ -364,10 +374,6 @@ impl std::fmt::Display for StartError {
             Self::Transport(error) => write!(f, "collector transport could not be set up: {error}"),
             Self::Tls(error) => write!(f, "unusable collector TLS material: {error}"),
             Self::TlsWithoutHttps => f.write_str("collector TLS material needs an https endpoint"),
-            Self::UnsupportedScheme(scheme) => write!(
-                f,
-                "unsupported collector endpoint scheme {scheme:?}: use http or https"
-            ),
         }
     }
 }
@@ -433,12 +439,6 @@ fn relay_addr() -> SocketAddr {
 pub fn start(config: OtlpRelayConfig) -> Result<(OtlpRelay, ReservedDestination), StartError> {
     let (endpoint, uri) = openshell_otel::validated_endpoint(&config.endpoint)
         .map_err(StartError::InvalidEndpoint)?;
-    if let Some(scheme) = uri.scheme_str()
-        && !scheme.eq_ignore_ascii_case("http")
-        && !scheme.eq_ignore_ascii_case("https")
-    {
-        return Err(StartError::UnsupportedScheme(scheme.to_string()));
-    }
     let tls = config
         .tls
         .as_ref()
@@ -1330,7 +1330,10 @@ mod tests {
         })
         .err()
         .expect("only http and https are spoken");
-        assert!(matches!(error, StartError::UnsupportedScheme(ref scheme) if scheme == "ftp"));
+        assert!(matches!(
+            error,
+            StartError::InvalidEndpoint(openshell_otel::SetupError::EndpointScheme { .. })
+        ));
     }
 
     #[tokio::test]

@@ -27,6 +27,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::net::IpAddr;
 
 const PATH_TEMPLATE_CREDENTIAL_PLACEHOLDER: &str = "{credential}";
+const ACCESS_TOKEN_TYPE: &str = "urn:ietf:params:oauth:token-type:access_token";
 const MCP_VERSION_REMEDIATION: &str = "omit mcp.versions to use the pinned default revision; use an exact supported revision; or omit protocol and mcp for deliberate uninspected L4 passthrough only when that weaker boundary is acceptable";
 
 #[derive(Debug, thiserror::Error)]
@@ -864,6 +865,17 @@ impl ProviderTypeProfile {
         vars
     }
 
+    /// GitHub App credential selected by its logical name or an environment alias.
+    #[must_use]
+    pub fn github_app_credential(&self, key: &str) -> Option<&CredentialProfile> {
+        self.credentials.iter().find(|credential| {
+            (credential.name == key || credential.env_vars.iter().any(|alias| alias == key))
+                && credential.refresh.as_ref().is_some_and(|refresh| {
+                    refresh.strategy == ProviderCredentialRefreshStrategy::GithubAppInstallation
+                })
+        })
+    }
+
     /// Whether this profile can be created without initial static credentials.
     ///
     /// Empty provider creation is allowed when every required credential can
@@ -1159,6 +1171,7 @@ pub fn is_gateway_mintable_strategy(strategy: ProviderCredentialRefreshStrategy)
             | ProviderCredentialRefreshStrategy::Oauth2ClientCredentials
             | ProviderCredentialRefreshStrategy::GoogleServiceAccountJwt
             | ProviderCredentialRefreshStrategy::AwsStsAssumeRole
+            | ProviderCredentialRefreshStrategy::GithubAppInstallation
     )
 }
 
@@ -1409,6 +1422,7 @@ pub fn provider_refresh_strategy_from_yaml(raw: &str) -> Option<ProviderCredenti
             Some(ProviderCredentialRefreshStrategy::GoogleServiceAccountJwt)
         }
         "aws_sts_assume_role" => Some(ProviderCredentialRefreshStrategy::AwsStsAssumeRole),
+        "github_app_installation" => Some(ProviderCredentialRefreshStrategy::GithubAppInstallation),
         _ => None,
     }
 }
@@ -1424,6 +1438,7 @@ pub fn provider_refresh_strategy_to_yaml(
         ProviderCredentialRefreshStrategy::Oauth2ClientCredentials => "oauth2_client_credentials",
         ProviderCredentialRefreshStrategy::GoogleServiceAccountJwt => "google_service_account_jwt",
         ProviderCredentialRefreshStrategy::AwsStsAssumeRole => "aws_sts_assume_role",
+        ProviderCredentialRefreshStrategy::GithubAppInstallation => "github_app_installation",
         ProviderCredentialRefreshStrategy::Unspecified => "unspecified",
     }
 }
@@ -1668,6 +1683,8 @@ fn endpoint_to_proto(endpoint: &EndpointProfile) -> NetworkEndpoint {
         allow_uninspected_credentials: endpoint.allow_uninspected_credentials,
         provider_credentialed: false,
         token_grant_owner: String::new(),
+        forward_request_id: false,
+        forward_trace_context: false,
         advisor_proposed: false,
         persisted_queries: endpoint.persisted_queries.clone(),
         graphql_persisted_queries: endpoint
@@ -2031,7 +2048,7 @@ pub fn profiles_to_json(profiles: &[ProviderTypeProfile]) -> Result<String, Prof
 ///
 /// Nothing in a release binary parses a profile *set* from YAML any more: the
 /// gateway validates the sets its configured sources return, through
-/// `validate_profile_set`. This is the loader behind the example profiles in
+/// `validate_catalog_profiles`. This is the loader behind the example profiles in
 /// `providers/`, so it is compiled for tests and for the `example-profiles`
 /// feature only.
 #[cfg(any(test, feature = "example-profiles"))]
@@ -2138,6 +2155,42 @@ fn is_valid_profile_id(id: &str) -> bool {
 pub fn validate_profile_set(
     profiles: &[(String, ProviderTypeProfile)],
 ) -> Vec<ProfileValidationDiagnostic> {
+    let mut diagnostics = validate_catalog_profiles(profiles);
+    for (source, profile) in profiles {
+        for credential in &profile.credentials {
+            let refresh = credential
+                .refresh
+                .as_ref()
+                .map(|refresh| ("credentials.refresh.token_url", &refresh.token_url));
+            let grant = credential.token_grant.as_ref().map(|grant| {
+                (
+                    "credentials.token_grant.token_endpoint",
+                    &grant.token_endpoint,
+                )
+            });
+            for (field, raw) in [refresh, grant].into_iter().flatten() {
+                if raw.contains('^')
+                    && let Err(reason) = openshell_core::token_endpoint::parse_auth_url(raw)
+                {
+                    diagnostics.push(ProfileValidationDiagnostic::error(
+                        source,
+                        &profile.id,
+                        field,
+                        format!("URL {reason}"),
+                    ));
+                }
+            }
+        }
+    }
+    diagnostics
+}
+
+/// Validate a loaded catalog without preventing owners from reading and
+/// replacing legacy credential endpoint paths. Minting checks the original URL.
+#[must_use]
+pub fn validate_catalog_profiles(
+    profiles: &[(String, ProviderTypeProfile)],
+) -> Vec<ProfileValidationDiagnostic> {
     let mut diagnostics = Vec::new();
     let mut ids = HashSet::new();
     for (source, profile) in profiles {
@@ -2228,7 +2281,7 @@ pub fn validate_profile_set(
             }
         }
 
-        let mut credential_names = HashSet::new();
+        let mut credentials_by_name = HashMap::new();
         for credential in &profile.credentials {
             for env_var in &credential.env_vars {
                 if file_env_vars.contains(env_var.as_str()) {
@@ -2257,7 +2310,10 @@ pub fn validate_profile_set(
                     "credentials.name",
                     "credential name is required",
                 ));
-            } else if !credential_names.insert(credential_name.to_string()) {
+            } else if credentials_by_name
+                .insert(credential_name, credential)
+                .is_some()
+            {
                 diagnostics.push(ProfileValidationDiagnostic::error(
                     source,
                     profile_id,
@@ -2284,7 +2340,7 @@ pub fn validate_profile_set(
                     format!("discovery.credentials[{index}]"),
                     format!("duplicate discovery credential: {credential_name}"),
                 ));
-            } else if !credential_names.contains(credential_name) {
+            } else if !credentials_by_name.contains_key(credential_name) {
                 diagnostics.push(ProfileValidationDiagnostic::error(
                     source,
                     profile_id,
@@ -2377,14 +2433,14 @@ pub fn validate_profile_set(
                         ));
                     }
                 }
-                "path" => {
+                "path" | "path_subtree" => {
                     let path_template = credential.path_template.trim();
                     if path_template.is_empty() {
                         diagnostics.push(ProfileValidationDiagnostic::error(
                             source,
                             profile_id,
                             "credentials.path_template",
-                            "path_template is required for path auth",
+                            format!("path_template is required for {auth_style} auth"),
                         ));
                     } else {
                         let count = path_template
@@ -2421,6 +2477,36 @@ pub fn validate_profile_set(
             }
 
             if let Some(refresh) = credential.refresh.as_ref() {
+                if refresh.strategy == ProviderCredentialRefreshStrategy::GithubAppInstallation {
+                    if credential.env_vars.is_empty() {
+                        diagnostics.push(ProfileValidationDiagnostic::error(
+                            source,
+                            profile_id,
+                            "credentials.env_vars",
+                            "github_app_installation requires at least one environment alias",
+                        ));
+                    }
+                    if let Err(reason) =
+                        openshell_core::token_endpoint::validate_github_app_template(
+                            &refresh.token_url,
+                        )
+                    {
+                        diagnostics.push(ProfileValidationDiagnostic::error(
+                            source,
+                            profile_id,
+                            "credentials.refresh.token_url",
+                            format!("token_url {reason}"),
+                        ));
+                    }
+                    if !refresh.scopes.is_empty() {
+                        diagnostics.push(ProfileValidationDiagnostic::error(
+                            source,
+                            profile_id,
+                            "credentials.refresh.scopes",
+                            "github_app_installation uses permissions material instead of scopes",
+                        ));
+                    }
+                }
                 if refresh.strategy == ProviderCredentialRefreshStrategy::Unspecified {
                     diagnostics.push(ProfileValidationDiagnostic::error(
                         source,
@@ -2695,7 +2781,7 @@ pub fn validate_profile_set(
                 source,
                 profile_id,
                 credential,
-                &credential_names,
+                &credentials_by_name,
             ));
             diagnostics.extend(validate_token_grant_audience_overrides(
                 source,
@@ -3284,7 +3370,7 @@ fn validate_token_grant_subject_token(
     source: &str,
     profile_id: &str,
     credential: &CredentialProfile,
-    credential_names: &HashSet<String>,
+    credentials_by_name: &HashMap<&str, &CredentialProfile>,
 ) -> Vec<ProfileValidationDiagnostic> {
     let Some(token_grant) = credential.token_grant.as_ref() else {
         return Vec::new();
@@ -3332,7 +3418,21 @@ fn validate_token_grant_subject_token(
                     "credentials.token_grant.subject_token.credential",
                     "subject_token.credential is required",
                 ));
-            } else if !credential_names.contains(subject_credential) {
+            } else if let Some(subject) = credentials_by_name.get(subject_credential) {
+                if subject.refresh.is_some()
+                    && !subject_token.subject_token_type.trim().is_empty()
+                    && subject_token.subject_token_type != ACCESS_TOKEN_TYPE
+                {
+                    diagnostics.push(ProfileValidationDiagnostic::error(
+                        source,
+                        profile_id,
+                        "credentials.token_grant.subject_token.subject_token_type",
+                        format!(
+                            "refresh for '{subject_credential}' produces an access token; omit subject_token_type or set it to {ACCESS_TOKEN_TYPE}"
+                        ),
+                    ));
+                }
+            } else {
                 diagnostics.push(ProfileValidationDiagnostic::error(
                     source,
                     profile_id,
@@ -3364,6 +3464,22 @@ fn validate_broker_only_subject_credentials(
         let credential_name = credential.name.trim();
         if !subject_credentials.contains(credential_name) {
             continue;
+        }
+        if credential.refresh.as_ref().is_some_and(|refresh| {
+            !matches!(
+                refresh.strategy,
+                ProviderCredentialRefreshStrategy::Oauth2RefreshToken
+                    | ProviderCredentialRefreshStrategy::Oauth2ClientCredentials
+            )
+        }) {
+            diagnostics.push(ProfileValidationDiagnostic::error(
+                source,
+                profile_id,
+                "credentials.refresh.strategy",
+                format!(
+                    "subject token credential '{credential_name}' only supports oauth2_refresh_token or oauth2_client_credentials refresh"
+                ),
+            ));
         }
         if credential_has_workload_injection_metadata(credential) {
             diagnostics.push(ProfileValidationDiagnostic::error(
@@ -3403,7 +3519,6 @@ fn credential_has_workload_injection_metadata(credential: &CredentialProfile) ->
         || !credential.header_name.trim().is_empty()
         || !credential.query_param.trim().is_empty()
         || !credential.path_template.trim().is_empty()
-        || credential.refresh.is_some()
         || credential.token_grant.is_some()
 }
 
@@ -5322,6 +5437,10 @@ credentials:
     env_vars: [PATH_TOKEN]
     auth_style: path
     path_template: /v1/{credential}/resources
+  - name: bot_cred
+    env_vars: [BOT_TOKEN]
+    auth_style: path_subtree
+    path_template: /bot{credential}
 ",
         )
         .expect("profile should parse");
@@ -5350,6 +5469,8 @@ credentials:
         let exported = profile_to_yaml(&from_proto).expect("yaml");
         let reparsed = parse_profile_yaml(&exported).expect("re-parse");
         assert_eq!(reparsed.credentials[1].header_name, "authorization");
+        assert_eq!(reparsed.credentials[4].auth_style, "path_subtree");
+        assert_eq!(reparsed.credentials[4].path_template, "/bot{credential}");
         assert_eq!(reparsed.credentials[2].query_param, "api_key");
         assert_eq!(
             reparsed.credentials[3].path_template,
@@ -5427,6 +5548,9 @@ display_name: Keycloak Token Exchange
 credentials:
   - name: USER_OIDC_TOKEN
     required: true
+    refresh:
+      strategy: oauth2_refresh_token
+      token_url: https://keycloak.example.com/realms/openshell/protocol/openid-connect/token
   - name: access_token
     auth_style: bearer
     header_name: Authorization
@@ -5471,6 +5595,10 @@ credentials:
 
         let from_proto = ProviderTypeProfile::from_proto(&profile.to_proto());
         assert_eq!(
+            from_proto.credentials[0].refresh,
+            profile.credentials[0].refresh
+        );
+        assert_eq!(
             from_proto.credentials[1].token_grant,
             profile.credentials[1].token_grant
         );
@@ -5483,6 +5611,72 @@ credentials:
             reparsed.credentials[1].token_grant,
             profile.credentials[1].token_grant
         );
+    }
+
+    #[test]
+    fn validate_profile_set_accepts_client_credentials_refresh_for_exchange_subject() {
+        let profile = parse_profile_yaml(
+            r"
+id: client-subject
+display_name: Client Subject
+credentials:
+  - name: client_token
+    refresh:
+      strategy: oauth2_client_credentials
+      token_url: https://issuer.example.com/token
+  - name: access_token
+    token_grant:
+      grant_type: token_exchange
+      token_endpoint: https://issuer.example.com/token
+      subject_token:
+        source: provider_credential
+        credential: client_token
+",
+        )
+        .expect("profile should parse");
+        let diagnostics = validate_profile_set(&[("client-subject.yaml".into(), profile)]);
+        assert!(
+            diagnostics.is_empty(),
+            "unexpected diagnostics: {diagnostics:?}"
+        );
+    }
+
+    #[test]
+    fn exchange_subject_type_depends_on_referenced_credentials_refresh() {
+        for token_type in [
+            "urn:ietf:params:oauth:token-type:id_token",
+            "urn:example:custom",
+        ] {
+            let yaml = format!(
+                r"
+id: exchange
+display_name: Exchange
+credentials:
+  - name: subject
+    refresh:
+      strategy: oauth2_refresh_token
+      token_url: https://issuer.example.com/token
+  - name: api_token
+    token_grant:
+      grant_type: token_exchange
+      token_endpoint: https://issuer.example.com/token
+      subject_token:
+        source: provider_credential
+        credential: subject
+        subject_token_type: {token_type}
+"
+            );
+            let mut profiles = [("exchange.yaml".into(), parse_profile_yaml(&yaml).unwrap())];
+            let diagnostics = validate_profile_set(&profiles);
+            assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+            assert_eq!(
+                diagnostics[0].field,
+                "credentials.token_grant.subject_token.subject_token_type"
+            );
+
+            profiles[0].1.credentials[0].refresh = None;
+            assert!(validate_profile_set(&profiles).is_empty());
+        }
     }
 
     #[test]
@@ -5859,7 +6053,7 @@ credentials:
 
     #[test]
     fn validate_profile_set_rejects_token_grant_query_or_path_auth_style() {
-        for auth_style in ["query", "path"] {
+        for auth_style in ["query", "path", "path_subtree"] {
             let profile = parse_profile_yaml(&format!(
                 r"
 id: unsupported-token-grant-style
@@ -6507,6 +6701,42 @@ binaries:
         assert!(
             matches!(err, ProfileError::ValidationError { ref id, ref message, .. } if id == "bad-l7" && message.contains("mutually exclusive")),
             "expected L7 validation error for access+rules, got: {err}"
+        );
+    }
+
+    #[test]
+    fn github_app_profile_roundtrip_and_runtime_credentials() {
+        let profile = example_profile("github-app");
+        assert!(profile.required_static_credentials().is_empty());
+        assert!(validate_profile_set(&[("github-app.yaml".into(), profile.clone())]).is_empty());
+        let proto = profile.to_proto();
+        assert_eq!(
+            proto.credentials[0].refresh.as_ref().unwrap().strategy,
+            openshell_core::proto::ProviderCredentialRefreshStrategy::GithubAppInstallation as i32
+        );
+        let restored = ProviderTypeProfile::from_proto(&proto);
+        let yaml = serde_yml::to_string(&restored).unwrap();
+        assert!(yaml.contains("github_app_installation"));
+        for endpoint in [
+            "https://api.github.com/token",
+            "/app/installations/{installation_id}/access_tokens",
+            "http://github.example/app/installations/{installation_id}/access_tokens",
+        ] {
+            let mut invalid = profile.clone();
+            invalid.credentials[0].refresh.as_mut().unwrap().token_url = endpoint.into();
+            assert!(
+                validate_profile_set(&[("invalid.yaml".into(), invalid)])
+                    .iter()
+                    .any(|error| error.field == "credentials.refresh.token_url"),
+                "{endpoint}"
+            );
+        }
+        let mut missing_alias = profile.clone();
+        missing_alias.credentials[0].env_vars.clear();
+        assert!(
+            validate_profile_set(&[("invalid.yaml".into(), missing_alias)])
+                .iter()
+                .any(|error| error.field == "credentials.env_vars")
         );
     }
 

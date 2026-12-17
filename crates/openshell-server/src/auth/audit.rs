@@ -10,9 +10,10 @@
 use openshell_ocsf::{
     ActionId, ActivityId, ApiActivityBuilder, AuthProtocolId, AuthenticationBuilder, ConfidenceId,
     DetectionFindingBuilder, DispositionId, Endpoint, EventContext, FindingInfo, HttpMethod,
-    HttpRequest, ResourceDetails, Service, SeverityId, StatusId, Url, User, UserTypeId, ocsf_emit,
+    HttpRequest, KeyValue, ResourceDetails, Service, SeverityId, StatusId, Url, User, UserTypeId,
+    ocsf_emit,
 };
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -20,11 +21,11 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 use tonic::{Code, Status};
 
+use super::descriptor_authz;
 use super::identity::IdentityProvider;
 use super::principal::{Principal, SandboxIdentitySource};
 use crate::grpc::mutation_replay::REPLAYED_HEADER;
 
-pub mod catalog;
 #[cfg(test)]
 pub mod test_support;
 
@@ -219,17 +220,19 @@ fn authenticated(principal: &Principal) -> bool {
     match principal {
         Principal::User(user) => user.identity.provider != IdentityProvider::LocalDev,
         Principal::Anonymous => false,
-        Principal::Operator(_)
+        Principal::Discovery(_)
+        | Principal::Operator(_)
         | Principal::Sandbox(_)
         | Principal::Peer(_)
-        | Principal::Supervisor(_) => true,
+        | Principal::Supervisor(_)
+        | Principal::SupervisorRegistration(_) => true,
     }
 }
 
 /// The mechanism that established `principal`, when it has an audit label.
 fn mechanism(principal: &Principal) -> Option<AuthMechanism> {
     match principal {
-        Principal::Operator(_) => Some(AuthMechanism::Mtls),
+        Principal::Discovery(_) | Principal::Operator(_) => Some(AuthMechanism::Mtls),
         Principal::User(user) => match user.identity.provider {
             IdentityProvider::Oidc => Some(AuthMechanism::Oidc),
             IdentityProvider::Mtls => Some(AuthMechanism::Mtls),
@@ -241,6 +244,7 @@ fn mechanism(principal: &Principal) -> Option<AuthMechanism> {
         }),
         Principal::Peer(_) => Some(AuthMechanism::GatewayPeer),
         Principal::Supervisor(_) => Some(AuthMechanism::SupervisorToken),
+        Principal::SupervisorRegistration(_) => Some(AuthMechanism::ComputeDriver),
         Principal::Anonymous => None,
     }
 }
@@ -256,6 +260,7 @@ fn credential_digest(
     peer_certificate_sha256: Option<&str>,
 ) -> Option<[u8; 32]> {
     let credential = match principal {
+        Principal::Discovery(reader) => reader.certificate_sha256.as_str(),
         Principal::Operator(operator) => operator.certificate_sha256.as_str(),
         Principal::User(user) if user.identity.provider == IdentityProvider::Mtls => {
             peer_certificate_sha256.unwrap_or_default()
@@ -380,6 +385,8 @@ struct RequestContext {
     /// Set once a handler has emitted the request's authorization denial.
     denied: Arc<AtomicBool>,
     mutation: Arc<Mutex<Mutation>>,
+    /// Keys of the sandbox labels its records capture.
+    captured_labels: Arc<[String]>,
 }
 
 impl RequestContext {
@@ -389,6 +396,7 @@ impl RequestContext {
             origin,
             denied: Arc::default(),
             mutation: Arc::default(),
+            captured_labels: Arc::default(),
         }
     }
 }
@@ -428,6 +436,14 @@ pub fn record_outcome(outcome: Outcome) {
     let _ = REQUEST.try_with(|request| lock(&request.mutation).outcome = Some(outcome));
 }
 
+/// Tags for the sandbox `labels` the current request's records capture.
+pub fn sandbox_tags(labels: &HashMap<String, String>) -> Option<Vec<KeyValue>> {
+    REQUEST
+        .try_with(|request| crate::gateway_ocsf::sandbox_tags(&request.captured_labels, labels))
+        .ok()
+        .flatten()
+}
+
 /// A resource of `type_label` named by the caller, bounded in length.
 pub fn requested(type_label: &str, name: &str) -> ResourceDetails {
     ResourceDetails::named(type_label, bounded(name))
@@ -457,17 +473,21 @@ pub async fn with_audited_request<E, F>(
     path: String,
     origin: RequestOrigin,
     principal: &Principal,
+    captured_labels: Arc<[String]>,
     handler: F,
 ) -> Result<http::Response<tonic::body::Body>, E>
 where
     F: Future<Output = Result<http::Response<tonic::body::Body>, E>>,
 {
     let audited = matches!(principal, Principal::User(_) | Principal::Operator(_))
-        && catalog::lookup(&path).is_some();
+        && audited_activity(&path).is_some();
     if !audited {
         return with_request(path, origin, handler).await;
     }
-    let request = RequestContext::new(path, origin);
+    let request = RequestContext {
+        captured_labels,
+        ..RequestContext::new(path, origin)
+    };
     let pending = PendingMutation {
         request: request.clone(),
         principal: principal.clone(),
@@ -625,6 +645,8 @@ pub enum AuthzDenial<'a> {
     /// The principal type may not call the method, or may not call it with
     /// these arguments.
     MethodNotPermitted,
+    /// Discovery certificate authentication is disabled by gateway policy.
+    DiscoveryAuthenticationDisabled,
     /// The method is not one the gateway knows, for example one added by a
     /// newer client.
     UnknownMethod,
@@ -653,6 +675,7 @@ impl AuthzDenial<'_> {
     fn category(self) -> &'static str {
         match self {
             Self::MethodNotPermitted => "method_not_permitted",
+            Self::DiscoveryAuthenticationDisabled => "discovery_authentication_disabled",
             Self::UnknownMethod => "unknown_method",
             Self::MissingRole => "missing_role",
             Self::MissingScope => "missing_scope",
@@ -721,9 +744,13 @@ fn principal_user(principal: &Principal) -> User {
         Principal::Operator(operator) => User::new(&operator.identity.subject, UserTypeId::Admin),
         Principal::Sandbox(sandbox) => User::other(&sandbox.sandbox_id, "Sandbox"),
         Principal::Peer(peer) => User::other(&peer.replica_id, "Gateway Peer"),
+        Principal::SupervisorRegistration(identity) => {
+            User::other(&identity.route, "Supervisor registration")
+        }
         Principal::Supervisor(supervisor) => {
             User::other(&supervisor.identity.subject, "Supervisor")
         }
+        Principal::Discovery(reader) => User::other(&reader.certificate_sha256, "Discovery Reader"),
         Principal::Anonymous => User::unidentified(),
     }
 }
@@ -845,6 +872,12 @@ fn emit_denial(
     }
 }
 
+/// The activity a method declares with `audit` in its authorization option,
+/// if the gateway audits it.
+fn audited_activity(path: &str) -> Option<ActivityId> {
+    descriptor_authz::lookup(path).and_then(|entry| entry.audit)
+}
+
 /// An API Activity event for `principal`'s request to `path` from `origin`,
 /// naming the activity of a cataloged method.
 fn api_activity<'a>(
@@ -868,7 +901,7 @@ fn api_activity<'a>(
             .api_service(Service::new(service))
             .http_request(post(path));
     }
-    if let Some(activity) = catalog::lookup(path) {
+    if let Some(activity) = audited_activity(path) {
         builder = builder.activity(activity);
     }
     builder
@@ -892,8 +925,8 @@ fn bounded_data(data: serde_json::Value) -> serde_json::Value {
     }
 }
 
-/// At most [`MAX_RECORDED_RESOURCES`] of `resources`, every field bounded,
-/// and how many were left out.
+/// At most [`MAX_RECORDED_RESOURCES`] of `resources`, every field but the
+/// already bounded tags bounded, and how many were left out.
 fn limited_resources(mut resources: Vec<ResourceDetails>) -> (Vec<ResourceDetails>, usize) {
     let omitted = resources.len().saturating_sub(MAX_RECORDED_RESOURCES);
     if omitted > 0 {
@@ -906,6 +939,7 @@ fn limited_resources(mut resources: Vec<ResourceDetails>) -> (Vec<ResourceDetail
             uid: resource.uid.as_deref().map(bounded),
             type_label: resource.type_label,
             data: resource.data.map(bounded_data),
+            tags: resource.tags,
         })
         .collect();
     (resources, omitted)

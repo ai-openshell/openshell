@@ -51,9 +51,7 @@
           cargo-auditable
           cargo-deny
           cargo-nextest
-          # Assemble Debian artifacts on macOS and Linux.
-          dpkg
-          # Build and inspect ext4 images in VM driver tests.
+          # The gateway's e2fsprogs preflight (openshell_core::e2fsprogs).
           e2fsprogs
           git
           # Required to find packages.
@@ -158,18 +156,6 @@
             type = "app";
             program = "${artifacts.binaries}/bin/build-artifacts-binaries";
           };
-          build-artifacts-vm-driver = {
-            type = "app";
-            program = "${artifacts.vmDriver}/bin/build-artifacts-vm-driver";
-          };
-          build-artifacts-deb = {
-            type = "app";
-            program = "${artifacts.deb}/bin/build-artifacts-deb";
-          };
-          build-artifacts-rpm = {
-            type = "app";
-            program = "${artifacts.rpm}/bin/build-artifacts-rpm";
-          };
           build-artifacts-test-archives = {
             type = "app";
             program = "${artifacts.testArchives}/bin/build-artifacts-test-archives";
@@ -177,10 +163,6 @@
           build-artifacts-test-images = {
             type = "app";
             program = "${artifacts.testImages}/bin/build-artifacts-test-images";
-          };
-          generate-podman-e2e-ci-tests = {
-            type = "app";
-            program = "${artifacts.podmanE2eCiTests}/bin/generate-podman-e2e-ci-tests";
           };
           build-artifacts-helm = {
             type = "app";
@@ -205,6 +187,9 @@
           tmachine-config = testMachines.config;
           tmachine-unwrapped = testMachines.unwrapped;
           openshell-test-runner = testMachines.testRunner;
+          # The runner without the VM tools `run` and `build` need, for
+          # `matrix`, which only reads the matrix file.
+          openshell-test-matrix = testMachines.testRunnerUnwrapped;
         };
 
         devShells = {
@@ -213,6 +198,9 @@
           # Crypto backend tests need native OpenSSL and Cargo's symbol-prefixed
           # AWS-LC build. The release toolchains expose an unprefixed system
           # AWS-LC libcrypto/libssl that collides with OpenSSL when both link.
+          # Cargo builds in a crypto/ subdirectory of the target directory:
+          # this shell links differently, and Cargo's fingerprints would
+          # otherwise make each shell rebuild the other's dependencies.
           crypto = pkgs.mkShell {
             packages = [
               rustToolchain
@@ -228,6 +216,9 @@
               OPENSSL_STATIC = "0";
               AWS_LC_SYS_USE_SYSTEM = "0";
             };
+            shellHook = ''
+              export CARGO_TARGET_DIR="''${CARGO_TARGET_DIR:-$(git rev-parse --show-toplevel 2>/dev/null || pwd)/target}/crypto"
+            '';
           };
 
           testing = pkgs.mkShellNoCC (

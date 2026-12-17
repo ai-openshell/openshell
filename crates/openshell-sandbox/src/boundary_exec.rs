@@ -36,6 +36,7 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 pub struct LocalBoundaryExec {
     policy: SandboxPolicy,
     base_workdir: Option<String>,
+    sftp_root: Result<Arc<crate::sftp::WorkspaceRoot>, String>,
     ca_file_paths: Option<Arc<(std::path::PathBuf, std::path::PathBuf)>>,
     provider_credentials: ProviderCredentialState,
     user_environment: HashMap<String, String>,
@@ -59,9 +60,20 @@ impl LocalBoundaryExec {
         otlp_relay_active: bool,
         #[cfg(target_os = "linux")] launcher: crate::linux::workload_launcher::WorkloadLauncher,
     ) -> Self {
+        // Pin before launching the workload. A failed pin disables only SFTP;
+        // never retry path resolution after the workload has started.
+        let sftp_root = base_workdir
+            .as_deref()
+            .ok_or_else(|| "SFTP requires a workload directory".to_string())
+            .and_then(|path| {
+                crate::sftp::WorkspaceRoot::open(std::path::Path::new(path))
+                    .map(Arc::new)
+                    .map_err(|error| format!("open SFTP workspace: {error}"))
+            });
         Self {
             policy,
             base_workdir,
+            sftp_root,
             ca_file_paths,
             provider_credentials,
             user_environment,
@@ -83,14 +95,12 @@ impl LocalBoundaryExec {
                 "unsupported sandbox runtime helper request".to_string(),
             ));
         }
-        let root = spec
-            .workdir
-            .as_deref()
-            .or(self.base_workdir.as_deref())
-            .map(std::path::PathBuf::from)
-            .ok_or_else(|| {
-                BackendError::Process("SFTP requires a workload directory".to_string())
-            })?;
+        if spec.workdir.is_some() {
+            return Err(BackendError::Process(
+                "SFTP does not accept a working directory override".to_string(),
+            ));
+        }
+        let root = self.sftp_root.clone().map_err(BackendError::Process)?;
 
         let (stdin_client, stdin_helper) = helper_socket_pair()?;
         let (stdout_client, stdout_helper) = helper_socket_pair()?;
@@ -103,6 +113,18 @@ impl LocalBoundaryExec {
                 BackendError::Process(format!("clone runtime helper output: {error}"))
             })?,
         ];
+        // Cloned before the worker spawns so a failure fails the exec without
+        // leaving a detached worker task behind. The waiter releases these
+        // copies once the worker finishes; the copies the process retains for
+        // `signal` would otherwise keep the output socket open after a normal
+        // exit, and the supervisor-side reader would never observe end-of-file.
+        let release_sockets = cancel_sockets
+            .iter()
+            .map(std::os::unix::net::UnixStream::try_clone)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| {
+                BackendError::Process(format!("clone runtime helper sockets: {error}"))
+            })?;
         let stdin = async_socket(stdin_client)?.into_split().1;
         let stdout = async_socket(stdout_client)?.into_split().0;
         let stderr = async_socket(stderr_client)?.into_split().0;
@@ -117,7 +139,7 @@ impl LocalBoundaryExec {
                     message
                 })
         });
-        let process = RuntimeHelperProcess::new(worker, cancel_sockets);
+        let process = RuntimeHelperProcess::new(worker, cancel_sockets, release_sockets);
         Ok(ExecSession {
             process,
             stdin: Some(Box::new(stdin)),
@@ -229,6 +251,7 @@ impl LocalBoundaryExec {
     fn spawn_piped(&self, spec: &ExecSpec) -> Result<SpawnedExec, BackendError> {
         self.runtime.ensure_active()?;
         let mut command = self.command(spec)?;
+        let program = command.get_program().to_string_lossy().into_owned();
         command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -239,23 +262,32 @@ impl LocalBoundaryExec {
         #[cfg(target_os = "linux")]
         let child_hardening = crate::linux::child_seccomp::prepare(std::process::id())
             .map_err(|error| BackendError::Process(error.to_string()))?;
+        #[cfg(target_os = "linux")]
+        let landlock_report = crate::sandbox::linux::LandlockReportPipe::new()
+            .map_err(|error| BackendError::Process(error.to_string()))?;
+        #[cfg(target_os = "linux")]
+        let landlock_report_fd = landlock_report.child_fd();
         crate::pty::install_dedicated_process_group(&mut command);
         crate::pty::install_pre_exec_no_pty(
             &mut command,
             self.policy.clone(),
             effective_workdir.map(str::to_string),
             #[cfg(target_os = "linux")]
-            prepared,
-            #[cfg(target_os = "linux")]
-            child_hardening,
+            crate::sandbox::linux::ChildSandboxInstall::new(
+                prepared,
+                child_hardening,
+                landlock_report_fd,
+            ),
         )
         .map_err(|error| BackendError::Process(error.to_string()))?;
         #[cfg(target_os = "linux")]
         let mut child_registry = crate::managed_children::lock();
         #[cfg(target_os = "linux")]
-        let mut child =
-            crate::process::spawn_std_command_with_workload_launcher(&self.launcher, command)
-                .map_err(|error| BackendError::Process(error.to_string()))?;
+        let mut child = landlock_report
+            .spawn_and_drain(|| {
+                crate::process::spawn_std_command_with_workload_launcher(&self.launcher, command)
+            })
+            .map_err(|error| BackendError::Process(error.to_string()))?;
         #[cfg(not(target_os = "linux"))]
         let mut child = command
             .spawn()
@@ -321,6 +353,7 @@ impl LocalBoundaryExec {
         let process = Arc::new(LocalExecProcess::new(
             child,
             pid,
+            &program,
             self.runtime.clone(),
             process_terminal,
             signal_lock,
@@ -370,6 +403,7 @@ impl LocalBoundaryExec {
             .try_clone()
             .map_err(|error| BackendError::Process(error.to_string()))?;
         let mut command = self.command(spec)?;
+        let program = command.get_program().to_string_lossy().into_owned();
         command.stdin(stdin).stdout(stdout).stderr(slave);
         let effective_workdir = spec.workdir.as_deref().or(self.base_workdir.as_deref());
         #[cfg(target_os = "linux")]
@@ -377,23 +411,32 @@ impl LocalBoundaryExec {
         #[cfg(target_os = "linux")]
         let child_hardening = crate::linux::child_seccomp::prepare(std::process::id())
             .map_err(|error| BackendError::Process(error.to_string()))?;
+        #[cfg(target_os = "linux")]
+        let landlock_report = crate::sandbox::linux::LandlockReportPipe::new()
+            .map_err(|error| BackendError::Process(error.to_string()))?;
+        #[cfg(target_os = "linux")]
+        let landlock_report_fd = landlock_report.child_fd();
         crate::pty::install_pre_exec(
             &mut command,
             self.policy.clone(),
             effective_workdir.map(str::to_string),
             slave_fd,
             #[cfg(target_os = "linux")]
-            prepared,
-            #[cfg(target_os = "linux")]
-            child_hardening,
+            crate::sandbox::linux::ChildSandboxInstall::new(
+                prepared,
+                child_hardening,
+                landlock_report_fd,
+            ),
         )
         .map_err(|error| BackendError::Process(error.to_string()))?;
         #[cfg(target_os = "linux")]
         let mut child_registry = crate::managed_children::lock();
         #[cfg(target_os = "linux")]
-        let mut child =
-            crate::process::spawn_std_command_with_workload_launcher(&self.launcher, command)
-                .map_err(|error| BackendError::Process(error.to_string()))?;
+        let mut child = landlock_report
+            .spawn_and_drain(|| {
+                crate::process::spawn_std_command_with_workload_launcher(&self.launcher, command)
+            })
+            .map_err(|error| BackendError::Process(error.to_string()))?;
         #[cfg(not(target_os = "linux"))]
         let mut child = command
             .spawn()
@@ -420,6 +463,7 @@ impl LocalBoundaryExec {
         let process = Arc::new(LocalExecProcess::new(
             child,
             pid,
+            &program,
             self.runtime.clone(),
             process_terminal,
             signal_lock,
@@ -596,6 +640,7 @@ impl RuntimeHelperProcess {
     fn new(
         worker: tokio::task::JoinHandle<Result<(), String>>,
         cancel_sockets: Vec<StdUnixStream>,
+        release_sockets: Vec<StdUnixStream>,
     ) -> Arc<Self> {
         let result = Arc::new(std::sync::Mutex::new(None));
         let exited = Arc::new(tokio::sync::Notify::new());
@@ -611,6 +656,12 @@ impl RuntimeHelperProcess {
                 Err(error) if error.is_cancelled() => BoundaryExitStatus::Signaled(9),
                 Ok(Err(_)) | Err(_) => BoundaryExitStatus::Exited(1),
             };
+            // Shutdown, not drop: the struct's own copies still reference the
+            // same sockets, so only an explicit shutdown delivers end-of-file
+            // (and a write error on the input side) to the supervisor.
+            for socket in &release_sockets {
+                let _ = socket.shutdown(Shutdown::Both);
+            }
             if let Ok(mut slot) = result.lock() {
                 *slot = Some(status);
             }
@@ -683,6 +734,7 @@ impl LocalExecProcess {
     fn new(
         child: Child,
         pid: u32,
+        program: &str,
         runtime: Arc<crate::boundary_io::BoundaryRuntimeState>,
         terminal: Arc<std::sync::atomic::AtomicBool>,
         signal_lock: Arc<std::sync::Mutex<()>>,
@@ -697,6 +749,7 @@ impl LocalExecProcess {
         let registration_terminal = terminal.clone();
         #[cfg(target_os = "linux")]
         let signal_lock_for_wait = signal_lock.clone();
+        let launched = crate::process_events::record_launch(pid, program);
         tokio::spawn(async move {
             let waited = tokio::task::spawn_blocking(move || {
                 let mut child = child;
@@ -741,6 +794,13 @@ impl LocalExecProcess {
                 }
                 BoundaryExitStatus::Exited(status.code().unwrap_or(1))
             });
+            match (&launched, &waited) {
+                (Some(launched), Ok(status)) => launched.record_exit((*status).into()),
+                (Some(_), Err(error)) => {
+                    tracing::warn!(pid, %error, "exec exit status unavailable; no exit event recorded");
+                }
+                (None, _) => {}
+            }
             runtime_for_wait.unregister_process_group(pid, &registration_terminal);
             if let Ok(mut slot) = result_for_wait.lock() {
                 *slot = Some(waited);
@@ -808,10 +868,13 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     fn executor() -> LocalBoundaryExec {
-        executor_with_relay(true)
+        test_executor(true, None)
     }
 
-    fn executor_with_relay(otlp_relay_active: bool) -> LocalBoundaryExec {
+    fn test_executor(
+        otlp_relay_active: bool,
+        workspace: Option<&std::path::Path>,
+    ) -> LocalBoundaryExec {
         let (launcher, listener) =
             crate::linux::workload_launcher::start().expect("start test workload launcher");
         std::thread::spawn(move || {
@@ -837,7 +900,7 @@ mod tests {
                 landlock: openshell_core::policy::LandlockPolicy::default(),
                 process: openshell_core::policy::ProcessPolicy::default(),
             },
-            None,
+            workspace.map(|path| path.to_str().unwrap().to_owned()),
             None,
             ProviderCredentialState::from_environment(
                 0,
@@ -979,7 +1042,7 @@ mod tests {
 
     #[test]
     fn exec_children_get_no_relay_endpoint_while_the_relay_is_inactive() {
-        let command = executor_with_relay(false)
+        let command = test_executor(false, None)
             .command(&ExecSpec {
                 program: "/bin/true".to_string(),
                 args: Vec::new(),
@@ -1045,23 +1108,118 @@ mod tests {
         assert_eq!(stderr, "err:value");
     }
 
+    fn sftp_spec() -> ExecSpec {
+        ExecSpec {
+            program: String::new(),
+            args: Vec::new(),
+            shell: None,
+            runtime_helper: Some(openshell_isolation_interface::contract::RuntimeHelper::Sftp),
+            env: Vec::new(),
+            workdir: None,
+            pty: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn sftp_rejects_workdir_overrides() {
+        let root = tempfile::tempdir().unwrap();
+        let executor = test_executor(true, Some(root.path()));
+        let mut spec = sftp_spec();
+        spec.workdir = Some("/".into());
+        assert!(
+            matches!(executor.exec(spec).await, Err(BackendError::Process(message))
+            if message.contains("working directory override"))
+        );
+    }
+
+    #[tokio::test]
+    async fn sftp_does_not_retry_a_failed_workspace_pin() {
+        let parent = tempfile::tempdir().unwrap();
+        let link = parent.path().join("link");
+        std::os::unix::fs::symlink(parent.path(), &link).unwrap();
+        let executor = test_executor(true, Some(&link));
+        std::fs::remove_file(&link).unwrap();
+        std::fs::create_dir(&link).unwrap();
+        assert!(
+            matches!(executor.exec(sftp_spec()).await, Err(BackendError::Process(message))
+            if message.contains("open SFTP workspace"))
+        );
+    }
+
+    fn sftp_workspace_fixture() -> tempfile::TempDir {
+        let parent = tempfile::tempdir().unwrap();
+        for (name, contents) in [("workspace", "original"), ("other", "other")] {
+            let dir = parent.path().join(name);
+            std::fs::create_dir(&dir).unwrap();
+            std::fs::write(dir.join("file"), contents).unwrap();
+        }
+        parent
+    }
+
+    async fn connect_sftp(
+        executor: &LocalBoundaryExec,
+    ) -> (russh_sftp::client::SftpSession, Arc<dyn BoundaryProcess>) {
+        let mut session = executor.exec(sftp_spec()).await.unwrap();
+        let stream = tokio::io::join(session.stdout, session.stdin.take().unwrap());
+        let client = russh_sftp::client::SftpSession::new(stream).await.unwrap();
+        (client, session.process)
+    }
+
+    #[tokio::test]
+    async fn sftp_keeps_the_original_workspace_across_sessions() {
+        let parent = sftp_workspace_fixture();
+        let root = parent.path().join("workspace");
+        let saved = parent.path().join("saved");
+        let other = parent.path().join("other");
+        let executor = test_executor(true, Some(&root));
+        std::fs::rename(&root, &saved).unwrap();
+        std::os::unix::fs::symlink(&other, &root).unwrap();
+
+        for expected in [b"original", b"modified"] {
+            let (client, _process) = connect_sftp(&executor).await;
+            assert_eq!(client.read("/file").await.unwrap(), expected);
+            client.write("file", b"modified").await.unwrap();
+            client.close().await.unwrap();
+        }
+        assert_eq!(std::fs::read(saved.join("file")).unwrap(), b"modified");
+        assert_eq!(std::fs::read(other.join("file")).unwrap(), b"other");
+    }
+
+    #[tokio::test]
+    async fn sftp_absolute_paths_stay_in_the_original_workspace_after_reconnect() {
+        let parent = sftp_workspace_fixture();
+        let root = parent.path().join("workspace");
+        let saved = parent.path().join("saved");
+        let other = parent.path().join("other");
+        let executor = test_executor(true, Some(&root));
+        let absolute = root.join("file");
+        let path = absolute.to_str().unwrap();
+
+        let (client, process) = connect_sftp(&executor).await;
+        assert_eq!(client.read(path).await.unwrap(), b"original");
+        client.close().await.unwrap();
+        drop(client);
+        tokio::time::timeout(std::time::Duration::from_secs(2), process.wait())
+            .await
+            .expect("first SFTP helper exits before reconnect")
+            .unwrap();
+
+        std::fs::rename(&root, &saved).unwrap();
+        std::os::unix::fs::symlink(&other, &root).unwrap();
+
+        let (client, _process) = connect_sftp(&executor).await;
+        assert_eq!(client.read(path).await.unwrap(), b"original");
+        client.write(path, b"modified").await.unwrap();
+        client.close().await.unwrap();
+        assert_eq!(std::fs::read(saved.join("file")).unwrap(), b"modified");
+        assert_eq!(std::fs::read(other.join("file")).unwrap(), b"other");
+    }
+
     #[tokio::test]
     async fn trusted_sftp_helper_round_trips_through_boundary_streams() {
         let root = tempfile::tempdir().unwrap();
-        let mut executor = executor();
-        executor.base_workdir = Some(root.path().to_string_lossy().into_owned());
-        let mut session = executor
-            .exec(ExecSpec {
-                program: String::new(),
-                args: Vec::new(),
-                shell: None,
-                runtime_helper: Some(openshell_isolation_interface::contract::RuntimeHelper::Sftp),
-                env: Vec::new(),
-                workdir: None,
-                pty: false,
-            })
-            .await
-            .expect("start SFTP helper");
+        let executor = test_executor(true, Some(root.path()));
+        let mut session = executor.exec(sftp_spec()).await.expect("start SFTP helper");
         let process = session.process.clone();
         let stream = tokio::io::join(
             session.stdout,
@@ -1090,22 +1248,73 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn sftp_helper_output_reaches_eof_after_normal_exit() {
+        let root = tempfile::tempdir().unwrap();
+        let executor = test_executor(true, Some(root.path()));
+        let mut session = executor.exec(sftp_spec()).await.expect("start SFTP helper");
+        let process = session.process.clone();
+        let stdout = session.stdout;
+        let stdin = session.stdin.take().expect("SFTP input stream");
+        // Mirror the supervisor: a forwarding pump owns the helper's output
+        // and keeps reading it even after the client is gone. The session
+        // drain waits for this end-of-file before publishing the exit
+        // status, so a stalled stream turns a successful transfer into exit
+        // code 74.
+        let (pump_end, client_end) = tokio::io::duplex(64 * 1024);
+        let forwarder = tokio::spawn(async move {
+            let mut stdout = stdout;
+            let mut sink = pump_end;
+            let mut buf = [0u8; 4096];
+            let mut forwarded = 0u64;
+            loop {
+                let read = stdout.read(&mut buf).await.expect("read helper output");
+                if read == 0 {
+                    return forwarded;
+                }
+                forwarded += read as u64;
+                // The client can be gone already; only end-of-file on the
+                // helper's output decides when the drain finishes.
+                let _ = sink.write_all(&buf[..read]).await;
+            }
+        });
+        let stream = tokio::io::join(client_end, stdin);
+        let client = russh_sftp::client::SftpSession::new(stream)
+            .await
+            .expect("start SFTP client");
+        let mut file = client.create("eof.txt").await.expect("create file");
+        file.write_all(b"eof check").await.expect("write file");
+        drop(file);
+        drop(client);
+        assert_eq!(
+            tokio::time::timeout(std::time::Duration::from_secs(2), process.wait())
+                .await
+                .expect("SFTP helper exits")
+                .expect("SFTP helper status"),
+            BoundaryExitStatus::Exited(0)
+        );
+        // End-of-file must arrive with the exit, not eventually: the drain
+        // publishes the status as soon as the output closes, so a deferred
+        // release would stall it. The grace only covers task scheduling.
+        let forwarded_bytes =
+            tokio::time::timeout(std::time::Duration::from_millis(250), forwarder)
+                .await
+                .expect("SFTP helper output reaches end-of-file")
+                .expect("forwarding task joins");
+        assert!(
+            forwarded_bytes > 0,
+            "SFTP handshake and responses flow through the pump"
+        );
+        assert_eq!(
+            std::fs::read(root.path().join("eof.txt")).unwrap(),
+            b"eof check"
+        );
+    }
+
+    #[tokio::test]
     async fn cancelling_sftp_helper_closes_protocol_stream() {
         let root = tempfile::tempdir().unwrap();
-        let mut executor = executor();
-        executor.base_workdir = Some(root.path().to_string_lossy().into_owned());
-        let mut session = executor
-            .exec(ExecSpec {
-                program: String::new(),
-                args: Vec::new(),
-                shell: None,
-                runtime_helper: Some(openshell_isolation_interface::contract::RuntimeHelper::Sftp),
-                env: Vec::new(),
-                workdir: None,
-                pty: false,
-            })
-            .await
-            .expect("start SFTP helper");
+        let executor = test_executor(true, Some(root.path()));
+        let mut session = executor.exec(sftp_spec()).await.expect("start SFTP helper");
         let process = session.process.clone();
         let stream = tokio::io::join(
             session.stdout,
@@ -1257,6 +1466,91 @@ mod tests {
             BoundaryExitStatus::Exited(0)
         );
         assert_eq!(runtime.registered_process_group_count(), 0);
+    }
+
+    /// A failed spawn must return promptly with the Landlock report drain
+    /// already run. Every spawn surface drains through
+    /// `LandlockReportPipe::spawn_and_drain`, which drops the parent's write
+    /// end and drains on both spawn outcomes before the error is mapped, so
+    /// the error path cannot stall on a never-EOF pipe (a drain that never
+    /// drops the parent's write end blocks forever). Forcing a real
+    /// `restrict_self` degradation through this public
+    /// spawn API is not possible — the blocking seccomp filter used in the
+    /// landlock tests can only be installed in a forked child — so this pins
+    /// the closest observable contract: both spawn surfaces return the spawn
+    /// error instead of hanging. Each exec runs on a dedicated thread waited
+    /// with a channel timeout, so a stalled drain fails the test cleanly
+    /// instead of deadlocking the test runtime's shutdown.
+    #[test]
+    fn failed_exec_drains_the_landlock_report_pipe_before_returning() {
+        for pty in [false, true] {
+            let mut executor = executor();
+            // Best-effort Landlock over a real path, so the forked child
+            // prepares and enforces a ruleset before the exec failure.
+            let root = tempfile::tempdir().unwrap();
+            executor.policy.filesystem.read_only = vec![root.path().to_path_buf()];
+            executor.policy.landlock.compatibility =
+                openshell_core::policy::LandlockCompatibility::BestEffort;
+            let spec = ExecSpec {
+                program: "/definitely/missing/openshell-exec".to_string(),
+                args: vec![],
+                shell: None,
+                runtime_helper: None,
+                env: vec![],
+                workdir: None,
+                pty,
+            };
+            let (result_tx, result_rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("build exec runtime");
+                let _ = result_tx.send(runtime.block_on(executor.exec(spec)));
+            });
+            let result = result_rx
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .expect("exec must return instead of stalling on the Landlock report pipe");
+            assert!(
+                matches!(result, Err(BackendError::Process(_))),
+                "the missing entrypoint must surface as the spawn error"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn exec_records_its_launch_and_exit() {
+        use openshell_sandbox_backend::boundary_protocol::{ExitStatusWire, ProcessEventKindWire};
+
+        let session = executor()
+            .exec(ExecSpec {
+                program: "/bin/sh".to_string(),
+                args: vec!["-c".to_string(), "exit 43".to_string()],
+                shell: None,
+                runtime_helper: None,
+                env: vec![],
+                workdir: None,
+                pty: false,
+            })
+            .await
+            .expect("spawn exec");
+        session.process.wait().await.unwrap();
+
+        let (events, _) =
+            crate::process_events::log().read(Some(0), usize::MAX, std::time::Duration::ZERO);
+        let exit = events
+            .iter()
+            .find(|event| event.kind == ProcessEventKindWire::Exited(ExitStatusWire::Exited(43)))
+            .expect("exit recorded");
+        let launch = events
+            .iter()
+            .find(|event| {
+                event.kind == ProcessEventKindWire::Launched && event.process == exit.process
+            })
+            .expect("launch recorded");
+        assert!(launch.sequence < exit.sequence);
+        assert_eq!(exit.process.parent_pid, std::process::id());
+        assert!(launch.executable.ends_with("sh"), "{}", launch.executable);
     }
 
     #[tokio::test]

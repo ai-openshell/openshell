@@ -28,10 +28,7 @@ use crate::persistence::{
     DRAFT_CHUNK_OBJECT_TYPE, ObjectLabels, ObjectListQuery, ObjectType, POLICY_OBJECT_TYPE,
     WriteCondition, current_time_ms,
 };
-use crate::storage_proto::{
-    StoredProviderCredentialRefreshStateV2 as StoredProviderCredentialRefreshState,
-    StoredProviderProfile,
-};
+use crate::storage_proto::{StoredProviderCredentialRefreshState, StoredProviderProfile};
 use std::collections::HashMap;
 
 pub const WORKSPACE_OBJECT_TYPE: &str = "workspace";
@@ -68,7 +65,10 @@ fn membership_filter_subject<'a>(
             }
         }
         Principal::Sandbox(_) | Principal::Operator(_) => Ok(None),
-        Principal::Peer(_) | Principal::Supervisor(_) => Err(Status::permission_denied(
+        Principal::Discovery(_)
+        | Principal::Peer(_)
+        | Principal::Supervisor(_)
+        | Principal::SupervisorRegistration(_) => Err(Status::permission_denied(
             "gateway peer and supervisor principals cannot list workspaces",
         )),
         Principal::Anonymous => Err(Status::unauthenticated("authentication required")),
