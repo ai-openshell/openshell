@@ -1,8 +1,8 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Attachment-scoped installation evidence. Addresses always cross the trusted driver
-//! boundary; the authenticated supervisor supplies only installed declarations.
+//! Attachment-scoped installation evidence. Supervisor hosts register listener addresses
+//! on authenticated sessions; sandbox reports supply only installed declarations.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -18,6 +18,8 @@ use crate::ServerState;
 use crate::compute::{COMPUTE_RUNTIME_IDENTITY_ANNOTATION, MutationScope};
 use crate::persistence::{ObjectCursor, ObjectRecord, ObjectType, WriteCondition, current_time_ms};
 use crate::supervisor_owner::{OWNER_TTL, OwnerGuard, SupervisorOwnerIndex};
+
+pub mod dedicated;
 
 pub const OBJECT_TYPE: &str = "supervisor_service_installation";
 const MAX_ROUTES: usize = 1024;
@@ -122,6 +124,12 @@ async fn endpoint_authority_current(
     {
         return Ok(false);
     }
+    if endpoint.pool_route.is_empty() {
+        return Ok(
+            dedicated::endpoint(sandbox, state.config.supervisor_app_listener.port)?.as_ref()
+                == Some(endpoint),
+        );
+    }
     if owner
         .auth_epoch
         .map_or(0, openshell_core::jwt::CredentialEpoch::get)
@@ -140,8 +148,13 @@ async fn current_endpoint(
     sandbox: &Sandbox,
     owner: &OwnerGuard,
 ) -> Result<Option<crate::supervisor_pool::app_registration::ApplicationAttachment>, Status> {
-    let endpoint =
-        crate::supervisor_pool::app_registration::endpoint(&state.store, sandbox).await?;
+    let endpoint = if let Some(endpoint) =
+        dedicated::endpoint(sandbox, state.config.supervisor_app_listener.port)?
+    {
+        Some(endpoint)
+    } else {
+        crate::supervisor_pool::app_registration::endpoint(&state.store, sandbox).await?
+    };
     let Some(endpoint) = endpoint else {
         return Ok(None);
     };
@@ -347,7 +360,6 @@ pub(super) async fn current_sandbox_from(
     if !state.config.supervisor_app_listener.enabled
         || record.service_domain != state.config.supervisor_app_listener.domain()
         || record.routes.is_empty()
-        || record.pool_route.is_empty()
     {
         return Ok(None);
     }
@@ -409,10 +421,15 @@ pub(super) async fn current_sandbox_from(
         pool_route: record.pool_route.clone(),
         ownership_epoch: record.ownership_epoch,
     };
-    if !crate::supervisor_pool::app_endpoint_attached_from(reader, &sandbox, &endpoint)
-        .await
-        .map_err(|_| Status::unavailable("pool application authority unavailable"))?
-    {
+    let attached = if endpoint.pool_route.is_empty() {
+        dedicated::endpoint(&sandbox, state.config.supervisor_app_listener.port)?.as_ref()
+            == Some(&endpoint)
+    } else {
+        crate::supervisor_pool::app_endpoint_attached_from(reader, &sandbox, &endpoint)
+            .await
+            .map_err(|_| Status::unavailable("pool application authority unavailable"))?
+    };
+    if !attached {
         return Ok(None);
     }
     Ok(Some(sandbox))
@@ -781,16 +798,12 @@ mod tests {
         }
         let other_store = Arc::new(schema.connect_store().await);
         for (state, store) in [(&mut writer, store), (&mut collector, other_store)] {
-            let driver = Arc::new(crate::compute::NoopTestDriver::with_app_endpoint(
-                openshell_core::proto::compute::v1::SupervisorAppEndpoint {
-                    host: "10.0.0.7".into(),
-                    port: 9443,
-                },
-            ));
             let inner = Arc::get_mut(state).unwrap();
-            inner.compute =
-                crate::compute::new_test_runtime_with_driver(store.clone(), "test", driver.clone())
-                    .with_app_endpoint_resolver(Some(driver));
+            inner.compute = crate::compute::new_test_runtime_with_driver(
+                store.clone(),
+                "test",
+                Arc::new(crate::compute::NoopTestDriver::default()),
+            );
             inner.store = store;
         }
         assert_stale_cleanup_preserves_recreated_installation(&writer, &collector, &owner, report)
@@ -1043,10 +1056,11 @@ pub mod test_support {
         let route = format!("pool-route:{}", sandbox.object_id());
         let hello = openshell_supervisor_control::proto::HostHello {
             instance_id: "host-process".into(),
+            app_listener_port: 9443,
             connection_epoch: 1,
             member: Some(openshell_supervisor_control::proto::PoolMember {
                 member_id: "host".into(),
-                runtime_address: "10.0.9.9:5500".into(),
+                runtime_address: "10.0.0.7:5500".into(),
             }),
             ..Default::default()
         };
@@ -1055,7 +1069,7 @@ pub mod test_support {
             .unwrap()
             .unwrap();
         put_authority(state, "supervisor_pool_member", "supervisor-pool-member:host", "host", serde_json::json!({
-            "member_id": "host", "process_id": "host-process", "runtime_address": "10.0.9.9:5500", "gateway_replica": "replica", "app_endpoint": endpoint
+            "member_id": "host", "process_id": "host-process", "runtime_address": "10.0.0.7:5500", "gateway_replica": "replica", "app_endpoint": endpoint
         })).await;
         put_authority(state, "supervisor_instance_assignment", &format!("assignment:{}", sandbox.object_id()), &route, serde_json::json!({
             "route": route, "sandbox_id": sandbox.object_id(), "generation": identity.runtime_generation.as_str(),
@@ -1094,23 +1108,11 @@ pub mod test_support {
     ) -> (Arc<ServerState>, OwnerGuard, SupervisorServiceAdvertisement) {
         use openshell_core::proto::datamodel::v1::ObjectMeta;
         use openshell_core::proto::{SandboxPolicy, SandboxSpec, ServiceEndpoint};
-        let endpoint = openshell_core::proto::compute::v1::SupervisorAppEndpoint {
-            host: "10.0.0.7".into(),
-            port: 9443,
-        };
-        let driver = Arc::new(crate::compute::NoopTestDriver::with_app_endpoint(endpoint));
         let mut state = crate::grpc::test_support::test_server_state_with_compute_driver(
             "test",
-            driver.clone(),
+            Arc::new(crate::compute::NoopTestDriver::default()),
         )
         .await;
-        {
-            let inner = Arc::get_mut(&mut state).unwrap();
-            inner.compute = inner
-                .compute
-                .clone()
-                .with_app_endpoint_resolver(Some(driver));
-        }
         Arc::get_mut(&mut state)
             .unwrap()
             .config

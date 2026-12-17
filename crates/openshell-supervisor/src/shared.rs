@@ -106,7 +106,7 @@ from sandbox runtimes)",
                         .map_or_else(http::HeaderMap::new, |headers| {
                             parse_otlp_headers(headers.expose_secret())
                         }),
-                    tls,
+                    tls: tls.into(),
                 },
                 gateway_name: args.gateway_name.as_deref(),
                 instance_id: &instance_id,
@@ -125,7 +125,7 @@ from sandbox runtimes)",
         // settings apply to the events its threads emit.
         let (logging_layers, _logging_guards, _) = crate::logging::layers(
             std::io::stderr(),
-            std::path::Path::new("/var/log"),
+            &args.log_dir,
             console_filter,
             Arc::new(AtomicBool::new(false)),
         );

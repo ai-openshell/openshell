@@ -242,7 +242,6 @@ not a whole-application crypto coverage claim:
 | Remaining use | Current scope and follow-up |
 | --- | --- |
 | Reqwest clients (OIDC/JWKS, token exchange, provider refresh, Vault, token grants, telemetry) | These use Rustls's process-default provider after ensuring one exists; they do not necessarily honor an explicitly selected `CryptoContext`. The OpenSSL follow-up must supply compatible preconfigured TLS or another supported transport integration and test actual provider use. |
-| OTLP gRPC export TLS (`openshell-otel`, the supervisor's agent trace relay) | Tonic's `ClientTlsConfig` verifies collectors and signs for client certificates with Rustls's process-default provider, as other first-party tonic clients do. OTLP/HTTP export builds its configuration through `openshell_crypto::tls::try_client_builder`. The OpenSSL follow-up must move the gRPC path to a preconfigured connector before claiming selected-backend coverage. |
 | Kubernetes client TLS (`kube-client` 0.99) | The AWS-LC-enabled client attempts to install AWS-LC as the Rustls process default. It does not consult `CryptoContext`; the OpenSSL follow-up must adapt this transport before claiming selected-backend coverage. |
 | Outer-fence evidence digest (`openshell-isolation-interface::contract`) | The digest binds generation and native enforcement evidence using `sha2` through `Sha256Digest::compute`. This security-relevant hash remains outside facade dispatch and must be migrated with failure propagation before claiming exclusive backend ownership. |
 | VM image/archive digest verification and cached supervisor validation (`openshell-driver-vm`) | Security-relevant artifact integrity remains outside this runtime credential migration. Moving it requires covering the streaming readers, embedded-artifact cache, and build-time digest generation together; it must be addressed before claiming exclusive backend ownership. |
@@ -311,7 +310,9 @@ default development shell. CI uses this native toolchain for both OpenSSL-only
 and dual-backend checks. The default shell's release toolchains supply an
 unprefixed system AWS-LC whose `libcrypto`/`libssl` names and symbols collide with
 OpenSSL. The crypto shell selects Nix OpenSSL explicitly and lets Cargo build
-symbol-prefixed AWS-LC for the dual-backend tests.
+symbol-prefixed AWS-LC for the dual-backend tests. It builds in `target/crypto`
+(or `$CARGO_TARGET_DIR/crypto`) so its differently linked artifacts do not make
+the default shell rebuild dependencies.
 
 Tests cover known answers, tampering, chunked AEAD, PKI/CA import, JWT algorithms
 and claims, TLS 1.2/1.3 mutual authentication and rejected peers, and AWS-LC/OpenSSL
