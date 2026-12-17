@@ -24,6 +24,7 @@
 //! - [`super::oidc::OidcAuthenticator`] — user OIDC Bearer tokens
 use super::principal::Principal;
 use async_trait::async_trait;
+use openshell_core::jwt::AuthenticatedSandboxSession;
 use std::sync::Arc;
 use tonic::Status;
 
@@ -147,7 +148,7 @@ pub struct AuthRejection {
     pub mechanism: AuthMechanism,
     pub reason: AuthFailureReason,
     pub status: Status,
-    pub verified_sandbox_id: Option<String>,
+    pub authenticated_sandbox_id: Option<String>,
 }
 
 impl AuthRejection {
@@ -156,14 +157,13 @@ impl AuthRejection {
             mechanism,
             reason,
             status,
-            verified_sandbox_id: None,
+            authenticated_sandbox_id: None,
         }
     }
 
-    /// Call only with the sandbox of a credential whose signature was verified.
     #[must_use]
-    pub fn for_verified_sandbox(mut self, sandbox_id: &str) -> Self {
-        self.verified_sandbox_id = Some(sandbox_id.to_string());
+    pub fn for_authenticated_session(mut self, session: &AuthenticatedSandboxSession) -> Self {
+        self.authenticated_sandbox_id = Some(session.sandbox_id.to_string());
         self
     }
 }
