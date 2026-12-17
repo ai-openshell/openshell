@@ -380,7 +380,14 @@ pub(crate) fn sample_events(ctx: &EventContext) -> Vec<(&'static str, crate::Ocs
                 .src_endpoint_addr(peer, 51234)
                 .dst_endpoint(Endpoint::from_domain("api.example.com", 443))
                 .connection_info(ConnectionInfo::new("tcp"))
-                .actor_process(Process::new("curl", 42))
+                .actor_process(
+                    Process::new("/usr/bin/curl", 42)
+                        .with_parent(Process::new("/bin/sh", 7))
+                        .with_lineage_sha256([
+                            ("/usr/bin/curl", Some("ab".repeat(32).as_str())),
+                            ("/bin/sh", Some("cd".repeat(32).as_str())),
+                        ]),
+                )
                 .firewall_rule("default", "opa")
                 .build(),
         ),

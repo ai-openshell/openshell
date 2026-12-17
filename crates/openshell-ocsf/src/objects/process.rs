@@ -5,7 +5,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::User;
+use super::{File, User};
 
 /// OCSF Process object.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -31,6 +31,10 @@ pub struct Process {
     /// The account the process runs as.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub user: Option<User>,
+
+    /// The executable image the process runs, with its content digest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<File>,
 }
 
 impl Process {
@@ -44,6 +48,7 @@ impl Process {
             parent_process: None,
             created_time: None,
             user: None,
+            file: None,
         }
     }
 
@@ -67,6 +72,45 @@ impl Process {
         self.created_time = Some(created_time);
         if let Some(parent) = self.parent_process.as_mut() {
             parent.pid = i64::from(parent_pid);
+        }
+        self
+    }
+
+    /// Record the SHA-256 of this process's executable as `file.hashes`.
+    ///
+    /// The file is named after `name`, the executable path.
+    #[must_use]
+    pub fn with_executable_sha256(mut self, sha256: impl Into<String>) -> Self {
+        self.file = Some(File::executable_sha256(&self.name, sha256));
+        self
+    }
+
+    /// Record executable SHA-256 digests along the process chain.
+    ///
+    /// Each entry pairs the executable path a digest belongs to with the
+    /// digest, if known: the first entry is this process, the next its
+    /// parent, and so on. The walk stops at the first process whose `name`
+    /// differs from the entry's path, so a digest is never attached to a
+    /// process other than the one it was computed for. A `None` digest leaves
+    /// that process without a `file`; entries past the end of the chain are
+    /// ignored.
+    #[must_use]
+    pub fn with_lineage_sha256<'a, I>(mut self, lineage: I) -> Self
+    where
+        I: IntoIterator<Item = (&'a str, Option<&'a str>)>,
+    {
+        let mut current = Some(&mut self);
+        for (path, digest) in lineage {
+            let Some(process) = current else {
+                break;
+            };
+            if process.name != path {
+                break;
+            }
+            if let Some(digest) = digest {
+                process.file = Some(File::executable_sha256(&process.name, digest));
+            }
+            current = process.parent_process.as_deref_mut();
         }
         self
     }
@@ -155,6 +199,60 @@ mod tests {
         let orphan = Process::new("/usr/bin/curl", 57).with_instance(42, 1);
         assert!(orphan.parent_process.is_none());
         assert_eq!(orphan.created_time, Some(1));
+    }
+
+    #[test]
+    fn executable_sha256_sets_file_hashes() {
+        let digest = "ab".repeat(32);
+        let proc = Process::new("/sandbox/helper", 7).with_executable_sha256(digest.clone());
+        let json = serde_json::to_value(&proc).unwrap();
+        assert_eq!(json["file"]["name"], "helper");
+        assert_eq!(json["file"]["path"], "/sandbox/helper");
+        assert_eq!(json["file"]["hashes"][0]["algorithm_id"], 3);
+        assert_eq!(json["file"]["hashes"][0]["value"], digest);
+    }
+
+    #[test]
+    fn lineage_sha256_follows_parent_chain_and_skips_unknown() {
+        let leaf = "11".repeat(32);
+        let grandparent = "33".repeat(32);
+        let proc = Process::from_bypass("/usr/bin/nc", "9", "/bin/sh -> /usr/bin/python3")
+            .with_lineage_sha256([
+                ("/usr/bin/nc", Some(leaf.as_str())),
+                ("/bin/sh", None),
+                ("/usr/bin/python3", Some(grandparent.as_str())),
+                ("/sbin/init", Some("44".repeat(32).as_str())),
+            ]);
+        let json = serde_json::to_value(&proc).unwrap();
+        assert_eq!(json["file"]["hashes"][0]["value"], leaf);
+        assert_eq!(json["parent_process"]["name"], "/bin/sh");
+        assert!(json["parent_process"].get("file").is_none());
+        assert_eq!(
+            json["parent_process"]["parent_process"]["file"]["hashes"][0]["value"],
+            grandparent
+        );
+    }
+
+    #[test]
+    fn lineage_sha256_stops_where_chain_and_lineage_disagree() {
+        // A path containing the " -> " separator splits into extra parents,
+        // so the chain no longer lines up with the lineage it was built from.
+        let parent = "22".repeat(32);
+        let proc = Process::from_bypass("/usr/bin/nc", "9", "/tmp/a -> b").with_lineage_sha256([
+            ("/usr/bin/nc", Some("11".repeat(32).as_str())),
+            ("/tmp/a -> b", Some(parent.as_str())),
+        ]);
+        assert!(proc.file.is_some());
+        let first_parent = proc.parent_process.as_ref().unwrap();
+        assert_eq!(first_parent.name, "/tmp/a");
+        assert!(first_parent.file.is_none());
+        assert!(first_parent.parent_process.as_ref().unwrap().file.is_none());
+    }
+
+    #[test]
+    fn process_without_digest_omits_file() {
+        let json = serde_json::to_value(Process::new("/usr/bin/curl", 1)).unwrap();
+        assert!(json.get("file").is_none());
     }
 
     #[test]
