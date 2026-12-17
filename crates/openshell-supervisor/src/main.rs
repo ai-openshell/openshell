@@ -704,6 +704,9 @@ fn main() -> Result<()> {
     let warm_trace_context = warm_claim
         .as_ref()
         .and_then(|(_, registration)| registration.trace_context.clone());
+    let warm_isolation_instance_uid = warm_claim
+        .as_ref()
+        .and_then(|(_, registration)| registration.isolation_instance_uid.clone());
     let warm_process = warm_claim
         .as_ref()
         .map(|(_, registration)| registration.main_process_spec.clone());
@@ -902,10 +905,11 @@ fn main() -> Result<()> {
                     )
                     .ok()
                     .filter(|uid| !uid.trim().is_empty()),
-                    isolation_instance_uid: std::env::var(
-                        openshell_core::sandbox_env::ISOLATION_INSTANCE_UID,
-                    )
-                    .ok(),
+                    // A warm supervisor's claim carries the id; a cold one
+                    // reads the driver-supplied environment.
+                    isolation_instance_uid: warm_isolation_instance_uid.or_else(|| {
+                        std::env::var(openshell_core::sandbox_env::ISOLATION_INSTANCE_UID).ok()
+                    }),
                     openshell_endpoint: args.openshell_endpoint,
                     gateway_home: None,
                     policy_rules: args.policy_rules,

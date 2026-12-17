@@ -1366,6 +1366,13 @@ async fn create_claims_ready_capacity_and_preserves_physical_resources() {
         prepared.registration.runtime_descriptor.tls
     );
     assert_eq!(canonical.runtime_descriptor.session_id, resource.session_id);
+    // The claim rebuilds the registration, naming the spare's workload Pod,
+    // created before the claim, as the isolation instance.
+    assert_eq!(
+        canonical.isolation_instance_uid.as_deref(),
+        before["metadata"]["uid"].as_str()
+    );
+    assert!(canonical.isolation_instance_uid.is_some());
     // Missing gateway state must not fall back to a workspace Secret read.
     assert!(
         driver
@@ -3097,6 +3104,29 @@ async fn dedicated_warm_claim_persists_credentials_without_projecting_or_replaci
     assert_eq!(
         registration.runtime_descriptor.resource_claims["kubernetes.supervisor_pod_uid"],
         before["metadata"]["uid"].as_str().unwrap()
+    );
+    // The isolation instance is the spare's workload Pod, not its dedicated
+    // supervisor Pod; the warm supervisor reads it from this registration
+    // rather than from a bootstrap Secret environment reference.
+    let workload_pod_uid = state.lock().unwrap().objects
+        [&format!("{PODS}/{}", prepared.resource.name)]["metadata"]["uid"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        registration.isolation_instance_uid.as_deref(),
+        Some(workload_pod_uid.as_str())
+    );
+    assert_ne!(
+        workload_pod_uid,
+        before["metadata"]["uid"].as_str().unwrap()
+    );
+    assert!(
+        !before["spec"]["containers"][0]["env"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|var| var["name"] == openshell_core::sandbox_env::ISOLATION_INSTANCE_UID)
     );
     assert!(
         driver

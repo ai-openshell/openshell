@@ -9,10 +9,10 @@ use std::path::Path;
 use k8s_openapi::ByteString;
 use k8s_openapi::api::core::v1::{
     CSIVolumeSource, Capabilities, ConfigMapVolumeSource, Container, EmptyDirVolumeSource, EnvVar,
-    KeyToPath, LocalObjectReference, Pod, PodSchedulingGate, PodSecurityContext, PodSpec, Probe,
-    ProjectedVolumeSource, Secret, SecretVolumeSource, SecurityContext, Service,
-    ServiceAccountTokenProjection, ServicePort, ServiceSpec, TCPSocketAction, Volume, VolumeMount,
-    VolumeProjection,
+    EnvVarSource, KeyToPath, LocalObjectReference, Pod, PodSchedulingGate, PodSecurityContext,
+    PodSpec, Probe, ProjectedVolumeSource, Secret, SecretKeySelector, SecretVolumeSource,
+    SecurityContext, Service, ServiceAccountTokenProjection, ServicePort, ServiceSpec,
+    TCPSocketAction, Volume, VolumeMount, VolumeProjection,
 };
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::OwnerReference;
 use k8s_openapi::apimachinery::pkg::util::intstr::IntOrString;
@@ -48,6 +48,14 @@ pub const UPSTREAM_PROXY_CA_BUNDLE_KEY: &str = "upstream-proxy-ca.pem";
 /// JSON sandbox instance registration of a generation on the shared supervisor.
 pub const SHARED_INSTANCE_KEY: &str = "instance.json";
 pub const CLIENT_TLS_CA_KEY: &str = "client-ca.crt";
+/// Supervisor bootstrap-Secret key holding the generation's workload Pod UID,
+/// which the dedicated supervisor reads into
+/// `OPENSHELL_ISOLATION_INSTANCE_UID` and reports as OCSF `device.uid`.
+///
+/// The supervisor Pod is rendered before the workload Pod exists, so its
+/// environment cannot carry the UID as a literal; kubelet resolves this
+/// reference when the container starts, after the Secret is written.
+pub const ISOLATION_INSTANCE_UID_KEY: &str = "isolation-instance-uid";
 pub const SANDBOX_BOOTSTRAP_INPUT_PATH: &str = "/.openshell/bootstrap-input";
 pub const BOUNDARY_CONFIG_PATH: &str = "/.openshell/state/bootstrap/boundary.json";
 pub const BOUNDARY_CERTIFICATE_PATH: &str = "/.openshell/state/bootstrap/tls.crt";
@@ -400,6 +408,20 @@ pub fn supervisor_pod(
             openshell_core::sandbox_env::NETWORK_RUNTIME_CAPABILITIES,
             "",
         ),
+        EnvVar {
+            name: openshell_core::sandbox_env::ISOLATION_INSTANCE_UID.to_string(),
+            value_from: Some(EnvVarSource {
+                secret_key_ref: Some(SecretKeySelector {
+                    name: names.supervisor_secret.clone(),
+                    key: ISOLATION_INSTANCE_UID_KEY.to_string(),
+                    // A Secret from a gateway that predates the key leaves
+                    // the variable, and so `device.uid`, unset.
+                    optional: Some(true),
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
     ];
     environment.extend(
         tracing_environment
@@ -687,6 +709,7 @@ pub fn supervisor_bootstrap_secret(
     namespace: &str,
     names: &SandboxRuntimeNames,
     sandbox_id: &str,
+    isolation_instance_uid: &str,
     backend_descriptor: Vec<u8>,
     supervisor_auth_bundle: Vec<u8>,
     proxy_ca_certificate: Vec<u8>,
@@ -711,6 +734,10 @@ pub fn supervisor_bootstrap_secret(
         (
             PROXY_CA_PRIVATE_KEY.to_string(),
             ByteString(proxy_ca_private_key),
+        ),
+        (
+            ISOLATION_INSTANCE_UID_KEY.to_string(),
+            ByteString(isolation_instance_uid.as_bytes().to_vec()),
         ),
     ]);
     // Staged only when the operator configured `proxy_ca_bundle`; the
@@ -1020,6 +1047,7 @@ mod tests {
             "sandbox",
             &names,
             "pair",
+            "workload-pod-uid",
             Vec::new(),
             Vec::new(),
             Vec::new(),
@@ -1034,6 +1062,51 @@ mod tests {
         assert_eq!(data[CLIENT_TLS_CA_KEY].0, b"ca");
         assert!(!data.contains_key("client-tls.crt"));
         assert!(!data.contains_key("client-tls.key"));
+    }
+
+    /// The dedicated supervisor Pod exists before the workload Pod, so it
+    /// names the workload Pod UID through its bootstrap Secret, which the
+    /// driver writes once that UID is known and before it ungates the Pod.
+    #[test]
+    fn dedicated_supervisor_reads_the_isolation_instance_uid_from_its_bootstrap_secret() {
+        let names = SandboxRuntimeNames::new("pair");
+        let pod = supervisor_pod_with_client_tls(SupervisorClientTls::Disabled);
+        let env = pod.spec.unwrap().containers[0].env.clone().unwrap();
+        let uid = env
+            .iter()
+            .find(|var| var.name == openshell_core::sandbox_env::ISOLATION_INSTANCE_UID)
+            .expect("isolation instance environment");
+        assert!(uid.value.is_none());
+        let selector = uid
+            .value_from
+            .as_ref()
+            .and_then(|source| source.secret_key_ref.as_ref())
+            .expect("bootstrap Secret reference");
+        assert_eq!(selector.name, names.supervisor_secret);
+        assert_eq!(selector.key, ISOLATION_INSTANCE_UID_KEY);
+        assert_eq!(selector.optional, Some(true));
+
+        let secret = supervisor_bootstrap_secret(
+            "sandbox",
+            &names,
+            "pair",
+            "workload-pod-uid",
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            None,
+            None,
+            owner(),
+        );
+        assert_eq!(
+            secret.metadata.name.as_deref(),
+            Some(names.supervisor_secret.as_str())
+        );
+        assert_eq!(
+            secret.data.unwrap()[ISOLATION_INSTANCE_UID_KEY].0,
+            b"workload-pod-uid"
+        );
     }
 
     fn supervisor_pod_with_client_tls(client_tls: SupervisorClientTls<'_>) -> Pod {
@@ -1680,6 +1753,7 @@ mod tests {
             "sandbox",
             &names,
             "pair",
+            "workload-pod-uid",
             Vec::new(),
             Vec::new(),
             Vec::new(),
@@ -1705,6 +1779,7 @@ mod tests {
                 PROXY_CA_PRIVATE_KEY.to_string(),
                 SUPERVISOR_AUTH_BUNDLE_KEY.to_string(),
                 BACKEND_DESCRIPTOR_KEY.to_string(),
+                ISOLATION_INSTANCE_UID_KEY.to_string(),
             ])
         );
 
@@ -1715,6 +1790,7 @@ mod tests {
             "sandbox",
             &names,
             "pair",
+            "workload-pod-uid",
             Vec::new(),
             Vec::new(),
             Vec::new(),
