@@ -22,6 +22,7 @@ fn allowed_decision(intent: EgressIntent) -> EgressDecision {
         process: None,
         ancestors: vec![PathBuf::from("/usr/bin/sh")],
         cmdline_paths: vec![],
+        executable_digests: ExecutableDigests::default(),
     }
 }
 

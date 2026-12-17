@@ -13,9 +13,9 @@
 
 use super::destination::DestinationValidationPlan;
 use crate::policy_types::NetworkAction;
-use openshell_isolation_interface::contract::ProcessInstance;
+use openshell_isolation_interface::contract::{BinaryIdentity, ProcessInstance};
 use openshell_ocsf::{FirewallRule, Process};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone)]
 pub(super) struct L7ConfigSnapshot {
@@ -181,6 +181,36 @@ pub(super) struct EgressDecision {
     pub(super) ancestors: Vec<PathBuf>,
     /// Cmdline-derived absolute paths (for script detection).
     pub(super) cmdline_paths: Vec<PathBuf>,
+    /// Executable digests computed by identity verification, recorded on the
+    /// OCSF actor.
+    pub(super) executable_digests: ExecutableDigests,
+}
+
+/// SHA-256 digests of the executables behind an egress decision.
+///
+/// Identity verification already computes these for binary integrity
+/// checking; they are carried here only so OCSF events can report them.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) struct ExecutableDigests {
+    /// Digest of the executable that owns the connection.
+    pub(super) executable: Option<String>,
+    /// Digests of the ancestor executables, nearest first, aligned with
+    /// [`EgressDecision::ancestors`].
+    pub(super) ancestors: Vec<Option<String>>,
+}
+
+impl ExecutableDigests {
+    /// Digests from a verified identity's executable and ancestor chain.
+    pub(super) fn from_identity(identity: &BinaryIdentity) -> Self {
+        Self {
+            executable: identity.executable.digest.map(|digest| digest.to_string()),
+            ancestors: identity
+                .ancestors
+                .iter()
+                .map(|ancestor| ancestor.digest.map(|digest| digest.to_string()))
+                .collect(),
+        }
+    }
 }
 
 /// The engine and policy generation behind a decision, recorded on its OCSF
@@ -246,13 +276,17 @@ impl EgressDecision {
 
     /// OCSF actor for the process that owns the connection.
     pub(super) fn actor_process(&self) -> Process {
-        actor_process(
+        let actor = actor_process(
             &self.binary_display(),
             &self.pid_display(),
             &self.ancestors_display(),
             &self.cmdline_display(),
             self.process,
-        )
+        );
+        let Some(binary) = self.binary.as_ref() else {
+            return actor;
+        };
+        with_executable_digests(actor, binary, &self.ancestors, &self.executable_digests)
     }
 }
 
@@ -278,6 +312,24 @@ pub(super) fn actor_process(
         actor = actor.with_parent(Process::new(parent, 0));
     }
     actor.with_instance(process.parent_pid, process.start_time_ms)
+}
+
+/// Attach executable digests to `actor`, the process chain built from
+/// `binary` and `ancestors`. A digest is attached only where the chain names
+/// the executable it was computed for.
+pub(super) fn with_executable_digests(
+    actor: Process,
+    binary: &Path,
+    ancestors: &[PathBuf],
+    digests: &ExecutableDigests,
+) -> Process {
+    let names = std::iter::once(binary)
+        .chain(ancestors.iter().map(PathBuf::as_path))
+        .map(|path| path.display().to_string())
+        .collect::<Vec<_>>();
+    let digests = std::iter::once(digests.executable.as_deref())
+        .chain(digests.ancestors.iter().map(Option::as_deref));
+    actor.with_lineage_sha256(names.iter().map(String::as_str).zip(digests))
 }
 
 fn join_paths(paths: &[PathBuf], separator: &str) -> String {
@@ -377,6 +429,7 @@ mod tests {
             process: None,
             ancestors: vec![],
             cmdline_paths: vec![],
+            executable_digests: ExecutableDigests::default(),
         }
     }
 

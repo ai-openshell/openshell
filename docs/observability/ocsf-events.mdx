@@ -62,7 +62,7 @@ Some fields depend on the event class:
 
 - SSH Activity records name the supervisor's SSH server as `dst_endpoint`, with `svc_name: "ssh"` and the listen socket path in `name`, because the server listens on a Unix socket rather than a network address.
 - Process Activity records from the sandbox name the `openshell-sandbox` launcher as `actor.process`, except a denied signal or scheduling call, which names the workload process that made it and the target as `process`. The supervisor records a `Launch` and a `Terminate` for the sandbox entrypoint and for the process each exec or SSH session starts. `Terminate` carries `exit_code`, which is 128 plus the signal number when a signal ended the process, and `status` `Failure` when `exit_code` is not 0. `time` is when the sandbox observed the launch or exit. A replacement supervisor can report a launch or exit again with the same `metadata.uid`, so deduplicate Process Activity on that field. `process.pid` and `process.created_time` match the network events from the same process.
-- Network and HTTP Activity records for connections the sandbox runtime mediates name the process that opened the connection as `actor.process`, with its `pid` as the sandbox sees it and its start time in `created_time`. When the parent process is identified, `parent_process` carries its `pid`. A `pid` can be reused after its process exits; `pid` and `created_time` together identify one process.
+- Network and HTTP Activity records for connections the sandbox runtime mediates name the process that opened the connection as `actor.process`, with its `pid` as the sandbox sees it and its start time in `created_time`. When the parent process is identified, `parent_process` carries its `pid`. A `pid` can be reused after its process exits; `pid` and `created_time` together identify one process. When the supervisor verified the executable the process runs, `actor.process.file` names it and carries its SHA-256 in `hashes` (`algorithm_id` `3`), and an identified `parent_process` carries its own `file` the same way. The digest covers the executable's content, so it identifies a known program even when the workload renamed or moved the file. `file` is absent when the process could not be identified.
 - In Process, Network, and HTTP Activity records from the supervisor, each sandbox process the supervisor identified by `pid`, and each `parent_process` above it, carries `user`: the account the sandbox runs its workload as. `uid` is the numeric uid, and `groups` lists the primary gid with `type` `Primary` and each supplementary gid with `type` `Supplementary`. Every process in one sandbox runs as that account, which the workload cannot change. Groups a GPU runtime adds for device access are not listed.
 - `connection_info` carries `direction_id` and `direction`. OpenShell reports Unknown (`0`) where it does not track the direction.
 
@@ -109,6 +109,19 @@ Each JSONL file line, payload after the stderr marker, and OTLP log record body 
       "name": "/usr/bin/curl",
       "pid": 57,
       "created_time": 1775014138702,
+      "file": {
+        "name": "curl",
+        "path": "/usr/bin/curl",
+        "type_id": 1,
+        "type": "Regular File",
+        "hashes": [
+          {
+            "algorithm_id": 3,
+            "algorithm": "SHA-256",
+            "value": "1f9b2e7c0d4a6b8e3c5f7a9d1b3e5c7f9a2d4b6e8c0f1a3d5b7e9c2f4a6d8b0e"
+          }
+        ]
+      },
       "user": {
         "uid": "1000",
         "type_id": 1,
