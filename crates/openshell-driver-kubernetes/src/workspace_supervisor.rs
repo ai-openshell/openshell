@@ -612,7 +612,7 @@ pub fn workspace_supervisor_deployment(
 }
 
 /// JSON merge patches retain omitted fields and merge maps key by key. Clear
-/// the scheduling settings removed from the chart and leave live scaling alone.
+/// scheduling settings and security IDs removed by the chart without rescaling.
 fn deployment_patch(desired: &Deployment, existing: &Deployment) -> Option<serde_json::Value> {
     let mut spec = desired.spec.clone()?;
     spec.replicas = None;
@@ -629,6 +629,13 @@ fn deployment_patch(desired: &Deployment, existing: &Deployment) -> Option<serde
     ] {
         if pod.get(field).is_none() {
             pod[field] = serde_json::Value::Null;
+        }
+    }
+    // Removing an explicit ID lets an OpenShift SCC assign one to new Pods.
+    let security = &mut pod["securityContext"];
+    for field in ["runAsUser", "runAsGroup", "fsGroup"] {
+        if security.get(field).is_none() {
+            security[field] = serde_json::Value::Null;
         }
     }
     if let Some(selector) = pod["nodeSelector"].as_object_mut()
@@ -1622,6 +1629,9 @@ mod tests {
             let mut objects = store.objects.lock().unwrap();
             let spec = &mut objects.get_mut(&key).unwrap()["spec"];
             spec["replicas"] = serde_json::json!(3);
+            for key in ["runAsUser", "runAsGroup", "fsGroup"] {
+                assert_eq!(spec["template"]["spec"]["securityContext"][key], 65534);
+            }
             spec["template"]["spec"]["nodeSelector"] = serde_json::json!({"pool": "old"});
         }
 
@@ -1634,6 +1644,9 @@ mod tests {
             pool.node_selector.clone_from(&selector);
             pool.tolerations.clear();
             pool.priority_class_name = None;
+            pool.run_as_user = None;
+            pool.run_as_group = None;
+            pool.fs_group = None;
             driver.config.shared_supervisor = Some(config.clone());
             driver.shared_supervisor =
                 Some(SharedSupervisor::new(config, shared.supervision().clone()));
@@ -1652,6 +1665,16 @@ mod tests {
             }
             assert!(pod.get("tolerations").is_none());
             assert!(pod.get("priorityClassName").is_none());
+            let security = &pod["securityContext"];
+            for key in ["runAsUser", "runAsGroup", "fsGroup"] {
+                assert!(
+                    security.get(key).is_none(),
+                    "{key} should be assigned by the SCC"
+                );
+            }
+            assert_eq!(security["runAsNonRoot"], true);
+            assert_eq!(security["seccompProfile"]["type"], "RuntimeDefault");
+            assert_eq!(objects[&key]["metadata"]["resourceVersion"], "1");
         }
     }
 
