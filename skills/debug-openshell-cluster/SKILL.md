@@ -602,22 +602,6 @@ the app version or image references. Upgrade older charts that emit `+` in
 labels; use explicit image tags or digests when the app version is not a valid
 container image tag.
 
-For a gateway published as a LoadBalancer, inspect the Service's external
-address and events with `kubectl -n openshell describe svc openshell`. The
-Service exposes `service.servicePort` (default `service.port`) and targets
-the pod's `service.port` listener. Derived sandbox and shared-supervisor
-callbacks, API Gateway routes, and Envoy discovery use the Service port;
-explicit endpoint overrides remain unchanged. Recreate sandboxes after changing
-the port so they receive the new callback endpoint. Source ranges depend on
-the load balancer controller and do not restrict allocated node ports.
-An existing LoadBalancer must retain its class, including an unset class;
-changing it requires planning a Service migration and possible address change.
-Check whether the load balancer also exposes metrics: disable metrics or
-restrict access and configure metrics TLS. The gateway certificate must cover
-the external address; changing built-in PKI SAN values does not reissue
-existing certificates. Publishing the control-plane endpoint does not enable
-sandbox application ingress.
-
 When checking a Helm values migration, compare the rendered `gateway.toml`
 with the intended `gatewayConfig` tables. Explicit resource-admission settings
 and the Kubernetes Secrets credential namespace take precedence over deprecated

@@ -3,12 +3,12 @@
 # SPDX-License-Identifier: Apache-2.0
 title: "Ingress"
 sidebar-title: "Ingress"
-description: "Expose the OpenShell gateway externally using the Kubernetes Gateway API or a LoadBalancer Service."
+description: "Expose the OpenShell gateway externally using the Kubernetes Gateway API and a GRPCRoute."
 keywords: "Generative AI, Cybersecurity, Kubernetes, Gateway API, Envoy Gateway, GRPCRoute, Ingress, External Access"
 position: 5
 ---
 
-By default, the OpenShell gateway is only reachable inside the cluster. To let CLI clients connect without a `kubectl port-forward`, expose the gateway through an ingress or [publish its Service as a LoadBalancer](#publish-the-gateway-service-as-a-loadbalancer).
+By default, the OpenShell gateway is only reachable inside the cluster. To let CLI clients connect without a `kubectl port-forward`, expose the gateway through an ingress.
 
 OpenShell uses the [Kubernetes Gateway API](https://gateway-api.sigs.k8s.io) for ingress. The chart creates a `GRPCRoute` that routes inbound gRPC traffic to the gateway pod. You need a Gateway API implementation installed on your cluster to fulfill the `GRPCRoute`. The examples use [Envoy Gateway](https://gateway.envoyproxy.io), but you can select another implementation through `grpcRoute.gateway.className`.
 
@@ -278,34 +278,6 @@ helm upgrade <release-name> oci://quay.io/ai-openshell/charts/openshell \
 The chart renders one Service per replica and a GRPCRoute rule that matches the `x-openshell-replica` request header. The CLI and SDKs send `x-openshell-want-owner: 1` on `GetSandbox`, read the owner from the `x-openshell-owner` response header, and set it as `x-openshell-replica`. If the proxy answers `UNAVAILABLE` with an empty message, `no healthy upstream`, or `connection failure`, they retry once without it. Replica routing requires `workload.kind=statefulset`, `workload.allowMultiReplicaStatefulSet=true`, and at most 15 replicas.
 
 If the release uses `workload.kind=deployment`, this upgrade replaces the Deployment with a StatefulSet, so every gateway pod restarts at once. The StatefulSet also requests a 1Gi PersistentVolumeClaim per replica, which stays `Pending` on clusters without a default StorageClass.
-
-## Publish the Gateway Service as a LoadBalancer
-
-[Install or upgrade the chart](/kubernetes/setup#install-the-chart) with these
-values:
-
-```yaml
-service:
-  type: LoadBalancer
-  servicePort: 443
-metrics:
-  enabled: false
-```
-
-The Service forwards port `443` to the gateway's `service.port` listener
-(`8080` by default). Set the port before creating sandboxes; changing it
-requires recreating them. Metrics are disabled to avoid exposing the default
-plaintext [metrics endpoint](/observability/gateway-metrics).
-
-Optional `service.annotations`, `service.loadBalancerClass`, and
-`service.loadBalancerSourceRanges` depend on your controller. Keep an existing
-LoadBalancer's class, including an unset class; changing it requires a Service
-migration and may change its address. Source ranges do not restrict allocated
-node ports.
-
-Point your hostname at the load balancer's address. Configure
-[TLS certificates](/kubernetes/managing-certificates) and
-[authentication](/kubernetes/access-control) separately for your deployment.
 
 ## SSH Relay
 
