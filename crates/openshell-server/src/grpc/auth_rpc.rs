@@ -903,6 +903,8 @@ mod tests {
             events[0]["http_request"]["url"]["path"],
             REFRESH_SANDBOX_TOKEN_PATH
         );
+        assert_eq!(events[0]["unmapped"]["sandbox_id"], "sandbox-a");
+        assert_eq!(events[0]["user"]["type_id"], 0);
         assert_origin(&events[0]);
         assert_redacted(&events[0], &first);
     }

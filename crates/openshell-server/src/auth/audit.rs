@@ -125,7 +125,28 @@ pub fn emit_authentication_failure(
     mechanism: Option<AuthMechanism>,
     reason: AuthFailureReason,
 ) {
-    authentication_failure(path, origin, User::unidentified(), mechanism, reason);
+    authentication_failure(path, origin, User::unidentified(), mechanism, reason, None);
+}
+
+/// Emit an Authentication failure event for a credential the router's
+/// authenticator chain rejected.
+///
+/// The event names the sandbox only when the rejection carries one from a
+/// signature-verified credential; the user stays unidentified because the
+/// rejected credential is the one that named the caller.
+pub fn emit_authentication_rejection(
+    path: &str,
+    origin: &RequestOrigin,
+    rejection: &AuthRejection,
+) {
+    authentication_failure(
+        path,
+        origin,
+        User::unidentified(),
+        Some(rejection.mechanism),
+        rejection.reason,
+        rejection.verified_sandbox_id.as_deref(),
+    );
 }
 
 /// Emit an Authentication failure event for a credential that a handler
@@ -142,18 +163,22 @@ pub fn reject_credential(principal: Option<&Principal>, rejection: AuthRejection
         principal.map_or_else(User::unidentified, principal_user),
         Some(rejection.mechanism),
         rejection.reason,
+        rejection.verified_sandbox_id.as_deref(),
     );
     rejection.status
 }
 
+/// `sandbox_id` is set only from a signature-verified credential, so a
+/// forged token cannot attribute its failure to another sandbox.
 fn authentication_failure(
     path: &str,
     origin: &RequestOrigin,
     user: User,
     mechanism: Option<AuthMechanism>,
     reason: AuthFailureReason,
+    sandbox_id: Option<&str>,
 ) {
-    let ctx = crate::gateway_ocsf::context("", "");
+    let ctx = crate::gateway_ocsf::context(sandbox_id.unwrap_or_default(), "");
     let builder = authentication(&ctx, path, origin, user, mechanism)
         .action(ActionId::Denied)
         .disposition(DispositionId::Blocked)

@@ -1546,12 +1546,7 @@ impl CallerAuthenticator {
                     }
                 },
                 Err(rejection) => {
-                    audit::emit_authentication_failure(
-                        path,
-                        &origin(headers),
-                        Some(rejection.mechanism),
-                        rejection.reason,
-                    );
+                    audit::emit_authentication_rejection(path, &origin(headers), &rejection);
                     return Err(rejection.status);
                 }
             }
@@ -6096,6 +6091,7 @@ mod tests {
             assert_eq!(events[0]["auth_protocol"], "OpenID");
             assert_redacted(&events[0], "canary-secret-token");
             assert_redacted(&events[0], "ExpiredSignature");
+            assert!(events[0].get("unmapped").is_none(), "{:?}", events[0]);
         }
 
         #[tokio::test]
@@ -6108,7 +6104,8 @@ mod tests {
                     tonic::Status::unauthenticated(
                         "gateway token does not match the active sandbox identity",
                     ),
-                ),
+                )
+                .for_verified_sandbox("sandbox-a"),
                 path,
             )
             .await;
@@ -6118,6 +6115,25 @@ mod tests {
             assert_router_authentication_failure(&events[0], path, "stale_identity", 3);
             assert_eq!(events[0]["auth_protocol_id"], 99);
             assert_eq!(events[0]["auth_protocol"], "sandbox_jwt");
+            assert_eq!(events[0]["unmapped"]["sandbox_id"], "sandbox-a");
+        }
+
+        #[tokio::test]
+        async fn unverified_sandbox_credential_is_not_attributed_to_a_sandbox() {
+            let path = "/openshell.v1.OpenShell/GetSandboxProviderEnvironment";
+            let (_, events) = call_with_rejection(
+                AuthRejection::new(
+                    AuthMechanism::SandboxJwt,
+                    AuthFailureReason::InvalidCredential,
+                    tonic::Status::unauthenticated("invalid gateway session"),
+                ),
+                path,
+            )
+            .await;
+
+            assert_eq!(events.len(), 1, "{events:?}");
+            assert_router_authentication_failure(&events[0], path, "invalid_credential", 3);
+            assert!(events[0].get("unmapped").is_none(), "{:?}", events[0]);
         }
 
         fn bearer_request(path: &str, token: &str, request_id: &str) -> Request<Full<Bytes>> {
