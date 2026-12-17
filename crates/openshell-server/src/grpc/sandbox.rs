@@ -3875,10 +3875,66 @@ fn supervisor_supports_no_login_shell(remote_sshid: &[u8]) -> bool {
 }
 
 /// russh client config for exec relays.
+/// SSH negotiation algorithms offered by the exec-relay client.
+///
+/// Pinned to the same list as the supervisor-side server
+/// (`openshell-supervisor-process/src/ssh.rs`, `SSH_PREFERRED`) so both
+/// ends of the relay expose one explicit, auditable algorithm set instead
+/// of russh's backend-dependent default menu. See that constant's doc
+/// comment for the FIPS rationale. Must stay in sync with it.
+const EXEC_SSH_PREFERRED: russh::Preferred = russh::Preferred {
+    kex: std::borrow::Cow::Borrowed(&[
+        russh::kex::MLKEM768X25519_SHA256,
+        russh::kex::ECDH_SHA2_NISTP256,
+        russh::kex::ECDH_SHA2_NISTP384,
+        russh::kex::ECDH_SHA2_NISTP521,
+        // Extension markers, filtered by role inside russh's negotiation
+        // (same as russh's own default KEX order).
+        russh::kex::EXTENSION_SUPPORT_AS_CLIENT,
+        russh::kex::EXTENSION_SUPPORT_AS_SERVER,
+        russh::kex::EXTENSION_OPENSSH_STRICT_KEX_AS_CLIENT,
+        russh::kex::EXTENSION_OPENSSH_STRICT_KEX_AS_SERVER,
+    ]),
+    key: std::borrow::Cow::Borrowed(&[
+        russh::keys::Algorithm::Ed25519,
+        russh::keys::Algorithm::Ecdsa {
+            curve: russh::keys::EcdsaCurve::NistP256,
+        },
+        russh::keys::Algorithm::Ecdsa {
+            curve: russh::keys::EcdsaCurve::NistP384,
+        },
+        russh::keys::Algorithm::Ecdsa {
+            curve: russh::keys::EcdsaCurve::NistP521,
+        },
+        russh::keys::Algorithm::Rsa {
+            hash: Some(russh::keys::HashAlg::Sha512),
+        },
+        russh::keys::Algorithm::Rsa {
+            hash: Some(russh::keys::HashAlg::Sha256),
+        },
+    ]),
+    host_key_certificates: std::borrow::Cow::Borrowed(&[]),
+    cipher: std::borrow::Cow::Borrowed(&[
+        russh::cipher::AES_256_GCM,
+        russh::cipher::AES_128_GCM,
+        russh::cipher::AES_256_CTR,
+        russh::cipher::AES_192_CTR,
+        russh::cipher::AES_128_CTR,
+    ]),
+    mac: std::borrow::Cow::Borrowed(&[
+        russh::mac::HMAC_SHA512_ETM,
+        russh::mac::HMAC_SHA256_ETM,
+        russh::mac::HMAC_SHA512,
+        russh::mac::HMAC_SHA256,
+    ]),
+    compression: std::borrow::Cow::Borrowed(&[russh::compression::NONE]),
+};
+
 fn exec_ssh_client_config() -> russh::client::Config {
     russh::client::Config {
         keepalive_interval: Some(EXEC_KEEPALIVE_INTERVAL),
         keepalive_max: EXEC_KEEPALIVE_MAX,
+        preferred: EXEC_SSH_PREFERRED.clone(),
         ..Default::default()
     }
 }
