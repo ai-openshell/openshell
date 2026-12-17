@@ -99,8 +99,6 @@ sqlx = { workspace = true }
 sqlx-core = { workspace = true }
 reqwest = { workspace = true }
 uuid = { workspace = true }
-hmac = "0.12"
-sha2 = { workspace = true }
 jsonwebtoken = { workspace = true }
 spiffe = { workspace = true }
 async-trait = "0.1"
