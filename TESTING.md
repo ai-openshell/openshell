@@ -41,6 +41,8 @@ regardless of how it was provisioned.
 | State survives a disruption the runner applies between `seed` and `verify` | [Continuity](tests/suites/continuity/README.md) |
 | The test itself changes shared settings or disrupts a service | [Destructive](tests/suites/destructive/README.md) |
 
+### Sharing a gateway
+
 Conformance, feature and driver tests share a gateway. Use `cx.name` for
 unique names and limit assertions and cleanup to resources the test owns.
 Continuity and destructive runs need exclusive access. Running one worker
@@ -72,9 +74,9 @@ nix run .#openshell-test-runner -- run --matrix tests/suites/ci-matrix.yaml \
   --filter 'test(python_sandbox_reaches_host_server)' --keep
 ```
 
-For a new environment or installer, substitute its name and run the full
-suite without the filter. [Check or add the CI row](tests/runner/README.md#adding-a-ci-row),
-then request the `test:e2e` label on the PR. Core CI uses k3s only.
+For a new package, environment or installer, [run without the matrix](tests/runner/README.md#run-without-the-matrix)
+first. Then [check or add the CI row](tests/runner/README.md#adding-a-ci-row)
+and request the `test:e2e` label on the PR. Core CI uses k3s only.
 
 ## Running Tests
 

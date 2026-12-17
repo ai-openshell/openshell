@@ -28,7 +28,7 @@ codes and [unsupported tests](../../testkit/README.md#unsupported-tests) for CI 
 ## Adding a test
 
 Add a `#[testkit::test]` function to an existing module. For a new area, declare
-its module in [src/lib.rs](src/lib.rs). Follow the [shared gateway rules](../../../TESTING.md#adding-a-test).
+its module in [src/lib.rs](src/lib.rs). Follow the [shared gateway rules](../../../TESTING.md#sharing-a-gateway).
 
 ## What a test may assert
 

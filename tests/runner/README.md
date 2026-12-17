@@ -1,8 +1,17 @@
 # Running E2E suites
 
 Start with the [local run example](../../TESTING.md#validating-a-new-test).
-Without a matrix, pass `--family` the workspace path under `tests/suites/`
-(e.g. `drivers/kubernetes`). Use `--package` to select a member.
+
+## Run without the matrix
+
+Before adding a CI row, try the full package in a VM. Substitute your
+environment, installer, workspace path under `tests/suites/` and package:
+
+```shell
+nix run .#openshell-test-runner -- run \
+  --environment ubuntu-k3s --installer k3s \
+  --family features --package host-gateway
+```
 
 - `--filter` takes a nextest filterset. `--keep` holds the VM until you press Enter.
 - `build --family <family> --out <dir>` builds without booting a VM.

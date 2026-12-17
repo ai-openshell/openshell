@@ -12,7 +12,7 @@ list setup playbooks in execution order and declare the files they read in
 
 ## Extend a base
 
-For extra setup on an existing base, copy [ipv6.nix](features/ipv6.nix).
+For extra setup on an existing base, follow [ipv6.nix](features/ipv6.nix).
 Name the file `features/<feature>.nix`, select supported `bases` and list
 setup playbooks and inputs. This creates `<base>-<feature>` for each base,
 for example `ubuntu-k3s-ipv6`. Stage new files with `git add` so Nix sees them.
@@ -29,7 +29,7 @@ Services must start again when the cached disk boots.
    in `/etc/openshell-test/env.d/<service>.env`, one literal
    `OPENSHELL_TEST_<NAME>=<value>` per line.
 
-Validate the new combination with the [runner](../runner/README.md#adding-a-ci-row).
+Try the new combination [without the matrix](../runner/README.md#run-without-the-matrix).
 
 ## Docker and Podman environments
 
