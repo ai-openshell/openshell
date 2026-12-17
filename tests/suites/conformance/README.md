@@ -91,7 +91,7 @@ Add a `#[testkit::test]` function to a suite, or for a new area, a new file in
 includes every test in the crate.
 
 Tests must be safe to run concurrently on a shared gateway; see
-[What a conformance test may assert](../../../TESTING.md#what-a-conformance-test-may-assert).
+[Adding a test](../../../TESTING.md#adding-a-test).
 
 ## What a test may assert
 

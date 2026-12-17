@@ -217,13 +217,12 @@ plaintext and mTLS gateways. `OPENSHELL_WORKSPACE` selects the workspace
 (default `openshell` on PATH). The CLI always targets the same gateway and
 workspace as the SDK. Each test logs the gateway it used.
 
-Wait for the gateway, then run a suite. Run tests that share a gateway one at
-a time:
+Wait for the gateway, then run a [shared suite](../../TESTING.md#adding-a-test):
 
 ```shell
 export OPENSHELL_GATEWAY=<name>
 cargo run --manifest-path tests/testkit/Cargo.toml --bin testkit-ready -- 300
-cargo nextest run --manifest-path <suite>/Cargo.toml --test-threads 1
+cargo nextest run --manifest-path tests/suites/conformance/Cargo.toml
 ```
 
 `testkit-ready [TIMEOUT_SECS]` exits non-zero if the gateway is not healthy in
@@ -310,6 +309,8 @@ the first directory under the last `suites` directory in the crate's path:
 `tests/suites/features/<name>`.
 
 ### Unsupported tests
+
+Use `unsupported.yaml` only for environment-specific bugs, never for flakes.
 
 When a conformance, continuity, features, drivers or destructive test can't pass
 in one CI environment, keep it in the row and skip it there instead of using

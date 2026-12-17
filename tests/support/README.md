@@ -1,9 +1,26 @@
 # Test support crates
 
 Each crate here is a fixture for one concern, such as a service the
-environment runs, and any suite can depend on it by path. See
-[Adding a feature suite](../../TESTING.md#adding-a-feature-suite) for how an
-environment and a fixture share a contract.
+environment runs, and any suite can depend on it by path.
+
+## Choosing a helper
+
+- [host-server](host-server/) and [sandbox-clients](sandbox-clients/): serve
+  requests on the host and probe endpoints from a sandbox.
+- [kube](kube/) and [shared-supervisor](shared-supervisor/): inspect Kubernetes
+  resources and shared supervisor pools.
+- [keycloak](keycloak/), [spiffe](spiffe/) and [spire](spire/): work with
+  identity providers and workload identities.
+- [corporate-proxy](corporate-proxy/) and [otlp](otlp/): inspect proxy traffic
+  and exported traces.
+- [container-engine](container-engine/), [podman](podman/) and [vm](vm/):
+  interact with driver-specific infrastructure.
+
+Keep test-specific code in its suite. For a reusable fixture, add
+`<service>-support` under `tests/support/<service>` and follow
+[keycloak](keycloak/src/lib.rs). The workspace discovers it automatically.
+Read required variables when the test starts and check service readiness.
+Scope observations to the test's own requests; never reset a shared service.
 
 ## Environment contract
 
