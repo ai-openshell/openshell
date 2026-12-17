@@ -839,7 +839,10 @@ mod tests {
             panic!("a deleted sandbox's token must be rejected");
         };
         assert_eq!(rejection.reason, AuthFailureReason::UnknownIdentity);
-        assert_eq!(rejection.verified_sandbox_id.as_deref(), Some("sandbox-a"));
+        assert_eq!(
+            rejection.authenticated_sandbox_id.as_deref(),
+            Some("sandbox-a")
+        );
 
         let forged = session_authority()
             .mint_persisted_launch("sandbox-a", &identity)
@@ -854,7 +857,7 @@ mod tests {
             panic!("a forged token must be rejected");
         };
         assert_eq!(rejection.reason, AuthFailureReason::InvalidCredential);
-        assert_eq!(rejection.verified_sandbox_id, None);
+        assert_eq!(rejection.authenticated_sandbox_id, None);
     }
 
     #[test]

@@ -6097,6 +6097,18 @@ mod tests {
         #[tokio::test]
         async fn rejected_sandbox_credential_emits_classified_authentication_failure() {
             let path = "/openshell.v1.OpenShell/GetSandboxProviderEnvironment";
+            let session = openshell_core::jwt::AuthenticatedSandboxSession {
+                resource_binding: BTreeMap::new(),
+                sandbox_id: openshell_core::jwt::SandboxId::parse("sandbox-a").unwrap(),
+                runtime_generation: openshell_core::sandbox_generation::SandboxGenerationId::parse(
+                    "generation-a",
+                )
+                .unwrap(),
+                auth_epoch: openshell_core::jwt::CredentialEpoch::new(1).unwrap(),
+                token_id: uuid::Uuid::nil(),
+                issued_at: 1,
+                expires_at: 2,
+            };
             let (status, events) = call_with_rejection(
                 AuthRejection::new(
                     AuthMechanism::SandboxJwt,
@@ -6105,7 +6117,7 @@ mod tests {
                         "gateway token does not match the active sandbox identity",
                     ),
                 )
-                .for_verified_sandbox("sandbox-a"),
+                .for_authenticated_session(&session),
                 path,
             )
             .await;

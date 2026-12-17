@@ -416,15 +416,11 @@ pub async fn authorize_persisted_sandbox(
 ) -> Result<(Sandbox, PersistedSandboxIdentity), AuthRejection> {
     let (sandbox, identity) = load_identity(store, principal)
         .await
-        .map_err(|rejection| attribute(rejection, principal))?;
+        .map_err(|rejection| rejection.for_authenticated_session(principal))?;
     if principal.token_id != identity.gateway_token_id {
-        return Err(attribute(stale_identity(), principal));
+        return Err(stale_identity().for_authenticated_session(principal));
     }
     Ok((sandbox, identity))
-}
-
-fn attribute(rejection: AuthRejection, principal: &AuthenticatedSandboxSession) -> AuthRejection {
-    rejection.for_verified_sandbox(principal.sandbox_id.as_str())
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -442,24 +438,22 @@ pub async fn authorize_refresh(
 ) -> Result<RefreshAuthorization, AuthRejection> {
     let (_, identity) = load_identity(store, principal)
         .await
-        .map_err(|rejection| attribute(rejection, principal))?;
+        .map_err(|rejection| rejection.for_authenticated_session(principal))?;
     if principal.token_id == identity.gateway_token_id {
         return Ok(RefreshAuthorization::Current(identity));
     }
     let Some(replay) = &identity.refresh_replay else {
-        return Err(attribute(stale_identity(), principal));
+        return Err(stale_identity().for_authenticated_session(principal));
     };
     if principal.token_id != replay.previous_gateway_token_id
         || request_hash != &replay.request_hash
         || now > replay.replay_until
     {
-        return Err(attribute(
-            reject(
-                AuthFailureReason::StaleIdentity,
-                Status::unauthenticated("gateway refresh retry does not match the active lineage"),
-            ),
-            principal,
-        ));
+        return Err(reject(
+            AuthFailureReason::StaleIdentity,
+            Status::unauthenticated("gateway refresh retry does not match the active lineage"),
+        )
+        .for_authenticated_session(principal));
     }
     Ok(RefreshAuthorization::Replay(identity))
 }
@@ -736,14 +730,14 @@ mod tests {
             .await
             .expect_err("a deleted sandbox's token must be rejected");
         assert_eq!(error.reason, AuthFailureReason::UnknownIdentity);
-        assert_eq!(error.verified_sandbox_id.as_deref(), Some("sandbox-a"));
+        assert_eq!(error.authenticated_sandbox_id.as_deref(), Some("sandbox-a"));
 
         let request_hash = RefreshRequestHash::from_extension_services(&[]).expect("hash");
         let error = authorize_refresh(&store, &principal(1, Uuid::from_u128(1)), &request_hash, 1)
             .await
             .expect_err("a deleted sandbox's token must not refresh");
         assert_eq!(error.reason, AuthFailureReason::UnknownIdentity);
-        assert_eq!(error.verified_sandbox_id.as_deref(), Some("sandbox-a"));
+        assert_eq!(error.authenticated_sandbox_id.as_deref(), Some("sandbox-a"));
     }
 
     #[tokio::test]
@@ -763,7 +757,7 @@ mod tests {
             .expect_err("a different token lineage must be rejected");
         assert_eq!(error.status.code(), tonic::Code::Unauthenticated);
         assert_eq!(error.reason, AuthFailureReason::StaleIdentity);
-        assert_eq!(error.verified_sandbox_id.as_deref(), Some("sandbox-a"));
+        assert_eq!(error.authenticated_sandbox_id.as_deref(), Some("sandbox-a"));
 
         store
             .update_message_cas::<Sandbox, _>("sandbox-a", 0, |sandbox| {
