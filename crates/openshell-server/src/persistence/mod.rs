@@ -500,8 +500,8 @@ impl Store {
         provider_id: &str,
         credential_key: &str,
     ) -> PersistenceResult<RefreshMutationGuard> {
-        use sha2::{Digest, Sha256};
-        let mut digest = Sha256::new();
+        let mut digest = openshell_crypto::sha256_digest()
+            .map_err(|e| PersistenceError::Config(e.to_string()))?;
         digest.update(b"openshell-provider-refresh-lock-v1\0");
         digest.update(provider_id.as_bytes());
         digest.update(b"\0");

@@ -23,7 +23,6 @@ use openshell_providers::{
     validate_catalog_profiles,
 };
 use prost::Message as _;
-use sha2::{Digest, Sha256};
 use tokio::time::Instant;
 use tonic::Status;
 use tracing::{debug, warn};
@@ -163,7 +162,8 @@ impl ProviderProfileSource for UserProviderProfileSource {
         workspace: &str,
     ) -> Result<ProviderProfileSnapshot, Status> {
         let mut profiles = Vec::new();
-        let mut hasher = Sha256::new();
+        let hash_err = |_| Status::internal("hash provider profile snapshot");
+        let mut hasher = openshell_crypto::sha256_digest().map_err(hash_err)?;
         hasher.update(b"openshell-user-provider-profile-source-v1");
 
         let platform_stored: Vec<StoredProviderProfile> = store
@@ -209,7 +209,7 @@ impl ProviderProfileSource for UserProviderProfileSource {
         }
 
         Ok(ProviderProfileSnapshot {
-            revision: format!("sha256:{:x}", hasher.finalize()),
+            revision: format!("sha256:{}", hex::encode(hasher.finalize())),
             profiles,
         })
     }
@@ -789,7 +789,7 @@ impl EffectiveProviderProfileCatalog {
         &self,
         profile_id: &str,
         profile_workspace: &str,
-        hasher: &mut Sha256,
+        hasher: &mut openshell_crypto::Sha256,
     ) {
         let Some(entry) = self.scoped_type_profile_for_scope(profile_id, profile_workspace) else {
             hasher.update(b"missing");
@@ -800,7 +800,7 @@ impl EffectiveProviderProfileCatalog {
     }
 }
 
-fn hash_scoped_profile_revision(entry: &ScopedProfileEntry, hasher: &mut Sha256) {
+fn hash_scoped_profile_revision(entry: &ScopedProfileEntry, hasher: &mut openshell_crypto::Sha256) {
     hasher.update(b"provider-profile-source-entry");
     hasher.update(entry.source_id.as_bytes());
     // Stored profile revisions already live in the entry payload. Hashing the
@@ -868,7 +868,8 @@ fn build_effective_profiles(
     let mut source_ids = BTreeSet::new();
     let mut profiles: BTreeMap<String, EffectiveProfileEntry> = BTreeMap::new();
     let source_count = snapshots.len();
-    let mut catalog_hasher = Sha256::new();
+    let hash_err = |_| Status::internal("hash effective provider profile catalog");
+    let mut catalog_hasher = openshell_crypto::sha256_digest().map_err(hash_err)?;
     catalog_hasher.update(b"openshell-effective-provider-profile-catalog-v1");
 
     for snapshot in snapshots {
@@ -1022,7 +1023,7 @@ fn build_effective_profiles(
 
     Ok(EffectiveProviderProfileCatalog {
         profiles,
-        revision: format!("sha256:{:x}", catalog_hasher.finalize()),
+        revision: format!("sha256:{}", hex::encode(catalog_hasher.finalize())),
         source_count,
     })
 }
@@ -1061,12 +1062,12 @@ fn profile_snapshot_revision(profiles: &[ProviderProfile]) -> String {
         .iter_mut()
         .for_each(normalize_provider_profile_mcp_fields);
     profiles.sort_by(|left, right| left.id.cmp(&right.id));
-    let mut hasher = Sha256::new();
+    let mut hasher = openshell_crypto::sha256_digest().expect("sha256 digest");
     hasher.update(b"openshell-provider-profile-snapshot-v1");
     for profile in profiles {
         hasher.update(canonical_provider_profile_bytes(&profile));
     }
-    format!("sha256:{:x}", hasher.finalize())
+    format!("sha256:{}", hex::encode(hasher.finalize()))
 }
 
 #[cfg(test)]
@@ -1344,13 +1345,13 @@ mod tests {
         let canonical = catalog(&["2025-03-26", "2025-11-25"]);
         let reordered = catalog(&["2025-11-25", "2025-03-26"]);
 
-        let mut canonical_hash = Sha256::new();
+        let mut canonical_hash = openshell_crypto::sha256_digest().expect("sha256 digest");
         canonical.hash_type_profile_revision_for_scope(
             "versioned-profile",
             "",
             &mut canonical_hash,
         );
-        let mut reordered_hash = Sha256::new();
+        let mut reordered_hash = openshell_crypto::sha256_digest().expect("sha256 digest");
         reordered.hash_type_profile_revision_for_scope(
             "versioned-profile",
             "",
@@ -1396,7 +1397,7 @@ mod tests {
         let explicit = catalog(explicit_profile);
 
         let fingerprint = |catalog: &EffectiveProviderProfileCatalog| {
-            let mut hash = Sha256::new();
+            let mut hash = openshell_crypto::sha256_digest().expect("sha256 digest");
             catalog.hash_type_profile_revision_for_scope("versioned-profile", "", &mut hash);
             hash.finalize()
         };
@@ -1480,7 +1481,7 @@ mod tests {
             "revision-a"
         );
         assert!(first.get_type_profile("moving-profile").is_some());
-        let mut first_profile_hash = Sha256::new();
+        let mut first_profile_hash = openshell_crypto::sha256_digest().expect("sha256 digest");
         first.hash_type_profile_revision_for_scope(
             "moving-profile",
             "default",
@@ -1495,7 +1496,7 @@ mod tests {
             second.get_profile("moving-profile").unwrap().display_name,
             "revision-b"
         );
-        let mut second_profile_hash = Sha256::new();
+        let mut second_profile_hash = openshell_crypto::sha256_digest().expect("sha256 digest");
         second.hash_type_profile_revision_for_scope(
             "moving-profile",
             "default",
@@ -1562,7 +1563,7 @@ mod tests {
         );
 
         let profile_hash = |catalog: &EffectiveProviderProfileCatalog| {
-            let mut hasher = Sha256::new();
+            let mut hasher = openshell_crypto::sha256_digest().expect("sha256 digest");
             catalog.hash_type_profile_revision_for_scope("github", "", &mut hasher);
             hasher.finalize()
         };
@@ -2052,7 +2053,7 @@ mod tests {
         for _ in 0..32 {
             let catalog = sources.snapshot_catalog(&store, "default").await.unwrap();
             source_revisions.insert(catalog.revision().to_string());
-            let mut hasher = Sha256::new();
+            let mut hasher = openshell_crypto::sha256_digest().expect("sha256 digest");
             catalog.hash_type_profile_revision_for_scope("annotated-api", "default", &mut hasher);
             profile_revisions.insert(hasher.finalize().to_vec());
         }
@@ -2504,9 +2505,9 @@ mod tests {
 
         let broad = catalog("/**");
         let narrow = catalog("/v1/**");
-        let mut broad_platform_hash = Sha256::new();
+        let mut broad_platform_hash = openshell_crypto::sha256_digest().expect("sha256 digest");
         broad.hash_type_profile_revision_for_scope("anthropic", "", &mut broad_platform_hash);
-        let mut narrow_platform_hash = Sha256::new();
+        let mut narrow_platform_hash = openshell_crypto::sha256_digest().expect("sha256 digest");
         narrow.hash_type_profile_revision_for_scope("anthropic", "", &mut narrow_platform_hash);
         assert_ne!(
             broad_platform_hash.finalize(),
@@ -2514,13 +2515,13 @@ mod tests {
             "platform-scoped providers must hash the selected platform fallback"
         );
 
-        let mut broad_workspace_hash = Sha256::new();
+        let mut broad_workspace_hash = openshell_crypto::sha256_digest().expect("sha256 digest");
         broad.hash_type_profile_revision_for_scope(
             "anthropic",
             "default",
             &mut broad_workspace_hash,
         );
-        let mut narrow_workspace_hash = Sha256::new();
+        let mut narrow_workspace_hash = openshell_crypto::sha256_digest().expect("sha256 digest");
         narrow.hash_type_profile_revision_for_scope(
             "anthropic",
             "default",

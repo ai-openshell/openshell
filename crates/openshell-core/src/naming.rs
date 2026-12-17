@@ -1,11 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use sha2::{Digest, Sha256};
-
 /// Stable 80-bit DNS naming digest over NUL-separated name components.
 /// Callers supply components without embedded NULs.
 pub fn dns_name_hash(components: &[&str]) -> String {
-    let mut hasher = Sha256::new();
+    let mut hasher = openshell_crypto::sha256_digest()
+        .expect("sha256 digest is infallible with a correctly installed backend");
     for (index, component) in components.iter().enumerate() {
         if index != 0 {
             hasher.update([0]);

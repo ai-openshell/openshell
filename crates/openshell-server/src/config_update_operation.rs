@@ -19,7 +19,6 @@ use openshell_core::proto::{
 };
 use openshell_core::rpc_error::{self, ErrorDetails, StatusExt};
 use prost::Message;
-use sha2::{Digest, Sha256};
 use tonic::{Code, Status};
 
 use crate::persistence::{ObjectRecord, ObjectType, PersistenceError, Store, WriteCondition};
@@ -85,7 +84,7 @@ fn observation_id(
     snapshot_reason: ProviderReadinessReason,
 ) -> Result<String, Status> {
     let desired = receipt.desired.as_ref().ok_or_else(invalid_record)?;
-    let mut digest = Sha256::new();
+    let mut digest = openshell_crypto::sha256_digest().map_err(|_| invalid_record())?;
     digest.update(b"openshell/provider-observation/v1\0");
     let target_bytes = desired.encode_to_vec();
     // The target contains only public identity and opaque revision fields. Its
@@ -103,10 +102,9 @@ fn observation_id(
     // A failed capture and its later successful repair are different targets;
     // the original failed operation must remain immutable.
     digest.update((snapshot_reason as i32).to_be_bytes());
+    let hashed = digest.finalize();
     let mut bytes = [0_u8; 16];
-    for (byte, hashed) in bytes.iter_mut().zip(digest.finalize()) {
-        *byte = hashed;
-    }
+    bytes.copy_from_slice(&hashed[..16]);
     Ok(uuid::Builder::from_custom_bytes(bytes)
         .into_uuid()
         .to_string())
