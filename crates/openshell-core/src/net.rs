@@ -19,6 +19,8 @@ use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use tokio::net::TcpStream;
 
+#[cfg(target_os = "macos")]
+pub mod dns_sd;
 pub mod nat64;
 
 /// Parse a policy IP literal or CIDR with consistent whitespace handling.

@@ -1,15 +1,11 @@
 // SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Bounded DNS exchange with an explicitly configured trusted resolver.
-//!
-//! This module never reads sandbox resolver state or `/etc/hosts`. The caller
-//! supplies an already-parsed resolver socket address, and Hickory owns all DNS
-//! wire encoding and decoding.
+//! Supervisor-owned resolver selection and bounded DNS exchanges.
 
 use super::name::NormalizedName;
 use hickory_proto::op::{Message, MessageType, OpCode, Query, ResponseCode};
-use hickory_proto::rr::{Name, RData, RecordType};
+use hickory_proto::rr::{Name, RData, Record, RecordType};
 use openshell_core::net::connect_tcp_nodelay_best_effort;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::net::{IpAddr, SocketAddr};
@@ -84,6 +80,26 @@ pub(crate) trait TrustedResolver: Send + Sync {
         name: &NormalizedName,
         family: AddressFamily,
     ) -> impl Future<Output = Result<TrustedAnswer, ResolveError>> + Send;
+}
+
+pub(crate) enum RuntimeResolver {
+    Socket(SocketTrustedResolver),
+    #[cfg(target_os = "macos")]
+    MacOs,
+}
+
+impl TrustedResolver for RuntimeResolver {
+    async fn resolve(
+        &self,
+        name: &NormalizedName,
+        family: AddressFamily,
+    ) -> Result<TrustedAnswer, ResolveError> {
+        match self {
+            Self::Socket(resolver) => resolver.resolve(name, family).await,
+            #[cfg(target_os = "macos")]
+            Self::MacOs => super::macos::resolve(name, family).await,
+        }
+    }
 }
 
 /// A DNS client pinned to one operator-supplied upstream socket address.
@@ -185,55 +201,63 @@ impl TrustedResolver for SocketTrustedResolver {
         name: &NormalizedName,
         family: AddressFamily,
     ) -> Result<TrustedAnswer, ResolveError> {
-        let mut current = name.as_absolute_name();
-        let mut visited = BTreeSet::new();
-        let mut chain_ttl = u32::MAX;
-        let mut cname_hops = 0;
-        visited.insert(canonical_name(&current));
-
-        for _ in 0..=MAX_CNAME_HOPS {
-            let current_key = canonical_name(&current);
-            let response = self.exchange(current.clone(), family.record_type()).await?;
-            let parsed = parse_answer_records(&response, family);
-            let mut cursor = current_key;
-
-            loop {
-                if let Some(records) = parsed.addresses.get(&cursor) {
-                    let mut addresses = records
-                        .iter()
-                        .map(|(address, _)| *address)
-                        .collect::<Vec<_>>();
-                    retain_first_addresses(&mut addresses);
-                    addresses.truncate(MAX_RETAINED_ADDRESSES);
-                    let address_ttl = records.iter().map(|(_, ttl)| *ttl).min().unwrap_or(1);
-                    return Ok(TrustedAnswer {
-                        addresses,
-                        ttl: Duration::from_secs(u64::from(chain_ttl.min(address_ttl))),
-                    });
-                }
-
-                let Some((target, ttl)) = parsed.cnames.get(&cursor) else {
-                    return Err(ResolveError::NoData);
-                };
-                cname_hops += 1;
-                if cname_hops > MAX_CNAME_HOPS {
-                    return Err(ResolveError::CnameLimit);
-                }
-                chain_ttl = chain_ttl.min(*ttl);
-                let target_key = canonical_name(target);
-                if !visited.insert(target_key.clone()) {
-                    return Err(ResolveError::CnameLimit);
-                }
-                cursor = target_key;
-
-                if !parsed.addresses.contains_key(&cursor) && !parsed.cnames.contains_key(&cursor) {
-                    current = target.clone();
-                    break;
-                }
+        let mut chain = AnswerChain::new(name.as_absolute_name());
+        loop {
+            let queried = chain.current.clone();
+            let response = self.exchange(queried.clone(), family.record_type()).await?;
+            let records = parse_answer_records(&response.answers, family);
+            if let Some(answer) = chain.consume(&records)? {
+                return Ok(answer);
+            }
+            if chain.current == queried {
+                return Err(ResolveError::NoData);
             }
         }
+    }
+}
 
-        Err(ResolveError::CnameLimit)
+/// Follow only records rooted at the original question, including when
+/// intermediate aliases and the terminal addresses arrive separately.
+pub(super) struct AnswerChain {
+    current: Name,
+    visited: BTreeSet<Name>,
+    ttl: u32,
+}
+
+impl AnswerChain {
+    pub(super) fn new(name: Name) -> Self {
+        Self {
+            visited: BTreeSet::from([name.clone()]),
+            current: name,
+            ttl: u32::MAX,
+        }
+    }
+
+    pub(super) fn consume(
+        &mut self,
+        records: &ParsedRecords,
+    ) -> Result<Option<TrustedAnswer>, ResolveError> {
+        loop {
+            let key = canonical_name(&self.current);
+            if let Some(addresses) = records.addresses.get(&key) {
+                let ttl = addresses.iter().map(|(_, ttl)| *ttl).min().unwrap_or(1);
+                let mut addresses: Vec<_> = addresses.iter().map(|(address, _)| *address).collect();
+                retain_first_addresses(&mut addresses);
+                addresses.truncate(MAX_RETAINED_ADDRESSES);
+                return Ok(Some(TrustedAnswer {
+                    addresses,
+                    ttl: Duration::from_secs(u64::from(self.ttl.min(ttl))),
+                }));
+            }
+            let Some((target, ttl)) = records.cnames.get(&key) else {
+                return Ok(None);
+            };
+            if self.visited.len() > MAX_CNAME_HOPS || !self.visited.insert(target.clone()) {
+                return Err(ResolveError::CnameLimit);
+            }
+            self.ttl = self.ttl.min(*ttl);
+            self.current = target.clone();
+        }
     }
 }
 
@@ -262,18 +286,21 @@ fn parse_response(wire: &[u8], id: u16, query: &Query) -> Result<Message, Resolv
     }
 }
 
-struct ParsedRecords {
+pub(super) struct ParsedRecords {
     addresses: BTreeMap<String, Vec<(IpAddr, u32)>>,
     cnames: BTreeMap<String, (Name, u32)>,
 }
 
-fn parse_answer_records(message: &Message, family: AddressFamily) -> ParsedRecords {
+pub(super) fn parse_answer_records<'a>(
+    records: impl IntoIterator<Item = &'a Record>,
+    family: AddressFamily,
+) -> ParsedRecords {
     let mut parsed = ParsedRecords {
         addresses: BTreeMap::new(),
         cnames: BTreeMap::new(),
     };
 
-    for record in &message.answers {
+    for record in records {
         let owner = canonical_name(&record.name);
         match &record.data {
             RData::A(value) if family == AddressFamily::Ipv4 => {
@@ -365,7 +392,7 @@ mod tests {
             RData::AAAA("2001:db8::10".parse::<std::net::Ipv6Addr>().unwrap().into()),
         ));
 
-        let parsed = parse_answer_records(&message, AddressFamily::Ipv4);
+        let parsed = parse_answer_records(&message.answers, AddressFamily::Ipv4);
         assert_eq!(parsed.addresses["db.example"].len(), 1);
         assert_eq!(MAX_RETAINED_ADDRESSES, 16);
         assert_eq!(MAX_DNS_MESSAGE_BYTES, 8192);
@@ -381,7 +408,7 @@ mod tests {
             17,
             RData::CNAME(CNAME(target.clone())),
         ));
-        let parsed = parse_answer_records(&message, AddressFamily::Ipv4);
+        let parsed = parse_answer_records(&message.answers, AddressFamily::Ipv4);
         assert_eq!(parsed.cnames["db.example"], (target, 17));
     }
 

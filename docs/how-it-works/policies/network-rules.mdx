@@ -758,6 +758,17 @@ addresses. Set `policy_dns_ipv6_egress` to `enabled` or `disabled` in the
 compute driver configuration to force either behavior. The sandbox logs record
 the decision and the detected route state.
 
+With the VM driver on macOS, the supervisor uses the macOS DNS service unless
+the trusted launcher explicitly sets a DNS server. The macOS DNS service routes
+each fully qualified name to its configured resolver, including VPN resolvers.
+OpenShell does not retry failed lookups against a different resolver.
+Positive answers use the shortest TTL macOS reports for
+the address and its aliases, within the usual 1–30 second mapping lifetime.
+When macOS serves a cached record without its remaining lifetime, OpenShell
+uses one second. If macOS reports no record without distinguishing a missing
+name from a missing address type, the sandbox receives an empty answer for
+that type, not `NXDOMAIN`. A timeout still returns `SERVFAIL`.
+
 On NAT64 networks, an IPv6 address inside the NAT64 prefix is checked as the
 IPv4 address it embeds, so the IPv4 rules for private, loopback, link-local,
 and cloud metadata addresses still apply. OpenShell recognizes `64:ff9b::/96`
