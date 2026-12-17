@@ -14,6 +14,7 @@ use openshell_core::proto::{
     WorkspaceRole as ProtoWorkspaceRole, WorkspaceSelector,
     workspace_selector::Selection as WorkspaceSelection,
 };
+use std::collections::BTreeSet;
 use tonic::Status;
 
 use crate::persistence::Store;
@@ -60,13 +61,74 @@ pub enum AuthGrant {
     Sandbox,
 }
 
-/// Authorized scope for a request that supports one workspace or all workspaces.
+/// Authorized scope for a collection supporting cross-workspace reads.
 #[derive(Debug)]
 pub enum AuthorizedWorkspaceScope {
     /// One explicitly named workspace.
     Workspace(AuthorizedWorkspace),
+    /// Explicit finite set of authorized workspaces, normalized by name.
+    Workspaces(Vec<AuthorizedWorkspace>),
     /// All workspaces, authorized for a platform administrator.
     AllWorkspaces,
+}
+
+/// Resolved scope shared by the public cross-workspace collection handlers.
+pub enum ListWorkspaceScope {
+    Workspace(String),
+    Workspaces(Vec<String>),
+    All,
+}
+
+impl AuthorizedWorkspaceScope {
+    pub async fn resolve(self, store: &Store) -> Result<ListWorkspaceScope, Status> {
+        use crate::grpc::workspace::resolve_workspace;
+        match self {
+            Self::Workspace(authz) => Ok(ListWorkspaceScope::Workspace(
+                resolve_workspace(store, &authz.workspace).await?.name,
+            )),
+            Self::Workspaces(authorized) => {
+                let mut names = Vec::with_capacity(authorized.len());
+                for authz in authorized {
+                    names.push(
+                        resolve_workspace(store, &authz.workspace)
+                            .await?
+                            .ensure_active()?,
+                    );
+                }
+                Ok(ListWorkspaceScope::Workspaces(names))
+            }
+            Self::AllWorkspaces => Ok(ListWorkspaceScope::All),
+        }
+    }
+}
+
+impl ListWorkspaceScope {
+    /// Preserve existing single/all token identities; finite sets use a distinct
+    /// prefix and a separator excluded by canonical workspace-name validation.
+    pub fn fingerprint(&self) -> String {
+        match self {
+            Self::Workspace(name) => name.clone(),
+            Self::Workspaces(names) => format!("set:{}", names.join(",")),
+            Self::All => "*".to_string(),
+        }
+    }
+
+    pub fn query<'a>(&'a self, label_selector: &'a str) -> crate::persistence::ObjectListQuery<'a> {
+        use crate::persistence::ObjectListQuery;
+        match (self, label_selector) {
+            (Self::Workspace(workspace), "") => ObjectListQuery::Workspace(workspace),
+            (Self::Workspace(workspace), label_selector) => ObjectListQuery::WorkspaceSelector {
+                workspace,
+                label_selector,
+            },
+            (Self::Workspaces(workspaces), label_selector) => ObjectListQuery::Workspaces {
+                workspaces,
+                label_selector,
+            },
+            (Self::All, "") => ObjectListQuery::AllWorkspaces,
+            (Self::All, label_selector) => ObjectListQuery::AllWorkspacesSelector(label_selector),
+        }
+    }
 }
 
 /// Authorize a selector on a request that explicitly supports all workspaces.
@@ -88,11 +150,21 @@ pub async fn authorize_list_workspace_selector(
             require_platform_admin(admin_role, principal)?;
             Ok(AuthorizedWorkspaceScope::AllWorkspaces)
         }
+        WorkspaceSelection::Workspaces(workspaces) => {
+            let names = normalize_workspace_names(&workspaces.names)?;
+            let mut authorized = Vec::with_capacity(names.len());
+            for workspace in names {
+                authorized.push(
+                    authorize_workspace(store, admin_role, principal, &workspace, min_role).await?,
+                );
+            }
+            Ok(AuthorizedWorkspaceScope::Workspaces(authorized))
+        }
     }
 }
 
 /// Return the explicitly selected workspace name, rejecting missing, empty,
-/// or all-workspaces selections.
+/// or cross-workspace selections.
 #[allow(clippy::result_large_err)]
 pub fn selected_workspace_name(selector: Option<&WorkspaceSelector>) -> Result<&str, Status> {
     match selected_workspace(selector)? {
@@ -100,6 +172,10 @@ pub fn selected_workspace_name(selector: Option<&WorkspaceSelector>) -> Result<&
         WorkspaceSelection::AllWorkspaces(_) => Err(openshell_core::rpc_error::invalid_argument(
             "workspace_scope",
             "all_workspaces is not supported by this request",
+        )),
+        WorkspaceSelection::Workspaces(_) => Err(openshell_core::rpc_error::invalid_argument(
+            "workspace_scope",
+            "workspaces is not supported by this request",
         )),
     }
 }
@@ -120,6 +196,28 @@ fn selected_workspace(selector: Option<&WorkspaceSelector>) -> Result<&Workspace
     }
 
     Ok(selection)
+}
+
+/// Validate and normalize a bounded finite workspace set.
+#[allow(clippy::result_large_err)]
+pub fn normalize_workspace_names(names: &[String]) -> Result<Vec<String>, Status> {
+    const MAX_WORKSPACES: usize = 100;
+    if names.is_empty() {
+        return Err(Status::invalid_argument(
+            "workspace_scope.workspaces.names must not be empty",
+        ));
+    }
+    if names.len() > MAX_WORKSPACES {
+        return Err(Status::invalid_argument(format!(
+            "workspace_scope.workspaces.names must contain at most {MAX_WORKSPACES} entries"
+        )));
+    }
+    let mut normalized = BTreeSet::new();
+    for name in names {
+        crate::grpc::workspace::validate_workspace_name(name)?;
+        normalized.insert(name.clone());
+    }
+    Ok(normalized.into_iter().collect())
 }
 
 /// Authorize a workspace-scoped operation for a user principal.
@@ -284,6 +382,36 @@ fn role_satisfies(member_role: ProtoWorkspaceRole, min_role: MinWorkspaceRole) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finite_workspace_names_are_bounded_deduplicated_and_sorted() {
+        let names = vec![
+            "team-b".to_string(),
+            "team-a".to_string(),
+            "team-b".to_string(),
+        ];
+        assert_eq!(
+            normalize_workspace_names(&names).unwrap(),
+            vec!["team-a".to_string(), "team-b".to_string()]
+        );
+
+        assert_eq!(
+            normalize_workspace_names(&[]).unwrap_err().code(),
+            tonic::Code::InvalidArgument
+        );
+        assert_eq!(
+            normalize_workspace_names(&vec!["workspace".to_string(); 101])
+                .unwrap_err()
+                .code(),
+            tonic::Code::InvalidArgument
+        );
+        assert_eq!(
+            normalize_workspace_names(&["Bad_Name".to_string()])
+                .unwrap_err()
+                .code(),
+            tonic::Code::InvalidArgument
+        );
+    }
     use crate::auth::audit::test_support::assert_boundary_finding;
     use crate::auth::identity::{Identity, IdentityProvider};
     use crate::auth::principal::UserPrincipal;
@@ -565,6 +693,13 @@ mod tests {
         );
     }
 
+    #[test]
+    fn single_workspace_requests_reject_even_a_singleton_set() {
+        let selector = openshell_core::proto::workspaces_selector(["default".to_string()]);
+        let error = selected_workspace_name(Some(&selector)).unwrap_err();
+        assert_eq!(error.code(), tonic::Code::InvalidArgument);
+    }
+
     #[tokio::test]
     async fn all_workspaces_requires_platform_admin() {
         let store = test_store().await;
@@ -595,6 +730,53 @@ mod tests {
             authorized,
             AuthorizedWorkspaceScope::AllWorkspaces
         ));
+    }
+
+    #[tokio::test]
+    async fn finite_workspace_selection_requires_membership_in_every_workspace() {
+        let store = test_store().await;
+        add_member(&store, "default", "multi-user", ProtoWorkspaceRole::User).await;
+        add_member(&store, "team-a", "multi-user", ProtoWorkspaceRole::User).await;
+        let principal = user_principal("multi-user", &["openshell-user"]);
+        let selector = openshell_core::proto::workspaces_selector([
+            "team-a".to_string(),
+            "default".to_string(),
+            "team-a".to_string(),
+        ]);
+        let authorized = authorize_list_workspace_selector(
+            &store,
+            "openshell-admin",
+            &principal,
+            Some(&selector),
+            MinWorkspaceRole::User,
+        )
+        .await
+        .expect("membership in every selected workspace is sufficient");
+        let AuthorizedWorkspaceScope::Workspaces(workspaces) = authorized else {
+            panic!("finite selector should retain a finite authorization scope");
+        };
+        assert_eq!(
+            workspaces
+                .iter()
+                .map(|workspace| workspace.workspace.as_str())
+                .collect::<Vec<_>>(),
+            ["default", "team-a"]
+        );
+
+        let partial = openshell_core::proto::workspaces_selector([
+            "default".to_string(),
+            "team-b".to_string(),
+        ]);
+        let error = authorize_list_workspace_selector(
+            &store,
+            "openshell-admin",
+            &principal,
+            Some(&partial),
+            MinWorkspaceRole::User,
+        )
+        .await
+        .expect_err("one unauthorized selection must reject the whole request");
+        assert_eq!(error.code(), tonic::Code::PermissionDenied);
     }
 
     #[tokio::test]

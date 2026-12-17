@@ -544,6 +544,7 @@ async fn provider_list_forwards_selector_pagination_and_workspace_scope() {
             "json",
             "team-ml",
             all_workspaces,
+            &[],
             &ts.tls,
         )
         .await
@@ -560,6 +561,30 @@ async fn provider_list_forwards_selector_pagination_and_workspace_scope() {
         };
         assert_eq!(request.workspace_scope.as_ref(), Some(&expected));
     }
+
+    let selected = vec!["team-b".to_string(), "team-a".to_string()];
+    run::provider_list(
+        &ts.endpoint,
+        3,
+        "cursor",
+        "env=dev,team=ml",
+        false,
+        "json",
+        "default",
+        false,
+        &selected,
+        &ts.tls,
+    )
+    .await
+    .unwrap();
+    let requests = ts.openshell.state.list_requests.lock().await;
+    let request = requests.last().unwrap();
+    assert_eq!(
+        request.workspace_scope.as_ref(),
+        Some(&openshell_core::proto::workspaces_selector(
+            selected.clone()
+        ))
+    );
 }
 
 /// When `--provider nvidia` is passed and a provider named "nvidia" already

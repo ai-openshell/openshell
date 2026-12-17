@@ -1003,8 +1003,12 @@ enum ProviderCommands {
         output: OutputFormat,
 
         /// List providers across all workspaces (overrides --workspace).
-        #[arg(long)]
+        #[arg(long, conflicts_with = "workspaces")]
         all_workspaces: bool,
+
+        /// List providers in 1 to 100 workspaces (overrides --workspace).
+        #[arg(long, num_args = 1.., conflicts_with = "all_workspaces")]
+        workspaces: Vec<String>,
     },
 
     /// List available provider profiles (alias for `profile list --type provider`).
@@ -1793,8 +1797,12 @@ enum SandboxCommands {
         output: OutputFormat,
 
         /// List sandboxes across all workspaces (overrides --workspace).
-        #[arg(long)]
+        #[arg(long, conflicts_with = "workspaces")]
         all_workspaces: bool,
+
+        /// List sandboxes in 1 to 100 workspaces (overrides --workspace).
+        #[arg(long, num_args = 1.., conflicts_with = "all_workspaces")]
+        workspaces: Vec<String>,
     },
 
     /// Delete a sandbox by name.
@@ -2186,8 +2194,12 @@ enum SandboxTemplateCommands {
         output: OutputFormat,
 
         /// List templates across all workspaces (overrides --workspace).
-        #[arg(long)]
+        #[arg(long, conflicts_with = "workspaces")]
         all_workspaces: bool,
+
+        /// List templates in 1 to 100 workspaces (overrides --workspace).
+        #[arg(long, num_args = 1.., conflicts_with = "all_workspaces")]
+        workspaces: Vec<String>,
     },
 
     /// Delete sandbox workload templates.
@@ -2593,6 +2605,10 @@ enum ServiceCommands {
         /// List services across all workspaces (overrides --workspace).
         #[arg(long, conflicts_with = "sandbox")]
         all_workspaces: bool,
+
+        /// List services in 1 to 100 workspaces (overrides --workspace).
+        #[arg(long, num_args = 1.., conflicts_with_all = ["all_workspaces", "sandbox"])]
+        workspaces: Vec<String>,
 
         /// Output format.
         #[arg(short = 'o', long = "output", value_enum, default_value_t = OutputFormat::Table)]
@@ -3291,6 +3307,7 @@ async fn run_async() -> Result<()> {
                     page_size,
                     page_token,
                     all_workspaces,
+                    workspaces,
                     output,
                 } => {
                     run::service_list(
@@ -3300,6 +3317,7 @@ async fn run_async() -> Result<()> {
                         &page_token,
                         &cli.workspace,
                         all_workspaces,
+                        &workspaces,
                         output.as_str(),
                         &tls,
                     )
@@ -3888,6 +3906,7 @@ async fn run_async() -> Result<()> {
                             selector,
                             output,
                             all_workspaces,
+                            workspaces,
                         } => {
                             run::sandbox_list(
                                 endpoint,
@@ -3899,6 +3918,7 @@ async fn run_async() -> Result<()> {
                                 output.as_str(),
                                 &cli.workspace,
                                 all_workspaces,
+                                &workspaces,
                                 &tls,
                             )
                             .await?;
@@ -4122,6 +4142,7 @@ async fn run_async() -> Result<()> {
                                 names,
                                 output,
                                 all_workspaces,
+                                workspaces,
                             } => {
                                 run::sandbox_template_list(
                                     endpoint,
@@ -4132,6 +4153,7 @@ async fn run_async() -> Result<()> {
                                     output.as_str(),
                                     &cli.workspace,
                                     all_workspaces,
+                                    &workspaces,
                                     &tls,
                                 )
                                 .await?;
@@ -4380,6 +4402,7 @@ async fn run_async() -> Result<()> {
                     names,
                     output,
                     all_workspaces,
+                    workspaces,
                 } => {
                     run::provider_list(
                         endpoint,
@@ -4390,6 +4413,7 @@ async fn run_async() -> Result<()> {
                         output.as_str(),
                         &cli.workspace,
                         all_workspaces,
+                        &workspaces,
                         &tls,
                     )
                     .await?;
@@ -6083,6 +6107,74 @@ mod tests {
                 })
             })
         ));
+    }
+
+    #[test]
+    fn supported_lists_accept_finite_workspace_sets_and_reject_all_workspaces_mix() {
+        let sandbox = Cli::try_parse_from([
+            "openshell",
+            "sandbox",
+            "list",
+            "--workspaces",
+            "team-a",
+            "team-b",
+        ])
+        .expect("sandbox list should accept a finite workspace set");
+        assert!(matches!(
+            sandbox.command,
+            Some(Commands::Sandbox {
+                command: Some(SandboxCommands::List { workspaces, .. }),
+            }) if workspaces == vec!["team-a".to_string(), "team-b".to_string()]
+        ));
+
+        let provider = Cli::try_parse_from([
+            "openshell",
+            "provider",
+            "list",
+            "--workspaces",
+            "team-a",
+            "team-b",
+        ])
+        .expect("provider list should accept a finite workspace set");
+        assert!(matches!(
+            provider.command,
+            Some(Commands::Provider {
+                command: Some(ProviderCommands::List { workspaces, .. }),
+            }) if workspaces == vec!["team-a".to_string(), "team-b".to_string()]
+        ));
+
+        for args in [
+            vec!["openshell", "sandbox", "template", "list"],
+            vec!["openshell", "service", "list"],
+        ] {
+            let parse = |extra: &[&str]| Cli::try_parse_from(args.iter().chain(extra).copied());
+            assert!(parse(&["--workspaces", "team-a", "team-b"]).is_ok());
+            assert!(parse(&["--workspaces"]).is_err());
+            assert!(parse(&["--all-workspaces", "--workspaces", "team-a"]).is_err());
+        }
+        assert!(
+            Cli::try_parse_from([
+                "openshell",
+                "service",
+                "list",
+                "my-sandbox",
+                "--workspaces",
+                "team-a",
+            ])
+            .is_err()
+        );
+
+        assert!(
+            Cli::try_parse_from([
+                "openshell",
+                "sandbox",
+                "list",
+                "--all-workspaces",
+                "--workspaces",
+                "team-a",
+            ])
+            .is_err()
+        );
     }
 
     #[test]

@@ -1546,7 +1546,7 @@ message GetSandboxTemplateRequest {
 }
 
 message ListSandboxTemplatesRequest {
-  // Workspace scope. Named and all-workspaces selections are accepted.
+  // Workspace scope. Accepts a named workspace, an explicit set, or all workspaces.
   openshell.datamodel.v1.WorkspaceSelector workspace_scope = 4;
   // The maximum number of templates to return. Zero uses 100. Values above
   // 1000 are coerced to 1000; negative values are invalid.
@@ -1622,7 +1622,7 @@ message GetSandboxRequest {
 
 // List sandboxes request.
 message ListSandboxesRequest {
-  // Workspace scope. Named and all-workspaces selections are accepted.
+  // Workspace scope. Accepts a named workspace, an explicit set, or all workspaces.
   openshell.datamodel.v1.WorkspaceSelector workspace_scope = 4;
   // The maximum number of sandboxes to return. Zero uses 100. Values above
   // 1000 are coerced to 1000; negative values are invalid.
@@ -2069,7 +2069,7 @@ message GetServiceRequest {
 
 // Request to list exposed sandbox service endpoints.
 message ListServicesRequest {
-  // Workspace scope. Named and all-workspaces selections are accepted.
+  // Workspace scope. Accepts a named workspace, an explicit set, or all workspaces.
   openshell.datamodel.v1.WorkspaceSelector workspace_scope = 4;
   // The maximum number of services to return. Zero uses 100. Values above
   // 1000 are coerced to 1000; negative values are invalid.
@@ -2077,7 +2077,7 @@ message ListServicesRequest {
   // Token from a previous ListServices response. All other request parameters
   // except page_size must match the request that produced it.
   string page_token = 3;
-  // Optional sandbox name. Empty lists endpoints for all sandboxes.
+  // Optional sandbox name. Requires a named workspace when set.
   string sandbox = 1;
 }
 
@@ -2451,7 +2451,7 @@ message GetProviderCredentialsResponse {
 
 // List providers request.
 message ListProvidersRequest {
-  // Workspace scope. Named and all-workspaces selections are accepted.
+  // Workspace scope. Accepts a named workspace, an explicit set, or all workspaces.
   openshell.datamodel.v1.WorkspaceSelector workspace_scope = 3;
   // The maximum number of providers to return. Zero uses 100. Values above
   // 1000 are coerced to 1000; negative values are invalid.
@@ -4607,7 +4607,8 @@ message ServiceAdvertisementAck {
   uint64 sequence = 1;
 }
 
-// Select one workspace, or all active workspaces with an explicit platform grant.
+// Select one workspace, an explicit set with access to every selected workspace,
+// or all active workspaces with an explicit platform grant.
 message GetServiceRouteSnapshotRequest {
   openshell.datamodel.v1.WorkspaceSelector workspace_scope = 1;
 }
