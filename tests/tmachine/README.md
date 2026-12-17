@@ -33,7 +33,8 @@ Try the new combination [without the matrix](../runner/README.md#run-without-the
 
 ## Docker and Podman environments
 
-For `binaries`, stage the driver built in `ai-openshell/desktop` at
-`artifacts/drivers/<target>/openshell-driver-<engine>` (e.g. `x86_64-unknown-linux-gnu`
-and `docker`). For gateway drop-ins, use the `gateway_overrides` role as in
+For `binaries`, put a gateway with the Docker and Podman drivers compiled in,
+such as `openshelld` from [desktop](https://github.com/ai-openshell/desktop),
+at `artifacts/binaries/<target>/openshell-gateway`.
+For gateway drop-ins, use the `gateway_overrides` role as in
 [config-push.yaml](ansible/playbooks/config-push.yaml). k3s ignores these overrides.
