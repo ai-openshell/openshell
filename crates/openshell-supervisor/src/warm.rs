@@ -147,7 +147,7 @@ async fn register(
                 // The shorthand log layer keeps only the message, so it names the code.
                 tracing::warn!(
                     retry_delay_ms = delay.as_millis(),
-                    "Warm supervisor registration interrupted (code={:?}); retrying",
+                    "Warm supervisor registration interrupted; retrying (code={:?})",
                     status.code()
                 );
                 tokio::time::sleep(delay).await;
