@@ -50,8 +50,10 @@ See [Writing a test](tests/testkit/README.md#writing-a-test) for a Rust example.
 
 ## Validating a new test
 
-Start with a [local gateway](tests/testkit/README.md#running-against-a-gateway)
-that meets the suite's requirements. For example, run one `host-gateway` test:
+For this `host-gateway` test, make the [Python workload image](tests/workload/README.md)
+available to your [local gateway](tests/testkit/README.md#running-against-a-gateway).
+Sandboxes must be able to reach the machine running the test at
+`host.openshell.internal`.
 
 ```shell
 cargo nextest run --locked --manifest-path tests/suites/features/Cargo.toml \
@@ -221,5 +223,3 @@ diagnostics.
 When more than one test needs this behavior, put the transport in `testkit`
 and require callers to use it instead of duplicating DNS, HTTP `Host`, TLS SNI,
 and mTLS handling.
-
-See also the [Python workload image](tests/workload/README.md).

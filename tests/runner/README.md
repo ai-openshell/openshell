@@ -30,3 +30,7 @@ In [ci-matrix.yaml](../suites/ci-matrix.yaml):
 ```shell
 nix run .#openshell-test-runner -- matrix --file tests/suites/ci-matrix.yaml
 ```
+
+Add `--kubernetes-driver` to include rows that require the standalone
+Kubernetes driver binary, such as `k3s-external-driver`. Branch E2E builds
+that binary and includes those rows. The command above omits them by default.

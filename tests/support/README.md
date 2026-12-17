@@ -1,7 +1,21 @@
 # Test support crates
 
-Search the crate docs in `tests/support/*/src/lib.rs` for the service or
-environment variable you need. Keep test-specific code in its suite.
+| To… | Use |
+|---|---|
+| Record requests from sandboxes on the test host | [host-server](host-server/src/lib.rs) |
+| Run network probes inside a sandbox | [sandbox-clients](sandbox-clients/src/lib.rs) |
+| Check egress through a corporate proxy | [corporate-proxy](corporate-proxy/src/lib.rs) |
+| Read traces captured by the environment's collector | [otlp](otlp/src/lib.rs) |
+| Use Keycloak as an OIDC issuer | [keycloak](keycloak/src/lib.rs) |
+| Access SPIFFE Workload APIs | [spiffe](spiffe/src/lib.rs) |
+| Verify gateway-managed identities against SPIRE | [spire](spire/src/lib.rs) |
+| Inspect Kubernetes resources | [kube](kube/src/lib.rs) |
+| Inspect a shared supervisor pool | [shared-supervisor](shared-supervisor/src/lib.rs) |
+| Query the gateway's Docker or Podman engine | [container-engine](container-engine/src/lib.rs) |
+| Compare Podman user namespace UID mappings | [podman](podman/src/lib.rs) |
+| Inspect sandbox state inside the VM driver | [vm](vm/src/lib.rs) |
+
+Keep test-specific code in its suite.
 For a new reusable fixture, add
 `<service>-support` under `tests/support/<service>` and follow
 [keycloak](keycloak/src/lib.rs). The workspace discovers it automatically.
