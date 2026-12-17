@@ -9,7 +9,7 @@ use std::os::fd::{AsFd as _, AsRawFd as _, OwnedFd};
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 
-use aya::maps::{Array, HashMap as BpfHashMap, RingBuf};
+use aya::maps::{Array, HashMap as BpfHashMap, MapData, PerCpuArray, RingBuf};
 use aya::programs::{BtfTracePoint, Lsm, links::FdLink};
 use aya::{Btf, Ebpf, Pod};
 use openshell_core::policy::{LandlockCompatibility, SandboxPolicy};
@@ -17,6 +17,7 @@ use openshell_ocsf::{
     ActionId, ActivityId, ConfidenceId, DetectionFindingBuilder, DispositionId, FindingInfo,
     Process, ProcessActivityBuilder, SeverityId, StatusId, ocsf_emit,
 };
+use openshell_sandbox_backend::boundary_protocol::{KernelEventKindWire, KernelEventWire};
 use tokio::io::unix::AsyncFd;
 
 use super::path_view::{PolicyPathError, open_policy_path_in_root};
@@ -710,19 +711,33 @@ impl BpfLsmHandle {
     }
 
     /// Spawn a background tokio task that drains kernel-sourced telemetry from
-    /// the BPF ringbuf and emits OCSF events.
+    /// the BPF ringbuf, emits OCSF events to the console, and records them in
+    /// the kernel event log the supervisor relays to its OCSF export.
     pub fn spawn_telemetry_reader(&mut self) -> anyhow::Result<()> {
+        let log = crate::kernel_events::log();
+        log.mark_monitor_present();
         let Some(map) = self.ebpf.take_map("telemetry_rb") else {
+            log.record_monitor_stopped();
             return Ok(());
         };
         let ring = RingBuf::try_from(map)
             .map_err(|e| anyhow::anyhow!("open telemetry_rb BPF ringbuf: {e}"))?;
+        let drops: Option<PerCpuArray<MapData, u64>> = self
+            .ebpf
+            .take_map("telemetry_drops")
+            .map(PerCpuArray::try_from)
+            .transpose()
+            .map_err(|e| anyhow::anyhow!("open telemetry_drops BPF map: {e}"))?;
         // SAFETY: `ring` owns its valid BPF ringbuf file descriptor for the
         // entire lifetime of `async_fd`.
         let async_fd = unsafe { AsyncFd::register(ring) }
             .map_err(|e| anyhow::anyhow!("register telemetry_rb with tokio: {e}"))?;
         tokio::spawn(async move {
+            // Reports the end of reading however the task ends, including a
+            // panic or cancellation, so the supervisor does not go silent.
+            let _stopped = MonitorStopped;
             let mut async_fd = async_fd;
+            let mut reported_drops = 0;
             loop {
                 let Ok(mut guard) = async_fd.readable_mut().await else {
                     break;
@@ -736,22 +751,80 @@ impl BpfLsmHandle {
                             std::ptr::read_unaligned(item.as_ptr().cast::<TelemetryEvent>())
                         };
                         emit_telemetry_ocsf(&evt);
+                        if let Some(event) = telemetry_wire(&evt) {
+                            log.record(event);
+                        }
                     }
                 }
                 guard.clear_ready();
+                // A drop means the ring was full, so the reader wakes to drain
+                // it and reads the counter right after.
+                if let Some(drops) = &drops {
+                    let total = drop_total(drops);
+                    log.record_dropped(total.saturating_sub(reported_drops));
+                    reported_drops = reported_drops.max(total);
+                }
             }
         });
         Ok(())
     }
 }
 
-fn emit_telemetry_ocsf(evt: &TelemetryEvent) {
+/// Records that the runtime stopped reading the kernel monitor when dropped.
+struct MonitorStopped;
+
+impl Drop for MonitorStopped {
+    fn drop(&mut self) {
+        crate::kernel_events::log().record_monitor_stopped();
+    }
+}
+
+/// Events the BPF program could not queue, summed over CPUs.
+fn drop_total(drops: &PerCpuArray<MapData, u64>) -> u64 {
+    drops.get(&0, 0).map_or(0, |values| {
+        values
+            .iter()
+            .fold(0_u64, |sum, value| sum.saturating_add(*value))
+    })
+}
+
+fn telemetry_comm(evt: &TelemetryEvent) -> String {
     let nul = evt
         .comm
         .iter()
         .position(|&b| b == 0)
         .unwrap_or(evt.comm.len());
-    let comm = String::from_utf8_lossy(&evt.comm[..nul]).into_owned();
+    String::from_utf8_lossy(&evt.comm[..nul]).into_owned()
+}
+
+/// The kernel event log entry for a ringbuf record, `None` for an unknown
+/// event type.
+fn telemetry_wire(evt: &TelemetryEvent) -> Option<KernelEventWire> {
+    let kind = match evt.event_type {
+        EVT_EXEC => KernelEventKindWire::Exec,
+        EVT_TASK_EXIT => KernelEventKindWire::Exit,
+        EVT_DENY_SEAL => KernelEventKindWire::SealDenied,
+        EVT_DENY_FS => KernelEventKindWire::FilesystemDenied,
+        _ => return None,
+    };
+    Some(KernelEventWire {
+        kind,
+        reason: evt.reason,
+        pid: evt.pid,
+        tgid: evt.tgid,
+        ppid: evt.ppid,
+        uid: evt.uid,
+        euid: evt.euid,
+        egid: evt.egid,
+        dev: evt.dev,
+        ino: evt.ino,
+        comm: telemetry_comm(evt),
+        ..crate::kernel_events::empty(kind)
+    })
+}
+
+fn emit_telemetry_ocsf(evt: &TelemetryEvent) {
+    let comm = telemetry_comm(evt);
     let mut proc_info = Process::new(&comm, i64::from(evt.tgid));
     if evt.euid != u32::MAX && evt.egid != u32::MAX {
         proc_info.user = Some(openshell_ocsf::User::workload(evt.euid, evt.egid, []));
@@ -843,6 +916,52 @@ mod tests {
                 ((8 << 20) | 16, PathBuf::from("/data dir")),
             ]
         );
+    }
+
+    fn telemetry(event_type: u32) -> TelemetryEvent {
+        let mut comm = [0; 16];
+        comm[..7].copy_from_slice(b"bpftool");
+        TelemetryEvent {
+            event_type,
+            reason: 4,
+            pid: 41,
+            tgid: 40,
+            ppid: 2,
+            uid: 0,
+            euid: 0,
+            egid: 0,
+            dev: (8 << 20) | 1,
+            _pad: 0,
+            ino: 99,
+            comm,
+        }
+    }
+
+    #[test]
+    fn telemetry_records_map_to_kernel_events() {
+        for (event_type, kind) in [
+            (EVT_EXEC, KernelEventKindWire::Exec),
+            (EVT_TASK_EXIT, KernelEventKindWire::Exit),
+            (EVT_DENY_SEAL, KernelEventKindWire::SealDenied),
+            (EVT_DENY_FS, KernelEventKindWire::FilesystemDenied),
+        ] {
+            let event = telemetry_wire(&telemetry(event_type)).expect("known event type");
+            assert_eq!(event.kind, kind);
+            assert_eq!(event.comm, "bpftool");
+            assert_eq!(
+                (event.reason, event.pid, event.tgid, event.ppid),
+                (4, 41, 40, 2)
+            );
+            assert_eq!(
+                (event.dev, event.ino, event.dropped),
+                ((8 << 20) | 1, 99, 0)
+            );
+        }
+        assert!(telemetry_wire(&telemetry(42)).is_none());
+
+        let mut full = telemetry(EVT_EXEC);
+        full.comm = [b'a'; 16];
+        assert_eq!(telemetry_wire(&full).unwrap().comm, "a".repeat(16));
     }
 
     #[test]

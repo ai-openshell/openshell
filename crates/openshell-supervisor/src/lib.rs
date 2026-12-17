@@ -23,6 +23,7 @@ pub mod backend_setup;
 mod config_runtime;
 mod denial_aggregator;
 mod endpoint_status;
+mod kernel_activity;
 mod mechanistic_mapper;
 pub mod metrics;
 mod otlp_relay;
@@ -1813,6 +1814,12 @@ pub async fn run_sandbox_instance(
         let _app_listener =
             app_instance.map(|instance| instance.start(running.loopback_connector()));
         let mut process_activity = running.process_events().map(process_activity::start);
+        // The kernel monitor's exec and exit fire for every workload process;
+        // without a setting to opt in, only denials, seal violations and loss
+        // or liveness findings are relayed.
+        let mut kernel_activity = running
+            .kernel_events()
+            .map(|source| kernel_activity::start(source, false));
         let agent = running.agent();
         let boundary_access = openshell_supervisor_process::delegated::start_boundary_access(
             sandbox_id.as_deref(),
@@ -1896,6 +1903,9 @@ pub async fn run_sandbox_instance(
                         // Report the workload's exit before the boundary goes.
                         if let Some(relay) = process_activity.take() {
                             relay.finish(process_activity::FINISH_TIMEOUT).await;
+                        }
+                        if let Some(relay) = kernel_activity.take() {
+                            relay.finish(kernel_activity::FINISH_TIMEOUT).await;
                         }
                         result
                     };
@@ -2013,6 +2023,9 @@ pub async fn run_sandbox_instance(
         }
         if let Some(relay) = process_activity {
             relay.finish(process_activity::FINISH_TIMEOUT).await;
+        }
+        if let Some(relay) = kernel_activity {
+            relay.finish(kernel_activity::FINISH_TIMEOUT).await;
         }
         drop(instance_readiness);
         drop(running);

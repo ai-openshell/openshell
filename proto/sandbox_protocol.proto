@@ -86,6 +86,7 @@ message RequestEnvelope {
     OpenMediation open_mediation = 25;
     AcceptNetwork accept_network = 26;
     ReadProcessEvents read_process_events = 27;
+    ReadKernelEvents read_kernel_events = 28;
   }
 }
 message ResponseEnvelope {
@@ -108,6 +109,7 @@ message ResponseEnvelope {
     NetworkConnected network_connected = 25;
     Error error = 26;
     ProcessEvents process_events = 27;
+    KernelEvents kernel_events = 28;
   }
 }
 // Read-only image-policy discovery, permitted before attachment.
@@ -200,6 +202,16 @@ message ReadProcessEvents {
   optional uint64 after_sequence = 1;
   bool wait = 2;
 }
+// Requires the openshell.sandbox.kernel-events capability. Reads the events of
+// the runtime's in-guest kernel monitor (the privileged-mode BPF LSM) with the
+// same cursor and acknowledgement rules as ReadProcessEvents. With
+// process_lifecycle, the runtime also records exec and exit events from then
+// on; without it, only denials, seal violations and loss reports.
+message ReadKernelEvents {
+  optional uint64 after_sequence = 1;
+  bool wait = 2;
+  bool process_lifecycle = 3;
+}
 
 // No image policy is yaml absent with invalid=false. invalid=true reports an
 // unreadable or invalid image policy; it must not be treated as missing.
@@ -258,6 +270,47 @@ message ProcessEvent {
   google.protobuf.Timestamp time = 6;
 }
 message ProcessLaunched {}
+// lost counts events after the requested sequence that the runtime no longer
+// retains. monitor_present is false when the runtime has no kernel monitor,
+// for example an unprivileged sandbox; a reader can then stop reading.
+message KernelEvents {
+  repeated KernelEvent events = 1;
+  uint64 lost = 2;
+  bool monitor_present = 3;
+}
+enum KernelEventKind {
+  KERNEL_EVENT_KIND_UNSPECIFIED = 0;
+  KERNEL_EVENT_KIND_EXEC = 1;
+  KERNEL_EVENT_KIND_EXIT = 2;
+  // The monitor denied an operation that would break the runtime's seal.
+  KERNEL_EVENT_KIND_SEAL_DENIED = 3;
+  // The monitor denied a filesystem operation under the sandbox policy.
+  KERNEL_EVENT_KIND_FILESYSTEM_DENIED = 4;
+  // The kernel could not queue `dropped` events for the runtime.
+  KERNEL_EVENT_KIND_DROPPED = 5;
+  // The runtime stopped reading the monitor; no later events will arrive.
+  KERNEL_EVENT_KIND_MONITOR_STOPPED = 6;
+}
+// One kernel monitor event. Process fields describe the current task in the
+// guest; reason, dev and ino carry the monitor's detail for denials.
+message KernelEvent {
+  uint64 sequence = 1;
+  KernelEventKind kind = 2;
+  uint32 reason = 3;
+  uint32 pid = 4;
+  uint32 tgid = 5;
+  uint32 ppid = 6;
+  uint32 uid = 7;
+  // u32::MAX when the monitor could not read the credentials.
+  uint32 euid = 8;
+  uint32 egid = 9;
+  uint32 dev = 10;
+  uint64 ino = 11;
+  string comm = 12;
+  uint64 dropped = 13;
+  // When the runtime read the event.
+  google.protobuf.Timestamp time = 14;
+}
 message LoopbackConnected {}
 message MediationReady {}
 message NetworkConnected {

@@ -885,6 +885,13 @@ pub enum Request {
         after_sequence: Option<u64>,
         wait: bool,
     },
+    ReadKernelEvents {
+        /// `None` resumes after the last sequence a reader acknowledged.
+        after_sequence: Option<u64>,
+        wait: bool,
+        /// Also record exec and exit events from now on.
+        process_lifecycle: bool,
+    },
 }
 
 impl Request {
@@ -1006,6 +1013,16 @@ impl fmt::Debug for Request {
                 .field("after_sequence", after_sequence)
                 .field("wait", wait)
                 .finish(),
+            Self::ReadKernelEvents {
+                after_sequence,
+                wait,
+                process_lifecycle,
+            } => formatter
+                .debug_struct("ReadKernelEvents")
+                .field("after_sequence", after_sequence)
+                .field("wait", wait)
+                .field("process_lifecycle", process_lifecycle)
+                .finish(),
         }
     }
 }
@@ -1076,6 +1093,48 @@ pub enum Response {
         /// Events after the requested sequence that are no longer retained.
         lost: u64,
     },
+    KernelEvents {
+        events: Vec<KernelEventWire>,
+        /// Events after the requested sequence that are no longer retained.
+        lost: u64,
+        /// Whether the runtime runs an in-guest kernel monitor at all.
+        monitor_present: bool,
+    },
+}
+
+/// An event from the runtime's in-guest kernel monitor.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct KernelEventWire {
+    pub sequence: u64,
+    pub kind: KernelEventKindWire,
+    /// Monitor-specific reason code for a denial.
+    pub reason: u32,
+    pub pid: u32,
+    pub tgid: u32,
+    pub ppid: u32,
+    pub uid: u32,
+    /// `u32::MAX` when the monitor could not read the credentials.
+    pub euid: u32,
+    pub egid: u32,
+    pub dev: u32,
+    pub ino: u64,
+    pub comm: String,
+    /// Events the kernel could not queue, for [`KernelEventKindWire::Dropped`].
+    pub dropped: u64,
+    /// When the runtime read the event, in milliseconds since the epoch.
+    pub time_ms: i64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KernelEventKindWire {
+    Exec,
+    Exit,
+    SealDenied,
+    FilesystemDenied,
+    Dropped,
+    MonitorStopped,
 }
 
 /// A workload process the runtime started directly, launched or exited.
