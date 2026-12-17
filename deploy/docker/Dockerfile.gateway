@@ -17,9 +17,7 @@
 # tarball or builds the cvc5 stage.
 
 ARG GATEWAY_BASE_IMAGE=gcr.io/distroless/cc-debian13:nonroot@sha256:147226966a55b5d45e282d5c504872f2b0abcc2ef2a3a7eba44f8e175f872bdd
-# Docker Hub's busybox, from public ECR so CI's pulls don't depend on the
-# runner's Docker Hub login.
-ARG CVC5_UNPACK_IMAGE=public.ecr.aws/docker/library/busybox:1.37.0-musl@sha256:f6a95d611e0a8780fabdb2aec43e31275b2720dfefa3e41b16835bfc42454478
+ARG CVC5_UNPACK_IMAGE=busybox:1.37.0-musl@sha256:f6a95d611e0a8780fabdb2aec43e31275b2720dfefa3e41b16835bfc42454478
 
 FROM ${GATEWAY_BASE_IMAGE} AS gateway-base
 
