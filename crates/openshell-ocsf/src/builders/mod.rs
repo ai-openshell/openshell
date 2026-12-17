@@ -800,6 +800,22 @@ mod tests {
     }
 
     #[test]
+    fn supervisor_records_with_an_isolation_instance_uid_match_the_schema() {
+        let mut ctx = test_sandbox_context();
+        ctx.isolation_instance_uid = Some("3f6c2a9e-5b1d-4c7a-9e0f-2d8b6a4c1e73".to_string());
+        for (class, event) in sample_events(&ctx) {
+            let json = event.to_json().unwrap();
+            openshell_ocsf_validate::validate_event(&json)
+                .unwrap_or_else(|error| panic!("{class}: {error}"));
+            assert_eq!(
+                json["device"]["uid"], "3f6c2a9e-5b1d-4c7a-9e0f-2d8b6a4c1e73",
+                "{class}"
+            );
+            assert_eq!(json["device"]["hostname"], "sandbox-abc123", "{class}");
+        }
+    }
+
+    #[test]
     fn gateway_device_uid_keeps_the_installation_uid() {
         let mut ctx = test_gateway_context();
         ctx.isolation_instance_uid = Some("instance-7f3a".to_string());
