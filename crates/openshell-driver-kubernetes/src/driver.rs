@@ -4678,11 +4678,12 @@ impl KubernetesComputeDriver {
                     proxy_ca,
                     self.network_trust_bundle.as_ref(),
                 )?;
-                // The coordinator persists the launch material with the
-                // generation before it assigns the instance, so a restarted
-                // gateway rebuilds the host's assignments from the
-                // generation's own resources; assignment then publishes it to
-                // the host without waiting for the runtime.
+                // Workspace pools publish the assignment and its credential handle
+                // in gateway storage before releasing the workload's scheduling gate.
+                // A restart before admission leaves a gated bootstrap for rollback.
+                // Other shared topologies retain their generation Secret fallback.
+                let workspace_pool =
+                    self.config.supervisor_topology == Some(SupervisorTopology::Workspace);
                 shared
                     .supervision()
                     .launch(
@@ -4690,6 +4691,9 @@ impl KubernetesComputeDriver {
                         node_member.as_deref(),
                         place_until,
                         |launch_material| async {
+                            if workspace_pool {
+                                return Ok(());
+                            }
                             secrets
                                 .create(
                                     &PostParams::default(),
@@ -6074,6 +6078,11 @@ impl KubernetesComputeDriver {
                 "shared supervisor recovery cannot change workspace scope".into(),
             ));
         }
+        // Recovery already consulted the gateway's published assignments. An
+        // unplaced workspace generation has no driver-side launch material.
+        if record.workspace_scoped {
+            return Ok(None);
+        }
         let names = SandboxRuntimeNames::for_generation(&record.sandbox_id, &record.generation);
         let secrets = Api::<Secret>::namespaced(self.client.clone(), &record.namespace);
         let secret =
@@ -6788,8 +6797,7 @@ fn sandbox_runtime_bootstrap_completion_patch(resource_version: &str) -> serde_j
     })
 }
 
-/// Where a shared generation's launch material is persisted: the
-/// generation's supervisor Secret, read back by recovery.
+/// Identifies a shared generation and whether recovery may read its launch Secret.
 #[derive(Clone)]
 struct SharedInstanceSecretRecord {
     workspace_scoped: bool,
@@ -11777,6 +11785,40 @@ mod tests {
             bodies[0]["metadata"]["annotations"][ANNOTATION_SANDBOX_RUNTIME_NODE],
             "node-a"
         );
+    }
+
+    #[tokio::test]
+    async fn workspace_launch_waits_for_admission_without_creating_a_generation_secret() {
+        // No Kubernetes writes are allowed before placement, including a Secret
+        // the managed-workspace ClusterRole could not read after a restart.
+        let (mut driver, _steps, bodies) = scripted_driver(managed_config(&[]), vec![]);
+        driver.config.supervisor_topology = Some(SupervisorTopology::Workspace);
+        let shared = scheduled_shared_supervisor();
+        let placement = Arc::new(AcceptingPlacement {
+            refusals: 1.into(),
+            ..Default::default()
+        });
+        shared
+            .supervision()
+            .controller()
+            .bind_members_to_workspaces();
+        shared
+            .supervision()
+            .controller()
+            .install_placement(placement.clone());
+        driver.shared_supervisor = Some(shared);
+        let generation = scheduled_generation(&driver);
+        let result =
+            Box::pin(driver.launch_sandbox_runtime_generation(generation, None, None)).await;
+        assert!(matches!(
+            result,
+            Err(KubernetesDriverError::Precondition(_))
+        ));
+        assert_eq!(
+            placement.attempts.load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+        assert!(bodies.lock().unwrap().is_empty());
     }
 
     #[tokio::test(start_paused = true)]

@@ -611,6 +611,42 @@ pub fn workspace_supervisor_deployment(
     }
 }
 
+/// JSON merge patches retain omitted fields and merge maps key by key. Clear
+/// the scheduling settings removed from the chart and leave live scaling alone.
+fn deployment_patch(desired: &Deployment, existing: &Deployment) -> Option<serde_json::Value> {
+    let mut spec = desired.spec.clone()?;
+    spec.replicas = None;
+    let mut patch = serde_json::json!({
+        "metadata": {"labels": desired.metadata.labels},
+        "spec": spec,
+    });
+    let pod = &mut patch["spec"]["template"]["spec"];
+    for field in [
+        "nodeSelector",
+        "tolerations",
+        "priorityClassName",
+        "imagePullSecrets",
+    ] {
+        if pod.get(field).is_none() {
+            pod[field] = serde_json::Value::Null;
+        }
+    }
+    if let Some(selector) = pod["nodeSelector"].as_object_mut()
+        && let Some(previous) = existing
+            .spec
+            .as_ref()
+            .and_then(|spec| spec.template.spec.as_ref())
+            .and_then(|pod| pod.node_selector.as_ref())
+    {
+        for key in previous.keys() {
+            selector
+                .entry(key.clone())
+                .or_insert(serde_json::Value::Null);
+        }
+    }
+    Some(patch)
+}
+
 impl KubernetesComputeDriver {
     /// Ensure the per-workspace shared supervisor `ServiceAccount`, token
     /// `Secret`, TLS/pull `Secret` copies, `Service`, `Deployment`, optional
@@ -640,7 +676,38 @@ impl KubernetesComputeDriver {
             )));
         }
         if shared.is_workspace_reconciled(workspace, namespace) {
-            return Ok(());
+            // The token and Service can outlive the Deployment. Recheck its
+            // identity on a cached launch without rewriting a healthy pool.
+            let deployments = Api::<Deployment>::namespaced(self.client.clone(), namespace);
+            let name = &shared.config().service_name;
+            let current =
+                tokio::time::timeout(KUBE_API_TIMEOUT, deployments.get_metadata_opt(name))
+                    .await
+                    .map_err(|_| {
+                        KubernetesDriverError::Message(format!(
+                            "timeout reading workspace supervisor Deployment {name} in {namespace}"
+                        ))
+                    })?
+                    .map_err(KubernetesDriverError::from_kube)?;
+            if let Some(current) = current {
+                if !is_owned_by_workspace_supervisor(
+                    current.metadata.labels.as_ref(),
+                    &self.config.gateway_id,
+                    workspace,
+                ) {
+                    shared.untrack_workspace(workspace);
+                    return Err(KubernetesDriverError::Precondition(format!(
+                        "Deployment {name} in {namespace} is not owned by this gateway's workspace supervisor"
+                    )));
+                }
+                if current.metadata.deletion_timestamp.is_some() {
+                    return Err(KubernetesDriverError::Precondition(format!(
+                        "workspace supervisor Deployment {name} in {namespace} is being deleted"
+                    )));
+                }
+                return Ok(());
+            }
+            shared.untrack_workspace(workspace);
         }
         self.reconcile_workspace_supervisor(workspace, namespace, shared)
             .await?;
@@ -698,14 +765,10 @@ impl KubernetesComputeDriver {
                 &shared_cfg.service_name,
                 &service,
                 |_| {
-                    Some(Service {
-                        metadata: ObjectMeta {
-                            labels: service.metadata.labels.clone(),
-                            ..ObjectMeta::default()
-                        },
-                        spec: service.spec.clone(),
-                        ..Service::default()
-                    })
+                    Some(serde_json::json!({
+                        "metadata": {"labels": service.metadata.labels},
+                        "spec": service.spec,
+                    }))
                 },
             )
             .await?;
@@ -729,21 +792,7 @@ impl KubernetesComputeDriver {
                 namespace,
                 &shared_cfg.service_name,
                 &deployment,
-                |_| {
-                    let mut spec = deployment.spec.clone();
-                    // Set the pool size only on creation. Operators can scale a live pool.
-                    if let Some(spec) = spec.as_mut() {
-                        spec.replicas = None;
-                    }
-                    Some(Deployment {
-                        metadata: ObjectMeta {
-                            labels: deployment.metadata.labels.clone(),
-                            ..ObjectMeta::default()
-                        },
-                        spec,
-                        ..Deployment::default()
-                    })
-                },
+                |existing| deployment_patch(&deployment, existing),
             )
             .await?;
         }
@@ -756,14 +805,10 @@ impl KubernetesComputeDriver {
                 &shared_cfg.service_name,
                 &pdb,
                 |_| {
-                    Some(PodDisruptionBudget {
-                        metadata: ObjectMeta {
-                            labels: pdb.metadata.labels.clone(),
-                            ..ObjectMeta::default()
-                        },
-                        spec: pdb.spec.clone(),
-                        ..PodDisruptionBudget::default()
-                    })
+                    Some(serde_json::json!({
+                        "metadata": {"labels": pdb.metadata.labels},
+                        "spec": pdb.spec,
+                    }))
                 },
             )
             .await?;
@@ -789,13 +834,10 @@ impl KubernetesComputeDriver {
                 &shared_cfg.service_name,
                 &policy,
                 |_| {
-                    Some(NetworkPolicy {
-                        metadata: ObjectMeta {
-                            labels: policy.metadata.labels.clone(),
-                            ..ObjectMeta::default()
-                        },
-                        spec: policy.spec.clone(),
-                    })
+                    Some(serde_json::json!({
+                        "metadata": {"labels": policy.metadata.labels},
+                        "spec": policy.spec,
+                    }))
                 },
             )
             .await?;
@@ -853,14 +895,10 @@ impl KubernetesComputeDriver {
             .map_err(KubernetesDriverError::Precondition)?;
         let secret = workspace_supervisor_token_secret(namespace, secret_name, &credential, labels);
         self.upsert_owned_workspace_resource(workspace, namespace, secret_name, &secret, |_| {
-            Some(Secret {
-                metadata: ObjectMeta {
-                    annotations: secret.metadata.annotations.clone(),
-                    ..ObjectMeta::default()
-                },
-                string_data: secret.string_data.clone(),
-                ..Secret::default()
-            })
+            Some(serde_json::json!({
+                "metadata": {"annotations": secret.metadata.annotations},
+                "stringData": secret.string_data,
+            }))
         })
         .await?;
         shared.record_workspace_token(workspace, namespace, credential.expires_at);
@@ -937,14 +975,10 @@ impl KubernetesComputeDriver {
         secret: &Secret,
     ) -> Result<(), KubernetesDriverError> {
         self.upsert_owned_workspace_resource(workspace, namespace, secret_name, secret, |_| {
-            Some(Secret {
-                metadata: ObjectMeta {
-                    labels: secret.metadata.labels.clone(),
-                    ..ObjectMeta::default()
-                },
-                data: secret.data.clone(),
-                ..Secret::default()
-            })
+            Some(serde_json::json!({
+                "metadata": {"labels": secret.metadata.labels},
+                "data": secret.data,
+            }))
         })
         .await
     }
@@ -1021,7 +1055,7 @@ impl KubernetesComputeDriver {
             + serde::Serialize
             + serde::de::DeserializeOwned,
         K::DynamicType: Default,
-        F: FnOnce(&K) -> Option<K> + Send,
+        F: FnOnce(&K) -> Option<serde_json::Value> + Send,
     {
         let kind = {
             let dt = K::DynamicType::default();
@@ -1084,7 +1118,7 @@ impl KubernetesComputeDriver {
                             "{kind} {name} in {namespace} has no resourceVersion"
                         ))
                     })?;
-                patch.meta_mut().resource_version = Some(version.clone());
+                patch["metadata"]["resourceVersion"] = serde_json::Value::String(version.clone());
                 match tokio::time::timeout(
                     KUBE_API_TIMEOUT,
                     api.patch(name, &PatchParams::default(), &Patch::Merge(&patch)),
@@ -1250,12 +1284,7 @@ mod tests {
                                 )
                             } else {
                                 store.patched.lock().unwrap().push(path.clone());
-                                if let Some(replicas) = patch_body["spec"]["replicas"].as_i64() {
-                                    entry["spec"]["replicas"] = serde_json::json!(replicas);
-                                }
-                                if patch_body.get("stringData").is_some() {
-                                    entry["stringData"] = patch_body["stringData"].clone();
-                                }
+                                crate::test_support::merge(entry, &patch_body);
                                 (StatusCode::OK, entry.clone())
                             }
                         }
@@ -1522,13 +1551,16 @@ mod tests {
             }
         }
 
-        // Subsequent sandbox launches hit the reconciled cache without calling Kubernetes.
+        // A cached launch checks the Deployment without rewriting the pool.
         let requests_after_first = *store.request_count.lock().unwrap();
         driver
             .ensure_workspace_supervisor("team-a", ns)
             .await
             .unwrap();
-        assert_eq!(*store.request_count.lock().unwrap(), requests_after_first);
+        assert_eq!(
+            *store.request_count.lock().unwrap(),
+            requests_after_first + 1
+        );
 
         // Simulate an operator manually scaling this workspace's Deployment to 4 replicas
         // and the gateway restarting (clearing in-memory reconciliation state).
@@ -1544,6 +1576,83 @@ mod tests {
             store.objects.lock().unwrap()[&dep_key]["spec"]["replicas"],
             4
         );
+    }
+
+    #[tokio::test]
+    async fn workspace_cached_pool_recovers_deleted_deployment_and_rejects_replacement() {
+        let store = MockKubeStore::default();
+        let (driver, shared) = workspace_driver(&store);
+        let ns = "openshell-gw1-team-a";
+        let key = format!("/apis/apps/v1/namespaces/{ns}/deployments/openshell-supervisor");
+        driver
+            .ensure_workspace_supervisor("team-a", ns)
+            .await
+            .unwrap();
+        let original = store.objects.lock().unwrap().remove(&key).unwrap();
+        driver
+            .ensure_workspace_supervisor("team-a", ns)
+            .await
+            .unwrap();
+        assert_eq!(store.objects.lock().unwrap()[&key], original);
+
+        let mut foreign = original;
+        foreign["metadata"]["labels"] = serde_json::json!({"app": "foreign"});
+        store.insert(&key, foreign.clone());
+        assert!(
+            driver
+                .ensure_workspace_supervisor("team-a", ns)
+                .await
+                .is_err()
+        );
+        assert!(!shared.is_workspace_reconciled("team-a", ns));
+        assert_eq!(store.objects.lock().unwrap()[&key], foreign);
+    }
+
+    #[tokio::test]
+    async fn workspace_reconcile_removes_stale_scheduling_fields_without_rescaling() {
+        let store = MockKubeStore::default();
+        let (mut driver, shared) = workspace_driver(&store);
+        let ns = "openshell-gw1-team-a";
+        let key = format!("/apis/apps/v1/namespaces/{ns}/deployments/openshell-supervisor");
+        driver
+            .ensure_workspace_supervisor("team-a", ns)
+            .await
+            .unwrap();
+        {
+            let mut objects = store.objects.lock().unwrap();
+            let spec = &mut objects.get_mut(&key).unwrap()["spec"];
+            spec["replicas"] = serde_json::json!(3);
+            spec["template"]["spec"]["nodeSelector"] = serde_json::json!({"pool": "old"});
+        }
+
+        for selector in [
+            BTreeMap::from([("zone".to_string(), "west".to_string())]),
+            BTreeMap::new(),
+        ] {
+            let mut config = shared.config().clone();
+            let pool = config.workspace_pool.as_mut().unwrap();
+            pool.node_selector.clone_from(&selector);
+            pool.tolerations.clear();
+            pool.priority_class_name = None;
+            driver.config.shared_supervisor = Some(config.clone());
+            driver.shared_supervisor =
+                Some(SharedSupervisor::new(config, shared.supervision().clone()));
+            driver
+                .ensure_workspace_supervisor("team-a", ns)
+                .await
+                .unwrap();
+            let objects = store.objects.lock().unwrap();
+            let spec = &objects[&key]["spec"];
+            let pod = &spec["template"]["spec"];
+            assert_eq!(spec["replicas"], 3);
+            if selector.is_empty() {
+                assert!(pod.get("nodeSelector").is_none());
+            } else {
+                assert_eq!(pod["nodeSelector"], serde_json::json!({"zone": "west"}));
+            }
+            assert!(pod.get("tolerations").is_none());
+            assert!(pod.get("priorityClassName").is_none());
+        }
     }
 
     #[tokio::test]

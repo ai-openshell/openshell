@@ -7237,6 +7237,20 @@ mod tests {
             "expected workspace refusal, got: {err}"
         );
 
+        // A new gateway recovers admitted launch material from the workspace's
+        // credential store. There is no assignment to recover while waiting for team-c.
+        let restarted = fixture.replica("gw-restarted");
+        restarted.controller.bind_members_to_workspaces();
+        let recorded = restarted.recorded().await.unwrap();
+        assert!(recorded.contains_key("rt-a1-00000000"));
+        assert!(!recorded.contains_key("rt-c1-00000000"));
+        let instance = fixture.instance("rt-a1-00000000").await.unwrap();
+        assert_eq!(instance.payload.workspace, "team-a");
+        assert_eq!(
+            restarted.load_material(&instance.payload).await.unwrap(),
+            assignment("rt-a1-00000000", "sb-a1", "generation-1").launch_material
+        );
+
         let owner_a1 = fixture.owner("rt-a1-00000000").await.unwrap();
         let owner_a2 = fixture.owner("rt-a2-00000000").await.unwrap();
         let team_b_owner = fixture.owner("rt-b1-00000000").await.unwrap();
