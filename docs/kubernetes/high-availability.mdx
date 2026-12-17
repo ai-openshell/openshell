@@ -570,6 +570,12 @@ still requires the private update revision protocol. Setting the legacy opt-in
 to `false` does not block new updates. For SQLite, stop the old gateway before
 starting its replacement; sharing a SQLite file between gateways is unsupported.
 
+Frozen sandboxes add the same constraint: every
+replica must support frozen policies before you create one, and an older
+replica would serve a frozen sandbox its live policy. List them with
+`openshell sandbox list --frozen --all-workspaces`, following every next page
+token, and delete them before a downgrade.
+
 ## (Experimental) Multi-tenant supervisor
 
 By default, the Kubernetes driver runs a supervisor Pod for each sandbox. With
