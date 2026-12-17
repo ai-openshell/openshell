@@ -52,6 +52,10 @@ pub struct NodeBoundarySpec {
     pub supervisor_tls: SandboxTlsClientConfig,
     pub workload_identity: ResolvedWorkloadIdentity,
     pub child_env: HashMap<String, String>,
+    /// Whether the guest runtime stops each exec in the workload so the
+    /// supervisor can record it, as the gateway chose when it created the
+    /// sandbox (`DriverSandboxSpec.process_exec_events`).
+    pub process_exec_events: bool,
 }
 
 /// Symmetrically provisioned halves of one authenticated boundary.
@@ -107,6 +111,7 @@ impl NodeBoundarySpec {
                 workload_identity: self.workload_identity.clone(),
                 provisioning_evidence: provisioning_evidence.clone(),
                 child_env: self.child_env,
+                process_exec_events: self.process_exec_events,
             },
             runtime_descriptor: SandboxRuntimeDescriptor {
                 boundary_id: self.boundary_id,
@@ -180,6 +185,7 @@ mod tests {
             )
             .unwrap(),
             child_env: HashMap::new(),
+            process_exec_events: false,
         }
     }
 
@@ -219,6 +225,18 @@ mod tests {
             &vec!["10.96.0.10:7443".parse::<SocketAddr>().unwrap()]
         );
         openshell_sandbox_backend::validate_runtime_coordinates(descriptor).unwrap();
+    }
+
+    /// The guest runtime only traps exec when the gateway asked for it; the
+    /// supervisor-side descriptor carries no such flag.
+    #[test]
+    fn guest_boundary_carries_the_exec_events_choice() {
+        for expected in [false, true] {
+            let mut spec = sample_spec(sample_fence(&"a".repeat(64)));
+            spec.process_exec_events = expected;
+            let provisioned = spec.provision().unwrap();
+            assert_eq!(provisioned.boundary_config.process_exec_events, expected);
+        }
     }
 
     #[test]
