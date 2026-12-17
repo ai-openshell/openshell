@@ -150,12 +150,12 @@ pub struct EventContext {
     pub container_image: String,
     /// Immutable workload image ID resolved by the compute driver at launch.
     pub container_image_uid: Option<String>,
-    /// Stable identifier of the isolation instance (VM, container, or pod) that
-    /// hosts this sandbox, supplied by the compute driver. Surfaced as OCSF
-    /// `device.uid` for supervisor-origin events. `None` leaves `device.uid`
-    /// unset, as before. Each driver fills its own: a VM driver its microVM id,
-    /// a container driver its container id, a Kubernetes driver the pod uid.
-    pub device_uid: Option<String>,
+    /// Identifier of the isolation instance (VM, container, or Pod) that
+    /// confines this sandbox's workload for the current runtime generation,
+    /// supplied by the compute driver. Surfaced as OCSF `device.uid` for
+    /// supervisor-origin events; `None` or a blank value leaves `device.uid`
+    /// unset. The Kubernetes driver supplies the workload Pod UID.
+    pub isolation_instance_uid: Option<String>,
     /// Device hostname.
     pub hostname: String,
     /// Product version string.
@@ -286,7 +286,7 @@ impl EventContext {
         // the driver-supplied isolation-instance id when one is present.
         if matches!(self.origin, EventOrigin::Supervisor)
             && let Some(uid) = self
-                .device_uid
+                .isolation_instance_uid
                 .as_ref()
                 .filter(|uid| !uid.trim().is_empty())
         {
@@ -367,7 +367,7 @@ pub(crate) fn test_sandbox_context() -> EventContext {
         sandbox_name: "my-sandbox".to_string(),
         container_image: "ghcr.io/openshell/sandbox:latest".to_string(),
         container_image_uid: None,
-        device_uid: None,
+        isolation_instance_uid: None,
         hostname: "sandbox-abc123".to_string(),
         product_version: "0.1.0".to_string(),
         proxy_ip: "10.42.0.1".parse().unwrap(),
@@ -493,7 +493,7 @@ pub(crate) fn test_gateway_context() -> EventContext {
         sandbox_name: String::new(),
         container_image: String::new(),
         container_image_uid: None,
-        device_uid: None,
+        isolation_instance_uid: None,
         hostname: "openshell-gateway-0".to_string(),
         product_version: "0.1.0".to_string(),
         proxy_ip: IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
@@ -787,7 +787,7 @@ mod tests {
     #[test]
     fn sandbox_device_uid_is_the_isolation_instance_id() {
         let mut ctx = test_sandbox_context();
-        ctx.device_uid = Some("instance-7f3a".to_string());
+        ctx.isolation_instance_uid = Some("instance-7f3a".to_string());
         assert_eq!(ctx.device().uid.as_deref(), Some("instance-7f3a"));
     }
 
@@ -795,14 +795,14 @@ mod tests {
     fn sandbox_device_uid_is_unset_without_an_isolation_instance_id() {
         let mut ctx = test_sandbox_context();
         assert!(ctx.device().uid.is_none());
-        ctx.device_uid = Some("  ".to_string());
+        ctx.isolation_instance_uid = Some("  ".to_string());
         assert!(ctx.device().uid.is_none());
     }
 
     #[test]
     fn gateway_device_uid_keeps_the_installation_uid() {
         let mut ctx = test_gateway_context();
-        ctx.device_uid = Some("instance-7f3a".to_string());
+        ctx.isolation_instance_uid = Some("instance-7f3a".to_string());
         assert_eq!(ctx.device().uid.as_deref(), Some("openshell"));
     }
 

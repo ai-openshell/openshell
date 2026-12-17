@@ -306,7 +306,9 @@ async fn registration_isolation_instance_uid_becomes_the_instance_device_uid() {
         let instance_dir = root.path().join(format!("instance-{index}"));
         std::fs::create_dir(&instance_dir).unwrap();
         let (bindings, body) = host.instance_launch(decoded, None, &instance_dir).unwrap();
-        assert_eq!(bindings.event_context.device_uid.as_deref(), expected);
+        // `EventContext::device()` drops a blank id, so only its output is
+        // compared.
+        assert_eq!(bindings.event_context.device().uid.as_deref(), expected);
         drop(body);
     }
     // Material written before the field existed still decodes, unset.

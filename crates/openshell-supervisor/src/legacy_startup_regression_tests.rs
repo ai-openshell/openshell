@@ -295,7 +295,7 @@ async fn config_push_regression_legacy_gateway_never_observes_ready_before_workl
         sandbox: Some("legacy-restart".into()),
         container_image: String::new(),
         container_image_uid: None,
-        device_uid: None,
+        isolation_instance_uid: None,
         openshell_endpoint: Some(endpoint),
         gateway_home: None,
         policy_rules: None,

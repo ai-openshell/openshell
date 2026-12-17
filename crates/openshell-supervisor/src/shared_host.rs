@@ -1018,10 +1018,7 @@ impl SharedHost {
             sandbox: Some(registration.sandbox_name),
             container_image: registration.container_image,
             container_image_uid: None,
-            device_uid: registration
-                .isolation_instance_uid
-                .clone()
-                .filter(|uid| !uid.trim().is_empty()),
+            isolation_instance_uid: registration.isolation_instance_uid.clone(),
             openshell_endpoint: Some(self.gateway_endpoint.clone()),
             gateway_home: Some(self.gateway_home.subscribe()),
             policy_rules: None,

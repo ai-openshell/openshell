@@ -3102,7 +3102,7 @@ mod tests {
             container_image: String::new(),
             container_image_uid: None,
             workload_user: std::sync::Arc::default(),
-            device_uid: None,
+            isolation_instance_uid: None,
             hostname: "h".into(),
             product_version: "0".into(),
             proxy_ip: [127, 0, 0, 1].into(),

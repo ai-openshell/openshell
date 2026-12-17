@@ -411,7 +411,7 @@ mod tests {
             container_image: "openshell/sandbox:test".to_string(),
             container_image_uid: None,
             workload_user: Arc::default(),
-            device_uid: None,
+            isolation_instance_uid: None,
             hostname: "test-host".to_string(),
             product_version: "0.0.0".to_string(),
             proxy_ip: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
