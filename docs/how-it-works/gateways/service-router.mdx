@@ -114,9 +114,18 @@ kubectl apply -f router-certificates.yaml
 On a new installation, the discovery Certificate remains pending until the
 OpenShell chart creates `openshell-ca-issuer`. The values below fix the chart
 fullname to `openshell` so that this issuer name is predictable. For an existing
-installation, use its actual issuer name and fullname.
+installation that already uses cert-manager PKI, use its actual issuer name and
+fullname.
 
-The wildcard Secret is mounted on supervisors. The router receives a separate
+The wildcard Secret is mounted on supervisors, so create it in the namespace
+where they run. Dedicated supervisors run in `server.sandboxNamespace`, which
+defaults to the release namespace. If you set a different sandbox namespace,
+create the `openshell-apps` Certificate there. In managed or operator workspace
+mode, the driver copies the Secret from the sandbox namespace into each
+workspace namespace. Shared supervisors run in the release namespace. The router
+client Secret always belongs in the release namespace.
+
+The router receives a separate
 client certificate and the public gateway CA. Discovery certificates follow the
 [operator certificate issuance pattern](/kubernetes/managing-certificates#discovery-client-certificates)
 with `OU=discovery`; they have installation-wide read-only discovery authority,
@@ -134,6 +143,17 @@ Save this overlay as `router-values.yaml`. Keep your existing storage, driver,
 authentication, and placement settings in `base-values.yaml`; for a new
 installation, start that file with `{}` and add the settings required by your
 cluster.
+
+<Warning>
+This overlay enables cert-manager PKI. Use it as written only for a new
+installation or a release that already sets `certManager.enabled=true`. Enabling
+cert-manager on a release that uses the built-in or external PKI replaces the
+gateway CA: clients that trust the old CA fail server verification, and existing
+client certificates stop authenticating. For those releases, omit `certManager`
+from the overlay, keep your gateway TLS settings, skip the `openshell-router-client`
+Certificate, and set `proxy.discovery.clientTlsSecretName` to a Secret issued by
+your existing client CA.
+</Warning>
 
 ```yaml
 fullnameOverride: openshell
@@ -196,8 +216,9 @@ Use `supervisor_topology: node` for a shared supervisor on each node. The
 discovery credentials, service URLs, and Gateway API configuration are the same
 for all three choices.
 
-The chart allows proxy access to dedicated listeners in the configured sandbox
-namespace. If you use managed or operator workspace namespaces, add ingress
+The chart allows proxy access to shared supervisors in the release namespace and
+to dedicated listeners in the configured sandbox namespace. If dedicated
+supervisors run in managed or operator workspace namespaces, add ingress
 policies there allowing proxy Pods from the OpenShell release namespace to
 reach the app-listener port. The examples on this page use the default shared
 workspace namespace, independently of the supervisor topology.
@@ -220,6 +241,23 @@ It connects the router to the internal gateway Service and mounts the public CA
 from the gateway's server TLS Secret. Set `proxy.discovery.gatewayEndpoint` and
 `gatewayCaSecretName`/`gatewayCaSecretKey` only when using a different endpoint or
 trust bundle.
+
+The chart's proxy NetworkPolicy allows egress only to DNS, the gateway Pods, and
+supervisor app listeners. If `proxy.discovery.gatewayEndpoint` points anywhere
+else, such as an external load balancer, add an egress rule for that destination
+and port:
+
+```yaml
+proxy:
+  networkPolicy:
+    extraEgress:
+      - to:
+          - ipBlock:
+              cidr: 203.0.113.10/32
+        ports:
+          - protocol: TCP
+            port: 443
+```
 
 The application Gateway listens on the port in `base_url`, defaulting to 443.
 Its wildcard TLSRoute forwards to the router Service. Configure
@@ -364,9 +402,11 @@ overload_manager:
 Run the matching image with read-only configuration and credential mounts. This
 example runs as your host user so owner-readable credential files remain
 readable in the container. For a service deployment, choose an appropriate
-non-root UID/group and file permissions:
+non-root UID/group and file permissions. Set `OPENSHELL_VERSION` to your gateway's
+release:
 
 ```shell
+export OPENSHELL_VERSION=VERSION
 export DISCOVERY_CERT_DIR=/absolute/path/to/discovery-credentials
 docker run --rm --read-only --user "$(id -u):$(id -g)" \
   -p 443:18443 \
