@@ -184,12 +184,17 @@ mod tests {
                     while connection.accept().await.is_some() {}
                 }
                 Cutoff::DropConnection => {
-                    // Flush the headers, then close the socket mid-response.
-                    let _ = tokio::time::timeout(
-                        std::time::Duration::from_millis(100),
-                        connection.accept(),
-                    )
-                    .await;
+                    // h2 writes pending PINGs before stream frames, so the poll
+                    // that sends the first PING writes the headers after it. The
+                    // second PING follows the headers, and its PONG proves the
+                    // client read them before the socket closes.
+                    let mut ping_pong = connection.ping_pong().unwrap();
+                    for _ in 0..2 {
+                        tokio::select! {
+                            pong = ping_pong.ping(h2::Ping::opaque()) => { pong.unwrap(); }
+                            _ = connection.accept() => panic!("client left before the cutoff"),
+                        }
+                    }
                 }
             }
         });
@@ -219,6 +224,13 @@ mod tests {
                 "{cutoff:?}: {status:?}"
             );
             assert!(is_transport_loss_status(&status), "{cutoff:?}: {status:?}");
+            // Each cutoff takes a different path through the classifier.
+            let trailer = status.message().starts_with(TONIC_MISSING_TRAILER);
+            let source = std::error::Error::source(&status).is_some();
+            match cutoff {
+                Cutoff::EndStreamWithoutTrailers => assert!(trailer && !source, "{status:?}"),
+                Cutoff::DropConnection => assert!(!trailer && source, "{status:?}"),
+            }
         }
     }
 }
