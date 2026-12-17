@@ -27,14 +27,30 @@ A smaller core lets its maintainers focus on the runtime and the contracts that
 hold the ecosystem together. The surrounding repositories can build communities
 with their own expertise, test infrastructure, and release responsibilities.
 
+## Migration status
+
+As of December 17, 2026, this migration is partially implemented:
+
+- Go, Python, and TypeScript SDKs have moved to their own repositories.
+- `desktop` contains the Docker, Podman, and VM drivers and shared runtime helpers.
+- Native macOS isolation lives in `driver-macos-appsandbox`.
+- `packages` contains an installer and Debian and RPM packaging.
+- `console` contains the React UI, Go backend, container packaging, and Helm chart.
+- `windows` exists as a repository.
+- No `providers-<provider>` or `awesome-list` repositories have been created.
+
+Repository creation alone does not mean a component has migrated. The remaining
+plan below describes intended ownership and unfinished work.
+
 ## Proposal
 
 Organize OpenShell around a core repository and focused ecosystem repositories.
 The `openshell` core owns the runtime, CLI, Rust SDK, shared interfaces, and
 Kubernetes integration. Go, Python, and TypeScript each get an SDK repository.
 The packages repository owns installation and distribution; Windows and desktop
-repositories own their platform integrations. Each provider gets a repository
-for its integration and tests. A `console` repository holds the frontend.
+repositories own their platform integrations, with native macOS isolation in
+`driver-macos-appsandbox`. Each provider gets a repository for its integration
+and tests. A `console` repository holds the web UI and its backend.
 
 The core repository keeps the name `openshell`. All other repository names omit
 the `openshell-` prefix.
@@ -49,8 +65,11 @@ OpenShell repositories
 ├── sdk-typescript        TypeScript SDK
 ├── packages              install.sh, RPM, DEB, snap, Homebrew tap and formula
 ├── windows               MSI installer and MXC driver
-├── desktop               Desktop drivers: macOS App Sandbox, Podman, Docker, VM
-├── console               OpenShell frontend
+├── desktop               Docker, Podman, VM, and shared runtime helpers
+├── driver-macos-appsandbox Native macOS App Sandbox driver
+├── sandbox-kernels       Shared guest kernels for desktop and Kubernetes microVMs
+├── console               Web UI and Go backend
+├── website               Website build, theme, navigation, and docs assembly
 ├── providers-<provider>  One repository per provider integration
 └── awesome-list          Curated OpenShell resources and examples
 ```
@@ -71,14 +90,13 @@ the core versions it supports.
 - Shared Rust interfaces used by components across repositories.
 - Kubernetes compute driver, with support for gVisor, Kata, Firecracker, and runc.
 - Helm chart and its publication.
-- Kubernetes operator.
 - A compute driver that assembles these components as processes on the host.
   On Linux, use `systemd-nspawn` for launch and isolation.
 - Publication of binaries.
 
-Kubernetes stays in core for this migration. After this RFC is implemented,
-we will explore splitting the Helm chart, Kubernetes driver, and operator into
-a separate repository.
+The Helm chart and Kubernetes compute driver stay in core. The Kubernetes
+operator will live in a separate repository; it is new work outside this
+migration.
 
 ### SDK repositories
 
@@ -114,17 +132,24 @@ so separate repositories do not depend on manual copying to stay in sync.
 
 ### Desktop: `desktop`
 
-- macOS isolation through App Sandbox and container integration.
 - Podman integration.
 - Docker integration.
-- Possible microVM support. Whether this belongs here, in core, or in a separate
-  repository remains an open question.
+- VM driver and shared container runtime helpers.
+
+Native macOS isolation is maintained separately in `driver-macos-appsandbox`.
+Shared guest kernel builds live in `sandbox-kernels`, which serves desktop and
+Kubernetes microVMs.
 
 ### Console: `console`
 
-The `console` repository holds the OpenShell frontend and owns its development,
-tests, and releases. It consumes the public gateway API and documents which
-core releases it supports.
+The `console` repository holds the React web UI and Go backend, with its own
+tests, releases, container image, and Helm chart. It uses the Go SDK to reach
+the gateway and documents which core releases it supports.
+
+### Website: `website`
+
+The `website` repository owns the site build, theme, navigation, and documentation
+assembly. Documentation content stays with the code in its source repository.
 
 ### Provider repositories and ownership
 
@@ -141,27 +166,26 @@ so users can assemble a working OpenShell without guessing which versions fit.
 
 ## Implementation plan
 
-Migrate in the following order, preserving history where practical:
+Complete the remaining work in the following areas, preserving history where
+practical. The SDK and desktop extractions have already happened; this list is
+not a record of the order in which repositories were created:
 
-1. **SDKs.** Move Go, Python, and TypeScript into their respective repositories.
-   Keep the Rust SDK and shared Rust interfaces in core. Establish the pinned
-   protobuf inputs, SDK release automation, and compatibility tests before
-   retiring the existing SDK paths. Document any package or import path changes.
-2. **Packages.** Move `install.sh`, RPM, DEB, and snap packaging, and the Homebrew
-   tap and `openshell.rb` formula into `packages`. Validate installation and
-   removal using artifacts from a pinned core release, including formula
-   installation against published core binaries.
-3. **Windows.** Move the MSI installer and MXC driver into `windows`.
-   Establish builds, installer checks, and driver compatibility tests against
-   core.
-4. **Core.** Consolidate `openshell` around the CLI, gateway, supervisor, Linux
+1. **SDKs.** Keep the extracted Go, Python, and TypeScript SDKs in their existing
+   repositories and the Rust SDK and shared Rust interfaces in core. Verify
+   pinned protobuf inputs, release automation, compatibility tests, and migration
+   guidance against the expectations above.
+2. **Packages.** Keep installation and distribution in `packages`, including
+   `install.sh`, RPM, DEB, snap, and the Homebrew tap and formula. Validate
+   installation and removal against pinned core and desktop inputs before
+   retiring any existing installation path.
+3. **Core.** Consolidate `openshell` around the CLI, gateway, supervisor, Linux
    sandbox runtime, prover, Rust SDK, shared Rust interfaces, host compute driver,
-   and Kubernetes integration. Keep the Helm chart, Kubernetes driver, operator,
+   and Kubernetes integration. Keep the Helm chart, Kubernetes driver,
    chart publication, and deployment tests in core. Update core builds and
    releases to consume the extracted components where needed, and validate that
    the released pieces work together. Provider integrations remain in place
    until the next phase.
-5. **Providers.** Break out provider integrations one at a time into
+4. **Providers.** Break out provider integrations one at a time into
    `providers-<provider>`, with maintainers, releases, and test
    infrastructure appropriate to each integration.
 
@@ -169,12 +193,11 @@ Before each move, name the maintainers and identify dependencies on the shared
 checkout. Each new repository owns its tests, release automation, contribution
 guidance, and documented compatibility relationship with core. Update
 installation paths, documentation, and contributor skills with each move, and
-validate the replacement before retiring its old paths. Desktop migration timing
-remains an open question.
+validate the replacement before retiring its old paths. Keep the extracted
+desktop drivers and native macOS driver in their existing repositories.
 
-Create `console` as the home for frontend development, with its own tests,
-release automation, and documented compatibility with core. After this RFC is
-implemented, explore a separate Kubernetes repository as follow-up work.
+Continue development of the existing `console`, including its backend, tests,
+release automation, and documented compatibility with core.
 
 ## Risks
 
