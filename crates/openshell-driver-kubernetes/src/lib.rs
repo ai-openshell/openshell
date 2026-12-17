@@ -25,3 +25,23 @@ pub use config::{
 pub use driver::{KubernetesComputeDriver, KubernetesDriverError};
 pub use grpc::ComputeDriverService;
 pub use openshell_core::DynamicStringAllowlist as OperatorNamespaceAllowlist;
+
+#[cfg(test)]
+mod test_support {
+    use serde_json::Value;
+
+    /// Apply a Kubernetes JSON merge patch to the object held by a mock API server.
+    pub(super) fn merge(target: &mut Value, patch: &Value) {
+        if let (Some(target), Some(patch)) = (target.as_object_mut(), patch.as_object()) {
+            for (key, value) in patch {
+                if value.is_null() {
+                    target.remove(key);
+                } else {
+                    merge(target.entry(key).or_insert(Value::Null), value);
+                }
+            }
+        } else {
+            *target = patch.clone();
+        }
+    }
+}

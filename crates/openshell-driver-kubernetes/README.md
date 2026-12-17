@@ -464,12 +464,12 @@ fails closed.
   registration (route, sandbox name, main process spec and agent image from
   the Sandbox resource, the provisioned runtime descriptor, the generation's
   launch credentials, its proxy CA, and the current trace context). The
-  coordinator validates and encodes it, persists the launch material through
-  the driver into the generation's `os-supervisor-<id>-<generation>` Secret (key
-  `instance.json`, owned by the workload Pod), and then assigns the instance
-  before the driver releases the workload Pod. Assignment does not wait for
-  the supervisor, so create still returns before the gateway persists the
-  generation. The runtime identity's last component is the instance route,
+  coordinator validates and encodes the registration. Gateway and node pools
+  also save launch material in the generation's `os-supervisor-<id>-<generation>`
+  Secret (key `instance.json`, owned by the workload Pod). Workspace pools
+  instead use the gateway's credential store and durable assignment record.
+  The driver releases the workload Pod only after placement succeeds.
+  The runtime identity's last component is the instance route,
   which no Pod UID can equal, so `authenticate_sandbox` cannot vouch for a
   shared generation.
 - **Readiness.** A shared generation is available while the coordinator
@@ -481,14 +481,14 @@ fails closed.
   reconciled to the assignment is degraded; neither suspends anything.
   Bootstrap completion waits on the same verdict within the bootstrap grace.
 - **Stop and delete.** The driver withdraws the instance before suspending or
-  deleting the workload, and the generation cleanup deletes its launch
-  Secret. Every reconciliation also recovers the desired set from the Sandbox
-  resources that may run: the driver begins the recovery before it lists
-  them, lists the shared generations that may run with their routes, and
-  reads each launch Secret's bytes on request; the coordinator reuses current
-  assignments, decodes and binds persisted material to the recorded route and
-  sandbox, keeps the previous set when any read fails, and refuses a list
-  that raced a lifecycle edit. Instances of deleted Sandboxes and of stops
+  deleting the workload. Generation cleanup deletes any launch Secret.
+  Recovery starts before the driver lists runnable generations and their
+  routes. The coordinator reuses existing assignments. For gateway and node
+  pools it can recover a missing assignment from the generation Secret after
+  verifying the route and sandbox. A workspace launch interrupted before
+  admission stays gated and follows the normal stale bootstrap rollback.
+  Recovery keeps the previous set on read errors and rejects a list that
+  raced a lifecycle edit. Instances of deleted Sandboxes and of stops
   made while the gateway was down are withdrawn, and a restarted gateway
   recovers its assignments before it sends anything.
 - **Isolation.** The supervisor token is a profile of its own, separate from
@@ -575,9 +575,10 @@ to workspaces (`bind_members_to_workspaces`) with member IDs of the form
   `PodDisruptionBudget` (`maxUnavailable: 1`, when
   `pod_disruption_budget_enabled` is `true`), and same-namespace `NetworkPolicy`
   (matching only workload Pods in the same namespace, with no
-  `namespaceSelector`). Reconciliation preserves manual replica counts on
-  existing Deployments and refuses to overwrite foreign resources lacking
-  OpenShell ownership metadata.
+  `namespaceSelector`). A cached launch checks Deployment ownership and
+  recreates a missing Deployment. Reconciliation removes obsolete scheduling
+  settings, preserves manual replica counts on existing Deployments and
+  refuses to overwrite foreign resources.
 - **Placement, takeover, and cleanup.** Workload Pods dial the local
   `<service_name>.<workspace_namespace>.svc:<runtime_port>` service. Pool
   placement, takeover, and ring routing only consider live members belonging to

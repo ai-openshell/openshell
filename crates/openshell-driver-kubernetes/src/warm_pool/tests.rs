@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::*;
+use crate::test_support::merge;
 use http_body_util::BodyExt;
 use openshell_supervisor_control::{
     ActivationRequest, InstancePlacement, PlacementFuture, PlacementRequest, PreparationRelease,
@@ -520,7 +521,7 @@ impl InstancePlacement for Placement {
 }
 
 #[tokio::test]
-async fn workspace_review_recovery_never_reads_a_secret_across_topologies() {
+async fn workspace_recovery_only_reads_generation_secrets_for_compatible_non_workspace_pools() {
     for (recorded, active) in [
         ("workspace", SupervisorTopology::Workspace),
         ("gateway", SupervisorTopology::Gateway),
@@ -560,7 +561,7 @@ async fn workspace_review_recovery_never_reads_a_secret_across_topologies() {
             .recover_shared_instances(supervision.begin_recovery(), &[object])
             .await;
         let mut expected = vec![String::from("recorded")];
-        if recorded == shared_topology(Some(active)) {
+        if recorded != "workspace" && recorded == shared_topology(Some(active)) {
             let names = SandboxRuntimeNames::for_generation("sb-a", "generation-a");
             expected.push(format!(
                 "GET /api/v1/namespaces/openshell-gateway-team-a/secrets/{}",
@@ -583,6 +584,13 @@ async fn workspace_review_cached_pool_rechecks_service_before_allowing_egress() 
     let path = format!("/api/v1/namespaces/{ns}/services/supervisor");
     let labels =
         crate::workspace_supervisor::workspace_supervisor_selector_labels("gateway", "team-a");
+    state.lock().unwrap().objects.insert(
+        format!("/apis/apps/v1/namespaces/{ns}/deployments/supervisor"),
+        json!({
+            "apiVersion": "apps/v1", "kind": "Deployment",
+            "metadata": {"name": "supervisor", "namespace": ns, "labels": labels}
+        }),
+    );
     let service = json!({
         "apiVersion": "v1", "kind": "Service",
         "metadata": {"name": "supervisor", "namespace": ns, "labels": labels},
@@ -625,20 +633,6 @@ fn error(code: u16) -> http::Response<http_body_util::Full<bytes::Bytes>> {
         json!({"apiVersion":"v1","kind":"Status","status":"Failure",
             "message":"fixture error","reason": if code == 404 {"NotFound"} else {"fixture"}, "code":code}),
     )
-}
-
-fn merge(target: &mut Value, patch: &Value) {
-    if let (Some(target), Some(patch)) = (target.as_object_mut(), patch.as_object()) {
-        for (key, value) in patch {
-            if value.is_null() {
-                target.remove(key);
-            } else {
-                merge(target.entry(key).or_insert(Value::Null), value);
-            }
-        }
-    } else {
-        *target = patch.clone();
-    }
 }
 
 fn fixture(state: Arc<Mutex<State>>) -> KubernetesComputeDriver {
