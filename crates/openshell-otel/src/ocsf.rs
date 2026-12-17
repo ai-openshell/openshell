@@ -36,6 +36,16 @@ const MAX_BACKOFF: Duration = Duration::from_secs(2);
 const GAP_EVENT: &str = "openshell.ocsf.gap";
 const CORRELATION_UID_ATTRIBUTE: &str = "ocsf.metadata.correlation_uid";
 
+impl crate::OtlpTarget {
+    /// Start exporting OCSF events to this collector with the target's resource.
+    pub fn start_ocsf_export(&self) -> Result<OcsfOtlp, crate::SetupError> {
+        Ok(OcsfOtlp::start(
+            self.log_exporter()?,
+            self.resource().clone(),
+        ))
+    }
+}
+
 /// Exports OCSF events to an OTLP collector as log records.
 pub struct OcsfOtlp {
     layer: OcsfOtlpLayer,
@@ -461,6 +471,7 @@ mod tests {
             sandbox_name: "sandbox-name".to_string(),
             container_image: String::new(),
             container_image_uid: None,
+            workload_user: Arc::default(),
             hostname: "host".to_string(),
             product_version: "0.0.0".to_string(),
             proxy_ip: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
@@ -468,6 +479,7 @@ mod tests {
             origin: EventOrigin::Gateway {
                 name: "test-gateway".to_string(),
             },
+            container_tags: openshell_ocsf::SandboxTags::default(),
         }
     }
 

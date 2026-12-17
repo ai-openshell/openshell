@@ -756,8 +756,8 @@ pub struct OidcConfig {
     pub scopes_claim: String,
 }
 
-/// `[openshell.gateway.audit]`: optional details gateway mutation records
-/// capture. Secrets are never captured.
+/// `[openshell.gateway.audit]`: optional details OCSF records capture.
+/// Secrets are never captured.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GatewayAuditConfig {
@@ -770,12 +770,24 @@ pub struct GatewayAuditConfig {
     /// input are never recorded.
     #[serde(default)]
     pub capture_exec_command: bool,
+    /// Keys of the sandbox labels recorded as tags of the sandbox, at most
+    /// [`MAX_CAPTURED_SANDBOX_LABELS`].
+    #[serde(default)]
+    pub capture_sandbox_labels: Vec<String>,
 }
 
-/// mTLS user authentication for gateway users.
+/// Most label keys `capture_sandbox_labels` may name, which bounds the tags
+/// of each sandbox an event records.
+pub const MAX_CAPTURED_SANDBOX_LABELS: usize = 16;
+
+/// mTLS authentication for gateway users, operators, and discovery readers.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MtlsAuthConfig {
+    /// Enable read-only, gateway-wide discovery for verified certificates with OU=discovery.
+    /// Independent of user and operator authentication; defaults off.
+    #[serde(default)]
+    pub discovery_enabled: bool,
     /// Enable gateway-wide operators authenticated by verified certificates with OU=operator.
     /// Independent of ordinary mTLS user authentication; defaults off.
     #[serde(default)]
@@ -791,9 +803,6 @@ pub struct MtlsAuthConfig {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GatewayAuthConfig {
-    /// Operator-managed JSON discovery certificate grant file, reloaded on requests/watches.
-    #[serde(default)]
-    pub discovery_grants_file: Option<PathBuf>,
     /// Concurrent discovery-watch admission limits, per gateway process.
     #[serde(default)]
     pub discovery: DiscoveryLimits,

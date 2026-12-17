@@ -13,9 +13,13 @@ LISTs exhausting Kubernetes API flow-control capacity.
 Caller driver config is disabled by default. External resource references need
 administrator-controlled approval labels in every workspace mode, including
 before restart and scheduling-gate release. GPU devices are temporarily exempt.
-Image-pull Secrets are operator-selected gateway configuration rather than caller
-attachments. Managed mode stages an immutable copy for each sandbox runtime
-generation.
+Operators may select gateway-wide image-pull Secrets, and callers may reference
+additional per-sandbox image-pull Secrets through `pod.image_pull_secrets` when
+the administrator enables both `allow_driver_config` and
+`allow_driver_config_image_pull_secrets`; caller-referenced Secrets are admitted
+as workspace-scoped attachments. Managed mode does not support caller image-pull
+Secrets and stages an immutable copy of the gateway-wide Secrets for each sandbox
+runtime generation.
 See [resource admission configuration](../../docs/how-it-works/gateways/configuration.mdx#external-resource-admission).
 
 Caller PVC mounts cannot overlap the driver-managed `/.openshell` control tree
@@ -368,29 +372,32 @@ nix run .#openshell-test-runner -- run --matrix tests/suites/ci-matrix.yaml \
 The Kubernetes API integration test exercises real Sandbox CRD defaulting, Pod
 creation, Secret ownership, gate release, journal recovery and conditional
 retirement. It uses an
-in-memory capacity authority; it does not test runtime activation. From the
-repository root, run it in an ephemeral cluster with:
+in-memory capacity authority; it does not test runtime activation. It creates
+real Sandbox resources, so run it only against a disposable cluster. Install a
+release there with the `ci/values-supervisor.yaml` and
+`ci/values-tls-port-forward.yaml` overlays, then run it from the repository
+root with that release's coordinates:
 
 ```shell
-OPENSHELL_E2E_KUBE_TLS=1 \
-OPENSHELL_E2E_KUBE_EXTRA_VALUES=deploy/helm/openshell/ci/values-supervisor.yaml:deploy/helm/openshell/ci/values-tls-port-forward.yaml \
-e2e/with-kube-gateway.sh cargo test -p openshell-driver-kubernetes --lib \
+OPENSHELL_TEST_KUBECONFIG=kubeconfig \
+OPENSHELL_TEST_KUBE_CONTEXT=k3d-openshell-dev \
+OPENSHELL_TEST_KUBE_NAMESPACE=openshell \
+OPENSHELL_TEST_KUBE_RELEASE=openshell \
+cargo test -p openshell-driver-kubernetes --lib \
   warm_runtime_resources_on_kubernetes -- --ignored --nocapture
 ```
 
+A failed run can leave Sandbox resources behind. Delete the cluster afterwards,
+for example with `mise run helm:k3s:delete`.
+
 ### Shared supervisor topology
 
-Application-listener registration validates the shared supervisor Pod and its
-configured Service once per host process through
-`ComputeDriverAppEndpoints.ResolveSupervisorAppEndpoint`. The request names a
-member and its runtime address; the response contains the trusted listener's
-host and port. Registration does not read
-Sandbox resources. The gateway binds this listener to authenticated host
-membership, then uses its assignments and supervisor attachment reports to
-validate installations. Application discovery uses shared-host registration.
-If validation is unavailable, the host still accepts sandbox assignments while
-the gateway retries listener registration. Application publication waits for a
-verified endpoint.
+The gateway registers supervisor application endpoints through the authenticated
+host session in the shared topology. It combines the host's advertised runtime
+IP with its configured application-listener port and binds it to the host process.
+The Kubernetes compute driver does not resolve application endpoints or perform
+Pod/Service lookups for registration. Assignment ownership and attachment reports
+continue to control which services each supervisor can advertise.
 
 With `supervisor_topology = "gateway"`, each new runtime
 generation becomes a sandbox instance on one supervisor process that Helm
