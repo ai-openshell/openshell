@@ -170,6 +170,18 @@ pub enum BackendError {
 }
 
 /// Pluggable node-side runtime backend (Firecracker, Cloud Hypervisor, gVisor, etc.).
+/// Host paths where an instance's runtime writes its own telemetry.
+///
+/// `metrics` is a named pipe carrying one JSON object per line; `log` is a
+/// small text file holding the runtime's warning and error lines. Both are
+/// written by the (possibly compromised) runtime process, so readers treat
+/// their contents as untrusted and bound what they keep.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RuntimeTelemetry {
+    pub metrics: PathBuf,
+    pub log: PathBuf,
+}
+
 pub trait NodeBackend: Send + Sync {
     fn describe(&self) -> &BackendDescription;
 
@@ -209,6 +221,16 @@ pub trait NodeBackend: Send + Sync {
     /// Remove files the backend keeps outside `instance_dir` (for example a
     /// jailer chroot).
     fn cleanup(&self, instance_id: &str);
+
+    /// Where the runtime of `instance_id` writes its own telemetry, if this
+    /// backend configures any.
+    fn runtime_telemetry(
+        &self,
+        _instance_id: &str,
+        _instance_dir: &Path,
+    ) -> Option<RuntimeTelemetry> {
+        None
+    }
 }
 
 #[cfg(test)]

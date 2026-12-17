@@ -14,7 +14,7 @@ use openshell_sandboxd_backend_interface::process::{
 };
 use openshell_sandboxd_backend_interface::{
     BackendBinding, BackendDescription, BackendError, HostIdentity, InstanceLaunch, NodeBackend,
-    StopOutcome, WorkloadKind, WorkloadMedia, capability,
+    RuntimeTelemetry, StopOutcome, WorkloadKind, WorkloadMedia, capability,
 };
 use openshell_sandboxd_common::fence::NetworkFenceEvidence;
 use serde_json::json;
@@ -25,6 +25,14 @@ use crate::evidence::{FENCE_SCHEMA, FirecrackerFenceEvidence};
 
 /// Firecracker's host-side vsock socket in the instance directory (or chroot).
 pub const CONTROL_SOCKET: &str = "vsock.sock";
+
+/// Named pipe Firecracker writes its metrics to, in the instance directory
+/// (or chroot). A pipe keeps disk use flat; Firecracker opens it
+/// non-blocking, so an absent or slow reader costs lines, never a stall.
+pub const METRICS_FIFO: &str = "metrics.fifo";
+
+/// Firecracker's own log (warnings and errors only), next to the pipe.
+pub const VMM_LOG: &str = "firecracker.log";
 
 /// Kernel arguments every Firecracker guest gets before the operator's.
 pub const BASE_BOOT_ARGS: &str = "console=ttyS0 reboot=k panic=-1 pci=off";
@@ -140,6 +148,15 @@ pub fn machine_config(
             "smt": false,
         },
         "entropy": {},
+        "metrics": {
+            "metrics_path": path(&launch.instance_dir.join(METRICS_FIFO), METRICS_FIFO),
+        },
+        "logger": {
+            "log_path": path(&launch.instance_dir.join(VMM_LOG), VMM_LOG),
+            "level": "Warning",
+            "show_level": true,
+            "show_log_origin": false,
+        },
     }))
 }
 
@@ -267,6 +284,7 @@ impl FirecrackerBackend {
             &config_path,
             &serde_json::to_vec_pretty(&config).map_err(std::io::Error::other)?,
         )?;
+        prepare_telemetry(&launch.instance_dir, None)?;
         let socket = launch.instance_dir.join("api.sock");
         let _ = std::fs::remove_file(&socket);
         let _ = std::fs::remove_file(launch.instance_dir.join(CONTROL_SOCKET));
@@ -351,6 +369,7 @@ impl FirecrackerBackend {
             &serde_json::to_vec_pretty(&config).map_err(std::io::Error::other)?,
         )?;
         std::os::unix::fs::chown(&config_path, Some(host.uid), Some(host.gid))?;
+        prepare_telemetry(&chroot, Some(host))?;
         let quota = u64::from(launch.cpu_millis.max(100)) * 100;
         let memory_limit = (launch.memory_mib + 64) * (1 << 20);
         let status = Command::new(&jailer.binary)
@@ -494,6 +513,41 @@ impl NodeBackend for FirecrackerBackend {
             let _ = std::fs::remove_dir_all(self.jail_dir(jailer, instance_id));
         }
     }
+
+    fn runtime_telemetry(
+        &self,
+        instance_id: &str,
+        instance_dir: &Path,
+    ) -> Option<RuntimeTelemetry> {
+        let dir = self.jail().map_or_else(
+            || instance_dir.to_path_buf(),
+            |jailer| self.jail_dir(jailer, instance_id).join("root"),
+        );
+        Some(RuntimeTelemetry {
+            metrics: dir.join(METRICS_FIFO),
+            log: dir.join(VMM_LOG),
+        })
+    }
+}
+
+/// Create a fresh metrics pipe and an empty log in `dir`, readable and
+/// writable only by the VMM's host identity (`owner`, or the current user).
+fn prepare_telemetry(dir: &Path, owner: Option<HostIdentity>) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let fifo = dir.join(METRICS_FIFO);
+    let _ = std::fs::remove_file(&fifo);
+    nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::from_bits_truncate(0o600))
+        .map_err(std::io::Error::from)?;
+    let log = dir.join(VMM_LOG);
+    std::fs::write(&log, b"")?;
+    std::fs::set_permissions(&log, std::fs::Permissions::from_mode(0o600))?;
+    if let Some(owner) = owner {
+        for path in [&fifo, &log] {
+            std::os::unix::fs::chown(path, Some(owner.uid), Some(owner.gid))?;
+        }
+    }
+    Ok(())
 }
 
 fn share_read_only(path: &Path) -> std::io::Result<()> {
@@ -611,6 +665,68 @@ mod tests {
             "osnd0123456789"
         );
         assert_eq!(config["drives"][2]["cache_type"], "Writeback");
+        assert_eq!(
+            config["metrics"]["metrics_path"],
+            "/state/instances/0123456789/metrics.fifo"
+        );
+        assert_eq!(
+            config["logger"]["log_path"],
+            "/state/instances/0123456789/firecracker.log"
+        );
+        assert_eq!(config["logger"]["level"], "Warning");
+        let jailed = machine_config(&launch, |_, name| format!("/{name}")).unwrap();
+        assert_eq!(jailed["metrics"]["metrics_path"], "/metrics.fifo");
+        assert_eq!(jailed["logger"]["log_path"], "/firecracker.log");
+    }
+
+    #[test]
+    fn telemetry_is_a_private_pipe_and_an_empty_log() {
+        use std::os::unix::fs::{FileTypeExt as _, PermissionsExt as _};
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(directory.path().join(VMM_LOG), "stale line\n").unwrap();
+        // A leftover regular file where the pipe goes is replaced.
+        std::fs::write(directory.path().join(METRICS_FIFO), "stale").unwrap();
+        prepare_telemetry(directory.path(), None).unwrap();
+        let fifo = std::fs::metadata(directory.path().join(METRICS_FIFO)).unwrap();
+        assert!(fifo.file_type().is_fifo());
+        assert_eq!(fifo.permissions().mode() & 0o777, 0o600);
+        let log = std::fs::metadata(directory.path().join(VMM_LOG)).unwrap();
+        assert_eq!(log.len(), 0);
+        assert_eq!(log.permissions().mode() & 0o777, 0o600);
+    }
+
+    #[test]
+    fn telemetry_paths_follow_the_process_mode() {
+        let direct = FirecrackerBackend::new(
+            direct_config(Path::new("/usr/bin/firecracker")),
+            "Firecracker v1.17.0".into(),
+        );
+        assert_eq!(
+            direct.runtime_telemetry("abc", Path::new("/state/instances/abc")),
+            Some(RuntimeTelemetry {
+                metrics: "/state/instances/abc/metrics.fifo".into(),
+                log: "/state/instances/abc/firecracker.log".into(),
+            })
+        );
+        let mut config = direct_config(Path::new("/usr/bin/firecracker"));
+        config.process_mode = ProcessMode::Jailer;
+        config.jailer = Some(JailerConfig {
+            binary: "/usr/bin/jailer".into(),
+            chroot_base: "/srv/jailer".into(),
+            uid: 10123,
+            gid: 10123,
+            parent_cgroup: "openshell".into(),
+            id_range_start: None,
+            id_count: 0,
+        });
+        let jailed = FirecrackerBackend::new(config, "Firecracker v1.17.0".into());
+        assert_eq!(
+            jailed.runtime_telemetry("abc", Path::new("/state/instances/abc")),
+            Some(RuntimeTelemetry {
+                metrics: "/srv/jailer/firecracker/abc/root/metrics.fifo".into(),
+                log: "/srv/jailer/firecracker/abc/root/firecracker.log".into(),
+            })
+        );
     }
 
     #[test]
