@@ -3,13 +3,6 @@
 Shared support for end-to-end test suites. Suites test a running OpenShell
 gateway through the Rust SDK and the installed `openshell` CLI.
 
-This is a separate Cargo workspace with its own lockfile:
-
-| Crate | Purpose |
-|---|---|
-| `testkit` | Finds and connects to the gateway, creates and cleans up sandboxes, runs the CLI, and runs test programs. Also builds `testkit-ready`. |
-| `testkit-macros` | The `#[testkit::test]` attribute. |
-
 ## Writing a test
 
 A test is an `async fn` that takes `&mut testkit::Context` and returns

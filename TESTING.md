@@ -81,18 +81,6 @@ mise run test          # Rust unit tests and Python script tests
 mise run ci            # Everything: lint, compile checks, and tests
 ```
 
-## Test Layout
-
-```text
-crates/*/src/          # Inline #[cfg(test)] modules
-crates/*/tests/        # Rust integration tests
-tests/testkit/         # Support library for SDK-driven E2E suites
-tests/suites/          # E2E suites, grouped by test family
-tests/tmachine/        # QEMU test machines, Ansible playbooks, and the Session API
-tests/runner/          # openshell-test-runner: runs a test family in a tmachine environment
-tests/workload/        # E2E Python image the sandboxes run python3, curl, and git from
-```
-
 ## Rust Tests
 
 Unit tests live inline with `#[cfg(test)] mod tests` blocks. Integration tests

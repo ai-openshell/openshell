@@ -1,19 +1,8 @@
 # Test support crates
 
-## Choosing a helper
-
-- [host-server](host-server/) and [sandbox-clients](sandbox-clients/): serve
-  requests on the host and probe endpoints from a sandbox.
-- [kube](kube/) and [shared-supervisor](shared-supervisor/): inspect Kubernetes
-  resources and shared supervisor pools.
-- [keycloak](keycloak/), [spiffe](spiffe/) and [spire](spire/): work with
-  identity providers and workload identities.
-- [corporate-proxy](corporate-proxy/) and [otlp](otlp/): inspect proxy traffic
-  and exported traces.
-- [container-engine](container-engine/), [podman](podman/) and [vm](vm/):
-  interact with driver-specific infrastructure.
-
-Keep test-specific code in its suite. For a reusable fixture, add
+Search the crate docs in `tests/support/*/src/lib.rs` for the service or
+environment variable you need. Keep test-specific code in its suite.
+For a new reusable fixture, add
 `<service>-support` under `tests/support/<service>` and follow
 [keycloak](keycloak/src/lib.rs). The workspace discovers it automatically.
 Read required variables when the test starts and check service readiness.
