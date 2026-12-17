@@ -68,5 +68,22 @@ mod tests {
         assert_eq!(json["activity_name"], "Start");
         assert_eq!(json["app"]["name"], "OpenShell Sandbox Supervisor");
         assert_eq!(json["status"], "Success");
+        assert!(json.get("status_detail").is_none());
+    }
+
+    #[test]
+    fn test_app_lifecycle_builder_status_detail() {
+        let ctx = test_sandbox_context();
+        let event = AppLifecycleBuilder::new(&ctx)
+            .activity(ActivityId::Fail) // Stop
+            .severity(SeverityId::High)
+            .status(StatusId::Failure)
+            .status_detail("SupervisionEnded")
+            .build();
+
+        let json = event.to_json().unwrap();
+        assert_eq!(json["activity_name"], "Stop");
+        assert_eq!(json["status"], "Failure");
+        assert_eq!(json["status_detail"], "SupervisionEnded");
     }
 }
