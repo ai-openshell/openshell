@@ -554,6 +554,15 @@ When `userns` is configured (e.g. `userns = "auto"` or `userns = "keep-id"`):
 
 ### Step 6: Check Kubernetes Helm Gateways
 
+The chart-managed Envoy router supports dedicated and shared supervisors.
+For dedicated discovery failures, check supervisor startup logs for
+`register dedicated application listener`, projected ServiceAccount authentication,
+and the gateway's generation-bound endpoint registration. The router's
+NetworkPolicy must select dedicated Pods by `openshell.ai/component=supervisor`
+and `openshell.ai/gateway-id`; shared Pods use the chart's supervisor selectors.
+In managed/operator workspace namespaces, allow proxy ingress on the app port
+in those namespaces as well.
+
 If a gateway, supervisor, or sandbox pod shows `ImagePullBackOff`, verify that
 the nodes can reach `quay.io/ai-openshell`, or the mirror set in
 `global.image.registry`, and that the requested image tag exists there. Images

@@ -1565,7 +1565,8 @@ impl KubernetesComputeDriver {
     pub async fn authenticate_sandbox(
         &self,
         credential: &str,
-    ) -> Result<(String, String), tonic::Status> {
+    ) -> Result<openshell_core::proto::compute::v1::AuthenticateSandboxResponse, tonic::Status>
+    {
         let (identity, pod) = self.authenticate_supervisor_pod(credential).await?;
         let sandbox_id = pod_sandbox_id(&pod)?;
         let (owner, via_proxy_control) = Self::resolve_sandbox_owner(&pod, &sandbox_id)?;
@@ -1596,10 +1597,34 @@ impl KubernetesComputeDriver {
             .uid
             .as_deref()
             .ok_or_else(|| tonic::Status::permission_denied("sandbox owner has no UID"))?;
-        Ok((
-            sandbox_id,
-            kubernetes_runtime_identity(&identity.namespace, resource_uid, &identity.pod_uid),
-        ))
+        let app = &self.config.sandbox_runtime.app_listener.common;
+        let application_endpoint = if self.config.supervisor_topology.is_none() && app.enabled {
+            let host = pod
+                .status
+                .as_ref()
+                .and_then(|status| status.pod_ip.as_ref())
+                .ok_or_else(|| tonic::Status::unavailable("supervisor Pod IP is unavailable"))?;
+            Some(
+                openshell_core::proto::compute::v1::SupervisorApplicationEndpoint {
+                    host: host.clone(),
+                    port: u32::from(app.port),
+                },
+            )
+        } else {
+            None
+        };
+        Ok(
+            openshell_core::proto::compute::v1::AuthenticateSandboxResponse {
+                sandbox_id,
+                runtime_identity: kubernetes_runtime_identity(
+                    &identity.namespace,
+                    resource_uid,
+                    &identity.pod_uid,
+                ),
+                supervisor_registration: None,
+                application_endpoint,
+            },
+        )
     }
 
     async fn authenticate_supervisor_pod(

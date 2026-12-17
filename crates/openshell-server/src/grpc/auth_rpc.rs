@@ -83,6 +83,7 @@ pub async fn handle_issue_sandbox_token(
     let SandboxIdentitySource::ComputeDriver {
         driver_name,
         runtime_identity,
+        application_endpoint,
     } = &sandbox.source
     else {
         debug!(
@@ -157,6 +158,16 @@ pub async fn handle_issue_sandbox_token(
                     Status::permission_denied("sandbox runtime identity is invalid"),
                 )
             })?;
+    if state.config.supervisor_app_listener.enabled
+        && let Some(endpoint) = application_endpoint
+    {
+        Box::pin(super::service_advertisement::dedicated::register(
+            state,
+            &sandbox_record,
+            endpoint,
+        ))
+        .await?;
+    }
     audit::emit_handler_logon(&state.logons, &principal, request.metadata().as_ref());
     let authentication = session_authority.mint_persisted_launch(&sandbox.sandbox_id, &identity)?;
     let token = authentication
@@ -695,6 +706,7 @@ mod tests {
             source: SandboxIdentitySource::ComputeDriver {
                 driver_name: "kubernetes".to_string(),
                 runtime_identity: runtime_identity.to_string(),
+                application_endpoint: None,
             },
             trust_domain: Some("openshell".to_string()),
         })
@@ -1086,6 +1098,7 @@ mod tests {
                 source: SandboxIdentitySource::ComputeDriver {
                     driver_name: "kubernetes".to_string(),
                     runtime_identity: "test-runtime".to_string(),
+                    application_endpoint: None,
                 },
                 trust_domain: Some("openshell".to_string()),
             }));
@@ -1263,6 +1276,7 @@ mod tests {
                 source: SandboxIdentitySource::ComputeDriver {
                     driver_name: "kubernetes".to_string(),
                     runtime_identity: "test-runtime".to_string(),
+                    application_endpoint: None,
                 },
                 trust_domain: Some("openshell".to_string()),
             }));

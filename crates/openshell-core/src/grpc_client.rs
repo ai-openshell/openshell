@@ -669,6 +669,19 @@ async fn acquire_sandbox_token(endpoint: &str, plain_channel: &Channel) -> Resul
     ))
 }
 
+/// Revalidate a dedicated supervisor's driver-native identity after its listener binds.
+///
+/// The gateway records driver-observed application coordinates during
+/// this exchange. Existing launch credentials and their renewal remain unchanged.
+pub async fn register_compute_application_endpoint(
+    endpoint: &str,
+    credential_path: &str,
+) -> Result<()> {
+    let channel = build_plain_channel(endpoint).await?;
+    acquire_k8s_sandbox_token(endpoint, &channel, credential_path).await?;
+    Ok(())
+}
+
 async fn acquire_k8s_sandbox_token(
     endpoint: &str,
     plain_channel: &Channel,

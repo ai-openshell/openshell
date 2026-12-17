@@ -113,7 +113,12 @@ The gateway persists the listener with the member's process identity. A process
 cannot change its runtime address on reconnect; replacement processes register
 again. Sandbox identity, runtime generation, assignment ownership and installed
 declarations determine which services a registered supervisor may advertise.
-No application-endpoint extension is required on the compute-driver RPC service.
+Dedicated Kubernetes supervisors register after binding their listener using
+the existing driver-authenticated bootstrap exchange. `AuthenticateSandboxResponse`
+may return an application endpoint observed on the authenticated supervisor Pod.
+The gateway binds it to the sandbox's recorded runtime identity, generation and
+credential epoch; installation reports still cannot select an address. This
+observation happens at registration, never on discovery or routing requests.
 
 ## Supervisor host protocol
 

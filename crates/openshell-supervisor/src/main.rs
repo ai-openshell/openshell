@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use clap::{Parser, ValueEnum};
-use miette::{IntoDiagnostic, Result};
+use miette::{IntoDiagnostic, Result, WrapErr as _};
 use openshell_core::jwt::{
     OtlpExportCredentials, OtlpTlsMaterial, SecretOtlpHeaders, SupervisorAuthBundle,
 };
@@ -875,6 +875,27 @@ fn main() -> Result<()> {
                     .map(openshell_supervisor::app_listener::Config::bind)
                     .transpose()?
                     .map(openshell_supervisor::app_listener::BoundListener::start);
+                if app_host.is_some()
+                    && let (Some(endpoint), Ok(credential_path)) = (
+                        args.openshell_endpoint.as_deref(),
+                        std::env::var(openshell_core::sandbox_env::K8S_SA_TOKEN_FILE),
+                    )
+                {
+                    // The Pod may start before the driver has returned its
+                    // runtime identity to the gateway. Retry only this startup
+                    // registration; steady-state discovery makes no driver calls.
+                    tokio::time::timeout(std::time::Duration::from_mins(1), async {
+                        loop {
+                            match openshell_core::grpc_client::register_compute_application_endpoint(endpoint, &credential_path).await {
+                                Ok(()) => break,
+                                Err(error) => {
+                                    tracing::debug!(%error, "waiting to register dedicated application listener");
+                                    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                                }
+                            }
+                        }
+                    }).await.into_diagnostic().wrap_err("register dedicated application listener")?;
+                }
                 let config = openshell_supervisor::SandboxInstanceConfig {
                     app_router: app_host
                         .as_ref()
