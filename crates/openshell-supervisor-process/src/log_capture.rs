@@ -14,10 +14,7 @@ use tracing_subscriber::layer::Context;
 // forwarded event so it does not inflate every slot in the bounded queue.
 #[allow(clippy::large_enum_variant)]
 pub enum CapturedLine {
-    Native {
-        line: SandboxLogLine,
-        ocsf: Option<serde_json::Value>,
-    },
+    Native { line: SandboxLogLine },
     Forwarded(Box<openshell_core::proto::SandboxStreamEvent>),
 }
 
@@ -40,16 +37,8 @@ impl LogSink {
     }
 
     pub fn capture(&self, log: SandboxLogLine) {
-        self.capture_native(log, None);
-    }
-
-    fn capture_native(&self, log: SandboxLogLine, ocsf: Option<serde_json::Value>) {
         use prost::Message as _;
-        if log.encoded_len() > 32 * 1024
-            || ocsf
-                .as_ref()
-                .is_some_and(|value| value.to_string().len() > 32 * 1024)
-        {
+        if log.encoded_len() > 32 * 1024 {
             if let Some(runtime) = &self.runtime {
                 runtime.record_drop_reason("oversize");
             }
@@ -62,7 +51,7 @@ impl LogSink {
                         .submitted
                         .fetch_add(1, std::sync::atomic::Ordering::Release);
                 }
-                permit.send(CapturedLine::Native { line: log, ocsf });
+                permit.send(CapturedLine::Native { line: log });
             }
             Err(error) => {
                 if let Some(runtime) = &self.runtime {
@@ -197,12 +186,7 @@ fn push_event(sink: &LogSink, event: &Event<'_>) {
     };
 
     // Best-effort: drop if the channel is full (don't block tracing).
-    let ocsf = if is_ocsf {
-        openshell_ocsf::clone_current_event().and_then(|event| event.to_json().ok())
-    } else {
-        None
-    };
-    sink.capture_native(log, ocsf);
+    sink.capture(log);
 }
 
 /// Lines a sandbox's capture queue holds before the layer starts dropping them.
@@ -315,24 +299,47 @@ mod tests {
     }
 
     #[test]
-    fn capture_preserves_native_ocsf_json() {
+    fn compact_capture_preserves_independent_native_json_output() {
+        #[derive(Clone, Default)]
+        struct JsonWriter(Arc<std::sync::Mutex<Vec<u8>>>);
+
+        impl std::io::Write for JsonWriter {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
         let event = NetworkActivityBuilder::new(&ocsf_ctx())
             .activity(ActivityId::Open)
             .dst_endpoint(Endpoint::from_domain("blocked.example.com", 443))
             .message("native structured record".to_string())
             .build();
         let expected = event.to_json().unwrap();
+        let shorthand = event.format_shorthand();
+        let writer = JsonWriter::default();
         let (tx, mut rx) = mpsc::channel(1);
         let layer = LogLayer {
             route: Route::Fixed(LogSink::new("sb-test", tx)),
             max_level: tracing::Level::INFO,
         };
-        let subscriber = tracing_subscriber::registry().with(layer);
+        let subscriber = tracing_subscriber::registry()
+            .with(layer)
+            .with(openshell_ocsf::OcsfJsonlLayer::new(writer.clone()));
         tracing::subscriber::with_default(subscriber, || ocsf_emit!(event));
-        let CapturedLine::Native { ocsf, .. } = rx.try_recv().unwrap() else {
+        let CapturedLine::Native { line } = rx.try_recv().unwrap() else {
             panic!("expected capture")
         };
-        assert_eq!(ocsf, Some(expected));
+        assert_eq!(line.message, shorthand);
+        assert_eq!(line.level, "OCSF");
+        assert!(line.fields.is_empty());
+        assert!(rx.try_recv().is_err(), "one API record per event");
+        let json: serde_json::Value = serde_json::from_slice(&writer.0.lock().unwrap()).unwrap();
+        assert_eq!(json, expected);
     }
 
     #[test]

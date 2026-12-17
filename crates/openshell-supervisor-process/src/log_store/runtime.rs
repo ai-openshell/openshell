@@ -762,8 +762,8 @@ impl LogWorker {
                 .access(move |store| {
                     for record in lines {
                         let (result, origin) = match record {
-                            crate::log_capture::CapturedLine::Native { line, ocsf } =>
-                                (store.append_log(line, ocsf).map(|_| ()), "capture"),
+                            crate::log_capture::CapturedLine::Native { line } =>
+                                (store.append_log(line, None).map(|_| ()), "capture"),
                             crate::log_capture::CapturedLine::Forwarded(event) => {
                                 let result = match event.payload {
                                     Some(Payload::Log(line)) => store.append_log(line, None).map(|_| ()),

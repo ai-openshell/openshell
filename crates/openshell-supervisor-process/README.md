@@ -5,7 +5,7 @@ isolation backend.
 
 ## Supervisor-owned log storage development
 
-`log_store::LocalLogStore` implements supervisor-owned local storage for [#5948](https://github.com/ai-openshell/openshell/issues/5948). It stores supervisor log lines and platform events in a common, versioned NDJSON sequence under `<directory>/<sandbox-id>/segment-<sequence>.jsonl`. Native OCSF JSON can accompany a log line. The root must be an operator-owned absolute directory outside the workload boundary.
+`log_store::LocalLogStore` implements supervisor-owned local storage for [#5948](https://github.com/ai-openshell/openshell/issues/5948). It stores supervisor log lines and platform events in a common, versioned NDJSON sequence under `<directory>/<sandbox-id>/segment-<sequence>.jsonl`. OCSF events retain the same shorthand used by the logs API on main; full JSON stays on the existing configured console and OCSF JSONL outputs. Older journal records containing native OCSF JSON remain readable. The root must be an operator-owned absolute directory outside the workload boundary.
 
 The store bounds encoded record bytes, disk-read page bytes, segment size/age, retained disk bytes, and segment count. History reads, initial watch tails, cursor replay, and mirror snapshots read the journal. No resident history cache is retained. A reverse journal scan selects tail cursors; bounded forward pages replay records through an atomic subscription and sequence watermark. Foreign or evicted resume positions fail explicitly, and slow subscribers receive broadcast lag errors. Reopening retained storage recovers the sequence and cursor space, repairs an incomplete final line, and rejects malformed complete records. One writer holds an exclusive lock for each sandbox directory. On Unix, newly created directories and files use modes `0700` and `0600`.
 
@@ -14,6 +14,29 @@ The blocking store runs behind `log_store::runtime::LogRuntime`. A bounded captu
 Dedicated and shared supervisors install `log_capture::LogLayer` and serve history/follow operations through a `SupervisorLogRequest` reverse relay. Read results use separate RelayStream HTTP/2 streams. Gateway-origin records arrive as one-way control-stream messages and share the bounded native capture/storage queue; no reverse relay or per-record acknowledgment is needed. Readers are capped per instance, framed responses are bounded, cancellation releases readers, and capture loss/reader lag produce warnings. Gateway-originated logs and platform events are appended by the authenticated owner; the gateway retains no history or cursor state for these supervisor-owned logs. Missing owners fail explicitly. Provisioning watches keep status observation independent of log availability. Deprecated `PushSandboxLogs` remains available for legacy supervisors; its gateway memory buffers are separate from supervisor-owned storage.
 
 Supervisor startup selects an absolute root with `--log-directory` or `OPENSHELL_SUPERVISOR_LOG_DIRECTORY` (default `/var/log/openshell-history`); both instance modes use the same setting. Drivers can supply a driver-state directory or persistent mount; desktop driver support is maintained in `ai-openshell/desktop`. Persistent backing mounts and cleanup determine file lifetime independently of the storage engine. Authenticated sandbox mirrors support best-effort recovery; object shipping remains separate work.
+
+The logging destinations remain separate:
+
+```mermaid
+flowchart LR
+  subgraph Supervisor
+    E[Sandbox-scoped tracing and OCSF]
+    Q[Bounded write queue in RAM]
+    J[Disk history journal]
+    O[Existing stderr and optional log files]
+    E -->|Diagnostics and OCSF shorthand| Q
+    Q --> J
+    E -->|Existing formats and JSON settings| O
+  end
+  G[Correlated gateway logs and platform events] --> Q
+  J -->|History, follow and resume| API[Gateway logs API]
+  API --> U[CLI, TUI and SDK]
+  L[Legacy supervisor] --> B[Legacy gateway RAM buffers]
+  B --> API
+  W[Workload stdout and stderr] --> C[Sandbox container and session output]
+```
+
+The journal does not ingest the supervisor JSONL file or workload output. Full OCSF JSON remains in the existing configured outputs; API history retains shorthand and metadata. Legacy gateway buffers retain their existing behavior and retire when a sandbox upgrades to supervisor-owned logging.
 
 Run the storage tests locally:
 

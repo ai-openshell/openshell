@@ -111,7 +111,8 @@ pub enum Entry {
         target: String,
         message: String,
         fields: HashMap<String, String>,
-        /// The native OCSF record, when available; shorthand is not reparsed.
+        /// Historical native OCSF payload. New captures store only shorthand.
+        /// Keep serialization stable for existing journal and mirror integrity checks.
         ocsf: Option<serde_json::Value>,
     },
     Platform {
