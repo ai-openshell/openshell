@@ -53,7 +53,7 @@ pub fn context(sandbox_id: &str, sandbox_name: &str) -> EventContext {
         container_image: String::new(),
         container_image_uid: None,
         workload_user: std::sync::Arc::default(),
-        device_uid: None,
+        isolation_instance_uid: None,
         hostname: identity.hostname,
         product_version: openshell_core::VERSION.to_string(),
         proxy_ip: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
