@@ -3109,8 +3109,12 @@ impl KubernetesComputeDriver {
         {
             Ok(runtime_identity) => runtime_identity,
             Err(error) => {
-                warn!(sandbox_id = %sandbox.id, %error, "sandbox-runtime provisioning failed; rolling back Sandbox CR");
                 self.remove_shared_instance(&placement);
+                // Leave a superseded or expired bootstrap to the reaper.
+                if matches!(error, KubernetesDriverError::StalePreparation) {
+                    return Err(error);
+                }
+                warn!(sandbox_id = %sandbox.id, %error, "sandbox-runtime provisioning failed; rolling back Sandbox CR");
                 let _ = agent_sandbox_api
                     .api
                     .delete(&kube_name, &DeleteParams::default())
@@ -4415,10 +4419,18 @@ impl KubernetesComputeDriver {
         let place_until = if matches!(generation.target, GenerationLaunchTarget::Shared { .. })
             && self.config.supervisor_topology == Some(SupervisorTopology::Workspace)
         {
-            Some(
-                tokio::time::Instant::now()
-                    + Duration::from_secs(self.config.runtime_bootstrap_grace_seconds),
-            )
+            // The reaper on a different gateway counts from the original
+            // bootstrap claim, including the time spent preparing this Pod.
+            let grace = Duration::from_secs(self.config.runtime_bootstrap_grace_seconds);
+            let remaining = sandbox_runtime_bootstrap_remaining(
+                &generation.admission_object,
+                SystemTime::now(),
+                grace,
+            );
+            if remaining.is_zero() {
+                return Err(KubernetesDriverError::StalePreparation);
+            }
+            Some(tokio::time::Instant::now() + remaining)
         } else {
             None
         };
@@ -4601,12 +4613,24 @@ impl KubernetesComputeDriver {
         );
         let launch_authentication = &launch_authentication;
         let pods = Api::<Pod>::namespaced(self.client.clone(), namespace);
-        // A deferred launch runs outside the gateway's lifecycle lock, so its
-        // writes yield to a stop, delete, or newer attempt that got there first.
+        let workspace_pool = matches!(&target, GenerationLaunchTarget::Shared { .. })
+            && self.config.supervisor_topology == Some(SupervisorTopology::Workspace);
+        // Deferred launches and workspaces waiting for an attachment can race
+        // a stop, delete or newer attempt on another gateway.
         let awaits_launch = |object: &DynamicObject| {
             sandbox_runtime_awaits_launch(object, cr_uid, &workload_pod_uid)
+                && (!workspace_pool
+                    || (place_until.is_none_or(|deadline| tokio::time::Instant::now() < deadline)
+                        && !sandbox_runtime_bootstrap_is_stale(
+                            object,
+                            SystemTime::now(),
+                            Duration::from_secs(self.config.runtime_bootstrap_grace_seconds),
+                        )))
         };
         let superseded = || {
+            if workspace_pool {
+                return KubernetesDriverError::StalePreparation;
+            }
             KubernetesDriverError::Precondition(
                 "the sandbox was stopped or replaced before its launch completed".to_string(),
             )
@@ -4682,9 +4706,7 @@ impl KubernetesComputeDriver {
                 // in gateway storage before releasing the workload's scheduling gate.
                 // A restart before admission leaves a gated bootstrap for rollback.
                 // Other shared topologies retain their generation Secret fallback.
-                let workspace_pool =
-                    self.config.supervisor_topology == Some(SupervisorTopology::Workspace);
-                shared
+                let placed = shared
                     .supervision()
                     .launch(
                         &registration,
@@ -4710,28 +4732,62 @@ impl KubernetesComputeDriver {
                                 .map_err(KubernetesDriverError::from_kube)
                         },
                     )
+                    .await;
+                // A delayed refusal can race a stop just like a successful placement.
+                // Check before rolling back or releasing the gated Pod.
+                if workspace_pool {
+                    let current = tokio::time::timeout(
+                        KUBE_API_TIMEOUT,
+                        sandbox_api.api.get_opt(cr_name),
+                    )
                     .await
-                    .map_err(|error| match error {
-                        LaunchError::Persist(error) => error,
-                        // The host is at capacity, or the pool could not
-                        // place the instance; the create fails before its
-                        // workload runs.
-                        LaunchError::Refused(error) => {
-                            KubernetesDriverError::Precondition(error.to_string())
-                        }
-                        LaunchError::Unplaced(reason) => {
-                            KubernetesDriverError::Precondition(reason)
-                        }
-                        LaunchError::Invalid(error) => {
-                            KubernetesDriverError::Message(error.to_string())
-                        }
+                    .map_err(|_| KubernetesDriverError::StalePreparation)?
+                    .map_err(|error| {
+                        warn!(%error, "could not verify workspace bootstrap after placement");
+                        KubernetesDriverError::StalePreparation
                     })?;
+                    if !current.as_ref().is_some_and(&awaits_launch) {
+                        return Err(KubernetesDriverError::StalePreparation);
+                    }
+                }
+                placed.map_err(|error| match error {
+                    LaunchError::Persist(error) => error,
+                    // The host is at capacity, or the pool could not
+                    // place the instance; the create fails before its
+                    // workload runs.
+                    LaunchError::Refused(error) => {
+                        KubernetesDriverError::Precondition(error.to_string())
+                    }
+                    LaunchError::Unplaced(reason) => KubernetesDriverError::Precondition(reason),
+                    LaunchError::Invalid(error) => {
+                        KubernetesDriverError::Message(error.to_string())
+                    }
+                })?;
             }
         }
         let released = |version: &str| {
             sandbox_runtime_bootstrap_phase_patch(version, SandboxRuntimeBootstrapPhase::Released)
         };
-        if node_member.is_none() {
+        if workspace_pool {
+            // A Pod recreated under the same name must keep its gate. The API
+            // server rejects a patch that would change the Pod's immutable UID.
+            pods.patch(
+                &workload_pod_name,
+                &PatchParams::default(),
+                &Patch::Merge(&serde_json::json!({
+                    "metadata": {"uid": workload_pod_uid},
+                    "spec": {"schedulingGates": []},
+                })),
+            )
+            .await
+            .map_err(|error| match error {
+                KubeError::Api(ref response) if matches!(response.code, 404 | 409 | 422) => {
+                    KubernetesDriverError::StalePreparation
+                }
+                other => KubernetesDriverError::from_kube(other),
+            })?;
+        }
+        if node_member.is_none() && !workspace_pool {
             remove_scheduling_gates(&pods, &workload_pod_name).await?;
             patch_dynamic_object_with_resource_version_retry(&sandbox_api.api, cr_name, released)
                 .await?;
@@ -5274,6 +5330,9 @@ impl KubernetesComputeDriver {
             Err(error) => {
                 // The restart patch may not have recorded the sandbox instance yet.
                 self.remove_shared_instance(&placement);
+                if matches!(error, KubernetesDriverError::StalePreparation) {
+                    return Err(error);
+                }
                 if let Err(rollback_error) = self.stop_sandbox_inner(sandbox_id).await {
                     return Err(KubernetesDriverError::Message(format!(
                         "restart failed: {error}; rollback remains pending: {rollback_error}"
@@ -7154,6 +7213,14 @@ fn sandbox_runtime_bootstrap_is_stale(
     now: SystemTime,
     minimum_age: Duration,
 ) -> bool {
+    sandbox_runtime_bootstrap_remaining(object, now, minimum_age).is_zero()
+}
+
+fn sandbox_runtime_bootstrap_remaining(
+    object: &DynamicObject,
+    now: SystemTime,
+    grace: Duration,
+) -> Duration {
     let Some(started_at_ms) = object
         .metadata
         .annotations
@@ -7161,10 +7228,12 @@ fn sandbox_runtime_bootstrap_is_stale(
         .and_then(|annotations| annotations.get(ANNOTATION_SANDBOX_RUNTIME_BOOTSTRAP_STARTED_AT))
         .and_then(|value| value.parse::<u64>().ok())
     else {
-        return true;
+        return Duration::ZERO;
     };
-    now.duration_since(SystemTime::UNIX_EPOCH + Duration::from_millis(started_at_ms))
-        .is_ok_and(|age| age >= minimum_age)
+    let elapsed = now
+        .duration_since(SystemTime::UNIX_EPOCH + Duration::from_millis(started_at_ms))
+        .unwrap_or_default();
+    grace.saturating_sub(elapsed)
 }
 
 fn sandbox_runtime_readiness_transition_patch(
@@ -8556,7 +8625,7 @@ fn workload_pod_scheduled_or_replaced(pod: Option<&Pod>, uid: &str) -> bool {
 }
 
 /// Whether `object` is still the bootstrap attempt that prepared workload Pod
-/// `workload_pod_uid`, waiting for its node-dependent launch.
+/// `workload_pod_uid`, waiting for supervisor placement.
 fn sandbox_runtime_awaits_launch(
     object: &DynamicObject,
     cr_uid: &str,
@@ -11480,8 +11549,9 @@ mod tests {
                 .is_ok();
             Box::pin(async move {
                 if refused {
-                    return Err(control::coordinator::pinned_member_refusal(
-                        request.member.as_deref().unwrap_or_default(),
+                    return Err(request.member.as_deref().map_or_else(
+                        || control::coordinator::workspace_member_refusal("team-a"),
+                        control::coordinator::pinned_member_refusal,
                     ));
                 }
                 Ok(())
@@ -11791,7 +11861,17 @@ mod tests {
     async fn workspace_launch_waits_for_admission_without_creating_a_generation_secret() {
         // No Kubernetes writes are allowed before placement, including a Secret
         // the managed-workspace ClusterRole could not read after a restart.
-        let (mut driver, _steps, bodies) = scripted_driver(managed_config(&[]), vec![]);
+        let (mut driver, steps, bodies) = scripted_driver(
+            managed_config(&[]),
+            vec![(
+                http::Method::GET,
+                SCHEDULED_SANDBOX_PATH,
+                scheduled_sandbox_json(
+                    SandboxRuntimeBootstrapPhase::Preparing,
+                    openshell_core::time::now_ms(),
+                ),
+            )],
+        );
         driver.config.supervisor_topology = Some(SupervisorTopology::Workspace);
         let shared = scheduled_shared_supervisor();
         let placement = Arc::new(AcceptingPlacement {
@@ -11818,7 +11898,134 @@ mod tests {
             placement.attempts.load(std::sync::atomic::Ordering::SeqCst),
             1
         );
+        assert!(steps.lock().unwrap().is_empty());
         assert!(bodies.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn workspace_placement_only_waits_out_the_original_bootstrap_grace() {
+        let object = scheduled_sandbox(SandboxRuntimeBootstrapPhase::Preparing, 1_000);
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(10);
+        let grace = Duration::from_secs(12);
+        assert_eq!(
+            sandbox_runtime_bootstrap_remaining(&object, now, grace),
+            Duration::from_secs(3)
+        );
+        assert!(
+            sandbox_runtime_bootstrap_remaining(&object, now + Duration::from_secs(3), grace)
+                .is_zero()
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn workspace_launch_yields_when_another_gateway_suspends_during_placement() {
+        // The first attempt waits for a workspace member. By the time it
+        // attaches, the reaper has started suspending this restart.
+        let now = openshell_core::time::now_ms();
+        let (mut driver, steps, bodies) = scripted_driver(
+            managed_config(&[]),
+            vec![(
+                http::Method::GET,
+                SCHEDULED_SANDBOX_PATH,
+                scheduled_sandbox_json(SandboxRuntimeBootstrapPhase::Suspending, now),
+            )],
+        );
+        driver.config.supervisor_topology = Some(SupervisorTopology::Workspace);
+        let shared = scheduled_shared_supervisor();
+        let placement = Arc::new(AcceptingPlacement {
+            refusals: 1.into(),
+            ..Default::default()
+        });
+        shared
+            .supervision()
+            .controller()
+            .bind_members_to_workspaces();
+        shared
+            .supervision()
+            .controller()
+            .install_placement(placement.clone());
+        driver.shared_supervisor = Some(shared);
+        let generation = scheduled_generation(&driver);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let result =
+            Box::pin(driver.launch_sandbox_runtime_generation(generation, None, Some(deadline)))
+                .await;
+        assert!(matches!(
+            result,
+            Err(KubernetesDriverError::StalePreparation)
+        ));
+        assert_eq!(
+            placement.attempts.load(std::sync::atomic::Ordering::SeqCst),
+            2
+        );
+        assert!(steps.lock().unwrap().is_empty());
+        assert!(bodies.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn workspace_launch_rechecks_the_attempt_after_a_release_conflict() {
+        let now = openshell_core::time::now_ms();
+        let preparing = || scheduled_sandbox_json(SandboxRuntimeBootstrapPhase::Preparing, now);
+        let (mut driver, steps, bodies) = scripted_driver(
+            managed_config(&[]),
+            vec![
+                (http::Method::GET, SCHEDULED_SANDBOX_PATH, preparing()),
+                (
+                    http::Method::PATCH,
+                    "/api/v1/namespaces/openshell/pods/workload",
+                    kube_test_response(
+                        http::StatusCode::OK,
+                        serde_json::json!({
+                            "apiVersion": "v1", "kind": "Pod",
+                            "metadata": {"name": "workload", "uid": "pod-uid"}
+                        }),
+                    ),
+                ),
+                (http::Method::GET, SCHEDULED_SANDBOX_PATH, preparing()),
+                (
+                    http::Method::PATCH,
+                    SCHEDULED_SANDBOX_PATH,
+                    kube_test_response(
+                        http::StatusCode::CONFLICT,
+                        serde_json::json!({
+                            "apiVersion": "v1", "kind": "Status", "status": "Failure",
+                            "message": "resource version changed", "reason": "Conflict", "code": 409
+                        }),
+                    ),
+                ),
+                (
+                    http::Method::GET,
+                    SCHEDULED_SANDBOX_PATH,
+                    scheduled_sandbox_json(SandboxRuntimeBootstrapPhase::Suspending, now),
+                ),
+            ],
+        );
+        driver.config.supervisor_topology = Some(SupervisorTopology::Workspace);
+        let shared = scheduled_shared_supervisor();
+        shared
+            .supervision()
+            .controller()
+            .bind_members_to_workspaces();
+        shared
+            .supervision()
+            .controller()
+            .install_placement(Arc::new(AcceptingPlacement::default()));
+        driver.shared_supervisor = Some(shared);
+        let generation = scheduled_generation(&driver);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let result =
+            Box::pin(driver.launch_sandbox_runtime_generation(generation, None, Some(deadline)))
+                .await;
+        assert!(matches!(
+            result,
+            Err(KubernetesDriverError::StalePreparation)
+        ));
+        assert!(steps.lock().unwrap().is_empty());
+        let bodies = bodies.lock().unwrap();
+        assert_eq!(bodies.len(), 2);
+        assert_eq!(bodies[0]["metadata"]["uid"], "pod-uid");
+        assert_eq!(bodies[0]["spec"]["schedulingGates"], serde_json::json!([]));
+        assert_eq!(bodies[1]["metadata"]["resourceVersion"], "7");
     }
 
     #[tokio::test(start_paused = true)]
