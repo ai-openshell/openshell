@@ -3024,11 +3024,11 @@ mod tests {
                 )
             });
         assert_eq!(
-            test_exporter::attribute(span, "request_id").as_deref(),
+            openshell_otel_test_support::span_attribute(span, "request_id").as_deref(),
             Some("otlp-req-id-9876"),
         );
         assert_eq!(
-            test_exporter::attribute(span, "path").as_deref(),
+            openshell_otel_test_support::span_attribute(span, "path").as_deref(),
             Some("/openshell.v1.OpenShell/CreateSandbox"),
         );
         assert_eq!(
@@ -3036,17 +3036,17 @@ mod tests {
             opentelemetry::trace::SpanKind::Server,
             "trace UIs lay this out as a served call, not an internal operation"
         );
-        test_exporter::assert_is_root(span);
+        openshell_otel_test_support::assert_is_root(span);
         assert_eq!(
-            test_exporter::attribute(span, "rpc.system").as_deref(),
+            openshell_otel_test_support::span_attribute(span, "rpc.system").as_deref(),
             Some("grpc"),
         );
         assert_eq!(
-            test_exporter::attribute(span, "rpc.service").as_deref(),
+            openshell_otel_test_support::span_attribute(span, "rpc.service").as_deref(),
             Some("openshell.v1.OpenShell"),
         );
         assert_eq!(
-            test_exporter::attribute(span, "rpc.method").as_deref(),
+            openshell_otel_test_support::span_attribute(span, "rpc.method").as_deref(),
             Some("CreateSandbox"),
         );
     }
@@ -3121,7 +3121,8 @@ mod tests {
             .expect("successful request span recorded");
 
         assert_eq!(
-            test_exporter::attribute(failed, "http.response.status_code").as_deref(),
+            openshell_otel_test_support::span_attribute(failed, "http.response.status_code")
+                .as_deref(),
             Some("500"),
             "the response status is an attribute, not only a log field"
         );
@@ -3158,7 +3159,7 @@ mod tests {
             "CreateSandbox",
         );
         assert_eq!(
-            test_exporter::attribute(&span, "rpc.grpc.status_code").as_deref(),
+            openshell_otel_test_support::span_attribute(&span, "rpc.grpc.status_code").as_deref(),
             Some("13")
         );
         assert!(
@@ -5896,6 +5897,7 @@ mod tests {
                         source: SandboxIdentitySource::ComputeDriver {
                             driver_name: "kubernetes".to_string(),
                             runtime_identity: "pod-uid".to_string(),
+                            application_endpoint: None,
                         },
                         trust_domain: None,
                     }),
