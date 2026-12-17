@@ -78,7 +78,10 @@ pub async fn register(
     Ok(())
 }
 
-pub fn endpoint(sandbox: &Sandbox) -> Result<Option<ApplicationAttachment>, Status> {
+pub fn endpoint(
+    sandbox: &Sandbox,
+    listener_port: u16,
+) -> Result<Option<ApplicationAttachment>, Status> {
     let Some(metadata) = &sandbox.metadata else {
         return Ok(None);
     };
@@ -89,7 +92,8 @@ pub fn endpoint(sandbox: &Sandbox) -> Result<Option<ApplicationAttachment>, Stat
         .map_err(|_| Status::internal("invalid dedicated application endpoint"))?;
     let identity = PersistedSandboxIdentity::read(&metadata.annotations)
         .map_err(|_| Status::failed_precondition("sandbox attachment identity unavailable"))?;
-    if registration.runtime_identity != super::runtime_identity(sandbox)?
+    if registration.port != u32::from(listener_port)
+        || registration.runtime_identity != super::runtime_identity(sandbox)?
         || registration.generation != identity.runtime_generation.as_str()
         || registration.auth_epoch != identity.auth_epoch.get()
     {
@@ -107,9 +111,136 @@ pub fn endpoint(sandbox: &Sandbox) -> Result<Option<ApplicationAttachment>, Stat
 mod tests {
     use super::*;
     use crate::grpc::service_advertisement::{self, Installation};
+    use std::sync::Arc;
+
+    #[tokio::test]
+    async fn dedicated_installation_is_withdrawn_until_registration_matches_the_new_port() {
+        let (mut state, owner, mut report, sandbox) = fixture().await;
+        let endpoint = SupervisorApplicationEndpoint {
+            host: "10.0.0.11".into(),
+            port: 9443,
+        };
+        register(&state, &sandbox, &endpoint).await.unwrap();
+        service_advertisement::accept(&state, &owner, &report)
+            .await
+            .unwrap();
+        let stored = state
+            .store
+            .get(
+                service_advertisement::OBJECT_TYPE,
+                "service-installation:sandbox",
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let installation: Installation = serde_json::from_slice(&stored.payload).unwrap();
+        assert!(
+            service_advertisement::is_current(&state, &installation)
+                .await
+                .unwrap()
+        );
+        Arc::get_mut(&mut state)
+            .expect("exclusive test state")
+            .config
+            .supervisor_app_listener
+            .port = 10443;
+        assert!(
+            !service_advertisement::is_current(&state, &installation)
+                .await
+                .unwrap()
+        );
+        let current = state
+            .store
+            .get_message::<Sandbox>("sandbox")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(register(&state, &current, &endpoint).await.is_err());
+        report.lease_sequence += 1;
+        assert!(
+            service_advertisement::accept(&state, &owner, &report)
+                .await
+                .is_err()
+        );
+        register(
+            &state,
+            &current,
+            &SupervisorApplicationEndpoint {
+                port: 10443,
+                ..endpoint
+            },
+        )
+        .await
+        .unwrap();
+        service_advertisement::accept(&state, &owner, &report)
+            .await
+            .unwrap();
+        let stored = state
+            .store
+            .get(
+                service_advertisement::OBJECT_TYPE,
+                "service-installation:sandbox",
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let replacement: Installation = serde_json::from_slice(&stored.payload).unwrap();
+        assert_eq!(replacement.port, 10443);
+        assert!(
+            service_advertisement::is_current(&state, &replacement)
+                .await
+                .unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn registration_conflict_can_retry_without_replacing_the_runtime() {
+        let (state, _, _, sandbox) = fixture().await;
+        state
+            .store
+            .update_message_cas::<Sandbox, _>("sandbox", 0, |current| {
+                current
+                    .metadata
+                    .as_mut()
+                    .unwrap()
+                    .annotations
+                    .insert("unrelated".into(), "update".into());
+            })
+            .await
+            .unwrap();
+        let endpoint = SupervisorApplicationEndpoint {
+            host: "10.0.0.11".into(),
+            port: 9443,
+        };
+        assert_eq!(
+            register(&state, &sandbox, &endpoint)
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::Unavailable
+        );
+        let current = state
+            .store
+            .get_message::<Sandbox>("sandbox")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(super::endpoint(&current, 9443).unwrap().is_none());
+        register(&state, &current, &endpoint).await.unwrap();
+        let registered = state
+            .store
+            .get_message::<Sandbox>("sandbox")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            super::endpoint(&registered, 9443).unwrap().unwrap().port,
+            9443
+        );
+    }
 
     async fn fixture() -> (
-        std::sync::Arc<ServerState>,
+        Arc<ServerState>,
         crate::supervisor_owner::OwnerGuard,
         openshell_core::proto::SupervisorServiceAdvertisement,
         Sandbox,
@@ -212,6 +343,6 @@ mod tests {
                 .is_err()
             );
         }
-        assert!(endpoint(&sandbox).unwrap().is_none());
+        assert!(endpoint(&sandbox, 9443).unwrap().is_none());
     }
 }

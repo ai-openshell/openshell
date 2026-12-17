@@ -1597,19 +1597,8 @@ impl KubernetesComputeDriver {
             .uid
             .as_deref()
             .ok_or_else(|| tonic::Status::permission_denied("sandbox owner has no UID"))?;
-        let app = &self.config.sandbox_runtime.app_listener.common;
-        let application_endpoint = if self.config.supervisor_topology.is_none() && app.enabled {
-            let host = pod
-                .status
-                .as_ref()
-                .and_then(|status| status.pod_ip.as_ref())
-                .ok_or_else(|| tonic::Status::unavailable("supervisor Pod IP is unavailable"))?;
-            Some(
-                openshell_core::proto::compute::v1::SupervisorApplicationEndpoint {
-                    host: host.clone(),
-                    port: u32::from(app.port),
-                },
-            )
+        let application_endpoint = if self.config.supervisor_topology.is_none() {
+            crate::app_listener::dedicated_endpoint(&pod, &self.config.sandbox_runtime.app_listener)
         } else {
             None
         };

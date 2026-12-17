@@ -158,15 +158,23 @@ pub async fn handle_issue_sandbox_token(
                     Status::permission_denied("sandbox runtime identity is invalid"),
                 )
             })?;
+    let mut application_registered = false;
     if state.config.supervisor_app_listener.enabled
         && let Some(endpoint) = application_endpoint
     {
-        Box::pin(super::service_advertisement::dedicated::register(
+        match Box::pin(super::service_advertisement::dedicated::register(
             state,
             &sandbox_record,
             endpoint,
         ))
-        .await?;
+        .await
+        {
+            Ok(()) => application_registered = true,
+            Err(error) => {
+                warn!(sandbox_id = %sandbox.sandbox_id, %error,
+                    "dedicated application endpoint registration failed; token issuance continues");
+            }
+        }
     }
     audit::emit_handler_logon(&state.logons, &principal, request.metadata().as_ref());
     let authentication = session_authority.mint_persisted_launch(&sandbox.sandbox_id, &identity)?;
@@ -179,7 +187,7 @@ pub async fn handle_issue_sandbox_token(
         sandbox_id = %sandbox.sandbox_id,
         "issued generation-bound gateway sandbox JWT"
     );
-    Ok(Response::new(IssueSandboxTokenResponse {
+    let mut response = Response::new(IssueSandboxTokenResponse {
         token,
         expiration_time: openshell_core::time::optional_timestamp_from_legacy_millis(
             authentication
@@ -188,7 +196,14 @@ pub async fn handle_issue_sandbox_token(
                 .saturating_mul(1000),
         )
         .map_err(|error| Status::internal(error.to_string()))?,
-    }))
+    });
+    if application_registered {
+        response.metadata_mut().insert(
+            openshell_core::grpc_client::APPLICATION_ENDPOINT_REGISTERED_HEADER,
+            "true".parse().expect("static metadata"),
+        );
+    }
+    Ok(response)
 }
 
 /// The authenticator chain defers lineage checks for refresh to this handler,
@@ -1117,6 +1132,85 @@ mod tests {
             state.store.clone(),
         );
         (authenticator, resp.token)
+    }
+
+    #[tokio::test]
+    async fn issue_preserves_valid_authentication_when_application_registration_fails() {
+        use crate::auth::authenticator::Authenticator as _;
+        use crate::auth::principal::SandboxIdentitySource;
+        let mut state = state_with_issuer().await;
+        let config = &mut Arc::get_mut(&mut state)
+            .unwrap()
+            .config
+            .supervisor_app_listener;
+        config.enabled = true;
+        config.port = 9443;
+        let authenticator = crate::auth::sandbox_jwt::SandboxSessionJwtAuthenticator::new(
+            state.sandbox_session_jwt_authority.clone().unwrap(),
+            state.store.clone(),
+        );
+        // Neither an invalid optional endpoint nor a CAS conflict may break
+        // otherwise valid bootstrap. A later retry must confirm registration.
+        for (port, conflict, registered) in [
+            (10443, false, false),
+            (9443, true, false),
+            (9443, false, true),
+        ] {
+            if conflict {
+                state
+                    .store
+                    .execute_for_test(
+                        "CREATE TRIGGER registration_conflict BEFORE UPDATE ON objects
+                     WHEN OLD.id = 'sandbox-a' BEGIN SELECT RAISE(IGNORE); END",
+                    )
+                    .await;
+            }
+            let Principal::Sandbox(mut principal) = compute_driver_principal("test-runtime") else {
+                unreachable!();
+            };
+            if let SandboxIdentitySource::ComputeDriver {
+                application_endpoint,
+                ..
+            } = &mut principal.source
+            {
+                *application_endpoint = Some(
+                    openshell_core::proto::compute::v1::SupervisorApplicationEndpoint {
+                        host: "10.0.0.11".into(),
+                        port,
+                    },
+                );
+            }
+            let mut request = Request::new(IssueSandboxTokenRequest {});
+            request
+                .extensions_mut()
+                .insert(Principal::Sandbox(principal));
+            let response = handle_issue_sandbox_token(&state, request).await.unwrap();
+            if conflict {
+                state
+                    .store
+                    .execute_for_test("DROP TRIGGER registration_conflict")
+                    .await;
+            }
+            assert_eq!(
+                response
+                    .metadata()
+                    .get(openshell_core::grpc_client::APPLICATION_ENDPOINT_REGISTERED_HEADER)
+                    .is_some(),
+                registered
+            );
+            let headers = bearer_headers(&response.into_inner().token);
+            assert!(
+                authenticator
+                    .authenticate(
+                        &headers,
+                        "/openshell.v1.OpenShell/GetSandboxProviderEnvironment"
+                    )
+                    .await
+                    .unwrap()
+                    .principal()
+                    .is_some()
+            );
+        }
     }
 
     fn bearer_headers(token: &str) -> http::HeaderMap {

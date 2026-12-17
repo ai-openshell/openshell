@@ -125,7 +125,10 @@ async fn endpoint_authority_current(
         return Ok(false);
     }
     if endpoint.pool_route.is_empty() {
-        return Ok(dedicated::endpoint(sandbox)?.as_ref() == Some(endpoint));
+        return Ok(
+            dedicated::endpoint(sandbox, state.config.supervisor_app_listener.port)?.as_ref()
+                == Some(endpoint),
+        );
     }
     if owner
         .auth_epoch
@@ -145,7 +148,9 @@ async fn current_endpoint(
     sandbox: &Sandbox,
     owner: &OwnerGuard,
 ) -> Result<Option<crate::supervisor_pool::app_registration::ApplicationAttachment>, Status> {
-    let endpoint = if let Some(endpoint) = dedicated::endpoint(sandbox)? {
+    let endpoint = if let Some(endpoint) =
+        dedicated::endpoint(sandbox, state.config.supervisor_app_listener.port)?
+    {
         Some(endpoint)
     } else {
         crate::supervisor_pool::app_registration::endpoint(&state.store, sandbox).await?
@@ -417,7 +422,8 @@ pub(super) async fn current_sandbox_from(
         ownership_epoch: record.ownership_epoch,
     };
     let attached = if endpoint.pool_route.is_empty() {
-        dedicated::endpoint(&sandbox)?.as_ref() == Some(&endpoint)
+        dedicated::endpoint(&sandbox, state.config.supervisor_app_listener.port)?.as_ref()
+            == Some(&endpoint)
     } else {
         crate::supervisor_pool::app_endpoint_attached_from(reader, &sandbox, &endpoint)
             .await
