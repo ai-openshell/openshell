@@ -210,7 +210,8 @@ plaintext and mTLS gateways. `OPENSHELL_WORKSPACE` selects the workspace
 (default `openshell` on PATH). The CLI always targets the same gateway and
 workspace as the SDK. Each test logs the gateway it used.
 
-Wait for the gateway, then run a [shared suite](../../TESTING.md#adding-a-test):
+Before running conformance, [prepare the Python workload image and test host](../suites/conformance/README.md#running-it).
+Then wait for the gateway and run the suite:
 
 ```shell
 export OPENSHELL_GATEWAY=<name>
