@@ -498,9 +498,14 @@ impl WorkspaceSupervisorPoolConfig {
                 "shared_supervisor.workspace_pool.listen_address must be a valid IP address".into(),
             );
         }
+        if runtime_port == crate::sandbox_runtime::CONTROL_HEALTH_PORT {
+            return Err(
+                "shared_supervisor.runtime_port conflicts with the workspace supervisor health port (5501)".into(),
+            );
+        }
         if let Some(metrics_port) = self.metrics_port
             && (metrics_port < 1024
-                || metrics_port == 5501
+                || metrics_port == crate::sandbox_runtime::CONTROL_HEALTH_PORT
                 || metrics_port == runtime_port
                 || app_listener_port == Some(metrics_port))
         {
@@ -1954,6 +1959,15 @@ mod tests {
             ..KubernetesComputeConfig::default()
         };
         assert!(managed_workspace.validate_supervisor_topology().is_ok());
+        let mut colliding = managed_workspace.clone();
+        colliding.shared_supervisor.as_mut().unwrap().runtime_port =
+            crate::sandbox_runtime::CONTROL_HEALTH_PORT;
+        assert!(
+            colliding
+                .validate_supervisor_topology()
+                .unwrap_err()
+                .contains("shared_supervisor.runtime_port")
+        );
 
         let missing_gateway_ca = KubernetesComputeConfig {
             client_tls_secret_name: String::new(),

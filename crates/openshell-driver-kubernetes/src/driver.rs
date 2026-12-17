@@ -3956,6 +3956,69 @@ impl KubernetesComputeDriver {
             .ok_or_else(|| KubernetesDriverError::Message("supervisor Pod has no UID".to_string()))
     }
 
+    pub(crate) async fn read_shared_supervisor_service(
+        &self,
+        shared: &SharedSupervisor,
+        namespace: &str,
+    ) -> Result<Service, KubernetesDriverError> {
+        let config = shared.config();
+        let services = Api::<Service>::namespaced(self.client.clone(), namespace);
+        let read = || async {
+            tokio::time::timeout(KUBE_API_TIMEOUT, services.get(&config.service_name))
+                .await
+                .map_err(|_| {
+                    KubernetesDriverError::Message(
+                        "timed out reading the shared supervisor Service".to_string(),
+                    )
+                })?
+                .map_err(KubernetesDriverError::from_kube)
+        };
+        let service = read().await;
+        // The Service selector becomes part of the workload egress policy.
+        // A cached reconciliation does not prove that the Service is still ours.
+        if self.config.supervisor_topology == Some(SupervisorTopology::Workspace) {
+            use crate::workspace_supervisor::is_owned_by_workspace_supervisor;
+            let gateway = &self.config.gateway_id;
+            let workspace = namespace
+                .strip_prefix(&managed_namespace_prefix(gateway))
+                .filter(|name| is_dns_1123_label(name))
+                .ok_or_else(|| {
+                    KubernetesDriverError::Precondition(
+                        "workspace supervisor Service requires a managed namespace".into(),
+                    )
+                })?;
+            // The Service can disappear while the Deployment and token remain healthy.
+            // Repair only a confirmed absence, then verify exactly what we read back.
+            let service = match service {
+                Err(KubernetesDriverError::NotFound) => {
+                    shared.untrack_workspace(workspace);
+                    self.ensure_workspace_supervisor(workspace, namespace)
+                        .await?;
+                    read().await?
+                }
+                result => result?,
+            };
+            if !is_owned_by_workspace_supervisor(
+                service.metadata.labels.as_ref(),
+                gateway,
+                workspace,
+            ) || !is_owned_by_workspace_supervisor(
+                service
+                    .spec
+                    .as_ref()
+                    .and_then(|spec| spec.selector.as_ref()),
+                gateway,
+                workspace,
+            ) {
+                return Err(KubernetesDriverError::Precondition(
+                    "supervisor Service and selector must belong to this workspace".into(),
+                ));
+            }
+            return Ok(service);
+        }
+        service
+    }
+
     /// Read the shared supervisor Service for a sandbox in `sandbox_namespace`:
     /// its address and the labels of the Pods it selects. In `workspace`
     /// topology the Service lives in `sandbox_namespace`; in `gateway` and
@@ -3976,15 +4039,9 @@ impl KubernetesComputeDriver {
             } else {
                 config.service_namespace.as_str()
             };
-        let services = Api::<Service>::namespaced(self.client.clone(), service_namespace);
-        let service = tokio::time::timeout(KUBE_API_TIMEOUT, services.get(&config.service_name))
-            .await
-            .map_err(|_| {
-                KubernetesDriverError::Message(
-                    "timed out reading the shared supervisor Service".to_string(),
-                )
-            })?
-            .map_err(KubernetesDriverError::from_kube)?;
+        let service = self
+            .read_shared_supervisor_service(shared, service_namespace)
+            .await?;
         let spec = service.spec.unwrap_or_default();
         let selector = spec
             .selector
@@ -3994,30 +4051,6 @@ impl KubernetesComputeDriver {
                     "the shared supervisor Service selects no Pods".to_string(),
                 )
             })?;
-        // The Service selector becomes part of the workload egress policy.
-        // A cached reconciliation does not prove that the Service is still ours.
-        if self.config.supervisor_topology == Some(SupervisorTopology::Workspace) {
-            use crate::workspace_supervisor::is_owned_by_workspace_supervisor;
-            let gateway = &self.config.gateway_id;
-            let workspace = sandbox_namespace
-                .strip_prefix(&managed_namespace_prefix(gateway))
-                .filter(|name| is_dns_1123_label(name))
-                .ok_or_else(|| {
-                    KubernetesDriverError::Precondition(
-                        "workspace supervisor Service requires a managed namespace".into(),
-                    )
-                })?;
-            if !is_owned_by_workspace_supervisor(
-                service.metadata.labels.as_ref(),
-                gateway,
-                workspace,
-            ) || !is_owned_by_workspace_supervisor(Some(&selector), gateway, workspace)
-            {
-                return Err(KubernetesDriverError::Precondition(
-                    "supervisor Service and selector must belong to this workspace".into(),
-                ));
-            }
-        }
         let address: std::net::IpAddr = spec
             .cluster_ip
             .filter(|ip| ip != "None")

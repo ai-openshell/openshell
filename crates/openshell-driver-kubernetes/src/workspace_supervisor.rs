@@ -1586,6 +1586,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn workspace_launch_recovers_a_deleted_service_without_rescaling() {
+        let store = MockKubeStore::default();
+        let (driver, shared) = workspace_driver(&store);
+        let ns = "openshell-gw1-team-a";
+        let service = format!("/api/v1/namespaces/{ns}/services/openshell-supervisor");
+        let deployment = format!("/apis/apps/v1/namespaces/{ns}/deployments/openshell-supervisor");
+        driver
+            .ensure_workspace_supervisor("team-a", ns)
+            .await
+            .unwrap();
+        let original = {
+            let mut objects = store.objects.lock().unwrap();
+            objects.get_mut(&deployment).unwrap()["spec"]["replicas"] = serde_json::json!(3);
+            objects.remove(&service).unwrap()
+        };
+        // A warm launch sees a healthy Deployment and token but no Service.
+        driver
+            .ensure_workspace_supervisor("team-a", ns)
+            .await
+            .unwrap();
+        driver
+            .read_shared_supervisor_service(&shared, ns)
+            .await
+            .unwrap();
+        {
+            let objects = store.objects.lock().unwrap();
+            assert_eq!(objects[&service], original);
+            assert_eq!(objects[&deployment]["spec"]["replicas"], 3);
+        }
+        assert!(shared.is_workspace_reconciled("team-a", ns));
+
+        let mut foreign = original;
+        foreign["metadata"]["labels"] = serde_json::json!({"app": "foreign"});
+        store.insert(&service, foreign.clone());
+        assert!(
+            driver
+                .read_shared_supervisor_service(&shared, ns)
+                .await
+                .is_err()
+        );
+        assert_eq!(store.objects.lock().unwrap()[&service], foreign);
+    }
+
+    #[tokio::test]
     async fn workspace_cached_pool_recovers_deleted_deployment_and_rejects_replacement() {
         let store = MockKubeStore::default();
         let (driver, shared) = workspace_driver(&store);
