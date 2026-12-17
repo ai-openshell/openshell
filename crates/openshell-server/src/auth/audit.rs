@@ -130,10 +130,6 @@ pub fn emit_authentication_failure(
 
 /// Emit an Authentication failure event for a credential the router's
 /// authenticator chain rejected.
-///
-/// The event names the sandbox only when the rejection carries one from a
-/// signature-verified credential; the user stays unidentified because the
-/// rejected credential is the one that named the caller.
 pub fn emit_authentication_rejection(
     path: &str,
     origin: &RequestOrigin,
@@ -168,8 +164,6 @@ pub fn reject_credential(principal: Option<&Principal>, rejection: AuthRejection
     rejection.status
 }
 
-/// `sandbox_id` is set only from a signature-verified credential, so a
-/// forged token cannot attribute its failure to another sandbox.
 fn authentication_failure(
     path: &str,
     origin: &RequestOrigin,

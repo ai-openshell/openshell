@@ -826,7 +826,6 @@ mod tests {
         };
         let path = "/openshell.v1.OpenShell/GetSandboxConfig";
 
-        // A genuine token for a sandbox that no longer exists.
         let deleted = authority
             .mint_persisted_launch("sandbox-a", &identity)
             .unwrap();
@@ -842,8 +841,6 @@ mod tests {
         assert_eq!(rejection.reason, AuthFailureReason::UnknownIdentity);
         assert_eq!(rejection.verified_sandbox_id.as_deref(), Some("sandbox-a"));
 
-        // A token naming the same sandbox, signed by a key the gateway does
-        // not trust, must not attribute its failure to that sandbox.
         let forged = session_authority()
             .mint_persisted_launch("sandbox-a", &identity)
             .unwrap();

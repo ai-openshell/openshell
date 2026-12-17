@@ -423,8 +423,6 @@ pub async fn authorize_persisted_sandbox(
     Ok((sandbox, identity))
 }
 
-/// Name the sandbox on a rejection of a session token. The token's signature
-/// was verified before any lineage check, so its sandbox ID is trustworthy.
 fn attribute(rejection: AuthRejection, principal: &AuthenticatedSandboxSession) -> AuthRejection {
     rejection.for_verified_sandbox(principal.sandbox_id.as_str())
 }
