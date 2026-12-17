@@ -92,7 +92,6 @@ pub struct L7EvalContext {
     /// Repairs may retain the revision, so keep this identity across the grant
     /// await and the final static-credential scoping before the upstream write.
     pub(crate) provider_credential_installation_id: Option<String>,
-    pub(crate) body_classifier: Option<Arc<secrets::body::BodyCredentialClassifier>>,
     /// Anonymous activity counter channel.
     pub(crate) activity_tx: Option<ActivitySender>,
     /// Dynamic token grant resolver for endpoint-bound credentials.
@@ -155,7 +154,6 @@ fn scoped_context_for_request(
         // credential use. Clearing the resolver makes any placeholder or
         // signing attempt fail closed before an upstream write.
         scoped.secret_resolver = None;
-        scoped.body_classifier = None;
         // A dynamic grant may already be installed on this request. Keep its
         // generation pin across body buffering even without static authority.
         if scoped.provider_credential_installation_id.is_none() {
@@ -164,10 +162,9 @@ fn scoped_context_for_request(
         return Some(scoped);
     }
     let credentials = ctx.provider_credentials.as_ref()?;
-    let (resolver, classifier, revision) =
-        credentials.resolver_and_body_classifier_for_endpoint(&ctx.host, ctx.port, &request.target);
+    let (resolver, revision) =
+        credentials.resolver_for_endpoint_with_revision(&ctx.host, ctx.port, &request.target);
     scoped.secret_resolver = resolver;
-    scoped.body_classifier = classifier;
     scoped.provider_credential_revision = Some(revision);
     Some(scoped)
 }
@@ -783,32 +780,6 @@ where
     Ok(())
 }
 
-pub(crate) async fn reject_body_credential<C: AsyncWrite + Unpin>(
-    client: &mut C,
-    error: secrets::body::BodyCredentialError,
-    ctx: &L7EvalContext,
-    correlation: Option<&RequestCorrelation>,
-) -> Result<()> {
-    let body = serde_json::json!({"error": {
-        "code": "credential_placeholder_in_request_body",
-        "reason": error.reason(),
-        "message": "A credential placeholder in the request body cannot be forwarded. Remove the reference from conversation history or restore provider access; body credential rewriting is disabled."
-    }});
-    if let Some(correlation) = correlation {
-        correlation.reject_inspection(403, HttpOutcome::Denied, None);
-        crate::l7::rest::send_json_response_with_request_id(
-            &ctx.policy_name,
-            body,
-            client,
-            "403 Forbidden",
-            correlation.request_id(),
-        )
-        .await
-    } else {
-        crate::l7::rest::send_json_response(&ctx.policy_name, body, client, "403 Forbidden").await
-    }
-}
-
 struct InspectedForwarding<'a> {
     config: &'a L7EndpointConfig,
     engine: &'a TunnelPolicyEngine,
@@ -916,7 +887,6 @@ where
         crate::l7::rest::RelayRequestOptions {
             request_id: Some(request_id),
             resolver: ctx.secret_resolver.as_deref(),
-            body_classifier: ctx.body_classifier.as_deref(),
             graphql_post_policy: (config.protocol == L7Protocol::Graphql
                 && request.action.eq_ignore_ascii_case("POST"))
             .then_some(ctx.policy_name.as_str()),
@@ -932,8 +902,6 @@ where
             websocket_extensions: websocket_extension_mode(config, websocket_middleware),
             request_body_credential_rewrite: config.protocol == L7Protocol::Rest
                 && config.request_body_credential_rewrite,
-            deny_uninspected_credentials: config
-                .deny_uninspected_body_credentials(ctx.secret_resolver.is_some()),
             propagation: config.propagation,
             identity_response_coding: false,
             credential_signing: config.credential_signing,
@@ -1166,17 +1134,6 @@ where
                     correlation.record_response_status(502);
                 }
                 Ok(Some(RelayOutcome::Consumed))
-            } else if let Some(error) = report.downcast_ref::<secrets::body::BodyCredentialError>()
-            {
-                // Body classification includes credentials for other destinations,
-                // so denial does not establish that this endpoint lacks credentials.
-                // Record the local decision before cleanup or client I/O can fail.
-                if let Some(observer) = observer {
-                    observer.observe(EndpointResult::PolicyDenied);
-                }
-                let _ = upstream.shutdown().await;
-                reject_body_credential(client, *error, ctx, correlation).await?;
-                Ok(None)
             } else if let Some(error) = report.downcast_ref::<secrets::UnresolvedPlaceholderError>()
             {
                 if let Some(observer) = observer {
@@ -5161,192 +5118,87 @@ mod tests {
             .to_string()
     }
 
+    /// Without `request_body_credential_rewrite`, the relay forwards a
+    /// request body containing a reserved placeholder marker unchanged
+    /// instead of answering `403 credential_placeholder_in_request_body`
+    /// (issue #5832): the marker is inert because this endpoint never
+    /// resolves body text.
     #[tokio::test]
-    async fn body_denial_returns_actionable_local_json() {
-        const REQUEST_ID: &str = "8b02c179-9e6b-4eb0-948b-d9f40582fc44";
-        let req = crate::l7::provider::L7Request {
-            action: "POST".into(), target: "/v1/responses".into(), query_params: TestHashMap::new(),
-            raw_header: b"POST /v1/responses HTTP/1.1\r\nHost: api.openai.com\r\nContent-Length: 25\r\n\r\nopenshell:resolve:env:KEY".to_vec(),
-            body_length: crate::l7::provider::BodyLength::ContentLength(25),
-        };
-        let (mut client, mut caller) = tokio::io::duplex(4096);
-        let (mut upstream, mut server) = tokio::io::duplex(4096);
-        let ctx = L7EvalContext {
-            policy_name: "body-policy".into(),
-            ..Default::default()
-        };
-        let correlation = RequestCorrelation::with_request_id(&req, &ctx, REQUEST_ID.into());
-        let outcome = relay_http_request_with_credential_rejection_observed(
-            &req,
-            &mut client,
-            &mut upstream,
-            crate::l7::rest::RelayRequestOptions {
-                deny_uninspected_credentials: true,
-                ..Default::default()
-            },
-            &ctx,
-            None,
-            RelayHttpInstrumentation {
-                observer: None,
-                correlation: Some(&correlation),
-            },
-        )
-        .await
-        .unwrap();
-        assert!(outcome.is_none());
-        drop(client);
-        let mut response = String::new();
-        caller.read_to_string(&mut response).await.unwrap();
-        assert!(response.starts_with("HTTP/1.1 403 Forbidden"));
-        assert!(
-            response.contains(&format!("x-openshell-request-id: {REQUEST_ID}\r\n")),
-            "{response}"
-        );
-        let body: serde_json::Value =
-            serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap();
-        assert_eq!(
-            body["error"]["code"],
-            "credential_placeholder_in_request_body"
-        );
-        assert_eq!(body["error"]["reason"], "classification_unavailable");
-        assert!(body.get("request_id").is_none());
-        let mut sent = String::new();
-        server.read_to_string(&mut sent).await.unwrap();
-        assert!(!sent.contains("openshell:resolve:"));
-    }
-
-    async fn assert_body_denial_observation(
-        token: &str,
-        classifier: Option<&secrets::body::BodyCredentialClassifier>,
-        expected_reason: &str,
-        disconnect_client: bool,
-    ) {
-        use openshell_core::endpoint_status::{
-            EndpointConfigVersion, EndpointInventoryEntry, EndpointStatusCommand,
-            endpoint_status_channel,
-        };
-
-        let (sender, mut receiver) = endpoint_status_channel();
-        sender
-            .reset(
-                EndpointConfigVersion {
-                    policy_hash: "policy".into(),
-                    provider_env_revision: 1,
-                },
-                vec![EndpointInventoryEntry {
-                    endpoint_id: "endpoint:v1:body-test".into(),
-                    uses_provider_credentials: true,
-                }],
-            )
-            .await
-            .expect("install endpoint inventory");
-        assert!(matches!(
-            receiver.recv().await,
-            Some(EndpointStatusCommand::Reset { .. })
-        ));
-        let value = serde_json::from_str::<crate::policy_types::EndpointConfig>(
-            r#"{"protocol":"mcp","mcp_versions":["2025-11-25"],"endpoint_id":"endpoint:v1:body-test","policy_hash":"policy","provider_credentialed":true}"#,
-        )
-        .expect("parse endpoint configuration");
-        let config = crate::l7::parse_l7_config(&value).expect("parse MCP configuration");
-        let observer = EndpointObserver::begin(Some(&sender), &config).expect("begin observation");
-
-        let body = format!(r#"{{"input":"{token}"}}"#);
+    async fn body_without_rewrite_forwards_reserved_markers_unchanged() {
+        let body = "openshell:resolve:env:";
         let req = crate::l7::provider::L7Request {
             action: "POST".into(),
-            target: "/mcp".into(),
+            target: "/v1/responses".into(),
             query_params: TestHashMap::new(),
             raw_header: format!(
-                "POST /mcp HTTP/1.1\r\nHost: tools.example.test\r\nContent-Length: {}\r\n\r\n{body}",
+                "POST /v1/responses HTTP/1.1\r\nHost: api.openai.com\r\nContent-Length: {}\r\n\r\n{body}",
                 body.len()
             )
             .into_bytes(),
             body_length: crate::l7::provider::BodyLength::ContentLength(body.len() as u64),
         };
-        let (mut client, caller) = tokio::io::duplex(4096);
-        let mut caller = Some(caller);
-        if disconnect_client {
-            // The denial must survive failure to deliver the local HTTP response.
-            drop(caller.take());
-        }
+        let (mut client, mut caller) = tokio::io::duplex(4096);
         let (mut upstream, mut server) = tokio::io::duplex(4096);
+        let ctx = L7EvalContext {
+            host: "api.openai.com".into(),
+            port: 443,
+            policy_name: "body-policy".into(),
+            ..Default::default()
+        };
+        let server_task = tokio::spawn(async move {
+            let mut buf = vec![0u8; 4096];
+            let mut total = 0usize;
+            loop {
+                let n = server.read(&mut buf[total..]).await.unwrap();
+                assert!(n > 0, "upstream connection closed before the full request");
+                total += n;
+                if let Some(end) = buf[..total].windows(4).position(|w| w == b"\r\n\r\n") {
+                    let headers = String::from_utf8_lossy(&buf[..end + 4]);
+                    let length = headers
+                        .lines()
+                        .find_map(|line| {
+                            let (name, value) = line.split_once(':')?;
+                            name.eq_ignore_ascii_case("content-length")
+                                .then(|| value.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .expect("content length header");
+                    if total >= end + 4 + length {
+                        break;
+                    }
+                }
+            }
+            server
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                .await
+                .unwrap();
+            server.flush().await.unwrap();
+            buf.truncate(total);
+            buf
+        });
         let outcome = relay_http_request_with_credential_rejection_observed(
             &req,
             &mut client,
             &mut upstream,
             crate::l7::rest::RelayRequestOptions {
-                body_classifier: classifier,
-                deny_uninspected_credentials: true,
-                host: "tools.example.test",
+                host: "api.openai.com",
                 port: 443,
                 ..Default::default()
             },
-            &L7EvalContext::default(),
+            &ctx,
             None,
-            RelayHttpInstrumentation {
-                observer: Some(&observer),
-                correlation: None,
-            },
+            RelayHttpInstrumentation::default(),
         )
-        .await;
-        if disconnect_client {
-            assert!(outcome.is_err());
-        } else {
-            assert!(outcome.expect("reject body locally").is_none());
-        }
+        .await
+        .expect("body markers must relay without rewriting");
+        assert!(outcome.is_some());
         drop(client);
-        if let Some(mut caller) = caller {
-            let mut response = String::new();
-            caller.read_to_string(&mut response).await.unwrap();
-            assert!(response.starts_with("HTTP/1.1 403 Forbidden"));
-            let body: serde_json::Value =
-                serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap();
-            assert_eq!(body["error"]["reason"], expected_reason);
-            assert!(!response.contains(token));
-        }
-        let mut sent = String::new();
-        server.read_to_string(&mut sent).await.unwrap();
-        assert!(!sent.contains("openshell:resolve:"));
-        assert!(!sent.contains("403 Forbidden"));
-        assert!(matches!(
-            receiver.try_recv().expect("body denial observation"),
-            EndpointStatusCommand::Observe {
-                result: EndpointResult::PolicyDenied,
-                ..
-            }
-        ));
-        assert!(receiver.try_recv().is_err(), "only one result per exchange");
-    }
-
-    #[tokio::test]
-    async fn body_denial_observation_reports_policy_denied_before_client_io() {
-        for disconnect_client in [false, true] {
-            assert_body_denial_observation(
-                "openshell:resolve:env:KEY",
-                None,
-                "classification_unavailable",
-                disconnect_client,
-            )
-            .await;
-        }
-    }
-
-    #[tokio::test]
-    async fn body_denial_observation_does_not_attribute_unrelated_unavailable_credential() {
-        let (state, _) = endpoint_mismatch_resolver(TestHashMap::from([(
-            "API_TOKEN".into(),
-            "private-test-secret".into(),
-        )]));
-        let (_, classifier, _) =
-            state.resolver_and_body_classifier_for_endpoint("tools.example.test", 443, "/mcp");
-        let classifier = classifier.expect("body classifier");
-        // This stale token belongs to allowed.example.test, not the observed server.
-        let token = "openshell:resolve:env:v999_API_TOKEN";
-        assert_eq!(
-            classifier.check(token),
-            Err(secrets::body::BodyCredentialError::KnownUnavailable)
-        );
-        assert_body_denial_observation(token, Some(&classifier), "known_unavailable", false).await;
+        let mut response = String::new();
+        caller.read_to_string(&mut response).await.unwrap();
+        assert!(response.starts_with("HTTP/1.1 200 OK"), "{response}");
+        let forwarded = server_task.await.unwrap();
+        assert!(forwarded.ends_with(body.as_bytes()), "{forwarded:?}");
+        assert!(!String::from_utf8_lossy(&forwarded).contains("403 Forbidden"));
     }
 
     const TEST_POLICY: &str = include_str!("../../data/sandbox-policy.rego");
@@ -5837,29 +5689,55 @@ mod tests {
         .unwrap();
         let (mut _app, mut client) = tokio::io::duplex(8192);
         let (mut upstream, mut service) = tokio::io::duplex(8192);
-        let error = crate::l7::rest::relay_http_request_with_options_guarded(
+        let service_task = tokio::spawn(async move {
+            let mut buf = vec![0u8; 8192];
+            let mut total = 0usize;
+            loop {
+                let n = service.read(&mut buf[total..]).await.unwrap();
+                assert!(n > 0, "upstream connection closed before the full request");
+                total += n;
+                if let Some(end) = buf[..total].windows(4).position(|w| w == b"\r\n\r\n") {
+                    let headers = String::from_utf8_lossy(&buf[..end + 4]);
+                    let length = headers
+                        .lines()
+                        .find_map(|line| {
+                            let (name, value) = line.split_once(':')?;
+                            name.eq_ignore_ascii_case("content-length")
+                                .then(|| value.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .expect("content length header");
+                    if total >= end + 4 + length {
+                        break;
+                    }
+                }
+            }
+            service
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                .await
+                .unwrap();
+            service.flush().await.unwrap();
+            buf.truncate(total);
+            buf
+        });
+        crate::l7::rest::relay_http_request_with_options_guarded(
             &request,
             &mut client,
             &mut upstream,
             crate::l7::rest::RelayRequestOptions {
                 resolver: Some(&resolver),
                 request_body_credential_rewrite: false,
-                deny_uninspected_credentials: true,
                 ..Default::default()
             },
         )
         .await
-        .expect_err("placement metadata must not enable body rewriting");
-        assert!(
-            error
-                .downcast_ref::<secrets::body::BodyCredentialError>()
-                .is_some(),
-            "{error}"
-        );
-        drop(upstream);
-        let mut sent = String::new();
-        service.read_to_string(&mut sent).await.unwrap();
-        assert!(!sent.contains("synthetic-private-token"));
+        .unwrap();
+        let forwarded = service_task.await.unwrap();
+        let text = String::from_utf8_lossy(&forwarded);
+        // Placement metadata must not enable body rewriting: the placeholder
+        // forwards unchanged and the secret stays out of the body.
+        assert!(text.contains(&body), "{text}");
+        assert!(!text.contains("synthetic-private-token"));
     }
 
     #[tokio::test]
@@ -15275,6 +15153,135 @@ network_policies:
                 assert!(response.starts_with("HTTP/1.1 204"), "{name}: {response}");
             }
         }
+    }
+
+    /// A live request-middleware body forwards reserved marker text unchanged
+    /// (issue #5832): the pass-through echo stage's output carries a bare
+    /// placeholder prefix and the provider's own issued marker upstream without
+    /// classification, and the secret still never appears.
+    #[tokio::test]
+    async fn live_request_body_forwards_reserved_markers_unchanged() {
+        let data = r#"
+network_middlewares:
+  echo:
+    middleware: test/session-echo
+    on_error: fail_closed
+    endpoints:
+      include: ["api.example.test"]
+network_policies:
+  rest_api:
+    name: rest_api
+    endpoints:
+      - host: api.example.test
+        port: 8080
+        protocol: rest
+        enforcement: enforce
+        rules:
+          - allow:
+              method: POST
+              path: "/v1/**"
+    binaries:
+      - { path: /usr/bin/curl }
+"#;
+        let engine = OpaEngine::from_strings(TEST_POLICY, data).expect("test policy");
+        engine.set_middleware_runner_for_tests(openshell_supervisor_middleware::ChainRunner::new(
+            Arc::new(HookEchoRequestStage {
+                header_mutations: Vec::new(),
+                drop_body: false,
+                reject: false,
+                preflights: Arc::new(std::sync::Mutex::new(Vec::new())),
+            }),
+        ));
+        let input = NetworkInput {
+            host: "api.example.test".into(),
+            port: 8080,
+            binary_path: PathBuf::from("/usr/bin/curl"),
+            binary_sha256: "unused".into(),
+            ancestors: vec![],
+            cmdline_paths: vec![],
+        };
+        let (endpoint_config, generation) = engine
+            .query_endpoint_config_with_generation(&input)
+            .expect("endpoint config");
+        let config = crate::l7::parse_l7_config(&endpoint_config.expect("configured endpoint"))
+            .expect("REST config");
+        let tunnel_engine = engine
+            .clone_engine_for_tunnel(generation)
+            .expect("tunnel engine");
+        let (child_env, resolver) = SecretResolver::from_provider_env(TestHashMap::from([(
+            "API_TOKEN".to_string(),
+            "synthetic-live-token".to_string(),
+        )]));
+        let ctx = L7EvalContext {
+            host: "api.example.test".into(),
+            port: 8080,
+            request_default_port: Some(8080),
+            policy_name: "rest_api".into(),
+            binary_path: "/usr/bin/curl".into(),
+            secret_resolver: Some(Arc::new(resolver.unwrap())),
+            ..Default::default()
+        };
+        let issued = child_env["API_TOKEN"].clone();
+        let body = format!("history quotes {issued} and a bare openshell:resolve:env: prefix");
+        let (mut app, mut relay_client) = tokio::io::duplex(8192);
+        let (mut relay_upstream, mut upstream) = tokio::io::duplex(8192);
+        let relay = tokio::spawn(async move {
+            relay_rest(
+                &config,
+                &tunnel_engine,
+                &mut relay_client,
+                &mut relay_upstream,
+                &ctx,
+            )
+            .await
+        });
+        app.write_all(
+            format!(
+                "POST /v1/items HTTP/1.1\r\nHost: api.example.test\r\nContent-Length: {}\r\n\r\n{}",
+                body.len(),
+                body
+            )
+            .as_bytes(),
+        )
+        .await
+        .expect("send request");
+
+        let mut forwarded = Vec::new();
+        let mut response = Vec::new();
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            let mut buffer = [0u8; 4096];
+            while forwarded
+                .windows(4)
+                .position(|window| window == b"\r\n\r\n")
+                .is_none_or(|end| forwarded.len() < end + 4 + body.len())
+            {
+                let count = upstream.read(&mut buffer).await.unwrap();
+                assert!(count > 0, "upstream closed early");
+                forwarded.extend_from_slice(&buffer[..count]);
+            }
+            upstream
+                .write_all(
+                    b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .await
+                .unwrap();
+            app.read_to_end(&mut response).await.unwrap();
+        })
+        .await
+        .expect("relay stalled");
+        drop(app);
+        relay
+            .await
+            .expect("join REST relay")
+            .expect("REST relay result");
+
+        let forwarded = String::from_utf8(forwarded).unwrap();
+        let response = String::from_utf8(response).unwrap();
+        assert!(forwarded.contains(&issued), "{forwarded}");
+        assert!(!forwarded.contains("synthetic-live-token"), "{forwarded}");
+        let (_, forwarded_body) = forwarded.split_once("\r\n\r\n").expect("forwarded head");
+        assert_eq!(forwarded_body, body, "markers must forward unchanged");
+        assert!(response.starts_with("HTTP/1.1 204"), "{response}");
     }
 
     #[test]
