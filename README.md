@@ -79,6 +79,9 @@ SDKs connect applications to an OpenShell gateway. They do not install the CLI. 
 
 ## Community
 
+- **Join the community:** join the [OpenShell community Google Group](https://groups.google.com/a/ai-openshell.org/g/openshell-community/about) first. Membership gives you the community meeting invites, calendar, meeting notes, and working group documents. You can join with any email address by [creating a Google Account](https://support.google.com/accounts/answer/27441) for it.
+- **Chat:** sign up at [slack.cncf.io](https://slack.cncf.io/), then join [#openshell-dev](https://cloud-native.slack.com/archives/C0B6Y8WQHU1). Joining the Google Group does not add you to Slack.
+- **Community meeting:** every Tuesday at 12:00 US Eastern time. The invite comes with Google Group membership.
 - **Questions and discussion:** [GitHub Discussions](https://github.com/ai-openshell/openshell/discussions)
 - **Bug reports and feature requests:** [GitHub Issues](https://github.com/ai-openshell/openshell/issues), using the issue templates
 - **Security vulnerabilities:** follow [SECURITY.md](SECURITY.md). Do not open a GitHub issue.
