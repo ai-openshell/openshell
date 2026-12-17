@@ -6,8 +6,9 @@ Core CI uses k3s. Choose the smallest change that supplies the missing setup.
 ## Add a base
 
 For a different machine or cluster setup, copy `ubuntu-k3s` under `bases`.
-Select a `machine` (add its image in [images.nix](images.nix) for a new distro),
-list setup playbooks in execution order and declare the files they read in
+For a new distro, define its image in [images.nix](images.nix) and register
+its `name` and `base_image` under `machines` in [config.nix](config.nix).
+Set the base's `machine` to that name, list setup playbooks in order and declare the files they read in
 `inputs`. Changes to these inputs invalidate the cached setup disk.
 
 ## Extend a base
@@ -19,6 +20,9 @@ for example `ubuntu-k3s-ipv6`. Stage new files with `git add` so Nix sees them.
 Services must start again when the cached disk boots.
 
 ## Add an installer
+
+For a non-k3s installer, follow `binaries` in [config.nix](config.nix) and
+its playbooks for artifact inputs and gateway registration. For k3s:
 
 1. Add a `k3sInstaller` variant in [config.nix](config.nix), such as `k3s-otlp`.
    List fixture playbooks, Helm values in application order and exported variables.

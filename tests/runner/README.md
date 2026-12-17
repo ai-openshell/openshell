@@ -17,7 +17,8 @@ nix run .#openshell-test-runner -- run \
 - `build --family <family> --out <dir>` builds without booting a VM.
   Reuse the result with `run --bundle <dir>`.
 - `run --program <path>` runs a prebuilt [testkit program](../testkit/README.md#test-programs)
-  for the guest architecture. Omit `--package` and filter by name substring instead.
+  built as a static `*-unknown-linux-musl` binary for the guest architecture.
+  Omit `--package` and filter by name substring instead.
 - `--gateway` selects the registered gateway (default `openshell`). Concurrent
   VMs need distinct `TMACHINE_SSH_PORT` values (default 2222).
 

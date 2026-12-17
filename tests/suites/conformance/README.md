@@ -5,6 +5,10 @@ Browse [the modules](src/) or use `list` below for current tests and description
 
 ## Running it
 
+Make the [Python workload image](../../workload/README.md) available to the
+gateway before running locally. If you use a different image reference, set
+`OPENSHELL_TEST_PYTHON_IMAGE` on the test host.
+
 Use a [named gateway](../../testkit/README.md#running-against-a-gateway) and
 install `git`, `ssh` and `ssh-keygen` on the test host. Sandboxes must reach
 that host as `host.openshell.internal`, which rules out a remote Kubernetes

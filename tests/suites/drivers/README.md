@@ -1,8 +1,9 @@
 # Adding a driver suite
 
 Group [Kubernetes](kubernetes/Cargo.toml) tests by installer. Access the cluster
-through [kube](../../support/kube/src/lib.rs) with `OPENSHELL_TEST_KUBECONFIG`
-and `OPENSHELL_TEST_KUBE_NAMESPACE`, never ambient `KUBECONFIG`. Docker, Podman
+through [kube](../../support/kube/src/lib.rs) with `OPENSHELL_TEST_KUBECONFIG`,
+`OPENSHELL_TEST_KUBE_NAMESPACE` and `OPENSHELL_TEST_KUBE_RELEASE`, never
+ambient `KUBECONFIG`. Docker, Podman
 and VM suites belong in [desktop](https://github.com/ai-openshell/desktop/tree/main/tests/suites/drivers).
 
 For a new driver:

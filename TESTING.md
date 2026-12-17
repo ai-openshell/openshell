@@ -43,9 +43,11 @@ regardless of how it was provisioned.
 
 ### Sharing a gateway
 
-Conformance, feature and driver tests share a gateway. Use `cx.name` for
+Conformance, driver and most feature tests share a gateway. Use `cx.name` for
 unique names and limit assertions and cleanup to resources the test owns.
-Continuity and destructive runs need exclusive access. Running one worker
+Continuity and destructive runs need exclusive access. So does
+[gateway session migration](tests/suites/features/gateway-session-migration/README.md),
+which scales and rolls the gateway. Running one worker
 doesn't prevent another run from using the same gateway.
 
 See [Writing a test](tests/testkit/README.md#writing-a-test) for a Rust example.
