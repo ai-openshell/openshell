@@ -4,6 +4,3 @@ service:
   servicePort: 443
 metrics:
   enabled: false
-pkiInitJob:
-  serverDnsNames:
-    - gateway.example.com

@@ -282,7 +282,7 @@ If the release uses `workload.kind=deployment`, this upgrade replaces the Deploy
 ## Publish the Gateway Service as a LoadBalancer
 
 [Install or upgrade the chart](/kubernetes/setup#install-the-chart) with these
-values, replacing `gateway.example.com` with your hostname:
+values:
 
 ```yaml
 service:
@@ -290,9 +290,6 @@ service:
   servicePort: 443
 metrics:
   enabled: false
-pkiInitJob:
-  serverDnsNames:
-    - gateway.example.com
 ```
 
 The Service forwards port `443` to the gateway's `service.port` listener
@@ -306,21 +303,9 @@ LoadBalancer's class, including an unset class; changing it requires a Service
 migration and may change its address. Source ranges do not restrict allocated
 node ports.
 
-Point your hostname at the load balancer and install the
-[TLS client bundle](/kubernetes/setup#install-the-tls-client-bundle) under the
-`k8s` CLI profile. Set certificate names at first install; later PKI values
-changes do not reissue existing certificates. Register the endpoint:
-
-```shell
-OPENSHELL_LOCAL_TLS_DIR="$HOME/.config/openshell/gateways/k8s/mtls" \
-  openshell gateway add https://gateway.example.com --local --name k8s
-openshell --gateway k8s sandbox list
-```
-
-The environment variable preserves this bundle when a local gateway is
-installed; `--local` selects certificate-based registration. For OIDC, see
-[Access Control](/kubernetes/access-control#oidc-user-authentication). Configure
-[sandbox application ingress](#route-sandbox-service-traffic) separately.
+Point your hostname at the load balancer's address. Configure
+[TLS certificates](/kubernetes/managing-certificates) and
+[authentication](/kubernetes/access-control) separately for your deployment.
 
 ## SSH Relay
 
