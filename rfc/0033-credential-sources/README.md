@@ -4,6 +4,7 @@ authors:
 state: review
 links:
   - https://github.com/ai-openshell/openshell/issues/6404
+  - https://github.com/ai-openshell/openshell/pull/6710
   - https://github.com/ai-openshell/openshell/issues/5881
   - https://github.com/ai-openshell/openshell/issues/6075
   - https://github.com/ai-openshell/openshell/issues/6125
