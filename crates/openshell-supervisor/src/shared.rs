@@ -110,6 +110,7 @@ from sandbox runtimes)",
                 .with_filter(tracing_subscriber::filter::LevelFilter::INFO),
             )
             .init();
+        openshell_core::rlimit::raise_nofile_limit();
 
         // Install shutdown handlers before the health listener starts
         // answering probes.
