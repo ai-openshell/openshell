@@ -147,6 +147,11 @@ pub struct AuthRejection {
     pub mechanism: AuthMechanism,
     pub reason: AuthFailureReason,
     pub status: Status,
+    /// The sandbox a signature-verified credential named, when the gateway
+    /// verified the credential and then refused it (for example a stale or
+    /// deleted sandbox identity). `None` for credentials it could not verify,
+    /// so a forged token cannot attribute its failure to another sandbox.
+    pub verified_sandbox_id: Option<String>,
 }
 
 impl AuthRejection {
@@ -155,7 +160,16 @@ impl AuthRejection {
             mechanism,
             reason,
             status,
+            verified_sandbox_id: None,
         }
+    }
+
+    /// Attribute this rejection to `sandbox_id`. Call only with the sandbox
+    /// named by a credential whose signature the gateway has verified.
+    #[must_use]
+    pub fn for_verified_sandbox(mut self, sandbox_id: &str) -> Self {
+        self.verified_sandbox_id = Some(sandbox_id.to_string());
+        self
     }
 }
 
