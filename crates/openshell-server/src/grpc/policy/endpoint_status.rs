@@ -327,13 +327,15 @@ async fn endpoint_context_for_loaded_policy_with_inputs(
         .as_ref()
         .map(|spec| spec.providers.clone())
         .unwrap_or_default();
-    let policy = if let Some(global_policy) = global_policy {
+    let global =
+        super::global_policy_effect(global_policy.cloned(), super::sandbox_is_cedar(sandbox));
+    let policy = if let super::GlobalPolicyEffect::Replace(global_policy) = global {
         apply_effective_policy_context(
             state,
             catalog,
             workspace,
             &provider_names,
-            global_policy.clone(),
+            global_policy,
             PolicySource::Global,
         )
         .await?
@@ -344,7 +346,13 @@ async fn endpoint_context_for_loaded_policy_with_inputs(
             .await
             .map_err(|error| Status::internal(format!("fetch policy revision failed: {error}")))?
             .ok_or_else(|| Status::not_found("policy revision not found"))?;
-        let policy = canonical_policy_record_identity(&record)?.0;
+        let mut policy = canonical_policy_record_identity(&record)?.0;
+        if let super::GlobalPolicyEffect::ComposeCedar(global_policy) = &global {
+            policy = super::compose_global_cedar(policy, global_policy)?;
+        }
+        let policy =
+            super::denials::apply_stored_denials(state.store.as_ref(), sandbox.object_id(), policy)
+                .await?;
         apply_effective_policy_context(
             state,
             catalog,

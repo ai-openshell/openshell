@@ -143,7 +143,7 @@
 //! `principal has workdir` or `context has method` on `NetworkConnect` could
 //! never hold, and the policy would never match.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::net::IpAddr;
 
@@ -613,6 +613,8 @@ pub struct PolicyAnalysis {
     /// Where each `HttpRequest` permit is attached and whether it is aware
     /// of GraphQL, by id.
     pub(crate) http_permits: HashMap<PolicyId, HttpPermit>,
+    /// Every policy, staged ones included, that can apply to `HttpRequest`.
+    pub(crate) http_policies: HashSet<PolicyId>,
     /// Shapes that load but are likely not what the author meant.
     pub(crate) warnings: Vec<AnalysisWarning>,
 }
@@ -791,6 +793,7 @@ struct Collector {
     binary_alias_paths: BTreeSet<String>,
     binary_glob_patterns: BTreeSet<String>,
     http_permits: HashMap<PolicyId, HttpPermit>,
+    http_policies: HashSet<PolicyId>,
 }
 
 impl Collector {
@@ -879,6 +882,24 @@ impl Collector {
             });
         }
 
+        if let Some(value) = policy.annotation(crate::GUARDRAIL_ANNOTATION) {
+            let reason = if !value.is_empty() {
+                Some("@guardrail takes no value")
+            } else if policy.effect() != Effect::Forbid {
+                Some("@guardrail only applies to forbid policies")
+            } else if enforcement != EnforcementAnnotation::Enforce {
+                Some("@guardrail marks an enforced forbid; remove @enforcement")
+            } else {
+                None
+            };
+            if let Some(reason) = reason {
+                return Err(CedarEngineError::UnsupportedPolicy {
+                    policy_id,
+                    reason: reason.to_string(),
+                });
+            }
+        }
+
         let transport = policy
             .annotation(TRANSPORT_ANNOTATION)
             .map(|value| {
@@ -923,6 +944,7 @@ impl Collector {
             self.filesystem(policy, &policy_id, &scope)?;
         }
         if touches_http_request {
+            self.http_policies.insert(policy.id().clone());
             self.http_request(policy, &policy_id, &json, enforcement)?;
         }
         if touches_network_connect && policy.effect() == Effect::Permit {
@@ -1118,6 +1140,7 @@ impl Collector {
             binary_alias_paths,
             binary_glob_patterns,
             http_permits,
+            http_policies,
         } = self;
         let dns_endpoints: Vec<AuthorizedNetworkEndpoint> = dns_ports
             .into_iter()
@@ -1200,6 +1223,7 @@ impl Collector {
             binary_alias_paths,
             binary_glob_patterns,
             http_permits,
+            http_policies,
             warnings,
         })
     }

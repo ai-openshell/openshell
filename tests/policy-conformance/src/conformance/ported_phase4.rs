@@ -192,7 +192,8 @@ fn ported_l7_test_data_query_api() {
                 "query_api/repeated values over the combination cap",
                 api("/download", &[("tag", &over_cap)]),
                 "Cedar evaluates at most MAX_QUERY_COMBINATIONS value combinations per \
-                 request and denies a request with more; YAML checks every value",
+                 request and rejects a request with more in both enforcement modes; YAML \
+                 checks every value",
             )
             .asserting_yaml("allow"),
         ],

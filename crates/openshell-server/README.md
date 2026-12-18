@@ -263,6 +263,27 @@ A provisioning timeout can be repaired by Stop after its original driver work
 settles and cleanup completes. Stop exposes Stopped without discarding the timeout
 diagnosis or storage.
 
+## Cedar policy composition
+
+With the `experimental` feature, the gateway delivers a Cedar sandbox the
+concatenation of three layers: the gateway-wide Cedar policy, with each enforced
+`forbid` marked `@guardrail`; the sandbox's own policy; and its network denials.
+The configuration, endpoint status, effective-policy views, and provider
+environment compose the same layers, so the supervisor sees one policy hash.
+
+The gateway-wide slot holds one policy, YAML or Cedar, and each applies only to
+sandboxes of its format. A gateway-wide Cedar change pages through every Cedar
+sandbox and is rejected if any composed policy would be invalid or would remove
+a filesystem grant, which Landlock cannot revoke from a running sandbox. The
+error names up to a fixed number of sandboxes. A gateway built without the feature skips a stored Cedar gateway-wide
+policy, warns once, and still lets an operator delete or replace it.
+
+`DenyNetworkRequests` stores each denial as a `sandbox_network_denial` record
+scoped to the sandbox id, created in the transaction of the policy revision the
+update writes. A sandbox holds at most `MAX_DENIALS_PER_SANDBOX` (256) denials.
+Deleting the sandbox deletes them, and a sandbox recreated under the same name
+does not inherit them. Code lives in `grpc/policy.rs` and `grpc/policy/denials.rs`.
+
 ## Static credential delivery
 
 Existing polling and configuration-push environments keep their original wire

@@ -20,6 +20,11 @@ pub enum CedarEngineError {
     #[diagnostic(code(openshell::policy_cedar::policy_parse))]
     PolicyParse(#[source] Box<cedar_policy::ParseErrors>),
 
+    /// A revocation names something a `forbid` cannot state exactly.
+    #[error("invalid revocation: {0}")]
+    #[diagnostic(code(openshell::policy_cedar::invalid_revocation))]
+    InvalidRevocation(String),
+
     /// The enforced subset of a policy set could not be assembled.
     #[error("Cedar policy set error: {0}")]
     #[diagnostic(code(openshell::policy_cedar::policy_set))]

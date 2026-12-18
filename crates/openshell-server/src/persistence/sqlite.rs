@@ -1743,6 +1743,25 @@ WHERE "object_type" = ?1
         .await
         .map_err(|e| map_db_error(&e))?;
 
+        for object in &write.scoped_objects {
+            sqlx::query(
+                r#"
+INSERT INTO "objects" ("object_type", "id", "name", "workspace", "scope", "payload", "created_at_ms", "updated_at_ms", "labels", "resource_version")
+VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7, '{}', 1)
+"#,
+            )
+            .bind(&object.object_type)
+            .bind(&object.id)
+            .bind(&object.name)
+            .bind(&object.workspace)
+            .bind(&object.scope)
+            .bind(&object.payload)
+            .bind(now_ms)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| map_db_error(&e))?;
+        }
+
         tx.commit().await.map_err(|e| map_db_error(&e))?;
         sandbox.set_resource_version(resulting_version);
         Ok(sandbox)

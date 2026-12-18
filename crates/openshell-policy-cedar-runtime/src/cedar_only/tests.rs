@@ -1929,6 +1929,90 @@ when { context.graphql_fields.contains("billing") };
     }
 }
 
+#[test]
+fn a_guardrail_denial_of_a_later_graphql_operation_makes_the_denial_hard() {
+    const POLICY: &str = r#"
+permit (principal, action == Sandbox::Action::"NetworkConnect",
+        resource == Sandbox::NetworkEndpoint::"api.example.com:443");
+@protocol("graphql") @enforcement("audit")
+permit (principal, action == Sandbox::Action::"HttpRequest",
+        resource == Sandbox::NetworkEndpoint::"api.example.com:443");
+@id("own/no-billing") @enforcement("audit")
+forbid (principal, action == Sandbox::Action::"HttpRequest",
+        resource == Sandbox::NetworkEndpoint::"api.example.com:443")
+when { context.graphql_fields.contains("billing") };
+@id("fleet/no-admin") @guardrail
+forbid (principal, action == Sandbox::Action::"HttpRequest",
+        resource == Sandbox::NetworkEndpoint::"api.example.com:443")
+when { context.graphql_fields.contains("admin") };
+"#;
+    let engine = CedarOnlyEngine::from_policy_str(POLICY).expect("policy parses");
+    let graphql = |fields: &[&str]| L7RequestInfo {
+        graphql: Some(crate::l7::graphql::GraphqlRequestInfo {
+            operations: fields
+                .iter()
+                .map(|field| crate::l7::graphql::GraphqlOperationInfo {
+                    operation_type: "query".to_string(),
+                    operation_name: None,
+                    fields: vec![(*field).to_string()],
+                    persisted_query: false,
+                    persisted_query_hash: None,
+                    persisted_query_id: None,
+                })
+                .collect(),
+            error: None,
+        }),
+        ..request("POST", "/graphql")
+    };
+
+    assert!(!evaluate(&engine, &graphql(&["billing"])).hard);
+    for fields in [["billing", "admin"], ["admin", "billing"]] {
+        let decision = evaluate(&engine, &graphql(&fields));
+        assert!(!decision.allowed);
+        assert!(decision.hard, "{fields:?}");
+        assert_eq!(decision.reason, "denied by Cedar guardrail policy");
+        assert_eq!(
+            decision.matched_policies,
+            ["fleet/no-admin", "own/no-billing"]
+        );
+    }
+}
+
+#[test]
+fn a_guardrail_in_a_later_query_combination_makes_the_denial_hard() {
+    const POLICY: &str = r#"
+permit (principal, action == Sandbox::Action::"NetworkConnect",
+        resource == Sandbox::NetworkEndpoint::"api.example.com:443");
+@enforcement("audit")
+permit (principal, action == Sandbox::Action::"HttpRequest",
+        resource == Sandbox::NetworkEndpoint::"api.example.com:443");
+@id("own/no-first") @enforcement("audit")
+forbid (principal, action == Sandbox::Action::"HttpRequest",
+        resource == Sandbox::NetworkEndpoint::"api.example.com:443")
+when { context.query.hasTag("tag") && context.query.getTag("tag") == "first" };
+@id("fleet/no-evil") @guardrail
+forbid (principal, action == Sandbox::Action::"HttpRequest",
+        resource == Sandbox::NetworkEndpoint::"api.example.com:443")
+when { context.query.hasTag("tag") && context.query.getTag("tag") == "evil" };
+"#;
+    let engine = CedarOnlyEngine::from_policy_str(POLICY).expect("policy parses");
+    let tunnel = engine.l7_handle(engine.current_generation());
+    let decide = |values: &[&str]| {
+        tunnel
+            .evaluate_request(&ctx(), &with_query(&[("tag", values)]))
+            .expect("request evaluates")
+    };
+
+    assert!(!decide(&["first"]).hard, "an audit forbid alone is soft");
+    let decision = decide(&["first", "evil"]);
+    assert!(!decision.allowed);
+    assert!(
+        decision.hard,
+        "the guardrail in the second combination blocks"
+    );
+    assert_eq!(decision.matched_policies, ["fleet/no-evil"]);
+}
+
 fn registry_setting(mode: &str) -> openshell_core::proto::NetworkEndpoint {
     let mut registry = setting("api.example.com", "");
     registry.persisted_queries = mode.to_string();
@@ -2224,7 +2308,7 @@ fn query_params_reach_cedar_decoded() {
 }
 
 #[test]
-fn query_over_the_combination_cap_is_denied_with_a_reason() {
+fn query_over_the_combination_cap_is_a_hard_denial_with_a_reason() {
     let engine = CedarOnlyEngine::from_policy_str(QUERY_POLICY).expect("policy parses");
     let tunnel = engine.l7_handle(engine.current_generation());
     let values: Vec<String> = (0..=openshell_policy_cedar::MAX_QUERY_COMBINATIONS)
@@ -2232,16 +2316,66 @@ fn query_over_the_combination_cap_is_denied_with_a_reason() {
         .collect();
     let values: Vec<&str> = values.iter().map(String::as_str).collect();
     let L7Decision {
-        allowed, reason, ..
+        allowed,
+        reason,
+        hard,
+        ..
     } = tunnel
         .evaluate_request(&ctx(), &with_query(&[("tag", &values)]))
         .expect("an over-cap query is a decision, not an error");
     assert!(!allowed);
+    // Blocked under audit too, not forwarded as a policy denial would be.
+    assert!(hard);
     assert!(reason.contains("value combinations"), "{reason}");
+    // It admits no token-grant owner either.
+    assert!(
+        tunnel
+            .admitted_token_grant_owners(&ctx(), &with_query(&[("tag", &values)]))
+            .expect("owners")
+            .is_empty()
+    );
     let L7Decision { allowed, .. } = tunnel
         .evaluate_request(&ctx(), &with_query(&[("tag", &values[1..])]))
         .unwrap();
     assert!(allowed, "the cap itself is evaluated");
+}
+
+#[test]
+fn a_guardrail_denial_is_hard_and_names_its_policy() {
+    let engine = CedarOnlyEngine::from_policy_str(
+        r#"
+permit (principal, action == Sandbox::Action::"NetworkConnect",
+        resource == Sandbox::NetworkEndpoint::"api.example.com:443");
+@enforcement("audit")
+permit (principal, action == Sandbox::Action::"HttpRequest",
+        resource == Sandbox::NetworkEndpoint::"api.example.com:443");
+@guardrail @id("fleet/no-delete")
+forbid (principal, action == Sandbox::Action::"HttpRequest",
+        resource == Sandbox::NetworkEndpoint::"api.example.com:443")
+when { context.method == "DELETE" };
+@enforcement("audit") @id("own/no-put")
+forbid (principal, action == Sandbox::Action::"HttpRequest",
+        resource == Sandbox::NetworkEndpoint::"api.example.com:443")
+when { context.method == "PUT" };
+"#,
+    )
+    .expect("policy parses");
+    let tunnel = engine.l7_handle(engine.current_generation());
+    let decide = |method| {
+        tunnel
+            .evaluate_request(&ctx(), &request(method, "/download"))
+            .expect("request evaluates")
+    };
+
+    let delete = decide("DELETE");
+    assert!(!delete.allowed);
+    assert!(delete.hard, "blocked on the audit endpoint too");
+    assert_eq!(delete.matched_policies, ["fleet/no-delete"]);
+
+    let put = decide("PUT");
+    assert!(!put.allowed);
+    assert!(!put.hard, "an audit forbid is logged on the audit endpoint");
+    assert!(decide("GET").allowed);
 }
 
 /// A connect permit and an HTTP forbid that name `/usr/bin/python3`

@@ -370,6 +370,7 @@ mod tests {
             annotations: std::collections::HashMap::new(),
             expected_resource_version: 0,
             backfill_policy: None,
+            scoped_objects: Vec::new(),
         };
         let chunk = DraftChunkRecord {
             id: "draft".into(),

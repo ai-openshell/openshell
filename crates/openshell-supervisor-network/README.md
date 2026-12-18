@@ -144,6 +144,12 @@ aliases retain their pinned validation. Reloads stage and commit
 through the backend contract, preserving atomic policy, middleware, and
 credential publication without inspecting concrete engine variants.
 
+An `L7Decision` built with `L7Decision::hard_deny` blocks in both enforcement
+modes on every evaluation path, as a malformed request does, so an audit path
+never forwards it and it admits no token-grant owner. The Cedar engine returns
+one for a request over its query budget or field-length cap, or a denial by a
+`@guardrail` forbid.
+
 `policy_types`, `policy_data`, `binary_resolution`, and `network_middleware`
 reexport shared runtime helpers. `policy_validation` reexports the policy
 composition layer's bounded validation diagnostics. The `experimental` feature
