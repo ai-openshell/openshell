@@ -7,6 +7,7 @@ pub mod driver_config;
 mod image_update;
 pub mod lease;
 mod mutation_guard;
+mod provider_workload;
 pub mod provisioning_deadline;
 mod provisioning_operation;
 pub mod rootfs_tar;
@@ -1321,6 +1322,7 @@ pub struct ComputeRuntime {
     admission: openshell_core::resource_admission::DriverAdmissionConfig,
     admission_acknowledgement: String,
     driver: TracedDriver,
+    workload_references: Option<provider_workload::WorkloadReferenceClient>,
     image_update_driver: Option<SharedComputeDriverConfigurationUpdates>,
     driver_info: ComputeDriverInfoSnapshot,
     telemetry_compute_driver: TelemetryComputeDriver,
@@ -1451,6 +1453,7 @@ impl ComputeRuntime {
         Ok(Self {
             isolation_backend: None,
             driver: TracedDriver::new(driver, driver_name),
+            workload_references: None,
             image_update_driver: None,
             admission: openshell_core::resource_admission::DriverAdmissionConfig::default(),
             admission_acknowledgement: capabilities.resource_admission_policy,
@@ -1642,7 +1645,8 @@ impl ComputeRuntime {
         tracing_log_bus: TracingLogBus,
         supervisor_sessions: Arc<SupervisorSessionRegistry>,
     ) -> Result<Self, ComputeError> {
-        let driver = Arc::new(RemoteComputeDriver::new(endpoint.channel));
+        let channel = endpoint.channel;
+        let driver = Arc::new(RemoteComputeDriver::new(channel.clone()));
         Self::from_driver(
             endpoint.name,
             driver.clone(),
@@ -1654,7 +1658,10 @@ impl ComputeRuntime {
             supervisor_sessions,
         )
         .await
-        .map(|runtime| runtime.with_image_update_driver(Some(driver)))
+        .map(|mut runtime| {
+            runtime.configure_workload_references(channel);
+            runtime.with_image_update_driver(Some(driver))
+        })
     }
 
     pub(crate) fn with_image_update_driver(
@@ -9887,6 +9894,7 @@ pub fn new_test_runtime_with_driver(
     ComputeRuntime {
         isolation_backend: None,
         driver: TracedDriver::new(driver, "test".to_string()),
+        workload_references: None,
         image_update_driver: None,
         admission: openshell_core::resource_admission::DriverAdmissionConfig {
             allow_driver_config: true,
@@ -11793,6 +11801,7 @@ mod tests {
         ComputeRuntime {
             isolation_backend: None,
             driver: TracedDriver::new(driver, "test-driver".to_string()),
+            workload_references: None,
             image_update_driver: None,
             admission: openshell_core::resource_admission::DriverAdmissionConfig {
                 allow_driver_config: true,
