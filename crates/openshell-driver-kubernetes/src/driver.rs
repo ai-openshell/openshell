@@ -4309,7 +4309,7 @@ impl KubernetesComputeDriver {
         if matches!(generation.target, GenerationLaunchTarget::Shared { .. })
             && self.config.supervisor_topology == Some(SupervisorTopology::Node)
         {
-            remove_scheduling_gates(&pods, &generation.workload_pod_name).await?;
+            release_bootstrap_gate(&pods, &generation.workload_pod_name).await?;
             tokio::spawn(Box::pin(self.clone().launch_on_scheduled_node(generation)));
             return Ok(());
         }
@@ -4557,7 +4557,7 @@ impl KubernetesComputeDriver {
                 // it.
                 self.ensure_network_additional_ca_config_map(namespace)
                     .await?;
-                remove_scheduling_gates(&pods, &names.supervisor_pod).await?;
+                release_bootstrap_gate(&pods, &names.supervisor_pod).await?;
             }
             GenerationLaunchTarget::Shared { shared, route, .. } => {
                 let registration = shared_instance_registration(
@@ -4619,7 +4619,7 @@ impl KubernetesComputeDriver {
             sandbox_runtime_bootstrap_phase_patch(version, SandboxRuntimeBootstrapPhase::Released)
         };
         if node_member.is_none() {
-            remove_scheduling_gates(&pods, &workload_pod_name).await?;
+            release_bootstrap_gate(&pods, &workload_pod_name).await?;
             patch_dynamic_object_with_resource_version_retry(&sandbox_api.api, cr_name, released)
                 .await?;
         } else {
@@ -8380,11 +8380,18 @@ const SANDBOX_PROXY_CA_VOLUME_NAME: &str = "openshell-run";
 const SANDBOX_PROXY_CA_MOUNT_PATH: &str = "/run";
 const SANDBOX_BOOTSTRAP_SCHEDULING_GATE: &str = "openshell.ai/bootstrap";
 
-async fn remove_scheduling_gates(pods: &Api<Pod>, name: &str) -> Result<(), KubernetesDriverError> {
+fn bootstrap_gate_release_patch() -> serde_json::Value {
+    serde_json::json!({"spec": {"schedulingGates": [
+        {"name": SANDBOX_BOOTSTRAP_SCHEDULING_GATE, "$patch": "delete"}
+    ]}})
+}
+
+/// Releases only the bootstrap gate, leaving gates other controllers own, such as Kueue's.
+async fn release_bootstrap_gate(pods: &Api<Pod>, name: &str) -> Result<(), KubernetesDriverError> {
     pods.patch(
         name,
         &PatchParams::default(),
-        &Patch::Merge(&serde_json::json!({"spec": {"schedulingGates": []}})),
+        &Patch::Strategic(&bootstrap_gate_release_patch()),
     )
     .await
     .map(drop)
@@ -15466,6 +15473,16 @@ mod tests {
         assert!(
             !has_pod_volume,
             "PVC mode must not declare a pod-level workspace volume"
+        );
+    }
+
+    #[test]
+    fn bootstrap_gate_release_deletes_only_its_own_gate() {
+        assert_eq!(
+            bootstrap_gate_release_patch(),
+            serde_json::json!({"spec": {"schedulingGates": [
+                {"name": "openshell.ai/bootstrap", "$patch": "delete"}
+            ]}})
         );
     }
 
