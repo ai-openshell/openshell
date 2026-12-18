@@ -616,8 +616,6 @@ const EXEC_EXIT_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
 const MAX_STDIN_BYTES: usize = 512 * 1024;
 /// Bytes kept from each end of each output stream.
 const OUTPUT_EDGE_BYTES: usize = 16 * 1024;
-/// Exit code the gateway reports when `execution_timeout` fires.
-const GATEWAY_TIMEOUT_EXIT_CODE: i32 = 124;
 /// Largest argument list recorded in the audit event.
 const MAX_AUDIT_ARGV_BYTES: usize = 1024;
 /// Largest working directory an audit event records.
@@ -730,9 +728,8 @@ async fn exec_in_child(call: &Call<'_>, arguments: &Value) -> Result<Value, Tool
     let ExecOutcome {
         stdout,
         stderr,
-        exit,
+        exit_code,
     } = run_in_child(call, request, args.timeout, EXEC_EXIT_GRACE).await?;
-    let exit_code = command_exit_code(exit, args.timeout);
     let (stdout, stdout_truncated, stdout_binary) = stdout.render();
     let (stderr, stderr_truncated, stderr_binary) = stderr.render();
     let mut reply = json!({
@@ -756,8 +753,9 @@ async fn exec_in_child(call: &Call<'_>, arguments: &Value) -> Result<Value, Tool
 struct ExecOutcome {
     stdout: CapturedOutput,
     stderr: CapturedOutput,
-    /// The exit code and when it came, or `None` if none came in time.
-    exit: Option<(i32, std::time::Duration)>,
+    /// The command's own exit code, or `None` when it timed out: the gateway
+    /// ended the exec at its timeout, or no exit event came in time.
+    exit_code: Option<i32>,
 }
 
 /// Send one `ExecSandbox` with `timeout` and collect its output until it
@@ -774,14 +772,13 @@ async fn run_in_child(
         seconds: i64::try_from(timeout.as_secs()).unwrap_or(i64::MAX),
         nanos: 0,
     });
-    let started = tokio::time::Instant::now();
-    let deadline = started + timeout + grace;
+    let deadline = tokio::time::Instant::now() + timeout + grace;
     let mut client = OpenShellClient::new(call.connection.grpc.clone());
     let pending: futures::future::BoxFuture<'_, _> =
         Box::pin(client.exec_sandbox(call.request(request)));
     let mut events = pending.await.map_err(ToolError::from_status)?.into_inner();
     let (mut stdout, mut stderr) = (CapturedOutput::default(), CapturedOutput::default());
-    let mut exit = None;
+    let mut exit_code = None;
     loop {
         let next: futures::future::BoxFuture<'_, _> = Box::pin(events.message());
         let Ok(event) = tokio::time::timeout_at(deadline, next).await else {
@@ -793,8 +790,10 @@ async fn run_in_child(
             Some(event) => match event.payload {
                 Some(Payload::Stdout(out)) => stdout.push(&out.data),
                 Some(Payload::Stderr(err)) => stderr.push(&err.data),
-                Some(Payload::Exit(code)) => {
-                    exit = Some((code.exit_code, started.elapsed()));
+                // The gateway reports its timeout as status 124 with
+                // `timed_out` set; a command that exits 124 keeps its status.
+                Some(Payload::Exit(exit)) => {
+                    exit_code = (!exit.timed_out).then_some(exit.exit_code);
                     break;
                 }
                 None => {}
@@ -804,26 +803,8 @@ async fn run_in_child(
     Ok(ExecOutcome {
         stdout,
         stderr,
-        exit,
+        exit_code,
     })
-}
-
-/// The command's own exit code, or `None` when it timed out. The gateway
-/// reports its timeout as 124; a command can exit 124 too, but only earlier
-/// than one second before the timeout.
-fn command_exit_code(
-    exit: Option<(i32, std::time::Duration)>,
-    timeout: std::time::Duration,
-) -> Option<i32> {
-    match exit {
-        Some((GATEWAY_TIMEOUT_EXIT_CODE, elapsed))
-            if elapsed + std::time::Duration::from_secs(1) >= timeout =>
-        {
-            None
-        }
-        Some((code, _)) => Some(code),
-        None => None,
-    }
 }
 
 /// One output stream: its first and last bytes, and how many there were.
@@ -1748,21 +1729,97 @@ mod tests {
         })
     }
 
-    /// A connection whose callers resolve to `caller` (or are refused) and
-    /// whose gRPC stack must never be reached.
-    fn connection(caller: Option<Principal>) -> McpConnection {
+    /// A gRPC stack that must never be reached.
+    fn unreachable_stack() -> impl tower::Service<
+        http::Request<tonic::body::Body>,
+        Response = http::Response<tonic::body::Body>,
+        Error = std::convert::Infallible,
+        Future: Send + 'static,
+    > + Clone
+    + Send
+    + Sync
+    + 'static {
+        tower::service_fn(|_: http::Request<tonic::body::Body>| async {
+            panic!("the gRPC stack must not be called");
+            #[allow(unreachable_code)]
+            Ok::<_, std::convert::Infallible>(http::Response::new(tonic::body::Body::empty()))
+        })
+    }
+
+    /// Caller resolution that answers `caller`, or refuses when there is none.
+    fn authenticator(caller: Option<Principal>) -> CallerAuthenticator {
         let outcome = caller.map_or(Ok(Authentication::NotApplicable), |principal| {
             Ok(Authentication::Accepted(principal))
         });
         let chain = AuthenticatorChain::new(vec![Arc::new(MockAuthenticator::returning(outcome))]);
-        let unreachable = tower::service_fn(|_: http::Request<tonic::body::Body>| async {
-            panic!("the gRPC stack must not be called");
-            #[allow(unreachable_code)]
-            Ok::<_, std::convert::Infallible>(http::Response::new(tonic::body::Body::empty()))
+        crate::multiplex::AuthGrpcRouter::new(unreachable_stack(), Some(chain), None)
+            .caller_authenticator()
+    }
+
+    /// A connection whose callers resolve to `caller` (or are refused) and
+    /// whose gRPC stack must never be reached.
+    fn connection(caller: Option<Principal>) -> McpConnection {
+        McpConnection::new(authenticator(caller), unreachable_stack())
+    }
+
+    /// What `exec` replies to a sandbox caller when the gateway's exec stream
+    /// is one line of output and then `exit`.
+    async fn exec_reply(exit: openshell_core::proto::ExecSandboxExit) -> Value {
+        use openshell_core::proto::{ExecSandboxEvent, ExecSandboxStdout, exec_sandbox_event};
+        use prost::Message as _;
+
+        let frames: Vec<bytes::Bytes> = [
+            exec_sandbox_event::Payload::Stdout(ExecSandboxStdout {
+                data: b"done\n".to_vec(),
+            }),
+            exec_sandbox_event::Payload::Exit(exit),
+        ]
+        .into_iter()
+        .map(|payload| {
+            let message = ExecSandboxEvent {
+                payload: Some(payload),
+            }
+            .encode_to_vec();
+            let mut frame = vec![0];
+            frame.extend(u32::try_from(message.len()).unwrap().to_be_bytes());
+            frame.extend(message);
+            bytes::Bytes::from(frame)
+        })
+        .collect();
+        let exec_stream = tower::service_fn(move |_: http::Request<tonic::body::Body>| {
+            let frames = frames.clone();
+            async move {
+                let mut trailers = HeaderMap::new();
+                trailers.insert("grpc-status", http::HeaderValue::from_static("0"));
+                let body = http_body_util::StreamBody::new(futures::stream::iter(
+                    frames
+                        .into_iter()
+                        .map(http_body::Frame::data)
+                        .chain([http_body::Frame::trailers(trailers)])
+                        .map(Ok::<_, tonic::Status>),
+                ));
+                Ok::<_, std::convert::Infallible>(
+                    http::Response::builder()
+                        .header("content-type", "application/grpc")
+                        .body(tonic::body::Body::new(body))
+                        .unwrap(),
+                )
+            }
         });
-        let auth = crate::multiplex::AuthGrpcRouter::new(unreachable, Some(chain), None)
-            .caller_authenticator();
-        McpConnection::new(auth, unreachable)
+        let connection =
+            McpConnection::new(authenticator(Some(sandbox_principal("lead"))), exec_stream);
+        let (_, reply) = post_mcp(
+            connection,
+            &[],
+            rpc(
+                "tools/call",
+                json!({"name": "exec", "arguments": {"name": "w1", "command": ["job"], "timeout_s": 1}}),
+            ),
+        )
+        .await;
+        let result = &reply.unwrap()["result"];
+        assert_eq!(result["isError"], false, "{result}");
+        result["structuredContent"].clone()
     }
 
     async fn post_mcp(
@@ -2341,18 +2398,36 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_late_124_is_a_timeout_and_an_early_one_is_the_commands() {
-        let timeout = std::time::Duration::from_secs(10);
-        let at = std::time::Duration::from_millis;
-        assert_eq!(command_exit_code(Some((124, at(9_000))), timeout), None);
-        assert_eq!(command_exit_code(Some((124, at(10_200))), timeout), None);
-        assert_eq!(
-            command_exit_code(Some((124, at(8_900))), timeout),
-            Some(124)
-        );
-        assert_eq!(command_exit_code(Some((0, at(10_200))), timeout), Some(0));
-        assert_eq!(command_exit_code(None, timeout), None);
+    #[tokio::test]
+    async fn a_command_that_exits_124_is_not_a_timeout() {
+        use openshell_core::proto::ExecSandboxExit;
+
+        // The shortest window: the command's own 124 arrives inside it.
+        let arguments = json!({"name": "w1", "command": ["job"], "timeout_s": 1});
+        let completed = exec_reply(ExecSandboxExit {
+            exit_code: 124,
+            timed_out: false,
+        })
+        .await;
+        assert_eq!(completed["exit_code"], 124);
+        assert_eq!(completed["timed_out"], false);
+        assert_eq!(completed["stdout"], "done\n");
+        assert!(completed.get("message").is_none());
+        let audit = recorded("exec", arguments.clone(), Ok(completed));
+        assert_eq!(audit["exit_code"], "124");
+        assert_eq!(audit["timed_out"], "false");
+
+        let timed_out = exec_reply(ExecSandboxExit {
+            exit_code: 124,
+            timed_out: true,
+        })
+        .await;
+        assert_eq!(timed_out["exit_code"], Value::Null);
+        assert_eq!(timed_out["timed_out"], true);
+        assert_eq!(timed_out["stdout"], "done\n");
+        let audit = recorded("exec", arguments, Ok(timed_out));
+        assert_eq!(audit["exit_code"], "");
+        assert_eq!(audit["timed_out"], "true");
     }
 
     #[tokio::test]

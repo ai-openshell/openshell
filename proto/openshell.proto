@@ -2247,6 +2247,11 @@ message ExecSandboxStderr {
 // Final exit status for a sandbox exec.
 message ExecSandboxExit {
   int32 exit_code = 1;
+
+  // True when the gateway ended the exec at its `execution_timeout`.
+  // `exit_code` is then 124 and the command may still be running. False when
+  // the command itself exited, including with status 124.
+  bool timed_out = 2;
 }
 
 // One event in a sandbox exec stream.

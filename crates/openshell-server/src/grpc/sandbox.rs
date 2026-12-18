@@ -5304,13 +5304,7 @@ async fn stream_exec_over_relay(
 
     let exec_result = wait_for_exec_terminal(exec, execution_timeout, completion).await;
     if matches!(exec_result, Ok(None)) {
-        let _ = tx
-            .send(Ok(ExecSandboxEvent {
-                payload: Some(openshell_core::proto::exec_sandbox_event::Payload::Exit(
-                    ExecSandboxExit { exit_code: 124 },
-                )),
-            }))
-            .await;
+        let _ = tx.send(Ok(exec_exit_event(None))).await;
         finish_interactive_exec_proxy(proxy_task).await;
         return Ok(());
     }
@@ -5326,13 +5320,7 @@ async fn stream_exec_over_relay(
 
     finish_interactive_exec_proxy(proxy_task).await;
 
-    let _ = tx
-        .send(Ok(ExecSandboxEvent {
-            payload: Some(openshell_core::proto::exec_sandbox_event::Payload::Exit(
-                ExecSandboxExit { exit_code },
-            )),
-        }))
-        .await;
+    let _ = tx.send(Ok(exec_exit_event(Some(exit_code)))).await;
 
     Ok(())
 }
@@ -5382,13 +5370,7 @@ async fn stream_interactive_exec_over_relay(
 
     let exec_result = wait_for_exec_terminal(exec, execution_timeout, completion).await;
     if matches!(exec_result, Ok(None)) {
-        let _ = tx
-            .send(Ok(ExecSandboxEvent {
-                payload: Some(openshell_core::proto::exec_sandbox_event::Payload::Exit(
-                    ExecSandboxExit { exit_code: 124 },
-                )),
-            }))
-            .await;
+        let _ = tx.send(Ok(exec_exit_event(None))).await;
         finish_interactive_exec_proxy(proxy_task).await;
         return Ok(());
     }
@@ -5404,13 +5386,7 @@ async fn stream_interactive_exec_over_relay(
 
     finish_interactive_exec_proxy(proxy_task).await;
 
-    let _ = tx
-        .send(Ok(ExecSandboxEvent {
-            payload: Some(openshell_core::proto::exec_sandbox_event::Payload::Exit(
-                ExecSandboxExit { exit_code },
-            )),
-        }))
-        .await;
+    let _ = tx.send(Ok(exec_exit_event(Some(exit_code)))).await;
 
     Ok(())
 }
@@ -5418,6 +5394,24 @@ async fn stream_interactive_exec_over_relay(
 /// `Ok(Some(code))` requires a real SSH `ExitStatus`, including nonzero codes.
 /// Synthetic gateway timeouts, lost status, and dropped futures leave the claim
 /// unresolved. Finalization precedes terminal delivery to the client.
+/// Exit status the gateway reports when `execution_timeout` ends an exec.
+const EXEC_TIMEOUT_EXIT_CODE: i32 = 124;
+
+/// The last event of an exec: the command's own exit status, or `None` when
+/// the gateway's timeout ended the exec first. A timeout keeps status 124 for
+/// existing clients and sets `timed_out`, so a command that exits 124 itself
+/// is not read as one.
+fn exec_exit_event(command_exit_code: Option<i32>) -> ExecSandboxEvent {
+    ExecSandboxEvent {
+        payload: Some(openshell_core::proto::exec_sandbox_event::Payload::Exit(
+            ExecSandboxExit {
+                exit_code: command_exit_code.unwrap_or(EXEC_TIMEOUT_EXIT_CODE),
+                timed_out: command_exit_code.is_none(),
+            },
+        )),
+    }
+}
+
 pub(super) async fn wait_for_exec_terminal(
     exec: impl Future<Output = Result<i32, Status>>,
     execution_timeout: Option<std::time::Duration>,
@@ -5877,6 +5871,20 @@ mod tests {
         assert_eq!(exec_loop_result(Some(0), true).unwrap(), 0);
         assert!(exec_loop_result(Some(0), false).is_err());
         assert!(exec_loop_result(None, true).is_err());
+    }
+
+    #[test]
+    fn only_the_gateways_timeout_is_marked_timed_out() {
+        use openshell_core::proto::exec_sandbox_event::Payload;
+
+        let exit = |command_exit_code| match exec_exit_event(command_exit_code).payload {
+            Some(Payload::Exit(exit)) => (exit.exit_code, exit.timed_out),
+            other => panic!("not an exit event: {other:?}"),
+        };
+        // Existing clients still read a timeout as status 124.
+        assert_eq!(exit(None), (124, true));
+        assert_eq!(exit(Some(124)), (124, false));
+        assert_eq!(exit(Some(0)), (0, false));
     }
     use crate::grpc::test_support::{
         authed_request, test_server_state, test_server_state_with_compute_driver,

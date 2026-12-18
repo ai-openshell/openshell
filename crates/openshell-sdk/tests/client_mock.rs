@@ -783,7 +783,10 @@ impl OpenShell for TestOpenShell {
             let _ = tx
                 .send(Ok(proto::ExecSandboxEvent {
                     payload: Some(proto::exec_sandbox_event::Payload::Exit(
-                        proto::ExecSandboxExit { exit_code: 7 },
+                        proto::ExecSandboxExit {
+                            exit_code: 7,
+                            ..Default::default()
+                        },
                     )),
                 }))
                 .await;
