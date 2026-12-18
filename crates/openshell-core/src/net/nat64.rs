@@ -44,7 +44,58 @@ const PREFIX_LENGTHS: [u8; 6] = [96, 64, 56, 48, 40, 32];
 /// bits.
 const U_OCTET: usize = 8;
 
-static NETWORK_PREFIXES: RwLock<Vec<Nat64Prefix>> = RwLock::new(Vec::new());
+#[derive(Debug)]
+struct Nat64State {
+    configured: Vec<Nat64Prefix>,
+    // The built-in prefix is trusted during an outage only if explicitly configured.
+    well_known_configured: bool,
+    /// Active RFC 7050 (`ipv4only.arpa`) discovered prefixes, or `None` when
+    /// unverified.
+    discovered: Option<Vec<Nat64Prefix>>,
+    /// Last verified prefixes retained while unverified so overlapping
+    /// configured addresses fail closed until replacement verification commits.
+    transition_guard: Vec<Nat64Prefix>,
+}
+
+static STATE: RwLock<Nat64State> = RwLock::new(Nat64State {
+    configured: Vec::new(),
+    well_known_configured: false,
+    discovered: Some(Vec::new()),
+    transition_guard: Vec::new(),
+});
+
+fn read_state() -> std::sync::RwLockReadGuard<'static, Nat64State> {
+    STATE
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn write_state() -> std::sync::RwLockWriteGuard<'static, Nat64State> {
+    STATE
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// NAT64 classification for one IPv6 address under the active prefixes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Classification {
+    Native,
+    Translated(Ipv4Addr),
+    Unverified,
+}
+
+fn longest_embedded_ipv4(
+    addr: Ipv6Addr,
+    configured: &[Nat64Prefix],
+    extra: &[Nat64Prefix],
+) -> Option<Ipv4Addr> {
+    std::iter::once(&WELL_KNOWN_PREFIX)
+        .chain(configured.iter())
+        .chain(extra.iter())
+        .filter(|prefix| prefix.0.contains(&addr))
+        .max_by_key(|prefix| prefix.0.prefix_len())
+        .and_then(|prefix| prefix.embedded_ipv4(addr))
+}
 
 /// A NAT64 prefix with an RFC 6052 embedding length.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -94,6 +145,15 @@ impl Nat64Prefix {
         Some(Ipv4Addr::from(v4))
     }
 
+    /// All IPv4 destinations a translator could reach when its prefix is
+    /// unknown. Include noncanonical reserved bits just as in `embedded_ipv4`.
+    pub fn possible_ipv4_destinations(addr: Ipv6Addr) -> impl Iterator<Item = Ipv4Addr> {
+        PREFIX_LENGTHS.into_iter().filter_map(move |len| {
+            let prefix = Self(Ipv6Net::new(addr, len).ok()?.trunc());
+            prefix.embedded_ipv4(addr)
+        })
+    }
+
     /// Derive the prefix from one AAAA answer for `ipv4only.arpa`
     /// (RFC 7050 §3). Returns `None` when the answer does not embed a
     /// well-known `ipv4only.arpa` address at any RFC 6052 position.
@@ -130,36 +190,100 @@ impl std::fmt::Display for Nat64Prefix {
     }
 }
 
-/// Register a network-specific prefix for this process.
+/// Register an operator-configured prefix for this process.
 ///
-/// Registration is append-only: a prefix can only make more addresses subject
-/// to IPv4 classification, never fewer. Returns `false` when the prefix was
-/// already known.
+/// Returns `true` only for a new network-specific prefix. Explicitly configuring
+/// the well-known prefix also allows it during a discovery outage.
 pub fn register_network_prefix(prefix: Nat64Prefix) -> bool {
+    let mut state = write_state();
     if prefix == WELL_KNOWN_PREFIX {
+        state.well_known_configured = true;
         return false;
     }
-    let mut prefixes = NETWORK_PREFIXES
-        .write()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if prefixes.contains(&prefix) {
+    if state.configured.contains(&prefix) {
         return false;
     }
-    prefixes.push(prefix);
+    state.configured.push(prefix);
     true
 }
 
-/// Network-specific prefixes registered in this process.
+/// Network-specific prefixes explicitly registered in this process.
 #[must_use]
 pub fn network_prefixes() -> Vec<Nat64Prefix> {
-    NETWORK_PREFIXES
-        .read()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .clone()
+    read_state().configured.clone()
 }
 
-/// The IPv4 address `addr` translates to under the well-known prefix or any
-/// registered network-specific prefix.
+/// Replace active RFC 7050 discovered NAT64 prefixes and clear transition guards.
+pub fn replace_discovered_prefixes(prefixes: Vec<Nat64Prefix>) {
+    let mut deduplicated = Vec::new();
+    for prefix in prefixes {
+        if prefix != WELL_KNOWN_PREFIX && !deduplicated.contains(&prefix) {
+            deduplicated.push(prefix);
+        }
+    }
+    let mut state = write_state();
+    state.discovered = Some(deduplicated);
+    state.transition_guard.clear();
+}
+
+/// Mark discovered NAT64 prefixes unverified so unconfigured IPv6 addresses
+/// (and configured addresses shadowed by retained transition guards) fail closed.
+pub fn mark_discovery_unverified() {
+    let mut state = write_state();
+    if let Some(previous) = state.discovered.take() {
+        state.transition_guard = previous;
+    }
+}
+
+/// Whether discovered NAT64 classification is currently unverified.
+#[must_use]
+pub fn is_discovery_unverified() -> bool {
+    read_state().discovered.is_none()
+}
+
+fn classify_configured_unambiguously(state: &Nat64State, addr: Ipv6Addr) -> Option<Ipv4Addr> {
+    let explicit_well_known = state.well_known_configured && WELL_KNOWN_PREFIX.0.contains(&addr);
+    if !explicit_well_known && !state.configured.iter().any(|p| p.0.contains(&addr)) {
+        return None;
+    }
+    let v4 = longest_embedded_ipv4(addr, &state.configured, &[])?;
+    let guards = state
+        .discovered
+        .as_deref()
+        .unwrap_or(state.transition_guard.as_slice());
+    if guards
+        .iter()
+        .filter_map(|prefix| prefix.embedded_ipv4(addr))
+        .any(|guarded| guarded != v4)
+    {
+        return None;
+    }
+    Some(v4)
+}
+
+/// Whether `addr` falls inside an operator-configured NAT64 prefix and no
+/// active discovered prefix or retained transition guard embeds a different
+/// IPv4 address for it.
+#[must_use]
+pub fn is_unambiguously_configured(addr: Ipv6Addr) -> bool {
+    classify_configured_unambiguously(&read_state(), addr).is_some()
+}
+
+/// Classify `addr` under the well-known, configured, and discovered prefixes
+/// using longest-prefix match, failing closed on unverified IPv6 addresses.
+#[must_use]
+pub fn classify(addr: Ipv6Addr) -> Classification {
+    let state = read_state();
+    if let Some(discovered) = &state.discovered {
+        return longest_embedded_ipv4(addr, &state.configured, discovered)
+            .map_or(Classification::Native, Classification::Translated);
+    }
+    classify_configured_unambiguously(&state, addr)
+        .map_or(Classification::Unverified, Classification::Translated)
+}
+
+/// The IPv4 address `addr` translates to under the well-known prefix, any
+/// registered network-specific prefix, or any active verified discovered prefix.
 ///
 /// When prefixes overlap, the longest matching prefix wins, as it does for
 /// the route that carries the packet: a `/96` discovered inside a configured
@@ -167,14 +291,12 @@ pub fn network_prefixes() -> Vec<Nat64Prefix> {
 /// were registered in.
 #[must_use]
 pub fn embedded_ipv4(addr: Ipv6Addr) -> Option<Ipv4Addr> {
-    let prefixes = NETWORK_PREFIXES
-        .read()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    std::iter::once(&WELL_KNOWN_PREFIX)
-        .chain(prefixes.iter())
-        .filter(|prefix| prefix.0.contains(&addr))
-        .max_by_key(|prefix| prefix.0.prefix_len())
-        .and_then(|prefix| prefix.embedded_ipv4(addr))
+    let state = read_state();
+    longest_embedded_ipv4(
+        addr,
+        &state.configured,
+        state.discovered.as_deref().unwrap_or(&[]),
+    )
 }
 
 #[cfg(test)]
@@ -258,10 +380,11 @@ mod tests {
     }
 
     #[test]
-    fn registry_is_append_only_and_ignores_the_well_known_prefix() {
+    fn registry_reports_only_new_network_specific_prefixes() {
         let nsp = prefix("2001:db8:64:1::/96");
         let addr = "2001:db8:64:1::a00:1".parse().unwrap();
         assert!(!register_network_prefix(WELL_KNOWN_PREFIX));
+        assert!(!network_prefixes().contains(&WELL_KNOWN_PREFIX));
         register_network_prefix(nsp);
         assert!(!register_network_prefix(nsp));
         assert!(network_prefixes().contains(&nsp));

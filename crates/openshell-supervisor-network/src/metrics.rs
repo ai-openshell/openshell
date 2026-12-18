@@ -217,17 +217,19 @@ pub(crate) fn authorize_egress(
     )
 }
 
-pub(crate) async fn connect<T>(
+pub(crate) async fn connect_guarded<T>(
     route: Route,
-    operation: impl Future<Output = io::Result<T>>,
-) -> io::Result<T> {
+    operation: impl Future<Output = Result<T, crate::proxy::destination::GuardedConnectError>>,
+) -> Result<T, crate::proxy::destination::GuardedConnectError> {
     let mut timer = Timer::new(Stage::UpstreamConnect(route));
     let result = operation.await;
-    timer.finish(
-        result
-            .as_ref()
-            .map_or_else(Outcome::from_io, |_| Outcome::Success),
-    );
+    match &result {
+        Ok(_) => timer.finish(Outcome::Success),
+        Err(crate::proxy::destination::GuardedConnectError::Io(err)) => {
+            timer.finish(Outcome::from_io(err));
+        }
+        Err(crate::proxy::destination::GuardedConnectError::StaleNat64) => {}
+    }
     result
 }
 

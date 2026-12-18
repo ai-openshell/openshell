@@ -15,11 +15,17 @@ use super::{
     resolve_and_check_declared_endpoint, resolve_and_check_trusted_gateway,
     resolve_and_reject_internal, resolve_socket_addrs,
 };
+use crate::policy_dns::{PolicyDnsService, TrustedResolver};
 use ipnet::IpNet;
-use openshell_core::net::{connect_tcp_nodelay_best_effort, is_always_blocked_ip, is_internal_ip};
+use openshell_core::net::{
+    connect_tcp_nodelay_best_effort, is_always_blocked_ip, is_internal_ip,
+    set_tcp_nodelay_best_effort,
+};
 use openshell_policy_runtime_interface::DestinationPolicy;
+use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
-use tokio::net::TcpStream;
+use std::task::Poll;
+use tokio::net::{TcpSocket, TcpStream};
 
 /// Address-validation mode selected from the current endpoint configuration.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -28,6 +34,9 @@ pub(crate) enum AddressAuthorization {
     ExplicitAllowedIps(Vec<IpNet>),
     ExactDeclaredHost,
     ImplicitIpLiteral(IpAddr),
+    /// A wildcard can only admit this literal while it remains public.
+    /// NAT64 discovery can change that classification after planning.
+    PublicIpLiteral(IpAddr),
     TrustedGatewayAlias {
         expected_ip: IpAddr,
     },
@@ -51,6 +60,7 @@ pub(crate) struct DestinationValidationPlan {
 }
 
 /// Inputs needed to apply the current SSRF and endpoint destination policy.
+#[derive(Clone, Copy)]
 pub(crate) struct DestinationRequest<'a> {
     pub(crate) host: &'a str,
     pub(crate) port: u16,
@@ -81,7 +91,7 @@ pub(crate) struct DestinationDenial {
 }
 
 impl DestinationDenial {
-    fn new(kind: DestinationDenialKind, reason: String) -> Self {
+    pub(crate) fn new(kind: DestinationDenialKind, reason: String) -> Self {
         Self { kind, reason }
     }
 
@@ -140,11 +150,12 @@ pub(crate) fn build_validation_plan(
         AddressAuthorization::ExplicitAllowedIps(parse_allowed_ips(raw_allowed_ips).map_err(
             |reason| DestinationDenial::new(DestinationDenialKind::InvalidAllowedIps, reason),
         )?)
-    } else if let Some(ip) = implicit_allowed_ips_for_ip_host(host)
-        .first()
-        .and_then(|raw| raw.parse::<IpAddr>().ok())
+    } else if !exact_declared_endpoint_host
+        && let Ok(ip) = normalize_host_lookup_key(host).parse::<IpAddr>()
     {
-        if is_internal_ip(ip) && !exact_declared_endpoint_host {
+        // IPv4 classification is static. Defer IPv6 until the current
+        // resolver has verified its translation prefixes.
+        if ip.is_ipv4() && is_internal_ip(ip) {
             return Err(DestinationDenial::new(
                 DestinationDenialKind::InternalAddress,
                 format!(
@@ -152,6 +163,11 @@ pub(crate) fn build_validation_plan(
                 ),
             ));
         }
+        AddressAuthorization::PublicIpLiteral(ip)
+    } else if let Some(ip) = implicit_allowed_ips_for_ip_host(host)
+        .first()
+        .and_then(|raw| raw.parse::<IpAddr>().ok())
+    {
         AddressAuthorization::ImplicitIpLiteral(ip)
     } else if exact_declared_endpoint_host {
         AddressAuthorization::ExactDeclaredHost
@@ -265,6 +281,18 @@ pub(crate) fn filter_resolved_addresses(
     port: u16,
     resolved_ips: &[IpAddr],
 ) -> Result<Vec<IpAddr>, DestinationDenial> {
+    filter_mapping_addresses(plan, host, port, resolved_ips, None)
+}
+
+/// Only a mapping protected by the startup epoch may supply a backend pin.
+/// Literal, hosts-file and independently resolved destinations stay closed.
+pub(crate) fn filter_mapping_addresses(
+    plan: &DestinationValidationPlan,
+    host: &str,
+    port: u16,
+    resolved_ips: &[IpAddr],
+    startup_gateway: Option<IpAddr>,
+) -> Result<Vec<IpAddr>, DestinationDenial> {
     let (kind, control_plane_blocked) = match &plan.address_authorization {
         AddressAuthorization::TrustedGatewayAlias { .. }
         | AddressAuthorization::BackendPinnedGateway(_) => {
@@ -273,6 +301,7 @@ pub(crate) fn filter_resolved_addresses(
         AddressAuthorization::ExplicitAllowedIps(_)
         | AddressAuthorization::ImplicitIpLiteral(_) => (DestinationDenialKind::AllowedIps, true),
         AddressAuthorization::ExactDeclaredHost => (DestinationDenialKind::DeclaredEndpoint, true),
+        AddressAuthorization::PublicIpLiteral(_) => (DestinationDenialKind::InternalAddress, true),
         AddressAuthorization::DefaultPublicOnly => (DestinationDenialKind::InternalAddress, false),
         AddressAuthorization::PinnedResolved(_) => (DestinationDenialKind::AllowedIps, false),
         AddressAuthorization::Policy(policy) => (
@@ -292,9 +321,13 @@ pub(crate) fn filter_resolved_addresses(
     let mut first_rejection = None;
     for &ip in resolved_ips {
         let rejection = match &plan.address_authorization {
-            AddressAuthorization::DefaultPublicOnly if is_internal_ip(ip) => Some(format!(
-                "{host} resolves to internal address {ip}, connection rejected"
-            )),
+            AddressAuthorization::DefaultPublicOnly | AddressAuthorization::PublicIpLiteral(_)
+                if is_internal_ip(ip) =>
+            {
+                Some(format!(
+                    "{host} resolves to internal address {ip}, connection rejected"
+                ))
+            }
             AddressAuthorization::ExplicitAllowedIps(networks) => {
                 if is_always_blocked_ip(ip) {
                     Some(format!(
@@ -311,7 +344,8 @@ pub(crate) fn filter_resolved_addresses(
                     None
                 }
             }
-            AddressAuthorization::ImplicitIpLiteral(expected_ip) => {
+            AddressAuthorization::ImplicitIpLiteral(expected_ip)
+            | AddressAuthorization::PublicIpLiteral(expected_ip) => {
                 if is_always_blocked_ip(ip) {
                     Some(format!(
                         "{host} resolves to always-blocked address {ip}, connection rejected"
@@ -346,7 +380,10 @@ pub(crate) fn filter_resolved_addresses(
                 }
             }
             AddressAuthorization::BackendPinnedGateway(expected_ip) => {
-                if is_cloud_metadata_ip(ip) {
+                let safe_startup_pin = startup_gateway == Some(ip)
+                    && is_host_gateway_alias(host)
+                    && super::backend_pin_excludes_metadata(ip);
+                if is_cloud_metadata_ip(ip) && !safe_startup_pin {
                     Some(format!(
                         "{host} resolves to cloud metadata address {ip}, connection rejected"
                     ))
@@ -397,6 +434,88 @@ pub(crate) struct UpstreamConnector {
     host: String,
     port: u16,
     addrs: Vec<SocketAddr>,
+    nat64_epoch: Option<u64>,
+}
+
+/// Failure opening an upstream TCP connection under an active NAT64 epoch guard.
+#[derive(Debug)]
+pub(crate) enum GuardedConnectError {
+    StaleNat64,
+    Io(std::io::Error),
+}
+
+impl From<std::io::Error> for GuardedConnectError {
+    fn from(error: std::io::Error) -> Self {
+        Self::Io(error)
+    }
+}
+
+/// Connect to the first reachable address in `addrs` while holding the resolver's
+/// NAT64 epoch read guard across the non-blocking `connect(2)` initiation of
+/// each attempt so no connection attempt can start under a stale epoch.
+pub(crate) async fn connect_addrs_guarded<R: TrustedResolver>(
+    addrs: &[SocketAddr],
+    policy_dns: Option<&PolicyDnsService<R>>,
+    expected_nat64_epoch: Option<u64>,
+) -> Result<TcpStream, GuardedConnectError> {
+    let (Some(service), Some(expected)) = (policy_dns, expected_nat64_epoch) else {
+        return connect_tcp_nodelay_best_effort(addrs)
+            .await
+            .map_err(GuardedConnectError::Io);
+    };
+    connect_each_guarded(addrs, service, expected, async |addr| {
+        // Socket creation can fail for just one family. Treat it like a
+        // failed connect so another validated address can still succeed.
+        let socket = match addr {
+            SocketAddr::V4(_) => TcpSocket::new_v4(),
+            SocketAddr::V6(_) => TcpSocket::new_v6(),
+        }?;
+        socket.connect(addr).await
+    })
+    .await
+}
+
+pub(super) async fn connect_each_guarded<R: TrustedResolver>(
+    addrs: &[SocketAddr],
+    service: &PolicyDnsService<R>,
+    expected: u64,
+    dial: impl AsyncFn(SocketAddr) -> std::io::Result<TcpStream>,
+) -> Result<TcpStream, GuardedConnectError> {
+    let mut last_err = None;
+    for &addr in addrs {
+        let mut connect_fut = std::pin::pin!(dial(addr));
+        let mut started = false;
+        let result = std::future::poll_fn(|cx| {
+            if !started {
+                started = true;
+                return service
+                    .with_current_nat64_epoch(Some(expected), || connect_fut.as_mut().poll(cx))
+                    .map_or_else(
+                        || Poll::Ready(Err(GuardedConnectError::StaleNat64)),
+                        |poll| poll.map(|res| res.map_err(GuardedConnectError::Io)),
+                    );
+            }
+            connect_fut
+                .as_mut()
+                .poll(cx)
+                .map(|res| res.map_err(GuardedConnectError::Io))
+        })
+        .await;
+        match result {
+            Ok(stream) => {
+                set_tcp_nodelay_best_effort(&stream);
+                return Ok(stream);
+            }
+            Err(GuardedConnectError::StaleNat64) => return Err(GuardedConnectError::StaleNat64),
+            Err(GuardedConnectError::Io(err)) => last_err = Some(err),
+        }
+    }
+    Err(GuardedConnectError::Io(last_err.unwrap_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "no validated upstream addresses",
+        )
+    })))
 }
 
 impl UpstreamConnector {
@@ -404,17 +523,28 @@ impl UpstreamConnector {
         &self.addrs
     }
 
-    /// Opens the connection with `TCP_NODELAY` set: this is the upstream dial
-    /// boundary for latency-sensitive proxied request/response traffic, where
-    /// Nagle would stall sub-MSS writes on delayed ACKs.
-    pub(crate) async fn connect(&self) -> std::io::Result<TcpStream> {
+    pub(crate) fn nat64_epoch(&self) -> Option<u64> {
+        self.nat64_epoch
+    }
+
+    pub(crate) fn with_nat64_epoch(mut self, nat64_epoch: Option<u64>) -> Self {
+        self.nat64_epoch = nat64_epoch;
+        self
+    }
+
+    /// Opens the connection with `TCP_NODELAY` set while guarding each
+    /// non-blocking `connect(2)` initiation with the connector's NAT64 epoch.
+    pub(crate) async fn connect_guarded<R: TrustedResolver>(
+        &self,
+        policy_dns: Option<&PolicyDnsService<R>>,
+    ) -> Result<TcpStream, GuardedConnectError> {
         tracing::debug!(
             host = %self.host,
             port = self.port,
             address_count = self.addrs.len(),
             "Opening validated upstream connection"
         );
-        connect_tcp_nodelay_best_effort(self.addrs.as_slice()).await
+        connect_addrs_guarded(self.addrs.as_slice(), policy_dns, self.nat64_epoch).await
     }
 
     pub(crate) fn new(host: &str, port: u16, addrs: Vec<SocketAddr>) -> Self {
@@ -422,6 +552,7 @@ impl UpstreamConnector {
             host: host.to_string(),
             port,
             addrs,
+            nat64_epoch: None,
         }
     }
 }
@@ -468,6 +599,10 @@ pub(crate) async fn validate_destination(
                 .map_err(|error| {
                     DestinationDenial::from_check(error, DestinationDenialKind::AllowedIps)
                 })?
+        }
+        AddressAuthorization::PublicIpLiteral(ip) => {
+            filter_resolved_addresses(plan, host, port, &[*ip])?;
+            vec![SocketAddr::new(*ip, port)]
         }
         AddressAuthorization::ImplicitIpLiteral(ip) => {
             let network = IpNet::from(*ip);
@@ -638,13 +773,15 @@ mod tests {
             super::super::policy_admitted_addresses(
                 &decision,
                 443,
-                vec![loopback, public, metadata, private]
+                vec![loopback, public, metadata, private],
+                None
             ),
             vec![public, private]
         );
         decision.intent.destination.host = "10.1.2.3".into();
         assert!(
-            super::super::policy_admitted_addresses(&decision, 10250, vec![private]).is_empty()
+            super::super::policy_admitted_addresses(&decision, 10250, vec![private], None)
+                .is_empty()
         );
     }
 
@@ -657,7 +794,10 @@ mod tests {
         let addr = listener.local_addr().expect("local addr");
 
         let connector = UpstreamConnector::new("127.0.0.1", addr.port(), vec![addr]);
-        let stream = connector.connect().await.expect("connect");
+        let stream = connector
+            .connect_guarded(None::<&PolicyDnsService>)
+            .await
+            .expect("connect");
         assert!(stream.nodelay().expect("query TCP_NODELAY"));
     }
 
@@ -717,6 +857,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn startup_gateway_pin_excludes_metadata_and_unrelated_destinations() {
+        let _guard = crate::test_support::lock_nat64_test().await;
+        openshell_core::net::nat64::mark_discovery_unverified();
+        let host = "host.openshell.internal";
+        let gateway = "fd00:10::5054:ff:fe12:3456".parse::<IpAddr>().unwrap();
+        let backend =
+            |ip| build_validation_plan(host, host, Some(ip), None, &[], true, None).unwrap();
+        let plan = backend(gateway);
+        let filter = |plan: &DestinationValidationPlan, name: &str, port, ip, pin| {
+            filter_mapping_addresses(plan, name, port, &[ip], Some(pin))
+        };
+        assert_eq!(
+            filter(&plan, host, 8080, gateway, gateway).unwrap(),
+            [gateway]
+        );
+        assert!(filter(&plan, host, 6443, gateway, gateway).is_err());
+        assert!(filter(&plan, "other.example", 8080, gateway, gateway).is_err());
+        let other: IpAddr = "fd00:10::2".parse().unwrap();
+        assert!(filter(&plan, host, 8080, gateway, other).is_err());
+        assert!(filter(&plan, host, 8080, other, other).is_err());
+        let local = "fe80::1".parse().unwrap();
+        let hosts = build_validation_plan(host, host, None, Some(local), &[], true, None).unwrap();
+        assert!(filter(&hosts, host, 8080, local, local).is_err());
+        for raw in ["169.254.169.254", "::ffff:169.254.169.254", "fd00:ec2::254"] {
+            let ip = raw.parse().unwrap();
+            assert!(filter(&backend(ip), host, 8080, ip, ip).is_err(), "{ip}");
+        }
+        // Nonzero reserved octets and suffixes must not hide metadata.
+        for positions in [
+            [4, 5, 6, 7],
+            [5, 6, 7, 9],
+            [6, 7, 9, 10],
+            [7, 9, 10, 11],
+            [9, 10, 11, 12],
+            [12, 13, 14, 15],
+        ] {
+            let mut bytes = [0x37; 16];
+            for (index, octet) in positions.into_iter().zip([169, 254, 169, 254]) {
+                bytes[index] = octet;
+            }
+            let ip = IpAddr::from(bytes);
+            assert!(filter(&backend(ip), host, 8080, ip, ip).is_err(), "{ip}");
+        }
+    }
+
+    #[tokio::test]
     async fn trusted_gateway_preserves_its_denial_classification() {
         let plan = DestinationValidationPlan {
             address_authorization: AddressAuthorization::TrustedGatewayAlias {
@@ -768,6 +954,7 @@ mod tests {
 
     #[test]
     fn address_filter_drops_nat64_answers_wrapping_internal_ipv4() {
+        let _nat64_guard = crate::test_support::lock_nat64_test_blocking();
         let plan = DestinationValidationPlan {
             address_authorization: AddressAuthorization::DefaultPublicOnly,
         };
@@ -790,6 +977,7 @@ mod tests {
 
     #[test]
     fn address_filter_matches_nat64_answers_against_allowed_ipv4_networks() {
+        let _nat64_guard = crate::test_support::lock_nat64_test_blocking();
         let plan = DestinationValidationPlan {
             address_authorization: AddressAuthorization::ExplicitAllowedIps(vec![
                 "10.0.0.0/8".parse().unwrap(),
