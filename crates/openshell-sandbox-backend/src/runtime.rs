@@ -35,11 +35,12 @@ use tokio::net::UnixStream;
 use tokio_stream::wrappers::ReceiverStream;
 
 use crate::boundary_protocol::{
-    AgentSpecWire, DnsQueryResultWire, EXEC_REQUEST_RETRY_WINDOW, ExecSpecWire, ExitStatusWire,
-    MAX_CONTROL_FRAME_BYTES, Request, RequestEnvelope, Response, ResponseEnvelope, STREAM_EXIT,
-    STREAM_STDERR, STREAM_STDIN, STREAM_STDIN_CLOSED, STREAM_STDOUT, SandboxPolicyWire,
-    SandboxRuntimeDescriptor, SandboxTlsClientConfig, SandboxTransport, SignalWire, decode_frame,
-    encode_frame, read_stream_frame, validate_resource_claims, write_stream_frame,
+    AgentSpecWire, CA_BUNDLE_WITHOUT_SYSTEM_ROOTS_FILE, DnsQueryResultWire,
+    EXEC_REQUEST_RETRY_WINDOW, ExecSpecWire, ExitStatusWire, MAX_CONTROL_FRAME_BYTES, Request,
+    RequestEnvelope, Response, ResponseEnvelope, STREAM_EXIT, STREAM_STDERR, STREAM_STDIN,
+    STREAM_STDIN_CLOSED, STREAM_STDOUT, SandboxPolicyWire, SandboxRuntimeDescriptor,
+    SandboxTlsClientConfig, SandboxTransport, SignalWire, decode_frame, encode_frame,
+    read_stream_frame, validate_resource_claims, write_stream_frame,
 };
 use crate::mediation::{self, DnsQueryWire, MediationFrame, MediationFrameKind};
 
@@ -943,6 +944,15 @@ impl ReadyBoundary {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
+        let reduced_ca_bundle = match &ca_paths {
+            Some((_, ca_bundle)) => {
+                read_reduced_ca_bundle(
+                    &ca_bundle.with_file_name(CA_BUNDLE_WITHOUT_SYSTEM_ROOTS_FILE),
+                )
+                .await?
+            }
+            None => None,
+        };
         let (ca_cert, ca_bundle) = if let Some((ca_cert, ca_bundle)) = ca_paths {
             let ca_cert = tokio::fs::read_to_string(&ca_cert).await.map_err(|error| {
                 BackendError::Process(format!("read host proxy CA {}: {error}", ca_cert.display()))
@@ -965,9 +975,8 @@ impl ReadyBoundary {
             .map_err(|error| {
                 BackendError::Process(format!("snapshot provider environment: {error}"))
             })?;
-        let response = self
-            .client
-            .call_idempotent(Request::StartAgent {
+        let request = choose_start_agent_ca_bundle(
+            Request::StartAgent {
                 sandbox_id: self.sandbox_id,
                 spec: AgentSpecWire::from(self.agent),
                 ca_cert,
@@ -975,8 +984,10 @@ impl ReadyBoundary {
                 provider_env_revision: provider_snapshot.revision,
                 provider_env: provider_snapshot.environment,
                 provider_files: provider_snapshot.files,
-            })
-            .await?;
+            },
+            reduced_ca_bundle,
+        );
+        let response = self.client.call_idempotent(request).await?;
         let Response::Started {
             process_id,
             provider_env_generation,
@@ -1004,6 +1015,48 @@ impl ReadyBoundary {
             }),
         }))
     }
+}
+
+/// Reads the CA bundle without system roots, if the supervisor wrote one.
+async fn read_reduced_ca_bundle(path: &std::path::Path) -> Result<Option<String>, BackendError> {
+    match tokio::fs::read_to_string(path).await {
+        Ok(bundle) => Ok(Some(bundle)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(BackendError::Process(format!(
+            "read host proxy CA bundle without system roots {}: {error}",
+            path.display()
+        ))),
+    }
+}
+
+/// Picks the CA bundle that `StartAgent` carries.
+///
+/// The combined bundle holds the system roots, the operator-configured CAs and
+/// the sandbox CA. The request also carries the agent spec and the provider
+/// environment, so the roots can push it over the control frame limit even when
+/// they are individually under their own cap. In that case send `reduced`, which
+/// keeps the configured CAs and the sandbox CA and leaves the system roots out,
+/// rather than failing every sandbox start.
+fn choose_start_agent_ca_bundle(mut request: Request, reduced: Option<String>) -> Request {
+    let Some(reduced) = reduced else {
+        return request;
+    };
+    let fits = RequestEnvelope::new(request.clone())
+        .and_then(|envelope| encode_frame(&envelope))
+        .is_ok();
+    if fits {
+        return request;
+    }
+    if let Request::StartAgent { ca_bundle, .. } = &mut request {
+        tracing::warn!(
+            full_bytes = ca_bundle.as_ref().map_or(0, String::len),
+            reduced_bytes = reduced.len(),
+            max_frame_bytes = MAX_CONTROL_FRAME_BYTES,
+            "StartAgent exceeds the control frame limit; the system root certificates were left out of the sandbox CA bundle"
+        );
+        *ca_bundle = Some(reduced);
+    }
+    request
 }
 
 /// Reads the runtime's process events with a sequence cursor.
@@ -5838,6 +5891,81 @@ mod tests {
         );
         server.abort();
         let _ = server.await;
+    }
+
+    fn start_agent_with_ca_bundle(ca_bundle: &str) -> Request {
+        let context = sandbox();
+        Request::StartAgent {
+            provider_files: HashMap::new(),
+            sandbox_id: context.sandbox_id,
+            spec: AgentSpecWire::from(context.agent),
+            ca_cert: Some("c".repeat(2 * 1024)),
+            ca_bundle: Some(ca_bundle.to_string()),
+            provider_env_revision: 0,
+            provider_env: HashMap::new(),
+        }
+    }
+
+    fn start_agent_ca_bundle(request: &Request) -> &str {
+        match request {
+            Request::StartAgent {
+                ca_bundle: Some(ca_bundle),
+                ..
+            } => ca_bundle,
+            other => panic!("expected StartAgent with a CA bundle, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn start_agent_leaves_out_system_roots_that_push_the_request_over_the_frame_limit() {
+        // System roots under their own cap plus operator-configured CAs can still
+        // exceed the control frame together.
+        let configured = "x".repeat(200 * 1024);
+        let full = format!("{}{configured}", "r".repeat(850 * 1024));
+        assert!(
+            encode_frame(&RequestEnvelope::new(start_agent_with_ca_bundle(&full)).unwrap())
+                .is_err(),
+            "the full bundle must be over the limit for this test to mean anything"
+        );
+
+        let request = choose_start_agent_ca_bundle(
+            start_agent_with_ca_bundle(&full),
+            Some(configured.clone()),
+        );
+
+        assert_eq!(start_agent_ca_bundle(&request), configured);
+        encode_frame(&RequestEnvelope::new(request).unwrap())
+            .expect("the request without system roots must fit");
+    }
+
+    #[tokio::test]
+    async fn reduced_ca_bundle_is_optional_on_disk() {
+        let path = std::env::temp_dir().join(format!(
+            "openshell-reduced-ca-{}-{}.pem",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("system time")
+                .as_nanos()
+        ));
+
+        assert_eq!(read_reduced_ca_bundle(&path).await.unwrap(), None);
+
+        std::fs::write(&path, "configured").unwrap();
+        let read = read_reduced_ca_bundle(&path).await;
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(read.unwrap().as_deref(), Some("configured"));
+    }
+
+    #[test]
+    fn start_agent_keeps_system_roots_when_the_request_fits() {
+        let configured = "x".repeat(10 * 1024);
+        let full = format!("{}{configured}", "r".repeat(100 * 1024));
+
+        let request =
+            choose_start_agent_ca_bundle(start_agent_with_ca_bundle(&full), Some(configured));
+
+        assert_eq!(start_agent_ca_bundle(&request), full);
     }
 
     #[tokio::test]

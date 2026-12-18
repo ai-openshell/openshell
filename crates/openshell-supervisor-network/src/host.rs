@@ -30,7 +30,7 @@ use tokio::sync::mpsc::UnboundedSender;
 use crate::identity::BinaryIdentityCache;
 use crate::l7::tls::{
     CertCache, ProxyTlsState, SandboxCa, build_upstream_client_config, read_system_ca_bundle,
-    write_ca_files,
+    write_ca_bundle_without_system_roots, write_ca_files,
 };
 use crate::opa::OpaEngine;
 use crate::policy_engine::PolicyEngine;
@@ -121,7 +121,15 @@ pub async fn start_host_proxy(config: HostProxyConfig) -> Result<HostProxyHandle
         Ok(tls_dir) => match SandboxCa::generate() {
             Ok(ca) => {
                 let system_ca_bundle = read_system_ca_bundle();
-                match write_ca_files(&ca, tls_dir.path(), &system_ca_bundle) {
+                match write_ca_files(&ca, tls_dir.path(), &system_ca_bundle).and_then(|paths| {
+                    write_ca_bundle_without_system_roots(
+                        &ca,
+                        tls_dir.path(),
+                        "",
+                        !system_ca_bundle.is_empty(),
+                    )
+                    .map(|_| paths)
+                }) {
                     Ok(paths) => match build_upstream_client_config(&system_ca_bundle) {
                         Ok(upstream_config) => {
                             let cert_cache = CertCache::new(ca);
