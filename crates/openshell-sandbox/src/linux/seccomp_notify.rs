@@ -272,8 +272,9 @@ impl NotificationListener {
     ///
     /// Callers must not use this for an external INET operation or where a
     /// mutable workload pointer is part of the authorization decision.
+    /// `SECCOMP_IOCTL_NOTIF_SEND` atomically validates `id` in the kernel and
+    /// returns `ENOENT` if the task is no longer blocked in this notification.
     pub fn respond_continue(&self, id: u64) -> io::Result<()> {
-        self.validate_id(id)?;
         let mut response = RawResponse {
             id,
             val: 0,
@@ -353,8 +354,9 @@ pub fn install_listener(syscalls: &[i64]) -> io::Result<NotificationListener> {
 /// `send()`/null-destination
 /// `sendto()` retains the audited cBPF fast path. `accept`/`accept4` run
 /// natively: the broker binds every INET socket to loopback before injecting
-/// it, and accepted sockets inherit their listener's binding.
-pub fn install_workload_listener() -> io::Result<NotificationListener> {
+/// it, and accepted sockets inherit their listener's binding. With
+/// `trap_exec`, every exec in the workload also stops for the listener.
+pub fn install_workload_listener(trap_exec: bool) -> io::Result<NotificationListener> {
     #[allow(unused_mut)] // SYS_open is unavailable on some architectures.
     let mut syscalls = vec![
         libc::SYS_socket,
@@ -373,6 +375,9 @@ pub fn install_workload_listener() -> io::Result<NotificationListener> {
         libc::SYS_openat,
         libc::SYS_openat2,
     ];
+    if trap_exec {
+        syscalls.extend([libc::SYS_execve, libc::SYS_execveat]);
+    }
     syscalls.extend(
         crate::linux::process_sched::MEDIATED_PROCESS_SCHED_SYSCALLS
             .iter()

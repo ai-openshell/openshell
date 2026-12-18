@@ -156,14 +156,29 @@ fn resolve_linux_process(
     })
 }
 
-/// The process `pid` names, as procfs reports it now. `None` when procfs does
-/// not report it.
+/// The process whose thread-group leader is `pid`, as procfs reports it now,
+/// for a caller that already knows `pid` leads its group. `None` when procfs
+/// does not report it.
 #[cfg(target_os = "linux")]
 #[must_use]
-pub fn observe_process(pid: u32) -> Option<ProcessInstance> {
+pub fn observe_thread_group_leader(pid: u32) -> Option<ProcessInstance> {
     let (parent_pid, start_time) = process_stat(pid).ok()?;
     Some(ProcessInstance {
-        pid: thread_group_id(pid).ok()?,
+        pid,
+        parent_pid,
+        start_time_ms: start_time_ms(start_time)?,
+    })
+}
+
+/// The process that owns task `tid`, as procfs reports it now. `None` when
+/// procfs does not report it.
+#[cfg(target_os = "linux")]
+#[must_use]
+pub fn observe_process(tid: u32) -> Option<ProcessInstance> {
+    let pid = thread_group_id(tid).ok()?;
+    let (parent_pid, start_time) = process_stat(pid).ok()?;
+    Some(ProcessInstance {
+        pid,
         parent_pid,
         start_time_ms: start_time_ms(start_time)?,
     })
@@ -406,27 +421,64 @@ fn validate_process_snapshot(pid: u32, expected: &ProcessSnapshot) -> Result<(),
 }
 
 #[cfg(target_os = "linux")]
-fn process_stat(pid: u32) -> Result<(u32, u64), ResolveError> {
-    let path = format!("/proc/{pid}/stat");
-    let stat = std::fs::read_to_string(&path)
-        .map_err(|error| ResolveError::Failed(format!("read {path}: {error}")))?;
-    let fields = stat
-        .rsplit_once(") ")
-        .map(|(_, fields)| fields)
-        .ok_or_else(|| ResolveError::Failed(format!("parse {path}: missing command field")))?;
+fn parse_process_stat(bytes: &[u8], pid: u32) -> Result<(u32, u64), ResolveError> {
+    let after_comm = bytes
+        .windows(2)
+        .rposition(|pair| pair == b") ")
+        .map(|index| &bytes[index + 2..])
+        .ok_or_else(|| {
+            ResolveError::Failed(format!("parse /proc/{pid}/stat: missing command field"))
+        })?;
+    let fields = std::str::from_utf8(after_comm)
+        .map_err(|error| ResolveError::Failed(format!("parse /proc/{pid}/stat: {error}")))?;
     let mut fields = fields.split_whitespace();
     let _state = fields.next();
     let parent_pid = fields
         .next()
-        .ok_or_else(|| ResolveError::Failed(format!("parse {path}: missing parent PID")))?
+        .ok_or_else(|| ResolveError::Failed(format!("parse /proc/{pid}/stat: missing parent PID")))?
         .parse()
-        .map_err(|error| ResolveError::Failed(format!("parse {path} parent PID: {error}")))?;
+        .map_err(|error| {
+            ResolveError::Failed(format!("parse /proc/{pid}/stat parent PID: {error}"))
+        })?;
     let start_time = fields
         .nth(17)
-        .ok_or_else(|| ResolveError::Failed(format!("parse {path}: missing start time")))?
+        .ok_or_else(|| ResolveError::Failed(format!("parse /proc/{pid}/stat: missing start time")))?
         .parse()
-        .map_err(|error| ResolveError::Failed(format!("parse {path} start time: {error}")))?;
+        .map_err(|error| {
+            ResolveError::Failed(format!("parse /proc/{pid}/stat start time: {error}"))
+        })?;
     Ok((parent_pid, start_time))
+}
+
+#[cfg(target_os = "linux")]
+fn process_stat(pid: u32) -> Result<(u32, u64), ResolveError> {
+    use std::io::{Read as _, Write as _};
+    use std::os::unix::ffi::OsStrExt as _;
+
+    // `/proc/<u32::MAX>/stat` is 21 bytes; formatting onto the stack keeps
+    // `File::open` and the single procfs `read` allocation-free.
+    let mut path_buf = [0u8; 32];
+    let mut cursor = std::io::Cursor::new(&mut path_buf[..]);
+    let _ = write!(cursor, "/proc/{pid}/stat");
+    let path_len = usize::try_from(cursor.position()).unwrap_or(0);
+    let path = std::path::Path::new(std::ffi::OsStr::from_bytes(&path_buf[..path_len]));
+
+    let mut file = std::fs::File::open(path)
+        .map_err(|error| ResolveError::Failed(format!("read /proc/{pid}/stat: {error}")))?;
+    // Kernel `do_task_stat` emits one `seq_file` record (~150-350 bytes), so a
+    // single stack `read` avoids `fstat` and the trailing EOF `read`.
+    let mut buf = [0u8; 512];
+    let n = file
+        .read(&mut buf)
+        .map_err(|error| ResolveError::Failed(format!("read /proc/{pid}/stat: {error}")))?;
+    if n < buf.len() {
+        return parse_process_stat(&buf[..n], pid);
+    }
+    let mut overflow = Vec::with_capacity(1024);
+    overflow.extend_from_slice(&buf[..n]);
+    file.read_to_end(&mut overflow)
+        .map_err(|error| ResolveError::Failed(format!("read /proc/{pid}/stat: {error}")))?;
+    parse_process_stat(&overflow, pid)
 }
 
 #[cfg(target_os = "linux")]
@@ -847,6 +899,30 @@ mod tests {
         assert!(resolved.is_some());
         assert_eq!(observe_process(pid), resolved);
         assert_eq!(observe_process(u32::MAX), None);
+        assert_eq!(observe_thread_group_leader(pid), resolved);
+        assert_eq!(observe_thread_group_leader(u32::MAX), None);
+    }
+
+    #[test]
+    fn observing_a_thread_reports_its_process() {
+        let (tid_tx, tid_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let thread = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            let link = std::fs::read_link("/proc/thread-self").unwrap();
+            let tid: u32 = link
+                .file_name()
+                .and_then(|name| name.to_str())
+                .and_then(|name| name.parse().ok())
+                .unwrap();
+            tid_tx.send(tid).unwrap();
+            let _ = release_rx.recv();
+        });
+        let tid = tid_rx.recv().unwrap();
+        let observed = observe_process(tid);
+        drop(release_tx);
+        thread.join().unwrap();
+        assert_eq!(observed, observe_process(std::process::id()));
     }
 
     #[test]
@@ -985,6 +1061,25 @@ mod tests {
             }
             other => panic!("expected a failed cmdline read, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn parse_process_stat_handles_parens_spaces_and_non_utf8_comm() {
+        let mut raw = Vec::new();
+        raw.extend_from_slice(b"42 (weird ) \xff name) S 7 42 42 0 -1 4194304 ");
+        // Fields 10..21 (12 numeric fields) followed by field 22 (starttime = 987654).
+        raw.extend_from_slice(b"0 0 0 0 0 0 0 0 20 0 1 0 987654 0 0\n");
+        let parsed = parse_process_stat(&raw, 42).expect("parse stat with non-utf8 comm");
+        assert_eq!(parsed, (7, 987_654));
+    }
+
+    #[test]
+    fn observe_thread_group_leader_matches_current_process() {
+        let pid = std::process::id();
+        let observed = observe_thread_group_leader(pid).expect("observe current process");
+        assert_eq!(observed.pid, pid);
+        assert_eq!(observed.parent_pid, std::os::unix::process::parent_id());
+        assert!(observed.start_time_ms > 0);
     }
 
     #[test]

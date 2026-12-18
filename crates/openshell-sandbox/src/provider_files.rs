@@ -18,6 +18,58 @@ const PROC_PREFIX: &str = "/proc/";
 const MAX_FILE_BYTES: usize = 65_536;
 const MAX_TOTAL_BYTES: usize = 262_144;
 const MAX_PATH_BYTES: usize = 4_096;
+const INLINE_PATH_BYTES: usize = 256;
+
+/// A NUL-terminated path copied from a workload thread's memory.
+///
+/// Paths shorter than `INLINE_PATH_BYTES` stay inline on the stack without a
+/// heap allocation and carry a trailing NUL so callers can pass `&CStr`
+/// directly to syscalls such as `openat2`.
+#[allow(
+    clippy::large_enum_variant,
+    reason = "inline buffer avoids heap allocation on common exec and open paths"
+)]
+pub enum WorkloadPath {
+    Inline {
+        bytes: [u8; INLINE_PATH_BYTES],
+        len: usize,
+    },
+    Heap(Vec<u8>),
+}
+
+impl WorkloadPath {
+    /// Path bytes without the trailing NUL.
+    #[must_use]
+    pub fn as_bytes(&self) -> &[u8] {
+        match self {
+            Self::Inline { bytes, len } => &bytes[..*len],
+            Self::Heap(bytes) => &bytes[..bytes.len().saturating_sub(1)],
+        }
+    }
+
+    /// NUL-terminated path for direct syscall use.
+    #[must_use]
+    pub fn as_c_str(&self) -> &std::ffi::CStr {
+        let with_nul = match self {
+            Self::Inline { bytes, len } => &bytes[..=*len],
+            Self::Heap(bytes) => bytes.as_slice(),
+        };
+        std::ffi::CStr::from_bytes_with_nul(with_nul)
+            .expect("WorkloadPath always stores a single trailing NUL")
+    }
+
+    /// If the path starts with `/`, return the suffix as a `&CStr` without
+    /// allocating.
+    #[must_use]
+    pub fn strip_leading_slash_c_str(&self) -> Option<&std::ffi::CStr> {
+        let with_nul = match self {
+            Self::Inline { bytes, len } => &bytes[..=*len],
+            Self::Heap(bytes) => bytes.as_slice(),
+        };
+        let rest = with_nul.strip_prefix(b"/")?;
+        std::ffi::CStr::from_bytes_with_nul(rest).ok()
+    }
+}
 
 type Snapshot = HashMap<String, Arc<[u8]>>;
 
@@ -252,24 +304,51 @@ fn thread_group_of(tid: u32) -> Option<u32> {
         .ok()
 }
 
-fn read_path(tid: u32, mut address: u64) -> io::Result<String> {
+pub fn read_path(tid: u32, address: u64) -> io::Result<String> {
+    let path = read_workload_path(tid, address)?;
+    std::str::from_utf8(path.as_bytes())
+        .map(str::to_owned)
+        .map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))
+}
+
+/// A NUL-terminated path in `tid`'s memory, kept inline on the stack when
+/// shorter than `INLINE_PATH_BYTES`.
+pub fn read_workload_path(tid: u32, mut address: u64) -> io::Result<WorkloadPath> {
     if address == 0 {
         return Err(io::Error::from_raw_os_error(libc::EFAULT));
     }
-    let mut path = Vec::with_capacity(128);
-    while path.len() < MAX_PATH_BYTES {
-        // VMAs are page aligned. Never read across a page boundary before
+    let mut inline = [0_u8; INLINE_PATH_BYTES];
+    let mut len = 0;
+    while len < INLINE_PATH_BYTES {
+        // VMAs are page aligned. Never read across a 4 KiB boundary before
         // finding NUL, because the following page may be unmapped.
         let page_remaining = 4096 - usize::try_from(address & 4095).expect("page offset fits");
-        let length = page_remaining.min(MAX_PATH_BYTES - path.len());
-        let mut chunk = vec![0; length];
-        task_memory::read_exact(tid, address, &mut chunk)?;
+        let chunk_len = page_remaining.min(INLINE_PATH_BYTES - len);
+        let chunk = &mut inline[len..len + chunk_len];
+        task_memory::read_exact(tid, address, chunk)?;
         if let Some(end) = chunk.iter().position(|byte| *byte == 0) {
-            path.extend_from_slice(&chunk[..end]);
-            return String::from_utf8(path).map_err(|_| io::Error::from_raw_os_error(libc::EINVAL));
+            return Ok(WorkloadPath::Inline {
+                bytes: inline,
+                len: len + end,
+            });
         }
-        path.extend_from_slice(&chunk);
-        address += length as u64;
+        len += chunk_len;
+        address += chunk_len as u64;
+    }
+
+    let mut path = Vec::with_capacity(INLINE_PATH_BYTES * 2);
+    path.extend_from_slice(&inline);
+    while path.len() < MAX_PATH_BYTES {
+        let page_remaining = 4096 - usize::try_from(address & 4095).expect("page offset fits");
+        let chunk_len = page_remaining.min(MAX_PATH_BYTES - path.len());
+        let start = path.len();
+        path.resize(start + chunk_len, 0);
+        task_memory::read_exact(tid, address, &mut path[start..])?;
+        if let Some(end) = path[start..].iter().position(|byte| *byte == 0) {
+            path.truncate(start + end + 1);
+            return Ok(WorkloadPath::Heap(path));
+        }
+        address += chunk_len as u64;
     }
     Err(io::Error::from_raw_os_error(libc::ENAMETOOLONG))
 }
@@ -320,10 +399,101 @@ fn sealed_memfd(content: &[u8]) -> io::Result<File> {
 
 #[cfg(test)]
 mod tests {
-    use super::{ProviderFiles, comm_target, sealed_memfd};
+    use super::{
+        INLINE_PATH_BYTES, MAX_PATH_BYTES, ProviderFiles, WorkloadPath, comm_target,
+        read_workload_path, sealed_memfd,
+    };
     use std::collections::HashMap;
     use std::io::Read as _;
     use std::os::unix::fs::PermissionsExt as _;
+
+    #[test]
+    #[allow(unsafe_code)]
+    fn read_workload_path_handles_inline_heap_and_page_boundaries() {
+        let pid = std::process::id();
+
+        // Empty and short paths stay inline on the stack.
+        let empty = c"";
+        let path = read_workload_path(pid, empty.as_ptr() as u64).unwrap();
+        assert!(matches!(path, WorkloadPath::Inline { len: 0, .. }));
+        assert_eq!(path.as_bytes(), b"");
+        assert_eq!(path.as_c_str(), c"");
+        assert_eq!(path.strip_leading_slash_c_str(), None);
+
+        let short = c"/usr/bin/true";
+        let path = read_workload_path(pid, short.as_ptr() as u64).unwrap();
+        assert!(matches!(path, WorkloadPath::Inline { .. }));
+        assert_eq!(path.as_bytes(), b"/usr/bin/true");
+        assert_eq!(path.as_c_str(), c"/usr/bin/true");
+        assert_eq!(path.strip_leading_slash_c_str(), Some(c"usr/bin/true"));
+
+        // Exact inline boundary (255 bytes + NUL = 256 bytes).
+        let mut max_inline = vec![b'a'; INLINE_PATH_BYTES - 1];
+        max_inline.push(0);
+        let path = read_workload_path(pid, max_inline.as_ptr() as u64).unwrap();
+        assert!(matches!(path, WorkloadPath::Inline { .. }));
+        assert_eq!(path.as_bytes().len(), INLINE_PATH_BYTES - 1);
+
+        // 256 bytes + NUL spills to heap cleanly.
+        let mut spilled = vec![b'b'; INLINE_PATH_BYTES];
+        spilled[0] = b'/';
+        spilled.push(0);
+        let path = read_workload_path(pid, spilled.as_ptr() as u64).unwrap();
+        assert!(matches!(path, WorkloadPath::Heap(_)));
+        assert_eq!(path.as_bytes(), &spilled[..INLINE_PATH_BYTES]);
+        assert_eq!(
+            path.strip_leading_slash_c_str().unwrap().to_bytes(),
+            &spilled[1..INLINE_PATH_BYTES]
+        );
+
+        // 600-byte path across multiple chunks.
+        let mut long = vec![b'c'; 600];
+        long.push(0);
+        let path = read_workload_path(pid, long.as_ptr() as u64).unwrap();
+        assert_eq!(path.as_bytes(), &long[..600]);
+
+        // Unterminated path >= MAX_PATH_BYTES returns ENAMETOOLONG.
+        let too_long = vec![b'd'; MAX_PATH_BYTES + 16];
+        let err = read_workload_path(pid, too_long.as_ptr() as u64)
+            .err()
+            .unwrap();
+        assert_eq!(err.raw_os_error(), Some(libc::ENAMETOOLONG));
+
+        // Path right before an unmapped guard page must not cross into it.
+        // SAFETY: page_size > 0; we map two anonymous pages, protect the second
+        // with PROT_NONE, read a path ending on the last byte of page 1, then unmap.
+        unsafe {
+            let page = usize::try_from(libc::sysconf(libc::_SC_PAGESIZE)).unwrap();
+            let base = libc::mmap(
+                std::ptr::null_mut(),
+                page * 2,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            );
+            assert_ne!(base, libc::MAP_FAILED);
+            assert_eq!(libc::mprotect(base.add(page), page, libc::PROT_NONE), 0);
+            let sample = b"/bin/true\0";
+            let dst = base.add(page - sample.len()).cast::<u8>();
+            std::ptr::copy_nonoverlapping(sample.as_ptr(), dst, sample.len());
+            let path = read_workload_path(pid, dst as u64).unwrap();
+            assert_eq!(path.as_bytes(), b"/bin/true");
+
+            // Make page 2 readable again and verify a path straddling the page boundary.
+            assert_eq!(
+                libc::mprotect(base.add(page), page, libc::PROT_READ | libc::PROT_WRITE),
+                0
+            );
+            let straddle = b"/usr/local/bin/example-straddling-page\0";
+            let dst = base.add(page - 10).cast::<u8>();
+            std::ptr::copy_nonoverlapping(straddle.as_ptr(), dst, straddle.len());
+            let path = read_workload_path(pid, dst as u64).unwrap();
+            assert_eq!(path.as_bytes(), &straddle[..straddle.len() - 1]);
+
+            assert_eq!(libc::munmap(base, page * 2), 0);
+        }
+    }
 
     #[test]
     fn comm_target_accepts_only_the_callers_own_thread_names() {

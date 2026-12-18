@@ -876,7 +876,7 @@ mod tests {
         workspace: Option<&std::path::Path>,
     ) -> LocalBoundaryExec {
         let (launcher, listener) =
-            crate::linux::workload_launcher::start().expect("start test workload launcher");
+            crate::linux::workload_launcher::start(false).expect("start test workload launcher");
         std::thread::spawn(move || {
             while let Ok(notification) = listener.receive() {
                 let syscall = i64::from(notification.syscall);

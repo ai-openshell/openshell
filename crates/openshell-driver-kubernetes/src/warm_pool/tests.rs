@@ -2318,6 +2318,28 @@ async fn warm_pools_leave_caller_image_pull_secrets_to_cold_creates() {
     );
 }
 
+#[tokio::test]
+async fn warm_claim_skips_pool_when_process_exec_events_enabled() {
+    let state = Arc::new(Mutex::new(State::default()));
+    let (driver, request, prepared) = Box::pin(ready_pool(state.clone(), 1)).await;
+    let mut sandbox = claiming_sandbox(&request, "logical-exec-events");
+    sandbox.spec.as_mut().unwrap().process_exec_events = true;
+    let (_api, _object, record) = claim_object(&driver, &prepared[0].resource).await;
+    assert!(
+        !driver.warm_shape_matches(&sandbox, &record).unwrap(),
+        "warm runtimes start with process_exec_events disabled and must not match"
+    );
+    assert!(
+        driver
+            .try_claim_warm_runtime(&sandbox, "openshell")
+            .await
+            .unwrap()
+            .is_none(),
+        "sandboxes requesting process exec events must not claim warm-pool runtimes"
+    );
+    assert!(state.lock().unwrap().activated.is_empty());
+}
+
 fn permit_next_attempt(state: &Arc<Mutex<State>>) {
     for entry in &mut state
         .lock()

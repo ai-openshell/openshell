@@ -140,7 +140,12 @@ impl KubernetesComputeDriver {
                 .await
                 .map(Some);
         }
-        if !self.config.warm_pool.enabled {
+        if !self.config.warm_pool.enabled
+            || sandbox
+                .spec
+                .as_ref()
+                .is_some_and(|spec| spec.process_exec_events)
+        {
             return Ok(None);
         }
         let Some(pools) = optional_pool_discovery(
@@ -654,6 +659,13 @@ impl KubernetesComputeDriver {
         // Warm runtimes render only gateway-wide pull Secrets, so a request that
         // selects its own must take the cold path, which renders and records them.
         if !caller_image_pull_secrets(sandbox).is_empty() {
+            return Ok(false);
+        }
+        if sandbox
+            .spec
+            .as_ref()
+            .is_some_and(|spec| spec.process_exec_events)
+        {
             return Ok(false);
         }
         let names = record.names();
