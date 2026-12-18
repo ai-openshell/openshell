@@ -1927,6 +1927,7 @@ gateway_pod_selector = { "app.kubernetes.io/name" = "openshell", "app.kubernetes
 
 [openshell.drivers.kubernetes.sandbox_runtime]
 # TLS-protected boundary listener reached only by the paired control pod.
+# Dedicated supervisors reserve 5501 for readiness.
 boundary_port = 5500
 ```
 
@@ -1953,8 +1954,7 @@ enforcement.
 
 Warm pooling is available for Kubernetes in `managed`, `shared` or `operator`
 workspace mode, with dedicated or shared supervisors, when the gateway has TLS and
-JWT signing. Dedicated warm supervisors reserve port 5501 for readiness, so
-`sandbox_runtime.boundary_port` must use another port. No capacity is created until a
+JWT signing. No capacity is created until a
 workspace admin creates a sandbox template that sets both
 `desired_service_level.startup.ready_within` and a positive `max_burst`.
 See [Sandbox Templates](/how-it-works/sandboxes/templates) for the CLI configuration.

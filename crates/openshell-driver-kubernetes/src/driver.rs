@@ -1364,7 +1364,7 @@ impl KubernetesComputeDriver {
             ));
         }
         config
-            .validate_dedicated_warm_supervision()
+            .validate_dedicated_supervision()
             .map_err(KubernetesDriverError::Precondition)?;
         Self::build(config, shutdown_rx, Some(supervision), network_trust_bundle).await
     }
