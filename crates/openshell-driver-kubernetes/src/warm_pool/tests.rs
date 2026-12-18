@@ -796,6 +796,7 @@ fn fixture(state: Arc<Mutex<State>>) -> KubernetesComputeDriver {
     let mut driver = KubernetesComputeDriver::new_for_test(config);
     driver.client = Client::new(service, "openshell");
     let supervision = SharedSupervision::new();
+    supervision.set_reconciler_leader(true);
     supervision
         .controller()
         .install_placement(Arc::new(Placement(state.clone())));
@@ -2232,7 +2233,7 @@ async fn collect_a_late_preparation_after_its_journal_disappears() {
     let prepared = driver.prepare_warm_runtime(&request()).await.unwrap();
     assert!(state.lock().unwrap().journal.is_none());
     driver
-        .sweep_unjournaled_spares(driver.warm_supervision().unwrap())
+        .sweep_unjournaled_spares(driver.warm_supervision().unwrap(), 1)
         .await
         .unwrap();
     assert!(
@@ -3558,6 +3559,7 @@ async fn only_the_reconciler_lease_holder_maintains_pools() {
     let state = Arc::new(Mutex::new(State::default()));
     let driver = fixture(state.clone());
     let supervision = driver.warm_supervision().unwrap().clone();
+    supervision.set_reconciler_leader(false);
     let (shutdown, rx) = tokio::sync::watch::channel(false);
     driver.spawn_warm_pool_reconciler(rx);
     tokio::time::sleep(Duration::from_secs(12)).await;
@@ -3577,7 +3579,6 @@ async fn a_pass_does_not_write_after_its_lease_term_ends() {
     let state = Arc::new(Mutex::new(State::default()));
     let driver = fixture(state.clone());
     let supervision = driver.warm_supervision().unwrap().clone();
-    supervision.set_reconciler_leader(true);
     let pool = driver.template_warm_pools(None).await.unwrap().remove(0);
     state.lock().unwrap().new_term_on_trust = Some(supervision.clone());
     let report = driver.reconcile_warm_pool(&pool).await.unwrap();
@@ -3593,6 +3594,19 @@ async fn a_pass_does_not_write_after_its_lease_term_ends() {
     );
     driver.reconcile_warm_pool(&pool).await.unwrap();
     assert!(state.lock().unwrap().journal.is_some());
+}
+
+#[tokio::test]
+async fn a_pass_without_the_lease_does_not_write() {
+    let state = Arc::new(Mutex::new(State::default()));
+    let driver = fixture(state.clone());
+    let pool = driver.template_warm_pools(None).await.unwrap().remove(0);
+    driver
+        .warm_supervision()
+        .unwrap()
+        .set_reconciler_leader(false);
+    driver.reconcile_warm_pool(&pool).await.unwrap();
+    assert!(state.lock().unwrap().journal.is_none());
 }
 
 #[tokio::test]

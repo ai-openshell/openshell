@@ -54,16 +54,33 @@ pub struct WarmPoolState {
 /// Stored shape that v0.1.12 and v0.1.13 gateways can still parse: they reject
 /// unknown fields and require `revision`. Active pools store the highest
 /// revision those gateways accept, without their `policy`, so they never adopt
-/// the pool and only finish cleanup; draining pools store their drain marker.
+/// the pool and only finish cleanup; draining pools store the drain marker and
+/// zero-target policy those gateways require to delete the journal.
 #[derive(Serialize, Deserialize)]
 struct StoredWarmPoolState {
     revision: u64,
     fingerprint: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    policy: Option<StoredWarmPoolPolicy>,
     entries: Vec<WarmPoolEntry>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct StoredWarmPoolPolicy {
+    target_size: u32,
+    max_size: u32,
+    max_age_secs: u64,
+    preparation_timeout_secs: u64,
 }
 
 const STORED_ACTIVE_REVISION: u64 = u64::MAX - 1;
 const STORED_DRAINING_REVISION: u64 = u64::MAX;
+const STORED_DRAINING_POLICY: StoredWarmPoolPolicy = StoredWarmPoolPolicy {
+    target_size: 0,
+    max_size: 1,
+    max_age_secs: 3600,
+    preparation_timeout_secs: 300,
+};
 
 impl From<StoredWarmPoolState> for WarmPoolState {
     fn from(stored: StoredWarmPoolState) -> Self {
@@ -84,6 +101,7 @@ impl From<WarmPoolState> for StoredWarmPoolState {
                 STORED_ACTIVE_REVISION
             },
             fingerprint: state.fingerprint,
+            policy: state.draining.then_some(STORED_DRAINING_POLICY),
             entries: state.entries,
         }
     }
@@ -166,8 +184,12 @@ mod tests {
         for draining in [false, true] {
             let json = serde_json::to_string(&state(draining)).unwrap();
             let old: V0113State = serde_json::from_str(&json).unwrap();
-            assert!(old.policy.is_none());
             assert_eq!(old.revision == u64::MAX, draining);
+            // v0.1.13 deletes a drained journal only with a zero-target policy.
+            assert_eq!(
+                old.policy.map(|policy| policy["target_size"].clone()),
+                draining.then(|| serde_json::json!(0))
+            );
             assert_eq!(
                 serde_json::from_str::<WarmPoolState>(&json).unwrap(),
                 state(draining)

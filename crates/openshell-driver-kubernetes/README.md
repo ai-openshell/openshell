@@ -277,16 +277,18 @@ renderers with fixed physical coordinates, bootstrap trust, and shared
 supervisor routing where applicable. It excludes inventory limits, request trace
 context, and unused configuration defaults. A different fingerprint retires
 every unclaimed entry and refills from the new configuration; claimed and
-reserved entries are untouched. A pass that changes nothing writes nothing, and
-a pass whose lease term ended, or whose lease expired without a renewal, does
-not write its journal. Entries retain their original credential epoch so
+reserved entries are untouched. A pass that changes nothing writes nothing.
+Passes and the orphan sweep act only under the lease term held before they read
+their inputs; if that term ends, or the lease expires without a renewal, they
+stop without writing. Entries retain their original credential epoch so
 retirement can finish after trust changes and physical deletion. Deleted
 templates leave journal tombstones marked `draining` that drain old inventory,
 even after restart, and are never cleared. Recreating a name gets a new pool.
 Journals ignore unknown fields so older journals stay readable. They are stored
-in the v0.1.12 and v0.1.13 shape (`revision`, no `draining` key, no `policy`):
-`u64::MAX` marks draining and `u64::MAX - 1` an active pool, so those gateways
-can parse them but never adopt the pool, only finishing its retirements.
+in the v0.1.12 and v0.1.13 shape (`revision`, no `draining` key): `u64::MAX - 1`
+with no `policy` marks an active pool, so those gateways parse it but never
+adopt or claim from it, only finishing its retirements. `u64::MAX` with a
+zero-target `policy` marks draining, which those gateways finish and delete.
 
 Each pool attempts at most `warm_pool.refill_per_pass` (default four)
 operations concurrently per pass, retries unfinished operations no sooner than
