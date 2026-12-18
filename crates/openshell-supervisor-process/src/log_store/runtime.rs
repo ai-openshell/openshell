@@ -150,10 +150,18 @@ pub fn set_directory(directory: std::path::PathBuf) -> io::Result<()> {
         .map_err(|_| io::Error::other("supervisor log directory already configured"))
 }
 
+/// API history shares the supervisor's log root with its native file outputs.
+pub fn history_directory(log_directory: &Path) -> std::path::PathBuf {
+    log_directory.join("history")
+}
+
 pub fn directory() -> std::path::PathBuf {
     DIRECTORY.get().cloned().unwrap_or_else(|| {
-        std::env::var_os("OPENSHELL_SUPERVISOR_LOG_DIRECTORY")
-            .map_or_else(|| "/var/log/openshell-history".into(), Into::into)
+        let root = std::env::var_os(openshell_core::sandbox_env::LOG_DIR).map_or_else(
+            || std::path::PathBuf::from(openshell_core::sandbox_env::DEFAULT_LOG_DIR),
+            std::path::PathBuf::from,
+        );
+        history_directory(&root)
     })
 }
 

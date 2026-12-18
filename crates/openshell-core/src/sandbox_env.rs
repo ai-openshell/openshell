@@ -32,7 +32,7 @@ pub const SSH_SOCKET_PATH: &str = "OPENSHELL_SSH_SOCKET_PATH";
 /// Log level for the sandbox supervisor (e.g. `"debug"`, `"info"`, `"warn"`).
 pub const LOG_LEVEL: &str = "OPENSHELL_LOG_LEVEL";
 
-/// Directory where the supervisor writes its rotated log files.
+/// Directory where the supervisor writes rotated logs and per-sandbox history.
 pub const LOG_DIR: &str = "OPENSHELL_LOG_DIR";
 
 /// Supervisor log directory when [`LOG_DIR`] is not set.

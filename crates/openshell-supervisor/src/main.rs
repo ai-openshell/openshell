@@ -207,21 +207,13 @@ struct Args {
     #[arg(long, default_value = "warn", env = openshell_core::sandbox_env::LOG_LEVEL)]
     log_level: String,
 
-    /// Directory for rotated supervisor log files.
+    /// Directory for rotated supervisor logs and per-sandbox history.
     #[arg(
         long,
         default_value = openshell_core::sandbox_env::DEFAULT_LOG_DIR,
         env = openshell_core::sandbox_env::LOG_DIR
     )]
     log_dir: PathBuf,
-
-    /// Supervisor-owned sandbox history directory, outside the workload.
-    #[arg(
-        long,
-        env = "OPENSHELL_SUPERVISOR_LOG_DIRECTORY",
-        default_value = "/var/log/openshell-history"
-    )]
-    log_directory: PathBuf,
 
     /// JSON supervisor log limits and inactive-history retention settings.
     #[arg(long, env = "OPENSHELL_SUPERVISOR_LOG_SETTINGS", default_value = "{}")]
@@ -716,8 +708,10 @@ fn main() -> Result<()> {
     let mut args = Args::parse();
     openshell_supervisor_process::log_store::runtime::configure(&args.log_settings)
         .into_diagnostic()?;
-    openshell_supervisor_process::log_store::runtime::set_directory(args.log_directory.clone())
-        .into_diagnostic()?;
+    openshell_supervisor_process::log_store::runtime::set_directory(
+        openshell_supervisor_process::log_store::runtime::history_directory(&args.log_dir),
+    )
+    .into_diagnostic()?;
     if args.mode == SupervisorMode::Shared {
         if args.warm_prepared_file.is_some() {
             return Err(miette::miette!(
@@ -851,7 +845,7 @@ fn main() -> Result<()> {
         openshell_crypto::tls::ensure_default_provider();
         let log_capture_state = if let Some(sandbox_id) = &args.sandbox_id {
             match openshell_supervisor_process::log_store::runtime::prepare_or_degrade(
-                &args.log_directory,
+                &openshell_supervisor_process::log_store::runtime::directory(),
                 sandbox_id,
             ) {
                 Some((sink, worker)) => {
@@ -1893,6 +1887,53 @@ mod tests {
         let args =
             Args::try_parse_from(["openshell-supervisor", "--log-dir", "/tmp/logs"]).unwrap();
         assert_eq!(args.log_dir, Path::new("/tmp/logs"));
+    }
+
+    #[tokio::test]
+    async fn configured_log_dir_contains_native_logs_and_sandbox_history() {
+        use openshell_supervisor_process::{
+            log_capture::LogLayer,
+            log_store::runtime::{LogRuntime, history_directory},
+        };
+
+        let root = tempfile::tempdir().unwrap();
+        let log_dir = root.path().join("custom-logs");
+        let args = Args::try_parse_from([
+            "openshell-supervisor",
+            "--log-dir",
+            log_dir.to_str().unwrap(),
+        ])
+        .unwrap();
+        let history = history_directory(&args.log_dir);
+        let (sink, worker) = LogRuntime::prepare(&history, "sb-layout").unwrap();
+        let worker = tokio::spawn(worker.run());
+        let (layers, guards, file_available) = logging::layers(
+            std::io::sink(),
+            &args.log_dir,
+            EnvFilter::new("info"),
+            Arc::new(AtomicBool::new(false)),
+        );
+        assert!(file_available);
+        let subscriber = tracing_subscriber::registry()
+            .with(layers)
+            .with(LogLayer::from_sink(sink));
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::info!("consolidated-log-root-marker");
+        });
+        worker.await.unwrap();
+        drop(guards);
+
+        let contains_marker = |directory: &Path, prefix: &str| {
+            std::fs::read_dir(directory).unwrap().any(|entry| {
+                let entry = entry.unwrap();
+                entry.file_name().to_string_lossy().starts_with(prefix)
+                    && std::fs::read_to_string(entry.path())
+                        .unwrap()
+                        .contains("consolidated-log-root-marker")
+            })
+        };
+        assert!(contains_marker(&log_dir, "openshell."));
+        assert!(contains_marker(&history.join("sb-layout"), "segment-"));
     }
 
     #[test]
