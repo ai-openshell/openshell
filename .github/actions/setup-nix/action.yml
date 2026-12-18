@@ -33,6 +33,7 @@ runs:
           http2 = false
 
     - name: Read Cachix push filter
+      if: inputs.cachix-auth-token != ''
       id: cachix
       shell: bash
       working-directory: ${{ github.action_path }}/../../..
