@@ -180,6 +180,42 @@ Placement runs in memory over the scheduler's live node view
    authoritative; if a node refuses, placement falls through to the next ranked
    candidate.
 
+## Runtime fault findings
+
+A VMM that a guest drives into a forbidden system call, a crash, or a panic
+dies at once. The daemon would otherwise see only that the instance exited. To
+keep that signal, the Firecracker backend configures the VMM's own telemetry
+for every instance. In jailer mode both files sit in the instance's chroot.
+
+- `metrics.fifo`: a named pipe that gets Firecracker's metrics, one JSON
+  object per line, every 60 s and once more as the VMM exits on a fatal
+  signal. Firecracker opens it non-blocking, so a slow or absent reader costs
+  lines and never stalls the VMM.
+- `firecracker.log`: Firecracker's log at `Warning` level. For a seccomp
+  violation it names the offending syscall.
+
+The daemon opens each pipe when the instance boots and drains it every second,
+and once more when it observes the exit. It watches `seccomp.num_faults`,
+`signals.sigsegv`, `signals.sigbus`, `signals.sigill`, `vmm.panic_count`
+(fatal) and `vcpu.failures` (repeatable). When one is non-zero it writes an
+OCSF Detection Finding (`class_uid` 2004) as one JSON line on standard output.
+Plain logs stay on standard error. The finding is set up as follows:
+
+- `device.uid` is the instance id (the id passed to Firecracker as `--id`), and
+  `device.container` is the sandbox.
+- Severity is Critical for a fatal counter and High for vCPU failures.
+- The counters and the last five log lines go under
+  `unmapped.runtime_telemetry`.
+- Each fatal counter is reported once per instance. vCPU failures are reported
+  at most once per 10 minutes per instance, and the increases withheld in
+  between are added to the next report.
+
+Both files are written by the VMM process, so the daemon reads only known
+counters, drops partial and oversized lines, and bounds the log tail and strips
+control characters from it. A fault in the moment between the VMM starting and
+the daemon opening its pipe can be missed, as can lines written while the
+daemon is down if the VMM also exits in that time.
+
 ## TODO
 
 - [x] **Local OCI image cache**: digest-addressed read-only ext4 disks shared

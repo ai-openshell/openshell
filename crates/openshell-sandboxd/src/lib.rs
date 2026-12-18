@@ -20,6 +20,8 @@ pub mod ext4;
 #[cfg(target_os = "linux")]
 pub mod image;
 #[cfg(target_os = "linux")]
+pub mod logging;
+#[cfg(target_os = "linux")]
 pub mod network;
 #[cfg(target_os = "linux")]
 pub mod node;
@@ -27,6 +29,8 @@ pub mod node;
 pub mod qualify;
 #[cfg(target_os = "linux")]
 pub mod runtime;
+#[cfg(target_os = "linux")]
+pub mod runtime_telemetry;
 #[cfg(target_os = "linux")]
 pub mod selftest;
 #[cfg(target_os = "linux")]
