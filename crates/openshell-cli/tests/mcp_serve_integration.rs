@@ -3,8 +3,22 @@
 //! `openshell mcp serve` writes nothing but JSON-RPC messages to stdout, even
 //! with verbose logging and no usable gateway.
 
-use std::io::Write;
+use std::io::{Read, Write};
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+/// How long the bridge may take to answer and exit once its stdin closes.
+const SERVE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Reads `pipe` to its end on another thread, so a full pipe cannot block the
+/// child while the test waits for it.
+fn read_in_background(mut pipe: impl Read + Send + 'static) -> std::thread::JoinHandle<String> {
+    std::thread::spawn(move || {
+        let mut text = String::new();
+        pipe.read_to_string(&mut text).unwrap();
+        text
+    })
+}
 
 fn serve(extra_args: &[&str], envs: &[(&str, &str)]) -> (Vec<String>, String) {
     let config_dir = tempfile::tempdir().unwrap();
@@ -43,10 +57,31 @@ fn serve(extra_args: &[&str], envs: &[(&str, &str)]) -> (Vec<String>, String) {
             .as_bytes(),
         )
         .unwrap();
-    let output = child.wait_with_output().unwrap();
-    assert!(output.status.success(), "{output:?}");
-    let stdout = String::from_utf8(output.stdout).unwrap();
-    let stderr = String::from_utf8(output.stderr).unwrap();
+    let stdout = read_in_background(child.stdout.take().unwrap());
+    let stderr = read_in_background(child.stderr.take().unwrap());
+    let deadline = Instant::now() + SERVE_TIMEOUT;
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break Some(status);
+        }
+        if Instant::now() >= deadline {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            break None;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let stdout = stdout.join().unwrap();
+    let stderr = stderr.join().unwrap();
+    match status {
+        Some(status) => assert!(
+            status.success(),
+            "{status}\nstdout: {stdout}\nstderr: {stderr}"
+        ),
+        None => panic!(
+            "`openshell mcp serve` did not exit within {SERVE_TIMEOUT:?} of its stdin closing\nstdout: {stdout}\nstderr: {stderr}"
+        ),
+    }
     (stdout.lines().map(str::to_string).collect(), stderr)
 }
 
@@ -68,7 +103,7 @@ fn without_a_gateway_every_call_gets_a_json_rpc_error() {
 
 #[test]
 fn with_an_unreachable_gateway_logs_stay_on_stderr() {
-    let (lines, stderr) = serve(&["-vvv", "--gateway-endpoint", "http://127.0.0.1:9"], &[]);
+    let (lines, stderr) = serve(&["-vvv", "--gateway-endpoint", "http://127.0.0.1:0"], &[]);
     assert_only_json_rpc(&lines, &stderr);
     assert!(lines[0].contains("cannot reach the gateway"), "{lines:?}");
 }

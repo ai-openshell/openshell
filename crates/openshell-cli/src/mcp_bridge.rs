@@ -640,7 +640,7 @@ mod tests {
         assert_eq!(ping["result"], json!({}));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_slow_call_does_not_hold_up_the_others() {
         let (writer, mut reader) = tokio::io::duplex(1 << 20);
         let send = |body: Vec<u8>| async move {

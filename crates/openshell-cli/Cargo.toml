@@ -100,6 +100,7 @@ reqwest = { workspace = true }
 russh = { workspace = true }
 serde_json = { workspace = true }
 temp-env = "0.3"
+tokio = { workspace = true, features = ["test-util"] }
 tokio-stream = { workspace = true }
 url = { workspace = true }
 wiremock = "0.6"
