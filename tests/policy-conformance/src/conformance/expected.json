@@ -314,6 +314,21 @@
     "3: REST and GraphQL paths/inspection / inspection": "Graphql/Enforce,Rest/Enforce",
     "4: REST and GraphQL paths/no endpoint path matches / request": "deny"
   },
+  "REST forbid GET": {
+    "0: HEAD under /admin / request": {
+      "cedar": "allow",
+      "yaml": "deny"
+    },
+    "1: GET under /admin / request": "deny",
+    "2: HEAD outside /admin / request": "allow",
+    "3: POST under /admin / request": "allow"
+  },
+  "REST forbid GET and HEAD": {
+    "0: HEAD under /admin / request": "deny",
+    "1: GET under /admin / request": "deny",
+    "2: HEAD outside /admin / request": "allow",
+    "3: POST under /admin / request": "allow"
+  },
   "Rest/Audit": {
     "0: relay/token_grant_ownership_tests.rs::audit_denial_does_not_authorize_a_grant / inspection": "Rest/Audit",
     "1: relay/token_grant_ownership_tests.rs::audit_denial_does_not_authorize_a_grant / request": "deny",
