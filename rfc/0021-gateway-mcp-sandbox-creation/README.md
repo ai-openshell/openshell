@@ -358,10 +358,13 @@ nothing, and the supervisor re-reads the stored copy, so the child keeps
 exactly its parent's policy. Supervisors need no change for this. A path the
 child's image needs but the parent's policy lacks is therefore not added.
 
-**Children always fail closed.** If a child cannot load its copy, it denies
-all new network access, whatever failure mode the gateway uses for other
-sandboxes: a child that kept an older copy could keep access its parent just
-lost.
+**Children fail closed on a rejected policy.** If a child rejects its copy, it
+denies all new network access, whatever failure mode the gateway uses for
+other sandboxes: a child that kept an older copy could keep access its parent
+just lost. A copy the child cannot activate because its provider environment
+or middleware could not be prepared is a different case: the child keeps its
+previous policy until a retry succeeds, as any sandbox does
+([#6749](https://github.com/ai-openshell/openshell/issues/6749)).
 
 **A child follows its parent's latest revision, loaded or not.** The copy
 happens at commit, before the parent loads the revision, and each sandbox
@@ -545,7 +548,10 @@ of its own, with the rate and window of the gateway's gRPC rate limit, before
 it is authenticated; a request over the limit gets `429`. A gateway with no
 gRPC rate limit has no `/mcp` counter. Each RPC a tool call makes takes one
 unit of the gRPC rate limit, as any caller's RPC does, and a tool call refused
-there is reported as `rate_limited` and retryable.
+there is reported as `rate_limited` and retryable. One case is not an error:
+once `create_sandbox` has made its sandbox, a refused check on that sandbox
+returns the sandbox with `ready: false`, and a call with the same name keeps
+waiting.
 
 ### Running work and collecting results
 

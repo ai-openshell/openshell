@@ -8,7 +8,7 @@ This appendix shows how a parent's policy reaches its children and what happens 
 - Each commit of a new parent revision copies it into every child at once. The copy does not wait for the parent to load the revision.
 - The same pass runs at gateway start and every 30 s, so a copy that failed is made again.
 - A child's supervisor still writes its startup policy back. The gateway answers OK and stores nothing.
-- Children always fail closed, whatever failure mode the gateway uses.
+- Children fail closed when they reject their copy, whatever failure mode the gateway uses. When a child cannot prepare its provider environment or middleware, it keeps its previous policy and retries, as any sandbox does ([#6749](https://github.com/ai-openshell/openshell/issues/6749)).
 - A provider the parent loses is removed from its children in the same store write. Every configuration build, readiness check and provider token request for a child also treats a provider as attached only while the parent has it.
 - A child whose parent record is gone keeps its last policy and loses its providers.
 - With `experimental_enable_child_sandboxes` off, the gateway stops copying policy into children, stops the periodic pass and stops removing a detached provider from children's records. Children that already exist still fail closed, still cannot change their policy, and still use a provider only while their parent has it.
@@ -64,7 +64,7 @@ The copy is the parent's revision cleaned exactly as a create cleans it, so a ch
 flowchart TD
     A["Child configuration is built"] --> P["Keep only the providers<br/>the parent still has;<br/>none when the parent record is gone"]
     P --> E["Serve the child's own latest revision,<br/>a copy of the parent's,<br/>mode fail_closed"]
-    E --> F{"Does the copy load on the child?"}
+    E --> F{"Does the child accept the copy?"}
     F -- yes --> G["Child enforces the parent's policy"]
     F -- no --> H["Child fails closed and denies all new egress"]
 ```
