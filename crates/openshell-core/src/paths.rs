@@ -104,14 +104,34 @@ pub fn xdg_data_dir() -> Result<PathBuf> {
 /// Create a directory (and parents) with owner-only permissions (`0o700`) on
 /// Unix. On non-Unix platforms, falls back to default permissions.
 ///
+/// An existing directory keeps its group access and only loses world access,
+/// so a group-shared gateway directory stays usable.
+///
 /// This should be used for any directory that contains sensitive material
 /// (tokens, private keys, certificates).
 pub fn create_dir_restricted(path: &Path) -> Result<()> {
+    let existed = path.is_dir();
     std::fs::create_dir_all(path)
         .into_diagnostic()
         .wrap_err_with(|| format!("failed to create {}", path.display()))?;
-    set_dir_owner_only(path)?;
-    Ok(())
+    #[cfg(unix)]
+    if existed {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(path)
+            .into_diagnostic()
+            .wrap_err_with(|| format!("failed to read permissions of {}", path.display()))?
+            .permissions()
+            .mode();
+        if mode & 0o007 != 0 {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode & !0o007))
+                .into_diagnostic()
+                .wrap_err_with(|| format!("failed to set permissions on {}", path.display()))?;
+        }
+        return Ok(());
+    }
+    #[cfg(not(unix))]
+    let _ = existed;
+    set_dir_owner_only(path)
 }
 
 /// Set a directory to owner-only access (`0o700`) on Unix.
@@ -243,6 +263,24 @@ mod tests {
         create_dir_restricted(&dir).unwrap();
         let mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o700, "expected 0700, got {mode:04o}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn create_dir_restricted_keeps_group_access_on_existing_dir() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("shared");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o750)).unwrap();
+        create_dir_restricted(&dir).unwrap();
+        let mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o750, "expected 0750, got {mode:04o}");
+
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        create_dir_restricted(&dir).unwrap();
+        let mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o750, "expected 0750, got {mode:04o}");
     }
 
     #[cfg(unix)]
