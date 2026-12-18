@@ -1262,12 +1262,8 @@ async fn create_child(call: &Call<'_>, arguments: &Value) -> Result<Value, ToolE
         Box::pin(client.create_sandbox(call.request(request)));
     match pending.await {
         Ok(created) => {
-            let id = created
-                .into_inner()
-                .sandbox
-                .map(|sandbox| sandbox.object_id().to_string())
-                .unwrap_or_default();
-            wait_until_ready(call, &args.name, &id, false).await
+            let created = created.into_inner().sandbox.unwrap_or_default();
+            wait_until_ready(call, &created, false).await
         }
         // A create racing the lookup above.
         Err(status) if status.code() == tonic::Code::AlreadyExists => {
@@ -1340,24 +1336,38 @@ async fn wait_for_existing(
             withheld: None,
         }));
     }
-    wait_until_ready(call, name, existing.object_id(), true).await
+    wait_until_ready(call, existing, true).await
 }
 
-/// Poll the caller's sandboxes until the sandbox `id`, named `name`, is ready
-/// or failed, for at most the create wait. Still provisioning at the end is
-/// not an error. The wait follows the id: a name can be reused once its
-/// sandbox is deleted.
+/// Poll the caller's sandboxes until `sandbox` is ready or failed, for at
+/// most the create wait. Still provisioning at the end is not an error. The
+/// wait follows the id: a name can be reused once its sandbox is deleted.
 async fn wait_until_ready(
     call: &Call<'_>,
-    name: &str,
-    id: &str,
+    sandbox: &Sandbox,
     already_existed: bool,
 ) -> Result<Value, ToolError> {
+    let (name, id) = (sandbox.object_name(), sandbox.object_id());
     let wait = call.connection.create_wait;
     let deadline = tokio::time::Instant::now() + wait.limit;
     let mut pause = wait.first_poll;
+    let mut last_seen = child_summary(sandbox);
     loop {
-        let found = find_child(call, name).await?;
+        let found = match find_child(call, name).await {
+            // The sandbox exists, so a poll the gRPC rate limit refuses is
+            // not a failed create. As far as this call can tell the sandbox
+            // is still starting, and a call with the same name finds it.
+            Err(ToolError::Refused(refusal)) if refusal.code == "rate_limited" => {
+                let mut reply = last_seen;
+                reply["already_existed"] = json!(already_existed);
+                reply["ready"] = json!(false);
+                reply["message"] = json!(format!(
+                    "the gateway's rate limit ended the wait for sandbox '{name}'; call create_sandbox again with the same name to keep waiting"
+                ));
+                return Ok(reply);
+            }
+            found => found?,
+        };
         let Some(child) = found.filter(|child| child.object_id() == id) else {
             return Err(ToolError::Refused(Refusal {
                 code: "not_found",
@@ -1367,6 +1377,7 @@ async fn wait_until_ready(
             }));
         };
         let mut reply = child_summary(&child);
+        last_seen = reply.clone();
         reply["already_existed"] = json!(already_existed);
         match SandboxPhase::try_from(child.phase()).unwrap_or(SandboxPhase::Unknown) {
             SandboxPhase::Ready => return Ok(reply),

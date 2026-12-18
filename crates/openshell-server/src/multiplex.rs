@@ -2862,18 +2862,21 @@ mod tests {
         assert_eq!(grpc_status_from_response(&exhausted), "8");
     }
 
-    /// A `/mcp` request and the RPC its tool makes each take a unit. With a
-    /// limit of one and no other traffic, a list call still reaches its RPC,
-    /// because the request is not counted against the RPC's limiter.
-    #[tokio::test]
-    async fn an_mcp_request_does_not_take_the_unit_its_rpc_needs() {
+    /// A gateway whose gRPC and `/mcp` limits are each `limit` requests per
+    /// window, a sandbox `lead` with a policy, and the `/mcp` connection of a
+    /// rate-limited gRPC stack that authenticates every caller as `lead`.
+    async fn mcp_at_a_limit_of(limit: u64) -> (Arc<ServerState>, crate::mcp::McpConnection) {
         use crate::auth::authenticator::test_support::MockAuthenticator;
         use crate::auth::authenticator::{Authentication, AuthenticatorChain};
         use crate::auth::principal::{Principal, SandboxIdentitySource, SandboxPrincipal};
+        use crate::policy_store::PolicyStoreExt as _;
 
         let mut state = crate::grpc::test_support::test_server_state().await;
         let inner = Arc::get_mut(&mut state).unwrap();
-        inner.config = inner.config.clone().with_grpc_rate_limit(Some(1), Some(60));
+        inner.config = inner
+            .config
+            .clone()
+            .with_grpc_rate_limit(Some(limit), Some(60));
         inner.config.enable_child_sandboxes = true;
         inner.compute = inner.compute.clone().with_child_sandboxes(true);
         inner.grpc_rate_limiter = GrpcRateLimiter::from_config(&inner.config);
@@ -2889,6 +2892,20 @@ mod tests {
                 }),
                 ..Default::default()
             })
+            .await
+            .unwrap();
+        // A child copies its parent's policy, so the parent needs one.
+        let policy = openshell_policy::restrictive_default_policy();
+        state
+            .store
+            .put_policy_revision(
+                "lead-policy-1",
+                "lead-id",
+                "default",
+                1,
+                &policy.encode_to_vec(),
+                &openshell_core::policy_identity::deterministic_policy_hash(&policy),
+            )
             .await
             .unwrap();
 
@@ -2912,36 +2929,91 @@ mod tests {
             &state,
             stack.caller_authenticator(),
             GrpcRateLimitService::new(stack, state.grpc_rate_limiter.clone()),
-        );
-        let list = || {
-            let body = serde_json::json!({
-                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
-                "params": {"name": "list", "arguments": {}},
-            });
-            crate::mcp::router()
-                .layer(axum::Extension(connection.clone()))
-                .oneshot(
-                    Request::post("/mcp")
-                        .header("content-type", "application/json")
-                        .header("authorization", "Bearer caller-token")
-                        .body(axum::body::Body::from(body.to_string()))
-                        .unwrap(),
-                )
-        };
-
-        let response = list().await.unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-        let reply: serde_json::Value = serde_json::from_slice(
-            &axum::body::to_bytes(response.into_body(), usize::MAX)
-                .await
-                .unwrap(),
         )
-        .unwrap();
+        .with_short_create_wait();
+        (state, connection)
+    }
+
+    /// Call one MCP tool on `connection` and return the HTTP status and reply.
+    async fn call_mcp_tool(
+        connection: &crate::mcp::McpConnection,
+        tool: &str,
+        arguments: serde_json::Value,
+    ) -> (StatusCode, serde_json::Value) {
+        let body = serde_json::json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": tool, "arguments": arguments},
+        });
+        let response = crate::mcp::router()
+            .layer(axum::Extension(connection.clone()))
+            .oneshot(
+                Request::post("/mcp")
+                    .header("content-type", "application/json")
+                    .header("authorization", "Bearer caller-token")
+                    .body(axum::body::Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap_or_default())
+    }
+
+    /// A `/mcp` request and the RPC its tool makes each take a unit. With a
+    /// limit of one and no other traffic, a list call still reaches its RPC,
+    /// because the request is not counted against the RPC's limiter.
+    #[tokio::test]
+    async fn an_mcp_request_does_not_take_the_unit_its_rpc_needs() {
+        let (_state, connection) = mcp_at_a_limit_of(1).await;
+
+        let (status, reply) = call_mcp_tool(&connection, "list", serde_json::json!({})).await;
+        assert_eq!(status, StatusCode::OK);
         assert_eq!(reply["result"]["isError"], false, "{reply}");
 
         // The request's own limit is one as well, so the next is refused.
-        let response = list().await.unwrap();
-        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        let (status, _) = call_mcp_tool(&connection, "list", serde_json::json!({})).await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    }
+
+    /// The sandbox exists once its create returns. A look at it that the
+    /// gRPC rate limit refuses is reported as a sandbox that is still
+    /// starting, not as a failed create.
+    #[tokio::test]
+    async fn an_mcp_create_rate_limited_while_it_waits_returns_the_sandbox() {
+        // Two units: the name lookup and the create. The first look at the
+        // new sandbox is the third request in the window.
+        let (state, connection) = mcp_at_a_limit_of(2).await;
+
+        let (status, reply) = call_mcp_tool(
+            &connection,
+            "create_sandbox",
+            serde_json::json!({"name": "w1"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let result = &reply["result"];
+        assert_eq!(result["isError"], false, "{reply}");
+        let created = &result["structuredContent"];
+        let stored = state
+            .store
+            .get_message_by_name::<openshell_core::proto::Sandbox>("default", "w1")
+            .await
+            .unwrap()
+            .expect("the create reached the store");
+        assert_eq!(created["id"], stored.metadata.as_ref().unwrap().id.as_str());
+        assert_eq!(created["name"], "w1");
+        assert_eq!(created["state"], "provisioning");
+        assert_eq!(created["already_existed"], false);
+        assert_eq!(created["ready"], false);
+        assert!(created.get("timed_out").is_none(), "{reply}");
+        let message = created["message"].as_str().unwrap();
+        assert!(
+            message.contains("call create_sandbox again with the same name to keep waiting"),
+            "{message}"
+        );
     }
 
     #[tokio::test]
