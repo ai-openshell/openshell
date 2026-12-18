@@ -709,7 +709,7 @@ The other limits are fixed in this version:
 | Templates offered to an agent | 50 |
 | MCP request body | 1 MiB (413), read within 30 s (408) |
 | MCP request rate | The gRPC rate limit's rate and window, on a counter of its own (429) |
-| Sandbox door | 8 calls at once per sandbox (503 beyond that), 1 MiB request (413), 4 MiB reply (502), 60 s per call (504) |
+| Sandbox door | 8 calls at once per sandbox (503 beyond that), 1 MiB request (413), 4 MiB reply (502), 90 s per call (504) |
 
 ### Lifecycle
 
