@@ -3110,9 +3110,10 @@ impl ComputeRuntime {
                 .and_then(|spec| spec.template.as_ref()),
         )?;
         let expected_runtime_identity = sandbox_compute_runtime_identity(&previous);
+        let timed_out = provisioning_deadline::timed_out(&previous);
         // One owned operation covers both calls. A NotFound response alone
         // does not end ownership while the recovery create can still run.
-        let recreate = if provisioning_deadline::timed_out(&previous) {
+        let recreate = if timed_out {
             let mut driver_sandbox = self.driver_sandbox_for_launch(&starting)?;
             if let Some(spec) = driver_sandbox.spec.as_mut() {
                 spec.launch_authentication
@@ -3128,43 +3129,30 @@ impl ComputeRuntime {
         // provisioning input from mutable runtime inspection output.
         let request =
             self.driver_start_request(&starting, launch_authentication, expected_runtime_identity)?;
+        let stop_before_start = !timed_out && start_requires_prestop(&previous);
+        let retry_stuck_starting = previous.phase() == SandboxPhase::Starting as i32
+            && in_flight_resume_intent(&starting).is_none()
+            && recreate.is_none();
         let driver = self.driver.clone();
         let operation_id = sandbox_id.clone();
-        let result = Box::pin(self.await_provisioning_operation(&starting, async move {
-            let response = driver
-                .call_owned(
-                    openshell_otel::rpc::START_SANDBOX,
-                    Some(&operation_id),
-                    move |driver| async move { driver.start_sandbox(Request::new(request)).await },
-                )
-                .await;
-            match (response, recreate) {
-                (Err(error), Some(driver_sandbox)) if error.code() == Code::NotFound => {
-                    driver
-                        .call_owned(
-                            openshell_otel::rpc::CREATE_SANDBOX,
-                            Some(&operation_id),
-                            move |driver| async move {
-                                use openshell_core::proto::compute::v1::StartSandboxResponse;
-                                let response = driver
-                                    .create_sandbox(Request::new(CreateSandboxRequest {
-                                        sandbox: Some(driver_sandbox),
-                                    }))
-                                    .await?;
-                                Ok(tonic::Response::new(StartSandboxResponse {
-                                    runtime_identity: response.into_inner().runtime_identity,
-                                }))
-                            },
-                        )
-                        .await
-                }
-                (response, _) => response,
-            }
-        }))
+        let stop_sandbox_name = starting.object_name().to_string();
+        let result = Box::pin(self.await_provisioning_operation(
+            &starting,
+            execute_owned_start_operation(
+                driver,
+                operation_id,
+                sandbox_id.clone(),
+                stop_sandbox_name,
+                request,
+                recreate,
+                stop_before_start,
+                retry_stuck_starting,
+            ),
+        ))
         .await;
 
         match result {
-            Ok((response, starting)) => {
+            Ok((StartDriverOutcome::Started(response), starting)) => {
                 provisioning_operation::ensure_current_result(&starting, &starting)?;
                 let runtime_identity = response.into_inner().runtime_identity;
                 if self.supports_sandbox_authentication() && runtime_identity.is_empty() {
@@ -3222,6 +3210,42 @@ impl ComputeRuntime {
                 self.sandbox_watch_bus.notify(&sandbox_id);
                 Ok(latest)
             }
+            Ok((StartDriverOutcome::StopFailed { status }, settled)) => {
+                provisioning_operation::ensure_current_result(&settled, &settled)?;
+                let recovery = StartFailureRecovery {
+                    status: &status,
+                    stop_failed: true,
+                    stopped_first: false,
+                };
+                let _ = self
+                    .recover_failed_start(&lifecycle_guard, &settled, &previous, recovery)
+                    .await;
+                Err(Status::new(
+                    status.code(),
+                    format!("start sandbox failed: {}", status.message()),
+                ))
+            }
+            Ok((
+                StartDriverOutcome::StartFailed {
+                    status,
+                    stopped_first,
+                },
+                settled,
+            )) => {
+                provisioning_operation::ensure_current_result(&settled, &settled)?;
+                let recovery = StartFailureRecovery {
+                    status: &status,
+                    stop_failed: false,
+                    stopped_first,
+                };
+                let _ = self
+                    .recover_failed_start(&lifecycle_guard, &settled, &previous, recovery)
+                    .await;
+                Err(Status::new(
+                    status.code(),
+                    format!("start sandbox failed: {}", status.message()),
+                ))
+            }
             Err(
                 ProvisioningOperationError::Monitor(error)
                 | ProvisioningOperationError::Unsettled(error),
@@ -3231,8 +3255,13 @@ impl ComputeRuntime {
                 settled,
             }) => {
                 provisioning_operation::ensure_current_result(&settled, &settled)?;
+                let recovery = StartFailureRecovery {
+                    status: &err,
+                    stop_failed: false,
+                    stopped_first: stop_before_start,
+                };
                 let _ = self
-                    .recover_failed_lifecycle(&lifecycle_guard, &settled, &previous, false)
+                    .recover_failed_start(&lifecycle_guard, &settled, &previous, recovery)
                     .await;
                 Err(Status::new(
                     err.code(),
@@ -3480,6 +3509,23 @@ impl ComputeRuntime {
     /// The driver lookup deliberately runs without the sandbox's local
     /// mutation lock. The recovery write requires the same transition and can
     /// advance past versions written solely to record supervisor fences.
+    async fn recover_failed_start(
+        &self,
+        lifecycle_guard: &SandboxLifecycleGuard,
+        transition: &Sandbox,
+        previous: &Sandbox,
+        failure: StartFailureRecovery<'_>,
+    ) -> Option<Sandbox> {
+        self.recover_failed_lifecycle_inner(
+            lifecycle_guard,
+            transition,
+            previous,
+            false,
+            Some(failure),
+        )
+        .await
+    }
+
     async fn recover_failed_lifecycle(
         &self,
         lifecycle_guard: &SandboxLifecycleGuard,
@@ -3487,8 +3533,30 @@ impl ComputeRuntime {
         previous: &Sandbox,
         expected_stopped: bool,
     ) -> Option<Sandbox> {
+        self.recover_failed_lifecycle_inner(
+            lifecycle_guard,
+            transition,
+            previous,
+            expected_stopped,
+            None,
+        )
+        .await
+    }
+
+    async fn recover_failed_lifecycle_inner(
+        &self,
+        lifecycle_guard: &SandboxLifecycleGuard,
+        transition: &Sandbox,
+        previous: &Sandbox,
+        expected_stopped: bool,
+        start_failure: Option<StartFailureRecovery<'_>>,
+    ) -> Option<Sandbox> {
         let sandbox_id = transition.object_id();
         let sandbox_name = transition.object_name();
+        let start_definitely_failed = start_failure.as_ref().is_some_and(|failure| {
+            failure.stop_failed || is_definite_lifecycle_rejection(failure.status.code())
+        });
+        let previous_was_starting = previous.phase() == SandboxPhase::Starting as i32;
         let observed = tokio::time::timeout(
             Duration::from_secs(10),
             self.get_driver_sandbox(sandbox_id, sandbox_name),
@@ -3537,6 +3605,27 @@ impl ComputeRuntime {
                         let _ = self
                             .restore_lifecycle_snapshot(transition, &suspended)
                             .await;
+                    } else if start_definitely_failed {
+                        if !previous_was_starting {
+                            let _ = self.restore_lifecycle_snapshot(transition, previous).await;
+                        } else if backend_phase == SandboxPhase::Error {
+                            let _ = self
+                                .reconcile_lifecycle_snapshot(transition, &snapshot)
+                                .await;
+                        } else if let Some(failure) = start_failure {
+                            let target_phase = if failure.stopped_first {
+                                SandboxPhase::Stopped
+                            } else {
+                                SandboxPhase::Error
+                            };
+                            let _ = self
+                                .settle_stuck_starting_failure(
+                                    transition,
+                                    target_phase,
+                                    failure.status,
+                                )
+                                .await;
+                        }
                     }
                 } else if suspension_progressing || runtime_restart_during_stop {
                     // The backend has accepted the stop but has not finished
@@ -3545,8 +3634,9 @@ impl ComputeRuntime {
                     // durable transition so completion or recovery, rather than
                     // a watch snapshot, determines its terminal state.
                     debug!(sandbox_id, "Sandbox stop is still progressing");
-                } else if backend_phase == SandboxPhase::Error
-                    || observed_stopped == expected_stopped
+                } else if !start_definitely_failed
+                    && (backend_phase == SandboxPhase::Error
+                        || observed_stopped == expected_stopped)
                 {
                     if let Some(reconciled) = self
                         .reconcile_lifecycle_snapshot(transition, &snapshot)
@@ -3560,22 +3650,104 @@ impl ComputeRuntime {
                             "Failed to clean up sessions after reconciling stopped sandbox"
                         );
                     }
-                } else {
+                } else if start_definitely_failed
+                    && backend_phase == SandboxPhase::Error
+                    && previous_was_starting
+                {
+                    let _ = self
+                        .reconcile_lifecycle_snapshot(transition, &snapshot)
+                        .await;
+                } else if !previous_was_starting {
                     let _ = self.restore_lifecycle_snapshot(transition, previous).await;
+                } else if let Some(failure) = start_failure.filter(|_| start_definitely_failed) {
+                    let target_phase = if observed_stopped || failure.stopped_first {
+                        SandboxPhase::Stopped
+                    } else {
+                        SandboxPhase::Error
+                    };
+                    let _ = self
+                        .settle_stuck_starting_failure(transition, target_phase, failure.status)
+                        .await;
                 }
             }
             Ok(Some(_) | None) | Err(_) => {
-                // Without authoritative backend state, retain the durable
-                // transition rather than claiming the old running/stopped
-                // state. Startup recovery can safely retry the idempotent
-                // driver operation.
-                warn!(
-                    sandbox_id,
-                    "Could not resolve ambiguous sandbox lifecycle outcome; retaining transition"
-                );
+                if start_definitely_failed {
+                    if !previous_was_starting {
+                        let _ = self.restore_lifecycle_snapshot(transition, previous).await;
+                    } else if let Some(failure) = start_failure {
+                        let target_phase = if failure.stopped_first {
+                            SandboxPhase::Stopped
+                        } else {
+                            SandboxPhase::Error
+                        };
+                        let _ = self
+                            .settle_stuck_starting_failure(transition, target_phase, failure.status)
+                            .await;
+                    }
+                } else {
+                    // Without authoritative backend state, retain the durable
+                    // transition rather than claiming the old running/stopped
+                    // state. Startup recovery can safely retry the idempotent
+                    // driver operation.
+                    warn!(
+                        sandbox_id,
+                        "Could not resolve ambiguous sandbox lifecycle outcome; retaining transition"
+                    );
+                }
             }
         }
         None
+    }
+
+    async fn settle_stuck_starting_failure(
+        &self,
+        transition: &Sandbox,
+        target_phase: SandboxPhase,
+        status: &Status,
+    ) -> Option<Sandbox> {
+        if provisioning_deadline::timed_out(transition)
+            || provisioning_deadline::driver_operation_pending(transition)
+        {
+            return None;
+        }
+        let sandbox_id = transition.object_id().to_string();
+        let message = format!("start sandbox failed: {}", status.message());
+        let updated = match self
+            .update_lifecycle_snapshot(transition, |sandbox| {
+                apply_lifecycle_phase(
+                    sandbox,
+                    target_phase,
+                    "StartFailed",
+                    &message,
+                    self.image_preparation_timeout_seconds,
+                    self.provisioning_repair_window_ms,
+                );
+            })
+            .await
+        {
+            Ok(updated) => updated,
+            Err(err) => {
+                debug!(
+                    sandbox_id,
+                    error = %err,
+                    "Skipped stuck Starting rollback after concurrent change"
+                );
+                return None;
+            }
+        };
+        if target_phase == SandboxPhase::Stopped
+            && let Err(err) = self.cleanup_stopped_sandbox_sessions(&updated).await
+        {
+            warn!(
+                sandbox_id,
+                error = %err,
+                "Failed to clean up stopped sandbox sessions after failed start"
+            );
+        }
+        self.sandbox_index.update_from_sandbox(&updated);
+        self.notify_lifecycle_changed(&updated);
+        self.sandbox_watch_bus.notify(&sandbox_id);
+        Some(updated)
     }
 
     /// Called under the sandbox mutation lock after an authoritative lookup
@@ -5171,34 +5343,92 @@ impl ComputeRuntime {
                     // Recovery retains the original attempt and deadline. A
                     // stalled driver must release this lifecycle gate after
                     // expiry so the deadline worker can reclaim its compute.
-                    match Box::pin(
-                        self.await_provisioning_operation(
-                            &sandbox,
-                            self.driver.call_owned(
-                                openshell_otel::rpc::START_SANDBOX,
-                                Some(&sandbox_id),
-                                |driver| async move {
-                                    driver.start_sandbox(Request::new(request)).await
-                                },
-                            ),
+                    let retry_stuck_starting = in_flight_resume_intent(&sandbox).is_none()
+                        && !provisioning_deadline::timed_out(&sandbox);
+                    match Box::pin(self.await_provisioning_operation(
+                        &sandbox,
+                        execute_owned_start_operation(
+                            self.driver.clone(),
+                            sandbox_id.clone(),
+                            sandbox_id.clone(),
+                            sandbox.object_name().to_string(),
+                            request,
+                            None,
+                            false,
+                            retry_stuck_starting,
                         ),
-                    )
+                    ))
                     .await
                     {
-                        Ok((_, settled)) => {
+                        Ok((StartDriverOutcome::Started(_), settled)) => {
                             let updated = self.clear_resume_intent(*settled).await;
                             self.sandbox_index.update_from_sandbox(&updated);
                         }
-                        Err(err) => {
-                            warn!(sandbox_id = %sandbox.object_id(), error = %err, "Failed to recover sandbox start");
-                            if let ProvisioningOperationError::Driver { settled, .. } = err
-                                && in_flight_resume_intent(&settled).is_some()
+                        Ok((StartDriverOutcome::StopFailed { status }, settled)) => {
+                            warn!(
+                                sandbox_id = %sandbox.object_id(),
+                                error = %status,
+                                "Failed to recover sandbox start"
+                            );
+                            let recovery = StartFailureRecovery {
+                                status: &status,
+                                stop_failed: true,
+                                stopped_first: false,
+                            };
+                            let _ = Box::pin(self.recover_failed_start(
+                                &lifecycle_guard,
+                                &settled,
+                                &sandbox,
+                                recovery,
+                            ))
+                            .await;
+                        }
+                        Ok((
+                            StartDriverOutcome::StartFailed {
+                                status,
+                                stopped_first,
+                            },
+                            settled,
+                        )) => {
+                            warn!(
+                                sandbox_id = %sandbox.object_id(),
+                                error = %status,
+                                "Failed to recover sandbox start"
+                            );
+                            if in_flight_resume_intent(&settled).is_some()
+                                || stopped_first
+                                || is_definite_lifecycle_rejection(status.code())
                             {
-                                let _ = Box::pin(self.recover_failed_lifecycle(
+                                let recovery = StartFailureRecovery {
+                                    status: &status,
+                                    stop_failed: false,
+                                    stopped_first,
+                                };
+                                let _ = Box::pin(self.recover_failed_start(
                                     &lifecycle_guard,
                                     &settled,
                                     &sandbox,
-                                    false,
+                                    recovery,
+                                ))
+                                .await;
+                            }
+                        }
+                        Err(err) => {
+                            warn!(sandbox_id = %sandbox.object_id(), error = %err, "Failed to recover sandbox start");
+                            if let ProvisioningOperationError::Driver { status, settled } = err
+                                && (in_flight_resume_intent(&settled).is_some()
+                                    || is_definite_lifecycle_rejection(status.code()))
+                            {
+                                let recovery = StartFailureRecovery {
+                                    status: &status,
+                                    stop_failed: false,
+                                    stopped_first: false,
+                                };
+                                let _ = Box::pin(self.recover_failed_start(
+                                    &lifecycle_guard,
+                                    &settled,
+                                    &sandbox,
+                                    recovery,
                                 ))
                                 .await;
                             }
@@ -9512,6 +9742,173 @@ struct PersistedResumeIntent {
     restart_if_restore_fails: bool,
 }
 
+/// Completed or failed main processes can keep their previous generation's
+/// containers running, so `start_sandbox` must stop the old generation before
+/// launching a new one. `Suspended` and reclaimed timeout failures skip this.
+fn start_requires_prestop(previous: &Sandbox) -> bool {
+    previous.phase() == SandboxPhase::Completed as i32 || is_failed_main_process_result(previous)
+}
+
+/// Whether a driver status represents a definite rejection rather than an
+/// ambiguous transport, timeout, or internal execution outcome.
+fn is_definite_lifecycle_rejection(code: Code) -> bool {
+    matches!(
+        code,
+        Code::InvalidArgument
+            | Code::NotFound
+            | Code::AlreadyExists
+            | Code::PermissionDenied
+            | Code::FailedPrecondition
+            | Code::OutOfRange
+            | Code::Unimplemented
+            | Code::Unauthenticated
+            | Code::ResourceExhausted
+    )
+}
+
+fn is_unstopped_generation_precondition(status: &Status) -> bool {
+    if status.code() != Code::FailedPrecondition {
+        return false;
+    }
+    let message = status.message().to_ascii_lowercase();
+    message.contains("already running") || message.contains("stop the sandbox first")
+}
+
+enum StartDriverOutcome {
+    Started(tonic::Response<openshell_core::proto::compute::v1::StartSandboxResponse>),
+    StopFailed { status: Status },
+    StartFailed { status: Status, stopped_first: bool },
+}
+
+struct StartFailureRecovery<'a> {
+    status: &'a Status,
+    stop_failed: bool,
+    stopped_first: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_owned_start_operation(
+    driver: TracedDriver,
+    operation_id: String,
+    stop_sandbox_id: String,
+    stop_sandbox_name: String,
+    request: StartSandboxRequest,
+    recreate: Option<DriverSandbox>,
+    stop_before_start: bool,
+    retry_stuck_starting: bool,
+) -> Result<StartDriverOutcome, Status> {
+    if stop_before_start {
+        let stop_id = stop_sandbox_id.clone();
+        let stop_name = stop_sandbox_name.clone();
+        if let Err(status) = driver
+            .call_owned(
+                openshell_otel::rpc::STOP_SANDBOX,
+                Some(&operation_id),
+                move |driver| async move {
+                    driver
+                        .stop_sandbox(Request::new(StopSandboxRequest {
+                            sandbox_id: stop_id,
+                            name: stop_name,
+                        }))
+                        .await
+                },
+            )
+            .await
+        {
+            return Ok(StartDriverOutcome::StopFailed { status });
+        }
+    }
+
+    let retry_request =
+        (!stop_before_start && retry_stuck_starting && recreate.is_none()).then(|| request.clone());
+    let start_driver = driver.clone();
+    let start_operation_id = operation_id.clone();
+    let response = start_driver
+        .call_owned(
+            openshell_otel::rpc::START_SANDBOX,
+            Some(&start_operation_id),
+            move |driver| async move { driver.start_sandbox(Request::new(request)).await },
+        )
+        .await;
+    let start_result = match (response, recreate) {
+        (Err(error), Some(driver_sandbox)) if error.code() == Code::NotFound => {
+            driver
+                .call_owned(
+                    openshell_otel::rpc::CREATE_SANDBOX,
+                    Some(&operation_id),
+                    move |driver| async move {
+                        use openshell_core::proto::compute::v1::StartSandboxResponse;
+                        let response = driver
+                            .create_sandbox(Request::new(CreateSandboxRequest {
+                                sandbox: Some(driver_sandbox),
+                            }))
+                            .await?;
+                        Ok(tonic::Response::new(StartSandboxResponse {
+                            runtime_identity: response.into_inner().runtime_identity,
+                        }))
+                    },
+                )
+                .await
+        }
+        (response, _) => response,
+    };
+
+    match start_result {
+        Ok(response) => Ok(StartDriverOutcome::Started(response)),
+        Err(status) => {
+            // An already-stuck `Starting` sandbox may have an earlier
+            // generation still running, and `stop` rejects `Starting`. Only
+            // stop after `start_sandbox` proves a conflicting generation is
+            // active, so an in-flight start that is succeeding is untouched.
+            if let Some(retry_request) = retry_request
+                && is_unstopped_generation_precondition(&status)
+            {
+                let stop_id = stop_sandbox_id;
+                let stop_name = stop_sandbox_name;
+                if let Err(stop_status) = driver
+                    .call_owned(
+                        openshell_otel::rpc::STOP_SANDBOX,
+                        Some(&operation_id),
+                        move |driver| async move {
+                            driver
+                                .stop_sandbox(Request::new(StopSandboxRequest {
+                                    sandbox_id: stop_id,
+                                    name: stop_name,
+                                }))
+                                .await
+                        },
+                    )
+                    .await
+                {
+                    return Ok(StartDriverOutcome::StopFailed {
+                        status: stop_status,
+                    });
+                }
+                let retry_result = driver
+                    .call_owned(
+                        openshell_otel::rpc::START_SANDBOX,
+                        Some(&operation_id),
+                        move |driver| async move {
+                            driver.start_sandbox(Request::new(retry_request)).await
+                        },
+                    )
+                    .await;
+                return Ok(match retry_result {
+                    Ok(response) => StartDriverOutcome::Started(response),
+                    Err(retry_status) => StartDriverOutcome::StartFailed {
+                        status: retry_status,
+                        stopped_first: true,
+                    },
+                });
+            }
+            Ok(StartDriverOutcome::StartFailed {
+                status,
+                stopped_first: stop_before_start,
+            })
+        }
+    }
+}
+
 /// Record the intent of a new `Starting` transition for `generation`.
 ///
 /// Plain starts remove any prior intent so the driver discards retained
@@ -11205,6 +11602,7 @@ mod tests {
     enum ControlledLifecycleOutcome {
         Ok,
         NotFound,
+        Precondition(&'static str),
         Error(&'static str),
     }
 
@@ -11243,7 +11641,9 @@ mod tests {
         start_generations: TestMutex<Vec<String>>,
         start_expected_runtime_identities: TestMutex<Vec<String>>,
         start_outcome: TestMutex<ControlledLifecycleOutcome>,
+        start_outcomes: TestMutex<std::collections::VecDeque<ControlledLifecycleOutcome>>,
         start_resume_requests: TestMutex<Vec<(bool, bool)>>,
+        lifecycle_sequence: TestMutex<Vec<&'static str>>,
         suspend_started: Notify,
         suspend_release: Semaphore,
         suspend_blocked: AtomicBool,
@@ -11295,7 +11695,9 @@ mod tests {
                 start_generations: TestMutex::new(Vec::new()),
                 start_expected_runtime_identities: TestMutex::new(Vec::new()),
                 start_outcome: TestMutex::new(ControlledLifecycleOutcome::Ok),
+                start_outcomes: TestMutex::new(std::collections::VecDeque::new()),
                 start_resume_requests: TestMutex::new(Vec::new()),
+                lifecycle_sequence: TestMutex::new(Vec::new()),
                 suspend_started: Notify::new(),
                 suspend_release: Semaphore::new(0),
                 suspend_blocked: AtomicBool::new(false),
@@ -11369,6 +11771,25 @@ mod tests {
                 .start_outcome
                 .lock()
                 .expect("start outcome lock poisoned") = outcome;
+        }
+
+        fn queue_start_outcomes(
+            &self,
+            outcomes: impl IntoIterator<Item = ControlledLifecycleOutcome>,
+        ) {
+            let mut queue = self
+                .start_outcomes
+                .lock()
+                .expect("start outcomes lock poisoned");
+            queue.clear();
+            queue.extend(outcomes);
+        }
+
+        fn lifecycle_sequence(&self) -> Vec<&'static str> {
+            self.lifecycle_sequence
+                .lock()
+                .expect("lifecycle sequence lock poisoned")
+                .clone()
         }
 
         fn set_suspend_outcome(&self, outcome: ControlledLifecycleOutcome) {
@@ -11608,6 +12029,10 @@ mod tests {
                 .lock()
                 .expect("stop requests lock poisoned")
                 .push((request.sandbox_id, request.name));
+            self.lifecycle_sequence
+                .lock()
+                .expect("lifecycle sequence lock poisoned")
+                .push("stop");
             self.stop_calls.fetch_add(1, Ordering::SeqCst);
             // Observe backend absence before the barrier, as a STOP may do
             // before a concurrently submitted CREATE materializes compute.
@@ -11636,6 +12061,9 @@ mod tests {
             match outcome {
                 ControlledLifecycleOutcome::Ok => Ok(tonic::Response::new(StopSandboxResponse {})),
                 ControlledLifecycleOutcome::NotFound => Err(Status::not_found("sandbox not found")),
+                ControlledLifecycleOutcome::Precondition(message) => {
+                    Err(Status::failed_precondition(message))
+                }
                 ControlledLifecycleOutcome::Error(message) => Err(Status::internal(message)),
             }
         }
@@ -11665,6 +12093,10 @@ mod tests {
                 .lock()
                 .expect("start expected runtime identities lock poisoned")
                 .push(request.expected_runtime_identity);
+            self.lifecycle_sequence
+                .lock()
+                .expect("lifecycle sequence lock poisoned")
+                .push("start");
             self.start_calls.fetch_add(1, Ordering::SeqCst);
             self.start_started.notify_one();
             if self.start_blocked.load(Ordering::SeqCst) {
@@ -11676,10 +12108,16 @@ mod tests {
             }
             self.start_finished.notify_one();
             let outcome = self
-                .start_outcome
+                .start_outcomes
                 .lock()
-                .expect("start outcome lock poisoned")
-                .clone();
+                .expect("start outcomes lock poisoned")
+                .pop_front()
+                .unwrap_or_else(|| {
+                    self.start_outcome
+                        .lock()
+                        .expect("start outcome lock poisoned")
+                        .clone()
+                });
             match outcome {
                 ControlledLifecycleOutcome::Ok => Ok(tonic::Response::new(StartSandboxResponse {
                     runtime_identity: self
@@ -11689,6 +12127,9 @@ mod tests {
                         .clone(),
                 })),
                 ControlledLifecycleOutcome::NotFound => Err(Status::not_found("sandbox not found")),
+                ControlledLifecycleOutcome::Precondition(message) => {
+                    Err(Status::failed_precondition(message))
+                }
                 ControlledLifecycleOutcome::Error(message) => Err(Status::internal(message)),
             }
         }
@@ -11712,6 +12153,9 @@ mod tests {
                     Ok(tonic::Response::new(SuspendSandboxResponse {}))
                 }
                 ControlledLifecycleOutcome::NotFound => Err(Status::not_found("sandbox not found")),
+                ControlledLifecycleOutcome::Precondition(message) => {
+                    Err(Status::failed_precondition(message))
+                }
                 ControlledLifecycleOutcome::Error(message) => Err(Status::internal(message)),
             }
         }

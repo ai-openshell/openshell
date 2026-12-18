@@ -1122,3 +1122,262 @@ async fn supervisor_session_read_failure_surfaces_without_retry() {
         "the update stopped before its CAS"
     );
 }
+
+#[tokio::test]
+async fn start_from_completed_and_main_process_failed_stops_before_starting() {
+    for (id, name, exit_code) in [
+        ("sb-completed-start", "completed-start", 0),
+        ("sb-failed-main-start", "failed-main-start", 9),
+    ] {
+        let driver = ControlledDriver::new();
+        let runtime = test_runtime(driver.clone()).await;
+        let mut sandbox = sandbox_record(id, name, SandboxPhase::Ready);
+        apply_main_process_exit(&mut sandbox, "instance-1", exit_code);
+        runtime.store.put_message(&sandbox).await.unwrap();
+
+        let started = runtime.start_sandbox("default", name).await.unwrap();
+        assert_eq!(started.phase(), SandboxPhase::Starting as i32);
+        assert_eq!(
+            started.status.as_ref().and_then(|s| s.exit_code),
+            None,
+            "fresh start clears terminal exit code"
+        );
+        assert_eq!(driver.stop_calls(), 1);
+        assert_eq!(driver.start_calls(), 1);
+        assert_eq!(driver.lifecycle_sequence(), vec!["stop", "start"]);
+    }
+}
+
+#[tokio::test]
+async fn failed_pre_start_stop_aborts_start_and_restores_previous_phase() {
+    for (id, name, exit_code, expected_phase) in [
+        (
+            "sb-stop-fail-done",
+            "stop-fail-done",
+            0,
+            SandboxPhase::Completed,
+        ),
+        ("sb-stop-fail-err", "stop-fail-err", 9, SandboxPhase::Error),
+    ] {
+        let driver = ControlledDriver::new();
+        driver.set_stop_outcome(ControlledLifecycleOutcome::Error("stop failed"));
+        driver.set_get_outcome(ControlledGetOutcome::Sandbox(Box::new(
+            ready_driver_sandbox(id, name),
+        )));
+        let runtime = test_runtime(driver.clone()).await;
+        let mut sandbox = sandbox_record(id, name, SandboxPhase::Ready);
+        apply_main_process_exit(&mut sandbox, "instance-1", exit_code);
+        runtime.store.put_message(&sandbox).await.unwrap();
+
+        let error = runtime.start_sandbox("default", name).await.unwrap_err();
+        assert_eq!(error.code(), Code::Internal);
+        assert!(error.message().contains("stop failed"));
+        assert_eq!(driver.stop_calls(), 1);
+        assert_eq!(driver.start_calls(), 0, "failed stop must never call start");
+        assert_eq!(driver.lifecycle_sequence(), vec!["stop"]);
+
+        let restored = stored(&runtime, sandbox.object_id()).await;
+        assert_eq!(restored.phase(), expected_phase as i32);
+        assert_eq!(
+            restored.status.as_ref().and_then(|s| s.exit_code),
+            Some(exit_code)
+        );
+    }
+}
+
+#[tokio::test]
+async fn rejected_start_does_not_remain_in_starting() {
+    for (id, name, get_outcome) in [
+        (
+            "sb-reject-running",
+            "reject-running",
+            ControlledGetOutcome::Sandbox(Box::new(ready_driver_sandbox(
+                "sb-reject-running",
+                "reject-running",
+            ))),
+        ),
+        (
+            "sb-reject-missing",
+            "reject-missing",
+            ControlledGetOutcome::Missing,
+        ),
+    ] {
+        let driver = ControlledDriver::new();
+        driver.set_start_outcome(ControlledLifecycleOutcome::Precondition(
+            "Podman sandbox is already running generation gen-1",
+        ));
+        driver.set_get_outcome(get_outcome);
+        let runtime = test_runtime(driver.clone()).await;
+        let sandbox = sandbox_record(id, name, SandboxPhase::Stopped);
+        runtime.store.put_message(&sandbox).await.unwrap();
+
+        let error = runtime.start_sandbox("default", name).await.unwrap_err();
+        assert_eq!(error.code(), Code::FailedPrecondition);
+
+        let restored = stored(&runtime, sandbox.object_id()).await;
+        assert_eq!(restored.phase(), SandboxPhase::Stopped as i32);
+    }
+
+    let driver = ControlledDriver::new();
+    driver.set_start_outcome(ControlledLifecycleOutcome::Precondition("invalid volume"));
+    driver.set_get_outcome(ControlledGetOutcome::Sandbox(Box::new(
+        ready_driver_sandbox("sb-reject-completed", "reject-completed"),
+    )));
+    let runtime = test_runtime(driver.clone()).await;
+    let mut sandbox = sandbox_record(
+        "sb-reject-completed",
+        "reject-completed",
+        SandboxPhase::Ready,
+    );
+    apply_main_process_exit(&mut sandbox, "instance-1", 0);
+    runtime.store.put_message(&sandbox).await.unwrap();
+
+    let error = runtime
+        .start_sandbox("default", "reject-completed")
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), Code::FailedPrecondition);
+    assert_eq!(driver.lifecycle_sequence(), vec!["stop", "start"]);
+
+    let restored = stored(&runtime, sandbox.object_id()).await;
+    assert_eq!(restored.phase(), SandboxPhase::Completed as i32);
+}
+
+#[tokio::test]
+async fn already_stuck_starting_sandbox_recovers_without_killing_healthy_starts() {
+    // Stuck Starting with conflicting old generation stops and recovers.
+    let driver = ControlledDriver::new();
+    driver.queue_start_outcomes([
+        ControlledLifecycleOutcome::Precondition(
+            "Podman sandbox is already running generation gen-old",
+        ),
+        ControlledLifecycleOutcome::Ok,
+    ]);
+    let runtime = test_runtime(driver.clone()).await;
+    let sandbox = sandbox_record("sb-stuck-ok", "stuck-ok", SandboxPhase::Starting);
+    runtime.store.put_message(&sandbox).await.unwrap();
+
+    let started = runtime.start_sandbox("default", "stuck-ok").await.unwrap();
+    assert_eq!(started.phase(), SandboxPhase::Starting as i32);
+    assert_eq!(driver.lifecycle_sequence(), vec!["start", "stop", "start"]);
+    assert_eq!(driver.stop_calls(), 1);
+    assert_eq!(driver.start_calls(), 2);
+
+    // A healthy/succeeding Starting retry must not stop the runtime.
+    let healthy_driver = ControlledDriver::new();
+    let healthy_runtime = test_runtime(healthy_driver.clone()).await;
+    let healthy = sandbox_record("sb-healthy", "healthy", SandboxPhase::Starting);
+    healthy_runtime.store.put_message(&healthy).await.unwrap();
+
+    let retried = healthy_runtime
+        .start_sandbox("default", "healthy")
+        .await
+        .unwrap();
+    assert_eq!(retried.phase(), SandboxPhase::Starting as i32);
+    assert_eq!(healthy_driver.lifecycle_sequence(), vec!["start"]);
+    assert_eq!(healthy_driver.stop_calls(), 0);
+
+    // Stuck Starting recovery aborts before second start if stop fails and exits Starting.
+    let stop_fail_driver = ControlledDriver::new();
+    stop_fail_driver.queue_start_outcomes([ControlledLifecycleOutcome::Precondition(
+        "Docker sandbox is already running generation gen-old",
+    )]);
+    stop_fail_driver.set_stop_outcome(ControlledLifecycleOutcome::Error("stop failed"));
+    stop_fail_driver.set_get_outcome(ControlledGetOutcome::Sandbox(Box::new(
+        ready_driver_sandbox("sb-stuck-stop-err", "stuck-stop-err"),
+    )));
+    let stop_fail_runtime = test_runtime(stop_fail_driver.clone()).await;
+    let stuck_stop_fail = sandbox_record(
+        "sb-stuck-stop-err",
+        "stuck-stop-err",
+        SandboxPhase::Starting,
+    );
+    stop_fail_runtime
+        .store
+        .put_message(&stuck_stop_fail)
+        .await
+        .unwrap();
+
+    let error = stop_fail_runtime
+        .start_sandbox("default", "stuck-stop-err")
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), Code::Internal);
+    assert_eq!(stop_fail_driver.lifecycle_sequence(), vec!["start", "stop"]);
+    assert_eq!(stop_fail_driver.start_calls(), 1);
+    let settled = stored(&stop_fail_runtime, stuck_stop_fail.object_id()).await;
+    assert_eq!(settled.phase(), SandboxPhase::Error as i32);
+    assert_eq!(ready_condition(&settled).unwrap().reason, "StartFailed");
+
+    // Stuck Starting whose stop succeeds and retry fails settles as Stopped (not Starting).
+    let retry_fail_driver = ControlledDriver::new();
+    retry_fail_driver.queue_start_outcomes([
+        ControlledLifecycleOutcome::Precondition(
+            "VM sandbox is already running generation gen-old",
+        ),
+        ControlledLifecycleOutcome::Precondition("volume missing"),
+    ]);
+    retry_fail_driver.set_get_outcome(ControlledGetOutcome::Sandbox(Box::new(
+        ready_driver_sandbox("sb-stuck-retry-err", "stuck-retry-err"),
+    )));
+    let retry_fail_runtime = test_runtime(retry_fail_driver.clone()).await;
+    let stuck_retry_fail = sandbox_record(
+        "sb-stuck-retry-err",
+        "stuck-retry-err",
+        SandboxPhase::Starting,
+    );
+    retry_fail_runtime
+        .store
+        .put_message(&stuck_retry_fail)
+        .await
+        .unwrap();
+
+    let error = retry_fail_runtime
+        .start_sandbox("default", "stuck-retry-err")
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), Code::FailedPrecondition);
+    assert_eq!(
+        retry_fail_driver.lifecycle_sequence(),
+        vec!["start", "stop", "start"]
+    );
+    let settled = stored(&retry_fail_runtime, stuck_retry_fail.object_id()).await;
+    assert_eq!(settled.phase(), SandboxPhase::Stopped as i32);
+    assert_eq!(ready_condition(&settled).unwrap().reason, "StartFailed");
+}
+
+#[tokio::test]
+async fn cancelled_completed_start_finishes_stop_then_start_without_gap() {
+    let driver = ControlledDriver::new();
+    driver.block_stop();
+    let runtime = test_runtime(driver.clone()).await;
+    let mut sandbox = sandbox_record("sb-cancel-start", "cancel-start", SandboxPhase::Ready);
+    apply_main_process_exit(&mut sandbox, "instance-1", 0);
+    runtime.store.put_message(&sandbox).await.unwrap();
+
+    let start_runtime = runtime.clone();
+    let rpc =
+        tokio::spawn(async move { start_runtime.start_sandbox("default", "cancel-start").await });
+    tokio::time::timeout(Duration::from_secs(1), driver.stop_started.notified())
+        .await
+        .expect("pre-start stop should start");
+    rpc.abort();
+    let _ = rpc.await;
+
+    let stop_runtime = runtime.clone();
+    let concurrent_stop =
+        tokio::spawn(async move { stop_runtime.stop_sandbox("default", "cancel-start").await });
+    tokio::task::yield_now().await;
+    assert!(
+        !concurrent_stop.is_finished(),
+        "concurrent lifecycle calls wait while owned stop+start finishes"
+    );
+
+    driver.release_stop();
+    tokio::time::timeout(Duration::from_secs(1), driver.start_finished.notified())
+        .await
+        .expect("owned start should follow stop even after caller RPC cancellation");
+    assert_eq!(driver.lifecycle_sequence(), vec!["stop", "start"]);
+
+    let _ = concurrent_stop.await;
+}
