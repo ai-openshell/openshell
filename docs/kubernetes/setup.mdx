@@ -195,6 +195,48 @@ Secrets to limit the blast radius. The flag has no effect in managed mode, which
 rejects caller-selected pull Secrets. Leave both values disabled when callers do
 not select pull Secrets.
 
+### Manage supervisor egress in workspace namespaces
+
+By default, the Kubernetes driver creates `openshell-sandbox-supervisors`.
+Its empty egress rule allows every destination, even if another NetworkPolicy
+selects the same Pods and allows only DNS and the gateway.
+[Kubernetes combines the allowed destinations](https://kubernetes.io/docs/concepts/services-networking/network-policies/#the-two-sorts-of-pod-isolation).
+
+To manage egress for dedicated supervisors, set this value on the gateway release:
+
+```yaml
+gatewayConfig:
+  openshell.drivers.kubernetes:
+    create_supervisor_allow_all_egress_policy: false
+```
+
+This applies to every workspace the driver serves. If workspaces share a namespace,
+the selector below covers all dedicated supervisors in that namespace.
+The setting leaves the workload fence,
+control-channel policies and OpenShell sandbox policy in place. Shared supervisors
+in the gateway namespace have a separate Helm-managed policy.
+
+1. In each workspace namespace, install a separately named NetworkPolicy with
+   `policyTypes: [Egress]` selecting `openshell.ai/boundary-role: supervisor`.
+   Allow DNS (UDP and TCP 53), the gateway (TCP 8080 by default), the workload
+   boundary when the supervisor initiates the connection (TCP 5500 by default),
+   and the upstreams or proxy your applications need. Include any configured
+   telemetry endpoints. Check the actual ports and destinations in your release.
+   Without an egress policy selecting these Pods, Kubernetes allows egress by default.
+2. Upgrade the gateway with the setting above. Wait for all replicas to roll out
+   so an old driver cannot recreate the policy. The driver leaves existing policies
+   untouched.
+3. Inspect `openshell-sandbox-supervisors` in each namespace. Verify the labels
+   `openshell.ai/managed-by=openshell` and `openshell.ai/component=sandbox-supervisor-egress`,
+   the supervisor selector and `egress: [{}]`. Delete only that generated policy
+   after confirming ownership. Keep application-owned policies.
+4. On a cluster that enforces NetworkPolicy, start a sandbox whose OpenShell
+   policy allows direct connections to two reachable destinations with different
+   IP addresses. Bypass any upstream proxy for this test. Allow only one in the workspace
+   policy. Verify that the first connection succeeds and the second fails.
+   Restart the sandbox and confirm the generated policy stays absent after
+   reconciliation. If both succeed, check for other policies allowing egress.
+
 ### Store provider credentials in Kubernetes Secrets
 
 To store provider credentials as Kubernetes Secrets instead of in the gateway
