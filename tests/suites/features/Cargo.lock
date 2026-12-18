@@ -3393,6 +3393,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "privileged-vm"
+version = "0.0.0"
+dependencies = [
+ "openshell-testkit",
+]
+
+[[package]]
 name = "proc-macro2"
 version = "1.0.106"
 source = "registry+https://github.com/rust-lang/crates.io-index"

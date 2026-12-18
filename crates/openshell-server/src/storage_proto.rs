@@ -255,12 +255,14 @@ mod tests {
     // control protocols without changing durable schemas or discovery fields.
     // The unused legacy lease message and envelope field are deprecated.
     // Peer discovery notifications now carry an explicit workspace selector.
+    // SandboxSpec.privileged (tag 16) is additive and defaults to false for
+    // legacy records across both public and durable schemas.
     const PUBLIC_RPC_SCHEMA_SHA256: &str =
-        "96fb6db1940940014421958e0936f496a0ff118b0c7e7a2af1283b6ec7479806";
+        "7657f7f06acd3a41991b325a95db4b6dfc52a40d37b0433044f0a6287d65eacf";
     // The storage.v2 refresh root adds retired handles and the first mint's
     // provider revision. All fields from the prior root retain their wire tags.
     const DURABLE_SCHEMA_SHA256: &str =
-        "124aabb3b06bda5a35d247d0d052a6ff9204eda6affb281e19cd2548ff2cdf63";
+        "24883580ef34c630659bf7f78ef81475910d77cee4437055d5cb08293683d489";
     const PUBLIC_DURABLE_OVERLAP_SHA256: &str =
         "d0eead2cd403f6f52ecd9b7df73ca7db15e84dd847e11bc9d50469970204e589";
     // Encoded with the schema that omitted stable_placeholder. Keep these

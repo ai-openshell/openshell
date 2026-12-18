@@ -151,7 +151,7 @@ impl SelectedBackend {
         &self.descriptor.backend_name
     }
 
-    /// The account the runtime and workload run as.
+    /// The driver-owned identity (workspace owner for privileged guests).
     pub fn workload_identity(&self) -> &ResolvedWorkloadIdentity {
         &self.identity.workload_identity
     }
@@ -235,13 +235,17 @@ impl BackendSetup for OpenShellBackendSetup {
             generation: descriptor.generation.clone(),
             session_id: descriptor.session_id,
             workload_identity: descriptor.workload_identity.clone(),
-            vm_policy_identity: descriptor
-                .resource_claims
-                .contains_key("vm.generation")
-                .then_some(super::VmPolicyIdentity {
-                    uid: descriptor.workload_identity.uid,
-                    gid: descriptor.workload_identity.gid,
-                }),
+            vm_policy_identity: if descriptor.privileged_profile()?.is_some() {
+                Some(super::VmPolicyIdentity::GuestRoot)
+            } else {
+                descriptor
+                    .resource_claims
+                    .contains_key("vm.generation")
+                    .then_some(super::VmPolicyIdentity::DriverOwned {
+                        uid: descriptor.workload_identity.uid,
+                        gid: descriptor.workload_identity.gid,
+                    })
+            },
         };
         let transport = openshell_sandbox_backend::BoundaryTransport::for_descriptor(&descriptor)?;
         Ok((
@@ -320,7 +324,9 @@ impl BackendSetup for RoutedBackendSetup {
             generation: descriptor.generation.clone(),
             session_id: descriptor.session_id,
             workload_identity: descriptor.workload_identity.clone(),
-            vm_policy_identity: None,
+            vm_policy_identity: descriptor
+                .privileged_profile()?
+                .map(|_| super::VmPolicyIdentity::GuestRoot),
         };
         Ok((
             identity,

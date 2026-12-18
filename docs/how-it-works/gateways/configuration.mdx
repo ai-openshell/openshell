@@ -1807,6 +1807,11 @@ workspace_default_storage_size = "10Gi"
 # Kubernetes RuntimeClass for dedicated supervisor pods. Only the administrator
 # sets it. It never inherits the workload class. Empty (default) = omit.
 # supervisor_runtime_class_name = "kata-supervisor"
+# For privileged sandboxes, use a dedicated VM per Pod with BPF LSM
+# enabled, kernel BTF, and a writable cgroup v2 freezer. Verify the runtime
+# handler on every eligible node. A shared host kernel is unsafe here.
+# Leave this empty to reject privileged sandboxes.
+# privileged_runtime_class_name = "kata-qemu"
 # Pod annotation keys that sandbox templates may set. Each entry is an exact
 # key or a `<domain>/*` wildcard. Empty (default) rejects every template
 # annotation. Keys under openshell.ai (OpenShell sandbox identity) and

@@ -742,7 +742,13 @@ fn standard_setup_decodes_native_descriptor_and_preserves_vm_identity() {
         let projected = selected.vm_policy_identity();
         assert_eq!(projected.is_some(), is_vm);
         if let Some(projected) = projected {
-            assert_eq!((projected.uid, projected.gid), (1000, 1001));
+            assert!(matches!(
+                projected,
+                crate::VmPolicyIdentity::DriverOwned {
+                    uid: 1000,
+                    gid: 1001
+                }
+            ));
             for (user, group, accepted) in [
                 ("1000", "1001", true),
                 ("1001", "sandbox", false),

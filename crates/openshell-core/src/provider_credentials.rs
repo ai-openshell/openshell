@@ -945,15 +945,30 @@ impl ProviderCredentialState {
         &self,
         expected_revision: u64,
         revision: u64,
-        mut child_env: HashMap<String, String>,
+        child_env: HashMap<String, String>,
     ) -> std::io::Result<u64> {
+        self.install_child_env_with_files(expected_revision, revision, child_env, || Ok(()))
+            .map(|conflict| conflict.unwrap_or(revision))
+    }
+
+    /// Publish staged files before making their matching environment visible.
+    /// The callback runs under the credential write lock and must not reenter
+    /// this state. Returns the conflicting revision if publication was skipped.
+    pub fn install_child_env_with_files(
+        &self,
+        expected_revision: u64,
+        revision: u64,
+        mut child_env: HashMap<String, String>,
+        publish: impl FnOnce() -> std::io::Result<()>,
+    ) -> std::io::Result<Option<u64>> {
         let mut inner = self
             .inner
             .write()
             .map_err(|_| std::io::Error::other("provider credential state poisoned"))?;
         if expected_revision != inner.current.revision {
-            return Ok(inner.current.revision);
+            return Ok(Some(inner.current.revision));
         }
+        publish()?;
 
         // A failed refresh can clear the map without changing its provider
         // fingerprint. A matching expectation must therefore install even an
@@ -976,7 +991,7 @@ impl ProviderCredentialState {
         inner.known_static_credential_keys.clear();
         inner.static_credential_identity_epochs.clear();
         drop(inner.refreshed_versions());
-        Ok(revision)
+        Ok(None)
     }
 
     /// Read current provider configuration only when explicitly classified non-secret.

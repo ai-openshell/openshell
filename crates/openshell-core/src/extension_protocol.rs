@@ -43,6 +43,10 @@ pub const COMPUTE_ISOLATION_BACKEND: &str = "openshell.compute.isolation-backend
 /// Driver implements `SuspendSandbox` and resuming through `StartSandbox`.
 pub const COMPUTE_SUSPEND_RESUME: &str = "openshell.compute.suspend-resume";
 
+/// Driver supports `DriverSandboxSpec.privileged` (true guest root inside a
+/// hardened VM boundary with boot-once BPF LSM sealing).
+pub const COMPUTE_PRIVILEGED: &str = "openshell.compute.privileged";
+
 /// Optional stopped-state workload configuration updates retaining the resource and storage.
 pub const COMPUTE_UPDATE_SANDBOX_CONFIGURATION: &str =
     "openshell.compute.update-sandbox-configuration";

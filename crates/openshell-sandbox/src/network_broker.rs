@@ -784,7 +784,8 @@ fn answer_process_call(
 /// that another thread cannot replace before the kernel reads them.
 ///
 /// Interface-selection options could redirect or unpin a socket's loopback
-/// device binding; the others enable Fast Open or change the address family. The kernel already refuses to change an existing binding
+/// device binding; transparent-proxy and mark options could steer traffic past
+/// guest routing rules; the others enable Fast Open or change the address family. The kernel already refuses to change an existing binding
 /// without `CAP_NET_RAW`; denying them here keeps confinement independent of
 /// the capability state of the namespace that owns the network namespace.
 fn socket_option_is_denied(level: i32, option: i32) -> bool {
@@ -793,15 +794,18 @@ fn socket_option_is_denied(level: i32, option: i32) -> bool {
         (libc::IPPROTO_TCP, libc::TCP_FASTOPEN_CONNECT)
             | (
                 libc::IPPROTO_IPV6,
-                libc::IPV6_ADDRFORM | libc::IPV6_UNICAST_IF | libc::IPV6_MULTICAST_IF
+                libc::IPV6_ADDRFORM
+                    | libc::IPV6_UNICAST_IF
+                    | libc::IPV6_MULTICAST_IF
+                    | libc::IPV6_TRANSPARENT
             )
             | (
                 libc::SOL_SOCKET,
-                libc::SO_BINDTODEVICE | libc::SO_BINDTOIFINDEX
+                libc::SO_BINDTODEVICE | libc::SO_BINDTOIFINDEX | libc::SO_MARK
             )
             | (
                 libc::IPPROTO_IP,
-                libc::IP_UNICAST_IF | libc::IP_MULTICAST_IF
+                libc::IP_UNICAST_IF | libc::IP_MULTICAST_IF | libc::IP_TRANSPARENT
             )
     )
 }
@@ -3443,8 +3447,17 @@ mod tests {
             (libc::IPPROTO_IPV6, libc::IPV6_MULTICAST_IF),
             (libc::IPPROTO_IPV6, libc::IPV6_ADDRFORM),
             (libc::IPPROTO_TCP, libc::TCP_FASTOPEN_CONNECT),
+            (libc::IPPROTO_IP, libc::IP_TRANSPARENT),
+            (libc::IPPROTO_IPV6, libc::IPV6_TRANSPARENT),
+            (libc::SOL_SOCKET, libc::SO_MARK),
         ] {
             assert!(socket_option_is_denied(level, option), "{level}/{option}");
+        }
+        for (level, option) in [
+            (libc::IPPROTO_IP, libc::IP_FREEBIND),
+            (libc::IPPROTO_IPV6, libc::IPV6_FREEBIND),
+        ] {
+            assert!(!socket_option_is_denied(level, option), "{level}/{option}");
         }
         assert!(!socket_option_is_denied(
             libc::SOL_SOCKET,

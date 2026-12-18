@@ -1192,16 +1192,23 @@ pub async fn run_sandbox_instance(
         sandbox_id.as_deref(),
         &auth_bundle,
     )?;
-    let identity = selected_backend.workload_identity();
-    let recorded = event_context.set_workload_user(openshell_ocsf::User::workload(
-        identity.uid,
-        identity.gid,
-        identity.supplementary_gids.iter().copied(),
-    ));
-    debug_assert!(
-        recorded,
-        "a sandbox instance records its workload user once"
-    );
+    // Guest root can change credentials. Only a fixed execution identity is
+    // valid as a fallback for events without kernel credentials.
+    if !matches!(
+        selected_backend.vm_policy_identity(),
+        Some(VmPolicyIdentity::GuestRoot)
+    ) {
+        let identity = selected_backend.workload_identity();
+        let recorded = event_context.set_workload_user(openshell_ocsf::User::workload(
+            identity.uid,
+            identity.gid,
+            identity.supplementary_gids.iter().copied(),
+        ));
+        debug_assert!(
+            recorded,
+            "a sandbox instance records its workload user once"
+        );
+    }
     let sandbox_bearer = gateway_credentials.sandbox_bearer().ok_or_else(|| {
         miette::miette!("supervisor gateway credentials carry no Sandbox Protocol credential")
     })?;
@@ -2888,9 +2895,9 @@ enum LocalPolicyIdentity {
 /// init maps the `sandbox` account to this pair; the host must not resolve
 /// guest selectors through its own account database.
 #[derive(Clone, Copy)]
-pub struct VmPolicyIdentity {
-    uid: u32,
-    gid: u32,
+pub enum VmPolicyIdentity {
+    DriverOwned { uid: u32, gid: u32 },
+    GuestRoot,
 }
 
 impl VmPolicyIdentity {
@@ -2898,9 +2905,17 @@ impl VmPolicyIdentity {
         let Some(process) = policy.process.as_ref() else {
             return Ok(());
         };
+        let Self::DriverOwned { uid, gid } = self else {
+            if !process.run_as_user.is_empty() || !process.run_as_group.is_empty() {
+                return Err(miette::miette!(
+                    "privileged mode starts as guest root, omit run_as_user and run_as_group"
+                ));
+            }
+            return Ok(());
+        };
         for (field, selector, expected) in [
-            ("run_as_user", process.run_as_user.as_str(), self.uid),
-            ("run_as_group", process.run_as_group.as_str(), self.gid),
+            ("run_as_user", process.run_as_user.as_str(), uid),
+            ("run_as_group", process.run_as_group.as_str(), gid),
         ] {
             if !selector.is_empty()
                 && selector != "sandbox"
@@ -2908,8 +2923,8 @@ impl VmPolicyIdentity {
             {
                 return Err(miette::miette!(
                     "VM {field} '{selector}' conflicts with the resolved workload identity {}:{}; omit the selector or request the driver-owned identity",
-                    self.uid,
-                    self.gid
+                    uid,
+                    gid
                 ));
             }
         }
@@ -5620,7 +5635,7 @@ network_policies:
                 None,
                 &openshell_extension_core::ExtensionCredentialStore::new(),
                 LocalPolicyIdentity::Required,
-                Some(VmPolicyIdentity {
+                Some(VmPolicyIdentity::DriverOwned {
                     uid: 1000,
                     gid: 1001,
                 }),
@@ -5702,7 +5717,7 @@ network_policies:
             None,
             &openshell_extension_core::ExtensionCredentialStore::new(),
             LocalPolicyIdentity::Required,
-            Some(VmPolicyIdentity {
+            Some(VmPolicyIdentity::DriverOwned {
                 uid: 1000,
                 gid: 1001,
             }),
@@ -5724,7 +5739,7 @@ network_policies:
 
     #[test]
     fn vm_startup_identity_validates_selectors_independently() {
-        let identity = VmPolicyIdentity {
+        let identity = VmPolicyIdentity::DriverOwned {
             uid: 1000,
             gid: 1001,
         };
@@ -5747,6 +5762,10 @@ network_policies:
                 identity.validate(&policy).is_ok(),
                 accepted,
                 "{user}:{group}"
+            );
+            assert_eq!(
+                VmPolicyIdentity::GuestRoot.validate(&policy).is_ok(),
+                user.is_empty() && group.is_empty()
             );
         }
     }
@@ -5771,7 +5790,7 @@ network_policies:
                 registry_changed: false,
                 connector: &default_middleware_connector(),
             },
-            Some(VmPolicyIdentity {
+            Some(VmPolicyIdentity::DriverOwned {
                 uid: 1000,
                 gid: 1001,
             }),

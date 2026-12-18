@@ -258,6 +258,12 @@ VM sandboxes have no network interface. All traffic flows through the OpenShell 
 
 If the gateway is briefly unavailable while a VM starts, its supervisor retries the session connection. The sandbox stays in provisioning until the gateway accepts the session.
 
+### Privileged VMs
+
+Use `openshell sandbox create --privileged` only with a driver that supports privileged VMs. Each sandbox needs its own guest kernel. The workload starts as guest root and can create namespaces and mount filesystems such as `tmpfs` and `overlay`. OpenShell blocks direct access to backing disks, mounts of device filesystems, and administrative socket options on connections that the supervisor brokers.
+
+Omit `process.run_as_user` and `process.run_as_group`. Choose a mediated network policy and use `landlock.compatibility: best_effort`. The guest enforces filesystem rules with BPF LSM at startup. Recreate the sandbox to change these rules. A guest that cannot load the hooks or freeze the workload cgroup fails startup.
+
 ### MicroVM Stop Durability
 
 When you run `openshell sandbox stop` while the main process is running, OpenShell terminates the workload and flushes the guest root filesystem before acknowledging termination. The guest waits up to three seconds for the flush. The host allows up to 22 seconds for supervisor shutdown, then up to five seconds to stop the VM.

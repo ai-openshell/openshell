@@ -97,6 +97,7 @@ suites:
   features/otlp-relay:                { family: features, package: otlp-relay }
   features/otlp-relay-inactive:       { family: features, package: otlp-relay-inactive }
   features/policy-dns-ipv6:           { family: features, package: policy-dns-ipv6 }
+  features/privileged-vm:             { family: features, package: privileged-vm }
   features/provider-refresh:          { family: features, package: provider-refresh }
   features/provider-rotation:         { family: features, package: provider-rotation }
   features/provider-token-exchange:   { family: features, package: provider-token-exchange }

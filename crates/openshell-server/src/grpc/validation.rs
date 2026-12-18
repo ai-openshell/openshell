@@ -209,6 +209,16 @@ pub(super) fn validate_sandbox_spec(name: &str, spec: &SandboxSpec) -> Result<()
     }
     validate_restart_policy(spec)?;
 
+    if spec.privileged
+        && let Some(process) = spec.policy.as_ref().and_then(|p| p.process.as_ref())
+        && (!process.run_as_user.is_empty() || !process.run_as_group.is_empty())
+    {
+        return Err(invalid_argument(
+            "spec.policy.process",
+            "privileged mode starts as guest root, omit run_as_user and run_as_group",
+        ));
+    }
+
     // --- spec.policy serialized size ---
     validate_sandbox_policy_size(spec)?;
 
@@ -1528,6 +1538,27 @@ mod tests {
         let err = validate_sandbox_spec("ok", &spec).unwrap_err();
         assert_eq!(err.code(), Code::InvalidArgument);
         assert!(err.message().contains("template.resources"));
+    }
+
+    #[test]
+    fn privileged_guest_rejects_process_selectors_before_provisioning() {
+        let mut spec = SandboxSpec {
+            privileged: true,
+            policy: Some(openshell_core::proto::SandboxPolicy {
+                process: Some(openshell_core::proto::ProcessPolicy {
+                    run_as_user: "1000".into(),
+                    run_as_group: String::new(),
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            validate_sandbox_spec("ok", &spec).unwrap_err().code(),
+            Code::InvalidArgument
+        );
+        spec.privileged = false;
+        validate_sandbox_spec("ok", &spec).unwrap();
     }
 
     #[test]
