@@ -39,17 +39,54 @@ pub struct WarmPoolEntry {
 
 /// Bounded pool journal, written only by the reconciler lease holder.
 ///
-/// Claims on every replica act on the same physical identities. Unknown
-/// fields are ignored so journals written by earlier gateways stay readable.
+/// Claims on every replica act on the same physical identities.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "StoredWarmPoolState", into = "StoredWarmPoolState")]
 pub struct WarmPoolState {
     /// Effective runtime preparation and public trust digest. A different
     /// digest retires every unclaimed entry.
     pub fingerprint: String,
     /// The template is gone. Never cleared; the journal is deleted once empty.
-    #[serde(default)]
     pub draining: bool,
     pub entries: Vec<WarmPoolEntry>,
+}
+
+/// Stored shape that v0.1.12 and v0.1.13 gateways can still parse: they reject
+/// unknown fields and require `revision`. Active pools store the highest
+/// revision those gateways accept, without their `policy`, so they never adopt
+/// the pool and only finish cleanup; draining pools store their drain marker.
+#[derive(Serialize, Deserialize)]
+struct StoredWarmPoolState {
+    revision: u64,
+    fingerprint: String,
+    entries: Vec<WarmPoolEntry>,
+}
+
+const STORED_ACTIVE_REVISION: u64 = u64::MAX - 1;
+const STORED_DRAINING_REVISION: u64 = u64::MAX;
+
+impl From<StoredWarmPoolState> for WarmPoolState {
+    fn from(stored: StoredWarmPoolState) -> Self {
+        Self {
+            fingerprint: stored.fingerprint,
+            draining: stored.revision == STORED_DRAINING_REVISION,
+            entries: stored.entries,
+        }
+    }
+}
+
+impl From<WarmPoolState> for StoredWarmPoolState {
+    fn from(state: WarmPoolState) -> Self {
+        Self {
+            revision: if state.draining {
+                STORED_DRAINING_REVISION
+            } else {
+                STORED_ACTIVE_REVISION
+            },
+            fingerprint: state.fingerprint,
+            entries: state.entries,
+        }
+    }
 }
 
 /// Warm-pool metric names. Compute drivers record them; the gateway describes
@@ -97,4 +134,59 @@ pub struct WarmPoolTarget {
     pub workspace: String,
     pub target: u32,
     pub spec: Option<openshell_core::proto::compute::v1::DriverSandboxSpec>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The journal shape v0.1.12 and v0.1.13 gateways deserialize.
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct V0113State {
+        revision: u64,
+        #[allow(dead_code)]
+        fingerprint: String,
+        #[serde(default)]
+        policy: Option<serde_json::Value>,
+        #[allow(dead_code)]
+        entries: Vec<serde_json::Value>,
+    }
+
+    fn state(draining: bool) -> WarmPoolState {
+        WarmPoolState {
+            fingerprint: "a".repeat(64),
+            draining,
+            entries: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn v0113_gateways_parse_new_journals_without_adopting_them() {
+        for draining in [false, true] {
+            let json = serde_json::to_string(&state(draining)).unwrap();
+            let old: V0113State = serde_json::from_str(&json).unwrap();
+            assert!(old.policy.is_none());
+            assert_eq!(old.revision == u64::MAX, draining);
+            assert_eq!(
+                serde_json::from_str::<WarmPoolState>(&json).unwrap(),
+                state(draining)
+            );
+        }
+    }
+
+    #[test]
+    fn v0113_journals_keep_their_drain_marker() {
+        let policy = r#""policy":{"target_size":0,"max_size":2,"max_age_secs":3600,"preparation_timeout_secs":300}"#;
+        let fingerprint = "a".repeat(64);
+        for (revision, draining) in [(3, false), (u64::MAX, true)] {
+            let json = format!(
+                r#"{{"revision":{revision},"fingerprint":"{fingerprint}",{policy},"entries":[]}}"#
+            );
+            assert_eq!(
+                serde_json::from_str::<WarmPoolState>(&json).unwrap(),
+                state(draining)
+            );
+        }
+    }
 }

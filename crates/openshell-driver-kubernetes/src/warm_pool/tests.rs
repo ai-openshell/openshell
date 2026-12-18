@@ -53,6 +53,8 @@ struct State {
     retired: BTreeMap<String, PreparationRetirement>,
     claim_sandboxes: BTreeMap<String, Sandbox>,
     retire_on_claim: Option<String>,
+    /// Lose and reacquire this lease while a pass reads runtime trust.
+    new_term_on_trust: Option<SharedSupervision>,
 }
 
 #[derive(Debug)]
@@ -296,8 +298,12 @@ impl InstancePlacement for Placement {
     }
 
     fn warm_runtime_trust(&self) -> PlacementFuture<WarmRuntimeTrust> {
-        let trust =
-            serde_json::from_value(self.0.lock().unwrap().public_trust.clone().unwrap()).unwrap();
+        let mut state = self.0.lock().unwrap();
+        if let Some(supervision) = state.new_term_on_trust.take() {
+            supervision.set_reconciler_leader(false);
+            supervision.set_reconciler_leader(true);
+        }
+        let trust = serde_json::from_value(state.public_trust.clone().unwrap()).unwrap();
         Box::pin(async move { Ok(trust) })
     }
     fn warm_pool_targets(
@@ -3564,6 +3570,29 @@ async fn only_the_reconciler_lease_holder_maintains_pools() {
     tokio::time::sleep(Duration::from_secs(12)).await;
     assert_eq!(state.lock().unwrap().events.len(), before);
     shutdown.send(true).unwrap();
+}
+
+#[tokio::test]
+async fn a_pass_does_not_write_after_its_lease_term_ends() {
+    let state = Arc::new(Mutex::new(State::default()));
+    let driver = fixture(state.clone());
+    let supervision = driver.warm_supervision().unwrap().clone();
+    supervision.set_reconciler_leader(true);
+    let pool = driver.template_warm_pools(None).await.unwrap().remove(0);
+    state.lock().unwrap().new_term_on_trust = Some(supervision.clone());
+    let report = driver.reconcile_warm_pool(&pool).await.unwrap();
+    assert!(report.conflicted);
+    assert!(state.lock().unwrap().journal.is_none());
+    assert!(
+        !state
+            .lock()
+            .unwrap()
+            .events
+            .iter()
+            .any(|event| event == "journal" || event == &format!("POST {SANDBOXES}"))
+    );
+    driver.reconcile_warm_pool(&pool).await.unwrap();
+    assert!(state.lock().unwrap().journal.is_some());
 }
 
 #[tokio::test]

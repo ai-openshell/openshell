@@ -278,6 +278,7 @@ impl KubernetesComputeDriver {
         pool.validate()
             .map_err(KubernetesDriverError::Precondition)?;
         let supervision = self.warm_supervision()?;
+        let term = supervision.reconciler_term();
         let snapshot = supervision
             .warm_pool_state(&pool.workspace, &pool.name)
             .await
@@ -501,17 +502,19 @@ impl KubernetesComputeDriver {
             && actions.is_empty()
             && !recovering
             && inventory.iter().all(|resource| resource.claimed);
+        // A pass whose lease term ended may hold a stale view; it must not write.
         if (finish_drain || original.as_ref() != Some(&state))
-            && !supervision
-                .update_warm_pool(WarmPoolUpdate {
-                    finish_drain,
-                    workspace: pool.workspace.clone(),
-                    pool_id: pool.name.clone(),
-                    expected_version,
-                    state,
-                })
-                .await
-                .map_err(KubernetesDriverError::Message)?
+            && (supervision.reconciler_term() != term
+                || !supervision
+                    .update_warm_pool(WarmPoolUpdate {
+                        finish_drain,
+                        workspace: pool.workspace.clone(),
+                        pool_id: pool.name.clone(),
+                        expected_version,
+                        state,
+                    })
+                    .await
+                    .map_err(KubernetesDriverError::Message)?)
         {
             // The proposed inventory never committed; do not export it.
             return Ok(WarmPoolReport {

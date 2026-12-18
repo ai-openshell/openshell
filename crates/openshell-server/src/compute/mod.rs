@@ -5424,9 +5424,11 @@ impl ComputeRuntime {
                 break;
             }
 
+            let attempt = Instant::now();
             match lease.acquire_or_steal().await {
                 Ok(guard) => {
                     info!(replica = %lease.replica_id(), "acquired reconciler lease");
+                    self.extend_warm_pool_lease(attempt + LEASE_TTL);
                     self.run_as_holder(&lease, guard, &mut shutdown_rx, startup_rx.clone())
                         .await;
                 }
@@ -5458,7 +5460,7 @@ impl ComputeRuntime {
         shutdown_rx: &mut watch::Receiver<bool>,
         startup_rx: watch::Receiver<bool>,
     ) {
-        use lease::LEASE_RENEWAL_INTERVAL;
+        use lease::{LEASE_RENEWAL_INTERVAL, LEASE_TTL};
 
         let (cancel_tx, cancel_rx) = watch::channel(false);
         self.set_warm_pool_leader(true);
@@ -5495,8 +5497,10 @@ impl ComputeRuntime {
         loop {
             tokio::select! {
                 () = tokio::time::sleep(LEASE_RENEWAL_INTERVAL) => {
+                    let attempt = Instant::now();
                     match lease.renew(&mut guard).await {
                         Ok(()) => {
+                            self.extend_warm_pool_lease(attempt + LEASE_TTL);
                             debug!(replica = %lease.replica_id(), "renewed reconciler lease");
                         }
                         Err(e) => {
@@ -5543,6 +5547,15 @@ impl ComputeRuntime {
         }
         if let Some(supervision) = &self.dedicated_warm_supervision {
             supervision.set_reconciler_leader(leader);
+        }
+    }
+
+    fn extend_warm_pool_lease(&self, valid_until: Instant) {
+        if let Some(host) = &self.supervisor_host {
+            host.extend_reconciler_lease(valid_until);
+        }
+        if let Some(supervision) = &self.dedicated_warm_supervision {
+            supervision.extend_reconciler_lease(valid_until);
         }
     }
 

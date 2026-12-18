@@ -2003,7 +2003,11 @@ Image references are compared without querying registries. Changing the contents
 behind an unchanged tag does not trigger replacement.
 
 During a rolling upgrade, the reconciler lease can move between gateway versions,
-so spares may be replaced more than once. If the gateway cannot read its runtime
+so spares may be replaced more than once. Gateways from v0.1.12 and v0.1.13
+ignore pools maintained by later gateways: they only finish retirements, and
+their creates use cold creation. After rolling back to those versions, delete and
+recreate a pool's template to restart the pool. Later gateways ignore the removed
+`enabled` and `revision` settings. If the gateway cannot read its runtime
 trust or namespace, it logs `warm provisioning paused` and stops preparing spares
 while recorded expiry and retirement work continues.
 [Gateway metrics](/observability/gateway-metrics#warm-pool-metrics) report

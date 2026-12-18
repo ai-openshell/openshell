@@ -1409,6 +1409,11 @@ impl KubernetesComputeDriver {
         config
             .validate_warm_pools()
             .map_err(KubernetesDriverError::Precondition)?;
+        if config.warm_pool.enabled.is_some() || config.warm_pool.revision.is_some() {
+            warn!(
+                "warm_pool.enabled and warm_pool.revision are ignored; templates with ready_within and max_burst define warm pools"
+            );
+        }
         config
             .resource_admission
             .validate()

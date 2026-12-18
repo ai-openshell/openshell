@@ -459,6 +459,11 @@ pub struct WarmPoolSettings {
     /// Pool operations (new spares, resumptions, retirements) started per
     /// template on each reconcile pass. Local pacing, not journal policy.
     pub refill_per_pass: u32,
+    /// Removed settings, accepted so earlier configurations still load.
+    #[serde(skip_serializing)]
+    pub enabled: Option<bool>,
+    #[serde(skip_serializing)]
+    pub revision: Option<u64>,
 }
 
 impl Default for WarmPoolSettings {
@@ -468,6 +473,8 @@ impl Default for WarmPoolSettings {
             max_age_secs: 3600,
             preparation_timeout_secs: 300,
             refill_per_pass: 4,
+            enabled: None,
+            revision: None,
         }
     }
 }
@@ -1675,6 +1682,17 @@ mod tests {
                 .unwrap_err()
                 .contains("5501")
         );
+    }
+
+    #[test]
+    fn removed_warm_pool_settings_still_load() {
+        let config: KubernetesComputeConfig =
+            toml::from_str("[warm_pool]\nenabled = true\nrevision = 3\nmax_size = 2\n").unwrap();
+        assert_eq!(config.warm_pool.max_size, 2);
+        assert_eq!(config.warm_pool.enabled, Some(true));
+        assert_eq!(config.warm_pool.revision, Some(3));
+        assert!(config.validate_warm_pools().is_ok());
+        assert!(toml::from_str::<KubernetesComputeConfig>("[warm_pool]\ntarget = 1\n").is_err());
     }
 
     #[test]

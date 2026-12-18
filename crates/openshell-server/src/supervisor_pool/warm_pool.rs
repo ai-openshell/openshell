@@ -855,7 +855,6 @@ mod tests {
             "max_age_secs": 600,
             "preparation_timeout_secs": 120,
         });
-        legacy.as_object_mut().unwrap().remove("draining");
         pool.store
             .put(
                 OBJECT_TYPE,

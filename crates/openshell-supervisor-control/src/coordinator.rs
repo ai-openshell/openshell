@@ -494,6 +494,17 @@ impl SharedSupervision {
         self.controller.is_reconciler_leader()
     }
 
+    /// Record when the reconciler lease expires unless renewed again.
+    pub fn extend_reconciler_lease(&self, valid_until: std::time::Instant) {
+        self.controller.extend_reconciler_lease(valid_until);
+    }
+
+    /// A pass writes its journal only while the term it started in is current.
+    #[must_use]
+    pub fn reconciler_term(&self) -> Option<u64> {
+        self.controller.reconciler_term()
+    }
+
     pub async fn warm_runtime_trust(&self) -> Result<crate::warm_pool::WarmRuntimeTrust, String> {
         self.controller
             .placement()
