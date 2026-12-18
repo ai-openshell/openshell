@@ -698,11 +698,8 @@ fn package_managed_tls_dirs() -> Vec<PathBuf> {
         dirs.push(PathBuf::from("/usr/local/var/openshell/tls"));
     }
 
-    let state_dir = std::env::var_os("XDG_STATE_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/state")));
-    if let Some(state_dir) = state_dir {
-        dirs.push(state_dir.join("openshell/tls"));
+    if let Ok(state_dir) = openshell_core::paths::xdg_state_dir() {
+        dirs.push(state_dir.join("openshell").join("tls"));
     }
 
     dirs
@@ -1961,6 +1958,45 @@ mod tests {
                     vec![PathBuf::from("/tmp/openshell-test-tls")],
                 );
             });
+    }
+
+    #[test]
+    fn package_managed_tls_dirs_ignores_empty_xdg_state_home() {
+        let _guard = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+        let home = if cfg!(target_os = "windows") {
+            PathBuf::from(r"C:\openshell-test-home")
+        } else {
+            PathBuf::from("/tmp/openshell-test-home")
+        };
+
+        let mut env = Environment::new()
+            .remove("OPENSHELL_LOCAL_TLS_DIR")
+            .set("XDG_STATE_HOME", "")
+            .set("HOME", &home);
+        if cfg!(target_os = "windows") {
+            env = env.remove("LOCALAPPDATA");
+        }
+
+        env.run(|| {
+            let dirs = package_managed_tls_dirs();
+            assert!(
+                dirs.iter().all(|dir| dir.is_absolute()),
+                "expected only absolute paths, got: {dirs:?}",
+            );
+            assert!(
+                dirs.contains(
+                    &home
+                        .join(".local")
+                        .join("state")
+                        .join("openshell")
+                        .join("tls")
+                ),
+                "expected fallback under HOME, got: {dirs:?}",
+            );
+        });
     }
 
     #[test]
