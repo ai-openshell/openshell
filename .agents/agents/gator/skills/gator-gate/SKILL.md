@@ -99,7 +99,10 @@ For a PR review with any actionable line-specific finding that can be anchored t
 
 Edit a canonical issue comment only for housekeeping updates that do not respond to new human activity. Preserve submitted review history; acknowledge changed finding dispositions in a status update, not a repeat review.
 
-When gator is continuing a conversation after a human comment, review, or requested change, post a new marked disposition only if the PR head SHA changed or no marked gator disposition exists for the current head SHA. If a marked gator comment or PR review already exists for the current head SHA, do not post another public disposition; record the state in the supervised result sentinel and wait for a new commit, maintainer override, merge, or closure. The sole exception is a state-specific TTL nudge that is due under the watch rules.
+After a human comment, review, or requested change, keep one code-review
+disposition per head. Reconcile the response and publish a material status
+update when the outstanding actions change, even on the same head. If nothing
+changed, keep the cycle silent except for a due state-specific TTL nudge.
 
 ## Human Comment Disposition
 
@@ -116,7 +119,10 @@ When you incorporate trusted author or maintainer feedback, acknowledge the pers
 The one-review-disposition-per-head rule applies to the active GitHub identity.
 Material status updates do not require a maintainer override.
 
-When a trusted human response claims that requested changes were made, re-check the latest head and publicly disposition the response in a new marked comment only when no marked gator comment/review exists for that head SHA:
+When a trusted human response claims that requested changes were made, re-check
+the latest head. Use the code-review disposition if that head has not yet been
+reviewed; otherwise use a material status update when the outstanding actions
+change:
 
 - If the response resolves the feedback, say it is resolved and move to the next state.
 - If the response does not resolve the feedback, explicitly acknowledge the response and list what remains unresolved.
@@ -896,8 +902,11 @@ The visible remaining items must describe the complete current action set;
 acknowledge what cleared without restating old findings as new findings.
 
 Post through `gh api --method POST repos/<owner>/<repo>/issues/<pr>/comments`.
-The wrapper compares the normalized snapshot with the latest same-head status
-from the active identity, not every historical snapshot: A → B → A is valid.
+The wrapper orders submitted reviews and issue comments together and compares
+against the active identity's latest same-head public review or status.
+A newer review without a snapshot permits the first material update after it,
+even if that update matches a status from before the review. Pending reviews
+and TTL nudges do not reset the comparison. A → B → A remains valid.
 It rejects unchanged snapshots, stale head/payload metadata, malformed
 snapshots, and attempts to submit a status update as a PR review. Exit 20 for
 an unchanged snapshot means stay silent and continue watching, not a blocker.
@@ -1238,6 +1247,11 @@ jq -n --arg head "<reviewed-head-sha>" \
 gh api --method POST repos/$REPO/pulls/<number>/reviews --input approval.json
 ```
 
+The App approval uses a submitted exact-head code-review disposition and
+verified clearance of its code obligations. A public status update cannot
+erase summary-only findings or substitute for a pending review. Conversely,
+CI-only waiting actions in a later status do not revoke clean code clearance.
+
 The App approval is separate from the code-review disposition. If the App
 already submitted a decisive review for that commit, reuse its disposition;
 do not reapprove a dismissed review. A head change requires a new review.
@@ -1245,7 +1259,7 @@ The required maintainer check decides whether an App approval counts.
 
 For other PRs and for the `user` identity, wait for human approval. If the
 current head already has a Gator review disposition, update the label and
-record the handoff in the result sentinel rather than posting another comment.
+publish a status update when the handoff changes the outstanding actions.
 
 When resuming an item already in `gator:approval-needed`, recheck the head,
 feedback, and CI. If code review is clear and approval has not been submitted,
