@@ -22,6 +22,10 @@ pub mod container_log;
 #[cfg(target_os = "linux")]
 pub(crate) mod delegated;
 #[cfg(target_os = "linux")]
+pub mod event_log;
+#[cfg(target_os = "linux")]
+pub mod kernel_events;
+#[cfg(target_os = "linux")]
 pub mod linux;
 #[cfg(target_os = "linux")]
 pub mod main_session;

@@ -421,6 +421,7 @@ mod linux {
     ) -> Result<(), String> {
         let result = serve(config, runtime);
         crate::process_events::log().close();
+        crate::kernel_events::log().close();
         process_runtime.shutdown_timeout(PROCESS_RUNTIME_SHUTDOWN_TIMEOUT);
         result
     }
@@ -3170,7 +3171,9 @@ mod linux {
                     .map(|()| true)
                     .map_err(|error| error.to_string()),
                 // Waiting reads status and may block for the process lifetime.
-                Request::Wait { .. } | Request::ReadProcessEvents { .. } => self
+                Request::Wait { .. }
+                | Request::ReadProcessEvents { .. }
+                | Request::ReadKernelEvents { .. } => self
                     .connections
                     .require_active(principal)
                     .map(|()| true)
@@ -3732,6 +3735,29 @@ mod linux {
                         },
                     );
                     Response::ProcessEvents { events, lost }
+                }
+                Request::ReadKernelEvents {
+                    after_sequence,
+                    wait,
+                    process_lifecycle,
+                } => {
+                    let log = crate::kernel_events::log();
+                    log.set_process_lifecycle(process_lifecycle);
+                    let monitor_present = log.monitor_present();
+                    let (events, lost) = log.read(
+                        after_sequence,
+                        crate::process_events::MAX_READ,
+                        if wait && monitor_present {
+                            crate::process_events::READ_WAIT
+                        } else {
+                            Duration::ZERO
+                        },
+                    );
+                    Response::KernelEvents {
+                        events,
+                        lost,
+                        monitor_present,
+                    }
                 }
                 Request::Signal { process_id, signal } => self.signal(&process_id, signal),
                 Request::Terminate { process_id } => self.terminate(&process_id),
@@ -9956,6 +9982,22 @@ mod linux {
             assert!(
                 boundary
                     .authorize_request(&candidate, &read_events)
+                    .is_err()
+            );
+            let read_kernel_events = Request::ReadKernelEvents {
+                after_sequence: None,
+                wait: true,
+                process_lifecycle: false,
+            };
+            assert!(
+                boundary
+                    .authorize_request(&old, &read_kernel_events)
+                    .expect("the owner reads kernel events")
+                    .is_none()
+            );
+            assert!(
+                boundary
+                    .authorize_request(&candidate, &read_kernel_events)
                     .is_err()
             );
 

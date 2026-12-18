@@ -68,6 +68,7 @@ typedef __u16 umode_t;
 
 #define BPF_MAP_TYPE_HASH 1
 #define BPF_MAP_TYPE_ARRAY 2
+#define BPF_MAP_TYPE_PERCPU_ARRAY 6
 #define BPF_MAP_TYPE_RINGBUF 27
 #define BPF_MAP_TYPE_TASK_STORAGE 29
 #define BPF_F_NO_PREALLOC (1U << 0)
@@ -344,6 +345,15 @@ struct {
     __uint(max_entries, 256 * 1024);
 } telemetry_rb SEC(".maps");
 
+// Events that did not fit in telemetry_rb, counted per CPU so the runtime can
+// report the loss instead of dropping events silently.
+struct {
+    __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+    __uint(max_entries, 1);
+    __type(key, __u32);
+    __type(value, __u64);
+} telemetry_drops SEC(".maps");
+
 static __always_inline const struct seal_config *get_seal_cfg(void) {
     __u32 zero = 0;
     return bpf_map_lookup_elem(&seal_cfg, &zero);
@@ -419,6 +429,11 @@ static __always_inline __u32 real_parent_tgid(struct task_struct *task) {
 static __attribute__((noinline)) void emit_event(__u32 event_type, __u32 reason, __u32 dev, __u64 ino) {
     struct telemetry_event *evt = bpf_ringbuf_reserve(&telemetry_rb, sizeof(*evt), 0);
     if (!evt) {
+        __u32 zero = 0;
+        __u64 *drops = bpf_map_lookup_elem(&telemetry_drops, &zero);
+        if (drops) {
+            __sync_fetch_and_add(drops, 1);
+        }
         return;
     }
     __u64 pid_tgid = bpf_get_current_pid_tgid();

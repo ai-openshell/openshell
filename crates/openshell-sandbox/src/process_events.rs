@@ -4,8 +4,7 @@
 //! Bounded log of launch and exit events for the workload processes this
 //! runtime starts, read by the supervisor with a sequence cursor.
 
-use std::collections::VecDeque;
-use std::sync::{Condvar, LazyLock, Mutex};
+use std::sync::LazyLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use openshell_isolation_interface::contract::ProcessInstance;
@@ -14,11 +13,11 @@ use openshell_sandbox_backend::boundary_protocol::{
 };
 use openshell_sandbox_backend::protobuf::WireMessage;
 
+use crate::event_log::{EventLog, LoggedEvent};
+
 const CAPACITY: usize = 4096;
 /// Most events in one response.
 pub const MAX_READ: usize = 256;
-/// Encoded size one response stays under, half the control message limit.
-const MAX_READ_BYTES: usize = 512 * 1024;
 /// How long a read with nothing to return waits for an event.
 pub const READ_WAIT: Duration = Duration::from_secs(30);
 
@@ -70,41 +69,31 @@ impl Launched {
     }
 }
 
-pub struct ProcessEventLog {
-    capacity: usize,
-    state: Mutex<State>,
-    changed: Condvar,
-}
+/// The runtime's log of process launch and exit events.
+pub type ProcessEventLog = EventLog<ProcessEventWire>;
 
-struct State {
-    events: VecDeque<ProcessEventWire>,
-    next_sequence: u64,
-    /// The highest sequence a reader has read past.
-    acknowledged: u64,
-    closed: bool,
-}
-
-impl ProcessEventLog {
-    fn new(capacity: usize) -> Self {
-        Self {
-            capacity,
-            state: Mutex::new(State {
-                events: VecDeque::new(),
-                next_sequence: 1,
-                acknowledged: 0,
-                closed: false,
-            }),
-            changed: Condvar::new(),
-        }
+impl LoggedEvent for ProcessEventWire {
+    fn sequence(&self) -> u64 {
+        self.sequence
     }
 
+    fn set_sequence(&mut self, sequence: u64) {
+        self.sequence = sequence;
+    }
+
+    fn encoded_size(&self) -> usize {
+        encoded_size(self)
+    }
+}
+
+impl EventLog<ProcessEventWire> {
     pub fn record(&self, process: ProcessInstance, executable: &str, kind: ProcessEventKindWire) {
         let time_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .ok()
             .and_then(|elapsed| i64::try_from(elapsed.as_millis()).ok())
             .unwrap_or_default();
-        let mut event = ProcessEventWire {
+        let event = ProcessEventWire {
             sequence: 0,
             process,
             executable: executable.to_string(),
@@ -116,75 +105,7 @@ impl ProcessEventLog {
             tracing::warn!(pid = process.pid, %error, "process event not recorded");
             return;
         }
-        let mut state = self.lock();
-        event.sequence = state.next_sequence;
-        state.next_sequence += 1;
-        if state.events.len() == self.capacity {
-            state.events.pop_front();
-        }
-        state.events.push_back(event);
-        drop(state);
-        self.changed.notify_all();
-    }
-
-    /// Up to `max` events after `after` that fit the response budget, and how
-    /// many events after `after` were evicted. Reading after a sequence
-    /// acknowledges it; `None` reads after the last acknowledged sequence.
-    /// Waits up to `wait` when there is nothing to return.
-    pub fn read(
-        &self,
-        after: Option<u64>,
-        max: usize,
-        wait: Duration,
-    ) -> (Vec<ProcessEventWire>, u64) {
-        let mut state = self.lock();
-        let after = match after {
-            Some(after) => {
-                let read = after.min(state.next_sequence - 1);
-                state.acknowledged = state.acknowledged.max(read);
-                after
-            }
-            None => state.acknowledged,
-        };
-        let (state, _) = self
-            .changed
-            .wait_timeout_while(state, wait, |state| {
-                !state.closed && state.next_sequence <= after.saturating_add(1)
-            })
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let first = state
-            .events
-            .front()
-            .map_or(state.next_sequence, |event| event.sequence);
-        let lost = first.saturating_sub(after.saturating_add(1));
-        let mut budget = MAX_READ_BYTES;
-        let events = state
-            .events
-            .iter()
-            .filter(|event| event.sequence > after)
-            .take(max)
-            .enumerate()
-            .take_while(|(index, event)| {
-                let size = encoded_size(event);
-                let fits = *index == 0 || size <= budget;
-                budget = budget.saturating_sub(size);
-                fits
-            })
-            .map(|(_, event)| event.clone())
-            .collect();
-        (events, lost)
-    }
-
-    /// Wake pending reads and stop later ones from waiting.
-    pub fn close(&self) {
-        self.lock().closed = true;
-        self.changed.notify_all();
-    }
-
-    fn lock(&self) -> std::sync::MutexGuard<'_, State> {
-        self.state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        self.push(event);
     }
 }
 
@@ -196,6 +117,7 @@ fn encoded_size(event: &ProcessEventWire) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::event_log::MAX_READ_BYTES;
     use std::sync::Arc;
     use std::time::Instant;
 
