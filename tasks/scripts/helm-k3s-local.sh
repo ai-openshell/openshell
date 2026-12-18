@@ -67,7 +67,7 @@ fi
 
 usage() {
   cat >&2 <<EOF
-usage: $(basename "$0") <create|delete|start|stop|status|register|forward>
+usage: $(basename "$0") <create|delete|start|stop|status|register|forward|deploy>
 
 Environment:
   HELM_K3S_CLUSTER_NAME        k3d cluster name (default: openshell-dev-<branch-suffix>)
@@ -554,10 +554,20 @@ cmd_forward() {
   done
 }
 
+cmd_deploy() {
+  # Skaffold changes directories and invokes build scripts that use kubectl.
+  [[ "${KUBECONFIG_TARGET}" == /* ]] || KUBECONFIG_TARGET="${PWD}/${KUBECONFIG_TARGET}"
+  export KUBECONFIG="${KUBECONFIG_TARGET}"
+  (cd "${ROOT}/deploy/helm/openshell" && skaffold run \
+    --kubeconfig="${KUBECONFIG}" --kube-context="$(k3d_context_name)")
+  register_local_gateway
+}
+
 main() {
   local sub="${1:-}"
   case "${sub}" in
     create) cmd_create ;;
+    deploy) cmd_deploy ;;
     delete) cmd_delete ;;
     start) cmd_start ;;
     stop) cmd_stop ;;

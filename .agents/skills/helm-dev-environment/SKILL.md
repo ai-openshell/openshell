@@ -20,7 +20,7 @@ The stack is: **k3d** (Docker-backed k3s) for the cluster, **Skaffold** for imag
   run `docker context use podman`, or set `DOCKER_CONTEXT=podman` for one command. Rootless
   Podman needs extra cgroup setup; see the
   [k3d Podman guide](https://k3d.io/stable/usage/advanced/podman/).
-- `mise install` completed (provides `k3d`, `kubectl`, `skaffold`, `helm`)
+- Run `mise install`. On Linux, install `k3d` separately.
 
 ---
 
@@ -30,7 +30,8 @@ The stack is: **k3d** (Docker-backed k3s) for the cluster, **Skaffold** for imag
 mise run gateway
 ```
 
-Runs `helm:k3s:create`, `helm:skaffold:run`, and `helm:k3s:forward` in order. The forward stays in the foreground; the cluster keeps running
+Runs `helm:k3s:create`, deploys with Skaffold using the cluster's kubeconfig and context,
+registers the gateway, then runs `helm:k3s:forward`. The cluster keeps running
 after Ctrl-C. Use the steps below to run them separately or to change options.
 
 ---

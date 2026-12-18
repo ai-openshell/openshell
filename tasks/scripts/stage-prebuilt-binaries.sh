@@ -260,11 +260,9 @@ build_component_for_arch() {
     if [[ -n "${OPENSHELL_CARGO_VERSION:-}" ]]; then
       export GIT_DIR=/nonexistent
     fi
-    # openshell-core compiles in IMAGE_TAG only when OPENSHELL_IMAGE_TAG is
-    # unset (default_supervisor_image_tag in openshell-core/src/config.rs).
-    # Drop it otherwise, so a changing image tag does not make cargo rebuild
-    # the workspace.
-    if [[ -n "${OPENSHELL_IMAGE_TAG:-}" ]]; then
+    # Only local dev builds pin the compiled tag to dev. Keep the fallback
+    # for other builds, including the 0.0.0 placeholder.
+    if [[ "${OPENSHELL_IMAGE_TAG:-}" == dev ]]; then
       unset IMAGE_TAG
     fi
     if [[ -n "$build_rustflags" ]]; then
