@@ -26,7 +26,7 @@ For gator's PR/issue validation policy, load `gator-gate` inside the launched sa
 |---|---|
 | `.agents/agents/gator/run.sh` | Manifest-driven OpenShell agent launcher. |
 | `.agents/agents/gator/agent.yaml` | Gator manifest: immutable payload version, default gateway, harness, providers, runtime, skills, and subagents. |
-| `.agents/agents/gator/Dockerfile` | Gator sandbox image source. Local launches build it in gateway's Docker or Podman image store. |
+| `.agents/agents/gator/Dockerfile` | Gator sandbox image source. Local launches build it in the gateway's Docker or Podman image store; VM gateways read the built image from the local engine. |
 | `.agents/agents/gator/policy.yaml` | Sandbox policy for the gator agent. |
 | `.agents/agents/gator/bin/gh` | Gator-specific `gh` wrapper and same-SHA duplicate-post guard. |
 | `.agents/agents/gator/bin/review-feedback-ledger` | Builds tree-aware review scope, durable findings, convergence telemetry, and review-budget state. |
@@ -75,7 +75,7 @@ If this fails, refresh host `gh` auth before launching. Do not rely on `gh auth 
 The default gator harness is Codex. Check that the host has usable Codex auth material:
 
 ```bash
-jq -e '.tokens.access_token and .tokens.refresh_token and .tokens.account_id' "$HOME/.codex/auth.json" >/dev/null
+jq -e '.tokens.access_token and .tokens.refresh_token and .tokens.account_id' "${CODEX_HOME:-$HOME/.codex}/auth.json" >/dev/null
 ```
 
 If this fails, run the local Codex login flow outside the gator launch. If Codex was recently reauthenticated and gateway refresh fails later, relaunch with `--reset-refresh` once.

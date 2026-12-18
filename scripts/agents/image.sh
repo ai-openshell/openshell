@@ -14,7 +14,7 @@ prepare_agent_image_transport() {
       puts drivers.first
     ')" || fail "gateway '$GATEWAY' did not report exactly one compute driver"
     case "$GATEWAY_DRIVER" in
-        docker|podman|kubernetes) ;;
+        docker|podman|kubernetes|vm) ;;
         *) fail "unsupported agent compute driver: $GATEWAY_DRIVER" ;;
     esac
 
@@ -46,18 +46,61 @@ prepare_agent_image_transport() {
         local registry="${PUBLISH_IMAGE%%/*}"
         [[ "$registry" == localhost || "$registry" == *.* || "$registry" == *:* ]] || fail "--publish-image requires an explicit registry hostname (use docker.io for Docker Hub)"
         IMAGE_MODE=registry
-        if [[ "$GATEWAY_DRIVER" == kubernetes ]]; then
+        if [[ "$GATEWAY_DRIVER" == kubernetes || "$GATEWAY_DRIVER" == vm ]]; then
             # Registry builds may use either local engine, independently of the
-            # engine used to host the remote Kubernetes cluster.
+            # engine hosting the cluster or the engine the VM driver reads.
             source "$ROOT_DIR/tasks/scripts/container-engine.sh"
         else
             set_agent_build_engine "$GATEWAY_DRIVER"
         fi
     elif [[ "$GATEWAY_DRIVER" == kubernetes ]]; then
         fail "Kubernetes needs --image REGISTRY/REPOSITORY@sha256:DIGEST, --k3d-cluster NAME, or --publish-image REGISTRY/REPOSITORY:TAG"
+    elif [[ "$GATEWAY_DRIVER" == vm ]]; then
+        IMAGE_MODE=engine
+        # The VM driver reads a local image from one engine: Docker when it
+        # responds, otherwise Podman. Build there or the driver misses the tag.
+        local vm_engine
+        vm_engine="$(vm_image_engine)" || fail "a VM gateway needs a running Docker or Podman engine to build locally; use --image REGISTRY/REPOSITORY@sha256:DIGEST or --publish-image REGISTRY/REPOSITORY:TAG instead"
+        if [[ -n "${CONTAINER_ENGINE:-}" && "$(printf '%s' "$CONTAINER_ENGINE" | tr '[:upper:]' '[:lower:]')" != "$vm_engine" ]]; then
+            fail "CONTAINER_ENGINE=$CONTAINER_ENGINE would build into a store the VM driver does not read (it reads $vm_engine); unset CONTAINER_ENGINE, or use --image or --publish-image"
+        fi
+        require_vm_engine_endpoint_shared "$vm_engine"
+        set_agent_build_engine "$vm_engine"
     else
         IMAGE_MODE=engine
         set_agent_build_engine "$GATEWAY_DRIVER"
+    fi
+}
+
+# Print the engine whose image store the VM driver searches for local images,
+# in the driver's order: Docker if it responds, then Podman.
+vm_image_engine() {
+    local engine
+    for engine in docker podman; do
+        if command -v "$engine" >/dev/null 2>&1 && "$engine" info >/dev/null 2>&1; then
+            printf '%s' "$engine"
+            return 0
+        fi
+    done
+    return 1
+}
+
+# The launcher cannot ask the gateway which engine endpoint it reads, so it only
+# builds locally when its own endpoint is the one the VM driver uses by default.
+# Anything redirected (DOCKER_HOST, CONTAINER_HOST, a non-default Docker context)
+# could build into a store the gateway never reads, and the sandbox would fail
+# after provider setup. Refuse early and point at registry delivery instead.
+require_vm_engine_endpoint_shared() {
+    local engine="$1" endpoint="" socket
+    local registry_hint="use --image REGISTRY/REPOSITORY@sha256:DIGEST or --publish-image REGISTRY/REPOSITORY:TAG"
+    if [[ "$engine" == docker ]]; then
+        [[ -z "${DOCKER_HOST:-}" ]] || fail "DOCKER_HOST redirects the launcher's Docker endpoint, so the image may land in a store the VM gateway does not read; unset it, or $registry_hint"
+        endpoint="$(docker context inspect --format '{{.Endpoints.docker.Host}}' 2>/dev/null)" || endpoint=""
+        socket="${endpoint#unix://}"
+        [[ "$endpoint" == unix://* && "$(realpath "$socket" 2>/dev/null)" == "$(realpath "${VM_DRIVER_DOCKER_SOCKET:-/var/run/docker.sock}" 2>/dev/null)" ]] \
+            || fail "the launcher's Docker endpoint '${endpoint:-unknown}' is not the VM driver's default socket, so the image may land in a store the VM gateway does not read; $registry_hint"
+    else
+        [[ -z "${CONTAINER_HOST:-}" ]] || fail "CONTAINER_HOST redirects the launcher's Podman endpoint, so the image may land in a store the VM gateway does not read; unset it, or $registry_hint"
     fi
 }
 

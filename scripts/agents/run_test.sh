@@ -265,3 +265,11 @@ launch_repo
 grep -Fxq 'main_only: yes  # only-if OPTION_REPO=acme/main' "$tmp/openshell.calls"
 if launch_repo --option repo=acme/WIDGETS; then echo 'accepted a value outside the pattern' >&2; exit 1; fi
 echo 'ok - option patterns and placeholders render one provider per repository'
+
+# `~/.codex/...` credential paths follow CODEX_HOME; other `~` paths do not.
+eval "$(sed -n '/^expand_home_path() {/,/^}/p' "$SCRIPT_DIR/run.sh")"
+HOME=/home/u
+[[ "$(unset CODEX_HOME; expand_home_path '~/.codex/auth.json')" == /home/u/.codex/auth.json ]]
+[[ "$(CODEX_HOME=/x/codex expand_home_path '~/.codex/auth.json')" == /x/codex/auth.json ]]
+[[ "$(CODEX_HOME=/x/codex expand_home_path '~/other/file')" == /home/u/other/file ]]
+echo 'ok - Codex credential paths honour CODEX_HOME'

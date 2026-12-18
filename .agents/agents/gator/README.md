@@ -7,9 +7,9 @@ The agent-root entry point is `.agents/agents/gator/run.sh`.
 ## Prerequisites
 
 - `gh` is authenticated on the host and has access to `ai-openshell/openshell`.
-- For `--harness codex`, `codex login` has created `$HOME/.codex/auth.json`.
+- For `--harness codex`, `codex login` has created `auth.json` under `$CODEX_HOME`, or `$HOME/.codex` when `CODEX_HOME` is unset.
 - For `--harness codex`, local Codex auth must include an access token, refresh token, and account ID.
-- A Docker, Podman, or Kubernetes gateway is available. Local builds require
+- A Docker, Podman, VM, or Kubernetes gateway is available. Local builds require
   Docker or Podman; a prebuilt image does not require a local container engine.
 
 ## Usage
@@ -29,6 +29,26 @@ Without `--image`, the launcher builds and tags an image for each invocation,
 but task-only or supervision-setting changes reuse identical tooling build
 inputs. Docker and Podman builds use the gateway's engine; an explicit
 `CONTAINER_ENGINE` must match it.
+
+## VM image delivery
+
+A VM gateway resolves the built image from the Docker or Podman engine on the
+gateway host. The driver reads Docker when it responds and Podman otherwise, so
+the launcher builds into that engine. It refuses a `CONTAINER_ENGINE` that
+names the other one, because the driver would not find the image.
+
+The launcher cannot ask the gateway which engine endpoint it reads, so it
+builds locally only when its own endpoint is the driver's default: the Docker
+socket must resolve to `/var/run/docker.sock`, and `DOCKER_HOST` and
+`CONTAINER_HOST` must be unset. Otherwise it stops before provider setup. The
+gateway must also run with default endpoints, which the launcher cannot check.
+When either side is redirected or the gateway host cannot share a local engine
+with the builder, use `--image` with a digest-pinned registry reference, or
+`--publish-image`. Neither needs a local engine to match. The VM guest must
+provide `/dev/stdin`. VM drivers that predate
+[ai-openshell/desktop#48](https://github.com/ai-openshell/desktop/pull/48) omit
+it, so the in-sandbox supervisor falls back to `/proc/self/fd/0` as a
+temporary workaround.
 
 ## Kubernetes image delivery
 
@@ -107,7 +127,7 @@ The launcher:
 - Creates or updates the `github-gator-<repo>` provider from `gh auth token`. With `--option github=app`, it instead imports `providers/github-app-gator.yaml`, creates the `github-gator-app-<repo>` provider, and configures gateway refresh for the `gator-review-bot` GitHub App installation token.
 - Selects the requested harness and bakes the common runtime into the immutable sandbox payload.
 - Builds with the latest Codex CLI by default. Docker can reuse the cached install layer; rebuild with that layer's cache disabled to fetch a newer release.
-- For `--harness codex`, imports `providers/codex-gator.yaml`, creates or updates the `codex-gator` provider from `$HOME/.codex/auth.json`, and stores the refresh token as gateway-only refresh material.
+- For `--harness codex`, imports `providers/codex-gator.yaml`, creates or updates the `codex-gator` provider from that `auth.json`, and stores the refresh token as gateway-only refresh material.
 - For `--harness codex`, reuses gateway-managed refresh for `CODEX_AUTH_ACCESS_TOKEN`. Initial setup and explicit resets configure and rotate it once.
 - Passes the non-secret Codex account ID from host auth as `CODEX_ACCOUNT_ID`. The harness writes it literally into `auth.json` for local workspace discovery; access tokens remain opaque provider placeholders and refresh tokens remain gateway-only.
 - Enables `agent_policy_proposals_enabled` and `proposal_approval_mode=auto` on the gator sandbox only. Gateway-global values for these keys take precedence; the launcher does not change them.
