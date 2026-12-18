@@ -12,13 +12,19 @@ Install OpenShell on a local workstation or Kubernetes.
 
 ## Install OpenShell
 
-On Linux or macOS, install the CLI, policy prover, and a local gateway with one command:
+For a new Debian or RPM installation on Linux (including WSL 2), use v0.1.12. Newer releases omit these packages.
+
+```shell
+curl -LsSf https://raw.githubusercontent.com/ai-openshell/openshell/main/install.sh | OPENSHELL_VERSION=v0.1.12 sh
+```
+
+On macOS with Apple Silicon, install the latest release with Homebrew.
 
 ```shell
 curl -LsSf https://raw.githubusercontent.com/ai-openshell/openshell/main/install.sh | sh
 ```
 
-The script picks a package for your platform and starts the gateway. OpenShell no longer publishes Debian and RPM packages for new releases. On Linux, the installer exits with an error when the selected release has none; set `OPENSHELL_VERSION` to an earlier release that does. Confirm the CLI can reach it:
+The installer sets up the CLI and policy prover and starts a local gateway. Check that the CLI can reach the gateway.
 
 ```shell
 openshell status
@@ -84,7 +90,7 @@ The gateway reads `~/.config/openshell/gateway.toml` if it exists, otherwise the
 
 ## Linux
 
-The script installs a Debian package on Debian and Ubuntu or an RPM package on Fedora and RHEL. Set `OPENSHELL_INSTALL_METHOD=snap` to install the [snap](#snap) package instead; hosts that already have the OpenShell snap keep refreshing it. Linux packages require glibc 2.28 or newer.
+The script installs a Debian package on Debian and Ubuntu or an RPM package on Fedora and RHEL. Set `OPENSHELL_INSTALL_METHOD=snap` to install the [snap](#snap) package instead. To refresh an existing OpenShell snap, leave `OPENSHELL_VERSION` unset. Linux packages require glibc 2.28 or newer.
 
 The gateway runs as a systemd user service at `https://127.0.0.1:17670` and reads `~/.config/openshell/gateway.toml`.
 
