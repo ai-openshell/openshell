@@ -590,6 +590,21 @@ query must return one value, including an explicitly observed zero; absence is
 an error. `mise run helm:test:keda` evaluates the rendered queries against
 threshold, duplicate observation, handoff, readiness, and missing-data fixtures.
 
+For automated integration coverage, run the testkit suite in its dedicated
+offline tmachine environment rather than reusing a developer cluster:
+
+```shell
+nix run .#openshell-test-runner -- run --matrix tests/suites/ci-matrix.yaml \
+  --suite destructive/kubernetes-autoscaling \
+  --environment ubuntu-k3s-autoscaling --installer k3s-autoscaling
+```
+
+The installer provisions KEDA and Prometheus; the test creates real sandboxes
+to cross the 75% capacity thresholds, checks exact-threshold holds and
+stabilized scale-in, and probes workload continuity. CPU/memory triggers are
+disabled only for this capacity fixture. It uses shorter scale-down timings
+than the development profile and does not patch Deployment replicas.
+
 ```shell
 kubectl --context k3d-openshell-keda-dev -n openshell get scaledobjects,hpa
 kubectl --context k3d-openshell-keda-dev -n observability port-forward \

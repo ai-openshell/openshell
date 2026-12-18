@@ -1552,6 +1552,11 @@ the API server and controller manager. Ensure no other
 HPA targets the same Deployment. See the published High Availability guide
 for configuration and provider migration.
 
+When checking a capacity threshold, confirm the expected allocation appears
+in Prometheus and allow multiple HPA sync periods before judging replica
+counts. Disable CPU/memory triggers for a capacity-only reproduction; an
+independent resource trigger can otherwise explain additional replicas.
+
 `supervisor.autoscaling.enabled=true` with the default `hpa` provider gives replica ownership to a separate
 memory HPA named `<fullname>-supervisor`; `supervisor.replicas` is then ignored.
 The default target is `512Mi` average memory per Pod, with two to four members.
