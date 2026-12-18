@@ -110,6 +110,8 @@ pub fn run(program: &str, exe: &Path, tests: &[Test], options: &Options) -> Exit
     let selected_count = selected.len();
     let mut runs = Vec::with_capacity(selected_count);
     let mut position = 0;
+    // Skipped results not yet in the checkpointed report.
+    let mut unsaved_skips = false;
     for (test, disposition) in selected {
         // A stop signal that arrives between tests still ends the run.
         if process::stop_requested() {
@@ -128,7 +130,14 @@ pub fn run(program: &str, exe: &Path, tests: &[Test], options: &Options) -> Exit
                 stdout: Vec::new(),
                 stderr: Vec::new(),
             });
+            unsaved_skips = true;
             continue;
+        }
+        // Skips handled since the last checkpoint reach the report before the
+        // next test, which may never finish.
+        if unsaved_skips {
+            checkpoint(program, &runs, options);
+            unsaved_skips = false;
         }
         position += 1;
         let name = test.name();
@@ -143,6 +152,7 @@ pub fn run(program: &str, exe: &Path, tests: &[Test], options: &Options) -> Exit
             ),
         }
         runs.push(run);
+        checkpoint(program, &runs, options);
     }
 
     let not_run = selected_count - runs.len();
@@ -157,6 +167,16 @@ pub fn run(program: &str, exe: &Path, tests: &[Test], options: &Options) -> Exit
         }
     }
     ExitCode::from(status)
+}
+
+/// Keep the report current, so a run that is stopped from outside, such as by
+/// a run-level timeout, still leaves the results so far.
+fn checkpoint(program: &str, runs: &[TestRun<'_>], options: &Options) {
+    if let Some(path) = &options.junit
+        && let Err(error) = junit::write(path, &junit::report(program, runs))
+    {
+        eprintln!("{program}: write {}: {error}", path.display());
+    }
 }
 
 fn run_one<'a>(exe: &Path, test: &'a Test, options: &Options) -> TestRun<'a> {
