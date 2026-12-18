@@ -19,6 +19,7 @@ use openshell_core::proto::{
     GetSandboxProviderAccessTokenRequest, GetSandboxProviderAccessTokenResponse,
     ProviderCredentialTokenGrant,
 };
+use openshell_core::resource_indicator;
 use openshell_core::sandbox_identity::SandboxIdentityProvider;
 use openshell_core::token_grant_failure::BROKERED_TOKEN_GATEWAY_DEADLINE;
 use std::time::Duration;
@@ -160,6 +161,7 @@ fn cache_key(
     session: &AuthenticatedSandboxSession,
     configured: &ConfiguredGrant,
     subject: Option<&str>,
+    resource: &str,
     gateway_id: &str,
 ) -> Result<String, Status> {
     let resource_version = configured
@@ -167,7 +169,7 @@ fn cache_key(
         .metadata
         .as_ref()
         .map_or(0, |metadata| metadata.resource_version);
-    let fields: [&[u8]; 11] = [
+    let fields: [&[u8]; 12] = [
         b"openshell-provider-access-token-v1",
         gateway_id.as_bytes(),
         session.sandbox_id.as_str().as_bytes(),
@@ -179,10 +181,38 @@ fn cache_key(
         &Message::encode_to_vec(&configured.grant),
         &[u8::from(subject.is_some())],
         subject.map_or(&[], str::as_bytes),
+        resource.as_bytes(),
     ];
     digest_fields(&fields)
         .map(hex::encode)
         .map_err(|_| token_grant_configuration_status(tonic::Code::Internal))
+}
+
+/// The `resource` for the final token request. An `upstream` resource takes the
+/// supervisor's origin, which must be a canonical origin of the key's endpoint.
+fn effective_resource<'a>(
+    configured: &'a ConfiguredGrant,
+    upstream_origin: &'a str,
+) -> Result<&'a str, Status> {
+    if configured.grant.resource == resource_indicator::UPSTREAM {
+        let valid = openshell_core::dynamic_credential_key::endpoint_selector(&configured.key)
+            .is_some_and(|selector| {
+                resource_indicator::is_origin_for_endpoint(
+                    upstream_origin,
+                    selector.host,
+                    selector.port,
+                )
+            });
+        if !valid {
+            return Err(token_grant_configuration_status(
+                tonic::Code::InvalidArgument,
+            ));
+        }
+    }
+    Ok(resource_indicator::effective(
+        &configured.grant.resource,
+        upstream_origin,
+    ))
 }
 
 /// SHA-256 of length-prefixed fields, so no two field lists share an encoding.
@@ -246,6 +276,7 @@ async fn obtain(
     let key = &request.get_ref().credential_key;
     let configured = grant_configuration(state, session.sandbox_id.as_str(), key).await?;
     let grant = &configured.grant;
+    let resource = effective_resource(&configured, &request.get_ref().upstream_origin)?;
     let ttl_override = grant
         .cache_ttl
         .as_ref()
@@ -286,7 +317,7 @@ async fn obtain(
         None
     };
     let subject_value = subject.as_ref().map(|subject| subject.value.as_str());
-    let fingerprint = cache_key(&session, &configured, subject_value, gateway_id)?;
+    let fingerprint = cache_key(&session, &configured, subject_value, resource, gateway_id)?;
     // A zero override disables caching, and with it shared acquisition.
     let caching = ttl_override != Some(Duration::ZERO);
     let mut refresh = false;
@@ -323,6 +354,7 @@ async fn obtain(
                     gateway_id,
                     grant,
                     subject.as_ref(),
+                    resource,
                     ttl_override,
                     request_id,
                 )
@@ -338,7 +370,7 @@ async fn obtain(
         // Re-read attachment, provider revision, and profile, then the session,
         // before serving or caching any token.
         let current = grant_configuration(state, session.sandbox_id.as_str(), key).await?;
-        if cache_key(&session, &current, subject_value, gateway_id)? != fingerprint {
+        if cache_key(&session, &current, subject_value, resource, gateway_id)? != fingerprint {
             return Err(token_grant_configuration_status(
                 tonic::Code::FailedPrecondition,
             ));
@@ -386,6 +418,7 @@ async fn acquire(
     gateway_id: &str,
     grant: &ProviderCredentialTokenGrant,
     subject: Option<&Subject>,
+    resource: &str,
     ttl_override: Option<Duration>,
     request_id: Option<&str>,
 ) -> Result<(oauth::OAuthTokenResponse, i64), Status> {
@@ -436,6 +469,7 @@ async fn acquire(
                 subject_token: &subject.value,
                 subject_token_type: &subject.token_type,
                 audience: &assertion.identity,
+                resource: "",
                 scopes: &[],
                 requested_token_type: &grant.requested_token_type,
             },
@@ -452,6 +486,7 @@ async fn acquire(
                 subject_token: &intermediate.access_token,
                 subject_token_type: oauth::ACCESS_TOKEN_TYPE,
                 audience: &grant.audience,
+                resource,
                 scopes: &grant.scopes,
                 requested_token_type: &grant.requested_token_type,
             },
@@ -688,6 +723,7 @@ mod tests {
         ] {
             let mut request = Request::new(GetSandboxProviderAccessTokenRequest {
                 credential_key: "untrusted".into(),
+                upstream_origin: String::new(),
             });
             request.extensions_mut().insert(principal);
             let error = handle(&state, request).await.unwrap_err();
@@ -720,7 +756,7 @@ mod tests {
         };
         let owned = "api.example.com\t443\t/v1/**\towner\tprovider:access";
         let fingerprint = |session, key, subject| {
-            cache_key(session, &configured(key), subject, "gateway").unwrap()
+            cache_key(session, &configured(key), subject, "", "gateway").unwrap()
         };
         let base = fingerprint(&session, owned, Some("subject-a"));
         // A renewed session token of the same runtime shares cached tokens.
@@ -742,6 +778,43 @@ mod tests {
         assert_ne!(
             fingerprint(&session, owned, None),
             fingerprint(&session, owned, Some(""))
+        );
+        // Tokens for different resources are never shared.
+        let resource_a = cache_key(&session, &configured(owned), None, "https://a", "gateway");
+        let resource_b = cache_key(&session, &configured(owned), None, "https://b", "gateway");
+        assert_ne!(resource_a.unwrap(), resource_b.unwrap());
+    }
+
+    #[test]
+    fn upstream_resource_requires_an_origin_of_the_configured_endpoint() {
+        let configured = |resource: &str| ConfiguredGrant {
+            provider: Provider::default(),
+            grant: ProviderCredentialTokenGrant {
+                resource: resource.to_string(),
+                ..Default::default()
+            },
+            key: "*.example.com\t443\t/\towner\tprovider:access".to_string(),
+        };
+        let upstream = configured(resource_indicator::UPSTREAM);
+        assert_eq!(
+            effective_resource(&upstream, "https://api.example.com").unwrap(),
+            "https://api.example.com"
+        );
+        for origin in ["", "https://evil.test", "https://api.example.com/x"] {
+            assert_eq!(
+                effective_resource(&upstream, origin).unwrap_err().code(),
+                tonic::Code::InvalidArgument,
+                "{origin}"
+            );
+        }
+        let fixed = configured("https://mcp.example.com/mcp");
+        assert_eq!(
+            effective_resource(&fixed, "").unwrap(),
+            "https://mcp.example.com/mcp"
+        );
+        assert_eq!(
+            effective_resource(&configured(""), "https://x").unwrap(),
+            ""
         );
     }
 

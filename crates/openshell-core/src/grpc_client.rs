@@ -1888,6 +1888,7 @@ impl SandboxProviderTokenClient {
     pub async fn get_access_token(
         &self,
         credential_key: &str,
+        upstream_origin: &str,
         request_id: Option<&str>,
     ) -> std::result::Result<ProviderSubjectTokenExchangeResult, TokenGrantFailure> {
         let (endpoint, gateway) = self.gateway.as_ref().map_err(|failure| *failure)?;
@@ -1901,6 +1902,7 @@ impl SandboxProviderTokenClient {
             .ok_or_else(|| gateway_grant_failure(TokenGrantFailureKind::Configuration))?;
         let mut request = tonic::Request::new(crate::proto::GetSandboxProviderAccessTokenRequest {
             credential_key: key,
+            upstream_origin: upstream_origin.to_string(),
         });
         if let Some(value) = request_id.and_then(|value| value.parse().ok()) {
             request.metadata_mut().insert("x-request-id", value);
@@ -2091,8 +2093,8 @@ mod token_grant_exchange_tests {
         );
         let started = tokio::time::Instant::now();
         let results: [_; 2] = tokio::join!(
-            client.get_access_token("api.test\t443\t/\towner\tprovider:token", None),
-            client.get_access_token("api.test\t443\t/\towner\tprovider:token", None),
+            client.get_access_token("api.test\t443\t/\towner\tprovider:token", "", None),
+            client.get_access_token("api.test\t443\t/\towner\tprovider:token", "", None),
         )
         .into();
         for result in results {
@@ -2114,7 +2116,11 @@ mod token_grant_exchange_tests {
                 TokenSource::Env,
             ),
         ));
-        let failure = invalid.get_access_token("key", None).await.err().unwrap();
+        let failure = invalid
+            .get_access_token("key", "", None)
+            .await
+            .err()
+            .unwrap();
         assert_eq!(failure.kind(), TokenGrantFailureKind::Configuration);
     }
 

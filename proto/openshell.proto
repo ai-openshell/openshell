@@ -2559,6 +2559,9 @@ message ProviderCredentialTokenGrantAudienceOverride {
 
   // Optional: OAuth2 scopes to request. If omitted, inherits the token grant scopes.
   repeated string scopes = 5;
+
+  // Optional: RFC 8707 resource indicator. If omitted, inherits the token grant resource.
+  string resource = 6;
 }
 
 // Provider credential token grant configuration.
@@ -2618,6 +2621,11 @@ message ProviderCredentialTokenGrant {
   // OAuth2 requested_token_type. If omitted for token_exchange, OpenShell uses
   // urn:ietf:params:oauth:token-type:access_token.
   string requested_token_type = 10;
+
+  // Optional: RFC 8707 resource indicator sent on the final token request.
+  // The keyword "upstream" sends the origin of the upstream being called;
+  // otherwise an absolute URI without a fragment or query. Omitted sends none.
+  string resource = 11;
 }
 
 // Provider credential declaration.
@@ -3210,6 +3218,11 @@ message GetSandboxProviderAccessTokenRequest {
   // configuration. Echo the configured key without supervisor-local revision
   // or installation decorations. Callers must not construct or parse it.
   string credential_key = 1;
+
+  // Origin of the upstream being called, such as https://api.example.com.
+  // Required when the credential's resource is "upstream"; ignored otherwise.
+  // The gateway rejects an origin the credential key's host does not match.
+  string upstream_origin = 2;
 }
 
 message GetSandboxProviderAccessTokenResponse {

@@ -53,6 +53,7 @@ use openshell_core::oauth::{
     TokenGrantParams, effective_client_assertion_type, effective_token_type, token_cache_ttl,
 };
 use openshell_core::proto::ProviderCredentialTokenGrantType;
+use openshell_core::resource_indicator;
 use openshell_core::token_grant_failure::{
     TokenGrantFailure, TokenGrantFailureKind, TokenGrantStage,
 };
@@ -188,6 +189,7 @@ impl SpiffeTokenGrantResolver {
     ) -> Result<String, TokenGrantFailure> {
         let grant_type = ProviderCredentialTokenGrantType::try_from(request.grant_type)
             .map_err(|_| configuration_failure())?;
+        let resource = resource_indicator::effective(request.resource, request.upstream_origin);
         let token = obtain_provider_token_with_grant(
             ObtainProviderTokenInput {
                 cache: &self.cache,
@@ -196,6 +198,7 @@ impl SpiffeTokenGrantResolver {
                 jwt_svid_audience: request.jwt_svid_audience,
                 client_assertion_type: request.client_assertion_type,
                 audience: request.audience,
+                resource,
                 scopes: request.scopes,
                 cache_ttl_override: request.cache_ttl,
                 grant_type,
@@ -261,6 +264,7 @@ impl SpiffeTokenGrantResolver {
                                 subject_token: &intermediate.access_token,
                                 subject_token_type: ACCESS_TOKEN_TYPE,
                                 audience: request.audience,
+                                resource,
                                 scopes: request.scopes,
                                 requested_token_type: request.requested_token_type,
                             },
@@ -314,7 +318,11 @@ impl TokenGrantResolver for GatewayTokenGrantResolver {
         Box::pin(async move {
             let token = self
                 .gateway
-                .get_access_token(request.provider_key, Some(request.request_id))
+                .get_access_token(
+                    request.provider_key,
+                    request.upstream_origin,
+                    Some(request.request_id),
+                )
                 .await?;
             validate_access_token(&token.access_token)?;
             Ok(token.access_token)
@@ -329,6 +337,7 @@ struct ObtainProviderTokenInput<'a> {
     jwt_svid_audience: &'a str,
     client_assertion_type: &'a str,
     audience: &'a str,
+    resource: &'a str,
     scopes: &'a [String],
     cache_ttl_override: Option<Duration>,
     grant_type: ProviderCredentialTokenGrantType,
@@ -350,6 +359,7 @@ where
         jwt_svid_audience: &jwt_audience,
         client_assertion_type: effective_client_assertion_type(input.client_assertion_type),
         audience: input.audience,
+        resource: input.resource,
         scopes: input.scopes,
         grant_type: input.grant_type,
         requested_token_type: effective_token_type(input.requested_token_type),
@@ -518,6 +528,7 @@ struct TokenCacheKeyInput<'a> {
     jwt_svid_audience: &'a str,
     client_assertion_type: &'a str,
     audience: &'a str,
+    resource: &'a str,
     scopes: &'a [String],
     grant_type: ProviderCredentialTokenGrantType,
     requested_token_type: &'a str,
@@ -525,12 +536,13 @@ struct TokenCacheKeyInput<'a> {
 
 fn token_cache_key(input: TokenCacheKeyInput<'_>) -> String {
     format!(
-        "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+        "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
         input.provider_name,
         input.token_endpoint,
         input.jwt_svid_audience,
         input.client_assertion_type,
         input.audience,
+        input.resource,
         input.scopes.join(" "),
         input.grant_type as i32,
         input.requested_token_type
@@ -637,6 +649,8 @@ pub mod test_support {
             Box::pin(async move {
                 let grant_type = ProviderCredentialTokenGrantType::try_from(request.grant_type)
                     .map_err(|_| configuration_failure())?;
+                let resource =
+                    resource_indicator::effective(request.resource, request.upstream_origin);
                 obtain_provider_token_with_grant(
                     ObtainProviderTokenInput {
                         cache: &self.cache,
@@ -645,6 +659,7 @@ pub mod test_support {
                         jwt_svid_audience: request.jwt_svid_audience,
                         client_assertion_type: request.client_assertion_type,
                         audience: request.audience,
+                        resource,
                         scopes: request.scopes,
                         cache_ttl_override: request.cache_ttl,
                         grant_type,
@@ -659,6 +674,7 @@ pub mod test_support {
                                 request.client_assertion_type,
                             ),
                             audience: request.audience,
+                            resource,
                             scopes: request.scopes,
                             grant_type,
                             requested_token_type: effective_token_type(
@@ -917,6 +933,7 @@ mod tests {
                 jwt_svid_audience: input.jwt_svid_audience,
                 client_assertion_type: DEFAULT_CLIENT_ASSERTION_TYPE,
                 audience: input.audience,
+                resource: "",
                 scopes: input.scopes,
                 cache_ttl_override: input.cache_ttl_override,
                 grant_type: ProviderCredentialTokenGrantType::ClientCredentials,
@@ -954,6 +971,7 @@ mod tests {
                 jwt_svid_audience,
                 client_assertion_type: DEFAULT_CLIENT_ASSERTION_TYPE,
                 audience,
+                resource: "",
                 scopes,
                 cache_ttl_override,
                 grant_type: ProviderCredentialTokenGrantType::ClientCredentials,
@@ -1060,6 +1078,7 @@ mod tests {
             jwt_svid_audience,
             client_assertion_type: DEFAULT_CLIENT_ASSERTION_TYPE,
             audience: "alpha",
+            resource: "",
             scopes: &alpha_scopes,
             grant_type: ProviderCredentialTokenGrantType::ClientCredentials,
             requested_token_type: ACCESS_TOKEN_TYPE,
@@ -1070,6 +1089,7 @@ mod tests {
             jwt_svid_audience,
             client_assertion_type: DEFAULT_CLIENT_ASSERTION_TYPE,
             audience: "delta",
+            resource: "",
             scopes: &alpha_scopes,
             grant_type: ProviderCredentialTokenGrantType::ClientCredentials,
             requested_token_type: ACCESS_TOKEN_TYPE,
@@ -1080,6 +1100,7 @@ mod tests {
             jwt_svid_audience,
             client_assertion_type: DEFAULT_CLIENT_ASSERTION_TYPE,
             audience: "alpha",
+            resource: "",
             scopes: &delta_scopes,
             grant_type: ProviderCredentialTokenGrantType::ClientCredentials,
             requested_token_type: ACCESS_TOKEN_TYPE,
@@ -1090,12 +1111,25 @@ mod tests {
             jwt_svid_audience,
             client_assertion_type: "urn:ietf:params:oauth:client-assertion-type:jwt-spiffe",
             audience: "alpha",
+            resource: "",
+            scopes: &alpha_scopes,
+            grant_type: ProviderCredentialTokenGrantType::ClientCredentials,
+            requested_token_type: ACCESS_TOKEN_TYPE,
+        });
+        let different_resource = token_cache_key(TokenCacheKeyInput {
+            provider_name,
+            token_endpoint,
+            jwt_svid_audience,
+            client_assertion_type: DEFAULT_CLIENT_ASSERTION_TYPE,
+            audience: "alpha",
+            resource: "https://alpha.example.com",
             scopes: &alpha_scopes,
             grant_type: ProviderCredentialTokenGrantType::ClientCredentials,
             requested_token_type: ACCESS_TOKEN_TYPE,
         });
 
         assert_ne!(base, different_audience);
+        assert_ne!(base, different_resource);
         assert_ne!(base, different_scopes);
         assert_ne!(base, different_assertion_type);
     }
@@ -1112,6 +1146,7 @@ mod tests {
             jwt_svid_audience,
             client_assertion_type: DEFAULT_CLIENT_ASSERTION_TYPE,
             audience: "alpha",
+            resource: "",
             scopes: &scopes,
             grant_type: ProviderCredentialTokenGrantType::TokenExchange,
             requested_token_type: ACCESS_TOKEN_TYPE,
@@ -1122,6 +1157,7 @@ mod tests {
             jwt_svid_audience,
             client_assertion_type: DEFAULT_CLIENT_ASSERTION_TYPE,
             audience: "alpha",
+            resource: "",
             scopes: &scopes,
             grant_type: ProviderCredentialTokenGrantType::TokenExchange,
             requested_token_type: ACCESS_TOKEN_TYPE,
@@ -1221,6 +1257,7 @@ mod tests {
             jwt_svid_audience: "https://auth.example.com",
             client_assertion_type: DEFAULT_CLIENT_ASSERTION_TYPE,
             audience: "api://resource",
+            resource: "",
             scopes: &scopes,
             grant_type: ProviderCredentialTokenGrantType::ClientCredentials,
             requested_token_type: ACCESS_TOKEN_TYPE,
@@ -1360,6 +1397,7 @@ mod tests {
             jwt_svid_audience,
             client_assertion_type: DEFAULT_CLIENT_ASSERTION_TYPE,
             audience,
+            resource: "",
             scopes: &scopes,
             grant_type: ProviderCredentialTokenGrantType::ClientCredentials,
             requested_token_type: ACCESS_TOKEN_TYPE,
