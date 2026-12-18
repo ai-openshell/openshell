@@ -14,13 +14,9 @@ The stack is: **k3d** (Docker-backed k3s) for the cluster, **Skaffold** for imag
 
 ## Prerequisites
 
-- The `docker` CLI, pointed at a running Docker or rootful Podman. k3d, the image preload,
-  and Skaffold's image builds all use the CLI's endpoint (`DOCKER_HOST`, `DOCKER_CONTEXT`,
-  or the current `docker context`), so they always share one engine. For Podman Desktop,
-  run `docker context use podman`, or set `DOCKER_CONTEXT=podman` for one command. Rootless
-  Podman needs extra cgroup setup; see the
-  [k3d Podman guide](https://k3d.io/stable/usage/advanced/podman/).
 - Run `mise install`. On Linux, install `k3d` separately.
+- Check that `docker info` connects to Docker or rootful Podman.
+  For rootless Podman, see [k3d's setup instructions](https://k3d.io/stable/usage/advanced/podman/).
 
 ---
 
@@ -30,18 +26,13 @@ The stack is: **k3d** (Docker-backed k3s) for the cluster, **Skaffold** for imag
 mise run gateway
 ```
 
-Runs `helm:k3s:create`, deploys with Skaffold using the cluster's kubeconfig and context,
-registers the gateway, then runs `helm:k3s:forward`. The cluster keeps running
-after Ctrl-C. Use the steps below to run them separately or to change options.
+To use an existing `podman` Docker context for this run, use `DOCKER_CONTEXT=podman mise run gateway`.
+Leave the task running and check `openshell status` in another terminal.
+Ctrl-C stops port forwarding and leaves the cluster running.
 
 ---
 
-Mise sets `SKAFFOLD_DEFAULT_REPO` to `localhost/openshell` so k3d can match
-Podman's fully qualified image names. Override it with, for example,
-`SKAFFOLD_DEFAULT_REPO=localhost:5001/team mise run gateway`. Skaffold builds
-from the checkout and loads images directly into k3d. No registry service is required.
-
-## Startup
+## Step-by-step startup
 
 ### 1. Create the cluster
 
