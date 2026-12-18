@@ -33,6 +33,15 @@ impl fmt::Debug for SandboxIdentityAssertion {
     }
 }
 
+/// Workload named by a trusted compute driver for a brokered grant.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SandboxWorkloadReference<'a> {
+    /// Immutable Kubernetes Sandbox reference persisted by the gateway.
+    Kubernetes(&'a str),
+    /// Workload process visible to the SPIRE agent on the gateway host.
+    LocalProcess(std::num::NonZeroU32),
+}
+
 /// Source of verified sandbox identity assertions for the gateway's provider
 /// broker.
 ///
@@ -42,9 +51,8 @@ impl fmt::Debug for SandboxIdentityAssertion {
 pub trait SandboxIdentityProvider: fmt::Debug + Send + Sync {
     /// Issue an assertion for `audience` whose identity is exactly the stable
     /// identity of `sandbox_id` under `gateway_id`.
-    /// `runtime_identity` is the compute driver's immutable runtime reference
-    /// persisted by the gateway. It must never come from a workload request;
-    /// adapters use it to bind issuance to the attested backing object.
+    /// The gateway obtains `workload` from the compute driver or its persisted
+    /// record. It must never come from a workload request.
     ///
     /// # Errors
     ///
@@ -56,7 +64,7 @@ pub trait SandboxIdentityProvider: fmt::Debug + Send + Sync {
         gateway_id: &str,
         sandbox_id: &str,
         audience: &str,
-        runtime_identity: &str,
+        workload: SandboxWorkloadReference<'_>,
     ) -> Result<SandboxIdentityAssertion, TokenGrantFailure>;
 }
 

@@ -6,7 +6,9 @@
 mod broker;
 
 use openshell_core::config::SpiffeBrokerConfig;
-use openshell_core::sandbox_identity::{SandboxIdentityAssertion, SandboxIdentityProvider};
+use openshell_core::sandbox_identity::{
+    SandboxIdentityAssertion, SandboxIdentityProvider, SandboxWorkloadReference,
+};
 use openshell_core::token_grant_failure::{
     TokenGrantFailure, TokenGrantFailureKind, TokenGrantStage,
 };
@@ -46,20 +48,13 @@ impl SandboxIdentityProvider for SpireSandboxIdentity {
         gateway_id: &str,
         sandbox_id: &str,
         audience: &str,
-        runtime_identity: &str,
+        workload: SandboxWorkloadReference<'_>,
     ) -> Result<SandboxIdentityAssertion, TokenGrantFailure> {
         let expected = self
             .prefix
             .sandbox_spiffe_id(gateway_id, sandbox_id)
             .map_err(|_| configuration_failure())?;
-        broker::fetch(
-            &self.config,
-            &self.endpoint,
-            runtime_identity,
-            &expected,
-            audience,
-        )
-        .await
+        broker::fetch(&self.config, &self.endpoint, workload, &expected, audience).await
     }
 }
 
