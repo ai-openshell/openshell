@@ -25,9 +25,11 @@ const DOOR_PATH: &str = "/mcp";
 const MAX_REQUEST_BYTES: usize = 1024 * 1024;
 /// Largest gateway reply the door holds in memory.
 const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
-/// Covers the longest tool call, an exec's 45 second timeout plus its 5
-/// second grace, with margin.
-const GATEWAY_TIMEOUT: std::time::Duration = std::time::Duration::from_mins(1);
+/// Covers the longest tool calls with margin. `create_sandbox` looks up the
+/// name, creates the sandbox and then waits up to 45 seconds for it to be
+/// ready. An exec runs for up to 45 seconds plus a 5 second grace. The CLI
+/// bridge allows the same time (`MCP_CALL_TIMEOUT` in `openshell-sdk`).
+const GATEWAY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(90);
 /// Door requests one sandbox may have open at once, so a workload cannot
 /// flood the gateway through its supervisor.
 const MAX_CONCURRENT_REQUESTS: usize = 8;
