@@ -1251,6 +1251,9 @@ The App approval uses a submitted exact-head code-review disposition and
 verified clearance of its code obligations. A public status update cannot
 erase summary-only findings or substitute for a pending review. Conversely,
 CI-only waiting actions in a later status do not revoke clean code clearance.
+An original `gator:in-review` or `gator:follow-up-needed` disposition can clear
+on the same head when it lists tracked obligations, a listed maintainer has
+resolved every one, and no separate maintainer decision remains.
 
 The App approval is separate from the code-review disposition. If the App
 already submitted a decisive review for that commit, reuse its disposition;

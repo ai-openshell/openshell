@@ -487,6 +487,7 @@ case "$*" in
         if [[ "${APPROVAL_REVIEW_SOURCE:-review}" == review ]]; then review_fixture; else printf '[]\n'; fi ;;
     'api repos/ai-openshell/openshell/issues/77/comments?per_page=100 --paginate')
         if [[ -n "${APPROVAL_STATUS:-}" ]]; then
+            if [[ "${APPROVAL_REVIEW_SOURCE:-review}" == issue ]]; then review_fixture; fi
             jq -n --arg next "$APPROVAL_STATUS" --arg head "${APPROVAL_STATUS_HEAD:-$head}" '
                 [{id:2,user:{id:363243726},created_at:"2026-12-11T00:00:00Z",
                   body:"> **gator-agent**\n\n## Gator Status Update\n\n- Head SHA: `\($head)`\n- Next state: `\($next)`"}]'
@@ -620,6 +621,38 @@ if grep -q -- '--method POST' "$approval_dir/log"; then exit 1; fi
 approve app maint-one "$head77" || { cat "$approval_dir/err" >&2; exit 1; }
 [[ "$(grep -c -- '--method POST' "$approval_dir/log")" == 1 ]]
 unset APPROVAL_NEXT_STATE APPROVAL_FINDINGS APPROVAL_RESOLVER APPROVAL_CARRIED_RESOLVER
+
+# A same-head clarification can clear without a repeat code review. The later
+# status is deliberately optimistic; only verified clearance grants approval.
+(
+    export APPROVAL_NEXT_STATE=gator:follow-up-needed
+    export APPROVAL_FINDINGS=$'Blocking findings:\n- `GATOR-aaaaaaaa-01`: Clarify the intended contract'
+    export APPROVAL_STATUS=gator:watch-pipeline
+    export APPROVAL_RESOLVER=Maint-One
+    for source in review issue; do
+        APPROVAL_REVIEW_SOURCE="$source" approve app maint-one "$head77"
+    done
+    for condition in \
+        APPROVAL_RESOLVER= \
+        APPROVAL_RESOLVER=contributor \
+        APPROVAL_RESOLVER=gator-review-bot[bot] \
+        APPROVAL_OPEN_THREAD=true \
+        APPROVAL_FINDINGS= \
+        APPROVAL_PRIOR_STATE=PENDING \
+        APPROVAL_REVIEW_HEAD=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb \
+        APPROVAL_MAINTAINER_DECISION='yes — scope decision' \
+        'APPROVAL_FINDINGS=Blocking findings:
+- `GATOR-aaaaaaaa-01`: Clarification
+- An untracked summary obligation'; do
+        if (export "$condition"; approve app maint-one "$head77"); then
+            echo "FAIL: clarification clearance bypassed safeguard: $condition" >&2
+            exit 1
+        fi
+        if grep -q -- '--method POST' "$approval_dir/log"; then exit 1; fi
+    done
+    APPROVAL_STATUS=gator:blocked approve app maint-one "$head77"
+    APPROVAL_STATUS= approve app maint-one "$head77"
+)
 
 for state in APPROVED DISMISSED; do
     if APPROVAL_PRIOR_STATE="$state" approve app maint-one "$head77"; then

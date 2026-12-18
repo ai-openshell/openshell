@@ -394,7 +394,8 @@ guard_gator_approval_review() {
           ($next == ["gator:blocked"] and
            ($body | test("(?m)^- Blocked reason: `?test_dispatch_required`?\\r?$")) and
            ($body | test("(?m)^- Maintainer decision required: `?no`?\\r?$"))) or
-          ($next == ["gator:in-review"] and ($blockers | length) > 0))
+          (($next | IN(["gator:in-review"], ["gator:follow-up-needed"])) and
+           ($blockers | length) > 0))
     ' <<< "$ledger" >/dev/null; then
         echo "openshell-agent: Gator approval requires a clean App review or verified maintainer clearance on this head" >&2
         return 23
