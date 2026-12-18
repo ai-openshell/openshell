@@ -14,8 +14,9 @@ reads the audit event of an MCP tool call.
 
 CI runs it on k3s with the `k3s-child-sandboxes` installer. Its Helm values
 ([`values-child-sandboxes.yaml`](../../../../deploy/helm/openshell/ci/values-child-sandboxes.yaml))
-turn the setting on and mount the node's `/tmp` as the gateway's OCSF
-directory.
+turn the setting on and mount `/var/lib/openshell-test/ocsf` on the node as
+the gateway's OCSF directory. The installer creates that directory for the
+gateway's user.
 
 ```shell
 nix run .#openshell-test-runner -- run --matrix tests/suites/ci-matrix.yaml \
