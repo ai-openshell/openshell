@@ -132,8 +132,9 @@ pub fn mark_inherited_descriptors_close_on_exec() -> io::Result<()> {
 /// `rt_tgsigqueueinfo`: Linux accepts nonleader TIDs for these operations, so a
 /// static TGID comparison alone cannot protect future sandbox worker threads.
 /// The same comparison covers the trusted leader as the target of `prlimit64`,
-/// the `sched_set*` calls, and `setpriority`, which are otherwise mediated by
-/// the broker so the workload can still reconfigure its own thread group.
+/// the `sched_set*` calls, `setpriority`, and `ioprio_set`, which are otherwise
+/// mediated by the broker so the workload can still reconfigure its own thread
+/// group.
 ///
 /// The child must inherit [`install_workload_listener`]: this program alone
 /// lets those calls reach any other same-UID task. A child without that
@@ -149,7 +150,7 @@ pub fn prepare(sandbox_tgid: u32) -> io::Result<ChildHardeningProgram> {
 /// Nothing can check a named scheduling, priority, or resource-limit target
 /// for such a child, so the program decides those calls alone: `prlimit64` and
 /// the `sched_set*` calls are limited to `pid == 0`, the caller itself, and
-/// `setpriority` is denied.
+/// `setpriority` and `ioprio_set` are denied.
 pub fn prepare_without_broker(sandbox_tgid: u32) -> io::Result<ChildHardeningProgram> {
     build(sandbox_tgid, Mediation::Unbrokered)
 }
@@ -223,7 +224,6 @@ fn build(sandbox_tgid: u32, mediation: Mediation) -> io::Result<ChildHardeningPr
         libc::SYS_setgroups,
         libc::SYS_sethostname,
         libc::SYS_setdomainname,
-        libc::SYS_ioprio_set,
     ] {
         append_unconditional_deny(&mut instructions, syscall)?;
     }
@@ -248,7 +248,7 @@ fn build(sandbox_tgid: u32, mediation: Mediation) -> io::Result<ChildHardeningPr
     // The broker-mediated scheduling, priority, and resource-limit calls are
     // still denied against the trusted leader as defense in depth. Their PID
     // position comes from the shared table, so `setpriority(which, who, nice)`
-    // correctly compares argument 1 rather than the `PRIO_*` selector. Without
+    // correctly compares argument 1 rather than the `which` selector. Without
     // a broker only `pid == 0` passes, and a call that also needs a selector
     // to name the caller is denied outright.
     for mediated in crate::linux::process_sched::MEDIATED_PROCESS_SCHED_SYSCALLS {
@@ -555,19 +555,23 @@ mod tests {
             {
                 unsafe { libc::_exit(11) };
             }
-            // `setpriority` carries its PID in argument 1, so the trusted
-            // leader deny is pinned separately from the argument-0 calls.
-            if unsafe {
-                libc::syscall(
+            // `setpriority` and `ioprio_set` carry their PID in argument 1, so
+            // the trusted leader deny is pinned separately from the argument-0
+            // calls.
+            for (syscall, which, exit_code) in [
+                (
                     libc::SYS_setpriority,
                     libc::c_long::from(libc::PRIO_PROCESS),
-                    libc::c_long::from(sandbox_tgid),
-                    0,
-                )
-            } != -1
-                || io::Error::last_os_error().raw_os_error() != Some(libc::EPERM)
-            {
-                unsafe { libc::_exit(12) };
+                    12,
+                ),
+                (libc::SYS_ioprio_set, 1, 13),
+            ] {
+                if unsafe { libc::syscall(syscall, which, libc::c_long::from(sandbox_tgid), 0) }
+                    != -1
+                    || io::Error::last_os_error().raw_os_error() != Some(libc::EPERM)
+                {
+                    unsafe { libc::_exit(exit_code) };
+                }
             }
             if unsafe { libc::fcntl(libc::STDIN_FILENO, libc::F_SETOWN, sandbox_tgid) } != -1
                 || io::Error::last_os_error().raw_os_error() != Some(libc::EPERM)
@@ -661,7 +665,8 @@ mod tests {
     }
 
     /// Without a broker the program alone narrows the target: only `pid == 0`
-    /// passes, even for the child's own PID, and `setpriority` is denied.
+    /// passes, even for the child's own PID, and `setpriority` and `ioprio_set`
+    /// are denied.
     #[test]
     fn filter_without_broker_limits_scheduling_and_limit_calls_to_pid_zero() {
         // SAFETY: the child uses only raw syscalls after fork and exits with
@@ -714,10 +719,12 @@ mod tests {
                 {
                     libc::_exit(6);
                 }
-                if libc::syscall(libc::SYS_setpriority, 0, 0, 0) != -1
-                    || io::Error::last_os_error().raw_os_error() != Some(libc::EPERM)
-                {
-                    libc::_exit(7);
+                for syscall in [libc::SYS_setpriority, libc::SYS_ioprio_set] {
+                    if libc::syscall(syscall, 0, 0, 0) != -1
+                        || io::Error::last_os_error().raw_os_error() != Some(libc::EPERM)
+                    {
+                        libc::_exit(7);
+                    }
                 }
             }
             unsafe { libc::_exit(0) };

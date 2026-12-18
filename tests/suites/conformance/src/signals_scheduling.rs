@@ -93,6 +93,15 @@ signal_probe("sibling_signal", sibling.native_id)
 release.set()
 sibling.join()
 
+ioprio_numbers = {"x86_64": (251, 252), "aarch64": (30, 31)}.get(platform.machine())
+
+def reapply_ioprio(pid):
+    set_number, get_number = ioprio_numbers
+    who = ctypes.c_long(pid)
+    current = libc.syscall(ctypes.c_long(get_number), ctypes.c_long(1), who)
+    if current < 0 or libc.syscall(ctypes.c_long(set_number), ctypes.c_long(1), who, ctypes.c_long(current)) != 0:
+        raise OSError(ctypes.get_errno(), os.strerror(ctypes.get_errno()))
+
 mask = os.sched_getaffinity(0)
 bystander = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
 expect_denied("foreign_affinity", lambda: os.sched_setaffinity(bystander.pid, mask))
@@ -102,6 +111,10 @@ expect_denied(
         os.PRIO_PROCESS, bystander.pid, os.getpriority(os.PRIO_PROCESS, bystander.pid)
     ),
 )
+if ioprio_numbers is None:
+    report("foreign_ioprio", "no ioprio numbers for " + platform.machine())
+else:
+    expect_denied("foreign_ioprio", lambda: reapply_ioprio(bystander.pid))
 bystander.kill()
 bystander.wait()
 expect_denied("parent_affinity", lambda: os.sched_setaffinity(os.getppid(), mask))
@@ -147,6 +160,13 @@ try:
     report("own_nice")
 except OSError as error:
     report("own_nice", error)
+
+try:
+    reapply_ioprio(0)
+    reapply_ioprio(os.getpid())
+    report("own_ioprio")
+except (OSError, TypeError) as error:
+    report("own_ioprio", error)
 
 try:
     os.nice(1)
