@@ -12,6 +12,7 @@ pub const PROGRESS_ACTIVE_STEP_KEY: &str = "openshell.progress.active_step";
 pub const PROGRESS_ACTIVE_DETAIL_KEY: &str = "openshell.progress.active_detail";
 
 pub const PROGRESS_STEP_REQUESTING_SANDBOX: &str = "requesting_sandbox";
+pub const PROGRESS_STEP_WAITING_TO_SCHEDULE: &str = "waiting_to_schedule";
 pub const PROGRESS_STEP_PULLING_IMAGE: &str = "pulling_image";
 pub const PROGRESS_STEP_STARTING_SANDBOX: &str = "starting_sandbox";
 
@@ -36,6 +37,14 @@ pub fn mark_progress_detail<S: BuildHasher>(
     detail: impl Into<String>,
 ) {
     metadata.insert(PROGRESS_ACTIVE_DETAIL_KEY.to_string(), detail.into());
+}
+
+pub fn is_waiting_to_schedule_event(event: &crate::proto::PlatformEvent) -> bool {
+    event.reason == "FailedScheduling"
+        || event
+            .metadata
+            .get(PROGRESS_ACTIVE_STEP_KEY)
+            .is_some_and(|step| step == PROGRESS_STEP_WAITING_TO_SCHEDULE)
 }
 
 /// Format a byte count as a human-readable string (B / KB / MB / GB).
