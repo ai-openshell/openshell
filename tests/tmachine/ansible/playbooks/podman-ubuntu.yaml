@@ -1,0 +1,145 @@
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+---
+# Installs the distribution's Podman on Ubuntu 24.04, which ships 4.9.3, so the
+# podman-rootful and podman-rootless playbooks that follow it configure the
+# stock package and not a newer one. The Podman driver supports it.
+- name: Install Ubuntu Podman
+  hosts: all
+  gather_facts: false
+  tasks:
+    - name: Wait for SSH
+      ansible.builtin.wait_for_connection:
+
+    # The package depends on `crun | runc`, so it installs crun unless runc is
+    # already there. Install runc first to run Podman on it, as a host with
+    # Docker or containerd does.
+    - name: Install runc
+      become: true
+      ansible.builtin.apt:
+        name: runc
+        state: present
+        update_cache: true
+      when: ubuntu_podman_runtime | default('crun') == 'runc'
+
+    - name: Install Podman and its rootless dependencies
+      become: true
+      ansible.builtin.apt:
+        name:
+          - podman
+          - netavark
+          - aardvark-dns
+          - passt
+          - slirp4netns
+          - uidmap
+          - fuse-overlayfs
+          - dbus-user-session
+        state: present
+        update_cache: true
+
+    - name: Create the Podman configuration drop-in directory
+      become: true
+      ansible.builtin.file:
+        path: /etc/containers/containers.conf.d
+        state: directory
+        mode: "0755"
+
+    - name: Select the OCI runtime Podman runs containers with
+      become: true
+      ansible.builtin.copy:
+        dest: /etc/containers/containers.conf.d/50-openshell-runtime.conf
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          [engine]
+          runtime = "{{ ubuntu_podman_runtime | default('crun') }}"
+
+    - name: Verify the OCI runtime
+      become: true
+      ansible.builtin.shell:
+        cmd: |
+          set -eu
+          runtime=$(podman info --format '{{ '{{' }}.Host.OCIRuntime.Name{{ '}}' }}')
+          test "$runtime" = "{{ ubuntu_podman_runtime | default('crun') }}"
+        executable: /bin/bash
+      changed_when: false
+
+    # Rootless Podman maps container IDs into tmachine's subordinate ranges.
+    - name: Ensure tmachine has subordinate IDs
+      become: true
+      ansible.builtin.shell:
+        cmd: |
+          set -eu
+          grep -q '^tmachine:' /etc/subuid || usermod --add-subuids 100000-165535 tmachine
+          grep -q '^tmachine:' /etc/subgid || usermod --add-subgids 100000-165535 tmachine
+        executable: /bin/bash
+      changed_when: false
+
+    # Ubuntu's package enables the system socket and the users' socket. The
+    # tmachine environments expect exactly one Podman socket, the one their
+    # podman-<mode> playbook enables, so turn the other off.
+    - name: Disable the system Podman socket for rootless
+      become: true
+      ansible.builtin.systemd_service:
+        name: "{{ item }}"
+        enabled: false
+        state: stopped
+      loop:
+        - podman.socket
+        - podman.service
+      when: ubuntu_podman_mode == 'rootless'
+
+    - name: Mask the user Podman socket for rootful
+      become: true
+      ansible.builtin.command:
+        argv:
+          - systemctl
+          - mask
+          - --global
+          - podman.socket
+      changed_when: true
+      when: ubuntu_podman_mode == 'rootful'
+
+    # Rootful containers run under Ubuntu's containers-default AppArmor profile,
+    # which denies the ptrace and signal operations the sandbox supervisor
+    # needs, so the sandbox never becomes healthy. Rootless containers are not
+    # confined by it. Load a profile that adds those operations between the
+    # sandbox's own processes, and run the sandboxes under it.
+    - name: Install the OpenShell Podman AppArmor profile
+      become: true
+      ansible.builtin.copy:
+        src: openshell-podman.apparmor
+        dest: /etc/apparmor.d/openshell-podman
+        owner: root
+        group: root
+        mode: "0644"
+      when: ubuntu_podman_mode == 'rootful'
+
+    - name: Load the OpenShell Podman AppArmor profile
+      become: true
+      ansible.builtin.command:
+        argv:
+          - apparmor_parser
+          - --replace
+          - /etc/apparmor.d/openshell-podman
+      changed_when: true
+      when: ubuntu_podman_mode == 'rootful'
+
+    - name: Run rootful sandboxes under the OpenShell AppArmor profile
+      ansible.builtin.include_role:
+        name: gateway_overrides
+      vars:
+        gateway_overrides_name: podman-apparmor
+        gateway_overrides_content: |
+          [openshell.drivers.podman]
+          app_armor_profile = "Localhost/openshell-podman"
+      when: ubuntu_podman_mode == 'rootful'
+
+    - name: Report the installed Podman version
+      ansible.builtin.command:
+        argv:
+          - podman
+          - --version
+      changed_when: false

@@ -162,6 +162,10 @@ pub async fn run(config: &Config, run: &Run<'_>) -> Status {
     if let Err(error) = collect_results(&session, run.results).await {
         eprintln!("==> {label}: collecting test results failed: {error:#}");
     }
+    // Kept on a pass too: a profile in complain mode logs what it would deny.
+    if let Err(error) = collect_apparmor_log(&session, &run.results.join("diagnostics")).await {
+        eprintln!("==> {label}: collecting AppArmor messages failed: {error:#}");
+    }
     if status.is_failure() {
         print_log_tail(&run.results.join(NEXTEST_LOG));
         if let Err(error) = collect_diagnostics(&session, &run.results.join("diagnostics")).await {
@@ -598,6 +602,24 @@ async fn collect_diagnostics(session: &Session, dir: &Path) -> Result<()> {
         eprintln!("==> collecting k3s diagnostics failed: {error:#}");
     }
     journal
+}
+
+/// Write the kernel's AppArmor messages (denials and, for a profile in complain
+/// mode, the operations it would deny) to `dir/apparmor.log`.
+async fn collect_apparmor_log(session: &Session, dir: &Path) -> Result<()> {
+    let output = session
+        .exec(&[
+            "sh",
+            "-c",
+            "sudo -n journalctl -k --no-pager | grep -i 'apparmor=' || true",
+        ])
+        .await?;
+    if output.stdout.is_empty() {
+        return Ok(());
+    }
+    std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
+    let log = dir.join("apparmor.log");
+    std::fs::write(&log, output.stdout).with_context(|| format!("write {}", log.display()))
 }
 
 /// Write the OpenShell gateway's journal to `dir/gateway.log`.

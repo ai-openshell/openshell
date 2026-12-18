@@ -1,0 +1,50 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# The containers-default profile (containers-common's template, itself Docker's
+# default) plus the ptrace and signal operations between the sandbox's own
+# processes, which the default denies.
+#include <tunables/global>
+
+profile openshell-podman flags=(attach_disconnected,mediate_deleted) {
+  #include <abstractions/base>
+
+  network,
+  capability,
+  file,
+  umount,
+
+  # The sandbox supervisor traces and signals the processes it starts, and the
+  # runtime signals the container's processes when it stops them. The default
+  # profile allows none of this, even within the container. The processes
+  # carry a stacked label, <runtime>//&<profile>, that names the OCI runtime,
+  # crun or runc, so each is listed. Podman signals the container's init to
+  # stop it, and Ubuntu labels that process podman.
+  ptrace (trace,read,tracedby,readby) peer=openshell-podman,
+  ptrace (trace,read,tracedby,readby) peer=crun//&openshell-podman,
+  ptrace (trace,read,tracedby,readby) peer=runc//&openshell-podman,
+  signal (send,receive) peer=openshell-podman,
+  signal (send,receive) peer=crun//&openshell-podman,
+  signal (send,receive) peer=runc//&openshell-podman,
+  signal (send,receive) peer=crun,
+  signal (send,receive) peer=runc,
+  signal (receive) peer=podman,
+  signal (receive) peer=unconfined,
+
+  deny @{PROC}/* w,
+  deny @{PROC}/{[^1-9],[^1-9][^0-9],[^1-9s][^0-9y][^0-9s],[^1-9][^0-9][^0-9][^0-9]*}/** w,
+  deny @{PROC}/sys/[^k]** w,
+  deny @{PROC}/sys/kernel/{?,??,[^s][^h][^m]**} w,
+  deny @{PROC}/sysrq-trigger rwklx,
+  deny @{PROC}/kcore rwklx,
+
+  deny mount,
+
+  deny /sys/[^f]*/** wklx,
+  deny /sys/f[^s]*/** wklx,
+  deny /sys/fs/[^c]*/** wklx,
+  deny /sys/fs/c[^g]*/** wklx,
+  deny /sys/fs/cg[^r]*/** wklx,
+  deny /sys/firmware/** rwklx,
+  deny /sys/kernel/security/** rwklx,
+}

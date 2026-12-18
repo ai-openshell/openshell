@@ -10,7 +10,7 @@
       ansible.builtin.wait_for_connection:
 
     # Rootful Podman's --userns auto allocates IDs from the "containers"
-    # subordinate ranges, which the Fedora cloud image does not define.
+    # subordinate ranges, which neither the Fedora nor the Ubuntu cloud image defines.
     - name: Configure rootful Podman subordinate IDs
       become: true
       ansible.builtin.lineinfile:
