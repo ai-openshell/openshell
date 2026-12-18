@@ -355,6 +355,7 @@ pub fn harden_child_process() -> std::io::Result<()> {
     {
         use rustix::process::{DumpableBehavior, set_dumpable_behavior};
         set_dumpable_behavior(DumpableBehavior::NotDumpable).map_err(std::io::Error::from)?;
+        crate::process_events::announce_runtime_spawn();
     }
 
     Ok(())
@@ -1795,7 +1796,7 @@ mod tests {
             return;
         }
         let (launcher, listener) =
-            crate::linux::workload_launcher::start().expect("start test workload launcher");
+            crate::linux::workload_launcher::start(false).expect("start test workload launcher");
         std::thread::spawn(move || {
             while let Ok(notification) = listener.receive() {
                 let syscall = i64::from(notification.syscall);

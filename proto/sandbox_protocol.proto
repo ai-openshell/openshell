@@ -253,9 +253,21 @@ message ProcessEvent {
   oneof event {
     ProcessLaunched launched = 4;
     ExitStatus exited = 5;
+    ProcessExecuted executed = 7;
+    ProcessEventsSuppressed suppressed = 8;
   }
-  // When the runtime observed the launch or exit.
+  // When the runtime observed the event.
   google.protobuf.Timestamp time = 6;
+}
+// The process replaced its image with `executable`.
+message ProcessExecuted {
+  string previous_executable = 1;
+  string parent_executable = 2;
+}
+// Exec events the runtime did not record because they exceeded its rate. The
+// event's process is the runtime.
+message ProcessEventsSuppressed {
+  uint64 count = 1;
 }
 message ProcessLaunched {}
 message LoopbackConnected {}

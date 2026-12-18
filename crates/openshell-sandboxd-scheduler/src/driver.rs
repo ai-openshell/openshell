@@ -27,9 +27,9 @@ use openshell_core::proto::compute::v1::{
     AuthenticateSandboxRequest, AuthenticateSandboxResponse, CpuResourceCapabilities,
     CreateSandboxRequest, CreateSandboxResponse, DeleteSandboxRequest, DeleteSandboxResponse,
     DeleteWorkspaceRequest, DeleteWorkspaceResponse, DriverCondition, DriverFenceEvidence,
-    DriverSandbox, DriverSandboxStatus, EnsureWorkspaceRequest, EnsureWorkspaceResponse,
-    GetCapabilitiesRequest, GetCapabilitiesResponse, GetSandboxRequest, GetSandboxResponse,
-    GpuResourceCapabilities, ListSandboxesRequest, ListSandboxesResponse,
+    DriverSandbox, DriverSandboxSpec, DriverSandboxStatus, EnsureWorkspaceRequest,
+    EnsureWorkspaceResponse, GetCapabilitiesRequest, GetCapabilitiesResponse, GetSandboxRequest,
+    GetSandboxResponse, GpuResourceCapabilities, ListSandboxesRequest, ListSandboxesResponse,
     MemoryResourceCapabilities, ResolvedWorkloadIdentity as ProtoResolvedIdentity,
     ResourceCapabilities, StartSandboxRequest, StartSandboxResponse, StopSandboxRequest,
     StopSandboxResponse, SuspendSandboxRequest, SuspendSandboxResponse,
@@ -109,6 +109,13 @@ fn stored_spec(sandbox: &DriverSandbox) -> Vec<u8> {
         spec.launch_authentication.clear();
     }
     stored.encode_to_vec()
+}
+
+/// Whether the guest runtime records each exec in the workload. The gateway
+/// fixes this when it creates the sandbox; a restart reads it back from the
+/// stored spec, so a sandbox keeps the choice it was created with.
+fn process_exec_events(spec: Option<&DriverSandboxSpec>) -> bool {
+    spec.is_some_and(|spec| spec.process_exec_events)
 }
 
 fn decode_launch_authentication(
@@ -662,6 +669,7 @@ impl NodeSchedulerDriver {
             },
             workload_identity,
             child_env,
+            process_exec_events: process_exec_events(spec),
         }
         .provision()
         .map_err(|error| Status::internal(error.to_string()))?;
@@ -1613,5 +1621,32 @@ impl ComputeDriver for NodeSchedulerService {
         _: Request<DeleteWorkspaceRequest>,
     ) -> Result<Response<DeleteWorkspaceResponse>, Status> {
         Ok(Response::new(DeleteWorkspaceResponse {}))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A restart launches from the stored spec, which must keep the exec
+    /// events choice made at creation while dropping launch secrets.
+    #[test]
+    fn stored_spec_keeps_the_exec_events_chosen_at_creation() {
+        for expected in [false, true] {
+            let sandbox = DriverSandbox {
+                id: "sandbox-1".to_string(),
+                spec: Some(DriverSandboxSpec {
+                    process_exec_events: expected,
+                    sandbox_token: "token".to_string(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            let stored = DriverSandbox::decode(stored_spec(&sandbox).as_slice()).unwrap();
+            let spec = stored.spec.as_ref();
+            assert_eq!(process_exec_events(spec), expected);
+            assert!(spec.unwrap().sandbox_token.is_empty());
+        }
+        assert!(!process_exec_events(None));
     }
 }

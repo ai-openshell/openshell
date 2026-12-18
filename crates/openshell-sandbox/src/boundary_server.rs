@@ -328,8 +328,9 @@ mod linux {
         }
         crate::managed_children::start_orphan_reaper()
             .map_err(|error| format!("start sandbox orphan reaper: {error}"))?;
-        let (launcher, listener) = crate::linux::workload_launcher::start()
-            .map_err(|error| format!("start sandbox workload launcher: {error}"))?;
+        let (launcher, listener) =
+            crate::linux::workload_launcher::start(config.process_exec_events)
+                .map_err(|error| format!("start sandbox workload launcher: {error}"))?;
         let protected_control_port = match &config.listener {
             BoundaryListenerConfig::TlsTcp { address, .. } => Some(address.port()),
             // Validation requires every supervisor address to share one port.
@@ -5816,6 +5817,7 @@ mod linux {
                 workload_identity: test_workload_identity(),
                 provisioning_evidence: test_provisioning_evidence(),
                 child_env: std::collections::HashMap::new(),
+                process_exec_events: false,
             };
             let debug = format!("{config:?}");
             assert!(debug.contains("test-key"));
@@ -5958,6 +5960,7 @@ mod linux {
                 workload_identity: test_workload_identity(),
                 provisioning_evidence: test_provisioning_evidence(),
                 child_env: std::collections::HashMap::new(),
+                process_exec_events: false,
             };
             assert!(allows_runtime_supplementary_groups(&config));
         }
@@ -6042,6 +6045,7 @@ mod linux {
                     workload_identity: test_workload_identity(),
                     provisioning_evidence: test_provisioning_evidence(),
                     child_env: std::collections::HashMap::new(),
+                    process_exec_events: false,
                 },
                 tokio::runtime::Handle::current(),
                 broker,
@@ -6515,6 +6519,7 @@ mod linux {
                             workload_identity: test_workload_identity(),
                             provisioning_evidence: test_provisioning_evidence(),
                             child_env: std::collections::HashMap::new(),
+                            process_exec_events: false,
                         },
                         process_runtime.handle().clone(),
                         network_broker,
@@ -6916,7 +6921,7 @@ mod linux {
             crate::linux::workload_launcher::WorkloadLauncher,
         ) {
             let (launcher, listener) =
-                crate::linux::workload_launcher::start().expect("start test listener");
+                crate::linux::workload_launcher::start(false).expect("start test listener");
             (
                 NetworkBroker::start_for_test(listener).expect("start test network broker"),
                 launcher,
@@ -7035,6 +7040,7 @@ mod linux {
                 workload_identity: test_workload_identity(),
                 provisioning_evidence: test_provisioning_evidence(),
                 child_env: std::collections::HashMap::new(),
+                process_exec_events: false,
             };
 
             validate_config(&config).unwrap();
@@ -7215,6 +7221,7 @@ mod linux {
                 workload_identity: test_workload_identity(),
                 provisioning_evidence: test_provisioning_evidence(),
                 child_env: std::collections::HashMap::new(),
+                process_exec_events: false,
             };
             for address in [
                 "127.0.0.1:5500",
@@ -8039,6 +8046,7 @@ mod linux {
                 workload_identity: test_workload_identity(),
                 provisioning_evidence: test_provisioning_evidence(),
                 child_env: std::collections::HashMap::new(),
+                process_exec_events: false,
             };
 
             validate_config(&config).expect("valid runtime claim configuration");
@@ -8311,8 +8319,8 @@ mod linux {
 
         #[tokio::test(flavor = "multi_thread")]
         async fn grpc_server_dispatches_authenticated_logical_streams() {
-            let (workload_launcher, listener) =
-                crate::linux::workload_launcher::start().expect("start multiplexed test listener");
+            let (workload_launcher, listener) = crate::linux::workload_launcher::start(false)
+                .expect("start multiplexed test listener");
             let network_broker =
                 NetworkBroker::start_for_test(listener).expect("start multiplexed test broker");
             let (verification_key, token) = test_auth_material("sandbox-multiplexed");
@@ -8336,6 +8344,7 @@ mod linux {
                         workload_identity: test_workload_identity(),
                         provisioning_evidence: test_provisioning_evidence(),
                         child_env: std::collections::HashMap::new(),
+                        process_exec_events: false,
                     },
                     tokio::runtime::Handle::current(),
                     network_broker,
@@ -8645,6 +8654,7 @@ mod linux {
                         workload_identity: test_workload_identity(),
                         provisioning_evidence: test_provisioning_evidence(),
                         child_env: std::collections::HashMap::new(),
+                        process_exec_events: false,
                     },
                     process_runtime.handle().clone(),
                     network_broker,
@@ -9063,6 +9073,7 @@ mod linux {
                     workload_identity: test_workload_identity(),
                     provisioning_evidence: test_provisioning_evidence(),
                     child_env: std::collections::HashMap::new(),
+                    process_exec_events: false,
                 },
                 process_runtime.handle().clone(),
                 network_broker,
@@ -9290,6 +9301,7 @@ mod linux {
                     workload_identity: test_workload_identity(),
                     provisioning_evidence: test_provisioning_evidence(),
                     child_env: std::collections::HashMap::new(),
+                    process_exec_events: false,
                 },
                 process_runtime.handle().clone(),
                 network_broker,
@@ -10737,6 +10749,7 @@ mod linux {
                         workload_identity: test_workload_identity(),
                         provisioning_evidence: test_provisioning_evidence(),
                         child_env: std::collections::HashMap::new(),
+                        process_exec_events: false,
                     },
                     process_runtime.handle().clone(),
                     network_broker,
@@ -11167,6 +11180,7 @@ mod linux {
                         workload_identity: test_workload_identity(),
                         provisioning_evidence: test_provisioning_evidence(),
                         child_env: std::collections::HashMap::new(),
+                        process_exec_events: false,
                     },
                     process_runtime.handle().clone(),
                     broker,

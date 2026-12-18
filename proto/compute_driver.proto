@@ -276,6 +276,10 @@ message DriverSandboxSpec {
   // public sandbox spec or workload environment. Omitted for the built-in
   // runtime. Requires openshell.compute.isolation-backend.
   IsolationBackendRegistration isolation_backend = 17;
+  // Whether the sandbox runtime stops each exec in the workload so it can
+  // record it. The gateway sets this from ocsf_process_exec_enabled when it
+  // creates the sandbox, and drivers pass it to the runtime unchanged.
+  bool process_exec_events = 18;
 }
 
 // Trusted operator registration delivered to the compute driver on every

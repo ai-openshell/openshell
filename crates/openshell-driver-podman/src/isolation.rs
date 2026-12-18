@@ -287,6 +287,8 @@ pub fn bootstrap_archives(
         workload_identity: identity.clone(),
         provisioning_evidence: provisioning_evidence.clone(),
         child_env: child_env.clone(),
+        // Desktop drivers record execs once they set this (#5253).
+        process_exec_events: false,
     };
     let runtime_descriptor = SandboxRuntimeDescriptor {
         boundary_id: sandbox_id.into(),

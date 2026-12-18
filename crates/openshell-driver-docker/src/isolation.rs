@@ -118,6 +118,8 @@ impl DockerBoundarySpec {
                 workload_identity: self.workload_identity.clone(),
                 provisioning_evidence: provisioning_evidence.clone(),
                 child_env: self.child_env,
+                // Desktop drivers record execs once they set this (#5253).
+                process_exec_events: false,
             },
             runtime_descriptor: SandboxRuntimeDescriptor {
                 boundary_id: self.boundary_id,

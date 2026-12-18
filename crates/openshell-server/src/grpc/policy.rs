@@ -8187,6 +8187,17 @@ fn upsert_setting_value(
     }
 }
 
+/// Whether `ocsf_process_exec_enabled` is on globally.
+pub async fn process_exec_events_enabled(store: &Store) -> Result<bool, Status> {
+    Ok(matches!(
+        load_global_settings(store)
+            .await?
+            .settings
+            .get("ocsf_process_exec_enabled"),
+        Some(StoredSettingValue::Bool(true))
+    ))
+}
+
 pub(super) async fn load_global_settings(store: &Store) -> Result<StoredSettings, Status> {
     load_settings_record(store, GLOBAL_SETTINGS_OBJECT_TYPE, "", GLOBAL_SETTINGS_NAME).await
 }
@@ -24729,6 +24740,20 @@ mod tests {
         let settings = load_global_settings(&store).await.unwrap();
         assert!(settings.settings.is_empty());
         assert_eq!(settings.revision, 0);
+    }
+
+    #[tokio::test]
+    async fn process_exec_events_follow_the_global_setting() {
+        let store = test_store().await;
+        assert!(!process_exec_events_enabled(&store).await.unwrap());
+
+        let mut settings = StoredSettings::default();
+        settings.settings.insert(
+            "ocsf_process_exec_enabled".to_string(),
+            StoredSettingValue::Bool(true),
+        );
+        save_global_settings(&store, &settings).await.unwrap();
+        assert!(process_exec_events_enabled(&store).await.unwrap());
     }
 
     #[tokio::test]
