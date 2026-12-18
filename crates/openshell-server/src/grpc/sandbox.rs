@@ -5391,9 +5391,6 @@ async fn stream_interactive_exec_over_relay(
     Ok(())
 }
 
-/// `Ok(Some(code))` requires a real SSH `ExitStatus`, including nonzero codes.
-/// Synthetic gateway timeouts, lost status, and dropped futures leave the claim
-/// unresolved. Finalization precedes terminal delivery to the client.
 /// Exit status the gateway reports when `execution_timeout` ends an exec.
 const EXEC_TIMEOUT_EXIT_CODE: i32 = 124;
 
@@ -5412,6 +5409,9 @@ fn exec_exit_event(command_exit_code: Option<i32>) -> ExecSandboxEvent {
     }
 }
 
+/// `Ok(Some(code))` requires a real SSH `ExitStatus`, including nonzero codes.
+/// Synthetic gateway timeouts, lost status, and dropped futures leave the claim
+/// unresolved. Finalization precedes terminal delivery to the client.
 pub(super) async fn wait_for_exec_terminal(
     exec: impl Future<Output = Result<i32, Status>>,
     execution_timeout: Option<std::time::Duration>,
