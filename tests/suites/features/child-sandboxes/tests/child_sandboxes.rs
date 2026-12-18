@@ -52,8 +52,12 @@ const TEMPLATE_MARK: &str = "E2E_TEMPLATE_MARK";
 /// for the sandbox to be ready.
 const REPLY_TIMEOUT: Duration = Duration::from_secs(90);
 
-/// How long a sandbox created through MCP may take to become ready.
-const CHILD_READY_TIMEOUT: Duration = Duration::from_mins(3);
+/// How long a sandbox created through MCP may take to become ready, after the
+/// first `create_sandbox` call has waited its 45 seconds. With the 25 seconds
+/// the agent test waits for its detached job and the 10 seconds for the audit
+/// event, the waits of one test stay well inside the suite's 300 second
+/// `test_timeout`, so a slow step fails with its own message.
+const CHILD_READY_TIMEOUT: Duration = Duration::from_secs(90);
 
 /// How long a parent's policy may take to reach its children.
 const POLICY_SYNC_TIMEOUT: Duration = Duration::from_mins(1);
