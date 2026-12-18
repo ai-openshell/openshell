@@ -11,7 +11,7 @@ const AUTO_CREATE_ENV: &str = "E2E_AUTO_PROVIDER_KEY";
 const AUTO_CREATE_SECRET: &str = "sk-e2e-auto-provider-test-key";
 
 /// A provider profile's file is readable at the path its environment variable
-/// names, with mode 600 and no write access. Updating the provider's config
+/// names, with mode 400 and no write access. Updating the provider's config
 /// updates the file, and detaching the provider removes it.
 #[testkit::test]
 async fn provider_file_open_update_and_detach(cx: &mut Context) -> testkit::Result {
@@ -39,14 +39,14 @@ async fn provider_file_open_update_and_detach(cx: &mut Context) -> testkit::Resu
             "sh",
             "-c",
             &format!(
-                "set -eu; exec 3<{path}; test \"$(stat -Lc %a /proc/self/fd/3)\" = 600; \
+                "set -eu; exec 3<{path}; test \"$(stat -Lc %a /proc/self/fd/3)\" = 400; \
                  test \"$(stat -Lc %F /proc/self/fd/3)\" = 'regular file'; \
                  if (printf x >>{path}) 2>/dev/null; then exit 1; fi"
             ),
         ])
         .await?
         .success()
-        .context("the provider file is a read-only regular file with mode 600")?;
+        .context("the provider file is a read-only regular file with mode 400")?;
 
     cx.cli([
         "provider",
