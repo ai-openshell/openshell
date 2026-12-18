@@ -11,16 +11,14 @@ import pytest
 @pytest.mark.parametrize(
     ("extra_change", "expected"),
     [
-        ("", 0),
+        ("", 100),
         ("public deletion", 100),
         ("unapproved endpoint deletion", 100),
         ("endpoint wire type", 100),
         ("invalid schema", None),
     ],
 )
-def test_only_accepted_endpoint_migration_is_exempt(
-    monkeypatch, extra_change, expected
-):
+def test_endpoint_migration_is_rejected(monkeypatch, extra_change, expected):
     before = """syntax = "proto3";
 package openshell.compute.v1;
 message ResolveSupervisorAppEndpointRequest {
@@ -89,3 +87,47 @@ message GetSandboxResponse { string sandbox_id = 1; }
             checker.compare("candidate", "baseline", False)
     else:
         assert checker.compare("candidate", "baseline", False) == expected
+
+
+@pytest.mark.skipif(shutil.which("buf") is None, reason="requires Buf")
+@pytest.mark.parametrize("baseline_change", ["", "message", "service"])
+def test_endpoint_extension_retirement_is_rejected(monkeypatch, baseline_change):
+    baseline = """syntax = "proto3";
+package openshell.compute.v1;
+message GetSandboxRequest { string sandbox_id = 1; }
+message GetSandboxResponse { string sandbox_id = 1; }
+service ComputeDriver {
+  rpc GetSandbox(GetSandboxRequest) returns (GetSandboxResponse);
+}
+"""
+    extension = """
+message ResolveSupervisorAppEndpointRequest { string member_id = 3; }
+message ResolveSupervisorAppEndpointResponse { SupervisorAppEndpoint endpoint = 5; }
+message SupervisorAppEndpoint { string host = 1; uint32 port = 2; }
+service ComputeDriverAppEndpoints {
+  rpc ResolveSupervisorAppEndpoint(ResolveSupervisorAppEndpointRequest)
+      returns (ResolveSupervisorAppEndpointResponse);
+}
+"""
+    after = baseline
+    if baseline_change == "message":
+        after = after.replace(
+            "message GetSandboxResponse { string sandbox_id = 1; }", ""
+        )
+        after = after.replace(
+            "returns (GetSandboxResponse)", "returns (GetSandboxRequest)"
+        )
+    elif baseline_change == "service":
+        after = after[: after.index("service ComputeDriver")]
+
+    def export(ref, destination):
+        (destination / "proto").mkdir(parents=True)
+        (destination / "buf.yaml").write_text(
+            "version: v2\nmodules:\n  - path: proto\nbreaking:\n  use: [FILE]\n"
+        )
+        (destination / "proto/compute_driver.proto").write_text(
+            baseline + extension if ref == "baseline" else after
+        )
+
+    monkeypatch.setattr(checker, "export_proto", export)
+    assert checker.compare("candidate", "baseline", False) == 100

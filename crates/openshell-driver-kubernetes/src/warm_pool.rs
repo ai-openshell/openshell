@@ -188,6 +188,7 @@ impl KubernetesComputeDriver {
                     .workspace_request_ephemeral_storage,
                 workspace_storage_class: &self.config.workspace_storage_class,
                 default_runtime_class_name: &self.config.default_runtime_class_name,
+                sandbox_node_selector: &self.config.sandbox_node_selector,
                 sandbox_uid: uid,
                 sandbox_gid: gid,
                 boundary_port: self.config.sandbox_runtime.boundary_port,
@@ -241,6 +242,11 @@ impl KubernetesComputeDriver {
             spec: Some(request.spec.clone()),
             ..Default::default()
         };
+        if !caller_image_pull_secrets(&sandbox).is_empty() {
+            return Err(KubernetesDriverError::InvalidArgument(
+                "warm pool templates cannot select image-pull Secrets; use gateway-wide image_pull_secrets".into(),
+            ));
+        }
         self.validate_pod_metadata_for_sandbox(&sandbox)
             .map_err(KubernetesDriverError::InvalidArgument)?;
         let identities = self

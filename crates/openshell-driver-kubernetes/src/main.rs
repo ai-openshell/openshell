@@ -29,6 +29,15 @@ struct Args {
         default_value = "{}"
     )]
     admission_config_json: openshell_core::resource_admission::DriverAdmissionConfig,
+    /// Permit caller-selected image-pull Secret references in Kubernetes driver
+    /// config. Kubernetes-only opt-in that requires `allow_driver_config`:
+    /// enabling it grants the gateway namespace-scoped `get` on Secrets.
+    #[arg(
+        long,
+        env = "OPENSHELL_ALLOW_DRIVER_CONFIG_IMAGE_PULL_SECRETS",
+        default_value = "false"
+    )]
+    allow_driver_config_image_pull_secrets: bool,
     /// Runtime bootstrap budget in seconds.
     #[arg(long, env = "OPENSHELL_RUNTIME_BOOTSTRAP_GRACE_SECONDS", default_value = "300",
         value_parser = clap::value_parser!(u64).range(1..=86_400))]
@@ -278,6 +287,7 @@ async fn main() -> Result<()> {
             supervisor_topology: None,
             shared_supervisor: None,
             allow_driver_config: args.admission_config_json.allow_driver_config,
+            allow_driver_config_image_pull_secrets: args.allow_driver_config_image_pull_secrets,
             resource_admission: args.admission_config_json.resource_admission.clone(),
             workspace_mode: args.workspace_mode,
             gateway_id: args.gateway_id,
@@ -349,6 +359,7 @@ async fn main() -> Result<()> {
                 .unwrap_or_default(),
             default_runtime_class_name: std::env::var("OPENSHELL_K8S_DEFAULT_RUNTIME_CLASS_NAME")
                 .unwrap_or_default(),
+            sandbox_node_selector: BTreeMap::new(),
             supervisor_runtime_class_name: std::env::var(
                 "OPENSHELL_K8S_SUPERVISOR_RUNTIME_CLASS_NAME",
             )
@@ -370,7 +381,6 @@ async fn main() -> Result<()> {
 
     let driver_service = ComputeDriverService::new(driver);
     let configuration_updates_service = openshell_core::proto::compute::v1::compute_driver_configuration_updates_server::ComputeDriverConfigurationUpdatesServer::new(driver_service.clone());
-    let app_endpoints_service = openshell_core::proto::compute::v1::compute_driver_app_endpoints_server::ComputeDriverAppEndpointsServer::new(driver_service.clone());
     let service = ComputeDriverServer::new(driver_service);
     let shutdown = async move {
         shutdown_signal().await;
@@ -386,7 +396,6 @@ async fn main() -> Result<()> {
             .layer(openshell_otel::compute_driver_rpc_layer())
             .add_service(service)
             .add_service(configuration_updates_service)
-            .add_service(app_endpoints_service)
             .serve_with_incoming_shutdown(
                 openshell_core::external_driver_socket::SameUidUnixIncoming::new(listener),
                 shutdown,
@@ -399,7 +408,6 @@ async fn main() -> Result<()> {
             .layer(openshell_otel::compute_driver_rpc_layer())
             .add_service(service)
             .add_service(configuration_updates_service)
-            .add_service(app_endpoints_service)
             .serve_with_shutdown(args.bind_address, shutdown)
             .await
             .into_diagnostic()

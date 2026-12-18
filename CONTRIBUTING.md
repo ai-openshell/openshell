@@ -96,6 +96,7 @@ Contributor and maintainer skills live in `.agents/skills/`. They are marked int
 | --------------- | ------------------------- | --------------------------------------------------------------------------------------------------- |
 | Contributing    | `create-spike`            | Investigate a problem, produce a structured GitHub issue                                            |
 | Contributing    | `create-rfc`              | Create RFC proposals from the repository template                                                   |
+| Contributing    | `add-e2e-test`            | Add and validate a testkit test, suite or environment                                                |
 | Contributing    | `build-from-issue`        | Plan and implement work from a GitHub issue (maintainer workflow)                                   |
 | Contributing    | `create-github-issue`     | Create well-structured GitHub issues                                                                |
 | Contributing    | `create-security-advisory` | Prepare structured vulnerability reports and authorized private GitHub advisory drafts             |
@@ -434,7 +435,6 @@ These are the primary `mise` tasks for day-to-day development:
 | -------------------- | ------------------------------------------------------- |
 | `mise run sandbox`   | Create or reconnect to the dev sandbox                  |
 | `mise run test`      | Default test suite                                      |
-| `mise run e2e:kubernetes` | End-to-end tests against a Helm-deployed gateway   |
 | `mise run ci`        | Full local CI checks (lint, compile/type checks, tests) |
 | `mise run docs`      | Validate Fern docs locally                              |
 | `mise run helm:docs` | Regenerate the Helm chart README                        |
@@ -452,6 +452,7 @@ These are the primary `mise` tasks for day-to-day development:
 | `crates/openshell-policy-cedar-schema/` | Canonical Cedar schema and entity, action, and context names, linked only with the `experimental` feature |
 | `crates/openshell-policy-cedar-adapter/` | Cedar analysis adapted to policy messages for gateway and runtime composition |
 | `crates/openshell-policy-cedar-runtime/` | Cedar implementation of the shared runtime contracts, selected by supervisor composition |
+| `crates/openshell-policy-cedar-analysis/` | Symbolic analysis of Cedar policies with the cvc5 solver, linked only with the gateway `experimental` feature |
 | `crates/openshell-policy-runtime-interface/` | Shared policy decisions, request metadata, snapshots, and staged reload contracts; no engine implementations |
 | `crates/openshell-prover-cli/` | Standalone local policy boundary checker |
 | `proto/`        | Protocol buffer definitions and [public API conventions](proto/README.md) |
@@ -508,7 +509,7 @@ See [docs/CONTRIBUTING.mdx](docs/CONTRIBUTING.mdx) for the current docs authorin
 
 ## Stale Issues and Pull Requests
 
-Issues receive `state:stale` after 28 days without activity; pull requests receive it after 14 days. Issues labeled `roadmap`, `lifecycle:frozen`, or `state:frozen` are exempt from stale handling. Both frozen labels are supported while the naming convention is being decided. Issues close after another 14 days without activity; pull requests are not automatically closed. Comment on an item to reset the inactivity timer and remove its stale label.
+Issues receive `state:stale` after 28 days without activity; pull requests receive it after 14 days. Issues and pull requests labeled `roadmap`, `lifecycle:frozen`, or `state:frozen` are exempt from stale marking and automatic closure. Both frozen labels are supported while the naming convention is being decided. Issues and pull requests close after another 14 days without activity. Comment on an item to reset the inactivity timer and remove its stale label.
 
 ## Pull Requests
 
