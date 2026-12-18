@@ -407,11 +407,13 @@ impl CredentialPool {
     pub(super) fn options(&self) -> &PgPoolOptions {
         self.inner.options()
     }
-    /// Point new connections at the current contents of the `sslrootcert`
-    /// file. Setting the root certificate clears the TLS connector sqlx
-    /// cached from the old bundle; open connections are left as they are.
-    pub(super) fn reload_ssl_root_cert(&self, path: &std::path::Path) {
-        let options = (*self.inner.connect_options()).clone().ssl_root_cert(path);
+    /// Point new connections at the PEM CA bundle `pem`. Setting the root
+    /// certificate clears the TLS connector sqlx cached from the old bundle;
+    /// open connections are left as they are.
+    pub(super) fn reload_ssl_root_cert(&self, pem: Vec<u8>) {
+        let options = (*self.inner.connect_options())
+            .clone()
+            .ssl_root_cert_from_pem(pem);
         self.inner.set_connect_options(options);
     }
     #[cfg(test)]

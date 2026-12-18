@@ -7,11 +7,12 @@
 //! first connection and caches it in the connect options, so every later
 //! connection reuses the CA bundle read at that point. Setting the root
 //! certificate on the options again clears that cache. When the file changes,
-//! [`spawn`] sets it on the current options of each pool, so the next new
-//! connection reads the new bundle. Open connections keep their TLS session.
+//! [`spawn`] sets the bytes it read on the current options of each pool, so
+//! the next new connection uses the new bundle without reading the file again.
+//! Open connections keep their TLS session.
 
 use super::azure_workload_identity::CredentialPool;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::Duration;
 use tokio::time::MissedTickBehavior;
 
@@ -27,7 +28,7 @@ pub(super) fn ssl_root_cert_path(database_url: &str) -> Option<PathBuf> {
 }
 
 /// Re-read `path` every `interval`. When its contents differ from `loaded`,
-/// the bytes the pools currently use, point every pool at the file again.
+/// the bytes the pools currently use, install the new bytes in every pool.
 /// A read error keeps the current bundle and is retried on the next tick.
 pub(super) fn spawn(
     pools: Vec<CredentialPool>,
@@ -49,7 +50,9 @@ pub(super) fn spawn(
             ticker.tick().await;
             match tokio::fs::read(&path).await {
                 Ok(bytes) if bytes != loaded => {
-                    reload(&pools, &path);
+                    for pool in &pools {
+                        pool.reload_ssl_root_cert(bytes.clone());
+                    }
                     loaded = bytes;
                     tracing::info!(
                         path = %path.display(),
@@ -67,18 +70,13 @@ pub(super) fn spawn(
     })
 }
 
-fn reload(pools: &[CredentialPool], path: &Path) {
-    for pool in pools {
-        pool.reload_ssl_root_cert(path);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::tls_test_utils::generate_test_certs_with_ca;
     use rustls_pki_types::pem::PemObject;
     use sqlx::postgres::{PgConnectOptions, PgPoolOptions, PgSslMode};
+    use std::path::Path;
     use std::sync::Arc;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
@@ -243,9 +241,13 @@ mod tests {
 
         install(server_ca.path());
         tokio::time::sleep(Duration::from_millis(300)).await;
+        // Remove the file before the next connection: the reload installed
+        // the bytes it read, so the connection does not read the file again.
+        std::fs::remove_file(&bundle).expect("remove bundle");
         assert!(
             handshake_succeeds(&pool).await,
-            "restoring the server's CA recovers without a restart"
+            "restoring the server's CA recovers without a restart, even when \
+             the file becomes unreadable after the reload"
         );
         worker.abort();
     }
