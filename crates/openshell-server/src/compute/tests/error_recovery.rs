@@ -879,6 +879,57 @@ async fn watch_update_exhaustion_does_not_block_other_sandboxes() {
     stop_watch_loop(shutdown_tx, watch_handle).await;
 }
 
+/// A first update must leave the shared watch loop available while its
+/// sandbox's lifecycle operation owns the gate.
+#[tokio::test]
+async fn watch_update_first_attempt_defers_when_lifecycle_gate_is_held() {
+    let driver = ControlledDriver::new();
+    let runtime = test_runtime(driver.clone()).await;
+    for sandbox in [
+        sandbox_record("sb-gated", "sandbox-gated", SandboxPhase::Starting),
+        sandbox_record("sb-other", "sandbox-other", SandboxPhase::Provisioning),
+    ] {
+        runtime.store.put_message(&sandbox).await.unwrap();
+    }
+    register_test_supervisor_session(&runtime, "sb-gated");
+    register_test_supervisor_session(&runtime, "sb-other");
+    let incoming = ready_driver_sandbox("sb-gated", "sandbox-gated");
+    driver.set_get_outcome(ControlledGetOutcome::Sandbox(Box::new(incoming.clone())));
+    let gate = runtime.lifecycle_gates.lock_for("sb-gated").await;
+    let before = stored(&runtime, "sb-gated").await;
+
+    let (shutdown_tx, watch_handle) = start_watch_loop(&runtime, &driver).await;
+    let mut other_rx = runtime.sandbox_watch_bus.subscribe("sb-other");
+    driver.send_event(sandbox_watch_event(incoming.clone()));
+    driver.send_event(sandbox_watch_event(ready_driver_sandbox(
+        "sb-other",
+        "sandbox-other",
+    )));
+
+    tokio::time::timeout(Duration::from_secs(1), other_rx.recv())
+        .await
+        .expect("sandbox B was blocked behind sandbox A's lifecycle gate")
+        .expect("watch bus closed before notifying sandbox B");
+    assert_eq!(stored(&runtime, "sb-gated").await, before);
+    assert_eq!(
+        stored(&runtime, "sb-other").await.phase(),
+        SandboxPhase::Ready as i32
+    );
+    // Cancellation must finish while the lifecycle operation still owns A.
+    stop_watch_loop(shutdown_tx, watch_handle).await;
+    drop(gate);
+
+    runtime
+        .reconcile_snapshot_sandbox(incoming, openshell_core::time::now_ms())
+        .await
+        .unwrap();
+    assert_eq!(
+        stored(&runtime, "sb-gated").await.phase(),
+        SandboxPhase::Ready as i32,
+        "reconciliation must apply the deferred observation after the gate is free"
+    );
+}
+
 /// A conflicted retry must not wait on a lifecycle gate that a slow driver
 /// stop RPC holds: the sequential watch loop has to keep applying unrelated
 /// sandbox events, and the deferred sandbox converges through reconciliation.
