@@ -21,7 +21,7 @@ The gateway offers five tools. A user and a sandbox get the same five, with the 
 
 | Tool | What it does |
 |---|---|
-| `create_sandbox` | Create a sandbox and wait until it is ready, up to 45 seconds. If it is still starting by then, the tool returns its current state with `timed_out: true`, not an error. If the gateway's rate limit refuses one of the tool's checks on the new sandbox, the tool returns the sandbox with `ready: false`, not an error. In both cases, call it again with the same name to keep waiting. A call for a sandbox the caller already has under the same parent returns it with `already_existed: true`. A name that another sandbox in the workspace holds is an `already_exists` error. A sandbox that failed to start is an error. The tool refuses a name whose sandbox is still being deleted. Call again once it is gone. |
+| `create_sandbox` | Create a sandbox and wait until it is ready, up to 45 seconds. If it is still starting by then, the tool returns its current state with `timed_out: true`, not an error. If the gateway's rate limit refuses one of the tool's checks on the sandbox, the tool answers from the state it last saw. A sandbox that is still starting comes back with `ready: false`, not an error. In both cases, call it again with the same name to keep waiting. A call for a sandbox the caller already has under the same parent returns it with `already_existed: true`. A name that another sandbox in the workspace holds is an `already_exists` error. A sandbox that failed to start is an error. The tool refuses a name whose sandbox is still being deleted. Call again once it is gone. |
 | `list` | List sandboxes and their state. |
 | `exec` | Run a command and return its exit code and output. |
 | `delete` | Delete a sandbox. |

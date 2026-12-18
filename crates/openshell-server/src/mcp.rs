@@ -1351,20 +1351,22 @@ async fn wait_until_ready(
     let wait = call.connection.create_wait;
     let deadline = tokio::time::Instant::now() + wait.limit;
     let mut pause = wait.first_poll;
-    let mut last_seen = child_summary(sandbox);
+    let mut last_seen = sandbox.clone();
     loop {
         let found = match find_child(call, name).await {
             // The sandbox exists, so a poll the gRPC rate limit refuses is
-            // not a failed create. As far as this call can tell the sandbox
-            // is still starting, and a call with the same name finds it.
+            // not a failed create. The phase it was last seen in decides the
+            // reply; while it can still become ready, a call with the same
+            // name keeps waiting.
             Err(ToolError::Refused(refusal)) if refusal.code == "rate_limited" => {
-                let mut reply = last_seen;
-                reply["already_existed"] = json!(already_existed);
-                reply["ready"] = json!(false);
-                reply["message"] = json!(format!(
-                    "the gateway's rate limit ended the wait for sandbox '{name}'; call create_sandbox again with the same name to keep waiting"
-                ));
-                return Ok(reply);
+                return settled_reply(&last_seen, already_existed).unwrap_or_else(|| {
+                    let mut reply = summary_reply(&last_seen, already_existed);
+                    reply["ready"] = json!(false);
+                    reply["message"] = json!(format!(
+                        "the gateway's rate limit ended the wait for sandbox '{name}'; call create_sandbox again with the same name to keep waiting"
+                    ));
+                    Ok(reply)
+                });
             }
             found => found?,
         };
@@ -1376,48 +1378,62 @@ async fn wait_until_ready(
                 withheld: None,
             }));
         };
-        let mut reply = child_summary(&child);
-        last_seen = reply.clone();
-        reply["already_existed"] = json!(already_existed);
-        match SandboxPhase::try_from(child.phase()).unwrap_or(SandboxPhase::Unknown) {
-            SandboxPhase::Ready => return Ok(reply),
-            // These do not become ready on their own, so waiting is no use.
-            phase @ (SandboxPhase::Stopped
-            | SandboxPhase::Stopping
-            | SandboxPhase::Completed
-            | SandboxPhase::Suspending
-            | SandboxPhase::Suspended
-            | SandboxPhase::Deleting) => {
-                reply["ready"] = json!(false);
-                reply["message"] = json!(format!(
-                    "sandbox '{name}' is {}; it will not become ready on its own",
-                    phase
-                        .as_str_name()
-                        .trim_start_matches("SANDBOX_PHASE_")
-                        .to_ascii_lowercase()
-                ));
-                return Ok(reply);
-            }
-            SandboxPhase::Error => {
-                return Err(ToolError::Refused(Refusal {
-                    code: "failed_precondition",
-                    message: format!("sandbox '{name}' failed: {}", failure_message(&child)),
-                    retryable: false,
-                    withheld: None,
-                }));
-            }
-            _ => {}
+        if let Some(reply) = settled_reply(&child, already_existed) {
+            return reply;
         }
         let now = tokio::time::Instant::now();
         if now >= deadline {
+            let mut reply = summary_reply(&child, already_existed);
             reply["ready"] = json!(false);
             reply["timed_out"] = json!(true);
             reply["message"] =
                 json!("call create_sandbox again with the same name to keep waiting");
             return Ok(reply);
         }
+        last_seen = child;
         tokio::time::sleep(pause.min(deadline - now)).await;
         pause = wait.poll;
+    }
+}
+
+fn summary_reply(sandbox: &Sandbox, already_existed: bool) -> Value {
+    let mut reply = child_summary(sandbox);
+    reply["already_existed"] = json!(already_existed);
+    reply
+}
+
+/// The reply for a sandbox in a phase that waiting does not change: ready,
+/// failed, or one that does not become ready on its own. `None` while the
+/// sandbox can still become ready.
+fn settled_reply(sandbox: &Sandbox, already_existed: bool) -> Option<Result<Value, ToolError>> {
+    let name = sandbox.object_name();
+    let mut reply = summary_reply(sandbox, already_existed);
+    match SandboxPhase::try_from(sandbox.phase()).unwrap_or(SandboxPhase::Unknown) {
+        SandboxPhase::Ready => Some(Ok(reply)),
+        // These do not become ready on their own, so waiting is no use.
+        phase @ (SandboxPhase::Stopped
+        | SandboxPhase::Stopping
+        | SandboxPhase::Completed
+        | SandboxPhase::Suspending
+        | SandboxPhase::Suspended
+        | SandboxPhase::Deleting) => {
+            reply["ready"] = json!(false);
+            reply["message"] = json!(format!(
+                "sandbox '{name}' is {}; it will not become ready on its own",
+                phase
+                    .as_str_name()
+                    .trim_start_matches("SANDBOX_PHASE_")
+                    .to_ascii_lowercase()
+            ));
+            Some(Ok(reply))
+        }
+        SandboxPhase::Error => Some(Err(ToolError::Refused(Refusal {
+            code: "failed_precondition",
+            message: format!("sandbox '{name}' failed: {}", failure_message(sandbox)),
+            retryable: false,
+            withheld: None,
+        }))),
+        _ => None,
     }
 }
 

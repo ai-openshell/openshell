@@ -3016,6 +3016,98 @@ mod tests {
         );
     }
 
+    /// A rate-limited look at a sandbox the caller already has does not
+    /// replace what the lookup just saw: the reply follows the phase the
+    /// sandbox was last seen in, and only a sandbox that can still become
+    /// ready gets the hint to call again.
+    #[tokio::test]
+    async fn an_mcp_create_rate_limited_while_it_waits_keeps_the_phase_it_saw() {
+        use openshell_core::proto::{SandboxCondition, SandboxParent, SandboxPhase, SandboxStatus};
+
+        for phase in [
+            SandboxPhase::Ready,
+            SandboxPhase::Error,
+            SandboxPhase::Stopped,
+            SandboxPhase::Provisioning,
+        ] {
+            // One unit: the name lookup, which finds the sandbox. The look
+            // that follows is the second request in the window.
+            let (state, connection) = mcp_at_a_limit_of(1).await;
+            state
+                .store
+                .put_message(&openshell_core::proto::Sandbox {
+                    metadata: Some(openshell_core::proto::datamodel::v1::ObjectMeta {
+                        id: "w1-id".to_string(),
+                        name: "w1".to_string(),
+                        workspace: "default".to_string(),
+                        ..Default::default()
+                    }),
+                    parent: Some(SandboxParent {
+                        name: "lead".to_string(),
+                        id: "lead-id".to_string(),
+                    }),
+                    status: Some(SandboxStatus {
+                        phase: phase as i32,
+                        conditions: vec![SandboxCondition {
+                            r#type: "Ready".to_string(),
+                            status: "False".to_string(),
+                            message: "image pull failed".to_string(),
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+
+            let (status, reply) = call_mcp_tool(
+                &connection,
+                "create_sandbox",
+                serde_json::json!({"name": "w1"}),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            let result = &reply["result"];
+            let content = &result["structuredContent"];
+            if phase == SandboxPhase::Error {
+                assert_eq!(result["isError"], true, "{reply}");
+                assert_eq!(content["error"], "failed_precondition");
+                assert_eq!(content["message"], "sandbox 'w1' failed: image pull failed");
+                continue;
+            }
+            assert_eq!(result["isError"], false, "{phase:?}: {reply}");
+            assert_eq!(content["id"], "w1-id");
+            assert_eq!(content["already_existed"], true);
+            assert!(content.get("timed_out").is_none(), "{phase:?}: {reply}");
+            match phase {
+                SandboxPhase::Ready => {
+                    assert_eq!(content["state"], "ready");
+                    assert!(content.get("ready").is_none(), "{reply}");
+                    assert!(content.get("message").is_none(), "{reply}");
+                }
+                SandboxPhase::Stopped => {
+                    assert_eq!(content["ready"], false);
+                    assert_eq!(
+                        content["message"],
+                        "sandbox 'w1' is stopped; it will not become ready on its own"
+                    );
+                }
+                _ => {
+                    assert_eq!(content["state"], "provisioning");
+                    assert_eq!(content["ready"], false);
+                    let message = content["message"].as_str().unwrap();
+                    assert!(
+                        message.contains(
+                            "call create_sandbox again with the same name to keep waiting"
+                        ),
+                        "{message}"
+                    );
+                }
+            }
+        }
+    }
+
     #[tokio::test]
     async fn grpc_rate_limit_returns_resource_exhausted_after_limit() {
         let config = Config::new(None).with_grpc_rate_limit(Some(1), Some(60));
