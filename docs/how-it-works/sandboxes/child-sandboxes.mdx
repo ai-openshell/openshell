@@ -59,7 +59,9 @@ You cannot give a child a policy of its own or change its policy. `sandbox creat
 
 The parent's policy names the parent's filesystem paths, program paths and process user. A child whose image differs from its parent's needs the same user and folder layout as the parent's image. The child skips paths its image lacks, which only removes access, so a child with a different layout can fail to start or find its programs denied. Read the child's startup errors and denials with `openshell logs` or the MCP `logs` tool.
 
-A child that cannot load a policy version blocks its network traffic until it gets one it can load, whatever the gateway's [`policy_validation_failure_mode`](/how-it-works/gateways/configuration#full-example) says for other sandboxes. [How Changes Take Effect](/how-it-works/policies/manage-policies#how-changes-take-effect) explains when a sandbox cannot load a policy.
+A child that rejects a policy version blocks its network traffic until it gets one it accepts, whatever the gateway's [`policy_validation_failure_mode`](/how-it-works/gateways/configuration#full-example) says for other sandboxes. [How Changes Take Effect](/how-it-works/policies/manage-policies#how-changes-take-effect) explains when a sandbox rejects a policy.
+
+If a child cannot prepare its provider environment or its middleware for a new version, it keeps its previous policy until a retry succeeds, as any sandbox does. [#6749](https://github.com/ai-openshell/openshell/issues/6749) tracks this.
 
 The parent and its children can run different policy versions for a while. This lasts until the gateway delivers a copy or, when the parent cannot load a version its children loaded, until the parent loads a later one. If that version grants more access, the children have that access until a later parent version is committed. [#6091](https://github.com/ai-openshell/openshell/issues/6091) tracks this.
 
