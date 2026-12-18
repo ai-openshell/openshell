@@ -291,7 +291,14 @@ fn request_authority_matches_endpoint(
         };
     let request_host = normalized_endpoint_host(authority.authority.host());
     let endpoint_host = normalized_endpoint_host(&ctx.host);
-    request_host.eq_ignore_ascii_case(endpoint_host) && authority.effective_port == ctx.port
+    hosts_match(request_host, endpoint_host) && authority.effective_port == ctx.port
+}
+
+fn hosts_match(a: &str, b: &str) -> bool {
+    match (a.parse::<std::net::IpAddr>(), b.parse::<std::net::IpAddr>()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => a.eq_ignore_ascii_case(b),
+    }
 }
 
 fn normalized_endpoint_host(host: &str) -> &str {
@@ -5529,6 +5536,34 @@ mod tests {
             .expect("Host header");
         assert_eq!(authority.authority.host(), "[2001:db8::1]");
         assert!(request_authority_matches_endpoint(&request, &ctx));
+    }
+
+    #[test]
+    fn equivalent_ipv6_spellings_match_and_other_addresses_do_not() {
+        let matches = |host_header: &str, endpoint: &str| {
+            let request = crate::l7::provider::L7Request {
+                action: "GET".to_string(),
+                target: "/v1".to_string(),
+                query_params: TestHashMap::new(),
+                raw_header: format!("GET /v1 HTTP/1.1\r\nHost: {host_header}\r\n\r\n").into_bytes(),
+                body_length: crate::l7::provider::BodyLength::None,
+            };
+            let ctx = L7EvalContext {
+                host: endpoint.to_string(),
+                port: 8443,
+                request_default_port: Some(8443),
+                ..Default::default()
+            };
+            request_authority_matches_endpoint(&request, &ctx)
+        };
+
+        assert!(matches(
+            "[fd42:1490:0800:0000:0000:0000:0000:0010]:8443",
+            "fd42:1490:800::10"
+        ));
+        assert!(matches("[FD42:1490:800::10]:8443", "fd42:1490:0800::0010"));
+        assert!(!matches("[fd42:1490:800::11]:8443", "fd42:1490:800::10"));
+        assert!(!matches("[fd42:1490:800::10]:9443", "fd42:1490:800::10"));
     }
 
     #[test]
