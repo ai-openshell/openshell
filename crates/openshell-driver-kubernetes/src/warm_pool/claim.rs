@@ -403,20 +403,29 @@ impl KubernetesComputeDriver {
     ) -> Result<(NetworkPolicy, NetworkPolicy), KubernetesDriverError> {
         let names = record.names();
         let policies = Api::<NetworkPolicy>::namespaced(self.client.clone(), namespace);
-        let [expected_workload, expected_supervisor] =
+        let (expected_workload, expected_supervisor) =
             self.sandbox_runtime_fences(namespace, &names);
         let control_name = record.control_policy_name(self.shared_supervisor.is_none());
         let (workload, supervisor, control) = Box::pin(async {
             tokio::try_join!(
                 policies.get(&names.workload_policy),
-                policies.get(&names.supervisor_policy),
+                async {
+                    if let Some(expected) = expected_supervisor {
+                        let policy = policies.get(&names.supervisor_policy).await?;
+                        Ok(Some((policy, expected)))
+                    } else {
+                        Ok(None)
+                    }
+                },
                 policies.get(&control_name)
             )
         })
         .await
         .map_err(KubernetesDriverError::from_kube)?;
         validate_sandbox_runtime_fence(&workload, &expected_workload)?;
-        validate_sandbox_runtime_fence(&supervisor, &expected_supervisor)?;
+        if let Some((policy, expected)) = supervisor {
+            validate_sandbox_runtime_fence(&policy, &expected)?;
+        }
         verify_claim_policy(descriptor, &workload, "egress")?;
         verify_claim_policy(descriptor, &control, "control")?;
         Ok((workload, control))

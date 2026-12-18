@@ -1786,6 +1786,9 @@ image_pull_secrets             = ["regcred"]
 # allow_driver_config = true as well. Reference-only and admitted by workspace
 # labels; rejected in managed mode. Defaults to false.
 # allow_driver_config_image_pull_secrets = true
+# Set to false to manage dedicated supervisor egress in workspace namespaces.
+# The driver leaves existing openshell-sandbox-supervisors policies in place.
+create_supervisor_allow_all_egress_policy = true
 # Startup windows in seconds; defaults are 300.
 # runtime_bootstrap_grace_seconds = 900
 # sandbox_attach_request_timeout_seconds = 900

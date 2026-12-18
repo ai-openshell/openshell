@@ -2707,6 +2707,7 @@ impl KubernetesComputeDriver {
                 Ok(sandbox_from_object_with_sandbox_runtime_readiness(
                     &self.client,
                     self.shared_supervisor.as_ref(),
+                    self.config.create_supervisor_allow_all_egress_policy,
                     &ns,
                     obj,
                 )
@@ -2766,6 +2767,7 @@ impl KubernetesComputeDriver {
                     match sandbox_from_object_with_sandbox_runtime_readiness(
                         &self.client,
                         self.shared_supervisor.as_ref(),
+                        self.config.create_supervisor_allow_all_egress_policy,
                         &ns,
                         obj,
                     )
@@ -3309,7 +3311,9 @@ impl KubernetesComputeDriver {
         names: &SandboxRuntimeNames,
     ) -> Result<(), KubernetesDriverError> {
         let policies = Api::namespaced(self.client.clone(), namespace);
-        for policy in self.sandbox_runtime_fences(namespace, names) {
+        let (workload, supervisor) = self.sandbox_runtime_fences(namespace, names);
+        create_or_validate_sandbox_runtime_fence(&policies, &workload).await?;
+        if let Some(policy) = supervisor {
             create_or_validate_sandbox_runtime_fence(&policies, &policy).await?;
         }
         Ok(())
@@ -3319,9 +3323,9 @@ impl KubernetesComputeDriver {
         &self,
         namespace: &str,
         names: &SandboxRuntimeNames,
-    ) -> [NetworkPolicy; 2] {
+    ) -> (NetworkPolicy, Option<NetworkPolicy>) {
         let fence = workload_fence(namespace, names, self.config.sandbox_runtime.boundary_port);
-        [
+        let [workload, supervisor] = [
             (fence.workload_policy, "sandbox-workload-fence"),
             (fence.supervisor_policy, "sandbox-supervisor-egress"),
         ]
@@ -3330,7 +3334,13 @@ impl KubernetesComputeDriver {
             labels.insert(LABEL_MANAGED_BY.into(), LABEL_MANAGED_BY_VALUE.into());
             labels.insert("openshell.ai/component".into(), component.into());
             policy
-        })
+        });
+        (
+            workload,
+            self.config
+                .create_supervisor_allow_all_egress_policy
+                .then_some(supervisor),
+        )
     }
 
     /// Create or validate the gateway-owned destination-trust generation for
@@ -4905,6 +4915,7 @@ impl KubernetesComputeDriver {
                 if generation_control_availability(
                     &self.client,
                     self.shared_supervisor.as_ref(),
+                    self.config.create_supervisor_allow_all_egress_policy,
                     namespace,
                     sandbox_id,
                     &object,
@@ -5797,6 +5808,7 @@ impl KubernetesComputeDriver {
                     && generation_control_availability(
                         &self.client,
                         self.shared_supervisor.as_ref(),
+                        self.config.create_supervisor_allow_all_egress_policy,
                         namespace,
                         &sandbox_id,
                         &object,
@@ -5888,6 +5900,7 @@ impl KubernetesComputeDriver {
             let availability = generation_control_availability(
                 &self.client,
                 self.shared_supervisor.as_ref(),
+                self.config.create_supervisor_allow_all_egress_policy,
                 namespace,
                 &sandbox_id,
                 &object,
@@ -6560,6 +6573,7 @@ impl KubernetesComputeDriver {
         self.spawn_sandbox_runtime_periodic_reconcile(tx.clone());
         let readiness_client = self.watch_client.clone();
         let readiness_shared = self.shared_supervisor.clone();
+        let require_supervisor_policy = self.config.create_supervisor_allow_all_egress_policy;
 
         tokio::spawn(async move {
             let mut sandbox_name_to_id = std::collections::HashMap::<String, String>::new();
@@ -6569,7 +6583,7 @@ impl KubernetesComputeDriver {
                 tokio::select! {
                     event = sandbox_stream.next() => match event {
                         Some(Event::Apply(obj) | Event::InitApply(obj)) => {
-                            if let Ok((kube_name, sandbox)) = sandbox_from_object_with_sandbox_runtime_readiness(&readiness_client, readiness_shared.as_ref(), &namespace, obj).await {
+                            if let Ok((kube_name, sandbox)) = sandbox_from_object_with_sandbox_runtime_readiness(&readiness_client, readiness_shared.as_ref(), require_supervisor_policy, &namespace, obj).await {
                                 update_indexes(&mut sandbox_name_to_id, &mut agent_pod_to_id, &kube_name, &sandbox);
                                 let event = WatchSandboxesEvent {
                                     payload: Some(watch_sandboxes_event::Payload::Sandbox(
@@ -7112,6 +7126,7 @@ where
     let (tx, rx) = mpsc::channel(256);
     driver.spawn_sandbox_runtime_periodic_reconcile(tx.clone());
     let readiness_shared = driver.shared_supervisor;
+    let require_supervisor_policy = driver.config.create_supervisor_allow_all_egress_policy;
 
     tokio::spawn(async move {
         loop {
@@ -7120,7 +7135,7 @@ where
                     Some(Event::Apply(obj) | Event::InitApply(obj)) => {
                         let ns = obj.metadata.namespace.clone()
                             .unwrap_or_else(|| default_namespace.clone());
-                        if let Ok((_kube_name, sandbox)) = sandbox_from_object_with_sandbox_runtime_readiness(&readiness_client, readiness_shared.as_ref(), &ns, obj).await {
+                        if let Ok((_kube_name, sandbox)) = sandbox_from_object_with_sandbox_runtime_readiness(&readiness_client, readiness_shared.as_ref(), require_supervisor_policy, &ns, obj).await {
                             let event = WatchSandboxesEvent {
                                 payload: Some(watch_sandboxes_event::Payload::Sandbox(
                                     WatchSandboxesSandboxEvent { sandbox: Some(sandbox) }
@@ -7806,6 +7821,7 @@ fn sandbox_runtime_control_availability_from_pod(pod: &Pod) -> SandboxRuntimeCon
 
 async fn sandbox_runtime_control_availability(
     client: &Client,
+    require_supervisor_policy: bool,
     namespace: &str,
     sandbox_id: &str,
 ) -> SandboxRuntimeControlAvailability {
@@ -7825,10 +7841,16 @@ async fn sandbox_runtime_control_availability(
         KUBE_API_TIMEOUT,
         policies.get_opt(&names.workload_policy),
     ));
-    let supervisor_fence = Box::pin(tokio::time::timeout(
-        KUBE_API_TIMEOUT,
-        policies.get_opt(&names.supervisor_policy),
-    ));
+    let supervisor_fence = Box::pin(async {
+        if require_supervisor_policy {
+            Some(
+                tokio::time::timeout(KUBE_API_TIMEOUT, policies.get_opt(&names.supervisor_policy))
+                    .await,
+            )
+        } else {
+            None
+        }
+    });
     let (supervisor, service, fence, supervisor_fence) =
         tokio::join!(supervisor, service, fence, supervisor_fence);
     let control = match supervisor {
@@ -7881,13 +7903,13 @@ async fn sandbox_runtime_control_availability(
         }
     };
     let supervisor_fence = match supervisor_fence {
-        Ok(Ok(Some(_))) => SandboxRuntimeControlAvailability::Available,
-        Ok(Ok(None)) => SandboxRuntimeControlAvailability::Unavailable,
-        Ok(Err(error)) => {
+        None | Some(Ok(Ok(Some(_)))) => SandboxRuntimeControlAvailability::Available,
+        Some(Ok(Ok(None))) => SandboxRuntimeControlAvailability::Unavailable,
+        Some(Ok(Err(error))) => {
             warn!(sandbox_id, %error, "could not determine sandbox-runtime supervisor fence availability");
             SandboxRuntimeControlAvailability::Unknown
         }
-        Err(_) => {
+        Some(Err(_)) => {
             warn!(
                 sandbox_id,
                 "timed out checking sandbox-runtime supervisor fence availability"
@@ -7902,6 +7924,7 @@ async fn sandbox_runtime_control_availability(
 async fn generation_control_availability(
     client: &Client,
     shared: Option<&SharedSupervisor>,
+    require_supervisor_policy: bool,
     namespace: &str,
     sandbox_id: &str,
     object: &DynamicObject,
@@ -7910,6 +7933,7 @@ async fn generation_control_availability(
         Ok(SupervisorPlacement::Dedicated) => {
             sandbox_runtime_control_availability(
                 client,
+                require_supervisor_policy,
                 namespace,
                 &warm_pool::physical_resource_id(object, sandbox_id),
             )
@@ -8190,6 +8214,7 @@ async fn sandbox_runtime_supervisor_generation_matches(
 async fn sandbox_from_object_with_sandbox_runtime_readiness(
     client: &Client,
     shared: Option<&SharedSupervisor>,
+    require_supervisor_policy: bool,
     namespace: &str,
     obj: DynamicObject,
 ) -> Result<(String, Sandbox), String> {
@@ -8204,6 +8229,7 @@ async fn sandbox_from_object_with_sandbox_runtime_readiness(
         let dependencies = Box::pin(generation_control_availability(
             client,
             shared,
+            require_supervisor_policy,
             &object_namespace,
             &sandbox_id,
             &obj,
