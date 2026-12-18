@@ -36,6 +36,31 @@ tests:
               matchLabels:
                 openshell.ai/component: supervisor
                 openshell.ai/gateway-id: openshell
+  - it: limits workspace proxy egress to this gateway's supervisor Pods in managed namespaces
+    template: templates/proxy-networkpolicy.yaml
+    values: [../ci/values-proxy.yaml, ../ci/values-supervisor-workspace.yaml]
+    asserts:
+      - equal:
+          path: spec.egress[2]
+          value:
+            to:
+              - namespaceSelector:
+                  matchLabels:
+                    openshell.ai/managed-by: openshell
+                    openshell.ai/gateway-id: openshell
+                podSelector:
+                  matchLabels:
+                    openshell.ai/component: workspace-supervisor
+                    openshell.ai/gateway-id: openshell
+            ports:
+              - protocol: TCP
+                port: 9443
+  - it: omits the release namespace ingress policy for workspace supervisors
+    template: templates/proxy-supervisor-networkpolicy.yaml
+    values: [../ci/values-proxy.yaml, ../ci/values-supervisor-workspace.yaml]
+    asserts:
+      - hasDocuments:
+          count: 0
   - it: grants proxy ingress to dedicated supervisors in the configured sandbox namespace
     template: templates/proxy-supervisor-networkpolicy.yaml
     values: [../ci/values-proxy-dedicated.yaml]

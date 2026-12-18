@@ -56,7 +56,9 @@ create and delete namespaces and to manage sandbox resources in them. See
 [Installing without cluster-admin](/kubernetes/setup#installing-without-cluster-admin)
 for the separate RBAC procedure. The driver creates the sandbox
 `ServiceAccount` in each managed namespace; do not install the
-`openshell-workspace` chart there.
+`openshell-workspace` chart there. To run an isolated shared supervisor pool
+inside each managed namespace, set `supervisor_topology: workspace` as
+described in [Run one supervisor per workspace](/kubernetes/high-availability#run-one-supervisor-per-workspace).
 
 <Note>
 If this gateway already runs sandboxes in `shared` mode, plan their removal or

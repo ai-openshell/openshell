@@ -23,10 +23,16 @@ impl KubernetesComputeDriver {
         let workload = self.warm_runtime_shape(Some(&pool.spec), physical_id, &names, uid, gid)?;
         let supervisor = if let Some(shared) = &self.shared_supervisor {
             let config = shared.config();
+            let supervisor_namespace =
+                if self.config.supervisor_topology == Some(SupervisorTopology::Workspace) {
+                    namespace.as_str()
+                } else {
+                    config.service_namespace.as_str()
+                };
             serde_json::json!({
                 "shared": {
                     "service": config.service_name,
-                    "namespace": config.service_namespace,
+                    "namespace": supervisor_namespace,
                     "port": config.runtime_port,
                 }
             })

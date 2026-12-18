@@ -45,6 +45,7 @@ const PINNED_PLACEMENT_RETRY: Duration = Duration::from_secs(1);
 const RECOVERY_PRUNE_MARGIN: Duration = Duration::from_mins(1);
 
 const PINNED_MEMBER_REFUSAL: &str = "is not attached or has no room for another sandbox";
+const WORKSPACE_MEMBER_REFUSAL: &str = "has no attached shared supervisor";
 
 /// The placement error when the only member an instance is pinned to is not
 /// attached or full. Nothing was placed.
@@ -57,6 +58,20 @@ pub fn pinned_member_refusal(member: &str) -> String {
 #[must_use]
 pub fn is_pinned_member_refusal(error: &str) -> bool {
     error.starts_with("the shared supervisor ") && error.ends_with(PINNED_MEMBER_REFUSAL)
+}
+
+/// The placement error when a workspace's shared supervisor pool has no
+/// attached members yet (for example while a newly provisioned workspace
+/// Deployment starts its first Pod). Nothing was placed.
+#[must_use]
+pub fn workspace_member_refusal(workspace: &str) -> String {
+    format!("workspace {workspace:?} {WORKSPACE_MEMBER_REFUSAL}")
+}
+
+/// Whether a placement error is a [`workspace_member_refusal`].
+#[must_use]
+pub fn is_workspace_member_refusal(error: &str) -> bool {
+    error.starts_with("workspace ") && error.ends_with(WORKSPACE_MEMBER_REFUSAL)
 }
 
 /// Why a launch was not assigned.
@@ -847,7 +862,7 @@ impl SharedSupervision {
             member: member.map(str::to_string),
         };
         while let Err(error) = placement.place_launch(request.clone()).await {
-            if is_pinned_member_refusal(&error)
+            if (is_pinned_member_refusal(&error) || is_workspace_member_refusal(&error))
                 && place_until.is_some_and(|until| {
                     tokio::time::Instant::now() + PINNED_PLACEMENT_RETRY < until
                 })
