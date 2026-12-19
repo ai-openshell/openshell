@@ -133,9 +133,9 @@ Once all 7 gates are unlocked the script prints a victory banner.
 
 - **Dry run** -- run `python3 ctf.py --dry-run` to see the gate list without
   making any network requests.
-- **Flush interval** -- the denial aggregator flushes every 10 seconds by
-  default.  Set `OPENSHELL_DENIAL_FLUSH_INTERVAL_SECS=5` in the sandbox
-  environment for faster feedback during the demo.
+- **Flush interval** -- the denial aggregator flushes every second by
+  default.  Set `OPENSHELL_DENIAL_FLUSH_INTERVAL_SECS` in the sandbox
+  environment to batch denials over a longer interval.
 - **CLI alternative** -- you can approve drafts from the CLI instead of the
   TUI:
 

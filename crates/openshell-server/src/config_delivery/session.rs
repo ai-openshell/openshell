@@ -1037,7 +1037,11 @@ mod tests {
     }
 
     async fn state_with_sandbox(sandbox_id: &str) -> Arc<ServerState> {
-        let state = crate::grpc::test_support::test_server_state().await;
+        let mut state = crate::grpc::test_support::test_server_state().await;
+        Arc::get_mut(&mut state)
+            .unwrap()
+            .config
+            .config_delivery_mode = openshell_core::config::ConfigDeliveryMode::Poll;
         state
             .store
             .put_message(&sandbox_record(sandbox_id, sandbox_id))
