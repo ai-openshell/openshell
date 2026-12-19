@@ -75,11 +75,14 @@ management ports in the administrator-owned contract so mediated workload
 processes cannot connect to them:
 
 ```yaml
-protected_ports: [15000, 15020, 15021, 15090]
+gatewayConfig:
+  openshell.drivers.kubernetes:
+    trusted_sidecar:
+      protected_ports: [15000, 15020, 15021, 15090]
 ```
 
-This field belongs under `gatewayConfig.openshell.drivers.kubernetes.trusted_sidecar`
-in the example values. The example reserves these listeners:
+The dotted driver name is one YAML key. Keep the other contract fields from the
+example values. These reservations cover the following listeners:
 
 | Listener | Access blocked from mediated workload processes |
 | --- | --- |
@@ -136,7 +139,10 @@ leaving the gateway outside the mesh.
 
 The example files under `examples/istio-sidecar/` contain the administrator-owned
 settings. `values.yaml` inherits the chart's Quay registry and OpenShell image
-repositories. It pins the expected injected Istio proxy image and configures:
+repositories. Its proxy contract expects `docker.io/istio/proxyv2:1.32.1`, matching
+the tested stock Istio 1.32.1 injector. If your injector uses a distroless variant,
+a private mirror, or a digest, set the contract's `image` to that exact reference
+before enabling it; admission rejects a mismatch. The contract also configures:
 
 - Its container name, non-root UID/GID, token audience, path, and maximum lifetime.
 - Private proxy credential volumes and explicitly shared public metadata/CA volumes.

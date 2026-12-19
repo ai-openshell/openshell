@@ -4,7 +4,7 @@ gatewayConfig:
     image_pull_policy: if_not_present
     trusted_sidecar:
       name: istio-proxy
-      image: docker.io/istio/proxyv2:1.32.1-distroless
+      image: docker.io/istio/proxyv2:1.32.1
       uid: 1337
       gid: 1337
       token_volume: istio-token
