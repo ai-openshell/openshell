@@ -1681,6 +1681,7 @@ impl EtwEventProcessor {
             container_image: "mxc/appcontainer".to_string(),
             container_image_uid: None,
             workload_user: Arc::default(),
+            isolation_instance_uid: None,
             origin: openshell_ocsf::EventOrigin::Gateway {
                 name: self.gateway_name.clone(),
             },
