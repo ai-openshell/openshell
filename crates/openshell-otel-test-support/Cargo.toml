@@ -34,6 +34,8 @@ tracing-core = "0.1"
 tracing-subscriber = { workspace = true }
 
 [dev-dependencies]
+openshell-crypto = { workspace = true, features = ["aws-lc"] }
+rcgen = { workspace = true }
 tempfile = "3"
 
 [lints]
