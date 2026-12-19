@@ -610,7 +610,8 @@ mod tests {
     #[test]
     fn transparent_pinned_addresses_keep_the_network_safety_floor() {
         use super::super::egress::{
-            EgressDecision, EgressIntent, EndpointDecision, ProcessIdentityEvidence,
+            EgressDecision, EgressIntent, EndpointDecision, ExecutableDigests,
+            ProcessIdentityEvidence,
         };
         let mut decision = EgressDecision {
             intent: EgressIntent::transparent_tcp("example.test".into(), 443),
@@ -629,6 +630,7 @@ mod tests {
             ancestors: Vec::new(),
             cmdline_paths: Vec::new(),
             process: None,
+            executable_digests: ExecutableDigests::default(),
         };
         let public: IpAddr = "203.0.113.7".parse().unwrap();
         let private: IpAddr = "10.1.2.3".parse().unwrap();

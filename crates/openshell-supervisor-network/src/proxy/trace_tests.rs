@@ -114,6 +114,7 @@ async fn forward_denials_use_the_saved_connect_parent() {
                 ancestors: vec![],
                 cmdline_paths: vec![],
                 process: None,
+                executable_digests: ExecutableDigests::default(),
             };
             let denial = DestinationDenial {
                 kind: DestinationDenialKind::InternalAddress,

@@ -471,7 +471,9 @@ fn emit_stale_relay_close(
 
 #[cfg(test)]
 mod tests {
-    use super::super::{EgressIntent, EndpointDecision, ProcessIdentityEvidence};
+    use super::super::{
+        EgressIntent, EndpointDecision, ExecutableDigests, ProcessIdentityEvidence,
+    };
     use super::*;
     use crate::opa::OpaEngine;
     use openshell_core::provider_credentials::ProviderCredentialState;
@@ -494,6 +496,7 @@ mod tests {
             process: None,
             ancestors: vec![],
             cmdline_paths: vec![],
+            executable_digests: ExecutableDigests::default(),
         }
     }
 
@@ -895,6 +898,7 @@ network_policies:
             process: None,
             ancestors: vec![],
             cmdline_paths: vec![],
+            executable_digests: ExecutableDigests::default(),
         };
         // Authorize with the input revalidation re-evaluates.
         let authorization = engine.authorize_egress(&decision.policy_input()).unwrap();
