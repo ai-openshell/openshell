@@ -107,6 +107,7 @@ suites:
   features/service-exposure:          { family: features, package: service-exposure }
   features/service-router-envoy:      { family: features, package: service-router-envoy, test_threads: 1, test_timeout: 420 }
   features/transparent-tcp:           { family: features, package: transparent-tcp }
+  workloads:                          { family: workloads }
 
 rows:
   # Kubernetes (k3s).
@@ -168,3 +169,4 @@ rows:
   - { suite: conformance,                        environment: ubuntu-k3s-ipv6,                             installer: k3s-ha }
   - { suite: features/policy-dns-ipv6,           environment: ubuntu-k3s-ipv6,                             installer: k3s-ha }
   - { suite: features/mcp-conformance,           environment: ubuntu-k3s-mcp-conformance,                  installer: k3s }
+  - { suite: workloads,                          environment: ubuntu-k3s-workloads,                        installer: k3s }

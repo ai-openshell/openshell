@@ -42,6 +42,7 @@ ALIGNED_WORKSPACES = (
     "tests/suites/destructive",
     "tests/suites/drivers/kubernetes",
     "tests/suites/features",
+    "tests/suites/workloads",
 )
 
 

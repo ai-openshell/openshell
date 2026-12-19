@@ -1,9 +1,9 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-# Conformance, continuity, features, drivers and destructive tests an
-# environment can't pass yet.
-# CI turns the entries for each environment into OPENSHELL_TEST_UNSUPPORTED.
+# Conformance, continuity, features, drivers, destructive and workloads tests
+# an environment can't pass yet. CI turns the entries for each environment into
+# OPENSHELL_TEST_UNSUPPORTED.
 #
 # Each entry is one issue and the environments it breaks the test in:
 #
@@ -60,3 +60,10 @@
   environments:
     - ubuntu-k3s/k3s-warm-pool
     - ubuntu-k3s/k3s-warm-pool-shared-supervisor
+
+# The sandbox seccomp filter denies setresuid even when the IDs don't change,
+# so make can't start the compiler (#4102).
+- test: workloads::make::make_builds_a_c_program
+  issue: https://github.com/ai-openshell/openshell/issues/4102
+  environments:
+    - ubuntu-k3s-workloads/k3s

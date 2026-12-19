@@ -1,0 +1,28 @@
+# SPDX-License-Identifier: Apache-2.0
+
+# The workloads family is one crate; each module in `src/` is a workload.
+[package]
+name = "workloads"
+description = "Workloads suite: real tools doing realistic tasks in sandboxes"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.95"
+license = "Apache-2.0"
+repository = "https://github.com/ai-openshell/openshell"
+publish = false
+
+# `openshell-workloads`: the suite as one program to run against a gateway.
+# It is also the test target, with testkit's libtest interface as its harness,
+# so `openshell-workloads run`, cargo test and nextest all run the same code.
+[lib]
+test = false
+
+[[bin]]
+name = "openshell-workloads"
+path = "src/main.rs"
+harness = false
+
+[dependencies]
+openshell-testkit = { path = "../../testkit/testkit" }
+
+[workspace]

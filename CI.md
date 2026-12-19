@@ -224,7 +224,8 @@ One opt-in label enables the long-running E2E suites:
 
 - `test:e2e` runs the Kubernetes E2E suites with both managed and standalone
   compute drivers, plus the Kubernetes credential-driver suites (Kubernetes
-  Secrets and Vault), and the continuity suites, in `Branch E2E Checks`
+  Secrets and Vault), the continuity suites, and the workloads suite
+  (`tests/suites/workloads`), in `Branch E2E Checks`
 
 `Branch E2E Checks` builds each generic multi-architecture artifact set once and fans out enabled suites in parallel. Each lane depends only on the artifact categories it consumes, and reuses the prebuilt gateway, CLI and test binaries instead of compiling them in test jobs.
 The `OpenShell / E2E` required status is evaluated from the `Core E2E result` job inside that workflow.

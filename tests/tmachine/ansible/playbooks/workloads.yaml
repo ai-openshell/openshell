@@ -1,0 +1,92 @@
+# SPDX-License-Identifier: Apache-2.0
+
+# Build the workloads suite's images (tests/suites/workloads) and stage them
+# for K3s to auto-import into containerd on boot, then publish their names.
+# Environment setup applies this once and caches the disk, keyed on the
+# Dockerfiles, so the tests need no network.
+#
+# k3s.yaml leaves K3s stopped with no cluster credentials so the cached disk
+# stays credential-free; keep it stopped and write tarballs under
+# /var/lib/rancher/k3s/agent/images, which K3s imports on every start.
+---
+- name: Workload images for tests
+  hosts: all
+  become: true
+  gather_facts: false
+  vars:
+    workloads:
+      - name: make
+        dockerfile: "{{ workload_make_dockerfile }}"
+        image: localhost/openshell/workload-make:dev
+        env: OPENSHELL_TEST_WORKLOAD_MAKE_IMAGE
+  tasks:
+    - name: Wait for SSH
+      ansible.builtin.wait_for_connection:
+
+    - name: Install Podman for building workload images
+      ansible.builtin.apt:
+        name: podman
+        state: present
+        update_cache: true
+
+    - name: Create workload build and K3s airgap image directories
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        mode: "0755"
+      loop:
+        - /var/lib/openshell-test/workloads
+        - /var/lib/rancher/k3s/agent/images
+
+    - name: Copy workload Dockerfiles
+      ansible.builtin.copy:
+        src: "{{ item.dockerfile }}"
+        dest: "/var/lib/openshell-test/workloads/{{ item.name }}.Dockerfile"
+        mode: "0644"
+      loop: "{{ workloads }}"
+
+    - name: Build workload images
+      ansible.builtin.command:
+        argv:
+          - podman
+          - build
+          - --network=host
+          - --file
+          - "/var/lib/openshell-test/workloads/{{ item.name }}.Dockerfile"
+          - --tag
+          - "{{ item.image }}"
+          - /var/lib/openshell-test/workloads
+      loop: "{{ workloads }}"
+      register: workload_image_build
+      until: workload_image_build.rc == 0
+      retries: 3
+      delay: 10
+      changed_when: true
+
+    - name: Export workload images for K3s auto-import
+      ansible.builtin.command:
+        argv:
+          - podman
+          - save
+          - --format
+          - docker-archive
+          - --output
+          - "/var/lib/rancher/k3s/agent/images/workload-{{ item.name }}.tar"
+          - "{{ item.image }}"
+      loop: "{{ workloads }}"
+      changed_when: true
+
+    - name: Prune Podman build storage
+      ansible.builtin.command:
+        argv:
+          - podman
+          - rmi
+          - --all
+          - --force
+      changed_when: true
+
+    - name: Publish the workload image variables
+      ansible.builtin.include_tasks: test-env.yaml
+      vars:
+        test_env_name: workloads
+        test_env_vars: "{{ workloads | items2dict(key_name='env', value_name='image') }}"
