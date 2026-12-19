@@ -8807,10 +8807,17 @@ fn apply_driver_snapshot(
     }
 
     phase = match old_phase {
-        // Backoff and replacement are gateway-owned. Driver snapshots can
-        // describe the old runtime stopping but cannot cancel restart intent.
+        // A stop can still describe the previous runtime. Only a terminal
+        // failure of the replacement should end the automatic restart.
         SandboxPhase::Starting if is_automatic_restart_transition(sandbox) => {
-            SandboxPhase::Starting
+            if phase == SandboxPhase::Error && !driver_snapshot_reports_runtime_stop(incoming) {
+                if let Some(status) = status.as_mut() {
+                    status.next_restart_time = None;
+                }
+                SandboxPhase::Error
+            } else {
+                SandboxPhase::Starting
+            }
         }
         // SIGTERM-driven runtime exits are reported as a runtime restart by
         // Docker and Podman. While an explicit stop owns this durable
@@ -9262,6 +9269,30 @@ fn driver_status_is_suspended(status: &DriverSandboxStatus) -> bool {
         })
     };
     !condition_true("Ready") && condition_true("Suspended")
+}
+
+fn driver_snapshot_reports_runtime_stop(incoming: &DriverSandbox) -> bool {
+    // Use the same Ready condition as derive_phase.
+    incoming
+        .status
+        .as_ref()
+        .and_then(|status| {
+            status
+                .conditions
+                .iter()
+                .find(|condition| condition.r#type == "Ready")
+        })
+        .is_some_and(|condition| {
+            matches!(
+                condition.reason.to_ascii_lowercase().as_str(),
+                "containerexited"
+                    | "containerstopped"
+                    | "containerruntimerestart"
+                    | "podfailed"
+                    | "podsucceeded"
+                    | "sandboxstopped"
+            )
+        })
 }
 
 fn driver_snapshot_confirms_stopped(incoming: &DriverSandbox) -> bool {
@@ -13736,6 +13767,90 @@ mod tests {
         assert!(status.conditions.iter().any(|condition| {
             condition.r#type == "Ready" && condition.reason == "SandboxRestartFailed"
         }));
+    }
+
+    async fn automatic_restart_snapshot(reasons: &[&str]) -> SandboxStatus {
+        let runtime = test_runtime(Arc::new(NoopTestDriver::default())).await;
+        let mut sandbox = sandbox_record("sb-1", "sandbox-a", SandboxPhase::Starting);
+        sandbox.status = Some(SandboxStatus {
+            phase: SandboxPhase::Starting as i32,
+            exit_code: Some(9),
+            restart_count: 1,
+            next_restart_time: restart_timestamp(openshell_core::time::now_ms() + 1000),
+            ..Default::default()
+        });
+        runtime.store.put_message(&sandbox).await.unwrap();
+        let existing = runtime
+            .store
+            .get(Sandbox::object_type(), "sb-1")
+            .await
+            .unwrap();
+        let incoming = DriverSandbox {
+            id: "sb-1".into(),
+            name: "sandbox-a".into(),
+            namespace: "default".into(),
+            workspace: "default".into(),
+            spec: None,
+            status: Some(DriverSandboxStatus {
+                conditions: reasons
+                    .iter()
+                    .map(|reason| make_driver_condition(reason, "driver detail"))
+                    .collect(),
+                ..Default::default()
+            }),
+        };
+        runtime
+            .apply_sandbox_update_locked(&incoming, existing)
+            .await
+            .unwrap();
+        runtime
+            .store
+            .get_message::<Sandbox>("sb-1")
+            .await
+            .unwrap()
+            .unwrap()
+            .status
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn automatic_restart_surfaces_terminal_driver_failure() {
+        for reasons in [
+            &["ProvisioningFailed"][..],
+            &["ImagePullBackOff"],
+            &["ProvisioningFailed", "ContainerStopped"],
+        ] {
+            let reason = reasons[0];
+            let status = automatic_restart_snapshot(reasons).await;
+            assert_eq!(status.phase, SandboxPhase::Error as i32, "{reason}");
+            assert_eq!(status.restart_count, 1);
+            assert!(status.next_restart_time.is_none());
+            assert!(status.conditions.iter().any(|condition| {
+                condition.r#type == "Ready"
+                    && condition.status == "False"
+                    && condition.reason == reason
+                    && condition.message == "driver detail"
+            }));
+        }
+    }
+
+    #[tokio::test]
+    async fn automatic_restart_survives_old_runtime_stop_and_transient_snapshots() {
+        for reason in [
+            "ContainerStopped",
+            "ContainerExited",
+            "containerexited",
+            "ContainerRuntimeRestart",
+            "ContainerStarting",
+            "PodFailed",
+            "PodSucceeded",
+            "SandboxStopped",
+        ] {
+            let status = automatic_restart_snapshot(&[reason]).await;
+            assert_eq!(status.phase, SandboxPhase::Starting as i32, "{reason}");
+            assert_eq!(status.exit_code, Some(9));
+            assert!(status.next_restart_time.is_some());
+        }
     }
 
     #[tokio::test]
