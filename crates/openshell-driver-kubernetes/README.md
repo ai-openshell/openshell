@@ -160,8 +160,11 @@ For `runtime-initiated`:
   logs need no other supervisor ingress because the supervisor opens those
   connections. The CNI must still allow kubelet readiness probes. The
   namespace-wide policies are unchanged.
-- The policy's UID and resourceVersion are bound into the boundary resource
-  claims and outer-fence evidence. Reconciliation suspends the workload if the
+- The policy's UID and generation are bound into the boundary resource
+  claims and outer-fence evidence. The generation changes only with the spec,
+  so metadata writes by other controllers, such as the finalizer the EKS
+  network-policy controller adds to every NetworkPolicy, do not invalidate a
+  prepared or running sandbox. Reconciliation suspends the workload if the
   policy disappears, diverges, or changes generation, or if the active control
   Service no longer selects the role the recorded mode requires.
 - Both Services and the control policy are owned by the Sandbox resource and are
@@ -445,7 +448,7 @@ fails closed.
 - **Create and start.** The driver creates a per-sandbox egress allowance
   `os-shared-control-<id>` from the workload Pod to the Pods the shared
   supervisor's Service selects, on the runtime port, binds its UID and
-  resourceVersion into the boundary evidence, and builds the instance's
+  generation into the boundary evidence, and builds the instance's
   registration (route, sandbox name, main process spec and agent image from
   the Sandbox resource, the provisioned runtime descriptor, the generation's
   launch credentials, its proxy CA, and the current trace context). The

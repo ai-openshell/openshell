@@ -34,7 +34,7 @@ use crate::config::KubernetesControlConnection;
 #[derive(Serialize)]
 struct KubernetesOuterFenceEvidence<'a> {
     network_policy_uid: &'a str,
-    network_policy_resource_version: &'a str,
+    network_policy_generation: &'a str,
     ingress_isolated: bool,
     egress_isolated: bool,
     egress_rule_count: u32,
@@ -51,7 +51,7 @@ struct KubernetesOuterFenceEvidence<'a> {
 #[derive(Serialize)]
 struct KubernetesControlPolicyEvidence<'a> {
     network_policy_uid: &'a str,
-    network_policy_resource_version: &'a str,
+    network_policy_generation: &'a str,
     port: u16,
     /// Namespace of a supervisor shared by sandboxes. Omitted for a
     /// dedicated supervisor so its evidence encoding is unchanged.
@@ -62,7 +62,7 @@ struct KubernetesControlPolicyEvidence<'a> {
 impl KubernetesControlPolicyEvidence<'_> {
     fn is_bound(&self) -> bool {
         !self.network_policy_uid.is_empty()
-            && !self.network_policy_resource_version.is_empty()
+            && !self.network_policy_generation.is_empty()
             && self.port != 0
     }
 }
@@ -70,7 +70,7 @@ impl KubernetesControlPolicyEvidence<'_> {
 impl KubernetesOuterFenceEvidence<'_> {
     fn project(&self, generation: &str) -> Result<ProvisioningEvidence, BackendError> {
         if self.network_policy_uid.is_empty()
-            || self.network_policy_resource_version.is_empty()
+            || self.network_policy_generation.is_empty()
             || !self.ingress_isolated
             || !self.egress_isolated
             || self.egress_rule_count != 0
@@ -113,7 +113,7 @@ const SUPERVISOR_ROLE: &str = "supervisor";
 ///
 /// This is the first phase of sandbox-runtime provisioning. The driver applies the
 /// returned labels to the respective pods and creates the returned policy. It
-/// then observes the policy UID and resourceVersion and supplies both to
+/// then observes the policy UID and generation and supplies both to
 /// `KubernetesSandboxRuntimeBoundarySpec`.
 pub struct KubernetesSandboxRuntimeNetworkFenceSpec {
     pub namespace: String,
@@ -366,7 +366,7 @@ pub enum KubernetesControlPath {
         supervisor_listen: SocketAddr,
         /// Verified per-sandbox control policy coordinates.
         control_policy_uid: String,
-        control_policy_resource_version: String,
+        control_policy_generation: i64,
     },
     /// The workload runtime dials the gateway's shared supervisor and names
     /// this generation's route before TLS.
@@ -378,14 +378,14 @@ pub enum KubernetesControlPath {
         route: String,
         /// Verified per-sandbox shared control policy coordinates.
         control_policy_uid: String,
-        control_policy_resource_version: String,
+        control_policy_generation: i64,
     },
 }
 
 /// Driver-owned inputs that bind one workload/supervisor pair to one boundary.
 ///
 /// The driver constructs this only after Kubernetes has assigned every UID and
-/// after it has observed the namespace workload-policy resource version. The
+/// after it has observed the namespace workload-policy generation. The
 /// workload stays held until the matching boundary config and supervisor
 /// resources have been installed.
 pub struct KubernetesSandboxRuntimeBoundarySpec {
@@ -402,7 +402,7 @@ pub struct KubernetesSandboxRuntimeBoundarySpec {
     pub workload_pod_uid_path: PathBuf,
     pub supervisor: KubernetesSupervisorClaim,
     pub egress_policy_uid: String,
-    pub egress_policy_resource_version: String,
+    pub egress_policy_generation: i64,
     pub control_path: KubernetesControlPath,
     pub sandbox_tls: SandboxTlsServerConfig,
     pub supervisor_tls: SandboxTlsClientConfig,
@@ -474,8 +474,8 @@ impl KubernetesSandboxRuntimeBoundarySpec {
                 self.egress_policy_uid,
             ),
             (
-                "kubernetes.egress_policy_resource_version".to_string(),
-                self.egress_policy_resource_version,
+                "kubernetes.egress_policy_generation".to_string(),
+                self.egress_policy_generation.to_string(),
             ),
         ]);
         let mut supervisor_namespace = None;
@@ -500,15 +500,15 @@ impl KubernetesSandboxRuntimeBoundarySpec {
                 supervisor_address,
                 supervisor_listen,
                 control_policy_uid,
-                control_policy_resource_version,
+                control_policy_generation,
             } => {
                 resource_claims.insert(
                     "kubernetes.control_policy_uid".to_string(),
                     control_policy_uid,
                 );
                 resource_claims.insert(
-                    "kubernetes.control_policy_resource_version".to_string(),
-                    control_policy_resource_version,
+                    "kubernetes.control_policy_generation".to_string(),
+                    control_policy_generation.to_string(),
                 );
                 (
                     BoundaryListener::RuntimeInitiatedTlsTcp {
@@ -529,15 +529,15 @@ impl KubernetesSandboxRuntimeBoundarySpec {
                 supervisor_namespace: shared_namespace,
                 route,
                 control_policy_uid,
-                control_policy_resource_version,
+                control_policy_generation,
             } => {
                 resource_claims.insert(
                     "kubernetes.control_policy_uid".to_string(),
                     control_policy_uid,
                 );
                 resource_claims.insert(
-                    "kubernetes.control_policy_resource_version".to_string(),
-                    control_policy_resource_version,
+                    "kubernetes.control_policy_generation".to_string(),
+                    control_policy_generation.to_string(),
                 );
                 supervisor_namespace = Some(shared_namespace);
                 shared_port = Some(supervisor_address.port());
@@ -564,15 +564,13 @@ impl KubernetesSandboxRuntimeBoundarySpec {
         };
         let provisioning_evidence = KubernetesOuterFenceEvidence {
             network_policy_uid: &resource_claims["kubernetes.egress_policy_uid"],
-            network_policy_resource_version: &resource_claims
-                ["kubernetes.egress_policy_resource_version"],
+            network_policy_generation: &resource_claims["kubernetes.egress_policy_generation"],
             ingress_isolated: true,
             egress_isolated: true,
             egress_rule_count: 0,
             runtime_control_policy: control_port.map(|port| KubernetesControlPolicyEvidence {
                 network_policy_uid: &resource_claims["kubernetes.control_policy_uid"],
-                network_policy_resource_version: &resource_claims
-                    ["kubernetes.control_policy_resource_version"],
+                network_policy_generation: &resource_claims["kubernetes.control_policy_generation"],
                 port,
                 supervisor_namespace: supervisor_namespace.as_deref(),
             }),
@@ -622,7 +620,7 @@ mod tests {
         for evidence in [
             KubernetesOuterFenceEvidence {
                 network_policy_uid: "",
-                network_policy_resource_version: "1",
+                network_policy_generation: "1",
                 ingress_isolated: true,
                 egress_isolated: true,
                 egress_rule_count: 0,
@@ -630,7 +628,7 @@ mod tests {
             },
             KubernetesOuterFenceEvidence {
                 network_policy_uid: "uid",
-                network_policy_resource_version: "",
+                network_policy_generation: "",
                 ingress_isolated: true,
                 egress_isolated: true,
                 egress_rule_count: 0,
@@ -638,7 +636,7 @@ mod tests {
             },
             KubernetesOuterFenceEvidence {
                 network_policy_uid: "uid",
-                network_policy_resource_version: "1",
+                network_policy_generation: "1",
                 ingress_isolated: false,
                 egress_isolated: true,
                 egress_rule_count: 0,
@@ -646,7 +644,7 @@ mod tests {
             },
             KubernetesOuterFenceEvidence {
                 network_policy_uid: "uid",
-                network_policy_resource_version: "1",
+                network_policy_generation: "1",
                 ingress_isolated: true,
                 egress_isolated: false,
                 egress_rule_count: 0,
@@ -654,7 +652,7 @@ mod tests {
             },
             KubernetesOuterFenceEvidence {
                 network_policy_uid: "uid",
-                network_policy_resource_version: "1",
+                network_policy_generation: "1",
                 ingress_isolated: true,
                 egress_isolated: true,
                 egress_rule_count: 1,
@@ -683,7 +681,7 @@ mod tests {
             workload_pod_uid_path: PathBuf::from("/.openshell/pod-identity/uid"),
             supervisor: KubernetesSupervisorClaim::Pod("supervisor-pod-uid".to_string()),
             egress_policy_uid: "network-policy-uid".to_string(),
-            egress_policy_resource_version: "1945".to_string(),
+            egress_policy_generation: 3,
             control_path: KubernetesControlPath::SupervisorInitiated {
                 boundary_listener: "0.0.0.0:5500".parse().expect("valid listener"),
                 control_authority: "os-boundary-sandbox.default.svc:5500".to_string(),
@@ -747,8 +745,8 @@ mod tests {
             "sandbox-resource-uid"
         );
         assert_eq!(
-            provisioned.runtime_descriptor.resource_claims["kubernetes.egress_policy_resource_version"],
-            "1945"
+            provisioned.runtime_descriptor.resource_claims["kubernetes.egress_policy_generation"],
+            "3"
         );
         assert_eq!(
             provisioned.boundary_config.provisioning_evidence,
