@@ -1008,12 +1008,29 @@ run_agent_sandbox
 # behavior for other users. The supervisor picks them up on its settings poll.
 # A failure leaves the gateway default (manual proposal approval) in effect, so
 # warn instead of tearing down the running sandbox.
+# The gateway rejects a sandbox value for a key it sets globally, and the global
+# value applies. Skip such keys, and warn only when the global value differs.
+# If the global settings can't be read, try every key as before.
+global_setting() {
+    ruby -rjson -e '
+        value = (JSON.parse(ARGV[0]).dig("settings", ARGV[1]) rescue nil)
+        print value unless value.nil? || value == "<unset>"
+    ' "$GLOBAL_SETTINGS_JSON" "$1"
+}
 if ((SETTING_COUNT > 0)); then
     log "Configuring sandbox settings."
+    GLOBAL_SETTINGS_JSON="$(openshell_cmd settings get --global --json 2>/dev/null || true)"
 fi
 for ((setting_index = 0; setting_index < SETTING_COUNT; setting_index++)); do
     key_var="SETTING_${setting_index}_KEY"
     value_var="SETTING_${setting_index}_VALUE"
+    global_value="$(global_setting "${!key_var}")"
+    if [[ -n "$global_value" ]]; then
+        if [[ "$global_value" != "${!value_var}" ]]; then
+            log "warning: gateway '$GATEWAY' sets '${!key_var}' globally to '$global_value', not '${!value_var}'; the global value applies to sandbox '$SANDBOX_NAME'."
+        fi
+        continue
+    fi
     if ! openshell_cmd settings set "$SANDBOX_NAME" --key "${!key_var}" --value "${!value_var}" >/dev/null; then
         log "warning: could not set '${!key_var}' on sandbox '$SANDBOX_NAME'; if the gateway manages it globally, the global value applies."
     fi
