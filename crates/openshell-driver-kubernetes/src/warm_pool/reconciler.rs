@@ -42,10 +42,6 @@ fn now_ms() -> i64 {
     .unwrap_or(i64::MAX)
 }
 
-pub(super) fn spec(pool: &WarmPoolConfig) -> SandboxSpec {
-    pool.spec.clone()
-}
-
 /// Plan only: the caller must win the journal CAS before executing any action.
 fn plan(
     pool: &WarmPoolConfig,
@@ -239,7 +235,6 @@ impl KubernetesComputeDriver {
                     .map(|target| WarmPoolConfig {
                         name: target.pool_id,
                         workspace: target.workspace,
-                        draining: target.spec.is_none(),
                         target_size: if target.spec.is_some() {
                             target.target.min(settings.max_size)
                         } else {
@@ -249,7 +244,7 @@ impl KubernetesComputeDriver {
                         max_age_secs: settings.max_age_secs,
                         preparation_timeout_secs: settings.preparation_timeout_secs,
                         refill_per_pass: settings.refill_per_pass,
-                        spec: target.spec.unwrap_or_default(),
+                        spec: target.spec,
                     })
                     .collect()
             })
@@ -261,23 +256,18 @@ impl KubernetesComputeDriver {
         &self,
         pool: &WarmPoolConfig,
     ) -> Result<WarmPoolReport, KubernetesDriverError> {
-        let supervision = self.warm_supervision()?;
-        let Some(term) = supervision.reconciler_term() else {
-            return Ok(WarmPoolReport::default());
-        };
-        let claims = supervision
+        let claims = self
+            .warm_supervision()?
             .pool_claim_inventory(&pool.workspace, &pool.name, None)
             .await
             .map_err(KubernetesDriverError::Message)?;
-        Box::pin(self.reconcile_warm_pool_with_claims(pool, claims, term)).await
+        Box::pin(self.reconcile_warm_pool_with_claims(pool, claims)).await
     }
 
-    /// `term` is the lease term held before the pass discovered its inputs.
     async fn reconcile_warm_pool_with_claims(
         &self,
         pool: &WarmPoolConfig,
         claims: openshell_supervisor_control::WarmClaimInventory,
-        term: u64,
     ) -> Result<WarmPoolReport, KubernetesDriverError> {
         self.check_warm_runtime_support()?;
         pool.validate()
@@ -430,7 +420,7 @@ impl KubernetesComputeDriver {
                     .as_ref()
                     .map_err(|error| invalid(&error.to_string()))?
                     .clone(),
-                draining: pool.draining,
+                draining: pool.draining(),
                 entries: Vec::new(),
             },
         };
@@ -448,7 +438,7 @@ impl KubernetesComputeDriver {
             }
             state.fingerprint.clone_from(fingerprint);
         }
-        state.draining |= pool.draining;
+        state.draining |= pool.draining();
         let paused = operator_revoked || fingerprint.is_err();
         if paused {
             warn!(workspace = %pool.workspace, pool = %pool.name,
@@ -506,19 +496,17 @@ impl KubernetesComputeDriver {
             && actions.is_empty()
             && !recovering
             && inventory.iter().all(|resource| resource.claimed);
-        // A pass whose lease term ended may hold a stale view; it must not write.
         if (finish_drain || original.as_ref() != Some(&state))
-            && (supervision.reconciler_term() != Some(term)
-                || !supervision
-                    .update_warm_pool(WarmPoolUpdate {
-                        finish_drain,
-                        workspace: pool.workspace.clone(),
-                        pool_id: pool.name.clone(),
-                        expected_version,
-                        state,
-                    })
-                    .await
-                    .map_err(KubernetesDriverError::Message)?)
+            && !supervision
+                .update_warm_pool(WarmPoolUpdate {
+                    finish_drain,
+                    workspace: pool.workspace.clone(),
+                    pool_id: pool.name.clone(),
+                    expected_version,
+                    state,
+                })
+                .await
+                .map_err(KubernetesDriverError::Message)?
         {
             // The proposed inventory never committed; do not export it.
             return Ok(WarmPoolReport {
@@ -640,7 +628,10 @@ impl KubernetesComputeDriver {
                     workspace: pool.workspace.clone(),
                     pool_id: pool.name.clone(),
                     session_id: action.entry.session_id,
-                    spec: spec(pool),
+                    spec: pool
+                        .spec
+                        .clone()
+                        .ok_or_else(|| invalid("a draining pool prepares no spares"))?,
                     trust: trust.clone(),
                 })
                 .await?;
@@ -680,7 +671,6 @@ impl KubernetesComputeDriver {
     pub(super) async fn sweep_unjournaled_spares(
         &self,
         supervision: &SharedSupervision,
-        term: u64,
     ) -> Result<(), KubernetesDriverError> {
         let api = self
             .supported_sandbox_api_for_lookup(self.client.clone())
@@ -717,9 +707,6 @@ impl KubernetesComputeDriver {
                 live.insert(key);
                 continue;
             }
-            if supervision.reconciler_term() != Some(term) {
-                return Ok(());
-            }
             if let Err(error) = self
                 .retire_recorded_warm_runtime(&resource_from_object(&object, &record)?)
                 .await
@@ -752,13 +739,13 @@ impl KubernetesComputeDriver {
                 tokio::select! {
                     result = shutdown.changed() => { if result.is_err() || *shutdown.borrow() { break; } }
                     _ = sweep.tick() => {
-                        let Some(term) = supervision.reconciler_term() else { continue; };
-                        if let Err(error) = driver.sweep_unjournaled_spares(&supervision, term).await {
+                        if !supervision.reconciler_leadership().is_leader() { continue; }
+                        if let Err(error) = driver.sweep_unjournaled_spares(&supervision).await {
                             warn!(%error, "warm orphan discovery deferred");
                         }
                     }
                     _ = interval.tick() => {
-                        let Some(term) = supervision.reconciler_term() else { record_pass(&[]); continue; };
+                        if !supervision.reconciler_leadership().is_leader() { record_pass(&[]); continue; }
                         let pools = match driver.template_warm_pools(None).await {
                             Ok(pools) => pools,
                             Err(error) => { warn!(%error, "warm template inventory unavailable"); continue; }
@@ -774,7 +761,7 @@ impl KubernetesComputeDriver {
                             let claims = inventories.remove(&(pool.workspace.clone(), pool.name.clone()));
                             async move {
                                 let result = match claims {
-                                    Some(Ok(claims)) => Box::pin(driver.reconcile_warm_pool_with_claims(&pool, claims, term)).await,
+                                    Some(Ok(claims)) => Box::pin(driver.reconcile_warm_pool_with_claims(&pool, claims)).await,
                                     Some(Err(error)) => Err(KubernetesDriverError::Message(error)),
                                     None => Err(invalid("missing warm claim inventory")),
                                 };

@@ -278,9 +278,11 @@ supervisor routing where applicable. It excludes inventory limits, request trace
 context, and unused configuration defaults. A different fingerprint retires
 every unclaimed entry and refills from the new configuration; claimed and
 reserved entries are untouched. A pass that changes nothing writes nothing.
-Passes and the orphan sweep act only under the lease term held before they read
-their inputs; if that term ends, or the lease expires without a renewal, they
-stop without writing. Entries retain their original credential epoch so
+Passes and the orphan sweep run only while this replica holds the lease. The
+gateway commits each journal write in the same transaction as a check that the
+lease record is still at the version this replica last renewed, so a former
+holder cannot write after a takeover; a write that races a renewal is retried by
+the next pass. A CR is created only after its intent is journaled. Entries retain their original credential epoch so
 retirement can finish after trust changes and physical deletion. Deleted
 templates leave journal tombstones marked `draining` that drain old inventory,
 even after restart, and are never cleared. Recreating a name gets a new pool.

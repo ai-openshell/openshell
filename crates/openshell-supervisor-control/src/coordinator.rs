@@ -359,8 +359,13 @@ pub trait InstancePlacement: Send + Sync + std::fmt::Debug {
         Box::pin(async { Err("warm-pool journals are not supported".into()) })
     }
 
-    /// Compare-and-swap a bounded creation journal. False means another writer won.
-    fn update_warm_pool(&self, _update: crate::warm_pool::WarmPoolUpdate) -> PlacementFuture<bool> {
+    /// Compare-and-swap a bounded creation journal while `leadership` still
+    /// holds. False means another writer won or the lease moved.
+    fn update_warm_pool(
+        &self,
+        _update: crate::warm_pool::WarmPoolUpdate,
+        _leadership: crate::warm_pool::Leadership,
+    ) -> PlacementFuture<bool> {
         Box::pin(async { Err("warm-pool journals are not supported".into()) })
     }
     /// Durably record a new instance, launch material included, and the
@@ -469,6 +474,7 @@ pub enum InstanceSupervision {
 #[derive(Clone, Debug, Default)]
 pub struct SharedSupervision {
     controller: SupervisorHostController,
+    leadership: crate::warm_pool::ReconcilerLeadership,
 }
 
 impl SharedSupervision {
@@ -483,26 +489,10 @@ impl SharedSupervision {
             .await
     }
 
-    /// Record whether this replica holds the gateway's reconciler lease.
-    pub fn set_reconciler_leader(&self, leader: bool) {
-        self.controller.set_reconciler_leader(leader);
-    }
-
-    /// Only the lease holder reconciles warm pools; claims run everywhere.
+    /// Only the lease holder maintains warm pools; claims run everywhere.
     #[must_use]
-    pub fn is_reconciler_leader(&self) -> bool {
-        self.controller.is_reconciler_leader()
-    }
-
-    /// Record when the reconciler lease expires unless renewed again.
-    pub fn extend_reconciler_lease(&self, valid_until: std::time::Instant) {
-        self.controller.extend_reconciler_lease(valid_until);
-    }
-
-    /// A pass writes its journal only while the term it started in is current.
-    #[must_use]
-    pub fn reconciler_term(&self) -> Option<u64> {
-        self.controller.reconciler_term()
+    pub fn reconciler_leadership(&self) -> &crate::warm_pool::ReconcilerLeadership {
+        &self.leadership
     }
 
     pub async fn warm_runtime_trust(&self) -> Result<crate::warm_pool::WarmRuntimeTrust, String> {
@@ -532,7 +522,7 @@ impl SharedSupervision {
         self.controller
             .placement()
             .ok_or("supervisor pool is not ready")?
-            .update_warm_pool(update)
+            .update_warm_pool(update, self.leadership.get())
             .await
     }
 
@@ -693,6 +683,15 @@ impl SharedSupervision {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Share the gateway's reconciler leadership instead of standing by.
+    #[must_use]
+    pub fn with_reconciler_leadership(leadership: crate::warm_pool::ReconcilerLeadership) -> Self {
+        Self {
+            leadership,
+            ..Self::default()
+        }
     }
 
     /// Offer each instance's runtime `recovery_timeout_secs` instead of

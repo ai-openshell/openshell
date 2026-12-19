@@ -3681,9 +3681,12 @@ impl InstancePlacement for PoolPlacement {
     fn update_warm_pool(
         &self,
         update: openshell_supervisor_control::warm_pool::WarmPoolUpdate,
+        leadership: openshell_supervisor_control::warm_pool::Leadership,
     ) -> PlacementFuture<bool> {
         let pool = self.0.clone();
-        Box::pin(detached(async move { pool.update_warm_pool(update).await }))
+        Box::pin(detached(async move {
+            pool.update_warm_pool(update, leadership).await
+        }))
     }
     fn retire_preparation(
         &self,

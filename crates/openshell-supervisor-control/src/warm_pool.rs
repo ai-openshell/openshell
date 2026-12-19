@@ -56,6 +56,9 @@ pub struct WarmPoolState {
 /// revision those gateways accept, without their `policy`, so they never adopt
 /// the pool and only finish cleanup; draining pools store the drain marker and
 /// zero-target policy those gateways require to delete the journal.
+///
+/// Remove this shim, storing `WarmPoolState` directly, once v0.1.13 is outside
+/// the supported rollback window.
 #[derive(Serialize, Deserialize)]
 struct StoredWarmPoolState {
     revision: u64,
@@ -152,6 +155,47 @@ pub struct WarmPoolTarget {
     pub workspace: String,
     pub target: u32,
     pub spec: Option<openshell_core::proto::compute::v1::DriverSandboxSpec>,
+}
+
+/// This replica's hold on the gateway's reconciler lease.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Leadership {
+    /// Another replica may hold the lease.
+    #[default]
+    Standby,
+    /// A single-replica gateway always leads and keeps no lease record.
+    Sole,
+    /// The lease record is at this resource version.
+    Lease(u64),
+}
+
+/// Leadership the gateway lease loop sets and warm-pool maintenance reads.
+///
+/// Passes run only while it is held, and the gateway commits a journal write
+/// only if the lease record is still at the version it names.
+#[derive(Clone, Debug, Default)]
+pub struct ReconcilerLeadership(std::sync::Arc<std::sync::Mutex<Leadership>>);
+
+impl ReconcilerLeadership {
+    pub fn set(&self, leadership: Leadership) {
+        *self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = leadership;
+    }
+
+    #[must_use]
+    pub fn get(&self) -> Leadership {
+        *self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    #[must_use]
+    pub fn is_leader(&self) -> bool {
+        self.get() != Leadership::Standby
+    }
 }
 
 #[cfg(test)]

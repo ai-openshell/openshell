@@ -32,7 +32,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tokio::sync::{mpsc, watch};
 use tokio_stream::StreamExt as _;
@@ -394,17 +394,6 @@ struct Inner {
     supervisor_account: Mutex<Option<HostAccount>>,
     /// Set by [`SupervisorHostController::bind_members_to_nodes`].
     members_bound_to_nodes: AtomicBool,
-    reconciler_lease: Mutex<LeaseHold>,
-}
-
-/// This replica's hold on the gateway's reconciler lease.
-#[derive(Default)]
-struct LeaseHold {
-    /// Odd while held. Each acquisition and loss starts a new term.
-    term: u64,
-    /// The hold can't be trusted past this instant unless renewed, even if
-    /// this process was paused and has not yet seen a renewal fail.
-    valid_until: Option<Instant>,
 }
 
 /// The Kubernetes `ServiceAccount` whose pod-bound tokens prove that a
@@ -470,37 +459,8 @@ impl SupervisorHostController {
                 gateway_replicas: AtomicUsize::new(1),
                 supervisor_account: Mutex::new(None),
                 members_bound_to_nodes: AtomicBool::new(false),
-                reconciler_lease: Mutex::new(LeaseHold::default()),
             }),
         }
-    }
-
-    pub fn set_reconciler_leader(&self, leader: bool) {
-        let mut hold = lock(&self.inner.reconciler_lease);
-        if (hold.term % 2 == 1) != leader {
-            hold.term += 1;
-        }
-        if !leader {
-            hold.valid_until = None;
-        }
-    }
-
-    /// Record when the lease expires unless renewed again.
-    pub fn extend_reconciler_lease(&self, valid_until: Instant) {
-        lock(&self.inner.reconciler_lease).valid_until = Some(valid_until);
-    }
-
-    /// The current lease term, or `None` when this replica does not hold it.
-    #[must_use]
-    pub fn reconciler_term(&self) -> Option<u64> {
-        let hold = lock(&self.inner.reconciler_lease);
-        (hold.term % 2 == 1 && hold.valid_until.is_none_or(|until| Instant::now() < until))
-            .then_some(hold.term)
-    }
-
-    #[must_use]
-    pub fn is_reconciler_leader(&self) -> bool {
-        self.reconciler_term().is_some()
     }
 
     /// Size the pool and each member by `limits` instead of the defaults.
@@ -1756,24 +1716,6 @@ mod tests {
                 })
                 .collect(),
         }
-    }
-
-    #[test]
-    fn reconciler_terms_end_on_loss_or_expiry() {
-        let controller = SupervisorHostController::new();
-        assert_eq!(controller.reconciler_term(), None);
-        controller.extend_reconciler_lease(Instant::now() + Duration::from_mins(1));
-        controller.set_reconciler_leader(true);
-        let first = controller.reconciler_term().unwrap();
-        controller.set_reconciler_leader(true);
-        assert_eq!(controller.reconciler_term(), Some(first));
-        controller.extend_reconciler_lease(Instant::now());
-        assert_eq!(controller.reconciler_term(), None);
-        controller.extend_reconciler_lease(Instant::now() + Duration::from_mins(1));
-        assert_eq!(controller.reconciler_term(), Some(first));
-        controller.set_reconciler_leader(false);
-        controller.set_reconciler_leader(true);
-        assert!(controller.reconciler_term().unwrap() > first);
     }
 
     #[test]

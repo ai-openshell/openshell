@@ -7,19 +7,18 @@ fn pool() -> WarmPoolConfig {
     WarmPoolConfig {
         workspace: "team".into(),
         name: "agents".into(),
-        draining: false,
         target_size: 8,
         max_size: 10,
         max_age_secs: 600,
         preparation_timeout_secs: 120,
         refill_per_pass: 4,
-        spec: SandboxSpec {
+        spec: Some(SandboxSpec {
             template: Some(SandboxTemplate {
                 image: "test:1".into(),
                 ..Default::default()
             }),
             ..Default::default()
-        },
+        }),
     }
 }
 
@@ -266,7 +265,7 @@ fn warm_pool_configuration_rejects_unsupported_or_unbounded_pools() {
     invalid.preparation_timeout_secs = 601;
     assert!(invalid.validate().is_err());
     invalid = valid.clone();
-    invalid.draining = true;
+    invalid.spec = None;
     assert!(invalid.validate().is_err());
     invalid.target_size = 0;
     invalid.validate().unwrap();

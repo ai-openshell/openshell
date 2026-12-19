@@ -59,6 +59,7 @@ use openshell_core::proto::{
 use openshell_core::rpc_error::{is_mutation_lock_timeout, rebuild_with_message};
 use openshell_core::telemetry::TelemetryComputeDriver;
 use openshell_core::{ObjectLabels, ObjectWorkspace, SetResourceVersion};
+use openshell_supervisor_control::warm_pool::Leadership;
 use prost::Message;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -1363,6 +1364,8 @@ pub struct ComputeRuntime {
     /// coordinates one for the in-process driver.
     supervisor_host: Option<openshell_supervisor_control::SupervisorHostController>,
     dedicated_warm_supervision: Option<openshell_supervisor_control::SharedSupervision>,
+    /// Set by the reconciler lease loop; shared with every supervision handle.
+    reconciler_leadership: openshell_supervisor_control::warm_pool::ReconcilerLeadership,
     service_route_index: Arc<OnceLock<Arc<crate::service_routing::ServiceRouteIndex>>>,
     lifecycle_changed: Arc<OnceLock<LifecycleChanged>>,
     #[cfg(test)]
@@ -1486,6 +1489,8 @@ impl ComputeRuntime {
             supervisor_metrics: Arc::new(OnceLock::new()),
             supervisor_host: None,
             dedicated_warm_supervision: None,
+            reconciler_leadership:
+                openshell_supervisor_control::warm_pool::ReconcilerLeadership::default(),
             service_route_index: Arc::new(OnceLock::new()),
             lifecycle_changed: Arc::new(OnceLock::new()),
             #[cfg(test)]
@@ -1510,6 +1515,14 @@ impl ComputeRuntime {
         supervision: Option<openshell_supervisor_control::SharedSupervision>,
     ) -> Self {
         self.dedicated_warm_supervision = supervision;
+        self
+    }
+
+    pub(crate) fn with_reconciler_leadership(
+        mut self,
+        leadership: openshell_supervisor_control::warm_pool::ReconcilerLeadership,
+    ) -> Self {
+        self.reconciler_leadership = leadership;
         self
     }
 
@@ -4642,7 +4655,7 @@ impl ComputeRuntime {
         let _ = self.restart_authority.set(authority);
         let runtime = Arc::new(self.clone());
         if self.store.is_single_replica() {
-            self.set_warm_pool_leader(true);
+            self.reconciler_leadership.set(Leadership::Sole);
             let deadline_runtime = runtime.clone();
             let deadline_shutdown = shutdown_rx.clone();
             tokio::spawn(async move {
@@ -5424,11 +5437,9 @@ impl ComputeRuntime {
                 break;
             }
 
-            let attempt = Instant::now();
             match lease.acquire_or_steal().await {
                 Ok(guard) => {
                     info!(replica = %lease.replica_id(), "acquired reconciler lease");
-                    self.extend_warm_pool_lease(attempt + LEASE_TTL);
                     self.run_as_holder(&lease, guard, &mut shutdown_rx, startup_rx.clone())
                         .await;
                 }
@@ -5460,10 +5471,11 @@ impl ComputeRuntime {
         shutdown_rx: &mut watch::Receiver<bool>,
         startup_rx: watch::Receiver<bool>,
     ) {
-        use lease::{LEASE_RENEWAL_INTERVAL, LEASE_TTL};
+        use lease::LEASE_RENEWAL_INTERVAL;
 
         let (cancel_tx, cancel_rx) = watch::channel(false);
-        self.set_warm_pool_leader(true);
+        self.reconciler_leadership
+            .set(Leadership::Lease(guard.resource_version()));
 
         let runtime = self.clone();
         let watch_cancel = cancel_rx.clone();
@@ -5497,10 +5509,10 @@ impl ComputeRuntime {
         loop {
             tokio::select! {
                 () = tokio::time::sleep(LEASE_RENEWAL_INTERVAL) => {
-                    let attempt = Instant::now();
                     match lease.renew(&mut guard).await {
                         Ok(()) => {
-                            self.extend_warm_pool_lease(attempt + LEASE_TTL);
+                            self.reconciler_leadership
+                                .set(Leadership::Lease(guard.resource_version()));
                             debug!(replica = %lease.replica_id(), "renewed reconciler lease");
                         }
                         Err(e) => {
@@ -5516,7 +5528,7 @@ impl ComputeRuntime {
                 _ = shutdown_rx.changed() => {
                     if *shutdown_rx.borrow() {
                         info!(replica = %lease.replica_id(), "shutdown — releasing reconciler lease");
-                        self.set_warm_pool_leader(false);
+                        self.reconciler_leadership.set(Leadership::Standby);
                         if let Err(e) = lease.release(guard).await {
                             warn!(error = %e, "failed to release reconciler lease on shutdown");
                         }
@@ -5531,32 +5543,13 @@ impl ComputeRuntime {
             }
         }
 
-        self.set_warm_pool_leader(false);
+        self.reconciler_leadership.set(Leadership::Standby);
         let _ = cancel_tx.send(true);
         let _ = watch_handle.await;
         let _ = reconcile_handle.await;
         let _ = deadline_handle.await;
         let _ = restart_handle.await;
         info!(replica = %lease.replica_id(), "reconciler lease lost — returning to standby");
-    }
-
-    /// Warm-pool reconciliation runs in the driver but only on the lease holder.
-    fn set_warm_pool_leader(&self, leader: bool) {
-        if let Some(host) = &self.supervisor_host {
-            host.set_reconciler_leader(leader);
-        }
-        if let Some(supervision) = &self.dedicated_warm_supervision {
-            supervision.set_reconciler_leader(leader);
-        }
-    }
-
-    fn extend_warm_pool_lease(&self, valid_until: Instant) {
-        if let Some(host) = &self.supervisor_host {
-            host.extend_reconciler_lease(valid_until);
-        }
-        if let Some(supervision) = &self.dedicated_warm_supervision {
-            supervision.extend_reconciler_lease(valid_until);
-        }
     }
 
     async fn watch_loop(self: Arc<Self>, mut cancel: watch::Receiver<bool>) {
@@ -10140,6 +10133,8 @@ pub fn new_test_runtime_with_driver(
         supervisor_metrics: Arc::new(OnceLock::new()),
         supervisor_host: None,
         dedicated_warm_supervision: None,
+        reconciler_leadership:
+            openshell_supervisor_control::warm_pool::ReconcilerLeadership::default(),
         service_route_index: Arc::new(OnceLock::new()),
         lifecycle_changed: Arc::new(OnceLock::new()),
         #[cfg(test)]
@@ -12048,6 +12043,8 @@ mod tests {
             supervisor_metrics: Arc::new(OnceLock::new()),
             supervisor_host: None,
             dedicated_warm_supervision: None,
+            reconciler_leadership:
+                openshell_supervisor_control::warm_pool::ReconcilerLeadership::default(),
             service_route_index: Arc::new(OnceLock::new()),
             lifecycle_changed: Arc::new(OnceLock::new()),
             sandbox_update_conflict_hook: Arc::new(

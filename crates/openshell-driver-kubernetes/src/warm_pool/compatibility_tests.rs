@@ -29,7 +29,14 @@ async fn compatibility_uses_effective_workload_and_ignores_inventory_policy() {
         original
     );
 
-    pool.spec.template.as_mut().unwrap().image.clear();
+    pool.spec
+        .as_mut()
+        .unwrap()
+        .template
+        .as_mut()
+        .unwrap()
+        .image
+        .clear();
     let fallback = driver.warm_pool_fingerprint(&pool, &trust).await.unwrap();
     driver.config.default_image = "used-default:v3".into();
     assert_ne!(
@@ -115,7 +122,14 @@ async fn compatibility_changes_with_runtime_shape_and_trust() {
         );
     }
     let mut changed_pool = pool.clone();
-    changed_pool.spec.template.as_mut().unwrap().image = "workload:v2".into();
+    changed_pool
+        .spec
+        .as_mut()
+        .unwrap()
+        .template
+        .as_mut()
+        .unwrap()
+        .image = "workload:v2".into();
     assert_ne!(
         driver
             .warm_pool_fingerprint(&changed_pool, &trust)
@@ -126,6 +140,8 @@ async fn compatibility_changes_with_runtime_shape_and_trust() {
     changed_pool = pool.clone();
     changed_pool
         .spec
+        .as_mut()
+        .unwrap()
         .environment
         .insert("TASK_ENV".into(), "changed".into());
     assert_ne!(
@@ -184,20 +200,28 @@ async fn compatibility_canonicalizes_environment_and_uses_overridden_values() {
     let mut pool = pool_config();
     let trust = request().trust;
     pool.spec
+        .as_mut()
+        .unwrap()
         .environment
         .extend([("A".into(), "one".into()), ("B".into(), "two".into())]);
     pool.spec
+        .as_mut()
+        .unwrap()
         .template
         .as_mut()
         .unwrap()
         .environment
         .insert("A".into(), "overridden".into());
     let original = driver.warm_pool_fingerprint(&pool, &trust).await.unwrap();
-    pool.spec.environment.clear();
+    pool.spec.as_mut().unwrap().environment.clear();
     pool.spec
+        .as_mut()
+        .unwrap()
         .environment
         .extend([("B".into(), "two".into()), ("A".into(), "one".into())]);
     pool.spec
+        .as_mut()
+        .unwrap()
         .template
         .as_mut()
         .unwrap()

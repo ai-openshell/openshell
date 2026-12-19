@@ -460,10 +460,10 @@ pub struct WarmPoolSettings {
     /// template on each reconcile pass. Local pacing, not journal policy.
     pub refill_per_pass: u32,
     /// Removed settings, accepted so earlier configurations still load.
-    #[serde(skip_serializing)]
-    pub enabled: Option<bool>,
-    #[serde(skip_serializing)]
-    pub revision: Option<u64>,
+    #[serde(rename = "enabled", skip_serializing)]
+    removed_enabled: Option<bool>,
+    #[serde(rename = "revision", skip_serializing)]
+    removed_revision: Option<u64>,
 }
 
 impl Default for WarmPoolSettings {
@@ -473,9 +473,17 @@ impl Default for WarmPoolSettings {
             max_age_secs: 3600,
             preparation_timeout_secs: 300,
             refill_per_pass: 4,
-            enabled: None,
-            revision: None,
+            removed_enabled: None,
+            removed_revision: None,
         }
+    }
+}
+
+impl WarmPoolSettings {
+    /// The configuration still sets `enabled` or `revision`, which are ignored.
+    #[must_use]
+    pub fn has_removed_settings(&self) -> bool {
+        self.removed_enabled.is_some() || self.removed_revision.is_some()
     }
 }
 
@@ -484,21 +492,25 @@ impl Default for WarmPoolSettings {
 pub struct WarmPoolConfig {
     pub name: String,
     pub workspace: String,
-    /// The template is gone; retire every unclaimed spare.
-    pub draining: bool,
     pub target_size: u32,
     pub max_size: u32,
     pub max_age_secs: u64,
     pub preparation_timeout_secs: u64,
     pub refill_per_pass: u32,
-    pub spec: openshell_core::proto::compute::v1::DriverSandboxSpec,
+    /// `None` once the template is gone: the pool drains every unclaimed spare.
+    pub spec: Option<openshell_core::proto::compute::v1::DriverSandboxSpec>,
 }
 
 impl WarmPoolConfig {
+    #[must_use]
+    pub fn draining(&self) -> bool {
+        self.spec.is_none()
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         if !is_dns_label(&self.name)
             || !is_dns_label(&self.workspace)
-            || (self.draining && self.target_size > 0)
+            || (self.draining() && self.target_size > 0)
             || self.max_size == 0
             || self.max_size > 256
             || self.target_size > self.max_size
@@ -857,14 +869,6 @@ impl Default for KubernetesComputeConfig {
 }
 
 impl KubernetesComputeConfig {
-    /// Dedicated supervisor pods serve readiness on port 5501.
-    pub fn validate_dedicated_supervision(&self) -> Result<(), String> {
-        if self.sandbox_runtime.boundary_port == crate::sandbox_runtime::CONTROL_HEALTH_PORT {
-            return Err("dedicated supervisors reserve port 5501 for readiness; choose another sandbox_runtime.boundary_port".into());
-        }
-        Ok(())
-    }
-
     pub fn validate_warm_pools(&self) -> Result<(), String> {
         let pool = &self.warm_pool;
         if pool.max_size == 0
@@ -884,9 +888,6 @@ impl KubernetesComputeConfig {
         self.validate_bootstrap_windows()?;
         self.validate_warm_pools()?;
         self.validate_supervisor_topology()?;
-        if self.shared_supervisor.is_none() {
-            self.validate_dedicated_supervision()?;
-        }
         self.validate_workspace_mode()?;
         self.validate_workspace_sizes()?;
         self.validate_sandbox_node_selector()?;
@@ -997,6 +998,10 @@ impl KubernetesComputeConfig {
                     return Err(
                         "shared_supervisor requires supervisor_topology=gateway or node".into(),
                     );
+                }
+                if self.sandbox_runtime.boundary_port == crate::sandbox_runtime::CONTROL_HEALTH_PORT
+                {
+                    return Err("dedicated supervisors reserve port 5501 for readiness; choose another sandbox_runtime.boundary_port".into());
                 }
                 Ok(())
             }
@@ -1691,8 +1696,7 @@ mod tests {
         let config: KubernetesComputeConfig =
             toml::from_str("[warm_pool]\nenabled = true\nrevision = 3\nmax_size = 2\n").unwrap();
         assert_eq!(config.warm_pool.max_size, 2);
-        assert_eq!(config.warm_pool.enabled, Some(true));
-        assert_eq!(config.warm_pool.revision, Some(3));
+        assert!(config.warm_pool.has_removed_settings());
         assert!(config.validate_warm_pools().is_ok());
         assert!(toml::from_str::<KubernetesComputeConfig>("[warm_pool]\ntarget = 1\n").is_err());
     }
