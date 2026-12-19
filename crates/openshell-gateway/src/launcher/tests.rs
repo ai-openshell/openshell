@@ -287,6 +287,15 @@ async fn a_driver_that_never_answers_get_launch_info_does_not_hang_the_gateway()
 }
 
 #[test]
+fn a_socket_dir_that_cannot_fit_sun_path_is_refused_with_its_path() {
+    let base = PathBuf::from(format!("/tmp/{}", "a".repeat(100)));
+    let error = prepare_socket(&base).err().unwrap().to_string();
+    assert!(error.contains(&base.display().to_string()), "{error}");
+    assert!(error.contains("103"), "{error}");
+    assert!(!base.exists());
+}
+
+#[test]
 fn a_launch_directory_is_removed_unless_it_is_kept() {
     let dir = tempfile::tempdir().unwrap();
     let base = dir.path().join("run");

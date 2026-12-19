@@ -83,8 +83,18 @@ impl VmLaunchPlan {
         )
     }
 
+    /// The run directory under the state dir, or a short one under `/tmp`
+    /// when the socket path would not fit `sun_path`. The socket is
+    /// transient, so only VM state needs the configured location.
     fn socket_dir(&self) -> PathBuf {
-        self.state_dir.join(COMPUTE_DRIVER_SOCKET_RUN_DIR)
+        let dir = self.state_dir.join(COMPUTE_DRIVER_SOCKET_RUN_DIR);
+        if launcher::socket_dir_fits(&dir) {
+            return dir;
+        }
+        PathBuf::from(format!(
+            "/tmp/os-{}-vm",
+            rustix::process::geteuid().as_raw()
+        ))
     }
 }
 
