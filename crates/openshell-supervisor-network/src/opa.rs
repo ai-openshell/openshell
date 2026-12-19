@@ -2175,6 +2175,64 @@ fn proto_to_opa_data_json(proto: &ProtoSandboxPolicy, entrypoint_pid: u32) -> St
     .to_string()
 }
 
+/// Why [`validated_proto_data`] rejected a policy. The messages name authored
+/// values, so the runtime loader redacts them; policy.local returns them to
+/// the agent that wrote the proposal.
+#[derive(Debug)]
+pub(crate) enum ProtoPolicyInvalid {
+    Policy(openshell_policy::PolicyValidationError),
+    Ambiguous(Vec<openshell_policy::EndpointAmbiguity>),
+    L7(Vec<String>),
+    Internal,
+}
+
+impl std::fmt::Display for ProtoPolicyInvalid {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Policy(error) => write!(f, "{error}"),
+            Self::Ambiguous(ambiguities) => {
+                let messages: Vec<String> = ambiguities.iter().map(ToString::to_string).collect();
+                write!(f, "{}", messages.join("; "))
+            }
+            Self::L7(errors) => write!(f, "{}", errors.join("; ")),
+            Self::Internal => write!(f, "internal: failed to parse proto JSON"),
+        }
+    }
+}
+
+/// Validate a proto policy and project it to OPA data, without emitting
+/// events. Returns the data and the L7 warnings for the caller to emit.
+pub(crate) fn validated_proto_data(
+    proto: &ProtoSandboxPolicy,
+    entrypoint_pid: u32,
+    require_binary_identity: bool,
+) -> std::result::Result<(serde_json::Value, Vec<String>), ProtoPolicyInvalid> {
+    // Protobuf cannot distinguish an omitted repeated MCP version field
+    // from an empty one. Canonicalize before any runtime consumer reads
+    // the policy so both representations select the pinned default.
+    let proto = openshell_policy::validate_and_canonicalize_sandbox_policy(proto.clone())
+        .map_err(ProtoPolicyInvalid::Policy)?;
+
+    let ambiguities = openshell_policy::find_endpoint_ambiguities(&proto);
+    if !ambiguities.is_empty() {
+        return Err(ProtoPolicyInvalid::Ambiguous(ambiguities));
+    }
+
+    // Parse back to Value for preprocessing, then re-serialize
+    let mut data: serde_json::Value =
+        serde_json::from_str(&proto_to_opa_data_json(&proto, entrypoint_pid))
+            .map_err(|_| ProtoPolicyInvalid::Internal)?;
+    inject_runtime_policy_data(&mut data, require_binary_identity);
+    normalize_endpoint_protocols(&mut data);
+
+    // Validate BEFORE expanding presets
+    let (errors, warnings) = crate::l7::validate_l7_policies(&data);
+    if !errors.is_empty() {
+        return Err(ProtoPolicyInvalid::L7(errors));
+    }
+    Ok((data, warnings))
+}
+
 #[cfg(test)]
 #[allow(
     clippy::needless_raw_string_hashes,
