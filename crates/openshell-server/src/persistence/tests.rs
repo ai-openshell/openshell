@@ -420,6 +420,30 @@ fn embedded_migrators_include_pagination_indexes() {
 }
 
 #[tokio::test]
+async fn sqlite_legacy_payload_scan_runs_once() {
+    let store = super::sqlite::SqliteStore::connect("sqlite::memory:", None)
+        .await
+        .expect("connect to in-memory SQLite");
+    store.migrate().await.expect("first migrate");
+    // A truncated record fails any scan that reads it.
+    store
+        .put("sandbox", "bad", "bad", "default", &[0x0a, 0x05], None)
+        .await
+        .expect("write truncated record");
+    store
+        .migrate()
+        .await
+        .expect("a completed scan is not repeated");
+
+    sqlx::query("DELETE FROM data_migrations")
+        .execute(&store.pool)
+        .await
+        .expect("clear marker");
+    let error = store.migrate().await.expect_err("scan reads the record");
+    assert!(error.to_string().contains("sandbox record bad"), "{error}");
+}
+
+#[tokio::test]
 async fn sqlite_in_memory_store_survives_pool_connection_replacement() {
     for url in ["sqlite::memory:", "sqlite://?mode=memory"] {
         let store = super::sqlite::SqliteStore::connect(url, None)
