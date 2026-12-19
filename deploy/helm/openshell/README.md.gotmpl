@@ -678,6 +678,24 @@ Set `supervisor_topology: node` in `gatewayConfig.openshell.drivers.kubernetes`
 to run one shared supervisor per node as a DaemonSet. See the
 [per-node supervisor guide](https://docs.nvidia.com/openshell/latest/kubernetes/high-availability#run-one-supervisor-per-node).
 
+Select `autoscaling.provider: keda` and
+`supervisor.autoscaling.provider: keda` to add a Prometheus capacity trigger to
+each deployment's CPU and memory targets. Install KEDA, Prometheus with
+kube-state-metrics, and Metrics Server separately; Kubernetes 1.34 or newer is
+required. Set `keda.prometheus.serverAddress` and preserve the scraper labels
+described in the [KEDA autoscaling guide](https://docs.nvidia.com/openshell/latest/kubernetes/high-availability#autoscale-on-cpu-memory-and-capacity-with-keda).
+Both capacity targets default to 75%. KEDA owns the HPAs, and the chart omits
+its native HPAs. Scale-down waits for fresh pool and deployment observations.
+The control plane must enable `HPAConfigurableTolerance`; verify that the
+generated HPA retains its scale-up tolerance. The local add-on install task
+checks this capability rather than relying on the Kubernetes version alone.
+
+The default `provider: hpa` remains available without KEDA or Prometheus and
+uses CPU/memory resource metrics only. Both providers support CPU utilization
+and absolute memory targets; gateways also support memory utilization. Set a
+target to null to disable it. When falling back to the native gateway HPA,
+keep supervisor bounds within the minimum gateway count's capacity.
+
 ## Secure metrics scraping
 
 Metrics are enabled by default on `service.metricsPort: 9090`. Set

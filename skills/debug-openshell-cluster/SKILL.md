@@ -1525,7 +1525,39 @@ OpenShell chart rather than treating missing workload Pods as Pod failures.
 
 #### Shared supervisor high availability
 
-`supervisor.autoscaling.enabled=true` gives replica ownership to a separate
+Both gateway and shared supervisor autoscaling support `provider: hpa` (the
+default, CPU/memory only) or `provider: keda` (CPU, memory, and allocated
+capacity, default target 75%). Inspect `kubectl get scaledobjects,hpa -n
+<namespace>` before changing replicas. KEDA creates `keda-hpa-*`; the chart
+suppresses its native HPA for that deployment. The largest trigger
+recommendation wins. CPU uses Metrics Server and a positive CPU request;
+absolute memory targets do not depend on memory requests. The native HPA
+supports those same resource targets without KEDA or Prometheus.
+
+For KEDA, check Prometheus `up` and the
+`openshell_server_supervisor_pool_*` gauges. Each gateway reports a replicated
+pool snapshot, including prepared runtime capacity; do not sum snapshots.
+Queries use the `namespace` and `openshell_release` scrape labels and
+kube-state-metrics deployment readiness. Missing snapshots, observations older
+than `keda.prometheus.snapshotMaxAgeSeconds`, and unavailable deployment
+observations prevent downscale. A leaving member or unresolved ownership
+holds the current replicas. CPU or memory may still request scale-up. Check
+the ScaledObject's conditions and generated HPA events. KEDA capacity scaling
+requires Kubernetes 1.34 or newer and configurable HPA tolerance; its default
+zero scale-up tolerance makes 75% the actual capacity target. Check that
+`spec.behavior.scaleUp.tolerance` is retained
+on the generated HPA. Kubernetes can silently drop it when the API server's
+`HPAConfigurableTolerance` feature gate is disabled; enable the gate on both
+the API server and controller manager. Ensure no other
+HPA targets the same Deployment. See the published High Availability guide
+for configuration and provider migration.
+
+When checking a capacity threshold, confirm the expected allocation appears
+in Prometheus and allow multiple HPA sync periods before judging replica
+counts. Disable CPU/memory triggers for a capacity-only reproduction; an
+independent resource trigger can otherwise explain additional replicas.
+
+`supervisor.autoscaling.enabled=true` with the default `hpa` provider gives replica ownership to a separate
 memory HPA named `<fullname>-supervisor`; `supervisor.replicas` is then ignored.
 The default target is `512Mi` average memory per Pod, with two to four members.
 Check `kubectl describe hpa <fullname>-supervisor -n <namespace>` and
@@ -1627,7 +1659,9 @@ shared supervisor as a pool, and the `<release>-supervisor` Deployment runs
 (`supervisor.pool.maxMembersPerGateway`, 1 or more, default 32); the driver's
 `shared_supervisor` table carries no pool settings. Rendering fails when
 `supervisor.replicas` or `supervisor.autoscaling.maxReplicas` exceeds the
-gateway replica count times `maxMembersPerGateway`. A create that finds every
+gateway replica count times `maxMembersPerGateway`. With gateway autoscaling,
+the bound uses the minimum gateway count for the native HPA and the maximum
+for KEDA, whose capacity trigger grows the gateway pool. A create that finds every
 member at its cap, or the pool at gateway replicas × members × instances
 (never above 131072), fails with `FAILED_PRECONDITION` "sandbox capacity
 reached"; the gateway log warns "every supervisor is at its sandbox limit" or

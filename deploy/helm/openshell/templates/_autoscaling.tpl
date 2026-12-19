@@ -68,7 +68,9 @@ Validate autoscaling values. Called from openshell.validateValues.
 {{- end -}}
 {{- $cpu := get $a "targetCPUUtilizationPercentage" -}}
 {{- $memory := get $a "targetMemoryUtilizationPercentage" -}}
-{{- if not (or $cpu $memory (get $a "metrics")) -}}
+{{- $keda := eq (get $a "provider" | default "hpa") "keda" -}}
+{{- include "openshell.validateScalingProvider" (dict "root" . "settings" $a "resources" .Values.resources "scope" "autoscaling") -}}
+{{- if not (or $cpu $memory (get $a "targetMemoryAverageValue") (get $a "metrics") $keda) -}}
 {{- fail "autoscaling.enabled requires targetCPUUtilizationPercentage, targetMemoryUtilizationPercentage, or autoscaling.metrics." -}}
 {{- end -}}
 {{- if and $cpu (ne (include "openshell.hasPositiveRequest" (dict "resources" .Values.resources "name" "cpu")) "true") -}}

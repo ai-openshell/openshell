@@ -27,9 +27,22 @@
 {{- if or (eq $max "") (lt (int64 $max) (int64 $min)) -}}
 {{- fail "supervisor.autoscaling.maxReplicas must be an integer greater than or equal to minReplicas" -}}
 {{- end -}}
+{{- include "openshell.validateScalingProvider" (dict "root" . "settings" $a "resources" .Values.supervisor.resources "scope" "supervisor.autoscaling") -}}
+{{- $cpu := get $a "targetCPUUtilizationPercentage" -}}
+{{- if $cpu -}}
+{{- $whole := include "openshell.wholeNumber" $cpu -}}
+{{- if or (eq $whole "") (lt (int64 $whole) 1) -}}
+{{- fail "supervisor.autoscaling.targetCPUUtilizationPercentage must be a positive integer" -}}
+{{- end -}}
+{{- if ne (include "openshell.hasPositiveRequest" (dict "resources" .Values.supervisor.resources "name" "cpu")) "true" -}}
+{{- fail "supervisor.autoscaling.targetCPUUtilizationPercentage requires a positive cpu resource request" -}}
+{{- end -}}
+{{- end -}}
 {{- $memory := toString (get $a "targetMemoryAverageValue") -}}
+{{- if or (and (ne (get $a "provider" | default "hpa") "keda") (not $cpu)) (get $a "targetMemoryAverageValue") -}}
 {{- if or (not (regexMatch "^[+]?([0-9]+([.][0-9]*)?|[.][0-9]+)([KMGTPE]i|[numkMGTPE]|[eE][+-]?[0-9]+)?$" $memory)) (not (regexMatch "[1-9]" (regexFind "^[+]?[0-9.]*" $memory))) -}}
 {{- fail "supervisor.autoscaling.targetMemoryAverageValue must be a positive Kubernetes memory quantity, such as 512Mi" -}}
 {{- end -}}
 {{- end -}}
+{{- end }}
 {{- end }}

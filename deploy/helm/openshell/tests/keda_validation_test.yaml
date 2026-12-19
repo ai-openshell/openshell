@@ -1,0 +1,66 @@
+# SPDX-License-Identifier: Apache-2.0
+suite: KEDA configuration validation
+templates:
+  - templates/scaledobjects.yaml
+capabilities:
+  majorVersion: 1
+  minorVersion: 34
+values:
+  - ../ci/values-keda.yaml
+tests:
+  - it: rejects an unknown controller
+    set:
+      autoscaling.provider: unknown
+      supervisor.autoscaling.maxReplicas: 4
+    asserts:
+      - failedTemplate:
+          errorMessage: autoscaling.provider must be hpa or keda
+  - it: requires Prometheus
+    set:
+      keda.prometheus.serverAddress: ""
+    asserts:
+      - failedTemplate:
+          errorMessage: keda.prometheus.serverAddress must be a Prometheus HTTP(S) URL
+  - it: requires the metrics endpoint
+    set:
+      metrics.enabled: false
+    asserts:
+      - failedTemplate:
+          errorMessage: KEDA capacity scaling requires metrics.enabled = true
+  - it: rejects an allocation target above one hundred percent
+    set:
+      autoscaling.targetCapacityUtilizationPercentage: 101
+    asserts:
+      - failedTemplate:
+          errorMessage: autoscaling.targetCapacityUtilizationPercentage must be an integer between 1 and 100
+  - it: rejects zero allocation targets
+    set:
+      supervisor.autoscaling.targetCapacityUtilizationPercentage: 0
+    asserts:
+      - failedTemplate:
+          errorMessage: supervisor.autoscaling.targetCapacityUtilizationPercentage must be an integer between 1 and 100
+  - it: rejects CPU utilization without a CPU request
+    set:
+      supervisor.resources: null
+    asserts:
+      - failedTemplate:
+          errorMessage: supervisor.autoscaling.targetCPUUtilizationPercentage requires a positive cpu resource request
+  - it: rejects ambiguous memory targets
+    set:
+      autoscaling.targetMemoryUtilizationPercentage: 80
+    asserts:
+      - failedTemplate:
+          errorMessage: choose targetMemoryAverageValue or targetMemoryUtilizationPercentage, not both
+  - it: validates supervisor bounds against maximum gateway capacity
+    set:
+      autoscaling.maxReplicas: 2
+    asserts:
+      - failedTemplate:
+          errorMessage: supervisor.autoscaling.maxReplicas (6) exceeds autoscaling.maxReplicas (2) * supervisor.pool.maxMembersPerGateway (2) = 4; add gateway replicas or raise maxMembersPerGateway
+  - it: requires a Kubernetes version with configurable HPA tolerance
+    capabilities:
+      majorVersion: 1
+      minorVersion: 33
+    asserts:
+      - failedTemplate:
+          errorMessage: KEDA capacity scaling requires Kubernetes 1.34 or newer for configurable HPA tolerance

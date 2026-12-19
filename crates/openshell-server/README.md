@@ -50,6 +50,16 @@ driver uses the shared supervisor. `supervisor_pool` keeps the
 pool's durable state and reconciles it every two seconds on every gateway
 replica, independent of which replica runs the compute driver's watch:
 
+Successful passes also publish the pool-wide membership, charged slot count,
+configured per-member limits, ownership stability, and snapshot timestamp as
+`openshell_server_supervisor_pool_*` gauges. Counts reuse the pass's membership
+and capacity rows, including prepared runtime reservations; scrapes do not
+query the store. Each gateway exports the replicated view, so capacity queries
+deduplicate fresh snapshots instead of adding them. Failed passes leave the
+last snapshot timestamp unchanged.
+
+The durable records cover the following state.
+
 - **Membership.** The replica serving a member's host stream refreshes its
   `supervisor_pool_member` record from a task of its own, every two seconds and
   at once when a member attaches, leaves, or detaches, each write bounded, so a

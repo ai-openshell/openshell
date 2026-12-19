@@ -228,6 +228,12 @@ Implementation fields go beside `name` for universal features or inside the sele
 
 k3s environments still set up most fixtures with Ansible at install time (`ansible/playbooks/k3s-*.yaml` and the `k3s-*` installers); only `ipv6` is a feature on `ubuntu-k3s` so far.
 
+`ubuntu-k3s-autoscaling` is a separate base with k3s 1.34.3 and configurable
+HPA tolerance enabled. Pair it with `k3s-autoscaling` for the
+`destructive/kubernetes-autoscaling` suite. Its pinned offline inputs include
+the official KEDA and Prometheus charts and their images; the installer
+provisions the controllers, metric storage, and PostgreSQL before OpenShell.
+
 ## When a layer isn't enough
 
 Distro packages belong in the distro's package-manager layer (`packages.nix`): add the pinned package and the dependencies the base lacks there. If a feature needs something else to run, use one of:

@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 {{- include "openshell.validateValues" . }}
-{{- if eq (include "openshell.supervisorAutoscalingEnabled" .) "true" }}
+{{- if and (eq (include "openshell.supervisorAutoscalingEnabled" .) "true") (ne ((.Values.supervisor.autoscaling | default dict).provider | default "hpa") "keda") }}
 apiVersion: autoscaling/v2
 kind: HorizontalPodAutoscaler
 metadata:
@@ -18,12 +18,22 @@ spec:
   minReplicas: {{ .Values.supervisor.autoscaling.minReplicas }}
   maxReplicas: {{ .Values.supervisor.autoscaling.maxReplicas }}
   metrics:
+    {{- with .Values.supervisor.autoscaling.targetCPUUtilizationPercentage }}
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: {{ . }}
+    {{- end }}
+    {{- with .Values.supervisor.autoscaling.targetMemoryAverageValue }}
     - type: Resource
       resource:
         name: memory
         target:
           type: AverageValue
-          averageValue: {{ .Values.supervisor.autoscaling.targetMemoryAverageValue | quote }}
+          averageValue: {{ . | quote }}
+    {{- end }}
   {{- with .Values.supervisor.autoscaling.behavior }}
   behavior:
     {{- toYaml . | nindent 4 }}
