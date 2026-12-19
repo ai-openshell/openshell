@@ -471,6 +471,30 @@ fn resolve_legacy_driver_selector_env(args: &mut RunArgs) -> Result<bool> {
     Ok(true)
 }
 
+/// Refuse to start on a non-FIPS kernel, unless `OPENSHELL_ALLOW_NON_FIPS_KERNEL`
+/// opts into a warn-and-continue escape hatch for development hosts.
+///
+/// Only compiled into FIPS builds (`fips` feature); a binary built without it
+/// makes no FIPS posture claim and has nothing to verify here.
+#[cfg(feature = "fips")]
+fn verify_kernel_fips_mode() -> Result<()> {
+    if openshell_crypto::fips::kernel_fips_enabled() {
+        return Ok(());
+    }
+    if std::env::var_os("OPENSHELL_ALLOW_NON_FIPS_KERNEL").is_some() {
+        warn!(
+            "host kernel FIPS mode is not enabled; continuing because OPENSHELL_ALLOW_NON_FIPS_KERNEL is set"
+        );
+        return Ok(());
+    }
+    error!(
+        "host kernel FIPS mode is not enabled (/proc/sys/crypto/fips_enabled did not read \"1\"); refusing to start a FIPS build"
+    );
+    Err(miette::miette!(
+        "host kernel FIPS mode is not enabled; set OPENSHELL_ALLOW_NON_FIPS_KERNEL=1 to continue anyway on a development host"
+    ))
+}
+
 fn in_range(name: &str, value: u32, range: std::ops::RangeInclusive<u32>) -> Result<u32> {
     if range.contains(&value) {
         Ok(value)
@@ -1083,6 +1107,9 @@ async fn run_from_args(
             driver: compute_driver_tracing,
             gateway: gateway_resource,
         });
+
+    #[cfg(feature = "fips")]
+    verify_kernel_fips_mode()?;
 
     if !prepared.config_sources.is_empty() {
         info!(
