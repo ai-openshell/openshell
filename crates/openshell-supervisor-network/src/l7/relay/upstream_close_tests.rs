@@ -74,7 +74,7 @@ async fn tcp_pair() -> (TcpStream, TcpStream) {
     (client, server)
 }
 
-async fn relay_fixture<C, U>(protocol: &str, mut client: C, mut upstream: U) -> Result<()>
+async fn relay_fixture<C, U>(protocol: &str, mut client: C, mut upstream: U) -> Result<RelayEnd>
 where
     C: AsyncRead + AsyncWrite + Unpin + Send,
     U: AsyncRead + AsyncWrite + Unpin + Send,

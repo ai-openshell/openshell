@@ -253,6 +253,7 @@ fn representative_adapter_allows_preserve_ocsf_fields() {
         "proxy_compatibility",
         DecisionProvenance::new("opa", 5),
         true,
+        "conn-1",
     ))
     .unwrap();
     assert_eq!(connect["class_name"], "Network Activity");
@@ -268,6 +269,7 @@ fn representative_adapter_allows_preserve_ocsf_fields() {
     assert_eq!(connect["firewall_rule"]["type"], "opa");
     assert_eq!(connect["firewall_rule"]["version"], "5");
     assert_eq!(connect["message"], "CONNECT_L7 allowed target.example:8443");
+    assert_eq!(connect["connection_info"]["uid"], "conn-1");
 
     let forward = serde_json::to_value(build_forward_allow_ocsf_event(
         peer,

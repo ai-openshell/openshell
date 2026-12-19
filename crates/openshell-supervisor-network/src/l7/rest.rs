@@ -32,6 +32,10 @@ use crate::l7::correlation::{HttpOutcome, RequestCorrelation, RequestStage};
 use crate::l7::credential_preparation::{CredentialPreparation, CredentialStage};
 use crate::l7::http::{parse_chunk_size_line, validate_chunk_trailer_line};
 use crate::l7::provider::{BodyLength, L7Provider, L7Request, RelayOutcome};
+use crate::l7::relay::{
+    GRAPHQL_CONTENT_TYPE_REJECTED, MCP_REQUEST_REJECTED, RESPONSE_DENIED_BY_MIDDLEWARE,
+    RESPONSE_IDLE_TIMEOUT, RESPONSE_MIDDLEWARE_FAILED, RelayEnd, UNREQUESTED_UPGRADE,
+};
 use crate::l7::request_trace::TRACE_CONTEXT_HEADERS;
 use crate::policy_types::PolicyGenerationGuard;
 use aws_sigv4::http_request::SignableBody;
@@ -1321,7 +1325,9 @@ where
             options.request_id,
         )
         .await?;
-        return Ok(RelayOutcome::Consumed);
+        return Ok(RelayOutcome::Consumed(RelayEnd::rejected(
+            GRAPHQL_CONTENT_TYPE_REJECTED,
+        )));
     }
 
     if let Some(validation) = options.mcp_request_validation {
@@ -1348,7 +1354,9 @@ where
         )
         .await?
         {
-            return Ok(RelayOutcome::Consumed);
+            return Ok(RelayOutcome::Consumed(RelayEnd::rejected(
+                MCP_REQUEST_REJECTED,
+            )));
         }
     }
 
@@ -4568,7 +4576,7 @@ fn is_bodiless_response(request_method: &str, status_code: u16) -> bool {
 /// no Transfer-Encoding) where the body is delimited by connection close.
 /// An idle timeout prevents blocking when servers keep the TCP connection
 /// alive longer than expected (e.g. CDN keep-alive timers).
-async fn relay_until_eof<R, W>(reader: &mut R, writer: &mut W) -> Result<()>
+async fn relay_until_eof<R, W>(reader: &mut R, writer: &mut W) -> Result<RelayEnd>
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
@@ -4576,7 +4584,7 @@ where
     let mut buf = [0u8; RELAY_BUF_SIZE];
     loop {
         match tokio::time::timeout(RELAY_EOF_IDLE_TIMEOUT, reader.read(&mut buf)).await {
-            Ok(Ok(0)) => return Ok(()),
+            Ok(Ok(0)) => return Ok(RelayEnd::Closed),
             Ok(Ok(n)) => {
                 writer.write_all(&buf[..n]).await.into_diagnostic()?;
                 writer.flush().await.into_diagnostic()?;
@@ -4587,7 +4595,7 @@ where
                     "relay_until_eof idle timeout after {:?}",
                     RELAY_EOF_IDLE_TIMEOUT
                 );
-                return Ok(());
+                return Ok(RelayEnd::interrupted(RESPONSE_IDLE_TIMEOUT));
             }
         }
     }
@@ -7407,7 +7415,7 @@ mod tests {
             } else {
                 assert!(matches!(
                     result.expect("deliver denial"),
-                    RelayOutcome::Consumed
+                    RelayOutcome::Consumed(_)
                 ));
             }
             assert!(matches!(
@@ -7829,7 +7837,7 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(matches!(outcome, RelayOutcome::Consumed));
+        assert!(matches!(outcome, RelayOutcome::Consumed(_)));
         assert!(delivered.starts_with(b"HTTP/1.1 502 "));
     }
 
@@ -8123,7 +8131,7 @@ mod tests {
                     if method == "HEAD"
                         || matches!(script, ResponseRelayScript::InvalidWholeBodySequence)
                     {
-                        assert!(matches!(outcome.unwrap(), RelayOutcome::Consumed));
+                        assert!(matches!(outcome.unwrap(), RelayOutcome::Consumed(_)));
                         assert!(delivered.starts_with(b"HTTP/1.1 502 Bad Gateway\r\n"));
                     } else {
                         assert!(outcome.is_err());
@@ -8236,7 +8244,7 @@ mod tests {
                                 !String::from_utf8_lossy(&delivered).contains("502 Bad Gateway")
                             );
                         } else {
-                            assert!(matches!(outcome.unwrap(), RelayOutcome::Consumed));
+                            assert!(matches!(outcome.unwrap(), RelayOutcome::Consumed(_)));
                             assert!(delivered.starts_with(b"HTTP/1.1 502 Bad Gateway\r\n"));
                         }
                     });
@@ -8395,7 +8403,7 @@ mod tests {
             ResponseRelayScript::HeadersOnly,
         )
         .await;
-        assert!(matches!(outcome.unwrap(), RelayOutcome::Consumed));
+        assert!(matches!(outcome.unwrap(), RelayOutcome::Consumed(_)));
         assert!(
             String::from_utf8(delivered)
                 .unwrap()
@@ -8446,7 +8454,7 @@ mod tests {
             ResponseRelayScript::BlockPreflight,
         )
         .await;
-        assert!(matches!(outcome.unwrap(), RelayOutcome::Consumed));
+        assert!(matches!(outcome.unwrap(), RelayOutcome::Consumed(_)));
         let delivered = String::from_utf8(delivered).unwrap();
         assert!(
             delivered.starts_with("HTTP/1.1 403 Forbidden\r\n"),
@@ -8471,7 +8479,7 @@ mod tests {
             ResponseRelayScript::BlockPreflight,
         )
         .await;
-        assert!(matches!(outcome.unwrap(), RelayOutcome::Consumed));
+        assert!(matches!(outcome.unwrap(), RelayOutcome::Consumed(_)));
         let header_end = delivered
             .windows(4)
             .position(|window| window == b"\r\n\r\n")
@@ -8491,7 +8499,7 @@ mod tests {
             ResponseRelayScript::BlockWholeBody,
         )
         .await;
-        assert!(matches!(outcome.unwrap(), RelayOutcome::Consumed));
+        assert!(matches!(outcome.unwrap(), RelayOutcome::Consumed(_)));
         let delivered = String::from_utf8(delivered).unwrap();
         assert!(
             delivered.starts_with("HTTP/1.1 403 Forbidden\r\n"),
@@ -8934,7 +8942,7 @@ mod tests {
         )
         .await;
 
-        assert!(matches!(outcome.unwrap(), RelayOutcome::Consumed));
+        assert!(matches!(outcome.unwrap(), RelayOutcome::Consumed(_)));
         assert!(captured.lock().expect("preflight capture lock").is_none());
         let delivered = String::from_utf8(delivered).unwrap();
         assert!(
@@ -9125,7 +9133,7 @@ mod tests {
             std::time::Duration::from_millis(15),
         )
         .await;
-        assert!(matches!(outcome.unwrap(), RelayOutcome::Consumed));
+        assert!(matches!(outcome.unwrap(), RelayOutcome::Consumed(_)));
         assert!(
             String::from_utf8(delivered)
                 .unwrap()
@@ -9309,7 +9317,7 @@ mod tests {
                 ResponseRelayScript::WholeBody,
             )
             .await;
-            assert!(matches!(outcome.unwrap(), RelayOutcome::Consumed));
+            assert!(matches!(outcome.unwrap(), RelayOutcome::Consumed(_)));
             let delivered = String::from_utf8(delivered).unwrap();
             assert!(
                 delivered.starts_with("HTTP/1.1 502 Bad Gateway\r\n"),
@@ -9332,7 +9340,7 @@ mod tests {
                 ResponseRelayScript::WholeBody,
             )
             .await;
-            assert!(matches!(outcome.unwrap(), RelayOutcome::Consumed));
+            assert!(matches!(outcome.unwrap(), RelayOutcome::Consumed(_)));
             let delivered = String::from_utf8(delivered).unwrap();
             assert!(
                 delivered.starts_with("HTTP/1.1 502 Bad Gateway\r\n"),
@@ -9378,7 +9386,7 @@ mod tests {
             ResponseRelayScript::HeadersOnly,
         )
         .await;
-        assert!(matches!(outcome.unwrap(), RelayOutcome::Consumed));
+        assert!(matches!(outcome.unwrap(), RelayOutcome::Consumed(_)));
 
         let (outcome, delivered) = run_response_middleware_relay(
             b"HTTP/1.1 200 OK\r\n\r\n",
@@ -9461,7 +9469,7 @@ mod tests {
             ResponseRelayScript::InvalidWholeBodySequence,
         )
         .await;
-        assert!(matches!(outcome.unwrap(), RelayOutcome::Consumed));
+        assert!(matches!(outcome.unwrap(), RelayOutcome::Consumed(_)));
         let delivered = String::from_utf8(delivered).unwrap();
         assert!(
             delivered.starts_with("HTTP/1.1 502 Bad Gateway\r\n"),
@@ -9482,7 +9490,7 @@ mod tests {
             ResponseRelayScript::WholeBody,
         )
         .await;
-        assert!(matches!(outcome.unwrap(), RelayOutcome::Consumed));
+        assert!(matches!(outcome.unwrap(), RelayOutcome::Consumed(_)));
         let split = delivered
             .windows(4)
             .position(|window| window == b"\r\n\r\n")
@@ -9534,7 +9542,7 @@ mod tests {
                     assert!(matches!(outcome.unwrap(), RelayOutcome::Reusable));
                     assert_eq!(delivered, response);
                 } else {
-                    assert!(matches!(outcome.unwrap(), RelayOutcome::Consumed));
+                    assert!(matches!(outcome.unwrap(), RelayOutcome::Consumed(_)));
                     assert!(delivered.starts_with(b"HTTP/1.1 502 Bad Gateway\r\n"));
                     assert!(
                         String::from_utf8(delivered)
@@ -9557,7 +9565,7 @@ mod tests {
                 response, "GET", ResponseRelayScript::HeadersOnly,
                 openshell_supervisor_middleware::OnError::FailOpen,
             ).await;
-            assert!(matches!(outcome.unwrap(), RelayOutcome::Consumed));
+            assert!(matches!(outcome.unwrap(), RelayOutcome::Consumed(_)));
             assert!(delivered.starts_with(b"HTTP/1.1 502 Bad Gateway\r\n"));
         }
     }
@@ -9652,7 +9660,7 @@ mod tests {
             ResponseRelayScript::Stream,
         )
         .await;
-        assert!(matches!(outcome.unwrap(), RelayOutcome::Consumed));
+        assert!(matches!(outcome.unwrap(), RelayOutcome::Consumed(_)));
         let delivered = String::from_utf8(delivered).unwrap();
         assert!(
             delivered.contains("Transfer-Encoding: chunked\r\n"),
@@ -9797,7 +9805,7 @@ mod tests {
 
         let outcome = result.expect("relay_response should succeed");
         assert!(
-            matches!(outcome, RelayOutcome::Consumed),
+            matches!(outcome, RelayOutcome::Consumed(_)),
             "connection consumed by read-until-EOF"
         );
 
@@ -9843,7 +9851,7 @@ mod tests {
 
         let outcome = result.expect("relay_response should succeed");
         assert!(
-            matches!(outcome, RelayOutcome::Consumed),
+            matches!(outcome, RelayOutcome::Consumed(_)),
             "event stream is consumed by read-until-EOF"
         );
 
@@ -9853,6 +9861,35 @@ mod tests {
         let received_str = String::from_utf8_lossy(&received);
         assert!(received_str.contains("Content-Type: text/event-stream"));
         assert!(received_str.contains("event: message"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn relay_response_stalled_close_delimited_body_reports_interruption() {
+        let (mut upstream_read, mut upstream_write) = tokio::io::duplex(4096);
+        let (_client_read, mut client_write) = tokio::io::duplex(4096);
+        upstream_write
+            .write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\npartial")
+            .await
+            .unwrap();
+
+        let outcome = relay_response(
+            "GET",
+            &mut upstream_read,
+            &mut client_write,
+            RelayResponseOptions::default(),
+            None,
+        )
+        .await
+        .expect("relay_response should succeed");
+
+        assert!(
+            matches!(
+                &outcome,
+                RelayOutcome::Consumed(RelayEnd::Interrupted(detail)) if detail.contains("idle")
+            ),
+            "{outcome:?}"
+        );
+        drop(upstream_write);
     }
 
     #[tokio::test]
@@ -9894,7 +9931,7 @@ mod tests {
 
         let outcome = result.expect("relay_response should succeed");
         assert!(
-            matches!(outcome, RelayOutcome::Consumed),
+            matches!(outcome, RelayOutcome::Consumed(_)),
             "event stream is consumed by read-until-EOF"
         );
         upstream_task.await.expect("upstream task should complete");
@@ -10264,7 +10301,7 @@ mod tests {
                 .await
                 .unwrap();
                 assert_eq!(
-                    matches!(outcome, RelayOutcome::Consumed),
+                    matches!(outcome, RelayOutcome::Consumed(_)),
                     closes,
                     "{response}"
                 );
@@ -10326,7 +10363,7 @@ mod tests {
         .expect("relay must not deadlock");
 
         let outcome = result.expect("relay_response should succeed");
-        assert!(matches!(outcome, RelayOutcome::Consumed));
+        assert!(matches!(outcome, RelayOutcome::Consumed(_)));
 
         // Keep the relay-side stream alive: EOF must come from shutdown,
         // not from dropping the stream or the test closing it manually.
@@ -10483,7 +10520,7 @@ mod tests {
 
         let outcome = result.expect("relay should succeed");
         assert!(
-            matches!(outcome, RelayOutcome::Consumed),
+            matches!(outcome, RelayOutcome::Consumed(_)),
             "unsolicited 101 should be rejected as Consumed, got {outcome:?}"
         );
 
@@ -10537,7 +10574,7 @@ mod tests {
             .expect("relay must not deadlock")
             .expect("relay should succeed");
             assert_eq!(
-                matches!(outcome, RelayOutcome::Consumed),
+                matches!(outcome, RelayOutcome::Consumed(_)),
                 closes,
                 "request with {connection:?}, got {outcome:?}"
             );

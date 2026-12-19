@@ -17,7 +17,7 @@ The `class_uid` field identifies the event type. The shorthand prefix is how the
 | `class_uid` | Class | Shorthand prefix | What it covers |
 |---|---|---|---|
 | 0 | Base Event | `EVENT` | Endpointless relay, proxy, and mediation failures |
-| 4001 | Network Activity | `NET:` | TCP proxy CONNECT tunnels, bypass detection, DNS failures |
+| 4001 | Network Activity | `NET:` | TCP proxy CONNECT tunnels and their totals, bypass detection, DNS failures |
 | 4002 | HTTP Activity | `HTTP:` | HTTP FORWARD requests, L7 enforcement decisions |
 | 4007 | SSH Activity | `SSH:` | SSH handshakes, authentication, channel operations |
 | 1007 | Process Activity | `PROC:` | Process start, exit, timeout, signal failures, denied signal and scheduling calls |
@@ -559,6 +559,25 @@ control is tracked in
 
 Leave supervisor trace export disabled if your deployment requires a
 denial-only volume bound. OCSF records and request receipts still work without it.
+
+## Connection Totals
+
+When an allowed CONNECT tunnel or transparent TCP connection ends, the supervisor emits a Network Activity Close record (`activity_id: 2`). The allowed Open record and the Close record share `connection_info.uid`; join them on that field.
+
+| Field | Meaning |
+|---|---|
+| `cumulative_traffic.bytes_out` | Bytes the supervisor sent to the destination |
+| `cumulative_traffic.bytes_in` | Bytes the supervisor received from the destination |
+| `cumulative_traffic.bytes` | Both directions combined |
+| `start_time`, `end_time`, `duration` | When the connection was allowed and when it ended, in milliseconds. `duration` comes from a monotonic clock, and `end_time` is `start_time` plus `duration`. |
+
+The supervisor counts bytes on its connection to the destination. For raw tunnels, including `tls: skip` endpoints, the counts match the workload's traffic. For inspected traffic, they include the supervisor's own TLS session and any request rewriting, such as credential injection, so they differ from what the workload sent and received.
+
+`status_id: 1` (Success) means the workload or the destination closed the connection. `status_id: 2` (Failure) means the supervisor ended it, and `status_detail` gives the reason, such as a denied request, a relay error, or a policy change.
+
+Denied attempts and failed dials produce no Close record. Forward-proxy requests (`http://` URLs sent to the proxy) are recorded as HTTP Activity and produce no Close record. Sandboxes whose traffic does not pass through the supervisor's proxy produce none either.
+
+If the supervisor exits before a connection ends, that connection has no Close record. An allowed Open with no matching Close means the totals are unknown, not that no data moved.
 
 ## Policy Generation on Decisions
 

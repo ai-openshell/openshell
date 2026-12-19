@@ -238,7 +238,9 @@ where
             .await?;
         }
         return Ok(if preflight.denial.is_some() {
-            ResponseMiddlewareResult::Relayed(Some(RelayOutcome::Consumed))
+            ResponseMiddlewareResult::Relayed(Some(RelayOutcome::Consumed(RelayEnd::rejected(
+                RESPONSE_DENIED_BY_MIDDLEWARE,
+            ))))
         } else {
             ResponseMiddlewareResult::Failed("middleware_response_preflight")
         });
@@ -375,7 +377,7 @@ where
                     || framing == Some(OutputFraming::CloseDelimited)
                     || (matches!(body_length, BodyLength::None) && event_stream)
                 {
-                    RelayOutcome::Consumed
+                    RelayOutcome::Consumed(RelayEnd::Closed)
                 } else {
                     RelayOutcome::Reusable
                 },
@@ -505,7 +507,9 @@ where
                 .await?;
             }
             Ok(if failure.denial.is_some() {
-                ResponseMiddlewareResult::Relayed(Some(RelayOutcome::Consumed))
+                ResponseMiddlewareResult::Relayed(Some(RelayOutcome::Consumed(RelayEnd::rejected(
+                    RESPONSE_DENIED_BY_MIDDLEWARE,
+                ))))
             } else {
                 ResponseMiddlewareResult::Failed("middleware_response_finalize")
             })

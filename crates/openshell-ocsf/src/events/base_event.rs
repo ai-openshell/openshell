@@ -44,6 +44,18 @@ pub struct BaseEventData {
     /// Event timestamp in milliseconds since epoch.
     pub time: i64,
 
+    /// Start of the period the event covers, in milliseconds since epoch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_time: Option<i64>,
+
+    /// End of the period the event covers, in milliseconds since epoch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_time: Option<i64>,
+
+    /// `end_time - start_time`, in milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration: Option<i64>,
+
     /// Severity (typed enum, serialized as `severity_id` + `severity` pair).
     #[serde(rename = "severity_id")]
     pub severity: SeverityId,
@@ -91,6 +103,15 @@ impl Serialize for BaseEventData {
         map.serialize_entry("type_uid", &self.type_uid)?;
         map.serialize_entry("type_name", &self.type_name)?;
         map.serialize_entry("time", &self.time)?;
+        if let Some(start_time) = self.start_time {
+            map.serialize_entry("start_time", &start_time)?;
+        }
+        if let Some(end_time) = self.end_time {
+            map.serialize_entry("end_time", &end_time)?;
+        }
+        if let Some(duration) = self.duration {
+            map.serialize_entry("duration", &duration)?;
+        }
 
         // Severity — typed enum → id + label pair
         map.serialize_entry("severity_id", &self.severity.as_u8())?;
@@ -155,6 +176,9 @@ impl BaseEventData {
             type_uid,
             type_name,
             time: jiff::Timestamp::now().as_millisecond(),
+            start_time: None,
+            end_time: None,
+            duration: None,
             severity: severity_id,
             status: None,
             message: None,
@@ -170,6 +194,15 @@ impl BaseEventData {
     /// Set the timestamp (milliseconds since epoch).
     pub fn set_time(&mut self, time_ms: i64) {
         self.time = time_ms;
+    }
+
+    /// Set the period the event covers (milliseconds since epoch) and its
+    /// duration. An end before the start is clamped to the start.
+    pub fn set_time_range(&mut self, start_ms: i64, end_ms: i64) {
+        let end_ms = end_ms.max(start_ms);
+        self.start_time = Some(start_ms);
+        self.end_time = Some(end_ms);
+        self.duration = Some(end_ms - start_ms);
     }
 
     /// Set status.
@@ -268,6 +301,25 @@ mod tests {
         assert_eq!(base.type_uid, 99); // 0 * 100 + 99
         assert_eq!(base.type_name, "Base Event: Other");
         assert_eq!(base.severity, SeverityId::Informational);
+    }
+
+    #[test]
+    fn time_range_never_ends_before_it_starts() {
+        let mut base = BaseEventData::new(
+            4001,
+            "Network Activity",
+            4,
+            "Network Activity",
+            2,
+            "Close",
+            SeverityId::Informational,
+            test_metadata(),
+        );
+        base.set_time_range(2_000, 1_500);
+
+        assert_eq!(base.start_time, Some(2_000));
+        assert_eq!(base.end_time, Some(2_000));
+        assert_eq!(base.duration, Some(0));
     }
 
     #[test]
