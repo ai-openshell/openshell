@@ -162,6 +162,9 @@ pub fn gateway_metadata(family: ExtensionFamily) -> PeerMetadata {
         ExtensionFamily::Compute => {
             supported_capabilities.push(COMPUTE_LAUNCH_AUTHENTICATION.to_string());
             supported_capabilities.push(COMPUTE_ISOLATION_BACKEND.to_string());
+            if cfg!(target_os = "linux") {
+                supported_capabilities.push(COMPUTE_WORKLOAD_REFERENCE.to_string());
+            }
             supported_capabilities.push(COMPUTE_UPDATE_SANDBOX_CONFIGURATION.to_string());
         }
         ExtensionFamily::SupervisorMiddleware => {
