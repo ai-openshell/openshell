@@ -37,6 +37,7 @@ openshell-supervisor-network = { path = "../openshell-supervisor-network" }
 windows = { workspace = true }
 
 [dev-dependencies]
+# Backend selection is forwarded by the consuming binary; see [features] below.
 openshell-crypto = { workspace = true }
 tokio = { workspace = true }
 # tempfile is not a workspace dependency; 3.27 is already resolved in Cargo.lock.
@@ -50,6 +51,12 @@ serde_json = { workspace = true }
 # Used by the drift guard test (handled_fields_inventory) to parse YAML into a
 # generic serde_json::Value for key enumeration.
 serde_yml = { workspace = true }
+
+[features]
+## Forward the host binary's crypto backend selection to this driver.
+aws-lc = ["openshell-crypto/aws-lc"]
+default = ["aws-lc"]
+openssl = ["openshell-crypto/openssl"]
 
 [lints]
 workspace = true

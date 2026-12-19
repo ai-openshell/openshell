@@ -124,6 +124,9 @@ pub enum SetupError {
     #[error("failed to build the OTLP exporter: {0}")]
     Exporter(#[from] opentelemetry_otlp::ExporterBuildError),
 
+    #[error("could not select OTLP TLS provider: {0}")]
+    Crypto(#[from] openshell_crypto::CryptoError),
+
     #[error("invalid OTLP endpoint {endpoint:?}: {source}")]
     InvalidSignalUrl {
         endpoint: String,
@@ -300,6 +303,10 @@ impl OtlpTarget {
     where
         B: WithTonicConfig,
     {
+        // The connector builds its Rustls configuration eagerly through the
+        // facade; select the provider here so a missing backend surfaces as
+        // CryptoError rather than an opaque builder failure.
+        openshell_crypto::tls::try_ensure_default_provider()?;
         let timeout = transport::export_timeout(timeout_var);
         Ok(builder
             .with_channel(transport::grpc_channel(
@@ -321,6 +328,9 @@ impl OtlpTarget {
     where
         B: WithExportConfig + WithHttpConfig,
     {
+        // Same eager connector construction as the gRPC path; select the
+        // provider here so a missing backend surfaces as CryptoError.
+        openshell_crypto::tls::try_ensure_default_provider()?;
         // The SDK percent-decodes these values again.
         let headers = self
             .transport
