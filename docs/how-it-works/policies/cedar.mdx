@@ -265,7 +265,9 @@ Fields that do not apply to a request are empty strings, `false`, or empty sets.
 | WebSocket | `method`, `path` |
 | GraphQL over WebSocket | `method`, `path`, and the GraphQL fields |
 
-`context.method` is always uppercase. Unlike YAML, a `GET` condition does not also allow `HEAD`, so list `HEAD` when you want it allowed.
+`context.method` is always uppercase. YAML matches `HEAD` against `GET` in both allow and deny rules. In Cedar, a `permit` for `GET` alone leaves `HEAD` denied by default. A `forbid` for `GET` alone leaves `HEAD` allowed if another policy permits it.
+
+To match YAML, use `["GET", "HEAD"].contains(context.method)` in either rule.
 
 For JSON-RPC and MCP, each call is evaluated on its own, and `method` is empty for a call. OpenShell denies a request that fails JSON-RPC inspection, and a call or response frame that is not sent with `POST`, before evaluating it.
 
