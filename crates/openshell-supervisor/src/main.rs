@@ -204,13 +204,17 @@ struct Args {
     #[arg(long, default_value = "warn", env = openshell_core::sandbox_env::LOG_LEVEL)]
     log_level: String,
 
-    /// Directory for rotated supervisor log files.
+    /// Directory for rotated supervisor logs and per-sandbox history.
     #[arg(
         long,
         default_value = openshell_core::sandbox_env::DEFAULT_LOG_DIR,
         env = openshell_core::sandbox_env::LOG_DIR
     )]
     log_dir: PathBuf,
+
+    /// JSON supervisor log limits and inactive-history retention settings.
+    #[arg(long, env = "OPENSHELL_SUPERVISOR_LOG_SETTINGS", default_value = "{}")]
+    log_settings: String,
 
     /// OTLP collector endpoint for supervisor trace export.
     #[arg(long, env = openshell_core::sandbox_env::OTLP_ENDPOINT)]
@@ -234,7 +238,7 @@ struct Args {
     #[arg(long, default_value_t = 0, env = "OPENSHELL_METRICS_PORT")]
     metrics_port: u16,
 
-    /// Explicit address for the shared supervisor's Prometheus /metrics listener.
+    /// Explicit address for the supervisor's Prometheus /metrics listener.
     #[arg(long, env = "OPENSHELL_METRICS_BIND_ADDRESS")]
     metrics_bind_address: Option<std::net::SocketAddr>,
 
@@ -635,6 +639,12 @@ fn main() -> Result<()> {
     );
 
     let mut args = Args::parse();
+    openshell_supervisor_process::log_store::runtime::configure(&args.log_settings)
+        .into_diagnostic()?;
+    openshell_supervisor_process::log_store::runtime::set_directory(
+        openshell_supervisor_process::log_store::runtime::history_directory(&args.log_dir),
+    )
+    .into_diagnostic()?;
     if args.mode == SupervisorMode::Shared {
         if args.warm_prepared_file.is_some() {
             return Err(miette::miette!(
@@ -766,30 +776,76 @@ fn main() -> Result<()> {
     let otlp_layer_provider = otlp_provider.clone();
     let ocsf_layer = ocsf_export.as_ref().map(openshell_otel::OcsfOtlp::layer);
 
+    let metrics_instance_id = args
+        .otlp_metrics_instance_id
+        .clone()
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    let metrics_config = args.otlp_metrics_endpoint.as_deref().and_then(|endpoint| {
+        let tls = match openshell_otel::OtlpTls::from_files(
+            args.otlp_metrics_ca_file.as_deref(),
+            args.otlp_metrics_cert_file.as_deref(),
+            args.otlp_metrics_key_file.as_deref(),
+        ) {
+            Ok(tls) => tls,
+            Err(error) => {
+                tracing::warn!(%error, "Supervisor OTLP metrics TLS could not be configured");
+                return None;
+            }
+        };
+        Some(openshell_supervisor::metrics::OtlpMetricsConfig {
+            endpoint,
+            transport: openshell_otel::CollectorTransport {
+                protocol: args.otlp_metrics_protocol.into(),
+                headers: args
+                    .otlp_metrics_headers
+                    .as_ref()
+                    .map_or_else(http::HeaderMap::new, |headers| {
+                        openshell_otel::parse_otlp_headers(headers.expose_secret())
+                    }),
+                tls: tls.into(),
+            },
+            gateway_name: args.gateway_name.as_deref(),
+            instance_id: &metrics_instance_id,
+        })
+    });
+    let metrics = runtime.block_on(openshell_supervisor::metrics::Exporters::start(
+        args.metrics_bind_address,
+        metrics_config.as_ref(),
+    ))?;
+    openshell_supervisor::metrics::set_managed_sandboxes(usize::from(args.sandbox_id.is_some()));
     let exit_code = runtime.block_on(async move {
         openshell_crypto::tls::ensure_default_provider();
-        let log_push_state = if let (Some(sandbox_id), Some(endpoint), Some(credentials)) = (
-            &args.sandbox_id,
-            &args.openshell_endpoint,
-            isolation_inputs
-                .as_ref()
-                .map(|(_, _, _, _, credentials)| credentials),
-        ) {
-            let (tx, handle) = openshell_supervisor_process::log_push::spawn_log_push_task(
-                openshell_core::grpc_client::GatewayEndpoint::new(
-                    endpoint.as_str(),
-                    credentials.clone(),
-                ),
-                sandbox_id.clone(),
-            );
-            let layer =
-                openshell_supervisor_process::log_push::LogPushLayer::new(sandbox_id.clone(), tx);
-            Some((layer, handle))
+        let log_capture_state = if let Some(sandbox_id) = &args.sandbox_id {
+            match openshell_supervisor_process::log_store::runtime::prepare_or_degrade(
+                &openshell_supervisor_process::log_store::runtime::directory(),
+                sandbox_id,
+            ) {
+                Some((sink, worker)) => {
+                    if let Some(identity) = isolation_inputs
+                        .as_ref()
+                        .and_then(|(_, _, auth, _, _)| auth.ssh_host_private_key.as_ref())
+                    {
+                        sink.runtime
+                            .as_ref()
+                            .expect("prepared runtime")
+                            .install_integrity(identity.expose_secret())
+                            .into_diagnostic()?;
+                    }
+                    let layer = openshell_supervisor_process::log_capture::LogLayer::from_sink(
+                        sink.clone(),
+                    );
+                    Some((sink, layer, tokio::spawn(worker.run())))
+                }
+                None => None,
+            }
         } else {
             None
         };
-        let push_layer = log_push_state.as_ref().map(|(layer, _)| layer.clone());
-        let _log_push_handle = log_push_state.map(|(_, handle)| handle);
+        let local_log_sink = log_capture_state.as_ref().map(|(sink, _, _)| sink.clone());
+        let capture_layer = log_capture_state
+            .as_ref()
+            .map(|(_, layer, _)| layer.clone());
+        let _log_worker = log_capture_state.map(|(_, _, task)| task);
         let ocsf_enabled = Arc::new(AtomicBool::new(false));
 
         let (logging_layers, _logging_guards, file_available) = logging::layers(
@@ -800,7 +856,7 @@ fn main() -> Result<()> {
         );
         tracing_subscriber::registry()
             .with(logging_layers)
-            .with(push_layer)
+            .with(capture_layer)
             .with(ocsf_layer)
             .with(
                 otlp_layer_provider
@@ -809,6 +865,9 @@ fn main() -> Result<()> {
                     .with_filter(openshell_otel::supervisor_span_filter(&args.log_level)),
             )
             .init();
+        if let Err(error) = openshell_supervisor_process::log_store::runtime::start_collection() {
+            warn!(%error, "Supervisor log collection unavailable; continuing supervision");
+        }
         if !file_available {
             warn!(
                 log_dir = %args.log_dir.display(),
@@ -937,9 +996,8 @@ fn main() -> Result<()> {
                     otlp_agent_endpoint: args.otlp_agent_endpoint.clone(),
                     otlp_agent_protocol: args.otlp_agent_protocol,
                 };
-                // Log push already shares these credentials and the logging
-                // layers these OCSF JSON settings.
-                let bindings = openshell_supervisor::SandboxInstanceBindings::dedicated(
+                // The logging layers share these OCSF JSON settings.
+                let mut bindings = openshell_supervisor::SandboxInstanceBindings::dedicated(
                     &config,
                     gateway_credentials,
                     openshell_ocsf::OcsfJsonSettings {
@@ -947,6 +1005,7 @@ fn main() -> Result<()> {
                     },
                     args.log_dir.clone(),
                 );
+                bindings.log_sink = local_log_sink.clone();
                 let result = Box::pin(openshell_supervisor::run_sandbox_with_backend(
                     backend_setup.as_ref(),
                     config,
@@ -978,6 +1037,8 @@ fn main() -> Result<()> {
             }
         }
     });
+    openshell_supervisor::metrics::set_managed_sandboxes(0);
+    runtime.block_on(metrics.shutdown());
     // Flush spans and OCSF records before `process::exit` skips destructors.
     if let Some(export) = ocsf_export {
         runtime.block_on(export.shutdown());
@@ -1689,6 +1750,53 @@ mod tests {
         let args =
             Args::try_parse_from(["openshell-supervisor", "--log-dir", "/tmp/logs"]).unwrap();
         assert_eq!(args.log_dir, Path::new("/tmp/logs"));
+    }
+
+    #[tokio::test]
+    async fn configured_log_dir_contains_native_logs_and_sandbox_history() {
+        use openshell_supervisor_process::{
+            log_capture::LogLayer,
+            log_store::runtime::{LogRuntime, history_directory},
+        };
+
+        let root = tempfile::tempdir().unwrap();
+        let log_dir = root.path().join("custom-logs");
+        let args = Args::try_parse_from([
+            "openshell-supervisor",
+            "--log-dir",
+            log_dir.to_str().unwrap(),
+        ])
+        .unwrap();
+        let history = history_directory(&args.log_dir);
+        let (sink, worker) = LogRuntime::prepare(&history, "sb-layout").unwrap();
+        let worker = tokio::spawn(worker.run());
+        let (layers, guards, file_available) = logging::layers(
+            std::io::sink(),
+            &args.log_dir,
+            EnvFilter::new("info"),
+            Arc::new(AtomicBool::new(false)),
+        );
+        assert!(file_available);
+        let subscriber = tracing_subscriber::registry()
+            .with(layers)
+            .with(LogLayer::from_sink(sink));
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::info!("consolidated-log-root-marker");
+        });
+        worker.await.unwrap();
+        drop(guards);
+
+        let contains_marker = |directory: &Path, prefix: &str| {
+            std::fs::read_dir(directory).unwrap().any(|entry| {
+                let entry = entry.unwrap();
+                entry.file_name().to_string_lossy().starts_with(prefix)
+                    && std::fs::read_to_string(entry.path())
+                        .unwrap()
+                        .contains("consolidated-log-root-marker")
+            })
+        };
+        assert!(contains_marker(&log_dir, "openshell."));
+        assert!(contains_marker(&history.join("sb-layout"), "segment-"));
     }
 
     #[test]

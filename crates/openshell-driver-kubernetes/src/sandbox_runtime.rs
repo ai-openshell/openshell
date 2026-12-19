@@ -375,7 +375,13 @@ pub fn supervisor_pod(
         env_var("OPENSHELL_ENDPOINT", grpc_endpoint),
         env_var("OPENSHELL_SANDBOX_ID", sandbox_id),
         env_var("OPENSHELL_SANDBOX", sandbox_name),
-        env_var("OPENSHELL_MAIN_PROCESS_SPEC", main_process_spec),
+        // Kubelet expands dollar expressions in literal environment values.
+        env_var(
+            "OPENSHELL_MAIN_PROCESS_SPEC",
+            &openshell_core::sandbox_env::MainProcessConfig::encode_transport_base64url(
+                main_process_spec,
+            ),
+        ),
         env_var(
             "OPENSHELL_K8S_SA_TOKEN_FILE",
             "/var/run/secrets/openshell/token",

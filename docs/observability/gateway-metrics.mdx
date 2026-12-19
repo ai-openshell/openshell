@@ -374,6 +374,52 @@ warm-hit rate is `sum(rate(openshell_warm_pool_claims_total{outcome="warm"}[5m])
 divided by the same expression without the `outcome` filter. Pools whose pass
 failed are left out of that pass's gauges.
 
+## Sandbox Record Forwarding
+
+Gateway-origin sandbox logs and driver/platform events are forwarded to the owning
+supervisor. Supervisor-generated logs stay local to the supervisor. These metrics
+describe the bounded forwarding transport, which holds no sandbox history.
+
+| Metric | Type | Meaning |
+| --- | --- | --- |
+| `openshell_log_forward_submitted_total{kind}` | Counter | Records offered, including enqueue rejections. |
+| `openshell_log_forward_submitted_bytes_total{kind}` | Counter | Encoded protobuf event bytes offered. |
+| `openshell_log_forward_records_total{kind,outcome,stage,code}` | Counter | Control-stream handoff or forwarding failure outcomes. |
+| `openshell_log_forward_sent_bytes_total{kind}` | Counter | Encoded event bytes handed to the supervisor control stream; not a receipt or storage guarantee. |
+| `openshell_log_forward_queue_wait_seconds{kind}` | Histogram | Queue wait for dequeued records. |
+| `openshell_log_forward_duration_seconds{kind,outcome}` | Histogram | Enqueue-to-terminal duration for attempted deliveries, including queue wait. |
+| `openshell_log_forward_queue_depth` | Gauge | Queued records across all sandboxes. |
+| `openshell_log_forward_in_flight` | Gauge | Active forwarding attempts. |
+| `openshell_log_forward_queue_capacity` | Gauge | Queue capacity, currently 64 records per gateway process. |
+| `openshell_log_forward_concurrency_limit` | Gauge | Forwarding concurrency limit, currently 8 per gateway process. |
+| `openshell_log_forward_dropped_total{reason}` | Counter | Compatibility counter for rejected or unconfirmed outcomes. Overlaps terminal outcomes. |
+
+`kind` is `log`, `event`, or `other`. `code` is the gRPC status name.
+`outcome="sent"` means the owning gateway accepted the record into its supervisor
+control-stream queue or its deprecated gateway history. Local compatibility writes use `stage="legacy_buffer"`; remote owner handoffs use `stage="peer"`. It does not confirm supervisor receipt or storage. Records
+use the existing authenticated stream without a per-record acknowledgment or
+reverse relay. A remote owner is reached through an authenticated gateway-peer
+request; its response confirms queue admission only.
+
+`outcome="rejected"` covers validation, unavailable owners, full/closed queues,
+and shutdown. `outcome="unconfirmed"` covers peer transport failures, forwarding
+timeouts, or cancellation where queue admission may already have happened.
+The compatibility drop counter overlaps these failure outcomes. Compare sender
+handoffs with supervisor receipt, stored-record, and drop counters; do not add
+these overlapping counters as unique lost records.
+
+`stage` identifies `invalid_record`, `owner_lookup`, `peer`, `control_stream`,
+`legacy_buffer`, `no_owner`, `shutdown`, `oversize`, `not_started`, `queue_full`, `queue_closed`,
+`forward_timeout`, or `cancelled`. The compatibility drop counter's `reason`
+uses the same stage value for rejected and unconfirmed outcomes.
+
+A forwarding failure fraction is:
+
+```promql
+sum(rate(openshell_log_forward_records_total{outcome!="sent"}[5m]))
+  / clamp_min(sum(rate(openshell_log_forward_records_total[5m])), 0.000001)
+```
+
 ## OCSF Log Metrics
 
 Gateways that write an
@@ -412,3 +458,7 @@ enabled record its queue and exporter:
   [High Availability](/kubernetes/high-availability#monitor-capacity).
 - To configure the metrics listener in `gateway.toml`, refer to
   [Gateway Configuration](/how-it-works/gateways/configuration).
+
+### Deprecated gateway history
+
+Only `PushSandboxLogs` ingestion creates compatibility buffers. `openshell_gateway_legacy_log_sandboxes` counts retained sandbox histories and `openshell_gateway_legacy_log_buffer_bytes` reports their encoded record bytes, excluding container and broadcast overhead. `openshell_gateway_legacy_log_records_total{kind}` counts retained log/event appends, and `openshell_gateway_legacy_log_reads_total{operation}` counts history/watch reads. `openshell_gateway_legacy_log_push_streams_total` counts opened ingestion streams. `openshell_gateway_legacy_log_dropped_total{reason}` counts oversize records and batch truncation; `openshell_gateway_legacy_log_evictions_total{reason}` counts whole histories evicted for `capacity` or retired on `upgrade`. These counters have no sandbox labels. Gateway buffers are memory-only; supervisor logging metrics describe the separate supervisor-owned path.

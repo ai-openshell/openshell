@@ -61,6 +61,7 @@ suites:
   destructive/global-settings:        { family: destructive, package: global-settings, test_threads: 1 }
   destructive/kubernetes-additional-ca: { family: destructive, package: kubernetes-additional-ca, test_threads: 1, test_timeout: 600 }
   destructive/kubernetes-ha:          { family: destructive, package: kubernetes-ha, test_threads: 1, test_timeout: 300 }
+  destructive/kubernetes-logging:     { family: destructive, package: kubernetes-logging-recovery, test_threads: 1, test_timeout: 600 }
   destructive/kubernetes-shared-supervisor: { family: destructive, package: kubernetes-shared-supervisor, test_threads: 1, test_timeout: 300 }
   destructive/kubernetes-shared-supervisor-node: { family: destructive, package: kubernetes-shared-supervisor-node, test_threads: 1, test_timeout: 720 }
   destructive/kubernetes-shared-supervisor-scaling: { family: destructive, package: kubernetes-shared-supervisor-scaling, test_threads: 1, test_timeout: 300 }
@@ -71,6 +72,7 @@ suites:
   drivers/kubernetes/app-listener:    { family: drivers/kubernetes, package: app-listener, test_threads: 1, test_timeout: 420 }
   drivers/kubernetes/app-listener-disabled: { family: drivers/kubernetes, package: app-listener-disabled, test_timeout: 300 }
   drivers/kubernetes/credential-drivers: { family: drivers/kubernetes, package: credential-drivers }
+  drivers/kubernetes/logging:         { family: drivers/kubernetes, package: kubernetes-logging, test_threads: 1, test_timeout: 300 }
   drivers/kubernetes/runtime:         { family: drivers/kubernetes, package: runtime, test_timeout: 300 }
   drivers/kubernetes/shared-supervisor: { family: drivers/kubernetes, package: shared-supervisor, test_timeout: 300 }
   drivers/kubernetes/spire:           { family: drivers/kubernetes, package: spire, test_timeout: 300 }
@@ -112,6 +114,7 @@ rows:
   - { suite: continuity/gateway-restart,         environment: ubuntu-k3s,                                  installer: k3s }
   - { suite: destructive/global-settings,        environment: ubuntu-k3s,                                  installer: k3s }
   - { suite: drivers/kubernetes/runtime,         environment: ubuntu-k3s,                                  installer: k3s }
+  - { suite: drivers/kubernetes/logging,         environment: ubuntu-k3s,                                  installer: k3s }
   - { suite: features/host-gateway,              environment: ubuntu-k3s,                                  installer: k3s }
   - { suite: features/resource-limits,           environment: ubuntu-k3s,                                  installer: k3s }
   - { suite: features/routable-host-ip,          environment: ubuntu-k3s,                                  installer: k3s }
@@ -145,6 +148,8 @@ rows:
   - { suite: features/routable-host-ip,          environment: ubuntu-k3s,                                  installer: k3s-ha }
   - { suite: drivers/kubernetes/trace-export,    environment: ubuntu-k3s,                                  installer: k3s-otlp }
   - { suite: drivers/kubernetes/shared-supervisor, environment: ubuntu-k3s,                                installer: k3s-shared-supervisor }
+  - { suite: drivers/kubernetes/logging,         environment: ubuntu-k3s,                                  installer: k3s-shared-supervisor }
+  - { suite: destructive/kubernetes-logging,     environment: ubuntu-k3s,                                  installer: k3s-shared-supervisor }
   - { suite: destructive/kubernetes-shared-supervisor, environment: ubuntu-k3s,                            installer: k3s-shared-supervisor-ha }
   # The k3s-shared-supervisor-node, k3s-spire-node-local, k3s-warm-pool and
   # k3s-warm-pool-shared-supervisor rows run no tests until #6249 (several
