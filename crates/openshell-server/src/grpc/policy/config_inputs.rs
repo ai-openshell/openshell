@@ -40,6 +40,10 @@ impl SandboxConfigInputs {
     pub fn sandbox(&self) -> &Sandbox {
         &self.sandbox
     }
+
+    pub(crate) fn catalog(&self) -> &EffectiveProviderProfileCatalog {
+        &self.catalog
+    }
 }
 
 /// Load the inputs both configuration builders share. Independent reads run

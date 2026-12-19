@@ -34,17 +34,30 @@ impl ObjectVersion {
     // Includes payload, duplicated map keys/headers and conservative hash-table
     // overhead. Synchronization also bounds its temporary inventory and fetches.
     fn cache_bytes(&self) -> usize {
-        1024_usize
-            .saturating_add(self.payload_bytes)
-            .saturating_add(
-                4 * (self.id.len()
-                    + self.object_type.len()
-                    + self.workspace.len()
-                    + self.name.len()
-                    + self.scope.as_ref().map_or(0, String::len)
-                    + self.labels.as_ref().map_or(0, String::len)),
-            )
+        self.header_bytes().saturating_add(self.payload_bytes)
     }
+
+    fn header_bytes(&self) -> usize {
+        1024_usize.saturating_add(
+            4 * (self.id.len()
+                + self.object_type.len()
+                + self.workspace.len()
+                + self.name.len()
+                + self.scope.as_ref().map_or(0, String::len)
+                + self.labels.as_ref().map_or(0, String::len)),
+        )
+    }
+}
+
+/// Inputs to one sandbox configuration, without fetching object payloads.
+pub struct ConfigInputInventoryParams<'a> {
+    pub sandbox_id: &'a str,
+    pub workspace: &'a str,
+    pub sandbox_name: &'a str,
+    pub global_policy_scope: &'a str,
+    pub providers: &'a [String],
+    pub include_service_endpoints: bool,
+    pub max_bytes: usize,
 }
 
 /// The same authority predicates run against durable storage at admission and
@@ -237,6 +250,29 @@ impl ObjectReader for ObjectView {
 }
 
 impl Store {
+    pub(crate) async fn config_input_versions(
+        &self,
+        params: &ConfigInputInventoryParams<'_>,
+    ) -> PersistenceResult<Vec<ObjectVersion>> {
+        // Bound both repeated provider-name bind lists below driver limits.
+        // An oversized inventory disables the optimization, not delivery.
+        if params.providers.len() > super::EXISTING_IDS_BATCH_SIZE {
+            return Err(super::PersistenceError::ViewCapacity);
+        }
+        metrics::observe(
+            self.backend_name(),
+            "config_input_versions",
+            "mixed",
+            async {
+                match self {
+                    Self::Postgres(s) => s.config_input_versions(params).await,
+                    Self::Sqlite(s) => s.config_input_versions(params).await,
+                }
+            },
+        )
+        .await
+    }
+
     pub(crate) async fn object_versions(
         &self,
         workspace: &str,
@@ -335,8 +371,43 @@ fn object_select(max_bytes: usize, payload: bool, byte_length: fn(&str) -> Strin
 }
 
 macro_rules! implement_view_reads {
-    ($store:ty, $db:ty, $byte_length:expr) => {
+    ($store:ty, $db:ty, $byte_length:expr, $sandbox_label_predicate:expr) => {
         impl $store {
+            async fn config_input_versions(&self, params: &ConfigInputInventoryParams<'_>) -> PersistenceResult<Vec<ObjectVersion>> {
+                let select = object_select(params.max_bytes, false, $byte_length);
+                let mut sql = sqlx::QueryBuilder::<$db>::new("SELECT * FROM (");
+                sql.push(&select).push("object_type = 'sandbox' AND id = ").push_bind(params.sandbox_id);
+                for scope in [params.sandbox_id, params.global_policy_scope] {
+                    sql.push(" UNION ALL ").push(&select)
+                        .push("object_type = 'sandbox_policy' AND scope = ").push_bind(scope)
+                        .push(" AND version = (SELECT MAX(p.version) FROM objects p WHERE p.object_type = 'sandbox_policy' AND p.scope = o.scope)");
+                }
+                sql.push(" UNION ALL ").push(&select).push("object_type = 'gateway_settings' AND workspace = '' AND name = 'global'");
+                sql.push(" UNION ALL ").push(&select).push("object_type = 'sandbox_settings' AND workspace = ")
+                    .push_bind(params.workspace).push(" AND name = ").push_bind(params.sandbox_name);
+                sql.push(" UNION ALL ").push(&select).push("object_type = 'provider_profile' AND workspace = ''");
+                if !params.workspace.is_empty() {
+                    sql.push(" UNION ALL ").push(&select).push("object_type = 'provider_profile' AND workspace = ").push_bind(params.workspace);
+                }
+                if !params.providers.is_empty() {
+                    sql.push(" UNION ALL ").push(&select).push("object_type = 'provider' AND workspace = ").push_bind(params.workspace).push(" AND name IN (");
+                    let mut names = sql.separated(", ");
+                    for name in params.providers { names.push_bind(name); }
+                    names.push_unseparated(")");
+                    sql.push(" UNION ALL ").push(&select).push("object_type = 'provider_credential_refresh_state' AND scope IN (SELECT id FROM objects WHERE object_type = 'provider' AND workspace = ")
+                        .push_bind(params.workspace).push(" AND name IN (");
+                    let mut names = sql.separated(", ");
+                    for name in params.providers { names.push_bind(name); }
+                    names.push_unseparated("))");
+                }
+                if params.include_service_endpoints {
+                    sql.push(" UNION ALL ").push(&select).push("object_type = 'service_endpoint' AND workspace = ")
+                        .push_bind(params.workspace).push(" AND ").push($sandbox_label_predicate).push_bind(params.sandbox_name);
+                }
+                sql.push(") AS v");
+                self.read_object_versions(&mut sql, &mut 0, params.max_bytes, false).await
+            }
+
             async fn object_versions(&self, workspace: &str, types: &[&str], max_bytes: usize) -> PersistenceResult<Vec<ObjectVersion>> {
                 if types.is_empty() { return Ok(Vec::new()); }
                 let mut sql = sqlx::QueryBuilder::<$db>::new(object_select(max_bytes, false, $byte_length));
@@ -346,7 +417,7 @@ macro_rules! implement_view_reads {
                 items.push_unseparated(")");
                 sql.push(" AND (object_type <> 'sandbox' OR EXISTS (SELECT 1 FROM objects receipt WHERE receipt.object_type = 'supervisor_service_installation' AND receipt.name = o.id AND receipt.workspace = o.workspace))");
                 let mut bytes = 0;
-                self.read_object_versions(&mut sql, &mut bytes, max_bytes).await
+                self.read_object_versions(&mut sql, &mut bytes, max_bytes, true).await
             }
 
             async fn named_object_versions(&self, names: &[(&str, String)], max_bytes: usize) -> PersistenceResult<Vec<ObjectVersion>> {
@@ -364,13 +435,13 @@ macro_rules! implement_view_reads {
                         let mut items = sql.separated(", ");
                         for name in batch { items.push_bind(*name); }
                         items.push_unseparated(")");
-                        versions.extend(self.read_object_versions(&mut sql, &mut bytes, max_bytes).await?);
+                        versions.extend(self.read_object_versions(&mut sql, &mut bytes, max_bytes, true).await?);
                     }
                 }
                 Ok(versions)
             }
 
-            async fn read_object_versions(&self, sql: &mut sqlx::QueryBuilder<$db>, bytes: &mut usize, max_bytes: usize) -> PersistenceResult<Vec<ObjectVersion>> {
+            async fn read_object_versions(&self, sql: &mut sqlx::QueryBuilder<$db>, bytes: &mut usize, max_bytes: usize, count_payload_bytes: bool) -> PersistenceResult<Vec<ObjectVersion>> {
                 let mut versions = Vec::new();
                 // Every accounted row costs at least 1024 bytes. One extra
                 // row detects overflow without transferring an unbounded set.
@@ -390,7 +461,7 @@ macro_rules! implement_view_reads {
                         labels: row.get("labels"), resource_version: version.max(1).cast_unsigned(), updated_at_ms: row.get("updated_at_ms"),
                         payload_bytes: usize::try_from(payload_bytes).unwrap_or(usize::MAX),
                     };
-                    *bytes = bytes.saturating_add(object.cache_bytes());
+                    *bytes = bytes.saturating_add(if count_payload_bytes { object.cache_bytes() } else { object.header_bytes() });
                     if *bytes > max_bytes { return Err(super::PersistenceError::ViewCapacity); }
                     versions.push(object);
                 }
@@ -432,9 +503,15 @@ macro_rules! implement_view_reads {
     }
 }
 
-implement_view_reads!(PostgresStore, sqlx::Postgres, |column| format!(
-    "octet_length({column})"
-));
-implement_view_reads!(SqliteStore, sqlx::Sqlite, |column| format!(
-    "length(CAST({column} AS BLOB))"
-));
+implement_view_reads!(
+    PostgresStore,
+    sqlx::Postgres,
+    |column| format!("octet_length({column})"),
+    "jsonb_typeof(o.labels -> 'sandbox') = 'string' AND o.labels ->> 'sandbox' = "
+);
+implement_view_reads!(
+    SqliteStore,
+    sqlx::Sqlite,
+    |column| format!("length(CAST({column} AS BLOB))"),
+    "json_extract(o.labels, '$.\"sandbox\"') = "
+);
