@@ -890,6 +890,21 @@ impl OpenShellClient {
         )
     }
 
+    /// Watch a sandbox's status snapshots, starting with its current one.
+    ///
+    /// Each [`SandboxRef`] carries the phase, readiness conditions, and
+    /// provisioning timing the gateway reports. Reconnects on transient errors,
+    /// so a snapshot can repeat. The stream ends when the gateway closes it.
+    pub fn watch_sandbox_status(&self, name: &str) -> impl Stream<Item = Result<SandboxRef>> + '_ {
+        let name = name.to_string();
+        async_stream::try_stream!(
+            let sandbox = self.get_sandbox(&name).await?;
+            for await snapshot in self.watch_status_by_name(sandbox.name, "default".to_string()) {
+                yield snapshot?;
+            }
+        )
+    }
+
     /// Shared watch loop over an already-resolved canonical sandbox name.
     ///
     /// Both [`OpenShellClient::watch_logs`] and
@@ -902,23 +917,54 @@ impl OpenShellClient {
         workspace: String,
         opts: WatchOptions,
     ) -> impl Stream<Item = Result<WatchEvent>> + '_ {
+        let request = proto::WatchSandboxRequest {
+            sandbox: sandbox_name,
+            workspace_scope: Some(proto::workspace_selector(&workspace)),
+            follow_status: false,
+            follow_logs: opts.follow_logs,
+            follow_events: opts.follow_events,
+            log_tail_lines: opts.log_tail_lines,
+            event_tail: opts.event_tail,
+            log_sources: opts.log_sources,
+            log_min_level: opts.log_min_level.unwrap_or_default(),
+            resume_after_cursor: opts.resume_after_cursor,
+            ..Default::default()
+        };
+        async_stream::try_stream!(for await event in self.watch_events(request) {
+            if let Some(ev) = convert_event(event?) {
+                yield ev;
+            }
+        })
+    }
+
+    /// Status snapshots for an already-resolved canonical sandbox name.
+    fn watch_status_by_name(
+        &self,
+        sandbox_name: String,
+        workspace: String,
+    ) -> impl Stream<Item = Result<SandboxRef>> + '_ {
+        let request = proto::WatchSandboxRequest {
+            sandbox: sandbox_name,
+            workspace_scope: Some(proto::workspace_selector(&workspace)),
+            follow_status: true,
+            ..Default::default()
+        };
+        async_stream::try_stream!(for await event in self.watch_events(request) {
+            if let Some(proto::sandbox_stream_event::Payload::Sandbox(sandbox)) = event?.payload {
+                yield SandboxRef::from_proto(sandbox);
+            }
+        })
+    }
+
+    /// Raw `WatchSandbox` events, redialing on transient errors from the
+    /// highest cursor delivered.
+    fn watch_events(
+        &self,
+        mut request: proto::WatchSandboxRequest,
+    ) -> impl Stream<Item = Result<proto::SandboxStreamEvent>> + '_ {
         async_stream::try_stream!(
-            let mut cursor = opts.resume_after_cursor;
             let mut backoff = Duration::from_millis(100);
             loop {
-                let request = proto::WatchSandboxRequest {
-                    sandbox: sandbox_name.clone(),
-                    workspace_scope: Some(proto::workspace_selector(&workspace)),
-                    follow_status: false,
-                    follow_logs: opts.follow_logs,
-                    follow_events: opts.follow_events,
-                    log_tail_lines: opts.log_tail_lines,
-                    event_tail: opts.event_tail,
-                    log_sources: opts.log_sources.clone(),
-                    log_min_level: opts.log_min_level.clone().unwrap_or_default(),
-                    resume_after_cursor: cursor.clone(),
-                    ..Default::default()
-                };
                 // Apply the same reconnect policy to the initial dial: `unary`
                 // only retries `Unauthenticated`, so a pre-stream transient
                 // (e.g. `Unavailable`) would otherwise exit without resuming.
@@ -930,7 +976,7 @@ impl OpenShellClient {
                     .await
                 {
                     Ok(stream) => stream,
-                    // Transient — back off and redial from `cursor`.
+                    // Transient — back off and redial from the cursor.
                     Err(err) if is_retryable_stream(&err) => {
                         tokio::time::sleep(backoff).await;
                         backoff = (backoff * 2).min(Duration::from_secs(2));
@@ -947,9 +993,10 @@ impl OpenShellClient {
                             // again; reset the reconnect backoff so a later drop
                             // retries promptly instead of at the capped delay.
                             backoff = Duration::from_millis(100);
-                            if let Some(ev) = convert_event(event, &mut cursor) {
-                                yield ev;
+                            if event.cursor > request.resume_after_cursor {
+                                request.resume_after_cursor.clone_from(&event.cursor);
                             }
+                            yield event;
                         }
                         Err(status) => {
                             clean_eof = false;
@@ -959,7 +1006,7 @@ impl OpenShellClient {
                                 SdkError::OutOfRange { .. } => {
                                     Err(err)?;
                                 }
-                                // Transient — back off and redial from `cursor`.
+                                // Transient — back off and redial from the cursor.
                                 _ if is_retryable_stream(&err) => {
                                     tokio::time::sleep(backoff).await;
                                     backoff = (backoff * 2).min(Duration::from_secs(2));
@@ -1879,6 +1926,18 @@ impl WorkspaceScopedClient {
             }
         )
     }
+
+    /// Watch a sandbox's status snapshots in this workspace; see
+    /// [`OpenShellClient::watch_sandbox_status`].
+    pub fn watch_sandbox_status(&self, name: &str) -> impl Stream<Item = Result<SandboxRef>> + '_ {
+        let name = name.to_string();
+        async_stream::try_stream!(
+            let sandbox = self.get_sandbox(&name).await?;
+            for await snapshot in self.client.watch_status_by_name(sandbox.name, self.workspace.clone()) {
+                yield snapshot?;
+            }
+        )
+    }
 }
 
 fn interceptor_from_config(config: &ClientConfig) -> Result<EdgeAuthInterceptor> {
@@ -2222,26 +2281,16 @@ fn with_message_suffix(err: SdkError, suffix: &str) -> SdkError {
 /// here because both cursors come from the same stream: the encoding is fixed
 /// width within a cursor space, and a stream never spans two spaces (a reset
 /// ends it). Never parse the token — its layout is not part of the contract.
-fn convert_event(event: proto::SandboxStreamEvent, cursor: &mut String) -> Option<WatchEvent> {
+fn convert_event(event: proto::SandboxStreamEvent) -> Option<WatchEvent> {
     match event.payload? {
-        proto::sandbox_stream_event::Payload::Log(line) => {
-            if event.cursor > *cursor {
-                cursor.clone_from(&event.cursor);
-            }
-            Some(WatchEvent::Log {
-                line: line.into(),
-                cursor: event.cursor,
-            })
-        }
-        proto::sandbox_stream_event::Payload::Event(platform) => {
-            if event.cursor > *cursor {
-                cursor.clone_from(&event.cursor);
-            }
-            Some(WatchEvent::Event {
-                event: platform.into(),
-                cursor: event.cursor,
-            })
-        }
+        proto::sandbox_stream_event::Payload::Log(line) => Some(WatchEvent::Log {
+            line: line.into(),
+            cursor: event.cursor,
+        }),
+        proto::sandbox_stream_event::Payload::Event(platform) => Some(WatchEvent::Event {
+            event: platform.into(),
+            cursor: event.cursor,
+        }),
         proto::sandbox_stream_event::Payload::Warning(warning) => Some(WatchEvent::Warning {
             message: warning.message,
         }),
