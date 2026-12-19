@@ -3,7 +3,7 @@
 
 //! AES-256-GCM envelope adapter. The persisted nonce/tag layout is unchanged.
 
-use crate::{CryptoError, default_context};
+use crate::{CryptoError, try_default_context};
 
 /// AES-256 key size.
 pub const KEY_LEN: usize = 32;
@@ -23,7 +23,7 @@ pub struct Sealed {
 
 /// Encrypt with a newly generated nonce. Callers must bind record identity in AAD.
 pub fn seal(key: &[u8; KEY_LEN], aad: &[u8], plaintext: &[u8]) -> Result<Sealed, CryptoError> {
-    default_context().backend().seal(key, aad, plaintext)
+    try_default_context()?.backend().seal(key, aad, plaintext)
 }
 
 /// Authenticate and decrypt without exposing partially decrypted data on failure.
@@ -33,7 +33,7 @@ pub fn open(
     nonce: &[u8; NONCE_LEN],
     ciphertext: &[u8],
 ) -> Result<Vec<u8>, CryptoError> {
-    default_context()
+    try_default_context()?
         .backend()
         .open(key, aad, nonce, ciphertext)
 }
