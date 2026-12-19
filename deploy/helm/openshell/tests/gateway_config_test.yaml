@@ -306,6 +306,17 @@ tests:
           path: data["gateway.toml"]
           pattern: '(?ms)\[openshell\.drivers\.kubernetes\.resource_admission\]\s*enabled\s*=\s*false'
 
+  - it: preserves the supervisor egress opt-out in the Kubernetes driver table
+    template: templates/gateway-config.yaml
+    set:
+      gatewayConfig:
+        openshell.drivers.kubernetes:
+          create_supervisor_allow_all_egress_policy: false
+    asserts:
+      - matchRegex:
+          path: data["gateway.toml"]
+          pattern: '(?m)^create_supervisor_allow_all_egress_policy\s*=\s*false$'
+
   - it: renders the caller image-pull Secret opt-in from gatewayConfig
     template: templates/gateway-config.yaml
     set:
