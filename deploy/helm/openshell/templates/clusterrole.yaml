@@ -46,6 +46,14 @@ rules:
       - get
       - list
       - watch
+  # Detect GPUs served through Dynamic Resource Allocation.
+  - apiGroups:
+      - resource.k8s.io
+    resources:
+      - deviceclasses
+      - resourceslices
+    verbs:
+      - list
   # Read namespace annotations for OpenShift SCC UID/GID range resolution.
   # Managed/operator modes additionally need list+watch for cluster-wide
   # namespace discovery. Managed mode needs create+delete for namespace
