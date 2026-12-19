@@ -278,6 +278,33 @@ in
         echo "consumer environment: ${builtins.unsafeDiscardStringContext consumer.disk.drvPath}" > "$out"
       '';
 
+  # The resolver passes TMACHINE_NIX_ARGS, on any number of lines, to
+  # `nix build` before its own arguments, and nothing extra when it's unset.
+  tmachine-resolver =
+    let
+      resolver =
+        (library.mkTmachine {
+          environments = [ ];
+          installers = [ ];
+          testsuites = [ ];
+        }).resolveEnvironment;
+      fakeNix = pkgs.writeShellScriptBin "nix" ''printf '%s\n' "$@"'';
+    in
+    pkgs.runCommand "tmachine-resolver-check" { nativeBuildInputs = [ pkgs.git ]; } ''
+      git init -q repo && cd repo
+      root=$(pwd)
+      export PATH=${fakeNix}/bin:$PATH TMACHINE_ENVIRONMENT_OUT_LINK=link
+      resolve=${resolver}/bin/tmachine-resolve-environment
+      expected() {
+        printf '%s\n' build "$@" --out-link link --print-out-paths "$root#tmachine-envs.env"
+      }
+      $resolve env > got
+      expected | diff - got
+      TMACHINE_NIX_ARGS=$'--override-input  openshell\n path:/x\n' $resolve env > got
+      expected --override-input openshell path:/x | diff - got
+      touch "$out"
+    '';
+
   # Evaluates a flake-parts consumer of flakeModules.tmachine: core's
   # base and features by name, its own feature, and the outputs the
   # module sets.

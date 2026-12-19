@@ -572,7 +572,7 @@ jobs:
         env:
           SYSTEM: ${{ matrix.platform.system }}
         run: |
-          checks=(".#checks.${SYSTEM}.tmachine-layers" ".#checks.${SYSTEM}.tmachine-flake-module")
+          checks=(".#checks.${SYSTEM}.tmachine-layers" ".#checks.${SYSTEM}.tmachine-flake-module" ".#checks.${SYSTEM}.tmachine-resolver")
           nix build --no-link "${checks[@]}" || nix build --no-link "${checks[@]}"
 
   rust-postgres-test:

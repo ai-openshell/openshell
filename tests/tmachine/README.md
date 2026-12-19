@@ -36,7 +36,7 @@ The derivation doesn't depend on tmachine itself, so editing tmachine doesn't re
 
 `nix run .#tmachine -- test <environment> <installer> <testsuite>`:
 
-1. **Setup.** tmachine boots the directory given as `--environment-dir`, or else runs the program named by `TMACHINE_RESOLVE_ENVIRONMENT` with the environment's name and uses the directory it prints; the binary makes no git or Nix calls. The `nix run .#tmachine` and `.#openshell-test-runner` wrappers set it to a script that runs `nix build <repository root>#tmachine-envs.<environment>` (a no-op once built). `nix run .#tmachine -- setup <environment>` prints the directory.
+1. **Setup.** tmachine boots the directory given as `--environment-dir`, or else runs the program named by `TMACHINE_RESOLVE_ENVIRONMENT` with the environment's name and uses the directory it prints; the binary makes no git or Nix calls. The `nix run .#tmachine` and `.#openshell-test-runner` wrappers set it to a script that runs `nix build <repository root>#tmachine-envs.<environment>` (a no-op once built), plus any arguments in `TMACHINE_NIX_ARGS`. `nix run .#tmachine -- setup <environment>` prints the directory.
 2. **Install.** Boot a writable overlay of the distro disk. Before systemd starts, `scripts/layer-init.sh` verifies the read-only archive against the digest on the kernel command line, extracts it with numeric owners and xattrs, and writes the digest to `/etc/tmachine-layers`. The host checks that marker over SSH before accepting `tmachine-ready.target`. Ansible installs OpenShell, then tmachine powers off and caches the overlay by environment identity, backing path, playbooks, inputs and variables.
 3. **Session.** Boot a disposable overlay of the install disk without attaching the archive. With installer `none`, the session boots directly over the distro disk and applies the archive itself. After the marker and readiness checks, run the testsuite or open a shell.
 
@@ -159,7 +159,7 @@ The module wraps `lib.<system>.tmachine`, which you can also use directly:
 | `features` | Core's features, by name |
 | `tmachineLib` | The helpers features use for their files and images (see "Adding a feature") |
 | `mkEnvironment { name, base, features ? [], install ? null }` | An environment: a base plus features, and an optional install hook |
-| `mkTmachine { environments, installers, testsuites, envsAttr ? "tmachine-envs" }` | The config and the wrappers: `tmachine`, `testRunner` (without toolchains), `mkTestRunner`, and `environments`, the disks by name |
+| `mkTmachine { environments, installers, testsuites, envsAttr ? "tmachine-envs" }` | The config and the wrappers: `tmachine`, `testRunner` (without toolchains), `mkTestRunner`, `resolveEnvironment` (the script the wrappers use to build an environment), and `environments`, the disks by name |
 | `installers`, `testsuites` | Core's installers (such as `binaries`, `none`, the k3s ones) and testsuites (`shell`, `boot`), by name |
 | `ansible` | Core's Ansible tree, for playbooks: `"${ansible}/playbooks/<playbook>.yaml"` |
 
@@ -172,6 +172,15 @@ Expose its environments as `legacyPackages.<system>.tmachine-envs` (or the `envs
 - **Caching:** core's CI pushes core's bases and layers (for `x86_64-linux`) to the shared Cachix; inputs disks and container images aren't cached and come from their registries. To use the same exclusions, re-export `lib.cachixPushFilter = inputs.openshell.lib.cachixPushFilter;` and pass the output of `nix eval --raw .#lib.cachixPushFilter` to `cachix-action` as `pushFilter`.
 
 The wrapper keeps a temporary Nix GC root for the selected environment through installation and the session. If you supply `--environment-dir`, keep its files available yourself.
+
+To run against another OpenShell commit for one invocation, without editing or re-locking your flake, override the `openshell` input twice with the same ref: on `nix run`, for the wrapper (its config, install hooks, installers, testsuites and runner), and in `TMACHINE_NIX_ARGS`, for the environment. `nix run` doesn't pass its flags to the program it runs, so the wrapper adds `TMACHINE_NIX_ARGS`, split on whitespace, to its `nix build` of the environment. Only wrappers from commits that include this support read the variable.
+
+```shell
+ref=github:ai-openshell/openshell/<commit>
+TMACHINE_NIX_ARGS="--override-input openshell $ref" \
+  nix run .#openshell-test-runner --override-input openshell "$ref" -- run \
+  --environment <environment> --installer binaries --family <family>
+```
 
 Environment and feature install hooks may share an input or variable name only when they declare the same value.
 
