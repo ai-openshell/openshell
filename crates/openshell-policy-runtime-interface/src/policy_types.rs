@@ -384,6 +384,7 @@ pub struct PolicyGenerationGuard {
     current_generation: Arc<AtomicU64>,
     generation_rx: watch::Receiver<u64>,
     revalidator: Option<Arc<dyn ConnectionRevalidator>>,
+    decision_generation: Option<u64>,
 }
 
 /// The policy that authorized a request no longer applies.
@@ -433,6 +434,7 @@ pub fn generation_guard_for(
         current_generation: Arc::clone(current_generation),
         generation_rx: generation_tx.subscribe(),
         revalidator: None,
+        decision_generation: None,
     })
 }
 
@@ -442,6 +444,22 @@ impl PolicyGenerationGuard {
     pub fn with_revalidator(mut self, revalidator: Option<Arc<dyn ConnectionRevalidator>>) -> Self {
         self.revalidator = revalidator;
         self
+    }
+
+    /// Record the generation decisions report, for a guard that pins a
+    /// separate counter such as a middleware generation.
+    #[must_use]
+    pub fn with_decision_generation(mut self, generation: u64) -> Self {
+        self.decision_generation = Some(generation);
+        self
+    }
+
+    /// The generation decisions reported in `firewall_rule.version` when the
+    /// configuration this guard pins was captured. Policy load events record
+    /// it as `active_generation`, so the two join.
+    pub fn decision_generation(&self) -> u64 {
+        self.decision_generation
+            .unwrap_or_else(|| self.captured_generation())
     }
 
     pub fn pinned_policy_hash(&self) -> Option<String> {
