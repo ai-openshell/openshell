@@ -317,6 +317,12 @@ async fn create_provider_record_validating(
     Ok(redact_provider_credentials(provider))
 }
 
+/// The provider name that refresh and rotation RPCs act on. Gateway
+/// interceptors resolve the same name for `current_state`.
+pub(super) fn refresh_provider_name(name: &str) -> &str {
+    name.trim()
+}
+
 pub(super) async fn get_provider_record(
     store: &Store,
     workspace: &str,
@@ -5392,7 +5398,7 @@ pub(super) async fn handle_configure_provider_refresh(
     let workspace = super::workspace::resolve_workspace(state.store.as_ref(), &authz.workspace)
         .await?
         .name;
-    let provider_name = request.provider.trim();
+    let provider_name = refresh_provider_name(&request.provider);
     let credential_key = request.credential_key.trim();
     if provider_name.is_empty() {
         return Err(Status::invalid_argument("provider is required"));
@@ -5904,7 +5910,7 @@ pub(super) async fn handle_rotate_provider_credential(
     let workspace = super::workspace::resolve_workspace(state.store.as_ref(), &authz.workspace)
         .await?
         .name;
-    let provider_name = request.provider.trim();
+    let provider_name = refresh_provider_name(&request.provider);
     let credential_key = request.credential_key.trim();
     if provider_name.is_empty() {
         return Err(Status::invalid_argument("provider is required"));
@@ -5963,7 +5969,7 @@ pub(super) async fn handle_inline_provider_refresh_secrets(
     let workspace = super::workspace::resolve_workspace(state.store.as_ref(), &authz.workspace)
         .await?
         .name;
-    let provider_name = request.provider.trim();
+    let provider_name = refresh_provider_name(&request.provider);
     let credential_key = request.credential_key.trim();
     if provider_name.is_empty() {
         return Err(Status::invalid_argument("provider is required"));
@@ -6218,7 +6224,7 @@ pub(super) async fn handle_delete_provider_refresh(
     let workspace = super::workspace::resolve_workspace(state.store.as_ref(), &authz.workspace)
         .await?
         .name;
-    let provider_name = request.provider.trim();
+    let provider_name = refresh_provider_name(&request.provider);
     let credential_key = request.credential_key.trim();
     if provider_name.is_empty() {
         return Err(Status::invalid_argument("provider is required"));

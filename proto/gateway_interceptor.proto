@@ -71,7 +71,10 @@ message ModifyOperationEvaluation {
 message ValidateEvaluation {
   // Gateway-prepared operation after earlier interceptor modifications.
   google.protobuf.Struct proposed_operation = 1;
-  // Optional read-only gateway state loaded before applying the operation.
+  // Read-only metadata of the existing objects the operation touches, loaded
+  // before applying the operation. Keys are object kinds, such as `sandbox`
+  // and `provider`; values are protobuf JSON `ObjectMeta`. Objects that do not
+  // exist are absent. Unset for operations that write no existing object.
   google.protobuf.Struct current_state = 2;
 }
 
