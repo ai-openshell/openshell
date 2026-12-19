@@ -1777,9 +1777,10 @@ pub mod tests {
         let inner = Arc::get_mut(&mut state).unwrap();
         inner.config.name = "gateway-a".into();
         inner.config.service_routing.service_hostname_format = ServiceHostnameFormat::Hashed;
-        inner.service_route_index = Arc::new(crate::service_routing::ServiceRouteIndex::new(Some(
+        inner.service_route_index = Arc::new(crate::service_routing::ServiceRouteIndex::new(
             "gateway-a".into(),
-        )));
+            ServiceHostnameFormat::Hashed,
+        ));
         inner
             .service_route_index
             .register("default", "demo", "web")
