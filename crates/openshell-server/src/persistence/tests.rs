@@ -490,6 +490,65 @@ async fn sqlite_pool_ceiling_defaults_and_honours_an_override() {
     assert_eq!(raised.max_connections(), 32);
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn sqlite_connect_creates_a_missing_parent_dir_owner_only() {
+    use super::sqlite::SqliteStore;
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let parent = tmp.path().join("fresh").join("gateway");
+    let url = format!("sqlite:{}", parent.join("openshell.db").display());
+
+    SqliteStore::connect(&url, None)
+        .await
+        .expect("connect creates the parent");
+
+    let mode = std::fs::metadata(&parent)
+        .expect("metadata")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(mode, 0o700, "expected 0700, got {mode:04o}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn sqlite_connect_leaves_an_existing_parent_dir_permissions() {
+    use super::sqlite::SqliteStore;
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o755))
+        .expect("set permissions");
+    let url = format!("sqlite:{}", tmp.path().join("openshell.db").display());
+
+    SqliteStore::connect(&url, None).await.expect("connect");
+
+    let mode = std::fs::metadata(tmp.path())
+        .expect("metadata")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(mode, 0o755, "expected 0755, got {mode:04o}");
+}
+
+#[cfg(unix)]
+#[test]
+fn create_missing_parent_dir_names_the_directory_on_failure() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let blocker = tmp.path().join("file");
+    std::fs::write(&blocker, b"").expect("write");
+    let db_path = blocker.join("sub").join("openshell.db");
+
+    let err = super::sqlite::create_missing_parent_dir(&db_path).expect_err("cannot create");
+    assert!(err.to_string().contains("failed to create"), "{err}");
+    assert!(
+        err.to_string().contains(&*blocker.to_string_lossy()),
+        "{err}"
+    );
+}
+
 /// An in-memory database lives inside its single connection: a second one
 /// would open a different, empty database, so the ceiling cannot be raised.
 #[tokio::test]
