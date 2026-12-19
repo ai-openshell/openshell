@@ -3,9 +3,9 @@
 
 //! Builder for HTTP Activity [4002] events.
 
-use crate::builders::ContextRef;
-use crate::enums::{ActionId, ActivityId, DispositionId, SeverityId, StatusId};
-use crate::events::base_event::BaseEventData;
+use crate::builders::{CommonFields, ContextRef};
+use crate::enums::{ActionId, ActivityId, DispositionId};
+use crate::events::EventClass;
 use crate::events::{HttpActivityEvent, OcsfEvent};
 use crate::objects::{Actor, Endpoint, FirewallRule, HttpRequest, HttpResponse};
 
@@ -15,17 +15,13 @@ pub struct HttpActivityBuilder<'a, Context = MissingHttpContext> {
     activity: ActivityId,
     action: Option<ActionId>,
     disposition: Option<DispositionId>,
-    severity: SeverityId,
-    status: Option<StatusId>,
+    common: CommonFields,
     http_request: Option<HttpRequest>,
     http_response: Option<HttpResponse>,
     src_endpoint: Option<Endpoint>,
     dst_endpoint: Option<Endpoint>,
     actor: Option<Actor>,
     firewall_rule: Option<FirewallRule>,
-    message: Option<String>,
-    status_detail: Option<String>,
-    unmapped: serde_json::Map<String, serde_json::Value>,
     context: std::marker::PhantomData<Context>,
 }
 
@@ -53,17 +49,13 @@ impl<'a> HttpActivityBuilder<'a, MissingHttpContext> {
             activity: ActivityId::Unknown,
             action: None,
             disposition: None,
-            severity: SeverityId::Informational,
-            status: None,
+            common: CommonFields::default(),
             http_request: None,
             http_response: None,
             src_endpoint: None,
             dst_endpoint: None,
             actor: None,
             firewall_rule: None,
-            message: None,
-            status_detail: None,
-            unmapped: serde_json::Map::new(),
             context: std::marker::PhantomData,
         }
     }
@@ -100,17 +92,13 @@ impl<'a, Context> HttpActivityBuilder<'a, Context> {
             activity: self.activity,
             action: self.action,
             disposition: self.disposition,
-            severity: self.severity,
-            status: self.status,
+            common: self.common,
             http_request: Some(req),
             http_response: self.http_response,
             src_endpoint: self.src_endpoint,
             dst_endpoint: self.dst_endpoint,
             actor: self.actor,
             firewall_rule: self.firewall_rule,
-            message: self.message,
-            status_detail: self.status_detail,
-            unmapped: self.unmapped,
             context: std::marker::PhantomData,
         }
     }
@@ -121,17 +109,13 @@ impl<'a, Context> HttpActivityBuilder<'a, Context> {
             activity: self.activity,
             action: self.action,
             disposition: self.disposition,
-            severity: self.severity,
-            status: self.status,
+            common: self.common,
             http_request: self.http_request,
             http_response: Some(resp),
             src_endpoint: self.src_endpoint,
             dst_endpoint: self.dst_endpoint,
             actor: self.actor,
             firewall_rule: self.firewall_rule,
-            message: self.message,
-            status_detail: self.status_detail,
-            unmapped: self.unmapped,
             context: std::marker::PhantomData,
         }
     }
@@ -139,18 +123,6 @@ impl<'a, Context> HttpActivityBuilder<'a, Context> {
     #[must_use]
     pub fn src_endpoint(mut self, ep: Endpoint) -> Self {
         self.src_endpoint = Some(ep);
-        self
-    }
-    #[must_use]
-    pub fn status_detail(mut self, detail: impl Into<String>) -> Self {
-        self.status_detail = Some(detail.into());
-        self
-    }
-
-    /// Add a source-specific attribute that is not defined by the OCSF class.
-    #[must_use]
-    pub fn unmapped(mut self, key: &str, value: impl Into<serde_json::Value>) -> Self {
-        self.unmapped.insert(key.to_string(), value.into());
         self
     }
 
@@ -206,25 +178,14 @@ impl HttpActivityBuilder<'_, HasHttpContext> {
     #[must_use]
     pub fn build(self) -> OcsfEvent {
         let activity_name = self.activity.http_label().to_string();
-        let mut base = BaseEventData::new(
-            4002,
-            "HTTP Activity",
-            4,
-            "Network Activity",
+        let base = self.ctx.base_event(
+            EventClass::HttpActivity,
             self.activity.as_u8(),
             &activity_name,
-            self.severity,
             self.ctx
                 .metadata(&["security_control", "network_proxy", "container", "host"]),
+            self.common,
         );
-        if let Some(detail) = self.status_detail {
-            base.set_status_detail(detail);
-        }
-        if !self.unmapped.is_empty() {
-            base.unmapped = Some(serde_json::Value::Object(self.unmapped));
-        }
-        self.ctx
-            .apply_common_fields(&mut base, self.status, self.message);
 
         let mut actor = self.actor;
         self.ctx.attribute_actor(&mut actor);
@@ -248,6 +209,7 @@ impl HttpActivityBuilder<'_, HasHttpContext> {
 mod tests {
     use super::*;
     use crate::builders::test_sandbox_context;
+    use crate::enums::{SeverityId, StatusId};
     use crate::objects::{Process, Url};
 
     #[test]
