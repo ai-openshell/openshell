@@ -100,6 +100,26 @@ assert_glibc_preflight_fails \
   "OpenShell Linux packages require glibc >= 2.28; detected musl or unsupported libc." \
   setup_ldd_musl
 
+for method in deb rpm; do
+  if (
+    RELEASE_TAG=v0.1.13
+    check_linux_deb_platform() { :; }
+    require_cmd() { :; }
+    set_linux_target_runtime_dir() { :; }
+    get_deb_arch() { echo amd64; }
+    get_rpm_arch() { echo x86_64; }
+    download_release_asset() {
+      [ "$2" = "$CHECKSUMS_NAME" ] || return 1
+      echo "abc  openshell-x86_64-unknown-linux-musl.tar.gz" >"$3"
+    }
+    "install_linux_${method}"
+  ) >"$out" 2>"$err" || ! grep -Fq 'OPENSHELL_VERSION=v0.1.12' "$err"; then
+    echo "FAIL: missing $method package should suggest a packaged release" >&2
+    cat "$err" >&2
+    exit 1
+  fi
+done
+
 # snap_state: 0 = no snap command, 1 = snap command only,
 # installed = the OpenShell snap is already installed.
 assert_linux_package_method() {

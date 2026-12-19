@@ -36,8 +36,21 @@ See [Architecture](https://docs.nvidia.com/openshell/latest/about/architecture) 
 
 You need Linux, macOS on Apple Silicon, or Windows with WSL 2 (experimental), plus Docker, Podman, or host virtualization. See the [Support Matrix](https://docs.nvidia.com/openshell/latest/about/support-matrix) for details.
 
+For a new Debian or RPM installation on Linux (including WSL 2), use v0.1.12. Newer releases omit these packages.
+
+```shell
+curl -LsSf https://raw.githubusercontent.com/ai-openshell/openshell/main/install.sh | OPENSHELL_VERSION=v0.1.12 sh
+```
+
+On macOS with Apple Silicon, install the latest release with Homebrew.
+
 ```shell
 curl -LsSf https://raw.githubusercontent.com/ai-openshell/openshell/main/install.sh | sh
+```
+
+Create your first sandbox.
+
+```shell
 openshell sandbox create --name demo
 ```
 

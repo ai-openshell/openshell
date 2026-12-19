@@ -43,18 +43,18 @@ See our [upgrade guide](/upgrade/0-1-0) for everything that's changed.
 
 ## Get Started
 
-Install OpenShell and create your first sandbox in two commands.
+For a new Debian or RPM installation on Linux (including WSL 2), use v0.1.12. Newer releases omit these packages. For macOS, see [Installation](/about/installation).
 
 <llms-ignore>
 
-<CommandTerminal command="curl -LsSf https://raw.githubusercontent.com/ai-openshell/openshell/main/install.sh | sh" />
+<CommandTerminal command="curl -LsSf https://raw.githubusercontent.com/ai-openshell/openshell/main/install.sh | OPENSHELL_VERSION=v0.1.12 sh" />
 
 </llms-ignore>
 
 <llms-only>
 
 ```shell
-curl -LsSf https://raw.githubusercontent.com/ai-openshell/openshell/main/install.sh | sh
+curl -LsSf https://raw.githubusercontent.com/ai-openshell/openshell/main/install.sh | OPENSHELL_VERSION=v0.1.12 sh
 openshell sandbox create
 ```
 
