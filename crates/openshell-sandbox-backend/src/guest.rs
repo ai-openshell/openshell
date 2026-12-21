@@ -36,20 +36,17 @@ pub struct GuestRuntimeProfile {
 }
 
 impl GuestRuntimeProfile {
-    /// Resolve the gateway request against the isolation available at launch.
-    pub fn for_launch(
+    /// Bind the authorized workload to the provisioned VM identity.
+    #[must_use]
+    pub const fn for_launch(
         auth: &openshell_core::jwt::SupervisorAuthBundle,
-        protected_guest: bool,
         uid: u32,
         gid: u32,
-    ) -> Result<Option<Self>, BackendError> {
-        match (protected_guest, auth.guest_root) {
-            (false, true) => Err(BackendError::Descriptor(
-                "guest root requires the protected VM runtime".into(),
-            )),
-            (false, false) => Ok(None),
-            (true, true) => Ok(Some(Self::vm_bpf_lsm())),
-            (true, false) => Ok(Some(Self::standard(uid, gid))),
+    ) -> Self {
+        if auth.guest_root {
+            Self::vm_bpf_lsm()
+        } else {
+            Self::standard(uid, gid)
         }
     }
 

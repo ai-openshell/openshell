@@ -593,6 +593,14 @@ pub struct BoundaryConfig {
 }
 
 impl BoundaryConfig {
+    /// Whether the driver provisioned GPU access for this workload.
+    #[must_use]
+    pub fn gpu_requested(&self) -> bool {
+        self.resource_claims
+            .get(crate::GPU_RESOURCE_CLAIM)
+            .is_some_and(|value| value == "true")
+    }
+
     /// Decode and validate the driver-admitted VM guest profile, if present.
     pub fn guest_profile(&self) -> Result<Option<crate::guest::GuestRuntimeProfile>, BackendError> {
         crate::guest::GuestRuntimeProfile::for_workload(

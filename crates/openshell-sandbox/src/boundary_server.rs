@@ -46,6 +46,7 @@ mod linux {
     use openshell_isolation_interface::contract::{
         BoundaryConfirmation, LoopbackTarget, ResolvedWorkloadIdentity,
     };
+    use openshell_sandbox_backend::ALLOW_EXTRA_SUPPLEMENTARY_GROUPS_RESOURCE_CLAIM;
     use openshell_sandbox_backend::backend_proto::{
         DescribeIsolationBackendRequest, DescribeIsolationBackendResponse, OpenBoundaryRequest,
         OpenBoundaryResponse, ResumeBoundaryRequest, SuspendBoundaryRequest,
@@ -67,9 +68,6 @@ mod linux {
     use openshell_sandbox_backend::sandbox_auth::{
         Promotion, SandboxAuthError, SandboxConnectionId, SandboxConnectionRegistry,
         SandboxProtocolAuthenticator, SandboxProtocolPrincipal,
-    };
-    use openshell_sandbox_backend::{
-        ALLOW_EXTRA_SUPPLEMENTARY_GROUPS_RESOURCE_CLAIM, GPU_RESOURCE_CLAIM,
     };
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     use tokio_stream::wrappers::ReceiverStream;
@@ -683,10 +681,7 @@ mod linux {
     }
 
     fn allows_runtime_supplementary_groups(config: &BoundaryConfig) -> bool {
-        config
-            .resource_claims
-            .get(GPU_RESOURCE_CLAIM)
-            .is_some_and(|value| value == "true")
+        config.gpu_requested()
             || config
                 .resource_claims
                 .get(ALLOW_EXTRA_SUPPLEMENTARY_GROUPS_RESOURCE_CLAIM)
@@ -4039,8 +4034,12 @@ mod linux {
             let accepted = match &*state {
                 RuntimeState::AwaitingAttach => {
                     if let Some(guest) = self.mode.guest() {
-                        let sandbox_policy: openshell_core::policy::SandboxPolicy =
+                        let mut sandbox_policy: openshell_core::policy::SandboxPolicy =
                             policy.clone().into();
+                        enrich_gpu_filesystem_paths(
+                            &mut sandbox_policy,
+                            self.config.gpu_requested(),
+                        );
                         if let Err(error) = guest.apply_policy(&sandbox_policy, "/sandbox") {
                             return guest_error(
                                 BoundaryErrorKind::Process,
@@ -4299,6 +4298,16 @@ mod linux {
             }
             let provider_file_count = provider_files.len();
             let mut policy: openshell_core::policy::SandboxPolicy = policy.into();
+            if enrich_gpu_filesystem_paths(&mut policy, self.config.gpu_requested()) {
+                openshell_ocsf::ocsf_emit!(
+                    openshell_ocsf::ConfigStateChangeBuilder::new(openshell_ocsf::ctx::ctx())
+                        .severity(openshell_ocsf::SeverityId::Informational)
+                        .status(openshell_ocsf::StatusId::Success)
+                        .state(openshell_ocsf::StateId::Enabled, "enriched")
+                        .message("Added workload-local GPU filesystem paths".to_string())
+                        .build()
+                );
+            }
             let ca_file_paths = if let Some(guest) = self.mode.guest() {
                 if let Err(error) = guest.install_provider_files(&provider_files) {
                     return guest_error(
@@ -4337,21 +4346,6 @@ mod linux {
                     Ok(paths) => paths,
                     Err(error) => return guest_error(BoundaryErrorKind::Process, error),
                 };
-                let gpu_requested = self
-                    .config
-                    .resource_claims
-                    .get(GPU_RESOURCE_CLAIM)
-                    .is_some_and(|value| value == "true");
-                if enrich_gpu_filesystem_paths(&mut policy, gpu_requested) {
-                    openshell_ocsf::ocsf_emit!(
-                        openshell_ocsf::ConfigStateChangeBuilder::new(openshell_ocsf::ctx::ctx())
-                            .severity(openshell_ocsf::SeverityId::Informational)
-                            .status(openshell_ocsf::StatusId::Success)
-                            .state(openshell_ocsf::StateId::Enabled, "enriched")
-                            .message("Added workload-local GPU filesystem paths".to_string())
-                            .build()
-                    );
-                }
                 policy.process.run_as_user = Some(self.config.workload_identity.uid.to_string());
                 policy.process.run_as_group = Some(self.config.workload_identity.gid.to_string());
                 if let Err(error) = self.network_broker.provider_files().replace(provider_files) {

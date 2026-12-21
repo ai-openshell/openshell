@@ -260,13 +260,13 @@ If the gateway is briefly unavailable while a VM starts, its supervisor retries 
 
 ### VM workload identity
 
-The libkrun driver starts a protected guest runtime for every sandbox. Workloads run as a non-root user by default. They can use pidfds and process groups to manage their own workers, including detached workers. A separate exec session cannot signal those workers.
+The VM driver starts the same protected guest runtime on libkrun and QEMU. Workloads run as a non-root user by default. They can use pidfds and process groups to manage their own workers, including detached workers. A separate exec session cannot signal those workers.
 
 The guest kernel must support BPF LSM, BTF and the cgroup v2 freezer. Standard workloads also require Landlock ABI 6 for signal isolation. If you supply your own firmware, a missing requirement prevents startup.
 
-Use `openshell sandbox create --privileged` to request guest root on libkrun. No separate gateway configuration is required. Launch fails if the runtime cannot enforce guest root. This excludes shared-kernel containers and GPU/VFIO guests. The workload starts as guest root and can create namespaces and mount filesystems such as `tmpfs` and `overlay`. OpenShell blocks direct access to backing disks, mounts of device filesystems, and administrative socket options on connections that the supervisor brokers.
+Use `openshell sandbox create --privileged` to request root inside the guest. No separate gateway configuration is required. Launch fails if the runtime cannot enforce guest root. QEMU/VFIO also requires matching NVIDIA kernel modules and accessible GPU devices. The workload starts as guest root and can create namespaces and mount filesystems such as `tmpfs` and `overlay`. OpenShell blocks direct access to backing disks, mounts of device filesystems, and administrative socket options on connections that the supervisor brokers.
 
-For guest root, omit `process.run_as_user` and `process.run_as_group`. Choose a mediated network policy and use `landlock.compatibility: best_effort`. The guest enforces filesystem rules with BPF LSM at startup. Recreate the sandbox to change these rules. Keep persistent files under `/sandbox`. Restarting a privileged libkrun VM clears other changes to the writable overlay.
+For guest root, omit `process.run_as_user` and `process.run_as_group`. Choose a mediated network policy and use `landlock.compatibility: best_effort`. The guest enforces filesystem rules with BPF LSM at startup. Recreate the sandbox to change these rules. Keep persistent files under `/sandbox`. Restarting a privileged VM clears other changes to the writable overlay.
 
 ### MicroVM Stop Durability
 
