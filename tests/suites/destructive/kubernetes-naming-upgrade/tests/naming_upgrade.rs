@@ -226,7 +226,7 @@ async fn legacy_and_hashed_names_survive_helm_upgrade(cx: &mut Context) -> Resul
     let new_workspace = cx.workspace(&"w".repeat(63 - cx.name("").len())).await?;
     let new_sandbox = new_workspace
         .sandbox("new")
-        .spec(|spec| spec.name = Some("s".repeat(63)))
+        .named("s".repeat(63))
         .command(["sleep", "infinity"])
         .create_ready()
         .await?;
