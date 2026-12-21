@@ -376,6 +376,10 @@ pub struct Config {
     /// Whether supervisors poll for configuration or receive it over their session.
     pub config_delivery_mode: ConfigDeliveryMode,
 
+    /// Stable membership interval before autoscaling permits scale-in, in seconds.
+    /// Applies to gateway and shared supervisor membership; zero skips the timed wait.
+    pub membership_settle_secs: u32,
+
     /// TLS configuration.  When `None`, the server listens on plaintext HTTP.
     pub tls: Option<TlsConfig>,
 
@@ -1395,6 +1399,7 @@ impl Config {
             log_level: default_log_level(),
             policy_validation_failure_mode: PolicyValidationFailureMode::default(),
             config_delivery_mode: ConfigDeliveryMode::default(),
+            membership_settle_secs: 30,
             tls,
             oidc: None,
             auth: GatewayAuthConfig::default(),
@@ -1512,7 +1517,8 @@ impl Config {
         self
     }
 
-    /// Register a Unix domain socket endpoint for a named remote driver.
+    /// Register the endpoint of a named remote driver: a Unix domain socket path, or on
+    /// Windows a local named pipe path such as `\\.\pipe\name`.
     #[must_use]
     pub fn with_compute_driver_endpoint(
         mut self,
