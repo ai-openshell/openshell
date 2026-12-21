@@ -1,0 +1,71 @@
+# SPDX-License-Identifier: Apache-2.0
+
+# Example provider profile. OpenShell does not load it; import it explicitly:
+#   openshell provider profile lint   -f providers/snowflake.yaml
+#   openshell provider profile import -f providers/snowflake.yaml --global
+#
+# Copy and edit this file rather than importing it unchanged. `binaries` is the
+# least-privilege control that decides which processes may reach the endpoints
+# below, so it has to name the paths in *your* image.
+#
+# Client binaries:   Snowflake Cortex Code CLI (cortex).
+# Reference layout:  /sandbox/coco-*/cortex and
+#                    /sandbox/.local/share/cortex/*/cortex. These are example
+#                    install paths. Check where the CLI lands in your image and
+#                    edit `binaries` before importing.
+# Credential scope:  SNOWFLAKE_TOKEN, a programmatic access token. The sandbox
+#                    holds a placeholder. The proxy substitutes it only in the
+#                    body of POST /session/v1/login-request on the account host
+#                    below. The path placement is unused on purpose, so the
+#                    token is not written into Authorization, another header, a
+#                    query string, or a path segment.
+# Endpoint access:   one account host, port 443, L7 enforced, POST
+#                    /session/v1/login-request only. The other standard methods
+#                    on that path are denied. No other host is declared, so the
+#                    token cannot be sent to a different Snowflake account.
+#                    Replace myorg-myaccount.snowflakecomputing.com before
+#                    importing. Do not widen it to *.snowflakecomputing.com.
+#                    Other paths on this host are not granted here. A second
+#                    endpoint on the same host must agree on
+#                    request_body_credential_rewrite, and enabling rewrite for
+#                    the rest of the host would substitute the token into other
+#                    request bodies. Grant later API paths from sandbox policy.
+# Smoke test:        openshell sandbox create --provider <name> -- cortex
+#
+# Not verified against Snowflake, the programmatic access token sign-in body,
+# TLS to an account, the cortex CLI, or the install paths above.
+
+id: snowflake
+display_name: Snowflake
+description: Snowflake account access with a token substituted at sign-in only
+category: data
+credentials:
+  - name: token
+    description: Snowflake programmatic access token
+    env_vars: [SNOWFLAKE_TOKEN]
+    required: true
+    auth_style: path
+    path_template: /openshell-unused/{credential}
+discovery:
+  credentials: [token]
+endpoints:
+  # Sign-in is the only request whose body may carry the token, and the only
+  # path this credential is bound to. POST only.
+  - host: myorg-myaccount.snowflakecomputing.com
+    port: 443
+    path: /session/v1/login-request
+    protocol: rest
+    enforcement: enforce
+    rules:
+      - allow: { method: POST, path: /session/v1/login-request }
+    deny_rules:
+      - { method: GET, path: /session/v1/login-request }
+      - { method: HEAD, path: /session/v1/login-request }
+      - { method: PUT, path: /session/v1/login-request }
+      - { method: PATCH, path: /session/v1/login-request }
+      - { method: DELETE, path: /session/v1/login-request }
+      - { method: OPTIONS, path: /session/v1/login-request }
+    request_body_credential_rewrite: true
+binaries:
+  - /sandbox/coco-*/cortex
+  - /sandbox/.local/share/cortex/*/cortex
