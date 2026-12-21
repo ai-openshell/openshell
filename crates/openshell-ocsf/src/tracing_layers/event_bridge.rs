@@ -132,6 +132,7 @@ macro_rules! ocsf_emit {
 mod tests {
     use super::*;
     use crate::enums::SeverityId;
+    use crate::events::EventClass;
     use crate::events::base_event::BaseEventData;
     use crate::events::{BaseEvent, OcsfEvent};
     use crate::objects::{Metadata, Product};
@@ -155,10 +156,7 @@ mod tests {
     fn test_event() -> OcsfEvent {
         OcsfEvent::Base(BaseEvent {
             base: BaseEventData::new(
-                0,
-                "Base Event",
-                0,
-                "Uncategorized",
+                EventClass::Base,
                 99,
                 "Other",
                 SeverityId::Informational,
@@ -167,7 +165,6 @@ mod tests {
                     product: Product::openshell_sandbox("0.1.0"),
                     profiles: vec![],
                     uid: None,
-                    log_source: None,
                     correlation_uid: None,
                 },
             ),

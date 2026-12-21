@@ -150,7 +150,7 @@ openshell provider create --name my-openai --type openai \
   --credential OPENAI_API_KEY
 ```
 
-Bare `KEY` reads the value from the environment variable of that name and avoids placing the secret in shell history. Use `KEY=VALUE` only when the user explicitly accepts that exposure.
+Export each credential under a name listed in `env_vars`. For a broker-only credential with no `env_vars`, use the credential's `name`, such as `subject_token`. Pass the exported name with `--credential KEY`.
 
 Other credential sources are `--from-gcloud-adc` for compatible profiles and `--runtime-credentials` when the gateway or sandbox resolves the required credentials at runtime.
 
@@ -221,7 +221,7 @@ openshell profile import --url https://example.com/profiles/my-profile.yaml
 binary grants before importing it. The URL path must end in `.yaml`, `.yml`, or
 `.json`; downloads are limited to 1 MiB and 15 seconds.
 
-Use `profile describe` to inspect a definition's credential metadata, endpoints, TLS handling, MCP access settings, rule counts, binaries, source, and scope before creating a provider. Check for `tls: skip` and the uninspected-credential opt-in before relying on displayed L7 rules. List and describe accept table, JSON, and YAML output; use structured output for complete rule definitions, `--workspace` for a workspace catalog, or `--global` for platform scope. Use `profile export` when preparing an editable definition, `profile update <id> --file <file>` to replace an existing custom profile with its current resource version, and `profile delete <id>...` to remove custom profiles. Provider instances remain under `provider`.
+Use `profile describe` to inspect a definition's credential metadata, endpoints, TLS handling, MCP access settings, rule counts, binaries, source, and scope before creating a provider. Check for `tls: skip`, the uninspected-credential opt-in, and the plaintext-credential opt-in before relying on displayed L7 rules. List and describe accept table, JSON, and YAML output; use structured output for complete rule definitions, `--workspace` for a workspace catalog, or `--global` for platform scope. Use `profile export` when preparing an editable definition, `profile update <id> --file <file>` to replace an existing custom profile with its current resource version, and `profile delete <id>...` to remove custom profiles. Provider instances remain under `provider`.
 
 Existing scripts can continue using `provider list-profiles` and `provider profile export/import/update/lint/delete`. These commands share the top-level handlers and preserve their arguments, output options, and workspace/global flags. Prefer `profile` when writing new commands.
 
@@ -262,6 +262,12 @@ For browser sign-in with a public OAuth client, use `openshell provider refresh 
 Prefer `--secret-material-env KEY[=ENVVAR]` for secret refresh material. `--material KEY=VALUE` is for non-secret material; `--secret-material-key` marks supplied material keys as secret.
 
 When many providers share one OAuth client secret, store it once as a workspace secret and reference it with `--material-secret client_secret=NAME`. Rotating it with `openshell secret update` reaches every referencing provider at its next refresh. A secret only reaches its allowed token endpoints (`--allowed-endpoint` at creation); one without them is reveal-only and cannot be referenced. On a gateway with `enable_secret_endpoint_updates`, an mTLS operator can change them with `openshell secret update-endpoints NAME --add URL|--remove URL|--clear`. and `openshell secret delete` fails while a refresh references it; run `openshell provider refresh inline-secrets` to copy the value into the provider first. The gateway operator must set `enable_workspace_secrets`. See `openshell secret --help`.
+
+For OAuth JWT Bearer grants, check `openshell provider refresh configure --help`
+for `oauth2-jwt-bearer` and follow the
+[JWT Bearer setup guide](https://docs.nvidia.com/openshell/latest/how-it-works/providers/profiles#oauth-jwt-bearer-grants).
+Use `--runtime-credentials` to create the provider without an initial token.
+Check refresh status before attaching it to a sandbox.
 
 For GitHub App installations, check installed refresh help for
 `github-app-installation` and read the
@@ -506,6 +512,9 @@ whether attachment is available. A nonzero main-process exit under
 `on-failure`, or any exit under `always`,
 moves the sandbox to `Starting` during backoff and resource replacement. Connect
 and exec commands resume after the new supervisor session makes it `Ready`.
+`sandbox exec` waits up to its readiness budget (45 seconds by default) for that
+`Ready` when the sandbox reads `Provisioning` or `Starting`, instead of failing
+on the first read.
 An explicit `sandbox stop` cancels a pending restart.
 
 ### Upload and download files
@@ -550,6 +559,11 @@ command exited successfully. A descendant that keeps an inherited output pipe
 open for more than 30 seconds after the command exits triggers that failure.
 Check whether the command ran before retrying work with side effects. Use
 `sandbox connect` to attach to the canonical main process.
+If the sandbox is `Provisioning` or `Starting`, such as during a shared
+supervisor takeover, exec waits up to 45 seconds for it to reach `Ready` before
+starting the command (`--exec-wait-timeout SECONDS` or
+`OPENSHELL_EXEC_WAIT_TIMEOUT`; `0` fails immediately). Any other
+phase fails immediately, and wait progress goes to stderr.
 Use `--env` only for non-secret values. Attach credentials to the sandbox with a
 provider instead of passing API keys, tokens, or other secrets to `sandbox exec`.
 

@@ -74,7 +74,8 @@ filesystem_policy:
 | `compatibility` | string | `best_effort` | `best_effort` or `hard_requirement` |
 
 Both values skip individual paths that are missing or that the workload cannot
-open. If none of the listed paths can be applied, launch fails in either mode.
+open. Launch on Linux requires at least one usable path after OpenShell adds
+any runtime paths and applies `include_workdir`.
 They differ when Landlock fails to build or enforce the policy's rules:
 
 | Value | Behavior |
@@ -201,6 +202,7 @@ and middleware.
 | `request_body_credential_rewrite` | bool | `false` | Replaces ordinary static credential placeholders in REST bodies, including those with declared HTTP placement. |
 | `websocket_credential_rewrite` | bool | `false` | Replaces ordinary static credential placeholders in client WebSocket text messages, including those with declared HTTP placement. Requires `protocol: websocket`. |
 | `allow_uninspected_credentials` | bool | `false` | Allows a provider-credentialed endpoint to omit request inspection or use `tls: skip`. |
+| `allow_plaintext_credentials` | bool | `false` | Allows OpenShell to send provider credentials to the upstream over plaintext HTTP on an endpoint without `protocol`. Anyone on the network path to the upstream can read them. Not valid with `protocol` or `tls: skip`. Refer to [Dynamic Token Grants](/how-it-works/providers/profiles#dynamic-token-grants). |
 | `credential_signing` | string | None | AWS request signing: `sigv4`, `sigv4:body`, or `sigv4:no_body`. |
 | `signing_service` | string | None | AWS service name, such as `bedrock` or `s3`. Required with `credential_signing`. |
 | `signing_region` | string | From hostname | AWS region override, such as `us-east-1`. |
@@ -302,7 +304,8 @@ The matcher fields depend on the endpoint's `protocol`.
 
 In an allow rule, every value of a repeated query parameter must match. In a
 deny rule, every configured parameter must be present, and one matching value
-per parameter is enough.
+per parameter is enough. When a REST query rule applies, separate parameters
+with `&` and encode a semicolon in a name or value as `%3B`.
 
 ```yaml showLineNumbers={false}
 rules:

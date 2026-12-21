@@ -335,6 +335,11 @@ pub fn with_runtime_class(mut pod: Pod, class: &str) -> Pod {
     pod
 }
 
+pub enum ProviderIdentity<'a> {
+    WorkloadApi(&'a str),
+    Gateway,
+}
+
 #[allow(clippy::too_many_arguments, clippy::similar_names)]
 pub fn supervisor_pod(
     namespace: &str,
@@ -360,7 +365,7 @@ pub fn supervisor_pod(
     proxy_connect_by_hostname: bool,
     upstream_proxy_ca_bundle_staged: bool,
     ipv6_egress_args: &[String],
-    provider_spiffe_socket_path: Option<&str>,
+    provider_identity: Option<ProviderIdentity<'_>>,
     // Name and expected full digest of a gateway-normalized destination trust
     // generation. The ConfigMap is mounted only in this dedicated control Pod;
     // it is deliberately absent from the workload Pod and its bootstrap Secret.
@@ -558,7 +563,9 @@ pub fn supervisor_pod(
             }),
         ));
     }
-    if let Some(socket_path) = provider_spiffe_socket_path {
+    if matches!(provider_identity, Some(ProviderIdentity::Gateway)) {
+        command.push("--gateway-provider-tokens".into());
+    } else if let Some(ProviderIdentity::WorkloadApi(socket_path)) = provider_identity {
         environment.push(env_var(
             openshell_core::sandbox_env::PROVIDER_SPIFFE_WORKLOAD_API_SOCKET,
             socket_path,
@@ -856,7 +863,7 @@ fn control_labels(sandbox_id: &str, gateway_id: &str) -> BTreeMap<String, String
 /// The gateway may redirect the supervisor to a specific replica by pod
 /// address, which the server certificate does not name. Verifying every dial
 /// against the configured endpoint's host keeps those redirects valid.
-fn gateway_tls_server_name(grpc_endpoint: &str) -> Option<String> {
+pub fn gateway_tls_server_name(grpc_endpoint: &str) -> Option<String> {
     let uri = grpc_endpoint.parse::<tonic::transport::Uri>().ok()?;
     if uri.scheme_str() != Some("https") {
         return None;
@@ -868,7 +875,7 @@ fn gateway_tls_server_name(grpc_endpoint: &str) -> Option<String> {
 fn env_var(name: &str, value: &str) -> EnvVar {
     EnvVar {
         name: name.to_string(),
-        value: Some(value.to_string()),
+        value: Some(value.replace('$', "$$")),
         ..Default::default()
     }
 }
@@ -1216,6 +1223,62 @@ mod tests {
             "http://collector:4317"
         );
         assert_eq!(environment["TRACEPARENT"], TRACEPARENT);
+    }
+
+    /// The supervisor reads the sandbox's command from an environment variable.
+    /// Kubernetes rewrites environment values before the container starts: `$$`
+    /// becomes `$`, and `$(NAME)` becomes the value of an earlier variable. Left
+    /// unescaped, `echo $$` would run as `echo $`, and `$(OPENSHELL_SANDBOX)`
+    /// would become the sandbox name instead of reaching the shell. Kubernetes
+    /// turns each escaped `$$` back into `$`, so the command arrives unchanged.
+    #[test]
+    fn supervisor_pod_escapes_dollars_in_the_main_process_spec() {
+        let spec = r#"{"version":1,"command":["sh","-c","echo $$ $HOME $(OPENSHELL_SANDBOX)"],"tty":false}"#;
+        let pod = supervisor_pod(
+            "sandbox",
+            &SandboxRuntimeNames::new("pair"),
+            "pair",
+            "demo",
+            "gateway",
+            "supervisor:latest",
+            None,
+            "sandbox-sa",
+            1000,
+            1000,
+            &[],
+            "https://gateway:8080",
+            SupervisorClientTls::Disabled,
+            spec,
+            "info",
+            600,
+            None,
+            None,
+            None,
+            false,
+            false,
+            false,
+            &[],
+            None,
+            None,
+            owner(),
+            &[],
+            None,
+        )
+        .expect("render supervisor Pod");
+        let environment = pod.spec.expect("Pod spec").containers[0]
+            .env
+            .clone()
+            .unwrap_or_default();
+        let value = environment
+            .iter()
+            .find(|variable| variable.name == openshell_core::sandbox_env::MAIN_PROCESS_SPEC)
+            .and_then(|variable| variable.value.as_deref());
+        assert_eq!(
+            value,
+            Some(
+                r#"{"version":1,"command":["sh","-c","echo $$$$ $$HOME $$(OPENSHELL_SANDBOX)"],"tty":false}"#
+            )
+        );
     }
 
     #[test]

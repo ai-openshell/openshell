@@ -824,6 +824,87 @@ fn provider_settings_apply_with_cedar_inspection() {
 }
 
 #[test]
+fn plaintext_opt_in_requires_a_matching_provider_binary() {
+    use openshell_core::proto::{NetworkBinary, NetworkEndpoint};
+    use openshell_policy_runtime_interface::PolicyBackend;
+
+    let mut policy = provider_policy(
+        CONNECT_ONLY,
+        vec![NetworkEndpoint {
+            host: "api.example.com".into(),
+            port: 443,
+            provider_credentialed: true,
+            allow_uninspected_credentials: true,
+            allow_plaintext_credentials: true,
+            ..Default::default()
+        }],
+    );
+    // A second profile for the same destination only opts in for another binary.
+    let mut other = policy.provider_credential_rules["_provider_work"].clone();
+    other.name = "_provider_other".into();
+    other.binaries.push(NetworkBinary {
+        path: "/usr/bin/node".into(),
+    });
+    policy
+        .provider_credential_rules
+        .insert(other.name.clone(), other);
+    let mut input = curl_input("api.example.com");
+    input.ancestors.push("/opt/tools/runner".into());
+    for (binary, expected) in [
+        (None, false),
+        (Some("/usr/bin/node"), false),
+        (Some("/usr/bin/curl"), true),
+        (Some("/opt/tools/*"), true),
+        (Some("/opt/*"), false),
+        (Some("/opt/[*/runner"), false),
+    ] {
+        policy
+            .provider_credential_rules
+            .get_mut("_provider_work")
+            .unwrap()
+            .binaries = binary
+            .into_iter()
+            .map(|path| NetworkBinary { path: path.into() })
+            .collect();
+        let engine = CedarOnlyEngine::from_proto(&policy).unwrap();
+        let guards = engine.endpoint_credential_guards(&input).unwrap();
+        assert_eq!(guards.len(), 2);
+        assert!(
+            guards
+                .iter()
+                .all(|guard| guard.provider_credentialed && guard.allow_uninspected_credentials)
+        );
+        assert_eq!(
+            guards
+                .iter()
+                .filter(|guard| guard.allow_plaintext_credentials)
+                .count(),
+            usize::from(expected),
+            "{binary:?}"
+        );
+        assert!(
+            engine
+                .credential_guards(&input.host, input.port)
+                .unwrap()
+                .iter()
+                .all(|guard| !guard.allow_plaintext_credentials)
+        );
+
+        let unknown = NetworkInput {
+            binary_path: std::path::PathBuf::new(),
+            ..input.clone()
+        };
+        assert!(
+            engine
+                .endpoint_credential_guards(&unknown)
+                .unwrap()
+                .iter()
+                .all(|guard| !guard.allow_plaintext_credentials)
+        );
+    }
+}
+
+#[test]
 fn uninspected_credentialed_endpoint_is_refused_at_connect() {
     // Cedar allows the connection but has no HttpRequest policy for it,
     // so it would be relayed without inspection.
@@ -2207,6 +2288,39 @@ fn with_query(query: &[(&str, &[&str])]) -> L7RequestInfo {
             .collect(),
         ..request("GET", "/download")
     }
+}
+
+#[test]
+fn rest_query_rules_include_deciding_policies_and_token_grants() {
+    let reads_query = |source: &str, endpoint| {
+        let mut policy = provider_policy(source, vec![endpoint]);
+        policy
+            .provider_credential_rules
+            .get_mut("_provider_work")
+            .expect("provider rule")
+            .binaries
+            .push(openshell_core::proto::NetworkBinary {
+                path: "/usr/bin/curl".to_string(),
+            });
+        let engine = CedarOnlyEngine::from_proto(&policy).expect("policy loads");
+        engine
+            .l7_handle(engine.current_generation())
+            .reads_http_query()
+            .expect("tunnel reads pinned policy")
+    };
+    let mut endpoint = owned_endpoint("owner", "/a/**", "GET");
+    assert!(!reads_query(POLICY, endpoint.clone()));
+    assert!(reads_query(QUERY_POLICY, endpoint.clone()));
+
+    let rule = endpoint.rules[0].allow.as_mut().expect("allow rule");
+    rule.query.insert(
+        "tag".to_string(),
+        openshell_core::proto::L7QueryMatcher {
+            glob: "sample".to_string(),
+            ..Default::default()
+        },
+    );
+    assert!(reads_query(POLICY, endpoint));
 }
 
 #[test]

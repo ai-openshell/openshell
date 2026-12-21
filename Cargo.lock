@@ -4779,30 +4779,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "openshell-driver-mxc"
-version = "0.0.0"
-dependencies = [
- "base64 0.22.1",
- "futures",
- "noyalib",
- "openshell-core",
- "openshell-crypto",
- "openshell-ocsf",
- "openshell-policy",
- "openshell-supervisor-network",
- "serde",
- "serde_json",
- "tempfile",
- "thiserror 2.0.21",
- "tokio",
- "tokio-stream",
- "tonic",
- "tracing",
- "uuid",
- "windows",
-]
-
-[[package]]
 name = "openshell-driver-sdk"
 version = "0.0.0"
 dependencies = [
@@ -4880,7 +4856,6 @@ dependencies = [
  "openshell-crypto",
  "openshell-driver-kubernetes",
  "openshell-driver-launch",
- "openshell-driver-mxc",
  "openshell-driver-sdk",
  "openshell-otel",
  "openshell-otel-test-support",
@@ -10176,9 +10151,9 @@ dependencies = [
 
 [[package]]
 name = "z3"
-version = "0.22.0"
+version = "0.25.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "602314e47f55c051a0844ae386f20fdb22a36d8475bea38a2c222eb411749f58"
+checksum = "ede7383c1d90b654ec09b15eb797b84fba67e35cde051daebd5d803a65c07ad0"
 dependencies = [
  "log",
  "z3-sys",

@@ -14,6 +14,7 @@
 //! external endpoint; it does not switch on driver names.
 
 mod auth;
+mod autoscaling;
 pub mod certgen;
 pub mod cli;
 mod compute;
@@ -695,7 +696,8 @@ impl ServerState {
         let compute = compute.with_child_sandboxes(config.enable_child_sandboxes);
         compute.configure_ssh_identities(credentials.clone());
         let service_route_index = Arc::new(service_routing::ServiceRouteIndex::new(
-            config.service_routing_discriminator().map(str::to_string),
+            config.name.clone(),
+            config.service_routing.service_hostname_format,
         ));
         compute.configure_service_route_index(Arc::clone(&service_route_index));
         let peer_endpoint = derive_peer_endpoint(&config);
@@ -1120,6 +1122,9 @@ pub(crate) async fn run_server(
             validate_peer_endpoint_scheme(&state.config, peer_endpoint)?;
         }
         controller.set_peer_endpoint(state.peer_endpoint.clone().unwrap_or_default());
+        let mut refresh_verifier = Arc::new(
+            auth::supervisor_token::SupervisorTokenAuthenticator::new(authority.clone()),
+        );
         if let Some(account) = controller.host_account() {
             let client = kube::Client::try_default().await.map_err(|error| {
                 Error::config(format!(
@@ -1127,7 +1132,7 @@ pub(crate) async fn run_server(
                      in-cluster client failed: {error}"
                 ))
             })?;
-            let resolver = Arc::new(auth::peer::LiveGatewayPeerResolver::new(
+            let live = Arc::new(auth::peer::LiveGatewayPeerResolver::new(
                 client,
                 &account.namespace,
                 openshell_supervisor_control::SUPERVISOR_IDENTITY_TOKEN_AUDIENCE.to_string(),
@@ -1135,13 +1140,18 @@ pub(crate) async fn run_server(
                 Vec::new(),
             ));
             let resolver = Arc::new(auth::peer::CachingGatewayPeerResolver::new(
-                resolver,
+                live.clone(),
                 auth::peer::peer_token_cache_ttl_from_env(),
             ));
             state.supervisor_authenticator = Some(Arc::new(
                 auth::supervisor_token::SupervisorTokenAuthenticator::new(authority.clone())
                     .with_identity_resolver(resolver, account.identity_required),
             ));
+            // A cached proof could outlive its Pod, so refreshes look it up live.
+            refresh_verifier = Arc::new(
+                auth::supervisor_token::SupervisorTokenAuthenticator::new(authority.clone())
+                    .with_identity_resolver(live, account.identity_required),
+            );
             info!(
                 namespace = %account.namespace,
                 service_account = %account.service_account,
@@ -1154,6 +1164,18 @@ pub(crate) async fn run_server(
                  token, but the compute driver registered no ServiceAccount for shared supervisors",
             ));
         }
+        controller.set_credential_verifier(Arc::new(move |refresh| {
+            let verifier = refresh_verifier.clone();
+            Box::pin(async move {
+                verifier
+                    .verify(
+                        &refresh.supervisor_token,
+                        Some(refresh.identity_token.as_str()),
+                    )
+                    .await
+                    .map_err(|rejection| rejection.status)
+            })
+        }));
         supervisor_pool::SupervisorPool::new(
             state.store.clone(),
             controller.clone(),
@@ -1166,7 +1188,10 @@ pub(crate) async fn run_server(
                 .enabled
                 .then_some(config.supervisor_app_listener.port),
         )
-        .start(shutdown_rx.clone());
+        .start(
+            shutdown_rx.clone(),
+            Duration::from_secs(u64::from(config.membership_settle_secs)),
+        );
         spawn_supervisor_token_refresh(authority, ttl, controller.clone(), shutdown_rx.clone());
     }
 
@@ -1186,7 +1211,10 @@ pub(crate) async fn run_server(
             state.credentials.clone(),
             state.replica_id.clone(),
         );
-        pool.start(shutdown_rx.clone());
+        pool.start(
+            shutdown_rx.clone(),
+            Duration::from_secs(u64::from(config.membership_settle_secs)),
+        );
         state.dedicated_warm_pool = Some(pool);
     }
 
@@ -1322,11 +1350,18 @@ pub(crate) async fn run_server(
     // first snapshots observe the post-start backend state. Explicitly stopped
     // sandboxes remain stopped.
     ensure_default_workspace(&store).await?;
-    state
-        .service_route_index
-        .rebuild(&state.store)
-        .await
-        .map_err(|error| Error::config(format!("service routing index rebuild failed: {error}")))?;
+    if !service_routing::uses_indexed_fallback(
+        &store,
+        config.service_routing.service_hostname_format,
+    ) {
+        state
+            .service_route_index
+            .rebuild(&state.store)
+            .await
+            .map_err(|error| {
+                Error::config(format!("service routing index rebuild failed: {error}"))
+            })?;
+    }
     grpc::policy::validate_provider_composition_startup_preflight(&state)
         .await
         .map_err(|error| {
@@ -2557,6 +2592,13 @@ impl ComputeDriverConfigContext<'_> {
     }
 
     #[must_use]
+    pub fn spiffe_broker_configured(&self) -> bool {
+        self.driver_startup
+            .file
+            .is_some_and(|file| file.openshell.gateway.spiffe_broker.is_some())
+    }
+
+    #[must_use]
     pub fn gateway_tls_enabled(&self) -> bool {
         self.driver_startup.gateway_tls_enabled
     }
@@ -2590,6 +2632,8 @@ pub struct ComputeDriverBuildContext<'a> {
     shutdown_rx: watch::Receiver<bool>,
     shared_supervision: &'a OnceLock<openshell_supervisor_control::SharedSupervision>,
     dedicated_warm_supervision: &'a OnceLock<openshell_supervisor_control::SharedSupervision>,
+    /// Shared by both supervision handles and the compute runtime.
+    reconciler_leadership: openshell_supervisor_control::warm_pool::ReconcilerLeadership,
     /// Recovery deadline from `[openshell.gateway.supervisor_pool]`, when
     /// configured.
     supervisor_recovery_timeout_secs: Option<u32>,
@@ -2640,7 +2684,11 @@ impl ComputeDriverBuildContext<'_> {
     /// This does not enable the shared supervisor stream or mint host tokens.
     pub fn dedicated_warm_supervision(&self) -> openshell_supervisor_control::SharedSupervision {
         self.dedicated_warm_supervision
-            .get_or_init(openshell_supervisor_control::SharedSupervision::new)
+            .get_or_init(|| {
+                openshell_supervisor_control::SharedSupervision::with_reconciler_leadership(
+                    self.reconciler_leadership.clone(),
+                )
+            })
             .clone()
     }
 
@@ -2654,7 +2702,10 @@ impl ComputeDriverBuildContext<'_> {
     pub fn shared_supervision(&self) -> openshell_supervisor_control::SharedSupervision {
         self.shared_supervision
             .get_or_init(|| {
-                let supervision = openshell_supervisor_control::SharedSupervision::new();
+                let supervision =
+                    openshell_supervisor_control::SharedSupervision::with_reconciler_leadership(
+                        self.reconciler_leadership.clone(),
+                    );
                 if let Some(recovery_timeout_secs) = self.supervisor_recovery_timeout_secs {
                     supervision.set_recovery_timeout_secs(recovery_timeout_secs);
                 }
@@ -2805,6 +2856,8 @@ async fn build_compute_runtime(
         ConfiguredComputeDriver::Registered(registration) => {
             let shared_supervision = OnceLock::new();
             let dedicated_warm_supervision = OnceLock::new();
+            let reconciler_leadership =
+                openshell_supervisor_control::warm_pool::ReconcilerLeadership::default();
             let build_context = ComputeDriverBuildContext {
                 config: ComputeDriverConfigContext {
                     driver_name: &registration.name,
@@ -2816,6 +2869,7 @@ async fn build_compute_runtime(
                 shutdown_rx,
                 shared_supervision: &shared_supervision,
                 dedicated_warm_supervision: &dedicated_warm_supervision,
+                reconciler_leadership: reconciler_leadership.clone(),
                 gateway_launch_signing_enabled: config.gateway_jwt.is_some(),
                 supervisor_recovery_timeout_secs: supervisor_pool
                     .and_then(|pool| pool.recovery_timeout_secs),
@@ -2835,6 +2889,15 @@ async fn build_compute_runtime(
             if supervisor_pool.is_some() && supervisor_host.is_none() {
                 return Err(Error::config(SUPERVISOR_POOL_WITHOUT_HOST));
             }
+            #[cfg(unix)]
+            if supervisor_host.is_some() {
+                let sandboxes = supervisor_pool_limits.max_pool_instances(1);
+                openshell_core::rlimit::warn_if_nofile_limit_below(
+                    sandboxes,
+                    GATEWAY_DESCRIPTORS_PER_SANDBOX,
+                    &format!("max_members_per_gateway x max_instances_per_member={sandboxes}"),
+                );
+            }
             match instance {
                 ComputeDriverInstance::InProcess(driver) => ComputeRuntime::from_driver(
                     registration.name,
@@ -2851,6 +2914,7 @@ async fn build_compute_runtime(
                     Error::execution(format!("failed to create compute runtime: {error}"))
                 })?
                 .with_dedicated_warm_supervision(dedicated_warm_supervision.into_inner())
+                .with_reconciler_leadership(reconciler_leadership)
                 .with_supervisor_host(supervisor_host)
                 .with_image_update_driver(image_updates),
                 ComputeDriverInstance::ManagedRemote(_) if supervisor_host.is_some() => {
@@ -2988,6 +3052,12 @@ fn validate_compute_driver_config(
 const SUPERVISOR_POOL_WITHOUT_HOST: &str = "openshell.gateway.supervisor_pool tunes the shared \
      supervisor pool, but no compute driver hosts sandboxes on it; set the Kubernetes driver's \
      supervisor_topology = \"gateway\" or remove the table";
+
+/// Descriptors the gateway holds per sandbox on a shared supervisor in
+/// steady state: the sandbox's session connection, with headroom for client
+/// connections. A replica can hold more sessions while another fails over.
+#[cfg(unix)]
+const GATEWAY_DESCRIPTORS_PER_SANDBOX: u64 = 2;
 
 /// Refuse `[openshell.gateway.supervisor_pool]` unless the selected driver
 /// hosts sandboxes on the shared supervisor pool.
@@ -3518,6 +3588,8 @@ mod tests {
                 detected: crate::DetectedSlot::default(),
                 image_preparation_timeout: Duration::from_mins(30),
                 dedicated_warm_supervision: &std::sync::OnceLock::new(),
+                reconciler_leadership:
+                    openshell_supervisor_control::warm_pool::ReconcilerLeadership::default(),
                 supervisor_recovery_timeout_secs: configured,
                 supervisor_pool_limits: limits,
                 gateway_launch_signing_enabled: false,
@@ -3628,6 +3700,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn websocket_tunnel_rejects_upgrades_with_an_origin() {
+        use tokio_tungstenite::tungstenite::{Error, client::IntoClientRequest};
+
+        let (addr, shutdown, handle) =
+            start_plaintext_gateway_listener_with(|config| config.enable_websocket_tunnel = true)
+                .await;
+        let url = format!("ws://{addr}/_ws_tunnel");
+        for origin in ["https://app.example", "null", &format!("http://{addr}")] {
+            let mut request = url.as_str().into_client_request().unwrap();
+            request
+                .headers_mut()
+                .insert(http::header::ORIGIN, origin.parse().unwrap());
+            let status = match tokio_tungstenite::connect_async(request).await {
+                Ok(_) => panic!("unexpected WebSocket upgrade for Origin: {origin}"),
+                Err(Error::Http(response)) => response.status(),
+                Err(error) => panic!("unexpected WebSocket handshake error: {error}"),
+            };
+            assert_eq!(status, StatusCode::FORBIDDEN, "Origin: {origin}");
+        }
+        stop_listener(shutdown, handle).await;
+    }
+
+    #[tokio::test]
     async fn websocket_tunnel_is_mounted_only_when_enabled() {
         let state = test_state("127.0.0.1:17670".parse().unwrap(), true).await;
         let response = super::http_router(state.clone())
@@ -3648,23 +3743,17 @@ mod tests {
         assert_ne!(response.status(), StatusCode::NOT_FOUND);
     }
 
-    /// The CLI's edge tunnel proxy carries gRPC over `/_ws_tunnel` to the
-    /// production gateway listener when the tunnel is enabled. The listener
-    /// is plaintext: the proxy trusts only the system store, so it can't
-    /// reach a listener with a test CA.
+    /// The SDK's edge channel carries gRPC over the production tunnel handler.
     #[tokio::test]
-    async fn edge_tunnel_proxy_reaches_grpc_through_websocket_tunnel() {
+    async fn edge_channel_reaches_grpc_through_websocket_tunnel() {
         let (addr, shutdown, handle) =
             start_plaintext_gateway_listener_with(|config| config.enable_websocket_tunnel = true)
                 .await;
-        let proxy =
-            openshell_sdk::edge_tunnel::start_tunnel_proxy(&format!("http://{addr}"), "edge-token")
+        let channel =
+            openshell_sdk::transport::build_edge_channel(&format!("http://{addr}"), "edge-token")
                 .await
                 .unwrap();
-
-        let mut client = OpenShellClient::connect(format!("http://{}", proxy.local_addr))
-            .await
-            .unwrap();
+        let mut client = OpenShellClient::new(channel);
         let response = client.health(HealthRequest {}).await.unwrap().into_inner();
         assert_eq!(response.status, ServiceStatus::Healthy as i32);
 
