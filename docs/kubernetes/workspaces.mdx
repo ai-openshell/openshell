@@ -58,7 +58,7 @@ helm upgrade --install openshell \
 Keep the chart-managed cluster RBAC enabled, or have a cluster administrator
 apply the rendered `ClusterRole` and `ClusterRoleBinding` before installing as
 a namespace administrator. Managed mode needs cluster-scoped permissions to
-get, list, create, and delete namespaces and to manage sandbox resources in them. See
+get, create, and delete namespaces and to manage sandbox resources in them. See
 [Installing without cluster-admin](/kubernetes/setup#installing-without-cluster-admin)
 for the separate RBAC procedure. The driver creates the sandbox
 `ServiceAccount` in each managed namespace; do not install the
@@ -75,6 +75,12 @@ stable because it identifies namespace ownership and contributes to the hash.
 The gateway ID must be a valid Kubernetes DNS label. See the
 [gateway configuration reference](/how-it-works/gateways/configuration#kubernetes)
 for the driver fields.
+
+During an upgrade, update all gateway replicas and standalone Kubernetes
+drivers before provisioning new managed namespaces. An older driver can
+create a second namespace for a workspace that already has a hashed namespace.
+If you might roll back, defer provisioning new managed namespaces until the
+upgrade is final.
 
 ## Create and Verify a Workspace
 

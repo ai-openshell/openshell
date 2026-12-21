@@ -1882,7 +1882,7 @@ impl KubernetesComputeDriver {
         Ok(())
     }
 
-    /// Resolve the actual namespace by ownership so every lifecycle path reuses it.
+    /// Check only the two names this gateway could have provisioned for the workspace.
     pub(super) async fn find_managed_namespace(
         &self,
         workspace: &str,
@@ -1891,19 +1891,21 @@ impl KubernetesComputeDriver {
             .map_err(KubernetesDriverError::InvalidArgument)?;
         let namespaces: Api<Namespace> = Api::all(self.client.clone());
         let gateway_id = &self.config.gateway_id;
-        let selector = format!(
-            "{LABEL_MANAGED_BY}={LABEL_MANAGED_BY_VALUE},{LABEL_GATEWAY_ID}={gateway_id},{LABEL_SANDBOX_WORKSPACE}={workspace}"
-        );
-        let result = tokio::time::timeout(
-            KUBE_API_TIMEOUT,
-            namespaces.list(&ListParams::default().labels(&selector)),
-        )
+        let hashed_name = managed_namespace(gateway_id, workspace);
+        let legacy_name = format!("{}{workspace}", managed_namespace_prefix(gateway_id));
+        let (hashed, legacy) = tokio::time::timeout(KUBE_API_TIMEOUT, async {
+            let hashed = namespaces.get_opt(&hashed_name).await?;
+            let legacy = if is_dns_1123_label(&legacy_name) {
+                namespaces.get_opt(&legacy_name).await?
+            } else {
+                None
+            };
+            Ok::<_, KubeError>((hashed, legacy))
+        })
         .await
         .map_err(|_| KubernetesDriverError::Message("timeout looking up managed namespace".into()))?
         .map_err(KubernetesDriverError::from_kube)?;
-        let hashed_name = managed_namespace(gateway_id, workspace);
-        let legacy_name = format!("{}{workspace}", managed_namespace_prefix(gateway_id));
-        let mut owned = result.items.into_iter().filter(|ns| {
+        let mut owned = [hashed, legacy].into_iter().flatten().filter(|ns| {
             is_namespace_owned_by_workspace(ns.metadata.labels.as_ref(), gateway_id, workspace)
         });
         let Some(namespace) = owned.next() else {
@@ -10810,7 +10812,7 @@ mod tests {
         );
         assert!(
             driver
-                .admit_requested_resources(&sandbox)
+                .admit_requested_resources(&sandbox, &driver.config.namespace)
                 .await
                 .unwrap_err()
                 .message()
@@ -17295,11 +17297,32 @@ mod tests {
         }
     }
 
-    fn namespace_list(items: Vec<serde_json::Value>) -> http::Response<kube::client::Body> {
-        kube_test_response(
-            http::StatusCode::OK,
-            serde_json::json!({"apiVersion": "v1", "kind": "NamespaceList", "items": items}),
-        )
+    const TEAM_A_HASHED_NAMESPACE: &str = "os-ws-v1-6lohameelgbtwpmv";
+    const TEAM_A_LEGACY_NAMESPACE: &str = "openshell-gateway-a-team-a";
+
+    fn managed_namespace_reads(
+        hashed: Option<serde_json::Value>,
+        legacy: Option<serde_json::Value>,
+    ) -> [KubeTestStep; 2] {
+        [
+            (
+                "/api/v1/namespaces/os-ws-v1-6lohameelgbtwpmv",
+                TEAM_A_HASHED_NAMESPACE,
+                hashed,
+            ),
+            (
+                "/api/v1/namespaces/openshell-gateway-a-team-a",
+                TEAM_A_LEGACY_NAMESPACE,
+                legacy,
+            ),
+        ]
+        .map(|(path, name, namespace)| {
+            let response = match namespace {
+                Some(namespace) => kube_test_response(http::StatusCode::OK, namespace),
+                None => kube_test_not_found("namespaces", name),
+            };
+            (http::Method::GET, path, response)
+        })
     }
 
     async fn call_ensure_workspace(
@@ -17335,18 +17358,51 @@ mod tests {
         };
         let (driver, steps, _) = scripted_driver(
             managed_config(&[]),
-            vec![(
-                http::Method::GET,
-                "/api/v1/namespaces",
-                namespace_list(vec![
-                    owned_namespace("openshell-gateway-a-team-a"),
-                    owned_namespace(&managed_namespace("gateway-a", "team-a")),
-                ]),
-            )],
+            managed_namespace_reads(
+                Some(owned_namespace(TEAM_A_HASHED_NAMESPACE)),
+                Some(owned_namespace(TEAM_A_LEGACY_NAMESPACE)),
+            )
+            .into(),
         );
 
         let error = driver.find_managed_namespace("team-a").await.unwrap_err();
         assert!(matches!(error, KubernetesDriverError::Precondition(_)));
+        assert!(steps.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn managed_namespace_lookup_ignores_a_legacy_name_owned_by_another_gateway() {
+        let namespace = |name: &str, gateway: &str, workspace: &str| {
+            serde_json::json!({
+                "apiVersion": "v1",
+                "kind": "Namespace",
+                "metadata": {
+                    "name": name,
+                    "labels": {
+                        LABEL_MANAGED_BY: LABEL_MANAGED_BY_VALUE,
+                        LABEL_GATEWAY_ID: gateway,
+                        LABEL_SANDBOX_WORKSPACE: workspace,
+                    }
+                }
+            })
+        };
+        let (driver, steps, _) = scripted_driver(
+            managed_config(&[]),
+            managed_namespace_reads(
+                Some(namespace(TEAM_A_HASHED_NAMESPACE, "gateway-a", "team-a")),
+                Some(namespace(TEAM_A_LEGACY_NAMESPACE, "gateway", "a-team-a")),
+            )
+            .into(),
+        );
+        let owned = driver
+            .find_managed_namespace("team-a")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            owned.metadata.name.as_deref(),
+            Some(TEAM_A_HASHED_NAMESPACE)
+        );
         assert!(steps.lock().unwrap().is_empty());
     }
 
@@ -17383,19 +17439,22 @@ mod tests {
         );
         let (driver, steps, _) = scripted_driver(
             managed_config(&[]),
-            vec![
-                (
-                    http::Method::GET,
-                    "/api/v1/namespaces",
-                    namespace_list(vec![owned.clone()]),
-                ),
-                (
-                    http::Method::GET,
-                    "/api/v1/namespaces",
-                    namespace_list(vec![owned]),
-                ),
-                (http::Method::GET, "/api/v1/namespaces", unavailable),
-            ],
+            managed_namespace_reads(Some(owned.clone()), None)
+                .into_iter()
+                .chain(managed_namespace_reads(Some(owned.clone()), None))
+                .chain([
+                    (
+                        http::Method::GET,
+                        "/api/v1/namespaces/os-ws-v1-6lohameelgbtwpmv",
+                        kube_test_response(http::StatusCode::OK, owned),
+                    ),
+                    (
+                        http::Method::GET,
+                        "/api/v1/namespaces/openshell-gateway-a-team-a",
+                        unavailable,
+                    ),
+                ])
+                .collect(),
         );
         driver
             .validate_managed_auth_namespace(&namespace, &sandbox)
@@ -17454,11 +17513,6 @@ mod tests {
                     kube_test_response(http::StatusCode::OK, gateway_namespace.clone()),
                 ),
                 (
-                    http::Method::GET,
-                    "/api/v1/namespaces",
-                    namespace_list(vec![]),
-                ),
-                (
                     http::Method::POST,
                     "/api/v1/namespaces",
                     kube_test_response(
@@ -17471,6 +17525,7 @@ mod tests {
                     ),
                 ),
             ];
+            steps.splice(1..1, managed_namespace_reads(None, None));
             if !allocated_on_create {
                 steps.push((
                     http::Method::GET,
@@ -17534,18 +17589,13 @@ mod tests {
         });
         let (driver, steps, _) = scripted_driver(
             managed_config(&[]),
-            vec![
-                (
-                    http::Method::GET,
-                    "/api/v1/namespaces/openshell",
-                    kube_test_response(http::StatusCode::OK, gateway_namespace),
-                ),
-                (
-                    http::Method::GET,
-                    "/api/v1/namespaces",
-                    namespace_list(vec![existing_namespace]),
-                ),
-            ],
+            std::iter::once((
+                http::Method::GET,
+                "/api/v1/namespaces/openshell",
+                kube_test_response(http::StatusCode::OK, gateway_namespace),
+            ))
+            .chain(managed_namespace_reads(None, Some(existing_namespace)))
+            .collect(),
         );
 
         let service = crate::ComputeDriverService::new(driver);
@@ -17575,17 +17625,13 @@ mod tests {
                 "/api/v1/namespaces/openshell",
                 kube_test_not_found("namespaces", "openshell"),
             )],
-            vec![
-                (
-                    http::Method::GET,
-                    "/api/v1/namespaces/openshell",
-                    kube_test_response(http::StatusCode::OK, gateway_namespace),
-                ),
-                (
-                    http::Method::GET,
-                    "/api/v1/namespaces",
-                    namespace_list(vec![]),
-                ),
+            std::iter::once((
+                http::Method::GET,
+                "/api/v1/namespaces/openshell",
+                kube_test_response(http::StatusCode::OK, gateway_namespace),
+            ))
+            .chain(managed_namespace_reads(None, None))
+            .chain([
                 (
                     http::Method::POST,
                     "/api/v1/namespaces",
@@ -17603,7 +17649,8 @@ mod tests {
                     "/api/v1/namespaces/os-ws-v1-6lohameelgbtwpmv",
                     kube_test_not_found("namespaces", "os-ws-v1-6lohameelgbtwpmv"),
                 ),
-            ],
+            ])
+            .collect(),
         ] {
             let (driver, steps, _) = scripted_driver(managed_config(&[]), steps);
             let service = crate::ComputeDriverService::new(driver);
@@ -17649,12 +17696,16 @@ mod tests {
                         (&http::Method::GET, "/api/v1/namespaces/openshell") => {
                             kube_test_response(http::StatusCode::OK, gateway_namespace)
                         }
-                        (&http::Method::GET, "/api/v1/namespaces") => namespace_list(vec![]),
+                        (&http::Method::GET, "/api/v1/namespaces/openshell-gateway-a-team-a") => {
+                            kube_test_not_found("namespaces", TEAM_A_LEGACY_NAMESPACE)
+                        }
                         (&http::Method::POST, "/api/v1/namespaces") => {
                             kube_test_response(http::StatusCode::CREATED, pending_namespace)
                         }
                         (&http::Method::GET, "/api/v1/namespaces/os-ws-v1-6lohameelgbtwpmv") => {
-                            reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            if reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0 {
+                                return Ok(kube_test_not_found("namespaces", namespace));
+                            }
                             if stalled_get {
                                 std::future::pending::<()>().await;
                             }
@@ -17687,10 +17738,11 @@ mod tests {
             assert_eq!(error.code(), tonic::Code::Internal);
             assert!(error.message().contains("timed out"));
             let reads = reads.load(std::sync::atomic::Ordering::Relaxed);
+            // Count the initial existence check as well as allocator reads.
             if stalled_get {
-                assert_eq!(reads, 1);
+                assert_eq!(reads, 2);
             } else {
-                assert!(reads > 1);
+                assert!(reads > 2);
             }
         }
     }

@@ -1402,7 +1402,10 @@ performed cleanup; the local mutation gate does not coordinate separate processe
 
 Find the Sandbox resource by its workspace and sandbox labels. New shared-mode
 Sandbox resources and managed namespaces use hashed names. Managed namespaces
-also carry the workspace label.
+also carry the workspace label. The driver checks the hashed and legacy names
+with named namespace reads and verifies the ownership labels. Managed namespace
+lifecycle needs namespace get, create, and delete permissions. Operator label
+discovery also needs namespace list and watch permissions.
 
 ```bash
 kubectl get sandbox -A -l 'openshell.ai/sandbox-workspace=<workspace>,openshell.ai/sandbox-name=<sandbox-name>'
