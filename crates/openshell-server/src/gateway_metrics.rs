@@ -26,6 +26,10 @@ use tonic::{Code, Status};
 pub use openshell_otel::OtlpRecorder;
 
 // Gauges
+pub const GATEWAY_MEMBERS: &str = "openshell_server_gateway_members";
+pub const GATEWAY_MEMBERSHIP_STABLE: &str = "openshell_server_gateway_membership_stable";
+pub const GATEWAY_MEMBERSHIP_SNAPSHOT: &str =
+    "openshell_server_gateway_membership_snapshot_timestamp_seconds";
 pub const SUPERVISOR_SESSIONS: &str = "openshell_server_supervisor_sessions";
 pub const SUPERVISOR_HOSTS: &str = "openshell_server_supervisor_hosts";
 pub const SUPERVISOR_HOST_INSTANCES_MAX: &str = "openshell_server_supervisor_host_instances_max";
@@ -379,6 +383,14 @@ pub fn describe_and_initialize(
     );
     for (name, description) in [
         (
+            GATEWAY_MEMBERS,
+            "Live gateway replicas in database-backed discovery. Replicated on each gateway; do not sum replicas.",
+        ),
+        (
+            GATEWAY_MEMBERSHIP_STABLE,
+            "One after gateway membership has remained unchanged for 30 seconds; zero after changes or failed refreshes.",
+        ),
+        (
             SUPERVISOR_POOL_MEMBERS,
             "Live shared supervisor members across the pool, including leaving members. Replicated on each gateway; do not sum replicas.",
         ),
@@ -396,12 +408,18 @@ pub fn describe_and_initialize(
         ),
         (
             SUPERVISOR_POOL_DOWNSCALE_SAFE,
-            "One when the last successful pool snapshot has no leaving members or unresolved ownership; zero otherwise.",
+            "One when supervisor membership has settled for 30 seconds and the last successful pool snapshot has no leaving members or unresolved ownership; zero otherwise.",
         ),
     ] {
         describe_gauge!(name, Unit::Count, description);
         gauge!(name).increment(0.0);
     }
+    describe_gauge!(
+        GATEWAY_MEMBERSHIP_SNAPSHOT,
+        Unit::Seconds,
+        "Unix timestamp of the last successful gateway membership refresh; zero until initialized or after a failed refresh."
+    );
+    gauge!(GATEWAY_MEMBERSHIP_SNAPSHOT).increment(0.0);
     describe_gauge!(
         SUPERVISOR_POOL_SNAPSHOT,
         Unit::Seconds,
@@ -622,6 +640,22 @@ impl Drop for GaugeSlot {
     fn drop(&mut self) {
         self.0.decrement(1.0);
     }
+}
+
+pub fn record_gateway_membership(members: usize, stable: bool) {
+    gauge!(GATEWAY_MEMBERS).set(count_as_f64(members));
+    gauge!(GATEWAY_MEMBERSHIP_STABLE).set(f64::from(stable));
+    gauge!(GATEWAY_MEMBERSHIP_SNAPSHOT).set(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs_f64(),
+    );
+}
+
+pub fn invalidate_gateway_membership() {
+    gauge!(GATEWAY_MEMBERSHIP_STABLE).set(0.0);
+    gauge!(GATEWAY_MEMBERSHIP_SNAPSHOT).set(0.0);
 }
 
 pub fn record_supervisor_hosts(hosts: usize, most_instances: usize) {
@@ -897,6 +931,27 @@ mod tests {
 
         record_relay_claimed(Duration::from_secs(1));
         assert_scrape(2, 3, 4, 22);
+    }
+
+    #[test]
+    fn autoscaling_gateway_membership_metrics_invalidate_without_claiming_a_fresh_empty_pool() {
+        let metrics = MetricsCapture::install();
+        describe_and_initialize(RelayCapacity { per_replica: 256 }, "postgres", Some(4));
+        assert_eq!(metrics.value(GATEWAY_MEMBERSHIP_SNAPSHOT), Some(0));
+        assert_eq!(metrics.value(GATEWAY_MEMBERSHIP_STABLE), Some(0));
+        record_gateway_membership(3, true);
+        describe_and_initialize(RelayCapacity { per_replica: 256 }, "postgres", Some(4));
+        assert_eq!(metrics.value(GATEWAY_MEMBERS), Some(3));
+        assert_eq!(metrics.value(GATEWAY_MEMBERSHIP_STABLE), Some(1));
+        assert_ne!(metrics.value(GATEWAY_MEMBERSHIP_SNAPSHOT), Some(0));
+        invalidate_gateway_membership();
+        assert_eq!(metrics.value(GATEWAY_MEMBERS), Some(3));
+        assert_eq!(metrics.value(GATEWAY_MEMBERSHIP_STABLE), Some(0));
+        assert_eq!(metrics.value(GATEWAY_MEMBERSHIP_SNAPSHOT), Some(0));
+        record_gateway_membership(2, false);
+        assert_eq!(metrics.value(GATEWAY_MEMBERS), Some(2));
+        assert_eq!(metrics.value(GATEWAY_MEMBERSHIP_STABLE), Some(0));
+        assert_ne!(metrics.value(GATEWAY_MEMBERSHIP_SNAPSHOT), Some(0));
     }
 
     #[test]

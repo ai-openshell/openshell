@@ -16,7 +16,7 @@ autoscaling:
       policies:
         - type: Pods
           value: 1
-          periodSeconds: 30
+          periodSeconds: 60
 supervisor:
   resources:
     requests:
@@ -33,6 +33,8 @@ supervisor:
         policies:
           - type: Pods
             value: 1
-            periodSeconds: 30
+            periodSeconds: 60
 keda:
   pollingInterval: 5
+  prometheus:
+    snapshotMaxAgeSeconds: 20

@@ -1537,16 +1537,24 @@ supports those same resource targets without KEDA or Prometheus.
 For KEDA, check Prometheus `up` and the
 `openshell_server_supervisor_pool_*` gauges. Each gateway reports a replicated
 pool snapshot, including prepared runtime capacity; do not sum snapshots.
-Queries use the `namespace` and `openshell_release` scrape labels and
-kube-state-metrics deployment readiness. Missing snapshots, observations older
-than `keda.prometheus.snapshotMaxAgeSeconds`, and unavailable deployment
-observations prevent downscale. A leaving member or unresolved ownership
-holds the current replicas. CPU or memory may still request scale-up. Check
+Queries use the `namespace` and `openshell_release` scrape labels and OpenShell's
+gateway/pool membership. No kube-state-metrics installation is required. Check
+`openshell_server_gateway_members`, `openshell_server_gateway_membership_stable`,
+and `openshell_server_gateway_membership_snapshot_timestamp_seconds` as well.
+The `membership-guard` Value trigger returns one to hold the current replica
+count until membership settles for 30 seconds, ownership resolves, and the live
+pool can spare one member. Missing or stale observations fail that guard,
+blocking scale-in. The independent capacity, CPU, and memory triggers can still
+request scale-up. KEDA policies must remove at most one Pod per period and
+allow at least 30 + snapshotMaxAgeSeconds + 2 * pollingInterval seconds between
+removals (120 seconds by default), or disable scale-down. Check
 the ScaledObject's conditions and generated HPA events. Capacity targets follow
 the cluster's standard HPA tolerance: with the usual 10% tolerance, a 75%
 target starts scale-up above approximately 82.5% allocation. Ensure no other
-HPA targets the same Deployment. See the published High Availability guide
-for configuration and provider migration.
+HPA targets the same Deployment. To switch providers, pin the current replica
+counts and disable autoscaling first, wait for the old HPA and ScaledObject to
+disappear, then enable the new provider. See the published High Availability
+guide for configuration and provider migration.
 
 When checking a capacity threshold, confirm the expected allocation appears
 in Prometheus and allow multiple HPA sync periods before judging replica

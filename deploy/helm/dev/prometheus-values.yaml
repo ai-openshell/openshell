@@ -6,9 +6,7 @@ prometheus-node-exporter:
 prometheus-pushgateway:
   enabled: false
 kube-state-metrics:
-  enabled: true
-  collectors:
-    - deployments
+  enabled: false
 scrapeConfigs:
   kubernetes-api-servers:
     enabled: false
@@ -87,10 +85,6 @@ serverFiles:
             target_label: pod
           - source_labels: [__meta_kubernetes_pod_label_app_kubernetes_io_instance]
             target_label: openshell_release
-      - job_name: kube-state-metrics
-        static_configs:
-          - targets:
-              - openshell-prometheus-kube-state-metrics.observability.svc.cluster.local:8080
       - job_name: kubelet-cadvisor
         scheme: https
         authorization:

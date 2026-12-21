@@ -463,6 +463,8 @@ pub struct SupervisorPool {
     replica_id: String,
     spread: Arc<SupervisorSpread>,
     member_ttl: Duration,
+    membership_stability:
+        Mutex<crate::autoscaling::MembershipStability<(String, String, bool, String)>>,
     /// How often the records of served members are refreshed.
     member_refresh: Duration,
     unowned_grace: Duration,
@@ -790,6 +792,23 @@ fn owner_alive(owner: &OwnerPayload, members: &[LiveMember]) -> bool {
     })
 }
 
+/// A fresh pool snapshot permits scale-in only when ownership is settled.
+/// Membership settling is checked at publication. The capacity query separately
+/// requires room for any one live member's assignments to transfer.
+fn downscale_safe<'a>(
+    members: &[LiveMember],
+    unconfirmed: &BTreeSet<String>,
+    mut desired_routes: impl Iterator<Item = &'a str>,
+    owners: &BTreeMap<String, OwnerRecord>,
+) -> bool {
+    members.iter().all(|member| !member.leaving)
+        && unconfirmed.is_empty()
+        && desired_routes.all(|route| owners.contains_key(route))
+        && owners.values().all(|record| {
+            record.payload.phase == OwnerPhase::Granted && owner_alive(&record.payload, members)
+        })
+}
+
 /// Why `owner` loses its instance, given its member's live record: its
 /// member runs a new process, is leaving, or has no live record. `None`
 /// when the owner's process still serves its member.
@@ -962,6 +981,7 @@ impl SupervisorPool {
             replica_id,
             spread,
             member_ttl: MEMBER_TTL,
+            membership_stability: Mutex::default(),
             member_refresh: openshell_supervisor_control::pool_timing::MEMBER_REFRESH_INTERVAL,
             unowned_grace: UNOWNED_GRACE,
             takeovers_from: tokio::time::Instant::now() + TAKEOVER_STARTUP_GRACE,
@@ -2746,17 +2766,28 @@ impl SupervisorPool {
             .view(&members, &owners, &desired, materials, reports, expired)
             .await
         {
+            let membership_stable = lock(&self.membership_stability).observe(
+                members.iter().map(|member| {
+                    (
+                        member.member_id.clone(),
+                        member.process_id.clone(),
+                        member.leaving,
+                        member.gateway_replica.clone(),
+                    )
+                }),
+                tokio::time::Instant::now(),
+            );
             crate::gateway_metrics::record_supervisor_pool(
                 members.len(),
                 charges.values().map(BTreeSet::len).sum(),
                 self.controller.pool_limits(),
-                members.iter().all(|member| !member.leaving)
-                    && unconfirmed.is_empty()
-                    && desired.keys().all(|route| owners.contains_key(route))
-                    && owners.values().all(|record| {
-                        record.payload.phase == OwnerPhase::Granted
-                            && owner_alive(&record.payload, &members)
-                    }),
+                membership_stable
+                    && downscale_safe(
+                        &members,
+                        &unconfirmed,
+                        desired.keys().map(String::as_str),
+                        &owners,
+                    ),
             );
             self.controller.update_pool(view, listed_at);
         }
@@ -3784,6 +3815,79 @@ mod tests {
     use openshell_core::proto::{SandboxPhase, SandboxStatus};
     use openshell_core::sandbox_generation::SandboxGenerationId;
     use openshell_supervisor_control::proto::SandboxInstanceAssignment;
+
+    #[test]
+    fn autoscaling_downscale_requires_settled_ownership_on_live_members() {
+        let member = LiveMember {
+            member_id: "member".into(),
+            process_id: "process".into(),
+            runtime_address: "127.0.0.1:5000".into(),
+            leaving: false,
+            gateway_replica: "gateway".into(),
+            node: None,
+        };
+        let owner = OwnerRecord {
+            payload: OwnerPayload {
+                route: "route".into(),
+                sandbox_id: "sandbox".into(),
+                generation: "generation".into(),
+                member_id: member.member_id.clone(),
+                process_id: member.process_id.clone(),
+                auth_epoch: 1,
+                supervisor_instance_id: None,
+                gateway_token_id: None,
+                phase: OwnerPhase::Granted,
+                previous_member_id: None,
+            },
+            resource_version: 1,
+        };
+        let owners = BTreeMap::from([("route".into(), owner.clone())]);
+        let safe = |members: &[LiveMember],
+                    unconfirmed: &BTreeSet<String>,
+                    owners: &BTreeMap<String, OwnerRecord>| {
+            downscale_safe(members, unconfirmed, std::iter::once("route"), owners)
+        };
+        let settled = BTreeSet::new();
+        assert!(safe(std::slice::from_ref(&member), &settled, &owners));
+        assert!(!safe(&[], &settled, &owners), "detached owner");
+        assert!(
+            !safe(std::slice::from_ref(&member), &settled, &BTreeMap::new()),
+            "missing owner"
+        );
+        assert!(
+            !safe(
+                std::slice::from_ref(&member),
+                &BTreeSet::from(["route".into()]),
+                &owners
+            ),
+            "unconfirmed owner"
+        );
+        let mut leaving = member.clone();
+        leaving.leaving = true;
+        assert!(
+            !safe(&[member.clone(), leaving], &settled, &owners),
+            "leaving idle member"
+        );
+        let mut restarted = member.clone();
+        restarted.process_id = "replacement".into();
+        assert!(!safe(&[restarted], &settled, &owners), "restarted owner");
+        let mut granting = owner;
+        granting.payload.phase = OwnerPhase::Granting;
+        assert!(
+            !safe(
+                &[member],
+                &settled,
+                &BTreeMap::from([("route".into(), granting)])
+            ),
+            "pending ownership term"
+        );
+        assert!(downscale_safe(
+            &[],
+            &settled,
+            std::iter::empty(),
+            &BTreeMap::new()
+        ));
+    }
 
     /// The per-member cap of every fixture replica's pool.
     const MEMBER_CAP: usize = openshell_supervisor_control::DEFAULT_MAX_INSTANCES_PER_MEMBER;

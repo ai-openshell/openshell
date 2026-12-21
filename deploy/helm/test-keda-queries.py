@@ -7,47 +7,44 @@ from pathlib import Path
 import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
-PREFIX = "openshell_server_supervisor_pool_"
 
 
-def pool_series(slots=6, members=2, safe=1, snapshot=120, instance="gateway-a"):
-    observations = {
-        "allocated_slots": slots,
-        "members": members,
-        "max_instances_per_member": 4,
-        "max_members_per_gateway": 2,
-        "downscale_safe": safe,
-        "snapshot_timestamp_seconds": snapshot,
-    }
+def observations(values, prefix, instance):
     labels = (
         'namespace="openshell",openshell_release="openshell",'
         f'job="openshell",instance={json.dumps(instance)}'
     )
     return [
-        {"series": f"{PREFIX}{name}{{{labels}}}", "values": f"{value}+0x8"}
-        for name, value in observations.items()
+        {"series": f"{prefix}{name}{{{labels}}}", "values": f"{value}+0x8"}
+        for name, value in values.items()
     ]
 
 
-def deployment_series(
-    gateways=2, supervisors=2, gateway_available=None, supervisor_available=None
-):
-    observations = []
-    for name, replicas, available in [
-        ("openshell", gateways, gateway_available),
-        ("openshell-supervisor", supervisors, supervisor_available),
-    ]:
-        for metric, value in [
-            ("spec_replicas", replicas),
-            ("status_replicas_available", replicas if available is None else available),
-        ]:
-            observations.append(
-                {
-                    "series": f'kube_deployment_{metric}{{namespace="openshell",deployment="{name}"}}',
-                    "values": f"{value}+0x8",
-                }
-            )
-    return observations
+def pool_series(slots=6, members=2, safe=1, snapshot=120, instance="gateway-a"):
+    return observations(
+        {
+            "allocated_slots": slots,
+            "members": members,
+            "max_instances_per_member": 4,
+            "max_members_per_gateway": 2,
+            "downscale_safe": safe,
+            "snapshot_timestamp_seconds": snapshot,
+        },
+        "openshell_server_supervisor_pool_",
+        instance,
+    )
+
+
+def gateway_series(members=2, stable=1, snapshot=120, instance="gateway-a"):
+    return observations(
+        {
+            "members": members,
+            "membership_stable": stable,
+            "membership_snapshot_timestamp_seconds": snapshot,
+        },
+        "openshell_server_gateway_",
+        instance,
+    )
 
 
 def main():
@@ -69,7 +66,7 @@ def main():
             "--set",
             "agentSandbox.preflight.enabled=false",
             "--show-only",
-            "templates/scaledobjects.yaml",
+            "templates/autoscaling.yaml",
         ],
         cwd=ROOT,
         check=True,
@@ -80,143 +77,255 @@ def main():
     for document in yaml.safe_load_all(rendered.stdout):
         if not document:
             continue
-        trigger = next(
-            item
+        triggers = {
+            item["name"]: item
             for item in document["spec"]["triggers"]
             if item["type"] == "prometheus"
-        )
+        }
+        capacity = triggers["capacity"]
+        guard = triggers["membership-guard"]
+        assert capacity["metricType"] == "AverageValue"
+        assert guard["metricType"] == "Value"
+        assert guard["metadata"]["threshold"] == "1"
         component = document["metadata"]["labels"]["app.kubernetes.io/component"]
-        metadata = trigger["metadata"]
         expressions[component] = (
-            f"ceil(({metadata['query']}) / {metadata['threshold']})"
+            f"ceil(({capacity['metadata']['query']}) / {capacity['metadata']['threshold']})",
+            guard["metadata"]["query"],
         )
 
+    # Desired replica counts are inputs to the HPA, never collected by the
+    # queries. A Value guard of one recommends that current count; zero lets
+    # demand choose it. Each expected pair is (capacity recommendation, guard).
     cases = [
-        ("exactly 75 percent", pool_series(), deployment_series(), (2, 2)),
         (
-            "sandbox allocation exceeds 75 percent",
-            pool_series(slots=7),
-            deployment_series(),
-            (2, 3),
-        ),
-        (
-            "supervisor allocation exceeds 75 percent",
-            pool_series(slots=10, members=4),
-            deployment_series(),
-            (3, 4),
-        ),
-        (
-            "duplicate gateway observations",
-            pool_series() + pool_series(instance="gateway-b"),
-            deployment_series(),
+            "exactly 75 percent",
+            pool_series(),
+            gateway_series(),
             (2, 2),
+            ((2, 0), (2, 1)),
         ),
         (
-            "use the larger fresh observation",
-            pool_series() + pool_series(slots=7, instance="gateway-b"),
-            deployment_series(),
+            "capacity can scale up while guard holds",
+            pool_series(slots=7),
+            gateway_series(),
+            (2, 2),
+            ((2, 0), (3, 1)),
+        ),
+        (
+            "gateway capacity can scale up while guard holds",
+            pool_series(slots=10, members=4),
+            gateway_series(),
             (2, 3),
+            ((3, 1), (4, 0)),
+        ),
+        (
+            "duplicate observations are not summed",
+            pool_series() + pool_series(instance="gateway-b"),
+            gateway_series() + gateway_series(instance="gateway-b"),
+            (2, 2),
+            ((2, 0), (2, 1)),
+        ),
+        (
+            "use larger fresh allocation",
+            pool_series() + pool_series(slots=7, instance="gateway-b"),
+            gateway_series(),
+            (2, 2),
+            ((2, 0), (3, 1)),
         ),
         (
             "ignore stale higher allocation",
             pool_series() + pool_series(slots=100, snapshot=1, instance="gateway-b"),
-            deployment_series(),
+            gateway_series(),
             (2, 2),
+            ((2, 0), (2, 1)),
         ),
         (
-            "handoff prevents downscale",
+            "handoff holds both deployments",
             pool_series(slots=1, safe=0),
-            deployment_series(gateways=4, supervisors=6),
+            gateway_series(members=4),
             (4, 6),
+            ((2, 1), (1, 1)),
         ),
         (
-            "unready supervisor prevents downscale",
+            "gateway membership changes hold both deployments",
             pool_series(slots=1),
-            deployment_series(gateways=4, supervisors=6, supervisor_available=5),
-            (2, 6),
+            gateway_series(members=4, stable=0),
+            (4, 6),
+            ((2, 1), (1, 1)),
         ),
         (
-            "unready gateway prevents downscale",
-            pool_series(slots=1),
-            deployment_series(gateways=4, gateway_available=3),
-            (4, 1),
+            "stable membership and spare capacity release holds",
+            pool_series(slots=1, members=3),
+            gateway_series(members=4),
+            (4, 4),
+            ((2, 0), (1, 0)),
         ),
         (
-            "observed zero is valid",
+            "available but detached supervisor cannot cause another usable member to be removed",
+            pool_series(slots=6, members=2),
+            gateway_series(),
+            (2, 3),
+            ((2, 0), (2, 1)),
+        ),
+        (
+            "third attached supervisor provides spare capacity",
+            pool_series(slots=6, members=3),
+            gateway_series(),
+            (2, 3),
+            ((2, 1), (2, 0)),
+        ),
+        (
+            "never remove the last live member even with extra desired replicas",
+            pool_series(slots=1, members=1),
+            gateway_series(members=1),
+            (6, 6),
+            ((1, 1), (1, 1)),
+        ),
+        (
+            "empty observed pool holds until membership exists",
             pool_series(slots=0, members=0),
-            deployment_series(),
-            (0, 0),
-        ),
-        ("missing snapshot is not zero", [], deployment_series(), (None, None)),
-        (
-            "stale snapshot is not zero",
-            pool_series(snapshot=1),
-            deployment_series(),
-            (None, None),
+            gateway_series(),
+            (2, 2),
+            ((0, 0), (0, 1)),
         ),
         (
-            "uninitialized snapshot is not zero",
-            pool_series(snapshot=0),
-            deployment_series(),
-            (None, None),
+            "smaller live gateway count protects its surviving capacity",
+            pool_series(slots=6, members=3),
+            gateway_series(),
+            (3, 3),
+            ((2, 1), (2, 0)),
         ),
         (
-            "missing deployment observations are not zero",
-            pool_series(),
+            "any fresh unsettled observation holds",
+            pool_series(slots=1) + pool_series(slots=1, safe=0, instance="gateway-b"),
+            gateway_series(),
+            (4, 4),
+            ((2, 1), (1, 1)),
+        ),
+        (
+            "any fresh smaller membership protects capacity",
+            pool_series(slots=6, members=3)
+            + pool_series(slots=6, members=2, instance="gateway-b"),
+            gateway_series(),
+            (3, 3),
+            ((2, 1), (2, 1)),
+        ),
+        (
+            "stale smaller membership is ignored",
+            pool_series(slots=6, members=3)
+            + pool_series(slots=6, members=1, snapshot=1, instance="gateway-b"),
+            gateway_series(),
+            (3, 3),
+            ((2, 1), (2, 0)),
+        ),
+        (
+            "missing pool is not zero",
             [],
-            (None, None),
+            gateway_series(),
+            (2, 2),
+            ((None, None), (None, None)),
         ),
         (
-            "stale deployment observations are not zero",
-            pool_series(),
-            [
-                dict(item, values=item["values"].split("+")[0])
-                for item in deployment_series()
-            ],
-            (None, None),
+            "stale pool is not zero",
+            pool_series(snapshot=1),
+            gateway_series(),
+            (2, 2),
+            ((None, None), (None, None)),
         ),
         (
-            "any unready deployment observation prevents downscale",
+            "uninitialized pool is not zero",
+            pool_series(snapshot=0),
+            gateway_series(),
+            (2, 2),
+            ((None, None), (None, None)),
+        ),
+        (
+            "missing gateway observations prevent downscale",
             pool_series(slots=1),
-            deployment_series(
-                gateways=4, supervisors=6, gateway_available=3, supervisor_available=5
-            )
-            + [
-                dict(
-                    item,
-                    series=item["series"].replace("}", ',instance="other-exporter"}'),
-                )
-                for item in deployment_series(gateways=4, supervisors=6)
-            ],
-            (4, 6),
+            [],
+            (4, 4),
+            ((2, None), (1, None)),
+        ),
+        (
+            "stale gateway observations prevent downscale",
+            pool_series(slots=1),
+            gateway_series(snapshot=1),
+            (4, 4),
+            ((2, None), (1, None)),
+        ),
+        (
+            "invalidated gateway observations prevent downscale",
+            pool_series(slots=1),
+            gateway_series(snapshot=0),
+            (4, 4),
+            ((2, None), (1, None)),
+        ),
+        (
+            "missing guard still permits capacity scale-up",
+            pool_series(slots=10, members=4),
+            [],
+            (2, 3),
+            ((3, None), (4, None)),
         ),
     ]
     tests = []
-    for name, pool, deployments, expected in cases:
-        tests.append(
-            {
-                "name": name,
-                "interval": "15s",
-                "input_series": pool + deployments,
-                "promql_expr_test": [
+    check_count = 0
+    for name, pool, gateways, current, expected in cases:
+        checks = []
+        for component, replicas, (capacity_value, guard_value) in zip(
+            ("gateway", "supervisor"), current, expected, strict=True
+        ):
+            capacity, guard = expressions[component]
+            for expression, result in [
+                (capacity, capacity_value),
+                (guard, guard_value),
+            ]:
+                checks.append(
                     {
-                        "expr": expressions[component],
+                        "expr": expression,
                         "eval_time": "2m",
                         "exp_samples": []
                         if result is None
                         else [{"labels": "{}", "value": result}],
                     }
-                    for component, result in zip(
-                        ("gateway", "supervisor"), expected, strict=True
-                    )
-                ],
+                )
+            # Reflect the HPA's largest-recommendation rule, including its
+            # refusal to scale in when one metric fails. The guard is always
+            # exactly zero or one, so its Value recommendation is 0/current.
+            combined = (
+                f'max(label_replace(({capacity}), "signal", "capacity", "", "") or '
+                f'label_replace(({guard}) * {replicas}, "signal", "guard", "", "")) '
+                f"and on() ((({guard}) >= 0) or (({capacity}) > {replicas}))"
+            )
+            if capacity_value is None:
+                recommendation = None
+            elif guard_value is None:
+                recommendation = capacity_value if capacity_value > replicas else None
+            else:
+                recommendation = max(capacity_value, replicas * guard_value)
+            checks.append(
+                {
+                    "expr": combined,
+                    "eval_time": "2m",
+                    "exp_samples": []
+                    if recommendation is None
+                    else [{"labels": "{}", "value": recommendation}],
+                }
+            )
+        check_count += len(checks)
+        tests.append(
+            {
+                "name": name,
+                "interval": "15s",
+                "input_series": pool + gateways,
+                "promql_expr_test": checks,
             }
         )
     args.output.mkdir(parents=True, exist_ok=True)
     (args.output / "queries.yaml").write_text(
         yaml.safe_dump({"evaluation_interval": "15s", "tests": tests})
     )
-    print(f"Generated {len(tests) * 2} PromQL checks from the rendered ScaledObjects")
+    print(f"Generated {check_count} PromQL checks from the rendered ScaledObjects")
 
 
 if __name__ == "__main__":

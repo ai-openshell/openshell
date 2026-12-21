@@ -63,15 +63,6 @@ let
         x86_64 = "sha256-QlfH+gOEPFfFKjY41yFr8+Wid+pHSX1gOqUGo1bPQzU=";
       };
     }
-    {
-      name = "registry.k8s.io/kube-state-metrics/kube-state-metrics";
-      tag = "v2.21.0";
-      digest = "sha256:f087de8d12aa88c73469aaec9e72371c299bab95ee662144ba7a31ce848b0b47";
-      hash = {
-        aarch64 = "sha256-SJ/T+Xg+XauH99D3knze3loqyGAcTDWOlMIS3VwcDec=";
-        x86_64 = "sha256-7QdWIvy7A+nlIfuRrVLFS6GxEhHDEFTrFXs4ivlfUCM=";
-      };
-    }
   ];
 in
 {

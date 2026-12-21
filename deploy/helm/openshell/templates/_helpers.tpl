@@ -562,7 +562,7 @@ other providers use the minimum.
 {{- $members := int64 (include "openshell.supervisorMaxMembersPerGateway" .) -}}
 {{- $gateways := int64 (include "openshell.minReplicas" .) -}}
 {{- $gatewaySource := include "openshell.minReplicasSource" . -}}
-{{- if and (eq (include "openshell.autoscalingEnabled" .) "true") (eq (.Values.autoscaling.provider | default "hpa") "keda") -}}
+{{- if and (eq (include "openshell.autoscalingEnabled" .) "true") (eq (include "openshell.autoscalingProvider" .Values.autoscaling) "keda") -}}
 {{- $gateways = int64 (include "openshell.maxReplicas" .) -}}
 {{- $gatewaySource = include "openshell.maxReplicasSource" . -}}
 {{- end -}}
@@ -945,7 +945,7 @@ Validate chart values that Helm would otherwise accept silently.
 {{- if hasKey (get (.Values.gatewayConfig | default dict) "openshell.drivers.kubernetes" | default dict) "shared_supervisor" -}}
 {{- fail "shared_supervisor is rendered by the chart; set only supervisor_topology" -}}
 {{- end -}}
-{{- include "openshell.validateSupervisorAutoscaling" . -}}
+{{- include "openshell.validateAutoscalers" . -}}
 {{- $pdb := get (.Values.supervisor | default dict) "podDisruptionBudget" | default dict -}}
 {{- if not (kindIs "map" $pdb) -}}
 {{- fail "supervisor.podDisruptionBudget must be a map" -}}
@@ -970,7 +970,6 @@ Validate chart values that Helm would otherwise accept silently.
 {{- if and (eq $workloadKind "deployment") (not .Values.server.externalDbSecret) -}}
 {{- fail "workload.kind=deployment requires server.externalDbSecret; use workload.kind=statefulset for the default SQLite database." -}}
 {{- end -}}
-{{- include "openshell.validateAutoscaling" . -}}
 {{- if and (gt $maxReplicas 1) (not .Values.server.externalDbSecret) -}}
 {{- fail (printf "%s > 1 requires server.externalDbSecret; multiple gateway replicas cannot share the default per-pod SQLite database." $maxReplicasSource) -}}
 {{- end -}}

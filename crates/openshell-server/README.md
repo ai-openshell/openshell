@@ -122,6 +122,16 @@ The durable records cover the following state.
   the route's previous member, whose record already lists it, so a member
   whose process restarted re-adopts its instances even when every member is
   full.
+- **Autoscaling observations.** Gateway discovery publishes its live member
+  count, freshness, and membership stability during existing refreshes. Pool
+  reconciliation publishes charged slots and marks scale-in unsafe until member
+  identities (including process and serving gateway) settle for 30 seconds and
+  ownership resolves. Neither path performs extra store reads for metrics.
+  The chart combines an absolute capacity recommendation with a separate HPA
+  `Value` guard: one holds the HPA's current count and zero permits scale-in.
+  The guard requires enough live capacity to remove any one member. One-Pod
+  removal policies leave time for membership expiry and cached observations
+  before another removal, without reading Kubernetes Deployment state.
 - **Takeover.** Only an instance whose owner failed or left moves. A replica
   records the intent (new owner, next term, the process the runtime will pin,
   a new token lineage), advances the sandbox's persisted epoch with

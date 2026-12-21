@@ -68,6 +68,7 @@ run = """
   deploy/helm/test-gateway-config-parser.sh
   deploy/helm/test-gateway-resource-coherence.sh
   deploy/helm/test-supervisor-pool-scaling.sh
+  bash tasks/scripts/test-helm-k3s-autoscaling.sh
 """
 run_windows = "echo Skipping helm:test: Helm validation is not part of the native Windows lane."
 

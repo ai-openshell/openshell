@@ -679,12 +679,14 @@ to run one shared supervisor per node as a DaemonSet. See the
 
 Select `autoscaling.provider: keda` and
 `supervisor.autoscaling.provider: keda` to add a Prometheus capacity trigger to
-each deployment's CPU and memory targets. Install KEDA, Prometheus with
-kube-state-metrics, and Metrics Server separately.
+each deployment's CPU and memory targets, plus a membership guard for scale-in.
+Install KEDA, Prometheus, and Metrics Server separately.
 Set `keda.prometheus.serverAddress` and preserve the scraper labels
 described in the [KEDA autoscaling guide](https://docs.nvidia.com/openshell/latest/kubernetes/high-availability#autoscale-on-cpu-memory-and-capacity-with-keda).
 Both capacity targets default to 75%. KEDA owns the HPAs, and the chart omits
-its native HPAs. Scale-down waits for fresh pool and deployment observations.
+its native HPAs. Scale-down waits for settled OpenShell membership and enough
+live capacity to remove one member; KEDA policies must remove at most one Pod
+per period. The autoscaling guide describes the required observation interval.
 Scaling follows the cluster's standard HPA tolerance. With the usual 10%
 tolerance, a 75% capacity target starts scale-up above approximately 82.5%.
 
@@ -859,9 +861,9 @@ for peer identity policies, multi-node registrations, and authorization.
 | keda.pollingInterval | int | `15` | KEDA polling interval in seconds. Active replica scaling also follows the HPA sync interval. |
 | keda.prometheus.authModes | string | `"bearer"` | Prometheus authentication modes when authenticationRef is set, e.g. bearer, basic, or tls. |
 | keda.prometheus.authenticationRef | object | `{}` | Optional existing KEDA TriggerAuthentication reference (name and optional kind). |
-| keda.prometheus.metricLabels | object | `{}` | Additional exact-match labels applied to pool and kube-state-metrics queries, such as cluster for a multi-cluster Prometheus. |
+| keda.prometheus.metricLabels | object | `{}` | Additional exact-match labels applied to OpenShell membership and capacity queries, such as cluster for a multi-cluster Prometheus. |
 | keda.prometheus.serverAddress | string | `""` | Prometheus query API base URL, required when either autoscaling provider is keda. |
-| keda.prometheus.snapshotMaxAgeSeconds | int | `60` | Maximum age of the gateway's successfully reconciled pool snapshot, in seconds. |
+| keda.prometheus.snapshotMaxAgeSeconds | int | `60` | Maximum age of successfully refreshed OpenShell gateway membership and pool snapshots, in seconds. |
 | metrics.enabled | bool | `true` | Enable the dedicated Prometheus metrics listener and its container and Service ports. |
 | metrics.tls.certSecretName | string | `""` | Kubernetes TLS Secret with tls.crt and tls.key. Empty reuses server.tls.certSecretName. |
 | metrics.tls.clientCaSecretName | string | `""` | Secret with ca.crt for verifying metrics scraper client certificates. It must not contain the gateway client CA. The chart rejects reusing the gateway client CA and client TLS Secret names; the check is by name only and cannot detect a different Secret holding the same CA. Required when requireClientCert is true. |

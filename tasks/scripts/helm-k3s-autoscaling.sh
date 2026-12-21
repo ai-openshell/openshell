@@ -37,7 +37,13 @@ case "${1:-}" in
     kubectl "${kubectl_args[@]}" -n openshell get scaledobjects,hpa
     ;;
   delete)
-    if [[ -n "$(kubectl "${kubectl_args[@]}" get scaledobjects --all-namespaces -o name)" ]]; then
+    # A failed list must not look like an empty cluster: active scalers may
+    # still depend on these add-ons. Require a successful safety check.
+    if ! scaledobjects="$(kubectl "${kubectl_args[@]}" get scaledobjects --all-namespaces -o name)"; then
+      echo "error: could not check ScaledObjects; leaving KEDA and Prometheus installed." >&2
+      exit 1
+    fi
+    if [[ -n "${scaledobjects}" ]]; then
       echo "error: remove ScaledObjects or switch their releases to the hpa provider before removing KEDA." >&2
       exit 1
     fi

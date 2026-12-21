@@ -461,8 +461,8 @@ keda:
 ```
 
 Prometheus must scrape each gateway with `namespace`, `openshell_release`, `job`,
-and `instance` labels and collect kube-state-metrics deployment replica and
-availability metrics. Set `openshell_release` to the Helm release name. Pool
+and `instance` labels. KEDA uses OpenShell's database-backed gateway discovery
+and supervisor pool membership; kube-state-metrics is not required. Set `openshell_release` to the Helm release name. Pool
 queries assume a single cluster unless you scope both data sources with
 `keda.prometheus.metricLabels`, for example `{cluster: production}`. Pool
 observations are replicated across gateways; the generated queries take their
@@ -487,8 +487,27 @@ Prometheus. Both native HPAs accept CPU utilization and absolute memory targets.
 Set either target to null to use the other alone.
 With a native gateway HPA, the maximum supervisor count must fit behind the
 minimum gateway replica count, since supervisor allocation no longer adds
-gateways. Switching providers replaces the autoscaler; perform the switch in
-a maintenance window as described above.
+gateways.
+
+To switch between `hpa` and `keda`, use two Helm upgrades in a maintenance
+window. A single upgrade can create the new autoscaler before Helm removes
+the old one, and KEDA rejects a Deployment already controlled by another HPA.
+
+1. Record each Deployment's current replica count. Set `replicaCount` and
+   `supervisor.replicas` to those counts and disable both `autoscaling.enabled`
+   and `supervisor.autoscaling.enabled`. Apply that values file. Wait until
+   both ScaledObjects and their HPAs are gone with
+   `kubectl -n openshell get scaledobjects,hpa`. For a native HPA installation
+   without KEDA installed, check `kubectl -n openshell get hpa` instead.
+2. Select the new provider and enable the autoscalers in a second upgrade.
+   Start with each `minReplicas` set to its recorded count and compatible
+   `maxReplicas`. When selecting `hpa`, the maximum supervisor count must fit
+   behind the gateway minimum. Keep the explicit replica counts from step 1
+   in the values file for a later return to manual scaling.
+
+These steps apply in both directions. Enabling autoscaling again removes
+`spec.replicas`, so the brief replica reset described above can still occur;
+the new autoscaler restores the configured minimum.
 
 Capacity targets follow the cluster's standard HPA tolerance. With the usual
 10% tolerance, a 75% target starts scale-up above approximately 82.5% allocation.
@@ -498,12 +517,28 @@ admission refusals.
 Scaling adds room for new assignments and does not move healthy sandbox owners.
 A 75% allocation target does not guarantee enough room to lose one member.
 
-Capacity queries hold replicas during handoff or incomplete deployment readiness.
-Missing deployment observations or pool snapshots older than
-`keda.prometheus.snapshotMaxAgeSeconds` cause a scaler error instead of reporting
-zero demand. Scale-down keeps the same five-minute stabilization and one-removal
-per two minutes defaults. CPU or memory can still request scale-up while the
-capacity trigger is unavailable. Inspect `kubectl get scaledobjects,hpa` and
+A separate membership guard holds the current replica count during handoff,
+unresolved ownership, or the first 30 seconds after membership changes. It also
+holds when removing one live member would leave insufficient capacity for the
+charged sandbox slots or supervisor sessions. This protects a pool containing a
+disconnected Pod even when Kubernetes still considers that Pod ready. Capacity,
+CPU, and memory triggers can still request scale-up while the guard holds.
+
+The guard uses an external `Value` metric with a target of one. A value of one
+tells the HPA to retain its current count; zero releases that hold to the other
+triggers. OpenShell does not read Deployment replica counts or need additional
+Kubernetes permissions. Missing membership observations or snapshots older than
+`keda.prometheus.snapshotMaxAgeSeconds` make the guard fail, preventing scale-in
+while the other triggers can still request scale-up.
+
+Scale-down defaults to a five-minute stabilization window and at most one
+removal every two minutes. With KEDA, retain exactly one `Pods` scale-down policy
+with `value: 1`, or disable scale-down with `selectPolicy: Disabled`. The removal
+period must be at least 30 seconds plus `snapshotMaxAgeSeconds` plus twice
+`pollingInterval` (120 seconds with the defaults). This lets membership expiry
+and old metric observations settle before another removal. The chart rejects
+faster or multiple-member removals; the native HPA provider retains configurable
+scaling policies. Inspect `kubectl get scaledobjects,hpa` and
 `kubectl describe scaledobject <release>` to diagnose these conditions.
 
 ### Autoscale on Custom Metrics

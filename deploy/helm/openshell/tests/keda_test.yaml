@@ -2,9 +2,7 @@
 suite: KEDA resource and capacity autoscaling
 templates:
   - templates/gateway-config.yaml
-  - templates/scaledobjects.yaml
-  - templates/hpa.yaml
-  - templates/supervisor-hpa.yaml
+  - templates/autoscaling.yaml
   - templates/deployment.yaml
   - templates/supervisor.yaml
 release:
@@ -17,7 +15,7 @@ values:
   - ../ci/values-keda.yaml
 tests:
   - it: renders one ScaledObject for each deployment
-    template: templates/scaledobjects.yaml
+    template: templates/autoscaling.yaml
     asserts:
       - hasDocuments:
           count: 2
@@ -34,12 +32,12 @@ tests:
           value: openshell-supervisor
         documentIndex: 1
   - it: combines CPU memory and capacity with gradual scale-down
-    template: templates/scaledobjects.yaml
+    template: templates/autoscaling.yaml
     documentIndex: 0
     asserts:
       - lengthEqual:
           path: spec.triggers
-          count: 3
+          count: 4
       - equal:
           path: spec.triggers[0]
           value:
@@ -70,7 +68,7 @@ tests:
             value: 1
             periodSeconds: 120
   - it: scopes pool observations and holds replicas during membership changes
-    template: templates/scaledobjects.yaml
+    template: templates/autoscaling.yaml
     documentIndex: 1
     asserts:
       - matchRegex:
@@ -80,21 +78,20 @@ tests:
           path: spec.triggers[2].metadata.query
           pattern: supervisor_pool_allocated_slots
       - matchRegex:
-          path: spec.triggers[2].metadata.query
+          path: spec.triggers[3].metadata.query
           pattern: supervisor_pool_downscale_safe
       - matchRegex:
           path: spec.triggers[2].metadata.query
-          pattern: 'deployment="openshell-supervisor"'
-  - it: renders no competing native gateway HPA
-    template: templates/hpa.yaml
-    asserts:
-      - hasDocuments:
-          count: 0
-  - it: renders no competing native supervisor HPA
-    template: templates/supervisor-hpa.yaml
-    asserts:
-      - hasDocuments:
-          count: 0
+          pattern: supervisor_pool_max_instances_per_member
+      - equal:
+          path: spec.triggers[3].metricType
+          value: Value
+      - equal:
+          path: spec.triggers[3].metadata.threshold
+          value: "1"
+      - notMatchRegex:
+          path: spec.triggers[3].metadata.query
+          pattern: kube_deployment
   - it: gives KEDA ownership of gateway replicas
     template: templates/deployment.yaml
     asserts:
@@ -106,7 +103,7 @@ tests:
       - notExists:
           path: spec.replicas
   - it: permits capacity-only scaling without resource requests
-    template: templates/scaledobjects.yaml
+    template: templates/autoscaling.yaml
     set:
       autoscaling.targetCPUUtilizationPercentage: null
       autoscaling.targetMemoryAverageValue: null
@@ -117,12 +114,15 @@ tests:
     asserts:
       - lengthEqual:
           path: spec.triggers
-          count: 1
+          count: 2
       - equal:
           path: spec.triggers[0].type
           value: prometheus
+      - equal:
+          path: spec.triggers[1].name
+          value: membership-guard
   - it: supports independently configured capacity targets
-    template: templates/scaledobjects.yaml
+    template: templates/autoscaling.yaml
     set:
       autoscaling.targetCapacityUtilizationPercentage: 60
       supervisor.autoscaling.targetCapacityUtilizationPercentage: 80
@@ -136,7 +136,7 @@ tests:
           value: "0.8"
         documentIndex: 1
   - it: uses cluster-wide HPA tolerance for both deployments
-    template: templates/scaledobjects.yaml
+    template: templates/autoscaling.yaml
     asserts:
       - notExists:
           path: spec.advanced.horizontalPodAutoscalerConfig.behavior.scaleUp.tolerance
@@ -151,15 +151,15 @@ tests:
           path: spec.advanced.horizontalPodAutoscalerConfig.behavior.scaleDown.tolerance
         documentIndex: 1
   - it: supports Prometheus authentication references
-    template: templates/scaledobjects.yaml
+    template: templates/autoscaling.yaml
     set:
       keda.prometheus.authenticationRef.name: monitoring-auth
     asserts:
       - equal:
           path: spec.triggers[2].authenticationRef.name
           value: monitoring-auth
-  - it: scopes both pool and deployment observations to a selected cluster
-    template: templates/scaledobjects.yaml
+  - it: scopes both capacity and membership observations to a selected cluster
+    template: templates/autoscaling.yaml
     set:
       keda.prometheus.metricLabels.cluster: local
     asserts:
@@ -167,10 +167,10 @@ tests:
           path: spec.triggers[2].metadata.query
           pattern: 'openshell_release="openshell",cluster="local"'
       - matchRegex:
-          path: spec.triggers[2].metadata.query
-          pattern: 'deployment="openshell[^\"]*",cluster="local"'
+          path: spec.triggers[3].metadata.query
+          pattern: 'openshell_release="openshell",cluster="local"'
   - it: renders nothing when autoscaling is disabled
-    template: templates/scaledobjects.yaml
+    template: templates/autoscaling.yaml
     set:
       autoscaling.enabled: false
       supervisor.autoscaling.enabled: false
@@ -179,6 +179,7 @@ tests:
       - hasDocuments:
           count: 0
   - it: switches both deployments to native resource-only HPAs without Prometheus
+    template: templates/autoscaling.yaml
     capabilities:
       majorVersion: 1
       minorVersion: 33
@@ -189,8 +190,9 @@ tests:
       keda.prometheus.serverAddress: ""
     asserts:
       - hasDocuments:
-          count: 0
-        template: templates/scaledobjects.yaml
+          count: 2
+      - isKind:
+          of: HorizontalPodAutoscaler
       - equal:
           path: spec.metrics
           value:
@@ -206,7 +208,7 @@ tests:
                 target:
                   type: AverageValue
                   averageValue: 768Mi
-        template: templates/hpa.yaml
+        documentIndex: 0
       - equal:
           path: spec.metrics
           value:
@@ -222,9 +224,10 @@ tests:
                 target:
                   type: AverageValue
                   averageValue: 512Mi
-        template: templates/supervisor-hpa.yaml
+        documentIndex: 1
   - it: supports a CPU-only supervisor HPA
-    template: templates/supervisor-hpa.yaml
+    documentIndex: 1
+    template: templates/autoscaling.yaml
     set:
       supervisor.autoscaling.provider: hpa
       supervisor.autoscaling.targetMemoryAverageValue: null
@@ -235,3 +238,40 @@ tests:
       - equal:
           path: spec.metrics[0].resource.name
           value: cpu
+  - it: bounds generated HPA names while preserving long deployment targets
+    template: templates/autoscaling.yaml
+    set:
+      fullnameOverride: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+    asserts:
+      - matchRegex:
+          path: spec.advanced.horizontalPodAutoscalerConfig.name
+          pattern: '^.{1,63}$'
+      - equal:
+          path: spec.scaleTargetRef.name
+          value: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+        documentIndex: 0
+      - equal:
+          path: spec.scaleTargetRef.name
+          value: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-b35439a4-supervisor
+        documentIndex: 1
+  - it: preserves names at the default KEDA HPA name boundary
+    template: templates/autoscaling.yaml
+    documentIndex: 1
+    set:
+      fullnameOverride: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+    asserts:
+      - equal:
+          path: spec.advanced.horizontalPodAutoscalerConfig.name
+          value: keda-hpa-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-supervisor
+  - it: supports the supervisor name beyond KEDA's default HPA length limit
+    template: templates/autoscaling.yaml
+    documentIndex: 1
+    set:
+      fullnameOverride: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+    asserts:
+      - matchRegex:
+          path: spec.advanced.horizontalPodAutoscalerConfig.name
+          pattern: '^.{1,63}$'
+      - equal:
+          path: spec.scaleTargetRef.name
+          value: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-supervisor

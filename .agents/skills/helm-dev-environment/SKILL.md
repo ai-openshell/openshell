@@ -535,8 +535,8 @@ It verifies that k3s's Metrics Server is available, installs KEDA chart 2.21.1
 and Prometheus chart 31.2.0, and waits for the KEDA CRD. Prometheus uses a 2Gi local PVC and
 six-hour retention. It scrapes each gateway and supervisor metrics port every
 15 seconds, preserving `namespace`, `pod`, and `openshell_release` labels.
-It also collects deployment readiness through kube-state-metrics and container
-CPU/memory through kubelet/cAdvisor. Node Exporter is disabled. A local
+It collects container CPU/memory through kubelet/cAdvisor. Capacity scaling uses
+OpenShell membership metrics; kube-state-metrics is disabled. Node Exporter is disabled. A local
 NetworkPolicy allows this Prometheus release to scrape supervisor port 9090.
 
 Deploy the disposable PostgreSQL fixture, then matching branch images with the
@@ -566,7 +566,12 @@ It supports the same CPU and absolute memory targets without KEDA or Prometheus.
 With the small limits in this profile, also reduce
 `supervisor.autoscaling.maxReplicas` to four or raise the gateway minimum to
 three, so the supervisor pool fits behind the minimum gateway count. Apply
-these changes together in a Helm upgrade. The native HPA has no capacity trigger.
+these bounds in the new provider's values. Switch providers in two upgrades:
+pin `replicaCount` and `supervisor.replicas` to the current counts, disable both
+autoscalers, and wait for their HPAs and ScaledObjects to disappear. Then enable
+the new provider with those counts as its initial minima. A single upgrade can
+be rejected because the old HPA still owns the Deployment. The native HPA has
+no capacity trigger.
 
 For a capacity-only check, layer an overlay setting both deployments'
 `targetCPUUtilizationPercentage` and `targetMemoryAverageValue` to null. Six
@@ -580,11 +585,18 @@ minutes and removes at most one replica every two minutes; allow exec or app
 streams to reconnect through ownership handoffs and check workload identity.
 
 Inspect `ScaledObject` conditions, the generated `keda-hpa-*` HPAs, and Prometheus
-when scaling stalls. Missing or stale pool snapshots, unavailable deployment
-metrics, or unresolved membership prevent downscaling. The Prometheus capacity
+when scaling stalls. Missing or stale pool/gateway snapshots, unsettled
+membership, unresolved ownership, or insufficient capacity after removing one
+live member prevent downscaling. The separate `membership-guard` Value trigger
+returns one to hold the HPA's current count and zero to permit scale-in; the
+`capacity` AverageValue trigger can still request scale-up. No Deployment-state
+scraper is required. KEDA scale-down must remove at most one Pod per period,
+with a period of at least 30 + snapshotMaxAgeSeconds + 2 * pollingInterval
+seconds (120 with defaults), or selectPolicy Disabled. The Prometheus capacity
 query must return one value, including an explicitly observed zero; absence is
 an error. `mise run helm:test:keda` evaluates the rendered queries against
-threshold, duplicate observation, handoff, readiness, and missing-data fixtures.
+threshold, duplicate observation, handoff, disconnected-member, and missing-data
+fixtures.
 
 For automated integration coverage, run the testkit suite in its dedicated
 offline tmachine environment rather than reusing a developer cluster:
@@ -599,7 +611,9 @@ The installer provisions KEDA and Prometheus; the test creates real sandboxes
 to cross the HPA deadband around the 75% capacity targets, checks holds at target
 occupancy and stabilized scale-in, and probes workload continuity. CPU/memory triggers are
 disabled only for this capacity fixture. It uses shorter scale-down timings
-than the development profile and does not patch Deployment replicas.
+than the development profile and does not patch Deployment replicas. Pod
+deletion preferences ensure the retained sandbox's supervisor is removed, so
+the test must observe an owner transfer and preservation of the original process.
 
 ```shell
 kubectl --context k3d-openshell-keda-dev -n openshell get scaledobjects,hpa
@@ -610,7 +624,8 @@ kubectl --context k3d-openshell-keda-dev -n observability port-forward \
 Prometheus is available at `http://127.0.0.1:19090`. After removing the OpenShell
 release or switching it to the `hpa` provider, run
 `mise run helm:k3s:autoscaling:delete` to remove the add-ons. The task refuses
-while any ScaledObject remains. The Prometheus PVC is retained by Helm;
+while any ScaledObject remains or the cluster-wide safety list fails. Restore
+API access before retrying a failed check. The Prometheus PVC is retained by Helm;
 `mise run helm:k3s:delete` removes the entire disposable cluster and its storage.
 
 ### Envoy Gateway (Gateway API / GRPCRoute)

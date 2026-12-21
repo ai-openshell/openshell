@@ -449,9 +449,9 @@ keda:
     authenticationRef: {}
     # -- Prometheus authentication modes when authenticationRef is set, e.g. bearer, basic, or tls.
     authModes: bearer
-    # -- Additional exact-match labels applied to pool and kube-state-metrics queries, such as cluster for a multi-cluster Prometheus.
+    # -- Additional exact-match labels applied to OpenShell membership and capacity queries, such as cluster for a multi-cluster Prometheus.
     metricLabels: {}
-    # -- Maximum age of the gateway's successfully reconciled pool snapshot, in seconds.
+    # -- Maximum age of successfully refreshed OpenShell gateway membership and pool snapshots, in seconds.
     snapshotMaxAgeSeconds: 60
   # -- KEDA polling interval in seconds. Active replica scaling also follows the HPA sync interval.
   pollingInterval: 15

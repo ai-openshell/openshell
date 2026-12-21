@@ -14,6 +14,7 @@
 //! external endpoint; it does not switch on driver names.
 
 mod auth;
+mod autoscaling;
 mod bus_sweeper;
 pub mod certgen;
 pub mod cli;

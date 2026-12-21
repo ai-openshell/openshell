@@ -7,11 +7,13 @@
 use std::time::Duration;
 
 use futures::future::try_join_all;
+use kube_support::k8s_openapi::api::core::v1::Pod;
+use kube_support::kube::api::{Patch, PatchParams};
 use kube_support::{Cluster, KubeResultExt as _};
 use serde_json::Value;
 use shared_supervisor_support::{
     Generation, MainProcess, counts_past, create, expect_host_reachable, generation, main_process,
-    policy, start_host, supervisor_deployment,
+    owner_of, policy, start_host, supervisor_deployment, supervisor_pods,
 };
 use testkit::sdk::raw::proto;
 use testkit::{Context, Error, Poll, Result, Sandbox, poll_until};
@@ -99,9 +101,19 @@ impl Fleet {
                 object["spec"]["triggers"]
                     .as_array()
                     .is_some_and(|triggers| {
-                        triggers.len() == 1
+                        triggers.len() == 2
                             && triggers[0]["type"] == "prometheus"
+                            && triggers[0]["name"] == "capacity"
+                            && triggers[0]["metricType"] == "AverageValue"
                             && triggers[0]["metadata"]["threshold"] == "0.75"
+                            && triggers[1]["name"] == "membership-guard"
+                            && triggers[1]["metricType"] == "Value"
+                            && triggers[1]["metadata"]["threshold"] == "1"
+                            && triggers.iter().all(|trigger| {
+                                trigger["metadata"]["query"]
+                                    .as_str()
+                                    .is_some_and(|query| !query.contains("kube_deployment"))
+                            })
                     }),
                 "{name} must scale exclusively from real Prometheus capacity: {object}"
             );
@@ -140,9 +152,14 @@ impl Fleet {
                     && hpa["status"]["currentMetrics"]
                         .as_array()
                         .is_some_and(|metrics| {
-                            metrics.len() == 1
-                                && metrics[0]["type"] == "External"
-                                && !metrics[0]["external"]["current"]["averageValue"].is_null()
+                            metrics.len() == 2
+                                && metrics.iter().all(|metric| metric["type"] == "External")
+                                && metrics.iter().any(|metric| {
+                                    !metric["external"]["current"]["averageValue"].is_null()
+                                })
+                                && metrics
+                                    .iter()
+                                    .any(|metric| !metric["external"]["current"]["value"].is_null())
                         }),
                 "{hpa_name} has no working external metric: {hpa}"
             );
@@ -302,6 +319,53 @@ impl Survivor {
         .await
     }
 
+    /// Make Kubernetes remove a member that owns the retained workload. Only
+    /// deletion preference changes: KEDA still chooses the replica counts.
+    async fn prefer_owner_removal(&self, cluster: &Cluster) -> Result<String> {
+        let owner = owner_of(cluster, &self.generation.route)
+            .await?
+            .ok_or_else(|| Error::msg("retained sandbox has no supervisor owner"))?;
+        for pod in supervisor_pods(cluster).await? {
+            let cost = if pod == owner { "-1000" } else { "1000" };
+            cluster
+                .api::<Pod>()
+                .patch(
+                    &pod,
+                    &PatchParams::default(),
+                    &Patch::Merge(serde_json::json!({
+                        "metadata": {"annotations": {"controller.kubernetes.io/pod-deletion-cost": cost}}
+                    })),
+                )
+                .await
+                .kube_context(format!("set scale-in deletion preference for {pod}"))?;
+        }
+        Ok(owner)
+    }
+
+    async fn transferred_from(&mut self, cluster: &Cluster, previous: &str) -> Result {
+        poll_until(
+            "scale-in to transfer the retained sandbox from the removed supervisor",
+            CONVERGENCE,
+            INTERVAL,
+            async || {
+                let owner = owner_of(cluster, &self.generation.route).await?;
+                let removed = !supervisor_pods(cluster)
+                    .await?
+                    .iter()
+                    .any(|pod| pod == previous);
+                if removed && owner.as_deref().is_some_and(|owner| owner != previous) {
+                    self.probe(cluster).await?;
+                    Ok(Poll::Ready(()))
+                } else {
+                    Ok(Poll::Pending(format!(
+                        "previous={previous}, removed={removed}, owner={owner:?}"
+                    )))
+                }
+            },
+        )
+        .await
+    }
+
     async fn logs(&self) -> Result {
         // main's legacy gateway buffers are replica-local. A read can land
         // on a gateway other than the supervisor's session owner; require a
@@ -374,6 +438,7 @@ async fn exercise(cx: &Context, fleet: &Fleet) -> Result {
     fleet.allocations(10).await?;
     survivor.logs().await?;
 
+    let previous_owner = survivor.prefer_owner_removal(&fleet.cluster).await?;
     // Seed a full stabilization window at peak load before dropping it.
     fleet
         .hold(3, 4, Duration::from_secs(65), &mut survivor)
@@ -389,6 +454,9 @@ async fn exercise(cx: &Context, fleet: &Fleet) -> Result {
     )?;
     fleet.allocations(1).await?;
     fleet.wait(2, 2, &mut survivor).await?;
+    survivor
+        .transferred_from(&fleet.cluster, &previous_owner)
+        .await?;
     survivor.probe(&fleet.cluster).await?;
     survivor.logs().await?;
     Ok(())
