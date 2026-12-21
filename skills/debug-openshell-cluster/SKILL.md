@@ -566,7 +566,8 @@ and `openshell.ai/gateway-id`; shared Pods use the chart's supervisor selectors.
 In managed/operator workspace namespaces, allow proxy ingress on the app port
 in those namespaces as well.
 
-For service meshes, consult the published Kubernetes service-mesh guide. Check
+For Istio, consult the published
+[Istio guide](https://docs.nvidia.com/openshell/latest/kubernetes/istio). Check
 that the control Service declares `tcp-boundary`; the runtime initiates TCP but
 remains the TLS server, so protocol sniffing can stall the peer's ClientHello.
 If an injected sidecar is rejected, start with the reported admission rule and

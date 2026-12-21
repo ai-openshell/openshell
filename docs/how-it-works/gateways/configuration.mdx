@@ -2075,7 +2075,7 @@ the SPIRE OIDC discovery endpoint or its TLS CA.
 Omit `openshell.drivers.kubernetes.trusted_sidecar` to keep the default rejection
 of projected ServiceAccount tokens in workload Pods. Setting this table opts into
 one administrator-approved injected container. Sandbox requests cannot override
-it. The option is experimental and requires dedicated supervisors without user
+it. The option requires dedicated supervisors without user
 namespaces or the optional app listener. Templates get no warm spares while it is
 set.
 
@@ -2133,7 +2133,7 @@ include the rejected rule and field (such as `proxy.image`, `token.audience`, or
 
 The contract does not install a mesh or grant network access. Operators own
 injection policy, control-plane connectivity, and version-specific settings.
-See [Service meshes](/kubernetes/service-mesh) for the Istio CNI example and
+See [Istio](/kubernetes/istio) for the Istio CNI with sidecars example and
 compatibility limits.
 
 ### Sandbox identity through the SPIFFE Broker API

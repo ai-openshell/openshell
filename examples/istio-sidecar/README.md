@@ -1,13 +1,12 @@
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 
-# Istio sidecar example
+# Istio CNI with sidecars example
 
-Follow the [service-mesh guide](../../docs/kubernetes/service-mesh.mdx) for
+Follow the [Istio guide](../../docs/kubernetes/istio.mdx) for
 prerequisites, installation, verification, and limitations. Run commands from the
-checkout root. This example requires the experimental `trusted_sidecar` option;
-older gateway images reject the configuration. The matching sandbox runtime must
-also support protected management-port reservations. Use a gateway build that includes
-the OpenShell changes for this option; Istio itself needs no modification.
+checkout root. This example configures Istio CNI with sidecars using the `trusted_sidecar` option
+and protected management-port reservations. Use matching OpenShell versions for
+the gateway, supervisor, and sandbox runtime; Istio itself needs no modification.
 
 | File | Purpose |
 | --- | --- |
@@ -29,8 +28,9 @@ IMAGE_TAG=istio-sidecar-example DOCKER_PLATFORM=linux/arm64 mise run build:docke
 ```
 
 Import the resulting images into the test cluster, or push them to a registry
-readable by its nodes and supply image overrides. Set the guide's
-`OPENSHELL_IMAGE_TAG` to `istio-sidecar-example` for these builds. Choose the
+readable by its nodes and supply image overrides. Set `global.image.tag` to
+`istio-sidecar-example` in your Helm values and align any component-specific
+image pins with these builds. Choose the
 architecture matching your cluster: use `DOCKER_PLATFORM=linux/amd64` for AMD64
 nodes. `DOCKER_PLATFORM` selects both staged binaries and the container platform;
 `PREBUILT_ARCH` alone does not select the Docker build platform.
