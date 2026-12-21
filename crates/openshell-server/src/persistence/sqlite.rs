@@ -2258,15 +2258,6 @@ WHERE "object_type" = ?1 AND "scope" = ?2
     }
 }
 
-/// Restrict the on-disk `SQLite` database file (and its WAL/SHM sidecars,
-/// when present) to owner-only read/write (`0o600`).
-///
-/// In WAL mode, `SQLite` keeps two sidecars next to
-/// the main database file: `<db>-wal` (uncommitted page log)
-/// and `<db>-shm` (shared memory index). They mirror the same sensitive data
-/// as the main file, so they get the same `0o600` treatment whenever they exist on disk.
-///
-/// Delegates to `set_file_owner_only`, which is a no-op on non-Unix platforms.
 /// Create a missing parent directory of the database file with owner-only
 /// permissions. An existing directory is left as it is.
 pub(super) fn create_missing_parent_dir(path: &Path) -> PersistenceResult<()> {
@@ -2278,6 +2269,15 @@ pub(super) fn create_missing_parent_dir(path: &Path) -> PersistenceResult<()> {
     }
 }
 
+/// Restrict the on-disk `SQLite` database file (and its WAL/SHM sidecars,
+/// when present) to owner-only read/write (`0o600`).
+///
+/// In WAL mode, `SQLite` keeps two sidecars next to
+/// the main database file: `<db>-wal` (uncommitted page log)
+/// and `<db>-shm` (shared memory index). They mirror the same sensitive data
+/// as the main file, so they get the same `0o600` treatment whenever they exist on disk.
+///
+/// Delegates to `set_file_owner_only`, which is a no-op on non-Unix platforms.
 pub(super) fn restrict_db_file_permissions(path: &Path) -> PersistenceResult<()> {
     set_file_owner_only(path).map_err(|err| PersistenceError::Database(err.to_string()))?;
 
