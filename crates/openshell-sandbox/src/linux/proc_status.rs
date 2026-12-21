@@ -56,7 +56,13 @@ pub fn status_decimal(status: &str, name: &str) -> Result<u64, String> {
         .map_err(|error| format!("parse process status {name}: {error}"))
 }
 
-/// Ambient capability set, empty on kernels such as gVisor that omit `CapAmb`.
+/// Ambient capability set, empty on kernels without ambient capabilities.
+///
+/// Those kernels (Linux before 4.3, gVisor before release-20260615.0) omit the
+/// `CapAmb` line. Treating it as zero is safe because the ambient set is a
+/// subset of the permitted and inheritable sets. Callers must therefore also
+/// require `CapPrm` and `CapInh` to be zero, as `qualify_runtime` and the
+/// boundary confirmation do.
 pub fn ambient_capabilities(status: &str) -> Result<u64, String> {
     if status_field(status, "CapAmb").is_none() {
         return Ok(0);
