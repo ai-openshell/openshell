@@ -6,33 +6,45 @@ set -euo pipefail
 
 num="${1#\#}"
 repo="${2:-ai-openshell/openshell}"
+repo_lc=$(tr '[:upper:]' '[:lower:]' <<<"$repo")
 
 login=$(gh api "repos/$repo/issues/$num" --jq .user.login)
 
+# Closing references keep their repository so numbers from other repos never
+# match this repo's issues or PRs.
+ref='{number, url, repo: ("\(.repository.owner.login)/\(.repository.name)" | ascii_downcase)}'
+
 issues=$(gh issue list -R "$repo" --author "$login" --state open --limit 200 \
   --json number,title,labels,closedByPullRequestsReferences \
-  --jq 'map({number, title,
-             state: ([.labels[].name | select(startswith("state:"))] | first),
-             pr_refs: [.closedByPullRequestsReferences[].number]})')
+  --jq "map({number, title,
+             state: ([.labels[].name | select(startswith(\"state:\"))] | first),
+             pr_refs: [.closedByPullRequestsReferences[] | $ref]})")
 
 prs=$(gh pr list -R "$repo" --author "$login" --state open --limit 200 \
   --json number,title,isDraft,closingIssuesReferences \
-  --jq 'map({number, title, draft: .isDraft, closes: [.closingIssuesReferences[].number]})')
+  --jq "map({number, title, draft: .isDraft, closes: [.closingIssuesReferences[] | $ref]})")
 
-# Closing PRs from other authors: look up state and author individually.
+# Closing PRs that are not the author's own open PRs here: look up state and
+# author individually. A failed lookup keeps the reference with null fields.
 others='[]'
-for n in $(jq -r --argjson prs "$prs" \
-    '[.[].pr_refs[]] | unique | map(select(. as $n | $prs | any(.[]; .number == $n) | not)) | .[]' \
-    <<<"$issues"); do
-  pr=$(gh pr view "$n" -R "$repo" --json number,state,author \
-    --jq '{number, state, author: .author.login}')
-  others=$(jq --argjson pr "$pr" '. + [$pr]' <<<"$others")
-done
+while IFS= read -r r; do
+  [ -n "$r" ] || continue
+  url=$(jq -r .url <<<"$r")
+  if pr=$(gh pr view "$url" --json state,author --jq '{state, author: .author.login}' 2>/dev/null); then
+    r=$(jq --argjson pr "$pr" '. + $pr' <<<"$r")
+  else
+    r=$(jq '. + {state: null, author: null}' <<<"$r")
+  fi
+  others=$(jq --argjson r "$r" '. + [$r]' <<<"$others")
+done < <(jq -c --arg repo "$repo_lc" --argjson prs "$prs" '
+    [.[].pr_refs[]] | unique_by(.url)
+    | map(select(.repo != $repo or (.number as $n | $prs | any(.[]; .number == $n) | not)))
+    | .[]' <<<"$issues")
 
-jq -n --arg login "$login" --argjson triaged "$num" \
+jq -n --arg login "$login" --arg repo "$repo_lc" --argjson triaged "$num" \
   --argjson issues "$issues" --argjson prs "$prs" --argjson others "$others" '
   ($issues | map(.number)) as $issue_nums
-  | ($others | map(select(.state == "OPEN"))) as $open_others
+  | ($others | map(select(.state != "CLOSED" and .state != "MERGED"))) as $open_others
   | {
       login: $login,
       triaged_issue: $triaged,
@@ -40,11 +52,13 @@ jq -n --arg login "$login" --argjson triaged "$num" \
         | sort_by([(.number != $triaged), -.number])
         | map(. as $i | {
             number, title, state,
-            own_prs: [$prs[] | select(any(.closes[]; . == $i.number)) | {number, draft}],
-            other_prs: [$open_others[] | select(.number as $n | any($i.pr_refs[]; . == $n))
-                        | {number, author}]
+            own_prs: [$prs[] | select(any(.closes[]; .repo == $repo and .number == $i.number))
+                      | {number, draft}],
+            other_prs: [$open_others[] | select(.url as $u | any($i.pr_refs[]; .url == $u))
+                        | {number, repo, url, author}]
           })),
       unlinked_open_prs: [$prs[]
-        | select((.closes - $issue_nums) == .closes)
+        | select([.closes[] | select(.repo == $repo) | .number] - $issue_nums
+                 == [.closes[] | select(.repo == $repo) | .number])
         | {number, title, draft}]
     }'

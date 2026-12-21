@@ -8,39 +8,28 @@ num="${1#\#}"
 repo="${2:-ai-openshell/openshell}"
 
 item=$(gh api "repos/$repo/issues/$num" \
-  --jq '{login: .user.login, association: .author_association, state, state_reason,
-         is_pr: (.pull_request != null), merged: (.pull_request.merged_at != null)}')
+  --jq '{login: .user.login, association: .author_association, is_pr: (.pull_request != null)}')
 login=$(jq -r .login <<<"$item")
 
 user=$(gh api "users/$login" --jq '{name, company, location, blog, bio, created_at}')
 
-# Read-only: every call below is an HTTP GET.
-count() {
-  gh api -X GET search/issues -f q="repo:$repo author:$login $1" -f per_page=1 --jq .total_count
-}
-counts=$(jq -n \
-  --argjson prs_merged          "$(count 'is:pr is:merged')" \
-  --argjson prs_closed_unmerged "$(count 'is:pr is:closed is:unmerged')" \
-  --argjson prs_open            "$(count 'is:pr is:open')" \
-  --argjson issues_completed    "$(count 'is:issue is:closed reason:completed')" \
-  --argjson issues_not_planned  "$(count 'is:issue is:closed reason:"not planned"')" \
-  --argjson issues_duplicate    "$(count 'is:issue is:closed reason:duplicate')" \
-  --argjson issues_open         "$(count 'is:issue is:open')" \
-  '$ARGS.named')
+# Read-only: every call below is an HTTP GET. Fetch the author's items once and
+# bucket them here, so the item under triage is dropped by number whatever
+# state the search index holds for it. Search serves at most 1000 results.
+pages=$(gh api -X GET search/issues --paginate \
+  -f q="repo:$repo author:$login" -f per_page=100 \
+  --jq '{total_count, incomplete_results,
+         items: [.items[] | {number, state, state_reason,
+                             is_pr: (.pull_request != null),
+                             merged: (.pull_request.merged_at != null)}]}' | jq -s .)
 
-# Remove the item under triage from its own bucket so counts are "other" work.
-jq -n --argjson item "$item" --argjson user "$user" --argjson counts "$counts" '
-  ($item | if .is_pr then
-             (if .state == "open" then "prs_open"
-              elif .merged then "prs_merged"
-              else "prs_closed_unmerged" end)
-           elif .state == "open" then "issues_open"
-           elif .state_reason == "not_planned" then "issues_not_planned"
-           elif .state_reason == "duplicate" then "issues_duplicate"
-           else "issues_completed" end) as $self
+jq -n --argjson num "$num" --argjson item "$item" --argjson user "$user" --argjson pages "$pages" '
+  ([$pages[].items[]]) as $all
+  | (($pages | any(.incomplete_results)) or ($all | length) != $pages[0].total_count) as $partial
   | {
       login: $item.login,
       profile_url: "https://github.com/\($item.login)",
+      is_pr: $item.is_pr,
       name: $user.name,
       company: $user.company,
       location: $user.location,
@@ -48,5 +37,20 @@ jq -n --argjson item "$item" --argjson user "$user" --argjson counts "$counts" '
       blog: $user.blog,
       account_created: $user.created_at,
       author_association: $item.association,
-      counts_excluding_this_item: ($counts | .[$self] -= 1)
+      # null when search returned a partial result set.
+      counts_excluding_this_item: (if $partial then null else
+        [$all[] | select(.number != $num)
+         | if .is_pr then
+             (if .state == "open" then "prs_open"
+              elif .merged then "prs_merged"
+              else "prs_closed_unmerged" end)
+           elif .state == "open" then "issues_open"
+           elif .state_reason == "not_planned" then "issues_not_planned"
+           elif .state_reason == "duplicate" then "issues_duplicate"
+           else "issues_completed" end]
+        | reduce .[] as $b (
+            {prs_merged: 0, prs_closed_unmerged: 0, prs_open: 0, issues_completed: 0,
+             issues_not_planned: 0, issues_duplicate: 0, issues_open: 0};
+            .[$b] += 1)
+      end)
     }'
