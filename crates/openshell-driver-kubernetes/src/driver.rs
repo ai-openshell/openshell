@@ -1893,19 +1893,19 @@ impl KubernetesComputeDriver {
         let gateway_id = &self.config.gateway_id;
         let hashed_name = managed_namespace(gateway_id, workspace);
         let legacy_name = format!("{}{workspace}", managed_namespace_prefix(gateway_id));
-        let (hashed, legacy) = tokio::time::timeout(KUBE_API_TIMEOUT, async {
+        let candidates = tokio::time::timeout(KUBE_API_TIMEOUT, async {
             let hashed = namespaces.get_opt(&hashed_name).await?;
             let legacy = if is_dns_1123_label(&legacy_name) {
                 namespaces.get_opt(&legacy_name).await?
             } else {
                 None
             };
-            Ok::<_, KubeError>((hashed, legacy))
+            Ok::<_, KubeError>([hashed, legacy])
         })
         .await
         .map_err(|_| KubernetesDriverError::Message("timeout looking up managed namespace".into()))?
         .map_err(KubernetesDriverError::from_kube)?;
-        let mut owned = [hashed, legacy].into_iter().flatten().filter(|ns| {
+        let mut owned = candidates.into_iter().flatten().filter(|ns| {
             is_namespace_owned_by_workspace(ns.metadata.labels.as_ref(), gateway_id, workspace)
         });
         let Some(namespace) = owned.next() else {
@@ -17317,10 +17317,10 @@ mod tests {
             ),
         ]
         .map(|(path, name, namespace)| {
-            let response = match namespace {
-                Some(namespace) => kube_test_response(http::StatusCode::OK, namespace),
-                None => kube_test_not_found("namespaces", name),
-            };
+            let response = namespace.map_or_else(
+                || kube_test_not_found("namespaces", name),
+                |namespace| kube_test_response(http::StatusCode::OK, namespace),
+            );
             (http::Method::GET, path, response)
         })
     }
