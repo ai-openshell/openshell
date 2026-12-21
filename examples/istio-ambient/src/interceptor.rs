@@ -69,12 +69,12 @@ pub fn manifest() -> InterceptorManifest {
         }
     }
     InterceptorManifest {
-        name: "ambient-poc".into(),
+        name: "istio-ambient".into(),
         bindings,
         expected_audience: AUDIENCE.into(),
         extension: Some(extension_protocol::extension_metadata(
             ExtensionFamily::GatewayInterceptor,
-            "example/istio-ambient-poc",
+            "example/istio-ambient",
             env!("CARGO_PKG_VERSION"),
             [],
         )),
@@ -115,7 +115,7 @@ pub fn evaluate(e: &InterceptorEvaluation, state: &State) -> InterceptorResult {
         );
     }
     if operation["workspaceScope"]["workspace"] != "default" {
-        return result(false, "POC supports only the default workspace", vec![]);
+        return result(false, "example supports only the default workspace", vec![]);
     }
     if e.method == "CreateSandbox" && e.service == "openshell.v1.OpenShell" {
         if operation["workloadTemplate"]
@@ -124,7 +124,7 @@ pub fn evaluate(e: &InterceptorEvaluation, state: &State) -> InterceptorResult {
         {
             return result(
                 false,
-                "POC requires inline workload settings; named templates are not supported",
+                "example requires inline workload settings; named templates are not supported",
                 vec![],
             );
         }
@@ -148,7 +148,7 @@ pub fn evaluate(e: &InterceptorEvaluation, state: &State) -> InterceptorResult {
         let name = operation["name"].as_str().unwrap_or("");
         return result(
             state.names.contains(name),
-            "sandbox was not created under this POC",
+            "sandbox was not created under this example",
             vec![],
         );
     }
@@ -196,7 +196,7 @@ impl GatewayInterceptor for Interceptor {
         let manifest = manifest();
         extension_protocol::validate_gateway_metadata(
             ExtensionFamily::GatewayInterceptor,
-            "ambient-poc",
+            "istio-ambient",
             manifest.extension.as_ref(),
             request.into_inner().gateway,
         )
@@ -222,7 +222,9 @@ impl GatewayInterceptor for Interceptor {
         request: Request<ProviderProfileSnapshotRequest>,
     ) -> Result<Response<ProviderProfileSnapshot>, Status> {
         self.auth.check(&request)?;
-        Err(Status::unimplemented("POC does not vend provider profiles"))
+        Err(Status::unimplemented(
+            "example does not vend provider profiles",
+        ))
     }
 }
 

@@ -46,7 +46,7 @@ mesh_kubectl() {
 }
 mesh_kubectl create namespace openshell
 mesh_kubectl label namespace openshell istio.io/dataplane-mode=ambient
-mesh_kubectl apply -f examples/istio-ambient-poc/lab/ambient-supervisors.yaml
+mesh_kubectl apply -f examples/istio-ambient/lab/ambient-supervisors.yaml
 ```
 
 These guards require mesh mTLS and deny unexpected identities and supervisor
@@ -56,7 +56,7 @@ will verify the effective guards before creating allowances for individual pairs
 Build and import matching OpenShell gateway, supervisor, and sandbox images using
 the [Helm development workflow](../../../.agents/skills/helm-dev-environment/SKILL.md).
 Deploy the local chart with your image overrides and layer
-`examples/istio-ambient-poc/lab/ambient-values.yaml` last. It enables native gateway
+`examples/istio-ambient/lab/ambient-values.yaml` last. It enables native gateway
 TLS and client-certificate authentication. Preserve the driver-owned NetworkPolicies
 and the default workload token restrictions. Do not set `supervisor_topology`.
 
@@ -75,7 +75,7 @@ mesh_kubectl label namespace mesh-target istio.io/dataplane-mode=ambient
 mesh_kubectl -n mesh-target run target --image=python:3.12-alpine \
   --labels=app=target --command -- python3 -u -m http.server 8080
 mesh_kubectl -n mesh-target expose pod target --port=8080
-mesh_kubectl apply -f examples/istio-ambient-poc/lab/ambient-receiver.yaml
+mesh_kubectl apply -f examples/istio-ambient/lab/ambient-receiver.yaml
 ```
 
 The receiver requires mesh mTLS and permits only the expected sandbox

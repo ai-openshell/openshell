@@ -207,7 +207,7 @@ fn dump() -> Value {
       {"namespace":"istio-system","name":"strict","action":"Deny","dryRun":false,"rules":[[[{"notPrincipals":[{"Presence":[]}]}]]]}
     ],"workloads":[
       {"name":"workload","namespace":"ns","protocol":"HBONE","workloadIps":["10.0.0.1"]},
-      {"name":"supervisor","namespace":"ns","protocol":"HBONE","workloadIps":["10.0.0.2"],"authorizationPolicies":["ns/ambient-poc-control-guard","ns/ambient-poc-control-allow","istio-system/strict"]}
+      {"name":"supervisor","namespace":"ns","protocol":"HBONE","workloadIps":["10.0.0.2"],"authorizationPolicies":["ns/istio-ambient-control-guard","ns/istio-ambient-control-allow","istio-system/strict"]}
     ]})
 }
 #[test]

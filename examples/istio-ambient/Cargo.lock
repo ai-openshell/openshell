@@ -2162,7 +2162,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "openshell-istio-ambient-poc"
+name = "openshell-istio-ambient"
 version = "0.0.0"
 dependencies = [
  "anyhow",

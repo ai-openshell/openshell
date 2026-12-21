@@ -2,23 +2,23 @@
 # Layer over the existing ambient Helm values and matching image overrides.
 server:
   extraVolumes:
-    - name: ambient-poc-ca
+    - name: istio-ambient-ca
       configMap:
-        name: ambient-poc-ca
+        name: istio-ambient-ca
   extraVolumeMounts:
-    - name: ambient-poc-ca
-      mountPath: /etc/ambient-poc-ca
+    - name: istio-ambient-ca
+      mountPath: /etc/istio-ambient-ca
       readOnly: true
 gatewayConfig:
   openshell.drivers.kubernetes:
     allowed_pod_annotations:
       - ambient.istio.io/dns-capture
-      - ambient-poc.example.com/managed
+      - istio-ambient.example.com/managed
   openshell.gateway.interceptors:
-    - name: ambient-poc
-      grpc_endpoint: https://ambient-poc.openshell.svc.cluster.local:18081
-      tls_ca_cert_path: /etc/ambient-poc-ca/tls.crt
-      audience: urn:openshell:extension:interceptor:ambient-poc
+    - name: istio-ambient
+      grpc_endpoint: https://istio-ambient.openshell.svc.cluster.local:18081
+      tls_ca_cert_path: /etc/istio-ambient-ca/tls.crt
+      audience: urn:openshell:extension:interceptor:istio-ambient
       order: 0
       timeout: 2s
       failure_policy: fail_closed

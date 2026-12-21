@@ -194,7 +194,7 @@ impl Controller {
             .await?;
         ensure!(
             tunnel_pods.items.len() == 1,
-            "POC supports exactly one ztunnel/node"
+            "example supports exactly one ztunnel/node"
         );
         let tunnel = &tunnel_pods.items[0];
         ensure!(
@@ -347,7 +347,7 @@ impl Controller {
             }
             .into();
             let api: Api<DynamicObject> = Api::all_with(self.client.clone(), &resource);
-            let current = api.get("openshell-ambient-poc-resources").await?;
+            let current = api.get("openshell-istio-ambient-resources").await?;
             ensure!(
                 current.data["spec"] == expected["spec"],
                 "admission protection spec drift"

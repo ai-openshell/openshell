@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Exercise the POC against an isolated, preconfigured ambient Helm gateway."""
+"""Exercise the example against an isolated, preconfigured ambient Helm gateway."""
 
 import argparse
 import json
@@ -205,14 +205,14 @@ def create(sandbox):
     annotations = pod["metadata"]["annotations"]
     assert annotations["ambient.istio.io/dns-capture"] == "false"
     assert annotations["ambient.istio.io/redirection"] == "enabled"
-    assert annotations["ambient-poc.example.com/managed"] == "true"
+    assert annotations["istio-ambient.example.com/managed"] == "true"
     assert not any(
         "serviceAccountToken" in source
         for volume in pod["spec"].get("volumes", [])
         for source in volume.get("projected", {}).get("sources", [])
     )
     pair = pod["metadata"]["labels"]["openshell.ai/boundary-pair"]
-    until("automatic allowance", lambda: get("networkpolicy", "ambient-poc-" + pair))
+    until("automatic allowance", lambda: get("networkpolicy", "istio-ambient-" + pair))
     until("supervisor Pod Ready", lambda: supervisor_ready(pair))
     return pod, pair
 
@@ -302,7 +302,7 @@ for target in sys.argv[1:]:
     logs = kube("-n", "istio-system", "logs", "daemonset/ztunnel", "--tail=150").stdout
     assert any(
         f"dst.hbone_addr={supervisor}:5501" in line
-        and "ambient-poc-control-guard" in line
+        and "istio-ambient-control-guard" in line
         for line in logs.splitlines()
     )
     passed(
@@ -314,7 +314,7 @@ for target in sys.argv[1:]:
         "openshell",
         "patch",
         "authorizationpolicy",
-        "ambient-poc-control-guard",
+        "istio-ambient-control-guard",
         "--type=merge",
         "-p",
         '{"spec":{"rules":[]}}',
@@ -322,7 +322,7 @@ for target in sys.argv[1:]:
     )
     assert denied_write.returncode != 0 and "may only be changed" in denied_write.stderr
     denied_delete = kube(
-        "-n", "openshell", "delete", "networkpolicy", "ambient-poc-" + pair, ok=False
+        "-n", "openshell", "delete", "networkpolicy", "istio-ambient-" + pair, ok=False
     )
     assert (
         denied_delete.returncode != 0 and "may only be changed" in denied_delete.stderr
@@ -331,18 +331,18 @@ for target in sys.argv[1:]:
         "Kubernetes admission blocks out-of-controller guard weakening and allowance deletion"
     )
 
-    previous_uid = get("networkpolicy", "ambient-poc-" + pair)["metadata"]["uid"]
+    previous_uid = get("networkpolicy", "istio-ambient-" + pair)["metadata"]["uid"]
     kube(
-        "--as=system:serviceaccount:openshell:ambient-poc",
+        "--as=system:serviceaccount:openshell:istio-ambient",
         "-n",
         "openshell",
         "delete",
         "networkpolicy",
-        "ambient-poc-" + pair,
+        "istio-ambient-" + pair,
     )
     until(
         "repair deleted allowance",
-        lambda: (p := get("networkpolicy", "ambient-poc-" + pair))
+        lambda: (p := get("networkpolicy", "istio-ambient-" + pair))
         and p["metadata"]["uid"] != previous_uid,
     )
     allowed(name)
@@ -350,11 +350,11 @@ for target in sys.argv[1:]:
 
     protection_missing = True
     kube(
-        "delete", "validatingadmissionpolicybinding", "openshell-ambient-poc-resources"
+        "delete", "validatingadmissionpolicybinding", "openshell-istio-ambient-resources"
     )
     until(
         "missing protection revokes transport",
-        lambda: get("networkpolicy", "ambient-poc-" + pair) is None,
+        lambda: get("networkpolicy", "istio-ambient-" + pair) is None,
     )
     rejected = cli(
         "sandbox",
@@ -374,11 +374,11 @@ for target in sys.argv[1:]:
         ok=False,
     )
     assert rejected.returncode != 0 and get("pod", "default--" + blocked) is None
-    kube("apply", "-f", str(ROOT / "examples/istio-ambient-poc/deploy/protection.yaml"))
+    kube("apply", "-f", str(ROOT / "examples/istio-ambient/deploy/protection.yaml"))
     protection_missing = False
     until(
         "restored protection restores transport",
-        lambda: get("networkpolicy", "ambient-poc-" + pair),
+        lambda: get("networkpolicy", "istio-ambient-" + pair),
     )
     allowed(name)
     passed(
@@ -386,12 +386,12 @@ for target in sys.argv[1:]:
     )
 
     paused = True
-    kube("-n", "openshell", "scale", "deployment/ambient-poc", "--replicas=0")
+    kube("-n", "openshell", "scale", "deployment/istio-ambient", "--replicas=0")
     until(
         "controller removed",
         lambda: not json.loads(
             kube(
-                "-n", "openshell", "get", "pods", "-l", "app=ambient-poc", "-o", "json"
+                "-n", "openshell", "get", "pods", "-l", "app=istio-ambient", "-o", "json"
             ).stdout
         )["items"],
     )
@@ -419,7 +419,7 @@ for target in sys.argv[1:]:
         "openshell",
         "patch",
         "authorizationpolicy",
-        "ambient-poc-control-guard",
+        "istio-ambient-control-guard",
         "--type=merge",
         "-p",
         '{"spec":{"rules":[]}}',
@@ -431,11 +431,11 @@ for target in sys.argv[1:]:
     passed(
         "controller outage blocks activation and guard changes; stop/delete still succeed"
     )
-    kube("-n", "openshell", "scale", "deployment/ambient-poc", "--replicas=1")
+    kube("-n", "openshell", "scale", "deployment/istio-ambient", "--replicas=1")
     paused = False
     until(
         "controller ready and allowance restored",
-        lambda: get("networkpolicy", "ambient-poc-" + pair),
+        lambda: get("networkpolicy", "istio-ambient-" + pair),
     )
     allowed(name)
     passed("controller restart reconstructs state from Kubernetes")
@@ -443,7 +443,7 @@ for target in sys.argv[1:]:
     cli("sandbox", "stop", name)
     until(
         "stop removes allowance",
-        lambda: get("networkpolicy", "ambient-poc-" + pair) is None,
+        lambda: get("networkpolicy", "istio-ambient-" + pair) is None,
     )
     current = rpc(
         "OpenShell/GetSandbox",
@@ -455,7 +455,7 @@ for target in sys.argv[1:]:
             "name": name,
             "workspaceScope": {"workspace": "default"},
             "expectedResourceVersion": current["metadata"]["resourceVersion"],
-            "environment": {"values": {"POC_UPDATED": "true"}},
+            "environment": {"values": {"AMBIENT_UPDATED": "true"}},
         },
     )
     cli("sandbox", "start", name)
@@ -474,7 +474,7 @@ for target in sys.argv[1:]:
     )
     until(
         "restart recreates allowance",
-        lambda: get("networkpolicy", "ambient-poc-" + pair),
+        lambda: get("networkpolicy", "istio-ambient-" + pair),
     )
     until("restarted supervisor Pod Ready", lambda: supervisor_ready(pair))
     allowed(name)
@@ -487,13 +487,13 @@ for target in sys.argv[1:]:
         "--",
         "python3",
         "-c",
-        'import os; print(os.environ["POC_UPDATED"])',
+        'import os; print(os.environ["AMBIENT_UPDATED"])',
     )
     assert updated.stdout.strip() == "true"
     cli("sandbox", "delete", name)
     until(
         "delete removes allowance",
-        lambda: get("networkpolicy", "ambient-poc-" + pair) is None,
+        lambda: get("networkpolicy", "istio-ambient-" + pair) is None,
     )
     passed(
         "stopped update/start and delete automatically reconcile Pod generations and policies"
@@ -506,7 +506,7 @@ finally:
         kube(
             "apply",
             "-f",
-            str(ROOT / "examples/istio-ambient-poc/deploy/protection.yaml"),
+            str(ROOT / "examples/istio-ambient/deploy/protection.yaml"),
             ok=False,
         )
     if paused:
@@ -514,7 +514,7 @@ finally:
             "-n",
             "openshell",
             "scale",
-            "deployment/ambient-poc",
+            "deployment/istio-ambient",
             "--replicas=1",
             ok=False,
         )

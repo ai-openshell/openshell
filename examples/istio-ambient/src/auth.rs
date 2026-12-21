@@ -7,7 +7,7 @@ use openshell_extension_core::{
 use std::time::{SystemTime, UNIX_EPOCH};
 use tonic::{Request, Status};
 
-pub const AUDIENCE: &str = "urn:openshell:extension:interceptor:ambient-poc";
+pub const AUDIENCE: &str = "urn:openshell:extension:interceptor:istio-ambient";
 
 pub struct Auth {
     key: DecodingKey,

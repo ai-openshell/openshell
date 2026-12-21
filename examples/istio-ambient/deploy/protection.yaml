@@ -4,7 +4,7 @@
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
 metadata:
-  name: openshell-ambient-poc-resources
+  name: openshell-istio-ambient-resources
 spec:
   failurePolicy: Fail
   matchConstraints:
@@ -24,7 +24,7 @@ spec:
         scope: '*'
   validations:
     - expression: >-
-        request.userInfo.username == 'system:serviceaccount:openshell:ambient-poc' ||
+        request.userInfo.username == 'system:serviceaccount:openshell:istio-ambient' ||
         (request.operation == 'DELETE' && request.resource.group == 'networking.k8s.io' &&
          request.userInfo.username in ['system:kube-controller-manager',
            'system:serviceaccount:kube-system:generic-garbage-collector'] &&
@@ -32,23 +32,23 @@ spec:
          oldObject.metadata.ownerReferences.exists(o, o.kind == 'Pod' && o.apiVersion == 'v1') &&
          has(oldObject.metadata.labels) &&
          'app.kubernetes.io/managed-by' in oldObject.metadata.labels &&
-         oldObject.metadata.labels['app.kubernetes.io/managed-by'] == 'openshell-ambient-poc') ||
+         oldObject.metadata.labels['app.kubernetes.io/managed-by'] == 'openshell-istio-ambient') ||
         (request.resource.group == 'networking.k8s.io' &&
-         !request.name.startsWith('ambient-poc-') &&
+         !request.name.startsWith('istio-ambient-') &&
          (object == null || !has(object.metadata.labels) ||
           !('app.kubernetes.io/managed-by' in object.metadata.labels) ||
-          object.metadata.labels['app.kubernetes.io/managed-by'] != 'openshell-ambient-poc') &&
+          object.metadata.labels['app.kubernetes.io/managed-by'] != 'openshell-istio-ambient') &&
          (oldObject == null || !has(oldObject.metadata.labels) ||
           !('app.kubernetes.io/managed-by' in oldObject.metadata.labels) ||
-          oldObject.metadata.labels['app.kubernetes.io/managed-by'] != 'openshell-ambient-poc'))
-      message: ambient POC mesh resources may only be changed by its controller
+          oldObject.metadata.labels['app.kubernetes.io/managed-by'] != 'openshell-istio-ambient'))
+      message: ambient example mesh resources may only be changed by its controller
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicyBinding
 metadata:
-  name: openshell-ambient-poc-resources
+  name: openshell-istio-ambient-resources
 spec:
-  policyName: openshell-ambient-poc-resources
+  policyName: openshell-istio-ambient-resources
   validationActions: [Deny]
   matchResources:
     matchPolicy: Equivalent

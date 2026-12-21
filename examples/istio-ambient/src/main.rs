@@ -62,13 +62,13 @@ async fn main() -> Result<()> {
     let config = Arc::new(Config::parse());
     anyhow::ensure!(
         config.namespace == "openshell",
-        "POC admission protection is scoped to the openshell namespace"
+        "Example admission protection is scoped to the openshell namespace"
     );
     if let Some(dir) = &config.generate_tls_dir {
         std::fs::create_dir_all(dir)?;
         let key = openshell_crypto::pki::generate_simple_self_signed(vec![
-            format!("ambient-poc.{}.svc.cluster.local", config.namespace),
-            format!("ambient-poc.{}.svc", config.namespace),
+            format!("istio-ambient.{}.svc.cluster.local", config.namespace),
+            format!("istio-ambient.{}.svc", config.namespace),
             "localhost".into(),
         ])?;
         std::fs::write(dir.join("tls.crt"), key.cert.pem())?;
@@ -106,7 +106,7 @@ async fn main() -> Result<()> {
     let task = tokio::spawn(controller.clone().run());
     let service = interceptor::Interceptor { auth, state, wake };
     eprintln!(
-        "ambient POC listening on {} (TLS and gateway JWT required)",
+        "ambient example listening on {} (TLS and gateway JWT required)",
         config.listen
     );
     let result = Server::builder()

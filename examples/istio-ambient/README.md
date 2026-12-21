@@ -1,12 +1,12 @@
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 
-# Istio ambient lifecycle POC
+# Istio ambient integration
 
 A standalone gateway interceptor and Kubernetes controller for the
 [Istio investigation](https://github.com/ai-openshell/openshell/issues/6611).
 No gateway, driver, or sandbox runtime changes are required.
 
-The POC supports the `openshell` namespace, default workspace, Kubernetes driver,
+The example supports the `openshell` namespace, default workspace, Kubernetes driver,
 dedicated supervisors, and exactly one ztunnel/node. It targets Istio 1.32.1 and
 Kubernetes 1.35. Use the isolated
 [ambient lab](lab/README.md); its strict-mTLS
@@ -49,16 +49,16 @@ Run commands from the repository root. The image task builds for the host's
 Linux architecture using cargo-zigbuild and Docker:
 
 ```shell
-mise run e2e:kubernetes:istio:poc:build
+mise run e2e:kubernetes:istio:ambient:build
 ```
 
 The tested lab is ARM64. Import its image without the image-index attestations:
 
 ```shell
-docker save --platform linux/arm64 -o /tmp/ambient-poc.tar openshell/ambient-poc:dev
-mise exec -- k3d image import /tmp/ambient-poc.tar --cluster openshell-istio-ambient
+docker save --platform linux/arm64 -o /tmp/istio-ambient.tar openshell/istio-ambient:dev
+mise exec -- k3d image import /tmp/istio-ambient.tar --cluster openshell-istio-ambient
 
-poc_kubectl() {
+ambient_kubectl() {
   mise exec -- kubectl --kubeconfig=/tmp/openshell-istio-ambient-kubeconfig "$@"
 }
 ```
@@ -70,23 +70,23 @@ option is used.
 
 ```shell
 umask 077
-MESH_POC_DIR=$(mktemp -d /tmp/openshell-ambient-poc.XXXXXX)
-mkdir -p "$MESH_POC_DIR/tls"
+MESH_AMBIENT_DIR=$(mktemp -d /tmp/openshell-istio-ambient.XXXXXX)
+mkdir -p "$MESH_AMBIENT_DIR/tls"
 docker run --rm --user "$(id -u):$(id -g)" \
-  -v "$MESH_POC_DIR/tls:/out" openshell/ambient-poc:dev --generate-tls-dir=/out
+  -v "$MESH_AMBIENT_DIR/tls:/out" openshell/istio-ambient:dev --generate-tls-dir=/out
 
-poc_kubectl -n openshell get secret openshell-jwt-keys \
-  -o jsonpath='{.data.public\.pem}' | base64 -d > "$MESH_POC_DIR/public.pem"
-poc_kubectl -n openshell create configmap ambient-poc-gateway-public \
-  --from-file="public.pem=$MESH_POC_DIR/public.pem"
-poc_kubectl -n openshell create configmap ambient-poc-ca \
-  --from-file="tls.crt=$MESH_POC_DIR/tls/tls.crt"
-poc_kubectl -n openshell create secret tls ambient-poc-tls \
-  --cert="$MESH_POC_DIR/tls/tls.crt" --key="$MESH_POC_DIR/tls/tls.key"
+ambient_kubectl -n openshell get secret openshell-jwt-keys \
+  -o jsonpath='{.data.public\.pem}' | base64 -d > "$MESH_AMBIENT_DIR/public.pem"
+ambient_kubectl -n openshell create configmap istio-ambient-gateway-public \
+  --from-file="public.pem=$MESH_AMBIENT_DIR/public.pem"
+ambient_kubectl -n openshell create configmap istio-ambient-ca \
+  --from-file="tls.crt=$MESH_AMBIENT_DIR/tls/tls.crt"
+ambient_kubectl -n openshell create secret tls istio-ambient-tls \
+  --cert="$MESH_AMBIENT_DIR/tls/tls.crt" --key="$MESH_AMBIENT_DIR/tls/tls.key"
 
-poc_kubectl apply -f examples/istio-ambient-poc/deploy/controller.yaml
-poc_kubectl apply -f examples/istio-ambient-poc/deploy/protection.yaml
-poc_kubectl -n openshell logs deployment/ambient-poc
+ambient_kubectl apply -f examples/istio-ambient/deploy/controller.yaml
+ambient_kubectl apply -f examples/istio-ambient/deploy/protection.yaml
+ambient_kubectl -n openshell logs deployment/istio-ambient
 ```
 
 Wait for `ambient controller ready`. The TLS listener alone does not indicate
@@ -101,19 +101,19 @@ mise exec -- helm --kubeconfig=/tmp/openshell-istio-ambient-kubeconfig \
   upgrade openshell deploy/helm/openshell -n openshell \
   -f deploy/helm/openshell/ci/values-skaffold.yaml \
   -f <local-image-values.yaml> \
-  -f examples/istio-ambient-poc/lab/ambient-values.yaml \
-  -f examples/istio-ambient-poc/deploy/values.yaml --wait
+  -f examples/istio-ambient/lab/ambient-values.yaml \
+  -f examples/istio-ambient/deploy/values.yaml --wait
 ```
 
 Review `server.extraVolumes` and `extraVolumeMounts` when layering onto a release
 with existing custom mounts: Helm replaces these lists. The supplied bindings
 use exact RPC/phase registration and keep native gateway TLS/authentication on.
 
-Retire earlier manual fixture sandboxes and allowances if you want this POC to be
+Retire earlier manual fixture sandboxes and allowances if you want this example to be
 the sole manager. Unmarked sandboxes are intentionally ignored and cannot be
-started through the POC. Install mesh resources before the protection binding;
+started through the example. Install mesh resources before the protection binding;
 once bound, ordinary namespace policy writers cannot change them. Use Deployment
-rollouts for subsequent POC binary changes.
+rollouts for subsequent example binary changes.
 
 ## Validate
 
@@ -121,24 +121,24 @@ Forward the gateway and use a private client config with the standard Helm
 client certificate, as described by the ambient lab:
 
 ```shell
-poc_kubectl -n openshell port-forward svc/openshell 18090:8080
+ambient_kubectl -n openshell port-forward svc/openshell 18090:8080
 ```
 
 In another terminal:
 
 ```shell
 CARGO_TARGET_DIR="$PWD/target" mise exec -- cargo test \
-  --manifest-path examples/istio-ambient-poc/Cargo.toml
+  --manifest-path examples/istio-ambient/Cargo.toml
 
-uv run --no-project examples/istio-ambient-poc/smoke.py \
+uv run --no-project examples/istio-ambient/smoke.py \
   --kubeconfig /tmp/openshell-istio-ambient-kubeconfig \
   --config-home <private-client-config-directory> \
-  --output results/istio/poc/smoke
+  --output results/istio/ambient/smoke
 ```
 
 The smoke test needs lab administrator access. It creates randomly named
 sandboxes, deletes one allowance using the controller identity to test repair,
-removes/restores the protection binding, and scales the POC Deployment to zero
+removes/restores the protection binding, and scales the example Deployment to zero
 and back. It restores protection and replicas on failure and deletes its
 sandboxes. Run it only in this isolated lab.
 
@@ -164,7 +164,7 @@ private keys or bearer tokens are written there.
   controller. Detection and revocation are asynchronous; this is not a proof
   of zero-window behavior across Kubernetes and Istio failures.
 - Other NetworkPolicy writers remain trusted: Kubernetes policies are additive.
-  Protecting this POC's resources does not make it safe to grant untrusted callers
+  Protecting this example's resources does not make it safe to grant untrusted callers
   permission to create separate, broader workload policies.
 - Gateway JWT public keys and the example TLS certificate are loaded at startup.
   Rotation needs a planned restart; overlapping key rotation is not implemented.
@@ -177,5 +177,5 @@ validation types; Tonic and Kubernetes TLS use the facade-selected provider and
 its transport feature adapters. No crypto-policy exception was added.
 
 For teardown, stop test sandboxes, remove the gateway interceptor registration,
-then remove the admission binding before deleting POC mesh resources. Keep guards
+then remove the admission binding before deleting example mesh resources. Keep guards
 in place until all corresponding transport allowances have been removed.

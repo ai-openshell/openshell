@@ -4,14 +4,14 @@ use k8s_openapi::api::core::v1::Pod;
 use kube::ResourceExt;
 use serde_json::{Value, json};
 
-pub const OWNER: &str = "openshell-ambient-poc";
-pub const MANAGED: &str = "ambient-poc.example.com/managed";
+pub const OWNER: &str = "openshell-istio-ambient";
+pub const MANAGED: &str = "istio-ambient.example.com/managed";
 pub const DNS: &str = "ambient.istio.io/dns-capture";
 pub const PAIR: &str = "openshell.ai/boundary-pair";
 pub const ROLE: &str = "openshell.ai/boundary-role";
-pub const GUARD: &str = "ambient-poc-control-guard";
-pub const ALLOW: &str = "ambient-poc-control-allow";
-pub const STRICT: &str = "ambient-poc-control-strict";
+pub const GUARD: &str = "istio-ambient-control-guard";
+pub const ALLOW: &str = "istio-ambient-control-allow";
+pub const STRICT: &str = "istio-ambient-control-strict";
 
 pub fn guards(ns: &str, principal: &str) -> Vec<Value> {
     let selector = json!({"matchLabels": {ROLE: "supervisor"}});
@@ -40,7 +40,7 @@ pub fn allowance(pod: &Pod, namespace: &str) -> anyhow::Result<Value> {
     let peer = |role| json!({"podSelector":{"matchLabels":{PAIR:pair,ROLE:role}}});
     Ok(
         json!({"apiVersion":"networking.k8s.io/v1","kind":"NetworkPolicy",
-        "metadata":{"name":format!("ambient-poc-{pair}"),"namespace":namespace,
+        "metadata":{"name":format!("istio-ambient-{pair}"),"namespace":namespace,
             "labels":{"app.kubernetes.io/managed-by":OWNER},
             "ownerReferences":[{"apiVersion":"v1","kind":"Pod","name":pod.name_any(),"uid":uid,"controller":false,"blockOwnerDeletion":false}]},
         "spec":{"podSelector":{"matchLabels":{PAIR:pair}},"policyTypes":["Ingress","Egress"],

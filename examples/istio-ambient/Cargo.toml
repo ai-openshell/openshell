@@ -2,7 +2,7 @@
 [workspace]
 
 [package]
-name = "openshell-istio-ambient-poc"
+name = "openshell-istio-ambient"
 version = "0.0.0"
 edition = "2024"
 rust-version = "1.95"

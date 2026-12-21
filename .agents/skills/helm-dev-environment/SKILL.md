@@ -829,7 +829,7 @@ The example reserves management ports 15000/15020/15021/15090 through
 The suite checks mediated denials and independent listener positive controls;
 Kubernetes exec is used only for the latter, outside workload mediation.
 
-The standalone [ambient interceptor/controller example](../../../examples/istio-ambient-poc/README.md)
+The standalone [ambient interceptor/controller example](../../../examples/istio-ambient/README.md)
 includes a separate one-node ambient lab, deployment manifests, and a lifecycle
 smoke test. It supports dedicated supervisors; shared supervisors remain
 unqualified. Keep ambient and sidecar test clusters separate. The standard Helm
