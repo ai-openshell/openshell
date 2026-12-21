@@ -854,6 +854,12 @@ fn assemble_server_config(
     {
         config.policy_validation_failure_mode = mode;
     }
+    if let Some(seconds) = file
+        .as_ref()
+        .and_then(|f| f.openshell.gateway.membership_settle_secs)
+    {
+        config.membership_settle_secs = seconds;
+    }
     config.config_delivery_mode = args
         .config_delivery_mode
         .or_else(|| {
@@ -958,24 +964,6 @@ fn assemble_server_config(
     config.spiffe_broker = file
         .as_ref()
         .and_then(|file| file.openshell.gateway.spiffe_broker.clone());
-
-    if let Some(kubernetes) = file
-        .as_ref()
-        .and_then(|file| file.openshell.drivers.get("kubernetes"))
-        && kubernetes
-            .get("supervisor_topology")
-            .and_then(toml::Value::as_str)
-            == Some("gateway")
-        && kubernetes
-            .get("provider_spiffe_workload_api_socket_path")
-            .and_then(toml::Value::as_str)
-            .is_some_and(|socket| !socket.is_empty())
-        && config.spiffe_broker.is_none()
-    {
-        return Err(miette::miette!(
-            "shared supervisor SPIFFE grants require spiffe_broker; remove provider_spiffe_workload_api_socket_path from the shared supervisor"
-        ));
-    }
 
     // Reject invalid broker before startup; gateway state parses it later.
     crate::spiffe_broker::validate_config(&config).map_err(|error| miette::miette!("{error}"))?;
@@ -6157,6 +6145,18 @@ mem_mib = "not-a-number"
                 ]);
                 check(super::prepare_server_config(&mut args, &matches));
             });
+    }
+
+    #[test]
+    fn server_config_prepares_membership_settle_secs_from_toml() {
+        with_gateway_toml("", |prepared| {
+            assert_eq!(prepared.unwrap().config.membership_settle_secs, 30);
+        });
+        for seconds in [0, 5, 90] {
+            with_gateway_toml(&format!("membership_settle_secs = {seconds}"), |prepared| {
+                assert_eq!(prepared.unwrap().config.membership_settle_secs, seconds);
+            });
+        }
     }
 
     #[test]

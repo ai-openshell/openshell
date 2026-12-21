@@ -441,7 +441,7 @@ enum GenerationLaunchTarget {
         control_policy: Option<VerifiedControlPolicy>,
     },
     Shared {
-        shared: SharedSupervisor,
+        shared: Box<SharedSupervisor>,
         route: String,
         target: SharedSupervisorTarget,
         control_policy: VerifiedControlPolicy,
@@ -1398,12 +1398,6 @@ impl KubernetesComputeDriver {
         supervision: Option<SharedSupervision>,
         network_trust_bundle: Option<NetworkSupervisorTrustBundle>,
     ) -> Result<Self, KubernetesDriverError> {
-        if config.warm_pool.enabled && supervision.is_none() {
-            return Err(KubernetesDriverError::Precondition(
-                "warm_pool.enabled requires gateway TLS, launch signing and in-process supervision"
-                    .into(),
-            ));
-        }
         let mut config = config;
         config.normalize_image_pull_secrets();
         config
@@ -1412,6 +1406,11 @@ impl KubernetesComputeDriver {
         config
             .validate_warm_pools()
             .map_err(KubernetesDriverError::Precondition)?;
+        if config.warm_pool.has_removed_settings() {
+            warn!(
+                "warm_pool.enabled and warm_pool.revision are ignored; templates with ready_within and max_burst define warm pools"
+            );
+        }
         config
             .resource_admission
             .validate()
@@ -3870,11 +3869,7 @@ impl KubernetesComputeDriver {
                     self.config.proxy_connect_by_hostname == Some(true),
                     upstream_proxy_ca_bundle_staged,
                     &self.config.ipv6_egress_config().supervisor_args(),
-                    self.config.provider_spiffe_enabled().then_some(
-                        self.config
-                            .provider_spiffe_workload_api_socket_path
-                            .as_str(),
-                    ),
+                    self.config.dedicated_provider_identity(),
                     network_additional_ca,
                     owner,
                     &self.supervisor_otlp_environment(!warm),
@@ -4134,7 +4129,7 @@ impl KubernetesComputeDriver {
                     )
                     .await?;
                 Ok(GenerationLaunchTarget::Shared {
-                    shared,
+                    shared: Box::new(shared),
                     route: route.clone(),
                     target,
                     control_policy,
@@ -4710,7 +4705,7 @@ impl KubernetesComputeDriver {
             },
             GenerationLaunchTarget::Shared { shared, route, .. } => {
                 BootstrapControl::SharedInstance {
-                    shared,
+                    shared: *shared,
                     route,
                     sandbox_id: sandbox_id.to_string(),
                 }
@@ -5086,6 +5081,9 @@ impl KubernetesComputeDriver {
                 agent_gid,
             ),
         )?;
+        if self.config.trusted_sidecar.is_some() {
+            set_workspace_seeder_group(&mut init_containers, agent_gid);
+        }
 
         let mut volumes = object
             .data
@@ -7387,6 +7385,20 @@ fn node_supervisor_pod_affinity(target: &SharedSupervisorTarget) -> serde_json::
     })
 }
 
+/// Apply the mesh-compatible group to fresh and stored workspace seeders.
+/// Keep the seeding command and workspace mounts unchanged across opt-in.
+fn set_workspace_seeder_group(init_containers: &mut [serde_json::Value], gid: u32) {
+    for container in init_containers {
+        if container["name"] == WORKSPACE_INIT_CONTAINER_NAME
+            && let Some(security) = container
+                .get_mut("securityContext")
+                .and_then(serde_json::Value::as_object_mut)
+        {
+            security.insert("runAsGroup".into(), serde_json::json!(gid));
+        }
+    }
+}
+
 /// Replace the stored trusted bootstrap init container in place. Entry order
 /// must not change because `workspace-init` runs the binary it stages.
 fn replace_sandbox_bootstrap_init_container(
@@ -9515,6 +9527,12 @@ fn sandbox_template_to_k8s_with_validated_config(
     }
 
     if let Some(contract) = params.trusted_sidecar {
+        // The sidecar contract requires non-root groups for every container.
+        // Use the sandbox group instead of the OpenShift-compatible group 0
+        // used by the workspace seeder in deployments without this contract.
+        if let Some(init) = result["spec"]["initContainers"].as_array_mut() {
+            set_workspace_seeder_group(init, params.sandbox_gid);
+        }
         contract.mutate_template(&mut result);
     }
 
@@ -10602,6 +10620,71 @@ mod tests {
             matches!(&error, KubeError::Service(source) if source.is::<tower::timeout::error::Elapsed>()),
             "expected request timeout, got {error:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn dedicated_provider_spiffe_identity_is_fixed_at_pod_creation() {
+        use crate::config::ProviderSpiffeIdentitySource::{Gateway, WorkloadApi};
+        for (source, socket) in [
+            (None, false),
+            (None, true),
+            (Some(WorkloadApi), true),
+            (Some(Gateway), false),
+        ] {
+            let config = KubernetesComputeConfig {
+                grpc_endpoint: "https://gateway:8080".into(),
+                provider_spiffe_identity_source: source,
+                provider_spiffe_workload_api_socket_path: if socket {
+                    "/spiffe/agent.sock".into()
+                } else {
+                    String::new()
+                },
+                ..Default::default()
+            };
+            config.validate_spiffe_broker(true, true).unwrap();
+            let driver = KubernetesComputeDriver::new_for_test(config);
+            for warm in [false, true] {
+                let pod = driver
+                    .render_sandbox_runtime_supervisor(
+                        "ns",
+                        &SandboxRuntimeNames::for_generation("sandbox", "generation"),
+                        "sandbox",
+                        "name",
+                        OwnerReference::default(),
+                        1000,
+                        1000,
+                        "{}",
+                        "info",
+                        false,
+                        warm,
+                        None,
+                    )
+                    .unwrap();
+                let spec = pod.spec.unwrap();
+                let container = &spec.containers[0];
+                assert_eq!(
+                    container
+                        .command
+                        .as_ref()
+                        .unwrap()
+                        .iter()
+                        .any(|arg| arg == "--gateway-provider-tokens"),
+                    source == Some(Gateway)
+                );
+                assert_eq!(
+                    container.env.iter().flatten().any(|var| var.name
+                        == openshell_core::sandbox_env::PROVIDER_SPIFFE_WORKLOAD_API_SOCKET),
+                    socket
+                );
+                assert_eq!(
+                    spec.volumes
+                        .iter()
+                        .flatten()
+                        .any(|v| v.name == "spiffe-workload-api"),
+                    socket
+                );
+            }
+        }
     }
 
     #[tokio::test]
@@ -11892,7 +11975,7 @@ mod tests {
             runtime_descriptor: provisioned.runtime_descriptor,
             proxy_ca: generate_proxy_ca_material().unwrap(),
             target: GenerationLaunchTarget::Shared {
-                shared,
+                shared: Box::new(shared),
                 route,
                 target,
                 control_policy: VerifiedControlPolicy {
@@ -15093,6 +15176,57 @@ mod tests {
         assert_eq!(
             metadata.get(PROGRESS_ACTIVE_STEP_KEY).map(String::as_str),
             Some(PROGRESS_STEP_STARTING_SANDBOX)
+        );
+    }
+
+    #[test]
+    fn stored_workspace_seeder_keeps_its_command_and_mounts_when_normalizing_group() {
+        let mut init = vec![
+            serde_json::json!({"name":SANDBOX_BOOTSTRAP_CONTAINER_NAME,"command":["bootstrap"]}),
+            serde_json::json!({
+                "name":WORKSPACE_INIT_CONTAINER_NAME,
+                "command":["/runtime/openshell-sandbox","seed-private-workspace"],
+                "securityContext":{"runAsUser":1500,"runAsGroup":0,"capabilities":{"drop":["ALL"]}},
+                "volumeMounts":[{"name":WORKSPACE_VOLUME_NAME,"mountPath":WORKSPACE_INIT_MOUNT_PATH}]
+            }),
+            serde_json::json!({"name":"other-init","securityContext":{"runAsGroup":2000}}),
+        ];
+        let mut expected = init.clone();
+        expected[1]["securityContext"]["runAsGroup"] = serde_json::json!(1500);
+        set_workspace_seeder_group(&mut init, 1500);
+        assert_eq!(init, expected);
+        set_workspace_seeder_group(&mut init, 1500);
+        assert_eq!(init, expected, "normalization must be idempotent");
+    }
+
+    #[test]
+    fn trusted_sidecar_workspace_seeder_uses_non_root_group() {
+        let config = trusted_sidecar_test_config();
+        let params = SandboxPodParams {
+            sandbox_uid: 1500,
+            sandbox_gid: 1500,
+            trusted_sidecar: config.trusted_sidecar.as_ref(),
+            ..SandboxPodParams::default()
+        };
+        let template = sandbox_template_to_k8s(
+            &SandboxTemplate::default(),
+            false,
+            &std::collections::HashMap::new(),
+            true,
+            &params,
+        );
+        let seeder = template["spec"]["initContainers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|container| container["name"] == WORKSPACE_INIT_CONTAINER_NAME)
+            .unwrap();
+        assert_eq!(seeder["securityContext"]["runAsUser"], 1500);
+        assert_eq!(seeder["securityContext"]["runAsGroup"], 1500);
+        assert_eq!(seeder["securityContext"]["allowPrivilegeEscalation"], false);
+        assert_eq!(
+            seeder["securityContext"]["capabilities"],
+            serde_json::json!({"drop": ["ALL"]})
         );
     }
 
