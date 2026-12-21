@@ -19,6 +19,18 @@ rules:
     verbs:
       - get
   {{- if include "openshell.supervisorEnabled" . }}
+  {{- $kubernetes := include "openshell.effectiveKubernetesConfig" . | fromYaml }}
+  {{- if get $kubernetes "trusted_sidecar" }}
+  # Authenticate injected shared hosts against their pre-injection controller
+  # templates before sending any sandbox assignments or instance credentials.
+  - apiGroups: ["apps"]
+    resources: ["replicasets"]
+    verbs: ["get"]
+  - apiGroups: ["apps"]
+    resources: ["deployments"]
+    resourceNames: [{{ include "openshell.supervisorName" . | quote }}]
+    verbs: ["get"]
+  {{- end }}
   # The Kubernetes driver reads the shared supervisor Service to scope each
   # sandbox's control egress to the supervisor Pods it selects.
   - apiGroups:

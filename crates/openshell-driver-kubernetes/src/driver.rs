@@ -1507,12 +1507,26 @@ impl KubernetesComputeDriver {
                     .require_host_identity(HostAccount {
                         namespace: shared.config().service_namespace.clone(),
                         service_account,
-                        identity_required: shared.config().require_identity_token || node_topology,
+                        identity_required: shared.config().require_identity_token
+                            || node_topology
+                            || config.trusted_sidecar.is_some(),
                     });
             } else {
                 warn!(
                     "shared_supervisor.service_account_name is unset; the gateway accepts supervisor tokens without verifying the supervisor Pod"
                 );
+            }
+            if let Some(contract) = &config.trusted_sidecar {
+                shared
+                    .supervision()
+                    .controller()
+                    .set_host_admission(Arc::new(
+                        crate::shared_host_admission::SharedHostAdmission {
+                            client: client.clone(),
+                            config: shared.config().clone(),
+                            contract: contract.clone(),
+                        },
+                    ));
             }
             if node_topology {
                 shared.supervision().controller().bind_members_to_nodes();
@@ -9514,6 +9528,17 @@ fn sandbox_template_to_k8s_with_validated_config(
     }
 
     if let Some(contract) = params.trusted_sidecar {
+        // The sidecar contract requires non-root groups for every container.
+        // Use the sandbox group instead of the OpenShift-compatible group 0
+        // used by the workspace seeder in deployments without this contract.
+        if let Some(init) = result["spec"]["initContainers"].as_array_mut() {
+            for container in init {
+                if container["name"] == WORKSPACE_INIT_CONTAINER_NAME {
+                    container["securityContext"]["runAsGroup"] =
+                        serde_json::json!(params.sandbox_gid);
+                }
+            }
+        }
         contract.mutate_template(&mut result);
     }
 
@@ -15092,6 +15117,37 @@ mod tests {
         assert_eq!(
             metadata.get(PROGRESS_ACTIVE_STEP_KEY).map(String::as_str),
             Some(PROGRESS_STEP_STARTING_SANDBOX)
+        );
+    }
+
+    #[test]
+    fn trusted_sidecar_workspace_seeder_uses_non_root_group() {
+        let config = trusted_sidecar_test_config();
+        let params = SandboxPodParams {
+            sandbox_uid: 1500,
+            sandbox_gid: 1500,
+            trusted_sidecar: config.trusted_sidecar.as_ref(),
+            ..SandboxPodParams::default()
+        };
+        let template = sandbox_template_to_k8s(
+            &SandboxTemplate::default(),
+            false,
+            &std::collections::HashMap::new(),
+            true,
+            &params,
+        );
+        let seeder = template["spec"]["initContainers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|container| container["name"] == WORKSPACE_INIT_CONTAINER_NAME)
+            .unwrap();
+        assert_eq!(seeder["securityContext"]["runAsUser"], 1500);
+        assert_eq!(seeder["securityContext"]["runAsGroup"], 1500);
+        assert_eq!(seeder["securityContext"]["allowPrivilegeEscalation"], false);
+        assert_eq!(
+            seeder["securityContext"]["capabilities"],
+            serde_json::json!({"drop": ["ALL"]})
         );
     }
 

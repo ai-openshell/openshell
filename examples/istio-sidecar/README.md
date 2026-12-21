@@ -15,6 +15,7 @@ the gateway, supervisor, and sandbox runtime; Istio itself needs no modification
 | `verification.yaml` | Disposable HTTP receiver, Service, mTLS policy, and external test client |
 | `verification-policy.yaml` | Workload policy for CLI verification |
 | `run-test.sh` | Supplies environment details to the opt-in testkit suite; does not install dependencies |
+| `shared/` | Gateway-topology shared supervisors with gateway Pods also in the mesh |
 
 To build the example images from this checkout for an ARM64 test cluster:
 

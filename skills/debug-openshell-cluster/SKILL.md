@@ -580,6 +580,16 @@ workload permission error on a local or remote destination port, check
 addresses and change only with a new workload generation. Stop/start applies
 updated settings; broadening NetworkPolicy does not override the runtime guard.
 
+With an Istio-injected gateway, check native gateway TLS and the supervisor
+assignment stream independently of Pod readiness. Gateway and shared-supervisor
+Pods can be Ready while TLS connections fail and no supervisor host attaches.
+Keep native certificate verification enabled while diagnosing mesh transport.
+Set `service.appProtocol: tcp` for native gateway TLS through Istio and verify
+the peer Service and every per-replica Service use the same declaration.
+Shared sidecar admission requires Pod-bound identity and read access to the
+owning ReplicaSet and configured supervisor Deployment. Check the reported
+host admission failure before treating an unattached host as a network problem.
+
 If a gateway, supervisor, or sandbox pod shows `ImagePullBackOff`, verify that
 the nodes can reach `quay.io/ai-openshell`, or the mirror set in
 `global.image.registry`, and that the requested image tag exists there. Images

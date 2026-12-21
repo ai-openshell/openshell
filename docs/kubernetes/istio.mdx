@@ -7,7 +7,7 @@ position: 8
 
 Use Istio CNI with sidecars to add mesh mTLS to your OpenShell workload and
 supervisor Pods. OpenShell's supervisor continues to enforce workload network
-policy. Keep the OpenShell gateway outside the mesh.
+policy. The gateway can also run in the mesh with native OpenShell TLS enabled.
 
 ## Prerequisites
 
@@ -18,8 +18,9 @@ Before configuring the integration, confirm that your existing installation has:
 - [Istio CNI](https://istio.io/latest/docs/setup/additional-setup/cni/) and the
   sidecar injector installed. Match the CNI directories to your Kubernetes distribution.
 - A cluster CNI that enforces ingress and egress NetworkPolicy in every sandbox namespace.
-- Dedicated supervisors. The `trusted_sidecar` option requires shared supervisors,
-  warm pools, user namespaces, and the optional app listener to be disabled.
+- Dedicated supervisors or gateway-topology shared supervisors. Node-topology
+  supervisors, user namespaces, and the optional app listener must be disabled.
+  Templates receive no warm spares while `trusted_sidecar` is configured.
 - Matching OpenShell versions for the gateway, supervisor, and sandbox runtime.
 - Permission to update the OpenShell Helm release and manage NetworkPolicy and
   Istio security resources in the sandbox namespaces.
@@ -32,7 +33,7 @@ sandbox namespace. For managed workspace namespaces, arrange for the policies
 to be installed before starting sidecar-enabled sandboxes.
 
 Use per-Pod injection for OpenShell workloads and supervisors. The values below
-request injection on those Pods and disable it on the gateway and certificate
+request injection on those Pods and the gateway, and disable it on certificate
 hook Pods, including when namespace-wide injection is enabled. If you use a
 revisioned injector, adapt the injection metadata to select your revision.
 Keep OpenShell sandbox namespaces out of ambient mode.
@@ -63,14 +64,19 @@ kubectl -n istio-system get service istiod -o jsonpath='{.spec.clusterIP}'
 
 ```yaml
 podLabels:
-  sidecar.istio.io/inject: "false"
+  sidecar.istio.io/inject: "true"
 podAnnotations:
-  sidecar.istio.io/inject: "false"
+  sidecar.istio.io/inject: "true"
 pkiInitJob:
   podLabels:
     sidecar.istio.io/inject: "false"
   podAnnotations:
     sidecar.istio.io/inject: "false"
+
+server:
+  disableTls: false
+service:
+  appProtocol: tcp
 
 gatewayConfig:
   openshell.drivers.kubernetes:
@@ -121,6 +127,18 @@ Only public metadata and CA volumes belong in `shared_volumes`. Proxy tokens and
 private credential mounts must remain inaccessible to the workload and other
 containers. See [Trusted sidecar admission](/how-it-works/gateways/configuration#trusted-sidecar-admission)
 for the complete contract.
+
+For gateway-topology shared supervisors, keep your existing
+`supervisor_topology: gateway` setting and shared supervisor configuration.
+The chart applies the same sidecar contract to the shared supervisor Deployment.
+The gateway requires a Pod-bound supervisor identity and checks the admitted
+host before accepting assignments. No additional Istio admission setting is needed.
+
+The `service.appProtocol: tcp` value makes gateway, peer, and per-replica Services
+treat native OpenShell TLS as opaque TCP. Preserve native client authentication
+when routing external API traffic through the mesh, using TLS passthrough where
+necessary. Verify that your ingress supports this backend protocol before
+updating an existing route.
 
 ### Preserve OpenShell DNS
 
@@ -245,7 +263,7 @@ helm get values openshell -n openshell --output yaml > openshell-values.yaml
 Stop if the export fails. Review the exported values and incorporate any local
 changes before continuing. Preserve existing image registry overrides, image
 pins, storage, authentication, and gateway connectivity settings. If your
-configuration enables shared supervisors, warm pools, user namespaces, or the
+configuration enables node-topology supervisors, user namespaces, or the
 app listener, resolve those incompatibilities before adding `trusted_sidecar`.
 
 Apply the policies, then update the release using the same chart version as
@@ -272,8 +290,8 @@ openshell sandbox start my-sandbox
 The next start applies the current injection settings and hostname aliases to
 the stored workload template while preserving unrelated metadata. Check that
 the workload and supervisor Pods have injected proxies, private token mounts,
-and the expected images and numeric identities. The gateway and certificate
-hook Pods should have no injected proxy.
+and the expected images and numeric identities. The gateway should also have
+an injected proxy; certificate hook Pods should finish without one.
 
 ## Verify the integration
 
@@ -351,7 +369,7 @@ openshell sandbox delete istio-check
 1. Stop affected sandboxes and preserve any workload data you need.
 2. Upgrade the gateway with your base Helm values without `trusted_sidecar`.
    Remove injection metadata and Istiod hostname aliases from reusable templates
-   you manage. Keep injection disabled on the gateway and certificate hook Pods.
+   you manage. Keep injection disabled on certificate hook Pods.
 3. Recreate affected sandboxes from templates without injection. Restarting
    existing Sandbox resources is insufficient because their stored templates
    retain injected labels, annotations, and hostname aliases after removing
@@ -379,8 +397,7 @@ ambient mode.
 
 Validate certificate renewal, long-lived sessions, Istiod outages, supervisor
 replacement, and upgrades against your cluster's networking and identity policies.
-An Istio-enrolled gateway requires separate verification and is outside this
-configuration.
+Verify both API client access and supervisor connections when enrolling the gateway.
 
 | Symptom | Inspect |
 | --- | --- |
@@ -388,4 +405,5 @@ configuration.
 | Malformed TCP DNS probe | Pod DNS-capture configuration and the OpenShell resolver |
 | Proxy cannot obtain configuration or certificates | Istiod hostname alias, destination selectors, TCP 15012 allowance, and certificate trust |
 | Injected Pods are ready but the control handshake stalls | `tcp-boundary` Service port naming and protocol inspection |
+| Injected gateway is ready but native TLS or shared assignments fail | `service.appProtocol: tcp` on gateway, peer, and per-replica Services, plus ingress TLS passthrough |
 | Application works but Pods remain unready | Kubelet probe paths and any mesh-rewritten source addresses |

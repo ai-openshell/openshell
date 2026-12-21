@@ -10,8 +10,24 @@ impl KubernetesComputeConfig {
         let Some(contract) = &self.trusted_sidecar else {
             return Ok(());
         };
-        if self.supervisor_topology.is_some() {
-            return Err("trusted_sidecar currently requires dedicated supervisors".into());
+        if self
+            .supervisor_topology
+            .is_some_and(|topology| topology != crate::config::SupervisorTopology::Gateway)
+        {
+            return Err(
+                "trusted_sidecar requires dedicated or gateway shared supervisors".into(),
+            );
+        }
+        if self.supervisor_topology.is_some()
+            && self
+                .shared_supervisor
+                .as_ref()
+                .and_then(|shared| shared.service_account_name.as_ref())
+                .is_none()
+        {
+            return Err(
+                "trusted_sidecar requires a shared supervisor ServiceAccount identity".into(),
+            );
         }
         if self.enable_user_namespaces || self.sandbox_runtime.app_listener.common.enabled {
             return Err(
@@ -223,13 +239,10 @@ impl TrustedSidecarConfig {
                 &actual["metadata"]["ownerReferences"],
                 &expected["metadata"]["ownerReferences"],
             )
-            || !actual["spec"]["schedulingGates"]
-                .as_array()
-                .is_some_and(|gates| {
-                    gates
-                        .iter()
-                        .any(|gate| gate["name"] == "openshell.ai/bootstrap")
-                })
+            || !contains_expected(
+                &actual["spec"]["schedulingGates"],
+                &expected["spec"]["schedulingGates"],
+            )
         {
             return Err("supervisor.identity: security context, account, ownership, labels, or gate changed".into());
         }
@@ -641,10 +654,10 @@ fn references_secrets(value: &Value, protected: &[&str]) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
 
-    fn contract() -> TrustedSidecarConfig {
+    pub fn contract() -> TrustedSidecarConfig {
         serde_json::from_value(json!({
             "name":"example-proxy", "image":"registry.example/proxy@sha256:1234", "uid":1337,"gid":1337,
             "token_volume":"proxy-token","token_audience":"mesh-ca","token_path":"token",
@@ -1029,7 +1042,7 @@ mod tests {
         assert_eq!(patch, once);
     }
 
-    fn supervisor_fixture() -> (Pod, Pod) {
+    pub fn supervisor_fixture() -> (Pod, Pod) {
         let native = pod()["spec"]["containers"][0].clone();
         let mut expected = json!({"metadata":{"labels":{"role":"supervisor"},"ownerReferences":[{"apiVersion":"v1","kind":"Sandbox","name":"test","uid":"owner"}]},"spec":{
             "automountServiceAccountToken":false,"serviceAccountName":"sandbox",

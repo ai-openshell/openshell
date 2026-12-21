@@ -2075,16 +2075,24 @@ the SPIRE OIDC discovery endpoint or its TLS CA.
 Omit `openshell.drivers.kubernetes.trusted_sidecar` to keep the default rejection
 of projected ServiceAccount tokens in workload Pods. Setting this table opts into
 one administrator-approved injected container. Sandbox requests cannot override
-it. The option requires dedicated supervisors without user
-namespaces or the optional app listener. Templates get no warm spares while it is
-set.
+it. The option supports dedicated supervisors and gateway-topology shared
+supervisors. Node-topology supervisors, user namespaces, and the optional app
+listener must be disabled. Templates get no warm spares while it is set.
 
 The driver applies the configured metadata and hostname aliases to workload
-templates and dedicated supervisor Pods. Before releasing the workload scheduling
+templates and supervisor Pods. Before releasing the workload scheduling
 gate, it validates the admitted sidecar and token against the contract. The
 approved proxy must run in `spec.containers` or as a restartable init sidecar
 with `restartPolicy: Always`. Ordinary init containers may provide credential-free
 validation helpers, but cannot serve as the approved proxy.
+
+For shared supervisors, configure `shared_supervisor.service_account_name`.
+The gateway requires a Pod-bound identity token and validates the live host Pod
+against its owning ReplicaSet and configured supervisor Deployment before
+accepting it. The Helm chart configures the required identity and read access.
+No additional sidecar admission option is required for shared supervisors.
+Workspace seeding uses the sandbox's non-root group when this contract is enabled;
+the image's initial `/sandbox` contents must be readable by that identity.
 
 | Field | Requirement |
 | --- | --- |

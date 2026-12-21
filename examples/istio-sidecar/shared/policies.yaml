@@ -1,0 +1,9 @@
+# SPDX-License-Identifier: Apache-2.0
+apiVersion: security.istio.io/v1
+kind: PeerAuthentication
+metadata:
+  name: openshell-mesh-strict
+  namespace: openshell
+spec:
+  mtls:
+    mode: STRICT
