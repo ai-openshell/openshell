@@ -976,7 +976,7 @@ pub fn workspace_pvc_name(kube_name: &str) -> String {
 /// [`sandbox_from_vm_object_with_vmi`]); this convenience wrapper exists for
 /// callers with only a VM object at hand.
 #[cfg(test)]
-pub(crate) fn sandbox_from_vm_object(
+pub fn sandbox_from_vm_object(
     namespace: &str,
     obj: DynamicObject,
 ) -> Result<(String, Sandbox), String> {
@@ -1528,6 +1528,8 @@ mod tests {
                 service_namespace: "openshell".to_string(),
                 runtime_port: 5500,
                 token_secret_name: "openshell-supervisor-token".to_string(),
+                service_account_name: None,
+                require_identity_token: false,
             }),
             ..KubernetesComputeConfig::default()
         }
@@ -1953,6 +1955,8 @@ mod kubevirt_review_tests {
                 service_namespace: "openshell".to_string(),
                 runtime_port: 5500,
                 token_secret_name: "openshell-supervisor-token".to_string(),
+                service_account_name: None,
+                require_identity_token: false,
             }),
             ..KubernetesComputeConfig::default()
         }

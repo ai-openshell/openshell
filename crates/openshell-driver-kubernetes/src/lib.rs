@@ -21,8 +21,7 @@ pub use config::{
     DEFAULT_WORKSPACE_STORAGE_SIZE, KubeVirtConfig, KubernetesComputeConfig,
     KubernetesControlConnection, KubernetesImagePullPolicy, KubernetesRuntimeMode,
     KubernetesSandboxRuntimeConfig, ManagedSshIngressConfig, SharedSupervisorConfig,
-    SupervisorTopology, WorkspaceMode, WorkspaceVolume,
-    managed_namespace_prefix,
+    SupervisorTopology, WorkspaceMode, WorkspaceVolume, managed_namespace_prefix,
 };
 pub use driver::{KubernetesComputeDriver, KubernetesDriverError};
 pub use grpc::ComputeDriverService;

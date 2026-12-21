@@ -341,8 +341,9 @@ mod linux {
             | BoundaryListenerConfig::RuntimeInitiatedUnix { .. }
             | BoundaryListenerConfig::RuntimeInitiatedVsock { .. } => None,
         };
-        let network_broker = NetworkBroker::start(listener, protected_control_port)
-            .map_err(|error| format!("start sandbox network broker: {error}"))?;
+        let network_broker =
+            NetworkBroker::start(listener, protected_control_port, &config.protected_ports)
+                .map_err(|error| format!("start sandbox network broker: {error}"))?;
         let process_runtime = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()

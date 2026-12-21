@@ -328,6 +328,7 @@ impl KubeVirtBoundarySpec {
                 resource_claim_files: BTreeMap::new(),
                 workload_identity: self.workload_identity.clone(),
                 provisioning_evidence: provisioning_evidence.clone(),
+                protected_ports: Vec::new(),
                 child_env: self.child_env,
             },
             runtime_descriptor: SandboxRuntimeDescriptor {
@@ -1432,6 +1433,7 @@ mod payload_tests {
                 traces_otlp_tls: None,
                 ocsf_otlp_tls: None,
                 agent_otlp_tls: None,
+                metrics: None,
             },
             gateway_id: "gateway-test".to_string(),
             verification_keys: vec![SessionVerificationKey {

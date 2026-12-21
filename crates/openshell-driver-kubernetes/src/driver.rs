@@ -4476,7 +4476,6 @@ impl KubernetesComputeDriver {
         .provision()
         .map_err(|error| KubernetesDriverError::Message(error.to_string()))?;
         let workload_owner = runtime_pod_owner(&workload_pod_name, &workload_pod_uid);
-        let instance_owner = workload_owner.clone();
         let bootstrap = render_boundary_bootstrap(&provisioned.boundary_config, &tls)
             .map_err(KubernetesDriverError::Message)?;
         let sandbox_secret = sandbox_bootstrap_secret(
@@ -5012,13 +5011,12 @@ impl KubernetesComputeDriver {
         encoded_expected_runtime_identity: &str,
     ) -> Result<String, KubernetesDriverError> {
         if crate::kubevirt::is_kubevirt_mode(&self.config) {
-            return self
-                .start_kubevirt_sandbox(
-                    sandbox_id,
-                    encoded_authentication,
-                    encoded_expected_runtime_identity,
-                )
-                .await;
+            return Box::pin(self.start_kubevirt_sandbox(
+                sandbox_id,
+                encoded_authentication,
+                encoded_expected_runtime_identity,
+            ))
+            .await;
         }
         let staged = self.read_staged_bootstrap_material().await?;
         let generation = openshell_core::sandbox_generation::SandboxGenerationId::parse(
@@ -11352,6 +11350,7 @@ mod tests {
                 traces_otlp_tls: None,
                 ocsf_otlp_tls: None,
                 agent_otlp_tls: None,
+                metrics: None,
             },
             gateway_id: "e2e-gateway".to_string(),
             verification_keys: vec![SessionVerificationKey {
@@ -11787,8 +11786,7 @@ mod tests {
         state.swap_on_get(MOCK_VM_PATH, 1, replaced);
         let requests_before_start = state.requests().len();
         let authentication = serde_json::to_vec(&kubevirt_test_launch_authentication()).unwrap();
-        let error = driver
-            .start_kubevirt_sandbox("sbx-id", &authentication, &created)
+        let error = Box::pin(driver.start_kubevirt_sandbox("sbx-id", &authentication, &created))
             .await
             .expect_err("a replaced VM must refuse the start");
         assert!(
@@ -11845,8 +11843,7 @@ mod tests {
         authentication.supervisor.runtime_generation =
             openshell_core::sandbox_generation::SandboxGenerationId::parse("generation-2").unwrap();
         let encoded = serde_json::to_vec(&authentication).unwrap();
-        driver
-            .start_kubevirt_sandbox("sbx-id", &encoded, &created)
+        Box::pin(driver.start_kubevirt_sandbox("sbx-id", &encoded, &created))
             .await
             .expect("the generation-2 start succeeds");
         let requests = state.requests();
@@ -11916,8 +11913,7 @@ mod tests {
         authentication.supervisor.runtime_generation =
             openshell_core::sandbox_generation::SandboxGenerationId::parse("generation-2").unwrap();
         let encoded = serde_json::to_vec(&authentication).unwrap();
-        driver
-            .start_kubevirt_sandbox("sbx-id", &encoded, &created)
+        Box::pin(driver.start_kubevirt_sandbox("sbx-id", &encoded, &created))
             .await
             .expect("a stale annotation must not break the start");
         // The stale record's preconditioned delete failed closed: the
@@ -11962,8 +11958,7 @@ mod tests {
         widened["spec"]["egress"] = serde_json::json!([{}]);
         state.swap_on_get(fence_path, 2, widened);
         let authentication = serde_json::to_vec(&kubevirt_test_launch_authentication()).unwrap();
-        let error = driver
-            .start_kubevirt_sandbox("sbx-id", &authentication, &created)
+        let error = Box::pin(driver.start_kubevirt_sandbox("sbx-id", &authentication, &created))
             .await
             .expect_err("a fence widened before release must refuse the start");
         assert!(
@@ -12003,8 +11998,7 @@ mod tests {
         // and the retry succeeds with the fresh version.
         state.bump_rv_after_get(MOCK_VM_PATH);
         let authentication = serde_json::to_vec(&kubevirt_test_launch_authentication()).unwrap();
-        let identity = driver
-            .start_kubevirt_sandbox("sbx-id", &authentication, &created)
+        let identity = Box::pin(driver.start_kubevirt_sandbox("sbx-id", &authentication, &created))
             .await
             .expect("a transient conflict retries and the start completes");
         assert!(
@@ -12070,14 +12064,13 @@ mod tests {
             }),
         );
         let driver = kubevirt_mock_driver(mock_kube_client(state.clone()));
-        let identity = driver
-            .start_kubevirt_sandbox(
-                "sbx-id",
-                &serde_json::to_vec(&kubevirt_test_launch_authentication()).unwrap(),
-                "kubernetes://openshell-e2e-ns/vm-uid-1/anything",
-            )
-            .await
-            .expect("idempotent start succeeds");
+        let identity = Box::pin(driver.start_kubevirt_sandbox(
+            "sbx-id",
+            &serde_json::to_vec(&kubevirt_test_launch_authentication()).unwrap(),
+            "kubernetes://openshell-e2e-ns/vm-uid-1/anything",
+        ))
+        .await
+        .expect("idempotent start succeeds");
         assert!(
             identity.starts_with("kubernetes://openshell-e2e-ns/vm-uid-1/"),
             "the idempotent start returns the full runtime identity, got {identity}"
@@ -12114,18 +12107,18 @@ mod tests {
             "create returns a Kubernetes identity, got {created}"
         );
         let authentication = serde_json::to_vec(&kubevirt_test_launch_authentication()).unwrap();
-        let first_start = driver
-            .start_kubevirt_sandbox("sbx-id", &authentication, &created)
-            .await
-            .expect("the first start accepts the created identity");
+        let first_start =
+            Box::pin(driver.start_kubevirt_sandbox("sbx-id", &authentication, &created))
+                .await
+                .expect("the first start accepts the created identity");
         assert!(
             first_start.starts_with("kubernetes://openshell-e2e-ns/"),
             "the first start returns a Kubernetes identity, got {first_start}"
         );
-        let second_start = driver
-            .start_kubevirt_sandbox("sbx-id", &authentication, &first_start)
-            .await
-            .expect("the second start accepts the first start's identity");
+        let second_start =
+            Box::pin(driver.start_kubevirt_sandbox("sbx-id", &authentication, &first_start))
+                .await
+                .expect("the second start accepts the first start's identity");
         assert_eq!(first_start, second_start);
     }
 
@@ -12318,7 +12311,7 @@ mod tests {
         // The gateway topology without shared_supervisor is refused by the
         // shared topology rules.
         let mut shared = config;
-        shared.supervisor_topology = Some(crate::SupervisorTopology::Gateway);
+        shared.supervisor_topology = Some(SupervisorTopology::Gateway);
         let error = KubernetesComputeDriver::new(shared, shutdown_rx.clone(), None)
             .await
             .expect_err("gateway topology without shared supervisor is refused");
@@ -12334,7 +12327,7 @@ mod tests {
             runtime: crate::KubernetesRuntimeMode::KubeVirt,
             namespace: "openshell-e2e-ns".to_string(),
             gateway_id: "e2e-gateway".to_string(),
-            supervisor_topology: Some(crate::SupervisorTopology::Gateway),
+            supervisor_topology: Some(SupervisorTopology::Gateway),
             kubevirt: crate::KubeVirtConfig {
                 guest_image: "openshell/sandbox-vm:test".to_string(),
                 ..Default::default()
@@ -12346,12 +12339,16 @@ mod tests {
             service_namespace: "openshell".to_string(),
             runtime_port: 5500,
             token_secret_name: "openshell-supervisor-token".to_string(),
+            service_account_name: None,
+            require_identity_token: false,
         });
         kubevirt.kubevirt.guest_image = String::new();
         let error = KubernetesComputeDriver::with_shared_supervision(
             kubevirt,
             shutdown_rx,
             SharedSupervision::new(),
+            None,
+            0,
         )
         .await
         .expect_err("empty guest_image is refused");
@@ -13582,7 +13579,9 @@ mod tests {
             address: "10.43.0.9:5500".parse().unwrap(),
             selector: BTreeMap::new(),
         };
-        let tls = generate_sandbox_tls_material(session_id).unwrap();
+        let tls =
+            openshell_sandbox_backend::boundary_protocol::generate_sandbox_tls_material(session_id)
+                .unwrap();
         let provisioned = KubernetesSandboxRuntimeBoundarySpec {
             boundary_id: "sandbox-id".to_string(),
             generation: "generation-1".to_string(),

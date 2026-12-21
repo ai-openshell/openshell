@@ -1332,6 +1332,7 @@ impl KubernetesComputeDriver {
             runtime_descriptor,
             supervisor_auth,
             proxy_ca,
+            None,
         );
         let generation = registration.runtime_descriptor.generation.clone();
         let names = SandboxRuntimeNames::for_generation(sandbox_id, &generation);
@@ -1355,7 +1356,7 @@ impl KubernetesComputeDriver {
             let owner = instance_owner.clone();
             let launch_result = shared
                 .supervision()
-                .launch(&registration, move |launch_material| {
+                .launch(&registration, None, None, move |launch_material| {
                     let secrets = secrets.clone();
                     let namespace = namespace.clone();
                     let names = names.clone();
