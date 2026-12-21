@@ -231,11 +231,13 @@ pub fn open_browser_url(url: &str) -> std::result::Result<(), String> {
 /// For example, `https://8080-3vdegyusg.brevlab.com/some/path` → `https://8080-3vdegyusg.brevlab.com`.
 /// Returns `None` if the URL cannot be parsed.
 fn extract_origin(gateway_endpoint: &str) -> Option<String> {
-    // Split on "://" to get scheme and the rest.
-    let (scheme, rest) = gateway_endpoint.split_once("://")?;
-    // The host (with optional port) is everything before the first '/'.
-    let host = rest.split('/').next().unwrap_or(rest);
-    Some(format!("{scheme}://{host}"))
+    let parsed = url::Url::parse(gateway_endpoint).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return None;
+    }
+    // `origin().ascii_serialization()` matches what browsers send in the
+    // Origin header: lowercase host and default ports omitted.
+    Some(parsed.origin().ascii_serialization())
 }
 
 #[derive(Deserialize)]
@@ -512,6 +514,22 @@ mod tests {
         assert_eq!(
             extract_origin("https://gateway.example.com/auth/connect?foo=bar"),
             Some("https://gateway.example.com".to_string())
+        );
+    }
+
+    #[test]
+    fn extract_origin_canonicalizes_case_and_default_port() {
+        assert_eq!(
+            extract_origin("https://GW.Example.COM:443/auth/connect"),
+            Some("https://gw.example.com".to_string())
+        );
+        assert_eq!(
+            extract_origin("HTTP://Gateway.Example.com:80/"),
+            Some("http://gateway.example.com".to_string())
+        );
+        assert_eq!(
+            extract_origin("https://[::1]:443/auth"),
+            Some("https://[::1]".to_string())
         );
     }
 
