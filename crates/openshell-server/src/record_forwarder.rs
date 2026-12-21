@@ -127,7 +127,7 @@ pub(crate) async fn forward_record(
             status,
         })?
     {
-        let result = crate::supervisor_session::forward_record_to_peer(
+        let result = Box::pin(crate::supervisor_session::forward_record_to_peer(
             state,
             &owner.owner_peer_endpoint,
             openshell_core::proto::PeerForwardSandboxRecordRequest {
@@ -135,7 +135,7 @@ pub(crate) async fn forward_record(
                 record: Some(event),
                 legacy_ingestion: false,
             },
-        )
+        ))
         .await
         .map_err(|status| ForwardError {
             stage: "peer",

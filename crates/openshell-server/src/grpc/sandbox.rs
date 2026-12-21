@@ -9700,7 +9700,29 @@ mod tests {
     #[tokio::test]
     async fn mcp_users_act_only_in_workspaces_they_belong_to() {
         let state = member_checked_state().await;
-        put_parent_record(&state, "lead", &[], None, false).await;
+        let lead_id = put_parent_record(&state, "lead", &[], None, false).await;
+        // Supply the legacy read source this authorization-only fixture owns;
+        // a sandbox without any log owner correctly returns UNAVAILABLE.
+        state
+            .supervisor_sessions
+            .legacy_logs
+            .append(
+                &lead_id,
+                SandboxStreamEvent {
+                    payload: Some(openshell_core::proto::sandbox_stream_event::Payload::Log(
+                        openshell_core::proto::SandboxLogLine {
+                            sandbox_id: lead_id.clone(),
+                            source: "sandbox".to_string(),
+                            level: "INFO".to_string(),
+                            message: "authorized workspace log".to_string(),
+                            ..Default::default()
+                        },
+                    )),
+                    ..Default::default()
+                },
+                true,
+            )
+            .unwrap();
         let far_id = put_parent_record(&state, "far", &[], None, false).await;
         let mut far = state
             .store
@@ -9727,6 +9749,10 @@ mod tests {
         )
         .await;
         assert_eq!(logs["isError"], false, "{logs}");
+        assert_eq!(
+            logs["structuredContent"]["lines"][0]["message"],
+            "authorized workspace log"
+        );
 
         // Another workspace, and a sandbox there, read as missing.
         let logs = call_mcp_as(
