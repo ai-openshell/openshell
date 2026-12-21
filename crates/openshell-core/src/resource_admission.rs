@@ -219,7 +219,7 @@ impl ResourceAdmissionConfig {
             return Ok(());
         }
         Err(tonic::Status::failed_precondition(format!(
-            "external resource not admitted by required labels; add {}",
+            "external resource not admitted by required labels; set {}",
             missing.join(", ")
         )))
     }
@@ -310,14 +310,14 @@ mod tests {
         let denied = policy.admit("a", &BTreeMap::new()).unwrap_err();
         assert_eq!(
             message(denied),
-            "external resource not admitted by required labels; add \
+            "external resource not admitted by required labels; set \
              openshell.ai/sandbox-attachable=true, \
              openshell.ai/sandbox-attachable-workspace=a"
         );
         let shared = policy.admit_shared(&BTreeMap::new()).unwrap_err();
         assert_eq!(
             message(shared),
-            "external resource not admitted by required labels; add \
+            "external resource not admitted by required labels; set \
              openshell.ai/sandbox-attachable=true"
         );
     }
