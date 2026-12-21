@@ -3005,7 +3005,7 @@ async fn oversized_dedicated_metrics_fall_back_to_cold_creation() {
     }
     assert!(driver.warm_connection_ready(&resource).await.unwrap());
     let mut request = request();
-    request.spec = reconciler::spec(&pool);
+    request.spec = pool.spec.clone().unwrap();
     let mut sandbox = claiming_sandbox(&request, "metrics-cold");
     configure_metrics(
         &mut sandbox,

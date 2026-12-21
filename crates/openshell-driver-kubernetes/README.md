@@ -254,7 +254,7 @@ preparation and claim recovery. Inventory includes preparing, retiring and delet
 resources; a released gate does not prove that a runtime is claimable.
 
 Template-driven pooling is active whenever the gateway supplies in-process
-supervision. Template creation requires workspace admin access, so the template
+supervision, which it does not do while `trusted_sidecar` is set. Template creation requires workspace admin access, so the template
 is the only switch. The reconciler runs on every replica but acts only while its
 gateway holds the compute reconciler lease, so one writer owns every pool
 journal; claims run on every replica. The holder also checks Kubernetes for

@@ -2075,8 +2075,9 @@ the SPIRE OIDC discovery endpoint or its TLS CA.
 Omit `openshell.drivers.kubernetes.trusted_sidecar` to keep the default rejection
 of projected ServiceAccount tokens in workload Pods. Setting this table opts into
 one administrator-approved injected container. Sandbox requests cannot override
-it. The option is experimental and requires dedicated supervisors without warm
-pools, user namespaces, or the optional app listener.
+it. The option is experimental and requires dedicated supervisors without user
+namespaces or the optional app listener. Templates get no warm spares while it is
+set.
 
 The driver applies the configured metadata and hostname aliases to workload
 templates and dedicated supervisor Pods. Before releasing the workload scheduling

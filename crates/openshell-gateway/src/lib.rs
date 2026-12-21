@@ -282,7 +282,10 @@ impl openshell_server::ComputeDriverFactory for KubernetesFactory {
                     .map_or(0, OtlpConfig::supervisor_launch_bytes),
             )
             .await
-        } else if context.gateway_tls_enabled() && context.gateway_launch_signing_enabled() {
+        } else if config.trusted_sidecar.is_none()
+            && context.gateway_tls_enabled()
+            && context.gateway_launch_signing_enabled()
+        {
             openshell_driver_kubernetes::KubernetesComputeDriver::with_dedicated_warm_supervision(
                 config,
                 context.shutdown_receiver(),
