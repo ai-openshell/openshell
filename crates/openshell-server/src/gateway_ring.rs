@@ -10,8 +10,6 @@
 //! store stays authoritative while idle sessions gradually move to the new
 //! placement. See [`crate::supervisor_owner`].
 
-use sha2::{Digest, Sha256};
-
 /// Points placed on the ring per replica.
 ///
 /// With one point each, arcs come out badly uneven at small replica counts and
@@ -124,7 +122,8 @@ impl GatewayRing {
 }
 
 fn hash_point(key: &str) -> u64 {
-    let digest = Sha256::digest(key.as_bytes());
+    let digest = openshell_crypto::sha256(key.as_bytes())
+        .expect("sha256 digest is infallible with a correctly installed backend");
     u64::from_be_bytes(
         digest[..8]
             .try_into()
