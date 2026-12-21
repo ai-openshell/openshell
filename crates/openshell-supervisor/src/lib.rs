@@ -4902,6 +4902,7 @@ mod tests {
     #[tokio::test]
     async fn startup_rejects_missing_admission_before_decoding_payload() {
         let auth_bundle = openshell_core::jwt::SupervisorAuthBundle {
+            guest_root: false,
             session_id: openshell_core::SandboxSessionId::new(),
             runtime_generation: openshell_core::sandbox_generation::SandboxGenerationId::parse(
                 "generation-1",

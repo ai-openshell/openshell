@@ -571,7 +571,7 @@ impl OpenShellRuntimeBackend {
         let generation = runtime_descriptor.generation.clone();
         let session_id = runtime_descriptor.session_id;
         let provisioning_evidence = runtime_descriptor.provisioning_evidence.clone();
-        let privileged = runtime_descriptor.privileged_profile()?;
+        let guest_profile = runtime_descriptor.guest_profile()?;
         let mut client = BoundaryClient::with_backend(
             runtime_descriptor,
             self.sandbox_bearer.clone(),
@@ -626,7 +626,7 @@ impl OpenShellRuntimeBackend {
             session_id,
             resource_claims,
             provisioning_evidence,
-            privileged,
+            guest_profile,
             takeover,
         }))
     }
@@ -797,7 +797,7 @@ pub struct BoundBoundary {
     session_id: openshell_core::SandboxSessionId,
     resource_claims: std::collections::BTreeMap<String, String>,
     provisioning_evidence: openshell_isolation_interface::contract::ProvisioningEvidence,
-    privileged: Option<crate::privileged::PrivilegedGuestProfile>,
+    guest_profile: Option<crate::guest::GuestRuntimeProfile>,
     takeover: Option<RecoveredSession>,
 }
 
@@ -866,7 +866,7 @@ impl BoundBoundary {
             ));
         }
         if self.client.backend_name == crate::BACKEND_NAME {
-            crate::audit::validate_builtin_audit(&confirmation.backend_audit, self.privileged)?;
+            crate::audit::validate_builtin_audit(&confirmation.backend_audit, self.guest_profile)?;
         }
         let client = self.client.clone();
         // Adopt from a snapshot taken after the promotion: the replaced owner
@@ -4970,7 +4970,7 @@ mod tests {
             resource_claims: std::collections::BTreeMap::new(),
             provisioning_evidence,
             takeover: None,
-            privileged: None,
+            guest_profile: None,
         };
 
         assert!(matches!(

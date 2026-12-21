@@ -529,11 +529,12 @@ impl fmt::Debug for SandboxRuntimeDescriptor {
 }
 
 impl SandboxRuntimeDescriptor {
-    /// Decode and validate the driver-admitted privileged VM guest profile, if present.
-    pub fn privileged_profile(
-        &self,
-    ) -> Result<Option<crate::privileged::PrivilegedGuestProfile>, BackendError> {
-        crate::privileged::PrivilegedGuestProfile::from_claims(&self.resource_claims)
+    /// Decode and validate the driver-admitted VM guest profile, if present.
+    pub fn guest_profile(&self) -> Result<Option<crate::guest::GuestRuntimeProfile>, BackendError> {
+        crate::guest::GuestRuntimeProfile::for_workload(
+            &self.resource_claims,
+            &self.workload_identity,
+        )
     }
 
     /// Encode this runtime configuration for the `openshell-sandbox` backend.
@@ -592,11 +593,12 @@ pub struct BoundaryConfig {
 }
 
 impl BoundaryConfig {
-    /// Decode and validate the driver-admitted privileged VM guest profile, if present.
-    pub fn privileged_profile(
-        &self,
-    ) -> Result<Option<crate::privileged::PrivilegedGuestProfile>, BackendError> {
-        crate::privileged::PrivilegedGuestProfile::from_claims(&self.resource_claims)
+    /// Decode and validate the driver-admitted VM guest profile, if present.
+    pub fn guest_profile(&self) -> Result<Option<crate::guest::GuestRuntimeProfile>, BackendError> {
+        crate::guest::GuestRuntimeProfile::for_workload(
+            &self.resource_claims,
+            &self.workload_identity,
+        )
     }
 }
 

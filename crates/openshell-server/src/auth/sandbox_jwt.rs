@@ -185,6 +185,22 @@ impl SandboxSessionJwtAuthority {
         sandbox_id: &str,
         identity: &crate::auth::sandbox_session::PersistedSandboxIdentity,
     ) -> Result<SandboxLaunchAuthentication, Status> {
+        self.mint_for_spec(sandbox_id, identity, None)
+    }
+
+    #[allow(clippy::result_large_err)]
+    pub fn mint_for_spec(
+        &self,
+        sandbox_id: &str,
+        identity: &crate::auth::sandbox_session::PersistedSandboxIdentity,
+        spec: Option<&openshell_core::proto::SandboxSpec>,
+    ) -> Result<SandboxLaunchAuthentication, Status> {
+        let guest_root = spec.is_some_and(|spec| spec.privileged);
+        if guest_root && identity.prepared_runtime.is_some() {
+            return Err(Status::failed_precondition(
+                "guest root requires a dedicated runtime",
+            ));
+        }
         let token_metadata = identity
             .refresh_replay
             .as_ref()
@@ -198,6 +214,7 @@ impl SandboxSessionJwtAuthority {
             identity.gateway_token_id,
             token_metadata,
             identity.prepared_runtime.as_ref(),
+            guest_root,
         )
     }
 
@@ -216,10 +233,12 @@ impl SandboxSessionJwtAuthority {
             gateway_token_id,
             None,
             None,
+            false,
         )
     }
 
     #[allow(clippy::result_large_err)]
+    #[allow(clippy::too_many_arguments)]
     fn mint_launch_with_metadata(
         &self,
         sandbox_id: &str,
@@ -228,6 +247,7 @@ impl SandboxSessionJwtAuthority {
         gateway_token_id: uuid::Uuid,
         token_metadata: Option<(uuid::Uuid, i64)>,
         prepared: Option<&PreparedRuntimeIdentity>,
+        guest_root: bool,
     ) -> Result<SandboxLaunchAuthentication, Status> {
         // Derive the session from durable launch identity, not token IDs or
         // minting time. Retries and credential renewal retain this session;
@@ -259,9 +279,17 @@ impl SandboxSessionJwtAuthority {
                 gateway_token_id,
                 sandbox_token_id,
                 issued_at,
-                prepared
-                    .map(|prepared| prepared.resource_claims().clone())
-                    .unwrap_or_default(),
+                if guest_root {
+                    [(
+                        openshell_core::jwt::GUEST_ROOT_BINDING.to_owned(),
+                        "true".to_owned(),
+                    )]
+                    .into()
+                } else {
+                    prepared
+                        .map(|p| p.resource_claims().clone())
+                        .unwrap_or_default()
+                },
             )
             .map_err(|error| {
                 warn!(%error, "failed to mint launch-scoped sandbox credentials");
@@ -269,6 +297,7 @@ impl SandboxSessionJwtAuthority {
             })?;
         Ok(SandboxLaunchAuthentication {
             supervisor: SupervisorAuthBundle {
+                guest_root,
                 session_id,
                 runtime_generation,
                 session_rotation: openshell_core::jwt::SessionRotation::new(1)
@@ -716,6 +745,21 @@ mod tests {
         )
         .unwrap();
         let mut identity = PersistedSandboxIdentity::new().unwrap();
+        let spec = openshell_core::proto::SandboxSpec {
+            privileged: true,
+            ..Default::default()
+        };
+        let root = authority
+            .mint_for_spec("sandbox-a", &identity, Some(&spec))
+            .unwrap();
+        assert!(root.supervisor.guest_root);
+        let signed = verifier
+            .verify(root.supervisor.sandbox_token.expose_secret())
+            .unwrap();
+        assert_eq!(
+            signed.resource_binding[openshell_core::jwt::GUEST_ROOT_BINDING],
+            "true"
+        );
         let session = SandboxSessionId::new();
         let claims = std::collections::BTreeMap::from([(
             "kubernetes.workload_pod_uid".into(),
@@ -723,6 +767,11 @@ mod tests {
         )]);
         identity.prepared_runtime =
             Some(PreparedRuntimeIdentity::new(session, claims.clone()).unwrap());
+        assert!(
+            authority
+                .mint_for_spec("sandbox-a", &identity, Some(&spec))
+                .is_err()
+        );
         let launch = authority
             .mint_persisted_launch("sandbox-a", &identity)
             .unwrap();

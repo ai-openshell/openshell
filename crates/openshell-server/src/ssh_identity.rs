@@ -77,6 +77,7 @@ mod tests {
     fn authentication() -> SandboxLaunchAuthentication {
         SandboxLaunchAuthentication {
             supervisor: SupervisorAuthBundle {
+                guest_root: false,
                 session_id: SandboxSessionId::new(),
                 runtime_generation: SandboxGenerationId::parse("generation").unwrap(),
                 session_rotation: SessionRotation::new(1).unwrap(),

@@ -155,15 +155,6 @@ supervisor Deployments. If startup fails, check that the named RuntimeClass
 exists and its handler is available on eligible nodes. OpenShell does not retry
 with an ordinary supervisor Pod when the configured class is unavailable.
 
-For privileged (true guest root) Kubernetes sandboxes, verify that
-`server.privilegedRuntimeClassName` (gateway config `privileged_runtime_class_name`)
-selects a dedicated VM per Pod on every eligible node. Verify the handler
-and guest image independently. A RuntimeClass label alone cannot establish
-isolation. Check for BPF in the guest's active LSM list, kernel BTF at
-`/sys/kernel/btf/vmlinux`, and a writable cgroup v2 freezer. Omit process
-selectors and user namespace overrides. When unset, the gateway rejects
-privileged sandbox creation and startup.
-
 For out-of-tree compute drivers, also check that their versioned admission-policy
 acknowledgement matches the gateway's policy. Configure standalone driver policy
 through its administrator-owned `--admission-config-json` option.

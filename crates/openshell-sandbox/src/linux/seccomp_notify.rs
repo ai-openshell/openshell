@@ -342,7 +342,7 @@ pub fn install_listener(syscalls: &[i64]) -> io::Result<NotificationListener> {
     install_notification_filter(syscalls)
 }
 
-/// INET networking syscalls mediated by the network broker in privileged mode.
+/// INET networking syscalls mediated by the network broker in the guest runtime.
 pub const NETWORK_NOTIFIED_SYSCALLS: [i64; 8] = [
     libc::SYS_socket,
     libc::SYS_connect,
@@ -361,7 +361,7 @@ pub const NETWORK_NOTIFIED_SYSCALLS: [i64; 8] = [
 /// lets setuid helpers inside the privileged workload continue working while
 /// keeping every INET socket mediated irreversibly (even guest `UID 0` cannot
 /// remove an installed seccomp filter).
-pub fn install_network_listener_privileged() -> io::Result<NotificationListener> {
+pub fn install_guest_network_listener() -> io::Result<NotificationListener> {
     verify_notification_sizes()?;
     install_notification_filter(&NETWORK_NOTIFIED_SYSCALLS)
 }

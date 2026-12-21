@@ -67,7 +67,7 @@ impl LocalBoundaryExec {
             .ok_or_else(|| "SFTP requires a workload directory".to_string())
             .and_then(|path| {
                 #[cfg(target_os = "linux")]
-                let opened = launcher.privileged_placement().map_or_else(
+                let opened = launcher.guest_placement().map_or_else(
                     || crate::sftp::WorkspaceRoot::open(std::path::Path::new(path)),
                     |placement| {
                         crate::sftp::WorkspaceRoot::open_in_root(
@@ -150,8 +150,8 @@ impl LocalBoundaryExec {
 
     fn login_shell(&self) -> Option<String> {
         #[cfg(target_os = "linux")]
-        if let Some(placement) = self.launcher.privileged_placement() {
-            return crate::privileged::find_workload_login_shell(placement.workload_root());
+        if let Some(placement) = self.launcher.guest_placement() {
+            return crate::guest::find_workload_login_shell(placement.workload_root());
         }
         openshell_core::shell::find_login_shell()
     }
@@ -192,19 +192,21 @@ impl LocalBoundaryExec {
         let (session_user, session_home) =
             crate::process::session_user_and_home(&self.policy, effective_workdir);
         #[cfg(target_os = "linux")]
-        let is_privileged = self.launcher.privileged_placement().is_some();
+        let is_guest = self.launcher.guest_placement().is_some();
         #[cfg(not(target_os = "linux"))]
-        let is_privileged = false;
-        let path = if is_privileged {
+        let is_guest = false;
+        let path = if is_guest {
             crate::process::GUEST_WORKLOAD_PATH.to_string()
         } else {
             std::env::var("PATH").unwrap_or_else(|_| "/usr/local/bin:/usr/bin:/bin".into())
         };
-        let effective_user = if is_privileged {
-            "root".to_string()
-        } else {
-            session_user
-        };
+        #[cfg(target_os = "linux")]
+        let effective_user = self
+            .launcher
+            .guest_placement()
+            .map_or(session_user, |placement| placement.user_name().to_string());
+        #[cfg(not(target_os = "linux"))]
+        let effective_user = session_user;
         command
             .env_clear()
             .env(openshell_core::sandbox_env::SANDBOX, "1")
@@ -250,8 +252,7 @@ impl LocalBoundaryExec {
                 command.env(key, value);
             }
         }
-        if !is_privileged
-            && let Some(workdir) = spec.workdir.as_deref().or(self.base_workdir.as_deref())
+        if !is_guest && let Some(workdir) = spec.workdir.as_deref().or(self.base_workdir.as_deref())
         {
             command.current_dir(workdir);
         }
@@ -294,18 +295,20 @@ impl LocalBoundaryExec {
             .stderr(Stdio::piped());
         let effective_workdir = spec.workdir.as_deref().or(self.base_workdir.as_deref());
         #[cfg(target_os = "linux")]
-        let landlock_report = if let Some(placement) = self.launcher.privileged_placement() {
+        let landlock_report = if let Some(placement) = self.launcher.guest_placement() {
             placement
                 .install(
                     &mut command,
                     effective_workdir.unwrap_or("/"),
-                    crate::privileged::placement::ChildSession::Pipes,
+                    crate::guest::placement::ChildSession::Pipes,
+                    &self.policy,
+                    sftp.is_some(),
                 )
                 .map_err(|error| {
-                    BackendError::Process(format!("prepare privileged exec placement: {error}"))
+                    BackendError::Process(format!("prepare guest exec placement: {error}"))
                 })?;
             if let Some(root) = sftp {
-                crate::privileged::placement::install_sftp_exec(&mut command, &root).map_err(
+                crate::guest::placement::install_sftp_exec(&mut command, &root).map_err(
                     |error| BackendError::Process(format!("prepare privileged SFTP: {error}")),
                 )?;
             }
@@ -471,15 +474,17 @@ impl LocalBoundaryExec {
         command.stdin(stdin).stdout(stdout).stderr(slave);
         let effective_workdir = spec.workdir.as_deref().or(self.base_workdir.as_deref());
         #[cfg(target_os = "linux")]
-        let landlock_report = if let Some(placement) = self.launcher.privileged_placement() {
+        let landlock_report = if let Some(placement) = self.launcher.guest_placement() {
             placement
                 .install(
                     &mut command,
                     effective_workdir.unwrap_or("/"),
-                    crate::privileged::placement::ChildSession::Terminal,
+                    crate::guest::placement::ChildSession::Terminal,
+                    &self.policy,
+                    false,
                 )
                 .map_err(|error| {
-                    BackendError::Process(format!("prepare privileged PTY placement: {error}"))
+                    BackendError::Process(format!("prepare guest PTY placement: {error}"))
                 })?;
             None
         } else {
@@ -608,7 +613,7 @@ impl BoundaryExec for LocalBoundaryExec {
                     "SFTP does not accept a working directory override".to_string(),
                 ));
             }
-            if self.launcher.privileged_placement().is_none() {
+            if self.launcher.guest_placement().is_none() {
                 return self.runtime_helper();
             }
         }

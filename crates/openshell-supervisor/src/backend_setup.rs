@@ -19,6 +19,23 @@ use openshell_isolation_interface::contract::{
 };
 use openshell_sandbox_backend::BoundBoundary;
 
+fn vm_policy_identity(
+    descriptor: &openshell_sandbox_backend::boundary_protocol::SandboxRuntimeDescriptor,
+) -> Result<Option<super::VmPolicyIdentity>, BackendError> {
+    let profile = descriptor.guest_profile()?;
+    if profile.is_some_and(openshell_sandbox_backend::guest::GuestRuntimeProfile::is_root) {
+        return Ok(Some(super::VmPolicyIdentity::GuestRoot));
+    }
+    Ok(
+        (profile.is_some() || descriptor.resource_claims.contains_key("vm.generation")).then_some(
+            super::VmPolicyIdentity::DriverOwned {
+                uid: descriptor.workload_identity.uid,
+                gid: descriptor.workload_identity.gid,
+            },
+        ),
+    )
+}
+
 /// Coordinates decoded by the selected trusted backend. Shared startup checks
 /// these against admission before credentials or discovery reach that backend.
 pub struct LaunchIdentity {
@@ -129,6 +146,16 @@ impl SelectedBackend {
                 "runtime descriptor does not match admitted sandbox"
             ));
         }
+        if auth.guest_root
+            != matches!(
+                identity.vm_policy_identity,
+                Some(super::VmPolicyIdentity::GuestRoot)
+            )
+        {
+            return Err(miette::miette!(
+                "requested workload authority requires a matching protected guest runtime"
+            ));
+        }
         if identity.session_id != auth.session_id {
             return Err(miette::miette!(
                 "supervisor authentication bundle does not match runtime session"
@@ -235,17 +262,7 @@ impl BackendSetup for OpenShellBackendSetup {
             generation: descriptor.generation.clone(),
             session_id: descriptor.session_id,
             workload_identity: descriptor.workload_identity.clone(),
-            vm_policy_identity: if descriptor.privileged_profile()?.is_some() {
-                Some(super::VmPolicyIdentity::GuestRoot)
-            } else {
-                descriptor
-                    .resource_claims
-                    .contains_key("vm.generation")
-                    .then_some(super::VmPolicyIdentity::DriverOwned {
-                        uid: descriptor.workload_identity.uid,
-                        gid: descriptor.workload_identity.gid,
-                    })
-            },
+            vm_policy_identity: vm_policy_identity(&descriptor)?,
         };
         let transport = openshell_sandbox_backend::BoundaryTransport::for_descriptor(&descriptor)?;
         Ok((
@@ -324,9 +341,7 @@ impl BackendSetup for RoutedBackendSetup {
             generation: descriptor.generation.clone(),
             session_id: descriptor.session_id,
             workload_identity: descriptor.workload_identity.clone(),
-            vm_policy_identity: descriptor
-                .privileged_profile()?
-                .map(|_| super::VmPolicyIdentity::GuestRoot),
+            vm_policy_identity: vm_policy_identity(&descriptor)?,
         };
         Ok((
             identity,

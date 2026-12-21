@@ -17,7 +17,7 @@ use std::sync::mpsc;
 use std::thread;
 
 use crate::linux::seccomp_notify::{
-    NotificationListener, install_network_listener_privileged, install_workload_listener,
+    NotificationListener, install_guest_network_listener, install_workload_listener,
 };
 
 type LaunchJob = Box<dyn FnOnce() + Send + 'static>;
@@ -28,26 +28,24 @@ type LaunchJob = Box<dyn FnOnce() + Send + 'static>;
 pub struct WorkloadLauncher {
     jobs: mpsc::SyncSender<LaunchJob>,
     alive: Arc<AtomicBool>,
-    privileged_placement: Option<Arc<crate::privileged::placement::PrivilegedPlacement>>,
+    guest_placement: Option<Arc<crate::guest::placement::GuestPlacement>>,
 }
 
 impl WorkloadLauncher {
-    /// Bind a privileged guest placement to every launch through this launcher.
+    /// Bind a guest placement to every launch through this launcher.
     #[must_use]
-    pub fn with_privileged_placement(
+    pub fn with_guest_placement(
         mut self,
-        placement: Arc<crate::privileged::placement::PrivilegedPlacement>,
+        placement: Arc<crate::guest::placement::GuestPlacement>,
     ) -> Self {
-        self.privileged_placement = Some(placement);
+        self.guest_placement = Some(placement);
         self
     }
 
-    /// The privileged placement, when this launcher serves `--privileged` mode.
+    /// The guest placement, for a VM-backed launcher.
     #[must_use]
-    pub fn privileged_placement(
-        &self,
-    ) -> Option<&Arc<crate::privileged::placement::PrivilegedPlacement>> {
-        self.privileged_placement.as_ref()
+    pub fn guest_placement(&self) -> Option<&Arc<crate::guest::placement::GuestPlacement>> {
+        self.guest_placement.as_ref()
     }
     /// Execute one prebuilt spawn operation on the filtered launcher thread.
     ///
@@ -96,9 +94,9 @@ pub fn start() -> io::Result<(WorkloadLauncher, NotificationListener)> {
 }
 
 /// Start a launcher whose inherited listener mediates only INET networking
-/// without `PR_SET_NO_NEW_PRIVS` (for `--privileged` guest PID 1 root).
-pub fn start_privileged_networking() -> io::Result<(WorkloadLauncher, NotificationListener)> {
-    start_with(install_network_listener_privileged)
+/// without `PR_SET_NO_NEW_PRIVS` (guest launchers drop credentials in the child).
+pub fn start_guest_networking() -> io::Result<(WorkloadLauncher, NotificationListener)> {
+    start_with(install_guest_network_listener)
 }
 
 fn start_with(
@@ -184,7 +182,7 @@ fn start_with(
         WorkloadLauncher {
             jobs: jobs_tx,
             alive,
-            privileged_placement: None,
+            guest_placement: None,
         },
         listener,
     ))

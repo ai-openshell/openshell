@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Privileged (true guest root) VM runtime with boot-once BPF LSM sealing.
+//! Protected VM guest runtime with boot-once BPF LSM sealing.
 
 #![allow(unsafe_code)]
 
 mod bpf_lsm;
-mod path_view;
+pub(crate) mod path_view;
 pub mod placement;
 mod providers;
 
@@ -22,14 +22,12 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use openshell_core::policy::SandboxPolicy;
-use openshell_sandbox_backend::privileged::{
-    PrivilegedGuestProfile, PrivilegedSandboxAuditEvidence,
-};
+use openshell_sandbox_backend::guest::{GuestAuditEvidence, GuestRuntimeProfile};
 
 use crate::linux::workload_launcher::WorkloadLauncher;
 use crate::network_broker::NetworkBroker;
 use bpf_lsm::{BpfLsmHandle, SealConfig, kernel_dev};
-use placement::PrivilegedPlacement;
+use placement::GuestPlacement;
 
 /// Runtime-private root tmpfs directory (holds bootstrap, CA material, state).
 pub const RUNTIME_BASE_DIR: &str = "/run/openshell";
@@ -231,27 +229,27 @@ fn qualify_cgroup_freezer() -> io::Result<bool> {
     frozen
 }
 
-fn qualify_seal_probe() -> bool {
-    let Ok(exe) = std::env::current_exe() else {
-        return false;
-    };
-    Command::new(exe)
+fn qualify_seal_probe() -> anyhow::Result<()> {
+    let status = Command::new(std::env::current_exe()?)
         .arg(SEAL_PROBE_ROLE)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
         .status()
-        .is_ok_and(|status| status.success())
+        .map_err(|e| anyhow::anyhow!("run post-seal BPF LSM self-probe: {e}"))?;
+    if !status.success() {
+        anyhow::bail!("post-seal BPF LSM self-probe failed: {status}");
+    }
+    Ok(())
 }
 
-/// Active privileged (true guest root) runtime owned by `BoundaryServer`.
+/// Active guest runtime owned by `BoundaryServer`.
 #[allow(
     clippy::struct_excessive_bools,
     reason = "independently measured startup security checks reported as audit evidence"
 )]
-pub struct PrivilegedRuntime {
-    profile: PrivilegedGuestProfile,
-    placement: Arc<PrivilegedPlacement>,
+pub struct GuestRuntime {
+    pub(crate) profile: GuestRuntimeProfile,
+    placement: Arc<GuestPlacement>,
     bpf_lsm: Mutex<BpfLsmHandle>,
     providers_stage: ProviderFilesStage,
     bpf_lsm_sealed: bool,
@@ -262,22 +260,31 @@ pub struct PrivilegedRuntime {
     seccomp_addfd_send: bool,
 }
 
-impl PrivilegedRuntime {
-    /// Bootstrap the privileged runtime, qualify cgroup freeze, start the
+impl GuestRuntime {
+    /// Bootstrap the guest runtime, qualify cgroup freeze, start the
     /// workload namespace holder, arm and freeze the boot-once BPF LSM, and
     /// return the runtime plus the networking `WorkloadLauncher` and `NetworkBroker`.
     pub(crate) fn start(
-        profile: PrivilegedGuestProfile,
+        profile: GuestRuntimeProfile,
         workload_root: PathBuf,
         protected_control_port: Option<u16>,
     ) -> anyhow::Result<(Arc<Self>, WorkloadLauncher, NetworkBroker)> {
         profile
             .validate()
-            .map_err(|e| anyhow::anyhow!("invalid privileged profile: {e}"))?;
+            .map_err(|e| anyhow::anyhow!("invalid guest profile: {e}"))?;
 
+        if !profile.is_root() {
+            let abi = crate::sandbox::linux::require_landlock_abi()
+                .map_err(|e| anyhow::anyhow!("qualify guest Landlock: {e}"))?;
+            if abi < 6 {
+                anyhow::bail!(
+                    "standard VM workloads require Landlock ABI 6 signal scoping, found {abi}"
+                );
+            }
+        }
         let uid = nix::unistd::geteuid().as_raw();
         if uid != 0 {
-            anyhow::bail!("--privileged requires guest root (UID 0), got UID {uid}");
+            anyhow::bail!("guest runtime requires guest root (UID 0), got UID {uid}");
         }
 
         // BPF identifies private runtime files by superblock, even when
@@ -314,12 +321,7 @@ impl PrivilegedRuntime {
         }
         let providers_stage = ProviderFilesStage::initialize(PathBuf::from(RUNTIME_PROVIDERS_DIR))?;
 
-        let container_root_mode = workload_root == Path::new("/");
-        let runtime_root_dev = if container_root_mode {
-            0
-        } else {
-            kernel_dev(root_dev_raw)
-        };
+        let runtime_root_dev = kernel_dev(root_dev_raw);
         let runtime_sb_dev = kernel_dev(runtime_dev);
         let runtime_tls_dev = kernel_dev(fs::metadata(RUNTIME_TLS_DIR)?.dev());
         let runtime_providers_dev = kernel_dev(fs::metadata(RUNTIME_PROVIDERS_DIR)?.dev());
@@ -331,7 +333,7 @@ impl PrivilegedRuntime {
             .unwrap_or(0);
         let proc_sys_ino = fs::metadata("/proc/sys")?.ino();
         let proc_sysrq_ino = fs::metadata("/proc/sysrq-trigger").map_or(0, |meta| meta.ino());
-        if !container_root_mode && workload_root_dev == runtime_root_dev {
+        if workload_root_dev == runtime_root_dev {
             anyhow::bail!(
                 "workload root {} must reside on a separate mount from runtime root /",
                 workload_root.display()
@@ -345,7 +347,7 @@ impl PrivilegedRuntime {
         }
 
         let standing_freeze = qualify_cgroup_freezer().map_err(|e| {
-            anyhow::anyhow!("privileged workloads require a working cgroup v2 freezer: {e}")
+            anyhow::anyhow!("guest workloads require a working cgroup v2 freezer: {e}")
         })?;
         if !standing_freeze {
             anyhow::bail!("timed out freezing the workload cgroup");
@@ -359,8 +361,8 @@ impl PrivilegedRuntime {
 
         // Spawn workload-hold in its dedicated mount, PID, cgroup, and net namespaces.
         let placement = Arc::new(
-            PrivilegedPlacement::start(workload_root)
-                .map_err(|e| anyhow::anyhow!("start privileged workload namespaces: {e}"))?,
+            GuestPlacement::start(workload_root, profile.authority)
+                .map_err(|e| anyhow::anyhow!("start guest workload namespaces: {e}"))?,
         );
         let init_net_isolated = placement.workload_net_inum() != init_net_inum;
         if !init_net_isolated {
@@ -390,10 +392,7 @@ impl PrivilegedRuntime {
         bpf_lsm.spawn_telemetry_reader()?;
 
         // Actively verify from a non-shim child that BPF LSM blocks bpf() and AF_VSOCK.
-        let seal_probe_ok = qualify_seal_probe();
-        if !seal_probe_ok {
-            anyhow::bail!("post-seal BPF LSM self-probe failed (bpf/AF_VSOCK not blocked)");
-        }
+        qualify_seal_probe()?;
 
         // Qualify seccomp_notify ADDFD support.
         let seccomp_probe = crate::linux::seccomp_notify::probe_notification_api()
@@ -401,22 +400,21 @@ impl PrivilegedRuntime {
         let seccomp_addfd_send = seccomp_probe.addfd_send();
 
         // Start the networking-only seccomp_notify WorkloadLauncher (without
-        // PR_SET_NO_NEW_PRIVS) and attach our privileged placement.
-        let (launcher, listener) =
-            crate::linux::workload_launcher::start_privileged_networking()
-                .map_err(|e| anyhow::anyhow!("start privileged workload launcher: {e}"))?;
-        let launcher = launcher.with_privileged_placement(Arc::clone(&placement));
+        // PR_SET_NO_NEW_PRIVS) and attach our guest placement.
+        let (launcher, listener) = crate::linux::workload_launcher::start_guest_networking()
+            .map_err(|e| anyhow::anyhow!("start guest workload launcher: {e}"))?;
+        let launcher = launcher.with_guest_placement(Arc::clone(&placement));
 
         let broker = NetworkBroker::start(listener, protected_control_port)
-            .map_err(|e| anyhow::anyhow!("start privileged network broker: {e}"))?;
+            .map_err(|e| anyhow::anyhow!("start guest network broker: {e}"))?;
 
         let runtime = Arc::new(Self {
             profile,
             placement,
             bpf_lsm: Mutex::new(bpf_lsm),
             providers_stage,
-            bpf_lsm_sealed: seal_probe_ok,
-            vsock_blocked: seal_probe_ok,
+            bpf_lsm_sealed: true,
+            vsock_blocked: true,
             bpf_policy_enforced: AtomicBool::new(false),
             standing_freeze,
             init_net_isolated,
@@ -509,11 +507,11 @@ impl PrivilegedRuntime {
         core_limit_zero: bool,
         native_architecture: String,
         kernel_release: String,
-    ) -> PrivilegedSandboxAuditEvidence {
-        PrivilegedSandboxAuditEvidence {
+    ) -> GuestAuditEvidence {
+        GuestAuditEvidence {
             profile: self.profile,
             runtime_uid: nix::unistd::geteuid().as_raw(),
-            workload_uid: 0,
+            workload_uid: self.profile.authority.credentials().0,
             sandbox_dumpable,
             core_limit_zero,
             native_architecture,

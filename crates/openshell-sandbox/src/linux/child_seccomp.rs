@@ -225,6 +225,13 @@ enum Mediation {
     Brokered,
     /// No broker: this program decides alone.
     Unbrokered,
+    Guest,
+}
+
+/// Guest PID 1 is the namespace holder. The shim lives outside this PID
+/// namespace, so its broker must never interpret workload-local numeric PIDs.
+pub(crate) fn prepare_guest() -> io::Result<ChildHardeningProgram> {
+    build(1, Mediation::Guest)
 }
 
 fn build(sandbox_tgid: u32, mediation: Mediation) -> io::Result<ChildHardeningProgram> {
@@ -252,7 +259,6 @@ fn build(sandbox_tgid: u32, mediation: Mediation) -> io::Result<ChildHardeningPr
         libc::SYS_process_vm_readv,
         libc::SYS_process_vm_writev,
         libc::SYS_pidfd_getfd,
-        libc::SYS_pidfd_send_signal,
         libc::SYS_kcmp,
         libc::SYS_process_madvise,
         libc::SYS_process_mrelease,
@@ -294,9 +300,40 @@ fn build(sandbox_tgid: u32, mediation: Mediation) -> io::Result<ChildHardeningPr
     // Modern launchers fall back from clone3 and pidfd_open only for ENOSYS.
     // Returning EPERM here breaks otherwise portable process creation. The
     // fallback paths remain constrained: namespace creation is denied from
-    // clone's scalar flags and no pidfd can be acquired.
+    // clone's scalar flags. Only guests with signal scoping get native pidfds.
     append_unconditional_errno(&mut instructions, libc::SYS_clone3, libc::ENOSYS)?;
-    append_unconditional_errno(&mut instructions, libc::SYS_pidfd_open, libc::ENOSYS)?;
+    if matches!(mediation, Mediation::Guest) {
+        append_argument_equal_deny(&mut instructions, libc::SYS_pidfd_open, 0, 1)?;
+        append_argument_nonzero_deny(&mut instructions, libc::SYS_pidfd_open, 1)?;
+        append_argument_nonzero_deny(&mut instructions, libc::SYS_pidfd_send_signal, 3)?;
+        // siginfo must be NULL, including the upper half of the pointer.
+        instructions.extend([
+            stmt(BPF_LD_W_ABS, SECCOMP_DATA_NR_OFFSET),
+            jump(
+                BPF_JMP_JEQ_K,
+                syscall_number(libc::SYS_pidfd_send_signal)?,
+                0,
+                5,
+            ),
+            stmt(BPF_LD_W_ABS, argument_word_offset(2)),
+            jump(BPF_JMP_JEQ_K, 0, 0, 2),
+            stmt(BPF_LD_W_ABS, argument_word_offset(2) + 4),
+            jump(BPF_JMP_JEQ_K, 0, 1, 0),
+            errno(libc::EPERM),
+        ]);
+        // Block the pidfs ioctl family (PIDFS_IOCTL_MAGIC = 0xff).
+        instructions.extend([
+            stmt(BPF_LD_W_ABS, SECCOMP_DATA_NR_OFFSET),
+            jump(BPF_JMP_JEQ_K, syscall_number(libc::SYS_ioctl)?, 0, 4),
+            stmt(BPF_LD_W_ABS, argument_word_offset(1)),
+            stmt(0x54, 0xff00), // BPF_ALU | BPF_AND | BPF_K
+            jump(BPF_JMP_JEQ_K, 0xff00, 0, 1),
+            errno(libc::EPERM),
+        ]);
+    } else {
+        append_unconditional_deny(&mut instructions, libc::SYS_pidfd_send_signal)?;
+        append_unconditional_errno(&mut instructions, libc::SYS_pidfd_open, libc::ENOSYS)?;
+    }
     append_argument_masked_deny(&mut instructions, libc::SYS_clone, 0, CLONE_NAMESPACE_FLAGS)?;
 
     for (syscall, argument) in [
@@ -325,26 +362,24 @@ fn build(sandbox_tgid: u32, mediation: Mediation) -> io::Result<ChildHardeningPr
                     sandbox_tgid,
                 )?;
             }
-            Mediation::Unbrokered if mediated.has_selector() => {
+            Mediation::Unbrokered | Mediation::Guest if mediated.has_selector() => {
                 append_unconditional_deny(&mut instructions, mediated.number)?;
             }
-            Mediation::Unbrokered => {
+            Mediation::Unbrokered | Mediation::Guest => {
                 append_argument_nonzero_deny(&mut instructions, mediated.number, argument)?;
             }
         }
     }
-    for syscall in [libc::SYS_kill, libc::SYS_rt_sigqueueinfo] {
-        // PID zero targets the caller's process group. Deny it even though
-        // OpenShell normally gives each workload a dedicated process group:
-        // an untrusted child can otherwise rejoin a trusted group first.
-        append_argument_equal_deny(&mut instructions, syscall, 0, 0)?;
-    }
-    // Negative PID arguments target process groups or every signalable
-    // process. The workload never needs that authority and must not be able
-    // to include the trusted sandbox workers in a broad signal operation.
-    append_argument_masked_deny(&mut instructions, libc::SYS_kill, 0, 1 << 31)?;
+    append_argument_equal_deny(&mut instructions, libc::SYS_rt_sigqueueinfo, 0, 0)?;
     append_argument_masked_deny(&mut instructions, libc::SYS_rt_sigqueueinfo, 0, 1 << 31)?;
-
+    if matches!(mediation, Mediation::Guest) {
+        // Landlock confines group delivery to this launch. Keep broadcast denied.
+        append_argument_equal_deny(&mut instructions, libc::SYS_kill, 0, u32::MAX)?;
+    } else {
+        // In the shim's PID namespace, a group can contain trusted workers.
+        append_argument_equal_deny(&mut instructions, libc::SYS_kill, 0, 0)?;
+        append_argument_masked_deny(&mut instructions, libc::SYS_kill, 0, 1 << 31)?;
+    }
     // The ordinary workload filter is installed after this program and owns
     // the final ban on further seccomp installation. Blocking it here would
     // prevent the sandbox from completing the prepared filter stack.

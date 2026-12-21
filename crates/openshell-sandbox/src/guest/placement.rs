@@ -4,8 +4,8 @@
 //! namespaces.
 //!
 //! The launcher selects the child PID namespace before fork. The
-//! child joins the remaining namespaces and installs seccomp before dropping
-//! kernel-escape capabilities. It keeps UID 0 in the guest's user namespace.
+//! child joins the remaining namespaces before applying either the standard
+//! identity and filters or the bounded guest-root capability set.
 
 #![allow(unsafe_code)]
 
@@ -90,8 +90,8 @@ fn drop_kernel_escape_capabilities() -> io::Result<()> {
 }
 
 /// Drop ALL Linux capabilities (bounding, ambient, effective, permitted,
-/// inheritable) for the long-lived `workload-hold` PID 1 reaper.
-fn drop_all_capabilities() -> io::Result<()> {
+/// inheritable) for the PID 1 reaper or a standard workload.
+fn drop_all_capabilities(identity: Option<(u32, u32)>) -> io::Result<()> {
     for cap in 0u32..64 {
         // SAFETY: PR_CAPBSET_DROP takes scalar capability numbers.
         let rc = unsafe { libc::prctl(libc::PR_CAPBSET_DROP, libc::c_ulong::from(cap), 0, 0, 0) };
@@ -113,6 +113,19 @@ fn drop_all_capabilities() -> io::Result<()> {
             0,
         )
     };
+    if let Some((uid, gid)) = identity {
+        // SAFETY: raw syscalls affect only this post-fork child. Drop the
+        // bounding set while CAP_SETPCAP is still available, then all IDs.
+        unsafe {
+            if libc::syscall(libc::SYS_setgroups, 0, std::ptr::null::<u32>()) != 0
+                || libc::syscall(libc::SYS_setresgid, gid, gid, gid) != 0
+                || libc::syscall(libc::SYS_setresuid, uid, uid, uid) != 0
+                || libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+        }
+    }
     let mut header = CapUserHeader {
         version: LINUX_CAPABILITY_VERSION_3,
         pid: 0,
@@ -175,14 +188,14 @@ fn components(path: &str) -> io::Result<Vec<CString>> {
         .collect()
 }
 
-fn open_beneath_no_follow(root: RawFd, parts: &[CString], create: bool) -> io::Result<OwnedFd> {
+fn open_beneath_no_follow(root: RawFd, parts: &[CString]) -> io::Result<OwnedFd> {
     let flags = libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
     let mut current: Option<OwnedFd> = None;
     for part in parts {
         let parent = current.as_ref().map_or(root, AsRawFd::as_raw_fd);
         // SAFETY: `parent` is an open directory fd and `part` is NUL-terminated.
         let mut fd = unsafe { libc::openat(parent, part.as_ptr(), flags) };
-        if fd < 0 && create && io::Error::last_os_error().raw_os_error() == Some(libc::ENOENT) {
+        if fd < 0 && io::Error::last_os_error().raw_os_error() == Some(libc::ENOENT) {
             // SAFETY: same.
             unsafe { libc::mkdirat(parent, part.as_ptr(), 0o755) };
             // SAFETY: same.
@@ -207,13 +220,7 @@ fn open_beneath_no_follow(root: RawFd, parts: &[CString], create: bool) -> io::R
     current.ok_or_else(|| io::Error::from_raw_os_error(libc::EINVAL))
 }
 
-fn bind_onto_pinned(
-    workload_root_fd: RawFd,
-    source: &str,
-    target_rel: &str,
-    read_only: bool,
-    recursive: bool,
-) -> io::Result<()> {
+fn bind_onto_pinned(workload_root_fd: RawFd, source: &str, target_rel: &str) -> io::Result<()> {
     let mut parts = components(target_rel)?;
     let leaf = parts
         .pop()
@@ -221,36 +228,12 @@ fn bind_onto_pinned(
     let parent_fd = if parts.is_empty() {
         None
     } else {
-        Some(open_beneath_no_follow(workload_root_fd, &parts, true)?)
+        Some(open_beneath_no_follow(workload_root_fd, &parts)?)
     };
     let parent_raw = parent_fd
         .as_ref()
         .map_or(workload_root_fd, AsRawFd::as_raw_fd);
-    let src_meta = std::fs::symlink_metadata(source)?;
-    if src_meta.is_dir() {
-        // Ensure leaf directory exists without following symlinks.
-        let _leaf_fd = open_beneath_no_follow(parent_raw, std::slice::from_ref(&leaf), true)?;
-    } else {
-        // Ensure leaf file mountpoint exists without following symlinks.
-        // SAFETY: `parent_raw` is an open directory fd and `leaf` is NUL-terminated.
-        let fd = unsafe {
-            libc::openat(
-                parent_raw,
-                leaf.as_ptr(),
-                libc::O_CREAT | libc::O_WRONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-                0o644,
-            )
-        };
-        if fd < 0 {
-            let err = io::Error::last_os_error();
-            if err.raw_os_error() != Some(libc::EEXIST) {
-                return Err(err);
-            }
-        } else {
-            // SAFETY: fresh descriptor.
-            unsafe { libc::close(fd) };
-        }
-    }
+    let _leaf_fd = open_beneath_no_follow(parent_raw, std::slice::from_ref(&leaf))?;
     let src = cstring(source)?;
     // SAFETY: `fchdir` pins the parent directory by descriptor; mounting and
     // remounting `leaf` by single path component operates on the newly stacked
@@ -258,23 +241,17 @@ fn bind_onto_pinned(
     if unsafe { libc::fchdir(parent_raw) } != 0 {
         return Err(io::Error::last_os_error());
     }
-    let bind_flags = if recursive {
-        libc::MS_BIND | libc::MS_REC
-    } else {
-        libc::MS_BIND
-    };
+    let bind_flags = libc::MS_BIND | libc::MS_REC;
     mount_call(Some(&src), &leaf, None, bind_flags, None)
         .map_err(|e| io::Error::new(e.kind(), format!("bind {source} -> {target_rel}: {e}")))?;
-    if read_only {
-        mount_call(
-            None,
-            &leaf,
-            None,
-            libc::MS_BIND | libc::MS_REMOUNT | libc::MS_RDONLY | libc::MS_NOSUID | libc::MS_NODEV,
-            None,
-        )
-        .map_err(|e| io::Error::new(e.kind(), format!("remount-ro {target_rel}: {e}")))?;
-    }
+    mount_call(
+        None,
+        &leaf,
+        None,
+        libc::MS_BIND | libc::MS_REMOUNT | libc::MS_RDONLY | libc::MS_NOSUID | libc::MS_NODEV,
+        None,
+    )
+    .map_err(|e| io::Error::new(e.kind(), format!("remount-ro {target_rel}: {e}")))?;
     Ok(())
 }
 
@@ -283,48 +260,6 @@ pub(super) fn unescape_mountinfo_path(raw: &str) -> String {
         .replace("\\011", "\t")
         .replace("\\012", "\n")
         .replace("\\134", "\\")
-}
-
-fn is_excluded_container_submount(path: &str) -> bool {
-    path == "/"
-        || path == "/proc"
-        || path.starts_with("/proc/")
-        || path == "/dev"
-        || path.starts_with("/dev/")
-        || path == "/sys"
-        || path.starts_with("/sys/")
-        || path == "/run/openshell"
-        || path.starts_with("/run/openshell/")
-        || path == "/.openshell"
-        || path.starts_with("/.openshell/")
-        || path == "/etc/openshell-tls"
-        || path.starts_with("/etc/openshell-tls/")
-}
-
-/// Collect container submounts (such as `/etc/hosts`, `/etc/resolv.conf`,
-/// `/etc/hostname`, `/sandbox`, and user volume mounts) from
-/// `/proc/self/mountinfo` in mount order, excluding runtime-owned and
-/// virtual-FS paths.
-fn collect_container_submounts() -> io::Result<Vec<(String, bool)>> {
-    let text = std::fs::read_to_string("/proc/self/mountinfo")?;
-    let mut seen = std::collections::HashSet::new();
-    let mut mounts = Vec::new();
-    for line in text.lines() {
-        let mut fields = line.split(' ');
-        let Some(mp_raw) = fields.nth(4) else {
-            continue;
-        };
-        let Some(opts) = fields.next() else {
-            continue;
-        };
-        let mp = unescape_mountinfo_path(mp_raw);
-        if is_excluded_container_submount(&mp) || !seen.insert(mp.clone()) {
-            continue;
-        }
-        let read_only = opts.split(',').any(|opt| opt == "ro");
-        mounts.push((mp, read_only));
-    }
-    Ok(mounts)
 }
 
 struct CharDeviceSpec {
@@ -479,75 +414,24 @@ pub fn run_workload_hold(workload_root: &Path) -> io::Result<()> {
     let slash = cstring("/")?;
     mount_call(None, &slash, None, libc::MS_REC | libc::MS_PRIVATE, None)?;
 
-    // Determine the target mount point for `pivot_root`.
-    // - Dedicated workload disk (VM driver): `workload_root` is e.g. `/newroot`,
-    //   separate from the read-only runtime root `/`.
-    // - Container root (Kata Pod): `workload_root` is `/`; bind `/` (non-recursively,
-    //   so runtime submounts under `/run/openshell` and `/.openshell` are excluded)
-    //   onto `/run/openshell/workload` and pivot into it.
-    let container_root_mode = workload_root == Path::new("/");
-    let container_submounts = if container_root_mode {
-        collect_container_submounts()?
-    } else {
-        Vec::new()
-    };
-    let pivot_target: PathBuf = if container_root_mode {
-        let target = PathBuf::from("/run/openshell/workload");
-        std::fs::create_dir_all(&target)?;
-        let target_c = cstring("/run/openshell/workload")?;
-        mount_call(Some(&slash), &target_c, None, libc::MS_BIND, None)
-            .map_err(|e| io::Error::new(e.kind(), format!("bind / -> workload root: {e}")))?;
-        target
-    } else {
-        let root_c = cstring(workload_root.to_str().ok_or_else(|| {
+    let root_c =
+        cstring(workload_root.to_str().ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidInput, "non-UTF-8 workload root")
         })?)?;
-        mount_call(
-            Some(&root_c),
-            &root_c,
-            None,
-            libc::MS_BIND | libc::MS_REC,
-            None,
-        )?;
-        workload_root.to_path_buf()
-    };
-
-    let root_dir = File::open(&pivot_target)?;
+    mount_call(
+        Some(&root_c),
+        &root_c,
+        None,
+        libc::MS_BIND | libc::MS_REC,
+        None,
+    )?;
+    let root_dir = File::open(workload_root)?;
     let root_fd = root_dir.as_raw_fd();
-
-    if container_root_mode {
-        // Preserve non-runtime container submounts (kubelet /etc/hosts,
-        // /etc/resolv.conf, /etc/hostname, /sandbox PVC, user volume mounts)
-        // non-recursively in mount order so runtime mounts under /run/openshell
-        // and /.openshell never leak into the workload mount namespace.
-        for (mp, read_only) in &container_submounts {
-            bind_onto_pinned(root_fd, mp, mp, *read_only, false)?;
-        }
-        // Mask /.openshell with an empty read-only tmpfs so runtime binaries
-        // and bootstrap staging paths are inaccessible to workload processes.
-        if pivot_target.join(".openshell").is_dir() {
-            let parts = components("/.openshell")?;
-            let target_fd = open_beneath_no_follow(root_fd, &parts, false)?;
-            rustix::process::fchdir(&target_fd)?;
-            mount_fs(
-                "tmpfs",
-                ".",
-                libc::MS_RDONLY | libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC,
-                Some("size=4k,mode=0555"),
-            )?;
-        }
-    }
     if Path::new(RUNTIME_TLS_DIR).is_dir() {
-        bind_onto_pinned(root_fd, RUNTIME_TLS_DIR, WORKLOAD_TLS_DIR, true, true)?;
+        bind_onto_pinned(root_fd, RUNTIME_TLS_DIR, WORKLOAD_TLS_DIR)?;
     }
     if Path::new(RUNTIME_PROVIDERS_DIR).is_dir() {
-        bind_onto_pinned(
-            root_fd,
-            RUNTIME_PROVIDERS_DIR,
-            WORKLOAD_PROVIDERS_ROOT,
-            true,
-            true,
-        )?;
+        bind_onto_pinned(root_fd, RUNTIME_PROVIDERS_DIR, WORKLOAD_PROVIDERS_ROOT)?;
     }
 
     // Pivot into workload_root and unmount the old runtime root completely so
@@ -616,7 +500,7 @@ pub fn run_workload_hold(workload_root: &Path) -> io::Result<()> {
         }
         hardening.install_privileged()?;
     }
-    drop_all_capabilities()?;
+    drop_all_capabilities(None)?;
 
     // Signal readiness to openshell-sandbox on stdout, then stay alive as
     // workload PID 1 reaping any orphaned descendants.
@@ -647,7 +531,8 @@ pub enum ChildSession {
 }
 
 /// Manages the pinned workload namespaces and places every workload child.
-pub struct PrivilegedPlacement {
+pub struct GuestPlacement {
+    authority: openshell_sandbox_backend::guest::WorkloadAuthority,
     workload_root: PathBuf,
     // A path on the holder's pivoted mount tree, never the shim's /newroot.
     pivot_root: OwnedFd,
@@ -672,9 +557,19 @@ fn join_cgroup(procs: &std::ffi::CStr) -> io::Result<()> {
     Ok(())
 }
 
-impl PrivilegedPlacement {
+impl GuestPlacement {
+    pub(crate) const fn user_name(&self) -> &'static str {
+        match self.authority {
+            openshell_sandbox_backend::guest::WorkloadAuthority::Unprivileged { .. } => "sandbox",
+            openshell_sandbox_backend::guest::WorkloadAuthority::GuestRoot => "root",
+        }
+    }
+
     /// Start the `workload-hold` namespace holder and pin all workload namespace fds.
-    pub fn start(workload_root: PathBuf) -> io::Result<Self> {
+    pub fn start(
+        workload_root: PathBuf,
+        authority: openshell_sandbox_backend::guest::WorkloadAuthority,
+    ) -> io::Result<Self> {
         let exe = std::env::current_exe()?;
         let init_pid_ns = File::open("/proc/self/ns/pid")?.into();
 
@@ -757,6 +652,7 @@ impl PrivilegedPlacement {
         let workload_cgroup_ns = File::open(format!("/proc/{holder_pid}/ns/cgroup"))?.into();
         let pivot_root = File::open(format!("/proc/{holder_pid}/root"))?.into();
         Ok(Self {
+            authority,
             workload_root,
             pivot_root,
             holder: Mutex::new(holder),
@@ -816,8 +712,20 @@ impl PrivilegedPlacement {
         cmd: &mut Command,
         workdir: &str,
         session: ChildSession,
+        policy: &openshell_core::policy::SandboxPolicy,
+        sftp: bool,
     ) -> io::Result<()> {
-        let mut hardening: ChildHardeningProgram = child_seccomp::prepare_privileged()?;
+        use openshell_sandbox_backend::guest::WorkloadAuthority;
+        let authority = self.authority;
+        let (mut hardening, mut standard) = match authority {
+            WorkloadAuthority::GuestRoot => (child_seccomp::prepare_privileged()?, None),
+            WorkloadAuthority::Unprivileged { .. } => {
+                let root = PathBuf::from(format!("/proc/self/fd/{}", self.pivot_root.as_raw_fd()));
+                let prepared = crate::sandbox::linux::prepare_guest(policy, workdir, &root, sftp)
+                    .map_err(|error| io::Error::other(error.to_string()))?;
+                (child_seccomp::prepare_guest()?, Some(prepared))
+            }
+        };
         let mnt_fd = self.workload_mnt_ns.as_raw_fd();
         let net_fd = self.workload_net_ns.as_raw_fd();
         let cgroup_fd = self.workload_cgroup_ns.as_raw_fd();
@@ -849,8 +757,14 @@ impl PrivilegedPlacement {
                         return Err(io::Error::last_os_error());
                     }
                 }
+                if let WorkloadAuthority::Unprivileged { uid, gid } = authority {
+                    drop_all_capabilities(Some((uid, gid)))?;
+                }
                 if libc::chdir(workdir_c.as_ptr()) != 0 {
                     let _ = libc::chdir(slash_c.as_ptr());
+                }
+                if let Some(prepared) = standard.take() {
+                    return prepared.enforce_guest(&mut hardening);
                 }
                 // Install seccomp while CAP_SYS_ADMIN is effective.
                 hardening.install_privileged()?;
@@ -911,7 +825,7 @@ pub(crate) fn install_sftp_exec(
     Ok(())
 }
 
-impl Drop for PrivilegedPlacement {
+impl Drop for GuestPlacement {
     fn drop(&mut self) {
         self.terminate_holder();
     }

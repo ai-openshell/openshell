@@ -93,6 +93,26 @@ pub fn prepare(policy: &SandboxPolicy) -> Result<PreparedSeccomp> {
     })
 }
 
+pub(super) fn prepare_guest(policy: &SandboxPolicy, sftp: bool) -> Result<PreparedSeccomp> {
+    let mut rules = build_filter_rules(matches!(
+        policy.network.mode,
+        NetworkMode::Proxy | NetworkMode::Allow
+    ))?;
+    // Guest child hardening restricts pidfd arguments, Landlock scopes delivery.
+    rules.remove(&libc::SYS_pidfd_send_signal);
+    if sftp {
+        // Trusted, pinned helper starts via execveat(AT_EMPTY_PATH).
+        rules.remove(&libc::SYS_execveat);
+    }
+    Ok(PreparedSeccomp {
+        main: compile_filter(rules, SeccompAction::Errno(libc::EPERM as u32))?,
+        compatibility: compile_filter(
+            BTreeMap::from([(libc::SYS_clone3, Vec::new())]),
+            SeccompAction::Errno(libc::ENOSYS as u32),
+        )?,
+    })
+}
+
 impl PreparedSeccomp {
     /// Install the prebuilt filters in the required order.
     ///

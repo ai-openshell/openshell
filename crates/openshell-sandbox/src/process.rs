@@ -438,7 +438,7 @@ fn parse_pids_max(contents: &str) -> RuntimePidLimitStatus {
     }
 }
 
-/// Default `PATH` for privileged guest workloads when the driver's user
+/// Default `PATH` for guest workloads when the driver's user
 /// environment sets none.
 pub(crate) const GUEST_WORKLOAD_PATH: &str =
     "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
@@ -449,7 +449,7 @@ pub fn spawn_command_with_workload_launcher(
     mut cmd: Command,
 ) -> std::io::Result<Child> {
     let runtime = tokio::runtime::Handle::current();
-    let placement = launcher.privileged_placement().cloned();
+    let placement = launcher.guest_placement().cloned();
     launcher.execute(move || {
         let _guard = runtime.enter();
         if let Some(placement) = placement {
@@ -465,7 +465,7 @@ pub fn spawn_std_command_with_workload_launcher(
     launcher: &crate::linux::workload_launcher::WorkloadLauncher,
     mut cmd: std::process::Command,
 ) -> std::io::Result<std::process::Child> {
-    let placement = launcher.privileged_placement().cloned();
+    let placement = launcher.guest_placement().cloned();
     launcher.execute(move || {
         if let Some(placement) = placement {
             placement.with_workload_pid_ns(|| cmd.spawn())
@@ -618,14 +618,14 @@ impl ProcessHandle {
             otlp_relay_active,
         );
 
-        // In privileged mode `PrivilegedPlacement::install` calls `chdir` inside
+        // In guest mode `GuestPlacement::install` calls `chdir` inside
         // `pre_exec` *after* `setns(mnt_fd, CLONE_NEWNS)`. Setting `current_dir`
         // here would run before `pre_exec` in the runtime mount namespace and
         // fail with ENOENT for workload-only directories.
         let skip_pre_setns_current_dir = {
             #[cfg(target_os = "linux")]
             {
-                launcher.privileged_placement().is_some()
+                launcher.guest_placement().is_some()
             }
             #[cfg(not(target_os = "linux"))]
             {
@@ -637,34 +637,40 @@ impl ProcessHandle {
         }
 
         #[cfg(target_os = "linux")]
-        if let Some(placement) = launcher.privileged_placement().cloned() {
+        if let Some(placement) = launcher.guest_placement().cloned() {
             let user_environment = configured_user_environment();
             if !user_environment.contains_key("SHELL") {
                 cmd.env(
                     "SHELL",
-                    crate::privileged::detect_workload_login_shell(placement.workload_root()),
+                    crate::guest::detect_workload_login_shell(placement.workload_root()),
                 );
             }
             if !user_environment.contains_key("PATH") {
                 cmd.env("PATH", GUEST_WORKLOAD_PATH);
             }
             if !user_environment.contains_key("USER") {
-                cmd.env("USER", "root");
+                cmd.env("USER", placement.user_name());
             }
             let session = if terminal_slave_fd.is_some() {
-                crate::privileged::placement::ChildSession::Terminal
+                crate::guest::placement::ChildSession::Terminal
             } else {
-                crate::privileged::placement::ChildSession::Pipes
+                crate::guest::placement::ChildSession::Pipes
             };
             placement
-                .install(cmd.as_std_mut(), workspace.root().unwrap_or("/"), session)
+                .install(
+                    cmd.as_std_mut(),
+                    workspace.root().unwrap_or("/"),
+                    session,
+                    policy,
+                    false,
+                )
                 .into_diagnostic()
-                .wrap_err("prepare privileged workload placement")?;
+                .wrap_err("prepare guest workload placement")?;
             let mut child_registry = managed_children::lock();
             let mut child = spawn_command_with_workload_launcher(launcher, cmd)
                 .into_diagnostic()
                 .wrap_err_with(|| {
-                    format!("failed to spawn privileged sandbox entrypoint '{program}'")
+                    format!("failed to spawn guest sandbox entrypoint '{program}'")
                 })?;
             let pid = child.id().unwrap_or(0);
             let managed_child = child_registry.register(pid);
@@ -678,7 +684,7 @@ impl ProcessHandle {
                     stderr: child.stderr.take().expect("canonical stderr must be piped"),
                 }
             };
-            debug!(pid, program, "Privileged workload process spawned");
+            debug!(pid, program, "Guest workload process spawned");
             return Ok(Self {
                 child,
                 pid,

@@ -11,6 +11,29 @@ the lower-level mechanisms used by that orchestration and the boundary server.
 Unsafe kernel ABI, process-launch, and descriptor-ownership operations stay in
 this runtime crate behind safe APIs where their contracts can be enforced.
 
+## Linux VM guests
+
+`vm-init` runs as guest PID 1. It reads driver-owned boot inputs from
+`/overlay/config` and starts the protected guest runtime outside the workload
+root. A namespace-local PID 1 reaps detached children. The runtime owns the
+BPF LSM seal, network broker, provider files and workload cgroup. A lost
+supervisor connection freezes that cgroup, including independent exec sessions.
+
+The gateway signs the guest-root request into the Sandbox Protocol token.
+The supervisor checks the runtime descriptor before attaching. The guest
+checks the signed request against its boot profile on every connection.
+Standard launches clear groups
+and capabilities, set the admitted non-root UID and GID, and apply
+`no_new_privs`, Landlock and seccomp. Each launch creates a Landlock signal
+scope inherited by descendants. The guest kernel resolves process groups and
+pidfds inside the workload PID namespace. The outer shim cannot interpret
+those numeric PIDs using its own procfs. An exec can observe another visible
+process exiting through a pidfd, but cannot signal across launch scopes.
+
+Guest-root launches keep UID 0 and a bounded capability set. The BPF seal and
+network broker remain active. Shared-kernel deployments retain the
+capability-free launcher and its process broker.
+
 Landlock policy anchors are resolved relative to open directory descriptors.
 Symlinks are followed only through ancestors that the workload neither owns nor
 can write, preserving system aliases while rejecting mutable workspace links.

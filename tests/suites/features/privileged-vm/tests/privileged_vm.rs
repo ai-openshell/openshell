@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Requires a gateway configured for privileged VMs and the Ubuntu base image.
+//! Requires a libkrun gateway with the protected guest runtime and the Ubuntu base image.
 
 use testkit::{Context, policy};
 
@@ -33,18 +33,10 @@ async fn guest_root_can_write_to_the_workspace(cx: &mut Context) -> testkit::Res
         .run()
         .await?
         .success()?;
-    let metadata = output
-        .stdout
-        .lines()
-        .find(|line| line.starts_with("/sandbox uid="))
-        .ok_or_else(|| testkit::Error::msg("missing workspace metadata"))?;
-    eprintln!("{metadata}");
-    if cx.compute_driver().await? == "kubernetes" {
-        testkit::ensure!(
-            !metadata.starts_with("/sandbox uid=0 ") && metadata.ends_with("mode=700"),
-            "expected a non-root workspace with mode 0700, got {metadata}"
-        );
-    }
+    testkit::ensure!(
+        output.stdout.contains("/sandbox uid=") && !output.stdout.contains("/sandbox uid=0 "),
+        "guest root must preserve the non-root workspace owner"
+    );
     Ok(())
 }
 

@@ -150,6 +150,7 @@ impl TestSetup {
     fn new() -> Self {
         Self {
             auth: SupervisorAuthBundle {
+                guest_root: false,
                 session_id: SandboxSessionId::new(),
                 runtime_generation: SandboxGenerationId::parse("generation-1").unwrap(),
                 session_rotation: SessionRotation::new(1).unwrap(),
@@ -518,7 +519,19 @@ fn shared_identity_rejection_stops_before_discovery() {
         )
         .is_err()
     );
-    assert_eq!(setup.observed.events(), vec!["decode"; 5]);
+    auth = setup.auth.clone();
+    auth.guest_root = true;
+    assert!(
+        SelectedBackend::select(
+            &setup,
+            TestSetup::descriptor(),
+            Some(TEST_BACKEND),
+            Some("sandbox-1"),
+            &auth
+        )
+        .is_err()
+    );
+    assert_eq!(setup.observed.events(), vec!["decode"; 6]);
     assert_eq!(setup.observed.starts.load(Ordering::SeqCst), 0);
 }
 

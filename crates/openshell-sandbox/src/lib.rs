@@ -22,6 +22,8 @@ pub mod container_log;
 #[cfg(target_os = "linux")]
 pub(crate) mod delegated;
 #[cfg(target_os = "linux")]
+pub mod guest;
+#[cfg(target_os = "linux")]
 pub mod linux;
 #[cfg(target_os = "linux")]
 pub mod main_session;
@@ -31,8 +33,6 @@ pub mod managed_children;
 mod network_broker;
 #[cfg(all(target_os = "linux", feature = "perf-harness"))]
 pub mod perf;
-#[cfg(target_os = "linux")]
-pub mod privileged;
 #[cfg(target_os = "linux")]
 pub mod process;
 #[cfg(target_os = "linux")]
@@ -90,12 +90,12 @@ pub fn run(
         .map_err(|error| miette::miette!(error))
 }
 
-/// Run the privileged (true guest root) VM sandbox sealed by boot-once BPF LSM.
-pub fn run_privileged(
+/// Run the VM guest runtime sealed by boot-once BPF LSM.
+pub fn run_guest(
     config_path: &std::path::Path,
     workload_root: &std::path::Path,
 ) -> miette::Result<()> {
-    boundary_server::run_privileged_boundary(config_path, workload_root)
+    boundary_server::run_guest_boundary(config_path, workload_root)
         .map_err(|error| miette::miette!(error))
 }
 

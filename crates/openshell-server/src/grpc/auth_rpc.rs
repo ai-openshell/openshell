@@ -177,7 +177,11 @@ pub async fn handle_issue_sandbox_token(
         }
     }
     audit::emit_handler_logon(&state.logons, &principal, request.metadata().as_ref());
-    let authentication = session_authority.mint_persisted_launch(&sandbox.sandbox_id, &identity)?;
+    let authentication = session_authority.mint_for_spec(
+        &sandbox.sandbox_id,
+        &identity,
+        sandbox_record.spec.as_ref(),
+    )?;
     let token = authentication
         .supervisor
         .gateway_token
@@ -352,9 +356,12 @@ pub async fn handle_refresh_sandbox_token(
         ),
         crate::auth::sandbox_session::RefreshAuthorization::Replay(identity) => (identity, false),
     };
-    let authentication =
-        session_authority.mint_persisted_launch(&sandbox.sandbox_id, &successor)?;
     let sandbox_record = ensure_sandbox_exists(state, &sandbox.sandbox_id).await?;
+    let authentication = session_authority.mint_for_spec(
+        &sandbox.sandbox_id,
+        &successor,
+        sandbox_record.spec.as_ref(),
+    )?;
     let extension_credentials = if requested_extension_services.is_empty() {
         Vec::new()
     } else if !state

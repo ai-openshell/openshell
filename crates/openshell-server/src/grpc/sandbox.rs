@@ -817,7 +817,7 @@ async fn handle_create_sandbox_inner(
         runtime_identity.write(&mut metadata.annotations);
     }
     let launch_authentication = if let Some(authority) = &state.sandbox_session_jwt_authority {
-        Some(authority.mint_persisted_launch(&id, &runtime_identity)?)
+        Some(authority.mint_for_spec(&id, &runtime_identity, sandbox.spec.as_ref())?)
     } else {
         None
     };
@@ -2190,7 +2190,8 @@ pub async fn mint_persisted_authentication(
     let identity =
         crate::auth::sandbox_session::PersistedSandboxIdentity::read(&metadata.annotations)
             .map_err(|error| Status::failed_precondition(error.to_string()))?;
-    let mut authentication = authority.mint_persisted_launch(sandbox.object_id(), &identity)?;
+    let mut authentication =
+        authority.mint_for_spec(sandbox.object_id(), &identity, sandbox.spec.as_ref())?;
     let mut with_identity = sandbox.clone();
     state
         .compute

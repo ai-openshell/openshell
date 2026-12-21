@@ -1,42 +1,92 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Privileged (true guest root) VM isolation profile and confirmation evidence.
-//!
-//! When a VM compute driver boots a hardened `CONFIG_BPF_LSM=y` guest kernel
-//! with an outer network fence, it may admit [`PrivilegedGuestProfile`] in the
-//! shared `resource_claims` map of both `BoundaryConfig` and
-//! `SandboxRuntimeDescriptor` under [`crate::PRIVILEGED_GUEST_PROFILE_RESOURCE_CLAIM`].
-//! The runtime boots as guest PID 1 from a read-only runtime root, loads a
-//! boot-once BPF LSM seal + policy program, and places workload processes as
-//! guest `UID 0` inside private mount, PID, cgroup, and loopback-only network
-//! namespaces with inherited `seccomp_notify` network mediation.
+//! Guest isolation and gateway-authorized workload credentials.
 
 use std::collections::BTreeMap;
 
 use openshell_isolation_interface::contract::BackendError;
 use serde::{Deserialize, Serialize};
 
-/// Driver-admitted privileged VM guest profile.
+/// The gateway selects guest root or the provisioned non-root identity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum WorkloadAuthority {
+    Unprivileged { uid: u32, gid: u32 },
+    GuestRoot,
+}
+
+impl WorkloadAuthority {
+    #[must_use]
+    pub const fn credentials(self) -> (u32, u32) {
+        match self {
+            Self::GuestRoot => (0, 0),
+            Self::Unprivileged { uid, gid } => (uid, gid),
+        }
+    }
+}
+
+/// Driver-admitted guest runtime profile.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct PrivilegedGuestProfile {
+pub struct GuestRuntimeProfile {
     /// Boot-once BPF LSM enforces shim seal, `filesystem_policy`, `process`
     /// rules, and kernel-sourced telemetry.
     pub bpf_lsm: bool,
+    pub authority: WorkloadAuthority,
 }
 
-impl PrivilegedGuestProfile {
-    /// Standard privileged VM profile with boot-once BPF LSM enforcement.
+impl GuestRuntimeProfile {
+    /// Resolve the gateway request against the isolation available at launch.
+    pub fn for_launch(
+        auth: &openshell_core::jwt::SupervisorAuthBundle,
+        protected_guest: bool,
+        uid: u32,
+        gid: u32,
+    ) -> Result<Option<Self>, BackendError> {
+        match (protected_guest, auth.guest_root) {
+            (false, true) => Err(BackendError::Descriptor(
+                "guest root requires the protected VM runtime".into(),
+            )),
+            (false, false) => Ok(None),
+            (true, true) => Ok(Some(Self::vm_bpf_lsm())),
+            (true, false) => Ok(Some(Self::standard(uid, gid))),
+        }
+    }
+
+    /// Guest root with boot-once BPF LSM enforcement.
     #[must_use]
     pub const fn vm_bpf_lsm() -> Self {
-        Self { bpf_lsm: true }
+        Self {
+            bpf_lsm: true,
+            authority: WorkloadAuthority::GuestRoot,
+        }
+    }
+
+    #[must_use]
+    pub const fn standard(uid: u32, gid: u32) -> Self {
+        Self {
+            bpf_lsm: true,
+            authority: WorkloadAuthority::Unprivileged { uid, gid },
+        }
+    }
+
+    #[must_use]
+    pub const fn is_root(self) -> bool {
+        matches!(self.authority, WorkloadAuthority::GuestRoot)
     }
 
     /// Reject profiles that disable required kernel enforcement.
     pub fn validate(&self) -> Result<(), BackendError> {
+        if let WorkloadAuthority::Unprivileged { uid, gid } = self.authority
+            && (matches!(uid, 0 | u32::MAX) || matches!(gid, 0 | u32::MAX))
+        {
+            return Err(BackendError::Descriptor(
+                "invalid non-root guest credentials".into(),
+            ));
+        }
         if !self.bpf_lsm {
             return Err(BackendError::Descriptor(
-                "privileged guest profile requires bpf_lsm enforcement".to_string(),
+                "guest profile requires bpf_lsm enforcement".to_string(),
             ));
         }
         Ok(())
@@ -45,42 +95,57 @@ impl PrivilegedGuestProfile {
     /// Validate and encode this profile into a boundary `resource_claims` map.
     pub fn insert_claim(&self, claims: &mut BTreeMap<String, String>) -> Result<(), BackendError> {
         self.validate()?;
-        let encoded = serde_json::to_string(self).map_err(|error| {
-            BackendError::Descriptor(format!("encode privileged guest profile: {error}"))
-        })?;
+        let encoded = serde_json::to_string(self)
+            .map_err(|error| BackendError::Descriptor(format!("encode guest profile: {error}")))?;
         claims.insert(
-            crate::PRIVILEGED_GUEST_PROFILE_RESOURCE_CLAIM.to_string(),
+            crate::GUEST_RUNTIME_PROFILE_RESOURCE_CLAIM.to_string(),
             encoded,
         );
         Ok(())
     }
 
-    /// Decode and validate a privileged profile from a boundary `resource_claims` map.
+    pub(crate) fn for_workload(
+        claims: &BTreeMap<String, String>,
+        identity: &openshell_isolation_interface::contract::ResolvedWorkloadIdentity,
+    ) -> Result<Option<Self>, BackendError> {
+        let profile = Self::from_claims(claims)?;
+        if let Some(profile) = profile
+            && !profile.is_root()
+            && profile.authority.credentials() != (identity.uid, identity.gid)
+        {
+            return Err(BackendError::Descriptor(
+                "guest credentials disagree with workload identity".into(),
+            ));
+        }
+        Ok(profile)
+    }
+
+    /// Decode and validate a guest profile from a boundary `resource_claims` map.
     pub fn from_claims(claims: &BTreeMap<String, String>) -> Result<Option<Self>, BackendError> {
-        let Some(raw) = claims.get(crate::PRIVILEGED_GUEST_PROFILE_RESOURCE_CLAIM) else {
+        let Some(raw) = claims.get(crate::GUEST_RUNTIME_PROFILE_RESOURCE_CLAIM) else {
             return Ok(None);
         };
         let profile: Self = serde_json::from_str(raw).map_err(|error| {
-            BackendError::Descriptor(format!("decode privileged guest profile claim: {error}"))
+            BackendError::Descriptor(format!("decode guest profile claim: {error}"))
         })?;
         profile.validate()?;
         Ok(Some(profile))
     }
 }
 
-/// Measured enforcement evidence reported on `Confirm` by `openshell-sandbox --privileged`.
+/// Measured enforcement evidence reported on `Confirm` by `openshell-sandbox --guest-runtime`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 #[allow(
     clippy::struct_excessive_bools,
     reason = "audit evidence preserves independently measured security results"
 )]
-pub struct PrivilegedSandboxAuditEvidence {
+pub struct GuestAuditEvidence {
     /// Profile the runtime was bootstrapped with.
-    pub profile: PrivilegedGuestProfile,
+    pub profile: GuestRuntimeProfile,
     /// Real, effective, and saved UID of the runtime (guest PID 1 root).
     pub runtime_uid: u32,
-    /// Guest UID of workload processes (real guest root: 0).
+    /// Admitted workload UID. Confirmation precedes workload launch.
     pub workload_uid: u32,
     pub sandbox_dumpable: bool,
     pub core_limit_zero: bool,
@@ -105,24 +170,25 @@ pub struct PrivilegedSandboxAuditEvidence {
     /// Supervisor loss freezes the runtime-owned workload cgroup (`cgroup.freeze`).
     /// When `false`, supervisor loss terminates the workload instead of freezing it.
     pub standing_freeze: bool,
-    /// Privileged mode enforces filesystem policy via BPF LSM rather than Landlock.
+    /// Confirmation occurs before child-local Landlock restrictions are applied.
     pub landlock_applied: bool,
 }
 
-impl PrivilegedSandboxAuditEvidence {
+impl GuestAuditEvidence {
     /// Validate measured evidence against the profile admitted by the supervisor.
-    pub fn validate(&self, admitted: PrivilegedGuestProfile) -> Result<(), BackendError> {
+    pub fn validate(&self, admitted: GuestRuntimeProfile) -> Result<(), BackendError> {
         admitted
             .validate()
             .map_err(|error| BackendError::Confirm(error.to_string()))?;
         if self.profile != admitted {
             return Err(BackendError::Confirm(
-                "privileged sandbox evidence names a different profile than the admitted one"
+                "guest runtime evidence names a different profile than the admitted one"
                     .to_string(),
             ));
         }
         let complete = self.runtime_uid == 0
-            && self.workload_uid == 0
+            && self.workload_uid == admitted.authority.credentials().0
+            && self.separate_workload_root
             && !self.sandbox_dumpable
             && self.core_limit_zero
             && !self.native_architecture.is_empty()
@@ -139,7 +205,7 @@ impl PrivilegedSandboxAuditEvidence {
             Ok(())
         } else {
             Err(BackendError::Confirm(
-                "privileged sandbox audit evidence is incomplete".to_string(),
+                "guest runtime audit evidence is incomplete".to_string(),
             ))
         }
     }
@@ -149,9 +215,9 @@ impl PrivilegedSandboxAuditEvidence {
 mod tests {
     use super::*;
 
-    fn valid_evidence() -> PrivilegedSandboxAuditEvidence {
-        PrivilegedSandboxAuditEvidence {
-            profile: PrivilegedGuestProfile::vm_bpf_lsm(),
+    fn valid_evidence() -> GuestAuditEvidence {
+        GuestAuditEvidence {
+            profile: GuestRuntimeProfile::vm_bpf_lsm(),
             runtime_uid: 0,
             workload_uid: 0,
             sandbox_dumpable: false,
@@ -173,42 +239,57 @@ mod tests {
     #[test]
     fn privileged_guest_profile_claim_roundtrip_and_rejection() {
         let mut claims = BTreeMap::new();
-        assert_eq!(PrivilegedGuestProfile::from_claims(&claims).unwrap(), None);
+        assert_eq!(GuestRuntimeProfile::from_claims(&claims).unwrap(), None);
 
-        let profile = PrivilegedGuestProfile::vm_bpf_lsm();
+        let profile = GuestRuntimeProfile::vm_bpf_lsm();
         profile.insert_claim(&mut claims).unwrap();
         assert_eq!(
-            PrivilegedGuestProfile::from_claims(&claims).unwrap(),
+            GuestRuntimeProfile::from_claims(&claims).unwrap(),
             Some(profile)
         );
 
-        let invalid = PrivilegedGuestProfile { bpf_lsm: false };
+        let invalid = GuestRuntimeProfile {
+            bpf_lsm: false,
+            ..profile
+        };
         assert!(invalid.validate().is_err());
         assert!(invalid.insert_claim(&mut claims).is_err());
 
         claims.insert(
-            crate::PRIVILEGED_GUEST_PROFILE_RESOURCE_CLAIM.to_string(),
+            crate::GUEST_RUNTIME_PROFILE_RESOURCE_CLAIM.to_string(),
             r#"{"bpf_lsm":false}"#.to_string(),
         );
-        assert!(PrivilegedGuestProfile::from_claims(&claims).is_err());
+        assert!(GuestRuntimeProfile::from_claims(&claims).is_err());
 
         claims.insert(
-            crate::PRIVILEGED_GUEST_PROFILE_RESOURCE_CLAIM.to_string(),
+            crate::GUEST_RUNTIME_PROFILE_RESOURCE_CLAIM.to_string(),
             r#"{"bpf_lsm":true,"extra":1}"#.to_string(),
         );
-        assert!(PrivilegedGuestProfile::from_claims(&claims).is_err());
+        assert!(GuestRuntimeProfile::from_claims(&claims).is_err());
     }
 
     #[test]
     fn privileged_audit_evidence_validation_checks_required_fields() {
-        let profile = PrivilegedGuestProfile::vm_bpf_lsm();
+        let profile = GuestRuntimeProfile::vm_bpf_lsm();
         let evidence = valid_evidence();
         evidence.validate(profile).unwrap();
 
-        // Separate workload root may be false in Kata (`--workload-root /`) mode.
-        let mut kata_evidence = valid_evidence();
-        kata_evidence.separate_workload_root = false;
-        kata_evidence.validate(profile).unwrap();
+        let standard = GuestRuntimeProfile::standard(1000, 1001);
+        assert!(evidence.validate(standard).is_err());
+        let mut ordinary = valid_evidence();
+        ordinary.profile = standard;
+        assert!(ordinary.validate(standard).is_err());
+        ordinary.workload_uid = 1000;
+        ordinary.validate(standard).unwrap();
+        assert!(ordinary.validate(profile).is_err());
+        for id in [0, u32::MAX] {
+            assert!(GuestRuntimeProfile::standard(id, 1000).validate().is_err());
+            assert!(GuestRuntimeProfile::standard(1000, id).validate().is_err());
+        }
+
+        let mut shared = valid_evidence();
+        shared.separate_workload_root = false;
+        assert!(shared.validate(profile).is_err());
 
         // Missing seal, policy enforcement, vsock block, or dumpable must fail.
         let mut no_freezer = valid_evidence();

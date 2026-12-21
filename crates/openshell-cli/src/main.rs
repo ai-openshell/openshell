@@ -1739,9 +1739,7 @@ enum SandboxCommands {
         #[arg(long, value_parser = ["manual", "auto"], default_value = "manual")]
         approval_mode: String,
 
-        /// Run the sandbox workload as true guest root inside a hardened VM
-        /// boundary sealed by boot-once BPF LSM. Requires a compute driver that
-        /// supports privileged mode.
+        /// Run as root inside a dedicated VM with the protected guest runtime.
         #[arg(long, visible_alias = "priv")]
         privileged: bool,
 

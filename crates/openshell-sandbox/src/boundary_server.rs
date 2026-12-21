@@ -341,11 +341,11 @@ mod linux {
     ) -> Result<(), String> {
         let config = load_boundary_config(config_path)?;
         if config
-            .privileged_profile()
-            .map_err(|e| format!("invalid privileged profile: {e}"))?
+            .guest_profile()
+            .map_err(|e| format!("invalid guest profile: {e}"))?
             .is_some()
         {
-            return Err("boundary config selects privileged mode; launch openshell-sandbox with --privileged".to_string());
+            return Err("guest profile requires --guest-runtime".to_string());
         }
         validate_running_identity(
             &config.workload_identity,
@@ -377,39 +377,38 @@ mod linux {
         serve_then_stop(process_runtime, &config.listener, runtime)
     }
 
-    pub fn run_privileged_boundary(config_path: &Path, workload_root: &Path) -> Result<(), String> {
+    pub fn run_guest_boundary(config_path: &Path, workload_root: &Path) -> Result<(), String> {
         let config = load_boundary_config(config_path)?;
         let profile = config
-            .privileged_profile()
-            .map_err(|error| format!("invalid privileged profile: {error}"))?
-            .ok_or_else(|| {
-                "openshell-sandbox --privileged requires a privileged boundary bootstrap"
-                    .to_string()
-            })?;
+            .guest_profile()
+            .map_err(|error| format!("invalid guest profile: {error}"))?
+            .ok_or_else(|| "guest runtime requires a driver-admitted guest profile".to_string())?;
+
         std::fs::remove_file(config_path).map_err(|error| {
             format!("consume boundary config {}: {error}", config_path.display())
         })?;
         crate::process::install_boundary_user_environment(config.child_env.clone())?;
-        start_boundary_reaper()?;
         let process_runtime = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()
             .map_err(|error| format!("create boundary process runtime: {error}"))?;
         let runtime_guard = process_runtime.enter();
-        let (privileged_runtime, launcher, network_broker) =
-            crate::privileged::PrivilegedRuntime::start(
-                profile,
-                workload_root.to_path_buf(),
-                protected_control_port(&config.listener),
-            )
-            .map_err(|error| format!("start privileged sandbox runtime: {error}"))?;
+        let (guest_runtime, launcher, network_broker) = crate::guest::GuestRuntime::start(
+            profile,
+            workload_root.to_path_buf(),
+            protected_control_port(&config.listener),
+        )
+        .map_err(|error| format!("start guest runtime: {error}"))?;
+        // The boot probes wait for their own children. Start orphan reaping
+        // after those waits and before admitting any workload.
+        start_boundary_reaper()?;
         drop(runtime_guard);
         let runtime = Arc::new(BoundaryRuntime::new(
             config.clone(),
             process_runtime.handle().clone(),
             network_broker,
             launcher,
-            RuntimeMode::Privileged(privileged_runtime),
+            RuntimeMode::Guest(guest_runtime),
         )?);
         serve_then_stop(process_runtime, &config.listener, runtime)
     }
@@ -578,9 +577,9 @@ mod linux {
         policy: &SandboxPolicyWire,
     ) -> Result<(), String> {
         if config
-            .privileged_profile()
+            .guest_profile()
             .map_err(|error| error.to_string())?
-            .is_some()
+            .is_some_and(openshell_sandbox_backend::guest::GuestRuntimeProfile::is_root)
         {
             if policy.run_as_user.as_deref().is_some_and(|v| !v.is_empty())
                 || policy
@@ -2726,7 +2725,7 @@ mod linux {
 
     enum RuntimeMode {
         CapabilityFree(crate::RuntimeQualification),
-        Privileged(Arc<crate::privileged::PrivilegedRuntime>),
+        Guest(Arc<crate::guest::GuestRuntime>),
     }
 
     impl From<crate::RuntimeQualification> for RuntimeMode {
@@ -2736,10 +2735,10 @@ mod linux {
     }
 
     impl RuntimeMode {
-        fn privileged(&self) -> Option<&crate::privileged::PrivilegedRuntime> {
+        fn guest(&self) -> Option<&crate::guest::GuestRuntime> {
             match self {
                 Self::CapabilityFree(_) => None,
-                Self::Privileged(runtime) => Some(runtime),
+                Self::Guest(runtime) => Some(runtime),
             }
         }
     }
@@ -3006,12 +3005,11 @@ mod linux {
             )
             .map_err(|error| format!("configure Sandbox Protocol JWT verifier: {error}"))?;
             // Only the capability-free launcher chroots into the writable
-            // overlay. The privileged shim's own / is the runtime disk.
+            // overlay. The guest shim's own / is the runtime disk.
             let mode = mode.into();
-            let workload_root = mode.privileged().map_or_else(
-                || Path::new("/"),
-                crate::privileged::PrivilegedRuntime::workload_root,
-            );
+            let workload_root = mode
+                .guest()
+                .map_or_else(|| Path::new("/"), crate::guest::GuestRuntime::workload_root);
             let filesystem_flush = FilesystemFlush::for_listener(&config.listener, workload_root);
             let authenticator = if config.boundary_id.is_empty() {
                 SandboxProtocolAuthenticator::unassigned(
@@ -3029,6 +3027,18 @@ mod linux {
                     runtime_generation,
                     config.auth_epoch,
                 )
+            };
+            let authenticator = if config
+                .guest_profile()
+                .map_err(|e| e.to_string())?
+                .is_some_and(openshell_sandbox_backend::guest::GuestRuntimeProfile::is_root)
+            {
+                if config.boundary_id.is_empty() {
+                    return Err("guest root requires an assigned sandbox".into());
+                }
+                authenticator.with_guest_root()
+            } else {
+                authenticator
             };
             Ok(Self {
                 authenticator,
@@ -3095,21 +3105,17 @@ mod linux {
         }
 
         fn discover_image_policy(&self) -> Response {
-            if let Some(priv_rt) = self.mode.privileged() {
-                return match crate::privileged::discover_workload_image_policy(
-                    priv_rt.workload_root(),
-                ) {
-                    crate::privileged::DiscoveredImagePolicy::Found(yaml) => {
-                        Response::ImagePolicy {
-                            yaml: Some(yaml),
-                            invalid: false,
-                        }
-                    }
-                    crate::privileged::DiscoveredImagePolicy::Missing => Response::ImagePolicy {
+            if let Some(guest) = self.mode.guest() {
+                return match crate::guest::discover_workload_image_policy(guest.workload_root()) {
+                    crate::guest::DiscoveredImagePolicy::Found(yaml) => Response::ImagePolicy {
+                        yaml: Some(yaml),
+                        invalid: false,
+                    },
+                    crate::guest::DiscoveredImagePolicy::Missing => Response::ImagePolicy {
                         yaml: None,
                         invalid: false,
                     },
-                    crate::privileged::DiscoveredImagePolicy::Invalid => Response::ImagePolicy {
+                    crate::guest::DiscoveredImagePolicy::Invalid => Response::ImagePolicy {
                         yaml: None,
                         invalid: true,
                     },
@@ -3344,12 +3350,12 @@ mod linux {
                         "frozen workload could not be resumed".to_string(),
                     ));
                 }
-                if let Some(priv_rt) = self.mode.privileged()
-                    && let Err(error) = priv_rt.thaw_workload()
+                if let Some(guest) = self.mode.guest()
+                    && let Err(error) = guest.thaw_workload()
                 {
                     *connection = SupervisorConnectionState::Terminating;
                     self.connections.mark_terminal();
-                    priv_rt.kill_workload();
+                    guest.kill_workload();
                     *connection = SupervisorConnectionState::Terminal;
                     return Err((
                         BoundaryErrorKind::Process,
@@ -3453,14 +3459,14 @@ mod linux {
                 let recovery_id = self.next_recovery_id.fetch_add(1, Ordering::Relaxed);
                 if let Some(process) = &process {
                     self.network_broker.set_workload_frozen(true);
-                    if let Some(priv_rt) = self.mode.privileged()
-                        && !priv_rt.freeze_workload()
+                    if let Some(guest) = self.mode.guest()
+                        && !guest.freeze_workload()
                     {
                         // Fence takeover before releasing the connection lock.
                         *connection = SupervisorConnectionState::Terminating;
                         self.connections.mark_terminal();
-                        priv_rt.kill_workload();
-                        tracing::error!("cgroup freeze failed, terminating privileged workload");
+                        guest.kill_workload();
+                        tracing::error!("cgroup freeze failed, terminating guest workload");
                         let runtime = Arc::clone(self);
                         self.process_runtime.spawn(async move {
                             runtime.terminate_boundary().await;
@@ -3534,14 +3540,14 @@ mod linux {
                     .message("Supervisor recovery expired; terminating sandbox workload")
                     .build()
             );
-            if let Some(priv_rt) = self.mode.privileged() {
-                priv_rt.kill_workload();
+            if let Some(guest) = self.mode.guest() {
+                guest.kill_workload();
             }
             if let Some(process) = process
                 && let Err(error) = Self::terminate_process_tree(&process, true).await
             {
                 tracing::error!(%error, "sandbox workload did not terminate after recovery loss");
-                if self.mode.privileged().is_none() {
+                if self.mode.guest().is_none() {
                     return;
                 }
             }
@@ -3568,8 +3574,8 @@ mod linux {
                     | RuntimeState::Ready(_) => None,
                 }
             };
-            if let Some(priv_rt) = self.mode.privileged() {
-                priv_rt.kill_workload();
+            if let Some(guest) = self.mode.guest() {
+                guest.kill_workload();
             }
             let terminated = match process {
                 Some(process) => Self::terminate_process_tree(&process, false).await,
@@ -4005,7 +4011,11 @@ mod linux {
             {
                 return guest_error(BoundaryErrorKind::Denied, error);
             }
-            if self.mode.privileged().is_some() {
+            if self
+                .mode
+                .guest()
+                .is_some_and(|guest| guest.profile.is_root())
+            {
                 let sandbox_policy: openshell_core::policy::SandboxPolicy = policy.clone().into();
                 if matches!(
                     sandbox_policy.landlock.compatibility,
@@ -4028,10 +4038,10 @@ mod linux {
             }
             let accepted = match &*state {
                 RuntimeState::AwaitingAttach => {
-                    if let Some(priv_rt) = self.mode.privileged() {
+                    if let Some(guest) = self.mode.guest() {
                         let sandbox_policy: openshell_core::policy::SandboxPolicy =
                             policy.clone().into();
-                        if let Err(error) = priv_rt.apply_policy(&sandbox_policy, "/sandbox") {
+                        if let Err(error) = guest.apply_policy(&sandbox_policy, "/sandbox") {
                             return guest_error(
                                 BoundaryErrorKind::Process,
                                 format!("apply BPF LSM policy: {error}"),
@@ -4162,7 +4172,7 @@ mod linux {
             let (native_architecture, kernel_release) = uname_values()?;
             let core_limit_zero = core_current == 0 && core_maximum == 0;
             let backend_audit = match &self.mode {
-                RuntimeMode::Privileged(runtime) => serde_json::to_value(runtime.audit_evidence(
+                RuntimeMode::Guest(runtime) => serde_json::to_value(runtime.audit_evidence(
                     sandbox_dumpable,
                     core_limit_zero,
                     native_architecture,
@@ -4239,8 +4249,8 @@ mod linux {
             let spec = match resolve_agent_spec(
                 spec,
                 self.mode
-                    .privileged()
-                    .map(crate::privileged::PrivilegedRuntime::workload_root),
+                    .guest()
+                    .map(crate::guest::GuestRuntime::workload_root),
             ) {
                 Ok(spec) => spec,
                 Err(error) => return guest_error(BoundaryErrorKind::Process, error),
@@ -4289,21 +4299,21 @@ mod linux {
             }
             let provider_file_count = provider_files.len();
             let mut policy: openshell_core::policy::SandboxPolicy = policy.into();
-            let ca_file_paths = if let Some(priv_rt) = self.mode.privileged() {
-                if let Err(error) = priv_rt.install_provider_files(&provider_files) {
+            let ca_file_paths = if let Some(guest) = self.mode.guest() {
+                if let Err(error) = guest.install_provider_files(&provider_files) {
                     return guest_error(
                         BoundaryErrorKind::Process,
-                        format!("install privileged provider files: {error}"),
+                        format!("install guest provider files: {error}"),
                     );
                 }
                 let ca_file_paths = match (ca_cert.as_deref(), ca_bundle.as_deref()) {
                     (Some(cert), Some(bundle)) => {
-                        match priv_rt.install_ca_material(cert.as_bytes(), bundle.as_bytes()) {
+                        match guest.install_ca_material(cert.as_bytes(), bundle.as_bytes()) {
                             Ok(paths) => Some(paths),
                             Err(error) => {
                                 return guest_error(
                                     BoundaryErrorKind::Process,
-                                    format!("install privileged CA material: {error}"),
+                                    format!("install guest CA material: {error}"),
                                 );
                             }
                         }
@@ -4311,15 +4321,16 @@ mod linux {
                     _ => None,
                 };
                 if let Err(error) =
-                    priv_rt.apply_policy(&policy, spec.workdir.as_deref().unwrap_or("/sandbox"))
+                    guest.apply_policy(&policy, spec.workdir.as_deref().unwrap_or("/sandbox"))
                 {
                     return guest_error(
                         BoundaryErrorKind::Process,
                         format!("apply BPF LSM policy: {error}"),
                     );
                 }
-                policy.process.run_as_user = Some("0".to_string());
-                policy.process.run_as_group = Some("0".to_string());
+                let (uid, gid) = guest.profile.authority.credentials();
+                policy.process.run_as_user = Some(uid.to_string());
+                policy.process.run_as_group = Some(gid.to_string());
                 ca_file_paths
             } else {
                 let ca_file_paths = match install_ca_material(ca_cert, ca_bundle) {
@@ -4433,9 +4444,9 @@ mod linux {
                     provider_files,
                 },
                 |files| {
-                    self.mode.privileged().map_or_else(
+                    self.mode.guest().map_or_else(
                         || Ok(None),
-                        |priv_rt| priv_rt.stage_provider_files(files).map(Some),
+                        |guest| guest.stage_provider_files(files).map(Some),
                     )
                 },
                 |staged, files| {
@@ -4732,7 +4743,7 @@ mod linux {
             return Err("default agent command cannot include arguments".to_string());
         }
         let shell = if let Some(root) = workload_root {
-            crate::privileged::find_workload_login_shell(root).ok_or_else(|| {
+            crate::guest::find_workload_login_shell(root).ok_or_else(|| {
                 "sandbox image does not provide an executable login shell in workload root"
                     .to_string()
             })?
@@ -11603,8 +11614,7 @@ mod linux {
             use std::collections::HashMap;
             let root = tempfile::tempdir().unwrap();
             let stage =
-                crate::privileged::ProviderFilesStage::initialize(root.path().to_path_buf())
-                    .unwrap();
+                crate::guest::ProviderFilesStage::initialize(root.path().to_path_buf()).unwrap();
             let published = root.path().join("providers");
 
             let credentials = ProviderCredentialState::from_child_env_snapshot(
@@ -11730,11 +11740,11 @@ pub fn run_boundary(
 }
 
 #[cfg(target_os = "linux")]
-pub fn run_privileged_boundary(config_path: &Path, workload_root: &Path) -> Result<(), String> {
-    linux::run_privileged_boundary(config_path, workload_root)
+pub fn run_guest_boundary(config_path: &Path, workload_root: &Path) -> Result<(), String> {
+    linux::run_guest_boundary(config_path, workload_root)
 }
 
 #[cfg(not(target_os = "linux"))]
-pub fn run_privileged_boundary(_config_path: &Path, _workload_root: &Path) -> Result<(), String> {
-    Err("privileged boundary mode is supported only on Linux".to_string())
+pub fn run_guest_boundary(_config_path: &Path, _workload_root: &Path) -> Result<(), String> {
+    Err("guest runtime is supported only on Linux".to_string())
 }

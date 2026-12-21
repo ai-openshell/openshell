@@ -382,9 +382,7 @@ impl BpfLsmHandle {
 
         // Measure our true root-PID-namespace TGID, parent TGID, and holder TGID
         // from inside the kernel via `openshell_lsm_bpf` / `openshell_lsm_ptrace`
-        // before arming and freezing `seal_cfg`. This works both when running as
-        // guest PID 1/2 (libkrun/Firecracker) and inside a child PID namespace
-        // (Kata Containers on Kubernetes, where `kata-agent` is our parent task).
+        // before arming and freezing `seal_cfg`.
         let (kernel_tgid, guest_parent_tgid, kernel_holder_tgid) = {
             let map = ebpf
                 .map("shim_id")
@@ -400,7 +398,7 @@ impl BpfLsmHandle {
                 .get(&1, 0)
                 .map_err(|e| anyhow::anyhow!("read shim_id[1] BPF array: {e}"))?;
             // Trigger lsm/ptrace_access_check on workload-hold so shim_id[2]
-            // captures its true root-PID-namespace TGID even inside Kata.
+            // captures its true root-PID-namespace TGID.
             if cfg.holder_tgid != 0 {
                 let _ = std::fs::read(format!("/proc/{}/environ", cfg.holder_tgid));
             }

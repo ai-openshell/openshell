@@ -834,9 +834,11 @@ impl SupervisorPool {
             return Err(refused());
         }
         if expired {
-            let issued = self
-                .authority
-                .mint_persisted_launch(&payload.sandbox_id, &identity)?;
+            let issued = self.authority.mint_for_spec(
+                &payload.sandbox_id,
+                &identity,
+                sandbox.spec.as_ref(),
+            )?;
             replace_session_tokens(&mut registration.auth, issued.supervisor);
             return Ok((
                 stamp,
@@ -1243,6 +1245,9 @@ impl SupervisorPool {
             .as_ref()
             .and_then(|meta| PersistedSandboxIdentity::read(&meta.annotations).ok())
             .ok_or("the claiming sandbox identity is invalid")?;
+        if sandbox.spec.as_ref().is_some_and(|spec| spec.privileged) {
+            return Err("guest root cannot claim a prepared runtime".into());
+        }
         if sandbox.object_workspace() != record.payload.workspace
             || crate::compute::provisioning_deadline::timed_out(&sandbox)
             || identity.runtime_generation != request.expected_generation
@@ -1315,7 +1320,7 @@ impl SupervisorPool {
         // before the first authenticated Sandbox Protocol call.
         let authentication = self
             .authority
-            .mint_persisted_launch(&assignment.sandbox_id, &identity)
+            .mint_for_spec(&assignment.sandbox_id, &identity, sandbox.spec.as_ref())
             .map_err(|_| "could not mint prepared runtime credentials")?;
         replace_session_tokens(&mut registration.auth, authentication.supervisor);
         let annotations = &mut sandbox

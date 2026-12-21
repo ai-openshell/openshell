@@ -1556,18 +1556,10 @@ impl KubernetesComputeDriver {
                 openshell_core::extension_protocol::ExtensionFamily::Compute,
                 "openshell/kubernetes",
                 openshell_core::VERSION,
-                {
-                    let mut capabilities = vec![
-                        openshell_core::extension_protocol::COMPUTE_UPDATE_SANDBOX_CONFIGURATION
-                            .to_string(),
-                    ];
-                    if !self.config.privileged_runtime_class_name.is_empty() {
-                        capabilities.push(
-                            openshell_core::extension_protocol::COMPUTE_PRIVILEGED.to_string(),
-                        );
-                    }
-                    capabilities
-                },
+                [
+                    openshell_core::extension_protocol::COMPUTE_UPDATE_SANDBOX_CONFIGURATION
+                        .to_string(),
+                ],
             )),
         })
     }
@@ -2534,7 +2526,6 @@ impl KubernetesComputeDriver {
             self.config.image_pull_secrets.iter().cloned().collect();
         let params = SandboxPodParams {
             image_pull_secrets: &image_pull_secrets,
-            privileged: sandbox.spec.as_ref().is_some_and(|spec| spec.privileged),
             ..self.admission_pod_params()
         };
         let rendered = sandbox_to_k8s_spec(sandbox.spec.as_ref(), &params)
@@ -2559,7 +2550,6 @@ impl KubernetesComputeDriver {
             image_pull_secrets: &self.config.image_pull_secrets,
             default_runtime_class_name: &self.config.default_runtime_class_name,
             sandbox_node_selector: &self.config.sandbox_node_selector,
-            privileged_runtime_class_name: &self.config.privileged_runtime_class_name,
             service_account_name: &self.config.service_account_name,
             workspace_default_storage_size: self.config.effective_workspace_default_storage_size(),
             workspace_volume: self.config.workspace_volume,
@@ -2803,13 +2793,6 @@ impl KubernetesComputeDriver {
         .map_err(admission_error)?;
         self.check_caller_image_pull_secrets_for_sandbox(sandbox)
             .map_err(admission_error)?;
-        let is_privileged = sandbox.spec.as_ref().is_some_and(|spec| spec.privileged);
-        if is_privileged && self.config.privileged_runtime_class_name.is_empty() {
-            return Err(KubernetesDriverError::InvalidArgument(
-                "privileged sandboxes require a configured kubernetes privileged_runtime_class_name (for example a hardened Kata Containers RuntimeClass)"
-                    .to_string(),
-            ));
-        }
         self.validate_pod_metadata_for_sandbox(sandbox)
             .map_err(KubernetesDriverError::InvalidArgument)?;
         let gpu_requirements = sandbox
@@ -2851,9 +2834,8 @@ impl KubernetesComputeDriver {
             .await
             .map_err(admission_error)?;
 
-        if !is_privileged
-            && let Some(identity) =
-                Box::pin(self.try_claim_warm_runtime(sandbox, &target_namespace)).await?
+        if let Some(identity) =
+            Box::pin(self.try_claim_warm_runtime(sandbox, &target_namespace)).await?
         {
             return Ok(identity);
         }
@@ -2911,8 +2893,6 @@ impl KubernetesComputeDriver {
             workspace_storage_class: &self.config.workspace_storage_class,
             default_runtime_class_name: &self.config.default_runtime_class_name,
             sandbox_node_selector: &self.config.sandbox_node_selector,
-            privileged_runtime_class_name: &self.config.privileged_runtime_class_name,
-            privileged: is_privileged,
             sandbox_uid: resolved_user_id,
             sandbox_gid: resolved_group_id,
             boundary_port: self.config.sandbox_runtime.boundary_port,
@@ -2936,9 +2916,6 @@ impl KubernetesComputeDriver {
         }
         let mut obj = DynamicObject::new(&kube_name, &agent_sandbox_api.resource);
         let mut annotations = sandbox_annotations(sandbox);
-        if is_privileged {
-            annotations.insert(ANNOTATION_SANDBOX_PRIVILEGED.into(), "true".into());
-        }
         annotations.insert(
             crate::resource_admission::IDENTITIES.into(),
             serde_json::to_string(&resource_identities)
@@ -3382,7 +3359,6 @@ impl KubernetesComputeDriver {
         uid: u32,
         gid: u32,
         sandbox_secret_name: &str,
-        privileged_runtime_class: Option<&str>,
     ) -> Result<(), KubernetesDriverError> {
         let fail = |message: &str| {
             KubernetesDriverError::Precondition(format!(
@@ -3461,13 +3437,7 @@ impl KubernetesComputeDriver {
             .security_context
             .as_ref()
             .ok_or_else(|| fail("missing Pod security context"))?;
-        if let Some(expected_rc) = privileged_runtime_class {
-            if spec.runtime_class_name.as_deref() != Some(expected_rc) {
-                return Err(fail(
-                    "privileged Pod runtimeClassName does not match configured privileged_runtime_class_name",
-                ));
-            }
-        } else if security.run_as_user != Some(i64::from(uid))
+        if security.run_as_user != Some(i64::from(uid))
             || security.run_as_group != Some(i64::from(gid))
             || security.run_as_non_root != Some(true)
             || security.fs_group != Some(i64::from(gid))
@@ -3484,21 +3454,19 @@ impl KubernetesComputeDriver {
         }
         let pod_json = serde_json::to_value(pod)
             .map_err(|error| KubernetesDriverError::Message(error.to_string()))?;
-        if privileged_runtime_class.is_none() {
-            if let Some(policy) = pod_json.pointer("/spec/securityContext/supplementalGroupsPolicy")
-                && policy != &serde_json::json!("Strict")
-            {
-                return Err(fail("supplementalGroupsPolicy is not Strict"));
-            }
-            if pod_json
-                .pointer("/spec/securityContext/supplementalGroupsPolicy")
-                .is_none()
-            {
-                tracing::warn!(
-                    pod = pod.metadata.name.as_deref().unwrap_or("<unknown>"),
-                    "Kubernetes omitted supplementalGroupsPolicy; exact runtime groups remain enforced by boundary confirmation"
-                );
-            }
+        if let Some(policy) = pod_json.pointer("/spec/securityContext/supplementalGroupsPolicy")
+            && policy != &serde_json::json!("Strict")
+        {
+            return Err(fail("supplementalGroupsPolicy is not Strict"));
+        }
+        if pod_json
+            .pointer("/spec/securityContext/supplementalGroupsPolicy")
+            .is_none()
+        {
+            tracing::warn!(
+                pod = pod.metadata.name.as_deref().unwrap_or("<unknown>"),
+                "Kubernetes omitted supplementalGroupsPolicy; exact runtime groups remain enforced by boundary confirmation"
+            );
         }
         let unprivileged_port_sysctl = pod_json
             .pointer("/spec/securityContext/sysctls")
@@ -3546,53 +3514,7 @@ impl KubernetesComputeDriver {
             .iter()
             .find(|container| container.name == "agent")
             .ok_or_else(|| fail("agent container missing"))?;
-        if privileged_runtime_class.is_some() {
-            if spec.host_users == Some(false) {
-                return Err(fail(
-                    "privileged workload requires the guest's initial user namespace",
-                ));
-            }
-            for mount in agent.volume_mounts.iter().flatten() {
-                validate_kubernetes_protected_mount_target(
-                    &mount.mount_path,
-                    openshell_core::container_paths::OCI_RUNTIME_MOUNT_ROOTS,
-                )
-                .map_err(|error| fail(&error))?;
-            }
-            if spec.containers.len() != 1 {
-                return Err(fail(
-                    "privileged workload Pod must contain exactly one container",
-                ));
-            }
-            let expected_command = [
-                format!("{SANDBOX_RUNTIME_MOUNT_PATH}/openshell-sandbox"),
-                "--bootstrap".to_string(),
-                BOUNDARY_CONFIG_PATH.to_string(),
-                "--privileged".to_string(),
-                "--workload-root".to_string(),
-                "/".to_string(),
-            ];
-            if agent.command.as_deref() != Some(expected_command.as_slice()) {
-                return Err(fail("privileged agent command changed"));
-            }
-            let context = agent
-                .security_context
-                .as_ref()
-                .ok_or_else(|| fail("privileged agent container has no security context"))?;
-            let seccomp_unconfined = context
-                .seccomp_profile
-                .as_ref()
-                .is_some_and(|profile| profile.type_ == "Unconfined");
-            if context.privileged != Some(true)
-                || context.run_as_user != Some(0)
-                || context.run_as_group != Some(0)
-                || !seccomp_unconfined
-            {
-                return Err(fail("privileged agent security context changed"));
-            }
-        } else {
-            check_container(agent, "agent")?;
-        }
+        check_container(agent, "agent")?;
         let bootstrap = spec
             .init_containers
             .as_deref()
@@ -4223,23 +4145,6 @@ impl KubernetesComputeDriver {
         self.admit_stored_resources(&admission_object)
             .await
             .map_err(admission_error)?;
-        let is_privileged = admission_object
-            .metadata
-            .annotations
-            .as_ref()
-            .and_then(|annotations| annotations.get(ANNOTATION_SANDBOX_PRIVILEGED))
-            .is_some_and(|value| value == "true");
-        let privileged_runtime_class = if is_privileged {
-            if self.config.privileged_runtime_class_name.is_empty() {
-                return Err(KubernetesDriverError::Precondition(
-                    "privileged Sandbox cannot launch without a configured privileged_runtime_class_name"
-                        .to_string(),
-                ));
-            }
-            Some(self.config.privileged_runtime_class_name.as_str())
-        } else {
-            None
-        };
         Self::validate_capability_free_workload_pod(
             &workload_pod,
             cr_uid,
@@ -4247,7 +4152,6 @@ impl KubernetesComputeDriver {
             agent_uid,
             agent_gid,
             &names.sandbox_secret,
-            privileged_runtime_class,
         )?;
         let workload_pod_uid =
             workload_pod.metadata.uid.clone().ok_or_else(|| {
@@ -4353,7 +4257,6 @@ impl KubernetesComputeDriver {
             host_gateway_ip: self.config.host_gateway_ip.parse().ok(),
             workload_identity,
             child_env,
-            privileged: is_privileged,
         }
         .provision()
         .map_err(|error| KubernetesDriverError::Message(error.to_string()))?;
@@ -8464,8 +8367,6 @@ fn extract_image_size(message: &str) -> Option<u64> {
 
 const SANDBOX_RUNTIME_VOLUME_NAME: &str = "openshell-runtime";
 const SANDBOX_STATE_VOLUME_NAME: &str = "openshell-runtime-state";
-const ANNOTATION_SANDBOX_PRIVILEGED: &str = "openshell.ai/privileged";
-
 const SANDBOX_BOOTSTRAP_VOLUME_NAME: &str = "openshell-sandbox-bootstrap";
 const SANDBOX_BOOTSTRAP_CONTAINER_NAME: &str = "openshell-sandbox-bootstrap";
 const SANDBOX_POD_IDENTITY_VOLUME_NAME: &str = "openshell-pod-identity";
@@ -8630,31 +8531,20 @@ fn apply_supervisor_sandbox_runtime_boundary(
             ]
         }),
     );
-    if params.privileged {
-        spec.insert(
-            "securityContext".to_string(),
-            serde_json::json!({
-                "fsGroup": params.sandbox_gid,
-                "fsGroupChangePolicy": "OnRootMismatch",
-                "sysctls": [{"name": "net.ipv4.ip_unprivileged_port_start", "value": "0"}]
-            }),
-        );
-    } else {
-        spec.insert(
-            "securityContext".to_string(),
-            serde_json::json!({
-                "runAsUser": params.sandbox_uid,
-                "runAsGroup": params.sandbox_gid,
-                "runAsNonRoot": true,
-                "fsGroup": params.sandbox_gid,
-                "fsGroupChangePolicy": "OnRootMismatch",
-                "supplementalGroups": [],
-                "supplementalGroupsPolicy": "Strict",
-                "seccompProfile": {"type": "RuntimeDefault"},
-                "sysctls": [{"name": "net.ipv4.ip_unprivileged_port_start", "value": "0"}]
-            }),
-        );
-    }
+    spec.insert(
+        "securityContext".to_string(),
+        serde_json::json!({
+            "runAsUser": params.sandbox_uid,
+            "runAsGroup": params.sandbox_gid,
+            "runAsNonRoot": true,
+            "fsGroup": params.sandbox_gid,
+            "fsGroupChangePolicy": "OnRootMismatch",
+            "supplementalGroups": [],
+            "supplementalGroupsPolicy": "Strict",
+            "seccompProfile": {"type": "RuntimeDefault"},
+            "sysctls": [{"name": "net.ipv4.ip_unprivileged_port_start", "value": "0"}]
+        }),
+    );
     let volumes = spec
         .entry("volumes")
         .or_insert_with(|| serde_json::json!([]))
@@ -8719,48 +8609,24 @@ fn apply_supervisor_sandbox_runtime_boundary(
     let container = containers[index]
         .as_object_mut()
         .expect("agent container must be an object");
-    if params.privileged {
-        container.insert(
-            "command".to_string(),
-            serde_json::json!([
-                format!("{SANDBOX_RUNTIME_MOUNT_PATH}/openshell-sandbox"),
-                "--bootstrap",
-                BOUNDARY_CONFIG_PATH,
-                "--privileged",
-                "--workload-root",
-                "/",
-            ]),
-        );
-        container.insert(
-            "securityContext".to_string(),
-            serde_json::json!({
-                "privileged": true,
-                "runAsUser": 0,
-                "runAsGroup": 0,
-                "allowPrivilegeEscalation": true,
-                "seccompProfile": {"type": "Unconfined"}
-            }),
-        );
-    } else {
-        container.insert(
-            "command".to_string(),
-            serde_json::json!([
-                format!("{SANDBOX_RUNTIME_MOUNT_PATH}/openshell-sandbox"),
-                "--bootstrap",
-                BOUNDARY_CONFIG_PATH,
-            ]),
-        );
-        container.insert(
-            "securityContext".to_string(),
-            serde_json::json!({
-                "runAsUser": params.sandbox_uid,
-                "runAsGroup": params.sandbox_gid,
-                "runAsNonRoot": true,
-                "allowPrivilegeEscalation": false,
-                "capabilities": {"drop": ["ALL"]}
-            }),
-        );
-    }
+    container.insert(
+        "command".to_string(),
+        serde_json::json!([
+            format!("{SANDBOX_RUNTIME_MOUNT_PATH}/openshell-sandbox"),
+            "--bootstrap",
+            BOUNDARY_CONFIG_PATH,
+        ]),
+    );
+    container.insert(
+        "securityContext".to_string(),
+        serde_json::json!({
+            "runAsUser": params.sandbox_uid,
+            "runAsGroup": params.sandbox_gid,
+            "runAsNonRoot": true,
+            "allowPrivilegeEscalation": false,
+            "capabilities": {"drop": ["ALL"]}
+        }),
+    );
     container.insert(
         "ports".to_string(),
         serde_json::json!([{
@@ -9106,8 +8972,6 @@ struct SandboxPodParams<'a> {
     workspace_storage_class: &'a str,
     default_runtime_class_name: &'a str,
     sandbox_node_selector: &'a BTreeMap<String, String>,
-    privileged_runtime_class_name: &'a str,
-    privileged: bool,
     /// Resolved sandbox UID for supervisor `runAsUser` and env var.
     sandbox_uid: u32,
     /// Resolved sandbox GID for PVC init container operations.
@@ -9137,8 +9001,6 @@ impl Default for SandboxPodParams<'_> {
             workspace_storage_class: "",
             default_runtime_class_name: "",
             sandbox_node_selector: &EMPTY_NODE_SELECTOR,
-            privileged_runtime_class_name: "",
-            privileged: false,
             sandbox_uid: DEFAULT_SANDBOX_UID,
             sandbox_gid: DEFAULT_SANDBOX_UID,
             boundary_port: 5500,
@@ -9215,22 +9077,6 @@ fn sandbox_to_k8s_spec(
     params: &SandboxPodParams<'_>,
 ) -> Result<serde_json::Value, String> {
     let driver_config = kubernetes_driver_config_for_spec(spec)?;
-    if params.privileged {
-        if params.privileged_runtime_class_name.is_empty() {
-            return Err("privileged sandboxes require privileged_runtime_class_name".into());
-        }
-        if spec
-            .and_then(|s| s.template.as_ref())
-            .and_then(|t| t.user_namespaces)
-            == Some(true)
-        {
-            return Err("privileged sandboxes require the guest's initial user namespace".into());
-        }
-        validate_kubernetes_protected_path_conflicts(
-            &driver_config.containers.agent.volume_mounts,
-            openshell_core::container_paths::OCI_RUNTIME_MOUNT_ROOTS,
-        )?;
-    }
     let workspace = resolve_workspace(&driver_config, params)?;
     let mut root = serde_json::Map::new();
 
@@ -9395,20 +9241,15 @@ fn sandbox_template_to_k8s_with_validated_config(
     }
 
     let mut spec = serde_json::Map::new();
-    let runtime_class_name = if params.privileged {
-        (!params.privileged_runtime_class_name.is_empty())
-            .then(|| params.privileged_runtime_class_name.to_string())
-    } else {
-        platform_config_string(template, "runtime_class_name")
-            .or_else(|| {
-                (!driver_config.pod.runtime_class_name.is_empty())
-                    .then(|| driver_config.pod.runtime_class_name.clone())
-            })
-            .or_else(|| {
-                (!params.default_runtime_class_name.is_empty())
-                    .then(|| params.default_runtime_class_name.to_string())
-            })
-    };
+    let runtime_class_name = platform_config_string(template, "runtime_class_name")
+        .or_else(|| {
+            (!driver_config.pod.runtime_class_name.is_empty())
+                .then(|| driver_config.pod.runtime_class_name.clone())
+        })
+        .or_else(|| {
+            (!params.default_runtime_class_name.is_empty())
+                .then(|| params.default_runtime_class_name.to_string())
+        });
     if let Some(runtime_class) = runtime_class_name {
         spec.insert(
             "runtimeClassName".to_string(),
@@ -9429,11 +9270,9 @@ fn sandbox_template_to_k8s_with_validated_config(
 
     // Per-sandbox portable intent overrides the cluster-wide default. This
     // driver owns the Kubernetes-specific `hostUsers` translation.
-    // Privileged Kata Pods use VM isolation instead of host user namespaces.
-    let use_user_namespaces = !params.privileged
-        && template
-            .user_namespaces
-            .unwrap_or(params.enable_user_namespaces);
+    let use_user_namespaces = template
+        .user_namespaces
+        .unwrap_or(params.enable_user_namespaces);
 
     if use_user_namespaces {
         spec.insert("hostUsers".to_string(), serde_json::json!(false));
@@ -11568,6 +11407,7 @@ mod tests {
         let session_id = openshell_core::SandboxSessionId::new();
         let launch_authentication = openshell_core::jwt::SandboxLaunchAuthentication {
             supervisor: openshell_core::jwt::SupervisorAuthBundle {
+                guest_root: false,
                 session_id,
                 runtime_generation: openshell_core::sandbox_generation::SandboxGenerationId::parse(
                     "generation-1",
@@ -11645,7 +11485,6 @@ mod tests {
             )
             .unwrap(),
             child_env: std::collections::HashMap::new(),
-            privileged: false,
         }
         .provision()
         .unwrap();
@@ -18263,137 +18102,6 @@ mod tests {
         assert!(!sandbox_runtime_should_run(&alpha));
         alpha.data = serde_json::json!({"spec": {"replicas": 1}});
         assert!(sandbox_runtime_should_run(&alpha));
-    }
-
-    #[test]
-    fn privileged_workload_pod_validation_enforces_runtime_class_command_and_single_container() {
-        let sandbox_id = "sb-priv-test";
-        let secret_name = "sb-priv-secret";
-        let owner_uid = "owner-uid-1";
-        let pair_label = crate::sandbox_runtime::pair_label_value(sandbox_id);
-        let base_pod_json = || {
-            serde_json::json!({
-                "metadata": {
-                    "name": "sb-priv-pod",
-                    "uid": "pod-uid-1",
-                    "labels": {
-                        BOUNDARY_ROLE_LABEL: "workload",
-                        BOUNDARY_PAIR_LABEL: pair_label,
-                    },
-                    "ownerReferences": [{
-                        "apiVersion": format!("{SANDBOX_GROUP}/{SANDBOX_VERSION_V1BETA1}"),
-                        "kind": SANDBOX_KIND,
-                        "name": sandbox_id,
-                        "uid": owner_uid,
-                        "controller": true,
-                    }],
-                },
-                "spec": {
-                    "runtimeClassName": "kata-qemu",
-                    "restartPolicy": "Never",
-                    "dnsPolicy": "None",
-                    "dnsConfig": { "nameservers": ["127.0.0.53"] },
-                    "automountServiceAccountToken": false,
-                    "schedulingGates": [{ "name": SANDBOX_BOOTSTRAP_SCHEDULING_GATE }],
-                    "securityContext": {
-                        "sysctls": [{ "name": "net.ipv4.ip_unprivileged_port_start", "value": "0" }],
-                    },
-                    "initContainers": [{
-                        "name": SANDBOX_BOOTSTRAP_CONTAINER_NAME,
-                        "securityContext": {
-                            "runAsUser": 1000,
-                            "runAsGroup": 1000,
-                            "runAsNonRoot": true,
-                            "allowPrivilegeEscalation": false,
-                            "capabilities": { "drop": ["ALL"] },
-                        },
-                        "volumeMounts": [
-                            { "name": SANDBOX_RUNTIME_VOLUME_NAME, "mountPath": SANDBOX_RUNTIME_MOUNT_PATH },
-                            { "name": SANDBOX_BOOTSTRAP_VOLUME_NAME, "mountPath": "/run/openshell" },
-                        ],
-                    }],
-                    "containers": [{
-                        "name": "agent",
-                        "command": [
-                            format!("{SANDBOX_RUNTIME_MOUNT_PATH}/openshell-sandbox"),
-                            "--bootstrap",
-                            BOUNDARY_CONFIG_PATH,
-                            "--privileged",
-                            "--workload-root",
-                            "/",
-                        ],
-                        "securityContext": {
-                            "privileged": true,
-                            "runAsUser": 0,
-                            "runAsGroup": 0,
-                            "allowPrivilegeEscalation": true,
-                            "seccompProfile": { "type": "Unconfined" },
-                        },
-                        "volumeMounts": [
-                            { "name": SANDBOX_RUNTIME_VOLUME_NAME, "mountPath": SANDBOX_RUNTIME_MOUNT_PATH },
-                        ],
-                    }],
-                    "volumes": [
-                        { "name": SANDBOX_RUNTIME_VOLUME_NAME, "emptyDir": {} },
-                        { "name": SANDBOX_BOOTSTRAP_VOLUME_NAME, "secret": { "secretName": secret_name } },
-                    ],
-                },
-            })
-        };
-
-        let validate = |value| {
-            let pod: Pod = serde_json::from_value(value).unwrap();
-            KubernetesComputeDriver::validate_capability_free_workload_pod(
-                &pod,
-                owner_uid,
-                sandbox_id,
-                1000,
-                1000,
-                secret_name,
-                Some("kata-qemu"),
-            )
-        };
-        validate(base_pod_json()).expect("valid privileged Pod should pass");
-
-        for target in ["/sys/kernel/btf/vmlinux", "/dev", "/proc/sys"] {
-            let params = SandboxPodParams {
-                privileged: true,
-                privileged_runtime_class_name: "kata-qemu",
-                ..Default::default()
-            };
-            let spec = spec_with_pvc_mount(target, None);
-            assert!(
-                sandbox_to_k8s_spec(Some(&spec), &params)
-                    .unwrap_err()
-                    .contains(target)
-            );
-            let mut injected = base_pod_json();
-            injected["spec"]["containers"][0]["volumeMounts"]
-                .as_array_mut()
-                .unwrap()
-                .push(serde_json::json!({"name": "shadow", "mountPath": target}));
-            assert!(validate(injected).is_err());
-        }
-
-        let mut wrong_rc = base_pod_json();
-        wrong_rc["spec"]["runtimeClassName"] = serde_json::json!("runc");
-        assert!(validate(wrong_rc).is_err());
-
-        let mut bad_cmd = base_pod_json();
-        bad_cmd["spec"]["containers"][0]["command"] = serde_json::json!(["/bin/sh"]);
-        assert!(validate(bad_cmd).is_err());
-
-        let mut sidecar = base_pod_json();
-        sidecar["spec"]["containers"]
-            .as_array_mut()
-            .unwrap()
-            .push(serde_json::json!({ "name": "sidecar", "image": "busybox" }));
-        assert!(validate(sidecar).is_err());
-
-        let mut bad_seccomp = base_pod_json();
-        bad_seccomp["spec"]["containers"][0]["securityContext"]["seccompProfile"] =
-            serde_json::json!({ "type": "RuntimeDefault" });
-        assert!(validate(bad_seccomp).is_err());
     }
 
     include!("lifecycle_tests.rs");

@@ -114,12 +114,6 @@ fn supports_suspend_resume(capabilities: &[String]) -> bool {
         .any(|capability| capability == openshell_core::extension_protocol::COMPUTE_SUSPEND_RESUME)
 }
 
-fn supports_privileged_capability(capabilities: &[String]) -> bool {
-    capabilities
-        .iter()
-        .any(|capability| capability == openshell_core::extension_protocol::COMPUTE_PRIVILEGED)
-}
-
 use provisioning_operation::ProvisioningOperationError;
 /// Driver-specific values that must be delivered atomically with sandbox
 /// creation without expanding the public compute-driver protobuf contract.
@@ -1630,7 +1624,7 @@ impl ComputeRuntime {
                 .map_err(|error| Status::failed_precondition(error.to_string()))?;
         self.encode_launch_authentication(
             sandbox,
-            authority.mint_persisted_launch(sandbox.object_id(), &identity)?,
+            authority.mint_for_spec(sandbox.object_id(), &identity, sandbox.spec.as_ref())?,
         )
         .await
     }
@@ -1723,6 +1717,13 @@ impl ComputeRuntime {
     }
 
     fn driver_sandbox_for_launch(&self, sandbox: &Sandbox) -> Result<DriverSandbox, Status> {
+        if sandbox.spec.as_ref().is_some_and(|spec| spec.privileged)
+            && !self.requires_authenticated_launch()
+        {
+            return Err(Status::failed_precondition(
+                "guest root requires authenticated launch",
+            ));
+        }
         let mut driver_sandbox = driver_sandbox_from_public(sandbox, &self.driver_info.name)
             .map_err(|status| *status)?;
         if let Some(spec) = driver_sandbox.spec.as_mut() {
@@ -1837,13 +1838,6 @@ impl ComputeRuntime {
     #[must_use]
     pub fn supports_sandbox_authentication(&self) -> bool {
         self.driver_info.supports_sandbox_authentication
-    }
-
-    #[must_use]
-    pub fn supports_privileged(&self) -> bool {
-        supports_privileged_capability(
-            &self.driver_info.negotiated_extension.supported_capabilities,
-        )
     }
 
     pub(crate) async fn authenticate_sandbox(
@@ -2002,7 +1996,7 @@ impl ComputeRuntime {
     }
 
     /// Check the selected driver's launch contract without contacting the driver.
-    pub(crate) fn validate_launch_signer_configured(&self, configured: bool) -> Result<(), Status> {
+    fn requires_authenticated_launch(&self) -> bool {
         // AuthenticateSandbox handles driver-native bootstrap credentials. It
         // does not declare whether launches require a gateway signing bundle.
         let required = self
@@ -2013,7 +2007,11 @@ impl ComputeRuntime {
             .any(|capability| {
                 capability == openshell_core::extension_protocol::COMPUTE_LAUNCH_AUTHENTICATION
             });
-        if (required || self.isolation_backend.is_some()) && !configured {
+        required || self.isolation_backend.is_some()
+    }
+
+    pub(crate) fn validate_launch_signer_configured(&self, configured: bool) -> Result<(), Status> {
+        if self.requires_authenticated_launch() && !configured {
             return Err(Status::failed_precondition(
                 "the selected runtime requires sandbox launch signing; configure \
                  [openshell.gateway.gateway_jwt] or provide jwt/signing.pem, jwt/public.pem, \
@@ -2120,13 +2118,6 @@ impl ComputeRuntime {
                 .as_ref()
                 .and_then(|spec| spec.template.as_ref()),
         )?;
-        if sandbox.spec.as_ref().is_some_and(|spec| spec.privileged) && !self.supports_privileged()
-        {
-            return Err(Status::failed_precondition(format!(
-                "privileged sandboxes are not supported by the '{}' compute driver",
-                self.driver_info.driver_name
-            )));
-        }
         let sandbox_id = sandbox.object_id().to_string();
         let mut sandbox = sandbox;
         let metadata = sandbox
@@ -3017,7 +3008,11 @@ impl ComputeRuntime {
             let launch_authentication = if let Some(authority) = authority {
                 self.encode_launch_authentication(
                     &current,
-                    authority.mint_persisted_launch(current.object_id(), &next_identity)?,
+                    authority.mint_for_spec(
+                        current.object_id(),
+                        &next_identity,
+                        current.spec.as_ref(),
+                    )?,
                 )
                 .await?
             } else {
@@ -8239,7 +8234,6 @@ pub fn driver_sandbox_spec_from_public(
         }),
         launch_authentication: Vec::new(),
         isolation_backend: None,
-        privileged: spec.privileged,
     })
 }
 

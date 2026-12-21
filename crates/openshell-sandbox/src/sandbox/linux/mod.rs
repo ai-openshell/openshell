@@ -22,6 +22,36 @@ pub struct PreparedSandbox {
     seccomp: seccomp::PreparedSeccomp,
 }
 
+pub(crate) fn prepare_guest(
+    policy: &SandboxPolicy,
+    workdir: &str,
+    root: &std::path::Path,
+    sftp: bool,
+) -> Result<PreparedSandbox> {
+    Ok(PreparedSandbox {
+        landlock: landlock::prepare_guest(policy, workdir, root, sftp)?,
+        seccomp: seccomp::prepare_guest(policy, sftp)?,
+    })
+}
+
+impl PreparedSandbox {
+    pub(crate) fn enforce_guest(
+        self,
+        hardening: &mut crate::linux::child_seccomp::ChildHardeningProgram,
+    ) -> std::io::Result<()> {
+        for ruleset in self.landlock {
+            if !matches!(
+                landlock::enforce(ruleset)?,
+                landlock::LandlockOutcome::Enforced
+            ) {
+                return Err(std::io::Error::from_raw_os_error(libc::EACCES));
+            }
+        }
+        hardening.install()?;
+        self.seccomp.install()
+    }
+}
+
 /// Phase 1: Prepare sandbox restrictions with strict path opening.
 ///
 /// Opens configured paths as the calling identity and handles failures according
@@ -367,6 +397,70 @@ mod tests {
     use super::*;
     use openshell_ocsf::test_support::OcsfCapture;
     use openshell_ocsf::{OcsfEvent, SeverityId};
+
+    #[test]
+    #[allow(unsafe_code)]
+    fn guest_signals_reach_descendants_but_cannot_escape_the_launch() {
+        use std::os::unix::process::CommandExt as _;
+        use std::process::Command;
+        const CHILD: &str = "OPENSHELL_TEST_SCOPED_GUEST";
+        if !matches!(landlock::probe_availability(), LandlockAvailability::Available {abi} if abi >= 6)
+        {
+            return;
+        }
+        if std::env::var_os(CHILD).is_none() {
+            let status = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "sandbox::linux::tests::guest_signals_reach_descendants_but_cannot_escape_the_launch", "--nocapture"])
+                .env(CHILD, "1").status().unwrap();
+            assert!(status.success());
+            return;
+        }
+        let prepared = prepare_guest(
+            &best_effort_policy(vec![]),
+            "/",
+            std::path::Path::new("/"),
+            false,
+        )
+        .unwrap();
+        let mut filter = crate::linux::child_seccomp::prepare_guest().unwrap();
+        prepared.enforce_guest(&mut filter).unwrap();
+        let mut child = Command::new("sleep")
+            .arg("10")
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let pid = i32::try_from(child.id()).unwrap();
+        // SAFETY: the probes use only scalar PIDs, owned descriptors and NULL siginfo.
+        unsafe {
+            assert_eq!(libc::kill(-pid, 0), 0);
+            let fd = libc::syscall(libc::SYS_pidfd_open, pid, 0);
+            assert!(fd >= 0);
+            assert_eq!(libc::syscall(libc::SYS_pidfd_getfd, fd, 0, 0), -1);
+            assert_eq!(libc::syscall(libc::SYS_pidfd_send_signal, fd, 0, 0, 1), -1);
+            assert_eq!(
+                libc::syscall(libc::SYS_pidfd_send_signal, fd, libc::SIGTERM, 0, 0),
+                0
+            );
+            assert_eq!(libc::syscall(libc::SYS_pidfd_open, 1, 0), -1);
+            let parent = libc::syscall(libc::SYS_pidfd_open, libc::getppid(), 0);
+            assert!(parent >= 0);
+            assert_eq!(
+                libc::syscall(libc::SYS_pidfd_send_signal, parent, 0, 0, 0),
+                -1
+            );
+            assert_eq!(
+                std::io::Error::last_os_error().raw_os_error(),
+                Some(libc::EPERM)
+            );
+        }
+        assert!(!child.wait().unwrap().success());
+        // SAFETY: signal zero probes the exited child's process group.
+        assert_eq!(unsafe { libc::kill(-pid, 0) }, -1);
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ESRCH)
+        );
+    }
 
     /// Check that one captured event is the `landlock-enforce-failed` finding
     /// for the given cause rendered through the given detail, or describe the
