@@ -2069,7 +2069,10 @@ Dedicated supervisors require gateway TLS and keep a registration stream open
 until claimed. The response supplies the assigned identity and credentials, so
 claims do not wait for Kubernetes Secret projection. The runtime makes no bootstrap
 request to the gateway. Shared supervisors receive claims through their existing
-assignment stream. Drain warm pools before changing supervisor topology.
+assignment stream. Drain warm pools and let pending claims finish before
+changing supervisor topology. When you
+[switch to or from workspace supervisors](/kubernetes/high-availability#switch-to-or-from-workspace-supervisors),
+recreate affected sandboxes so their network policies target the new pool.
 Warm pools are not supported with `supervisor_topology = "node"`: the gateway
 refuses to prepare a spare before the scheduler picks its node.
 

@@ -1056,7 +1056,7 @@ for peer identity policies, multi-node registrations, and authorization.
 | supervisor.autoscaling.maxReplicas | int | `4` | Maximum supervisor replicas. Must not exceed the gateway replica count * supervisor.pool.maxMembersPerGateway. |
 | supervisor.autoscaling.minReplicas | int | `2` | Minimum supervisor replicas. Keep at least 2 for failover capacity. |
 | supervisor.autoscaling.targetMemoryAverageValue | string | `"512Mi"` | Target average memory working set per supervisor Pod, as a positive Kubernetes quantity. This is an absolute value, not a percentage of requests. Scaling up adds capacity for new sandboxes; it does not move existing sandboxes away from a busy member. |
-| supervisor.extraEnv | list | `[]` | Additional environment variables for shared supervisors, such as OPENSHELL_OTLP_METRICS_ENDPOINT. Entries can read from a Secret with valueFrom. The chart reserves OPENSHELL_METRICS_PORT and OPENSHELL_METRICS_BIND_ADDRESS. |
+| supervisor.extraEnv | list | `[]` | Additional environment variables for gateway and node supervisors, such as OPENSHELL_OTLP_METRICS_ENDPOINT. Entries can read from a Secret with valueFrom. The chart reserves OPENSHELL_METRICS_PORT and OPENSHELL_METRICS_BIND_ADDRESS. |
 | supervisor.image.digest | string | `""` | Supervisor image digest. When set, this takes precedence over tag. |
 | supervisor.image.pullPolicy | string | `nil` | Supervisor image pull policy. Empty uses global.image.pullPolicy. Prefer always, if_not_present, or never; the chart also accepts legacy Kubernetes spellings Always, IfNotPresent, and Never. |
 | supervisor.image.registry | string | `""` | Supervisor image registry. Empty uses global.image.registry. |
@@ -1072,7 +1072,7 @@ for peer identity policies, multi-node registrations, and authorization.
 | supervisor.podSecurityContext.runAsGroup | int | `65534` | Primary GID assigned to the shared supervisor pod. |
 | supervisor.podSecurityContext.runAsNonRoot | bool | `true` | Require the shared supervisor to run as a non-root user. |
 | supervisor.podSecurityContext.runAsUser | int | `65534` | UID assigned to the shared supervisor pod. |
-| supervisor.podSecurityContext.seccompProfile.type | string | `"RuntimeDefault"` | Seccomp profile applied to the shared supervisor pod. |
+| supervisor.podSecurityContext.seccompProfile.type | string | `"RuntimeDefault"` | Seccomp profile for gateway and node supervisors. Workspace supervisors always use RuntimeDefault. |
 | supervisor.pool.maxInstancesPerMember | int | 128, or 300 with supervisor_topology = "node" | Most sandboxes one supervisor runs, rendered as [openshell.gateway.supervisor_pool] max_instances_per_member and passed to each supervisor. Must be an integer from 1 to 1024. The gateway refuses a sandbox when every supervisor is full. With supervisor_topology = "node", set it to at least the kubelet maxPods of your sandbox nodes. |
 | supervisor.pool.maxMembersPerGateway | int | `32` | Most supervisors one gateway replica serves, rendered as [openshell.gateway.supervisor_pool] max_members_per_gateway. Must be a positive integer. The pool runs at most gateway replicas times maxMembersPerGateway times maxInstancesPerMember sandboxes, never more than 131072. |
 | supervisor.priorityClassName | string | `""` | PriorityClass of the shared supervisor Pods, such as system-node-critical for node supervisors; empty omits it. |

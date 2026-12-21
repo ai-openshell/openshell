@@ -85,7 +85,7 @@ supervisor:
     enabled: false
     # -- Pod port for the supervisor's Prometheus listener.
     port: 9090
-  # -- Additional environment variables for shared supervisors, such as OPENSHELL_OTLP_METRICS_ENDPOINT. Entries can read from a Secret with valueFrom. The chart reserves OPENSHELL_METRICS_PORT and OPENSHELL_METRICS_BIND_ADDRESS.
+  # -- Additional environment variables for gateway and node supervisors, such as OPENSHELL_OTLP_METRICS_ENDPOINT. Entries can read from a Secret with valueFrom. The chart reserves OPENSHELL_METRICS_PORT and OPENSHELL_METRICS_BIND_ADDRESS.
   extraEnv: []
   # -- Refuse gateway-topology supervisors that attach without their
   # pod-bound identity token. The node and workspace topologies always require it.
@@ -184,7 +184,7 @@ supervisor:
     # -- fsGroup assigned to the shared supervisor pod.
     fsGroup: 65534
     seccompProfile:
-      # -- Seccomp profile applied to the shared supervisor pod.
+      # -- Seccomp profile for gateway and node supervisors. Workspace supervisors always use RuntimeDefault.
       type: RuntimeDefault
   # -- Affinity rules for the shared supervisor pod, rendered only when
   # gatewayConfig selects supervisor_topology = "gateway" or "node". Top-level

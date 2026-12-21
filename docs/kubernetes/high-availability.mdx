@@ -793,9 +793,9 @@ other Pods are preempted or evicted before the supervisor. Clusters that limit
 critical priority classes to `kube-system` need a ResourceQuota that allows it
 in the release namespace.
 
-Switching `supervisor_topology` between `gateway`, `node`, and `workspace`
-terminates running shared sandboxes at the recovery timeout. Restart them to
-run under the new topology.
+Switching `supervisor_topology` between `gateway` and `node` terminates
+running shared sandboxes at the recovery timeout. Restart them to run under
+the new topology.
 
 ### Run one supervisor per workspace
 
@@ -837,9 +837,28 @@ namespace is created, the first sandbox in a new workspace waits up to
 `runtime_bootstrap_grace_seconds` (300 seconds by default) for its supervisor
 Pod to attach. Manual replica scaling with `kubectl scale` on a workspace
 Deployment is preserved across subsequent reconciliations. The chart disables
-HPA and release-namespace supervisor workloads in this topology, and deletes
-the supervisor resources automatically when the managed workspace namespace is
-deleted.
+HPA and release-namespace supervisor workloads in this topology. Kubernetes
+removes the pool when you delete its managed workspace namespace.
+
+### Switch to or from workspace supervisors
+
+Drain warm pools and wait for pending sandbox creates to finish on every
+gateway replica. Only the replica that holds the reconciler lease drains
+the pools, but any replica can accept a claim. A gateway cannot resume a
+warm claim across this change.
+
+Back up any data you need and delete the affected sandboxes, including stopped
+ones, before switching. Recreate them after the rollout. A restart keeps the
+sandbox's `os-shared-control-<sandbox-id>` NetworkPolicy, which still allows
+egress to the old supervisor pool. The driver rejects that policy when the
+supervisor namespace or selector changes.
+
+When you switch away from `workspace` and keep the namespaces, Helm leaves
+the driver-created pools in place. After all gateway replicas have switched,
+remove each old supervisor Deployment, Service, ServiceAccount, Secrets,
+PodDisruptionBudget and NetworkPolicy. Check the `openshell.ai/component=workspace-supervisor`,
+`openshell.ai/gateway-id` and `openshell.ai/sandbox-workspace` labels first
+so you remove only the old pool's resources.
 
 ## Next Steps
 

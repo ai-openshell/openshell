@@ -858,6 +858,7 @@ fn owner_alive(owner: &OwnerPayload, members: &[LiveMember]) -> bool {
     members.iter().any(|member| {
         member.member_id == owner.member_id
             && member.process_id == owner.process_id
+            && member.workspace == owner.workspace
             && !member.leaving
     })
 }
@@ -1948,6 +1949,11 @@ impl SupervisorPool {
             .await
     }
 
+    fn matches_topology(&self, assignment: &AssignmentPayload) -> bool {
+        assignment.dedicated == self.dedicated
+            && assignment.workspace_scoped == self.controller.members_bound_to_workspaces()
+    }
+
     async fn record_assignment_scoped(
         &self,
         assignment: &SandboxInstanceAssignment,
@@ -1980,7 +1986,7 @@ impl SupervisorPool {
             RecordPhase::Retired => Err("the physical runtime has been retired".into()),
         };
         let validate_existing = async |record: AssignmentRecord| {
-            if record.payload.dedicated != self.dedicated {
+            if !self.matches_topology(&record.payload) {
                 return Err(
                     "runtime preparation belongs to a different supervisor topology".into(),
                 );
@@ -3235,7 +3241,7 @@ impl SupervisorPool {
                 route,
                 assignment_workspace_scoped = assignment.workspace_scoped,
                 pool_workspace_scoped = workspace_bound,
-                "refusing to place an instance recorded under a different supervisor topology; restart the sandbox"
+                "refusing to place an instance recorded under a different supervisor topology; recreate the sandbox"
             );
             return Ok(Reconciled::Unchanged);
         }
@@ -3366,7 +3372,7 @@ impl SupervisorPool {
                 route = %record.payload.route,
                 record_workspace_scoped,
                 pool_workspace_scoped = workspace_bound,
-                "refusing to take over an instance across a supervisor topology change; restart the sandbox"
+                "refusing to take over an instance across a supervisor topology change; recreate the sandbox"
             );
             return Ok(Reconciled::Unchanged);
         }
