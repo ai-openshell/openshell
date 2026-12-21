@@ -68,3 +68,7 @@ data:
 
     [images]
     insecure_registries = {{ toJson .Values.node.images.insecureRegistries }}
+    {{- if .Values.node.images.authSecretName }}
+    docker_config = "/etc/openshell-sandboxd/registry-auth"
+    {{- end }}
+    cloud_metadata_auth = {{ .Values.node.images.cloudMetadataAuth }}

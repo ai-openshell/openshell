@@ -11,6 +11,7 @@
 //! work goes through [`openshell_sandboxd_backend_interface::NodeBackend`].
 
 pub mod config;
+pub mod registry_auth;
 pub mod state;
 
 #[cfg(target_os = "linux")]
@@ -51,8 +52,7 @@ pub async fn serve(mut config: config::NodeConfig) -> anyhow::Result<()> {
     );
     let images = image::ImageCache::open(
         config.state_dir.join("images"),
-        config.images.insecure_registries.clone(),
-        config.images.max_image_bytes,
+        config.images.clone(),
         config.capacity.max_concurrent_image_preparations,
     )?;
     let config_mode_kernel = config.network.mode == config::NetworkMode::Kernel;

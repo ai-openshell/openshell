@@ -21,6 +21,7 @@ use openshell_sandboxd_backend_interface::{
 };
 use openshell_sandboxd_common::boot::{BOOT_BUNDLE_VERSION, BootBundle, GuestMode};
 
+use crate::config::ImageConfig;
 use crate::ext4::Ext4Tools;
 use crate::image::{ImageCache, resolve_identity};
 
@@ -50,7 +51,7 @@ pub struct QualifyReport {
 }
 
 pub async fn qualify(request: QualifyRequest) -> anyhow::Result<QualifyReport> {
-    let images = ImageCache::open(request.state_dir.join("images"), Vec::new(), None, 1)?;
+    let images = ImageCache::open(request.state_dir.join("images"), ImageConfig::default(), 1)?;
     let (image, _) = images.prepare(&request.image).await?;
     let identity = resolve_identity(&image.passwd, &image.group, &request.user, "")?;
     let runtime = crate::runtime::ensure_runtime_disk(

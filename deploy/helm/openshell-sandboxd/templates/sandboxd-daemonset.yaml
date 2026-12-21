@@ -86,6 +86,11 @@ spec:
               mountPath: {{ .Values.node.guest.kernelPath }}
               readOnly: true
             {{- end }}
+            {{- if .Values.node.images.authSecretName }}
+            - name: registry-auth
+              mountPath: /etc/openshell-sandboxd/registry-auth
+              readOnly: true
+            {{- end }}
       volumes:
         - name: config
           configMap:
@@ -115,6 +120,12 @@ spec:
           hostPath:
             path: {{ .Values.node.hostKernelPath }}
             type: File
+        {{- end }}
+        {{- if .Values.node.images.authSecretName }}
+        - name: registry-auth
+          secret:
+            secretName: {{ .Values.node.images.authSecretName }}
+            defaultMode: 0400
         {{- end }}
 ---
 # Headless Service selecting every `openshell-sandboxd` DaemonSet Pod so the

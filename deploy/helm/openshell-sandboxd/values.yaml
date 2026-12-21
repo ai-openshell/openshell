@@ -104,6 +104,15 @@ node:
   images:
     # -- Plain-HTTP registries allowed for development image pulls.
     insecureRegistries: []
+    # -- Optional Kubernetes Secret containing Docker registry credentials
+    # (for example a `kubernetes.io/dockerconfigjson` Secret created for
+    # `imagePullSecrets`, or an Opaque Secret containing `config.json`).
+    # Mounted read-only into `openshell-sandboxd` for pulling guest OCI images.
+    authSecretName: ""
+    # -- Allow ambient cloud metadata credentials (for example GKE/GCE metadata
+    # `oauth2accesstoken` for `*.pkg.dev`, `gcr.io`, and `*.gcr.io`) when no
+    # explicit entry in Docker config matches the registry.
+    cloudMetadataAuth: true
 
 # Subchart values passed to `deploy/helm/openshell`.
 # Override `openshell.gatewayConfig."openshell.drivers.kubernetes".sandboxd.supervisor_endpoints`

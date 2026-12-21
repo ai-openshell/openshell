@@ -202,7 +202,8 @@ pub fn test_config(state_dir: &std::path::Path) -> NodeConfig {
 /// Parts of a manager over `config`, with the Firecracker adapter built
 /// from the configuration without probing the (stand-in) binary.
 fn parts(config: NodeConfig, network: Arc<RecordingNetwork>) -> NodeManagerParts {
-    let images = ImageCache::open(config.state_dir.join("images"), Vec::new(), None, 1).unwrap();
+    let images =
+        ImageCache::open(config.state_dir.join("images"), config.images.clone(), 1).unwrap();
     let backend = Arc::new(FirecrackerBackend::new(
         config.firecracker.clone().unwrap(),
         "Firecracker v1.17.0".into(),

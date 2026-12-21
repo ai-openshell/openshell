@@ -184,7 +184,7 @@ fn default_disk() -> u64 {
     4096
 }
 
-#[derive(Clone, Debug, Deserialize, Default)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ImageConfig {
     /// Registries reached over plain HTTP (development only).
@@ -193,6 +193,26 @@ pub struct ImageConfig {
     /// Largest uncompressed image accepted.
     #[serde(default)]
     pub max_image_bytes: Option<u64>,
+    /// Path to a Docker `config.json` (or `.dockerconfigjson`) file or a
+    /// directory containing one. When unset, falls back to `$DOCKER_CONFIG`.
+    #[serde(default)]
+    pub docker_config: Option<PathBuf>,
+    /// Allow ambient cloud metadata credentials (for example GCP metadata
+    /// `oauth2accesstoken` for `*.pkg.dev`, `gcr.io`, and `*.gcr.io`) when no
+    /// explicit Docker config entry matches the registry.
+    #[serde(default = "default_true")]
+    pub cloud_metadata_auth: bool,
+}
+
+impl Default for ImageConfig {
+    fn default() -> Self {
+        Self {
+            insecure_registries: Vec::new(),
+            max_image_bytes: None,
+            docker_config: None,
+            cloud_metadata_auth: true,
+        }
+    }
 }
 
 /// Planned backends that are not implemented yet.
@@ -345,5 +365,31 @@ max_instances = 4
             let error = parse(&jailer(extra)).unwrap_err().to_string();
             assert!(error.contains(expected), "{extra}: {error}");
         }
+    }
+
+    #[test]
+    fn image_auth_configuration_defaults_and_overrides() {
+        let defaults = parse(&format!("{BASE}{FIRECRACKER_TABLE}")).unwrap();
+        assert!(defaults.images.insecure_registries.is_empty());
+        assert_eq!(defaults.images.max_image_bytes, None);
+        assert_eq!(defaults.images.docker_config, None);
+        assert!(defaults.images.cloud_metadata_auth);
+
+        let explicit = parse(&format!(
+            "{BASE}{FIRECRACKER_TABLE}[images]\ninsecure_registries = [\"localhost:5000\"]\nmax_image_bytes = 1048576\ndocker_config = \"/etc/openshell-sandboxd/registry-auth\"\ncloud_metadata_auth = false\n"
+        ))
+        .unwrap();
+        assert_eq!(explicit.images.insecure_registries, vec!["localhost:5000"]);
+        assert_eq!(explicit.images.max_image_bytes, Some(1_048_576));
+        assert_eq!(
+            explicit.images.docker_config,
+            Some(PathBuf::from("/etc/openshell-sandboxd/registry-auth"))
+        );
+        assert!(!explicit.images.cloud_metadata_auth);
+
+        let unknown = parse(&format!(
+            "{BASE}{FIRECRACKER_TABLE}[images]\nunknown_key = true\n"
+        ));
+        assert!(unknown.is_err());
     }
 }
