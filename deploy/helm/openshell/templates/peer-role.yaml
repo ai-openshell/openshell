@@ -23,6 +23,15 @@ rules:
   {{- if get $kubernetes "trusted_sidecar" }}
   # Authenticate injected shared hosts against their pre-injection controller
   # templates before sending any sandbox assignments or instance credentials.
+  {{- if include "openshell.supervisorNodeTopology" . }}
+  - apiGroups: ["apps"]
+    resources: ["controllerrevisions"]
+    verbs: ["get"]
+  - apiGroups: ["apps"]
+    resources: ["daemonsets"]
+    resourceNames: [{{ include "openshell.supervisorName" . | quote }}]
+    verbs: ["get"]
+  {{- else }}
   - apiGroups: ["apps"]
     resources: ["replicasets"]
     verbs: ["get"]
@@ -30,6 +39,7 @@ rules:
     resources: ["deployments"]
     resourceNames: [{{ include "openshell.supervisorName" . | quote }}]
     verbs: ["get"]
+  {{- end }}
   {{- end }}
   # The Kubernetes driver reads the shared supervisor Service to scope each
   # sandbox's control egress to the supervisor Pods it selects.

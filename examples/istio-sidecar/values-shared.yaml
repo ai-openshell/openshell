@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Optional shared-supervisor topology. Layer after values.yaml.
+# Use node instead of gateway for one supervisor per node in a DaemonSet.
 gatewayConfig:
   openshell.drivers.kubernetes:
     supervisor_topology: gateway

@@ -2,7 +2,7 @@
 
 # Istio CNI with sidecars example
 
-This example uses Istio CNI sidecars with dedicated or gateway-topology shared
+This example uses Istio CNI sidecars with dedicated or shared
 supervisors. Gateway, supervisor, and workload Pods join the mesh; certificate
 hook Jobs opt out. OpenShell retains native authentication, workload network
 policy, and private proxy credentials. For an existing installation, follow the
@@ -14,9 +14,9 @@ versions for the gateway, supervisor, and sandbox runtime.
 
 | File | Purpose |
 | --- | --- |
-| `values.yaml` | Common sidecar contract, gateway injection, native TLS, and opaque TCP Service protocol |
-| `values-shared.yaml` | Optional topology overlay enabling two shared supervisors with Pod-bound identity |
-| `deployment.yaml` | Namespace, workload bootstrap egress to Istiod, and namespace-wide STRICT mesh mTLS |
+| `values.yaml` | Common sidecar contract, native TLS, and opaque TCP Service protocol |
+| `values-shared.yaml` | Optional shared topology; use `gateway` for a Deployment or `node` for a DaemonSet |
+| `deployment.yaml` | Namespace injection enrollment, workload egress to Istiod, and STRICT mesh mTLS |
 | `verification.yaml` | HTTP receiver, Service, mTLS policy, and injected test client |
 | `verification-policy.yaml` | Workload policy for CLI verification |
 | `api-client.yaml` | Injected client for checking native gateway TLS through the mesh |
@@ -25,8 +25,8 @@ versions for the gateway, supervisor, and sandbox runtime.
 
 ## Prepare the environment
 
-Follow the [Helm development workflow](../../.agents/skills/helm-dev-environment/SKILL.md).
-Use Kubernetes supported by your Istio release and install Istio base, Istiod,
+Use the published OpenShell chart and its default images; no image build is
+required. Install Istio base, Istiod,
 and Istio CNI with the correct CNI paths for your distribution. Match the proxy
 image in `values.yaml` to the injector and replace its Istiod hostname alias
 with the real Istiod Service IPv4 address before deploying.
@@ -36,8 +36,10 @@ kubectl apply -f examples/istio-sidecar/deployment.yaml
 kubectl apply -f examples/istio-sidecar/verification.yaml
 ```
 
-Both topologies use `values.yaml`, which requests injection on the gateway and
-through the sidecar contract on supervisors and workloads. It sets
+The namespace label in `deployment.yaml` enables injection for gateway,
+supervisor, and workload Pods; per-Pod opt-in flags are unnecessary.
+Use your injector's namespace revision label instead if you use revisioned Istio.
+All topologies use `values.yaml`, which sets
 `service.appProtocol: tcp` on gateway, peer, and per-replica Services so Istio
 preserves native gateway TLS. Keep native OpenShell authentication and
 driver-owned NetworkPolicies enabled.
@@ -45,28 +47,16 @@ driver-owned NetworkPolicies enabled.
 For dedicated supervisors, layer `values.yaml` over your test release's existing
 values, preserving image pins. Leave `supervisor_topology` unset. For shared
 supervisors, also layer `values-shared.yaml` last, or use the
-`istio-shared-supervisor` Skaffold profile. Shared hosts require Pod-bound identity
-and admission against the configured sidecar contract. Node topology is unsupported.
+`istio-shared-supervisor` Skaffold profile for source development. Set
+`supervisor_topology: node` in the overlay to use a DaemonSet instead of the
+gateway-wide pool. Shared hosts require Pod-bound identity and sidecar admission.
 
 Check admitted Pods, including restartable init sidecars, for injection and the
 absence of `istio-init`. For shared supervisors, confirm each member logs
 `gateway accepted the supervisor host`; Pod readiness alone is insufficient.
 
-To build the example images for an ARM64 cluster:
-
-```shell
-CONTAINER_ENGINE=docker IMAGE_REGISTRY=quay.io/ai-openshell \
-IMAGE_TAG=istio-sidecar-example DOCKER_PLATFORM=linux/arm64 mise run build:docker:gateway
-CONTAINER_ENGINE=docker IMAGE_REGISTRY=quay.io/ai-openshell \
-IMAGE_TAG=istio-sidecar-example DOCKER_PLATFORM=linux/arm64 mise run build:docker:supervisor
-CONTAINER_ENGINE=docker IMAGE_REGISTRY=quay.io/ai-openshell \
-IMAGE_TAG=istio-sidecar-example DOCKER_PLATFORM=linux/arm64 mise run build:docker:sandbox
-```
-
-Import the images into your cluster or publish them to a registry it can reach.
-Set `global.image.tag` to `istio-sidecar-example` and align component-specific
-pins. Use `DOCKER_PLATFORM=linux/amd64` for AMD64 nodes; `PREBUILT_ARCH` alone
-does not select the container platform.
+For contributor source builds, use the
+[Helm development workflow](../../.agents/skills/helm-dev-environment/SKILL.md).
 
 ## API access through the mesh
 
@@ -107,14 +97,5 @@ repeats after stop/start; shared mode also verifies a second sandbox retains a
 different policy, its Pod UID, and its state. Testkit removes its sandboxes; the
 release and verification Pods remain. The suite is opt-in and is not in the CI matrix.
 
-Run supervisor replacement checks separately with exclusive cluster access.
-Keep a workload counting in memory, replace its owning supervisor, and verify
-another member resumes supervision without changing the workload Pod UID,
-generation, PID, or process start time. Check the counter advances and supervised
-HTTP recovers.
-
-Both dedicated and shared modes passed with gateways in the mesh. Shared mode
-also passed with two policies on one host, plus separate manual graceful
-replacement and SIGKILL/removal checks preserving the workload process.
-Full node loss, Istiod outages, and certificate renewal remain unqualified.
+Run supervisor disruption checks separately with exclusive cluster access.
 Ambient mode is a [separate example](../istio-ambient/README.md).

@@ -43,20 +43,14 @@ The original OpenShell policies, native admission checks, gateway authentication
 and runtime identity checks remain enabled. The integration is external and is
 not incorporated into OpenShell's isolation evidence.
 
-## Build and install
+## Install
 
-Run commands from the repository root. The image task builds for the host's
-Linux architecture using cargo-zigbuild and Docker:
-
-```shell
-mise run e2e:kubernetes:istio:ambient:build
-```
-
-The tested lab is ARM64. Import its image without the image-index attestations:
+Run commands from the repository root. Use the published OpenShell chart and
+its default images. Supply a prebuilt image for this standalone interceptor;
+it is separate from the core OpenShell release images:
 
 ```shell
-docker save --platform linux/arm64 -o /tmp/istio-ambient.tar openshell/istio-ambient:dev
-mise exec -- k3d image import /tmp/istio-ambient.tar --cluster openshell-istio-ambient
+export ISTIO_AMBIENT_IMAGE=<published-interceptor-image>
 
 ambient_kubectl() {
   mise exec -- kubectl --kubeconfig=/tmp/openshell-istio-ambient-kubeconfig "$@"
@@ -73,7 +67,7 @@ umask 077
 MESH_AMBIENT_DIR=$(mktemp -d /tmp/openshell-istio-ambient.XXXXXX)
 mkdir -p "$MESH_AMBIENT_DIR/tls"
 docker run --rm --user "$(id -u):$(id -g)" \
-  -v "$MESH_AMBIENT_DIR/tls:/out" openshell/istio-ambient:dev --generate-tls-dir=/out
+  -v "$MESH_AMBIENT_DIR/tls:/out" "$ISTIO_AMBIENT_IMAGE" --generate-tls-dir=/out
 
 ambient_kubectl -n openshell get secret openshell-jwt-keys \
   -o jsonpath='{.data.public\.pem}' | base64 -d > "$MESH_AMBIENT_DIR/public.pem"
@@ -84,7 +78,8 @@ ambient_kubectl -n openshell create configmap istio-ambient-ca \
 ambient_kubectl -n openshell create secret tls istio-ambient-tls \
   --cert="$MESH_AMBIENT_DIR/tls/tls.crt" --key="$MESH_AMBIENT_DIR/tls/tls.key"
 
-ambient_kubectl apply -f examples/istio-ambient/deploy/controller.yaml
+sed "s|openshell/istio-ambient:dev|${ISTIO_AMBIENT_IMAGE}|g" \
+  examples/istio-ambient/deploy/controller.yaml | ambient_kubectl apply -f -
 ambient_kubectl apply -f examples/istio-ambient/deploy/protection.yaml
 ambient_kubectl -n openshell logs deployment/istio-ambient
 ```
@@ -93,14 +88,14 @@ Wait for `ambient controller ready`. The TLS listener alone does not indicate
 controller readiness; activation RPCs also check a fresh successful reconcile.
 The controller deliberately starts unready until admission protection is present.
 
-Register the interceptor by layering its values last over the TLS-enabled
-ambient Helm values and matching local image overrides:
+Register the interceptor by layering its values last over your existing release
+values and the ambient values, preserving native gateway TLS:
 
 ```shell
 mise exec -- helm --kubeconfig=/tmp/openshell-istio-ambient-kubeconfig \
-  upgrade openshell deploy/helm/openshell -n openshell \
-  -f deploy/helm/openshell/ci/values-skaffold.yaml \
-  -f <local-image-values.yaml> \
+  upgrade openshell oci://quay.io/ai-openshell/charts/openshell -n openshell \
+  --version <chart-version> \
+  -f <existing-values.yaml> \
   -f examples/istio-ambient/lab/ambient-values.yaml \
   -f examples/istio-ambient/deploy/values.yaml --wait
 ```
@@ -127,10 +122,8 @@ ambient_kubectl -n openshell port-forward svc/openshell 18090:8080
 In another terminal:
 
 ```shell
-CARGO_TARGET_DIR="$PWD/target" mise exec -- cargo test \
-  --manifest-path examples/istio-ambient/Cargo.toml
-
 uv run --no-project examples/istio-ambient/smoke.py \
+  --cli openshell \
   --kubeconfig /tmp/openshell-istio-ambient-kubeconfig \
   --config-home <private-client-config-directory> \
   --output results/istio/ambient/smoke

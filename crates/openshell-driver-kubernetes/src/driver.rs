@@ -1525,6 +1525,7 @@ impl KubernetesComputeDriver {
                             client: client.clone(),
                             config: shared.config().clone(),
                             contract: contract.clone(),
+                            node_topology,
                         },
                     ));
             }

@@ -45,11 +45,28 @@ async fn pods(cluster: &Cluster, sandbox: &testkit::Sandbox) -> Result<(Pod, Pod
     let supervisor = if shared() {
         let generation = shared_supervisor_support::generation(cluster, sandbox.name()).await?;
         let owner = shared_supervisor_support::wait_for_owner(cluster, &generation.route).await?;
-        cluster
+        let supervisor = cluster
             .api::<Pod>()
             .get(&owner)
             .await
-            .kube_context("read shared owner")?
+            .kube_context("read shared owner")?;
+        if let Some(member) = &generation.member {
+            let node = supervisor
+                .spec
+                .as_ref()
+                .and_then(|spec| spec.node_name.as_deref());
+            assert_eq!(
+                node,
+                generation.workload_node.as_deref(),
+                "node supervisor is not local to its workload"
+            );
+            assert_eq!(
+                Some(member.as_str()),
+                node,
+                "generation is pinned to the wrong node member"
+            );
+        }
+        supervisor
     } else {
         find("supervisor")?
     };
@@ -263,15 +280,6 @@ async fn single_sandbox_sidecar_preserves_supervisor_boundary(cx: &mut Context) 
                     .labels
                     .as_ref()
                     .and_then(|labels| labels.get("example.test/retained"))
-                    .map(String::as_str),
-                Some("true")
-            );
-            assert_eq!(
-                workload
-                    .metadata
-                    .labels
-                    .as_ref()
-                    .and_then(|labels| labels.get("sidecar.istio.io/inject"))
                     .map(String::as_str),
                 Some("true")
             );

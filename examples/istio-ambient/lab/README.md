@@ -3,7 +3,7 @@
 # Ambient test environment
 
 Prepare this isolated environment before following the
-[interceptor/controller setup](../README.md#build-and-install). The example
+[interceptor/controller setup](../README.md#install). The example
 requires dedicated supervisors, one node, the default workspace, and the
 `openshell` namespace. It does not share the sidecar evaluation cluster.
 
@@ -53,19 +53,13 @@ These guards require mesh mTLS and deny unexpected identities and supervisor
 application ports. Do not add namespace-wide HBONE allowances. The controller
 will verify the effective guards before creating allowances for individual pairs.
 
-Build and import matching OpenShell gateway, supervisor, and sandbox images using
-the [Helm development workflow](../../../.agents/skills/helm-dev-environment/SKILL.md).
-Deploy the local chart with your image overrides and layer
+Install the published OpenShell chart with its default images and layer
 `examples/istio-ambient/lab/ambient-values.yaml` last. It enables native gateway
 TLS and client-certificate authentication. Preserve the driver-owned NetworkPolicies
 and the default workload token restrictions. Do not set `supervisor_topology`.
 
 The gateway, dedicated supervisors, and workloads are all ambient-enrolled.
-Build the matching host CLI for the smoke test:
-
-```shell
-mise exec -- cargo build --locked -p openshell-cli --bin openshell
-```
+Use a matching installed OpenShell CLI for the smoke test.
 
 ## Create the receiver
 
@@ -98,8 +92,8 @@ for key in ca.crt tls.crt tls.key; do
 done
 ```
 
-Continue with the [example README](../README.md#build-and-install) to build and
-install the interceptor, its admission protection, and its gateway registration.
+Continue with the [example README](../README.md#install) to install a prebuilt
+interceptor image, its admission protection, and its gateway registration.
 Then use that README's smoke command with this kubeconfig and private client
 configuration. The smoke test disrupts its controller and admission protection;
 run it only in this isolated environment.

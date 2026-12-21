@@ -831,12 +831,14 @@ Kubernetes exec is used only for the latter, outside workload mediation.
 
 For shared-supervisor sidecar evaluation, use the `istio-shared-supervisor`
 Skaffold profile and [Istio sidecar example](../../../examples/istio-sidecar/README.md).
-The common example values enroll gateway, supervisor, and workload Pods and
-exclude certificate hook Jobs. Set `service.appProtocol: tcp` so gateway,
+The example namespace enables sidecar injection; common values exclude
+certificate hook Jobs. Set `service.appProtocol: tcp` so gateway,
 peer, and per-replica Services preserve native OpenShell TLS. The shared gateway
 topology uses the existing `trusted_sidecar` contract, requires Pod-bound host
 identity, and validates the live injected supervisor before accepting it.
-Node topology remains unsupported. Ready Pods alone do not establish a working
+For node topology, change `supervisor_topology` to `node`; host admission checks
+the DaemonSet and the Pod's ControllerRevision while retaining node binding.
+Ready Pods alone do not establish a working
 assignment stream or native TLS through the mesh. Set
 `OPENSHELL_TEST_ISTIO_SHARED=1` to run the sidecar suite against this fixture;
 supervisor replacement requires a separate, exclusive qualification run.

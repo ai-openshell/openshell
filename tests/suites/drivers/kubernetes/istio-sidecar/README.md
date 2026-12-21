@@ -38,7 +38,7 @@ and disposable-gateway settings, plus these suite-specific values:
 | `OPENSHELL_TEST_ISTIOD_IP` | Istiod Service IPv4 address |
 | `OPENSHELL_TEST_FORBIDDEN_IP` | `outside` Pod IPv4 address, with a receiver on TCP 5500 |
 | `OPENSHELL_TEST_ISTIO_OUTPUT` | Private local directory for Pod descriptions and probe results |
-| `OPENSHELL_TEST_ISTIO_SHARED` | Set to `1` for gateway-topology shared supervisors; omit for dedicated supervisors |
+| `OPENSHELL_TEST_ISTIO_SHARED` | Set to `1` for shared supervisors in gateway or node topology; omit for dedicated supervisors |
 | `OPENSHELL_TEST_ISTIO_GATEWAY_MESH` | Set to `1` to require an injected gateway in dedicated mode; shared mode always checks gateway injection |
 
 Shared mode resolves the live owning supervisor through the shared-supervisor
@@ -46,6 +46,8 @@ support crate. It also creates a second sandbox with a denial policy and checks
 that it retains its policy, Pod UID, and marker while the first sandbox restarts.
 This suite does not disrupt the supervisor pool. Run supervisor replacement or
 scale tests separately with exclusive access to the disposable gateway.
+For node topology, it also checks that each generation is pinned to the member
+on its workload's node, including after stop/start.
 
 Run from the repository root with the gateway reachable:
 

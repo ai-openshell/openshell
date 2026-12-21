@@ -19,6 +19,51 @@ set:
         host_aliases:
           istiod.istio-system.svc: 10.43.0.10
 tests:
+  - it: configures node supervisor sidecars on the DaemonSet
+    template: templates/supervisor.yaml
+    set:
+      gatewayConfig:
+        openshell.drivers.kubernetes:
+          supervisor_topology: node
+    asserts:
+      - equal:
+          path: kind
+          value: DaemonSet
+      - equal:
+          path: spec.template.metadata.labels["sidecar.istio.io/inject"]
+          value: "true"
+      - contains:
+          path: spec.template.spec.hostAliases
+          content:
+            ip: 10.43.0.10
+            hostnames: [istiod.istio-system.svc]
+  - it: grants node admission access to the named DaemonSet and its revisions
+    template: templates/peer-role.yaml
+    documentIndex: 0
+    set:
+      gatewayConfig:
+        openshell.drivers.kubernetes:
+          supervisor_topology: node
+    asserts:
+      - contains:
+          path: rules
+          content:
+            apiGroups: [apps]
+            resources: [controllerrevisions]
+            verbs: [get]
+      - contains:
+          path: rules
+          content:
+            apiGroups: [apps]
+            resources: [daemonsets]
+            resourceNames: [openshell-supervisor]
+            verbs: [get]
+      - notContains:
+          path: rules
+          content:
+            apiGroups: [apps]
+            resources: [replicasets]
+            verbs: [get]
   - it: configures injection while preserving the native host identity
     template: templates/supervisor.yaml
     asserts:

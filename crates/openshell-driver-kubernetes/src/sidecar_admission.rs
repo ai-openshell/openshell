@@ -12,11 +12,9 @@ impl KubernetesComputeConfig {
         };
         if self
             .supervisor_topology
-            .is_some_and(|topology| topology != crate::config::SupervisorTopology::Gateway)
+            .is_some_and(|topology| topology == crate::config::SupervisorTopology::Workspace)
         {
-            return Err(
-                "trusted_sidecar requires dedicated or gateway shared supervisors".into(),
-            );
+            return Err("trusted_sidecar does not support workspace supervisor topology".into());
         }
         if self.supervisor_topology.is_some()
             && self
@@ -963,6 +961,29 @@ pub mod tests {
             .unwrap()
             .shared_volumes
             .push("proxy-token".into());
+        assert!(config.validate_trusted_sidecar().is_err());
+    }
+
+    #[test]
+    fn shared_sidecars_allow_gateway_and_node_topologies_with_host_identity() {
+        let mut config = KubernetesComputeConfig::default();
+        config.trusted_sidecar = Some(contract());
+        config.shared_supervisor = Some(crate::config::SharedSupervisorConfig {
+            service_name: "host".into(),
+            service_namespace: "ns".into(),
+            runtime_port: 5500,
+            token_secret_name: "host-token".into(),
+            service_account_name: Some("host".into()),
+            require_identity_token: true,
+        });
+        for topology in [
+            crate::config::SupervisorTopology::Gateway,
+            crate::config::SupervisorTopology::Node,
+        ] {
+            config.supervisor_topology = Some(topology);
+            config.validate_trusted_sidecar().unwrap();
+        }
+        config.supervisor_topology = Some(crate::config::SupervisorTopology::Workspace);
         assert!(config.validate_trusted_sidecar().is_err());
     }
 

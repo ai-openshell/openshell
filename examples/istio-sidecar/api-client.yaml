@@ -6,8 +6,6 @@ kind: Pod
 metadata:
   name: istio-api-client
   namespace: openshell
-  labels:
-    sidecar.istio.io/inject: "true"
 spec:
   automountServiceAccountToken: false
   securityContext:

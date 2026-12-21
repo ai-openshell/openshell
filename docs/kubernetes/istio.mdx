@@ -18,8 +18,8 @@ Before configuring the integration, confirm that your existing installation has:
 - [Istio CNI](https://istio.io/latest/docs/setup/additional-setup/cni/) and the
   sidecar injector installed. Match the CNI directories to your Kubernetes distribution.
 - A cluster CNI that enforces ingress and egress NetworkPolicy in every sandbox namespace.
-- Dedicated supervisors or gateway-topology shared supervisors. Node-topology
-  supervisors, user namespaces, and the optional app listener must be disabled.
+- Dedicated supervisors or shared supervisors in gateway or node topology.
+  User namespaces and the optional app listener must be disabled.
   Templates receive no warm spares while `trusted_sidecar` is configured.
 - Matching OpenShell versions for the gateway, supervisor, and sandbox runtime.
 - Permission to update the OpenShell Helm release and manage NetworkPolicy and
@@ -32,11 +32,11 @@ sandbox namespace for the policy manifests. Apply those policies in every
 sandbox namespace. For managed workspace namespaces, arrange for the policies
 to be installed before starting sidecar-enabled sandboxes.
 
-Use per-Pod injection for OpenShell workloads and supervisors. The values below
-request injection on those Pods and the gateway, and disable it on certificate
-hook Pods, including when namespace-wide injection is enabled. If you use a
-revisioned injector, adapt the injection metadata to select your revision.
-Keep OpenShell sandbox namespaces out of ambient mode.
+Use your installation's sidecar enrollment mechanism for the gateway and every
+sandbox namespace. For managed workspace
+namespaces, arrange enrollment before creating workloads. The values below
+disable injection on certificate hook Jobs. Keep OpenShell sandbox namespaces
+out of ambient mode.
 
 <Warning>
 Use Istio CNI with sidecars for sandbox Pods. Without Istio CNI, sidecar
@@ -63,10 +63,6 @@ kubectl -n istio-system get service istiod -o jsonpath='{.spec.clusterIP}'
 ```
 
 ```yaml
-podLabels:
-  sidecar.istio.io/inject: "true"
-podAnnotations:
-  sidecar.istio.io/inject: "true"
 pkiInitJob:
   podLabels:
     sidecar.istio.io/inject: "false"
@@ -105,10 +101,7 @@ gatewayConfig:
         - istio-podinfo
         - istiod-ca-cert
         - istio-ca-crl
-      pod_labels:
-        sidecar.istio.io/inject: "true"
       pod_annotations:
-        sidecar.istio.io/inject: "true"
         proxy.istio.io/config: '{"proxyMetadata":{"ISTIO_META_DNS_CAPTURE":"false"}}'
       host_aliases:
         istiod.istio-system.svc: "<istiod-service-ip>"
@@ -128,11 +121,11 @@ private credential mounts must remain inaccessible to the workload and other
 containers. See [Trusted sidecar admission](/how-it-works/gateways/configuration#trusted-sidecar-admission)
 for the complete contract.
 
-For gateway-topology shared supervisors, keep your existing
-`supervisor_topology: gateway` setting and shared supervisor configuration.
-The chart applies the same sidecar contract to the shared supervisor Deployment.
-The gateway requires a Pod-bound supervisor identity and checks the admitted
-host before accepting assignments. No additional Istio admission setting is needed.
+For shared supervisors, keep your existing `supervisor_topology: gateway` or
+`supervisor_topology: node` setting and shared supervisor configuration.
+The chart applies the same sidecar contract to the Deployment or DaemonSet.
+The chart configures the required Pod-bound supervisor identity. No additional
+Istio admission setting is needed.
 
 The `service.appProtocol: tcp` value makes gateway, peer, and per-replica Services
 treat native OpenShell TLS as opaque TCP. Preserve native client authentication
@@ -263,7 +256,7 @@ helm get values openshell -n openshell --output yaml > openshell-values.yaml
 Stop if the export fails. Review the exported values and incorporate any local
 changes before continuing. Preserve existing image registry overrides, image
 pins, storage, authentication, and gateway connectivity settings. If your
-configuration enables node-topology supervisors, user namespaces, or the
+configuration enables user namespaces or the
 app listener, resolve those incompatibilities before adding `trusted_sidecar`.
 
 Apply the policies, then update the release using the same chart version as
@@ -368,6 +361,8 @@ openshell sandbox delete istio-check
 
 1. Stop affected sandboxes and preserve any workload data you need.
 2. Upgrade the gateway with your base Helm values without `trusted_sidecar`.
+   Arrange for your injector to stop injecting affected OpenShell Pods before
+   removing the contract, preserving enrollment needed by other applications.
    Remove injection metadata and Istiod hostname aliases from reusable templates
    you manage. Keep injection disabled on certificate hook Pods.
 3. Recreate affected sandboxes from templates without injection. Restarting
