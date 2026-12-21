@@ -77,9 +77,8 @@ async fn authorize_preparation(fixture: &Fixture, request: &PreparationRequest) 
     let expected_version = previous.as_ref().map(|snapshot| snapshot.resource_version);
     let mut state = previous.map_or_else(
         || WarmPoolState {
-            revision: 1,
             fingerprint: "a".repeat(64),
-            policy: None,
+            draining: false,
             entries: Vec::new(),
         },
         |snapshot| snapshot.state,
@@ -95,13 +94,16 @@ async fn authorize_preparation(fixture: &Fixture, request: &PreparationRequest) 
         auth_epoch: Some(request.auth_epoch),
     });
     assert!(
-        pool.update_warm_pool(WarmPoolUpdate {
-            finish_drain: false,
-            workspace: request.workspace.clone(),
-            pool_id: request.pool_id.clone(),
-            expected_version,
-            state,
-        })
+        pool.update_warm_pool(
+            WarmPoolUpdate {
+                finish_drain: false,
+                workspace: request.workspace.clone(),
+                pool_id: request.pool_id.clone(),
+                expected_version,
+                state,
+            },
+            openshell_supervisor_control::warm_pool::Leadership::Sole,
+        )
         .await
         .unwrap()
     );
@@ -126,6 +128,71 @@ async fn inventory(pool: &SupervisorPool, prepared: &PreparationRequest) -> Prep
         .unwrap();
     assert_eq!(runtimes.len(), 1);
     runtimes.pop().unwrap()
+}
+
+#[tokio::test]
+async fn capacity_metrics_include_prepared_slots_and_replicate_the_pool_view() {
+    use crate::gateway_metrics::{self, MetricsCapture};
+
+    let metrics = MetricsCapture::install();
+    let (fixture, first, _) = setup().await;
+    first.reconcile_once().await.unwrap();
+    assert_eq!(
+        metrics.value(gateway_metrics::SUPERVISOR_POOL_MEMBERS),
+        Some(1)
+    );
+    assert_eq!(
+        metrics.value(gateway_metrics::SUPERVISOR_POOL_ALLOCATED_SLOTS),
+        Some(1)
+    );
+    assert_eq!(
+        metrics.value(gateway_metrics::SUPERVISOR_POOL_MAX_INSTANCES),
+        Some(128)
+    );
+    assert_eq!(
+        metrics.value(gateway_metrics::SUPERVISOR_POOL_MAX_MEMBERS),
+        Some(32)
+    );
+    assert_eq!(
+        metrics.value(gateway_metrics::SUPERVISOR_POOL_DOWNSCALE_SAFE),
+        Some(0)
+    );
+    // A fresh replica publishes capacity immediately, but membership must
+    // settle before it authorizes scale-in. Advance only the settling clock;
+    // leave database operations on a running clock.
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(30)).await;
+    tokio::time::resume();
+    first.reconcile_once().await.unwrap();
+    assert_eq!(
+        metrics.value(gateway_metrics::SUPERVISOR_POOL_DOWNSCALE_SAFE),
+        Some(1)
+    );
+
+    let second = fixture.replica("gateway-b");
+    second.reconcile_once().await.unwrap();
+    assert_eq!(
+        metrics.value(gateway_metrics::SUPERVISOR_POOL_ALLOCATED_SLOTS),
+        Some(1)
+    );
+    assert_eq!(
+        metrics.value(gateway_metrics::SUPERVISOR_POOL_DOWNSCALE_SAFE),
+        Some(0)
+    );
+    fixture.remove_member("m1").await;
+    second.reconcile_once().await.unwrap();
+    assert_eq!(
+        metrics.value(gateway_metrics::SUPERVISOR_POOL_MEMBERS),
+        Some(0)
+    );
+    assert_eq!(
+        metrics.value(gateway_metrics::SUPERVISOR_POOL_ALLOCATED_SLOTS),
+        Some(1)
+    );
+    assert_eq!(
+        metrics.value(gateway_metrics::SUPERVISOR_POOL_DOWNSCALE_SAFE),
+        Some(0)
+    );
 }
 
 #[tokio::test]
@@ -2176,13 +2243,16 @@ async fn a_journal_retirement_fences_a_staged_claim() {
         .unwrap();
     snapshot.state.entries[0].retiring = true;
     assert!(
-        pool.update_warm_pool(WarmPoolUpdate {
-            workspace: "default".into(),
-            pool_id: prepared.pool_id,
-            state: snapshot.state,
-            expected_version: Some(snapshot.resource_version),
-            finish_drain: false,
-        })
+        pool.update_warm_pool(
+            WarmPoolUpdate {
+                workspace: "default".into(),
+                pool_id: prepared.pool_id,
+                state: snapshot.state,
+                expected_version: Some(snapshot.resource_version),
+                finish_drain: false,
+            },
+            openshell_supervisor_control::warm_pool::Leadership::Sole,
+        )
         .await
         .unwrap()
     );
@@ -2296,13 +2366,16 @@ async fn remove_preparation_intent(pool: &SupervisorPool, prepared: &Preparation
         .entries
         .retain(|entry| entry.session_id != prepared.registration.runtime_descriptor.session_id);
     assert!(
-        pool.update_warm_pool(WarmPoolUpdate {
-            finish_drain: false,
-            workspace: prepared.workspace.clone(),
-            pool_id: prepared.pool_id.clone(),
-            expected_version: Some(snapshot.resource_version),
-            state: snapshot.state,
-        })
+        pool.update_warm_pool(
+            WarmPoolUpdate {
+                finish_drain: false,
+                workspace: prepared.workspace.clone(),
+                pool_id: prepared.pool_id.clone(),
+                expected_version: Some(snapshot.resource_version),
+                state: snapshot.state,
+            },
+            openshell_supervisor_control::warm_pool::Leadership::Sole,
+        )
         .await
         .unwrap()
     );
@@ -2621,13 +2694,16 @@ async fn activated_and_retired_sessions_detach_without_physical_inventory() {
                 .await
                 .unwrap()
                 .unwrap();
-            pool.update_warm_pool(openshell_supervisor_control::warm_pool::WarmPoolUpdate {
-                finish_drain: false,
-                workspace: "default".into(),
-                pool_id: "test-pool".into(),
-                expected_version: Some(snapshot.resource_version),
-                state: snapshot.state,
-            })
+            pool.update_warm_pool(
+                openshell_supervisor_control::warm_pool::WarmPoolUpdate {
+                    finish_drain: false,
+                    workspace: "default".into(),
+                    pool_id: "test-pool".into(),
+                    expected_version: Some(snapshot.resource_version),
+                    state: snapshot.state,
+                },
+                openshell_supervisor_control::warm_pool::Leadership::Sole,
+            )
             .await
             .unwrap();
         };

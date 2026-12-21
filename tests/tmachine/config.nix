@@ -30,6 +30,9 @@ let
   layers = import ./layers.nix {
     inherit pkgs guestInputs;
   };
+  autoscaling = import ./runtimes/k3s-autoscaling.nix {
+    inherit pkgs guestInputs layers;
+  };
   packages = import ./packages.nix {
     inherit
       pkgs
@@ -113,6 +116,16 @@ let
       runtime = "k3s";
       images = layers.k3sImages;
     };
+    ubuntu-k3s-autoscaling = {
+      machine = "ubuntu";
+      runtime = "k3s";
+      layers = [
+        layers.boot.ubuntu
+        layers.baseK3s
+        autoscaling.fixtures
+      ];
+      images = autoscaling.images;
+    };
     fedora-podman-rootful = {
       machine = "fedora";
       runtime = "podman";
@@ -159,18 +172,19 @@ let
     "fedora-podman-rootless"
   ];
   containerBases = dockerBases ++ podmanBases;
+  k3sBases = [ "ubuntu-k3s" ];
   featureBases = {
-    additional-ca = containerBases;
+    additional-ca = containerBases ++ k3sBases;
     cdi = containerBases;
     config-push = dockerBases;
     corporate-proxy = containerBases;
     driver-config = containerBases;
-    ipv6 = [ "ubuntu-k3s" ];
-    keycloak = containerBases;
+    ipv6 = k3sBases;
+    keycloak = containerBases ++ k3sBases;
     mcp-conformance = [ "ubuntu-k3s" ];
     middleware-http-hooks = dockerBases;
-    oidc = dockerBases;
-    otlp = podmanBases;
+    oidc = dockerBases ++ k3sBases;
+    otlp = podmanBases ++ k3sBases;
     spiffe = podmanBases;
   };
   # Expand to the same base + ordered features shape consumers declare.
