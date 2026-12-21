@@ -482,9 +482,9 @@ CPU or memory target to null to disable it. Use either
 `autoscaling.targetMemoryUtilizationPercentage` for gateway memory, not both.
 `autoscaling.metrics` remains specific to the native `hpa` provider.
 
-To use resource-only autoscaling without KEDA or Prometheus, select `provider:
-hpa` in both autoscaling blocks. Both native HPAs accept the same CPU and
-absolute memory targets. Set either target to null to use the other alone.
+The default `hpa` provider supports resource-only autoscaling without KEDA or
+Prometheus. Both native HPAs accept CPU utilization and absolute memory targets.
+Set either target to null to use the other alone.
 With a native gateway HPA, the maximum supervisor count must fit behind the
 minimum gateway replica count, since supervisor allocation no longer adds
 gateways. Switching providers replaces the autoscaler; perform the switch in
