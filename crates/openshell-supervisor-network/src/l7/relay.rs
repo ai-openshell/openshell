@@ -1177,6 +1177,14 @@ where
                 let _ = upstream.shutdown().await;
                 reject_body_credential(client, *error, ctx, correlation).await?;
                 Ok(None)
+            } else if report
+                .downcast_ref::<crate::l7::rest::RequestBodyCodingError>()
+                .is_some()
+            {
+                // The REST relay already answered and recorded the denial.
+                let _ = upstream.shutdown().await;
+                emit_activity(ctx, true, "l7_policy");
+                Ok(None)
             } else if let Some(error) = report.downcast_ref::<secrets::UnresolvedPlaceholderError>()
             {
                 if let Some(observer) = observer {
@@ -5814,6 +5822,67 @@ mod tests {
                 .unwrap_err()
                 .is_placement_mismatch()
         );
+    }
+
+    #[tokio::test]
+    async fn compressed_body_coding_denial_counts_as_denied_activity() {
+        let body = b"{}";
+        let raw = format!(
+            "POST /submit HTTP/1.1\r\nHost: api.example.com\r\nContent-Type: application/json\r\nContent-Encoding: br\r\nContent-Length: {}\r\n\r\n",
+            body.len()
+        );
+        let mut raw = raw.into_bytes();
+        raw.extend_from_slice(body);
+        let request = crate::l7::provider::L7Request {
+            action: "POST".into(),
+            target: "/submit".into(),
+            query_params: TestHashMap::new(),
+            raw_header: raw,
+            body_length: crate::l7::provider::BodyLength::ContentLength(body.len() as u64),
+        };
+        let (activity_tx, mut activity_rx) = tokio::sync::mpsc::channel(4);
+        let ctx = L7EvalContext {
+            host: "api.example.com".into(),
+            port: 443,
+            policy_name: "api".into(),
+            activity_tx: Some(activity_tx),
+            ..Default::default()
+        };
+        let (mut client_read, mut client_write) = tokio::io::duplex(8192);
+        let (mut upstream_read, mut upstream_write) = tokio::io::duplex(1024);
+        let outcome = relay_http_request_with_body_observed(
+            &request,
+            &mut client_write,
+            &mut upstream_write,
+            crate::l7::rest::RelayRequestOptions {
+                request_body_credential_rewrite: true,
+                host: "api.example.com",
+                port: 443,
+                ..Default::default()
+            },
+            &ctx,
+            None,
+            None,
+            RelayHttpInstrumentation {
+                observer: None,
+                correlation: None,
+            },
+        )
+        .await
+        .expect("denial is answered");
+        assert!(outcome.is_none());
+        drop(client_write);
+        drop(upstream_write);
+        let mut response = Vec::new();
+        client_read.read_to_end(&mut response).await.unwrap();
+        let response = String::from_utf8(response).unwrap();
+        assert!(response.starts_with("HTTP/1.1 415 Unsupported Media Type\r\n"));
+        assert!(response.contains("unsupported_content_encoding"));
+        let mut forwarded = Vec::new();
+        assert_eq!(upstream_read.read_to_end(&mut forwarded).await.unwrap(), 0);
+        let activity = activity_rx.try_recv().expect("denied activity");
+        assert!(activity.denied);
+        assert_eq!(activity.deny_group, "l7_policy");
     }
 
     #[tokio::test]
