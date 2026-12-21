@@ -5605,6 +5605,12 @@ pub(super) async fn handle_get_sandbox_logs(
 ) -> Result<Response<GetSandboxLogsResponse>, Status> {
     let principal = super::extract_principal(&request)?;
     let mut req = request.into_inner();
+    let sandbox_caller = matches!(principal, Principal::Sandbox(_));
+    let requested_lines = if req.lines == 0 {
+        2000
+    } else {
+        req.lines.min(2000)
+    };
     // A sandbox caller (only through `/mcp`) reads one of its own children,
     // ready or not, and only the child's own supervisor lines: gateway lines about it
     // can carry audit and internal detail.
@@ -5628,9 +5634,46 @@ pub(super) async fn handle_get_sandbox_logs(
         openshell_core::time::validate_timestamp(time)
             .map_err(|e| Status::invalid_argument(e.to_string()))?;
     }
-    crate::log_proxy::history(state, sandbox_id, req)
-        .await
-        .map(Response::new)
+    // Preserve the child API's count after source filtering over the same
+    // bounded history window, so interleaved gateway records cannot crowd out
+    // the child's own lines.
+    if sandbox_caller {
+        req.lines = 2000;
+    }
+    let mut response = crate::log_proxy::history(state, sandbox_id, req).await?;
+    if sandbox_caller {
+        let keep_from = response.logs.len().saturating_sub(requested_lines as usize);
+        response.logs = response.logs.split_off(keep_from);
+    }
+    Ok(Response::new(response))
+}
+
+/// A sandbox caller's log request may set only the child, the line count and
+/// a start time.
+fn refuse_log_fields_for_sandbox_caller(request: &GetSandboxLogsRequest) -> Result<(), Status> {
+    let set = [
+        ("workspace_scope", request.workspace_scope.is_some()),
+        ("sources", !request.sources.is_empty()),
+        ("min_level", !request.min_level.is_empty()),
+    ];
+    if let Some((field, _)) = set.iter().find(|(_, is_set)| *is_set) {
+        return Err(Status::invalid_argument(format!(
+            "field '{field}' is not allowed for sandbox callers"
+        )));
+    }
+    let allowed = GetSandboxLogsRequest {
+        sandbox: request.sandbox.clone(),
+        lines: request.lines,
+        since_time: request.since_time,
+        ..Default::default()
+    };
+    if *request == allowed {
+        Ok(())
+    } else {
+        Err(Status::invalid_argument(
+            "the request sets fields that are not allowed for sandbox callers",
+        ))
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -7110,35 +7153,6 @@ fn compute_config_revision_with_validation_mode(
     bytes.copy_from_slice(&digest[..8]);
     u64::from_le_bytes(bytes)
 }
-
-/// A sandbox caller's log request may set only the child, the line count and
-/// a start time.
-fn refuse_log_fields_for_sandbox_caller(request: &GetSandboxLogsRequest) -> Result<(), Status> {
-    let set = [
-        ("workspace_scope", request.workspace_scope.is_some()),
-        ("sources", !request.sources.is_empty()),
-        ("min_level", !request.min_level.is_empty()),
-    ];
-    if let Some((field, _)) = set.iter().find(|(_, is_set)| *is_set) {
-        return Err(Status::invalid_argument(format!(
-            "field '{field}' is not allowed for sandbox callers"
-        )));
-    }
-    let allowed = GetSandboxLogsRequest {
-        sandbox: request.sandbox.clone(),
-        lines: request.lines,
-        since_time: request.since_time,
-        ..Default::default()
-    };
-    if *request == allowed {
-        Ok(())
-    } else {
-        Err(Status::invalid_argument(
-            "the request sets fields that are not allowed for sandbox callers",
-        ))
-    }
-}
-
 
 #[cfg(test)]
 fn compute_config_revision(

@@ -9275,13 +9275,28 @@ mod tests {
         // counted after the gateway lines between them are dropped.
         for i in 0..6 {
             for source in ["sandbox", "gateway"] {
-                state.tracing_log_bus.publish_external(SandboxLogLine {
-                    sandbox_id: child_id.clone(),
-                    level: "INFO".to_string(),
-                    message: format!("{source} {i}"),
-                    source: source.to_string(),
-                    ..Default::default()
-                });
+                state
+                    .supervisor_sessions
+                    .legacy_logs
+                    .append(
+                        &child_id,
+                        SandboxStreamEvent {
+                            payload: Some(
+                                openshell_core::proto::sandbox_stream_event::Payload::Log(
+                                    SandboxLogLine {
+                                        sandbox_id: child_id.clone(),
+                                        level: "INFO".to_string(),
+                                        message: format!("{source} {i}"),
+                                        source: source.to_string(),
+                                        ..Default::default()
+                                    },
+                                ),
+                            ),
+                            ..Default::default()
+                        },
+                        true,
+                    )
+                    .unwrap();
             }
         }
         let reply = crate::grpc::policy::handle_get_sandbox_logs(

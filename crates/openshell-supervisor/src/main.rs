@@ -925,7 +925,9 @@ fn main() -> Result<()> {
             .metrics
             .bind_address(args.runtime_listen, managed_metrics);
         metrics = Some(Exporters::start(metrics_bind_address, metrics_otlp.as_ref()).await?);
-        openshell_supervisor::metrics::set_managed_sandboxes(usize::from(args.sandbox_id.is_some()));
+        openshell_supervisor::metrics::set_managed_sandboxes(usize::from(
+            args.sandbox_id.is_some(),
+        ));
 
         let workdir = args.workdir.clone();
         let (command, interactive, await_main_process_attachment) = if !args.command.is_empty() {
