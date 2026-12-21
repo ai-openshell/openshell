@@ -109,6 +109,10 @@ async-stream = "0.3"
 url = { workspace = true }
 glob = { workspace = true }
 hex = "0.4"
+# Backend selection flows from the aws-lc/openssl features below; the
+# workspace alias carries the algorithm features but no backend. The OpenSSL
+# SSH backend itself is provided by the maintained russh fork in the
+# downstream overlay, not this repository.
 russh = { workspace = true }
 rand = { workspace = true }
 rand-ssh = { package = "rand", version = "0.10" }
@@ -122,6 +126,13 @@ notify = "8"
 
 [features]
 default = ["telemetry"]
+## Forward the host binary's crypto backend selection to the credential issuer.
+aws-lc = ["openshell-credential-issuer/aws-lc", "russh/aws-lc-rs"]
+# Vanilla russh has no OpenSSL backend (the maintained fork in the downstream
+# overlay adds one); the openssl build routes SSH through Ring so the aws-lc
+# dependency still leaves the graph. The overlay swaps this edge for the
+# fork's openssl feature.
+openssl = ["openshell-credential-issuer/openssl", "russh/ring"]
 # Opt-in bundle for experimental features; stable builds leave it off.
 experimental = ["openshell-policy/experimental", "dep:openshell-policy-cedar-analysis"]
 ## Compile in anonymous telemetry emission (forwards to openshell-core/telemetry).
@@ -143,6 +154,7 @@ windows = { workspace = true, features = ["Win32_Security_Authorization", "Win32
 
 [dev-dependencies]
 openshell-sdk = { path = "../openshell-sdk" }
+openshell-crypto = { workspace = true, features = ["aws-lc"] }
 openshell-credential-issuer = { path = "../openshell-credential-issuer", features = ["test-support"] }
 tracing-core = "0.1"
 rustls-pki-types = "1.9"
