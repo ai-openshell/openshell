@@ -365,15 +365,15 @@ place. Removing the gateway option does not remove administrator-owned policies.
 
 ## Istio ambient mode
 
-This configuration uses Istio CNI with sidecars. The standard OpenShell chart
-does not provision the lifecycle integration needed for ambient transport.
+For ambient mode, use the standalone
+[Istio ambient interceptor and controller example](https://github.com/ai-openshell/openshell/tree/main/examples/istio-ambient-poc).
+Its README covers setup, configuration, verification, and limitations.
 
-Ambient uses node-level ztunnel proxies and HBONE on TCP 15008. OpenShell's
-control connection still targets application port 5500; allowing that port alone
-does not permit the outer tunnel. Ambient requires separately managed workload
-DNS settings, supervisor authorization, and pair-specific HBONE allowances that
-remain correct across sandbox creation, replacement, stop/start, and deletion.
-The `trusted_sidecar` option does not manage those controls.
+The example manages workload DNS settings, supervisor authorization, and
+pair-specific HBONE transport allowances across the sandbox lifecycle. It uses
+dedicated supervisors and a single node. It runs separately from OpenShell;
+the standard chart does not install it, and `trusted_sidecar` does not configure
+ambient mode.
 
 ## Troubleshooting
 

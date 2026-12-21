@@ -1,0 +1,43 @@
+# SPDX-License-Identifier: Apache-2.0
+# Layer over the existing ambient Helm values and matching image overrides.
+server:
+  extraVolumes:
+    - name: ambient-poc-ca
+      configMap:
+        name: ambient-poc-ca
+  extraVolumeMounts:
+    - name: ambient-poc-ca
+      mountPath: /etc/ambient-poc-ca
+      readOnly: true
+gatewayConfig:
+  openshell.drivers.kubernetes:
+    allowed_pod_annotations:
+      - ambient.istio.io/dns-capture
+      - ambient-poc.example.com/managed
+  openshell.gateway.interceptors:
+    - name: ambient-poc
+      grpc_endpoint: https://ambient-poc.openshell.svc.cluster.local:18081
+      tls_ca_cert_path: /etc/ambient-poc-ca/tls.crt
+      audience: urn:openshell:extension:interceptor:ambient-poc
+      order: 0
+      timeout: 2s
+      failure_policy: fail_closed
+      binding_policy: exact
+      bindings:
+        - rpc: openshell.v1.OpenShell/CreateSandbox
+          phases: [modify_operation, validate]
+        - rpc: openshell.v1.OpenShell/StartSandbox
+          phases: [validate]
+        - rpc: openshell.v1.OpenShell/ResumeSandbox
+          phases: [validate]
+        - rpc: openshell.v1.SandboxUpdates/UpdateSandbox
+          phases: [validate]
+        - rpc: openshell.v1.OpenShell/StopSandbox
+          phases: [post_commit]
+          failure_policy: fail_open
+        - rpc: openshell.v1.OpenShell/SuspendSandbox
+          phases: [post_commit]
+          failure_policy: fail_open
+        - rpc: openshell.v1.OpenShell/DeleteSandbox
+          phases: [post_commit]
+          failure_policy: fail_open

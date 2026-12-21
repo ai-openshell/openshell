@@ -828,3 +828,9 @@ The example reserves management ports 15000/15020/15021/15090 through
 `trusted_sidecar.protected_ports` and requires a matching sandbox runtime.
 The suite checks mediated denials and independent listener positive controls;
 Kubernetes exec is used only for the latter, outside workload mediation.
+
+The standalone [ambient interceptor/controller example](../../../examples/istio-ambient-poc/README.md)
+includes a separate one-node ambient lab, deployment manifests, and a lifecycle
+smoke test. It supports dedicated supervisors; shared supervisors remain
+unqualified. Keep ambient and sidecar test clusters separate. The standard Helm
+chart does not install this example or its controller.

@@ -1,0 +1,51 @@
+# SPDX-License-Identifier: Apache-2.0
+
+# Lab fixture: dedicated supervisors, default ports and trust domain only.
+# Apply and verify these policies before granting workload HBONE egress.
+apiVersion: security.istio.io/v1
+kind: AuthorizationPolicy
+metadata:
+  name: openshell-control-guard
+  namespace: openshell
+spec:
+  selector:
+    matchLabels:
+      openshell.ai/boundary-role: supervisor
+  action: DENY
+  rules:
+    - to:
+        - operation:
+            notPorts: ['5500']
+    - from:
+        - source:
+            notPrincipals: [cluster.local/ns/openshell/sa/openshell-sandbox]
+---
+apiVersion: security.istio.io/v1
+kind: AuthorizationPolicy
+metadata:
+  name: openshell-control-allow
+  namespace: openshell
+spec:
+  selector:
+    matchLabels:
+      openshell.ai/boundary-role: supervisor
+  action: ALLOW
+  rules:
+    - from:
+        - source:
+            principals: [cluster.local/ns/openshell/sa/openshell-sandbox]
+      to:
+        - operation:
+            ports: ['5500']
+---
+apiVersion: security.istio.io/v1
+kind: PeerAuthentication
+metadata:
+  name: openshell-supervisors-strict
+  namespace: openshell
+spec:
+  selector:
+    matchLabels:
+      openshell.ai/boundary-role: supervisor
+  mtls:
+    mode: STRICT

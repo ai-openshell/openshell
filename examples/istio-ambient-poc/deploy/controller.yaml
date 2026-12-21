@@ -1,0 +1,218 @@
+# SPDX-License-Identifier: Apache-2.0
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: ambient-poc
+  namespace: openshell
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: ambient-poc
+  namespace: openshell
+rules:
+  - apiGroups: ['']
+    resources: [pods]
+    verbs: [get, list, watch]
+  - apiGroups: [agents.x-k8s.io]
+    resources: [sandboxes]
+    verbs: [get, list, watch]
+  - apiGroups: [networking.k8s.io]
+    resources: [networkpolicies]
+    verbs: [get, list, create, patch, delete]
+  - apiGroups: [security.istio.io]
+    resources: [authorizationpolicies, peerauthentications]
+    verbs: [get, list, create, patch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: ambient-poc
+  namespace: openshell
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: ambient-poc
+subjects:
+  - kind: ServiceAccount
+    name: ambient-poc
+    namespace: openshell
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: openshell-ambient-poc-namespace
+rules:
+  - apiGroups: ['']
+    resources: [namespaces]
+    resourceNames: [openshell]
+    verbs: [get]
+  - apiGroups: [admissionregistration.k8s.io]
+    resources: [validatingadmissionpolicies, validatingadmissionpolicybindings]
+    resourceNames: [openshell-ambient-poc-resources]
+    verbs: [get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: openshell-ambient-poc-namespace
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: openshell-ambient-poc-namespace
+subjects:
+  - kind: ServiceAccount
+    name: ambient-poc
+    namespace: openshell
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: openshell-ambient-poc-ztunnel
+  namespace: istio-system
+rules:
+  - apiGroups: ['']
+    resources: [pods]
+    verbs: [get, list]
+  - apiGroups: ['']
+    resources: [pods/portforward]
+    verbs: [get, create]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: openshell-ambient-poc-ztunnel
+  namespace: istio-system
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: openshell-ambient-poc-ztunnel
+subjects:
+  - kind: ServiceAccount
+    name: ambient-poc
+    namespace: openshell
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: ambient-poc
+  namespace: openshell
+spec:
+  selector:
+    app: ambient-poc
+  ports:
+    - name: tls-grpc
+      port: 18081
+      targetPort: 18081
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ambient-poc
+  namespace: openshell
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: ambient-poc
+  template:
+    metadata:
+      labels:
+        app: ambient-poc
+    spec:
+      serviceAccountName: ambient-poc
+      terminationGracePeriodSeconds: 10
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: controller
+          image: openshell/ambient-poc:dev
+          imagePullPolicy: IfNotPresent
+          args:
+            - --gateway-public-key=/etc/gateway-public/public.pem
+            - --tls-cert=/etc/poc-tls/tls.crt
+            - --tls-key=/etc/poc-tls/tls.key
+          ports:
+            - containerPort: 18081
+          readinessProbe:
+            tcpSocket:
+              port: 18081
+          securityContext:
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              memory: 512Mi
+          volumeMounts:
+            - name: gateway-public
+              mountPath: /etc/gateway-public
+              readOnly: true
+            - name: poc-tls
+              mountPath: /etc/poc-tls
+              readOnly: true
+      volumes:
+        - name: gateway-public
+          configMap:
+            name: ambient-poc-gateway-public
+        - name: poc-tls
+          secret:
+            secretName: ambient-poc-tls
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: ambient-poc-ingress
+  namespace: openshell
+spec:
+  podSelector:
+    matchLabels:
+      app: ambient-poc
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: openshell
+              app.kubernetes.io/instance: openshell
+      ports:
+        - {protocol: TCP, port: 15008}
+---
+apiVersion: security.istio.io/v1
+kind: PeerAuthentication
+metadata:
+  name: ambient-poc-service
+  namespace: openshell
+spec:
+  selector:
+    matchLabels:
+      app: ambient-poc
+  mtls: {mode: STRICT}
+---
+apiVersion: security.istio.io/v1
+kind: AuthorizationPolicy
+metadata:
+  name: ambient-poc-service
+  namespace: openshell
+spec:
+  selector:
+    matchLabels:
+      app: ambient-poc
+  action: ALLOW
+  rules:
+    - from:
+        - source:
+            principals: [cluster.local/ns/openshell/sa/openshell]
+      to:
+        - operation:
+            ports: ['18081']
