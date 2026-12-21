@@ -1169,10 +1169,8 @@ pub(crate) async fn run_server(
                 account.service_account.clone(),
                 account.required_pod_labels.clone(),
             ));
-            let resolver = Arc::new(auth::peer::CachingWorkspaceSupervisorIdentityResolver::new(
-                resolver,
-                auth::peer::peer_token_cache_ttl_from_env(),
-            ));
+            // Reconnects must prove the Pod is still live, even if another
+            // replica handled the previous stream or deleted its workspace.
             state.supervisor_authenticator = Some(Arc::new(
                 auth::supervisor_token::SupervisorTokenAuthenticator::new(authority.clone())
                     .with_workspace_identity_resolver(resolver),

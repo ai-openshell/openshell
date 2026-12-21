@@ -39,7 +39,9 @@ use k8s_openapi::api::networking::v1::{
     NetworkPolicy, NetworkPolicyIngressRule, NetworkPolicyPeer, NetworkPolicyPort,
     NetworkPolicySpec,
 };
-use k8s_openapi::apimachinery::pkg::apis::meta::v1::{LabelSelector, OwnerReference};
+use k8s_openapi::apimachinery::pkg::apis::meta::v1::{
+    LabelSelector, LabelSelectorRequirement, OwnerReference,
+};
 use k8s_openapi::apimachinery::pkg::util::intstr::IntOrString;
 use kube::api::{
     Api, ApiResource, DeleteParams, ListParams, Patch, PatchParams, PostParams, Preconditions,
@@ -2070,6 +2072,62 @@ impl KubernetesComputeDriver {
                 "timeout applying SSH NetworkPolicy in {namespace}"
             ))),
         }
+    }
+
+    /// An upgrade can disable both policies at once. Keep the old SSH rules
+    /// on sandbox Pods, but stop selecting the workspace supervisor before
+    /// removing the policy that allows workloads to reach its runtime port.
+    pub(crate) async fn narrow_legacy_ssh_policy(
+        &self,
+        namespace: &str,
+    ) -> Result<(), KubernetesDriverError> {
+        let api = Api::<NetworkPolicy>::namespaced(self.client.clone(), namespace);
+        let name = MANAGED_SSH_NETWORK_POLICY_NAME;
+        tokio::time::timeout(KUBE_API_TIMEOUT, async {
+            let Some(policy) = api
+                .get_opt(name)
+                .await
+                .map_err(KubernetesDriverError::from_kube)?
+            else {
+                return Ok(());
+            };
+            let meta = policy.metadata;
+            let Some(spec) = policy.spec else {
+                return Ok(());
+            };
+            if meta
+                .labels
+                .as_ref()
+                .and_then(|l| l.get(LABEL_MANAGED_BY))
+                .map(String::as_str)
+                != Some(LABEL_MANAGED_BY_VALUE)
+                || spec.pod_selector != Some(managed_ssh_pod_selector(false))
+            {
+                return Ok(());
+            }
+            let (Some(uid), Some(version)) = (
+                meta.uid.filter(|v| !v.is_empty()),
+                meta.resource_version.filter(|v| !v.is_empty()),
+            ) else {
+                return Err(KubernetesDriverError::Precondition(format!(
+                    "cannot narrow SSH policy {name} in {namespace} without UID and resourceVersion"
+                )));
+            };
+            let patch = serde_json::json!({
+                "metadata": {"uid": uid, "resourceVersion": version},
+                "spec": {"podSelector": managed_ssh_pod_selector(true)}
+            });
+            api.patch(name, &PatchParams::default(), &Patch::Merge(&patch))
+                .await
+                .map(drop)
+                .map_err(KubernetesDriverError::from_kube)
+        })
+        .await
+        .map_err(|_| {
+            KubernetesDriverError::Message(format!(
+                "timeout narrowing SSH NetworkPolicy in {namespace}"
+            ))
+        })?
     }
 
     async fn ensure_service_account(&self, namespace: &str) -> Result<(), KubernetesDriverError> {
@@ -7536,6 +7594,24 @@ fn sandbox_labels(sandbox: &Sandbox, gateway_id: Option<&str>) -> BTreeMap<Strin
     labels
 }
 
+fn managed_ssh_pod_selector(workspace_pool: bool) -> LabelSelector {
+    use crate::workspace_supervisor::{LABEL_COMPONENT, LABEL_COMPONENT_WORKSPACE_SUPERVISOR};
+
+    LabelSelector {
+        match_labels: Some(BTreeMap::from([(
+            LABEL_MANAGED_BY.to_string(),
+            LABEL_MANAGED_BY_VALUE.to_string(),
+        )])),
+        match_expressions: workspace_pool.then(|| {
+            vec![LabelSelectorRequirement {
+                key: LABEL_COMPONENT.into(),
+                operator: "NotIn".into(),
+                values: Some(vec![LABEL_COMPONENT_WORKSPACE_SUPERVISOR.into()]),
+            }]
+        }),
+    }
+}
+
 fn managed_ssh_network_policy(namespace: &str, config: &KubernetesComputeConfig) -> NetworkPolicy {
     NetworkPolicy {
         metadata: ObjectMeta {
@@ -7548,13 +7624,9 @@ fn managed_ssh_network_policy(namespace: &str, config: &KubernetesComputeConfig)
             ..Default::default()
         },
         spec: Some(NetworkPolicySpec {
-            pod_selector: Some(LabelSelector {
-                match_labels: Some(BTreeMap::from([(
-                    LABEL_MANAGED_BY.to_string(),
-                    LABEL_MANAGED_BY_VALUE.to_string(),
-                )])),
-                ..Default::default()
-            }),
+            pod_selector: Some(managed_ssh_pod_selector(
+                config.supervisor_topology == Some(SupervisorTopology::Workspace),
+            )),
             policy_types: Some(vec!["Ingress".to_string()]),
             ingress: Some(vec![NetworkPolicyIngressRule {
                 from: Some(vec![NetworkPolicyPeer {

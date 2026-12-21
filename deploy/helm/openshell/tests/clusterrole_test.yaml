@@ -307,7 +307,7 @@ tests:
             resourceNames: ["openshell-supervisor"]
             verbs: ["patch"]
 
-  - it: limits cleanup of disabled workspace resources to the supervisor name
+  - it: limits workspace cleanup and SSH selector migration to their fixed names
     set:
       gatewayConfig:
         openshell.drivers.kubernetes:
@@ -330,6 +330,13 @@ tests:
             resources: ["networkpolicies"]
             resourceNames: ["openshell-supervisor"]
             verbs: ["delete"]
+      - contains:
+          path: rules
+          content:
+            apiGroups: ["networking.k8s.io"]
+            resources: ["networkpolicies"]
+            resourceNames: ["openshell-sandbox-ssh"]
+            verbs: ["patch"]
       - notExists:
           path: rules[?(@.resources[0] == "networkpolicies" && !@.resourceNames)].verbs[?(@ == "delete")]
       - notExists:

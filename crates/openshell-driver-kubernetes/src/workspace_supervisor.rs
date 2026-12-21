@@ -849,6 +849,7 @@ impl KubernetesComputeDriver {
             )
             .await?;
         } else {
+            self.narrow_legacy_ssh_policy(namespace).await?;
             self.remove_owned_workspace_resource::<NetworkPolicy>(
                 workspace,
                 namespace,
@@ -1720,6 +1721,110 @@ mod tests {
             assert_eq!(security["seccompProfile"]["type"], "RuntimeDefault");
             assert_eq!(objects[&key]["metadata"]["resourceVersion"], "1");
         }
+    }
+
+    #[tokio::test]
+    async fn workspace_ssh_ingress_does_not_isolate_supervisors_after_policy_disable() {
+        use kube::core::{Selector, SelectorExt as _};
+
+        let ns = "openshell-gw1-team-a";
+        let policies = format!("/apis/networking.k8s.io/v1/namespaces/{ns}/networkpolicies");
+        let ssh = format!("{policies}/openshell-sandbox-ssh");
+        let runtime = format!("{policies}/openshell-supervisor");
+        for ssh_enabled in [false, true] {
+            let store = MockKubeStore::default();
+            store.insert(
+                "/api/v1/namespaces/openshell",
+                serde_json::json!({"apiVersion":"v1", "kind":"Namespace", "metadata":{"name":"openshell"}}),
+            );
+            let (original, _) = workspace_driver(&store);
+            original.ensure_namespace("team-a").await.unwrap();
+            assert!(store.objects.lock().unwrap().contains_key(&runtime));
+
+            let (mut driver, shared) = workspace_driver(&store);
+            let mut config = shared.config().clone();
+            config
+                .workspace_pool
+                .as_mut()
+                .unwrap()
+                .network_policy_enabled = false;
+            driver.config.shared_supervisor = Some(config.clone());
+            driver.shared_supervisor =
+                Some(SharedSupervisor::new(config, shared.supervision().clone()));
+            driver.config.managed_ssh_ingress = crate::config::ManagedSshIngressConfig {
+                enabled: ssh_enabled,
+                gateway_namespace: "openshell".into(),
+                gateway_pod_selector: BTreeMap::from([("app".into(), "gateway".into())]),
+            };
+            // The previous chart selected every managed Pod for SSH. Disabling
+            // the workspace policy must not leave that as the only ingress.
+            let legacy = serde_json::json!({
+                "apiVersion":"networking.k8s.io/v1", "kind":"NetworkPolicy",
+                "metadata":{"name":"openshell-sandbox-ssh", "namespace":ns, "uid":"ssh-uid",
+                            "resourceVersion":"17", "labels":{(LABEL_MANAGED_BY):LABEL_MANAGED_BY_VALUE}},
+                "spec":{"podSelector":{"matchLabels":{(LABEL_MANAGED_BY):LABEL_MANAGED_BY_VALUE}},
+                        "policyTypes":["Ingress"], "ingress":[{"ports":[{"port":2222,"protocol":"TCP"}],
+                            "from":[{"podSelector":{"matchLabels":{"app":"gateway"}},
+                                     "namespaceSelector":{"matchLabels":{"kubernetes.io/metadata.name":"openshell"}}}]}]}
+            });
+            store.insert(&ssh, legacy.clone());
+            driver.ensure_namespace("team-a").await.unwrap();
+            let objects = store.objects.lock().unwrap();
+            assert!(!objects.contains_key(&runtime));
+            assert_eq!(
+                store
+                    .patched
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|p| *p == &ssh)
+                    .count(),
+                1
+            );
+            let spec = &objects[&ssh]["spec"];
+            assert_eq!(spec["ingress"], legacy["spec"]["ingress"]);
+            let selector: LabelSelector =
+                serde_json::from_value(spec["podSelector"].clone()).unwrap();
+            let selector = Selector::try_from(selector).unwrap();
+            assert!(selector.matches(&BTreeMap::from([(
+                LABEL_MANAGED_BY.into(),
+                LABEL_MANAGED_BY_VALUE.into()
+            )])));
+            assert!(!selector.matches(&workspace_supervisor_selector_labels("gw1", "team-a")));
+        }
+    }
+
+    #[tokio::test]
+    async fn workspace_ssh_migration_preserves_foreign_and_concurrently_replaced_policies() {
+        let ns = "openshell-gw1-team-a";
+        let path = format!(
+            "/apis/networking.k8s.io/v1/namespaces/{ns}/networkpolicies/openshell-sandbox-ssh"
+        );
+        let store = MockKubeStore::default();
+        let (driver, _) = workspace_driver(&store);
+        let foreign = serde_json::json!({
+            "apiVersion":"networking.k8s.io/v1", "kind":"NetworkPolicy",
+            "metadata":{"name":"openshell-sandbox-ssh", "uid":"other", "resourceVersion":"2"},
+            "spec":{"podSelector":{"matchLabels":{(LABEL_MANAGED_BY):LABEL_MANAGED_BY_VALUE}}}
+        });
+        store.insert(&path, foreign.clone());
+        driver.narrow_legacy_ssh_policy(ns).await.unwrap();
+        assert!(store.patched.lock().unwrap().is_empty());
+
+        let mut owned = foreign.clone();
+        owned["metadata"]["uid"] = "original".into();
+        owned["metadata"]["resourceVersion"] = "1".into();
+        owned["metadata"]["labels"] =
+            serde_json::json!({(LABEL_MANAGED_BY):LABEL_MANAGED_BY_VALUE});
+        store.insert(&path, owned);
+        store
+            .replace_before_patch
+            .lock()
+            .unwrap()
+            .insert(path.clone(), foreign.clone());
+        assert!(driver.narrow_legacy_ssh_policy(ns).await.is_err());
+        assert_eq!(store.objects.lock().unwrap()[&path], foreign);
+        assert!(store.patched.lock().unwrap().is_empty());
     }
 
     #[tokio::test]

@@ -820,12 +820,17 @@ token `Secret`, gateway CA copy, `Service`, `Deployment`, `PodDisruptionBudget`
 (when `supervisor.podDisruptionBudget.enabled` is `true`), and same-namespace
 `NetworkPolicy` (when `networkPolicy.enabled` is `true`). If you disable either
 setting, the gateway removes the corresponding resource the next time it
-reconciles that workspace after the upgrade. It leaves resources owned by
+reconciles that workspace after the upgrade. The managed SSH policy applies
+to sandbox Pods and excludes workspace supervisors. On upgrade, the gateway
+narrows the old SSH selector before removing the supervisor policy so
+workloads can still reach the runtime port. It leaves resources owned by
 other workspaces or applications alone.
 
-The supervisor's Pod-bound token proves its managed namespace and required
-labels, and its session JWT is bound to that workspace, so a supervisor in one
-workspace cannot claim or serve sandboxes in another workspace.
+The supervisor's session JWT is bound to its workspace. Each time a supervisor
+connects, the gateway checks its Pod-bound token and verifies the live Pod's
+namespace, UID, and labels. Before sending assignments or routing information,
+the gateway checks the Pod again. If you delete and recreate a workspace with
+the same name, a supervisor from the old workspace cannot receive new assignments.
 
 Because the driver provisions each workspace supervisor lazily when the
 namespace is created, the first sandbox in a new workspace waits up to

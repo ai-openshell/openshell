@@ -81,6 +81,23 @@ impl SupervisorTokenAuthenticator {
         self
     }
 
+    /// Recheck the Pod on an already authenticated workspace stream. Deletion
+    /// may have been handled by a different gateway replica.
+    pub async fn check_workspace_pod(
+        &self,
+        workspace: &str,
+        name: &str,
+        uid: &str,
+    ) -> Result<(), tonic::Status> {
+        self.workspace_identity
+            .as_ref()
+            .ok_or_else(|| {
+                tonic::Status::permission_denied("missing workspace supervisor resolver")
+            })?
+            .check_pod(workspace, name, uid)
+            .await
+    }
+
     /// Resolve the pod identity accompanying a verified supervisor token.
     /// Returns the verified Pod and token expiry. Resolved only after the
     /// supervisor token verified, so callers without it can't trigger a
@@ -220,20 +237,25 @@ impl Authenticator for SupervisorTokenAuthenticator {
         let identity = self
             .resolve_identity(headers, authenticated.workspace.as_deref())
             .await?;
-        // The stream ends when either token expires, so it never outlives
-        // the Pod that proved the node or workspace identity.
+        // Credential expiry bounds the stream even when the Pod stays live.
         let expires_at = identity
             .as_ref()
             .and_then(|(_, identity_expires_at)| *identity_expires_at)
             .map_or(authenticated.expires_at, |identity_expires_at| {
                 authenticated.expires_at.min(identity_expires_at)
             });
-        let (node, pod_name, pod_ip) = match identity {
-            Some((pod, _)) => (pod.node_name, Some(pod.pod_name), pod.pod_ip),
-            None => (None, None, None),
+        let (node, pod_name, pod_ip, pod_uid) = match identity {
+            Some((pod, _)) => (
+                pod.node_name,
+                Some(pod.pod_name),
+                pod.pod_ip,
+                Some(pod.pod_uid),
+            ),
+            None => (None, None, None, None),
         };
         Ok(Authentication::Accepted(Principal::Supervisor(
             SupervisorPrincipal {
+                pod_uid,
                 identity: HostIdentity {
                     subject: authenticated.subject,
                     token_id: authenticated.token_id.to_string(),
@@ -536,6 +558,7 @@ mod tests {
         {
             Authentication::Accepted(Principal::Supervisor(supervisor)) => {
                 assert_eq!(supervisor.identity.workspace.as_deref(), Some("team-a"));
+                assert_eq!(supervisor.pod_uid.as_deref(), Some("uid-a"));
                 assert_eq!(
                     supervisor.identity.pod_ip,
                     Some("10.0.0.7".parse().unwrap())

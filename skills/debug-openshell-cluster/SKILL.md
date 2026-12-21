@@ -1707,6 +1707,10 @@ token `Secret`, `Service`, `Deployment`, `PodDisruptionBudget` (when
 (`openshell-<gateway-id>-<workspace>`). If a disabled budget or policy remains
 after the gateway reconciles the workspace, check the ownership labels and
 the gateway's permission to delete that specific resource name.
+If workload connections to the runtime port fail after disabling the
+supervisor policy, inspect `openshell-sandbox-ssh` in the workspace namespace.
+Its selector must exclude `openshell.ai/component=workspace-supervisor`.
+The gateway needs patch permission on that policy to narrow an older selector.
 Each supervisor's member ID is
 `<workspace>/<pod-name>` and its JWT is scoped to that workspace; see the
 [per-workspace supervisor guide](https://docs.nvidia.com/openshell/latest/kubernetes/high-availability#run-one-supervisor-per-workspace).
