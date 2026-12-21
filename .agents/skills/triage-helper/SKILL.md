@@ -25,8 +25,8 @@ Usage:
 Your first message to the user is the submitter stats. For an issue, the triage report comes in a later message.
 
 1. **Run the submitter script** (below). Its `is_pr` field says whether N is a PR.
-2. **If N is a PR,** send the submitter section without "Triage is running." and end your turn. `triage-issue` handles issues only: never start it for a PR.
-3. **If N is an issue, start the triage in a background subagent** in the same turn, with this prompt:
+2. **If N is a PR, or the user asked only about the submitter** (who filed it, what they have contributed), send the submitter section without "Triage is running." and end your turn. `triage-issue` handles issues only: never start it for a PR, or for an issue the user did not ask to triage, assess, or review.
+3. **If N is an issue the user asked to triage, assess, or review, start the triage in a background subagent** in the same turn, with this prompt:
    > Use the `triage-issue` skill on ai-openshell/openshell issue #N. In your final report, write every issue or PR reference as `[#N](https://github.com/ai-openshell/openshell/issues/N)`.
 
    If the user asked for a dry run, add: "Dry run: do not post comments, change labels, or close anything."
@@ -80,7 +80,7 @@ Every issue or PR number you write in chat is a markdown link whose text is `#N`
 bash <this-skill-dir>/scripts/submitter.sh <issue-or-pr-number>
 ```
 
-It prints JSON with the item type (`is_pr`), the author's profile, their association with the repository, and their PR and issue counts in the repo **excluding the item being triaged**. `counts_excluding_this_item` is null when GitHub Search returned a partial result set; write "unavailable" for the PR and issue lines then. Every call it makes is a read-only GET.
+It prints JSON with the item type (`is_pr`), the author's profile, their association with the repository, and their PR and issue counts in the repo **excluding the item being triaged**. `counts_excluding_this_item` is null when a GitHub search failed or returned a partial result set; write "unavailable" for the PR and issue lines then. Every call it makes is a read-only GET.
 
 The submitter message, filled from the JSON:
 
@@ -99,7 +99,7 @@ Affiliation comes only from the profile `company` field. `author_association` is
 |---|---|
 | Waiting for the triage report before showing submitter stats | Stats go out first, while the subagent runs |
 | Running `triage-issue` inline in this session | Always run it in a background subagent |
-| Starting `triage-issue` for a PR | Check `is_pr` first; a PR gets the submitter section only |
+| Starting `triage-issue` for a PR or a submitter-only question | Check `is_pr` and what was asked; those get the submitter section only |
 | Bare `#3967` in chat | `[#3967](https://github.com/ai-openshell/openshell/issues/3967)` |
 | Counting the triaged item as one of their open issues or PRs | Use the script's counts; they already exclude it |
 | Inferring employer from association or org membership | Report the `company` field and the association as given |
