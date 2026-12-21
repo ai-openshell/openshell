@@ -20,7 +20,7 @@ name = "openshell_service_router_envoy"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-envoy-proxy-dynamic-modules-rust-sdk = { git = "https://github.com/envoyproxy/envoy", rev = "9e5580933739775e8bce696a57a2e1bc99368f23" }
+envoy-proxy-dynamic-modules-rust-sdk = { git = "https://github.com/envoyproxy/envoy", rev = "b2d89e0ae53916f28770771fbdd49c5c99c5c5a2" }
 openshell-core = { path = "../openshell-core" }
 openshell-sdk = { path = "../openshell-sdk" }
 serde = { version = "1", features = ["derive"] }
@@ -30,7 +30,7 @@ tonic = "0.14"
 url = "2.5.9"
 
 [dev-dependencies]
-envoy-proxy-dynamic-modules-rust-sdk = { git = "https://github.com/envoyproxy/envoy", rev = "9e5580933739775e8bce696a57a2e1bc99368f23", features = ["mock"] }
+envoy-proxy-dynamic-modules-rust-sdk = { git = "https://github.com/envoyproxy/envoy", rev = "b2d89e0ae53916f28770771fbdd49c5c99c5c5a2", features = ["mock"] }
 openshell-crypto = { path = "../openshell-crypto", default-features = false, features = ["aws-lc"] }
 rcgen = { version = "0.14.10", default-features = false, features = ["pem"] }
 rustls = { version = "0.23", default-features = false, features = ["std", "logging", "tls12"] }

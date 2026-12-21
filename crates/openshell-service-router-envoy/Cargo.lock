@@ -811,7 +811,7 @@ dependencies = [
 [[package]]
 name = "envoy-proxy-dynamic-modules-rust-sdk"
 version = "0.1.0"
-source = "git+https://github.com/envoyproxy/envoy?rev=9e5580933739775e8bce696a57a2e1bc99368f23#9e5580933739775e8bce696a57a2e1bc99368f23"
+source = "git+https://github.com/envoyproxy/envoy?rev=b2d89e0ae53916f28770771fbdd49c5c99c5c5a2#b2d89e0ae53916f28770771fbdd49c5c99c5c5a2"
 dependencies = [
  "bindgen",
  "mockall",
