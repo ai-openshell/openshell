@@ -486,7 +486,8 @@ pub fn print_plain_step(provision_start: Instant, step: ProvisioningStep, detail
 /// Current snapshots may still report an unschedulable dedicated supervisor.
 #[derive(Default)]
 pub struct SchedulingProgress {
-    workload_bound: bool,
+    // After a binding or a cleared wait, only a new snapshot can establish another wait.
+    snapshot_only: bool,
     last_notice: Option<String>,
 }
 
@@ -495,22 +496,25 @@ impl SchedulingProgress {
         if self.last_notice.as_deref() == notice {
             return false;
         }
+        if notice.is_none() {
+            self.snapshot_only = true;
+        }
         self.last_notice = notice.map(str::to_owned);
         true
     }
 
     pub fn skip_event(&mut self, event: &PlatformEvent, plain: bool) -> bool {
-        if !self.workload_bound
+        if !self.snapshot_only
             && event.source == "kubernetes"
             && matches!(event.reason.as_str(), "Scheduled" | "Pulling" | "Pulled")
         {
-            self.workload_bound = true;
+            self.snapshot_only = true;
             self.last_notice = None;
         }
         if !is_waiting_to_schedule_event(event) {
             return false;
         }
-        if self.workload_bound && event.source == "kubernetes" {
+        if self.snapshot_only && event.source == "kubernetes" {
             return true;
         }
         let notice = event
@@ -518,7 +522,8 @@ impl SchedulingProgress {
             .get(PROGRESS_ACTIVE_DETAIL_KEY)
             .filter(|detail| !detail.is_empty())
             .map_or_else(|| event.message.trim(), |detail| detail.trim());
-        plain && !self.update_notice(Some(notice))
+        let changed = self.update_notice(Some(notice));
+        plain && !changed
     }
 }
 
@@ -1518,6 +1523,22 @@ mod tests {
             );
             assert!(!d.spinner.message().contains(notice));
             d.clear();
+        }
+    }
+
+    #[test]
+    fn replay_after_cleared_snapshot_without_scheduled_event() {
+        for plain in [false, true] {
+            let mut progress = SchedulingProgress::default();
+            let failure = platform_event("FailedScheduling", "insufficient memory");
+            // An initial snapshot without a wait does not rule out a live failure.
+            assert!(!progress.update_notice(None));
+            assert!(!progress.skip_event(&failure, plain));
+            assert!(!progress.update_notice(Some("insufficient memory")));
+            assert!(progress.update_notice(None));
+            assert!(progress.skip_event(&failure, plain));
+            // A fresh snapshot can still report a supervisor wait.
+            assert!(progress.update_notice(Some("Insufficient cpu")));
         }
     }
 

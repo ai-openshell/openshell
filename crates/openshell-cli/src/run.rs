@@ -1563,10 +1563,10 @@ async fn sandbox_create_boxed(
                         message
                     }
                 });
+                let changed = scheduling.update_notice(notice);
                 if let Some(d) = display.as_interactive_mut() {
                     d.set_scheduling_notice(notice);
-                } else if display.is_plain() && scheduling.update_notice(notice) && notice.is_some()
-                {
+                } else if display.is_plain() && changed && notice.is_some() {
                     print_plain_step(provision_start, ProvisioningStep::WaitingToSchedule, notice);
                 }
             }

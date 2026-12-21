@@ -2173,6 +2173,14 @@ pub(super) fn redact_sandbox_for_caller(
 }
 
 fn redact_platform_event_scheduling_diagnostics(event: &mut openshell_core::proto::PlatformEvent) {
+    if event.source == "kubernetes" && event.reason == "Scheduled" {
+        // The scheduler includes the destination node in the assignment message.
+        event.message = "Sandbox allocated".to_string();
+        event
+            .metadata
+            .remove(openshell_core::progress::PROGRESS_ACTIVE_DETAIL_KEY);
+        return;
+    }
     if !openshell_core::progress::is_waiting_to_schedule_event(event) {
         return;
     }
@@ -16541,6 +16549,67 @@ mod tests {
             }
         }
 
+        const ASSIGNMENT: &str = "Successfully assigned default/workload-pod to private-node-17";
+
+        fn successful_scheduling_event(ts_ms: i64) -> SandboxStreamEvent {
+            use openshell_core::progress::{
+                PROGRESS_STEP_PULLING_IMAGE, PROGRESS_STEP_REQUESTING_SANDBOX,
+                mark_progress_active, mark_progress_complete,
+            };
+            let mut metadata = HashMap::new();
+            mark_progress_complete(
+                &mut metadata,
+                PROGRESS_STEP_REQUESTING_SANDBOX,
+                "Sandbox allocated",
+            );
+            mark_progress_active(&mut metadata, PROGRESS_STEP_PULLING_IMAGE);
+            openshell_core::progress::mark_progress_detail(&mut metadata, ASSIGNMENT);
+            SandboxStreamEvent {
+                payload: Some(Payload::Event(PlatformEvent {
+                    event_time: openshell_core::time::timestamp_from_millis(ts_ms).ok(),
+                    source: "kubernetes".to_string(),
+                    r#type: "Normal".to_string(),
+                    reason: "Scheduled".to_string(),
+                    message: ASSIGNMENT.to_string(),
+                    metadata,
+                })),
+                cursor: String::new(),
+            }
+        }
+
+        async fn assert_assignment(stream: &mut WatchSandboxStream, restricted: bool) {
+            use openshell_core::progress::{
+                PROGRESS_ACTIVE_STEP_KEY, PROGRESS_COMPLETE_STEP_KEY, PROGRESS_STEP_PULLING_IMAGE,
+                PROGRESS_STEP_REQUESTING_SANDBOX,
+            };
+            let Some(Payload::Event(ev)) = stream.next().await.unwrap().unwrap().payload else {
+                panic!("expected Scheduled platform event");
+            };
+            assert_eq!(ev.reason, "Scheduled");
+            assert_eq!(
+                ev.metadata
+                    .get(PROGRESS_ACTIVE_DETAIL_KEY)
+                    .map(String::as_str),
+                (!restricted).then_some(ASSIGNMENT),
+            );
+            assert_eq!(
+                ev.message,
+                if restricted {
+                    "Sandbox allocated"
+                } else {
+                    ASSIGNMENT
+                }
+            );
+            assert_eq!(
+                ev.metadata[PROGRESS_COMPLETE_STEP_KEY],
+                PROGRESS_STEP_REQUESTING_SANDBOX
+            );
+            assert_eq!(
+                ev.metadata[PROGRESS_ACTIVE_STEP_KEY],
+                PROGRESS_STEP_PULLING_IMAGE
+            );
+        }
+
         fn pod_scheduled_msg(sb: &Sandbox) -> &str {
             &sb.status
                 .as_ref()
@@ -16661,6 +16730,10 @@ mod tests {
             .tracing_log_bus
             .platform_event_bus
             .publish(&sandbox_id, failed_scheduling_event(1_000_000, raw_message));
+        state
+            .tracing_log_bus
+            .platform_event_bus
+            .publish(&sandbox_id, successful_scheduling_event(1_001_000));
         let mut streams = Vec::new();
         for (subject, role, expected) in callers {
             let mut stream = handle_watch_sandbox(
@@ -16686,6 +16759,7 @@ mod tests {
             };
             assert_eq!(pod_scheduled_msg(&sb), expected);
             assert_scheduling_event(&mut stream, expected).await;
+            assert_assignment(&mut stream, expected == WAITING_FOR_CAPACITY_MESSAGE).await;
             streams.push((stream, expected));
         }
 
@@ -16693,8 +16767,13 @@ mod tests {
             .tracing_log_bus
             .platform_event_bus
             .publish(&sandbox_id, failed_scheduling_event(1_005_000, raw_message));
+        state
+            .tracing_log_bus
+            .platform_event_bus
+            .publish(&sandbox_id, successful_scheduling_event(1_006_000));
         for (mut stream, expected) in streams {
             assert_scheduling_event(&mut stream, expected).await;
+            assert_assignment(&mut stream, expected == WAITING_FOR_CAPACITY_MESSAGE).await;
         }
     }
 

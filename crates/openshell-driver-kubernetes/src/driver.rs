@@ -6550,6 +6550,7 @@ impl KubernetesComputeDriver {
             let mut interval = tokio::time::interval(SANDBOX_RUNTIME_RECONCILE_INTERVAL);
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             interval.tick().await;
+            let mut reconciling = tokio::task::JoinSet::new();
             let mut periodic = tokio::task::JoinSet::new();
             let mut listed = std::collections::VecDeque::<Sandbox>::new();
             let mut before_list = 0;
@@ -6563,18 +6564,24 @@ impl KubernetesComputeDriver {
                     break;
                 }
                 let can_read = ended.is_none() && pending.len() < MAX_IN_FLIGHT_SNAPSHOTS;
-                // Publish the live backlog from before the tick first. Later updates and
-                // deletions can overtake a slow list and supersede its entries by ID.
+                // Live updates received during reconciliation precede the snapshot list.
+                // Later updates and deletions can supersede its entries by ID.
                 let listing = !periodic.is_empty() || !listed.is_empty();
                 tokio::select! {
-                    _ = interval.tick(), if !listing && ended.is_none() => {
+                    _ = interval.tick(), if !listing && reconciling.is_empty() && ended.is_none() => {
+                        let driver = driver.clone();
+                        reconciling.spawn(async move {
+                            driver.reconcile_sandbox_runtime_resources().await;
+                        });
+                    },
+                    Some(result) = reconciling.join_next(), if !reconciling.is_empty() => {
+                        if result.is_err() {
+                            continue;
+                        }
                         before_list = pending.len();
                         superseded.clear();
                         let driver = driver.clone();
-                        periodic.spawn(async move {
-                            driver.reconcile_sandbox_runtime_resources().await;
-                            driver.list_sandboxes().await
-                        });
+                        periodic.spawn(async move { driver.list_sandboxes().await });
                     },
                     Some(result) = periodic.join_next(), if !periodic.is_empty() => {
                         if let Ok(Ok(sandboxes)) = result {
@@ -15687,14 +15694,21 @@ mod tests {
             LiveBinding,
             LiveDeletion,
             PeriodicBinding,
+            BindingDuringReconciliation,
         }
 
         for change in [
             Change::LiveBinding,
             Change::LiveDeletion,
             Change::PeriodicBinding,
+            Change::BindingDuringReconciliation,
         ] {
-            let slow_watch = matches!(change, Change::PeriodicBinding);
+            let during_reconcile = matches!(change, Change::BindingDuringReconciliation);
+            let slow_watch = matches!(change, Change::PeriodicBinding) || during_reconcile;
+            let started = Arc::new(tokio::sync::Notify::new());
+            let start_signal = started.clone();
+            let release = Arc::new(tokio::sync::Notify::new());
+            let resume = release.clone();
             let listed = Arc::new(tokio::sync::Notify::new());
             let read = listed.clone();
             let mut reconciled = false;
@@ -15702,15 +15716,20 @@ mod tests {
             let client = Client::new(
                 tower::service_fn(move |req: http::Request<kube::client::Body>| {
                     let path = req.uri().path();
+                    let pause = during_reconcile && !reconciled && path.ends_with("/sandboxes");
+                    let resume = resume.clone();
+                    if pause {
+                        start_signal.notify_one();
+                    }
                     let body = if path.ends_with("/sandboxes") {
-                        // Reconciliation lists first. Only the subsequent snapshot list races the watch.
+                        // The first list reconciles resources. The second reads current pod state.
                         let items = match (reconciled, slow_watch) {
                             (false, _) => vec![],
                             (true, true) => vec![object("alpha")],
                             (true, false) => vec![object("alpha"), object("beta")],
                         };
+                        bound = slow_watch && (reconciled || !during_reconcile);
                         reconciled = true;
-                        bound = slow_watch;
                         serde_json::json!({"kind":"SandboxList","apiVersion":"agents.x-k8s.io/v1beta1","metadata":{}, "items":items})
                     } else if path.ends_with("/sandboxes/alpha") {
                         bound = true;
@@ -15730,6 +15749,9 @@ mod tests {
                     };
                     let slow = path.ends_with("/pods/beta");
                     async move {
+                        if pause {
+                            resume.notified().await;
+                        }
                         if slow {
                             tokio::time::sleep(Duration::from_secs(3)).await;
                         }
@@ -15774,15 +15796,27 @@ mod tests {
                 }
             };
             if slow_watch {
-                // Beta holds the old alpha snapshot in the ordered watch queue across the tick.
-                tokio::time::sleep(
-                    SANDBOX_RUNTIME_RECONCILE_INTERVAL
-                        .checked_sub(Duration::from_secs(1))
-                        .unwrap(),
-                )
-                .await;
+                // Queue alpha behind beta before the tick or while reconciliation is blocked.
+                if during_reconcile {
+                    tokio::time::timeout(Duration::from_secs(35), started.notified())
+                        .await
+                        .unwrap();
+                } else {
+                    tokio::time::sleep(
+                        SANDBOX_RUNTIME_RECONCILE_INTERVAL
+                            .checked_sub(Duration::from_secs(1))
+                            .unwrap(),
+                    )
+                    .await;
+                }
                 for name in ["beta", "alpha"] {
                     resources.send(Event::Apply(object(name))).await.unwrap();
+                }
+                if during_reconcile {
+                    tokio::time::timeout(Duration::from_secs(2), listed.notified())
+                        .await
+                        .expect("watch must read alpha while reconciliation is in flight");
+                    release.notify_one();
                 }
                 assert_eq!(next_update().await, ("beta".into(), Some(false)));
                 assert_eq!(next_update().await, ("alpha".into(), Some(true)));
