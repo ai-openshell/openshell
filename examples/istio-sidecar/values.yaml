@@ -1,4 +1,21 @@
 # SPDX-License-Identifier: Apache-2.0
+podLabels:
+  sidecar.istio.io/inject: "true"
+podAnnotations:
+  sidecar.istio.io/inject: "true"
+pkiInitJob:
+  podLabels:
+    sidecar.istio.io/inject: "false"
+  podAnnotations:
+    sidecar.istio.io/inject: "false"
+
+server:
+  disableTls: false
+
+# Preserve native gateway TLS on gateway, peer, and per-replica Services.
+service:
+  appProtocol: tcp
+
 gatewayConfig:
   openshell.drivers.kubernetes:
     image_pull_policy: if_not_present

@@ -174,8 +174,7 @@ profiles:
         path: /deploy/helm/releases/0/setValues
         value:
           server.disableTls: "false"
-  # Isolated Istio evaluation: namespace injection enrolls shared supervisors;
-  # the overlay explicitly enrolls gateway Pods and excludes PKI hook Jobs.
+  # Istio sidecars on gateway, supervisor, and workload Pods; PKI hooks opt out.
   # Replace the example Istiod Service IP before using this profile.
   - name: istio-shared-supervisor
     patches:
@@ -184,7 +183,7 @@ profiles:
         value: ../../../examples/istio-sidecar/values.yaml
       - op: add
         path: /deploy/helm/releases/0/valuesFiles/-
-        value: ../../../examples/istio-sidecar/shared/values.yaml
+        value: ../../../examples/istio-sidecar/values-shared.yaml
   - name: credential-driver-kubernetes-secrets
     patches:
       - op: add

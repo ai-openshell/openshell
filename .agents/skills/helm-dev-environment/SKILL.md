@@ -830,9 +830,9 @@ The suite checks mediated denials and independent listener positive controls;
 Kubernetes exec is used only for the latter, outside workload mediation.
 
 For shared-supervisor sidecar evaluation, use the `istio-shared-supervisor`
-Skaffold profile and [shared mesh fixture](../../../examples/istio-sidecar/shared/README.md).
-Enroll the namespace before deployment: the fixture includes gateway Pods and
-excludes only certificate hook Jobs. Set `service.appProtocol: tcp` so gateway,
+Skaffold profile and [Istio sidecar example](../../../examples/istio-sidecar/README.md).
+The common example values enroll gateway, supervisor, and workload Pods and
+exclude certificate hook Jobs. Set `service.appProtocol: tcp` so gateway,
 peer, and per-replica Services preserve native OpenShell TLS. The shared gateway
 topology uses the existing `trusted_sidecar` contract, requires Pod-bound host
 identity, and validates the live injected supervisor before accepting it.

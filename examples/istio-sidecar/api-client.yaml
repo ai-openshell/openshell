@@ -4,7 +4,7 @@
 apiVersion: v1
 kind: Pod
 metadata:
-  name: istio-shared-api-client
+  name: istio-api-client
   namespace: openshell
   labels:
     sidecar.istio.io/inject: "true"

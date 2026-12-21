@@ -25,7 +25,7 @@ contract. The test uses the namespace selected by `OPENSHELL_TEST_KUBE_NAMESPACE
 receiver named `upstream` on port 8080, and an injected client Pod named `outside`
 with Python and container name `agent`. The receiver must log request paths,
 return HTTP 200, and require mesh mTLS. The gateway can also be enrolled using
-the [shared fixture](../../../../../examples/istio-sidecar/shared/README.md),
+the [Istio sidecar example](../../../../../examples/istio-sidecar/README.md),
 with native gateway TLS and `service.appProtocol: tcp`.
 
 Supply the standard testkit gateway/profile, endpoint, CLI, kubeconfig, namespace,

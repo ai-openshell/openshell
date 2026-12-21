@@ -1,0 +1,9 @@
+# SPDX-License-Identifier: Apache-2.0
+# Optional shared-supervisor topology. Layer after values.yaml.
+gatewayConfig:
+  openshell.drivers.kubernetes:
+    supervisor_topology: gateway
+
+supervisor:
+  replicas: 2
+  requireIdentityToken: true
