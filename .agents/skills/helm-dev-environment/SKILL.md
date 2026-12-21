@@ -518,27 +518,21 @@ manual edits in the worktree.
 
 ### KEDA and Prometheus autoscaling
 
-Use a separate Kubernetes 1.34 or newer cluster to exercise gateway and shared
-supervisor autoscaling. The example uses a distinct name and port so it does not
-reuse another worktree's cluster. `HELM_K3S_IMAGE` selects the k3s image only when
-creating a cluster; it does not upgrade an existing one. The tolerance flag
-enables `HPAConfigurableTolerance` on both the API server and controller manager
-at creation. A Kubernetes version number alone does not establish support.
+Use a separate cluster to exercise gateway and shared supervisor autoscaling.
+The example uses a distinct name and port so it does not reuse another
+worktree's cluster.
 
 ```shell
 export HELM_K3S_CLUSTER_NAME=openshell-keda-dev
 export HELM_K3S_LB_HOST_PORT=18080
-export HELM_K3S_IMAGE=rancher/k3s:v1.34.3-k3s1
-export HELM_K3S_HPA_CONFIGURABLE_TOLERANCE=true
 mise run helm:k3s:create
 mise run helm:k3s:autoscaling:install
 export KUBECONFIG="$PWD/kubeconfig"
 ```
 
 The install task always selects this cluster's explicit `k3d-<name>` context.
-It verifies that the API retains HPA tolerance and that k3s's Metrics Server is
-available, installs KEDA chart 2.21.1 and Prometheus
-chart 31.2.0, and waits for the KEDA CRD. Prometheus uses a 2Gi local PVC and
+It verifies that k3s's Metrics Server is available, installs KEDA chart 2.21.1
+and Prometheus chart 31.2.0, and waits for the KEDA CRD. Prometheus uses a 2Gi local PVC and
 six-hour retention. It scrapes each gateway and supervisor metrics port every
 15 seconds, preserving `namespace`, `pod`, and `openshell_release` labels.
 It also collects deployment readiness through kube-state-metrics and container
@@ -576,9 +570,11 @@ these changes together in a Helm upgrade. The native HPA has no capacity trigger
 
 For a capacity-only check, layer an overlay setting both deployments'
 `targetCPUUtilizationPercentage` and `targetMemoryAverageValue` to null. Six
-allocated slots fit two supervisors at 75%; the seventh requires three. Ten
-slots require four supervisors, which exceed two gateways' 75% capacity and
-require a third gateway. Prepared runtimes and charged reservations count too.
+allocated slots fit two supervisors at 75%; the seventh reaches 87.5% and
+requires three. Ten slots reach 83.3% of three supervisors and require four,
+which require a third gateway. These scale-up loads exceed the usual 10%
+HPA tolerance around the 75% target. Prepared runtimes and charged reservations
+count too.
 Adding replicas does not move healthy sandbox owners. Downscaling waits five
 minutes and removes at most one replica every two minutes; allow exec or app
 streams to reconnect through ownership handoffs and check workload identity.
@@ -600,8 +596,8 @@ nix run .#openshell-test-runner -- run --matrix tests/suites/ci-matrix.yaml \
 ```
 
 The installer provisions KEDA and Prometheus; the test creates real sandboxes
-to cross the 75% capacity thresholds, checks exact-threshold holds and
-stabilized scale-in, and probes workload continuity. CPU/memory triggers are
+to cross the HPA deadband around the 75% capacity targets, checks holds at target
+occupancy and stabilized scale-in, and probes workload continuity. CPU/memory triggers are
 disabled only for this capacity fixture. It uses shorter scale-down timings
 than the development profile and does not patch Deployment replicas.
 

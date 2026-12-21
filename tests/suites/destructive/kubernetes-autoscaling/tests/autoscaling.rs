@@ -83,8 +83,7 @@ impl Fleet {
         ))
     }
 
-    /// Inspect raw JSON: the suite's Kubernetes client also supports 1.33,
-    /// whose typed HPA model predates configurable tolerance.
+    /// Inspect KEDA ownership and live external metrics through the API.
     async fn controllers(&self) -> Result {
         for name in [&self.gateway, &self.supervisor] {
             let object = self
@@ -118,11 +117,14 @@ impl Fleet {
                     }),
                 "KEDA does not own HPA {hpa_name}: {hpa}"
             );
-            let tolerance = &hpa["spec"]["behavior"]["scaleUp"]["tolerance"];
-            testkit::ensure!(
-                tolerance.as_str() == Some("0") || tolerance.as_f64() == Some(0.0),
-                "the API server discarded scaleUp.tolerance=0 on {hpa_name}: {hpa}"
-            );
+            for direction in ["scaleUp", "scaleDown"] {
+                testkit::ensure!(
+                    object["spec"]["advanced"]["horizontalPodAutoscalerConfig"]["behavior"]
+                        [direction]["tolerance"]
+                        .is_null(),
+                    "{name} must use the cluster-wide HPA tolerance: {object}"
+                );
+            }
             testkit::ensure!(
                 hpa["spec"]["behavior"]["scaleDown"]["stabilizationWindowSeconds"] == 60,
                 "{hpa_name} did not retain scale-in stabilization: {hpa}"
@@ -392,8 +394,8 @@ async fn exercise(cx: &Context, fleet: &Fleet) -> Result {
     Ok(())
 }
 
-/// Real sandbox allocation crossing 75% scales shared supervisors and then
-/// gateways; exact threshold occupancy holds, and stabilized scale-in keeps
+/// Real sandbox allocation beyond the HPA deadband scales supervisors and
+/// gateways; target occupancy holds, and stabilized scale-in keeps
 /// the survivor's process, exec, policy-mediated network and log API working.
 #[testkit::test]
 async fn capacity_scaling_preserves_workloads(cx: &mut Context) -> Result {

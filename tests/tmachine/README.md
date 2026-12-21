@@ -233,8 +233,8 @@ Implementation fields go beside `name` for universal features or inside the sele
 
 On `ubuntu-k3s`, `additional-ca`, `ipv6`, `keycloak`, `oidc` and `otlp` are features. PostgreSQL, OpenBao, SPIRE, the corporate proxy and the content guard are still set up with Ansible at install time (`ansible/playbooks/k3s-*.yaml` and the `k3s-*` installers). Installers stay for choices made at install time: TLS, HA, the Agent Sandbox release, things built from the commit under test.
 
-`ubuntu-k3s-autoscaling` is a separate base with k3s 1.34.3 and configurable
-HPA tolerance enabled. Pair it with `k3s-autoscaling` for the
+`ubuntu-k3s-autoscaling` uses the same Kubernetes runtime as `ubuntu-k3s`.
+Pair it with `k3s-autoscaling` for the
 `destructive/kubernetes-autoscaling` suite. Its pinned offline inputs include
 the official KEDA and Prometheus charts and their images; the installer
 provisions the controllers, metric storage, and PostgreSQL before OpenShell.

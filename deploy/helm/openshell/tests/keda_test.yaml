@@ -12,7 +12,7 @@ release:
   namespace: openshell
 capabilities:
   majorVersion: 1
-  minorVersion: 34
+  minorVersion: 33
 values:
   - ../ci/values-keda.yaml
 tests:
@@ -33,7 +33,7 @@ tests:
           path: spec.scaleTargetRef.name
           value: openshell-supervisor
         documentIndex: 1
-  - it: combines CPU memory and capacity with precise scale-up and gradual scale-down
+  - it: combines CPU memory and capacity with gradual scale-down
     template: templates/scaledobjects.yaml
     documentIndex: 0
     asserts:
@@ -63,9 +63,6 @@ tests:
       - equal:
           path: spec.triggers[2].metricType
           value: AverageValue
-      - equal:
-          path: spec.advanced.horizontalPodAutoscalerConfig.behavior.scaleUp.tolerance
-          value: "0"
       - equal:
           path: spec.advanced.horizontalPodAutoscalerConfig.behavior.scaleDown.policies[0]
           value:
@@ -138,19 +135,21 @@ tests:
           path: spec.triggers[2].metadata.threshold
           value: "0.8"
         documentIndex: 1
-  - it: encodes fractional HPA tolerances as Kubernetes quantities
+  - it: uses cluster-wide HPA tolerance for both deployments
     template: templates/scaledobjects.yaml
-    set:
-      keda.scaleUpTolerance: 0.01
-      autoscaling.behavior.scaleDown.tolerance: 0.05
-    documentIndex: 0
     asserts:
-      - equal:
+      - notExists:
           path: spec.advanced.horizontalPodAutoscalerConfig.behavior.scaleUp.tolerance
-          value: "0.01"
-      - equal:
+        documentIndex: 0
+      - notExists:
           path: spec.advanced.horizontalPodAutoscalerConfig.behavior.scaleDown.tolerance
-          value: "0.05"
+        documentIndex: 0
+      - notExists:
+          path: spec.advanced.horizontalPodAutoscalerConfig.behavior.scaleUp.tolerance
+        documentIndex: 1
+      - notExists:
+          path: spec.advanced.horizontalPodAutoscalerConfig.behavior.scaleDown.tolerance
+        documentIndex: 1
   - it: supports Prometheus authentication references
     template: templates/scaledobjects.yaml
     set:

@@ -75,9 +75,6 @@ Environment:
                                Override to share a single cluster across worktrees.
   HELM_K3S_KUBECONFIG          kubeconfig file to write/merge (default: repo kubeconfig or \$KUBECONFIG)
   HELM_K3S_LB_HOST_PORT        Host port mapped to load balancer port 80 (default: 8080)
-  HELM_K3S_IMAGE               Optional k3s image, e.g. rancher/k3s:v1.34.3-k3s1 for KEDA
-  HELM_K3S_HPA_CONFIGURABLE_TOLERANCE
-                               Set true at cluster creation to enable HPAConfigurableTolerance
   HELM_K3S_PRELOAD_SANDBOX_IMAGE
                                Sandbox image to docker pull and import into k3d
                                (default: ${DEFAULT_SANDBOX_PRELOAD_IMAGE}; set empty to skip)
@@ -406,18 +403,8 @@ EOF
     k3d cluster start "${CLUSTER_NAME}"
   else
     echo "Creating k3d cluster '${CLUSTER_NAME}'..."
-    local cluster_args=(--agents "${HELM_K3S_AGENT_COUNT:-0}")
-    if [[ -n "${HELM_K3S_IMAGE:-}" ]]; then
-      cluster_args+=(--image "${HELM_K3S_IMAGE}")
-    fi
-    if [[ "${HELM_K3S_HPA_CONFIGURABLE_TOLERANCE:-false}" == "true" ]]; then
-      cluster_args+=(
-        --k3s-arg "--kube-apiserver-arg=feature-gates=HPAConfigurableTolerance=true@server:0"
-        --k3s-arg "--kube-controller-manager-arg=feature-gates=HPAConfigurableTolerance=true@server:0"
-      )
-    fi
     k3d cluster create "${CLUSTER_NAME}" \
-      "${cluster_args[@]}" \
+      --agents "${HELM_K3S_AGENT_COUNT:-0}" \
       --wait \
       --kubeconfig-update-default=false \
       --kubeconfig-switch-context=false \

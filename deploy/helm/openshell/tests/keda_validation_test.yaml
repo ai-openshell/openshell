@@ -4,7 +4,7 @@ templates:
   - templates/scaledobjects.yaml
 capabilities:
   majorVersion: 1
-  minorVersion: 34
+  minorVersion: 33
 values:
   - ../ci/values-keda.yaml
 tests:
@@ -57,10 +57,3 @@ tests:
     asserts:
       - failedTemplate:
           errorMessage: supervisor.autoscaling.maxReplicas (6) exceeds autoscaling.maxReplicas (2) * supervisor.pool.maxMembersPerGateway (2) = 4; add gateway replicas or raise maxMembersPerGateway
-  - it: requires a Kubernetes version with configurable HPA tolerance
-    capabilities:
-      majorVersion: 1
-      minorVersion: 33
-    asserts:
-      - failedTemplate:
-          errorMessage: KEDA capacity scaling requires Kubernetes 1.34 or newer for configurable HPA tolerance

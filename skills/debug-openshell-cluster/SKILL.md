@@ -1542,13 +1542,9 @@ kube-state-metrics deployment readiness. Missing snapshots, observations older
 than `keda.prometheus.snapshotMaxAgeSeconds`, and unavailable deployment
 observations prevent downscale. A leaving member or unresolved ownership
 holds the current replicas. CPU or memory may still request scale-up. Check
-the ScaledObject's conditions and generated HPA events. KEDA capacity scaling
-requires Kubernetes 1.34 or newer and configurable HPA tolerance; its default
-zero scale-up tolerance makes 75% the actual capacity target. Check that
-`spec.behavior.scaleUp.tolerance` is retained
-on the generated HPA. Kubernetes can silently drop it when the API server's
-`HPAConfigurableTolerance` feature gate is disabled; enable the gate on both
-the API server and controller manager. Ensure no other
+the ScaledObject's conditions and generated HPA events. Capacity targets follow
+the cluster's standard HPA tolerance: with the usual 10% tolerance, a 75%
+target starts scale-up above approximately 82.5% allocation. Ensure no other
 HPA targets the same Deployment. See the published High Availability guide
 for configuration and provider migration.
 

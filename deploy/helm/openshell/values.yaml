@@ -455,8 +455,6 @@ keda:
     snapshotMaxAgeSeconds: 60
   # -- KEDA polling interval in seconds. Active replica scaling also follows the HPA sync interval.
   pollingInterval: 15
-  # -- KEDA HPA scale-up tolerance. Zero enforces the configured capacity target; requires Kubernetes 1.34 or newer with HPAConfigurableTolerance enabled.
-  scaleUpTolerance: 0
 
 probes:
   startup:

@@ -5,13 +5,6 @@
 {{- $a := ternary $root.Values.autoscaling $root.Values.supervisor.autoscaling (eq $component "gateway") | default dict }}
 {{- if and $a.enabled (eq ($a.provider | default "hpa") "keda") }}
 {{- $name := ternary (include "openshell.fullname" $root) (include "openshell.supervisorName" $root) (eq $component "gateway") }}
-{{- $behavior := mergeOverwrite (dict "scaleUp" (dict "tolerance" (toString $root.Values.keda.scaleUpTolerance))) (deepCopy ($a.behavior | default dict)) }}
-{{- range $direction := list "scaleUp" "scaleDown" }}
-{{- $policy := get $behavior $direction | default dict }}
-{{- if and (hasKey $policy "tolerance") (not (kindIs "invalid" (get $policy "tolerance"))) }}
-{{- $_ := set $policy "tolerance" (toString (get $policy "tolerance")) }}
-{{- end }}
-{{- end }}
 ---
 apiVersion: keda.sh/v1alpha1
 kind: ScaledObject
@@ -32,7 +25,7 @@ spec:
   advanced:
     horizontalPodAutoscalerConfig:
       behavior:
-        {{- toYaml $behavior | nindent 8 }}
+        {{- toYaml ($a.behavior | default dict) | nindent 8 }}
   triggers:
     {{- with $a.targetCPUUtilizationPercentage }}
     - type: cpu

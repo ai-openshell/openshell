@@ -63,7 +63,7 @@ def main():
             "--namespace",
             "openshell",
             "--kube-version",
-            "1.34.0",
+            "1.33.0",
             "--values",
             "deploy/helm/openshell/ci/values-keda.yaml",
             "--set",

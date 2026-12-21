@@ -1,47 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 
-# Isolated from ubuntu-k3s: configurable HPA tolerance requires Kubernetes
-# 1.34 and its feature gate. Chart/image pins make guest installation offline.
+# Pinned charts and container images for the offline autoscaling fixture.
+# The environment shares its Kubernetes runtime with ubuntu-k3s.
 {
   pkgs,
   guestInputs,
   layers,
 }:
 let
-  inherit (guestInputs) pick image;
-  version = "1.34.3+k3s1";
-  release = "https://github.com/k3s-io/k3s/releases/download/v${pkgs.lib.escapeURL version}";
-  binary = pick {
-    aarch64 = {
-      name = "k3s-arm64";
-      sha256 = "fa37b06df7ae82b46de6679a8682b6ece2adf531709bed6299086716c1038147";
-    };
-    x86_64 = {
-      name = "k3s";
-      sha256 = "f95350e3997165974d1d1406f01aabaf869aed7ca790cc2d83a92a82f26a06c5";
-    };
-  };
-  arch = pick {
-    aarch64 = "arm64";
-    x86_64 = "amd64";
-  };
-  k3s = import ./k3s.nix {
-    inherit pkgs;
-    inherit (layers) mkLayer unit;
-    guestInputs = guestInputs // {
-      k3sBinary = pkgs.fetchurl {
-        url = "${release}/${binary.name}";
-        inherit (binary) sha256;
-      };
-      k3sAirgapImages = pkgs.fetchurl {
-        url = "${release}/k3s-airgap-images-${arch}.tar.zst";
-        sha256 = pick {
-          aarch64 = "b6cb3c06f19859d3a5fba54b305097e89d2a86b5bce9e8360a46b9d2e67da565";
-          x86_64 = "b8dff3265568e1be66ab72ac0ded68bd266fa37a32c010f1253dba6547a49ce8";
-        };
-      };
-    };
-  };
+  inherit (guestInputs) image;
   kedaChart = pkgs.fetchurl {
     url = "https://kedacore.github.io/charts/keda-2.21.1.tgz";
     sha256 = "76b45621e48e18c9872cdc0c46295e4cbac1236fd379d06bca38ef91d8fb883e";
@@ -108,10 +75,12 @@ let
   ];
 in
 {
-  inherit (k3s) baseK3s;
   # Only preload controllers this fixture uses, keeping its inputs disk small.
   images = [
-    (builtins.head k3s.k3sImages)
+    {
+      path = "k3s-airgap-images/k3s-airgap-images.tar.zst";
+      src = guestInputs.k3sAirgapImages;
+    }
   ]
   ++
     map
@@ -130,15 +99,6 @@ in
   fixtures = layers.mkLayer {
     name = "k3s-autoscaling";
     files = [
-      {
-        path = "etc/rancher/k3s/config.yaml";
-        content = ''
-          kube-apiserver-arg:
-            - feature-gates=HPAConfigurableTolerance=true
-          kube-controller-manager-arg:
-            - feature-gates=HPAConfigurableTolerance=true
-        '';
-      }
       {
         path = "var/lib/openshell/k3s/keda.tgz";
         src = "${kedaChart}";

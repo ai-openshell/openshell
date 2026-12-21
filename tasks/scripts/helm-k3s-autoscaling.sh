@@ -13,45 +13,6 @@ helm_args=(--kubeconfig "${kubeconfig}" --kube-context "${context}")
 
 case "${1:-}" in
   install)
-    version="$(kubectl "${kubectl_args[@]}" get nodes -o 'jsonpath={.items[0].status.nodeInfo.kubeletVersion}')"
-    minor="${version#v1.}"
-    minor="${minor%%.*}"
-    if [[ ! "${minor}" =~ ^[0-9]+$ ]] || (( minor < 34 )); then
-      echo "error: KEDA capacity scaling needs k3s 1.34 or newer; this cluster runs ${version}." >&2
-      echo "Create a new cluster with HELM_K3S_IMAGE=rancher/k3s:v1.34.3-k3s1." >&2
-      exit 1
-    fi
-    tolerance="$(kubectl "${kubectl_args[@]}" create --dry-run=server -f - \
-      -o 'jsonpath={.spec.behavior.scaleUp.tolerance}' <<'YAML'
-apiVersion: autoscaling/v2
-kind: HorizontalPodAutoscaler
-metadata:
-  generateName: openshell-keda-capability-
-  namespace: default
-spec:
-  scaleTargetRef:
-    apiVersion: apps/v1
-    kind: Deployment
-    name: openshell-keda-capability
-  minReplicas: 1
-  maxReplicas: 1
-  metrics:
-    - type: Resource
-      resource:
-        name: cpu
-        target:
-          type: Utilization
-          averageUtilization: 80
-  behavior:
-    scaleUp:
-      tolerance: "0"
-YAML
-    )"
-    if [[ "${tolerance}" != "0" ]]; then
-      echo "error: the API server does not retain HPA tolerance. Enable HPAConfigurableTolerance on the API server and controller manager." >&2
-      echo "For a new local cluster, set HELM_K3S_HPA_CONFIGURABLE_TOLERANCE=true before helm:k3s:create." >&2
-      exit 1
-    fi
     kubectl "${kubectl_args[@]}" wait apiservice/v1beta1.metrics.k8s.io \
       --for=condition=Available --timeout=120s
     helm upgrade --install openshell-prometheus prometheus \

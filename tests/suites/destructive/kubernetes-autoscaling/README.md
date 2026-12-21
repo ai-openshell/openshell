@@ -10,27 +10,27 @@ nix run .#openshell-test-runner -- run --matrix tests/suites/ci-matrix.yaml \
   --environment ubuntu-k3s-autoscaling --installer k3s-autoscaling
 ```
 
-The dedicated environment pins k3s 1.34.3 with `HPAConfigurableTolerance`
-enabled on both control-plane components. Charts and images for both supported
-architectures are pinned and staged before boot; guest installation needs no
-registry access. Other k3s environments keep their existing version.
+The dedicated environment uses the same Kubernetes runtime as `ubuntu-k3s`.
+Charts and images for both supported architectures are pinned and staged before
+boot; guest installation needs no registry access.
 
 CPU and memory triggers are disabled in this fixture so capacity is the only
 cause of replica changes. Each supervisor has four slots, each gateway has
-capacity for two supervisors, and both capacity targets are 75%.
+capacity for two supervisors, and both capacity targets are 75%. With the
+standard 10% HPA tolerance, scale-up starts above approximately 82.5% allocation.
 
 | Allocated sandboxes | Supervisor replicas | Gateway replicas |
 |---|---|---|
 | 6 (exactly 75%) | 2 | 2 |
-| 7 | 3 | 2 |
+| 7 (87.5% before scale-up) | 3 | 2 |
 | 9 (exactly 75%) | 3 | 2 |
-| 10 | 4 | 3 |
+| 10 (83.3% before scale-up) | 4 | 3 |
 | 1 after stabilized scale-in | 2 | 2 |
 
 The test creates real sandboxes, checks Prometheus allocation snapshots and
-live external HPA metrics, and verifies that KEDA owns each HPA and the API
-retains zero scale-up tolerance. It never patches replicas or metric values.
-Exact-threshold holds span multiple HPA sync periods. The test shortens the
+live external HPA metrics, and verifies that KEDA owns each HPA and uses the
+cluster-wide tolerance. It never patches replicas or metric values.
+Target occupancy holds span multiple HPA sync periods. The test shortens the
 fixture's scale-down stabilization to 60 seconds and limits removal to one
 replica per 30 seconds; product defaults remain unchanged.
 

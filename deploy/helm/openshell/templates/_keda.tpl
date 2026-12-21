@@ -31,9 +31,6 @@
 {{- if not (include "openshell.metricsEnabled" $root) -}}
 {{- fail "KEDA capacity scaling requires metrics.enabled = true" -}}
 {{- end -}}
-{{- if not (semverCompare ">=1.34-0" $root.Capabilities.KubeVersion.Version) -}}
-{{- fail "KEDA capacity scaling requires Kubernetes 1.34 or newer for configurable HPA tolerance" -}}
-{{- end -}}
 {{- $keda := $root.Values.keda -}}
 {{- if not (regexMatch "^https?://[^[:space:]]+$" $keda.prometheus.serverAddress) -}}
 {{- fail "keda.prometheus.serverAddress must be a Prometheus HTTP(S) URL" -}}
@@ -43,9 +40,6 @@
 {{- if or (eq $whole "") (lt (int64 $whole) 1) -}}
 {{- fail (printf "%s must be a positive integer" $name) -}}
 {{- end -}}
-{{- end -}}
-{{- if or (not (has (kindOf $keda.scaleUpTolerance) (list "int" "int64" "float64"))) (lt (float64 $keda.scaleUpTolerance) 0.0) (gt (float64 $keda.scaleUpTolerance) 1.0) -}}
-{{- fail "keda.scaleUpTolerance must be between 0 and 1" -}}
 {{- end -}}
 {{- range $name, $value := $keda.prometheus.metricLabels -}}
 {{- if or (not (regexMatch "^[a-zA-Z_][a-zA-Z0-9_]*$" $name)) (has $name (list "namespace" "openshell_release" "deployment")) (not (kindIs "string" $value)) -}}

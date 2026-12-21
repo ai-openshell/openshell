@@ -417,12 +417,7 @@ KEDA's HPA chooses the largest replica recommendation, so any signal can add
 replicas and all signals must permit a reduction.
 
 Install KEDA 2.18 or newer, Metrics Server, and Prometheus before enabling this
-provider. Kubernetes 1.34 or newer is required for configurable HPA tolerance.
-Enable `HPAConfigurableTolerance` on the API server and controller manager if
-your Kubernetes release does not enable it by default. Verify that the generated
-HPA retains `spec.behavior.scaleUp.tolerance: "0"`; otherwise the API can drop
-the field and apply the cluster's default tolerance. The local development
-setup checks API support before installing the add-ons.
+provider.
 Use a gateway Deployment, external PostgreSQL, and `supervisor_topology: gateway`.
 Both autoscaling providers default to `hpa`; existing installations keep their
 current behavior unless you select `keda`.
@@ -495,10 +490,11 @@ minimum gateway replica count, since supervisor allocation no longer adds
 gateways. Switching providers replaces the autoscaler; perform the switch in
 a maintenance window as described above.
 
-The default `keda.scaleUpTolerance: 0` avoids HPA's usual 10% tolerance delaying
-a 75% capacity trigger until approximately 82.5%. Scaling still takes a scrape,
-reconciliation, and Pod startup. Capacity limits remain enforced during that
-delay; a burst that fills the pool can still receive admission refusals.
+Capacity targets follow the cluster's standard HPA tolerance. With the usual
+10% tolerance, a 75% target starts scale-up above approximately 82.5% allocation.
+Scaling also takes a scrape, reconciliation, and Pod startup. Capacity limits
+remain enforced during that delay; a burst that fills the pool can still receive
+admission refusals.
 Scaling adds room for new assignments and does not move healthy sandbox owners.
 A 75% allocation target does not guarantee enough room to lose one member.
 

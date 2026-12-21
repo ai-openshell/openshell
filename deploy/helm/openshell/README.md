@@ -680,14 +680,13 @@ to run one shared supervisor per node as a DaemonSet. See the
 Select `autoscaling.provider: keda` and
 `supervisor.autoscaling.provider: keda` to add a Prometheus capacity trigger to
 each deployment's CPU and memory targets. Install KEDA, Prometheus with
-kube-state-metrics, and Metrics Server separately; Kubernetes 1.34 or newer is
-required. Set `keda.prometheus.serverAddress` and preserve the scraper labels
+kube-state-metrics, and Metrics Server separately.
+Set `keda.prometheus.serverAddress` and preserve the scraper labels
 described in the [KEDA autoscaling guide](https://docs.nvidia.com/openshell/latest/kubernetes/high-availability#autoscale-on-cpu-memory-and-capacity-with-keda).
 Both capacity targets default to 75%. KEDA owns the HPAs, and the chart omits
 its native HPAs. Scale-down waits for fresh pool and deployment observations.
-The control plane must enable `HPAConfigurableTolerance`; verify that the
-generated HPA retains its scale-up tolerance. The local add-on install task
-checks this capability rather than relying on the Kubernetes version alone.
+Scaling follows the cluster's standard HPA tolerance. With the usual 10%
+tolerance, a 75% capacity target starts scale-up above approximately 82.5%.
 
 The default `provider: hpa` remains available without KEDA or Prometheus and
 uses CPU/memory resource metrics only. Both providers support CPU utilization
@@ -863,7 +862,6 @@ for peer identity policies, multi-node registrations, and authorization.
 | keda.prometheus.metricLabels | object | `{}` | Additional exact-match labels applied to pool and kube-state-metrics queries, such as cluster for a multi-cluster Prometheus. |
 | keda.prometheus.serverAddress | string | `""` | Prometheus query API base URL, required when either autoscaling provider is keda. |
 | keda.prometheus.snapshotMaxAgeSeconds | int | `60` | Maximum age of the gateway's successfully reconciled pool snapshot, in seconds. |
-| keda.scaleUpTolerance | int | `0` | KEDA HPA scale-up tolerance. Zero enforces the configured capacity target; requires Kubernetes 1.34 or newer with HPAConfigurableTolerance enabled. |
 | metrics.enabled | bool | `true` | Enable the dedicated Prometheus metrics listener and its container and Service ports. |
 | metrics.tls.certSecretName | string | `""` | Kubernetes TLS Secret with tls.crt and tls.key. Empty reuses server.tls.certSecretName. |
 | metrics.tls.clientCaSecretName | string | `""` | Secret with ca.crt for verifying metrics scraper client certificates. It must not contain the gateway client CA. The chart rejects reusing the gateway client CA and client TLS Secret names; the check is by name only and cannot detect a different Secret holding the same CA. Required when requireClientCert is true. |

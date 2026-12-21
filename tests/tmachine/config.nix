@@ -121,7 +121,7 @@ let
       runtime = "k3s";
       layers = [
         layers.boot.ubuntu
-        autoscaling.baseK3s
+        layers.baseK3s
         autoscaling.fixtures
       ];
       images = autoscaling.images;
