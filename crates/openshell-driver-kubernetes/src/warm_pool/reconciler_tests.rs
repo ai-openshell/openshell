@@ -7,17 +7,19 @@ fn pool() -> WarmPoolConfig {
     WarmPoolConfig {
         workspace: "team".into(),
         name: "agents".into(),
-        target_size: 8,
         max_size: 10,
         max_age_secs: 600,
         preparation_timeout_secs: 120,
         refill_per_pass: 4,
-        spec: Some(SandboxSpec {
-            template: Some(SandboxTemplate {
-                image: "test:1".into(),
+        desired: Some(ActiveWarmPool {
+            target_size: 8,
+            spec: SandboxSpec {
+                template: Some(SandboxTemplate {
+                    image: "test:1".into(),
+                    ..Default::default()
+                }),
                 ..Default::default()
-            }),
-            ..Default::default()
+            },
         }),
     }
 }
@@ -88,7 +90,7 @@ fn refill_per_pass_bounds_new_spares_and_operations() {
         assert_eq!((actions.len(), report.pending), (created, created));
     }
     pool.refill_per_pass = 2;
-    pool.target_size = 0;
+    pool.desired.as_mut().unwrap().target_size = 0;
     let mut state = state();
     state.entries = (0..5)
         .map(|_| WarmPoolEntry {
@@ -163,7 +165,7 @@ fn pass_gauges_sum_reported_pools_and_reset_when_none_remain() {
 #[test]
 fn readiness_requires_connection_and_disconnect_expiry_retires_without_exceeding_cap() {
     let mut pool = pool();
-    pool.target_size = 2;
+    pool.desired.as_mut().unwrap().target_size = 2;
     pool.max_size = 2;
     let mut state = state();
     let empty = BTreeSet::new();
@@ -187,7 +189,7 @@ fn readiness_requires_connection_and_disconnect_expiry_retires_without_exceeding
 #[test]
 fn drain_claims_host_loss_and_orphans_preserve_physical_accounting() {
     let mut pool = pool();
-    pool.target_size = 2;
+    pool.desired.as_mut().unwrap().target_size = 2;
     pool.max_size = 2;
     let mut state = state();
     let empty = BTreeSet::new();
@@ -205,7 +207,7 @@ fn drain_claims_host_loss_and_orphans_preserve_physical_accounting() {
             .iter()
             .all(|entry| entry.session_id != resources[1].session_id)
     );
-    pool.target_size = 0;
+    pool.desired.as_mut().unwrap().target_size = 0;
     let (_, report) = plan(&pool, &mut state, &resources, &empty, &empty, 62_000, epoch);
     assert_eq!(report.retiring, 2);
     // An untracked late CR consumes the maximum and is cleaned, not adopted.
@@ -213,7 +215,7 @@ fn drain_claims_host_loss_and_orphans_preserve_physical_accounting() {
         entries: Vec::new(),
         ..state
     };
-    pool.target_size = 1;
+    pool.desired.as_mut().unwrap().target_size = 1;
     pool.max_size = 1;
     let (actions, _) = plan(&pool, &mut state, &resources, &empty, &empty, 63_000, epoch);
     assert!(state.entries.is_empty());
@@ -224,7 +226,7 @@ fn drain_claims_host_loss_and_orphans_preserve_physical_accounting() {
 #[test]
 fn missing_or_replaced_observed_resources_are_retired_instead_of_recreated() {
     let mut pool = pool();
-    pool.target_size = 1;
+    pool.desired.as_mut().unwrap().target_size = 1;
     pool.max_size = 1;
     let mut state = state();
     let empty = BTreeSet::new();
@@ -256,7 +258,7 @@ fn warm_pool_configuration_rejects_unsupported_or_unbounded_pools() {
     let valid = pool();
     valid.validate().unwrap();
     let mut invalid = valid.clone();
-    invalid.target_size = 11;
+    invalid.desired.as_mut().unwrap().target_size = 11;
     assert!(invalid.validate().is_err());
     invalid = valid.clone();
     invalid.max_size = 257;
@@ -265,9 +267,7 @@ fn warm_pool_configuration_rejects_unsupported_or_unbounded_pools() {
     invalid.preparation_timeout_secs = 601;
     assert!(invalid.validate().is_err());
     invalid = valid.clone();
-    invalid.spec = None;
-    assert!(invalid.validate().is_err());
-    invalid.target_size = 0;
+    invalid.desired = None;
     invalid.validate().unwrap();
     for rate in [0, 65] {
         invalid = valid.clone();
@@ -294,7 +294,7 @@ fn warm_pool_configuration_rejects_unsupported_or_unbounded_pools() {
 #[test]
 fn readiness_refresh_is_coalesced_without_shortening_disconnect_grace() {
     let mut pool = pool();
-    pool.target_size = 1;
+    pool.desired.as_mut().unwrap().target_size = 1;
     let mut state = state();
     let empty = BTreeSet::new();
     let epoch = Some(CredentialEpoch::new(1).unwrap());

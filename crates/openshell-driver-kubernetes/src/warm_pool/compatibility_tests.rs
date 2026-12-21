@@ -20,7 +20,7 @@ async fn compatibility_uses_effective_workload_and_ignores_inventory_policy() {
         .allowed_pod_annotations
         .push("example.com/*".into());
     driver.config.warm_pool.max_size += 1;
-    pool.target_size = 1;
+    pool.desired.as_mut().unwrap().target_size = 1;
     pool.max_size += 1;
     pool.max_age_secs += 1;
     pool.preparation_timeout_secs += 1;
@@ -29,9 +29,10 @@ async fn compatibility_uses_effective_workload_and_ignores_inventory_policy() {
         original
     );
 
-    pool.spec
+    pool.desired
         .as_mut()
         .unwrap()
+        .spec
         .template
         .as_mut()
         .unwrap()
@@ -123,9 +124,10 @@ async fn compatibility_changes_with_runtime_shape_and_trust() {
     }
     let mut changed_pool = pool.clone();
     changed_pool
-        .spec
+        .desired
         .as_mut()
         .unwrap()
+        .spec
         .template
         .as_mut()
         .unwrap()
@@ -139,9 +141,10 @@ async fn compatibility_changes_with_runtime_shape_and_trust() {
     );
     changed_pool = pool.clone();
     changed_pool
-        .spec
+        .desired
         .as_mut()
         .unwrap()
+        .spec
         .environment
         .insert("TASK_ENV".into(), "changed".into());
     assert_ne!(
@@ -199,29 +202,33 @@ async fn compatibility_canonicalizes_environment_and_uses_overridden_values() {
     let driver = fixture(Arc::new(Mutex::new(State::default())));
     let mut pool = pool_config();
     let trust = request().trust;
-    pool.spec
+    pool.desired
         .as_mut()
         .unwrap()
+        .spec
         .environment
         .extend([("A".into(), "one".into()), ("B".into(), "two".into())]);
-    pool.spec
+    pool.desired
         .as_mut()
         .unwrap()
+        .spec
         .template
         .as_mut()
         .unwrap()
         .environment
         .insert("A".into(), "overridden".into());
     let original = driver.warm_pool_fingerprint(&pool, &trust).await.unwrap();
-    pool.spec.as_mut().unwrap().environment.clear();
-    pool.spec
+    pool.desired.as_mut().unwrap().spec.environment.clear();
+    pool.desired
         .as_mut()
         .unwrap()
+        .spec
         .environment
         .extend([("B".into(), "two".into()), ("A".into(), "one".into())]);
-    pool.spec
+    pool.desired
         .as_mut()
         .unwrap()
+        .spec
         .template
         .as_mut()
         .unwrap()

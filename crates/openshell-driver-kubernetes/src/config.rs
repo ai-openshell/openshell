@@ -492,28 +492,39 @@ impl WarmPoolSettings {
 pub struct WarmPoolConfig {
     pub name: String,
     pub workspace: String,
-    pub target_size: u32,
     pub max_size: u32,
     pub max_age_secs: u64,
     pub preparation_timeout_secs: u64,
     pub refill_per_pass: u32,
     /// `None` once the template is gone: the pool drains every unclaimed spare.
-    pub spec: Option<openshell_core::proto::compute::v1::DriverSandboxSpec>,
+    pub desired: Option<ActiveWarmPool>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ActiveWarmPool {
+    pub target_size: u32,
+    pub spec: openshell_core::proto::compute::v1::DriverSandboxSpec,
 }
 
 impl WarmPoolConfig {
     #[must_use]
     pub fn draining(&self) -> bool {
-        self.spec.is_none()
+        self.desired.is_none()
+    }
+
+    #[must_use]
+    pub fn target_size(&self) -> u32 {
+        self.desired
+            .as_ref()
+            .map_or(0, |desired| desired.target_size)
     }
 
     pub fn validate(&self) -> Result<(), String> {
         if !is_dns_label(&self.name)
             || !is_dns_label(&self.workspace)
-            || (self.draining() && self.target_size > 0)
             || self.max_size == 0
             || self.max_size > 256
-            || self.target_size > self.max_size
+            || self.target_size() > self.max_size
             || !(60..=86_400).contains(&self.max_age_secs)
             || !(30..=3600).contains(&self.preparation_timeout_secs)
             || self.preparation_timeout_secs > self.max_age_secs

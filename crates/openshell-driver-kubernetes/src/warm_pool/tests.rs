@@ -313,10 +313,13 @@ impl InstancePlacement for Placement {
         Box::pin(async move {
             Ok(vec![
                 openshell_supervisor_control::warm_pool::WarmPoolTarget {
+                    target: if deleted { 0 } else { pool.target_size() },
                     pool_id: pool.name,
                     workspace: pool.workspace,
-                    target: if deleted { 0 } else { pool.target_size },
-                    spec: pool.spec.filter(|_| !deleted),
+                    spec: pool
+                        .desired
+                        .map(|desired| desired.spec)
+                        .filter(|_| !deleted),
                 },
             ])
         })
@@ -867,10 +870,10 @@ impl InstancePlacement for ApiTestPlacement {
         Box::pin(async move {
             Ok(vec![
                 openshell_supervisor_control::warm_pool::WarmPoolTarget {
+                    target: pool.target_size(),
                     pool_id: pool.name,
                     workspace: pool.workspace,
-                    target: pool.target_size,
-                    spec: pool.spec,
+                    spec: pool.desired.map(|desired| desired.spec),
                 },
             ])
         })
@@ -1087,11 +1090,12 @@ async fn warm_runtime_resources_on_kubernetes() {
         // once, then deleting the template drains the physical runtime.
         let mut pool = pool_config();
         pool.workspace = "default".into();
-        pool.target_size = 1;
+        pool.desired.as_mut().unwrap().target_size = 1;
         pool.max_size = 1;
-        pool.spec
+        pool.desired
             .as_mut()
             .unwrap()
+            .spec
             .template
             .as_mut()
             .unwrap()
@@ -1117,8 +1121,7 @@ async fn warm_runtime_resources_on_kubernetes() {
             resources
         );
         driver.config.sandbox_runtime_image = "unused-during-drain:v2".into();
-        pool.spec = None;
-        pool.target_size = 0;
+        pool.desired = None;
         Box::pin(tokio::time::timeout(Duration::from_mins(1), async {
             loop {
                 for entry in &mut placement
@@ -1207,17 +1210,19 @@ fn pool_config() -> crate::config::WarmPoolConfig {
     crate::config::WarmPoolConfig {
         name: "pool-a".into(),
         workspace: "team-a".into(),
-        target_size: 2,
         max_size: 2,
         max_age_secs: 600,
         preparation_timeout_secs: 120,
         refill_per_pass: 4,
-        spec: Some(SandboxSpec {
-            template: Some(SandboxTemplate {
-                image: "workload-image".into(),
+        desired: Some(crate::config::ActiveWarmPool {
+            target_size: 2,
+            spec: SandboxSpec {
+                template: Some(SandboxTemplate {
+                    image: "workload-image".into(),
+                    ..Default::default()
+                }),
                 ..Default::default()
-            }),
-            ..Default::default()
+            },
         }),
     }
 }
@@ -1335,7 +1340,7 @@ async fn create_claims_ready_capacity_and_preserves_physical_resources() {
     let prepared = driver.resume_warm_runtime(&resource).await.unwrap();
     mark_prepared_ready(&driver, std::slice::from_ref(&prepared));
     let mut request = request();
-    request.spec = pool.spec.clone().unwrap();
+    request.spec = pool.desired.clone().unwrap().spec;
     let mut sandbox = claiming_sandbox(&request, "logical-one");
     configure_metrics(&mut sandbox, None, "test-token");
     let before = state.lock().unwrap().objects[&format!("{PODS}/{}", resource.name)].clone();
@@ -1609,7 +1614,7 @@ async fn deleted_templates_keep_draining_and_fencing_recorded_pools() {
 
     let pools = driver.template_warm_pools(None).await.unwrap();
     assert_eq!(pools.len(), 1);
-    assert_eq!(pools[0].target_size, 0);
+    assert_eq!(pools[0].target_size(), 0);
     assert!(pools[0].draining());
     let sandbox = claiming_sandbox(&request, "logical-draining");
     assert!(
@@ -1851,7 +1856,7 @@ async fn ready_pool(
     }
     mark_prepared_ready(&driver, &prepared[..ready]);
     let mut request = request();
-    request.spec = pool.spec.clone().unwrap();
+    request.spec = pool.desired.clone().unwrap().spec;
     (driver, request, prepared)
 }
 
@@ -2000,8 +2005,7 @@ async fn gateway_reservation_blocks_retirement_and_recovers_without_a_create_ret
             .namespace = None;
         let mut drain = pool_config();
         drain.name.clone_from(&request.pool_id);
-        drain.spec = None;
-        drain.target_size = 0;
+        drain.desired = None;
         state.lock().unwrap().journal =
             Some(openshell_supervisor_control::warm_pool::WarmPoolSnapshot {
                 resource_version: 1,
@@ -2114,7 +2118,14 @@ async fn runtime_change_replaces_unclaimed_spares_and_refills() {
     let journal = || state.lock().unwrap().journal.clone().unwrap().state;
     let original = journal().fingerprint;
     let mut pool = pool_config();
-    pool.spec.as_mut().unwrap().template.as_mut().unwrap().image = "workload-image:v2".into();
+    pool.desired
+        .as_mut()
+        .unwrap()
+        .spec
+        .template
+        .as_mut()
+        .unwrap()
+        .image = "workload-image:v2".into();
     permit_next_attempt(&state);
     assert!(!driver.reconcile_warm_pool(&pool).await.unwrap().paused);
     assert_ne!(journal().fingerprint, original);
@@ -2174,7 +2185,7 @@ async fn namespace_migration_drains_original_resources() {
         .insert(retirement.route.clone(), retirement);
     driver.config.namespace = "replacement".into();
     let mut pool = pool_config();
-    pool.target_size = 0;
+    pool.desired.as_mut().unwrap().target_size = 0;
     driver.reconcile_warm_pool(&pool).await.unwrap();
     for spare in prepared {
         assert!(
@@ -2201,7 +2212,7 @@ async fn revoked_operator_workspace_drains_recorded_spares() {
         .warm_runtime_inventory(&pool.workspace)
         .await
         .unwrap();
-    assert_eq!(spares.len(), pool.target_size as usize);
+    assert_eq!(spares.len(), pool.target_size() as usize);
     allowlist.replace(BTreeSet::new());
 
     let clear_backoff = || {
@@ -2223,8 +2234,7 @@ async fn revoked_operator_workspace_drains_recorded_spares() {
                 .contains_key(&format!("{SANDBOXES}/{}", spare.name))
         );
     }
-    pool.target_size = 0;
-    pool.spec = None;
+    pool.desired = None;
     clear_backoff();
     driver.reconcile_warm_pool(&pool).await.unwrap();
     driver.reconcile_warm_pool(&pool).await.unwrap();
@@ -2368,7 +2378,7 @@ async fn pool_replicas_provision_one_inventory_then_drain_without_refill() {
             .unwrap();
         assert!(journal < create);
     }
-    pool.target_size = 0;
+    pool.desired.as_mut().unwrap().target_size = 0;
     permit_next_attempt(&state);
     let report = driver.reconcile_warm_pool(&pool).await.unwrap();
     assert_eq!((report.retiring, report.failed), (2, 0));
@@ -2410,7 +2420,7 @@ async fn pool_preserves_creation_intent_on_lost_response_and_fails_closed_on_inv
     }));
     let driver = fixture(state.clone());
     let mut pool = pool_config();
-    pool.target_size = 1;
+    pool.desired.as_mut().unwrap().target_size = 1;
     pool.max_size = 1;
     assert_eq!(driver.reconcile_warm_pool(&pool).await.unwrap().failed, 1);
     let session = state
@@ -2459,7 +2469,7 @@ async fn pool_capacity_refusal_keeps_incomplete_runtime_gated_until_retirement()
     }));
     let driver = fixture(state.clone());
     let mut pool = pool_config();
-    pool.target_size = 1;
+    pool.desired.as_mut().unwrap().target_size = 1;
     pool.max_size = 1;
     assert_eq!(driver.reconcile_warm_pool(&pool).await.unwrap().failed, 1);
     let before = driver
@@ -2976,7 +2986,7 @@ async fn oversized_dedicated_metrics_fall_back_to_cold_creation() {
         PathBuf::from("/gateway-state/destination-ca.pem"),
     ));
     let mut pool = pool_config();
-    pool.target_size = 1;
+    pool.desired.as_mut().unwrap().target_size = 1;
     pool.max_size = 1;
     driver.config.warm_pool.max_size = pool.max_size;
     driver.config.warm_pool.max_age_secs = pool.max_age_secs;
@@ -3005,7 +3015,7 @@ async fn oversized_dedicated_metrics_fall_back_to_cold_creation() {
     }
     assert!(driver.warm_connection_ready(&resource).await.unwrap());
     let mut request = request();
-    request.spec = pool.spec.clone().unwrap();
+    request.spec = pool.desired.clone().unwrap().spec;
     let mut sandbox = claiming_sandbox(&request, "metrics-cold");
     configure_metrics(
         &mut sandbox,
@@ -3612,12 +3622,12 @@ async fn template_targets_are_capped_and_deletion_drains_the_same_pool() {
     let mut driver = fixture(state.clone());
     driver.config.warm_pool.max_size = 1;
     let active = driver.template_warm_pools(None).await.unwrap().remove(0);
-    assert_eq!(active.target_size, 1);
+    assert_eq!(active.target_size(), 1);
     assert!(!active.draining());
     driver.reconcile_warm_pool(&active).await.unwrap();
     state.lock().unwrap().template_deleted = true;
     let deleted = driver.template_warm_pools(None).await.unwrap().remove(0);
-    assert_eq!(deleted.target_size, 0);
+    assert_eq!(deleted.target_size(), 0);
     assert!(deleted.draining());
     assert_eq!(deleted.name, active.name);
     permit_next_attempt(&state);

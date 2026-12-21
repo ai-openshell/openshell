@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::*;
-use crate::config::WarmPoolConfig;
+use crate::config::{ActiveWarmPool, WarmPoolConfig};
 use openshell_supervisor_control::warm_pool::{WarmPoolEntry, WarmPoolState, WarmPoolUpdate};
 use std::collections::BTreeSet;
 
@@ -100,7 +100,7 @@ fn plan(
     for entry in &mut state.entries {
         if !entry.retiring {
             retained += 1;
-            entry.retiring = retained > pool.target_size;
+            entry.retiring = retained > pool.target_size();
         }
     }
     let known: BTreeSet<_> = state.entries.iter().map(|entry| entry.session_id).collect();
@@ -111,7 +111,7 @@ fn plan(
     let useful = state.entries.iter().filter(|entry| !entry.retiring).count();
     let occupied = state.entries.len() + orphans.len();
     let burst = pool.refill_per_pass as usize;
-    let refill = (pool.target_size as usize)
+    let refill = (pool.target_size() as usize)
         .saturating_sub(useful)
         .min((pool.max_size as usize).saturating_sub(occupied))
         .min(burst);
@@ -235,16 +235,14 @@ impl KubernetesComputeDriver {
                     .map(|target| WarmPoolConfig {
                         name: target.pool_id,
                         workspace: target.workspace,
-                        target_size: if target.spec.is_some() {
-                            target.target.min(settings.max_size)
-                        } else {
-                            0
-                        },
                         max_size: settings.max_size,
                         max_age_secs: settings.max_age_secs,
                         preparation_timeout_secs: settings.preparation_timeout_secs,
                         refill_per_pass: settings.refill_per_pass,
-                        spec: target.spec,
+                        desired: target.spec.map(|spec| ActiveWarmPool {
+                            target_size: target.target.min(settings.max_size),
+                            spec,
+                        }),
                     })
                     .collect()
             })
@@ -277,11 +275,11 @@ impl KubernetesComputeDriver {
             .warm_pool_state(&pool.workspace, &pool.name)
             .await
             .map_err(KubernetesDriverError::Message)?;
-        if snapshot.is_none() && pool.target_size == 0 {
+        if snapshot.is_none() && pool.target_size() == 0 {
             // Another replica finished this drain after target discovery.
             return Ok(WarmPoolReport::default());
         }
-        if pool.target_size > 0
+        if pool.target_size() > 0
             && self.config.workspace_mode == WorkspaceMode::Managed
             && (snapshot.is_none()
                 || Api::<Namespace>::all(self.client.clone())
@@ -464,8 +462,8 @@ impl KubernetesComputeDriver {
             })
             .map(|entry| entry.session_id)
             .collect();
-        if operator_revoked {
-            effective.target_size = 0;
+        if operator_revoked && let Some(desired) = &mut effective.desired {
+            desired.target_size = 0;
         }
         effective.max_size = effective
             .max_size
@@ -629,8 +627,9 @@ impl KubernetesComputeDriver {
                     pool_id: pool.name.clone(),
                     session_id: action.entry.session_id,
                     spec: pool
-                        .spec
-                        .clone()
+                        .desired
+                        .as_ref()
+                        .map(|desired| desired.spec.clone())
                         .ok_or_else(|| invalid("a draining pool prepares no spares"))?,
                     trust: trust.clone(),
                 })

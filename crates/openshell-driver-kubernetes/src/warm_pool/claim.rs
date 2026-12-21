@@ -152,7 +152,7 @@ impl KubernetesComputeDriver {
         };
         let pools: Vec<_> = pools
             .into_iter()
-            .filter(|pool| pool.workspace == sandbox.workspace && pool.target_size > 0)
+            .filter(|pool| pool.workspace == sandbox.workspace && pool.target_size() > 0)
             .collect();
         if pools.is_empty() {
             return Ok(None);
