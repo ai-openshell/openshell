@@ -4601,6 +4601,7 @@ impl KubernetesComputeDriver {
                     namespace,
                     names,
                     sandbox_id,
+                    &workload_pod_uid,
                     descriptor.payload,
                     serde_json::to_vec(&launch_authentication.supervisor).map_err(|error| {
                         KubernetesDriverError::Message(format!(
@@ -6778,6 +6779,14 @@ fn sandbox_instance_registration(
             })
         })
         .transpose()?;
+    // The workload Pod is the generation's isolation instance: it holds the
+    // workload's containers, network namespace, and egress fence. Its UID is
+    // a claim the runtime checks against its own downward-API UID before it
+    // attaches, so OCSF `device.uid` names the Pod that enforced the event.
+    let isolation_instance_uid = runtime_descriptor
+        .resource_claims
+        .get("kubernetes.workload_pod_uid")
+        .cloned();
     Ok(SandboxInstanceRegistration {
         route: route.to_string(),
         sandbox_id: sandbox_id.to_string(),
@@ -6806,6 +6815,7 @@ fn sandbox_instance_registration(
             .and_then(serde_json::Value::as_str)
             .unwrap_or_default()
             .to_string(),
+        isolation_instance_uid,
         proxy_ca: openshell_supervisor_control::ProxyCaMaterial {
             certificate_pem: proxy_ca.certificate_pem,
             private_key_pem: openshell_supervisor_control::SecretPem::new(proxy_ca.private_key_pem),
@@ -11951,6 +11961,63 @@ mod tests {
         assert_eq!(
             failure["annotations"][ANNOTATION_SANDBOX_RUNTIME_LAUNCH_FAILURE],
             "the supervisor pool is not ready to place sandbox instances"
+        );
+    }
+
+    #[tokio::test]
+    async fn shared_instance_registration_names_the_workload_pod_as_the_isolation_instance() {
+        let (driver, _, _) = scripted_driver(managed_config(&[]), Vec::new());
+        let generation = scheduled_generation(&driver);
+        let GenerationLaunchTarget::Shared { route, .. } = &generation.target else {
+            unreachable!("scheduled generations are shared");
+        };
+        let registration = shared_instance_registration(
+            &generation.admission_object,
+            route,
+            &generation.sandbox_id,
+            generation.runtime_descriptor.clone(),
+            &generation.launch_authentication,
+            generate_proxy_ca_material().unwrap(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            registration.isolation_instance_uid.as_deref(),
+            Some(generation.workload_pod_uid.as_str())
+        );
+    }
+
+    /// A node-topology launch persists the workload Pod UID as the instance's
+    /// isolation-instance id in the launch material the shared supervisor
+    /// receives, not the shared supervisor Pod's own identity.
+    #[tokio::test]
+    async fn node_topology_launch_material_carries_the_workload_pod_uid() {
+        let now = openshell_core::time::now_ms();
+        let awaiting = || scheduled_sandbox_json(SandboxRuntimeBootstrapPhase::Preparing, now);
+        let mut script = launch_steps_through_secret(now);
+        script.extend([
+            (http::Method::GET, SCHEDULED_SANDBOX_PATH, awaiting()),
+            (http::Method::GET, SCHEDULED_SANDBOX_PATH, awaiting()),
+            (http::Method::PATCH, SCHEDULED_SANDBOX_PATH, awaiting()),
+        ]);
+        let (driver, steps, bodies) = scripted_driver(managed_config(&[]), script);
+        let generation = scheduled_generation(&driver);
+        let workload_pod_uid = generation.workload_pod_uid.clone();
+        launch_scheduled(&driver, generation).await;
+        assert!(steps.lock().unwrap().is_empty());
+        let secret: Secret = bodies
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|body| body["kind"] == "Secret")
+            .cloned()
+            .map(|body| serde_json::from_value(body).unwrap())
+            .expect("instance Secret");
+        let material = &secret.data.unwrap()[SHARED_INSTANCE_KEY].0;
+        let registration = SandboxInstanceRegistration::from_launch_material(material).unwrap();
+        assert_eq!(
+            registration.isolation_instance_uid.as_deref(),
+            Some(workload_pod_uid.as_str())
         );
     }
 
