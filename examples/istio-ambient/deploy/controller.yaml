@@ -13,10 +13,10 @@ metadata:
 rules:
   - apiGroups: ['']
     resources: [pods]
-    verbs: [get, list, watch]
+    verbs: [get, list]
   - apiGroups: [agents.x-k8s.io]
     resources: [sandboxes]
-    verbs: [get, list, watch]
+    verbs: [get, list]
   - apiGroups: [networking.k8s.io]
     resources: [networkpolicies]
     verbs: [get, list, create, patch, delete]
@@ -163,8 +163,11 @@ spec:
               readOnly: true
       volumes:
         - name: gateway-public
-          configMap:
-            name: istio-ambient-gateway-public
+          secret:
+            secretName: openshell-jwt-keys
+            items:
+              - key: public.pem
+                path: public.pem
         - name: ambient-tls
           secret:
             secretName: istio-ambient-tls

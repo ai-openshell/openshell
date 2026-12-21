@@ -1,10 +1,18 @@
 # SPDX-License-Identifier: Apache-2.0
-# Layer over the existing ambient Helm values and matching image overrides.
+# Layer over the existing release values; uses published core image defaults.
 server:
+  disableTls: false
+  auth:
+    allowUnauthenticatedUsers: false
+  tls:
+    enableMtls: true
   extraVolumes:
     - name: istio-ambient-ca
-      configMap:
-        name: istio-ambient-ca
+      secret:
+        secretName: istio-ambient-tls
+        items:
+          - key: ca.crt
+            path: ca.crt
   extraVolumeMounts:
     - name: istio-ambient-ca
       mountPath: /etc/istio-ambient-ca
@@ -17,7 +25,7 @@ gatewayConfig:
   openshell.gateway.interceptors:
     - name: istio-ambient
       grpc_endpoint: https://istio-ambient.openshell.svc.cluster.local:18081
-      tls_ca_cert_path: /etc/istio-ambient-ca/tls.crt
+      tls_ca_cert_path: /etc/istio-ambient-ca/ca.crt
       audience: urn:openshell:extension:interceptor:istio-ambient
       order: 0
       timeout: 2s

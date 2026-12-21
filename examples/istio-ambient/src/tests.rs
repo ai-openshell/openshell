@@ -16,6 +16,42 @@ use prost_types::value::Kind;
 use serde_json::{Value, json};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+#[test]
+fn deployment_projects_only_the_gateway_public_key() {
+    let deployment: Value = include_str!("../deploy/controller.yaml")
+        .split("\n---\n")
+        .map(|document| serde_yml::from_str::<Value>(document).unwrap())
+        .find(|document| document["kind"] == "Deployment")
+        .unwrap();
+    let public = deployment["spec"]["template"]["spec"]["volumes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|volume| volume["name"] == "gateway-public")
+        .unwrap();
+    // The signing Secret also holds a private key. Never expose it to this Pod.
+    assert_eq!(
+        public["secret"]["items"],
+        json!([{"key":"public.pem","path":"public.pem"}])
+    );
+}
+
+#[test]
+fn gateway_projects_only_the_interceptor_ca() {
+    let values: Value = serde_yml::from_str(include_str!("../deploy/values.yaml")).unwrap();
+    let ca = values["server"]["extraVolumes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|volume| volume["name"] == "istio-ambient-ca")
+        .unwrap();
+    // Reusing a TLS Secret must not expose the interceptor's private key.
+    assert_eq!(
+        ca["secret"]["items"],
+        json!([{"key":"ca.crt","path":"ca.crt"}])
+    );
+}
+
 fn evaluation(method: &str, operation: Value, modify: bool) -> InterceptorEvaluation {
     let Kind::StructValue(operation) = interceptor::to_proto(operation).kind.unwrap() else {
         panic!()

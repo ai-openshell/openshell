@@ -46,16 +46,13 @@ mesh_kubectl() {
 }
 mesh_kubectl create namespace openshell
 mesh_kubectl label namespace openshell istio.io/dataplane-mode=ambient
-mesh_kubectl apply -f examples/istio-ambient/lab/ambient-supervisors.yaml
 ```
 
-These guards require mesh mTLS and deny unexpected identities and supervisor
-application ports. Do not add namespace-wide HBONE allowances. The controller
-will verify the effective guards before creating allowances for individual pairs.
+The controller installs supervisor mesh guards during reconciliation. Do not
+preinstall duplicate policies or add namespace-wide HBONE allowances.
 
-Install the published OpenShell chart with its default images and layer
-`examples/istio-ambient/lab/ambient-values.yaml` last. It enables native gateway
-TLS and client-certificate authentication. Preserve the driver-owned NetworkPolicies
+Install the published OpenShell chart with its default images, native gateway
+TLS, and client-certificate authentication. Preserve the driver-owned NetworkPolicies
 and the default workload token restrictions. Do not set `supervisor_topology`.
 
 The gateway, dedicated supervisors, and workloads are all ambient-enrolled.
@@ -92,8 +89,47 @@ for key in ca.crt tls.crt tls.key; do
 done
 ```
 
+## Create the interceptor TLS Secret
+
+Supply a prebuilt example image. Generate lab credentials through its
+`openshell-crypto` helper; the self-signed certificate is also the lab trust anchor:
+
+```shell
+export ISTIO_AMBIENT_IMAGE=<published-interceptor-image>
+umask 077
+MESH_AMBIENT_DIR=$(mktemp -d /tmp/openshell-istio-ambient.XXXXXX)
+docker run --rm --user "$(id -u):$(id -g)" \
+  -v "$MESH_AMBIENT_DIR:/out" "$ISTIO_AMBIENT_IMAGE" --generate-tls-dir=/out
+mesh_kubectl -n openshell create secret generic istio-ambient-tls \
+  --type=kubernetes.io/tls \
+  --from-file="tls.crt=$MESH_AMBIENT_DIR/tls.crt" \
+  --from-file="tls.key=$MESH_AMBIENT_DIR/tls.key" \
+  --from-file="ca.crt=$MESH_AMBIENT_DIR/tls.crt"
+export KUBECONFIG=/tmp/openshell-istio-ambient-kubeconfig
+```
+
 Continue with the [example README](../README.md#install) to install a prebuilt
 interceptor image, its admission protection, and its gateway registration.
-Then use that README's smoke command with this kubeconfig and private client
-configuration. The smoke test disrupts its controller and admission protection;
-run it only in this isolated environment.
+
+## Run the smoke test
+
+Forward the gateway in one terminal:
+
+```shell
+mesh_kubectl -n openshell port-forward svc/openshell 18090:8080
+```
+
+In another terminal, use the private client configuration created above:
+
+```shell
+uv run --no-project examples/istio-ambient/smoke.py \
+  --cli openshell --kubeconfig /tmp/openshell-istio-ambient-kubeconfig \
+  --config-home <private-client-config-directory> \
+  --output results/istio/ambient/smoke
+```
+
+This test checks mediated traffic, policy isolation, repair, controller outages,
+stopped updates, stop/start, and cleanup. It disrupts the controller and admission
+protection, so run it only in this isolated environment. It restores protection
+and replicas on failure and deletes its test sandboxes. Results are saved in the
+output directory; client private keys and bearer tokens are not recorded.
