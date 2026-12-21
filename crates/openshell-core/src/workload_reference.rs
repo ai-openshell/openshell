@@ -22,6 +22,9 @@ impl LocalProcessHandle {
     /// Capture evidence for a live process in the caller's Linux PID namespace.
     ///
     /// Returns an error if procfs uses a different PID view or the process has exited.
+    /// It doesn't check that `pid` belongs to `runtime_identity`: a PID reused
+    /// after the engine lookup is pinned under the old identity. Recheck the
+    /// engine binding after `capture` and before relying on the handle.
     #[cfg(target_os = "linux")]
     pub fn capture(runtime_identity: String, pid: u32) -> io::Result<Self> {
         use std::fs;

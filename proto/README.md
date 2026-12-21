@@ -119,7 +119,7 @@ No application-endpoint extension is required on the compute-driver RPC service.
 
 A configured compute driver can advertise `openshell.compute.workload-reference` and serve `ComputeDriverWorkloadReferences.ResolveWorkloadReference` on its private channel. The gateway supplies its own sandbox ID and runtime generation. The driver resolves the live workload through the engine, checks ownership and generation, and returns the immutable engine object ID and a Linux process reference. A missing workload or a stale binding must withhold evidence. Drivers without this service return `UNIMPLEMENTED`.
 
-The reference is valid only for the named Linux boot and PID numbering namespace. The gateway must establish that it and the broker use this same local process view, check the process lifetime around issuance, and recheck the driver binding before returning a grant. A PID from another engine host is insufficient for remote attestation. Advertising the service does not enable provider grants or select a supervisor topology.
+The reference is valid only for the named Linux boot and PID numbering namespace. It identifies the namespace by inode alone, which is unique only on one host. The gateway must establish that it and the broker use this same local process view, check the process lifetime around issuance, and recheck the driver binding after capturing the process and before returning a grant. Capturing a process doesn't check that its PID belongs to the engine object, so only a recheck after capture detects a PID reused in between. A PID from another engine host is insufficient for remote attestation. Advertising the service does not enable provider grants or select a supervisor topology.
 
 ## Supervisor host protocol
 
