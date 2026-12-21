@@ -19,6 +19,78 @@ use tokio::sync::Mutex;
 use tonic::transport::{Certificate, Channel, ClientTlsConfig, Endpoint, Identity};
 use tracing::debug;
 
+/// Inspect typed TLS failures before falling back to an untyped `InvalidData` error.
+pub(crate) fn is_definitive_transport_error(mut error: &(dyn std::error::Error + 'static)) -> bool {
+    let mut invalid_data = false;
+    loop {
+        if let Some(error) = error.downcast_ref::<rustls::Error>() {
+            return matches!(
+                error,
+                rustls::Error::InvalidCertificate(_)
+                    | rustls::Error::NoCertificatesPresented
+                    | rustls::Error::AlertReceived(
+                        rustls::AlertDescription::BadCertificate
+                            | rustls::AlertDescription::UnsupportedCertificate
+                            | rustls::AlertDescription::CertificateRevoked
+                            | rustls::AlertDescription::CertificateExpired
+                            | rustls::AlertDescription::CertificateUnknown
+                            | rustls::AlertDescription::UnknownCA
+                            | rustls::AlertDescription::AccessDenied
+                            | rustls::AlertDescription::CertificateRequired
+                    )
+            );
+        }
+        if let Some(io) = error.downcast_ref::<std::io::Error>() {
+            invalid_data |= io.kind() == std::io::ErrorKind::InvalidData;
+            // io::Error does not always expose its wrapped error via source().
+            if let Some(inner) = io.get_ref() {
+                error = inner;
+                continue;
+            }
+        }
+        if let Some(source) = error.source() {
+            error = source;
+        } else {
+            return invalid_data;
+        }
+    }
+}
+
+fn transport_error_message(error: &(dyn std::error::Error + 'static)) -> String {
+    use std::fmt::Write as _;
+    let mut message = error.to_string();
+    let mut current = error;
+    loop {
+        let source = current
+            .downcast_ref::<std::io::Error>()
+            .and_then(std::io::Error::get_ref)
+            .map_or_else(
+                || current.source(),
+                |inner| {
+                    let inner: &(dyn std::error::Error + 'static) = inner;
+                    Some(inner)
+                },
+            );
+        let Some(source) = source else {
+            return message;
+        };
+        let detail = source.to_string();
+        if !message.ends_with(&detail) {
+            let _ = write!(message, ": {detail}");
+        }
+        current = source;
+    }
+}
+
+fn connection_error(error: tonic::transport::Error) -> SdkError {
+    let message = transport_error_message(&error);
+    if is_definitive_transport_error(&error) {
+        SdkError::tls(format!("gateway TLS connection failed: {message}"))
+    } else {
+        SdkError::connect(message)
+    }
+}
+
 /// Standard endpoint settings used by every dialed connection.
 ///
 /// Centralizes timeouts and HTTP/2 keepalive so behavior is consistent across
@@ -67,31 +139,7 @@ async fn edge_tunnel_addr(server: &str, token: &str) -> Result<SocketAddr> {
 
 // ── Channel construction ─────────────────────────────────────────────
 
-/// A failure while preparing or opening a gateway channel.
-#[derive(Debug, thiserror::Error)]
-#[non_exhaustive]
-pub enum ChannelBuildError {
-    /// Endpoint, authentication tunnel, or TLS setup failed.
-    #[error(transparent)]
-    Setup(#[from] SdkError),
-    /// The transport failed to connect after setup.
-    #[error("gateway transport failed")]
-    Transport(#[from] tonic::transport::Error),
-}
-
-/// Open a gRPC channel using the SDK's standard error type.
-pub async fn build_channel(config: &ClientConfig) -> Result<Channel> {
-    build_channel_with_source(config)
-        .await
-        .map_err(|error| match error {
-            ChannelBuildError::Setup(error) => error,
-            ChannelBuildError::Transport(source) => SdkError::connect(source.to_string()),
-        })
-}
-
 /// Open a gRPC channel to the gateway described by `config`.
-///
-/// Transport failures retain the underlying error chain for diagnostics.
 ///
 /// Routing is determined by `gateway` scheme + `auth` variant +
 /// `insecure_skip_verify`.
@@ -104,9 +152,7 @@ pub async fn build_channel(config: &ClientConfig) -> Result<Channel> {
 /// | `https://` | `Some(EdgeJwt)` | (any) | tunnel proxy + plaintext to local proxy |
 /// | `https://` | (any) | `true` | `InsecureTlsConnector`, no verification |
 /// | `https://` | `Some(Oidc)` or `None` | `false` | tonic TLS, optionally pin `ca_cert` and present `client_identity` |
-pub async fn build_channel_with_source(
-    config: &ClientConfig,
-) -> std::result::Result<Channel, ChannelBuildError> {
+pub async fn build_channel(config: &ClientConfig) -> Result<Channel> {
     let gateway = &config.gateway;
 
     // Branch 1 — plaintext.
@@ -114,14 +160,13 @@ pub async fn build_channel_with_source(
         return standard_endpoint(gateway.clone())?
             .connect()
             .await
-            .map_err(ChannelBuildError::from);
+            .map_err(|error| SdkError::connect(transport_error_message(&error)));
     }
 
     if !gateway.starts_with("https://") {
         return Err(SdkError::invalid_config(format!(
             "gateway URL must start with http:// or https://: {gateway}"
-        ))
-        .into());
+        )));
     }
 
     // Branch 2 — Cloudflare Access edge JWT: tunnel proxy + plaintext-to-local.
@@ -130,7 +175,7 @@ pub async fn build_channel_with_source(
         return standard_endpoint(format!("http://{local_addr}"))?
             .connect()
             .await
-            .map_err(ChannelBuildError::from);
+            .map_err(|error| SdkError::connect(transport_error_message(&error)));
     }
 
     // Branch 3 — insecure TLS (skip cert verification): swap the scheme to
@@ -145,7 +190,7 @@ pub async fn build_channel_with_source(
         return standard_endpoint(http_uri)?
             .connect_with_connector(connector)
             .await
-            .map_err(ChannelBuildError::from);
+            .map_err(connection_error);
     }
 
     // Branch 4 — anonymous TLS or OIDC bearer over HTTPS: pin `ca_cert` when
@@ -168,7 +213,7 @@ pub async fn build_channel_with_source(
         .map_err(|e| SdkError::tls(format!("{e}")))?
         .connect()
         .await
-        .map_err(ChannelBuildError::from)
+        .map_err(connection_error)
 }
 
 /// rustls verifier that accepts any server certificate.
@@ -266,5 +311,68 @@ impl tower::Service<hyper::Uri> for InsecureTlsConnector {
             let tls_stream = tls_connector.connect(server_name, tcp).await?;
             Ok(hyper_util::rt::TokioIo::new(tls_stream))
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wrapped_tls_errors_keep_their_credential_classification() {
+        for (error, definitive) in [
+            (
+                rustls::Error::AlertReceived(rustls::AlertDescription::BadCertificate),
+                true,
+            ),
+            (
+                rustls::Error::AlertReceived(rustls::AlertDescription::UnknownCA),
+                true,
+            ),
+            (
+                rustls::Error::AlertReceived(rustls::AlertDescription::HandshakeFailure),
+                false,
+            ),
+            (
+                rustls::Error::AlertReceived(rustls::AlertDescription::InternalError),
+                false,
+            ),
+            (
+                rustls::Error::AlertReceived(rustls::AlertDescription::DecryptError),
+                false,
+            ),
+            (rustls::Error::DecryptError, false),
+        ] {
+            assert_eq!(
+                is_definitive_transport_error(&error),
+                definitive,
+                "{error:?}"
+            );
+            let wrapped = std::io::Error::new(std::io::ErrorKind::InvalidData, error);
+            assert_eq!(
+                is_definitive_transport_error(&wrapped),
+                definitive,
+                "{wrapped:?}"
+            );
+            let status = tonic::Status::from_error(Box::new(wrapped));
+            assert_eq!(
+                SdkError::from_status(status).is_definitive_transport_error(),
+                definitive
+            );
+        }
+        assert!(is_definitive_transport_error(&std::io::Error::from(
+            std::io::ErrorKind::InvalidData
+        )));
+        assert!(!is_definitive_transport_error(&std::io::Error::from(
+            std::io::ErrorKind::ConnectionReset
+        )));
+    }
+
+    #[test]
+    fn diagnostic_preserves_the_rustls_reason() {
+        let tls = rustls::Error::InvalidCertificate(rustls::CertificateError::Expired);
+        let expected = tls.to_string();
+        let wrapped = std::io::Error::new(std::io::ErrorKind::InvalidData, tls);
+        assert!(transport_error_message(&wrapped).contains(&expected));
     }
 }
