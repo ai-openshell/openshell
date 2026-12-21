@@ -8453,14 +8453,17 @@ fn apply_pod_scheduling_conditions(
     workload: Option<&Pod>,
     supervisor: Option<&Pod>,
 ) {
-    let mut pods = [workload, supervisor].into_iter().flatten();
-    if let Some(condition) = pods.clone().find_map(pod_unschedulable_condition) {
+    if let Some(condition) = workload
+        .and_then(pod_unschedulable_condition)
+        .or_else(|| supervisor.and_then(pod_unschedulable_condition))
+    {
         let status = sandbox.status.get_or_insert_with(Default::default);
         status
             .conditions
             .retain(|existing| existing.r#type != CONDITION_POD_SCHEDULED);
         status.conditions.push(condition);
-    } else if pods.any(pod_is_scheduled) {
+    } else if workload.is_some_and(pod_is_scheduled) {
+        // Binding the supervisor tells us nothing about an unreadable workload.
         clear_scheduling_wait(sandbox);
     }
 }
@@ -15954,6 +15957,26 @@ mod tests {
 
         let running = pod_with("running-pod", None, "Running", "True", None);
         assert!(pod_is_scheduled(&running) && pod_unschedulable_condition(&running).is_none());
+    }
+
+    #[test]
+    fn bound_supervisor_preserves_wait_when_workload_read_fails() {
+        let workload = pending_pod("workload", "Insufficient memory");
+        let wait = pod_unschedulable_condition(&workload).unwrap();
+        let mut sandbox = Sandbox {
+            status: Some(SandboxStatus {
+                conditions: vec![wait.clone()],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let supervisor = pod_with("supervisor", Some("node-a"), "Running", "True", None);
+        apply_pod_scheduling_conditions(&mut sandbox, None, Some(&supervisor));
+        assert_eq!(sandbox.status.as_ref().unwrap().conditions, [wait]);
+
+        let bound = pod_with("workload", Some("node-b"), "Pending", "True", None);
+        apply_pod_scheduling_conditions(&mut sandbox, Some(&bound), Some(&supervisor));
+        assert!(sandbox.status.unwrap().conditions.is_empty());
     }
 
     #[test]

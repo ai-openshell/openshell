@@ -492,7 +492,29 @@ pub struct SchedulingProgress {
 }
 
 impl SchedulingProgress {
-    pub fn update_notice(&mut self, notice: Option<&str>) -> bool {
+    /// Both the create response and the first watch snapshot can precede replayed events.
+    pub fn update_snapshot(&mut self, sandbox: &Sandbox) -> (Option<&str>, bool) {
+        let notice = unscheduled_pod_condition(sandbox).map(|condition| {
+            let message = condition.message.trim();
+            if message.is_empty() {
+                condition.reason.trim()
+            } else {
+                message
+            }
+        });
+        if sandbox.status.as_ref().is_some_and(|status| {
+            status.conditions.iter().any(|condition| {
+                condition.r#type == CONDITION_POD_SCHEDULED
+                    && condition.status.eq_ignore_ascii_case("true")
+            })
+        }) {
+            self.snapshot_only = true;
+        }
+        let changed = self.update_notice(notice);
+        (self.last_notice.as_deref(), changed)
+    }
+
+    fn update_notice(&mut self, notice: Option<&str>) -> bool {
         if self.last_notice.as_deref() == notice {
             return false;
         }
@@ -1539,6 +1561,33 @@ mod tests {
             assert!(progress.skip_event(&failure, plain));
             // A fresh snapshot can still report a supervisor wait.
             assert!(progress.update_notice(Some("Insufficient cpu")));
+        }
+    }
+
+    #[test]
+    fn scheduling_snapshots_prevent_replay_from_restoring_a_cleared_wait() {
+        let wait = pending_sandbox("Insufficient memory");
+        let mut cleared = wait.clone();
+        cleared.status.as_mut().unwrap().conditions.clear();
+        let mut bound = wait.clone();
+        bound.status.as_mut().unwrap().conditions[0].status = "True".into();
+        let failure = platform_event("FailedScheduling", "Insufficient memory");
+        for plain in [false, true] {
+            let mut progress = SchedulingProgress::default();
+            assert_eq!(progress.update_snapshot(&bound), (None, false));
+            assert!(progress.skip_event(&failure, plain));
+
+            let mut progress = SchedulingProgress::default();
+            let notice = Some("Insufficient memory");
+            assert_eq!(progress.update_snapshot(&wait), (notice, true));
+            assert_eq!(progress.update_snapshot(&wait), (notice, false));
+            assert_eq!(progress.update_snapshot(&cleared), (None, true));
+            assert!(progress.skip_event(&failure, plain));
+            let supervisor = pending_sandbox("Insufficient cpu");
+            assert_eq!(
+                progress.update_snapshot(&supervisor),
+                (Some("Insufficient cpu"), true)
+            );
         }
     }
 

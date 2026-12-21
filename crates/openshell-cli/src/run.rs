@@ -152,6 +152,20 @@ impl ProgressOutput {
     fn is_plain(&self) -> bool {
         matches!(self, Self::Plain)
     }
+
+    fn show_scheduling(
+        &mut self,
+        sandbox: &Sandbox,
+        scheduling: &mut SchedulingProgress,
+        provision_start: Instant,
+    ) {
+        let (notice, changed) = scheduling.update_snapshot(sandbox);
+        if let Some(d) = self.as_interactive_mut() {
+            d.set_scheduling_notice(notice);
+        } else if self.is_plain() && changed && notice.is_some() {
+            print_plain_step(provision_start, ProvisioningStep::WaitingToSchedule, notice);
+        }
+    }
 }
 
 fn update_provisioning_blocker(last: &mut Option<String>, previous: &Sandbox, current: &Sandbox) {
@@ -1401,6 +1415,8 @@ async fn sandbox_create_boxed(
 
     // Non-interactive mode: track start time for timestamps.
     let provision_start = Instant::now();
+    let mut scheduling = SchedulingProgress::default();
+    display.show_scheduling(&sandbox, &mut scheduling, provision_start);
 
     // Handle terminal states here so a provisional container exit can wait
     // for the supervisor's canonical-process result before cleanup.
@@ -1450,7 +1466,6 @@ async fn sandbox_create_boxed(
     let mut provisional_container_exit_deadline: Option<Instant> = None;
     // Track whether we saw the gateway become ready (from log messages).
     let mut saw_gateway_ready = false;
-    let mut scheduling = SchedulingProgress::default();
 
     loop {
         // Timeout only when provisioning goes idle. VM first-create can spend
@@ -1555,20 +1570,7 @@ async fn sandbox_create_boxed(
                     break;
                 }
 
-                let notice = unscheduled_pod_condition(&s).map(|condition| {
-                    let message = condition.message.trim();
-                    if message.is_empty() {
-                        condition.reason.trim()
-                    } else {
-                        message
-                    }
-                });
-                let changed = scheduling.update_notice(notice);
-                if let Some(d) = display.as_interactive_mut() {
-                    d.set_scheduling_notice(notice);
-                } else if display.is_plain() && changed && notice.is_some() {
-                    print_plain_step(provision_start, ProvisioningStep::WaitingToSchedule, notice);
-                }
+                display.show_scheduling(&s, &mut scheduling, provision_start);
             }
             Some(openshell_core::proto::sandbox_stream_event::Payload::Log(line)) => {
                 // Detect gateway readiness from log messages.

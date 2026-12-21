@@ -16427,7 +16427,7 @@ mod tests {
 
     // ---- scheduling diagnostic visibility boundary ----
 
-    use openshell_core::proto::{SandboxCondition, SandboxStatus};
+    use openshell_core::proto::SandboxStatus;
 
     fn scheduling_user(
         subject: &str,
@@ -16451,8 +16451,8 @@ mod tests {
         })
     }
 
-    fn unschedulable(kind: &str, message: &str) -> SandboxCondition {
-        SandboxCondition {
+    fn unschedulable(kind: &str, message: &str) -> openshell_core::proto::SandboxCondition {
+        openshell_core::proto::SandboxCondition {
             r#type: kind.into(),
             status: "False".into(),
             reason: CONDITION_REASON_UNSCHEDULABLE.into(),
