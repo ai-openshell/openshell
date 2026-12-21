@@ -4,7 +4,9 @@ Companion to [RFC 0026](README.md#risk-and-supervision).
 
 ## Inputs
 
-An assessor rates each input as low, medium, or high.
+Record whether an agent generated the request and trace it to its originating work item when known. Check standing authorization and escalate out-of-scope work for explicit acceptance. Both factors inform supervision. Their effect on tier selection remains open during advisory scoring.
+
+An assessor rates each table input as low, medium, or high.
 
 | Input | Low | Medium | High |
 |---|---|---|---|
@@ -40,7 +42,7 @@ The assessor scores a change as if every option it adds is turned on. Shipping a
 
 ## Combining the inputs
 
-The risk tier is the highest rating any input reaches. When a signal is ambiguous, the assessor rates that input at the next level up. Work that needs a design is at least medium risk; see [Design review](README.md#design-review).
+The risk tier is the highest rating any scored input reaches. When a signal is ambiguous, the assessor rates that input at the next level up. Work that needs a design is at least medium risk; see [Design review](README.md#design-review).
 
 ## From tier to label
 
@@ -74,7 +76,7 @@ An assessor scores an issue before any code exists. It reads these signals from 
 
 An assessor scores a piece of work:
 
-- Before Implementation starts. This score comes from the issue and projects the risk of the work.
+- Before Implementation starts. This score comes from the work item and projects the risk of the work.
 - At the start of each pass through Review. The assessor scores the diff itself, because a low-risk change can be implemented in a risky way and a fix made during review can change the risk.
 
 Each Review score replaces the one from the pass before, so a PR that widens rates higher and a PR that shrinks or drops a risky piece rates lower. The PR's tier is the higher of its latest score and the tier of the work it implements.

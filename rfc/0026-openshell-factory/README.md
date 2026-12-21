@@ -14,132 +14,65 @@ See rfc/README.md for the full RFC process and state definitions.
 
 ## Summary
 
-This RFC proposes the OpenShell Software Factory: a structure within which teams of single-purpose agents turn issues and pull requests into acceptable code across the project's repositories. The factory runs as a shared service that assesses incoming work, implements it, and reviews it without a human driving each step. It automates as much of the software development lifecycle as possible and focuses human attention on the decisions that matter.
+OpenShell proposes one software factory across its repositories. Independently operated installations can assess issues, implement accepted work and review pull requests under the same project rules. One factory can assess an issue, another can implement it, and a third can review the PR.
 
-This is an umbrella RFC. It asks reviewers to agree on four things:
-
-1. the purpose of the factory
-2. its structure and the approach to building it
-3. the contract for adding and triggering agents
-4. the way the project decides how much human supervision a piece of work needs
-
-The details are fleshed out in this RFC's companion documents as well as follow-on RFCs.
+This umbrella RFC defines how work moves between them, who may act for the project, and when humans intervene. Every factory agent runs in OpenShell. The project can change orchestration tools without changing the rules contributors rely on.
 
 ## Motivation
 
-OpenShell needs the leverage of a fully agentic software development lifecycle (or agentic SDLC) to speed development velocity, built on OpenShell to take advantage of the safety it brings as well as to help identify improvements needed by using our own runtime in our daily development work.
+OpenShell receives roughly 150 to 300 issues and PRs a week. Contributors already use agents to implement and review changes, but people still spend much of their time starting each step, asking for review and tracking what happens next. Work stalls when the person driving it turns to something else.
 
-OpenShell is currently built agent-first, but for the most part its agents are driven by humans directly on their own local hardware. This limits the project's velocity to the current interest, time, and focus the humans involved in the project can marshall at any given time as well as the number of parallel development threads they can properly shepherd from start to finish.
+The factory should increase the rate at which the project ships useful, safe changes. It should catch defects early, keep the codebase healthy and avoid spending maintainer time and inference tokens on work the project will decline. Running the fleet on OpenShell also exposes gaps in our own sandbox runtime under real development workloads.
 
-Work in OpenShell is also currently reviewed by human contributors using agentic tools. A review typically is requested by one contributor, both in GitHub as well as in Slack, and another contributor will direct agents to review the PR while sometimes also spending time digging into the architectural and implementation choices made.
+## Non-goals
 
-Additionally, OpenShell attracts between 150-300 new contributions weekly in the form of both issues and pull requests (PRs). Each of these must be assessed, validated, and a decision of whether to accept or decline the work must be made. This volume has outstripped the maintainer team's ability to clarify and make choices while manually driving a workflow supported by agentic tooling.
-
-Finally, the factory is OpenShell relying on its own primary function of providing safe, sandboxed runtimes for autonomous agents. Running the project's own development fleet in OpenShell sandboxes will exercise the platform under real load and surface the gaps that both developers and OpenShell operators might encounter.
+- Replacing GitHub as the record of issues, PRs and reviews or prescribing contributors' local tools.
+- Choosing a scheduler, message transport or implementation of distributed locking.
+- Standardizing image builds, directory layouts, harnesses or the composition of every agent.
+- Delegating project direction, design authority or approval of risky merges to agents.
 
 ## Proposal
 
-### Purpose and goals
-
-The factory turns issues and PRs into acceptable code. Its goals:
-
-1. Enable high-velocity software and feature development.
-2. Protect the project from bad code.
-3. Don't spend time or tokens on low-value work.
-4. Keep the codebase efficient and healthy.
-
-Humans keep the decisions that matter: whether the project wants the work, how to design it, and whether a risky change lands. A risk score identifies the work that needs them; see [Risk and supervision](#risk-and-supervision).
-
-### Invariants and constraints
-
-- Every factory agent runs in an OpenShell sandbox.
-- Any layer above the sandbox handles orchestration only: event intake, scheduling, queueing, and budget.
-  - The project adopts an open source orchestration layer or builds its own. It does not buy one.
-- The factory serves the project's repositories as a shared service. It is not a single-repository tool.
-
-### Non-goals
-
-This RFC explicitly does not intend any of the following:
-
-- **Removing humans from design and acceptance decisions.** The factory routes those decisions to humans faster.
-- **Agent packaging details.** Directory layout, entrypoint, and image build belong to a follow-on RFC.
-- **Agent identity.** How an agent authenticates and posts as itself belongs to a follow-on RFC. Agent identity is distinct from sandbox identity because one agent spans many sandboxes.
-- **Enforced developer workflow.** Developers bring their own tooling and workflow for any work they do, and that work easily enters the factory.
-- **Telemetry emission in OpenShell.** Emitting per-agent tokens, cost, and run time is OpenShell work, tracked in OpenShell issues.
-- **A complete agent catalog.** This RFC names categories; the supporting agent catalog document lists potential agents in each stage. The catalog is meant as illustration and is not intended to be exhaustive nor complete.
-- **Replacing GitHub as the system of record for issues, PRs, and reviews.**
-
-### Acceptable code
-
-**Acceptable code** is a high-quality change the project is willing to merge. It implements [accepted work](../../CONTRIBUTING.md#accepted-work), passes every required review gate according to the level of risk the change embodies, and meets the project's standards.
-
 ### Factory model
 
-**The factory has three stages: Assessment, Implementation, and Review.** Agents suited to each stage staff it; examples of agents in each stage are listed below, as well as in the [agent catalog supporting document](agent-catalog.md).
+OpenShell maintainers set project policy. A **licensed factory** is an independently operated installation with permission to act on behalf of the project. The license specifies allowed activities and how the operator must perform them. The project grants licenses sparingly and can narrow or revoke them. A maintainer's organization can run its own infrastructure. Experimental installations can operate with narrower grants.
 
-#### Principles
+Each licensed factory can participate in any of three stages within its license. Operators schedule independently and coordinate through shared signals. An outside contributor or their automation can submit issues and PRs under the [contribution rules](../../CONTRIBUTING.md#accepted-work). Submission confers no authority to perform official triage or review.
 
-- **Decompose factory work into focused agents.** Each agent has one job. We use evals to decide the appropriate boundaries for each agent, judged by quality of work, time taken, and tokens consumed.
-- **A run never waits for a human.** An agent that needs a decision records what it needs, sets `ready-for-human`, and ends.
-- **Assess, Implement, and Review progressively.** A change receives expensive attention only after it passes the cheaper gates.
-- **Shift left.** Seek to provide actionable feedback quickly and as early in the process as possible. Deterministic, fast checks move into pre-commit hooks. Some less expensive agents may run locally during supervised implementation work.
-- **Agents cover a spectrum from deterministic to not.** Some are highly deterministic, almost like a triggered cron job. Others are model-driven with tool use. The factory serves all of them using the same standards and contract.
-- **Agents can be triggered manually, by events, or on a schedule.** A developer may invoke a labeling or merge conflict resolving agent as part of an interactive coding session. Triage and review agents will be triggered by GitHub Actions. A refactoring agent or a flaky test finder may run on a scheduled basis. Their code changes progress through the factory like any others.
+The project will adopt or build open source orchestration. The shared service must run on Kubernetes. Docker and Podman are desirable for local use. Deterministic orchestration can run outside sandboxes. Every model-driven step, including a coordinator that delegates to other agents, runs inside OpenShell.
 
 #### Workflow
 
-Work enters at any stage:
-
-- **A new issue** enters at Assessment, where agents assess the value and risk of the proposed item, as well as whether architectural design work or other human intervention is needed.
-  - High risk items require human-supervised design and implementation.
-  - Medium risk items may be implemented unsupervised, but require human review and approval.
-  - Low risk items may be implemented unsupervised.
-- **A PR** enters at Review. It loops between Implementation and Review, with or without human involvement depending on the level of defect found in review and whether or not it can be rememdied by an agent without significant risk, until it lands.
-  - Any PR judged as medium or high risk requires maintainer approval to land.
-- **A local coding session** enters at Implementation. A contributor's agent can direct factory agents as subagents in its own session; the resulting PR enters at Review.
-- **A scheduled agent** starts in that agent's stage of work, and its output progresses from there like any other work in the factory.
-  - A flaky-test finder is an assessor that files an issue for each flaky test it finds. The issue is then triaged like any other. If it's low risk, it's labeled `ready-for-agent`, an implementer fixes the test and opens a PR, and the PR enters Review.
-  - A refactorer is an implementer that opens PRs with more efficient implementations with the same functionality. Its PRs enter Review like any other proposed code changes.
+A **work item** describes a task, the source material it concerns and its scope. A GitHub issue is one source. A PR, a set of review threads, a manual request or a scheduled check can also initiate work. A **run** is one bounded attempt to perform an assignment. A failed run can leave a valid work item unfinished.
 
 ```mermaid
 flowchart LR
-  issue[new issue] --> assess[Assessment]
-  sched[schedule] --> assess
-  sched --> impl
-  local[local session] --> impl[Implementation]
-  pr[new PR] --> review[Review]
-  assess --> impl
-  impl -->|PR| review
-  review -->|changes needed| impl
-  review --> merged[acceptable code]
+  issue[Issue] --> assess[Assessment]
+  assess -->|accepted and ready| impl[Implementation]
+  impl -->|PR or new commits| review[Review]
+  pr[Incoming PR] --> review
+  review -->|findings to assess| assess
+  review -->|required gates pass| ready[Ready to merge]
+  assess -->|decision required| person[Human decision]
+  review -->|decision required| person
 ```
+
+Manual and scheduled work enters the appropriate stage. A contributor can start locally and submit a PR directly to Review. A scheduled flaky-test finder can file an issue that follows the ordinary Assessment path. A run that needs a human records the question and ends. A subsequent decision can start a new run.
 
 #### Assessment
 
-Assessors decide whether work is well formed, how risky it is, and whether the project wants it. Risk is a factor in acceptance.
+Check for duplicates, existing owners, overlapping PRs and missing evidence. Establish whether the project wants the work, then determine the [risk and supervision](#risk-and-supervision) it requires. A low-risk change can still be unwanted. Record why the project declines work or what the author needs to clarify.
 
 ```mermaid
 flowchart LR
-  in[issue or schedule] --> triage{triage}
-  triage -->|submission defect| author[back to author]
-  author -->|author submits changes| triage
-  triage -->|well formed| risk[risk score]
-  risk --> accept{acceptance}
-  accept -->|decline| closed[close with reason]
-  accept -->|accept, low or medium risk| rfa[ready-for-agent]
-  accept -->|accept, high risk| rfh[ready-for-human]
+  item[Work item] --> triage{Enough information?}
+  triage -->|no| clarify[Request clarification]
+  triage -->|yes| assess[Assess value, authority and risk]
+  assess --> decision{Disposition}
+  decision -->|decline| reason[Record reason]
+  decision -->|accepted for autonomous work| agent[ready-for-agent]
+  decision -->|human decision or supervision| human[ready-for-human]
 ```
-
-Potential Assessment agents:
-
-- **Labeler.** Applies area and topic labels to issues and PRs.
-- **Triage agent.** Checks that a submission is well formed and asks its author for anything that's missing.
-- **Risk assessor.** Scores the risk of an issue or PR against the [risk scoring rubric](risk-scoring-rubric.md).
-- **Acceptance classifier.** Weighs value against risk and recommends whether the project accepts the work.
-- **Failed-test analyzer.** Works out whether a failed test run points to broken code, a broken test, or a flaky test.
-- **Flaky-test finder.** Finds tests that fail intermittently and files an issue for each.
-- **Install/Upgrade tester.** Exercises fresh installs and upgrades from released versions to a candidate build and files issues for regressions.
-- **Notifier.** Tells the right person when work becomes `ready-for-human`.
 
 #### Implementation
 
@@ -147,7 +80,7 @@ Implementers produce a change and open a PR. Work that needs a design gets a spe
 
 ```mermaid
 flowchart LR
-  in[ready-for-agent work,<br> local session, or scheduled run] --> design{needs a design?}
+  task[Eligible assignment] --> design{needs a design?}
   design -->|no| build[implement]
   design -->|yes| spec[write spec] --> early{review before build?}
   early -->|yes| specrev[human reviews spec] --> build
@@ -158,138 +91,66 @@ flowchart LR
   checks -->|yes| pr[open PR]
 ```
 
-Potential Implementation agents:
+**Work discovered during implementation.** A coder may propose additional work. Its assignment stays within the accepted scope. Search for existing work before filing and record the relationship to the originating item.
 
-- **Spec writer.** Writes the spec for work that needs a design.
-- **Coder.** Builds the change and opens a PR.
-- **Merge Conflict Resolver.** Resolves conflicts with the base on merge-ready PRs.
-- **Refactorer.** Opens PRs that simplify code while keeping the same functionality.
-- **CI optimizer.** Finds the fastest CI that provides the same protection.
-- **Agent tuner.** Tunes a factory agent's model, effort, and prompts against its evals and metrics. Bespoke agents benefit most, though it can tune any configurable agent.
+| Discovery | Action |
+|---|---|
+| Independent defect or improvement | File an issue for ordinary Assessment. Another implementer can pick up an eligible low-risk fix without a fresh human decision. |
+| Separable follow-on | Link the issue, state whether the follow-on must stack on the current change and whether the current change can ship alone. |
+| Prerequisite | Record the [blocking dependency](https://docs.github.com/en/issues/tracking-your-work-with-issues/using-issues/creating-issue-dependencies). Continue against a documented assumption if safe and verify it before landing. Otherwise preserve progress and stop until the prerequisite is delivered. |
+| Inseparable expansion | Finish the safe in-scope portion, push a branch and optionally open a draft PR. Explain the blocker on the issue, request `ready-for-human` and end the run. |
+
+Route sensitive discoveries through private disclosure. Reassess if the implementation raises risk even when scope stays fixed. Bound follow-on creation per assignment and escalate when the limit is reached.
 
 #### Review
 
-Reviewers each judge one concern, cheapest first. The PR's risk tier decides whether a human reviews before merge. On medium-risk work, agents review the PR and the implementer fixes what they find before a human reviews it, so the human sees a change that has already passed every agent gate.
+Start each pass by scoring the current diff. Run cheap deterministic checks before focused reviews and expensive verification. Medium- and high-risk changes require maintainer approval to land. A change must implement accepted work and meet project standards before it can land.
 
-An assessor scores the PR's risk at the beginning of each pass through Review to be sure that the PR's implementation matches its projected risk, or the measured risk of its previous implementation.
+For example, Gator could combine findings from reviewer skills or subagents into one prioritized review with inline comments. It submits a related group of findings for Assessment as a work item referencing the PR, reviewed commit and threads. No extra issue is needed. The factory assesses risk, routes questions to humans and grants a coder a claim for eligible fixes. Gator cannot assign the coder. New commits return to Review.
 
 ```mermaid
 flowchart LR
-  pr[PR] --> score[PR risk scored] --> cheap[deterministic checks] --> focused[single-concern reviewers] --> deep[expensive reviewers]
-  cheap -->|fail| impl[back to Implementation]
-  focused -->|changes needed| impl
-  deep -->|changes needed| impl
-  deep -->|pass| tier{PR risk tier}
-  tier -->|low| merged[acceptable code]
-  tier -->|medium or high| human[human review] --> merged
+  pr[PR revision] --> score[Score diff] --> checks[Fast checks] -->|pass| focused[Focused reviews] -->|pass| deep[Further verification]
+  checks -->|fail| fix[Assess remediation]
+  focused -->|changes needed| fix
+  deep -->|changes needed| fix
+  deep -->|pass| tier{Risk tier}
+  tier -->|low| ready[Ready to merge]
+  tier -->|medium or high| human[Maintainer approval] --> ready
 ```
 
-Potential Review agents:
-
-- **Spec reviewer.** Checks that the change does what its spec says, and no more.
-- **Code reviewer.** Checks that the change is correct and maintainable.
-- **Compatibility reviewer.** Checks that public contracts stay compatible.
-- **Concision reviewer.** Checks that docs, comments, and code carry no needless words or unrequested additions.
-- **Architecture reviewer.** Checks that the change fits crate boundaries and the existing design.
-- **Security reviewer.** Checks that the change keeps sandbox, policy, credential, and crypto boundaries intact.
-- **End-to-end acceptance reviewer.** Checks that the change does what the issue asks in a running system.
-- **Red team reviewer.** Attacks a change's sandbox and policy boundaries before it merges.
-
-The factory steps up its attention to a piece of work at two points. The first is when the work is [accepted](../../CONTRIBUTING.md#accepted-work). The second is when its PR is **merge-ready**: every required review gate has passed, every review comment is addressed, and the intent is to land it. The [agent catalog's Review agents section](agent-catalog.md#review-agents) places each in a tier.
+The factory steps up its attention to a piece of work at two points. The first is when the work is [accepted](../../CONTRIBUTING.md#accepted-work). The second is when its PR is **merge-ready**: every required review gate has passed, every review comment is addressed, and the intent is to land it. The [agent catalog's Review agents section](agent-catalog.md#review-agents) groups reviewers by when they run.
 
 As an example, the Merge Conflict Resolver acts only on merge-ready PRs. It resolves conflicts with the base as soon as they block landing. Before a PR is merge-ready, conflicts belong to whoever is implementing the change.
 
-#### Division of labor
+### Coordination and signalling
 
-All work in the factory is either waiting for a human or an agent to drive the next action to move it forward, and it's marked accordingly as either `ready-for-human` or `ready-for-agent`.
+A durable signal tells another factory what work is available, which revision it concerns and what decision or result made it eligible. A receiving factory must be able to discover that work after an outage. Replaying a notification must not duplicate the work or its published effects.
 
-`ready-for-agent` identifies accepted work whose next action can be driven by an agent, including an outside contributor’s agent. It does not grant a claim or override repository contribution rules. Before starting implementation, an agent must acquire an expiring claim on the issue and check existing assignees and open PRs from all contributors. An existing claim or overlapping implementation prevents a second run.
+For example, one factory records an accepted issue as `ready-for-agent` and goes offline. Another sees the decision, checks for dependencies, assignees and overlapping PRs from any contributor, and claims Implementation. The first factory has no further role in dispatch. A `ready-for-human` signal instead identifies the decision or supervision needed. Neither label establishes ownership. A prerequisite can block progress without requiring human attention.
 
-The labels are chosen to follow the triage labels in [Matt Pocock's skills](https://github.com/mattpocock/skills) as they're both popular and unambiguously named.
+1. **Select.** Each factory applies its license, local priorities, capacity and budget. A deterministic precheck verifies repository policy, eligibility, the input revision and any conflicting work before spending inference tokens.
+2. **Claim.** Cooperating factories must share an atomic way to grant one claim for conflicting work. Scope it to the work and action across factories. Independent review concerns can proceed concurrently. The factory grants the assignment and manages its expiring lease. Agents receive assignments through the factory and have no direct access to queues, claims or leases.
+3. **Execute.** The factory renews the lease while work proceeds. Bound time, spend and iterations. Record a final result and provenance. Recheck authority, claim and revision before publishing so a superseded run cannot publish stale results.
+4. **Recover.** After expiry, verify that the old run stopped. Inspect its saved work, published effects and final result before retrying. Escalate uncertain ownership or recovery to a human.
 
-### Agents
+### Agent contract
 
-We expect to use open source, commercial, and bespoke agents in the factory.
+Each agent declares its purpose, inputs, preconditions, permitted tools and outputs, limits and measurements. Enrollment assigns a qualified agent to particular work and triggers. The factory selects agents. An agent can submit work for Assessment but cannot assign another agent.
 
-These agents are spelled out more completely in the [agent catalog](agent-catalog.md).
+Use short-lived reviewers, labelers and most other assessors by default. A pool of long-lived coder identities bounds concurrent implementations. Each identity can take successive assignments in fresh sandboxes with fresh model context. Reuse requires isolation of prior files, processes, caches and credentials. The [agent catalog](agent-catalog.md) illustrates possible roles.
 
-#### Agent contract
+### Security and trust
 
-Every agent declares:
+**Apply the [Rule of Two](https://www.osohq.com/learn/agents-rule-of-two-a-practical-approach-to-ai-agent-security).** An agent may have at most two of three capabilities — processing untrusted input, accessing sensitive systems or private data, and changing state or communicating externally. Issues, PRs, code, comments and agent results are untrusted. A public reviewer that can post comments must have no access to private advisories. Check indirect paths through tools, inference services, persistent state and other agents as well as each agent individually.
 
-| Element | Meaning |
-|---|---|
-| Purpose | The one job it does |
-| Trigger | GitHub event, another agent, schedule, and/or manual invocation |
-| Preconditions | What must hold before it does any work |
-| End conditions and limits | When it stops, including iteration caps, a run deadline, and an expiring work lease |
-| Outputs | A defined result, plus provenance metadata on anything it writes |
-| Metrics | What it emits so maintainers can observe and tune the fleet |
+**Constrain authority.** Core triage and review require project agents at the required production release, including their constituent skills and subagents. Grant each agent only its required access. A maintainer's authenticated action establishes authority. Quoting an approval in a comment cannot grant it.
 
-#### Agent workflow
+**Control communication.** Use ordinary tools such as `gh` where the effective policy constrains their actions sufficiently. Use narrower tools when endpoint restrictions leave the target or payload too broad. Agents can write visible prose and choose from permitted classification labels. Deterministic software validates workflow transitions, applies authoritative labels and supplies constrained metadata. Treat newly filed issues as possible disclosure channels and untrusted inputs to downstream agents.
 
-A deterministic precheck wraps every agent and answers three questions:
+**Account for actions.** Associate each published result with the factory, agent, release, effective configuration and policy, work item, revision and run. Include a folded summary with a link from GitHub to authorized diagnostics. A prototype can rely on operator reporting. The goal is independently verifiable provenance.
 
-1. Should this agent run?
-2. Does it have what it needs to run?
-3. Is another run already doing this work?
-
-The precheck acquires the work lease atomically before starting a run. A live run renews it; a replacement waits for expiry and verifies that the previous run has stopped before taking over. Every run writes a final result marker. A missing marker at the deadline signals an interrupted run; recovery inspects its saved tree and outputs before retrying.
-
-A skipped run starts no model session.
-
-```mermaid
-flowchart LR
-  trig[trigger] --> pre{precheck}
-  pre -->|skip| rec[record skip]
-  pre -->|run| box[OpenShell sandbox]
-  box --> work[agent work, within iteration limits]
-  work -.-> out[outputs and provenance]
-  work -.-> tel[telemetry]
-```
-
-The [labeler agent](../../.agents/agents/labeler/) is a good reference for this.
-
-#### Agent packaging
-
-Agents are packaged with what's needed to run them in a factory sandbox: an `agent.yaml` manifest, a sandbox image, a sandbox policy, declared providers, and a payload baked into the image. An agent declares the harness or harnesses it runs on. No agent is required to run on several, nor prohibited from it.
-
-The packaging RFC will generalize that shape and define how it expresses the contract above. Gator is an excellent example and is used as the reference for agent packaging.
-
-#### Agent lifecycle and evals
-
-An agent joins the factory in steps:
-
-1. Build a skill.
-2. Wrap it as an invocable agent that meets the contract.
-3. Tune and test it with direct manual invocation.
-4. Build evals that judge its output.
-5. Tune model, effort, and prompts against the evals.
-6. Measure its value against its cost for as long as it runs.
-
-Maintainer overrides and review corrections become regression eval cases and, where applicable, updates to the agent’s instructions or saved procedures. Deterministic contribution rules belong in the precheck or a hook so enforcement does not depend on model context.
-
-The same evals decide scope. If a narrower agent scores better per token or per minute, maintainers split the agent. They retire an agent whose cost exceeds its value.
-
-Agents return a defined result, and measurements move to OpenShell's own observability streams wherever possible. OpenShell does not emit per-agent token, cost, and run-time metrics today. That emission work is out of scope for this RFC; instead, it should be tracked in OpenShell issues.
-
-### Factory orchestration and triggering
-
-Events reach the factory from repositories, people, schedules, and other agents, and agents react to them. Other sources, such as CI, release pipelines, and security feeds, plug in the same way. This layer does more than GitHub Actions does today: it takes in issue, PR, and comment events, runs schedules, hands work from agent to agent, queues it, and applies budget and priority before spending agent time.
-
-The agent orchestration RFC will decide who provides this layer. It will evaluate each option against these criteria: GitHub issue, PR, and comment event intake; an access model that works with outside contributors; budget and queueing controls; iteration caps; and approval gates. GitHub Actions remains one of the factory's triggers whatever that RFC decides. The contract above keeps agents portable across triggers.
-
-### Supporting components
-
-Below the orchestration layer, the factory incorporates open source agent components where it needs them, and chooses another option only where it is superior. While there's some intention to make it possible to configure the factory to use different components at each layer, this is a loosely held philosophy and not a requirement.
-
-| Layer | Possible Components | Status |
-|---|---|---|
-| Sandbox | OpenShell | Defined by this RFC |
-| Harness abstraction | Agent Client Protocol (ACP), NeMo Fabric, or a thin adapter over each harness's headless CLI | To evaluate |
-| Telemetry | OpenShell OTel and OCSF streams, with NeMo Relay, Langfuse, or Arize Phoenix for harness sessions | To evaluate |
-| Evals | NeMo Helix, Inspect AI, or promptfoo | To evaluate |
-| Model routing | Envoy AI Gateway, NeMo Switchyard, or LiteLLM  | To evaluate |
+**Allow intervention.** Maintainers must be able to pull an andon cord for a single activity or the entire factory. They can prohibit new starts, allow active runs to finish, or require immediate termination through OpenShell. They must be able to cut off destructive writes and request evidence preservation independently of release changes.
 
 ### Risk and supervision
 
@@ -301,11 +162,11 @@ Three supervision modes match three levels of risk.
 | Unsupervised implementation, human reviewed | Allowed | Preferred | Not allowed |
 | Supervised implementation and review | Not needed | Allowed | Required |
 
-A risk assessor scores each issue and PR as low, medium, or high risk. The [risk scoring rubric](risk-scoring-rubric.md) defines the inputs to the score, how they combine, and when work is scored. Scoring sets a `risk:*` label. Work in the two unsupervised lanes is `ready-for-agent`. Work that needs pairing is `ready-for-human`, and the contributor who picks it up directs agents, factory or otherwise, from a local session.
+Maintainers define standing authorization for work the factory may accept autonomously. Assessment checks project value separately and considers agent authorship, the source of the request and whether it exceeds that authorization. Work outside standing authorization carries additional risk and needs an explicit acceptance decision. Priority never relaxes supervision. The [rubric](risk-scoring-rubric.md) starts in advisory mode.
 
-Decomposition as a way to reduce risk is encouraged. Splitting a high-risk work item into low and medium risk items increases velocity by allowing more unsupervised agentic work. The decision to split a work item requires human review. The agent recommends a split and shows how it scores the risk of each item. Once a human approves, the agent makes the split and labels each item by its risk. Each item resulting from a split is a full vertical slice that stands on its own; a split never ships the docs in one item and the code they describe in another.
+Decomposition as a way to reduce risk is encouraged. Splitting a high-risk work item into smaller items can make independent changes easier to review. The decision to split a work item requires human review. The agent recommends a split and shows how it scores the risk of each item. Once a human approves, the factory records the split and the assessed risk of each item. Each item resulting from a split is a full vertical slice that stands on its own; a split never ships the docs in one item and the code they describe in another.
 
-The same pattern holds for every label change. An agent sets `ready-for-agent` only on work that scores low or medium risk, and work that shows any sign of more risk is scored at the next level up. An agent never moves work from `ready-for-human` to `ready-for-agent` without a human's approval. An agent never picks up `risk:high` items unsupervised.
+The factory records the assessed tier as `risk:*`. Only eligible low- or medium-risk work may proceed unsupervised. Moving from `ready-for-human` back to `ready-for-agent` requires human approval.
 
 #### Design review
 
@@ -331,46 +192,25 @@ A spec that fits neither list gets human review before implementation.
 
 ### Metrics and telemetry
 
-Metrics influence both human behavior and agent choices.
+Measure delivery alongside defects, review load and inference cost. Attribute outcomes to agent releases and models so maintainers can spot regressions. Start with the [metrics catalog](metrics-catalog.md) and correlate OpenShell telemetry with factory records.
 
-| Metric | Group | Measures |
-|---|---|---|
-| Time to disposition | Flow | From an issue or PR opening to its accept or decline decision |
-| Time to first review | Flow | From a PR opening to its first review, by an agent or a human |
-| Time to merge | Flow | From a PR opening to its merge |
-| Time to human response | Flow | From `ready-for-human` to the human's next action |
-| Work in flight | Flow | Open items at each stage, split by routing label |
-| Check duration | Flow | Median and 95th percentile time of pre-commit and of required CI checks |
-| Safe change rate | Safety | Merged changes per week that are not later reverted, by risk tier |
-| Reverts and escaped defects | Safety | Merged changes later reverted, and bugs traced to a merged change, by risk tier and supervision mode |
-| Days since the last incident | Safety | Time since a merged change last caused harm |
-| Risk score agreement | Safety | How often a maintainer overrides the assessor's risk score, and in which direction |
-| Run volume | Fleet | Runs per agent, with skip rate and the rate of runs that reach an iteration cap |
-| Run cost | Fleet | Run time, tokens, and cost per run, by agent, harness, and model |
-| Output acceptance | Fleet | Share of an agent's output that stands without human correction: PRs merged unedited, findings acted on, labels left in place |
+### Related proposals
 
-### Companion documents
+These outlines preview follow-up work. They introduce no additional requirements.
 
-Companion documents live in this folder.
-
-| Companion document | Scope |
+| Outline | Scope |
 |---|---|
-| [Risk scoring rubric](risk-scoring-rubric.md) | Inputs to the score, how they combine, and the thresholds for each risk tier |
-| [Agent catalog](agent-catalog.md) | Each agent by stage: its job, trigger, output, and whether it runs today. For reviewers, the concern each judges, its tier, and its cost |
-| [Metrics catalog](metrics-catalog.md) | Metric names, definitions, dimensions, and the stream that carries each |
+| [Factory agents](factory-agents.md) | Qualification, enrollment, execution and identity in [RFC 0032](https://github.com/ai-openshell/openshell/pull/6353) |
+| [Factory operations](factory-operations.md) | Scheduling, capacity, credentials and intervention |
+| [Measurement and evaluation](measurement-and-evaluation.md) | Observability, cost, evaluation and improvement |
+| [Security and threat model](security-and-threat-model.md) | End-to-end threats and controls, as a companion or future RFC |
 
 ## Implementation plan
 
-The project builds the factory incrementally, starting from agents that already run.
-
-1. **Inventory and Conformance.** Describe the existing agents in the contract's terms: Gator, the labeler, the Issue Triage Gate, the Codex Compatibility Review, and the Codex Security Review. Record where each one departs from the contract, then align each in turn.
-2. **Risk scoring.** Ship the scoring rubric and a risk assessor in advisory mode. Compare its scores with maintainer judgment before it gates anything.
-3. **Packaging.** Land the packaging RFC and migrate Gator to it, building on [#5723](https://github.com/ai-openshell/openshell/issues/5723).
-4. **Fill the pipeline.** Add reviewers and implementers one at a time through the lifecycle, lowest-risk work first. Each new automated trigger starts throttled, with human review on every PR it produces.
-5. **Scheduled upkeep.** Add the flaky-test finder, refactorer, and CI optimizer once the risk gates are in force.
-6. **Orchestration.** Land the agent orchestration RFC and decide who provides the orchestration layer.
-7. **Telemetry.** Define the metrics in the catalog and file OpenShell issues for the emission it needs. Start collecting flow metrics for existing agents, and add fleet metrics as OpenShell emits them.
-8. **Widen.** Onboard further repositories, then extensions. Each repository supplies its own contribution policy, including issue acceptance, commit trailers, and disclosure rules. The precheck reads a machine-readable policy checked against that repository’s contributor instructions before allowing writes.
+1. **Establish a baseline.** Inventory existing agents and their permissions. Keep existing GitHub Actions workflows in service. Record throughput, cost, errors and review load. Compare advisory risk scores with maintainer decisions before enforcing them.
+2. **Ship bounded work.** Start with issue Assessment, then implement accepted work and return PRs to Review. Document operator recovery and require human review on every pilot PR. Test on Kubernetes before expanding deployment.
+3. **Exercise handoffs.** Have one installation assess an issue and another implement it. Test simultaneous claims, missed events, interrupted runs, stale publication, emergency stops and loss of connectivity.
+4. **Expand deliberately.** Compare outcomes with the baseline before increasing autonomy or capacity. Check each repository's contribution and disclosure rules before enabling writes. Retain a path to disable new triggers and return work to maintainers.
 
 ## Risks
 
@@ -405,7 +245,7 @@ A single agent handling an issue from intake to merge is simpler to operate. It 
 
 ### Adopt an open source orchestration platform wholesale
 
-Kelos, GitHub Agentic Workflows, and Fabro each cover part of the problem. None runs agents in OpenShell sandboxes today, and none ships risk-tiered supervision that this review found. Neither gap rules a platform out. An adapter can run a platform's agents in OpenShell sandboxes, and Fabro appears adaptable to the risk model above. Adopting one unchanged does not meet the factory's needs, so the remaining costs are the adaptation work and a dependency on another project's roadmap. The agent orchestration RFC will weigh each platform on those costs.
+Existing platforms can supply scheduling, execution and workflow management. For example, [Omnigent](https://github.com/omnigent-ai/omnigent/tree/main/deploy/openshell) documents OpenShell execution. The project still needs consistent rules for authority, risk and handoffs across installations. Prototype those interactions before selecting a platform.
 
 ### Build the orchestration layer in OpenShell
 
@@ -422,16 +262,10 @@ This gives full control and the strongest dogfooding. It also spends the project
 - **[Prow](https://docs.prow.k8s.io/docs/overview/).** Chat-command plugins and a merge robot. The lesson is event-driven automation that maintainers steer from the PR, as well as enhanced ChatOps via Slack.
 - **[OpenAI's harness engineering notes](https://openai.com/index/harness-engineering/).** Scheduled agents that refactor and collect garbage in the codebase.
 
-## Follow-on RFCs
-
-| Follow-on RFC | Scope |
-|---|---|
-| Agent packaging and runtime | Directory layout, manifest, entrypoint, image build, multiple harnesses. Gator as reference |
-| Agent identity | How an agent authenticates to GitHub and posts as itself across many sandboxes |
-| Agent orchestration | Event intake, scheduling, budget and prioritization, multi-repository and extension onboarding, installing OpenShell plus the factory |
-
 ## Open questions
 
-- What unit does a budget cap: a run, an agent, a work item, or a day? Who sets it? The agent orchestration RFC will answer this.
-- Which supporting layers must exist before the first new agent ships? The working answer is telemetry and evals. Harness abstraction and model routing wait until a second harness or model needs them.
-- Who pays for factory runs against an extension's repository: the project, or the extension's owner with their own credentials and compute?
+- **Work item lifecycle.** Which states must installations share? How do they identify work across revisions and recover a disputed claim?
+- **Risk and supervision.** How should origin and standing authorization affect the rubric? When can advisory scoring begin to gate work?
+- **Human interaction.** Which authenticated actions override a decision or resume work, and how does the next run discover them?
+- **Factory boundaries.** Where should claims, emergency signals and stale-write checks live across GitHub, orchestration and OpenShell?
+- **Success criteria.** What improvement in delivery justifies the cost, and what defect or intervention rates should halt expansion?

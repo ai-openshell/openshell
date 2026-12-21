@@ -11,7 +11,7 @@ Each entry gives:
 - **Output:** what it leaves behind.
 - **Status:** whether an agent does this job today.
 
-Every trigger and output below is a proposal. An agent marked as running today has not yet been checked against the contract; the RFC's implementation plan starts with that inventory.
+Every trigger and output below is illustrative. The factory controls dispatch, claims and authoritative writes for every role. An agent marked as running today has not yet been checked against the contract; the RFC's implementation plan starts with that inventory.
 
 ## Assessment agents
 
@@ -39,7 +39,7 @@ Implementers produce a change and open a PR.
 | Merge Conflict Resolver | Resolve conflicts with the base | A merge-ready PR conflicts with its base | An updated branch | Proposed |
 | Refactorer | Simplify code while keeping the same functionality | Scheduled run | A PR | Proposed |
 | CI optimizer | Find the fastest CI that provides the same protection | Scheduled run, or a change to a CI workflow | A PR | Proposed |
-| Agent tuner | Tune a factory agent's model, effort, and prompts against its evals and metrics. Bespoke agents benefit most, though it can tune any configurable agent | Scheduled run, or an agent's eval scores or cost drift | A PR that changes the agent's configuration, with eval results before and after | Proposed |
+| Agent tuner | Tune a factory agent's model, effort, and prompts against its evals and metrics. Limit tuning to agents maintained in-tree | Scheduled run, or an agent's eval scores or cost drift | A PR that changes the agent's configuration, with eval results before and after | Proposed |
 
 ## Review agents
 
