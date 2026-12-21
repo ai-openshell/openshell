@@ -343,7 +343,7 @@ mod linux {
             .map_err(|e| format!("invalid guest profile: {e}"))?
             .is_some()
         {
-            return Err("guest profile requires --guest-runtime".to_string());
+            return Err("guest profile requires the guest boundary".to_string());
         }
         validate_running_identity(
             &config.workload_identity,
@@ -574,41 +574,17 @@ mod linux {
         config: &BoundaryConfig,
         policy: &SandboxPolicyWire,
     ) -> Result<(), String> {
-        if config
-            .guest_profile()
+        if let Some(identity) =
+            openshell_sandbox_backend::guest::WorkloadAuthority::policy_identity(
+                &config.resource_claims,
+                &config.workload_identity,
+            )
             .map_err(|error| error.to_string())?
-            .is_some_and(openshell_sandbox_backend::guest::GuestRuntimeProfile::is_root)
         {
-            if policy.run_as_user.as_deref().is_some_and(|v| !v.is_empty())
-                || policy
-                    .run_as_group
-                    .as_deref()
-                    .is_some_and(|v| !v.is_empty())
-            {
-                return Err(
-                    "privileged mode starts as guest root, omit run_as_user and run_as_group"
-                        .into(),
-                );
-            }
-            return Ok(());
-        }
-        if !config.resource_claims.contains_key("vm.generation") {
-            return Ok(());
-        }
-        let identity = &config.workload_identity;
-        for (field, selector, expected) in [
-            ("run_as_user", policy.run_as_user.as_deref(), identity.uid),
-            ("run_as_group", policy.run_as_group.as_deref(), identity.gid),
-        ] {
-            let Some(selector) = selector.filter(|value| !value.is_empty()) else {
-                continue;
-            };
-            if selector != "sandbox" && selector.parse::<u32>() != Ok(expected) {
-                return Err(format!(
-                    "VM {field} '{selector}' conflicts with the resolved workload identity {}:{}; omit the selector or request the driver-owned identity",
-                    identity.uid, identity.gid
-                ));
-            }
+            identity.validate_selectors(
+                policy.run_as_user.as_deref().unwrap_or_default(),
+                policy.run_as_group.as_deref().unwrap_or_default(),
+            )?;
         }
         Ok(())
     }
@@ -3026,7 +3002,7 @@ mod linux {
             let authenticator = if config
                 .guest_profile()
                 .map_err(|e| e.to_string())?
-                .is_some_and(openshell_sandbox_backend::guest::GuestRuntimeProfile::is_root)
+                .is_some_and(openshell_sandbox_backend::guest::WorkloadAuthority::is_root)
             {
                 if config.boundary_id.is_empty() {
                     return Err("guest root requires an assigned sandbox".into());
@@ -4337,7 +4313,7 @@ mod linux {
                         format!("apply BPF LSM policy: {error}"),
                     );
                 }
-                let (uid, gid) = guest.profile.authority.credentials();
+                let (uid, gid) = guest.profile.credentials();
                 policy.process.run_as_user = Some(uid.to_string());
                 policy.process.run_as_group = Some(gid.to_string());
                 ca_file_paths
@@ -7464,6 +7440,21 @@ mod linux {
                 &vm_identity_test_policy(Some(wrong_user), Some("image-user")),
             )
             .expect("non-VM identity behavior is unchanged");
+
+            let config = &mut Arc::get_mut(&mut boundary).unwrap().config;
+            openshell_sandbox_backend::guest::WorkloadAuthority::Unprivileged {
+                uid: config.workload_identity.uid,
+                gid: config.workload_identity.gid,
+            }
+            .insert_claim(&mut config.resource_claims)
+            .unwrap();
+            assert!(
+                validate_vm_policy_identity(
+                    config,
+                    &vm_identity_test_policy(Some(wrong_user), None)
+                )
+                .is_err()
+            );
         }
 
         #[test]

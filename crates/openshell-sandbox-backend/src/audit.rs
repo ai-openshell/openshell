@@ -5,7 +5,7 @@
 
 use openshell_isolation_interface::contract::BackendError;
 
-use crate::guest::{GuestAuditEvidence, GuestRuntimeProfile};
+use crate::guest::{GuestAuditEvidence, WorkloadAuthority};
 
 /// Validate the built-in Linux backend's measured enforcement state.
 pub fn validate_native_linux_audit(evidence: &serde_json::Value) -> Result<(), BackendError> {
@@ -19,7 +19,7 @@ pub fn validate_native_linux_audit(evidence: &serde_json::Value) -> Result<(), B
 /// Validate a guest runtime's evidence against the admitted profile.
 pub fn validate_guest_audit(
     evidence: &serde_json::Value,
-    admitted: GuestRuntimeProfile,
+    admitted: WorkloadAuthority,
 ) -> Result<(), BackendError> {
     let audit: GuestAuditEvidence = serde_json::from_value(evidence.clone()).map_err(|error| {
         BackendError::Confirm(format!("decode guest runtime audit evidence: {error}"))
@@ -30,7 +30,7 @@ pub fn validate_guest_audit(
 /// Validate built-in runtime evidence for the boundary's admitted mode.
 pub fn validate_builtin_audit(
     evidence: &serde_json::Value,
-    admitted: Option<GuestRuntimeProfile>,
+    admitted: Option<WorkloadAuthority>,
 ) -> Result<(), BackendError> {
     admitted.map_or_else(
         || validate_native_linux_audit(evidence),

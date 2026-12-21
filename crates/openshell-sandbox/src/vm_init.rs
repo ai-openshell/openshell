@@ -248,11 +248,9 @@ fn run_vm_init_inner(log: &Logger, is_pid1: bool) -> Result<i32, String> {
 
     let guest_bootstrap = stage_guest_bootstrap(&bootstrap)?;
     let child = Command::new(SANDBOX_BINARY_PATH)
+        .arg(crate::guest::BOUNDARY_ROLE)
         .arg("--bootstrap")
         .arg(guest_bootstrap)
-        .arg("--guest-runtime")
-        .arg("--workload-root")
-        .arg(root)
         .spawn()
         .map_err(|e| format!("start guest runtime: {e}"))?;
     // PID 1 waits for this child and adopted orphans together via waitpid(-1).
@@ -275,7 +273,7 @@ fn stage_guest_bootstrap(bootstrap_in_root: &Path) -> Result<PathBuf, String> {
     fs::create_dir_all(run_dir).map_err(|e| format!("mkdir {}: {e}", run_dir.display()))?;
     // Mount a dedicated runtime-private tmpfs on `/run/openshell` so its
     // superblock (`runtime_sb_dev`) is distinct from `/run` and `/` and holds
-    // bootstrap secrets before `openshell-sandbox --guest-runtime` starts.
+    // bootstrap secrets before `openshell-sandbox guest-boundary` starts.
     let run_dev = fs::metadata(run_dir)
         .map_err(|e| format!("stat {}: {e}", run_dir.display()))?
         .dev();

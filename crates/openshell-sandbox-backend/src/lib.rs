@@ -46,7 +46,7 @@ pub const GPU_RESOURCE_CLAIM: &str = "openshell.gpu";
 pub const ALLOW_EXTRA_SUPPLEMENTARY_GROUPS_RESOURCE_CLAIM: &str =
     "openshell.identity.allow_extra_supplementary_groups";
 
-/// Resource claim carrying the JSON-encoded [`guest::GuestRuntimeProfile`]
+/// Resource claim carrying the JSON-encoded [`guest::WorkloadAuthority`]
 /// for both workload identities. Keep the original wire key so older peers reject unknown profiles.
 pub const GUEST_RUNTIME_PROFILE_RESOURCE_CLAIM: &str = "openshell.privileged.profile";
 

@@ -797,7 +797,7 @@ pub struct BoundBoundary {
     session_id: openshell_core::SandboxSessionId,
     resource_claims: std::collections::BTreeMap<String, String>,
     provisioning_evidence: openshell_isolation_interface::contract::ProvisioningEvidence,
-    guest_profile: Option<crate::guest::GuestRuntimeProfile>,
+    guest_profile: Option<crate::guest::WorkloadAuthority>,
     takeover: Option<RecoveredSession>,
 }
 

@@ -37,6 +37,7 @@ mod test_environment;
 
 use config_runtime::{agent_proposals_enabled_from_settings, run_policy_poll_loop};
 use miette::{IntoDiagnostic, Result, WrapErr};
+use openshell_sandbox_backend::guest::WorkloadAuthority;
 use std::future::Future;
 use std::io::Write as _;
 use std::pin::Pin;
@@ -1196,7 +1197,7 @@ pub async fn run_sandbox_instance(
     // valid as a fallback for events without kernel credentials.
     if !matches!(
         selected_backend.vm_policy_identity(),
-        Some(VmPolicyIdentity::GuestRoot)
+        Some(WorkloadAuthority::GuestRoot)
     ) {
         let identity = selected_backend.workload_identity();
         let recorded = event_context.set_workload_user(openshell_ocsf::User::workload(
@@ -2891,45 +2892,14 @@ enum LocalPolicyIdentity {
     EndpointOnly,
 }
 
-/// The VM driver fixes overlay ownership before this supervisor starts. Guest
-/// init maps the `sandbox` account to this pair; the host must not resolve
-/// guest selectors through its own account database.
-#[derive(Clone, Copy)]
-pub enum VmPolicyIdentity {
-    DriverOwned { uid: u32, gid: u32 },
-    GuestRoot,
-}
-
-impl VmPolicyIdentity {
-    fn validate(self, policy: &openshell_core::proto::SandboxPolicy) -> Result<()> {
-        let Some(process) = policy.process.as_ref() else {
-            return Ok(());
-        };
-        let Self::DriverOwned { uid, gid } = self else {
-            if !process.run_as_user.is_empty() || !process.run_as_group.is_empty() {
-                return Err(miette::miette!(
-                    "privileged mode starts as guest root, omit run_as_user and run_as_group"
-                ));
-            }
-            return Ok(());
-        };
-        for (field, selector, expected) in [
-            ("run_as_user", process.run_as_user.as_str(), uid),
-            ("run_as_group", process.run_as_group.as_str(), gid),
-        ] {
-            if !selector.is_empty()
-                && selector != "sandbox"
-                && selector.parse::<u32>() != Ok(expected)
-            {
-                return Err(miette::miette!(
-                    "VM {field} '{selector}' conflicts with the resolved workload identity {}:{}; omit the selector or request the driver-owned identity",
-                    uid,
-                    gid
-                ));
-            }
-        }
-        Ok(())
+fn validate_vm_policy(
+    identity: WorkloadAuthority,
+    policy: &openshell_core::proto::SandboxPolicy,
+) -> Result<(), String> {
+    if let Some(process) = &policy.process {
+        identity.validate_selectors(&process.run_as_user, &process.run_as_group)?;
     }
+    Ok(())
 }
 
 #[derive(Clone)]
@@ -3020,7 +2990,7 @@ async fn load_policy_with_gateway(
     policy_data: Option<String>,
     extension_credentials: &openshell_extension_core::ExtensionCredentialStore,
     local_policy_identity: LocalPolicyIdentity,
-    vm_identity: Option<VmPolicyIdentity>,
+    vm_identity: Option<WorkloadAuthority>,
     image_discovery: Option<ImagePolicyDiscovery>,
     gateway: &impl StartupGateway,
 ) -> Result<LoadedPolicy> {
@@ -3317,7 +3287,7 @@ async fn load_policy_with_gateway(
             // Admission must reject incompatible image-discovered or repaired
             // selectors before reporting this policy effective.
             if let Some(identity) = vm_identity
-                && let Err(error) = identity.validate(&proto_policy)
+                && let Err(error) = validate_vm_policy(identity, &proto_policy)
             {
                 reject_startup_configuration(
                     gateway,
@@ -3325,7 +3295,7 @@ async fn load_policy_with_gateway(
                     id,
                     &instance_id,
                     &snapshot,
-                    &error.to_string(),
+                    &error,
                     None,
                 )
                 .await?;
@@ -3811,14 +3781,14 @@ async fn reload_gateway_configuration_runtime(
     policy: Option<&openshell_core::proto::SandboxPolicy>,
     entrypoint_pid: u32,
     middleware: MiddlewareReloadContext<'_>,
-    vm_identity: Option<VmPolicyIdentity>,
+    vm_identity: Option<WorkloadAuthority>,
     commit_credentials: impl FnOnce(),
 ) -> std::result::Result<PolicyGenerationGuard, GatewayRuntimeReloadError> {
     if let (Some(identity), Some(policy)) = (vm_identity, policy) {
         // Global policy changes also reach this path. Validate before any
         // policy generation, middleware or provider credentials are committed.
-        identity
-            .validate(policy)
+        validate_vm_policy(identity, policy)
+            .map_err(|error| miette::miette!("{error}"))
             .map_err(GatewayRuntimeReloadError::PolicyValidation)?;
     }
     // The authoritative engine is chosen once at startup from the policy
@@ -4491,7 +4461,7 @@ struct PolicyPollLoopContext {
     /// former is never replaced by policy polling.
     loaded_policy_origin: LoadedPolicyOrigin,
     /// Immutable VM overlay identity, also enforced for global policy updates.
-    vm_identity: Option<VmPolicyIdentity>,
+    vm_identity: Option<WorkloadAuthority>,
     entrypoint_pid: Arc<AtomicU32>,
     interval_secs: u64,
     ocsf_enabled: Arc<AtomicBool>,
@@ -5636,7 +5606,7 @@ network_policies:
                 None,
                 &openshell_extension_core::ExtensionCredentialStore::new(),
                 LocalPolicyIdentity::Required,
-                Some(VmPolicyIdentity::DriverOwned {
+                Some(WorkloadAuthority::Unprivileged {
                     uid: 1000,
                     gid: 1001,
                 }),
@@ -5718,7 +5688,7 @@ network_policies:
             None,
             &openshell_extension_core::ExtensionCredentialStore::new(),
             LocalPolicyIdentity::Required,
-            Some(VmPolicyIdentity::DriverOwned {
+            Some(WorkloadAuthority::Unprivileged {
                 uid: 1000,
                 gid: 1001,
             }),
@@ -5740,7 +5710,7 @@ network_policies:
 
     #[test]
     fn vm_startup_identity_validates_selectors_independently() {
-        let identity = VmPolicyIdentity::DriverOwned {
+        let identity = WorkloadAuthority::Unprivileged {
             uid: 1000,
             gid: 1001,
         };
@@ -5760,12 +5730,12 @@ network_policies:
                 ..Default::default()
             };
             assert_eq!(
-                identity.validate(&policy).is_ok(),
+                validate_vm_policy(identity, &policy).is_ok(),
                 accepted,
                 "{user}:{group}"
             );
             assert_eq!(
-                VmPolicyIdentity::GuestRoot.validate(&policy).is_ok(),
+                validate_vm_policy(WorkloadAuthority::GuestRoot, &policy).is_ok(),
                 user.is_empty() && group.is_empty()
             );
         }
@@ -5791,7 +5761,7 @@ network_policies:
                 registry_changed: false,
                 connector: &default_middleware_connector(),
             },
-            Some(VmPolicyIdentity::DriverOwned {
+            Some(WorkloadAuthority::Unprivileged {
                 uid: 1000,
                 gid: 1001,
             }),

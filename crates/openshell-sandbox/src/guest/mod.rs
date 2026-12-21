@@ -22,7 +22,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use openshell_core::policy::SandboxPolicy;
-use openshell_sandbox_backend::guest::{GuestAuditEvidence, GuestRuntimeProfile};
+use openshell_sandbox_backend::guest::{GuestAuditEvidence, WorkloadAuthority};
 
 use crate::linux::workload_launcher::WorkloadLauncher;
 use crate::network_broker::NetworkBroker;
@@ -48,6 +48,7 @@ pub const WORKLOAD_CGROUP_INIT_DIR: &str = "/sys/fs/cgroup/openshell-workload/in
 /// (e.g. systemd) can enable `cgroup.subtree_control` on `init/` without EBUSY.
 pub const WORKLOAD_CGROUP_APP_DIR: &str = "/sys/fs/cgroup/openshell-workload/init/workload";
 
+pub const BOUNDARY_ROLE: &str = "guest-boundary";
 /// Hidden subcommand for the workload namespace holder (workload PID 1).
 pub const WORKLOAD_HOLD_ROLE: &str = "workload-hold";
 /// Hidden subcommand for the cgroup freezer qualification canary.
@@ -243,17 +244,11 @@ fn qualify_seal_probe() -> anyhow::Result<()> {
 }
 
 /// Active guest runtime owned by `BoundaryServer`.
-#[allow(
-    clippy::struct_excessive_bools,
-    reason = "independently measured startup security checks reported as audit evidence"
-)]
 pub struct GuestRuntime {
-    pub(crate) profile: GuestRuntimeProfile,
+    pub(crate) profile: WorkloadAuthority,
     placement: Arc<GuestPlacement>,
     bpf_lsm: Mutex<BpfLsmHandle>,
     providers_stage: ProviderFilesStage,
-    bpf_lsm_sealed: bool,
-    vsock_blocked: bool,
     bpf_policy_enforced: AtomicBool,
     standing_freeze: bool,
     init_net_isolated: bool,
@@ -265,7 +260,7 @@ impl GuestRuntime {
     /// workload namespace holder, arm and freeze the boot-once BPF LSM, and
     /// return the runtime plus the networking `WorkloadLauncher` and `NetworkBroker`.
     pub(crate) fn start(
-        profile: GuestRuntimeProfile,
+        profile: WorkloadAuthority,
         workload_root: PathBuf,
         protected_control_port: Option<u16>,
     ) -> anyhow::Result<(Arc<Self>, WorkloadLauncher, NetworkBroker)> {
@@ -361,7 +356,7 @@ impl GuestRuntime {
 
         // Spawn workload-hold in its dedicated mount, PID, cgroup, and net namespaces.
         let placement = Arc::new(
-            GuestPlacement::start(workload_root, profile.authority)
+            GuestPlacement::start(workload_root, profile)
                 .map_err(|e| anyhow::anyhow!("start guest workload namespaces: {e}"))?,
         );
         let init_net_isolated = placement.workload_net_inum() != init_net_inum;
@@ -413,8 +408,6 @@ impl GuestRuntime {
             placement,
             bpf_lsm: Mutex::new(bpf_lsm),
             providers_stage,
-            bpf_lsm_sealed: true,
-            vsock_blocked: true,
             bpf_policy_enforced: AtomicBool::new(false),
             standing_freeze,
             init_net_isolated,
@@ -511,16 +504,17 @@ impl GuestRuntime {
         GuestAuditEvidence {
             profile: self.profile,
             runtime_uid: nix::unistd::geteuid().as_raw(),
-            workload_uid: self.profile.authority.credentials().0,
+            workload_uid: self.profile.credentials().0,
             sandbox_dumpable,
             core_limit_zero,
             native_architecture,
             kernel_release,
             separate_workload_root: self.workload_root() != Path::new("/"),
-            bpf_lsm_sealed: self.bpf_lsm_sealed,
+            // The runtime is constructed only after the seal and vsock probe succeeds.
+            bpf_lsm_sealed: true,
             bpf_policy_enforced: self.bpf_policy_enforced.load(Ordering::Acquire),
             init_net_isolated: self.init_net_isolated,
-            vsock_blocked: self.vsock_blocked,
+            vsock_blocked: true,
             network_mediation: true, // Broker health is checked before collecting evidence.
             seccomp_addfd_send: self.seccomp_addfd_send,
             standing_freeze: self.standing_freeze,

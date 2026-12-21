@@ -757,7 +757,7 @@ fn standard_setup_decodes_native_descriptor_and_preserves_vm_identity() {
         if let Some(projected) = projected {
             assert!(matches!(
                 projected,
-                crate::VmPolicyIdentity::DriverOwned {
+                crate::WorkloadAuthority::Unprivileged {
                     uid: 1000,
                     gid: 1001
                 }
@@ -775,7 +775,7 @@ fn standard_setup_decodes_native_descriptor_and_preserves_vm_identity() {
                     ..Default::default()
                 };
                 assert_eq!(
-                    projected.validate(&policy).is_ok(),
+                    crate::validate_vm_policy(projected, &policy).is_ok(),
                     accepted,
                     "{user}:{group}"
                 );

@@ -21,18 +21,10 @@ use openshell_sandbox_backend::BoundBoundary;
 
 fn vm_policy_identity(
     descriptor: &openshell_sandbox_backend::boundary_protocol::SandboxRuntimeDescriptor,
-) -> Result<Option<super::VmPolicyIdentity>, BackendError> {
-    let profile = descriptor.guest_profile()?;
-    if profile.is_some_and(openshell_sandbox_backend::guest::GuestRuntimeProfile::is_root) {
-        return Ok(Some(super::VmPolicyIdentity::GuestRoot));
-    }
-    Ok(
-        (profile.is_some() || descriptor.resource_claims.contains_key("vm.generation")).then_some(
-            super::VmPolicyIdentity::DriverOwned {
-                uid: descriptor.workload_identity.uid,
-                gid: descriptor.workload_identity.gid,
-            },
-        ),
+) -> Result<Option<super::WorkloadAuthority>, BackendError> {
+    super::WorkloadAuthority::policy_identity(
+        &descriptor.resource_claims,
+        &descriptor.workload_identity,
     )
 }
 
@@ -44,7 +36,7 @@ pub struct LaunchIdentity {
     pub session_id: SandboxSessionId,
     pub workload_identity: ResolvedWorkloadIdentity,
     /// Preserve driver-fixed VM selectors during shared startup and reload.
-    pub vm_policy_identity: Option<super::VmPolicyIdentity>,
+    pub vm_policy_identity: Option<super::WorkloadAuthority>,
 }
 
 /// Runtime state remains owned by the supervisor.
@@ -149,7 +141,7 @@ impl SelectedBackend {
         if auth.guest_root
             != matches!(
                 identity.vm_policy_identity,
-                Some(super::VmPolicyIdentity::GuestRoot)
+                Some(super::WorkloadAuthority::GuestRoot)
             )
         {
             return Err(miette::miette!(
@@ -184,7 +176,7 @@ impl SelectedBackend {
     }
 
     /// Carry the selected backend's VM identity constraint into policy handling.
-    pub fn vm_policy_identity(&self) -> Option<super::VmPolicyIdentity> {
+    pub fn vm_policy_identity(&self) -> Option<super::WorkloadAuthority> {
         self.identity.vm_policy_identity
     }
 

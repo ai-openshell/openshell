@@ -64,14 +64,6 @@ struct BoundaryArgs {
     /// Log level (trace, debug, info, warn, error).
     #[arg(long, default_value = "warn", env = openshell_core::sandbox_env::LOG_LEVEL)]
     log_level: String,
-
-    /// Start the protected guest runtime with the driver-admitted workload identity.
-    #[arg(long, aliases = ["privileged", "priv"])]
-    guest_runtime: bool,
-
-    /// Separate mounted workload rootfs used in `--guest-runtime` mode.
-    #[arg(long, default_value = "/newroot")]
-    workload_root: std::path::PathBuf,
 }
 
 /// Run the active Phase 0 probe inside the exact workload runtime profile.
@@ -1917,7 +1909,7 @@ fn seed_private_kubernetes_workspace() -> Result<()> {
 }
 
 #[cfg(target_os = "linux")]
-fn run_boundary(bootstrap: &Path, log_level: &str) -> Result<()> {
+fn init_boundary_logging(log_level: &str) {
     let console_filter =
         EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(log_level));
     let _ = tracing_subscriber::registry()
@@ -1929,6 +1921,11 @@ fn run_boundary(bootstrap: &Path, log_level: &str) -> Result<()> {
             .with_filter(console_filter),
         )
         .try_init();
+}
+
+#[cfg(target_os = "linux")]
+fn run_boundary(bootstrap: &Path, log_level: &str) -> Result<()> {
+    init_boundary_logging(log_level);
     let (qualification, _) = qualify_runtime()?;
     openshell_sandbox::run(bootstrap, qualification)
 }
@@ -1936,29 +1933,6 @@ fn run_boundary(bootstrap: &Path, log_level: &str) -> Result<()> {
 #[cfg(not(target_os = "linux"))]
 fn run_boundary(_bootstrap: &Path, _log_level: &str) -> Result<()> {
     Err(miette::miette!("openshell-sandbox requires Linux"))
-}
-
-#[cfg(target_os = "linux")]
-fn run_guest_boundary(bootstrap: &Path, workload_root: &Path, log_level: &str) -> Result<()> {
-    let console_filter =
-        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(log_level));
-    let _ = tracing_subscriber::registry()
-        .with(
-            OcsfShorthandLayer::new(
-                openshell_sandbox::container_log::ContainerLog::process().launcher_writer(),
-            )
-            .with_non_ocsf(true)
-            .with_filter(console_filter),
-        )
-        .try_init();
-    openshell_sandbox::run_guest(bootstrap, workload_root)
-}
-
-#[cfg(not(target_os = "linux"))]
-fn run_guest_boundary(_bootstrap: &Path, _workload_root: &Path, _log_level: &str) -> Result<()> {
-    Err(miette::miette!(
-        "openshell-sandbox --guest-runtime requires Linux"
-    ))
 }
 
 #[cfg(target_os = "linux")]
@@ -1978,6 +1952,16 @@ fn run_guest_role(role: &str, args: &[String]) -> Option<Result<()>> {
             FREEZE_CANARY_ROLE, SEAL_PROBE_ROLE, SFTP_ROLE, WORKLOAD_HOLD_ROLE,
         };
         match role {
+            openshell_sandbox::guest::BOUNDARY_ROLE => {
+                let parsed = BoundaryArgs::parse_from(
+                    std::iter::once(role).chain(args.iter().map(String::as_str)),
+                );
+                init_boundary_logging(&parsed.log_level);
+                return Some(openshell_sandbox::run_guest(
+                    &parsed.bootstrap,
+                    Path::new("/newroot"),
+                ));
+            }
             WORKLOAD_HOLD_ROLE => {
                 return Some(match args {
                     [flag, root] if flag == "--root" => {
@@ -2072,11 +2056,7 @@ fn main() -> Result<()> {
     }
 
     let args = BoundaryArgs::parse();
-    if args.guest_runtime {
-        run_guest_boundary(&args.bootstrap, &args.workload_root, &args.log_level)
-    } else {
-        run_boundary(&args.bootstrap, &args.log_level)
-    }
+    run_boundary(&args.bootstrap, &args.log_level)
 }
 
 #[cfg(all(test, target_os = "linux"))]

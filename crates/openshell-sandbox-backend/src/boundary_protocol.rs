@@ -530,8 +530,8 @@ impl fmt::Debug for SandboxRuntimeDescriptor {
 
 impl SandboxRuntimeDescriptor {
     /// Decode and validate the driver-admitted VM guest profile, if present.
-    pub fn guest_profile(&self) -> Result<Option<crate::guest::GuestRuntimeProfile>, BackendError> {
-        crate::guest::GuestRuntimeProfile::for_workload(
+    pub fn guest_profile(&self) -> Result<Option<crate::guest::WorkloadAuthority>, BackendError> {
+        crate::guest::WorkloadAuthority::for_workload(
             &self.resource_claims,
             &self.workload_identity,
         )
@@ -602,8 +602,8 @@ impl BoundaryConfig {
     }
 
     /// Decode and validate the driver-admitted VM guest profile, if present.
-    pub fn guest_profile(&self) -> Result<Option<crate::guest::GuestRuntimeProfile>, BackendError> {
-        crate::guest::GuestRuntimeProfile::for_workload(
+    pub fn guest_profile(&self) -> Result<Option<crate::guest::WorkloadAuthority>, BackendError> {
+        crate::guest::WorkloadAuthority::for_workload(
             &self.resource_claims,
             &self.workload_identity,
         )
