@@ -137,7 +137,7 @@ A PR represents accepted work when any of these holds:
 
 - Its author is a maintainer or has repository write access as described above.
 - It closes at least one issue in this repository that has `state:accepted`, and the PR author is that issue's submitter or a current assignee.
-- It carries `state:accepted`, and the most recent application of that label was by a maintainer or an account with repository write access. A bot or an account without write access does not qualify, and removing the label revokes acceptance.
+- It carries `state:accepted`. Only accounts with triage access or above can apply labels, so the label records a deliberate decision. Removing the label revokes acceptance.
 
 Use GitHub closing references such as `Closes #123` or `Fixes #123`.
 
@@ -546,7 +546,7 @@ Authors with `WRITE`, `MAINTAIN`, or `ADMIN` access may open a PR that only fixe
 
 ### Automatic Acceptance Labeling
 
-The existing [review-readiness workflow](.github/workflows/review-readiness.yml) checks [accepted work](#accepted-work) when a PR is opened and adds `state:accepted` if it qualifies. The label event's `intent.rationale` contains JSON with `schema: openshell-acceptance-v1` and a `basis`: `maintainer`, `repository_permission` (with `permission`), `accepted_issue` (with issue number and author/assignee `relationship`), or `maintainer_label` (with the applying `actor`). This includes drafts and PRs awaiting area/topic classification. Reviewer requests still wait until a PR is ready and has an area label.
+The existing [review-readiness workflow](.github/workflows/review-readiness.yml) checks [accepted work](#accepted-work) when a PR is opened and adds `state:accepted` if it qualifies. The label event's `intent.rationale` contains JSON with `schema: openshell-acceptance-v1` and a `basis`: `maintainer`, `repository_permission` (with `permission`), `accepted_issue` (with issue number and author/assignee `relationship`), or `recorded_label`. This includes drafts and PRs awaiting area/topic classification. Reviewer requests still wait until a PR is ready and has an area label.
 
 This is an additive check at creation, not continuous reconciliation: later edits, permission changes, and issue-label or assignment changes do not refresh or remove the PR label. The shared library is read-only; review-readiness applies the label. The label does not replace the issue-acceptance gate or merge approvals.
 
