@@ -92,6 +92,8 @@ pub struct HostIdentity {
     pub expires_at: i64,
     /// Node the host's identity token proves its Pod runs on.
     pub node: Option<String>,
+    /// UID of the Pod the host's identity token proves.
+    pub pod_uid: Option<String>,
 }
 
 /// Metadata header carrying a host's pod-bound projected `ServiceAccount`
@@ -1191,17 +1193,31 @@ impl SupervisorHostController {
     }
 
     /// Replace session `id`'s identity with the one its refreshed credentials
-    /// proved, returning their expiry. They must prove the same supervisor
-    /// on the same node, and must not have expired.
-    fn refresh_identity(&self, id: u64, identity: HostIdentity) -> Result<i64, Status> {
+    /// proved, returning their expiry. They must arrive before the session's
+    /// `deadline`, prove the same supervisor in the same Pod on the same
+    /// node, and must not have expired.
+    fn refresh_identity(
+        &self,
+        id: u64,
+        identity: HostIdentity,
+        deadline: tokio::time::Instant,
+    ) -> Result<i64, Status> {
+        if deadline <= tokio::time::Instant::now() {
+            return Err(Status::unauthenticated(
+                "supervisor credentials expired before their refresh was verified",
+            ));
+        }
         let mut observed = lock(&self.inner.observed);
         let session = observed
             .sessions
             .get_mut(&id)
             .ok_or_else(|| Status::aborted("supervisor host session was superseded"))?;
-        if identity.subject != session.identity.subject || identity.node != session.identity.node {
+        if identity.subject != session.identity.subject
+            || identity.node != session.identity.node
+            || identity.pod_uid != session.identity.pod_uid
+        {
             return Err(Status::permission_denied(
-                "refreshed supervisor credentials prove another supervisor or node",
+                "refreshed supervisor credentials prove another supervisor, Pod, or node",
             ));
         }
         if credential_remaining(identity.expires_at).is_zero() {
@@ -1665,7 +1681,8 @@ impl SupervisorHostController {
                 _ = superseded.changed() => return,
                 outcome = async { refreshing.as_mut().expect("polled only while refreshing").await }, if refreshing.is_some() => {
                     refreshing = None;
-                    match outcome.and_then(|identity| self.refresh_identity(session_id, identity)) {
+                    let deadline = credential_expiry.deadline();
+                    match outcome.and_then(|identity| self.refresh_identity(session_id, identity, deadline)) {
                         Ok(expires_at) => {
                             credential_expiry
                                 .as_mut()
@@ -1950,9 +1967,16 @@ mod tests {
                     ..identity()
                 })
             });
+            let replaced = verifier(|_| {
+                Ok(HostIdentity {
+                    pod_uid: Some("another-pod".to_string()),
+                    ..identity()
+                })
+            });
             for (verify, code) in [
                 (failing, tonic::Code::Unauthenticated),
                 (moved, tonic::Code::PermissionDenied),
+                (replaced, tonic::Code::PermissionDenied),
             ] {
                 let controller = SupervisorHostController::new();
                 controller.set_credential_verifier(verify);
@@ -1961,6 +1985,33 @@ mod tests {
                 assert_eq!(ending_status(&mut outbound).await.code(), code);
                 assert!(!connected_after(&controller, &tx, Duration::from_millis(500)).await);
             }
+        }
+
+        /// A refresh verified before the session's deadline extends it; one
+        /// verified at the deadline leaves the session's identity alone.
+        #[tokio::test(start_paused = true)]
+        async fn a_refresh_verified_at_the_deadline_is_refused() {
+            let controller = SupervisorHostController::new();
+            let (id, _) = controller
+                .begin_session(identity(), &member_hello("host", "process", 1))
+                .unwrap();
+            let renewed = |token_id: &str| HostIdentity {
+                token_id: token_id.to_string(),
+                expires_at: unix_millis() / 1000 + 3600,
+                ..identity()
+            };
+            let now = tokio::time::Instant::now();
+            assert!(
+                controller
+                    .refresh_identity(id, renewed("early"), now + Duration::from_millis(1))
+                    .is_ok()
+            );
+            let late = controller
+                .refresh_identity(id, renewed("late"), now)
+                .unwrap_err();
+            assert_eq!(late.code(), tonic::Code::Unauthenticated);
+            let observed = lock(&controller.inner.observed);
+            assert_eq!(observed.sessions[&id].identity.token_id, "early");
         }
 
         /// A host that never refreshes, as one that predates refreshes, is
@@ -2472,6 +2523,7 @@ mod tests {
             token_id: "token".to_string(),
             expires_at: i64::MAX,
             node: None,
+            pod_uid: None,
         }
     }
 

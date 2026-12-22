@@ -63,14 +63,14 @@ impl SupervisorTokenAuthenticator {
         self
     }
 
-    /// The node the supervisor's Pod runs on and when its identity token
-    /// expires, or `None` for a supervisor that sent no identity token where
-    /// none is required. Resolved only after the supervisor token verified,
-    /// so callers without it can't trigger a `TokenReview`.
+    /// The supervisor's Pod and when its identity token expires, or `None`
+    /// for a supervisor that sent no identity token where none is required.
+    /// Resolved only after the supervisor token verified, so callers without
+    /// it can't trigger a `TokenReview`.
     async fn resolve_identity(
         &self,
         token: Option<&str>,
-    ) -> Result<Option<(String, Option<i64>)>, AuthRejection> {
+    ) -> Result<Option<ProvenPod>, AuthRejection> {
         let refuse = |reason, message: &str| {
             AuthRejection::new(
                 AuthMechanism::SupervisorToken,
@@ -122,8 +122,12 @@ impl SupervisorTokenAuthenticator {
                 "supervisor identity token names an unscheduled pod",
             )
         })?;
-        // The resolver verified this token, so its `exp` is the API server's.
-        Ok(Some((node, openshell_core::jwt::parse_exp_secs(token))))
+        Ok(Some(ProvenPod {
+            node,
+            uid: identity.pod_uid,
+            // The resolver verified this token, so its `exp` is the API server's.
+            expires_at: openshell_core::jwt::parse_exp_secs(token),
+        }))
     }
 
     /// Verify a supervisor token and the identity token beside it, if any,
@@ -139,17 +143,26 @@ impl SupervisorTokenAuthenticator {
         // the Pod that proved the node.
         let expires_at = identity
             .as_ref()
-            .and_then(|(_, identity_expires_at)| *identity_expires_at)
+            .and_then(|pod| pod.expires_at)
             .map_or(authenticated.expires_at, |identity_expires_at| {
                 authenticated.expires_at.min(identity_expires_at)
             });
+        let (node, pod_uid) = identity.map(|pod| (pod.node, pod.uid)).unzip();
         Ok(HostIdentity {
             subject: authenticated.subject,
             token_id: authenticated.token_id.to_string(),
             expires_at,
-            node: identity.map(|(node, _)| node),
+            node,
+            pod_uid,
         })
     }
+}
+
+/// The Pod a supervisor's identity token proves.
+struct ProvenPod {
+    node: String,
+    uid: String,
+    expires_at: Option<i64>,
 }
 
 impl std::fmt::Debug for SupervisorTokenAuthenticator {
@@ -416,6 +429,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(identity.node.as_deref(), Some("node-a"));
+        assert_eq!(identity.pod_uid.as_deref(), Some("uid"));
         assert_eq!(identity.token_id, minted.token_id.to_string());
         assert_eq!(*resolver.seen_tokens.lock().unwrap(), ["pod-token"]);
 

@@ -1119,6 +1119,9 @@ pub(crate) async fn run_server(
             validate_peer_endpoint_scheme(&state.config, peer_endpoint)?;
         }
         controller.set_peer_endpoint(state.peer_endpoint.clone().unwrap_or_default());
+        let mut refresh_verifier = Arc::new(
+            auth::supervisor_token::SupervisorTokenAuthenticator::new(authority.clone()),
+        );
         if let Some(account) = controller.host_account() {
             let client = kube::Client::try_default().await.map_err(|error| {
                 Error::config(format!(
@@ -1126,7 +1129,7 @@ pub(crate) async fn run_server(
                      in-cluster client failed: {error}"
                 ))
             })?;
-            let resolver = Arc::new(auth::peer::LiveGatewayPeerResolver::new(
+            let live = Arc::new(auth::peer::LiveGatewayPeerResolver::new(
                 client,
                 &account.namespace,
                 openshell_supervisor_control::SUPERVISOR_IDENTITY_TOKEN_AUDIENCE.to_string(),
@@ -1134,13 +1137,18 @@ pub(crate) async fn run_server(
                 Vec::new(),
             ));
             let resolver = Arc::new(auth::peer::CachingGatewayPeerResolver::new(
-                resolver,
+                live.clone(),
                 auth::peer::peer_token_cache_ttl_from_env(),
             ));
             state.supervisor_authenticator = Some(Arc::new(
                 auth::supervisor_token::SupervisorTokenAuthenticator::new(authority.clone())
                     .with_identity_resolver(resolver, account.identity_required),
             ));
+            // A cached proof could outlive its Pod, so refreshes look it up live.
+            refresh_verifier = Arc::new(
+                auth::supervisor_token::SupervisorTokenAuthenticator::new(authority.clone())
+                    .with_identity_resolver(live, account.identity_required),
+            );
             info!(
                 namespace = %account.namespace,
                 service_account = %account.service_account,
@@ -1153,13 +1161,8 @@ pub(crate) async fn run_server(
                  token, but the compute driver registered no ServiceAccount for shared supervisors",
             ));
         }
-        let verifier = state.supervisor_authenticator.clone().unwrap_or_else(|| {
-            Arc::new(auth::supervisor_token::SupervisorTokenAuthenticator::new(
-                authority.clone(),
-            ))
-        });
         controller.set_credential_verifier(Arc::new(move |refresh| {
-            let verifier = verifier.clone();
+            let verifier = refresh_verifier.clone();
             Box::pin(async move {
                 verifier
                     .verify(
