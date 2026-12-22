@@ -12,7 +12,6 @@ On eligible pushes, manual dispatches and merge groups, give the job
 - uses: ./.github/actions/setup-nix
   with:
     gcs-cache: true
-    gcs-public-key: ${{ vars.NIX_GCS_CACHE_PUBLIC_KEY }}
 - run: nix build --no-link .#openshell-test-runner
 ```
 
@@ -23,8 +22,8 @@ Google federation excludes them.
 Google Workload Identity Federation checks the repository, main push, caller
 and reusable workflow. The writer identity uploads to GCS. A separate signer
 identity reads version 1 of `nix-cache-signing-key` from Secret Manager.
-Keep the private key out of GitHub and Terraform state. When rotating, trust
-the new public key before changing the pinned secret version.
+`gcs.sh` pins the corresponding public key. Keep the private key out of
+GitHub and Terraform state. Rotate the pinned version and public key together.
 
 The bucket must already contain `nix-cache-info`. If an archive
 expires before its `.narinfo`, readers can fall back. `nix copy` may skip

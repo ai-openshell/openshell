@@ -9,10 +9,6 @@ inputs:
     description: Use the GCS Nix cache for this job (requires id-token write)
     required: false
     default: "false"
-  gcs-public-key:
-    description: Trusted Nix public key when gcs-cache is enabled
-    required: false
-    default: ""
   cachix-auth-token:
     description: Token used to write build outputs to Cachix
     required: false
@@ -66,8 +62,6 @@ runs:
     - name: Add GCS to the job's Nix substituters
       if: inputs.gcs-cache == 'true'
       shell: bash
-      env:
-        NIX_GCS_CACHE_PUBLIC_KEY: ${{ inputs.gcs-public-key }}
       run: bash "$GITHUB_ACTION_PATH/gcs.sh" read
 
     - name: Prepare Nix development shell

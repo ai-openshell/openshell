@@ -2,6 +2,7 @@
 set -euo pipefail
 
 readonly bucket=nv-openshelldev-20260515213431-nix-cache
+readonly public_key='openshell-nix-cache-1:RNlgP1rboSPr58HXP9VSJsq0b/9cCrCsyoI3wp8t7Xg='
 readonly port=${NIX_GCS_CACHE_PORT:-18081}
 [[ $port =~ ^[1-9][0-9]{0,4}$ && $port -le 65535 ]] || exit 2
 readonly addr="127.0.0.1:$port"
@@ -51,7 +52,10 @@ if [[ $mode == publish && $# -gt 0 ]]; then
     curl -fsS -H @- 'https://secretmanager.googleapis.com/v1/projects/nv-openshelldev-20260515213431/secrets/nix-cache-signing-key/versions/1:access' |
     jq -er '.payload.data' | base64 --decode > "$key_file"
   unset NIX_GCS_SIGNER_TOKEN
-  nix key convert-secret-to-public < "$key_file"
+  if [[ $(nix key convert-secret-to-public < "$key_file") != "$public_key" ]]; then
+    echo "Secret Manager signing key does not match the trusted GCS public key" >&2
+    exit 1
+  fi
 
   # Only WebDAV accepts the HTTP PUTs used by nix copy.
   start_proxy webdav
@@ -69,7 +73,7 @@ elif [[ $mode == read ]]; then
 NIX_CONFIG<<GCS_NIX_CONFIG
 ${NIX_CONFIG:-}
 extra-substituters = $url?priority=41
-extra-trusted-public-keys = ${NIX_GCS_CACHE_PUBLIC_KEY:?Missing NIX_GCS_CACHE_PUBLIC_KEY}
+extra-trusted-public-keys = $public_key
 fallback = true
 GCS_NIX_CONFIG
 EOF
