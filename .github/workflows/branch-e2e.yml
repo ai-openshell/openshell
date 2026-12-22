@@ -165,7 +165,7 @@ jobs:
   build-e2e-bundles:
     name: E2E suite bundles (x86_64-unknown-linux-musl)
     needs: [pr_metadata]
-    if: needs.pr_metadata.outputs.run_integration == 'true'
+    if: github.event_name != 'workflow_dispatch' && needs.pr_metadata.outputs.run_integration == 'true'
     permissions:
       contents: read
     runs-on: ubuntu-24.04
@@ -300,7 +300,7 @@ jobs:
   tmachine-boot-smoke:
     name: tmachine boot (${{ matrix.environment }})
     needs: [pr_metadata, build-tmachine]
-    if: needs.pr_metadata.outputs.run_integration == 'true'
+    if: github.event_name != 'workflow_dispatch' && needs.pr_metadata.outputs.run_integration == 'true'
     permissions:
       contents: read
     strategy:
@@ -392,7 +392,7 @@ jobs:
   # PR cannot write packages, so those runs keep the Actions artifacts only.
   publish-test-inputs:
     needs: [pr_metadata, prepare-integration, build-conformance, build-external-drivers]
-    if: needs.pr_metadata.outputs.run_integration == 'true' && github.event.pull_request.head.repo.fork != true
+    if: github.event_name != 'workflow_dispatch' && needs.pr_metadata.outputs.run_integration == 'true' && github.event.pull_request.head.repo.fork != true
     permissions:
       actions: read
       contents: read
@@ -408,8 +408,10 @@ jobs:
       actions: read
       contents: read
       packages: read
+      id-token: write
     uses: ./.github/workflows/e2e-suites.yml
     with:
+      gcs-cache: ${{ github.event_name == 'workflow_dispatch' }}
       family: conformance
       prebuilt: true
       kubernetes-driver: true
@@ -475,7 +477,7 @@ jobs:
   # seeded before a disruption, such as a gateway restart, must survive it.
   continuity-integration:
     needs: [pr_metadata, prepare-integration]
-    if: needs.pr_metadata.outputs.run_integration == 'true'
+    if: github.event_name != 'workflow_dispatch' && needs.pr_metadata.outputs.run_integration == 'true'
     permissions:
       actions: read
       contents: read
@@ -498,7 +500,7 @@ jobs:
       - driver-specific-integration
       - destructive-integration
       - tmachine-boot-smoke
-    if: always() && needs.pr_metadata.outputs.should_run == 'true' && needs.pr_metadata.outputs.run_core_e2e == 'true'
+    if: always() && github.event_name != 'workflow_dispatch' && needs.pr_metadata.outputs.should_run == 'true' && needs.pr_metadata.outputs.run_core_e2e == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
