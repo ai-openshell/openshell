@@ -202,7 +202,7 @@ struct MemberPayload {
     /// serves its stream.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     node: Option<String>,
-    /// The workspace this member is bound to under `supervisor_topology = "workspace"`.
+    /// The workspace this member is bound to under `shared_supervisor.scope = "workspace"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     workspace: Option<String>,
 }
@@ -217,7 +217,7 @@ pub struct LiveMember {
     pub gateway_replica: String,
     /// The node the member's identity token proved.
     pub node: Option<String>,
-    /// The workspace this member is bound to under `supervisor_topology = "workspace"`.
+    /// The workspace this member is bound to under `shared_supervisor.scope = "workspace"`.
     pub workspace: Option<String>,
 }
 
@@ -250,7 +250,7 @@ struct OwnerPayload {
     phase: OwnerPhase,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     previous_member_id: Option<String>,
-    /// Workspace pool owning this instance under `supervisor_topology = "workspace"`.
+    /// Workspace pool owning this instance under `shared_supervisor.scope = "workspace"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     workspace: Option<String>,
 }
@@ -327,7 +327,7 @@ struct AssignmentPayload {
     /// The pinned member, as [`PlacementRequest::member`] describes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     member_id: Option<String>,
-    /// Recorded under `supervisor_topology = "workspace"`; prevents cross-topology
+    /// Recorded under `shared_supervisor.scope = "workspace"`; prevents cross-topology
     /// takeover when an operator switches between gateway/node and workspace topologies.
     #[serde(default)]
     workspace_scoped: bool,
@@ -716,7 +716,7 @@ fn ring_of(members: &[LiveMember]) -> GatewayRing {
 }
 
 /// Precomputed consistent-hash ring(s) for a single reconcile pass.
-/// Under `supervisor_topology = "workspace"`, one ring is built per workspace
+/// Under `shared_supervisor.scope = "workspace"`, one ring is built per workspace
 /// that has live members instead of rebuilding a ring per reconciled route.
 enum PoolRouting<'a> {
     Shared {
@@ -3377,7 +3377,7 @@ impl SupervisorPool {
             else {
                 warn!(
                     route = %record.payload.route,
-                    "refusing to take over an instance with no workspace under supervisor_topology=workspace"
+                    "refusing to take over an instance with no workspace under shared_supervisor.scope=workspace"
                 );
                 return Ok(Reconciled::Unchanged);
             };

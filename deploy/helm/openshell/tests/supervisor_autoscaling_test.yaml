@@ -162,7 +162,7 @@ tests:
       gatewayConfig: null
     asserts:
       - failedTemplate:
-          errorMessage: supervisor.autoscaling.enabled requires supervisor_topology = gateway
+          errorMessage: supervisor.autoscaling.enabled requires supervisor_topology = gateway and supervisor.scope = release
   - it: rejects non-boolean enabling values
     template: templates/supervisor.yaml
     set:

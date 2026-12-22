@@ -347,7 +347,7 @@ impl SandboxSessionJwtAuthority {
     }
 
     /// Mint a shared supervisor token scoped to one workspace under
-    /// `supervisor_topology = "workspace"`.
+    /// `shared_supervisor.scope = "workspace"`.
     pub fn mint_workspace_supervisor_token(
         &self,
         workspace: &str,

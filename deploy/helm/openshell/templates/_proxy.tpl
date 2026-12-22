@@ -82,7 +82,7 @@ app.kubernetes.io/component: proxy
 {{- include "openshell.supervisorSelectorLabels" . -}}
 {{- else -}}
 {{- $kubernetes := include "openshell.effectiveKubernetesConfig" . | fromYaml -}}
-openshell.ai/component: {{ ternary "workspace-supervisor" "supervisor" (eq (get $kubernetes "supervisor_topology") "workspace") }}
+openshell.ai/component: {{ ternary "workspace-supervisor" "supervisor" (eq (include "openshell.supervisorWorkspaceScope" .) "true") }}
 openshell.ai/gateway-id: {{ get $kubernetes "gateway_id" | quote }}
 {{- end -}}
 {{- end -}}

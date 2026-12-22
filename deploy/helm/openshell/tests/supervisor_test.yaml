@@ -1233,15 +1233,54 @@ tests:
     asserts:
       - failedTemplate:
           errorMessage: supervisor_topology=gateway does not support upstream proxy settings
-  - it: rejects workspace topology outside managed workspace mode
+  - it: rejects the workspace scope outside managed workspace mode
+    template: templates/supervisor.yaml
+    set:
+      supervisor.scope: workspace
+      gatewayConfig:
+        openshell.drivers.kubernetes:
+          supervisor_topology: gateway
+    asserts:
+      - failedTemplate:
+          errorMessage: supervisor.scope=workspace requires workspace_mode=managed
+  - it: rejects the workspace scope with the node topology
+    template: templates/supervisor.yaml
+    set:
+      supervisor.scope: workspace
+      gatewayConfig:
+        openshell.drivers.kubernetes:
+          workspace_mode: managed
+          supervisor_topology: node
+    asserts:
+      - failedTemplate:
+          errorMessage: supervisor.scope=workspace is not supported with supervisor_topology=node; per-workspace node placement is not implemented, use supervisor_topology=gateway
+  - it: rejects the workspace scope without a shared supervisor topology
+    template: templates/supervisor.yaml
+    set:
+      supervisor.scope: workspace
+      gatewayConfig:
+        openshell.drivers.kubernetes:
+          workspace_mode: managed
+    asserts:
+      - failedTemplate:
+          errorMessage: supervisor.scope=workspace requires supervisor_topology=gateway
+  - it: rejects an invalid scope
+    template: templates/supervisor.yaml
+    set:
+      supervisor.scope: cluster
+    asserts:
+      - failedTemplate:
+          errorMessage: supervisor.scope must be release or workspace
+  - it: points the workspace topology value at the workspace scope
     template: templates/supervisor.yaml
     set:
       gatewayConfig:
         openshell.drivers.kubernetes:
+          workspace_mode: managed
           supervisor_topology: workspace
     asserts:
       - failedTemplate:
-          errorMessage: supervisor_topology=workspace requires workspace_mode=managed
+          errorMessage: supervisor_topology=workspace is not supported; set supervisor_topology=gateway and supervisor.scope=workspace
   - it: rejects invalid topology
     template: templates/supervisor.yaml
     set:
@@ -1250,7 +1289,7 @@ tests:
           supervisor_topology: invalid
     asserts:
       - failedTemplate:
-          errorMessage: supervisor_topology must be gateway, node, or workspace; omit it to disable the shared supervisor
+          errorMessage: supervisor_topology must be gateway or node; omit it to disable the shared supervisor
   - it: rejects enabled topology for another compute driver
     template: templates/supervisor.yaml
     set:
@@ -1420,7 +1459,7 @@ tests:
           supervisor_topology: node
     asserts:
       - failedTemplate:
-          errorMessage: supervisor.autoscaling.enabled requires supervisor_topology = gateway
+          errorMessage: supervisor.autoscaling.enabled requires supervisor_topology = gateway and supervisor.scope = release
   - it: names the node topology in its refusals
     template: templates/supervisor.yaml
     set:
@@ -1432,9 +1471,10 @@ tests:
     asserts:
       - failedTemplate:
           errorMessage: supervisor_topology=node does not support upstream proxy settings
-  - it: renders workspace_pool in gateway.toml and omits gateway-namespace supervisor workloads in workspace topology
+  - it: renders workspace_pool in gateway.toml and omits gateway-namespace supervisor workloads in the workspace scope
     set:
       supervisor:
+        scope: workspace
         replicas: 2
         listenAddress: "::"
         pool:
@@ -1444,7 +1484,7 @@ tests:
       gatewayConfig:
         openshell.drivers.kubernetes:
           workspace_mode: managed
-          supervisor_topology: workspace
+          supervisor_topology: gateway
     asserts:
       - hasDocuments:
           count: 0
@@ -1466,7 +1506,11 @@ tests:
         template: templates/supervisor-serviceaccount.yaml
       - matchRegex:
           path: data["gateway.toml"]
-          pattern: 'supervisor_topology = "workspace"'
+          pattern: 'supervisor_topology = "gateway"'
+        template: templates/gateway-config.yaml
+      - matchRegex:
+          path: data["gateway.toml"]
+          pattern: 'scope = "workspace"'
         template: templates/gateway-config.yaml
       - matchRegex:
           path: data["gateway.toml"]
@@ -1484,19 +1528,37 @@ tests:
           path: data["gateway.toml"]
           pattern: 'recovery_timeout_secs = 90'
         template: templates/gateway-config.yaml
-  - it: rejects autoscaling in the workspace topology
+  - it: keeps the release-wide pool in managed workspace mode without a scope
+    set:
+      gatewayConfig:
+        openshell.drivers.kubernetes:
+          workspace_mode: managed
+          supervisor_topology: gateway
+    asserts:
+      - hasDocuments:
+          count: 1
+        template: templates/supervisor.yaml
+      - hasDocuments:
+          count: 1
+        template: templates/supervisor-service.yaml
+      - notMatchRegex:
+          path: data["gateway.toml"]
+          pattern: 'scope = "workspace"|workspace_pool'
+        template: templates/gateway-config.yaml
+  - it: rejects autoscaling in the workspace scope
     template: templates/supervisor.yaml
     set:
       supervisor:
+        scope: workspace
         autoscaling:
           enabled: true
       gatewayConfig:
         openshell.drivers.kubernetes:
           workspace_mode: managed
-          supervisor_topology: workspace
+          supervisor_topology: gateway
     asserts:
       - failedTemplate:
-          errorMessage: supervisor.autoscaling.enabled requires supervisor_topology = gateway
+          errorMessage: supervisor.autoscaling.enabled requires supervisor_topology = gateway and supervisor.scope = release
 
   - it: points the supervisor pool at the gateway Service on servicePort
     template: templates/supervisor.yaml

@@ -520,19 +520,21 @@ impl InstancePlacement for Placement {
 
 #[tokio::test]
 async fn workspace_recovery_only_reads_generation_secrets_for_compatible_non_workspace_pools() {
-    for (recorded, active) in [
-        ("workspace", SupervisorTopology::Workspace),
-        ("gateway", SupervisorTopology::Gateway),
-        ("workspace", SupervisorTopology::Gateway),
-        ("workspace", SupervisorTopology::Node),
-        ("gateway", SupervisorTopology::Workspace),
-        ("node", SupervisorTopology::Workspace),
+    use crate::config::SharedSupervisorScope::{Release, Workspace};
+    for (recorded, active, scope) in [
+        ("workspace", SupervisorTopology::Gateway, Workspace),
+        ("gateway", SupervisorTopology::Gateway, Release),
+        ("workspace", SupervisorTopology::Gateway, Release),
+        ("workspace", SupervisorTopology::Node, Release),
+        ("gateway", SupervisorTopology::Gateway, Workspace),
+        ("node", SupervisorTopology::Gateway, Workspace),
     ] {
         let state = Arc::new(Mutex::new(State::default()));
         let mut driver = fixture(state.clone());
         driver.config.supervisor_topology = Some(active);
+        driver.config.shared_supervisor.as_mut().unwrap().scope = scope;
         let supervision = driver.shared_supervisor.as_ref().unwrap().supervision();
-        if active == SupervisorTopology::Workspace {
+        if driver.config.workspace_scoped_supervisor() {
             supervision.controller().bind_members_to_workspaces();
         }
         let object: DynamicObject = serde_json::from_value(json!({
@@ -559,7 +561,7 @@ async fn workspace_recovery_only_reads_generation_secrets_for_compatible_non_wor
             .recover_shared_instances(supervision.begin_recovery(), &[object])
             .await;
         let mut expected = vec![String::from("recorded")];
-        if recorded != "workspace" && recorded == shared_topology(Some(active)) {
+        if recorded != "workspace" && recorded == shared_topology(&driver.config) {
             let names = SandboxRuntimeNames::for_generation("sb-a", "generation-a");
             expected.push(format!(
                 "GET /api/v1/namespaces/openshell-gateway-team-a/secrets/{}",
@@ -574,7 +576,9 @@ async fn workspace_recovery_only_reads_generation_secrets_for_compatible_non_wor
 async fn workspace_review_cached_pool_rechecks_service_before_allowing_egress() {
     let state = Arc::new(Mutex::new(State::default()));
     let mut driver = fixture(state.clone());
-    driver.config.supervisor_topology = Some(SupervisorTopology::Workspace);
+    driver.config.supervisor_topology = Some(SupervisorTopology::Gateway);
+    driver.config.shared_supervisor.as_mut().unwrap().scope =
+        crate::config::SharedSupervisorScope::Workspace;
     driver.config.workspace_mode = WorkspaceMode::Managed;
     let ns = "openshell-gateway-team-a";
     let shared = driver.shared_supervisor.as_ref().unwrap();
@@ -866,6 +870,7 @@ fn fixture(state: Arc<Mutex<State>>) -> KubernetesComputeDriver {
         token_secret_name: "token".into(),
         service_account_name: Some("supervisor".into()),
         require_identity_token: false,
+        scope: crate::config::SharedSupervisorScope::Release,
         workspace_pool: None,
     };
     let config = KubernetesComputeConfig {

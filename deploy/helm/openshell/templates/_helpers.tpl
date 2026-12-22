@@ -271,7 +271,7 @@ shared workspace mode.
 {{- $names := list -}}
 {{- $app := include "openshell.appListenerConfig" . | fromYaml -}}
 {{- $appDeployment := include "openshell.appListenerDeployment" . | fromYaml -}}
-{{- if and (get $app "enabled") (get $appDeployment "tls_secret_name") (or (not (include "openshell.supervisorEnabled" .)) (include "openshell.supervisorWorkspaceTopology" .)) -}}
+{{- if and (get $app "enabled") (get $appDeployment "tls_secret_name") (or (not (include "openshell.supervisorEnabled" .)) (include "openshell.supervisorWorkspaceScope" .)) -}}
 {{- $names = append $names (get $appDeployment "tls_secret_name") -}}
 {{- end -}}
 {{- if and (ne $workspaceMode "shared") (not .Values.server.disableTls) -}}
@@ -372,13 +372,12 @@ flag — so the default value works for any release name or namespace without
 override.
 */}}
 {{/*
-Whether a shared supervisor topology (gateway, node, or workspace) is enabled.
-Read from the raw gateway configuration so openshell.effectiveKubernetesConfig
-can use it.
+Whether a shared supervisor topology (gateway or node) is enabled. Read from
+the raw gateway configuration so openshell.effectiveKubernetesConfig can use it.
 */}}
 {{- define "openshell.supervisorEnabled" -}}
 {{- $kubernetes := get (.Values.gatewayConfig | default dict) "openshell.drivers.kubernetes" | default dict -}}
-{{- if has (get $kubernetes "supervisor_topology" | default "") (list "gateway" "node" "workspace") -}}true{{- end -}}
+{{- if has (get $kubernetes "supervisor_topology" | default "") (list "gateway" "node") -}}true{{- end -}}
 {{- end }}
 
 {{/*
@@ -391,28 +390,28 @@ replicated Deployment.
 {{- end }}
 
 {{/*
-Whether the shared supervisor runs one Deployment and Service per managed
-workspace namespace, provisioned and reconciled by the Kubernetes driver.
+Whether the gateway topology runs one Deployment and Service per managed
+workspace namespace (supervisor.scope = workspace), provisioned and reconciled
+by the Kubernetes driver.
 */}}
-{{- define "openshell.supervisorWorkspaceTopology" -}}
+{{- define "openshell.supervisorWorkspaceScope" -}}
 {{- $kubernetes := get (.Values.gatewayConfig | default dict) "openshell.drivers.kubernetes" | default dict -}}
-{{- if eq (get $kubernetes "supervisor_topology" | default "") "workspace" -}}true{{- end -}}
+{{- if and (eq (get $kubernetes "supervisor_topology" | default "") "gateway") (eq (.Values.supervisor.scope | default "release") "workspace") -}}true{{- end -}}
 {{- end }}
 
 {{/*
 Whether this chart renders the shared supervisor workload, Service, token
 Secret, ServiceAccount, PDB, NetworkPolicy, and release-namespace peer Role
-rules directly (true for gateway and node topologies; false for workspace
-topology where the gateway provisions them inside each managed workspace
-namespace).
+rules directly (true for the release scope; false for the workspace scope,
+where the gateway provisions them inside each managed workspace namespace).
 */}}
 {{- define "openshell.supervisorChartWorkloadEnabled" -}}
-{{- if and (include "openshell.supervisorEnabled" .) (not (include "openshell.supervisorWorkspaceTopology" .)) -}}true{{- end -}}
+{{- if and (include "openshell.supervisorEnabled" .) (not (include "openshell.supervisorWorkspaceScope" .)) -}}true{{- end -}}
 {{- end }}
 
 {{/*
 Exact Kubernetes Secret names reconciled by the gateway inside each managed
-workspace namespace under supervisor_topology=workspace, as a JSON array.
+workspace namespace under supervisor.scope=workspace, as a JSON array.
 Used to scope ClusterRole secrets get/patch rules with resourceNames.
 */}}
 {{- define "openshell.workspaceSupervisorSecretNames" -}}
@@ -634,10 +633,10 @@ TOML form.
 {{- fail "supervisor_pool is rendered by the chart; set supervisor.replicas, supervisor.pool, and supervisor.recoveryTimeoutSeconds" -}}
 {{- end -}}
 {{- if include "openshell.supervisorEnabled" . -}}
-{{- if and (not (include "openshell.supervisorNodeTopology" .)) (not (include "openshell.supervisorWorkspaceTopology" .)) -}}
+{{- if and (not (include "openshell.supervisorNodeTopology" .)) (not (include "openshell.supervisorWorkspaceScope" .)) -}}
 {{- include "openshell.validateSupervisorMembers" . -}}
 {{- end -}}
-{{- if include "openshell.supervisorWorkspaceTopology" . -}}
+{{- if include "openshell.supervisorWorkspaceScope" . -}}
 {{- $_ := include "openshell.supervisorReplicas" . -}}
 {{- end -}}
 {{- $table := dict "max_instances_per_member" (int64 (include "openshell.supervisorMaxInstancesPerMember" .)) "max_members_per_gateway" (int64 (include "openshell.supervisorMaxMembersPerGateway" .)) -}}
@@ -939,8 +938,8 @@ like user-supplied schema-v2 fields during compatibility resolution. */}}
 {{- $_ := set $kubernetes "sandbox_runtime" $runtimeConfig -}}
 {{/* The chart owns the shared supervisor and the Secret that delivers its token. */}}
 {{- if include "openshell.supervisorEnabled" . -}}
-{{- $sharedSupervisor := dict "service_name" (include "openshell.supervisorName" .) "service_namespace" .Release.Namespace "runtime_port" 5500 "token_secret_name" (printf "%s-token" (include "openshell.supervisorName" .)) "service_account_name" (include "openshell.supervisorName" .) "require_identity_token" (ternary true (.Values.supervisor.requireIdentityToken | default false) (eq (include "openshell.supervisorWorkspaceTopology" .) "true")) -}}
-{{- if include "openshell.supervisorWorkspaceTopology" . -}}
+{{- $sharedSupervisor := dict "service_name" (include "openshell.supervisorName" .) "service_namespace" .Release.Namespace "runtime_port" 5500 "token_secret_name" (printf "%s-token" (include "openshell.supervisorName" .)) "service_account_name" (include "openshell.supervisorName" .) "require_identity_token" (ternary true (.Values.supervisor.requireIdentityToken | default false) (eq (include "openshell.supervisorWorkspaceScope" .) "true")) -}}
+{{- if include "openshell.supervisorWorkspaceScope" . -}}
 {{- $wsPool := dict "replicas" (int64 (include "openshell.supervisorReplicas" .)) "max_instances_per_member" (int64 (include "openshell.supervisorMaxInstancesPerMember" .)) "listen_address" (.Values.supervisor.listenAddress | default "0.0.0.0") "pod_disruption_budget_enabled" (eq (include "openshell.supervisorPodDisruptionBudgetEnabled" .) "true") "network_policy_enabled" (.Values.networkPolicy.enabled | default false) -}}
 {{- $wsMetricsPort := include "openshell.supervisorMetricsPort" . -}}
 {{- if $wsMetricsPort -}}
@@ -993,6 +992,7 @@ like user-supplied schema-v2 fields during compatibility resolution. */}}
 {{- end -}}
 {{- $_ := set $wsPool "resource_limits" $lims -}}
 {{- end -}}
+{{- $_ := set $sharedSupervisor "scope" "workspace" -}}
 {{- $_ := set $sharedSupervisor "workspace_pool" $wsPool -}}
 {{- end -}}
 {{- $_ := set $kubernetes "shared_supervisor" $sharedSupervisor -}}
@@ -1006,18 +1006,32 @@ Validate chart values that Helm would otherwise accept silently.
 {{- define "openshell.validateValues" -}}
 {{- $metricsEnabled := include "openshell.metricsEnabled" . -}}
 {{- $kubernetes := include "openshell.effectiveKubernetesConfig" . | fromYaml -}}
-{{- if hasKey $kubernetes "supervisor_topology" -}}
-{{- $topology := get $kubernetes "supervisor_topology" -}}
-{{- if not (has $topology (list "gateway" "node" "workspace")) -}}
-{{- fail "supervisor_topology must be gateway, node, or workspace; omit it to disable the shared supervisor" -}}
+{{- $supervisorScope := .Values.supervisor.scope | default "release" -}}
+{{- if not (has $supervisorScope (list "release" "workspace")) -}}
+{{- fail "supervisor.scope must be release or workspace" -}}
 {{- end -}}
-{{- if eq $topology "workspace" -}}
+{{- if eq $supervisorScope "workspace" -}}
+{{- $scopeTopology := get $kubernetes "supervisor_topology" | default "" -}}
+{{- if eq $scopeTopology "node" -}}
+{{- fail "supervisor.scope=workspace is not supported with supervisor_topology=node; per-workspace node placement is not implemented, use supervisor_topology=gateway" -}}
+{{- end -}}
+{{- if ne $scopeTopology "gateway" -}}
+{{- fail "supervisor.scope=workspace requires supervisor_topology=gateway" -}}
+{{- end -}}
 {{- if ne (get $kubernetes "workspace_mode" | default "shared") "managed" -}}
-{{- fail "supervisor_topology=workspace requires workspace_mode=managed" -}}
+{{- fail "supervisor.scope=workspace requires workspace_mode=managed" -}}
 {{- end -}}
 {{- if eq (include "openshell.supervisorName" .) (include "openshell.sandboxServiceAccountName" .) -}}
-{{- fail "supervisor_topology=workspace requires distinct supervisor and sandbox ServiceAccount names" -}}
+{{- fail "supervisor.scope=workspace requires distinct supervisor and sandbox ServiceAccount names" -}}
 {{- end -}}
+{{- end -}}
+{{- if hasKey $kubernetes "supervisor_topology" -}}
+{{- $topology := get $kubernetes "supervisor_topology" -}}
+{{- if eq $topology "workspace" -}}
+{{- fail "supervisor_topology=workspace is not supported; set supervisor_topology=gateway and supervisor.scope=workspace" -}}
+{{- end -}}
+{{- if not (has $topology (list "gateway" "node")) -}}
+{{- fail "supervisor_topology must be gateway or node; omit it to disable the shared supervisor" -}}
 {{- end -}}
 {{- $supRuntimePort := int (get (get $kubernetes "shared_supervisor" | default dict) "runtime_port" | default 5500) -}}
 {{- $supApp := include "openshell.appListenerConfig" . | fromYaml -}}
@@ -1054,7 +1068,7 @@ Validate chart values that Helm would otherwise accept silently.
 {{- end -}}
 {{- if $broker -}}
 {{- if not (include "openshell.supervisorEnabled" .) -}}
-{{- fail "spiffe_broker requires supervisor_topology=gateway, node, or workspace" -}}
+{{- fail "spiffe_broker requires supervisor_topology=gateway or node" -}}
 {{- end -}}
 {{- include "openshell.validateSpiffeBroker" (dict "broker" $broker) -}}
 {{- end -}}

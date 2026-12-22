@@ -150,7 +150,7 @@ rules:
     verbs:
       - patch
   {{- end }}
-  {{- if include "openshell.supervisorWorkspaceTopology" . }}
+  {{- if include "openshell.supervisorWorkspaceScope" . }}
   {{- $supervisorName := include "openshell.supervisorName" . }}
   {{- $workspaceSupervisorSecrets := include "openshell.workspaceSupervisorSecretNames" . | fromJsonArray }}
   # Per-workspace shared supervisor lifecycle in managed workspace namespaces.

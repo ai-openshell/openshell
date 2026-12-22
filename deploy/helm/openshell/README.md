@@ -677,10 +677,11 @@ Set `supervisor_topology: node` in `gatewayConfig.openshell.drivers.kubernetes`
 to run one shared supervisor per node as a DaemonSet. See the
 [per-node supervisor guide](https://docs.nvidia.com/openshell/latest/kubernetes/high-availability#run-one-supervisor-per-node).
 
-Set `supervisor_topology: workspace` with `workspace_mode: managed` in
-`gatewayConfig.openshell.drivers.kubernetes` to run one shared supervisor pool
-(`Deployment`, `Service`, workspace-scoped token `Secret`, optional `PDB`, and
-same-namespace `NetworkPolicy`) inside each managed workspace namespace. The
+Set `supervisor.scope: workspace` with `supervisor_topology: gateway` and
+`workspace_mode: managed` in `gatewayConfig.openshell.drivers.kubernetes` to
+run one shared supervisor pool (`Deployment`, `Service`, workspace-scoped token
+`Secret`, optional `PDB`, and same-namespace `NetworkPolicy`) inside each
+managed workspace namespace instead of one pool in the release namespace. The
 gateway provisions and reconciles these resources when a workspace is created
 and tears them down when the workspace is deleted; operators can scale
 individual workspace Deployments with `kubectl scale` without affecting other
@@ -784,7 +785,7 @@ The gateway verifies supervisor JWT-SVIDs with JWT bundles fetched from the
 SPIFFE Workload API, so this path does not require access to the SPIRE OIDC
 discovery endpoint or its TLS CA.
 
-For shared supervisor topologies (`gateway`, `node`, or `workspace`), configure
+For shared supervisor topologies (`gateway` or `node`, in either scope), configure
 `gatewayConfig.openshell.gateway.spiffe_broker` instead. Only the gateway mounts
 the CSI Workload API socket and obtains stable sandbox identities through the
 Broker API; shared supervisors receive final access tokens.
@@ -1067,7 +1068,7 @@ for peer identity policies, multi-node registrations, and authorization.
 | supervisor.metrics.port | int | `9090` | Pod port for the supervisor's Prometheus listener. |
 | supervisor.network.additionalCaConfigMapName | string | `""` | Name of an operator-owned ConfigMap with a `ca.crt` key containing additional destination CA certificates for sandbox supervisors. Empty disables additional destination trust. |
 | supervisor.nodeSelector | object | `{}` | Node selector for the shared supervisor pod. With supervisor_topology = "node", it must cover every node that can host sandboxes. |
-| supervisor.podDisruptionBudget.enabled | bool | `true` | Render a PodDisruptionBudget with maxUnavailable 1 for the shared supervisor, used when gatewayConfig selects supervisor_topology = "gateway" or "workspace". Disable it only when maintenance must evict more than one supervisor Pod at a time, or evict a member while another is unavailable. |
+| supervisor.podDisruptionBudget.enabled | bool | `true` | Render a PodDisruptionBudget with maxUnavailable 1 for the shared supervisor, used when gatewayConfig selects supervisor_topology = "gateway", in each managed workspace with supervisor.scope = "workspace". Disable it only when maintenance must evict more than one supervisor Pod at a time, or evict a member while another is unavailable. |
 | supervisor.podSecurityContext.fsGroup | int | `65534` | fsGroup assigned to the shared supervisor pod. |
 | supervisor.podSecurityContext.runAsGroup | int | `65534` | Primary GID assigned to the shared supervisor pod. |
 | supervisor.podSecurityContext.runAsNonRoot | bool | `true` | Require the shared supervisor to run as a non-root user. |
@@ -1077,10 +1078,11 @@ for peer identity policies, multi-node registrations, and authorization.
 | supervisor.pool.maxMembersPerGateway | int | `32` | Most supervisors one gateway replica serves, rendered as [openshell.gateway.supervisor_pool] max_members_per_gateway. Must be a positive integer. The pool runs at most gateway replicas times maxMembersPerGateway times maxInstancesPerMember sandboxes, never more than 131072. |
 | supervisor.priorityClassName | string | `""` | PriorityClass of the shared supervisor Pods, such as system-node-critical for node supervisors; empty omits it. |
 | supervisor.recoveryTimeoutSeconds | int | `60` | Seconds a sandbox workload stays frozen after losing its pool member's supervision before the sandbox runtime terminates it, rendered as [openshell.gateway.supervisor_pool] recovery_timeout_secs. Must be an integer from 30 to 300. Null leaves the gateway's pool default of 60 seconds. |
-| supervisor.replicas | int | `1` | Shared supervisor pool members, used when gatewayConfig selects supervisor_topology = "gateway" (as the gateway-namespace Deployment replica count) or "workspace" (as the initial replica count for each newly created managed workspace's supervisor Deployment). The gateway always coordinates the shared supervisor as a high-availability pool: when a member fails or leaves, another member takes over its sandboxes without restarting their workloads. 1 has no failover; use 2 or more to survive losing a member. In gateway topology only the supervisor Deployment's replica count depends on this value, so changing it neither restarts the gateway nor replaces running members. Ignored when supervisor.autoscaling.enabled is true or supervisor_topology = "node". In gateway topology, must not exceed replicaCount * supervisor.pool.maxMembersPerGateway. |
-| supervisor.requireIdentityToken | bool | `false` | Refuse gateway-topology supervisors that attach without their pod-bound identity token. The node and workspace topologies always require it. |
+| supervisor.replicas | int | `1` | Shared supervisor pool members, used when gatewayConfig selects supervisor_topology = "gateway" (as the gateway-namespace Deployment replica count, or with supervisor.scope = "workspace" as the initial replica count for each newly created managed workspace's supervisor Deployment). The gateway always coordinates the shared supervisor as a high-availability pool: when a member fails or leaves, another member takes over its sandboxes without restarting their workloads. 1 has no failover; use 2 or more to survive losing a member. In the release scope only the supervisor Deployment's replica count depends on this value, so changing it neither restarts the gateway nor replaces running members. Ignored when supervisor.autoscaling.enabled is true or supervisor_topology = "node". In the release scope, must not exceed replicaCount * supervisor.pool.maxMembersPerGateway. |
+| supervisor.requireIdentityToken | bool | `false` | Refuse gateway-topology supervisors that attach without their pod-bound identity token. The node topology and the workspace scope always require it. |
 | supervisor.resources | object | `{}` | Resources of each shared supervisor container, unset by default. Memory grows with the sandboxes a supervisor runs; for the default of 128 sandboxes, request 250m CPU and 768Mi memory, and allow for failover. Refer to Size Sandbox Capacity in the High Availability guide. |
 | supervisor.sandboxRuntime.boundaryPort | int | `5500` | Workload boundary TLS listener port. |
+| supervisor.scope | string | `"release"` | Which sandboxes one shared supervisor pool serves, rendered as shared_supervisor.scope. "release" runs one pool for every sandbox. "workspace" has the gateway run one pool inside each managed workspace namespace instead of rendering one in the release namespace; it requires supervisor_topology = "gateway" and workspace_mode = "managed". |
 | supervisor.tolerations | list | `[]` | Tolerations for the shared supervisor pod. With supervisor_topology = "node", tolerate every taint sandboxes tolerate. |
 | supervisor.updateStrategy.maxUnavailable | int | `1` | Most node supervisors replaced at once during a rollout, used only with supervisor_topology = "node": an integer or a percentage such as "10%". Sandboxes on a node pause while its supervisor is replaced. |
 | tolerations | list | `[]` | Tolerations for the gateway pod. |

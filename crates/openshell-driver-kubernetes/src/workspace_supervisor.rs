@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Per-workspace shared supervisor provisioning and reconciliation for
-//! `supervisor_topology = "workspace"` in managed workspace mode.
+//! `shared_supervisor.scope = "workspace"` in managed workspace mode.
 //!
 //! Each managed workspace namespace (`openshell-<gateway-id>-<workspace>`) gets
 //! its own supervisor `ServiceAccount`, workspace-scoped token `Secret`,
@@ -671,7 +671,7 @@ impl KubernetesComputeDriver {
     ) -> Result<(), KubernetesDriverError> {
         let shared = self.shared_supervisor.as_ref().ok_or_else(|| {
             KubernetesDriverError::Precondition(
-                "workspace supervisor topology requires a configured shared_supervisor".to_string(),
+                "workspace supervisor scope requires a configured shared_supervisor".to_string(),
             )
         })?;
         // A restarted Sandbox can still carry labels from a different namespace.
@@ -734,7 +734,7 @@ impl KubernetesComputeDriver {
 
         let sa_name = shared_cfg.service_account_name.as_deref().ok_or_else(|| {
             KubernetesDriverError::Precondition(
-                "workspace supervisor topology requires shared_supervisor.service_account_name"
+                "workspace supervisor scope requires shared_supervisor.service_account_name"
                     .to_string(),
             )
         })?;
@@ -1159,7 +1159,9 @@ mod tests {
     use openshell_supervisor_control::{SharedSupervision, WorkspaceCredentialMinter};
     use tower::service_fn;
 
-    use crate::config::{SupervisorTopology, WorkspaceMode, WorkspaceSupervisorToleration};
+    use crate::config::{
+        SharedSupervisorScope, SupervisorTopology, WorkspaceMode, WorkspaceSupervisorToleration,
+    };
 
     struct FakeMinter;
 
@@ -1340,6 +1342,7 @@ mod tests {
             token_secret_name: "openshell-supervisor-token".to_string(),
             service_account_name: Some("openshell-supervisor".to_string()),
             require_identity_token: true,
+            scope: SharedSupervisorScope::Workspace,
             workspace_pool: Some(WorkspaceSupervisorPoolConfig {
                 replicas: 2,
                 max_instances_per_member: 64,
@@ -1366,7 +1369,7 @@ mod tests {
             grpc_endpoint: "https://openshell.openshell.svc.cluster.local:8080".to_string(),
             supervisor_image: "ghcr.io/openshell/supervisor:v1".to_string(),
             client_tls_secret_name: "openshell-client-tls".to_string(),
-            supervisor_topology: Some(SupervisorTopology::Workspace),
+            supervisor_topology: Some(SupervisorTopology::Gateway),
             shared_supervisor: Some(shared.clone()),
             ..KubernetesComputeConfig::default()
         };

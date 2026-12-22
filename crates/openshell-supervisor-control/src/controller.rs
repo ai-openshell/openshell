@@ -92,7 +92,7 @@ pub struct HostIdentity {
     /// Node the host's identity token proves its Pod runs on.
     pub node: Option<String>,
     /// Workspace the supervisor token and Pod identity bind this host to
-    /// under `supervisor_topology = "workspace"`.
+    /// under `shared_supervisor.scope = "workspace"`.
     pub workspace: Option<String>,
     /// Pod name proven by the host's projected `ServiceAccount` token.
     pub pod_name: Option<String>,
@@ -135,7 +135,7 @@ pub enum ObservedInstance {
 }
 
 /// Mints workspace-scoped supervisor credentials on demand when
-/// `supervisor_topology = "workspace"` is active.
+/// `shared_supervisor.scope = "workspace"` is active.
 pub trait WorkspaceCredentialMinter: Send + Sync + 'static {
     fn mint_workspace_credential(&self, workspace: &str) -> Result<SupervisorCredential, String>;
 }
@@ -159,7 +159,7 @@ pub struct InstanceOwner {
     /// The node a node-pinned instance runs on. Only a session whose
     /// identity token proved that node is sent the instance.
     pub pinned_node: Option<String>,
-    /// Workspace the owning pool belongs to under `supervisor_topology = "workspace"`.
+    /// Workspace the owning pool belongs to under `shared_supervisor.scope = "workspace"`.
     /// Only a session proven for that workspace is sent the instance.
     pub workspace: Option<String>,
 }
@@ -195,7 +195,7 @@ pub struct MemberView {
     pub leaving: bool,
     /// The node the member's identity token proved.
     pub node: Option<String>,
-    /// The workspace the member is scoped to under `supervisor_topology = "workspace"`.
+    /// The workspace the member is scoped to under `shared_supervisor.scope = "workspace"`.
     pub workspace: Option<String>,
 }
 
@@ -417,7 +417,7 @@ struct Inner {
     members_bound_to_nodes: AtomicBool,
     /// Set by [`SupervisorHostController::bind_members_to_workspaces`].
     members_bound_to_workspaces: AtomicBool,
-    /// Mints workspace-scoped supervisor credentials on demand in workspace topology.
+    /// Mints workspace-scoped supervisor credentials on demand in workspace scope.
     workspace_credential_minter: Mutex<Option<Arc<dyn WorkspaceCredentialMinter>>>,
 }
 
@@ -1187,7 +1187,7 @@ impl SupervisorHostController {
             }
         } else if identity.workspace.is_some() {
             return Err(Status::permission_denied(
-                "workspace-scoped supervisor tokens require supervisor_topology=workspace",
+                "workspace-scoped supervisor tokens require shared_supervisor.scope=workspace",
             ));
         }
         let member_id = member.member_id.clone();
@@ -1510,7 +1510,7 @@ impl SupervisorHostController {
     }
 
     /// Workspace-scoped route lookup for session `session_id`: under
-    /// `supervisor_topology = "workspace"`, never disclose route owners
+    /// `shared_supervisor.scope = "workspace"`, never disclose route owners
     /// belonging to another workspace.
     fn route_owner_for_session(&self, session_id: u64, route: String) -> RouteOwner {
         if !self.members_bound_to_workspaces() {

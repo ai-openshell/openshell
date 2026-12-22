@@ -256,12 +256,13 @@ tests:
           path: metadata.name
           value: openshell-node-reader-my-namespace
 
-  - it: grants resource-scoped workspace supervisor RBAC in managed workspace topology
+  - it: grants resource-scoped workspace supervisor RBAC in the workspace scope
     set:
+      supervisor.scope: workspace
       gatewayConfig:
         openshell.drivers.kubernetes:
           workspace_mode: managed
-          supervisor_topology: workspace
+          supervisor_topology: gateway
     asserts:
       - contains:
           path: rules
@@ -309,10 +310,11 @@ tests:
 
   - it: limits cleanup of disabled workspace resources to the supervisor name
     set:
+      supervisor.scope: workspace
       gatewayConfig:
         openshell.drivers.kubernetes:
           workspace_mode: managed
-          supervisor_topology: workspace
+          supervisor_topology: gateway
       supervisor.podDisruptionBudget.enabled: false
       networkPolicy.enabled: false
     asserts:
@@ -335,7 +337,7 @@ tests:
       - notExists:
           path: rules[?(@.resources[0] == "poddisruptionbudgets" && !@.resourceNames)].verbs[?(@ == "delete")]
 
-  - it: omits workspace supervisor Deployment RBAC outside workspace topology
+  - it: omits workspace supervisor Deployment RBAC outside the workspace scope
     set:
       gatewayConfig:
         openshell.drivers.kubernetes:

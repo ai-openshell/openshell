@@ -1260,8 +1260,8 @@ pub struct KubernetesComputeDriver {
     /// the PEM bytes or a gateway-local artifact path.
     network_trust_bundle: Option<NetworkSupervisorTrustBundle>,
     operator_allowlist: Option<OperatorNamespaceAllowlist>,
-    /// Desired shared sandbox instances while new generations use the gateway,
-    /// node, or workspace topology.
+    /// Desired shared sandbox instances while new generations use the gateway
+    /// or node topology.
     pub(crate) shared_supervisor: Option<SharedSupervisor>,
     warm_supervision: Option<SharedSupervision>,
 }
@@ -1480,8 +1480,15 @@ impl KubernetesComputeDriver {
             .map(|(config, supervision)| SharedSupervisor::new(config, supervision));
         if let Some(shared) = &shared_supervisor {
             let node_topology = config.supervisor_topology == Some(SupervisorTopology::Node);
-            let workspace_topology =
-                config.supervisor_topology == Some(SupervisorTopology::Workspace);
+            let workspace_scope = config.workspace_scoped_supervisor();
+            if config.workspace_mode == WorkspaceMode::Managed
+                && config.supervisor_topology == Some(SupervisorTopology::Gateway)
+                && !workspace_scope
+            {
+                info!(
+                    "shared supervisors serve all managed workspaces; set shared_supervisor.scope = \"workspace\" to give each workspace its own pool"
+                );
+            }
             if let Some(service_account) = shared.config().service_account_name.clone() {
                 shared
                     .supervision()
@@ -1491,9 +1498,9 @@ impl KubernetesComputeDriver {
                         service_account,
                         identity_required: shared.config().require_identity_token
                             || node_topology
-                            || workspace_topology,
-                        workspace_gateway_id: workspace_topology.then(|| config.gateway_id.clone()),
-                        required_pod_labels: if workspace_topology {
+                            || workspace_scope,
+                        workspace_gateway_id: workspace_scope.then(|| config.gateway_id.clone()),
+                        required_pod_labels: if workspace_scope {
                             crate::workspace_supervisor::workspace_supervisor_base_labels(
                                 &config.gateway_id,
                             )
@@ -1509,7 +1516,7 @@ impl KubernetesComputeDriver {
             if node_topology {
                 shared.supervision().controller().bind_members_to_nodes();
             }
-            if workspace_topology {
+            if workspace_scope {
                 shared
                     .supervision()
                     .controller()
@@ -1957,7 +1964,7 @@ impl KubernetesComputeDriver {
 
         self.ensure_service_account(&ns_name).await?;
         self.ensure_managed_ssh_network_policy(&ns_name).await?;
-        if self.config.supervisor_topology == Some(SupervisorTopology::Workspace) {
+        if self.config.workspace_scoped_supervisor() {
             self.ensure_workspace_supervisor(workspace, &ns_name)
                 .await?;
         }
@@ -2176,7 +2183,7 @@ impl KubernetesComputeDriver {
         let ns = match tokio::time::timeout(KUBE_API_TIMEOUT, ns_api.get(&ns_name)).await {
             Ok(Ok(ns)) => ns,
             Ok(Err(KubeError::Api(api))) if api.code == 404 => {
-                if self.config.supervisor_topology == Some(SupervisorTopology::Workspace)
+                if self.config.workspace_scoped_supervisor()
                     && let Some(shared) = &self.shared_supervisor
                 {
                     shared.untrack_workspace(workspace);
@@ -2204,7 +2211,7 @@ impl KubernetesComputeDriver {
             return Ok(());
         }
 
-        if self.config.supervisor_topology == Some(SupervisorTopology::Workspace)
+        if self.config.workspace_scoped_supervisor()
             && let Some(shared) = &self.shared_supervisor
         {
             shared.untrack_workspace(workspace);
@@ -3033,7 +3040,7 @@ impl KubernetesComputeDriver {
         if let SupervisorPlacement::Shared { route } = &placement {
             annotations.insert(
                 ANNOTATION_SUPERVISOR_TOPOLOGY.to_string(),
-                shared_topology(self.config.supervisor_topology).to_string(),
+                shared_topology(&self.config).to_string(),
             );
             annotations.insert(ANNOTATION_SUPERVISOR_SESSION.to_string(), route.clone());
         }
@@ -3976,7 +3983,7 @@ impl KubernetesComputeDriver {
         let service = read().await;
         // The Service selector becomes part of the workload egress policy.
         // A cached reconciliation does not prove that the Service is still ours.
-        if self.config.supervisor_topology == Some(SupervisorTopology::Workspace) {
+        if self.config.workspace_scoped_supervisor() {
             use crate::workspace_supervisor::is_owned_by_workspace_supervisor;
             let gateway = &self.config.gateway_id;
             let workspace = namespace
@@ -4033,12 +4040,11 @@ impl KubernetesComputeDriver {
             )
         })?;
         let config = shared.config();
-        let service_namespace =
-            if self.config.supervisor_topology == Some(SupervisorTopology::Workspace) {
-                sandbox_namespace
-            } else {
-                config.service_namespace.as_str()
-            };
+        let service_namespace = if self.config.workspace_scoped_supervisor() {
+            sandbox_namespace
+        } else {
+            config.service_namespace.as_str()
+        };
         let service = self
             .read_shared_supervisor_service(shared, service_namespace)
             .await?;
@@ -4450,7 +4456,7 @@ impl KubernetesComputeDriver {
             return Ok(());
         }
         let place_until = if matches!(generation.target, GenerationLaunchTarget::Shared { .. })
-            && self.config.supervisor_topology == Some(SupervisorTopology::Workspace)
+            && self.config.workspace_scoped_supervisor()
         {
             // The reaper on a different gateway counts from the original
             // bootstrap claim, including the time spent preparing this Pod.
@@ -4647,7 +4653,7 @@ impl KubernetesComputeDriver {
         let launch_authentication = &launch_authentication;
         let pods = Api::<Pod>::namespaced(self.client.clone(), namespace);
         let workspace_pool = matches!(&target, GenerationLaunchTarget::Shared { .. })
-            && self.config.supervisor_topology == Some(SupervisorTopology::Workspace);
+            && self.config.workspace_scoped_supervisor();
         // Deferred launches and workspaces waiting for an attachment can race
         // a stop, delete or newer attempt on another gateway.
         let awaits_launch = |object: &DynamicObject| {
@@ -5120,7 +5126,7 @@ impl KubernetesComputeDriver {
             ));
         }
 
-        if self.config.supervisor_topology == Some(SupervisorTopology::Workspace) {
+        if self.config.workspace_scoped_supervisor() {
             let workspace = object
                 .metadata
                 .labels
@@ -5308,7 +5314,7 @@ impl KubernetesComputeDriver {
                         }
                         GenerationSupervisor::Shared { route } => (
                             serde_json::Value::Null,
-                            shared_topology(self.config.supervisor_topology).into(),
+                            shared_topology(&self.config).into(),
                             route.as_str().into(),
                         ),
                     };
@@ -6163,9 +6169,7 @@ impl KubernetesComputeDriver {
         }
         // Keep the route in the recovery list for pruning, but never recreate
         // an assignment under a different workspace boundary.
-        if record.workspace_scoped
-            != (self.config.supervisor_topology == Some(SupervisorTopology::Workspace))
-        {
+        if record.workspace_scoped != self.config.workspace_scoped_supervisor() {
             return Err(KubernetesDriverError::Precondition(
                 "shared supervisor recovery cannot change workspace scope".into(),
             ));
@@ -11532,10 +11536,19 @@ mod tests {
                 token_secret_name: "openshell-supervisor-token".to_string(),
                 service_account_name: Some("openshell-supervisor".to_string()),
                 require_identity_token: true,
+                scope: crate::config::SharedSupervisorScope::Release,
                 workspace_pool: None,
             },
             SharedSupervision::new(),
         )
+    }
+
+    fn use_workspace_scope(config: &mut KubernetesComputeConfig) {
+        config.supervisor_topology = Some(SupervisorTopology::Gateway);
+        config.shared_supervisor = Some(crate::config::SharedSupervisorConfig {
+            scope: crate::config::SharedSupervisorScope::Workspace,
+            ..scheduled_shared_supervisor().config().clone()
+        });
     }
 
     /// Make the pool view hold exactly the supervisors of `nodes`.
@@ -11905,7 +11918,7 @@ mod tests {
                 ),
             )],
         );
-        driver.config.supervisor_topology = Some(SupervisorTopology::Workspace);
+        use_workspace_scope(&mut driver.config);
         let shared = scheduled_shared_supervisor();
         let placement = Arc::new(AcceptingPlacement {
             refusals: 1.into(),
@@ -11963,7 +11976,7 @@ mod tests {
                 scheduled_sandbox_json(SandboxRuntimeBootstrapPhase::Suspending, now),
             )],
         );
-        driver.config.supervisor_topology = Some(SupervisorTopology::Workspace);
+        use_workspace_scope(&mut driver.config);
         let shared = scheduled_shared_supervisor();
         let placement = Arc::new(AcceptingPlacement {
             refusals: 1.into(),
@@ -12033,7 +12046,7 @@ mod tests {
                 ),
             ],
         );
-        driver.config.supervisor_topology = Some(SupervisorTopology::Workspace);
+        use_workspace_scope(&mut driver.config);
         let shared = scheduled_shared_supervisor();
         shared
             .supervision()

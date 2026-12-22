@@ -351,7 +351,7 @@ where
     Ok(value)
 }
 
-/// Scope of a shared supervisor deployment.
+/// Shape of a shared supervisor deployment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SupervisorTopology {
@@ -359,8 +359,17 @@ pub enum SupervisorTopology {
     /// One shared supervisor per node, serving the sandboxes whose workload
     /// Pods run on that node.
     Node,
-    /// One shared supervisor pool (`Deployment` + `Service`) per managed
-    /// workspace namespace, serving only that workspace's sandboxes.
+}
+
+/// Which sandboxes one shared supervisor pool serves.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SharedSupervisorScope {
+    /// One pool for every sandbox the gateway runs.
+    #[default]
+    Release,
+    /// One pool (`Deployment` + `Service`) per managed workspace namespace,
+    /// serving only that workspace's sandboxes.
     Workspace,
 }
 
@@ -398,7 +407,7 @@ pub struct WorkspaceSupervisorToleration {
 
 /// Settings for the per-workspace shared supervisor `Deployment`, `Service`,
 /// `PodDisruptionBudget`, and `NetworkPolicy` provisioned by the driver when
-/// `supervisor_topology = "workspace"`.
+/// `shared_supervisor.scope = "workspace"`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WorkspaceSupervisorPoolConfig {
@@ -518,7 +527,7 @@ impl WorkspaceSupervisorPoolConfig {
     }
 }
 
-/// The supervisor configuration for the `gateway`, `node`, or `workspace` topology.
+/// The supervisor configuration for the `gateway` or `node` topology.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SharedSupervisorConfig {
@@ -528,21 +537,27 @@ pub struct SharedSupervisorConfig {
     /// Service port for runtime-initiated Sandbox Protocol connections.
     pub runtime_port: u16,
     /// Secret name the driver keeps current with the gateway-minted supervisor
-    /// token (key `token`); lives in `service_namespace` for `gateway`/`node`
-    /// topologies and in each managed workspace namespace for `workspace` topology.
+    /// token (key `token`); lives in `service_namespace` for the `release`
+    /// scope and in each managed workspace namespace for the `workspace` scope.
     pub token_secret_name: String,
     /// `ServiceAccount` the supervisor Pods run as; a pod-bound token for it
-    /// accompanies the supervisor token. Required for `node` and `workspace`
-    /// topologies. In `workspace` topology it is created in each managed
-    /// workspace namespace and must differ from `service_account_name`.
+    /// accompanies the supervisor token. Required for the `node` topology and
+    /// the `workspace` scope. In the `workspace` scope it is created in each
+    /// managed workspace namespace and must differ from `service_account_name`.
     #[serde(default)]
     pub service_account_name: Option<String>,
     /// Refuse a supervisor token without the pod-bound token. A present
-    /// token is verified either way. Always enforced for `node` and `workspace`.
+    /// token is verified either way. Always enforced for the `node` topology
+    /// and the `workspace` scope.
     #[serde(default)]
     pub require_identity_token: bool,
+    /// Whether one pool serves every sandbox or each managed workspace gets
+    /// its own pool. `workspace` requires `supervisor_topology = "gateway"`
+    /// and `workspace_mode = "managed"`.
+    #[serde(default)]
+    pub scope: SharedSupervisorScope,
     /// Per-workspace Deployment, Service, PDB, and `NetworkPolicy` settings used
-    /// only when `supervisor_topology = "workspace"`.
+    /// only when `scope = "workspace"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace_pool: Option<WorkspaceSupervisorPoolConfig>,
 }
@@ -1118,6 +1133,16 @@ impl KubernetesComputeConfig {
         Ok(())
     }
 
+    /// Whether each managed workspace runs its own shared supervisor pool.
+    #[must_use]
+    pub fn workspace_scoped_supervisor(&self) -> bool {
+        self.supervisor_topology == Some(SupervisorTopology::Gateway)
+            && self
+                .shared_supervisor
+                .as_ref()
+                .is_some_and(|shared| shared.scope == SharedSupervisorScope::Workspace)
+    }
+
     /// The shared supervisor serves only sandbox instances it can isolate: it
     /// holds no per-sandbox workload identity, upstream proxy credential, or
     /// proxy CA.
@@ -1126,35 +1151,34 @@ impl KubernetesComputeConfig {
             None => {
                 if self.shared_supervisor.is_some() {
                     return Err(
-                        "shared_supervisor requires supervisor_topology=gateway, node, or workspace"
-                            .into(),
+                        "shared_supervisor requires supervisor_topology=gateway or node".into(),
                     );
                 }
             }
-            Some(
-                topology @ (SupervisorTopology::Gateway
-                | SupervisorTopology::Node
-                | SupervisorTopology::Workspace),
-            ) => {
+            Some(topology @ (SupervisorTopology::Gateway | SupervisorTopology::Node)) => {
                 let topology_name = match topology {
                     SupervisorTopology::Gateway => "gateway",
                     SupervisorTopology::Node => "node",
-                    SupervisorTopology::Workspace => "workspace",
                 };
-                if topology == SupervisorTopology::Workspace
-                    && self.workspace_mode != WorkspaceMode::Managed
-                {
-                    return Err(
-                        "supervisor_topology=workspace requires workspace_mode=managed".into(),
-                    );
-                }
                 let shared = self.shared_supervisor.as_ref().ok_or_else(|| {
                     format!("supervisor_topology={topology_name} requires shared_supervisor")
                 })?;
                 shared.validate()?;
-                if topology != SupervisorTopology::Workspace && shared.workspace_pool.is_some() {
+                let workspace_scope = shared.scope == SharedSupervisorScope::Workspace;
+                if workspace_scope && topology == SupervisorTopology::Node {
                     return Err(
-                        "shared_supervisor.workspace_pool is only valid with supervisor_topology=workspace"
+                        "shared_supervisor.scope=workspace is not supported with supervisor_topology=node; per-workspace node placement is not implemented, use supervisor_topology=gateway"
+                            .into(),
+                    );
+                }
+                if workspace_scope && self.workspace_mode != WorkspaceMode::Managed {
+                    return Err(
+                        "shared_supervisor.scope=workspace requires workspace_mode=managed".into(),
+                    );
+                }
+                if !workspace_scope && shared.workspace_pool.is_some() {
+                    return Err(
+                        "shared_supervisor.workspace_pool is only valid with shared_supervisor.scope=workspace"
                             .into(),
                     );
                 }
@@ -1165,9 +1189,9 @@ impl KubernetesComputeConfig {
                                 .into(),
                         );
                     }
-                    (None, SupervisorTopology::Workspace) => {
+                    (None, _) if workspace_scope => {
                         return Err(
-                            "supervisor_topology=workspace requires shared_supervisor.service_account_name; the pod-bound token for it proves each supervisor Pod belongs to its workspace namespace"
+                            "shared_supervisor.scope=workspace requires shared_supervisor.service_account_name; the pod-bound token for it proves each supervisor Pod belongs to its workspace namespace"
                                 .into(),
                         );
                     }
@@ -1177,11 +1201,11 @@ impl KubernetesComputeConfig {
                                 .into(),
                         );
                     }
-                    (Some(supervisor_sa), SupervisorTopology::Workspace)
-                        if supervisor_sa == &self.service_account_name =>
+                    (Some(supervisor_sa), _)
+                        if workspace_scope && supervisor_sa == &self.service_account_name =>
                     {
                         return Err(
-                            "supervisor_topology=workspace requires shared_supervisor.service_account_name to differ from the sandbox service_account_name"
+                            "shared_supervisor.scope=workspace requires shared_supervisor.service_account_name to differ from the sandbox service_account_name"
                                 .into(),
                         );
                     }
@@ -1195,14 +1219,14 @@ impl KubernetesComputeConfig {
                             .into(),
                     );
                 }
-                if topology == SupervisorTopology::Workspace {
+                if workspace_scope {
                     if self.client_tls_secret_name.trim().is_empty() {
-                        return Err("supervisor_topology=workspace requires client_tls_secret_name for the gateway CA".into());
+                        return Err("shared_supervisor.scope=workspace requires client_tls_secret_name for the gateway CA".into());
                     }
                     if crate::sandbox_runtime::gateway_tls_server_name(&self.grpc_endpoint)
                         .is_none()
                     {
-                        return Err("supervisor_topology=workspace requires an HTTPS grpc_endpoint with a host".into());
+                        return Err("shared_supervisor.scope=workspace requires an HTTPS grpc_endpoint with a host".into());
                     }
                     let app_port = self
                         .sandbox_runtime
@@ -1879,6 +1903,7 @@ mod tests {
             token_secret_name: "openshell-supervisor-token".to_string(),
             service_account_name: Some("openshell-supervisor".to_string()),
             require_identity_token: false,
+            scope: SharedSupervisorScope::Release,
             workspace_pool: None,
         };
         let gateway = |shared: Option<SharedSupervisorConfig>| KubernetesComputeConfig {
@@ -1933,10 +1958,11 @@ mod tests {
             ..gateway(Some(shared()))
         };
         assert!(with_proxy_ca.validate_supervisor_topology().is_err());
-        let workspace = KubernetesComputeConfig {
-            supervisor_topology: Some(SupervisorTopology::Workspace),
-            ..KubernetesComputeConfig::default()
+        let workspace_shared = || SharedSupervisorConfig {
+            scope: SharedSupervisorScope::Workspace,
+            ..shared()
         };
+        let workspace = gateway(Some(workspace_shared()));
         assert!(
             workspace
                 .validate_supervisor_topology()
@@ -1948,17 +1974,36 @@ mod tests {
             grpc_endpoint: "https://gateway.openshell.svc:8080".into(),
             client_tls_secret_name: "openshell-client-tls".into(),
             workspace_mode: WorkspaceMode::Managed,
-            supervisor_topology: Some(SupervisorTopology::Workspace),
+            supervisor_topology: Some(SupervisorTopology::Gateway),
             shared_supervisor: Some(SharedSupervisorConfig {
                 workspace_pool: Some(WorkspaceSupervisorPoolConfig {
                     replicas: 2,
                     ..WorkspaceSupervisorPoolConfig::default()
                 }),
-                ..shared()
+                ..workspace_shared()
             }),
             ..KubernetesComputeConfig::default()
         };
         assert!(managed_workspace.validate_supervisor_topology().is_ok());
+        assert!(managed_workspace.workspace_scoped_supervisor());
+
+        // Per-workspace node placement is not implemented.
+        let node_workspace = KubernetesComputeConfig {
+            supervisor_topology: Some(SupervisorTopology::Node),
+            ..managed_workspace.clone()
+        };
+        assert!(!node_workspace.workspace_scoped_supervisor());
+        let error = node_workspace.validate_supervisor_topology().unwrap_err();
+        assert!(error.contains("supervisor_topology=node"), "{error}");
+        assert!(error.contains("per-workspace node placement"), "{error}");
+
+        // Managed mode without a scope keeps one release-wide pool.
+        let managed_release = KubernetesComputeConfig {
+            shared_supervisor: Some(shared()),
+            ..managed_workspace.clone()
+        };
+        assert!(managed_release.validate_supervisor_topology().is_ok());
+        assert!(!managed_release.workspace_scoped_supervisor());
         let mut colliding = managed_workspace.clone();
         colliding.shared_supervisor.as_mut().unwrap().runtime_port =
             crate::sandbox_runtime::CONTROL_HEALTH_PORT;
@@ -1992,11 +2037,11 @@ mod tests {
             );
         }
 
-        // Workspace topology requires a distinct supervisor ServiceAccount.
+        // Workspace scope requires a distinct supervisor ServiceAccount.
         let same_sa = KubernetesComputeConfig {
             shared_supervisor: Some(SharedSupervisorConfig {
                 service_account_name: Some(managed_workspace.service_account_name.clone()),
-                ..shared()
+                ..workspace_shared()
             }),
             ..managed_workspace.clone()
         };
@@ -2007,11 +2052,11 @@ mod tests {
                 .contains("differ from the sandbox service_account_name")
         );
 
-        // Workspace topology rejects missing service_account_name and invalid pool settings.
+        // Workspace scope rejects missing service_account_name and invalid pool settings.
         let no_sa = KubernetesComputeConfig {
             shared_supervisor: Some(SharedSupervisorConfig {
                 service_account_name: None,
-                ..shared()
+                ..workspace_shared()
             }),
             ..managed_workspace.clone()
         };
@@ -2027,13 +2072,13 @@ mod tests {
                     replicas: 0,
                     ..WorkspaceSupervisorPoolConfig::default()
                 }),
-                ..shared()
+                ..workspace_shared()
             }),
             ..managed_workspace
         };
         assert!(bad_replicas.validate_supervisor_topology().is_err());
 
-        // Gateway topology rejects workspace_pool.
+        // The release scope rejects workspace_pool.
         let gateway_with_workspace_pool = gateway(Some(SharedSupervisorConfig {
             workspace_pool: Some(WorkspaceSupervisorPoolConfig::default()),
             ..shared()
@@ -2062,6 +2107,7 @@ mod tests {
         .expect("a shared_supervisor table without the account parses");
         let shared = legacy.shared_supervisor.clone().unwrap();
         assert_eq!(shared.service_account_name, None);
+        assert_eq!(shared.scope, SharedSupervisorScope::Release);
         assert!(legacy.validate_supervisor_topology().is_ok());
 
         let node = KubernetesComputeConfig {
@@ -2086,6 +2132,37 @@ mod tests {
                 .unwrap_err()
                 .contains("service_account_name")
         );
+    }
+
+    #[test]
+    fn shared_supervisor_scope_parses_and_workspace_is_not_a_topology() {
+        let config: KubernetesComputeConfig = toml::from_str(
+            r#"
+            workspace_mode = "managed"
+            supervisor_topology = "gateway"
+
+            [shared_supervisor]
+            service_name = "openshell-supervisor"
+            service_namespace = "openshell"
+            runtime_port = 5500
+            token_secret_name = "openshell-supervisor-token"
+            service_account_name = "openshell-supervisor"
+            scope = "workspace"
+            "#,
+        )
+        .expect("shared_supervisor.scope parses");
+        assert_eq!(
+            config.shared_supervisor.as_ref().unwrap().scope,
+            SharedSupervisorScope::Workspace
+        );
+        assert!(config.workspace_scoped_supervisor());
+
+        for invalid in [
+            "supervisor_topology = \"workspace\"",
+            "supervisor_topology = \"gateway\"\n[shared_supervisor]\nservice_name = \"s\"\nservice_namespace = \"n\"\nruntime_port = 5500\ntoken_secret_name = \"t\"\nscope = \"cluster\"",
+        ] {
+            assert!(toml::from_str::<KubernetesComputeConfig>(invalid).is_err());
+        }
     }
 
     #[test]

@@ -5,8 +5,9 @@
 gatewayConfig:
   openshell.drivers.kubernetes:
     workspace_mode: managed
-    supervisor_topology: workspace
+    supervisor_topology: gateway
 
 supervisor:
+  scope: workspace
   replicas: 2
   recoveryTimeoutSeconds: 60

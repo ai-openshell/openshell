@@ -71,7 +71,7 @@ pub trait GatewayPeerIdentityResolver: Send + Sync + 'static {
 
 /// Resolves a pod-bound `ServiceAccount` token strictly against the managed
 /// Kubernetes namespace belonging to `workspace` under
-/// `supervisor_topology = "workspace"`.
+/// `shared_supervisor.scope = "workspace"`.
 #[async_trait]
 pub trait WorkspaceSupervisorIdentityResolver: Send + Sync + 'static {
     async fn resolve_for_workspace(

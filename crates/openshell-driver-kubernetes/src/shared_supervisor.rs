@@ -27,7 +27,8 @@ use openshell_supervisor_control::{SharedSupervision, SupervisorCredential, deli
 use tracing::{info, warn};
 
 use crate::config::{
-    SharedSupervisorConfig, SupervisorTopology, is_dns_1123_label, managed_namespace,
+    KubernetesComputeConfig, SharedSupervisorConfig, SupervisorTopology, is_dns_1123_label,
+    managed_namespace,
 };
 use crate::driver::KubernetesDriverError;
 use crate::workspace_supervisor::is_owned_by_workspace_supervisor;
@@ -94,11 +95,13 @@ pub fn supervisor_placement(
     }
 }
 
-/// The topology a shared generation records: the configured one.
-pub fn shared_topology(topology: Option<SupervisorTopology>) -> &'static str {
-    match topology {
+/// The topology a shared generation records: the configured one, with the
+/// workspace scope recorded as its own topology so switching scope is a
+/// topology change for recovery.
+pub fn shared_topology(config: &KubernetesComputeConfig) -> &'static str {
+    match config.supervisor_topology {
         Some(SupervisorTopology::Node) => NODE_TOPOLOGY,
-        Some(SupervisorTopology::Workspace) => WORKSPACE_TOPOLOGY,
+        _ if config.workspace_scoped_supervisor() => WORKSPACE_TOPOLOGY,
         Some(SupervisorTopology::Gateway) | None => GATEWAY_TOPOLOGY,
     }
 }

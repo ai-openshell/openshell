@@ -953,7 +953,7 @@ ownership cleanup. See [gateway rollouts](../../kubernetes/high-availability.mdx
 
 ## Shared Supervisor Pool
 
-`[openshell.gateway.supervisor_pool]` tunes the shared supervisor pool used with the Kubernetes driver's `supervisor_topology = "gateway"`, `"node"`, or `"workspace"`. The Helm chart renders this table from `supervisor.*` values and rejects a hand-written one.
+`[openshell.gateway.supervisor_pool]` tunes the shared supervisor pool used with the Kubernetes driver's `supervisor_topology = "gateway"` or `"node"`. The Helm chart renders this table from `supervisor.*` values and rejects a hand-written one.
 
 ```toml
 [openshell.gateway.supervisor_pool]
@@ -1640,7 +1640,7 @@ The Kubernetes, Docker, Podman, and MicroVM driver tables accept two keys that t
 - `policy_dns_ipv6_egress` sets how mediated policy DNS answers AAAA queries: `auto` (default), `enabled`, or `disabled`. `auto` answers AAAA only when the supervisor network namespace has an IPv6 default route and no IPv4 default route. `disabled` answers AAAA with an empty response so dual-stack clients fall back to IPv4.
 - `nat64_prefixes` lists the NAT64 prefixes of the sandbox network as RFC 6052 CIDRs (`/32`, `/40`, `/48`, `/56`, `/64`, or `/96`). The supervisor applies the IPv4 SSRF rules to the IPv4 address embedded in any destination inside these prefixes. It always recognizes the well-known prefix `64:ff9b::/96` and also discovers the network prefix through `ipv4only.arpa` (RFC 7050), so set this key when the network uses a prefix that discovery cannot find.
 
-With `supervisor_topology = "gateway"`, `"node"`, or `"workspace"`, the Helm chart passes the Kubernetes keys to the shared supervisors.
+With `supervisor_topology = "gateway"` or `"node"`, the Helm chart passes the Kubernetes keys to the shared supervisors.
 
 The gateway rejects an unknown mode or a malformed prefix at startup.
 
@@ -1842,9 +1842,8 @@ provider_spiffe_workload_api_socket_path = "/spiffe-workload-api/spire-agent.soc
 # operator_namespace_file      = "/etc/openshell/workspace-namespaces.json"
 
 # Shared supervisor topology for new sandbox generations: "gateway" runs a
-# replicated pool, "node" runs one supervisor per node for the sandboxes
-# scheduled there, and "workspace" runs one replicated pool per managed
-# workspace namespace. Omit it for a supervisor Pod per sandbox. Helm renders
+# replicated pool and "node" runs one supervisor per node for the sandboxes
+# scheduled there. Omit it for a supervisor Pod per sandbox. Helm renders
 # the shared_supervisor table and refuses a hand-written one.
 # supervisor_topology          = "node"
 # [openshell.drivers.kubernetes.shared_supervisor]
@@ -1854,15 +1853,19 @@ provider_spiffe_workload_api_socket_path = "/spiffe-workload-api/spire-agent.soc
 # token_secret_name            = "openshell-supervisor-token"
 # The ServiceAccount the supervisors run as. The gateway verifies its
 # pod-bound token, which in the "node" topology proves each supervisor's node
-# and in the "workspace" topology proves each supervisor's managed workspace
+# and in the "workspace" scope proves each supervisor's managed workspace
 # namespace. Without it, the "gateway" topology accepts the supervisor token
 # alone.
 # service_account_name         = "openshell-supervisor"
 # Refuse supervisors without the pod-bound token (supervisor.requireIdentityToken).
 # require_identity_token       = false
+# "release" (default) runs one pool for every sandbox. "workspace" runs one
+# replicated pool per managed workspace namespace instead; it requires
+# supervisor_topology = "gateway" and workspace_mode = "managed" (supervisor.scope).
+# scope                        = "release"
 # Workspace supervisors need an HTTPS grpc_endpoint and the gateway CA
 # from client_tls_secret_name. Helm supplies both from the gateway settings.
-# Optional overrides for supervisor_topology = "workspace" (managed mode only).
+# Optional overrides for scope = "workspace".
 # Controls the per-workspace Deployment, Service, PodDisruptionBudget, and
 # same-namespace NetworkPolicy reconciled inside each managed namespace.
 # [openshell.drivers.kubernetes.shared_supervisor.workspace_pool]
@@ -2755,7 +2758,7 @@ The default workspace pool policy allows only same-namespace workload Pods
 on the runtime port. Add a separate ingress rule for the app port.
 
 Experimental service discovery supports dedicated supervisors and shared
-supervisors (`supervisor_topology = "gateway"`, `"node"`, or `"workspace"`).
+supervisors (`supervisor_topology = "gateway"` in either `shared_supervisor.scope`, or `"node"`).
 
 Dedicated supervisors register their driver-verified Pod IP through their
 projected Kubernetes identity after binding the listener. The gateway binds

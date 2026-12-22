@@ -213,8 +213,8 @@ gatewayConfig:
 ```
 
 Use `supervisor_topology: node` for a shared supervisor on each node. For a
-pool in each workspace, set `supervisor_topology: workspace` and
-`workspace_mode: managed` together. All topologies use the same discovery
+pool in each workspace, set `supervisor.scope: workspace` with
+`supervisor_topology: gateway` and `workspace_mode: managed`. All topologies use the same discovery
 credentials, service URLs, and Gateway API configuration.
 
 The chart allows proxy access to gateway and node pools in the release

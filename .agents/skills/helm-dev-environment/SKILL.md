@@ -124,7 +124,9 @@ and the listener uses the IP address from `--runtime-listen`. Set
 `OPENSHELL_OTLP_METRICS_ENDPOINT` via `supervisor.extraEnv` for direct OTLP export.
 Build the gateway, supervisor, and sandbox images from the same branch so all
 three support the routed runtime connection and the assignment stream.
-`workspace` is reserved and rejected.
+`workspace` is not a topology; set `supervisor.scope: workspace` with the
+gateway topology and managed workspaces (`ci/values-supervisor-workspace.yaml`)
+for one pool per managed workspace namespace.
 Omit the field to disable it. The `k3s-shared-supervisor` installer
 (`ci/values-supervisor.yaml`) runs the `drivers/kubernetes` `shared-supervisor`
 package: sandbox instances on the one supervisor keep their own credentials,
