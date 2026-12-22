@@ -550,6 +550,123 @@ fn assert_authorization(request: &str, audience: &str) {
     );
 }
 
+#[tokio::test]
+async fn websocket_and_http_share_a_path_with_separate_credential_admission() {
+    for (websocket, rest_fallback, method, allowed) in [
+        (true, true, "GET", true),
+        (false, true, "POST", true),
+        (false, true, "GET", false),
+        (false, false, "POST", false),
+    ] {
+        let mut ws = route("ws", "/api/responses");
+        ws.protocol = "websocket";
+        ws.method = "*";
+        let mut rest = route("rest", "/api/**");
+        rest.method = "POST";
+        let routes = if rest_fallback {
+            vec![rest, ws]
+        } else {
+            vec![ws]
+        };
+        let fixture = Fixture::new(
+            &routes,
+            &[("/api/**", "rest", "rest"), ("/api/responses", "ws", "ws")],
+            routes.len(),
+        );
+        let configs = fixture.configs.clone();
+        let engine = fixture
+            .engine
+            .clone_engine_for_tunnel(fixture.generation)
+            .unwrap();
+        let ctx = L7EvalContext {
+            host: HOST.into(),
+            port: PORT,
+            request_default_port: Some(PORT),
+            binary_path: "/usr/bin/curl".into(),
+            provider_credentials: Some(fixture.state.clone()),
+            token_grant_resolver: Some(fixture.resolver.clone()),
+            ..Default::default()
+        };
+        let (mut app, mut client) = tokio::io::duplex(8192);
+        let (mut relay_upstream, mut upstream) = tokio::io::duplex(8192);
+        let relay = tokio::spawn(async move {
+            relay_with_route_selection(&configs, engine, &mut client, &mut relay_upstream, &ctx)
+                .await
+        });
+        let upgrade = if websocket {
+            "Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n"
+        } else {
+            ""
+        };
+        app.write_all(format!("{method} /api/responses HTTP/1.1\r\nHost: {HOST}:{PORT}\r\n{upgrade}Content-Length: 0\r\n\r\n").as_bytes()).await.unwrap();
+        if allowed {
+            let forwarded = String::from_utf8(read_header(&mut upstream).await).unwrap();
+            assert!(forwarded.starts_with(&format!("{method} /api/responses HTTP/1.1")));
+            assert_authorization(&forwarded, if websocket { "ws" } else { "rest" });
+            if websocket {
+                upstream.write_all(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n").await.unwrap();
+                assert!(
+                    String::from_utf8(read_header(&mut app).await)
+                        .unwrap()
+                        .starts_with("HTTP/1.1 101")
+                );
+                app.write_all(b"\x81\x85\x00\x00\x00\x00hello")
+                    .await
+                    .unwrap();
+                let frame = timeout(
+                    WAIT,
+                    crate::l7::websocket::read_frame_for_test(&mut upstream),
+                )
+                .await
+                .unwrap();
+                assert_eq!(frame[0], 0x81);
+                assert_eq!(frame[1], 0x85);
+                let payload: Vec<_> = frame[6..]
+                    .iter()
+                    .enumerate()
+                    .map(|(i, byte)| byte ^ frame[2 + i % 4])
+                    .collect();
+                assert_eq!(payload, b"hello");
+            } else {
+                upstream
+                    .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
+                    .await
+                    .unwrap();
+                assert!(
+                    String::from_utf8(read_header(&mut app).await)
+                        .unwrap()
+                        .starts_with("HTTP/1.1 204")
+                );
+            }
+            fixture.resolver.assert_calls(&[(
+                &fixture.grant_key(
+                    if websocket {
+                        "/api/responses"
+                    } else {
+                        "/api/**"
+                    },
+                    if websocket { "ws" } else { "rest" },
+                ),
+                if websocket { "ws" } else { "rest" },
+            )]);
+        } else {
+            assert!(
+                String::from_utf8(read_header(&mut app).await)
+                    .unwrap()
+                    .starts_with("HTTP/1.1 403")
+            );
+            assert!(
+                read_header(&mut upstream).await.is_empty(),
+                "denied requests never reach upstream"
+            );
+            fixture.resolver.assert_calls(&[]);
+        }
+        drop(app);
+        drop(upstream);
+        timeout(WAIT, relay).await.unwrap().unwrap().unwrap();
+    }
+}
+
 fn assert_no_authorization(capture: &Capture) {
     assert!(
         capture
@@ -1419,7 +1536,7 @@ fn body_protocol_context(
         .iter()
         .map(|config| crate::l7::parse_l7_config(config).expect("body endpoint config"))
         .collect::<Vec<_>>();
-    let config = select_l7_config_for_path(&configs, target)
+    let config = select_l7_config_for_request(&configs, target, false)
         .expect("selected body endpoint")
         .clone();
     let tunnel = engine
@@ -1480,6 +1597,7 @@ fn jsonrpc_batch_requires_one_owner_to_admit_every_member() {
         assert!(jsonrpc.is_batch && jsonrpc.error.is_none());
         assert_eq!(jsonrpc.calls.len(), 2);
         let info = L7RequestInfo {
+            is_websocket: false,
             action: request.action.clone(),
             target: request.target.clone(),
             query_params: HashMap::new(),
@@ -1528,6 +1646,7 @@ async fn transformed_jsonrpc_body_selects_final_operation_owner() {
     let final_body = br#"{"jsonrpc":"2.0","id":1,"method":"readTransformed"}"#;
     let original = body_request("/api/rpc", original_body);
     let info = L7RequestInfo {
+        is_websocket: false,
         action: original.action.clone(),
         target: original.target.clone(),
         query_params: HashMap::new(),

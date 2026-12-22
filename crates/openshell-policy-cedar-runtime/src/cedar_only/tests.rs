@@ -44,6 +44,7 @@ fn ctx() -> L7EvalContext {
 
 fn request(action: &str, target: &str) -> L7RequestInfo {
     L7RequestInfo {
+        is_websocket: action.starts_with("WEBSOCKET_"),
         action: action.to_string(),
         target: target.to_string(),
         query_params: HashMap::new(),
@@ -1566,20 +1567,20 @@ when {{ context.path like("/api/**", "/") }};
     );
     let guard = engine.read_engine().expect("engine");
     assert_eq!(
-        guard.route_request("api.example.com", 443, "/api/items"),
+        guard.route_request("api.example.com", 443, "/api/items", false),
         RequestRoute::Routed {
             endpoint_path: "/api/**".to_string()
         }
     );
     assert_eq!(
-        guard.route_request("api.example.com", 443, "/other"),
+        guard.route_request("api.example.com", 443, "/other", false),
         RequestRoute::Routed {
             endpoint_path: String::new()
         }
     );
     // Another matching host has only the glob's path.
     assert_eq!(
-        guard.route_request("other.example.com", 443, "/api/items"),
+        guard.route_request("other.example.com", 443, "/api/items", false),
         RequestRoute::Routed {
             endpoint_path: String::new()
         }
@@ -2067,6 +2068,38 @@ fn each_cedar_path_gets_its_own_endpoint_config() {
 }
 
 #[test]
+fn websocket_route_leaves_http_to_the_broader_rest_path() {
+    let source = r#"
+permit (principal, action == Sandbox::Action::"NetworkConnect",
+        resource == Sandbox::NetworkEndpoint::"api.example.com:443");
+@path("/api/**")
+permit (principal, action == Sandbox::Action::"HttpRequest",
+        resource == Sandbox::NetworkEndpoint::"api.example.com:443")
+when { context.method == "POST" && resource.protocol == "rest" };
+@path("/api/responses") @protocol("websocket")
+permit (principal, action == Sandbox::Action::"HttpRequest",
+        resource == Sandbox::NetworkEndpoint::"api.example.com:443")
+when { (context.method == "GET" || context.method == "WEBSOCKET_TEXT")
+       && resource.protocol == "websocket" };
+"#;
+    let engine = CedarOnlyEngine::from_policy_str(source).expect("policy loads");
+    let handle = engine.l7_handle(engine.current_generation());
+    let evaluate = |request: &L7RequestInfo| {
+        handle
+            .evaluate_request(&ctx_for("api.example.com"), request)
+            .unwrap()
+            .allowed
+    };
+    assert!(evaluate(&request("POST", "/api/responses")));
+    assert!(!evaluate(&request("GET", "/api/responses")));
+    assert!(evaluate(&L7RequestInfo {
+        is_websocket: true,
+        ..request("GET", "/api/responses")
+    }));
+    assert!(evaluate(&request("WEBSOCKET_TEXT", "/api/responses")));
+}
+
+#[test]
 fn requests_take_the_inspection_of_their_routed_path() {
     let engine = CedarOnlyEngine::from_policy_str(PATHS_POLICY).expect("policy loads");
     let evaluate = |request: &L7RequestInfo| {
@@ -2081,7 +2114,15 @@ fn requests_take_the_inspection_of_their_routed_path() {
         L7Decision::deny(UNMATCHED_PATH, Vec::new()),
         "no inspected path matches, as the relay denies it"
     );
-    assert!(evaluate(&request("GET", "/ws")).allowed, "the upgrade");
+    let upgrade = L7RequestInfo {
+        is_websocket: true,
+        ..request("GET", "/ws")
+    };
+    assert!(evaluate(&upgrade).allowed, "the upgrade");
+    assert!(
+        !evaluate(&request("GET", "/ws")).allowed,
+        "ordinary HTTP has no matching route"
+    );
     let message = |operation_type: &str| L7RequestInfo {
         graphql: Some(crate::l7::graphql::GraphqlRequestInfo {
             operations: vec![crate::l7::graphql::GraphqlOperationInfo {

@@ -238,8 +238,11 @@ _policy_allowed_l7_endpoints(policy) := [ep |
 # HTTP authorization uses the same parser selection as the relay. A sibling
 # endpoint can contribute an allow only when it uses the selected protocol;
 # all matching endpoints of that protocol retain additive allow semantics.
-# The native selector shares config parsing and path ranking with Rust.
-_selected_l7_request_protocol := openshell.selected_l7_protocol(_matching_endpoint_configs, object.get(input.request, "path", ""))
+# The native selector shares config parsing and path ranking with Rust,
+# skipping WebSocket endpoints for ordinary HTTP requests.
+_selected_l7_request_protocol := openshell.selected_l7_protocol(_matching_endpoint_configs, object.get(input.request, "path", ""), _request_is_websocket)
+
+_request_is_websocket := object.get(input.request, "is_websocket", false)
 
 endpoint_uses_selected_request_protocol(endpoint) if {
 	object.get(input.request, "command", "") == ""

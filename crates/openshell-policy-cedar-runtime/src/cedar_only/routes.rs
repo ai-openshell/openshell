@@ -313,9 +313,15 @@ impl LoadedPolicy {
     /// Selected as the relay selects it: among the configs it inspects with,
     /// the one whose path matches with the highest specificity, the last
     /// such config on a tie.
-    pub(super) fn route_request(&self, host: &str, port: u16, path: &str) -> RequestRoute {
+    pub(super) fn route_request(
+        &self,
+        host: &str,
+        port: u16,
+        path: &str,
+        is_websocket: bool,
+    ) -> RequestRoute {
         let plan = self.route_plan(host, port);
-        match plan.select(path) {
+        match plan.select(path, is_websocket) {
             Some(route) => RequestRoute::Routed {
                 endpoint_path: route
                     .inspection
@@ -334,9 +340,11 @@ impl LoadedPolicy {
         host: &str,
         port: u16,
         path: &str,
+        is_websocket: bool,
     ) -> Option<EndpointConfig> {
         let plan = self.route_plan(host, port);
-        plan.select(path).map(|route| plan.build(route))
+        plan.select(path, is_websocket)
+            .map(|route| plan.build(route))
     }
 
     /// Returns the `allowed_ips` of each provider endpoint matching
@@ -407,10 +415,19 @@ impl Route<'_> {
 impl RoutePlan<'_> {
     /// Selects the route for a request to `path` as the relay selects a
     /// config: the most specific matching path, the last one on a tie.
-    fn select(&self, path: &str) -> Option<&Route<'_>> {
+    fn select(&self, path: &str, is_websocket: bool) -> Option<&Route<'_>> {
         self.routes
             .iter()
             .filter(|route| route.is_inspected())
+            .filter(|route| {
+                is_websocket
+                    || !route.inspection.as_ref().is_some_and(|(_, endpoint)| {
+                        matches!(
+                            endpoint.protocol,
+                            L7Protocol::Websocket | L7Protocol::WebsocketGraphql
+                        )
+                    })
+            })
             .filter(|route| crate::l7::endpoint_path_matches(&route.path, path))
             .max_by_key(|route| path_specificity(&route.path))
     }

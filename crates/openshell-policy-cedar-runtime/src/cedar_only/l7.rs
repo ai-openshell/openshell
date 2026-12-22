@@ -219,11 +219,11 @@ impl CedarL7TunnelEngine {
             ..HttpRequestInput::default()
         };
         // The relay selects the endpoint config, and with it the protocol and
-        // enforcement, by the most specific matching path, and denies a
+        // enforcement, by the most specific matching eligible path, and denies a
         // request no inspected path matches before evaluating it. A
         // WebSocket message carries its upgrade path, so it is routed as its
-        // upgrade was.
-        match policy.route_request(&ctx.host, ctx.port, &request.target) {
+        // upgrade was. Ordinary HTTP skips WebSocket paths.
+        match policy.route_request(&ctx.host, ctx.port, &request.target, request.is_websocket) {
             RequestRoute::Unmatched => return Ok(Prepared::Denied(UNMATCHED_PATH.to_string())),
             RequestRoute::Routed { endpoint_path } => base.endpoint_path = endpoint_path,
             RequestRoute::Uninspected => {}
@@ -294,7 +294,14 @@ impl CedarL7TunnelEngine {
             .operations
             .iter()
             .any(needs_graphql_registry)
-            .then(|| PersistedQueryRegistry::for_request(policy, ctx, &request.target));
+            .then(|| {
+                PersistedQueryRegistry::for_request(
+                    policy,
+                    ctx,
+                    &request.target,
+                    request.is_websocket,
+                )
+            });
         let mut operations = Vec::with_capacity(graphql.operations.len());
         for operation in &graphql.operations {
             let effective = match &registry {
@@ -415,8 +422,13 @@ struct PersistedQueryRegistry {
 impl PersistedQueryRegistry {
     /// Reads the registry from the endpoint config the relay selects for
     /// `target`, which carries the matching `endpoint_settings`.
-    fn for_request(policy: &LoadedPolicy, ctx: &crate::L7PolicyContext, target: &str) -> Self {
-        let Some(config) = policy.request_config(&ctx.host, ctx.port, target) else {
+    fn for_request(
+        policy: &LoadedPolicy,
+        ctx: &crate::L7PolicyContext,
+        target: &str,
+        is_websocket: bool,
+    ) -> Self {
+        let Some(config) = policy.request_config(&ctx.host, ctx.port, target, is_websocket) else {
             return Self::default();
         };
         Self {

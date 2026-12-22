@@ -54,6 +54,7 @@ async fn forward_inspection_selects_only_the_owner_admitting_the_request() {
     for method in ["GET", "POST"] {
         let (config, engine, mut ctx, fixture) = forward_inspection_fixture();
         let info = crate::l7::L7RequestInfo {
+            is_websocket: false,
             action: method.into(),
             target: "/v1/projects".into(),
             query_params: TestHashMap::new(),
@@ -113,6 +114,7 @@ async fn forward_inspection_retains_installation_through_guarded_write() {
     let (config, engine, mut ctx, fixture) = forward_inspection_fixture();
     let state = ctx.provider_credentials.as_ref().unwrap().clone();
     let info = crate::l7::L7RequestInfo {
+        is_websocket: false,
         action: "POST".into(),
         target: "/v1/projects".into(),
         query_params: TestHashMap::new(),

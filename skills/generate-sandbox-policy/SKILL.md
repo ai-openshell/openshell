@@ -255,6 +255,8 @@ Only needed for the **Moderate** and **Full** tiers. Translate API path paramete
 
 In REST rule paths, `*` stops at `/`, while a whole-segment `**` crosses `/`.
 REST endpoints refuse HTTP upgrades in both enforce and audit modes. For WebSocket traffic, use a separate `protocol: websocket` endpoint with explicit upgrade and message rules; `websocket_credential_rewrite` requires that protocol.
+
+For HTTP fallback on the same URL, use a broader REST endpoint path and a more specific WebSocket endpoint path. Ordinary HTTP skips WebSocket endpoints and still requires an allow from another endpoint. Do not rely on a WebSocket endpoint to block HTTP allowed by a broader REST endpoint. Equally specific paths with different protocols remain invalid.
 For example, `/api/v1/**` covers descendants but not `/api/v1` itself; add an
 explicit rule for that path when needed. `?` matches one character except `/`,
 and bracket classes such as `[0-9]` are supported.

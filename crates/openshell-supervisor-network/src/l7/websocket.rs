@@ -1434,6 +1434,7 @@ fn check_binary_message(
         let target = openshell_core::secrets::redact_target_for_policy(&inspector.target)
             .map_err(|error| terminate(WebSocketTerminationCause::PolicyDenial, miette!(error)))?;
         let upgrade = L7RequestInfo {
+            is_websocket: true,
             action: "GET".into(),
             target,
             query_params: inspector.query_params.clone(),
@@ -1498,6 +1499,7 @@ fn inspect_websocket_text_message(
     }
 
     let request_info = L7RequestInfo {
+        is_websocket: true,
         action: "WEBSOCKET_TEXT".to_string(),
         target: inspector.target.clone(),
         query_params: inspector.query_params.clone(),
@@ -1565,6 +1567,7 @@ fn inspect_graphql_websocket_message(
             graphql,
         } => {
             let request_info = L7RequestInfo {
+                is_websocket: true,
                 action: "WEBSOCKET_TEXT".to_string(),
                 target: inspector.target.clone(),
                 query_params: inspector.query_params.clone(),
