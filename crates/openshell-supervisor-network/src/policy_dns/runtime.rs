@@ -7,7 +7,9 @@
 use openshell_sandbox_backend::test_support as rpc_test;
 
 use crate::policy_dns::GatewayPin;
-use crate::policy_dns::resolver::{MAX_DNS_MESSAGE_BYTES, is_usable_resolver_ip};
+use crate::policy_dns::resolver::{
+    MAX_DNS_MESSAGE_BYTES, is_unscoped_link_local, is_usable_resolver_ip,
+};
 use crate::policy_dns::store::{ResolvedEndpointStore, StoreConfig, SyntheticPools};
 use crate::policy_dns::{POLICY_LOCAL_ADDRESS, PolicyDnsService, SocketTrustedResolver, wire};
 use crate::policy_engine::PolicyEngine;
@@ -49,6 +51,7 @@ async fn accept_mediated_dns(source: Arc<NetworkMediationSource>) -> PendingDnsQ
 pub(crate) struct PolicyDnsRuntimeConfig {
     pub(crate) ipv4_cidr: ipnet::Ipv4Net,
     pub(crate) ipv6_cidr: ipnet::Ipv6Net,
+    mcp_door: crate::gateway_mcp_door::DoorSwitch,
     pools: SyntheticPools,
     ipv6_egress: bool,
     resolver: Option<SocketTrustedResolver>,
@@ -84,10 +87,18 @@ impl PolicyDnsRuntimeConfig {
         Ok(Self {
             ipv4_cidr,
             ipv6_cidr,
+            mcp_door: crate::gateway_mcp_door::DoorSwitch::default(),
             pools,
             ipv6_egress: false,
             resolver: None,
         })
+    }
+
+    /// Answer `openshell.local` while the sandbox's door `switch` is on.
+    #[must_use]
+    pub(crate) fn with_mcp_door(mut self, switch: crate::gateway_mcp_door::DoorSwitch) -> Self {
+        self.mcp_door = switch;
+        self
     }
 
     /// Answer AAAA queries from the synthetic IPv6 pool instead of returning
@@ -125,12 +136,15 @@ impl PolicyDnsRuntimeConfig {
     ) -> Result<Arc<PolicyDnsService>> {
         let config = StoreConfig::new(self.pools, MAX_MAPPINGS)
             .map_err(|error| miette::miette!(error.to_string()))?;
-        Ok(Arc::new(PolicyDnsService::new(
-            policy,
-            resolver,
-            Arc::new(ResolvedEndpointStore::new(config)),
-            trusted_host_gateway,
-        )))
+        Ok(Arc::new(
+            PolicyDnsService::new(
+                policy,
+                resolver,
+                Arc::new(ResolvedEndpointStore::new(config)),
+                trusted_host_gateway,
+            )
+            .with_mcp_door(self.mcp_door),
+        ))
     }
 }
 
@@ -439,7 +453,8 @@ impl Drop for PolicyDnsRuntime {
 
 /// The resolver policy DNS queries upstream. An explicit launcher setting wins;
 /// otherwise `/etc/resolv.conf` is tracked dynamically so host DNS changes take
-/// effect without restarting the supervisor.
+/// effect without restarting the supervisor. Link-local IPv6 resolvers need
+/// an interface scope, which only the explicit setting can provide.
 pub(crate) fn trusted_resolver() -> Result<SocketTrustedResolver> {
     static HOST: std::sync::Mutex<Option<SocketTrustedResolver>> = std::sync::Mutex::new(None);
     SocketTrustedResolver::for_host(&HOST, || {
@@ -488,6 +503,15 @@ fn parse_trusted_resolver(value: &str) -> Result<SocketAddr> {
         ip @ IpAddr::V4(_) => SocketAddr::new(ip, address.port()),
         IpAddr::V6(_) => address,
     };
+    // A link-local IPv6 address only names a host relative to one network interface. With
+    // scope id 0 it is ambiguous on a host with several interfaces, so policy DNS could
+    // query a different resolver than the operator meant. Require an explicit scope.
+    if is_unscoped_link_local(address) {
+        return Err(miette::miette!(
+            "{} is an IPv6 link-local address and needs an interface scope such as [fe80::1%5]:53, got {value:?}",
+            openshell_core::sandbox_env::TRUSTED_DNS_SERVER
+        ));
+    }
     if !is_usable_resolver_ip(address.ip()) || address.port() == 0 {
         return Err(miette::miette!(
             "{} must name a usable resolver address (not unspecified, multicast or broadcast, and a non-zero port), got {value:?}",
@@ -575,6 +599,39 @@ mod tests {
         assert_eq!(scoped.port(), 53);
         assert!(scoped.ip().is_ipv6());
         assert!(parse_trusted_resolver("fe80::1%5").is_err());
+        // The scope is kept, not dropped or rewritten.
+        match scoped {
+            SocketAddr::V6(v6) => assert_eq!(v6.scope_id(), 5),
+            SocketAddr::V4(_) => panic!("expected an IPv6 address"),
+        }
+    }
+
+    #[test]
+    fn a_link_local_resolver_without_a_scope_is_rejected() {
+        for value in [
+            "fe80::1",
+            "[fe80::1]:53",
+            "[fe80::1]:5353",
+            "[fe80::1%0]:53",
+            "febf::1",
+        ] {
+            let error = parse_trusted_resolver(value).unwrap_err().to_string();
+            assert!(
+                error.contains("interface scope"),
+                "input {value:?}: {error}"
+            );
+        }
+        // Controls: a scoped link-local, a global IPv6 and a unique-local address stay accepted.
+        for (value, expected) in [
+            ("[fe80::1%5]:53", "[fe80::1%5]:53"),
+            ("[2001:db8::1]:53", "[2001:db8::1]:53"),
+            ("fd00::1", "[fd00::1]:53"),
+            ("::1", "[::1]:53"),
+        ] {
+            let parsed = parse_trusted_resolver(value)
+                .unwrap_or_else(|error| panic!("input {value:?}: {error}"));
+            assert_eq!(parsed.to_string(), expected, "input {value:?}");
+        }
     }
 
     #[test]

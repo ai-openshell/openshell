@@ -500,13 +500,7 @@ impl SocketTrustedResolver {
             .map_err(|error| miette::miette!("failed to stat {}: {error}", path.display()))?;
         let contents = std::fs::read_to_string(&path)
             .map_err(|error| miette::miette!("failed to read {}: {error}", path.display()))?;
-        let servers = parse_resolv_conf(&contents);
-        if servers.is_empty() {
-            return Err(miette::miette!(
-                "no usable nameserver entries found in {}",
-                path.display()
-            ));
-        }
+        let servers = parse_resolv_conf(&contents)?;
         Ok(Self::from_parts(
             servers,
             Some(path),
@@ -606,14 +600,15 @@ impl SocketTrustedResolver {
             tracing::warn!(path = %path.display(), "failed to read resolv.conf; retaining previous upstreams");
             return self.current_servers();
         };
-        let parsed: Arc<[SocketAddr]> = parse_resolv_conf(&contents).into();
+        let parsed = parse_resolv_conf(&contents);
         let (servers, epochs, servers_changed) = {
             let mut state = self.write_state();
             state.fingerprint = Some(fingerprint);
-            if parsed.is_empty() {
+            let Ok(parsed) = parsed else {
                 tracing::warn!(path = %path.display(), "resolv.conf had no usable nameservers; retaining previous upstreams");
                 return state.servers_with_epochs(&self.0.nat64_epoch);
-            }
+            };
+            let parsed: Arc<[SocketAddr]> = parsed.into();
             let servers_changed = parsed.as_ref() != state.servers.as_ref();
             state.advance_config(
                 Arc::clone(&parsed),
@@ -1158,7 +1153,13 @@ pub(crate) const fn is_usable_resolver_ip(ip: IpAddr) -> bool {
     }
 }
 
-pub(crate) fn parse_resolv_conf(contents: &str) -> Vec<SocketAddr> {
+/// An IPv6 link-local address with scope id 0 does not say which interface it is on.
+pub(super) fn is_unscoped_link_local(address: SocketAddr) -> bool {
+    matches!(address, SocketAddr::V6(v6) if v6.ip().is_unicast_link_local() && v6.scope_id() == 0)
+}
+
+fn parse_resolv_conf(contents: &str) -> Result<Vec<SocketAddr>> {
+    let mut skipped_link_local = None;
     let mut servers = Vec::new();
     for raw_line in contents.lines() {
         let line = raw_line.split(['#', ';']).next().unwrap_or_default().trim();
@@ -1174,6 +1175,10 @@ pub(crate) fn parse_resolv_conf(contents: &str) -> Vec<SocketAddr> {
             continue;
         }
         let server = SocketAddr::new(ip, 53);
+        if is_unscoped_link_local(server) {
+            skipped_link_local.get_or_insert(ip);
+            continue;
+        }
         if !servers.contains(&server) {
             servers.push(server);
             if servers.len() >= MAX_UPSTREAM_SERVERS {
@@ -1181,7 +1186,23 @@ pub(crate) fn parse_resolv_conf(contents: &str) -> Vec<SocketAddr> {
             }
         }
     }
-    servers
+    if !servers.is_empty() {
+        return Ok(servers);
+    }
+    if let Some(ip) = skipped_link_local {
+        // The file does have a literal nameserver; it was rejected for the missing scope, so
+        // saying that none is configured would send the operator looking for the wrong problem.
+        return Err(miette::miette!(
+            "the nameserver {ip} in supervisor /etc/resolv.conf is an IPv6 link-local address \
+             and needs an interface scope, and no other usable nameserver is listed. Add a \
+             nameserver with an IPv4 or global IPv6 address to /etc/resolv.conf, or set {} to \
+             the scoped address, for example [{ip}%5]:53 (5 is an interface index)",
+            openshell_core::sandbox_env::TRUSTED_DNS_SERVER
+        ));
+    }
+    Err(miette::miette!(
+        "no literal nameserver is configured in supervisor /etc/resolv.conf"
+    ))
 }
 
 fn emit_upstream_updated(servers: &[SocketAddr]) {
@@ -1578,6 +1599,52 @@ pub(in crate::policy_dns) mod tests {
     }
 
     #[test]
+    fn resolv_conf_skips_an_unscoped_link_local_nameserver_and_keeps_the_next() {
+        let contents = "nameserver fe80::1\nnameserver 10.0.0.2\n";
+        assert_eq!(
+            parse_resolv_conf(contents).unwrap()[0].to_string(),
+            "10.0.0.2:53"
+        );
+        // A global IPv6 nameserver listed first is still used.
+        assert_eq!(
+            parse_resolv_conf("nameserver 2001:db8::1\n").unwrap()[0].to_string(),
+            "[2001:db8::1]:53"
+        );
+    }
+
+    #[test]
+    fn resolv_conf_with_only_an_unscoped_link_local_nameserver_is_an_error() {
+        let message = parse_resolv_conf("nameserver fe80::1\n")
+            .unwrap_err()
+            .to_string();
+
+        // The error names the rejected nameserver and the missing scope, and says what to do,
+        // instead of claiming that no nameserver is configured.
+        assert!(message.contains("fe80::1"), "{message}");
+        assert!(message.contains("interface scope"), "{message}");
+        assert!(
+            message.contains(openshell_core::sandbox_env::TRUSTED_DNS_SERVER),
+            "{message}"
+        );
+        assert!(message.contains("[fe80::1%5]:53"), "{message}");
+        assert!(!message.contains("no literal nameserver"), "{message}");
+    }
+
+    #[test]
+    fn resolv_conf_without_any_nameserver_still_reports_that_none_is_configured() {
+        // Control: the scope message is only for a rejected link-local nameserver.
+        for contents in [
+            "",
+            "# no nameservers\nsearch example.test\n",
+            "nameserver ns.test\n",
+        ] {
+            let message = parse_resolv_conf(contents).unwrap_err().to_string();
+            assert!(message.contains("no literal nameserver"), "{message}");
+            assert!(!message.contains("interface scope"), "{message}");
+        }
+    }
+
+    #[test]
     fn parse_resolv_conf_keeps_usable_literal_servers_in_order_up_to_cap() {
         let contents = "\
             # comment line\n\
@@ -1595,7 +1662,7 @@ pub(in crate::policy_dns) mod tests {
             nameserver 203.0.113.53\n\
         ";
         assert_eq!(
-            parse_resolv_conf(contents),
+            parse_resolv_conf(contents).unwrap(),
             vec![
                 "192.0.2.10:53".parse::<SocketAddr>().unwrap(),
                 "[2001:db8::53]:53".parse::<SocketAddr>().unwrap(),
@@ -1624,9 +1691,17 @@ pub(in crate::policy_dns) mod tests {
             ]
         );
 
-        write_resolv_conf_atomic(&path, "nameserver 198.51.100.9\n");
+        write_resolv_conf_atomic(&path, "nameserver fe80::1\nnameserver 198.51.100.9\n");
         // Steady-path refresh honors the stat cooldown; forced failover refresh reloads immediately.
         assert_eq!(resolver.refresh_resolv_conf(false).await.1.config, 1);
+        assert_eq!(resolver.refresh_resolv_conf(true).await.1.config, 2);
+        assert_eq!(
+            resolver.servers_snapshot(),
+            vec!["198.51.100.9:53".parse::<SocketAddr>().unwrap()]
+        );
+
+        // An unscoped link-local address cannot replace a working resolver.
+        write_resolv_conf_atomic(&path, "nameserver fe80::1\n");
         assert_eq!(resolver.refresh_resolv_conf(true).await.1.config, 2);
         assert_eq!(
             resolver.servers_snapshot(),

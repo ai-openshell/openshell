@@ -43,7 +43,12 @@ pub(crate) enum AddressAuthorization {
     /// A backend-provided host-side dial target. The backend is the trusted
     /// authority for this mapping, so the supervisor does not consult its own
     /// resolver before dialing it.
-    BackendPinnedGateway(IpAddr),
+    BackendPinnedGateway {
+        expected_ip: IpAddr,
+        // Keep the address rules from the decision that selected the pin.
+        policy: Option<DestinationPolicy>,
+        exact_declared_host: bool,
+    },
     /// Addresses already resolved and authorized by policy DNS. This mode must
     /// never resolve `DestinationRequest::host` again before constructing the
     /// unopened connector.
@@ -108,9 +113,8 @@ impl DestinationDenial {
 /// Select one current destination-validation mode without changing precedence.
 ///
 /// A policy-backed sandbox passes `policy`, which replaces the modes below the host
-/// gateway aliases. Those aliases keep their pinned address, which the backend must
-/// also allow. As in YAML, provider `allowed_ips` do not apply to an alias's
-/// pinned address.
+/// gateway aliases. Backend pins keep the endpoint's address and provider
+/// restrictions even when startup discovery is unavailable.
 pub(crate) fn build_validation_plan(
     host: &str,
     normalized_host: &str,
@@ -139,7 +143,11 @@ pub(crate) fn build_validation_plan(
     let address_authorization = if is_host_gateway_alias(normalized_host)
         && let Some(expected_ip) = backend_host_gateway
     {
-        AddressAuthorization::BackendPinnedGateway(expected_ip)
+        AddressAuthorization::BackendPinnedGateway {
+            expected_ip,
+            policy: policy.cloned(),
+            exact_declared_host: exact_declared_endpoint_host,
+        }
     } else if is_host_gateway_alias(normalized_host)
         && let Some(expected_ip) = trusted_host_gateway
     {
@@ -295,7 +303,7 @@ pub(crate) fn filter_mapping_addresses(
 ) -> Result<Vec<IpAddr>, DestinationDenial> {
     let (kind, control_plane_blocked) = match &plan.address_authorization {
         AddressAuthorization::TrustedGatewayAlias { .. }
-        | AddressAuthorization::BackendPinnedGateway(_) => {
+        | AddressAuthorization::BackendPinnedGateway { .. } => {
             (DestinationDenialKind::TrustedGateway, true)
         }
         AddressAuthorization::ExplicitAllowedIps(_)
@@ -379,7 +387,11 @@ pub(crate) fn filter_mapping_addresses(
                     None
                 }
             }
-            AddressAuthorization::BackendPinnedGateway(expected_ip) => {
+            AddressAuthorization::BackendPinnedGateway {
+                expected_ip,
+                policy,
+                exact_declared_host,
+            } => {
                 let safe_startup_pin = startup_gateway == Some(ip)
                     && is_host_gateway_alias(host)
                     && super::backend_pin_excludes_metadata(ip);
@@ -392,6 +404,23 @@ pub(crate) fn filter_mapping_addresses(
                         "{host} resolves to {ip} which does not match backend host gateway \
                          {expected_ip}, connection rejected"
                     ))
+                } else if let Some(policy) = policy {
+                    // Only the exact backend pin can bypass the unverified
+                    // NAT64 classification. All endpoint restrictions still apply.
+                    use openshell_core::net::nat64::{self, Classification};
+                    if safe_startup_pin
+                        && *exact_declared_host
+                        && let IpAddr::V6(v6) = ip
+                        && !v6.is_loopback()
+                        && !v6.is_unspecified()
+                        && !v6.is_unicast_link_local()
+                        && v6.to_ipv4_mapped().is_none()
+                        && matches!(nat64::classify(v6), Classification::Unverified)
+                    {
+                        policy.pinned_gateway_rejection(host, ip)
+                    } else {
+                        policy_address_rejection(policy, host, ip)
+                    }
                 } else {
                     None
                 }
@@ -576,21 +605,11 @@ pub(crate) async fn validate_destination(
                     DestinationDenial::from_check(error, DestinationDenialKind::TrustedGateway)
                 })?
         }
-        AddressAuthorization::BackendPinnedGateway(ip) => {
-            if BLOCKED_CONTROL_PLANE_PORTS.contains(&port) {
-                return Err(DestinationDenial::new(
-                    DestinationDenialKind::TrustedGateway,
-                    format!("port {port} is a blocked control-plane port, connection rejected"),
-                ));
-            }
-            if is_cloud_metadata_ip(*ip) {
-                return Err(DestinationDenial::new(
-                    DestinationDenialKind::TrustedGateway,
-                    format!(
-                        "backend host gateway resolves to cloud metadata address {ip}, connection rejected"
-                    ),
-                ));
-            }
+        AddressAuthorization::BackendPinnedGateway {
+            expected_ip: ip, ..
+        }
+        | AddressAuthorization::PublicIpLiteral(ip) => {
+            filter_resolved_addresses(plan, host, port, &[*ip])?;
             vec![SocketAddr::new(*ip, port)]
         }
         AddressAuthorization::ExplicitAllowedIps(networks) => {
@@ -599,10 +618,6 @@ pub(crate) async fn validate_destination(
                 .map_err(|error| {
                     DestinationDenial::from_check(error, DestinationDenialKind::AllowedIps)
                 })?
-        }
-        AddressAuthorization::PublicIpLiteral(ip) => {
-            filter_resolved_addresses(plan, host, port, &[*ip])?;
-            vec![SocketAddr::new(*ip, port)]
         }
         AddressAuthorization::ImplicitIpLiteral(ip) => {
             let network = IpNet::from(*ip);
@@ -647,7 +662,7 @@ pub(crate) async fn validate_destination(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use std::net::{IpAddr, Ipv4Addr};
 
@@ -774,14 +789,12 @@ mod tests {
                 &decision,
                 443,
                 vec![loopback, public, metadata, private],
-                None
             ),
             vec![public, private]
         );
         decision.intent.destination.host = "10.1.2.3".into();
         assert!(
-            super::super::policy_admitted_addresses(&decision, 10250, vec![private], None)
-                .is_empty()
+            super::super::policy_admitted_addresses(&decision, 10250, vec![private]).is_empty()
         );
     }
 
@@ -1311,6 +1324,27 @@ permit (principal, action == Sandbox::Action::"NetworkConnect",
         port: u16,
         ranges: &[&str],
     ) -> DestinationPolicy {
+        cedar_with_provider(policy, host, port, ranges)
+            .authorize_egress(&crate::policy_types::NetworkInput {
+                host: host.to_string(),
+                port,
+                binary_path: "/usr/bin/curl".into(),
+                binary_sha256: String::new(),
+                ancestors: Vec::new(),
+                cmdline_paths: Vec::new(),
+            })
+            .expect("request evaluates")
+            .destination_policy
+            .expect("the connection is allowed")
+    }
+
+    #[cfg(feature = "experimental")]
+    pub(in crate::proxy) fn cedar_with_provider(
+        policy: &str,
+        host: &str,
+        port: u16,
+        ranges: &[&str],
+    ) -> crate::cedar_only::CedarOnlyEngine {
         let mut proto = openshell_core::proto::SandboxPolicy {
             cedar_policy: Some(openshell_core::proto::CedarPolicy {
                 source: policy.to_string(),
@@ -1331,19 +1365,7 @@ permit (principal, action == Sandbox::Action::"NetworkConnect",
                 ..Default::default()
             },
         );
-        crate::cedar_only::CedarOnlyEngine::from_proto(&proto)
-            .expect("Cedar policy loads")
-            .authorize_egress(&crate::policy_types::NetworkInput {
-                host: host.to_string(),
-                port,
-                binary_path: "/usr/bin/curl".into(),
-                binary_sha256: String::new(),
-                ancestors: Vec::new(),
-                cmdline_paths: Vec::new(),
-            })
-            .expect("request evaluates")
-            .destination_policy
-            .expect("the connection is allowed")
+        crate::cedar_only::CedarOnlyEngine::from_proto(&proto).expect("Cedar policy loads")
     }
 
     #[cfg(feature = "experimental")]
@@ -1439,7 +1461,11 @@ when { resource.host like("*.corp.example", ".") && (resource.port == 443 || res
         .unwrap();
         assert_eq!(
             backend.address_authorization,
-            AddressAuthorization::BackendPinnedGateway(backend_ip)
+            AddressAuthorization::BackendPinnedGateway {
+                expected_ip: backend_ip,
+                policy: None,
+                exact_declared_host: true,
+            }
         );
 
         let trusted = build_validation_plan(

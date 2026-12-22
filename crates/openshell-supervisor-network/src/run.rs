@@ -581,6 +581,7 @@ pub async fn run_networking(
             source,
             host_gateway_ip,
             crate::policy_dns::PolicyDnsRuntimeConfig::for_epoch(0)?
+                .with_mcp_door(policy_local_ctx.mcp_door_switch().clone())
                 .with_ipv6_egress(ipv6_egress.enabled)
                 .with_resolver(shared_resolver.clone()),
             engine_ready_rx.clone(),
@@ -605,6 +606,7 @@ pub async fn run_networking(
             trusted_gateway,
             runtime
                 .config
+                .with_mcp_door(policy_local_ctx.mcp_door_switch().clone())
                 .with_ipv6_egress(ipv6_egress.enabled)
                 .with_resolver(shared_resolver.clone()),
             policy_dns_engine_ready_rx,

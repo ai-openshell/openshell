@@ -131,6 +131,20 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "330a5ed07fa54e4702c9d6c4174f74427fc0ef6e214bbd677ae50a5099946470"
 
 [[package]]
+name = "app-listener"
+version = "0.0.0"
+dependencies = [
+ "kube-support",
+ "openshell-crypto",
+ "openshell-testkit",
+ "rustls",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-rustls",
+]
+
+[[package]]
 name = "arraydeque"
 version = "0.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -483,6 +497,16 @@ dependencies = [
  "cfg-if",
  "cpufeatures 0.3.0",
  "rand_core 0.10.1",
+]
+
+[[package]]
+name = "child-sandboxes"
+version = "0.0.0"
+dependencies = [
+ "host-server-support",
+ "openshell-testkit",
+ "sandbox-clients-support",
+ "serde_json",
 ]
 
 [[package]]
@@ -2344,6 +2368,21 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "47e1ffaa40ddd1f3ed91f717a33c8c0ee23fff369e3aa8772b9605cc1d22f4c3"
 
 [[package]]
+name = "mcp-conformance"
+version = "0.0.0"
+dependencies = [
+ "host-server-support",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "openshell-testkit",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "md-5"
 version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2880,6 +2919,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "openshell-crypto",
+ "openshell-ocsf",
  "openshell-otel",
  "opentelemetry",
  "opentelemetry-proto",
@@ -2892,6 +2932,7 @@ dependencies = [
  "tokio-stream",
  "tonic",
  "tracing",
+ "tracing-core",
  "tracing-subscriber",
 ]
 
@@ -2943,6 +2984,8 @@ dependencies = [
  "async-stream",
  "async-trait",
  "futures",
+ "http",
+ "http-body-util",
  "hyper",
  "hyper-util",
  "miette",
@@ -3546,14 +3589,15 @@ dependencies = [
 
 [[package]]
 name = "quick-junit"
-version = "0.8.0"
+version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bae23b8e1a59a90f7bf98caa2f4c8c2eedf6df011c6c88ed633e85a87c84526e"
+checksum = "b16222aadb0c6e380c2320df99a21484b12b15c8df9719a02603c0fadb32b17a"
 dependencies = [
- "chrono",
  "indexmap",
+ "jiff 1.0.2",
  "newtype-uuid",
  "quick-xml",
+ "rfc3339-jiff",
  "strip-ansi-escapes",
  "thiserror 2.0.21",
  "uuid",
@@ -3816,6 +3860,16 @@ name = "resource-limits"
 version = "0.0.0"
 dependencies = [
  "openshell-testkit",
+]
+
+[[package]]
+name = "rfc3339-jiff"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b9af93fa8c4f95050f57eb9e702daa02e8c63ad0cba124baeef5946633a4954e"
+dependencies = [
+ "jiff 1.0.2",
+ "serde_core",
 ]
 
 [[package]]
@@ -4189,6 +4243,17 @@ version = "0.0.0"
 dependencies = [
  "openshell-testkit",
  "serde_json",
+]
+
+[[package]]
+name = "service-router-envoy"
+version = "0.0.0"
+dependencies = [
+ "app-listener",
+ "kube-support",
+ "openshell-testkit",
+ "serde_json",
+ "url",
 ]
 
 [[package]]

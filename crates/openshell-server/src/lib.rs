@@ -31,6 +31,7 @@ mod gateway_ocsf;
 mod gateway_ring;
 mod grpc;
 mod http;
+mod mcp;
 mod middleware;
 mod multiplex;
 mod network_trust;
@@ -89,8 +90,6 @@ use std::collections::{BTreeMap, HashMap};
 use std::io::ErrorKind;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-#[cfg(test)]
-use std::sync::LazyLock;
 use std::sync::{
     Arc, Mutex, OnceLock,
     atomic::{AtomicBool, AtomicU64, Ordering},
@@ -99,10 +98,6 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 use tracing::{debug, error, info, warn};
-
-/// Serializes tests that assert on captured spans, which share one exporter.
-#[cfg(test)]
-pub(crate) static TEST_TRACING_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 
 pub(crate) fn install_jsonwebtoken_crypto_provider() {
     openshell_crypto::install_jwt_provider();
@@ -449,6 +444,9 @@ pub struct ServerState {
     /// Gateway-wide gRPC request rate limiter shared by every multiplex path.
     pub(crate) grpc_rate_limiter: Option<multiplex::GrpcRateLimiter>,
     pub(crate) provider_token_rate_limiter: Option<multiplex::GrpcRateLimiter>,
+    /// Gateway-wide `/mcp` request rate limiter, counted apart from the gRPC
+    /// calls its tools make. `None` with child sandboxes off.
+    pub(crate) mcp_rate_limiter: Option<multiplex::GrpcRateLimiter>,
 
     /// Immutable public reflection index and its per-query rate limiter.
     pub(crate) reflection_service: reflection::GatewayReflectionServer,
@@ -483,6 +481,7 @@ fn is_benign_tls_handshake_failure(error: &std::io::Error) -> bool {
 }
 
 const METRICS_TLS_HANDSHAKE_WARNING_INTERVAL: Duration = Duration::from_mins(1);
+const CHILD_SANDBOX_SYNC_INTERVAL: Duration = Duration::from_secs(30);
 
 #[derive(Default)]
 struct MetricsTlsHandshakeLogState {
@@ -692,6 +691,7 @@ impl ServerState {
         let sandbox_identity =
             spiffe_broker::sandbox_identity_provider(&config).map_err(Error::config)?;
         let replica_id = compute::lease::replica_id();
+        let compute = compute.with_child_sandboxes(config.enable_child_sandboxes);
         compute.configure_ssh_identities(credentials.clone());
         let service_route_index = Arc::new(service_routing::ServiceRouteIndex::new(
             config.service_routing_discriminator().map(str::to_string),
@@ -700,6 +700,7 @@ impl ServerState {
         let peer_endpoint = derive_peer_endpoint(&config);
         let grpc_rate_limiter = multiplex::GrpcRateLimiter::from_config(&config);
         let provider_token_rate_limiter = multiplex::GrpcRateLimiter::from_config(&config);
+        let mcp_rate_limiter = multiplex::GrpcRateLimiter::for_mcp(&config);
         let reflection_service = reflection::build_gateway_reflection_service(&config)
             .expect("compiled public gateway descriptors must be valid");
         let admin_role = config
@@ -751,6 +752,7 @@ impl ServerState {
             logons: auth::audit::Logons::default(),
             grpc_rate_limiter,
             provider_token_rate_limiter,
+            mcp_rate_limiter,
             reflection_service,
             gateway_interceptors: None,
             provider_profile_sources:
@@ -974,6 +976,15 @@ pub(crate) async fn run_server(
         gateway_tls_enabled: config.tls.is_some(),
         endpoint_overrides: &config.compute_driver_endpoints,
     };
+    let supervisor_metrics = config_file
+        .as_ref()
+        .and_then(|file| file.openshell.supervisor.metrics.as_ref())
+        .and_then(config_file::SupervisorMetricsFileConfig::launch_settings);
+    if supervisor_metrics.is_some() && config.gateway_jwt.is_none() {
+        return Err(Error::config(
+            "openshell.supervisor.metrics requires gateway launch signing",
+        ));
+    }
     let compute = build_compute_runtime(
         &compute_drivers,
         &compute_driver,
@@ -987,6 +998,9 @@ pub(crate) async fn run_server(
         shutdown_rx.clone(),
     )
     .await?;
+    if let Some(settings) = supervisor_metrics {
+        compute.configure_supervisor_metrics(settings);
+    }
     compute.configure_supervisor_otlp_headers(supervisor_otlp_headers(
         config_file
             .as_ref()
@@ -1291,6 +1305,12 @@ pub(crate) async fn run_server(
         store.mutation_lock_connections(),
     )
     .map_err(|e| Error::config(format!("failed to install metrics recorder: {e}")))?;
+    if let Some(handle) = prometheus_handle.clone() {
+        tokio::spawn(gateway_metrics::run_prometheus_upkeep(
+            shutdown_rx.clone(),
+            move || handle.run_upkeep(),
+        ));
+    }
     let metrics_endpoint = config.metrics_bind_address.zip(prometheus_handle);
 
     grpc::policy::backfill_legacy_policy_history(&state)
@@ -1446,6 +1466,31 @@ pub(crate) async fn run_server(
     }
 
     startup_tx.send_replace(true);
+    // Bring children up to their roots now, for changes made while the
+    // gateway was down, and then every 30 seconds, for copies a failed or
+    // cancelled request or another replica left undone.
+    if config.enable_child_sandboxes {
+        let state = state.clone();
+        let mut shutdown_rx = shutdown_rx.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(CHILD_SANDBOX_SYNC_INTERVAL);
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tokio::select! {
+                    _ = interval.tick() => {}
+                    changed = shutdown_rx.changed() => {
+                        if changed.is_err() || *shutdown_rx.borrow() {
+                            return;
+                        }
+                        continue;
+                    }
+                }
+                if let Err(error) = grpc::sync_all_children(&state).await {
+                    warn!(error = %error, "child sandbox policy sync failed");
+                }
+            }
+        });
+    }
     // The poller and sweeper exist to observe writes made by other replicas.
     // Single-replica backends have none, so they would only add load.
     if !store.is_single_replica() {
@@ -2549,6 +2594,8 @@ pub struct ComputeDriverBuildContext<'a> {
     shutdown_rx: watch::Receiver<bool>,
     shared_supervision: &'a OnceLock<openshell_supervisor_control::SharedSupervision>,
     dedicated_warm_supervision: &'a OnceLock<openshell_supervisor_control::SharedSupervision>,
+    /// Shared by both supervision handles and the compute runtime.
+    reconciler_leadership: openshell_supervisor_control::warm_pool::ReconcilerLeadership,
     /// Recovery deadline from `[openshell.gateway.supervisor_pool]`, when
     /// configured.
     supervisor_recovery_timeout_secs: Option<u32>,
@@ -2599,7 +2646,11 @@ impl ComputeDriverBuildContext<'_> {
     /// This does not enable the shared supervisor stream or mint host tokens.
     pub fn dedicated_warm_supervision(&self) -> openshell_supervisor_control::SharedSupervision {
         self.dedicated_warm_supervision
-            .get_or_init(openshell_supervisor_control::SharedSupervision::new)
+            .get_or_init(|| {
+                openshell_supervisor_control::SharedSupervision::with_reconciler_leadership(
+                    self.reconciler_leadership.clone(),
+                )
+            })
             .clone()
     }
 
@@ -2613,7 +2664,10 @@ impl ComputeDriverBuildContext<'_> {
     pub fn shared_supervision(&self) -> openshell_supervisor_control::SharedSupervision {
         self.shared_supervision
             .get_or_init(|| {
-                let supervision = openshell_supervisor_control::SharedSupervision::new();
+                let supervision =
+                    openshell_supervisor_control::SharedSupervision::with_reconciler_leadership(
+                        self.reconciler_leadership.clone(),
+                    );
                 if let Some(recovery_timeout_secs) = self.supervisor_recovery_timeout_secs {
                     supervision.set_recovery_timeout_secs(recovery_timeout_secs);
                 }
@@ -2764,6 +2818,8 @@ async fn build_compute_runtime(
         ConfiguredComputeDriver::Registered(registration) => {
             let shared_supervision = OnceLock::new();
             let dedicated_warm_supervision = OnceLock::new();
+            let reconciler_leadership =
+                openshell_supervisor_control::warm_pool::ReconcilerLeadership::default();
             let build_context = ComputeDriverBuildContext {
                 config: ComputeDriverConfigContext {
                     driver_name: &registration.name,
@@ -2775,6 +2831,7 @@ async fn build_compute_runtime(
                 shutdown_rx,
                 shared_supervision: &shared_supervision,
                 dedicated_warm_supervision: &dedicated_warm_supervision,
+                reconciler_leadership: reconciler_leadership.clone(),
                 gateway_launch_signing_enabled: config.gateway_jwt.is_some(),
                 supervisor_recovery_timeout_secs: supervisor_pool
                     .and_then(|pool| pool.recovery_timeout_secs),
@@ -2810,6 +2867,7 @@ async fn build_compute_runtime(
                     Error::execution(format!("failed to create compute runtime: {error}"))
                 })?
                 .with_dedicated_warm_supervision(dedicated_warm_supervision.into_inner())
+                .with_reconciler_leadership(reconciler_leadership)
                 .with_supervisor_host(supervisor_host)
                 .with_image_update_driver(image_updates),
                 ComputeDriverInstance::ManagedRemote(_) if supervisor_host.is_some() => {
@@ -3477,6 +3535,8 @@ mod tests {
                 detected: crate::DetectedSlot::default(),
                 image_preparation_timeout: Duration::from_mins(30),
                 dedicated_warm_supervision: &std::sync::OnceLock::new(),
+                reconciler_leadership:
+                    openshell_supervisor_control::warm_pool::ReconcilerLeadership::default(),
                 supervisor_recovery_timeout_secs: configured,
                 supervisor_pool_limits: limits,
                 gateway_launch_signing_enabled: false,

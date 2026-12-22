@@ -209,10 +209,12 @@ async fn validate_destination_with_nat64<R: TrustedResolver>(
                     pre_epoch = Some(epoch);
                     pre_refresh_status = Some(true);
                     // Explicit proxy requests have no synthetic mapping. Apply
-                    // the same backend, metadata and port checks under the
+                    // the same address policy, metadata and port checks under the
                     // startup epoch before handing the pin to the connector.
-                    if let destination::AddressAuthorization::BackendPinnedGateway(ip) =
-                        request.plan.address_authorization
+                    if let destination::AddressAuthorization::BackendPinnedGateway {
+                        expected_ip: ip,
+                        ..
+                    } = request.plan.address_authorization
                         && service.startup_gateway(pre_epoch) == Some(ip)
                     {
                         service
@@ -1478,9 +1480,9 @@ async fn pinned_transparent_plan<R: TrustedResolver>(
             .await?;
         let nat64_epoch = lookup.record.nat64_epoch;
         let startup_gateway = match plan.address_authorization {
-            destination::AddressAuthorization::BackendPinnedGateway(ip) => {
-                dns.startup_gateway(nat64_epoch).filter(|&pin| pin == ip)
-            }
+            destination::AddressAuthorization::BackendPinnedGateway {
+                expected_ip: ip, ..
+            } => dns.startup_gateway(nat64_epoch).filter(|&pin| pin == ip),
             _ => None,
         };
         let validated = dns.with_current_nat64_epoch(nat64_epoch, || {
@@ -1488,6 +1490,17 @@ async fn pinned_transparent_plan<R: TrustedResolver>(
                 return Err(MappingLookupError::Expired);
             }
             let pinned = lookup.pinned_plan_for_gateway(plan, startup_gateway)?;
+            // The mapping filter already checked the backend pin against the
+            // captured policy, including any startup exception.
+            if matches!(
+                plan.address_authorization,
+                destination::AddressAuthorization::BackendPinnedGateway { .. }
+            ) {
+                return Ok(PinnedTransparentPlan {
+                    plan: pinned,
+                    nat64_epoch,
+                });
+            }
             let destination::AddressAuthorization::PinnedResolved(addresses) =
                 pinned.address_authorization
             else {
@@ -1497,7 +1510,6 @@ async fn pinned_transparent_plan<R: TrustedResolver>(
                 decision,
                 destination.port(),
                 addresses,
-                startup_gateway,
             ))
             .map(|plan| PinnedTransparentPlan { plan, nat64_epoch })
             .map_err(|_| MappingLookupError::InvalidMapping)
@@ -1514,10 +1526,7 @@ fn policy_admitted_addresses(
     decision: &EgressDecision,
     port: u16,
     addresses: Vec<IpAddr>,
-    startup_gateway: Option<IpAddr>,
 ) -> Vec<IpAddr> {
-    use openshell_core::net::nat64::{self, Classification};
-
     let Some(policy) = decision.endpoint.destination_policy.as_ref() else {
         return addresses;
     };
@@ -1530,23 +1539,7 @@ fn policy_admitted_addresses(
     addresses
         .into_iter()
         .filter(|ip| {
-            // The mapping checked the exact backend pin, port and all metadata
-            // encodings under the startup epoch. Keep every policy constraint
-            // without treating failed discovery alone as a gateway denial.
-            let rejection = if startup_gateway == Some(*ip)
-                && let IpAddr::V6(v6) = *ip
-                && decision.endpoint.exact_declared_host
-                && is_host_gateway_alias(host)
-                && !v6.is_loopback()
-                && !v6.is_unspecified()
-                && !v6.is_unicast_link_local()
-                && v6.to_ipv4_mapped().is_none()
-                && matches!(nat64::classify(v6), Classification::Unverified)
-            {
-                policy.pinned_gateway_rejection(host, *ip)
-            } else {
-                destination::policy_address_rejection(policy, host, *ip)
-            };
+            let rejection = destination::policy_address_rejection(policy, host, *ip);
             if let Some(reason) = &rejection {
                 debug!(host, %ip, reason, "Policy destination rules dropped a pinned address");
             }
@@ -3358,6 +3351,18 @@ async fn handle_mediated_connection(
     }
 
     if policy_local_transparent {
+        // policy.local and openshell.local share one address; only the Host
+        // header tells them apart, and it is checked on every request.
+        // The switch first: with child sandboxes off, no header is read.
+        if let Some(ctx) = crate::gateway_mcp_door::open(policy_local_ctx.as_ref())
+            && method != "CONNECT"
+            && target.starts_with('/')
+            && crate::gateway_mcp_door::request_host(&buf[..used])
+                .is_some_and(|host| crate::gateway_mcp_door::is_door_host(&host))
+        {
+            return crate::gateway_mcp_door::handle(ctx, method, target, &buf[..used], &mut client)
+                .await;
+        }
         if !valid_policy_local_request(method, target, request) {
             respond(&mut client, b"HTTP/1.1 400 Bad Request\r\n\r\n").await?;
             return Ok(());
@@ -3404,6 +3409,11 @@ async fn handle_mediated_connection(
     let (raw_host, port) = parse_target(target)?;
     let host = normalize_host(&raw_host);
     let (host_lc, raw_host_lc) = (host.to_ascii_lowercase(), raw_host.to_ascii_lowercase());
+    if crate::gateway_mcp_door::is_door_host(&host_lc)
+        && crate::gateway_mcp_door::open(policy_local_ctx.as_ref()).is_some()
+    {
+        return crate::gateway_mcp_door::refuse_not_plain_http(&mut client, method).await;
+    }
     let workload_addr = socket_addrs.map_or_else(
         || SocketAddr::from(([0, 0, 0, 0], 0)),
         |(workload, _)| workload,
@@ -6446,6 +6456,15 @@ async fn handle_forward_proxy_inner<R: TrustedResolver>(
             client,
         )
         .await;
+    }
+
+    if crate::gateway_mcp_door::is_door_host(&host_lc)
+        && let Some(ctx) = crate::gateway_mcp_door::open(policy_local_ctx.as_ref())
+    {
+        if scheme != "http" || port != 80 {
+            return crate::gateway_mcp_door::refuse_not_plain_http(client, method).await;
+        }
+        return crate::gateway_mcp_door::handle(ctx, method, &path, &buf[..used], client).await;
     }
 
     if host_lc == POLICY_LOCAL_HOST {
@@ -10230,84 +10249,167 @@ process: {{ run_as_user: sandbox, run_as_group: sandbox }}
     }
 
     #[cfg(feature = "experimental")]
-    #[tokio::test]
-    async fn cedar_startup_gateway_pin_survives_discovery_servfail() {
-        use crate::policy_dns::{
-            AddressFamily, GatewayPin, NormalizedName, startup_servfail_resolver,
-        };
-
-        let _guard = crate::test_support::lock_nat64_test().await;
-        let gateway: IpAddr = "fd00:10::5054:ff:fe12:3456".parse().unwrap();
-        let host = "host.openshell.internal";
-        let endpoint = r#"(
+    const CEDAR_GATEWAY_ENDPOINT: &str = r#"(
     principal is Sandbox::Process,
     action == Sandbox::Action::"NetworkConnect",
     resource == Sandbox::NetworkEndpoint::"host.openshell.internal:8080"
 )"#;
+
+    #[cfg(feature = "experimental")]
+    #[tokio::test]
+    async fn cedar_startup_gateway_pin_survives_discovery_servfail() {
+        use crate::policy_dns::startup_servfail_resolver;
+
+        let _guard = crate::test_support::lock_nat64_test().await;
+        let gateway: IpAddr = "fd00:10::5054:ff:fe12:3456".parse().unwrap();
+        let host = "host.openshell.internal";
+        let endpoint = CEDAR_GATEWAY_ENDPOINT;
         let condition = r#"when { context has destination_ip &&
     context.destination_ip.isInRange(ip("fd00:10::5054:ff:fe12:3456/128")) }"#;
         let permit = format!("permit {endpoint};");
         let restricted = format!("permit {endpoint} {condition};");
         let conflicting = restricted.replace("3456/128", "3457/128");
-        for (source, gateway_allowed, pin_allowed) in [
+        for (source, provider_range, gateway_allowed, pin_allowed) in [
             (
                 format!("{permit} forbid {endpoint} {condition};"),
+                None,
                 false,
                 false,
             ),
-            (format!("{restricted} {conflicting}"), true, false),
-            (permit, true, true),
-            (restricted, true, true),
+            (format!("{restricted} {conflicting}"), None, true, false),
+            (permit.clone(), Some("fd00:11::/64"), true, false),
+            (permit.clone(), Some("fd00:10::/64"), true, true),
+            (permit, None, true, true),
+            (restricted, None, true, true),
         ] {
             let (resolver, backup, tasks) = startup_servfail_resolver().await;
-            let cedar =
-                Arc::new(crate::cedar_only::CedarOnlyEngine::from_policy_str(&source).unwrap());
-            let engine = PolicyEngine::from(Arc::clone(&cedar));
-            let dns = PolicyDnsService::new(
-                engine.clone(),
-                resolver.clone(),
-                policy_dns_test_store(),
-                Some(GatewayPin::Backend(gateway)),
+            let cedar = Arc::new(provider_range.map_or_else(
+                || crate::cedar_only::CedarOnlyEngine::from_policy_str(&source).unwrap(),
+                |range| destination::tests::cedar_with_provider(&source, host, 8080, &[range]),
+            ));
+            check_cedar_gateway(
+                &resolver,
+                gateway,
+                cedar,
+                gateway_allowed,
+                pin_allowed,
+                pin_allowed.then_some(backup),
+            )
+            .await;
+            for task in tasks {
+                task.abort();
+            }
+        }
+    }
+
+    #[cfg(feature = "experimental")]
+    #[tokio::test]
+    async fn cedar_startup_gateway_provider_ranges_on_classified_addresses() {
+        use crate::policy_dns::startup_servfail_resolver;
+        use openshell_core::net::nat64;
+
+        let _guard = crate::test_support::lock_nat64_test().await;
+        // A configured prefix is usable even while discovery returns SERVFAIL.
+        nat64::register_network_prefix("3fff:7540::/96".parse().unwrap());
+        let (resolver, _, tasks) = startup_servfail_resolver().await;
+        let configured = "3fff:7540::5db8:d822".parse().unwrap();
+        assert!(nat64::is_unambiguously_configured(configured));
+        check_gateway_provider_ranges(&resolver, IpAddr::V6(configured), "3fff:7540::/96").await;
+        assert!(nat64::is_discovery_unverified());
+        for task in tasks {
+            task.abort();
+        }
+
+        // A successful probe retires the startup exception for a native gateway.
+        let (resolver, task) = discovery_server(true, false).await;
+        assert!(resolver.discover_nat64().await.is_err());
+        assert!(resolver.discover_nat64().await.unwrap().is_empty());
+        let native = "fd00:10::5054:ff:fe12:3456".parse().unwrap();
+        assert_eq!(nat64::classify(native), nat64::Classification::Native);
+        check_gateway_provider_ranges(&resolver, IpAddr::V6(native), "fd00:10::/64").await;
+        task.abort();
+    }
+
+    #[cfg(feature = "experimental")]
+    async fn check_gateway_provider_ranges(
+        resolver: &SocketTrustedResolver,
+        gateway: IpAddr,
+        matching_range: &str,
+    ) {
+        let permit = format!("permit {CEDAR_GATEWAY_ENDPOINT};");
+        for (range, allowed) in [(matching_range, true), ("fd00:11::/64", false)] {
+            let cedar = destination::tests::cedar_with_provider(
+                &permit,
+                "host.openshell.internal",
+                8080,
+                &[range],
             );
-            let answer = dns
-                .answer_query(host, AddressFamily::Ipv6, std::time::Instant::now())
-                .await
-                .expect("the backend gateway alias should have a synthetic AAAA address");
-            let target = SocketAddr::new(answer.address, 8080);
-            let (open, _) = staged_curl_open(target, cedar.current_generation());
+            check_cedar_gateway(resolver, gateway, Arc::new(cedar), true, allowed, None).await;
+        }
+    }
+
+    #[cfg(feature = "experimental")]
+    async fn check_cedar_gateway(
+        resolver: &SocketTrustedResolver,
+        gateway: IpAddr,
+        cedar: Arc<crate::cedar_only::CedarOnlyEngine>,
+        gateway_allowed: bool,
+        pin_allowed: bool,
+        backup: Option<SocketAddr>,
+    ) {
+        use crate::policy_dns::{AddressFamily, GatewayPin, NormalizedName};
+
+        let host = "host.openshell.internal";
+        let generation = cedar.current_generation();
+        let engine = PolicyEngine::from(cedar);
+        let dns = PolicyDnsService::new(
+            engine.clone(),
+            resolver.clone(),
+            policy_dns_test_store(),
+            Some(GatewayPin::Backend(gateway)),
+        );
+        let answer = dns
+            .answer_query(host, AddressFamily::Ipv6, std::time::Instant::now())
+            .await
+            .expect("the backend gateway alias should have a synthetic AAAA address");
+        let target = SocketAddr::new(answer.address, 8080);
+        let (open, _) = staged_curl_open(target, generation);
+        let epoch = dns.nat64_epoch();
+        let mut authorized = Vec::new();
+        for intent in [
+            EgressIntent::transparent_tcp(host.into(), 8080),
+            EgressIntent::connect(host.into(), 8080),
+            EgressIntent::forward_http(host.into(), 8080),
+        ] {
+            let transport = intent.transport;
             let mut decision = authorize_supplied_identity(
                 &engine,
                 &BinaryIdentityCache::new(),
-                EgressIntent::transparent_tcp(host.to_string(), 8080),
+                intent,
                 &open.binary_identity,
             );
             assert!(matches!(decision.action, NetworkAction::Allow { .. }));
             let policy = decision.endpoint.destination_policy.as_ref().unwrap();
             assert_eq!(policy.allows_gateway(gateway).unwrap(), gateway_allowed);
-            let hydrated = hydrate_destination_plan(&mut decision, Some(gateway), None);
-            assert_eq!(hydrated.is_ok(), gateway_allowed, "{source}");
-            if !pin_allowed {
-                if gateway_allowed {
-                    assert_eq!(
-                        pinned_transparent_plan(&dns, target, &decision).await,
-                        Err(MappingLookupError::InvalidMapping)
-                    );
-                }
-                for task in tasks {
-                    task.abort();
-                }
+            if !gateway_allowed {
+                assert!(hydrate_destination_plan(&mut decision, Some(gateway), None).is_err());
                 continue;
             }
-            let pinned = pinned_transparent_plan(&dns, target, &decision)
-                .await
-                .unwrap_or_else(|e| panic!("Cedar permit {source} lost its gateway: {e:?}"));
+            let connector =
+                startup_gateway_connector(&dns, &engine, gateway, target, &mut decision).await;
             assert_eq!(
-                pinned.plan.address_authorization,
-                destination::AddressAuthorization::PinnedResolved(vec![gateway])
+                connector.is_some(),
+                pin_allowed,
+                "{transport:?} returned the wrong connector decision for gateway {gateway}"
             );
-
-            // A real A lookup promotes the backup. Its discovery also fails,
-            // so neither the old pin nor a fresh one may reach the gateway.
+            if let Some(connector) = connector {
+                assert_eq!(connector.addrs(), &[SocketAddr::new(gateway, 8080)]);
+                assert_eq!(connector.nat64_epoch(), Some(epoch));
+                authorized.push((decision, connector));
+            }
+        }
+        if let Some(backup) = backup {
+            // Promote a backup that also returns SERVFAIL for NAT64 discovery.
             resolver
                 .resolve(
                     &NormalizedName::parse("svc.example").unwrap(),
@@ -10316,24 +10418,53 @@ process: {{ run_as_user: sandbox, run_as_group: sandbox }}
                 .await
                 .unwrap();
             assert_eq!(resolver.servers_snapshot()[0], backup);
-            assert!(matches!(
-                connect_addrs_guarded(
-                    &[SocketAddr::new(gateway, 8080)],
-                    Some(&dns),
-                    pinned.nat64_epoch
-                )
-                .await,
-                Err(GuardedConnectError::StaleNat64)
-            ));
-            assert!(
-                pinned_transparent_plan(&dns, target, &decision)
+            for (mut decision, connector) in authorized {
+                assert!(
+                    !refresh_connector_nat64_epoch(
+                        Some(&dns),
+                        connector.nat64_epoch(),
+                        connector.addrs()
+                    )
                     .await
-                    .is_err()
-            );
-            for task in tasks {
-                task.abort();
+                );
+                assert!(
+                    startup_gateway_connector(&dns, &engine, gateway, target, &mut decision)
+                        .await
+                        .is_none()
+                );
             }
         }
+    }
+
+    // Stop at authorization. A failed socket connection would mask a bad pin.
+    #[cfg(feature = "experimental")]
+    async fn startup_gateway_connector(
+        dns: &PolicyDnsService,
+        engine: &PolicyEngine,
+        gateway: IpAddr,
+        target: SocketAddr,
+        decision: &mut EgressDecision,
+    ) -> Option<destination::UpstreamConnector> {
+        if decision.intent.transport == egress::EgressTransport::TransparentTcp {
+            return pin_transparent_tcp(dns, engine, Some(gateway), target, decision)
+                .await
+                .ok()
+                .map(|(_, connector)| connector);
+        }
+        hydrate_destination_plan(decision, Some(gateway), None).unwrap();
+        validate_destination_with_nat64(
+            DestinationRequest {
+                host: &decision.intent.destination.host,
+                port: target.port(),
+                sandbox_entrypoint_pid: 0,
+                plan: decision.endpoint.destination.as_ref().unwrap(),
+            },
+            Some(dns),
+            None,
+            false,
+        )
+        .await
+        .ok()
     }
 
     #[tokio::test]
@@ -11884,15 +12015,29 @@ process: { run_as_user: sandbox, run_as_group: sandbox }
         assert!(unmapped.get("firewall_rule").is_none());
     }
 
-    #[tokio::test]
-    async fn staged_policy_local_open_reaches_the_sandbox_scoped_api() {
-        let addr = crate::policy_dns::POLICY_LOCAL_ADDRESS;
-        for ip in [IpAddr::V4(addr), IpAddr::V6(addr.to_ipv6_mapped())] {
-            assert_policy_local_open_served(SocketAddr::new(ip, 80)).await;
-        }
+    /// Send one request over a transparent open to the sandbox-local address.
+    async fn staged_sandbox_local_request(destination: SocketAddr, request: &[u8]) -> String {
+        staged_sandbox_local_request_with_door(destination, request, false).await
     }
 
-    async fn assert_policy_local_open_served(destination: SocketAddr) {
+    /// [`staged_sandbox_local_request`] in a sandbox whose gateway has child
+    /// sandboxes on (`door_on`) or off, and no gateway connection.
+    async fn staged_sandbox_local_request_with_door(
+        destination: SocketAddr,
+        request: &[u8],
+        door_on: bool,
+    ) -> String {
+        staged_sandbox_local_request_through(destination, request, None, door_on).await
+    }
+
+    /// [`staged_sandbox_local_request`] in a sandbox with this `gateway`,
+    /// which has child sandboxes on (`door_on`) or off.
+    async fn staged_sandbox_local_request_through(
+        destination: SocketAddr,
+        request: &[u8],
+        gateway: Option<openshell_core::grpc_client::GatewayEndpoint>,
+        door_on: bool,
+    ) -> String {
         let engine = Arc::new(
             native_identity_engine(
                 include_str!("../data/sandbox-policy.rego"),
@@ -11950,11 +12095,12 @@ process: { run_as_user: sandbox, run_as_group: sandbox }
                 version: 1,
                 ..Default::default()
             }),
-            None,
+            gateway,
             Some("test-sandbox".to_string()),
             proposals.clone(),
             workspace_rx,
         ));
+        context.set_child_sandboxes_enabled(door_on);
         let handler = tokio::spawn(handle_mediated_connection(
             tokio::io::BufReader::new(stream),
             supplied_identity,
@@ -11977,22 +12123,251 @@ process: { run_as_user: sandbox, run_as_group: sandbox }
             None,
             None,
         ));
-        workload
-            .write_all(b"GET /v1/policy/current HTTP/1.1\r\nHost: policy.local\r\nConnection: close\r\n\r\n")
-            .await
-            .unwrap();
+        workload.write_all(request).await.unwrap();
         let mut response = Vec::new();
         tokio::time::timeout(
             std::time::Duration::from_secs(5),
             workload.read_to_end(&mut response),
         )
         .await
-        .expect("policy.local response timed out")
+        .expect("sandbox-local response timed out")
         .unwrap();
         handler.await.unwrap().unwrap();
-        let response = String::from_utf8(response).unwrap();
-        assert!(response.starts_with("HTTP/1.1 200 "), "{response}");
-        assert!(response.contains("\"format\":\"yaml\""), "{response}");
+        String::from_utf8(response).unwrap()
+    }
+
+    #[tokio::test]
+    async fn staged_policy_local_open_reaches_the_sandbox_scoped_api() {
+        let addr = crate::policy_dns::POLICY_LOCAL_ADDRESS;
+        for ip in [IpAddr::V4(addr), IpAddr::V6(addr.to_ipv6_mapped())] {
+            let response = staged_sandbox_local_request(
+                SocketAddr::new(ip, 80),
+                b"GET /v1/policy/current HTTP/1.1\r\nHost: policy.local\r\nConnection: close\r\n\r\n",
+            )
+            .await;
+            assert!(response.starts_with("HTTP/1.1 200 "), "{response}");
+            assert!(response.contains("\"format\":\"yaml\""), "{response}");
+        }
+    }
+
+    fn sandbox_local_destination() -> SocketAddr {
+        SocketAddr::new(IpAddr::V4(crate::policy_dns::POLICY_LOCAL_ADDRESS), 80)
+    }
+
+    /// A sandbox-local context with no gateway, whose gateway has child
+    /// sandboxes on (`door_on`) or off.
+    fn door_context(door_on: bool) -> Arc<PolicyLocalContext> {
+        door_context_through(None, door_on)
+    }
+
+    /// [`door_context`] with a connection to `gateway`.
+    fn door_context_through(
+        gateway: Option<openshell_core::grpc_client::GatewayEndpoint>,
+        door_on: bool,
+    ) -> Arc<PolicyLocalContext> {
+        let (_workspace_tx, workspace_rx) = tokio::sync::watch::channel("default".to_string());
+        let context = Arc::new(PolicyLocalContext::new(
+            None,
+            gateway,
+            None,
+            AgentProposals::new(false),
+            workspace_rx,
+        ));
+        context.set_child_sandboxes_enabled(door_on);
+        context
+    }
+
+    const DOOR_CONNECT: &[u8] =
+        b"CONNECT openshell.local:443 HTTP/1.1\r\nHost: openshell.local:443\r\n\r\n";
+    const DOOR_POST: &[u8] = b"POST http://openshell.local/mcp HTTP/1.1\r\nHost: openshell.local\r\nContent-Length: 2\r\n\r\n{}";
+
+    #[tokio::test]
+    async fn connect_to_the_gateway_door_is_refused_as_plain_http_only() {
+        let response = proxied_request(Some(door_context(true)), DOOR_CONNECT).await;
+        assert!(response.starts_with("HTTP/1.1 400 "), "{response}");
+        assert!(
+            response.contains("openshell.local is plain HTTP on port 80"),
+            "{response}"
+        );
+    }
+
+    /// Send one explicit-proxy request (no transparent open) and return the response.
+    async fn proxied_request(context: Option<Arc<PolicyLocalContext>>, request: &[u8]) -> String {
+        let engine = Arc::new(
+            native_identity_engine(
+                include_str!("../data/sandbox-policy.rego"),
+                "network_policies: {}\n",
+            )
+            .unwrap(),
+        );
+        let (stream, mut workload) = tokio::io::duplex(4096);
+        let stream: BoundaryDuplexStream = Box::new(stream);
+        // A request that is not for a sandbox-local name reaches policy, which
+        // needs to know which binary sent it.
+        let identity = ContractBinaryIdentity {
+            executable: ContractExecutableIdentity {
+                path: executable_path("/usr/bin/bash"),
+                digest: Some("44".repeat(32).parse().unwrap()),
+            },
+            ancestors: Vec::new(),
+            cmdline_paths: Vec::new(),
+            process: None,
+        };
+        let handler = tokio::spawn(handle_mediated_connection(
+            tokio::io::BufReader::new(stream),
+            Some(Ok(identity)),
+            None,
+            None,
+            None,
+            PolicyEngine::from(engine),
+            Arc::new(BinaryIdentityCache::new()),
+            Arc::new(AtomicU32::new(0)),
+            None,
+            context,
+            AgentProposals::new(false),
+            Arc::new(None),
+            Arc::new(None),
+            Arc::new(None),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        ));
+        workload.write_all(request).await.unwrap();
+        let mut response = Vec::new();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            workload.read_to_end(&mut response),
+        )
+        .await
+        .expect("proxied response timed out")
+        .unwrap();
+        handler.await.unwrap().unwrap();
+        String::from_utf8(response).unwrap()
+    }
+
+    fn assert_complete_body(response: &str) {
+        let (head, body) = response.split_once("\r\n\r\n").expect("response head");
+        let length: usize = head
+            .lines()
+            .find_map(|line| line.strip_prefix("Content-Length: "))
+            .expect("Content-Length")
+            .parse()
+            .unwrap();
+        assert_eq!(length, body.len(), "{response}");
+    }
+
+    #[tokio::test]
+    async fn a_proxied_post_reaches_the_gateway_door() {
+        // The door answers 503 because the test context has no gateway.
+        let door = proxied_request(Some(door_context(true)), DOOR_POST).await;
+        assert!(door.starts_with("HTTP/1.1 503 "), "{door}");
+        assert!(door.contains("no gateway connection"), "{door}");
+        assert_complete_body(&door);
+    }
+
+    /// While the gateway has child sandboxes off, or the sandbox has no
+    /// gateway context, `openshell.local` gets no special handling: network
+    /// policy decides, and this policy allows nothing.
+    #[tokio::test]
+    async fn the_gateway_door_is_an_ordinary_host_while_child_sandboxes_are_off() {
+        for context in [Some(door_context(false)), None] {
+            for request in [DOOR_POST, DOOR_CONNECT] {
+                let response = proxied_request(context.clone(), request).await;
+                assert!(response.starts_with("HTTP/1.1 403 "), "{response}");
+                assert!(!response.contains("openshell.local is"), "{response}");
+                assert!(!response.contains("no gateway connection"), "{response}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn staged_open_reaches_the_gateway_door_only_by_its_host() {
+        const DOOR: &[u8] = b"POST /mcp HTTP/1.1\r\nHost: openshell.local\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+        // The test context has no gateway, so reaching the door answers 503.
+        let door =
+            staged_sandbox_local_request_with_door(sandbox_local_destination(), DOOR, true).await;
+        assert!(door.starts_with("HTTP/1.1 503 "), "{door}");
+        assert!(door.contains("no gateway connection"), "{door}");
+
+        // A rebound name on the same address is neither door.
+        let rebound = staged_sandbox_local_request_with_door(
+            sandbox_local_destination(),
+            b"POST /mcp HTTP/1.1\r\nHost: attacker.example\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+            true,
+        )
+        .await;
+        assert!(rebound.starts_with("HTTP/1.1 400 "), "{rebound}");
+
+        // With child sandboxes off the name is not the door's either.
+        let off =
+            staged_sandbox_local_request_with_door(sandbox_local_destination(), DOOR, false).await;
+        assert!(off.starts_with("HTTP/1.1 400 "), "{off}");
+        assert!(!off.contains("no gateway connection"), "{off}");
+    }
+
+    /// A request the door supports reaches the gateway with its body intact
+    /// on both request paths.
+    #[tokio::test]
+    async fn a_door_request_body_reaches_the_gateway_intact_on_both_request_paths() {
+        const BODY: &str = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
+        const REPLY: &str = r#"{"jsonrpc":"2.0","id":1,"result":{}}"#;
+        let fake_gateway = || crate::gateway_mcp_door::tests::fake_gateway(REPLY.into());
+
+        let (gateway, seen) = fake_gateway().await;
+        let proxied = proxied_request(
+            Some(door_context_through(Some(gateway), true)),
+            format!(
+                "POST http://openshell.local/mcp HTTP/1.1\r\nHost: openshell.local\r\nContent-Length: {}\r\n\r\n{BODY}",
+                BODY.len()
+            )
+            .as_bytes(),
+        )
+        .await;
+        assert!(proxied.starts_with("HTTP/1.1 200 "), "{proxied}");
+        assert!(proxied.ends_with(REPLY), "{proxied}");
+        let (_, forwarded) = seen.lock().unwrap().take().expect("the gateway saw it");
+        assert_eq!(forwarded, BODY.as_bytes());
+
+        let (gateway, seen) = fake_gateway().await;
+        let staged = staged_sandbox_local_request_through(
+            sandbox_local_destination(),
+            format!(
+                "POST /mcp HTTP/1.1\r\nHost: openshell.local\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{BODY}",
+                BODY.len()
+            )
+            .as_bytes(),
+            Some(gateway),
+            true,
+        )
+        .await;
+        assert!(staged.starts_with("HTTP/1.1 200 "), "{staged}");
+        assert!(staged.ends_with(REPLY), "{staged}");
+        let (_, forwarded) = seen.lock().unwrap().take().expect("the gateway saw it");
+        assert_eq!(forwarded, BODY.as_bytes());
+    }
+
+    /// The door reads a body by its declared length. A chunked body would
+    /// reach the gateway empty, so the door refuses it on both request paths.
+    #[tokio::test]
+    async fn the_gateway_door_refuses_a_chunked_body_on_both_request_paths() {
+        let proxied = proxied_request(
+            Some(door_context(true)),
+            b"POST http://openshell.local/mcp HTTP/1.1\r\nHost: openshell.local\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\n\r\n",
+        )
+        .await;
+        assert!(proxied.starts_with("HTTP/1.1 411 "), "{proxied}");
+        assert_complete_body(&proxied);
+
+        let staged = staged_sandbox_local_request_with_door(
+            sandbox_local_destination(),
+            b"POST /mcp HTTP/1.1\r\nHost: openshell.local\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n2\r\n{}\r\n0\r\n\r\n",
+            true,
+        )
+        .await;
+        assert!(staged.starts_with("HTTP/1.1 411 "), "{staged}");
     }
 
     #[tokio::test]

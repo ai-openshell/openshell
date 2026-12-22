@@ -42,10 +42,10 @@ pub trait ResolvedAddressPolicy: fmt::Debug + Send + Sync {
     fn rejection(&self, host: &str, ip: IpAddr) -> Option<String>;
     fn blocks_control_plane(&self, host: &str) -> bool;
     fn ip_constrained(&self) -> bool;
-    /// Trusted gateway aliases bypass provider ranges, but still need policy permission.
+    /// Check gateway permission before applying any startup pin restrictions.
     fn allows_gateway(&self, ip: IpAddr) -> std::result::Result<bool, String>;
-    /// Apply the transparent connection's address and provider rules to an
-    /// exact backend gateway after networking has checked the startup pin.
+    /// Apply endpoint address and provider rules to the exact backend gateway
+    /// after networking has checked the startup pin, across all proxy adapters.
     fn pinned_gateway_rejection(&self, host: &str, ip: IpAddr) -> Option<String> {
         Some(format!(
             "Policy cannot verify the pinned gateway {ip} for {host}"

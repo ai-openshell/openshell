@@ -761,7 +761,10 @@ the decision and the detected route state.
 By default, the supervisor tracks up to three literal `nameserver` entries from
 the host `/etc/resolv.conf` and reloads the file automatically so VPN or network
 switches take effect without restarting running sandboxes. If `/etc/resolv.conf`
-is briefly empty or unreadable, OpenShell keeps the last valid server list. Each
+is briefly empty, unreadable, or has no usable servers, OpenShell keeps the last
+valid list. It skips IPv6 link-local nameservers without an interface scope. To
+use one, set `OPENSHELL_TRUSTED_DNS_SERVER` to a scoped address such as
+`[fe80::1%5]:53`, where `5` is the interface index. Each
 lookup retries timeouts and transport errors within a bounded deadline, rechecks
 `/etc/resolv.conf` once on failure, and falls back to the next configured server
 while returning explicit DNS responses such as `NXDOMAIN` or `REFUSED`
