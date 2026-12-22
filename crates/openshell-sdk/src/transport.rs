@@ -18,6 +18,9 @@ use tonic::transport::{Certificate, Channel, ClientTlsConfig, Endpoint, Identity
 pub(crate) fn is_definitive_transport_error(mut error: &(dyn std::error::Error + 'static)) -> bool {
     let mut invalid_data = false;
     loop {
+        if matches!(error.downcast_ref::<SdkError>(), Some(SdkError::Tls { .. })) {
+            return true;
+        }
         if let Some(error) = error.downcast_ref::<rustls::Error>() {
             return matches!(
                 error,

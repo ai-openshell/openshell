@@ -84,9 +84,19 @@ async fn open_ws(config: &EdgeTunnel) -> Result<WebSocketStream<MaybeTlsStream<T
 
     debug!(url = %config.ws_url, "opening WebSocket to edge");
 
-    let (ws_stream, response) = tokio_tungstenite::connect_async(request)
-        .await
-        .map_err(|e| SdkError::connect(format!("WebSocket connect failed: {e}")))?;
+    let (ws_stream, response) =
+        tokio_tungstenite::connect_async(request)
+            .await
+            .map_err(|error| {
+                let message = format!("WebSocket connect failed: {error}");
+                if config.ws_url.starts_with("wss://")
+                    && crate::transport::is_definitive_transport_error(&error)
+                {
+                    SdkError::tls(message)
+                } else {
+                    SdkError::connect(message)
+                }
+            })?;
 
     let tcp = match ws_stream.get_ref() {
         MaybeTlsStream::Plain(tcp) => Some(tcp),
