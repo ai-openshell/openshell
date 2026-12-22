@@ -23,8 +23,7 @@ case "$1" in
   *) exit 2 ;;
 esac
 
-rev=$(jq -r .nodes.nixpkgs.locked.rev flake.lock)
-rclone=$(nix build --no-link --print-out-paths "github:NixOS/nixpkgs/$rev#rclone^out")
+rclone=$(nix build --no-link --print-out-paths --inputs-from . 'nixpkgs#rclone^out')
 addr=127.0.0.1:18081
 url=http://$addr
 "$rclone/bin/rclone" serve "$protocol" :gcs,env_auth:nv-openshelldev-20260515213431-nix-cache \
