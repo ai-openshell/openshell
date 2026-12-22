@@ -29,11 +29,13 @@ pub struct NofileLimit {
 /// that do not launch workloads directly.
 pub fn raise_nofile_limit() {
     match try_raise_nofile_limit() {
+        // The supervisor's console layer prints only the message of plain
+        // events, so the values belong in it rather than in fields.
         Ok(limit) => tracing::info!(
-            soft = %display_limit(limit.soft),
-            hard = %display_limit(limit.hard),
-            previous_soft = %display_limit(limit.previous_soft),
-            "open file limit"
+            "open file limit soft={} hard={} previous_soft={}",
+            display_limit(limit.soft),
+            display_limit(limit.hard),
+            display_limit(limit.previous_soft)
         ),
         Err(error) => tracing::warn!(%error, "could not raise the open file limit"),
     }
