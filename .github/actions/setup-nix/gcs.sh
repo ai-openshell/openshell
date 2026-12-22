@@ -24,7 +24,17 @@ trap cleanup EXIT
 start_proxy() {
   local protocol="$1"
   local rclone
-  rclone=$(nix build --no-link --print-out-paths --inputs-from . 'nixpkgs#rclone^out')
+  local started=$SECONDS
+  if [[ $protocol == restic && -n ${RCLONE_RELEASE_URL:-} ]]; then
+    rclone=$(mktemp -d)
+    mkdir "$rclone/bin"
+    curl -fsSL --retry 3 "$RCLONE_RELEASE_URL" -o "$rclone/rclone.zip"
+    echo "aa2804e08f48250e71009c727124b6341cd0288465804a9a09d14663cabafbaa  $rclone/rclone.zip" | sha256sum --check
+    unzip -jq "$rclone/rclone.zip" '*/rclone' -d "$rclone/bin"
+  else
+    rclone=$(nix build --no-link --print-out-paths --inputs-from . 'nixpkgs#rclone^out')
+  fi
+  echo "rclone install seconds: $((SECONDS - started))"
   local remote=":gcs,env_auth:$bucket"
   if [[ -n ${GCS_TEST_PREFIX:-} ]]; then
     remote="$remote/$GCS_TEST_PREFIX"
@@ -63,7 +73,7 @@ elif [[ $mode == read ]]; then
   cat >> "$GITHUB_ENV" <<EOF
 NIX_CONFIG<<GCS_NIX_CONFIG
 ${NIX_CONFIG:-}
-extra-substituters = $url?priority=1
+extra-substituters = $url?priority=41
 extra-trusted-public-keys = ${PUBLIC_KEY:?Missing NIX_CACHE_PUBLIC_KEY}
 fallback = true
 GCS_NIX_CONFIG

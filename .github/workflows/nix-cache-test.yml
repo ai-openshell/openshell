@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Temporary read-only replay of run 51126083585, attempt 3. Remove before merge.
-name: Nix cache benchmark
+name: rclone installation benchmark
 on:
   push:
     branches: [ci/nix-gcs-cache/matthewgrossman]
@@ -14,7 +14,7 @@ jobs:
       fail-fast: false
       matrix:
         trial: [1, 2, 3]
-        cache: [baseline, gcs-first, nixos-first]
+        cache: [baseline, nix, github, upstream]
     timeout-minutes: 30
     permissions:
       contents: read
@@ -26,9 +26,16 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          # Evaluate the same derivations as the original publisher.
-          ref: fa4ce60b31f69b832a566612267f1be538dae272
+          fetch-depth: 5
           persist-credentials: false
+      - name: Use the published source with the updated setup script
+        run: |
+          git checkout --detach fa4ce60b31f69b832a566612267f1be538dae272
+          git restore --source="$GITHUB_SHA" .github/actions/setup-nix/gcs.sh
+          case "$CACHE" in
+            github) echo 'RCLONE_RELEASE_URL=https://github.com/rclone/rclone/releases/download/v1.75.0/rclone-v1.75.0-linux-amd64.zip' >> "$GITHUB_ENV" ;;
+            upstream) echo 'RCLONE_RELEASE_URL=https://downloads.rclone.org/v1.75.0/rclone-v1.75.0-linux-amd64.zip' >> "$GITHUB_ENV" ;;
+          esac
       - run: bash tasks/scripts/tmachine-ci.sh enable-kvm
       - uses: ./.github/actions/setup-nix
         with:
@@ -37,12 +44,11 @@ jobs:
       - name: Build both E2E outputs
         shell: bash
         run: |
+          git restore .github/actions/setup-nix/gcs.sh
           args=()
-          case "$CACHE" in
-            baseline) ;;
-            gcs-first) args=(--substituters 'http://127.0.0.1:18081?priority=1 https://cache.nixos.org') ;;
-            nixos-first) args=(--substituters 'https://cache.nixos.org http://127.0.0.1:18081?priority=41') ;;
-          esac
+          if [[ $CACHE != baseline ]]; then
+            args=(--substituters 'https://cache.nixos.org http://127.0.0.1:18081?priority=41')
+          fi
           export TIMEFORMAT='Build seconds: %3R'
           time nix build --no-link --print-out-paths "${args[@]}" \
             .#tmachine .#tmachine-envs.ubuntu 2>&1 | tee "$RUNNER_TEMP/substitutions"
