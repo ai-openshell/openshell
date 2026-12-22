@@ -25,7 +25,20 @@ runs:
       env:
         ENVIRONMENT: ${{ inputs.environment }}
         PACKAGE: ${{ inputs.runner-package }}
-      run: bash tasks/scripts/tmachine-ci.sh build "$ENVIRONMENT" ".#$PACKAGE" | tee "$RUNNER_TEMP/tmachine-paths"
+      run: |
+        if [[ $GITHUB_EVENT_NAME == workflow_dispatch && $GITHUB_REF == refs/heads/ci/nix-gcs-cache/matthewgrossman ]]; then
+          export NIX_CONFIG="$NIX_CONFIG
+        substituters = http://127.0.0.1:18081?priority=1 https://cache.nixos.org
+        max-jobs = 0
+        fallback = false"
+          bash tasks/scripts/tmachine-ci.sh build "$ENVIRONMENT" ".#$PACKAGE" 2>&1 >"$RUNNER_TEMP/tmachine-paths" | tee "$RUNNER_TEMP/restores"
+          test "$(wc -l < "$RUNNER_TEMP/tmachine-paths")" -ge 2
+          while read -r path; do
+            grep -F "copying path '$path' from 'http://127.0.0.1:18081" "$RUNNER_TEMP/restores" | tee -a "$GITHUB_STEP_SUMMARY"
+          done < "$RUNNER_TEMP/tmachine-paths"
+        else
+          bash tasks/scripts/tmachine-ci.sh build "$ENVIRONMENT" ".#$PACKAGE" | tee "$RUNNER_TEMP/tmachine-paths"
+        fi
 
     - uses: google-github-actions/auth@9f7340860df7cdfaba9f643d21e26ff0024a5e77 # v3.1.0
       if: inputs.publish == 'true'
