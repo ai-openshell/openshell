@@ -36,7 +36,7 @@ Select the Istio mode that fits your cluster:
 | Mode | What you get | When to choose it | Setup |
 | --- | --- | --- | --- |
 | Sidecar mode (Istio CNI) | Envoy traffic telemetry and `STRICT` mTLS | Your cluster runs Istio sidecars, or you need multi-node clusters or shared supervisors | [Set up sidecar mode](#set-up-sidecar-mode) |
-| Ambient mesh | Sidecarless mTLS and `ztunnel` L4 traffic monitoring with no proxy container inside sandbox Pods | Your cluster runs Istio ambient mode with dedicated supervisors on a single node | [Set up ambient mesh](#set-up-ambient-mesh) |
+| Ambient mesh | Sidecarless mTLS and `ztunnel` L4 traffic monitoring with no proxy container inside sandbox Pods | Your cluster runs Istio ambient mode | [Set up ambient mesh](#set-up-ambient-mesh) |
 
 Do not enroll the same sandbox namespace in both modes.
 
@@ -392,13 +392,9 @@ What the ambient integration provides:
 - Unchanged OpenShell authentication, workload DNS mediation, and per-sandbox
   network policy enforcement.
 
-Example configuration:
-
-- Uses dedicated supervisors on a single node in the `openshell` namespace
-  and the default workspace.
-- Runs separately from the standard Helm chart (`trusted_sidecar` does not
-  configure ambient mode) and requires a prebuilt interceptor image, a TLS
-  Secret (`istio-ambient-tls`), and gateway interceptor registration.
+The example runs separately from the standard Helm chart (`trusted_sidecar` does
+not configure ambient mode) and requires a prebuilt interceptor image, a TLS
+Secret (`istio-ambient-tls`), and gateway interceptor registration.
 
 Follow the
 [Istio ambient integration README](https://github.com/ai-openshell/openshell/tree/main/examples/istio-ambient)

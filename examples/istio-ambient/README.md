@@ -7,8 +7,8 @@ Istio ambient networking. It disables workload DNS capture, verifies mesh identi
 and supervisor policy, and reconciles pair-specific HBONE allowances. Native
 OpenShell authentication and workload policy remain enabled.
 
-The example uses the `openshell` release and namespace, default workspace,
-dedicated supervisors, and one node. Its ztunnel inspection targets Istio 1.32.1.
+The example uses the `openshell` release and namespace, the default workspace,
+and one node. Its ztunnel inspection targets Istio 1.32.1.
 For a disposable environment and regression checks, see the [lab](lab/README.md).
 
 ## Install
