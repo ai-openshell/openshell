@@ -1,77 +1,53 @@
 # SPDX-License-Identifier: Apache-2.0
-# Temporary branch experiment. Remove before merging #6813.
-name: Nix cache E2E (Ubuntu boot)
+# Temporary read-only replay of run 51126083585, attempt 3. Remove before merge.
+name: GCS cache read-only replay
 on:
   push:
     branches: [ci/nix-gcs-cache/matthewgrossman]
 
 permissions: {}
 
-env:
-  # Isolate disposable signatures under the bucket's 30-day lifecycle rule.
-  GCS_TEST_PREFIX: nar/pr-6813-${{ github.run_id }}-${{ github.run_attempt }}
-
 jobs:
-  publish:
-    name: Boot Ubuntu and publish tmachine
-    timeout-minutes: 60
-    permissions:
-      contents: read
-      id-token: write
-    if: github.repository == 'ai-openshell/openshell' && github.actor_id == '2601844'
-    environment: nix-cache-test-writer
-    runs-on: ubuntu-24.04
-    outputs:
-      public-key: ${{ steps.publish.outputs.public-key }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - run: bash tasks/scripts/tmachine-ci.sh enable-kvm
-      - uses: ./.github/actions/setup-nix
-      - name: Run the Branch E2E Ubuntu boot smoke test
-        run: |
-          bash tasks/scripts/tmachine-ci.sh build ubuntu .#tmachine
-          nix run .#tmachine -- test ubuntu none boot
-      - uses: google-github-actions/auth@9f7340860df7cdfaba9f643d21e26ff0024a5e77 # v3.1.0
-        with:
-          token_format: access_token
-          workload_identity_provider: projects/7962075713/locations/global/workloadIdentityPools/nix-cache/providers/github-actions
-          service_account: nix-cache-writer@nv-openshelldev-20260515213431.iam.gserviceaccount.com
-      - id: publish
-        shell: bash
-        run: |
-          SIGNING_KEY=$(nix key generate-secret --key-name "test-$GITHUB_RUN_ID")
-          echo "::add-mask::$SIGNING_KEY"
-          PUBLIC_KEY=$(nix key convert-secret-to-public <<< "$SIGNING_KEY")
-          echo "public-key=$PUBLIC_KEY" >> "$GITHUB_OUTPUT"
-          export SIGNING_KEY PUBLIC_KEY
-          bash .github/actions/setup-nix/gcs.sh publish .#tmachine .#tmachine-envs.ubuntu
-
   read:
-    name: Restore tmachine and boot Ubuntu again
-    timeout-minutes: 45
+    name: Fetch existing GCS outputs and boot Ubuntu
+    timeout-minutes: 30
     permissions:
       contents: read
       id-token: write
-    needs: publish
     runs-on: ubuntu-24.04
+    env:
+      GCS_TEST_PREFIX: nar/pr-6813-51126083585-3
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          # Evaluate the same derivations as the original publisher.
+          ref: fa4ce60b31f69b832a566612267f1be538dae272
           persist-credentials: false
       - run: bash tasks/scripts/tmachine-ci.sh enable-kvm
       - uses: ./.github/actions/setup-nix
         with:
           gcs-cache: true
-          gcs-public-key: ${{ needs.publish.outputs.public-key }}
-      - name: Require both E2E outputs from GCS on a fresh runner
+          gcs-public-key: test-51126083585:YjEh2UTHyAPSQZHL/ca+sLT2FGHTRl4CnhvKwnzfhLo=
+      - name: Fetch from the previous run with local builds and fallback disabled
         shell: bash
         run: |
+          echo "GCS source: gs://nv-openshelldev-20260515213431-nix-cache/$GCS_TEST_PREFIX/"
           nix build --no-link --print-out-paths --max-jobs 0 --no-fallback \
             .#tmachine .#tmachine-envs.ubuntu 2>&1 > "$RUNNER_TEMP/paths" | tee "$RUNNER_TEMP/substitutions"
+      - name: Show verified GCS hits for both E2E outputs
+        shell: bash
+        run: |
+          grep -F " from 'http://127.0.0.1:18081" "$RUNNER_TEMP/substitutions" | grep -F 'copying path ' > "$RUNNER_TEMP/hits"
           test "$(wc -l < "$RUNNER_TEMP/paths")" -ge 2
-          while read -r path; do
-            grep -F "copying path '$path' from 'http://127.0.0.1:18081" "$RUNNER_TEMP/substitutions"
-          done < "$RUNNER_TEMP/paths"
+          {
+            echo "### GCS read-only replay"
+            echo "Source: gs://nv-openshelldev-20260515213431-nix-cache/$GCS_TEST_PREFIX/"
+            echo
+            echo "Distinct paths fetched through rclone: $(cut -d "'" -f 2 "$RUNNER_TEMP/hits" | sort -u | wc -l)"
+            echo '```'
+            while read -r path; do
+              grep -F "copying path '$path' from " "$RUNNER_TEMP/hits" || exit 1
+            done < "$RUNNER_TEMP/paths"
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
       - run: nix run .#tmachine -- test ubuntu none boot
