@@ -363,3 +363,50 @@ service route. The listener dispatches exact hashed or readable SNI names to
 the correct sandbox instance, validates HTTP Host against SNI, and fences old
 streams when a hostname changes. Readable aliases remain accepted during
 migration; an older gateway omitting the field retains readable routing.
+
+
+## Sandbox logging metrics
+
+These metrics use the `openshell_supervisor_` prefix. `kind` is `log` or `event`; `operation` is `history`, `watch`, `provisioning_events`, or `invalid`; `code` is the gRPC status name.
+
+| Suffix | Type | Meaning |
+| --- | --- | --- |
+| `log_forward_received_total{kind}` | Counter | Gateway records received on the control stream, before validation and queue admission. |
+| `log_written_records_total{kind}` | Counter | Successful live appends from supervisor capture, gateway forwarding, and internal diagnostics. Excludes recovered history and startup replay. |
+| `log_written_bytes_total{kind}` | Counter | Encoded NDJSON bytes written for those appends, including envelope and newline. Successful writes do not guarantee fsync. |
+| `log_write_failures_total{kind,reason}` | Counter | Append I/O errors by bounded error kind. Overlaps drop diagnostics. |
+| `log_dropped_total{reason}` | Counter | Capture or storage failures, including `oversize`, `capture_queue_full`, `capture_queue_closed`, `storage_write`, `storage_access`, and `capture_or_storage`. |
+| `log_append_duration_seconds{kind,outcome}` | Histogram | Append duration for `written` or `failed` attempts, including recovery replay attempts. |
+| `log_storage_wait_seconds` | Histogram | Wait for a shared storage operation slot. |
+| `log_requests_total{operation,code}` | Counter | Completed or cancelled requests. |
+| `log_provisioning_import_total{outcome}` | Counter | Provisioning journal records appended or deduplicated. Successful completion of the `provisioning_events` operation confirms the batch was synced to disk. |
+| `log_request_duration_seconds{operation,code}` | Histogram | Request lifetime; for a watch, the entire stream lifetime. |
+| `log_active_requests{operation}` | Gauge | Requests currently running. |
+| `log_reader_skipped_records_total` | Counter | Broadcast deliveries missed by lagging watchers. Counts across watchers, not unique records lost from storage. |
+| `log_disk_bytes` | Gauge | Current accounted local log bytes. |
+| `log_evicted_records_total` | Counter | Records evicted by retention. |
+| `log_recovered_records_total` | Counter | Imported recovery records. |
+| `log_recovery_total{outcome}` | Counter | Recovery failures classified as `missing_identity`, `rejected`, or `unavailable`. |
+| `log_mirror_total{outcome}` | Counter | Mirror attempts classified as `written` or `failed`. |
+| `log_directories_collected_total` | Counter | Expired log directories collected. |
+| `log_collection_errors_total` | Counter | Log directory collection failures. |
+| `log_startup_failures_total` | Counter | Journals that could not be opened; supervision continues without structured history and preserves the existing files. |
+
+`log_records_total{origin="capture"}` counts successful native capture appends; `origin="forwarded"` counts successful gateway log/event appends. Received records can be rejected by the bounded queue (`forward_queue_full` or `forward_queue_closed`) or validation (`forward_invalid`), or fail during storage. No per-record acknowledgment is sent to the gateway. Use `log_written_records_total` to measure all live log and event volume. Do not add overlapping write, drop, and forwarding counters to estimate unique lost records.
+
+Measure aggregate records per second per managed sandbox:
+
+```promql
+sum(rate(openshell_supervisor_log_written_records_total[5m]))
+  / clamp_min(sum(openshell_supervisor_sandboxes_managed), 1)
+```
+
+Sum `sandboxes_managed` across scrape targets for the fleet count. During handoff, two replicas can temporarily count the same sandbox. The gauge measures admitted ownership, not readiness.
+
+Calculate fleet append p95 from combined histogram buckets:
+
+```promql
+histogram_quantile(0.95,
+  sum by (le) (rate(openshell_supervisor_log_append_duration_seconds_bucket[5m]))
+)
+```

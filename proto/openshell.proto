@@ -3811,7 +3811,15 @@ message SupervisorLogRequest {
   oneof operation {
     GetSandboxLogsRequest history = 1;
     WatchSandboxRequest watch = 2;
+    // Internal durable handoff of bounded pre-session platform events.
+    SupervisorProvisioningEvents provisioning_events = 4;
   }
+}
+
+// Internal gateway-to-supervisor outbox delivery. IDs in event metadata are
+// stable across retry. A successful reply follows a local disk sync.
+message SupervisorProvisioningEvents {
+  repeated PlatformEvent events = 1;
 }
 
 // Length-prefixed protobuf frames on a supervisor log relay. Each frame has a

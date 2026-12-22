@@ -94,7 +94,10 @@ impl LocalLogStore {
         Ok(selection)
     }
 
-    fn visit_reverse(&self, mut visit: impl FnMut(Record, usize) -> bool) -> io::Result<()> {
+    pub(super) fn visit_reverse(
+        &self,
+        mut visit: impl FnMut(Record, usize) -> bool,
+    ) -> io::Result<()> {
         let mut expected = self.sequence;
         for segment in self.segments.iter().rev() {
             let mut reader = ReverseRecords::new(private_read(&segment.path)?)?;

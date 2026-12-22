@@ -46,6 +46,7 @@ mod policy_analysis;
 pub(crate) mod policy_store;
 mod provider_profile_sources;
 mod provider_refresh;
+mod provisioning_journal;
 mod readiness;
 pub mod record_forwarder;
 mod reflection;

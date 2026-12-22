@@ -30,6 +30,10 @@ pub const LATENCY_METRICS: [&str; 3] = [
 
 pub fn describe_metrics() {
     metrics::describe_counter!(
+        "openshell_supervisor_log_provisioning_import_total",
+        "Provisioning journal records appended or deduplicated; relay completion confirms batch sync."
+    );
+    metrics::describe_counter!(
         "openshell_supervisor_log_startup_failures_total",
         metrics::Unit::Count,
         "History stores that could not be opened; supervision continues without structured history."
@@ -546,6 +550,7 @@ impl LogRuntime {
         let operation = match request.operation.as_ref() {
             Some(Operation::History(_)) => "history",
             Some(Operation::Watch(_)) => "watch",
+            Some(Operation::ProvisioningEvents(_)) => "provisioning_events",
             None => "invalid",
         };
         let mut observation = RequestMetrics::new(operation);
@@ -584,6 +589,16 @@ impl LogRuntime {
             .operation
             .ok_or_else(|| Status::invalid_argument("missing log operation"))?
         {
+            Operation::ProvisioningEvents(batch) => {
+                use prost::Message as _;
+                if batch.events.len() > 50 || batch.encoded_len() > 512 * 1024 {
+                    return Err(Status::resource_exhausted(
+                        "provisioning batch exceeds limit",
+                    ));
+                }
+                self.access(move |store| store.import_provisioning_events(batch.events))
+                    .await?;
+            }
             Operation::History(req) => {
                 validate_time(req.since_time.as_ref())?;
                 let limit = if req.lines == 0 {
