@@ -24,12 +24,19 @@ With Istio enabled, you get:
 
 ## Choose an Istio Mode
 
+<Warning>
+Use Istio CNI for this integration. Do not use sidecar injection with
+`istio-init`: it runs as root and grants Linux networking capabilities such as
+`NET_ADMIN` and `NET_RAW` inside the workload Pod. OpenShell does not allow
+those capabilities. Istio CNI must configure traffic redirection outside the Pod.
+</Warning>
+
 Select the Istio mode that fits your cluster:
 
 | Mode | What you get | When to choose it | Setup |
 | --- | --- | --- | --- |
 | Sidecar mode (Istio CNI) | Envoy traffic telemetry and `STRICT` mTLS | Your cluster runs Istio sidecars, or you need multi-node clusters or shared supervisors | [Set up sidecar mode](#set-up-sidecar-mode) |
-| Ambient mesh | Sidecarless mTLS and `ztunnel` L4 traffic monitoring with no proxy container inside sandbox Pods | Your cluster runs Istio ambient mode and fits the current single-node, dedicated-supervisor scope | [Set up ambient mesh](#set-up-ambient-mesh) |
+| Ambient mesh | Sidecarless mTLS and `ztunnel` L4 traffic monitoring with no proxy container inside sandbox Pods | Your cluster runs Istio ambient mode with dedicated supervisors on a single node | [Set up ambient mesh](#set-up-ambient-mesh) |
 
 Do not enroll the same sandbox namespace in both modes.
 
@@ -78,14 +85,6 @@ outside the mesh so they exit cleanly.
 | Shared supervisor Pod | Gateway namespace | Enrolled | Enforces policy for multiple sandboxes |
 | Gateway Pod | Gateway namespace | Enrolled | Serves the API and coordinates sandboxes |
 | Certificate setup Jobs | Gateway namespace | Excluded | Provisions OpenShell certificates |
-
-<Warning>
-Use Istio CNI with sidecars for sandbox Pods. Without Istio CNI, sidecar
-injection uses `istio-init`, which runs as root with networking capabilities
-such as `NET_ADMIN` and `NET_RAW` in the workload Pod. Istio CNI configures
-traffic redirection outside the workload Pod without granting those capabilities
-to its containers.
-</Warning>
 
 ### Prerequisites
 
@@ -393,11 +392,10 @@ What the ambient integration provides:
 - Unchanged OpenShell authentication, workload DNS mediation, and per-sandbox
   network policy enforcement.
 
-Current scope and requirements:
+Example configuration:
 
-- Supports dedicated supervisors on a single node in the `openshell` namespace
-  (default workspace). Shared supervisors, multiple nodes, and managed or
-  operator workspace namespaces are not yet qualified.
+- Uses dedicated supervisors on a single node in the `openshell` namespace
+  and the default workspace.
 - Runs separately from the standard Helm chart (`trusted_sidecar` does not
   configure ambient mode) and requires a prebuilt interceptor image, a TLS
   Secret (`istio-ambient-tls`), and gateway interceptor registration.
@@ -535,24 +533,29 @@ openshell sandbox delete istio-check
 
 ## How DNS and Proxy Ports Stay Protected
 
-The following details apply to Istio CNI sidecar mode.
-
 ### OpenShell DNS mediation
 
-`istio-values.yaml` sets `ISTIO_META_DNS_CAPTURE: "false"` so OpenShell retains
-its virtual workload resolver at `127.0.0.53:53`. Sidecar traffic interception
-and mesh mTLS remain enabled while OpenShell continues mediating workload DNS.
+Both modes preserve OpenShell's virtual workload resolver at `127.0.0.53:53`
+and its DNS policy enforcement. Disable Istio workload DNS capture using the
+mechanism for your mode:
 
-Because `istio-proxy` cannot use the workload's mediated resolver and must reach
-Istiod before mesh routing is established, `host_aliases` supplies Istiod's
-Service IP directly. Istio still verifies Istiod's server hostname and CA. Do
+- In sidecar mode, `istio-values.yaml` sets `ISTIO_META_DNS_CAPTURE: "false"`
+  in the proxy configuration. Sidecar traffic interception and mesh mTLS remain enabled.
+- In ambient mode, the standalone interceptor sets
+  `ambient.istio.io/dns-capture: "false"` on workload Pods. Follow the
+  [ambient example](https://github.com/ai-openshell/openshell/tree/main/examples/istio-ambient)
+  for setup.
+
+In sidecar mode, `istio-proxy` cannot use the workload's mediated resolver and
+must reach Istiod before mesh routing is established. `host_aliases` supplies
+Istiod's Service IP directly. Istio still verifies Istiod's server hostname and CA. Do
 not enable standard cluster DNS on workload Pods as a workaround.
 
 If Istiod's Service `clusterIP` changes, update `host_aliases` in
 `istio-values.yaml`, upgrade the Helm release, and replace affected Pods (or
 stop/start existing sandboxes) to pick up the new mapping.
 
-### Protected proxy management listeners
+### Protected sidecar proxy management listeners
 
 Because `istio-proxy` shares the workload Pod's network namespace,
 `protected_ports` blocks mediated workload connections to proxy management
@@ -637,7 +640,7 @@ container logs for mesh connectivity and host-attachment issues.
 | --- | --- | --- |
 | Projected-token or sidecar-contract admission rejection | Sandbox creation error, gateway logs, and `kubectl -n openshell get pod <pod> -o yaml` | Compare the reported rule (`proxy.image`, `proxy.uid`, `proxy.volumes`, `token.audience`, `container.capabilities`) against `trusted_sidecar` in `istio-values.yaml`. |
 | `workspace-init` fails to seed `/sandbox` | `kubectl -n openshell logs <workload-pod> -c workspace-init` | Confirm the image's initial `/sandbox` contents are readable by the sandbox's non-root group. |
-| Malformed TCP DNS probe | Workload Pod annotations and Istio mesh config | Confirm `proxy.istio.io/config` sets `ISTIO_META_DNS_CAPTURE: "false"` and OpenShell's virtual resolver at `127.0.0.53:53` is active. |
+| Malformed TCP DNS probe | Workload Pod annotations and Istio mesh config | Confirm workload DNS capture is disabled for your mode (`ISTIO_META_DNS_CAPTURE: "false"` for sidecars or `ambient.istio.io/dns-capture: "false"` for ambient) and OpenShell's virtual resolver at `127.0.0.53:53` is active. |
 | Proxy cannot obtain configuration or certificates | `kubectl -n openshell logs <pod> -c istio-proxy` and Pod `spec.hostAliases` | Confirm the `host_aliases` IP matches `istiod`'s current `clusterIP`, `istiod-bootstrap` allows TCP 15012 to the right Istiod selectors, and Istio CA trust is valid. |
 | Injected Pods are Ready, but the control handshake stalls | Sandbox boundary Service port definition | Preserve the driver-generated `tcp-boundary` port name to avoid protocol sniffing, and use matching gateway, supervisor, and sandbox versions. |
 | Injected gateway is Ready, but native TLS or shared supervisor assignments fail | `kubectl -n openshell logs -l app.kubernetes.io/component=supervisor -c supervisor` and gateway Services | Confirm each supervisor logs `gateway accepted the supervisor host`, `service.appProtocol: tcp` is set on gateway, peer, and per-replica Services, and external ingress uses TLS passthrough. |

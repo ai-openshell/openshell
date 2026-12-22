@@ -214,83 +214,9 @@ impl Controller {
         .await??;
         let network: Api<NetworkPolicy> = Api::namespaced(self.client.clone(), ns);
         let mut desired_names = HashSet::new();
-        for workload in observed.items.iter().filter(|p| {
-            p.labels().get(policy::ROLE).map(String::as_str) == Some("workload")
-                && p.metadata.deletion_timestamp.is_none()
-        }) {
-            let Some(pair) = workload.labels().get(policy::PAIR) else {
-                continue;
-            };
-            let Some(owner_uid) = identities.get(pair) else {
-                continue;
-            };
-            if workload
-                .annotations()
-                .get(policy::MANAGED)
-                .map(String::as_str)
-                != Some("true")
-            {
-                continue;
-            }
-            let supervisors: Vec<_> = observed
-                .items
-                .iter()
-                .filter(|p| {
-                    p.labels().get(policy::PAIR) == Some(pair)
-                        && p.labels().get(policy::ROLE).map(String::as_str) == Some("supervisor")
-                        && p.metadata.deletion_timestamp.is_none()
-                })
-                .collect();
-            if supervisors.is_empty() {
-                continue;
-            }
-            ensure!(
-                supervisors.len() == 1,
-                "ambiguous dedicated supervisor pair"
-            );
-            let supervisor = supervisors[0];
-            if workload
-                .status
-                .as_ref()
-                .and_then(|s| s.pod_ip.as_ref())
-                .is_none()
-                || supervisor
-                    .status
-                    .as_ref()
-                    .and_then(|s| s.pod_ip.as_ref())
-                    .is_none()
-            {
-                continue;
-            }
-            for p in [workload, supervisor] {
-                ensure!(
-                    p.owner_references()
-                        .iter()
-                        .any(|o| &o.uid == owner_uid && o.kind == "Sandbox"),
-                    "pair owner mismatch"
-                );
-                ensure!(
-                    p.spec
-                        .as_ref()
-                        .and_then(|s| s.service_account_name.as_deref())
-                        == Some(&self.config.sandbox_account),
-                    "unexpected sandbox ServiceAccount"
-                );
-                ensure!(
-                    p.spec.as_ref().and_then(|s| s.node_name.as_ref())
-                        == tunnel.spec.as_ref().and_then(|s| s.node_name.as_ref()),
-                    "pair is not on the observed ztunnel node"
-                );
-            }
-            ensure!(
-                workload.annotations().get(policy::DNS).map(String::as_str) == Some("false"),
-                "workload DNS capture is enabled"
-            );
-            ensure!(
-                policy::guards_loaded(&dump, ns, &principal, [workload, supervisor]),
-                "ztunnel has not loaded exact guards and pair enrollment"
-            );
-            let desired = policy::allowance(workload, ns)?;
+        for desired in
+            desired_allowances(&self.config, &identities, &observed.items, tunnel, &dump)?
+        {
             let name = desired["metadata"]["name"].as_str().unwrap().to_owned();
             if let Some(current) = network.get_opt(&name).await? {
                 ensure!(
@@ -371,6 +297,103 @@ impl Controller {
         }
         Ok(())
     }
+}
+
+// Plan the full set before changing transport permissions. Shared guard failures
+// remain global; a pair awaiting ztunnel enrollment receives no allowance.
+pub(crate) fn desired_allowances(
+    config: &Config,
+    identities: &BTreeMap<String, String>,
+    pods: &[Pod],
+    tunnel: &Pod,
+    dump: &Value,
+) -> Result<Vec<Value>> {
+    let ns = &config.namespace;
+    let principal = config.principal();
+    ensure!(
+        policy::shared_guards_loaded(dump, ns, &principal),
+        "ztunnel has not loaded exact shared guards"
+    );
+    let mut desired = Vec::new();
+    for workload in pods.iter().filter(|p| {
+        p.labels().get(policy::ROLE).map(String::as_str) == Some("workload")
+            && p.metadata.deletion_timestamp.is_none()
+    }) {
+        let Some(pair) = workload.labels().get(policy::PAIR) else {
+            continue;
+        };
+        let Some(owner_uid) = identities.get(pair) else {
+            continue;
+        };
+        if workload
+            .annotations()
+            .get(policy::MANAGED)
+            .map(String::as_str)
+            != Some("true")
+        {
+            continue;
+        }
+        let supervisors: Vec<_> = pods
+            .iter()
+            .filter(|p| {
+                p.labels().get(policy::PAIR) == Some(pair)
+                    && p.labels().get(policy::ROLE).map(String::as_str) == Some("supervisor")
+                    && p.metadata.deletion_timestamp.is_none()
+            })
+            .collect();
+        if supervisors.is_empty() {
+            continue;
+        }
+        ensure!(
+            supervisors.len() == 1,
+            "ambiguous dedicated supervisor pair"
+        );
+        let supervisor = supervisors[0];
+        if workload
+            .status
+            .as_ref()
+            .and_then(|s| s.pod_ip.as_ref())
+            .is_none()
+            || supervisor
+                .status
+                .as_ref()
+                .and_then(|s| s.pod_ip.as_ref())
+                .is_none()
+        {
+            continue;
+        }
+        for p in [workload, supervisor] {
+            ensure!(
+                p.owner_references()
+                    .iter()
+                    .any(|o| &o.uid == owner_uid && o.kind == "Sandbox"),
+                "pair owner mismatch"
+            );
+            ensure!(
+                p.spec
+                    .as_ref()
+                    .and_then(|s| s.service_account_name.as_deref())
+                    == Some(&config.sandbox_account),
+                "unexpected sandbox ServiceAccount"
+            );
+            ensure!(
+                p.spec.as_ref().and_then(|s| s.node_name.as_ref())
+                    == tunnel.spec.as_ref().and_then(|s| s.node_name.as_ref()),
+                "pair is not on the observed ztunnel node"
+            );
+        }
+        ensure!(
+            workload.annotations().get(policy::DNS).map(String::as_str) == Some("false"),
+            "workload DNS capture is enabled"
+        );
+        // Pending enrollment affects only this pair. Stale allowances for
+        // this pair are removed by reconciliation's desired-name cleanup.
+        if !policy::guards_loaded(dump, ns, &principal, [workload, supervisor]) {
+            continue;
+        }
+        desired.push(policy::allowance(workload, ns)?);
+    }
+    Ok(desired)
 }
 
 struct AbortForward(kube::api::Portforwarder);

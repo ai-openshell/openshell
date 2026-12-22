@@ -57,12 +57,14 @@ Existing unmarked sandboxes and named reusable templates are not adopted.
 ## Scope
 
 The controller fails activation closed when its checks are stale, repairs missing
-allowances, and removes stale allowances after stop or deletion. Cleanup remains
+allowances, and removes stale allowances after stop or deletion. A pair awaiting
+ztunnel enrollment receives no transport allowance; healthy pairs keep theirs.
+Failures of shared mesh guards revoke all allowances. Cleanup remains
 available during controller outages. It has one replica, no leader election, and
 loads TLS and gateway verification keys at startup; rotation requires a restart.
 
-Shared supervisors, multiple nodes, managed/operator workspace namespaces, mesh
-upgrades, and supervisor app/metrics ports remain unqualified. Other NetworkPolicy
+Keep optional supervisor application and metrics listeners disabled; the example's
+mesh guards allow only control traffic. Other NetworkPolicy
 writers remain trusted because Kubernetes policies are additive. Admission does
 not protect against a cluster administrator changing the protection itself, and
 revocation is asynchronous. This external integration is not part of OpenShell's

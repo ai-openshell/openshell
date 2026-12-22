@@ -5085,6 +5085,9 @@ impl KubernetesComputeDriver {
                 agent_gid,
             ),
         )?;
+        if self.config.trusted_sidecar.is_some() {
+            set_workspace_seeder_group(&mut init_containers, agent_gid);
+        }
 
         let mut volumes = object
             .data
@@ -7386,6 +7389,20 @@ fn node_supervisor_pod_affinity(target: &SharedSupervisorTarget) -> serde_json::
     })
 }
 
+/// Apply the mesh-compatible group to fresh and stored workspace seeders.
+/// Keep the seeding command and workspace mounts unchanged across opt-in.
+fn set_workspace_seeder_group(init_containers: &mut [serde_json::Value], gid: u32) {
+    for container in init_containers {
+        if container["name"] == WORKSPACE_INIT_CONTAINER_NAME
+            && let Some(security) = container
+                .get_mut("securityContext")
+                .and_then(serde_json::Value::as_object_mut)
+        {
+            security.insert("runAsGroup".into(), serde_json::json!(gid));
+        }
+    }
+}
+
 /// Replace the stored trusted bootstrap init container in place. Entry order
 /// must not change because `workspace-init` runs the binary it stages.
 fn replace_sandbox_bootstrap_init_container(
@@ -9518,12 +9535,7 @@ fn sandbox_template_to_k8s_with_validated_config(
         // Use the sandbox group instead of the OpenShift-compatible group 0
         // used by the workspace seeder in deployments without this contract.
         if let Some(init) = result["spec"]["initContainers"].as_array_mut() {
-            for container in init {
-                if container["name"] == WORKSPACE_INIT_CONTAINER_NAME {
-                    container["securityContext"]["runAsGroup"] =
-                        serde_json::json!(params.sandbox_gid);
-                }
-            }
+            set_workspace_seeder_group(init, params.sandbox_gid);
         }
         contract.mutate_template(&mut result);
     }
@@ -15104,6 +15116,26 @@ mod tests {
             metadata.get(PROGRESS_ACTIVE_STEP_KEY).map(String::as_str),
             Some(PROGRESS_STEP_STARTING_SANDBOX)
         );
+    }
+
+    #[test]
+    fn stored_workspace_seeder_keeps_its_command_and_mounts_when_normalizing_group() {
+        let mut init = vec![
+            serde_json::json!({"name":SANDBOX_BOOTSTRAP_CONTAINER_NAME,"command":["bootstrap"]}),
+            serde_json::json!({
+                "name":WORKSPACE_INIT_CONTAINER_NAME,
+                "command":["/runtime/openshell-sandbox","seed-private-workspace"],
+                "securityContext":{"runAsUser":1500,"runAsGroup":0,"capabilities":{"drop":["ALL"]}},
+                "volumeMounts":[{"name":WORKSPACE_VOLUME_NAME,"mountPath":WORKSPACE_INIT_MOUNT_PATH}]
+            }),
+            serde_json::json!({"name":"other-init","securityContext":{"runAsGroup":2000}}),
+        ];
+        let mut expected = init.clone();
+        expected[1]["securityContext"]["runAsGroup"] = serde_json::json!(1500);
+        set_workspace_seeder_group(&mut init, 1500);
+        assert_eq!(init, expected);
+        set_workspace_seeder_group(&mut init, 1500);
+        assert_eq!(init, expected, "normalization must be idempotent");
     }
 
     #[test]

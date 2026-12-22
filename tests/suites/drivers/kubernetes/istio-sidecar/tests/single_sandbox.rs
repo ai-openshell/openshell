@@ -4,7 +4,7 @@
 use kube_support::kube::api::ListParams;
 use kube_support::{
     Cluster, KubeResultExt as _,
-    k8s_openapi::api::core::v1::{Pod, Service},
+    k8s_openapi::api::core::v1::{PersistentVolumeClaim, Pod, Service},
 };
 use serde_json::{Value, json};
 use testkit::policy::Endpoint as _;
@@ -50,7 +50,17 @@ async fn pods(cluster: &Cluster, sandbox: &testkit::Sandbox) -> Result<(Pod, Pod
             .get(&owner)
             .await
             .kube_context("read shared owner")?;
-        if let Some(member) = &generation.member {
+        let node_topology = supervisor
+            .metadata
+            .owner_references
+            .iter()
+            .flatten()
+            .any(|owner| owner.controller == Some(true) && owner.kind == "DaemonSet");
+        if node_topology {
+            let member = generation
+                .member
+                .as_ref()
+                .expect("node topology must report its pinned member");
             let node = supervisor
                 .spec
                 .as_ref()
@@ -249,6 +259,27 @@ async fn single_sandbox_sidecar_preserves_supervisor_boundary(cx: &mut Context) 
         .create_ready()
         .await?;
     let (initial, _) = pods(&cluster, &sandbox).await?;
+    let workspace_claim = initial
+        .spec
+        .as_ref()
+        .expect("workload spec")
+        .volumes
+        .iter()
+        .flatten()
+        .find(|volume| volume.name == "workspace")
+        .and_then(|volume| volume.persistent_volume_claim.as_ref())
+        .expect("the Istio fixture requires a persistent workspace")
+        .claim_name
+        .clone();
+    let workspace_uid = cluster
+        .api::<PersistentVolumeClaim>()
+        .get(&workspace_claim)
+        .await
+        .kube_context("read initial workspace PVC")?
+        .metadata
+        .uid;
+    sandbox.exec(["python3", "-c", "from pathlib import Path; Path('/sandbox/istio-upgrade-marker').write_text('retained')"])
+        .await?.success()?;
     let sibling = if shared() {
         let sibling = cx
             .python_sandbox("deny", isolated_policy)
@@ -273,6 +304,19 @@ async fn single_sandbox_sidecar_preserves_supervisor_boundary(cx: &mut Context) 
         }
         verify_proxy_only_token(&workload, false);
         verify_proxy_only_token(&supervisor, true);
+        sandbox.exec(["python3", "-c", "from pathlib import Path; assert Path('/sandbox/istio-upgrade-marker').read_text() == 'retained'"])
+            .await?.success()?;
+        let current_workspace_uid = cluster
+            .api::<PersistentVolumeClaim>()
+            .get(&workspace_claim)
+            .await
+            .kube_context("read current workspace PVC")?
+            .metadata
+            .uid;
+        assert_eq!(
+            current_workspace_uid, workspace_uid,
+            "restart replaced the workspace PVC"
+        );
         if generation == 1 {
             assert_eq!(
                 workload
@@ -397,10 +441,23 @@ print('DIRECT_INGRESS_DENIED')"#
                 .as_ref()
                 .and_then(|owners| owners.iter().find(|owner| owner.kind == "Sandbox"))
                 .expect("sandbox owner");
+            let stored = cluster.sandbox_object(sandbox.name()).await?;
+            let mut init = stored
+                .data
+                .pointer("/spec/podTemplate/spec/initContainers")
+                .and_then(Value::as_array)
+                .expect("stored native init containers")
+                .clone();
+            let seeder = init
+                .iter_mut()
+                .find(|container| container["name"] == "workspace-init")
+                .expect("stored workspace seeder");
+            // Older templates used group 0 for image compatibility before mesh opt-in.
+            seeder["securityContext"]["runAsGroup"] = json!(0);
             let patch = json!({"spec":{"podTemplate":{
                 "metadata":{"labels":{"sidecar.istio.io/inject":null,"example.test/retained":"true"},
                     "annotations":{"sidecar.istio.io/inject":null,"proxy.istio.io/config":null}},
-                "spec":{"hostAliases":null}
+                "spec":{"hostAliases":null,"initContainers":init}
             }}}).to_string();
             kubectl(&[
                 "patch",

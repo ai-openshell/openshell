@@ -21,7 +21,10 @@ Deployment examples and the setup guide are maintained separately under
 
 The prepared environment requires Istio 1.32.1 CNI sidecars, an enforcing CNI,
 Agent Sandbox, and a gateway with the administrator-owned `trusted_sidecar`
-contract. The test uses the namespace selected by `OPENSHELL_TEST_KUBE_NAMESPACE`, an injected HTTP
+contract. Keep the default persistent `/sandbox` workspace enabled: stop/start
+checks simulate a pre-integration group-0 seeder and verify that the same PVC
+and workspace contents survive adoption. The test uses the namespace selected
+by `OPENSHELL_TEST_KUBE_NAMESPACE`, an injected HTTP
 receiver named `upstream` on port 8080, and an injected client Pod named `outside`
 with Python and container name `agent`. The receiver must log request paths,
 return HTTP 200, and require mesh mTLS. The gateway can also be enrolled using

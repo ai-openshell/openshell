@@ -50,36 +50,7 @@ pub fn allowance(pod: &Pod, namespace: &str) -> anyhow::Result<Value> {
 }
 
 pub fn guards_loaded(dump: &Value, namespace: &str, principal: &str, pods: [&Pod; 2]) -> bool {
-    let strict = json!([[[{"notPrincipals":[{"Presence":[]}]}]]]);
-    let deny =
-        json!([[[{"notDestinationPorts":[5500]}]],[[{"notPrincipals":[{"Exact":principal}]}]]]);
-    let allow = json!([[[{"destinationPorts":[5500]}],[{"principals":[{"Exact":principal}]}]]]);
-    let Some(policies) = dump["policies"].as_array() else {
-        return false;
-    };
-    let matches = |ns: &str, name: &str, action: &str, rules: &Value| {
-        policies.iter().any(|p| {
-            p["namespace"] == ns
-                && p["name"] == name
-                && p["action"] == action
-                && p["scope"] == "WorkloadSelector"
-                && p["dryRun"] == false
-                && &p["rules"] == rules
-        })
-    };
-    if !matches(namespace, GUARD, "Deny", &deny) || !matches(namespace, ALLOW, "Allow", &allow) {
-        return false;
-    }
-    let Some(strict_policy) = policies
-        .iter()
-        .find(|p| p["action"] == "Deny" && p["dryRun"] == false && p["rules"] == strict)
-    else {
-        return false;
-    };
-    let Some(strict_ns) = strict_policy["namespace"].as_str() else {
-        return false;
-    };
-    let Some(strict_name) = strict_policy["name"].as_str() else {
+    let Some(guards) = loaded_guard_references(dump, namespace, principal) else {
         return false;
     };
     let Some(workloads) = dump["workloads"].as_array() else {
@@ -101,18 +72,44 @@ pub fn guards_loaded(dump: &Value, namespace: &str, principal: &str, pods: [&Pod
         if w["protocol"] != "HBONE" {
             return false;
         }
-        // Only the supervisor has the inbound guards; both peers must be enrolled.
         pod.labels().get(ROLE).map(String::as_str) != Some("supervisor")
             || w["authorizationPolicies"]
                 .as_array()
-                .is_some_and(|attached| {
-                    [
-                        format!("{namespace}/{GUARD}"),
-                        format!("{namespace}/{ALLOW}"),
-                        format!("{strict_ns}/{strict_name}"),
-                    ]
-                    .iter()
-                    .all(|p| attached.contains(&json!(p)))
-                })
+                .is_some_and(|attached| guards.iter().all(|guard| attached.contains(&json!(guard))))
     })
+}
+
+pub fn shared_guards_loaded(dump: &Value, namespace: &str, principal: &str) -> bool {
+    loaded_guard_references(dump, namespace, principal).is_some()
+}
+
+fn loaded_guard_references(dump: &Value, namespace: &str, principal: &str) -> Option<[String; 3]> {
+    let strict = json!([[[{"notPrincipals":[{"Presence":[]}]}]]]);
+    let deny =
+        json!([[[{"notDestinationPorts":[5500]}]],[[{"notPrincipals":[{"Exact":principal}]}]]]);
+    let allow = json!([[[{"destinationPorts":[5500]}],[{"principals":[{"Exact":principal}]}]]]);
+    let policies = dump["policies"].as_array()?;
+    let matches = |ns: &str, name: &str, action: &str, rules: &Value| {
+        policies.iter().any(|p| {
+            p["namespace"] == ns
+                && p["name"] == name
+                && p["action"] == action
+                && p["scope"] == "WorkloadSelector"
+                && p["dryRun"] == false
+                && &p["rules"] == rules
+        })
+    };
+    if !matches(namespace, GUARD, "Deny", &deny) || !matches(namespace, ALLOW, "Allow", &allow) {
+        return None;
+    }
+    let strict_policy = policies
+        .iter()
+        .find(|p| p["action"] == "Deny" && p["dryRun"] == false && p["rules"] == strict)?;
+    let strict_ns = strict_policy["namespace"].as_str()?;
+    let strict_name = strict_policy["name"].as_str()?;
+    Some([
+        format!("{namespace}/{GUARD}"),
+        format!("{namespace}/{ALLOW}"),
+        format!("{strict_ns}/{strict_name}"),
+    ])
 }

@@ -288,3 +288,59 @@ fn transport_is_pair_scoped_and_owned_by_the_concrete_workload_pod() {
     );
     assert_eq!(p["metadata"]["ownerReferences"][0]["uid"], "workload");
 }
+
+#[test]
+fn pending_pair_does_not_revoke_healthy_pair_but_shared_guard_failure_does() {
+    use clap::Parser;
+    let config = crate::Config::parse_from(["test", "--namespace", "ns"]);
+    let mut dump = dump();
+    dump["policies"][0]["rules"][1][0][0]["notPrincipals"][0]["Exact"] = json!(config.principal());
+    dump["policies"][1]["rules"][0][1][0]["principals"][0]["Exact"] = json!(config.principal());
+    let mut pods = Vec::new();
+    for (pair, prefix) in [("pair", ""), ("pending", "pending-")] {
+        for (role, ip) in [("workload", "10.0.0.1"), ("supervisor", "10.0.0.2")] {
+            let mut p = pod(&format!("{prefix}{role}"), role, ip);
+            p.metadata
+                .labels
+                .as_mut()
+                .unwrap()
+                .insert(policy::PAIR.into(), pair.into());
+            p.metadata.annotations = Some(
+                [
+                    (policy::MANAGED.into(), "true".into()),
+                    (policy::DNS.into(), "false".into()),
+                ]
+                .into(),
+            );
+            p.metadata.owner_references = Some(vec![serde_json::from_value(json!({"apiVersion":"agents.x-k8s.io/v1beta1", "kind":"Sandbox", "name":pair, "uid":pair})).unwrap()]);
+            p.spec = Some(serde_json::from_value(json!({"containers":[], "serviceAccountName":config.sandbox_account, "nodeName":"node"})).unwrap());
+            pods.push(p);
+        }
+    }
+    let tunnel: Pod =
+        serde_json::from_value(json!({"spec":{"containers":[],"nodeName":"node"}})).unwrap();
+    let identities = [
+        ("pair".into(), "pair".into()),
+        ("pending".into(), "pending".into()),
+    ]
+    .into();
+    let plan =
+        || crate::controller::desired_allowances(&config, &identities, &pods, &tunnel, &dump);
+    let desired = plan().unwrap();
+    assert_eq!(desired.len(), 1);
+    assert_eq!(
+        desired[0]["metadata"]["ownerReferences"][0]["uid"],
+        "workload"
+    );
+    // Previously healthy pairs lose their allowance if their own attachment disappears.
+    dump["workloads"][1]["authorizationPolicies"] = json!([]);
+    assert!(
+        crate::controller::desired_allowances(&config, &identities, &pods, &tunnel, &dump)
+            .unwrap()
+            .is_empty()
+    );
+    dump["policies"] = json!([]);
+    assert!(
+        crate::controller::desired_allowances(&config, &identities, &pods, &tunnel, &dump).is_err()
+    );
+}
