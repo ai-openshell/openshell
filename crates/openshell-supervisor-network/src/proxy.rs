@@ -4614,11 +4614,9 @@ fn query_endpoint_credential_guard(
         allow_uninspected_credentials: credentialed
             .iter()
             .all(|guard| guard.allow_uninspected_credentials),
-        // An L4-only credentialed endpoint is uninspected, so plaintext
-        // delivery needs both explicit opt-ins.
         allow_plaintext_credentials: credentialed
             .iter()
-            .all(|guard| guard.allow_plaintext_credentials && guard.allow_uninspected_credentials),
+            .all(|guard| guard.allow_plaintext_credentials),
         has_l7_protocol: credentialed.iter().all(|guard| guard.has_l7_protocol),
         tls: if credentialed
             .iter()
@@ -18868,13 +18866,17 @@ network_policies:
         target: &str,
     ) -> (Vec<u8>, Vec<String>) {
         let request = format!("GET {target} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
-        drive_forward_request_through_handler(endpoint_yaml, request, None).await
+        drive_requests_through_handler(endpoint_yaml, vec![request], None, None).await
     }
 
-    async fn drive_forward_request_through_handler(
+    /// Sends each request after the previous response header block, so a
+    /// `CONNECT` can precede a request inside its tunnel. A refused `CONNECT`
+    /// ends the exchange.
+    async fn drive_requests_through_handler(
         endpoint_yaml: &str,
-        request: String,
+        requests: Vec<String>,
         resolver: Option<Arc<SecretResolver>>,
+        tls_state: Option<Arc<ProxyTlsState>>,
     ) -> (Vec<u8>, Vec<String>) {
         const POLICY_REGO: &str = include_str!("../data/sandbox-policy.rego");
 
@@ -18899,8 +18901,18 @@ network_policies:
             let mut socket = connect_tcp_nodelay_best_effort(("127.0.0.1", proxy_port))
                 .await
                 .unwrap();
-            socket.write_all(request.as_bytes()).await.unwrap();
+            let (last, tunnel) = requests.split_last().expect("at least one request");
             let mut response = Vec::new();
+            for request in tunnel {
+                socket.write_all(request.as_bytes()).await.unwrap();
+                while !response.ends_with(b"\r\n\r\n") {
+                    response.push(socket.read_u8().await.unwrap());
+                }
+                if !response.starts_with(b"HTTP/1.1 200") {
+                    return response;
+                }
+            }
+            socket.write_all(last.as_bytes()).await.unwrap();
             socket.read_to_end(&mut response).await.unwrap();
             response
         });
@@ -18912,7 +18924,7 @@ network_policies:
             engine,
             Arc::new(BinaryIdentityCache::new()),
             Arc::new(AtomicU32::new(std::process::id())),
-            None,
+            tls_state,
             None,
             AgentProposals::default(),
             Arc::new(None),
@@ -18935,12 +18947,14 @@ network_policies:
         (response, denial_stages)
     }
 
-    /// Sends one placeholder-bearing forward request to an L4-only route and
-    /// returns the proxy response with the request the origin received, if any.
+    /// Sends one placeholder-bearing request to a plaintext origin, as a
+    /// forward-proxy request or inside a `CONNECT` tunnel, and returns the
+    /// proxy response with the request the origin received, if any.
     #[cfg(target_os = "linux")]
-    async fn l4_forward_static_credential(
+    async fn static_credential_through_proxy(
         endpoint_options: &[&str],
         deny_key: bool,
+        connect: bool,
     ) -> (String, Option<String>) {
         use std::collections::HashSet;
         let ip = non_loopback_test_ipv4().expect("forward test needs a non-loopback address");
@@ -18969,26 +18983,55 @@ network_policies:
             );
         }
         let marker = &env[key];
-        let request = format!(
-            "GET http://{ip}:{port}/status HTTP/1.1\r\nHost: {ip}:{port}\r\nAuthorization: Bearer {marker}\r\nConnection: close\r\n\r\n"
+        let headers = format!(
+            "Host: {ip}:{port}\r\nAuthorization: Bearer {marker}\r\nConnection: close\r\n\r\n"
         );
+        let requests = if connect {
+            vec![
+                format!("CONNECT {ip}:{port} HTTP/1.1\r\nHost: {ip}:{port}\r\n\r\n"),
+                format!("GET /status HTTP/1.1\r\n{headers}"),
+            ]
+        } else {
+            vec![format!(
+                "GET http://{ip}:{port}/status HTTP/1.1\r\n{headers}"
+            )]
+        };
         let origin = tokio::spawn(async move {
             let (mut stream, _) = listener.accept().await.unwrap();
-            let received = read_http_headers(&mut stream).await;
+            // A tunnel dials the origin before any request, so a connection
+            // that closes without data carries no request.
+            let mut received = Vec::new();
+            while !received.ends_with(b"\r\n\r\n") {
+                let Ok(byte) = stream.read_u8().await else {
+                    return (!received.is_empty())
+                        .then(|| String::from_utf8_lossy(&received).into_owned());
+                };
+                received.push(byte);
+            }
             stream
                 .write_all(
                     b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
                 )
                 .await
                 .unwrap();
-            String::from_utf8(received).unwrap()
+            Some(String::from_utf8(received).unwrap())
         });
         let (response, _) = tokio::time::timeout(
             std::time::Duration::from_secs(5),
-            Box::pin(drive_forward_request_through_handler(
+            Box::pin(drive_requests_through_handler(
                 &endpoint,
-                request,
+                requests,
                 resolver.map(Arc::new),
+                // The CONNECT handler refuses an auto-TLS route without
+                // termination state, even when the tunnel carries plain HTTP.
+                connect.then(|| {
+                    Arc::new(ProxyTlsState::new(
+                        crate::l7::tls::CertCache::new(
+                            crate::l7::tls::SandboxCa::generate().unwrap(),
+                        ),
+                        crate::l7::tls::build_upstream_client_config("").unwrap(),
+                    ))
+                }),
             )),
         )
         .await
@@ -18999,16 +19042,17 @@ network_policies:
         let received = tokio::time::timeout(std::time::Duration::from_millis(500), origin)
             .await
             .ok()
-            .map(|request| request.expect("origin task"));
+            .and_then(|request| request.expect("origin task"));
         (String::from_utf8(response).unwrap(), received)
     }
 
     #[tokio::test]
     #[cfg(target_os = "linux")]
     async fn l4_forward_plaintext_preserves_endpoint_mismatch() {
-        let (response, received) = l4_forward_static_credential(
+        let (response, received) = static_credential_through_proxy(
             &["provider_credentialed: true, allow_uninspected_credentials: true"],
             true,
+            false,
         )
         .await;
         assert!(received.is_none());
@@ -19039,7 +19083,8 @@ network_policies:
             // A credentialed endpoint also needs the uninspected-traffic opt-in.
             &["provider_credentialed: true, allow_plaintext_credentials: true"],
         ] {
-            let (response, received) = l4_forward_static_credential(endpoints, false).await;
+            let (response, received) =
+                static_credential_through_proxy(endpoints, false, false).await;
             assert_eq!(received, None, "unexpected upstream request: {endpoints:?}");
             assert!(
                 response.contains("credential_injection_failed"),
@@ -19058,7 +19103,8 @@ network_policies:
             // Only credentialed endpoints decide when one matches.
             &[ALLOWED, "allow_plaintext_credentials: false"],
         ] {
-            let (response, received) = l4_forward_static_credential(endpoints, false).await;
+            let (response, received) =
+                static_credential_through_proxy(endpoints, false, false).await;
             let received = received.expect("origin must receive the request");
             assert!(
                 received.contains("Authorization: Bearer test-token\r\n"),
@@ -19068,6 +19114,63 @@ network_policies:
                 response.starts_with("HTTP/1.1 204"),
                 "{endpoints:?}: {response}"
             );
+        }
+    }
+
+    #[tokio::test]
+    #[cfg(target_os = "linux")]
+    async fn inspected_forward_sends_static_credential_over_plaintext_only_when_policy_allows() {
+        const INSPECTED: &str = "provider_credentialed: true, protocol: rest, enforcement: enforce, rules: [{ allow: { method: GET, path: '/**' } }]";
+        let allowed = format!("{INSPECTED}, allow_plaintext_credentials: true");
+        for endpoints in [
+            &[INSPECTED][..],
+            // Every credentialed endpoint that matches the route must opt in,
+            // whichever one route selection picks.
+            &[&allowed, INSPECTED],
+            &[INSPECTED, &allowed],
+        ] {
+            let (response, received) =
+                static_credential_through_proxy(endpoints, false, false).await;
+            assert_eq!(received, None, "unexpected upstream request: {endpoints:?}");
+            assert!(
+                response.contains("credential_injection_failed"),
+                "{endpoints:?}: {response}"
+            );
+        }
+
+        let (response, received) = static_credential_through_proxy(&[&allowed], false, false).await;
+        let received = received.expect("origin must receive the request");
+        assert!(
+            received.contains("Authorization: Bearer test-token\r\n"),
+            "{received}"
+        );
+        assert!(response.starts_with("HTTP/1.1 204"), "{response}");
+    }
+
+    #[tokio::test]
+    #[cfg(target_os = "linux")]
+    async fn connect_tunnel_sends_static_credential_over_plaintext_only_when_policy_allows() {
+        for endpoint in [
+            "provider_credentialed: true, allow_uninspected_credentials: true",
+            "provider_credentialed: true, protocol: rest, enforcement: enforce, rules: [{ allow: { method: GET, path: '/**' } }]",
+        ] {
+            let (response, received) =
+                static_credential_through_proxy(&[endpoint], false, true).await;
+            assert_eq!(received, None, "{endpoint}: {response}");
+            assert!(
+                response.contains(r#""error":"credential_"#),
+                "{endpoint}: {response}"
+            );
+
+            let allowed = format!("{endpoint}, allow_plaintext_credentials: true");
+            let (response, received) =
+                static_credential_through_proxy(&[&allowed], false, true).await;
+            let received = received.unwrap_or_else(|| panic!("{endpoint}: {response}"));
+            assert!(
+                received.contains("Authorization: Bearer test-token\r\n"),
+                "{endpoint}: {received}"
+            );
+            assert!(response.contains("HTTP/1.1 204"), "{endpoint}: {response}");
         }
     }
 
@@ -19203,8 +19306,11 @@ network_policies:
                     "POST http://127.0.0.1/graphql?{query} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: {media_type}\r\nContent-Length: {}\r\n\r\n{body}",
                     body.len()
                 );
-                let (_, stages) = Box::pin(drive_forward_request_through_handler(
-                    &endpoint, request, None,
+                let (_, stages) = Box::pin(drive_requests_through_handler(
+                    &endpoint,
+                    vec![request],
+                    None,
+                    None,
                 ))
                 .await;
                 assert_eq!(stages, [stage], "{enforcement} {query} {media_type}");
@@ -19232,8 +19338,11 @@ network_policies:
         // The upstream never responds. The proxy must reject the final headers locally.
         let (response, _) = tokio::time::timeout(
             std::time::Duration::from_secs(5),
-            Box::pin(drive_forward_request_through_handler(
-                &endpoint, request, None,
+            Box::pin(drive_requests_through_handler(
+                &endpoint,
+                vec![request],
+                None,
+                None,
             )),
         )
         .await

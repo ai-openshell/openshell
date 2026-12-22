@@ -688,6 +688,48 @@ mod tests {
     }
 
     #[test]
+    fn plaintext_opt_in_counts_only_where_the_endpoint_admits_credentials() {
+        for (settings, expected) in [
+            (r#""allow_plaintext_credentials":true"#, true),
+            (
+                r#""provider_credentialed":true,"allow_plaintext_credentials":true"#,
+                false,
+            ),
+            (
+                r#""provider_credentialed":true,"allow_uninspected_credentials":true,"allow_plaintext_credentials":true"#,
+                true,
+            ),
+            (
+                r#""provider_credentialed":true,"protocol":"rest","allow_plaintext_credentials":true"#,
+                true,
+            ),
+            (
+                r#""provider_credentialed":true,"protocol":"rest","tls":"skip","allow_plaintext_credentials":true"#,
+                false,
+            ),
+            (
+                r#""provider_credentialed":true,"protocol":"tcp","allow_plaintext_credentials":true"#,
+                false,
+            ),
+            (
+                r#""provider_credentialed":true,"protocol":"rest","enforcement":"unknown-mode","allow_plaintext_credentials":true"#,
+                false,
+            ),
+            (r#""provider_credentialed":true,"protocol":"rest""#, false),
+        ] {
+            let config = serde_json::from_str::<EndpointConfig>(&format!(
+                r#"{{"host":"api.example.com","ports":[8080],{settings}}}"#
+            ))
+            .unwrap();
+            assert_eq!(
+                parse_endpoint_credential_guard(&config).allow_plaintext_credentials,
+                expected,
+                "{settings}"
+            );
+        }
+    }
+
+    #[test]
     fn generic_resolver_enables_rest_body_backstop_without_provider_marker() {
         let val = serde_json::from_str::<EndpointConfig>(
             r#"{"protocol":"rest","host":"api.example.com","ports":[443]}"#,

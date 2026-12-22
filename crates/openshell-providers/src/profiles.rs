@@ -3210,15 +3210,16 @@ pub fn validate_catalog_profiles(
                 }
             }
 
+            let protocol = endpoint.protocol.trim();
             if endpoint.allow_plaintext_credentials
-                && (!endpoint.protocol.trim().is_empty()
-                    || endpoint.tls.trim().eq_ignore_ascii_case("skip"))
+                && (endpoint.tls.trim().eq_ignore_ascii_case("skip")
+                    || !(protocol.is_empty() || openshell_policy::is_http_l7_protocol(protocol)))
             {
                 diagnostics.push(ProfileValidationDiagnostic::error(
                     source,
                     profile_id,
                     format!("endpoints[{index}].allow_plaintext_credentials"),
-                    "allow_plaintext_credentials requires an L4-only endpoint; remove protocol and tls: skip",
+                    openshell_policy::PLAINTEXT_CREDENTIALS_ENDPOINT_ERROR,
                 ));
             }
 
@@ -6483,7 +6484,7 @@ endpoints:
     }
 
     #[test]
-    fn plaintext_credentials_opt_in_is_limited_to_l4_profile_endpoints() {
+    fn plaintext_credentials_opt_in_is_limited_to_http_profile_endpoints() {
         let profile = |settings: &str| {
             parse_profile_yaml(&format!(
                 r"
@@ -6506,7 +6507,14 @@ endpoints:
         assert!(validate_profile_set(&[("raw.yaml".to_string(), l4.clone())]).is_empty());
         assert!(l4.to_proto().endpoints[0].allow_plaintext_credentials);
 
-        for settings in ["    protocol: rest\n    access: full\n", "    tls: skip\n"] {
+        let inspected = profile("    protocol: rest\n    access: full\n");
+        assert!(validate_profile_set(&[("raw.yaml".to_string(), inspected)]).is_empty());
+
+        for settings in [
+            "    protocol: tcp\n",
+            "    tls: skip\n",
+            "    protocol: rest\n    access: full\n    tls: skip\n",
+        ] {
             let diagnostics = validate_profile_set(&[("raw.yaml".to_string(), profile(settings))]);
             assert!(
                 diagnostics.iter().any(|diagnostic| {

@@ -103,7 +103,7 @@ pub struct L7EvalContext {
     /// Bounded, nonblocking sink for privacy-safe tool server endpoint outcomes.
     pub(crate) endpoint_observation_tx: Option<EndpointObservationSender>,
     /// Every endpoint that governs credentials for this route sets
-    /// `allow_plaintext_credentials`. Only L4-only routes consult it.
+    /// `allow_plaintext_credentials`.
     pub(crate) allow_plaintext_credentials: bool,
 }
 
@@ -119,25 +119,20 @@ impl L7EvalContext {
         }
     }
 
-    /// Only the verified origin TLS relay sets the HTTPS scheme default.
-    /// This is independent of the destination port in the endpoint policy.
-    pub(super) fn verified_origin_tls(&self) -> bool {
-        self.request_default_port == Some(443)
-    }
-
     /// Whether the inspected transport is plaintext rather than TLS-terminated.
     fn is_plaintext(&self) -> bool {
         self.request_default_port == Some(80)
     }
 
-    /// The CONNECT handler sets the HTTPS scheme default for the upstream TLS relay.
-    pub(crate) fn has_upstream_tls(&self) -> bool {
+    /// Only the verified origin TLS relay sets the HTTPS scheme default.
+    /// This is independent of the destination port in the endpoint policy.
+    fn has_upstream_tls(&self) -> bool {
         self.request_default_port == Some(443)
     }
 
-    /// An L4-only route delivers provider credentials over upstream TLS, or
-    /// over plaintext HTTP when the policy explicitly allows it.
-    pub(crate) fn l4_delivers_credentials(&self) -> bool {
+    /// Provider credentials go to the upstream over verified TLS, or over
+    /// plaintext HTTP when the policy explicitly allows it.
+    pub(crate) fn delivers_credentials(&self) -> bool {
         self.has_upstream_tls() || (self.is_plaintext() && self.allow_plaintext_credentials)
     }
 
@@ -146,7 +141,7 @@ impl L7EvalContext {
         scoped: Option<Arc<SecretResolver>>,
     ) -> Option<Arc<SecretResolver>> {
         static EMPTY: LazyLock<Arc<SecretResolver>> = LazyLock::new(Arc::default);
-        if self.l4_delivers_credentials() {
+        if self.delivers_credentials() {
             scoped
         } else if let Some(resolver) = scoped {
             Some(Arc::new(resolver.without_values()))
@@ -307,7 +302,7 @@ pub(crate) async fn prepare_inspected_request(
         guard.ensure_current()?;
     }
     let mut scoped = scoped_context_for_request(&scoped, &req).unwrap_or(scoped);
-    if !scoped.verified_origin_tls()
+    if !scoped.delivers_credentials()
         && let Some(resolver) = &mut scoped.secret_resolver
     {
         // Keep placeholder validation, including Basic auth, without exposing
@@ -2672,7 +2667,7 @@ pub(crate) fn upgrade_options<'a>(
 ) -> UpgradeRelayOptions<'a> {
     let websocket_credential_rewrite = config.protocol == L7Protocol::Websocket
         && config.websocket_credential_rewrite
-        && ctx.verified_origin_tls();
+        && ctx.delivers_credentials();
     let deny_uninspected_credentials =
         config.provider_credentialed && !config.allow_uninspected_credentials;
     let websocket_message_policy = if config.protocol == L7Protocol::Websocket {
@@ -4835,7 +4830,7 @@ where
 
         // Log for observability via OCSF HTTP Activity event.
         // Uses redacted_target (path only, no query params) to avoid logging secrets.
-        let has_creds = ctx.l4_delivers_credentials()
+        let has_creds = ctx.delivers_credentials()
             && (ctx.provider_credentials.is_some() || ctx.secret_resolver.is_some());
         {
             let event = HttpActivityBuilder::new(openshell_ocsf::ctx::ctx())
@@ -6627,9 +6622,14 @@ network_policies:
     }
 
     #[tokio::test]
-    async fn inspected_http_substitutes_bound_static_credentials_only_over_upstream_tls() {
+    async fn inspected_http_substitutes_bound_static_credentials_over_tls_or_plaintext_opt_in() {
         for route_selected in [false, true] {
-            for (scheme_port, with_credential) in [(80, false), (80, true), (443, true)] {
+            for (scheme_port, with_credential, opt_in) in [
+                (80, false, false),
+                (80, true, false),
+                (80, true, true),
+                (443, true, false),
+            ] {
                 let (config, engine, mut ctx) = rest_relay_test_context();
                 let state = bound_relay_api_token(&ctx.host, ctx.port, "/v1/**");
                 let header = if with_credential {
@@ -6642,6 +6642,7 @@ network_policies:
                 };
                 ctx.provider_credentials = Some(state);
                 ctx.request_default_port = Some(scheme_port);
+                ctx.allow_plaintext_credentials = opt_in;
                 let (response, forwarded) = run_http_method_relay_case(
                     (config, engine, ctx),
                     route_selected,
@@ -6652,7 +6653,7 @@ network_policies:
                     "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
                 )
                 .await;
-                if scheme_port == 80 && with_credential {
+                if scheme_port == 80 && with_credential && !opt_in {
                     assert!(
                         forwarded.is_empty(),
                         "credentialed plaintext request reached the origin"
@@ -12723,7 +12724,7 @@ network_policies:
         );
     }
 
-    async fn assert_websocket_credential_transport(upstream_scheme_port: u16) {
+    async fn assert_websocket_credential_transport(upstream_scheme_port: u16, opt_in: bool) {
         let data = r#"
 network_policies:
   route_api:
@@ -12776,6 +12777,7 @@ network_policies:
             host: "gateway.example.test".into(),
             port: 443,
             request_default_port: Some(upstream_scheme_port),
+            allow_plaintext_credentials: opt_in,
             policy_name: "route_api".into(),
             binary_path: "/usr/bin/node".into(),
             ancestors: vec![],
@@ -12846,7 +12848,7 @@ network_policies:
             .await
             .unwrap();
 
-        if upstream_scheme_port == 80 {
+        if upstream_scheme_port == 80 && !opt_in {
             let mut first_byte = [0_u8; 1];
             let count = tokio::time::timeout(
                 std::time::Duration::from_secs(1),
@@ -12880,12 +12882,17 @@ network_policies:
 
     #[tokio::test]
     async fn route_selected_websocket_rewrites_text_credentials_after_upgrade() {
-        assert_websocket_credential_transport(443).await;
+        assert_websocket_credential_transport(443, false).await;
     }
 
     #[tokio::test]
     async fn plaintext_websocket_withholds_bound_credentials_after_upgrade() {
-        assert_websocket_credential_transport(80).await;
+        assert_websocket_credential_transport(80, false).await;
+    }
+
+    #[tokio::test]
+    async fn plaintext_websocket_rewrites_bound_credentials_when_policy_allows() {
+        assert_websocket_credential_transport(80, true).await;
     }
 
     #[tokio::test]

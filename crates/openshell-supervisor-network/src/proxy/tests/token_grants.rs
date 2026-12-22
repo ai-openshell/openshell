@@ -163,6 +163,44 @@ async fn plaintext_forward_inspection_requires_tls_only_for_an_admitted_grant() 
 }
 
 #[tokio::test]
+async fn plaintext_forward_inspection_injects_an_admitted_grant_when_policy_allows() {
+    let (config, engine, mut ctx, fixture) = forward_inspection_fixture();
+    ctx.allow_plaintext_credentials = true;
+    let info = crate::l7::L7RequestInfo {
+        action: "POST".into(),
+        target: "/v1/projects".into(),
+        query_params: TestHashMap::new(),
+        graphql: None,
+        jsonrpc: None,
+    };
+    let raw = b"POST http://api.example.test:8080/v1/projects HTTP/1.1\r\nHost: api.example.test:8080\r\nAuthorization: Bearer stale-token\r\nContent-Length: 0\r\n\r\n".to_vec();
+    let prepared = inject_token_grant_for_forward_request(
+        "POST",
+        "/v1/projects",
+        "/v1/projects",
+        raw,
+        &mut ctx,
+        Some(ForwardL7Reevaluation {
+            config: &config,
+            engine: &engine,
+            request_info: &info,
+        }),
+        FORWARD_REQUEST_ID,
+        None,
+        None,
+    )
+    .await
+    .expect("policy allows plaintext credentials");
+    let headers = String::from_utf8(prepared).unwrap();
+    assert!(
+        headers.contains("Authorization: Bearer grant-token\r\n"),
+        "{headers}"
+    );
+    assert!(!headers.contains("stale-token"), "{headers}");
+    fixture.assert_one_request("api.example.test\t8080\t/v1/**\tprovider:access_token");
+}
+
+#[tokio::test]
 async fn forward_inspection_retains_installation_through_guarded_write() {
     let (config, engine, mut ctx, fixture) = forward_inspection_fixture();
     let state = ctx.provider_credentials.as_ref().unwrap().clone();
