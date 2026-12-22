@@ -251,7 +251,17 @@ pub(super) async fn inject_for_admitted_owners_correlated(
             key,
         ))
     } else {
-        select_scoped(snapshot, ctx, request_path, Some(admitted_owners))
+        select_scoped(snapshot, ctx, request_path, Some(admitted_owners)).and_then(|grants| {
+            if !ctx.verified_origin_tls()
+                && let Some((key, _)) = grants.first()
+            {
+                return Err(TokenGrantInjectionError::for_binding(
+                    injection_configuration_failure(),
+                    key,
+                ));
+            }
+            Ok(grants)
+        })
     };
     inject_or_report(
         req,

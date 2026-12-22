@@ -814,6 +814,8 @@ REST, GraphQL, MCP and JSON-RPC inspection use the same credential preparation s
 
 `token_grant_owner` is internal metadata identifying the policy endpoint authorized to grant a credential. The gateway derives it from the provider record and profile policy, or from the active global policy. The supervisor requires that authority to admit the request before acquiring the token. User-authored owner values are ignored.
 
+Use HTTPS for inspected requests that substitute a provider credential or acquire a token grant. The supervisor requires a verified TLS connection to the upstream, including inside CONNECT tunnels. Plain HTTP still works for requests that do not need these credentials. WebSocket text credential rewriting also requires upstream TLS.
+
 Upgrade the gateway before the supervisor: inspected requests with a matching token grant but missing gateway ownership metadata fail with HTTP 502 instead of being sent without authentication.
 
 Later requests use the latest installed provider credentials. If provider state or policy changes while a grant is being obtained, the supervisor rejects the request before sending it upstream. Reconnect and retry after the new configuration is ready. A token-service failure also closes the request without forwarding it; a later connection can retry the grant.

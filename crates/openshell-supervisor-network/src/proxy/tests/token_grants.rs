@@ -44,13 +44,14 @@ fn forward_inspection_fixture() -> (
         Ok("grant-token"),
         false,
     );
+    ctx.request_default_port = Some(80);
     ctx.provider_credentials = Some(fixture.provider_credentials());
     ctx.token_grant_resolver = Some(fixture.resolver());
     (config, engine, ctx, fixture)
 }
 
 #[tokio::test]
-async fn forward_inspection_selects_only_the_owner_admitting_the_request() {
+async fn plaintext_forward_inspection_requires_tls_only_for_an_admitted_grant() {
     for method in ["GET", "POST"] {
         let (config, engine, mut ctx, fixture) = forward_inspection_fixture();
         let info = crate::l7::L7RequestInfo {
@@ -83,8 +84,18 @@ async fn forward_inspection_selects_only_the_owner_admitting_the_request() {
             None,
             None,
         )
-        .await
-        .expect("prepare admitted forward request");
+        .await;
+        fixture.assert_no_requests();
+        if method == "POST" {
+            let error = prepared.expect_err("a selected grant requires upstream TLS");
+            assert!(
+                error
+                    .downcast_ref::<crate::l7::token_grant_injection::TokenGrantInjectionError>()
+                    .is_some()
+            );
+            continue;
+        }
+        let prepared = prepared.expect("an admitted request without a grant can use plain HTTP");
         let rewritten = rewrite_forward_request(
             &prepared,
             prepared.len(),
@@ -96,15 +107,8 @@ async fn forward_inspection_selects_only_the_owner_admitting_the_request() {
         let headers = String::from_utf8(rewritten).unwrap();
         assert!(headers.starts_with(&format!("{method} /v1/projects HTTP/1.1\r\n")));
         assert_eq!(authorization_header_count(&headers), 1);
-        if method == "POST" {
-            fixture.assert_one_request("api.example.test\t8080\t/v1/**\tprovider:access_token");
-            assert!(headers.contains("Authorization: Bearer grant-token\r\n"));
-            assert!(!headers.contains("stale-token"));
-        } else {
-            fixture.assert_no_requests();
-            assert!(headers.contains("Authorization: Bearer stale-token\r\n"));
-            assert!(!headers.contains("grant-token"));
-        }
+        assert!(headers.contains("Authorization: Bearer stale-token\r\n"));
+        assert!(!headers.contains("grant-token"));
     }
 }
 
@@ -113,15 +117,15 @@ async fn forward_inspection_retains_installation_through_guarded_write() {
     let (config, engine, mut ctx, fixture) = forward_inspection_fixture();
     let state = ctx.provider_credentials.as_ref().unwrap().clone();
     let info = crate::l7::L7RequestInfo {
-        action: "POST".into(),
+        action: "GET".into(),
         target: "/v1/projects".into(),
         query_params: TestHashMap::new(),
         graphql: None,
         jsonrpc: None,
     };
-    let raw = b"POST http://api.example.test:8080/v1/projects HTTP/1.1\r\nHost: api.example.test:8080\r\nContent-Length: 0\r\n\r\n".to_vec();
+    let raw = b"GET http://api.example.test:8080/v1/projects HTTP/1.1\r\nHost: api.example.test:8080\r\nContent-Length: 0\r\n\r\n".to_vec();
     let prepared = inject_token_grant_for_forward_request(
-        "POST",
+        "GET",
         "/v1/projects",
         "/v1/projects",
         raw,
@@ -136,8 +140,8 @@ async fn forward_inspection_retains_installation_through_guarded_write() {
         None,
     )
     .await
-    .expect("prepare authenticated request");
-    fixture.assert_one_request("api.example.test\t8080\t/v1/**\tprovider:access_token");
+    .expect("prepare the admitted request without selecting a grant");
+    fixture.assert_no_requests();
     let rewritten = rewrite_forward_request(
         &prepared,
         prepared.len(),
@@ -161,7 +165,7 @@ async fn forward_inspection_retains_installation_through_guarded_write() {
     let (mut client, _app) = tokio::io::duplex(1024);
     let (mut upstream, mut target) = tokio::io::duplex(1024);
     let relay = relay_rewritten_forward_request(
-        "POST",
+        "GET",
         "/v1/projects",
         rewritten,
         &mut client,

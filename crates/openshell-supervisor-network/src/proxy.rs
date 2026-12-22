@@ -3605,7 +3605,6 @@ async fn handle_mediated_connection(
     if tunnel_protocol == TunnelProtocol::Tls {
         // TLS detected — terminate unconditionally.
         if let Some(ref tls) = tls_state {
-            ctx.request_default_port = Some(443);
             // Complete the client handshake before observing the upstream
             // connection. A malformed client handshake provides no evidence
             // of an endpoint network failure.
@@ -3640,6 +3639,7 @@ async fn handle_mediated_connection(
                     return Err(error);
                 }
             };
+            ctx.request_default_port = Some(443);
             let tls_result = async {
                 let Some(relay_context) =
                     relay::prepare_http_relay(l7_route, &network_engine, &decision, &ctx)
@@ -5868,6 +5868,9 @@ async fn inject_token_grant_for_forward_request(
         )?
     };
     if let Some(inspection) = inspection {
+        // This forwarder opens a plain TCP stream to the origin, independently
+        // of the destination port in the absolute-form URI.
+        l7_ctx.request_default_port = Some(80);
         let (request, prepared_ctx, _) = crate::l7::relay::prepare_inspected_request(
             request,
             l7_ctx,
@@ -15347,7 +15350,7 @@ network_policies:
     }
 
     #[test]
-    fn forward_websocket_upgrade_options_enable_native_policy_context() {
+    fn forward_websocket_upgrade_keeps_inspection_without_plaintext_credential_rewrite() {
         let (_, resolver) = SecretResolver::from_provider_env(
             [("DISCORD_BOT_TOKEN".to_string(), "discord-real".to_string())]
                 .into_iter()
@@ -15390,8 +15393,8 @@ network_policies:
             extensions,
             crate::l7::rest::WebSocketExtensionMode::PermessageDeflate
         );
-        assert!(options.websocket.credential_rewrite);
-        assert!(options.secret_resolver.is_some());
+        assert!(!options.websocket.credential_rewrite);
+        assert!(options.secret_resolver.is_none());
         assert!(options.generation_guard.is_some());
         assert!(options.engine.is_some());
         assert!(options.ctx.is_some());
