@@ -676,8 +676,8 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for ResponseCommit<W> {
 /// may still have unread request bytes, so the connection closes. An upstream
 /// that stops accepting the body may have answered first, so its response is
 /// still delivered. Any other upload failure before a response byte returns
-/// [`LiveRequestFailure`] or a body credential error for the caller to answer;
-/// after that, delivery aborts.
+/// [`LiveRequestFailure`] for the caller to answer; after that, delivery
+/// aborts.
 pub(super) async fn relay_live_request_and_response<C, U>(
     req: &L7Request,
     client: &mut C,

@@ -12109,6 +12109,102 @@ mod tests {
         );
     }
 
+    /// A policy reload during a fixed-length upload must stop the rest of
+    /// the body, exactly like a provider credential change: the relay
+    /// revalidates the policy generation before every streamed write.
+    #[tokio::test]
+    async fn relay_fixed_rechecks_policy_generation_mid_upload() {
+        let engine = OpaEngine::from_strings(TEST_POLICY, "network_policies: {}\n").unwrap();
+        let guard = engine
+            .generation_guard(engine.current_generation())
+            .expect("initial generation guard");
+        let guards = BodyGenerationGuards {
+            policy: Some(&guard),
+            // The provider credential generation is held steady for this upload.
+            credentials: None,
+        };
+        let (mut client, mut relay_reader) = tokio::io::duplex(64);
+        let (mut relay_writer, mut upstream) = tokio::io::duplex(4096);
+
+        let relay = relay_fixed(&mut relay_reader, &mut relay_writer, 8, guards);
+        let driver = async {
+            client.write_all(b"first").await.unwrap();
+            let mut seen = vec![0u8; 5];
+            upstream.read_exact(&mut seen).await.unwrap();
+            assert_eq!(&seen, b"first");
+            engine
+                .reload(TEST_POLICY, "network_policies: {}\n")
+                .expect("policy reload");
+            client.write_all(b"xyz").await.unwrap();
+        };
+        let (result, ()) = tokio::join!(relay, driver);
+        let error = result.expect_err("a stale policy generation must stop the upload");
+        assert!(
+            error.to_string().contains("policy generation is stale"),
+            "{error}"
+        );
+        drop(client);
+        drop(relay_writer);
+        drop(relay_reader);
+        let mut rest = Vec::new();
+        upstream.read_to_end(&mut rest).await.unwrap();
+        assert!(
+            rest.is_empty(),
+            "bytes after the reload must not forward: {rest:?}"
+        );
+    }
+
+    /// The chunked relay keeps the same policy-generation check on every
+    /// framing write, including the fresh size line a normalized upload
+    /// emits after each parsed chunk.
+    #[tokio::test]
+    async fn relay_chunked_rechecks_policy_generation_mid_upload() {
+        let engine = OpaEngine::from_strings(TEST_POLICY, "network_policies: {}\n").unwrap();
+        let guard = engine
+            .generation_guard(engine.current_generation())
+            .expect("initial generation guard");
+        let guards = BodyGenerationGuards {
+            policy: Some(&guard),
+            credentials: None,
+        };
+        let (mut client, mut relay_reader) = tokio::io::duplex(64);
+        let (mut relay_writer, mut upstream) = tokio::io::duplex(4096);
+
+        let relay = relay_chunked_with_receipt_protection(
+            &mut relay_reader,
+            &mut relay_writer,
+            &[],
+            guards,
+            false,
+            ChunkFraming::Normalize,
+        );
+        let driver = async {
+            client.write_all(b"5;ext=meta\r\nhello\r\n").await.unwrap();
+            let mut seen = vec![0u8; 10];
+            upstream.read_exact(&mut seen).await.unwrap();
+            assert_eq!(&seen, b"5\r\nhello\r\n");
+            engine
+                .reload(TEST_POLICY, "network_policies: {}\n")
+                .expect("policy reload");
+            client.write_all(b"5\r\nworld\r\n0\r\n\r\n").await.unwrap();
+        };
+        let (result, ()) = tokio::join!(relay, driver);
+        let error = result.expect_err("a stale policy generation must stop the upload");
+        assert!(
+            error.to_string().contains("policy generation is stale"),
+            "{error}"
+        );
+        drop(client);
+        drop(relay_writer);
+        drop(relay_reader);
+        let mut rest = Vec::new();
+        upstream.read_to_end(&mut rest).await.unwrap();
+        assert!(
+            rest.is_empty(),
+            "bytes after the reload must not forward: {rest:?}"
+        );
+    }
+
     /// The credentialed forwarding path normalizes chunk framing the way the
     /// marker-guarded path did: fresh size lines, no client chunk extensions,
     /// validated trailers, and the platform request-id trailer still stripped.
@@ -12321,6 +12417,102 @@ mod tests {
         let text = String::from_utf8_lossy(&forwarded);
         assert!(text.contains("1D;ext=meta\r\nToken: openshell:resolve:env:\r\n"));
         assert!(text.contains("10\r\nAPI_TOKEN-suffix\r\n0\r\nX-Note: plain\r\n\r\n"));
+    }
+
+    /// A `SigV4` chunked upload keeps the client's signed framing byte-for-byte:
+    /// the relay signs only the headers and streams the body with
+    /// `ChunkFraming::Preserve`, so chunk size lines with their
+    /// `chunk-signature` extensions and the trailer block reach the upstream
+    /// unchanged.
+    #[tokio::test]
+    async fn sigv4_chunked_upload_preserves_signed_chunk_framing() {
+        let (_, resolver) = SecretResolver::from_provider_env(
+            [
+                ("AWS_ACCESS_KEY_ID".to_string(), "AKIATESTKEY".to_string()),
+                (
+                    "AWS_SECRET_ACCESS_KEY".to_string(),
+                    "test-secret-key".to_string(),
+                ),
+            ]
+            .into_iter()
+            .collect(),
+        );
+        let resolver = resolver.expect("resolver");
+
+        let head = b"PUT /bucket/key HTTP/1.1\r\nHost: s3.us-east-1.amazonaws.com\r\nX-Amz-Content-Sha256: UNSIGNED-PAYLOAD\r\nTransfer-Encoding: chunked\r\n\r\n";
+        let mut raw_header = head.to_vec();
+        // The first chunk rides in the header read; its size line carries a
+        // chunk-signature extension the client computed.
+        raw_header.extend_from_slice(b"5;chunk-signature=abcdef0123456789\r\nhello\r\n");
+        let req = L7Request {
+            action: "PUT".to_string(),
+            target: "/bucket/key".to_string(),
+            query_params: HashMap::new(),
+            raw_header,
+            body_length: BodyLength::Chunked,
+        };
+        let (mut client_side, mut proxy_client) = tokio::io::duplex(1024);
+        let (mut proxy_upstream, mut upstream_side) = tokio::io::duplex(8192);
+
+        let relay = relay_http_request_with_options_guarded(
+            &req,
+            &mut proxy_client,
+            &mut proxy_upstream,
+            RelayRequestOptions {
+                resolver: Some(&resolver),
+                credential_signing: crate::l7::CredentialSigning::SigV4NoBody,
+                signing_service: "s3",
+                signing_region: "us-east-1",
+                host: "s3.us-east-1.amazonaws.com",
+                port: 443,
+                ..Default::default()
+            },
+        );
+        let driver = async {
+            // The remaining chunks and the signed trailer: written up front,
+            // the relay consumes them as it parses the stream.
+            client_side
+                .write_all(b"5;chunk-signature=fedcba9876543210\r\nworld\r\n")
+                .await
+                .unwrap();
+            client_side
+                .write_all(b"0;chunk-signature=done\r\nX-Amz-Trailer: value\r\n\r\n")
+                .await
+                .unwrap();
+            let mut forwarded = Vec::new();
+            let mut buf = [0u8; 512];
+            while !forwarded.ends_with(b"0;chunk-signature=done\r\nX-Amz-Trailer: value\r\n\r\n") {
+                let count = upstream_side.read(&mut buf).await.unwrap();
+                assert!(count > 0, "upstream closed before the body ended");
+                forwarded.extend_from_slice(&buf[..count]);
+            }
+            upstream_side
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                .await
+                .unwrap();
+            upstream_side.flush().await.unwrap();
+            forwarded
+        };
+        let (result, forwarded) = tokio::join!(relay, driver);
+        result.expect("sigv4 chunked upload must relay");
+        drop(proxy_upstream);
+        drop(proxy_client);
+        drop(client_side);
+        let text = String::from_utf8_lossy(&forwarded);
+        assert!(text.contains("authorization:"), "{text}");
+        assert!(
+            text.contains("5;chunk-signature=abcdef0123456789\r\nhello\r\n"),
+            "the first signed size line must forward intact: {text}"
+        );
+        assert!(
+            text.contains("5;chunk-signature=fedcba9876543210\r\nworld\r\n"),
+            "the second signed size line must forward intact: {text}"
+        );
+        assert!(
+            text.ends_with("0;chunk-signature=done\r\nX-Amz-Trailer: value\r\n\r\n"),
+            "the signed final chunk and trailer must forward intact: {text}"
+        );
+        assert!(!text.contains("openshell:resolve:"), "{text}");
     }
 
     #[tokio::test]
