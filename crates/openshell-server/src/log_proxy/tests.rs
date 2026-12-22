@@ -745,6 +745,81 @@ async fn combined_watch_reconnects_logs_after_the_last_delivered_cursor() {
     assert_eq!(line.message, "after reconnect");
 }
 
+#[tokio::test]
+async fn wrapped_watch_advances_an_existing_supervisor_cursor_before_reconnecting() {
+    let state = test_server_state().await;
+    seed(&state).await;
+    let root = tempfile::tempdir().unwrap();
+    let mut owner = owner(&state, root.path());
+    owner.sink.capture(SandboxLogLine {
+        sandbox_id: "sb-a".into(),
+        message: "before reconnect".into(),
+        ..Default::default()
+    });
+    let mut raw = open(
+        &state,
+        "sb-a",
+        Operation::Watch(WatchSandboxRequest {
+            follow_logs: true,
+            log_tail_lines: 1,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let raw_cursor = read_reply(&mut raw).await.unwrap().event.unwrap().cursor;
+    drop(raw);
+    owner.sink.capture(SandboxLogLine {
+        sandbox_id: "sb-a".into(),
+        message: "before wrapped reconnect".into(),
+        ..Default::default()
+    });
+    let service = OpenShellService::new(state.clone());
+    let mut stream = service
+        .watch_sandbox(authed_request(WatchSandboxRequest {
+            sandbox: "demo".into(),
+            workspace_scope: history_request().workspace_scope,
+            follow_status: true,
+            follow_logs: true,
+            follow_events: true,
+            resume_after_cursor: raw_cursor,
+            log_tail_lines: 1,
+            ..Default::default()
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    let _snapshot = stream.next().await.unwrap().unwrap();
+    let first = stream.next().await.unwrap().unwrap();
+    assert!(matches!(first.payload, Some(Payload::Log(_))));
+    owner.relay.abort();
+    state
+        .supervisor_sessions
+        .remove_if_current("sb-a", "log-session");
+    let warning = tokio::time::timeout(Duration::from_secs(2), stream.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(matches!(warning.payload, Some(Payload::Warning(_))));
+    owner.relay = owner_relay(&state, owner.sink.runtime.clone().unwrap());
+    owner.sink.capture(SandboxLogLine {
+        sandbox_id: "sb-a".into(),
+        message: "after reconnect".into(),
+        ..Default::default()
+    });
+    let next = tokio::time::timeout(Duration::from_secs(3), stream.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(next.cursor > first.cursor);
+    let Some(Payload::Log(line)) = next.payload else {
+        panic!("expected resumed logs");
+    };
+    assert_eq!(line.message, "after reconnect");
+}
+
 #[allow(deprecated)]
 async fn legacy_push(state: &Arc<ServerState>, id: &str, marker: &str) -> Result<(), Status> {
     use crate::auth::principal::{Principal, SandboxIdentitySource, SandboxPrincipal};
