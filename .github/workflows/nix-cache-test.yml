@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Temporary read-only replay of run 51126083585, attempt 3. Remove before merge.
-name: GCS cache read-only replay
+name: Nix cache benchmark
 on:
   push:
     branches: [ci/nix-gcs-cache/matthewgrossman]
@@ -9,7 +9,12 @@ permissions: {}
 
 jobs:
   read:
-    name: Fetch existing GCS outputs and boot Ubuntu
+    name: ${{ matrix.cache }} (${{ matrix.trial }})
+    strategy:
+      fail-fast: false
+      matrix:
+        trial: [1, 2, 3]
+        cache: [baseline, gcs-first, nixos-first]
     timeout-minutes: 30
     permissions:
       contents: read
@@ -17,6 +22,7 @@ jobs:
     runs-on: ubuntu-24.04
     env:
       GCS_TEST_PREFIX: nar/pr-6813-51126083585-3
+      CACHE: ${{ matrix.cache }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -26,28 +32,31 @@ jobs:
       - run: bash tasks/scripts/tmachine-ci.sh enable-kvm
       - uses: ./.github/actions/setup-nix
         with:
-          gcs-cache: true
+          gcs-cache: ${{ matrix.cache != 'baseline' }}
           gcs-public-key: test-51126083585:YjEh2UTHyAPSQZHL/ca+sLT2FGHTRl4CnhvKwnzfhLo=
-      - name: Fetch from the previous run with local builds and fallback disabled
+      - name: Build both E2E outputs
         shell: bash
         run: |
-          echo "GCS source: gs://nv-openshelldev-20260515213431-nix-cache/$GCS_TEST_PREFIX/"
-          nix build --no-link --print-out-paths --max-jobs 0 --no-fallback \
-            .#tmachine .#tmachine-envs.ubuntu 2>&1 > "$RUNNER_TEMP/paths" | tee "$RUNNER_TEMP/substitutions"
-      - name: Show verified GCS hits for both E2E outputs
+          args=()
+          case "$CACHE" in
+            baseline) ;;
+            gcs-first) args=(--substituters 'http://127.0.0.1:18081?priority=1 https://cache.nixos.org') ;;
+            nixos-first) args=(--substituters 'https://cache.nixos.org http://127.0.0.1:18081?priority=41') ;;
+          esac
+          export TIMEFORMAT='Build seconds: %3R'
+          time nix build --no-link --print-out-paths "${args[@]}" \
+            .#tmachine .#tmachine-envs.ubuntu 2>&1 | tee "$RUNNER_TEMP/substitutions"
+      - name: Boot Ubuntu
+        run: nix run .#tmachine -- test ubuntu none boot
+      - name: Report cache sources
         shell: bash
         run: |
-          grep -F " from 'http://127.0.0.1:18081" "$RUNNER_TEMP/substitutions" | grep -F 'copying path ' > "$RUNNER_TEMP/hits"
-          test "$(wc -l < "$RUNNER_TEMP/paths")" -ge 2
+          log="$RUNNER_TEMP/substitutions"
           {
-            echo "### GCS read-only replay"
-            echo "Source: gs://nv-openshelldev-20260515213431-nix-cache/$GCS_TEST_PREFIX/"
-            echo
-            echo "Distinct paths fetched through rclone: $(cut -d "'" -f 2 "$RUNNER_TEMP/hits" | sort -u | wc -l)"
+            echo "### $CACHE"
             echo '```'
-            while read -r path; do
-              grep -F "copying path '$path' from " "$RUNNER_TEMP/hits" || exit 1
-            done < "$RUNNER_TEMP/paths"
+            grep 'will be fetched' "$log"
+            grep 'copying path .* from ' "$log" | cut -d "'" -f 4 | sort | uniq -c
+            grep -E "^/nix/store/|^building '" "$log"
             echo '```'
           } | tee -a "$GITHUB_STEP_SUMMARY"
-      - run: nix run .#tmachine -- test ubuntu none boot
