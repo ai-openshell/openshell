@@ -6192,7 +6192,7 @@ impl ComputeRuntime {
             sandbox.id = %sandbox_id,
         );
         async {
-            let result = self.apply_watch_event_inner(event).await;
+            let result = Box::pin(self.apply_watch_event_inner(event)).await;
             if result.is_err() {
                 crate::otel_tracing::mark_error(&tracing::Span::current());
             }
@@ -6216,15 +6216,29 @@ impl ComputeRuntime {
             }
             Some(watch_sandboxes_event::Payload::PlatformEvent(platform_event)) => {
                 if let Some(event) = platform_event.event {
+                    let event = public_platform_event_from_driver(&event);
+                    if !self
+                        .supervisor_session_ready(&platform_event.sandbox_id)
+                        .await?
+                    {
+                        // Startup progress must not compete with best-effort
+                        // tracing in the bounded forwarding channel. Persist
+                        // before acknowledging this driver watch observation.
+                        Box::pin(
+                            self.store
+                                .journal_provisioning_event(&platform_event.sandbox_id, &event),
+                        )
+                        .await
+                        .map_err(|error| error.to_string())?;
+                        return Ok(());
+                    }
                     self.record_forwarder.platform_event_bus.publish(
                         &platform_event.sandbox_id,
                         openshell_core::proto::SandboxStreamEvent {
                             payload: Some(
-                                openshell_core::proto::sandbox_stream_event::Payload::Event(
-                                    public_platform_event_from_driver(&event),
-                                ),
+                                openshell_core::proto::sandbox_stream_event::Payload::Event(event),
                             ),
-                            // Placeholder: platform_event_bus.publish() stamps the cursor.
+                            // The supervisor assigns its own disk cursor.
                             cursor: String::new(),
                         },
                     );
@@ -14566,6 +14580,54 @@ mod tests {
         };
         let error = validate_driver_watch_event_timestamps(&platform_event).unwrap_err();
         assert!(error.contains("platform_event.event_time"));
+    }
+
+    #[tokio::test]
+    async fn driver_progress_is_journaled_without_a_supervisor_or_forwarding_worker() {
+        let store = Arc::new(Store::connect("sqlite::memory:").await.unwrap());
+        store
+            .put_message(&sandbox_record(
+                "startup",
+                "startup",
+                SandboxPhase::Provisioning,
+            ))
+            .await
+            .unwrap();
+        let runtime = new_test_runtime(store.clone()).await;
+        for reason in ["Scheduled", "Pulling", "Pulled"] {
+            runtime
+                .apply_watch_event(WatchSandboxesEvent {
+                    payload: Some(watch_sandboxes_event::Payload::PlatformEvent(
+                        openshell_core::proto::compute::v1::WatchSandboxesPlatformEvent {
+                            sandbox_id: "startup".into(),
+                            event: Some(DriverPlatformEvent {
+                                reason: reason.into(),
+                                metadata: [(
+                                    "openshell.progress.active_step".into(),
+                                    "pulling_image".into(),
+                                )]
+                                .into(),
+                                ..Default::default()
+                            }),
+                        },
+                    )),
+                })
+                .await
+                .unwrap();
+        }
+        let retained = store.provisioning_events("startup").await.unwrap();
+        assert_eq!(
+            retained
+                .iter()
+                .map(|r| r.event.reason.as_str())
+                .collect::<Vec<_>>(),
+            ["Scheduled", "Pulling", "Pulled"]
+        );
+        assert!(
+            retained
+                .iter()
+                .all(|r| r.event.metadata["openshell.progress.active_step"] == "pulling_image")
+        );
     }
 
     #[test]
