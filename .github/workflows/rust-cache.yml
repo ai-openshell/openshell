@@ -66,13 +66,9 @@ jobs:
         with:
           persist-credentials: false
       - uses: ./.github/actions/setup-nix
-      - uses: google-github-actions/auth@9f7340860df7cdfaba9f643d21e26ff0024a5e77 # v3.1.0
         with:
-          workload_identity_provider: projects/7962075713/locations/global/workloadIdentityPools/nix-cache/providers/github-actions
-          service_account: nix-cache-reader@nv-openshelldev-20260515213431.iam.gserviceaccount.com
-      - run: bash .github/actions/setup-nix/gcs.sh read nix build --no-link .#openshell-test-runner
-        env:
-          PUBLIC_KEY: ${{ vars.NIX_CACHE_PUBLIC_KEY }}
+          gcs-cache: true
+      - run: nix build --no-link .#openshell-test-runner
 
   service-router-envoy:
     name: Service router cache (${{ matrix.arch }})

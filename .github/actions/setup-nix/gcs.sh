@@ -7,20 +7,17 @@ readonly port=${NIX_CACHE_PORT:-18081}
 readonly addr="127.0.0.1:$port"
 readonly url="http://$addr"
 
-if (( $# < 2 )); then
-  echo "Usage: $0 read COMMAND [ARGS...] | publish INSTALLABLE..." >&2
-  exit 2
-fi
 mode=$1
 shift
+key_file=
+pid=
 
-tmp=$(mktemp -d)
 cleanup() {
   if [[ -n ${pid:-} ]]; then
     kill "$pid" 2>/dev/null || true
     wait "$pid" || true
   fi
-  rm -rf "$tmp"
+  if [[ -n ${key_file:-} ]]; then rm -f "$key_file"; fi
 }
 trap cleanup EXIT
 
@@ -29,7 +26,7 @@ start_proxy() {
   local rclone
   rclone=$(nix build --no-link --print-out-paths --inputs-from . 'nixpkgs#rclone^out')
   "$rclone/bin/rclone" serve "$protocol" ":gcs,env_auth:$bucket" \
-    --addr "$addr" --gcs-bucket-policy-only &
+    --addr "$addr" --gcs-bucket-policy-only </dev/null >"$RUNNER_TEMP/rclone-$protocol.log" 2>&1 &
   pid=$!
 
   # Wait for the proxy and verify it can read the cache.
@@ -37,11 +34,12 @@ start_proxy() {
   kill -0 "$pid"
 }
 
-if [[ $mode == publish ]]; then
+if [[ $mode == publish && $# -gt 0 ]]; then
   umask 077
-  printf '%s\n' "${SIGNING_KEY:?Missing NIX_CACHE_SIGNING_KEY}" > "$tmp/key"
+  key_file=$(mktemp)
+  printf '%s\n' "${SIGNING_KEY:?Missing NIX_CACHE_SIGNING_KEY}" > "$key_file"
   unset SIGNING_KEY
-  [[ $(nix key convert-secret-to-public < "$tmp/key") == "$PUBLIC_KEY" ]]
+  [[ $(nix key convert-secret-to-public < "$key_file") == "$PUBLIC_KEY" ]]
 
   # Only WebDAV accepts the HTTP PUTs used by nix copy.
   start_proxy webdav
@@ -51,15 +49,20 @@ if [[ $mode == publish ]]; then
     404) curl -fsS -X MKCOL "$url/nar" ;;
     *) echo "PROPFIND nar/ returned HTTP $status" >&2; exit 1 ;;
   esac
-  nix copy --to "$url?secret-key=$tmp/key" -- "$@"
+  nix copy --to "$url?secret-key=$key_file" -- "$@"
 elif [[ $mode == read ]]; then
   # Restic serves direct Nix cache lookups without directory listings.
   start_proxy restic
-  export NIX_CONFIG="${NIX_CONFIG:-}
+  cat >> "$GITHUB_ENV" <<EOF
+NIX_CONFIG<<GCS_NIX_CONFIG
+${NIX_CONFIG:-}
 extra-substituters = $url?priority=1
-extra-trusted-public-keys = $PUBLIC_KEY
-fallback = true"
-  "$@"
+extra-trusted-public-keys = ${PUBLIC_KEY:?Missing NIX_CACHE_PUBLIC_KEY}
+fallback = true
+GCS_NIX_CONFIG
+EOF
+  # Leave the proxy to the Actions runner's end-of-job process cleanup.
+  trap - EXIT
 else
   exit 2
 fi

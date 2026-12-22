@@ -1,14 +1,18 @@
 # Rust Cache: GCS pilot
 
-From the repository root in a job with reader credentials and `PUBLIC_KEY`,
-prefix any command with `bash .github/actions/setup-nix/gcs.sh read`:
+On eligible pushes, manual dispatches and merge groups, give the job
+`contents: read` and `id-token: write`, then enable the reader:
 
-```shell
-bash .github/actions/setup-nix/gcs.sh read nix develop -c cargo test
+```yaml
+- uses: ./.github/actions/setup-nix
+  with:
+    gcs-cache: true
+- run: nix build --no-link .#openshell-test-runner
 ```
 
-The proxy runs until the command exits. Child processes inherit the extra
-Nix settings. Only the protected writer job should use `publish INSTALLABLE...`.
+The runner stops the proxy at job exit. Shell preparation and subsequent
+steps inherit the extra Nix settings. Leave this off for pull request events:
+Google federation excludes them.
 
 Before merging, protect the `nix-cache-publish` GitHub environment with a
 deployment branch rule allowing only `main` (no tags). Generate a dedicated

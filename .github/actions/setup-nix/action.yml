@@ -5,6 +5,14 @@ name: Setup Nix
 description: Install Determinate Nix, configure Cachix, and optionally prepare the development shell
 
 inputs:
+  gcs-cache:
+    description: Use the GCS Nix cache for this job (requires id-token write)
+    required: false
+    default: "false"
+  gcs-public-key:
+    description: Override the repository NIX_CACHE_PUBLIC_KEY for an isolated test
+    required: false
+    default: ""
   cachix-auth-token:
     description: Token used to write build outputs to Cachix
     required: false
@@ -47,6 +55,20 @@ runs:
         authToken: ${{ inputs.cachix-auth-token }}
         skipPush: ${{ inputs.cachix-auth-token == '' }}
         pushFilter: ${{ steps.cachix.outputs.filter }}
+
+    - name: Authenticate to the GCS cache as a reader
+      if: inputs.gcs-cache == 'true'
+      uses: google-github-actions/auth@9f7340860df7cdfaba9f643d21e26ff0024a5e77 # v3.1.0
+      with:
+        workload_identity_provider: projects/7962075713/locations/global/workloadIdentityPools/nix-cache/providers/github-actions
+        service_account: nix-cache-reader@nv-openshelldev-20260515213431.iam.gserviceaccount.com
+
+    - name: Add GCS to the job's Nix substituters
+      if: inputs.gcs-cache == 'true'
+      shell: bash
+      env:
+        PUBLIC_KEY: ${{ inputs.gcs-public-key || vars.NIX_CACHE_PUBLIC_KEY }}
+      run: bash "$GITHUB_ACTION_PATH/gcs.sh" read
 
     - name: Prepare Nix development shell
       if: inputs.prepare-shell == 'true'
