@@ -71,6 +71,14 @@ scale-down stabilization history, so membership changes and session rebalancing
 can restart that delay. Shortening settling does not shorten membership expiry
 or bypass the chart's minimum interval between single-replica removals.
 
+Gateway CPU/memory KEDA is independent of supervisor topology. Its capacity
+trigger is opt-in via `autoscaling.targetCapacityUtilizationPercentage` and needs
+shared pool observations. With that target unset, the gateway guard reads only
+gateway membership, so dedicated installations need no shared-pool series.
+Dedicated supervisors are gateway-managed and DaemonSets follow node count;
+neither can receive a supervisor HPA or ScaledObject. Supervisor replica
+autoscaling remains limited to shared supervisor Deployments.
+
 Run diagnostics in order and stop once the root cause is clear.
 
 ### Step 1: Check CLI Reachability
@@ -1554,25 +1562,27 @@ OpenShell chart rather than treating missing workload Pods as Pod failures.
 
 #### Shared supervisor high availability
 
-Both gateway and shared supervisor autoscaling support `provider: hpa` (the
-default, CPU/memory only) or `provider: keda` (CPU, memory, and allocated
-capacity, default target 75%). Inspect `kubectl get scaledobjects,hpa -n
+Gateway and shared supervisor Deployment autoscaling support `provider: hpa`
+(the default, CPU/memory only) or `provider: keda`. Gateway KEDA capacity is
+opt-in; its shared supervisor Deployment counterpart defaults to 75%.
+Inspect `kubectl get scaledobjects,hpa -n
 <namespace>` before changing replicas. KEDA creates `keda-hpa-*`; the chart
 suppresses its native HPA for that deployment. The largest trigger
 recommendation wins. CPU uses Metrics Server and a positive CPU request;
 absolute memory targets do not depend on memory requests. The native HPA
 supports those same resource targets without KEDA or Prometheus.
 
-For KEDA, check Prometheus `up` and the
+For KEDA with shared capacity signals, check Prometheus `up` and the
 `openshell_server_supervisor_pool_*` gauges. Each gateway reports a replicated
 pool snapshot, including prepared runtime capacity; do not sum snapshots.
 Queries use the `namespace` and `openshell_release` scrape labels and OpenShell's
 gateway/pool membership. No kube-state-metrics installation is required. Check
 `openshell_server_gateway_members`, `openshell_server_gateway_membership_stable`,
 and `openshell_server_gateway_membership_snapshot_timestamp_seconds` as well.
-The `membership-guard` Value trigger returns one to hold the current replica
-count until membership settles for 30 seconds, ownership resolves, and the live
-pool can spare one member. Missing or stale observations fail that guard,
+With capacity signals, the `membership-guard` Value trigger returns one to hold
+the current replica count until membership settles, ownership resolves, and the
+live pool can spare one member. Resource-only gateway KEDA checks only gateway
+membership. Missing or stale observations fail the applicable guard,
 blocking scale-in. The independent capacity, CPU, and memory triggers can still
 request scale-up. KEDA policies must remove at most one Pod per period and
 allow at least 30 + snapshotMaxAgeSeconds + 2 * pollingInterval seconds between

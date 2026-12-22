@@ -322,6 +322,94 @@ def main():
             }
         )
     args.output.mkdir(parents=True, exist_ok=True)
+    # Resource-only gateways need no supervisor pool. Exercise the actual
+    # rendered guard in all topologies, including absent/stale membership.
+    resource_guards = []
+    for topology in (None, "gateway", "node"):
+        command = [
+            "helm",
+            "template",
+            "openshell",
+            "deploy/helm/openshell",
+            "--namespace",
+            "openshell",
+            "--kube-version",
+            "1.33.0",
+            "--values",
+            "deploy/helm/openshell/tests/fixtures/keda-resource-only-values.yaml",
+            "--set",
+            "agentSandbox.preflight.enabled=false",
+            "--show-only",
+            "templates/autoscaling.yaml",
+        ]
+        if topology is not None:
+            override = args.output / f"{topology}.yaml"
+            override.write_text(
+                yaml.safe_dump(
+                    {
+                        "gatewayConfig": {
+                            "openshell.drivers.kubernetes": {
+                                "supervisor_topology": topology
+                            }
+                        }
+                    }
+                )
+            )
+            command += ["--values", str(override)]
+        result = subprocess.run(
+            command, cwd=ROOT, check=True, capture_output=True, text=True
+        )
+        documents = [doc for doc in yaml.safe_load_all(result.stdout) if doc]
+        assert len(documents) == 1
+        triggers = documents[0]["spec"]["triggers"]
+        assert not any(trigger.get("name") == "capacity" for trigger in triggers)
+        guard = next(
+            trigger for trigger in triggers if trigger.get("name") == "membership-guard"
+        )
+        expression = guard["metadata"]["query"]
+        assert "supervisor_pool" not in expression
+        resource_guards.append(expression)
+    assert len(set(resource_guards)) == 1
+    for name, series, expected in [
+        ("stable gateways without a shared pool", gateway_series(members=3), 0),
+        (
+            "pool state is irrelevant without a capacity trigger",
+            gateway_series(members=3) + pool_series(safe=0, snapshot=0),
+            0,
+        ),
+        ("unsettled gateway membership", gateway_series(members=3, stable=0), 1),
+        ("last live gateway", gateway_series(members=1), 1),
+        ("missing gateway membership", [], None),
+        ("stale gateway membership", gateway_series(snapshot=1), None),
+        ("invalidated gateway membership", gateway_series(snapshot=0), None),
+        (
+            "one unsettled observer",
+            gateway_series() + gateway_series(stable=0, instance="gateway-b"),
+            1,
+        ),
+        (
+            "one observer sees fewer members",
+            gateway_series() + gateway_series(members=1, instance="gateway-b"),
+            1,
+        ),
+    ]:
+        tests.append(
+            {
+                "name": f"resource-only gateway: {name}",
+                "interval": "15s",
+                "input_series": series,
+                "promql_expr_test": [
+                    {
+                        "expr": resource_guards[0],
+                        "eval_time": "2m",
+                        "exp_samples": []
+                        if expected is None
+                        else [{"labels": "{}", "value": expected}],
+                    }
+                ],
+            }
+        )
+        check_count += 1
     (args.output / "queries.yaml").write_text(
         yaml.safe_dump({"evaluation_interval": "15s", "tests": tests})
     )
