@@ -67,7 +67,7 @@ runs:
       if: inputs.gcs-cache == 'true'
       shell: bash
       env:
-        PUBLIC_KEY: ${{ inputs.gcs-public-key }}
+        NIX_GCS_CACHE_PUBLIC_KEY: ${{ inputs.gcs-public-key }}
       run: bash "$GITHUB_ACTION_PATH/gcs.sh" read
 
     - name: Prepare Nix development shell

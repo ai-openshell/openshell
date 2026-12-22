@@ -12,7 +12,7 @@ On eligible pushes, manual dispatches and merge groups, give the job
 - uses: ./.github/actions/setup-nix
   with:
     gcs-cache: true
-    gcs-public-key: ${{ vars.NIX_CACHE_PUBLIC_KEY }}
+    gcs-public-key: ${{ vars.NIX_GCS_CACHE_PUBLIC_KEY }}
 - run: nix build --no-link .#openshell-test-runner
 ```
 
@@ -23,8 +23,8 @@ Google federation excludes them.
 Before merging, protect the `nix-cache-publish` GitHub environment with a
 deployment branch rule allowing only `main` (no tags). Generate a dedicated
 Nix signing key outside the checkout. Store the private key as the environment
-secret `NIX_CACHE_SIGNING_KEY` and its full `nix key convert-secret-to-public`
-output as the repository variable `NIX_CACHE_PUBLIC_KEY`. Set the variable
+secret `NIX_GCS_CACHE_SIGNING_KEY` and its full `nix key convert-secret-to-public`
+output as the repository variable `NIX_GCS_CACHE_PUBLIC_KEY`. Set the variable
 last: it enables GCS in Release Dev. Confirm Actions allows `google-github-actions/auth`
 and `id-token: write` for Google Workload Identity Federation.
 

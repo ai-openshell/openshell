@@ -141,7 +141,7 @@ jobs:
       id-token: write
     uses: ./.github/workflows/e2e-suites.yml
     with:
-      gcs-cache: &gcs-cache ${{ github.repository == 'ai-openshell/openshell' && github.ref == 'refs/heads/main' && vars.NIX_CACHE_PUBLIC_KEY != '' }}
+      gcs-cache: &gcs-cache ${{ github.repository == 'ai-openshell/openshell' && github.ref == 'refs/heads/main' && vars.NIX_GCS_CACHE_PUBLIC_KEY != '' }}
       family: conformance
       cancel-in-progress: false
       source-sha: ${{ needs.prepare-integration.outputs.source_sha }}

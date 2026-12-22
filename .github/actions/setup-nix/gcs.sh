@@ -2,7 +2,7 @@
 set -euo pipefail
 
 readonly bucket=nv-openshelldev-20260515213431-nix-cache
-readonly port=${NIX_CACHE_PORT:-18081}
+readonly port=${NIX_GCS_CACHE_PORT:-18081}
 [[ $port =~ ^[1-9][0-9]{0,4}$ && $port -le 65535 ]] || exit 2
 readonly addr="127.0.0.1:$port"
 readonly url="http://$addr"
@@ -34,14 +34,7 @@ start_proxy() {
   else
     rclone=$(nix build --no-link --print-out-paths --inputs-from . 'nixpkgs#rclone^out')
   fi
-  local remote=":gcs,env_auth:$bucket"
-  if [[ -n ${GCS_TEST_PREFIX:-} ]]; then
-    remote="$remote/$GCS_TEST_PREFIX"
-    if [[ $protocol == webdav ]]; then
-      printf 'StoreDir: /nix/store\n' | "$rclone/bin/rclone" rcat --gcs-bucket-policy-only "$remote/nix-cache-info"
-    fi
-  fi
-  "$rclone/bin/rclone" serve "$protocol" "$remote" \
+  "$rclone/bin/rclone" serve "$protocol" ":gcs,env_auth:$bucket" \
     --addr "$addr" --gcs-bucket-policy-only </dev/null >"$RUNNER_TEMP/rclone-$protocol.log" 2>&1 &
   pid=$!
 
@@ -53,9 +46,9 @@ start_proxy() {
 if [[ $mode == publish && $# -gt 0 ]]; then
   umask 077
   key_file=$(mktemp)
-  printf '%s\n' "${SIGNING_KEY:?Missing NIX_CACHE_SIGNING_KEY}" > "$key_file"
-  unset SIGNING_KEY
-  [[ $(nix key convert-secret-to-public < "$key_file") == "$PUBLIC_KEY" ]]
+  printf '%s\n' "${NIX_GCS_CACHE_SIGNING_KEY:?Missing NIX_GCS_CACHE_SIGNING_KEY}" > "$key_file"
+  unset NIX_GCS_CACHE_SIGNING_KEY
+  [[ $(nix key convert-secret-to-public < "$key_file") == "$NIX_GCS_CACHE_PUBLIC_KEY" ]]
 
   # Only WebDAV accepts the HTTP PUTs used by nix copy.
   start_proxy webdav
@@ -73,7 +66,7 @@ elif [[ $mode == read ]]; then
 NIX_CONFIG<<GCS_NIX_CONFIG
 ${NIX_CONFIG:-}
 extra-substituters = $url?priority=41
-extra-trusted-public-keys = ${PUBLIC_KEY:?Missing NIX_CACHE_PUBLIC_KEY}
+extra-trusted-public-keys = ${NIX_GCS_CACHE_PUBLIC_KEY:?Missing NIX_GCS_CACHE_PUBLIC_KEY}
 fallback = true
 GCS_NIX_CONFIG
 EOF

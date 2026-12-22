@@ -1,0 +1,35 @@
+# SPDX-License-Identifier: Apache-2.0
+# One-off seed for #6813. Remove before merging.
+name: Seed shared GCS cache for conformance
+on:
+  push:
+    branches: [ci/nix-gcs-cache/matthewgrossman]
+permissions: {}
+jobs:
+  seed:
+    if: >-
+      github.repository == 'ai-openshell/openshell' && github.actor_id == '2601844' &&
+      vars.NIX_GCS_CACHE_PUBLIC_KEY != '' &&
+      startsWith(github.event.head_commit.message, 'test(ci): seed shared GCS cache for conformance')
+    environment: nix-cache-test-writer
+    permissions:
+      contents: read
+      id-token: write
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: bash tasks/scripts/tmachine-ci.sh enable-kvm
+      - uses: ./.github/actions/setup-nix
+        with:
+          gcs-cache: true
+          gcs-public-key: ${{ vars.NIX_GCS_CACHE_PUBLIC_KEY }}
+      - uses: ./.github/actions/build-tmachine
+        with:
+          environment: ubuntu-k3s
+          runner-package: openshell-test-runner-prebuilt
+          publish: true
+          public-key: ${{ vars.NIX_GCS_CACHE_PUBLIC_KEY }}
+          signing-key: ${{ secrets.NIX_GCS_CACHE_SIGNING_KEY }}
