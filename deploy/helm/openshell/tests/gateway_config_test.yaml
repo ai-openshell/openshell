@@ -51,6 +51,46 @@ tests:
       - matchRegex:
           path: data["gateway.toml"]
           pattern: '(?m)^enable_gateway_service_routing\s*=\s*false$'
+  - it: leaves gateway application auth disabled by the runtime default when omitted
+    template: templates/gateway-config.yaml
+    asserts:
+      - notMatchRegex:
+          path: data["gateway.toml"]
+          pattern: 'enable_gateway_service_auth\s*='
+
+  - it: enables application auth without enabling the app listener
+    template: templates/gateway-config.yaml
+    set:
+      gatewayConfig:
+        openshell.gateway:
+          enable_gateway_service_auth: true
+    asserts:
+      - matchRegex:
+          path: data["gateway.toml"]
+          pattern: '(?m)^enable_gateway_service_auth\s*=\s*true$'
+
+  - it: disables application auth through canonical configuration
+    template: templates/gateway-config.yaml
+    set:
+      gatewayConfig:
+        openshell.gateway:
+          enable_gateway_service_auth: false
+    asserts:
+      - matchRegex:
+          path: data["gateway.toml"]
+          pattern: '(?m)^enable_gateway_service_auth\s*=\s*false$'
+
+  - it: renders exact trusted browser login origins
+    template: templates/gateway-config.yaml
+    set:
+      gatewayConfig:
+        openshell.gateway:
+          service_auth_login_origins:
+            - https://gateway.example.com:8443
+    asserts:
+      - matchRegex:
+          path: data["gateway.toml"]
+          pattern: 'service_auth_login_origins\s*=\s*\["https://gateway\.example\.com:8443"\]'
 
   - it: disables the WebSocket tunnel unless explicitly enabled for an edge proxy
     template: templates/gateway-config.yaml
@@ -266,6 +306,21 @@ tests:
           path: data["gateway.toml"]
           pattern: '(?ms)\[openshell\.drivers\.kubernetes\.resource_admission\]\s*enabled\s*=\s*false'
 
+  - it: renders the caller image-pull Secret opt-in from gatewayConfig
+    template: templates/gateway-config.yaml
+    set:
+      gatewayConfig:
+        openshell.drivers.kubernetes:
+          allow_driver_config: true
+          allow_driver_config_image_pull_secrets: true
+    asserts:
+      - matchRegex:
+          path: data["gateway.toml"]
+          pattern: '(?m)^allow_driver_config\s*=\s*true$'
+      - matchRegex:
+          path: data["gateway.toml"]
+          pattern: '(?m)^allow_driver_config_image_pull_secrets\s*=\s*true$'
+
   - it: renders replacement labels and literal workspace substitution
     template: templates/gateway-config.yaml
     set:
@@ -340,10 +395,10 @@ tests:
     asserts:
       - matchRegex:
           path: data["gateway.toml"]
-          pattern: 'supervisor_image\s*=\s*"registry\.example\.com/openshell/supervisor:v0\.1\.0"'
+          pattern: 'supervisor_image\s*=\s*"registry\.example\.com/ai-openshell/supervisor:v0\.1\.0"'
       - matchRegex:
           path: data["gateway.toml"]
-          pattern: 'sandbox_runtime_image\s*=\s*"registry\.example\.com/openshell/sandbox:v0\.1\.0"'
+          pattern: 'sandbox_runtime_image\s*=\s*"registry\.example\.com/ai-openshell/sandbox:v0\.1\.0"'
 
   - it: lets an individual registry override the global registry
     template: templates/statefulset.yaml
@@ -365,7 +420,7 @@ tests:
     asserts:
       - equal:
           path: spec.template.spec.containers[0].image
-          value: registry.example.com/openshell/gateway:v0.1.0
+          value: registry.example.com/ai-openshell/gateway:v0.1.0
 
   - it: defaults a repository-only sandbox image to latest
     template: templates/gateway-config.yaml
@@ -946,7 +1001,7 @@ tests:
     asserts:
       - matchRegex:
           path: data["gateway.toml"]
-          pattern: 'supervisor_image\s*=\s*"ghcr\.io/nvidia/openshell/supervisor:0\.0\.0"'
+          pattern: 'supervisor_image\s*=\s*"quay\.io/ai-openshell/supervisor:0\.0\.0"'
 
   - it: uses the gateway built-in sandbox runtime image by default
     template: templates/gateway-config.yaml
@@ -995,7 +1050,7 @@ tests:
     asserts:
       - matchRegex:
           path: data["gateway.toml"]
-          pattern: 'supervisor_image\s*=\s*"ghcr\.io/nvidia/openshell/supervisor:1\.2\.3"'
+          pattern: 'supervisor_image\s*=\s*"quay\.io/ai-openshell/supervisor:1\.2\.3"'
 
   - it: renders a supervisor repository override with the default chart tag
     template: templates/gateway-config.yaml
@@ -1044,7 +1099,10 @@ tests:
     asserts:
       - notMatchRegex:
           path: data["gateway.toml"]
-          pattern: 'image_pull_secrets\s*='
+          # Anchored to the start of a line so the opt-in flag
+          # `allow_driver_config_image_pull_secrets` is not a false match; this
+          # guards only the driver's sandbox `image_pull_secrets` list field.
+          pattern: '(?m)^\s*image_pull_secrets\s*='
 
   - it: renders allowed pod annotations and labels for the Kubernetes driver
     template: templates/gateway-config.yaml
@@ -1800,7 +1858,7 @@ tests:
     asserts:
       - equal:
           path: spec.template.spec.terminationGracePeriodSeconds
-          value: 30
+          value: 60
 
   - it: keeps an explicit termination grace period
     template: templates/statefulset.yaml

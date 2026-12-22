@@ -488,6 +488,7 @@ pub struct GatewayVerificationKey {
 #[serde(deny_unknown_fields)]
 pub struct SandboxRuntimeDescriptor {
     /// Stable identity of the boundary, normally the sandbox ID.
+    /// Empty only while a physical runtime is prepared before assignment.
     pub boundary_id: String,
     /// Immutable driver-owned workload generation.
     pub generation: String,
@@ -545,6 +546,7 @@ impl SandboxRuntimeDescriptor {
 #[serde(deny_unknown_fields)]
 pub struct BoundaryConfig {
     /// Stable identity expected in every authenticated request.
+    /// Empty for a prepared runtime awaiting a physically bound gateway token.
     pub boundary_id: String,
     /// Immutable driver-owned workload generation.
     pub generation: String,
@@ -580,6 +582,10 @@ pub struct BoundaryConfig {
     /// Driver-resolved environment exposed only to workload processes.
     #[serde(default)]
     pub child_env: std::collections::HashMap<String, String>,
+    /// Administrator-owned destination ports denied to workload processes.
+    /// Empty is omitted so unchanged configurations remain readable by older runtimes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub protected_ports: Vec<u16>,
 }
 
 /// Default time a runtime keeps a workload frozen, after losing its
@@ -625,8 +631,26 @@ impl fmt::Debug for BoundaryConfig {
             .field("workload_identity", &self.workload_identity)
             .field("provisioning_evidence", &self.provisioning_evidence)
             .field("child_env_keys", &self.child_env.keys().collect::<Vec<_>>())
+            .field("protected_ports", &self.protected_ports)
             .finish()
     }
+}
+
+/// Validate administrator-owned destination-port reservations.
+///
+/// Port 53 remains available for the mandatory workload DNS relay.
+///
+/// # Errors
+/// Returns an error for zero, DNS, duplicate, or more than 64 ports.
+pub fn validate_protected_ports(ports: &[u16]) -> Result<(), String> {
+    if ports.len() > 64 || ports.iter().any(|port| matches!(port, 0 | 53)) {
+        return Err("expected at most 64 nonzero ports excluding DNS port 53".into());
+    }
+    let unique: std::collections::BTreeSet<_> = ports.iter().collect();
+    if unique.len() != ports.len() {
+        return Err("protected ports must be unique".into());
+    }
+    Ok(())
 }
 
 impl BoundaryConfig {
@@ -862,6 +886,11 @@ pub enum Request {
     /// plane.
     OpenMediation,
     AcceptNetwork,
+    ReadProcessEvents {
+        /// `None` resumes after the last sequence a reader acknowledged.
+        after_sequence: Option<u64>,
+        wait: bool,
+    },
 }
 
 impl Request {
@@ -975,6 +1004,14 @@ impl fmt::Debug for Request {
                 .finish(),
             Self::OpenMediation => formatter.write_str("OpenMediation"),
             Self::AcceptNetwork => formatter.write_str("AcceptNetwork"),
+            Self::ReadProcessEvents {
+                after_sequence,
+                wait,
+            } => formatter
+                .debug_struct("ReadProcessEvents")
+                .field("after_sequence", after_sequence)
+                .field("wait", wait)
+                .finish(),
         }
     }
 }
@@ -1040,6 +1077,30 @@ pub enum Response {
         kind: BoundaryErrorKind,
         message: String,
     },
+    ProcessEvents {
+        events: Vec<ProcessEventWire>,
+        /// Events after the requested sequence that are no longer retained.
+        lost: u64,
+    },
+}
+
+/// A workload process the runtime started directly, launched or exited.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProcessEventWire {
+    pub sequence: u64,
+    pub process: ProcessInstance,
+    pub executable: String,
+    pub kind: ProcessEventKindWire,
+    /// When the runtime observed the event, in milliseconds since the epoch.
+    pub time_ms: i64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProcessEventKindWire {
+    Launched,
+    Exited(ExitStatusWire),
 }
 
 /// Sandbox-monotonic timing carried across the boundary protocol.

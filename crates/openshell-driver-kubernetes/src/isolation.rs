@@ -340,6 +340,7 @@ pub fn shared_runtime_control_policy(
 }
 
 /// The supervisor bound into a generation's resource claims.
+#[derive(Clone)]
 pub enum KubernetesSupervisorClaim {
     /// UID of the generation's dedicated supervisor Pod.
     Pod(String),
@@ -408,6 +409,7 @@ pub struct KubernetesSandboxRuntimeBoundarySpec {
     pub host_gateway_ip: Option<IpAddr>,
     pub workload_identity: ResolvedWorkloadIdentity,
     pub child_env: HashMap<String, String>,
+    pub protected_ports: Vec<u16>,
 }
 
 /// Protected workload-pod config and matching sandbox-runtime descriptor.
@@ -417,6 +419,34 @@ pub struct KubernetesSandboxRuntimeBoundaryProvisioning {
 }
 
 impl KubernetesSandboxRuntimeBoundarySpec {
+    /// Provision an unassigned runtime for a reserved supervisor route.
+    /// The logical Sandbox identity and its credentials arrive only at claim time.
+    pub fn provision_prepared(
+        self,
+    ) -> Result<KubernetesSandboxRuntimeBoundaryProvisioning, BackendError> {
+        if !self.boundary_id.is_empty()
+            || !matches!(
+                (&self.supervisor, &self.control_path),
+                (
+                    KubernetesSupervisorClaim::SandboxInstance(claim),
+                    KubernetesControlPath::RuntimeInitiatedShared { route, .. }
+                ) if claim == route
+            ) && !matches!(
+                (&self.supervisor, &self.control_path),
+                (KubernetesSupervisorClaim::Pod(uid), KubernetesControlPath::RuntimeInitiatedShared { .. }) if !uid.is_empty()
+            )
+        {
+            return Err(BackendError::Descriptor(
+                "prepared Kubernetes runtime requires an unassigned supervisor route".into(),
+            ));
+        }
+        let provisioned = self.provision()?;
+        openshell_sandbox_backend::validate_prepared_runtime_coordinates(
+            &provisioned.runtime_descriptor,
+        )?;
+        Ok(provisioned)
+    }
+
     /// Produce both sides of the common protocol from one observed Kubernetes
     /// resource set so a stale or recreated object cannot be attached.
     pub fn provision(self) -> Result<KubernetesSandboxRuntimeBoundaryProvisioning, BackendError> {
@@ -566,6 +596,7 @@ impl KubernetesSandboxRuntimeBoundarySpec {
                 workload_identity: self.workload_identity.clone(),
                 provisioning_evidence: provisioning_evidence.clone(),
                 child_env: self.child_env,
+                protected_ports: self.protected_ports,
             },
             runtime_descriptor: SandboxRuntimeDescriptor {
                 boundary_id: self.boundary_id,
@@ -675,8 +706,32 @@ mod tests {
                 "sandbox:sandbox-resource-uid".to_string(),
             )
             .unwrap(),
+            protected_ports: Vec::new(),
             child_env: HashMap::new(),
         }
+    }
+
+    #[test]
+    fn protected_ports_are_staged_only_in_the_protected_runtime_bootstrap() {
+        let mut bootstrap = spec().provision().unwrap().boundary_config;
+        let baseline = serde_json::to_value(&bootstrap).unwrap();
+        assert!(baseline.get("protected_ports").is_none());
+        let decoded: BoundaryConfig = serde_json::from_value(baseline).unwrap();
+        assert!(decoded.protected_ports.is_empty());
+        bootstrap.protected_ports = vec![19000, 19021];
+        let encoded = bootstrap.encode().unwrap();
+        let decoded: BoundaryConfig = serde_json::from_slice(&encoded).unwrap();
+        assert_eq!(decoded.protected_ports, [19000, 19021]);
+        let mut provision_spec = spec();
+        provision_spec.protected_ports = vec![19000, 19021];
+        assert_eq!(
+            provision_spec
+                .provision()
+                .unwrap()
+                .boundary_config
+                .protected_ports,
+            [19000, 19021]
+        );
     }
 
     #[test]

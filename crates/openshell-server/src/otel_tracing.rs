@@ -26,6 +26,7 @@
 
 use openshell_core::jwt::{OtlpTlsMaterial, SecretOtlpHeaders};
 use openshell_core::sandbox_env::OtlpProtocol;
+use openshell_ocsf::{ConfigStateChangeBuilder, SeverityId, StateId, StatusId};
 use openshell_otel::{OcsfOtlp, OtlpExportConfig, OtlpTarget, ServiceName};
 pub use openshell_otel::{SetupError, TraceContextInterceptor, mark_error};
 use opentelemetry::metrics::MeterProvider as _;
@@ -33,11 +34,11 @@ use opentelemetry::metrics::MeterProvider as _;
 use opentelemetry_sdk::Resource;
 use opentelemetry_sdk::metrics::SdkMeterProvider;
 use opentelemetry_sdk::trace::SdkTracerProvider;
-use tracing::Subscriber;
+use tracing::{Subscriber, info, warn};
 use tracing_subscriber::registry::LookupSpan;
 
 use crate::config_file::{OtlpCollectorConfig, OtlpConfig};
-use crate::gateway_metrics::OtlpRecorder;
+use crate::gateway_metrics::{OTLP_HISTOGRAM_BUCKETS, OtlpRecorder};
 
 /// `service.name` reported when the config file does not override it.
 const DEFAULT_SERVICE_NAME: &str = "openshell-gateway";
@@ -137,6 +138,21 @@ struct Signal<E> {
     exporter: E,
 }
 
+impl<E> Signal<E> {
+    fn start(
+        collector: &OtlpCollectorConfig,
+        config: &OtlpExportConfig<'_>,
+        start: impl FnOnce(&OtlpTarget) -> Result<E, SetupError>,
+    ) -> Result<Self, SetupError> {
+        let target = OtlpTarget::new(config)?.with_transport(&collector.transport());
+        Ok(Self {
+            endpoint: target.endpoint().to_owned(),
+            protocol: collector.protocol,
+            exporter: start(&target)?,
+        })
+    }
+}
+
 impl OtlpExport {
     /// Start export for the optional `[openshell.gateway.otlp]` table.
     ///
@@ -160,48 +176,37 @@ impl OtlpExport {
         cfg: &OtlpConfig,
         gateway: GatewayResourceAttributes<'_>,
     ) -> Result<Self, SetupError> {
-        let transport = |collector: &OtlpCollectorConfig| openshell_otel::CollectorTransport {
-            protocol: collector.protocol.into(),
-            headers: collector.headers.header_map(),
-            tls: collector.tls.clone(),
-        };
-        let target = |collector: &OtlpCollectorConfig| {
-            OtlpTarget::new(&export_config(cfg, &collector.endpoint, gateway))
-                .map(|target| target.with_transport(&transport(collector)))
-        };
         let traces = cfg
             .traces
             .as_ref()
             .map(|traces| {
-                let target = target(&traces.collector)?;
-                Ok::<_, SetupError>(Signal {
-                    endpoint: target.endpoint().to_string(),
-                    protocol: traces.collector.protocol,
-                    exporter: target.tracer_provider()?,
-                })
+                Signal::start(
+                    &traces.collector,
+                    &export_config(cfg, &traces.collector.endpoint, gateway),
+                    OtlpTarget::tracer_provider,
+                )
             })
             .transpose()?;
         let ocsf = cfg
             .ocsf
             .as_ref()
             .map(|ocsf| {
-                let target = target(&ocsf.collector)?;
-                Ok::<_, SetupError>(Signal {
-                    endpoint: target.endpoint().to_string(),
-                    protocol: ocsf.collector.protocol,
-                    exporter: OcsfOtlp::start(target.log_exporter()?, target.resource().clone()),
-                })
+                Signal::start(
+                    &ocsf.collector,
+                    &export_config(cfg, &ocsf.collector.endpoint, gateway),
+                    OtlpTarget::start_ocsf_export,
+                )
             })
             .transpose()?;
         let agent = cfg
             .agent
             .as_ref()
             .map(|agent| {
-                target(&agent.collector).map(|target| Signal {
-                    endpoint: target.endpoint().to_string(),
-                    protocol: agent.collector.protocol,
-                    exporter: (),
-                })
+                Signal::start(
+                    &agent.collector,
+                    &export_config(cfg, &agent.collector.endpoint, gateway),
+                    |_| Ok(()),
+                )
             })
             .transpose()?;
         Ok(Self {
@@ -212,7 +217,7 @@ impl OtlpExport {
             traces_transport: cfg
                 .traces
                 .as_ref()
-                .map(|traces| transport(&traces.collector))
+                .map(|traces| traces.collector.transport())
                 .unwrap_or_default(),
         })
     }
@@ -238,19 +243,12 @@ impl OtlpExport {
                     uuid::Uuid::new_v4().to_string(),
                 ));
         }
-        let target =
-            OtlpTarget::new(&config)?.with_transport(&openshell_otel::CollectorTransport {
-                protocol: collector.protocol.into(),
-                headers: collector.headers.header_map(),
-                tls: collector.tls.clone(),
-            });
-        let provider = target.meter_provider()?;
-        let recorder = OtlpRecorder::new(provider.meter(INSTRUMENTATION_SCOPE));
-        self.metrics = Some(Signal {
-            endpoint: target.endpoint().to_string(),
-            protocol: collector.protocol,
-            exporter: provider,
-        });
+        let signal = Signal::start(collector, &config, OtlpTarget::meter_provider)?;
+        let recorder = OtlpRecorder::new(
+            signal.exporter.meter(INSTRUMENTATION_SCOPE),
+            OTLP_HISTOGRAM_BUCKETS,
+        );
+        self.metrics = Some(signal);
         Ok(Some(recorder))
     }
 
@@ -365,7 +363,7 @@ pub fn gateway_trace_headers(otlp: Option<&OtlpConfig>) -> Option<SecretOtlpHead
     ))
 }
 
-fn secret_headers(headers: http::HeaderMap) -> Option<SecretOtlpHeaders> {
+pub fn secret_headers(headers: http::HeaderMap) -> Option<SecretOtlpHeaders> {
     (!headers.is_empty())
         .then(|| SecretOtlpHeaders::new(openshell_otel::encode_otlp_headers(&headers)))
 }
@@ -430,48 +428,108 @@ impl SupervisorOtlpTls {
     }
 }
 
+pub fn collector_tls_material(tls: &openshell_otel::OtlpTls) -> Option<OtlpTlsMaterial> {
+    let pem = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+    (!tls.is_default()).then(|| OtlpTlsMaterial {
+        ca_pem: tls.ca_pem().map(pem),
+        client: tls
+            .client_identity()
+            .map(|(cert, key)| openshell_core::jwt::OtlpClientIdentity {
+                cert_pem: pem(cert),
+                key_pem: openshell_core::jwt::SecretPrivateKeyPem::new(pem(key)),
+            }),
+    })
+}
+
 /// The TLS material each enabled supervisor export uses: its collector's,
 /// with each distinct material sent once.
 pub fn supervisor_otlp_tls(otlp: Option<&OtlpConfig>) -> SupervisorOtlpTls {
     let Some(otlp) = otlp else {
         return SupervisorOtlpTls::default();
     };
-    let material = |collector: &OtlpCollectorConfig| {
-        let tls = collector.tls();
-        let pem = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
-        (!tls.is_default()).then(|| OtlpTlsMaterial {
-            ca_pem: tls.ca_pem().map(pem),
-            client: tls.client_identity().map(|(cert, key)| {
-                openshell_core::jwt::OtlpClientIdentity {
-                    cert_pem: pem(cert),
-                    key_pem: openshell_core::jwt::SecretPrivateKeyPem::new(pem(key)),
-                }
-            }),
-        })
-    };
     let lanes = [
         otlp.traces.as_ref().map(|traces| &traces.collector),
         otlp.ocsf.as_ref().map(|ocsf| &ocsf.collector),
         otlp.agent.as_ref().map(|agent| &agent.collector),
     ];
-    let mut materials = Vec::new();
     let mut seen = Vec::new();
     let [traces, ocsf, agent] = lanes.map(|collector| {
-        let collector = collector?;
-        let pem = (collector.tls().ca_pem(), collector.tls().client_identity());
-        if let Some(index) = seen.iter().position(|seen| *seen == pem) {
+        let tls = collector?.tls().current();
+        if let Some(index) = seen.iter().position(|(settings, _)| *settings == tls) {
             return Some(index);
         }
-        materials.push(material(collector)?);
-        seen.push(pem);
-        Some(materials.len() - 1)
+        let material = collector_tls_material(&tls)?;
+        let index = seen.len();
+        seen.push((tls, material));
+        Some(index)
     });
     SupervisorOtlpTls {
-        materials,
+        materials: seen.into_iter().map(|(_, material)| material).collect(),
         traces,
         ocsf,
         agent,
     }
+}
+
+/// Read the TLS files of each collector the gateway dials again every
+/// `tls_reload_interval_seconds` while it runs. Only supervisors dial the
+/// agent collector.
+pub fn reload_collector_tls(otlp: &OtlpConfig) -> Result<(), SetupError> {
+    let collectors = [
+        otlp.metrics.as_ref(),
+        otlp.traces.as_ref().map(|traces| &traces.collector),
+        otlp.ocsf.as_ref().map(|ocsf| &ocsf.collector),
+    ];
+    for collector in collectors.into_iter().flatten() {
+        if let Some(interval) = collector.tls_reload_interval() {
+            let endpoint = collector.endpoint.clone();
+            collector
+                .tls()
+                .reload_every(interval, move |reload| report_tls_reload(&endpoint, reload))?;
+        }
+    }
+    Ok(())
+}
+
+fn report_tls_reload(endpoint: &str, reload: openshell_otel::TlsReload) {
+    let context = crate::gateway_ocsf::context("", "");
+    let event = ConfigStateChangeBuilder::new(&context);
+    let event = match reload {
+        openshell_otel::TlsReload::Applied => {
+            info!(endpoint, "OTLP collector TLS files reloaded");
+            event
+                .severity(SeverityId::Informational)
+                .status(StatusId::Success)
+                .state(StateId::Enabled, "reloaded")
+                .message(format!("OTLP collector {endpoint} TLS files reloaded"))
+        }
+        openshell_otel::TlsReload::Failed(error) => {
+            warn!(
+                endpoint,
+                error = %error,
+                "OTLP collector TLS files could not be reloaded; keeping the last valid settings"
+            );
+            event
+                .severity(SeverityId::Medium)
+                .status(StatusId::Failure)
+                .state(StateId::Enabled, "reload_failed")
+                .message(format!(
+                    "OTLP collector {endpoint} TLS files could not be reloaded; \
+                     keeping the last valid settings: {error}"
+                ))
+        }
+        openshell_otel::TlsReload::Recovered => {
+            info!(endpoint, "OTLP collector TLS files can be reloaded again");
+            event
+                .severity(SeverityId::Informational)
+                .status(StatusId::Success)
+                .state(StateId::Enabled, "reload_recovered")
+                .message(format!(
+                    "OTLP collector {endpoint} TLS files can be reloaded again"
+                ))
+        }
+    };
+    openshell_ocsf::ocsf_emit!(event.build());
 }
 
 /// Build the `tracing` layer that forwards spans to `provider`.
@@ -494,308 +552,20 @@ where
     )
 }
 
-/// Isolated in-memory span exporters for tracing tests.
+/// In-memory span capture for gateway tracing tests.
 #[cfg(test)]
 pub mod test_exporter {
-    use std::sync::{Arc, OnceLock};
+    use openshell_otel_test_support::{BlockingSpanCapture, ScopedSubscriber};
 
-    use tracing::{Dispatch, Subscriber, dispatcher::WeakDispatch};
-
-    /// Keep parent-span cleanup on the registry that created the span.
-    ///
-    /// `SQLx` moves spans onto its `SQLite` worker without installing the test's
-    /// thread-local dispatcher. `tracing-subscriber` closes a child's parent
-    /// through the current dispatcher, so the worker can otherwise look up the
-    /// parent in the unrelated global registry when it drops the last reference.
-    struct CloseWithDispatch<S> {
-        inner: S,
-        dispatch: OnceLock<WeakDispatch>,
-        closed: Arc<tokio::sync::Notify>,
-    }
-
-    impl<S: Subscriber> Subscriber for CloseWithDispatch<S> {
-        fn on_register_dispatch(&self, dispatch: &Dispatch) {
-            self.dispatch
-                .set(dispatch.downgrade())
-                .expect("test subscriber is registered once");
-            self.inner.on_register_dispatch(dispatch);
-        }
-
-        fn register_callsite(
-            &self,
-            metadata: &'static tracing::Metadata<'static>,
-        ) -> tracing::subscriber::Interest {
-            self.inner.register_callsite(metadata)
-        }
-
-        fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
-            self.inner.enabled(metadata)
-        }
-
-        fn max_level_hint(&self) -> Option<tracing::level_filters::LevelFilter> {
-            self.inner.max_level_hint()
-        }
-
-        fn new_span(&self, attributes: &tracing::span::Attributes<'_>) -> tracing::span::Id {
-            self.inner.new_span(attributes)
-        }
-
-        fn record(&self, id: &tracing::span::Id, values: &tracing::span::Record<'_>) {
-            self.inner.record(id, values);
-        }
-
-        fn record_follows_from(&self, id: &tracing::span::Id, follows: &tracing::span::Id) {
-            self.inner.record_follows_from(id, follows);
-        }
-
-        fn event_enabled(&self, event: &tracing::Event<'_>) -> bool {
-            self.inner.event_enabled(event)
-        }
-
-        fn event(&self, event: &tracing::Event<'_>) {
-            self.inner.event(event);
-        }
-
-        fn enter(&self, id: &tracing::span::Id) {
-            self.inner.enter(id);
-        }
-
-        fn exit(&self, id: &tracing::span::Id) {
-            self.inner.exit(id);
-        }
-
-        fn clone_span(&self, id: &tracing::span::Id) -> tracing::span::Id {
-            self.inner.clone_span(id)
-        }
-
-        fn try_close(&self, id: tracing::span::Id) -> bool {
-            // The span being closed owns a strong dispatcher reference. Store
-            // only a weak reference here to avoid a subscriber/dispatcher cycle.
-            let dispatch = self
-                .dispatch
-                .get()
-                .and_then(WeakDispatch::upgrade)
-                .expect("a live span keeps its test dispatcher alive");
-            let closed = tracing::dispatcher::with_default(&dispatch, || self.inner.try_close(id));
-            if closed {
-                // The simple exporter has finished before try_close returns.
-                // Wake assertions only after the owning registry and layers
-                // have completed cleanup, including recursive parent closure.
-                self.closed.notify_waiters();
-            }
-            closed
-        }
-
-        fn current_span(&self) -> tracing_core::span::Current {
-            self.inner.current_span()
-        }
-
-        // OpenTelemetrySpanExt downcasts through the subscriber to its layer.
-        // SAFETY: Forward the unchanged TypeId to the inner subscriber, which
-        // owns the returned pointer for exactly as long as this wrapper lives.
-        #[allow(unsafe_code)]
-        unsafe fn downcast_raw(&self, id: std::any::TypeId) -> Option<*const ()> {
-            if id == std::any::TypeId::of::<Self>() {
-                Some(std::ptr::from_ref(self).cast())
-            } else {
-                // SAFETY: The inner subscriber owns and validates this downcast.
-                unsafe { self.inner.downcast_raw(id) }
-            }
-        }
-    }
-
-    /// Installs a process-wide registry before any scoped test subscriber is
-    /// used.
-    ///
-    /// `tracing` caches callsite interest process-wide. The registry keeps
-    /// callsites enabled without exporting spans from unrelated tests.
-    static INITIALIZED: std::sync::LazyLock<()> = std::sync::LazyLock::new(|| {
-        tracing::subscriber::set_global_default(tracing_subscriber::registry())
-            .expect("test subscriber installs once");
-    });
-
-    /// Captures spans from the current test thread until the guard is dropped.
-    ///
-    /// Subscriber changes remain serialized because `tracing` caches callsite
-    /// interest process-wide. The exporter itself is private to this guard, so
-    /// concurrent non-tracing tests cannot contaminate or reset its spans.
+    /// Captures spans through the gateway's tracing layer.
     #[must_use]
-    pub fn install_traced() -> TracingTestGuard {
-        use tracing_subscriber::layer::SubscriberExt as _;
-
-        let lock = crate::TEST_TRACING_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        std::sync::LazyLock::force(&INITIALIZED);
-        let exporter = opentelemetry_sdk::trace::InMemorySpanExporterBuilder::new().build();
-        let provider = opentelemetry_sdk::trace::SdkTracerProvider::builder()
-            .with_simple_exporter(exporter.clone())
-            .build();
-        let subscriber = tracing_subscriber::registry().with(super::layer(&provider, None));
-        let closed = Arc::new(tokio::sync::Notify::new());
-        let dispatch = Dispatch::new(CloseWithDispatch {
-            inner: subscriber,
-            dispatch: OnceLock::new(),
-            closed: Arc::clone(&closed),
-        });
-        TracingTestGuard {
-            _default: tracing::dispatcher::set_default(&dispatch),
-            _provider: provider,
-            exporter,
-            closed,
-            _lock: lock,
-        }
+    pub fn install_traced() -> BlockingSpanCapture {
+        BlockingSpanCapture::install(|provider| super::layer(provider, None))
     }
 
-    impl TracingTestGuard {
-        /// Every span recorded by this test's in-memory exporter.
-        pub fn finished_spans(&self) -> Vec<opentelemetry_sdk::trace::SpanData> {
-            self.exporter.get_finished_spans().expect("in-memory spans")
-        }
-
-        /// Wait for expected spans to finish before taking an assertion snapshot.
-        ///
-        /// A completed `SQLx` query may still have its span held by a `SQLite`
-        /// worker. Export is synchronous once the span closes, but flushing
-        /// cannot close that live span. Await closure notifications instead of
-        /// assuming the query result also means tracing cleanup has completed.
-        pub async fn wait_for_spans(
-            &self,
-            predicate: impl Fn(&[opentelemetry_sdk::trace::SpanData]) -> bool + Send + Sync,
-        ) -> Vec<opentelemetry_sdk::trace::SpanData> {
-            tokio::time::timeout(std::time::Duration::from_secs(5), async {
-                loop {
-                    // notify_waiters wakes futures created before notification,
-                    // even before polling. Subscribe before reading so closure
-                    // between the snapshot and await cannot lose a wakeup.
-                    let notified = self.closed.notified();
-                    let spans = self.finished_spans();
-                    if predicate(&spans) {
-                        return spans;
-                    }
-                    notified.await;
-                }
-            })
-            .await
-            .unwrap_or_else(|_| {
-                panic!(
-                    "timed out waiting for expected spans, got {:?}",
-                    self.finished_spans()
-                        .iter()
-                        .map(|span| &span.name)
-                        .collect::<Vec<_>>()
-                )
-            })
-        }
-
-        /// Wait for the completed span named `name`.
-        pub async fn wait_for_span(&self, name: &str) -> opentelemetry_sdk::trace::SpanData {
-            let spans = self
-                .wait_for_spans(|spans| spans.iter().any(|span| span.name == name))
-                .await;
-            spans
-                .into_iter()
-                .find(|span| span.name == name)
-                .expect("the awaited snapshot contains the expected span")
-        }
-
-        /// Spans named `name`.
-        pub fn spans_named(&self, name: &str) -> Vec<opentelemetry_sdk::trace::SpanData> {
-            self.finished_spans()
-                .into_iter()
-                .filter(|span| span.name == name)
-                .collect()
-        }
-
-        /// Returns the completed span named `name`.
-        pub fn span_named(&self, name: &str) -> opentelemetry_sdk::trace::SpanData {
-            self.find_span(name, |_| true)
-        }
-
-        /// The span named `name` carrying `key` = `value`.
-        pub fn span_with(
-            &self,
-            name: &str,
-            key: &str,
-            value: &str,
-        ) -> opentelemetry_sdk::trace::SpanData {
-            self.find_span(name, |span| attribute(span, key).as_deref() == Some(value))
-        }
-
-        fn find_span(
-            &self,
-            name: &str,
-            predicate: impl Fn(&opentelemetry_sdk::trace::SpanData) -> bool,
-        ) -> opentelemetry_sdk::trace::SpanData {
-            let spans = self.finished_spans();
-            spans
-                .iter()
-                .find(|span| span.name == name && predicate(span))
-                .cloned()
-                .unwrap_or_else(|| {
-                    panic!(
-                        "no matching span {name:?}, got {:?}",
-                        spans.iter().map(|s| &s.name).collect::<Vec<_>>()
-                    )
-                })
-        }
-    }
-
-    pub fn assert_is_root(span: &opentelemetry_sdk::trace::SpanData) {
-        assert_eq!(
-            span.parent_span_id,
-            opentelemetry::trace::SpanId::INVALID,
-            "{:?} should be a trace root",
-            span.name
-        );
-    }
-
-    pub fn assert_has_parent(span: &opentelemetry_sdk::trace::SpanData) {
-        assert_ne!(
-            span.parent_span_id,
-            opentelemetry::trace::SpanId::INVALID,
-            "{:?} should have a parent",
-            span.name
-        );
-    }
-
-    /// Installs `subscriber` for the current thread until dropped, for tests
-    /// asserting on log output rather than exported spans.
-    ///
-    /// Forces the global subscriber up first so callsite interest is decided
-    /// by a registry that records, not by the no-op default.
     #[must_use]
-    pub fn install_scoped(subscriber: impl Into<Dispatch>) -> ScopedTracingTestGuard {
-        let lock = crate::TEST_TRACING_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        std::sync::LazyLock::force(&INITIALIZED);
-        ScopedTracingTestGuard {
-            _default: tracing::dispatcher::set_default(&subscriber.into()),
-            _lock: lock,
-        }
-    }
-
-    /// Uninstalls the scoped subscriber before releasing the lock.
-    pub struct ScopedTracingTestGuard {
-        _default: tracing::dispatcher::DefaultGuard,
-        _lock: std::sync::MutexGuard<'static, ()>,
-    }
-
-    pub struct TracingTestGuard {
-        _default: tracing::dispatcher::DefaultGuard,
-        _provider: opentelemetry_sdk::trace::SdkTracerProvider,
-        exporter: opentelemetry_sdk::trace::InMemorySpanExporter,
-        closed: Arc<tokio::sync::Notify>,
-        _lock: std::sync::MutexGuard<'static, ()>,
-    }
-
-    /// Value of `key` on an in-memory span, if present.
-    pub fn attribute(span: &opentelemetry_sdk::trace::SpanData, key: &str) -> Option<String> {
-        span.attributes
-            .iter()
-            .find(|kv| kv.key.as_str() == key)
-            .map(|kv| kv.value.to_string())
+    pub fn install_scoped(subscriber: impl Into<tracing::Dispatch>) -> ScopedSubscriber {
+        ScopedSubscriber::install(subscriber)
     }
 }
 
@@ -827,6 +597,60 @@ mod tests {
             collector: OtlpCollectorConfig::new(endpoint, OtlpProtocol::Grpc),
             schema_version: None,
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_gateway_reloads_the_tls_files_of_collectors_it_dials_at_their_interval() {
+        let (old, new) = (
+            openshell_otel_test_support::TestPki::generate(),
+            openshell_otel_test_support::TestPki::generate(),
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let every_minute = std::num::NonZeroU64::new(60).unwrap();
+        let collector = |name: &str, interval: Option<std::num::NonZeroU64>| {
+            let ca = dir.path().join(format!("{name}.crt"));
+            std::fs::write(&ca, &old.ca_pem).unwrap();
+            let collector =
+                OtlpCollectorConfig::new(format!("https://{name}:4317"), OtlpProtocol::Grpc)
+                    .with_tls_files(Some(ca), None, None)
+                    .unwrap();
+            match interval {
+                Some(interval) => collector.with_tls_reload_interval(interval),
+                None => collector,
+            }
+        };
+        let otlp = OtlpConfig {
+            metrics: Some(collector("metrics", Some(every_minute))),
+            service_name: None,
+            traces: Some(OtlpTracesConfig {
+                collector: collector("traces", None),
+            }),
+            ocsf: Some(OcsfOtlpConfig {
+                collector: collector("ocsf", Some(every_minute)),
+                schema_version: None,
+            }),
+            agent: Some(AgentOtlpConfig {
+                collector: collector("agent", Some(every_minute)),
+            }),
+        };
+        let held = [
+            otlp.metrics.as_ref().unwrap(),
+            &otlp.traces.as_ref().unwrap().collector,
+            &otlp.ocsf.as_ref().unwrap().collector,
+            &otlp.agent.as_ref().unwrap().collector,
+        ]
+        .map(|collector| collector.tls().clone());
+
+        reload_collector_tls(&otlp).unwrap();
+        for name in ["metrics", "traces", "ocsf", "agent"] {
+            std::fs::write(dir.path().join(format!("{name}.crt")), &new.ca_pem).unwrap();
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(61)).await;
+
+        let reloaded = held.map(|tls| tls.current().ca_pem() == Some(new.ca_pem.as_bytes()));
+        // Only supervisors dial the agent collector, with the files they
+        // were launched with.
+        assert_eq!(reloaded, [true, false, true, false]);
     }
 
     fn build_test_resource(cfg: &OtlpConfig) -> Resource {
@@ -941,7 +765,7 @@ mod tests {
         .unwrap();
         let ca_only = openshell_otel::OtlpTls::from_pem(Some(pki.ca_pem.as_bytes()), None).unwrap();
         let mut otlp = with_traces_endpoint("https://traces:4317");
-        otlp.traces.as_mut().unwrap().collector.tls = mutual;
+        otlp.traces.as_mut().unwrap().collector.tls = mutual.into();
         otlp.agent = Some(AgentOtlpConfig {
             collector: OtlpCollectorConfig::new("https://agents:4318", OtlpProtocol::Grpc)
                 .with_tls(ca_only),
@@ -963,6 +787,99 @@ mod tests {
         assert!(agent.client.is_none());
         assert!(tls.ocsf.is_none(), "the platform roots need no material");
         assert!(supervisor_otlp_tls(None).materials.is_empty());
+    }
+
+    #[test]
+    fn each_collector_tls_reload_outcome_is_an_ocsf_config_change() {
+        let capture = openshell_ocsf::test_support::OcsfCapture::default();
+        {
+            let _guard = capture.install();
+            for reload in [
+                openshell_otel::TlsReload::Applied,
+                openshell_otel::TlsReload::Failed(openshell_otel::TlsFileError::KeyMismatch {
+                    cert: "client.pem".into(),
+                    key: "client-key.pem".into(),
+                }),
+                openshell_otel::TlsReload::Recovered,
+            ] {
+                report_tls_reload("https://traces:4317", reload);
+            }
+        }
+
+        let seen: Vec<_> = capture
+            .json_events()
+            .into_iter()
+            .map(|event| {
+                (
+                    event["class_uid"].as_u64(),
+                    event["severity_id"].as_u64(),
+                    event["status_id"].as_u64(),
+                    event["message"].as_str().map(str::to_owned),
+                )
+            })
+            .collect();
+        let message = |text: &str| Some(text.to_owned());
+        assert_eq!(
+            seen,
+            [
+                (
+                    Some(5019),
+                    Some(1),
+                    Some(1),
+                    message("OTLP collector https://traces:4317 TLS files reloaded"),
+                ),
+                (
+                    Some(5019),
+                    Some(3),
+                    Some(2),
+                    message(
+                        "OTLP collector https://traces:4317 TLS files could not be reloaded; \
+                         keeping the last valid settings: key_file client-key.pem does not \
+                         match cert_file client.pem"
+                    ),
+                ),
+                (
+                    Some(5019),
+                    Some(1),
+                    Some(1),
+                    message("OTLP collector https://traces:4317 TLS files can be reloaded again"),
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn supervisor_launch_bytes_count_encoded_headers_and_tls_files() {
+        let pki = openshell_otel_test_support::TestPki::generate();
+        let padding = 16 * 1024;
+        let padded_ca = format!("{}{}", pki.ca_pem, "\n".repeat(padding));
+        let tls = openshell_otel::OtlpTls::from_pem(Some(padded_ca.as_bytes()), None).unwrap();
+        let token = "t".repeat(24 * 1024);
+        let collector = |endpoint: &str| {
+            OtlpCollectorConfig::new(endpoint, OtlpProtocol::Grpc)
+                .with_headers([("authorization", token.as_str())].into())
+        };
+        let otlp = OtlpConfig {
+            metrics: None,
+            service_name: None,
+            traces: Some(OtlpTracesConfig {
+                collector: collector("https://traces:4317").with_tls(tls),
+            }),
+            ocsf: Some(OcsfOtlpConfig {
+                collector: collector("https://siem:4317"),
+                schema_version: None,
+            }),
+            agent: Some(AgentOtlpConfig {
+                collector: collector("https://agents:4318"),
+            }),
+        };
+
+        // Each padding newline encodes as two bytes.
+        assert!(otlp.supervisor_launch_bytes() > padded_ca.len() + padding + 3 * token.len());
+        assert_eq!(
+            with_traces_endpoint("http://traces:4317").supervisor_launch_bytes(),
+            "[]".len()
+        );
     }
 
     #[test]
@@ -1567,7 +1484,7 @@ mod tests {
             .join()
             .expect("worker closes spans without consulting the global registry");
         let child = traced.span_named("worker_child");
-        test_exporter::assert_is_root(&parent);
+        openshell_otel_test_support::assert_is_root(&parent);
         assert_eq!(child.parent_span_id, parent.span_context.span_id());
         assert_eq!(
             child.span_context.trace_id(),
@@ -1592,7 +1509,7 @@ mod tests {
             .join()
             .expect("unrelated worker records only into the global registry");
         let first = traced.span_named("isolated_test_span");
-        test_exporter::assert_is_root(&first);
+        openshell_otel_test_support::assert_is_root(&first);
         assert_eq!(traced.finished_spans().len(), 1);
         drop(traced);
 
@@ -1600,7 +1517,7 @@ mod tests {
         assert!(traced.finished_spans().is_empty());
         emit_span();
         let second = traced.span_named("isolated_test_span");
-        test_exporter::assert_is_root(&second);
+        openshell_otel_test_support::assert_is_root(&second);
         assert_eq!(traced.finished_spans().len(), 1);
         assert_ne!(
             first.span_context.trace_id(),
@@ -1621,7 +1538,7 @@ mod tests {
             })
             .await;
         assert_eq!(spans.len(), 1);
-        test_exporter::assert_is_root(&spans[0]);
+        openshell_otel_test_support::assert_is_root(&spans[0]);
     }
 
     #[tokio::test(start_paused = true)]
