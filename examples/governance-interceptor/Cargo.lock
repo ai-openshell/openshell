@@ -2051,6 +2051,7 @@ dependencies = [
  "h2",
  "hyper",
  "hyper-util",
+ "openshell-crypto",
  "serde",
  "thiserror",
  "tokio",
