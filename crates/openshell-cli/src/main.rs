@@ -6809,6 +6809,26 @@ mod tests {
     }
 
     #[test]
+    fn provider_update_preserves_empty_value_for_credential_removal() {
+        let cli = Cli::try_parse_from([
+            "openshell",
+            "provider",
+            "update",
+            "fixture",
+            "--credential",
+            "API_KEY=",
+        ])
+        .expect("provider update should accept credential removal");
+
+        assert!(matches!(
+            cli.command,
+            Some(Commands::Provider {
+                command: Some(ProviderCommands::Update { credentials, .. })
+            }) if credentials == ["API_KEY="]
+        ));
+    }
+
+    #[test]
     fn provider_update_accepts_credential_expiry() {
         let cli = Cli::try_parse_from([
             "openshell",

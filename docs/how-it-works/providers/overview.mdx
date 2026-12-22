@@ -95,8 +95,10 @@ openshell provider create --name my-github --type github --from-existing
 ```
 
 If a script passes `--credential GITHUB_TOKEN=<value>`, move the value into
-the command's environment and pass `--credential GITHUB_TOKEN`. To remove a
-credential on update, pass `--credential GITHUB_TOKEN=`.
+the command's environment and pass `--credential GITHUB_TOKEN`.
+
+To remove an optional credential, pass `--credential KEY=` to `openshell provider update`.
+The GitHub profile above requires `GITHUB_TOKEN`, so you can replace it but cannot remove it.
 
 Provider creation rejects a `--type` that does not name an imported profile.
 Existing providers created without a profile remain usable, but OpenShell does
