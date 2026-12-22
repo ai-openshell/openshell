@@ -109,6 +109,7 @@ Contributor and maintainer skills live in `.agents/skills/`. They are marked int
 | Reviewing       | `launch-openshell-gator`  | Launch and supervise OpenShell gator agents for issue and PR monitoring                             |
 | Maintenance     | `release-openshell`       | Pick the latest qualified prerelease and tag its commit as stable                                   |
 | Triage          | `triage-issue`            | Assess and route community-filed issues                                                  |
+| Triage          | `triage-helper`           | Report an issue or PR submitter's profile and contribution history alongside `triage-issue`        |
 | Triage          | `label-issue`             | Classify accepted issues and PRs, correct labels, and migrate legacy associations                   |
 | Triage          | `review-triage-queue`     | Create a local, read-only queue report from GitHub intake                                           |
 | Triage          | `apply-triage-action`     | Apply, reject, or defer one explicitly selected triage recommendation                               |
@@ -302,9 +303,9 @@ Run these commands in a `windows`-based checkout. To build the full set of
 Windows binaries, including `openshell-gateway.exe`, `openshell.exe`,
 `openshell-supervisor.exe`, and `openshell-windows-sandbox.exe`,
 use the `windows:build:x64` mise task instead of a
-single-crate `cargo build`. It downloads the pinned prebuilt Z3 release by default. A
-full build also compiles crates that use `bindgen` (e.g. the MXC driver on
-Windows), so it requires `libclang.dll`; if LLVM is not on the default search
+single-crate `cargo build`. It downloads the pinned prebuilt Z3 release by default. The
+task looks for `libclang.dll` (installed with the Visual Studio C++ Clang tools)
+and fails if it cannot find it; if LLVM is not on the default search
 path, set `LIBCLANG_PATH` to the directory containing `libclang.dll`:
 
 ```powershell
@@ -315,8 +316,8 @@ mise run --skip-tools windows:build:x64
 For ARM64, use `windows:build:arm64` with ARM64 MSVC components and host-native
 LLVM. Keep the matching `libz3.dll` staged by the build beside the executables.
 See [Windows validation](https://github.com/ai-openshell/openshell/blob/windows/TESTING.md#native-windows-validation)
-for native tests and MXC E2E requirements. Docker is not required for the native
-Windows build or MXC runtime.
+for the native Windows test requirements. Docker is not required for the native
+Windows build.
 
 To use a local x64 Z3 release instead of the prebuilt download, set
 `Z3_LIBRARY_PATH_OVERRIDE` and `Z3_SYS_Z3_HEADER` before running the task:
@@ -343,7 +344,18 @@ For native Windows, use the [Windows build and runtime instructions](WINDOWS.md)
 ```bash
 # One-time trust
 mise trust
+
+# Start the gateway and leave it running
+mise run gateway
+
+# In another terminal
+mise run sandbox
 ```
+
+`mise run gateway` deploys your checkout to a local k3s cluster and forwards
+the gateway to `127.0.0.1:8090`. Ctrl-C stops forwarding. Rerun the task to
+deploy changes, or run `mise run helm:k3s:delete` to remove the cluster.
+See [local setup requirements](.agents/skills/helm-dev-environment/SKILL.md#prerequisites).
 
 The workspace build, check, lint, and test tasks (`build:rust:workspace`,
 `rust:check`, `rust:lint`, `test:rust`) and CI Branch Checks enable the
@@ -433,6 +445,7 @@ These are the primary `mise` tasks for day-to-day development:
 
 | Task                 | Purpose                                                 |
 | -------------------- | ------------------------------------------------------- |
+| `mise run gateway`   | Deploy a development gateway to a local k3s cluster     |
 | `mise run sandbox`   | Create or reconnect to the dev sandbox                  |
 | `mise run test`      | Default test suite                                      |
 | `mise run ci`        | Full local CI checks (lint, compile/type checks, tests) |
@@ -460,7 +473,7 @@ These are the primary `mise` tasks for day-to-day development:
 | `tests/testkit/` | Support library for SDK-driven end-to-end suites |
 | `tests/policy-conformance/` | Policy backend conformance through production networking paths |
 | `tests/suites/` | End-to-end suites, grouped by test family |
-| `tests/tmachine/` | QEMU test machines provisioned with Ansible, and the `Session` API that drives them |
+| `tests/tmachine/` | QEMU test machines built from Nix file-level layers and Layer 2 Ansible installers, and the `Session` API that drives them ([README](tests/tmachine/README.md)) |
 | `tests/runner/` | `openshell-test-runner`: builds a test family for tmachine guests, runs it in a tmachine environment and checks the results |
 | `deploy/`       | Dockerfiles, Helm chart, Kubernetes manifests |
 | `docs/`         | Published Fern docs source, navigation, and content assets |

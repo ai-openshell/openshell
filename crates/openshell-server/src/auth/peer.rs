@@ -79,6 +79,9 @@ pub trait WorkspaceSupervisorIdentityResolver: Send + Sync + 'static {
         workspace: &str,
         token: &str,
     ) -> Result<Option<ResolvedGatewayPeerIdentity>, AuthRejection>;
+
+    /// Check an existing stream against the Pod that originally authenticated it.
+    async fn check_pod(&self, workspace: &str, name: &str, uid: &str) -> Result<(), Status>;
 }
 
 #[derive(Debug)]
@@ -177,11 +180,27 @@ impl PodTokenReviewVerifier {
         }
     }
 
+    #[allow(clippy::result_large_err)]
+    fn validate_labels(
+        &self,
+        metadata: &ObjectMeta,
+        workspace: Option<&str>,
+    ) -> Result<(), AuthRejection> {
+        validate_required_pod_labels(metadata, &self.required_pod_labels)?;
+        if let Some(workspace) = workspace {
+            validate_required_pod_labels(
+                metadata,
+                &[("openshell.ai/sandbox-workspace".into(), workspace.into())],
+            )?;
+        }
+        Ok(())
+    }
+
     async fn resolve_in_namespace(
         &self,
         pods_api: &Api<Pod>,
         namespace: &str,
-        extra_label: Option<(&str, &str)>,
+        workspace: Option<&str>,
         subject_kind: &str,
         token: &str,
     ) -> Result<Option<ResolvedGatewayPeerIdentity>, AuthRejection> {
@@ -247,6 +266,12 @@ impl PodTokenReviewVerifier {
             ));
         };
 
+        if workspace.is_some() && pod.metadata.deletion_timestamp.is_some() {
+            return Err(reject(
+                AuthFailureReason::StaleIdentity,
+                Status::permission_denied("workspace supervisor Pod is terminating"),
+            ));
+        }
         let actual_uid = pod.metadata.uid.as_deref().unwrap_or_default();
         if actual_uid != identity.pod_uid {
             warn!(
@@ -281,10 +306,7 @@ impl PodTokenReviewVerifier {
             ));
         }
 
-        validate_required_pod_labels(&pod, &self.required_pod_labels)?;
-        if let Some((key, expected)) = extra_label {
-            validate_required_pod_labels(&pod, &[(key.to_string(), expected.to_string())])?;
-        }
+        self.validate_labels(&pod.metadata, workspace)?;
 
         info!(
             subject_kind,
@@ -359,20 +381,27 @@ struct CachedPeerIdentity {
     expires_at: Instant,
 }
 
-struct IdentityCache<K> {
+/// Caches verified peer identities so a burst of relays from the same replica
+/// costs one `TokenReview` plus one Pod GET instead of one of each per relay.
+///
+/// Only successful verifications are cached. An entry lives for `ttl` or until
+/// the token itself expires, whichever comes first.
+pub struct CachingGatewayPeerResolver {
+    inner: Arc<dyn GatewayPeerIdentityResolver>,
     ttl: Duration,
-    entries: Mutex<HashMap<K, CachedPeerIdentity>>,
+    entries: Mutex<HashMap<String, CachedPeerIdentity>>,
 }
 
-impl<K: Eq + std::hash::Hash> IdentityCache<K> {
-    fn new(ttl: Duration) -> Self {
+impl CachingGatewayPeerResolver {
+    pub fn new(inner: Arc<dyn GatewayPeerIdentityResolver>, ttl: Duration) -> Self {
         Self {
+            inner,
             ttl,
             entries: Mutex::new(HashMap::new()),
         }
     }
 
-    fn get(&self, key: &K) -> Option<ResolvedGatewayPeerIdentity> {
+    fn cached(&self, key: &str) -> Option<ResolvedGatewayPeerIdentity> {
         let now = Instant::now();
         let mut entries = self.entries.lock().unwrap();
         let entry = entries.get(key)?;
@@ -383,7 +412,7 @@ impl<K: Eq + std::hash::Hash> IdentityCache<K> {
         Some(entry.identity.clone())
     }
 
-    fn store(&self, key: K, identity: &ResolvedGatewayPeerIdentity, token: &str) {
+    fn store(&self, key: &str, identity: &ResolvedGatewayPeerIdentity, token: &str) {
         let Some(lifetime) = self.entry_lifetime(token) else {
             return;
         };
@@ -391,7 +420,7 @@ impl<K: Eq + std::hash::Hash> IdentityCache<K> {
         let mut entries = self.entries.lock().unwrap();
         entries.retain(|_, entry| entry.expires_at > now);
         entries.insert(
-            key,
+            key.to_string(),
             CachedPeerIdentity {
                 identity: identity.clone(),
                 expires_at: now + lifetime,
@@ -412,30 +441,6 @@ impl<K: Eq + std::hash::Hash> IdentityCache<K> {
     }
 }
 
-/// Caches verified peer identities so a burst of relays from the same replica
-/// costs one `TokenReview` plus one Pod GET instead of one of each per relay.
-///
-/// Only successful verifications are cached. An entry lives for `ttl` or until
-/// the token itself expires, whichever comes first.
-pub struct CachingGatewayPeerResolver {
-    inner: Arc<dyn GatewayPeerIdentityResolver>,
-    cache: IdentityCache<String>,
-}
-
-impl CachingGatewayPeerResolver {
-    pub fn new(inner: Arc<dyn GatewayPeerIdentityResolver>, ttl: Duration) -> Self {
-        Self {
-            inner,
-            cache: IdentityCache::new(ttl),
-        }
-    }
-
-    #[cfg(test)]
-    fn entry_lifetime(&self, token: &str) -> Option<Duration> {
-        self.cache.entry_lifetime(token)
-    }
-}
-
 #[async_trait]
 impl GatewayPeerIdentityResolver for CachingGatewayPeerResolver {
     async fn resolve(
@@ -443,13 +448,13 @@ impl GatewayPeerIdentityResolver for CachingGatewayPeerResolver {
         token: &str,
     ) -> Result<Option<ResolvedGatewayPeerIdentity>, AuthRejection> {
         let key = token_cache_key(token);
-        if let Some(identity) = self.cache.get(&key) {
+        if let Some(identity) = self.cached(&key) {
             return Ok(Some(identity));
         }
 
         let resolved = self.inner.resolve(token).await?;
         if let Some(identity) = resolved.as_ref() {
-            self.cache.store(key, identity, token);
+            self.store(&key, identity, token);
         }
         Ok(resolved)
     }
@@ -514,46 +519,31 @@ impl WorkspaceSupervisorIdentityResolver for LiveWorkspaceSupervisorIdentityReso
             .resolve_in_namespace(
                 &pods_api,
                 &expected_namespace,
-                Some(("openshell.ai/sandbox-workspace", workspace)),
+                Some(workspace),
                 "workspace supervisor",
                 token,
             )
             .await
     }
-}
 
-/// Caches verified workspace supervisor identities keyed by `(workspace, token_hash)`.
-pub struct CachingWorkspaceSupervisorIdentityResolver {
-    inner: Arc<dyn WorkspaceSupervisorIdentityResolver>,
-    cache: IdentityCache<(String, String)>,
-}
-
-impl CachingWorkspaceSupervisorIdentityResolver {
-    pub fn new(inner: Arc<dyn WorkspaceSupervisorIdentityResolver>, ttl: Duration) -> Self {
-        Self {
-            inner,
-            cache: IdentityCache::new(ttl),
+    async fn check_pod(&self, workspace: &str, name: &str, uid: &str) -> Result<(), Status> {
+        let namespace = self.expected_namespace(workspace).map_err(|e| e.status)?;
+        let pods: Api<Pod> = Api::namespaced(self.client.clone(), &namespace);
+        let pod = pods
+            .get_metadata_opt(name)
+            .await
+            .map_err(|_| Status::unavailable("could not verify workspace supervisor Pod"))?
+            .ok_or_else(|| Status::permission_denied("workspace supervisor Pod was deleted"))?;
+        // A new namespace cannot contain the original Pod, even if both names
+        // and the Pod IP are reused. Never retain the projected bearer token.
+        if pod.metadata.uid.as_deref() != Some(uid) || pod.metadata.deletion_timestamp.is_some() {
+            return Err(Status::permission_denied(
+                "workspace supervisor Pod is no longer current",
+            ));
         }
-    }
-}
-
-#[async_trait]
-impl WorkspaceSupervisorIdentityResolver for CachingWorkspaceSupervisorIdentityResolver {
-    async fn resolve_for_workspace(
-        &self,
-        workspace: &str,
-        token: &str,
-    ) -> Result<Option<ResolvedGatewayPeerIdentity>, AuthRejection> {
-        let key = (workspace.to_string(), token_cache_key(token));
-        if let Some(identity) = self.cache.get(&key) {
-            return Ok(Some(identity));
-        }
-
-        let resolved = self.inner.resolve_for_workspace(workspace, token).await?;
-        if let Some(identity) = resolved.as_ref() {
-            self.cache.store(key, identity, token);
-        }
-        Ok(resolved)
+        self.verifier
+            .validate_labels(&pod.metadata, Some(workspace))
+            .map_err(|e| e.status)
     }
 }
 
@@ -670,10 +660,10 @@ fn user_extra_one(user: &UserInfo, key: &str) -> Result<String, AuthRejection> {
 
 #[allow(clippy::result_large_err)]
 fn validate_required_pod_labels(
-    pod: &Pod,
+    pod: &ObjectMeta,
     required_labels: &[(String, String)],
 ) -> Result<(), AuthRejection> {
-    let labels = pod.metadata.labels.as_ref();
+    let labels = pod.labels.as_ref();
     for (key, expected) in required_labels {
         let actual = labels
             .and_then(|labels| labels.get(key))
@@ -681,7 +671,7 @@ fn validate_required_pod_labels(
             .unwrap_or_default();
         if actual != expected {
             warn!(
-                pod = %pod.metadata.name.as_deref().unwrap_or_default(),
+                pod = %pod.name.as_deref().unwrap_or_default(),
                 label = %key,
                 expected,
                 actual,
@@ -814,6 +804,16 @@ pub mod test_support {
 
     #[async_trait]
     impl WorkspaceSupervisorIdentityResolver for FakeWorkspaceSupervisorIdentityResolver {
+        async fn check_pod(&self, workspace: &str, name: &str, uid: &str) -> Result<(), Status> {
+            if workspace == self.expected_workspace
+                && matches!(&self.outcome, Ok(Some(pod)) if pod.pod_name == name && pod.pod_uid == uid)
+            {
+                Ok(())
+            } else {
+                Err(Status::permission_denied("unexpected workspace Pod"))
+            }
+        }
+
         async fn resolve_for_workspace(
             &self,
             workspace: &str,
@@ -958,7 +958,7 @@ mod tests {
         };
 
         let err = validate_required_pod_labels(
-            &pod,
+            &pod.metadata,
             &[(
                 "app.kubernetes.io/instance".to_string(),
                 "release-a".to_string(),
@@ -1213,42 +1213,93 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn caching_workspace_resolver_scopes_entries_by_workspace() {
-        let inner = Arc::new(test_support::FakeWorkspaceSupervisorIdentityResolver {
-            expected_workspace: "team-a".to_string(),
-            outcome: Ok(Some(ResolvedGatewayPeerIdentity {
-                pod_name: "sup-0".to_string(),
-                pod_uid: "uid-0".to_string(),
-                node_name: Some("node-1".to_string()),
-                pod_ip: Some("10.0.0.7".parse().unwrap()),
-            })),
-            seen: Mutex::new(Vec::new()),
+    async fn workspace_supervisor_reconnect_rechecks_the_live_pod() {
+        use kube::client::Body;
+        use serde_json::json;
+
+        let pod = json!({
+            "apiVersion":"v1", "kind":"Pod",
+            "metadata":{"name":"sup-0", "uid":"uid-a",
+                        "labels":{"openshell.ai/sandbox-workspace":"team-a"}},
+            "spec":{"serviceAccountName":"supervisor", "containers":[]},
+            "status":{"podIP":"10.0.0.7"}
         });
-        let caching =
-            CachingWorkspaceSupervisorIdentityResolver::new(inner.clone(), Duration::from_secs(30));
-
-        // First call for team-a resolves through the inner resolver.
-        let first = caching
-            .resolve_for_workspace("team-a", "sa-token-1")
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(first.pod_name, "sup-0");
-        assert_eq!(inner.seen.lock().unwrap().len(), 1);
-
-        // Second call for team-a hits the cache.
-        let second = caching
-            .resolve_for_workspace("team-a", "sa-token-1")
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(second.pod_name, "sup-0");
-        assert_eq!(inner.seen.lock().unwrap().len(), 1);
-
-        // Same token presented for team-b MUST NOT hit team-a's cached entry.
-        let cross = caching.resolve_for_workspace("team-b", "sa-token-1").await;
-        assert!(cross.is_err());
-        assert_eq!(inner.seen.lock().unwrap().len(), 2);
+        let live = Arc::new(Mutex::new(pod.clone()));
+        let current = live.clone();
+        let service = tower::service_fn(move |req: http::Request<Body>| {
+            let current = current.clone();
+            async move {
+                let (status, body): (u16, _) = match req.uri().path() {
+                    "/apis/authentication.k8s.io/v1/tokenreviews" => (
+                        201,
+                        json!({
+                            "apiVersion":"authentication.k8s.io/v1", "kind":"TokenReview", "spec":{"token":"same-token"},
+                            "status":token_review_status(true, vec!["supervisor"],
+                                "system:serviceaccount:openshell-gw-team-a:supervisor",
+                                vec![(POD_NAME_EXTRA,"sup-0"),(POD_UID_EXTRA,"uid-a")])
+                        }),
+                    ),
+                    "/api/v1/namespaces/openshell-gw-team-a/pods/sup-0" => {
+                        let value = current.lock().unwrap().clone();
+                        if value.is_null() {
+                            (
+                                404,
+                                json!({"kind":"Status", "apiVersion":"v1", "code":404,
+                                "status":"Failure","reason":"NotFound","message":"deleted"}),
+                            )
+                        } else {
+                            (200, value)
+                        }
+                    }
+                    path => panic!("unexpected Kubernetes request {path}"),
+                };
+                Ok::<_, std::convert::Infallible>(
+                    http::Response::builder()
+                        .status(status)
+                        .header(http::header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(serde_json::to_vec(&body).unwrap()))
+                        .unwrap(),
+                )
+            }
+        });
+        let resolver = LiveWorkspaceSupervisorIdentityResolver::new(
+            kube::Client::new(service, "gateway"),
+            "gw".into(),
+            "supervisor".into(),
+            "supervisor".into(),
+            vec![],
+        );
+        let connect = || resolver.resolve_for_workspace("team-a", "same-token");
+        let first = connect().await.unwrap().unwrap();
+        assert_eq!(first.pod_uid, "uid-a");
+        let check_session = || resolver.check_pod("team-a", &first.pod_name, &first.pod_uid);
+        check_session().await.unwrap();
+        let mut relabelled = pod.clone();
+        relabelled["metadata"]["labels"]["openshell.ai/sandbox-workspace"] = json!("team-b");
+        *live.lock().unwrap() = relabelled;
+        assert_eq!(
+            connect().await.unwrap_err().reason,
+            AuthFailureReason::UnknownIdentity
+        );
+        assert_eq!(
+            check_session().await.unwrap_err().code(),
+            tonic::Code::PermissionDenied
+        );
+        let mut terminating = pod.clone();
+        terminating["metadata"]["deletionTimestamp"] = json!("2026-01-01T00:00:00Z");
+        let mut replacement = pod;
+        replacement["metadata"]["uid"] = json!("uid-b");
+        for stale in [terminating, serde_json::Value::Null, replacement] {
+            *live.lock().unwrap() = stale;
+            assert_eq!(
+                connect().await.unwrap_err().reason,
+                AuthFailureReason::StaleIdentity
+            );
+            assert_eq!(
+                check_session().await.unwrap_err().code(),
+                tonic::Code::PermissionDenied
+            );
+        }
     }
 
     #[test]

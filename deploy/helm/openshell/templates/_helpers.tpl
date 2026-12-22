@@ -953,14 +953,15 @@ like user-supplied schema-v2 fields during compatibility resolution. */}}
 {{- if hasKey $psc "runAsNonRoot" -}}
 {{- $_ := set $wsPool "run_as_non_root" (get $psc "runAsNonRoot") -}}
 {{- end -}}
-{{- if and (hasKey $psc "runAsUser") (not (kindIs "invalid" (get $psc "runAsUser"))) -}}
-{{- $_ := set $wsPool "run_as_user" (int64 (get $psc "runAsUser")) -}}
+{{- $_ := set $wsPool "fs_group" "auto" -}}
+{{- range $field, $key := dict "runAsUser" "run_as_user" "runAsGroup" "run_as_group" "fsGroup" "fs_group" -}}
+{{- if and (hasKey $psc $field) (not (kindIs "invalid" (get $psc $field))) -}}
+{{- $id := include "openshell.wholeNumber" (get $psc $field) -}}
+{{- if or (eq $id "") (lt (int64 $id) 0) -}}
+{{- fail (printf "supervisor.podSecurityContext.%s must be a non-negative integer or null" $field) -}}
 {{- end -}}
-{{- if and (hasKey $psc "runAsGroup") (not (kindIs "invalid" (get $psc "runAsGroup"))) -}}
-{{- $_ := set $wsPool "run_as_group" (int64 (get $psc "runAsGroup")) -}}
+{{- $_ := set $wsPool $key (int64 $id) -}}
 {{- end -}}
-{{- if and (hasKey $psc "fsGroup") (not (kindIs "invalid" (get $psc "fsGroup"))) -}}
-{{- $_ := set $wsPool "fs_group" (int64 (get $psc "fsGroup")) -}}
 {{- end -}}
 {{- if .Values.supervisor.nodeSelector -}}
 {{- $_ := set $wsPool "node_selector" (deepCopy .Values.supervisor.nodeSelector) -}}

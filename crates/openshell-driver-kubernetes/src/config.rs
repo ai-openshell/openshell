@@ -396,6 +396,22 @@ pub struct WorkspaceSupervisorToleration {
     pub toleration_seconds: Option<i64>,
 }
 
+/// Group that can read the workspace supervisor's mode 0440 Secret volumes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkspaceSupervisorFsGroup {
+    /// Leave the group to cluster admission, for example an `OpenShift` SCC.
+    Auto,
+    #[serde(untagged)]
+    Id(i64),
+}
+
+impl Default for WorkspaceSupervisorFsGroup {
+    fn default() -> Self {
+        Self::Id(65534)
+    }
+}
+
 /// Settings for the per-workspace shared supervisor `Deployment`, `Service`,
 /// `PodDisruptionBudget`, and `NetworkPolicy` provisioned by the driver when
 /// `supervisor_topology = "workspace"`.
@@ -436,9 +452,9 @@ pub struct WorkspaceSupervisorPoolConfig {
     /// Optional GID for the workspace supervisor Pod security context.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_as_group: Option<i64>,
-    /// Optional `fsGroup` for the workspace supervisor Pod security context.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub fs_group: Option<i64>,
+    /// Pods need a group even when only the replica count is configured.
+    #[serde(default)]
+    pub fs_group: WorkspaceSupervisorFsGroup,
     /// Node selector applied to workspace supervisor Pods.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub node_selector: BTreeMap<String, String>,
@@ -466,7 +482,7 @@ impl Default for WorkspaceSupervisorPoolConfig {
             run_as_non_root: true,
             run_as_user: Some(65534),
             run_as_group: Some(65534),
-            fs_group: Some(65534),
+            fs_group: WorkspaceSupervisorFsGroup::default(),
             node_selector: BTreeMap::new(),
             tolerations: Vec::new(),
             resource_requests: BTreeMap::new(),
@@ -619,14 +635,11 @@ fn is_dns_label(value: &str) -> bool {
 /// Each pass may run this many Kubernetes operations concurrently per pool.
 pub const MAX_REFILL_PER_PASS: u32 = 64;
 
-/// Operator limits for template-driven spare capacity. Pools stay off until an
-/// operator sets `enabled`; templates then supply the workload and desired count.
+/// Operator limits for template-driven spare capacity. Templates supply the
+/// workload and desired count.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct WarmPoolSettings {
-    pub enabled: bool,
-    /// Increment when changing pool policy or effective runtime configuration.
-    pub revision: u64,
     /// Per-template bound, including provisioning and deleting spares.
     pub max_size: u32,
     pub max_age_secs: u64,
@@ -634,18 +647,31 @@ pub struct WarmPoolSettings {
     /// Pool operations (new spares, resumptions, retirements) started per
     /// template on each reconcile pass. Local pacing, not journal policy.
     pub refill_per_pass: u32,
+    /// Removed settings, accepted so earlier configurations still load.
+    #[serde(rename = "enabled", skip_serializing)]
+    removed_enabled: Option<bool>,
+    #[serde(rename = "revision", skip_serializing)]
+    removed_revision: Option<u64>,
 }
 
 impl Default for WarmPoolSettings {
     fn default() -> Self {
         Self {
-            enabled: false,
-            revision: 1,
             max_size: 16,
             max_age_secs: 3600,
             preparation_timeout_secs: 300,
             refill_per_pass: 4,
+            removed_enabled: None,
+            removed_revision: None,
         }
+    }
+}
+
+impl WarmPoolSettings {
+    /// The configuration still sets `enabled` or `revision`, which are ignored.
+    #[must_use]
+    pub fn has_removed_settings(&self) -> bool {
+        self.removed_enabled.is_some() || self.removed_revision.is_some()
     }
 }
 
@@ -654,23 +680,39 @@ impl Default for WarmPoolSettings {
 pub struct WarmPoolConfig {
     pub name: String,
     pub workspace: String,
-    pub revision: u64,
-    pub target_size: u32,
     pub max_size: u32,
     pub max_age_secs: u64,
     pub preparation_timeout_secs: u64,
     pub refill_per_pass: u32,
+    /// `None` once the template is gone: the pool drains every unclaimed spare.
+    pub desired: Option<ActiveWarmPool>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ActiveWarmPool {
+    pub target_size: u32,
     pub spec: openshell_core::proto::compute::v1::DriverSandboxSpec,
 }
 
 impl WarmPoolConfig {
+    #[must_use]
+    pub fn draining(&self) -> bool {
+        self.desired.is_none()
+    }
+
+    #[must_use]
+    pub fn target_size(&self) -> u32 {
+        self.desired
+            .as_ref()
+            .map_or(0, |desired| desired.target_size)
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         if !is_dns_label(&self.name)
             || !is_dns_label(&self.workspace)
-            || self.revision == 0
             || self.max_size == 0
             || self.max_size > 256
-            || self.target_size > self.max_size
+            || self.target_size() > self.max_size
             || !(60..=86_400).contains(&self.max_age_secs)
             || !(30..=3600).contains(&self.preparation_timeout_secs)
             || self.preparation_timeout_secs > self.max_age_secs
@@ -682,11 +724,44 @@ impl WarmPoolConfig {
     }
 }
 
+/// Administrator-owned admission contract for one injected, trusted sidecar.
+/// Presence opts in; sandbox requests cannot supply or override this contract.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TrustedSidecarConfig {
+    pub name: String,
+    pub image: String,
+    pub uid: u32,
+    pub gid: u32,
+    pub token_volume: String,
+    pub token_audience: String,
+    pub token_path: String,
+    pub token_mount_path: String,
+    pub max_token_expiration_seconds: u32,
+    /// Workload-denied destination ports, including sidecar management listeners.
+    #[serde(default)]
+    pub protected_ports: Vec<u16>,
+    /// Exact volume names the sidecar may mount. Private unless listed below.
+    pub allowed_volumes: Vec<String>,
+    /// Public metadata/CA volumes that may also be mounted by other containers.
+    #[serde(default)]
+    pub shared_volumes: Vec<String>,
+    #[serde(default)]
+    pub pod_labels: BTreeMap<String, String>,
+    #[serde(default)]
+    pub pod_annotations: BTreeMap<String, String>,
+    /// Control-plane DNS aliases; bootstrap `NetworkPolicy` remains operator-owned.
+    #[serde(default)]
+    pub host_aliases: BTreeMap<String, std::net::Ipv4Addr>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 #[allow(clippy::struct_excessive_bools)]
 pub struct KubernetesComputeConfig {
-    /// Template-driven spare capacity, disabled by default.
+    /// Experimental, administrator-approved injected sidecar; absent by default.
+    pub trusted_sidecar: Option<TrustedSidecarConfig>,
+    /// Limits for template-driven spare capacity.
     pub warm_pool: WarmPoolSettings,
     /// Supervise new sandbox generations with one supervisor shared by the
     /// gateway instead of a supervisor Pod per sandbox. Existing generations
@@ -929,6 +1004,7 @@ pub const ANNOTATION_SCC_SUPPLEMENTAL_GROUPS: &str = "openshift.io/sa.scc.supple
 impl Default for KubernetesComputeConfig {
     fn default() -> Self {
         Self {
+            trusted_sidecar: None,
             warm_pool: WarmPoolSettings::default(),
             supervisor_topology: None,
             shared_supervisor: None,
@@ -994,27 +1070,20 @@ impl Default for KubernetesComputeConfig {
 impl KubernetesComputeConfig {
     pub fn validate_warm_pools(&self) -> Result<(), String> {
         let pool = &self.warm_pool;
-        if pool.enabled
-            && self.shared_supervisor.is_none()
-            && self.sandbox_runtime.boundary_port == crate::sandbox_runtime::CONTROL_HEALTH_PORT
-        {
-            return Err("dedicated warm supervisors reserve port 5501 for readiness; choose another sandbox_runtime.boundary_port".into());
-        }
-        if pool.revision == 0
-            || pool.revision == u64::MAX
-            || pool.max_size == 0
+        if pool.max_size == 0
             || pool.max_size > 256
             || !(60..=86_400).contains(&pool.max_age_secs)
             || !(30..=3600).contains(&pool.preparation_timeout_secs)
             || pool.preparation_timeout_secs > pool.max_age_secs
             || !(1..=MAX_REFILL_PER_PASS).contains(&pool.refill_per_pass)
         {
-            return Err("warm_pool requires a positive revision below u64::MAX, max_size 1..256, age 60..86400s, preparation timeout 30..3600s <= age, and refill_per_pass 1..64".into());
+            return Err("warm_pool requires max_size 1..256, age 60..86400s, preparation timeout 30..3600s <= age, and refill_per_pass 1..64".into());
         }
         Ok(())
     }
     /// Validate startup configuration without connecting to Kubernetes.
     pub fn validate_configuration(&self) -> Result<(), String> {
+        self.validate_trusted_sidecar()?;
         self.validate_bootstrap_windows()?;
         self.validate_warm_pools()?;
         self.validate_supervisor_topology()?;
@@ -1129,6 +1198,10 @@ impl KubernetesComputeConfig {
                         "shared_supervisor requires supervisor_topology=gateway, node, or workspace"
                             .into(),
                     );
+                }
+                if self.sandbox_runtime.boundary_port == crate::sandbox_runtime::CONTROL_HEALTH_PORT
+                {
+                    return Err("dedicated supervisors reserve port 5501 for readiness; choose another sandbox_runtime.boundary_port".into());
                 }
             }
             Some(
@@ -1862,12 +1935,26 @@ mod tests {
     }
 
     #[test]
-    fn dedicated_warm_boundary_cannot_use_readiness_port() {
+    fn dedicated_boundary_cannot_use_readiness_port() {
         let mut config = KubernetesComputeConfig::default();
+        assert!(config.validate_configuration().is_ok());
         config.sandbox_runtime.boundary_port = crate::sandbox_runtime::CONTROL_HEALTH_PORT;
+        assert!(
+            config
+                .validate_configuration()
+                .unwrap_err()
+                .contains("5501")
+        );
+    }
+
+    #[test]
+    fn removed_warm_pool_settings_still_load() {
+        let config: KubernetesComputeConfig =
+            toml::from_str("[warm_pool]\nenabled = true\nrevision = 3\nmax_size = 2\n").unwrap();
+        assert_eq!(config.warm_pool.max_size, 2);
+        assert!(config.warm_pool.has_removed_settings());
         assert!(config.validate_warm_pools().is_ok());
-        config.warm_pool.enabled = true;
-        assert!(config.validate_warm_pools().unwrap_err().contains("5501"));
+        assert!(toml::from_str::<KubernetesComputeConfig>("[warm_pool]\ntarget = 1\n").is_err());
     }
 
     #[test]

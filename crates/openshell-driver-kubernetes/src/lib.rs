@@ -12,14 +12,16 @@ pub mod prepared_runtime;
 mod resource_admission;
 mod sandbox_runtime;
 mod shared_supervisor;
+mod sidecar_admission;
 mod workspace_supervisor;
 
 pub use config::{
     DEFAULT_GATEWAY_ID, DEFAULT_SANDBOX_SERVICE_ACCOUNT_NAME, DEFAULT_WORKSPACE_MAX_STORAGE_SIZE,
     DEFAULT_WORKSPACE_STORAGE_SIZE, KubernetesComputeConfig, KubernetesControlConnection,
     KubernetesImagePullPolicy, KubernetesSandboxRuntimeConfig, ManagedSshIngressConfig,
-    SharedSupervisorConfig, SupervisorTopology, WorkspaceMode, WorkspaceSupervisorPoolConfig,
-    WorkspaceSupervisorToleration, WorkspaceVolume, managed_namespace_prefix,
+    SharedSupervisorConfig, SupervisorTopology, WorkspaceMode, WorkspaceSupervisorFsGroup,
+    WorkspaceSupervisorPoolConfig, WorkspaceSupervisorToleration, WorkspaceVolume,
+    managed_namespace_prefix,
 };
 pub use driver::{KubernetesComputeDriver, KubernetesDriverError};
 pub use grpc::ComputeDriverService;

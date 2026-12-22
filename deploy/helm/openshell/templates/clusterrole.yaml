@@ -138,8 +138,9 @@ rules:
     verbs:
       - create
       - get
-  {{- if $managedSshIngressEnabled }}
-  # Server-side apply needs patch only for the fixed SSH policy name.
+  {{- if or $managedSshIngressEnabled (include "openshell.supervisorWorkspaceTopology" .) }}
+  # Workspace upgrades must also narrow the old SSH selector when disabling
+  # network policies. Only the fixed SSH policy needs patch permission.
   # The shared rule above provides get/create for runtime policies.
   - apiGroups:
       - networking.k8s.io

@@ -682,10 +682,10 @@ Set `supervisor_topology: workspace` with `workspace_mode: managed` in
 `gatewayConfig.openshell.drivers.kubernetes` to run one shared supervisor pool
 (`Deployment`, `Service`, workspace-scoped token `Secret`, optional `PDB`, and
 same-namespace `NetworkPolicy`) inside each managed workspace namespace. The
-gateway provisions and reconciles these resources when a workspace is created
-and tears them down when the workspace is deleted; operators can scale
-individual workspace Deployments with `kubectl scale` without affecting other
-workspaces. See the
+gateway provisions the pool when it first needs the workspace namespace,
+for example when creating the first sandbox. Deleting the workspace removes
+the pool. Operators can scale individual Deployments with `kubectl scale`
+without affecting other workspaces. See the
 [per-workspace supervisor guide](https://docs.nvidia.com/openshell/latest/kubernetes/high-availability#run-one-supervisor-per-workspace).
 
 ## Secure metrics scraping

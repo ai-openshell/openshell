@@ -15,8 +15,10 @@ use futures::StreamExt as _;
 use openshell_core::proto::supervisor_host::v1::supervisor_host_server::SupervisorHost;
 use openshell_core::proto::supervisor_host::v1::{
     HostGatewayMessage, HostMessage, RegisterSupervisorRequest, RegisterSupervisorResponse,
+    host_gateway_message::Payload,
 };
 use openshell_supervisor_control::controller::redirect;
+use openshell_supervisor_control::pool_timing::{HEARTBEAT_INTERVAL, MEMBER_TTL};
 use tonic::{Request, Response, Status, Streaming};
 
 use crate::ServerState;
@@ -122,8 +124,10 @@ impl SupervisorHost for SupervisorHostService {
         &self,
         request: Request<Streaming<HostMessage>>,
     ) -> Result<Response<Self::AttachStream>, Status> {
-        let identity = match request.extensions().get::<Principal>() {
-            Some(Principal::Supervisor(supervisor)) => supervisor.identity.clone(),
+        let (identity, pod_uid) = match request.extensions().get::<Principal>() {
+            Some(Principal::Supervisor(supervisor)) => {
+                (supervisor.identity.clone(), supervisor.pod_uid.clone())
+            }
             _ => {
                 return Err(Status::permission_denied(
                     "the supervisor assignment stream requires a supervisor token",
@@ -147,6 +151,20 @@ impl SupervisorHost for SupervisorHostService {
         let state = self.state.clone();
         let registration_state = state.clone();
         let workspace = identity.workspace.clone();
+        let binding = if let Some(workspace) = &workspace {
+            let (Some(auth), Some(name), Some(uid)) = (
+                state.supervisor_authenticator.clone(),
+                identity.pod_name.clone(),
+                pod_uid,
+            ) else {
+                return Err(Status::permission_denied(
+                    "missing workspace supervisor Pod binding",
+                ));
+            };
+            Some((auth, workspace.clone(), name, uid))
+        } else {
+            None
+        };
         let registration_workspace = workspace.clone();
         let (member_id, outbound) = controller
             .attach_with_app_endpoint(
@@ -181,6 +199,7 @@ impl SupervisorHost for SupervisorHostService {
         let outbound = async_stream::stream! {
             let mut outbound = outbound;
             let mut tick = tokio::time::interval(state.supervisor_session_config.interval());
+            let mut last_check = tokio::time::Instant::now();
             loop {
                 tokio::select! {
                     () = async { let _ = shutdown.wait_for(|shutdown| *shutdown).await; } => {
@@ -197,7 +216,32 @@ impl SupervisorHost for SupervisorHostService {
                         }
                     }
                     message = outbound.next() => match message {
-                        Some(message) => yield message,
+                        Some(Ok(message)) => {
+                            // Membership is shared across replicas. A workspace
+                            // name can be reused while an old stream is open.
+                            if let Some((auth, workspace, name, uid)) = &binding
+                                && (matches!(&message.payload, Some(Payload::Assignments(_) | Payload::RouteOwner(_)))
+                                    || last_check.elapsed() >= MEMBER_TTL)
+                            {
+                                // Leave room for heartbeats within the host's silence timeout.
+                                let result = tokio::time::timeout(
+                                    HEARTBEAT_INTERVAL,
+                                    auth.check_workspace_pod(workspace, name, uid),
+                                ).await.unwrap_or_else(|_| {
+                                    Err(Status::unavailable("workspace supervisor Pod check timed out"))
+                                });
+                                if let Err(error) = result {
+                                    yield Err(error);
+                                    break;
+                                }
+                                last_check = tokio::time::Instant::now();
+                            }
+                            yield Ok(message);
+                        }
+                        Some(Err(error)) => {
+                            yield Err(error);
+                            break;
+                        }
                         None => break,
                     }
                 }

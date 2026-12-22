@@ -77,9 +77,8 @@ async fn authorize_preparation(fixture: &Fixture, request: &PreparationRequest) 
     let expected_version = previous.as_ref().map(|snapshot| snapshot.resource_version);
     let mut state = previous.map_or_else(
         || WarmPoolState {
-            revision: 1,
             fingerprint: "a".repeat(64),
-            policy: None,
+            draining: false,
             entries: Vec::new(),
         },
         |snapshot| snapshot.state,
@@ -95,13 +94,16 @@ async fn authorize_preparation(fixture: &Fixture, request: &PreparationRequest) 
         auth_epoch: Some(request.auth_epoch),
     });
     assert!(
-        pool.update_warm_pool(WarmPoolUpdate {
-            finish_drain: false,
-            workspace: request.workspace.clone(),
-            pool_id: request.pool_id.clone(),
-            expected_version,
-            state,
-        })
+        pool.update_warm_pool(
+            WarmPoolUpdate {
+                finish_drain: false,
+                workspace: request.workspace.clone(),
+                pool_id: request.pool_id.clone(),
+                expected_version,
+                state,
+            },
+            openshell_supervisor_control::warm_pool::Leadership::Sole,
+        )
         .await
         .unwrap()
     );
@@ -1565,6 +1567,37 @@ fn claim_lookup(
 }
 
 #[tokio::test]
+async fn dedicated_reservation_leaves_cold_launch_available_when_reissued_tokens_overflow() {
+    let (_fixture, pool, prepared) = dedicated_setup().await;
+    let mut intent = claim_intent(&prepared, "sandbox-a");
+    let limit = openshell_supervisor_control::MAX_LAUNCH_MATERIAL_BYTES;
+    intent.registration.additional_ca_bundle = Some(String::new());
+    let padding = limit - serde_json::to_vec(&intent).unwrap().len();
+    intent.registration.additional_ca_bundle = Some("x".repeat(padding));
+    assert_eq!(serde_json::to_vec(&intent).unwrap().len(), limit);
+    assert!(intent.registration.to_assignment().is_ok());
+
+    assert!(matches!(
+        pool.reserve_warm_claim("default", intent.clone())
+            .await
+            .unwrap(),
+        openshell_supervisor_control::WarmClaimReservation::Unavailable
+    ));
+    assert!(
+        pool.warm_claim_for_launch(claim_lookup(&intent))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        pool.choose_cold_launch(claim_lookup(&intent))
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
 async fn committed_intent_owns_the_preparation_before_infrastructure_binding() {
     let (fixture, pool, prepared) = setup().await;
     let mut sandbox = pool
@@ -1928,6 +1961,81 @@ async fn abandoned_claim_cleanup_preserves_a_newer_launch() {
 }
 
 #[tokio::test]
+async fn pending_warm_claim_cannot_cross_workspace_supervisor_topologies() {
+    for workspace_scoped in [false, true] {
+        let fixture = Fixture::new().await;
+        // Both processes are still live during a rolling gateway upgrade.
+        fixture.member("m1", "p1", false).await;
+        fixture
+            .workspace_member(Some("default"), "default/m2", "p2", false)
+            .await;
+        fixture
+            .sandbox("sandbox-a", "generation-1", SandboxPhase::Provisioning)
+            .await;
+        let pool = fixture.replica("gateway-a");
+        let restarted = fixture.replica("gateway-restarted");
+        if workspace_scoped {
+            pool.controller.bind_members_to_workspaces();
+        } else {
+            restarted.controller.bind_members_to_workspaces();
+        }
+        let prepared = preparation(&fixture, "rt-prepared-0123456789").await;
+        pool.prepare_runtime(prepared.clone()).await.unwrap();
+        let route = &prepared.registration.route;
+        let intent = claim_intent(&prepared, "sandbox-a");
+        pool.record_warm_claim("default", intent.clone())
+            .await
+            .unwrap();
+        assert!(inventory(&pool, &prepared).await.owner.unwrap().available);
+        let original = fixture.identity("sandbox-a").await;
+        assert!(
+            restarted
+                .activate_runtime(activation(&prepared, "sandbox-a"))
+                .await
+                .is_err()
+        );
+        assert_eq!(fixture.identity("sandbox-a").await, original);
+        assert!(restarted.prepare_runtime(prepared.clone()).await.is_err());
+        assert!(
+            restarted
+                .runtime_assignment("default", route)
+                .await
+                .is_err()
+        );
+        assert!(
+            restarted
+                .warm_claim_for_launch(claim_lookup(&intent))
+                .await
+                .is_err()
+        );
+        assert!(
+            restarted
+                .reserve_warm_claim("default", intent)
+                .await
+                .is_err()
+        );
+        assert!(
+            restarted
+                .prepared_runtimes("default", vec![route.clone()])
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let scope = ("default".to_string(), "test-pool".to_string());
+        let claims = restarted
+            .pending_warm_claims(vec![scope.clone()], Some(route.clone()))
+            .await
+            .unwrap()
+            .remove(&scope)
+            .unwrap()
+            .unwrap();
+        assert!(claims.pending.is_empty());
+        assert!(restarted.cancel_warm_claim("default", route).await.unwrap());
+        assert!(pool.warm_claim("default", route).await.is_err());
+    }
+}
+
+#[tokio::test]
 async fn warm_claim_journal_survives_restart_activation_and_collects_on_retirement() {
     let (fixture, pool, prepared) = setup().await;
     let route = &prepared.registration.route;
@@ -2145,13 +2253,16 @@ async fn a_journal_retirement_fences_a_staged_claim() {
         .unwrap();
     snapshot.state.entries[0].retiring = true;
     assert!(
-        pool.update_warm_pool(WarmPoolUpdate {
-            workspace: "default".into(),
-            pool_id: prepared.pool_id,
-            state: snapshot.state,
-            expected_version: Some(snapshot.resource_version),
-            finish_drain: false,
-        })
+        pool.update_warm_pool(
+            WarmPoolUpdate {
+                workspace: "default".into(),
+                pool_id: prepared.pool_id,
+                state: snapshot.state,
+                expected_version: Some(snapshot.resource_version),
+                finish_drain: false,
+            },
+            openshell_supervisor_control::warm_pool::Leadership::Sole,
+        )
         .await
         .unwrap()
     );
@@ -2265,13 +2376,16 @@ async fn remove_preparation_intent(pool: &SupervisorPool, prepared: &Preparation
         .entries
         .retain(|entry| entry.session_id != prepared.registration.runtime_descriptor.session_id);
     assert!(
-        pool.update_warm_pool(WarmPoolUpdate {
-            finish_drain: false,
-            workspace: prepared.workspace.clone(),
-            pool_id: prepared.pool_id.clone(),
-            expected_version: Some(snapshot.resource_version),
-            state: snapshot.state,
-        })
+        pool.update_warm_pool(
+            WarmPoolUpdate {
+                finish_drain: false,
+                workspace: prepared.workspace.clone(),
+                pool_id: prepared.pool_id.clone(),
+                expected_version: Some(snapshot.resource_version),
+                state: snapshot.state,
+            },
+            openshell_supervisor_control::warm_pool::Leadership::Sole,
+        )
         .await
         .unwrap()
     );
@@ -2590,13 +2704,16 @@ async fn activated_and_retired_sessions_detach_without_physical_inventory() {
                 .await
                 .unwrap()
                 .unwrap();
-            pool.update_warm_pool(openshell_supervisor_control::warm_pool::WarmPoolUpdate {
-                finish_drain: false,
-                workspace: "default".into(),
-                pool_id: "test-pool".into(),
-                expected_version: Some(snapshot.resource_version),
-                state: snapshot.state,
-            })
+            pool.update_warm_pool(
+                openshell_supervisor_control::warm_pool::WarmPoolUpdate {
+                    finish_drain: false,
+                    workspace: "default".into(),
+                    pool_id: "test-pool".into(),
+                    expected_version: Some(snapshot.resource_version),
+                    state: snapshot.state,
+                },
+                openshell_supervisor_control::warm_pool::Leadership::Sole,
+            )
             .await
             .unwrap();
         };

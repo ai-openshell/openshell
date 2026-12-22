@@ -14,12 +14,25 @@ The stack is: **k3d** (Docker-backed k3s) for the cluster, **Skaffold** for imag
 
 ## Prerequisites
 
-- Docker Desktop (macOS) or Docker Engine (Linux) running
-- `mise install` completed (provides `k3d`, `kubectl`, `skaffold`, `helm`)
+- Run `mise install`. On Linux, install `k3d` separately.
+- Check that `docker info` connects to Docker or rootful Podman.
+  For rootless Podman, see [k3d's setup instructions](https://k3d.io/stable/usage/advanced/podman/).
 
 ---
 
-## Startup
+## Quick Start
+
+```bash
+mise run gateway
+```
+
+To use an existing `podman` Docker context for this run, use `DOCKER_CONTEXT=podman mise run gateway`.
+Leave the task running and check `openshell status` in another terminal.
+Ctrl-C stops port forwarding and leaves the cluster running.
+
+---
+
+## Step-by-step startup
 
 ### 1. Create the cluster
 
@@ -124,8 +137,12 @@ and the listener uses the IP address from `--runtime-listen`. Set
 `OPENSHELL_OTLP_METRICS_ENDPOINT` via `supervisor.extraEnv` for direct OTLP export.
 Build the gateway, supervisor, and sandbox images from the same branch so all
 three support the routed runtime connection and the assignment stream.
-`workspace` is reserved and rejected.
-Omit the field to disable it. The `k3s-shared-supervisor` installer
+For a separate supervisor pool in each managed workspace namespace, set
+`supervisor_topology: workspace` and `workspace_mode: managed`. The gateway
+creates these pools, so check the supervisor Deployment in each workspace
+namespace. Drain warm pools and recreate affected sandboxes when switching
+to or from this topology.
+Omit `supervisor_topology` for dedicated supervisors. The `k3s-shared-supervisor` installer
 (`ci/values-supervisor.yaml`) runs the `drivers/kubernetes` `shared-supervisor`
 package: sandbox instances on the one supervisor keep their own credentials,
 policy and routes.
@@ -801,3 +818,17 @@ Secret). Keep the fixture disabled
 in default profiles. Dedicated and shared supervisors expose app ports on their
 Pod IPs without app Services. Select the member owning the sandbox; automatic
 owner selection belongs to the later discovery API.
+
+
+## Istio evaluation
+
+The [Istio CNI example](../../../examples/istio-sidecar/README.md) contains
+deployment policy, Helm values inheriting the chart image defaults, and separate
+verification Pods. It uses the standard gateway's administrator-owned
+`trusted_sidecar` option. The opt-in testkit suite requires a prepared disposable
+gateway; the normal CI installer does not provision Istio. Keep private CLI
+profiles and test output separate from other development gateways.
+The example reserves management ports 15000/15020/15021/15090 through
+`trusted_sidecar.protected_ports` and requires a matching sandbox runtime.
+The suite checks mediated denials and independent listener positive controls;
+Kubernetes exec is used only for the latter, outside workload mediation.

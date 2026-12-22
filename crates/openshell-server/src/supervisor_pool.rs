@@ -858,6 +858,7 @@ fn owner_alive(owner: &OwnerPayload, members: &[LiveMember]) -> bool {
     members.iter().any(|member| {
         member.member_id == owner.member_id
             && member.process_id == owner.process_id
+            && member.workspace == owner.workspace
             && !member.leaving
     })
 }
@@ -1948,6 +1949,11 @@ impl SupervisorPool {
             .await
     }
 
+    fn matches_topology(&self, assignment: &AssignmentPayload) -> bool {
+        assignment.dedicated == self.dedicated
+            && assignment.workspace_scoped == self.controller.members_bound_to_workspaces()
+    }
+
     async fn record_assignment_scoped(
         &self,
         assignment: &SandboxInstanceAssignment,
@@ -1980,7 +1986,7 @@ impl SupervisorPool {
             RecordPhase::Retired => Err("the physical runtime has been retired".into()),
         };
         let validate_existing = async |record: AssignmentRecord| {
-            if record.payload.dedicated != self.dedicated {
+            if !self.matches_topology(&record.payload) {
                 return Err(
                     "runtime preparation belongs to a different supervisor topology".into(),
                 );
@@ -2781,6 +2787,17 @@ impl SupervisorPool {
                 // An intent recorded by any replica, including one that
                 // crashed before granting it.
                 Some(record) if record.payload.phase == OwnerPhase::Granting => {
+                    // A different pool may see the intent during a rolling
+                    // upgrade. Only its own pool can advance the sandbox epoch.
+                    let assignment = &instance.payload;
+                    if !self.matches_topology(assignment)
+                        || record.payload.workspace.as_deref()
+                            != assignment
+                                .workspace_scoped
+                                .then_some(assignment.workspace.as_str())
+                    {
+                        continue;
+                    }
                     self.complete_takeover(record.clone()).await
                 }
                 Some(record) if !owner_alive(&record.payload, &members) => {
@@ -3235,7 +3252,7 @@ impl SupervisorPool {
                 route,
                 assignment_workspace_scoped = assignment.workspace_scoped,
                 pool_workspace_scoped = workspace_bound,
-                "refusing to place an instance recorded under a different supervisor topology; restart the sandbox"
+                "refusing to place an instance recorded under a different supervisor topology; recreate the sandbox"
             );
             return Ok(Reconciled::Unchanged);
         }
@@ -3366,7 +3383,7 @@ impl SupervisorPool {
                 route = %record.payload.route,
                 record_workspace_scoped,
                 pool_workspace_scoped = workspace_bound,
-                "refusing to take over an instance across a supervisor topology change; restart the sandbox"
+                "refusing to take over an instance across a supervisor topology change; recreate the sandbox"
             );
             return Ok(Reconciled::Unchanged);
         }
@@ -3833,13 +3850,9 @@ impl InstancePlacement for PoolPlacement {
     fn warm_pool_targets(
         &self,
         sandbox_id: Option<String>,
-        recorded_only: bool,
     ) -> PlacementFuture<Vec<openshell_supervisor_control::warm_pool::WarmPoolTarget>> {
         let pool = self.0.clone();
-        Box::pin(async move {
-            pool.warm_pool_targets(sandbox_id.as_deref(), recorded_only)
-                .await
-        })
+        Box::pin(async move { pool.warm_pool_targets(sandbox_id.as_deref()).await })
     }
 
     fn warm_pool_state(
@@ -3854,9 +3867,12 @@ impl InstancePlacement for PoolPlacement {
     fn update_warm_pool(
         &self,
         update: openshell_supervisor_control::warm_pool::WarmPoolUpdate,
+        leadership: openshell_supervisor_control::warm_pool::Leadership,
     ) -> PlacementFuture<bool> {
         let pool = self.0.clone();
-        Box::pin(detached(async move { pool.update_warm_pool(update).await }))
+        Box::pin(detached(async move {
+            pool.update_warm_pool(update, leadership).await
+        }))
     }
     fn retire_preparation(
         &self,
@@ -4710,6 +4726,15 @@ mod tests {
                 .await
                 .unwrap();
         }
+        let other = fixture.replica("other-topology");
+        other.controller.bind_members_to_workspaces();
+        other.reconcile_once().await.unwrap();
+        assert_eq!(fixture.identity("sandbox-a").await.auth_epoch.get(), 1);
+        assert_eq!(
+            fixture.owner("rt-route-a000").await.unwrap().phase,
+            OwnerPhase::Granting
+        );
+
         pool.reconcile_once().await.unwrap();
         pool.reconcile_once().await.unwrap();
         let resumed = fixture.owner("rt-route-a000").await.unwrap();

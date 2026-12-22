@@ -32,6 +32,18 @@ struct ClaimLink {
     decision: LaunchDecision,
 }
 
+fn owns_preparation(owner: &OwnerPayload, preparation: &AssignmentPayload) -> bool {
+    let bootstrap_epoch = preparation.prepared_epoch;
+    owner.phase == OwnerPhase::Granted
+        && owner.sandbox_id.is_empty()
+        && owner.generation == preparation.generation
+        && owner.auth_epoch == bootstrap_epoch
+        && owner.workspace.as_deref()
+            == preparation
+                .workspace_scoped
+                .then_some(preparation.workspace.as_str())
+}
+
 impl SupervisorPool {
     pub(super) async fn warm_claim_for_launch(
         &self,
@@ -139,8 +151,12 @@ impl SupervisorPool {
         workspace: &str,
         intent: WarmClaimIntent,
     ) -> Result<WarmClaimReservation, String> {
-        match self.record_warm_claim(workspace, intent.clone()).await {
-            Ok(intent) => Ok(WarmClaimReservation::Reserved(Box::new(intent))),
+        match self
+            .record_warm_claim_attempt(workspace, intent.clone(), TRANSITION_ATTEMPTS)
+            .await
+        {
+            Ok(Some(intent)) => Ok(WarmClaimReservation::Reserved(Box::new(intent))),
+            Ok(None) => Ok(WarmClaimReservation::Unavailable),
             Err(error) => {
                 // A missing row or failed read is not proof that a write lost.
                 let record = self
@@ -149,7 +165,7 @@ impl SupervisorPool {
                     .map_err(|e| e.to_string())?;
                 if let Some(record) = record
                     && record.payload.workspace == workspace
-                    && record.payload.dedicated == self.dedicated
+                    && self.matches_topology(&record.payload)
                 {
                     if record.payload.phase == RecordPhase::Retired {
                         return Ok(WarmClaimReservation::Unavailable);
@@ -227,6 +243,7 @@ impl SupervisorPool {
                 || payload.dedicated != self.dedicated
                 || !(payload.phase == RecordPhase::Retired
                     || (payload.phase == RecordPhase::Published
+                        && self.matches_topology(payload)
                         && !payload.claim_handle.is_empty()))
             {
                 continue;
@@ -351,6 +368,7 @@ impl SupervisorPool {
                 .await
                 .map_err(|e| e.to_string())?
                 .ok_or("warm claim disappeared")?;
+            // A topology change fences activation, but the old claim still needs cleanup.
             if record.payload.workspace != workspace || record.payload.dedicated != self.dedicated {
                 return Err("warm claim cancellation scope mismatch".into());
             }
@@ -427,7 +445,7 @@ impl SupervisorPool {
             return Ok(None);
         };
         let payload = &record.payload;
-        if payload.workspace != workspace || payload.dedicated != self.dedicated {
+        if payload.workspace != workspace || !self.matches_topology(payload) {
             return Err("runtime belongs to another workspace or supervisor topology".into());
         }
         if payload.phase != RecordPhase::Published {
@@ -454,7 +472,7 @@ impl SupervisorPool {
             .map_err(|e| e.to_string())?
             .ok_or("warm claim has no preparation")?;
         if record.payload.workspace != workspace
-            || record.payload.dedicated != self.dedicated
+            || !self.matches_topology(&record.payload)
             || record.payload.phase != RecordPhase::Published
             || record.payload.claim_handle.is_empty()
         {
@@ -490,6 +508,7 @@ impl SupervisorPool {
     ) -> Result<WarmClaimIntent, String> {
         self.record_warm_claim_attempt(workspace, intent, TRANSITION_ATTEMPTS)
             .await
+            .and_then(|intent| intent.ok_or_else(|| "warm launch material is too large".into()))
     }
 
     /// Write the ciphertext once. Only the journal and its eventual owner
@@ -549,11 +568,7 @@ impl SupervisorPool {
         let Some(snapshot) = self.warm_pool_state(&payload.workspace, pool).await? else {
             return Ok(None);
         };
-        if snapshot
-            .state
-            .policy
-            .as_ref()
-            .is_some_and(|p| p.target_size == 0)
+        if snapshot.state.draining
             || !snapshot
                 .state
                 .entries
@@ -575,7 +590,7 @@ impl SupervisorPool {
         workspace: &str,
         intent: WarmClaimIntent,
         retries: usize,
-    ) -> Result<WarmClaimIntent, String> {
+    ) -> Result<Option<WarmClaimIntent>, String> {
         intent.registration.validate().map_err(|e| e.to_string())?;
         let route = &intent.registration.route;
         let record = self
@@ -584,14 +599,14 @@ impl SupervisorPool {
             .map_err(|e| e.to_string())?
             .ok_or("warm claim has no preparation")?;
         if record.payload.workspace != workspace
-            || record.payload.dedicated != self.dedicated
+            || !self.matches_topology(&record.payload)
             || record.payload.phase != RecordPhase::Published
         {
             return Err("warm preparation is unavailable".into());
         }
         if !record.payload.claim_handle.is_empty() {
             let previous = self.warm_claim(workspace, route).await?;
-            return matching_claim(intent, previous);
+            return matching_claim(intent, previous).map(Some);
         }
         if !record.payload.prepared {
             return Err("runtime is already assigned".into());
@@ -612,7 +627,7 @@ impl SupervisorPool {
             .ok_or("claiming sandbox disappeared")?;
         let mut sandbox =
             Sandbox::decode(sandbox_row.payload.as_slice()).map_err(|e| e.to_string())?;
-        let identity = sandbox
+        let mut identity = sandbox
             .metadata
             .as_ref()
             .and_then(|meta| PersistedSandboxIdentity::read(&meta.annotations).ok())
@@ -628,6 +643,24 @@ impl SupervisorPool {
             )
         {
             return Err("claim intent does not match the current sandbox launch".into());
+        }
+        let bytes = encode(&intent)?;
+        let limit = openshell_supervisor_control::MAX_LAUNCH_MATERIAL_BYTES;
+        if self.dedicated {
+            if bytes.len() > limit {
+                return Ok(None);
+            }
+            // Activation re-mints the tokens, including the physical resource
+            // claims. Verify that the resulting assignment fits before fencing
+            // the cold path or binding any Kubernetes resources.
+            let mut registration = intent.registration.clone();
+            let issued = self.mint_warm_launch(&registration, &mut identity)?;
+            replace_session_tokens(&mut registration.auth, issued);
+            if encode(&registration)?.len() > limit {
+                return Ok(None);
+            }
+        } else if bytes.len() > limit {
+            return Err("warm claim intent is too large".into());
         }
         let annotations = &mut sandbox
             .metadata
@@ -661,10 +694,6 @@ impl SupervisorPool {
             )
             .await?
             .ok_or("warm pool no longer offers this spare")?;
-        let bytes = encode(&intent)?;
-        if bytes.len() > openshell_supervisor_control::MAX_LAUNCH_MATERIAL_BYTES {
-            return Err("warm claim intent is too large".into());
-        }
         // Use the physical route's owner even after activation. Each writer gets
         // a fresh credential path, and the staging row fences late publication.
         let mut staged_payload = claim_material(&record.payload);
@@ -715,7 +744,7 @@ impl SupervisorPool {
             ])
             .await;
         match result {
-            Ok(_) => Ok(intent),
+            Ok(_) => Ok(Some(intent)),
             Err(error @ PersistenceError::Conflict { .. }) if retries > 0 => {
                 let candidate_unchanged = self
                     .store
@@ -876,7 +905,7 @@ impl SupervisorPool {
         let mut runtimes = Vec::new();
         for record in records.iter().filter(|record| {
             record.payload.prepared
-                && record.payload.dedicated == self.dedicated
+                && self.matches_topology(&record.payload)
                 && record.payload.workspace == workspace
                 && record.payload.phase == RecordPhase::Published
         }) {
@@ -894,12 +923,7 @@ impl SupervisorPool {
                 .map_err(|e| e.to_string())?;
             let owner = owners
                 .get(&payload.route)
-                .filter(|owner| {
-                    owner.payload.phase == OwnerPhase::Granted
-                        && owner.payload.sandbox_id.is_empty()
-                        && owner.payload.generation == payload.generation
-                        && owner.payload.auth_epoch == payload.prepared_epoch
-                })
+                .filter(|owner| owns_preparation(&owner.payload, payload))
                 .map(|owner| PreparedRuntimeOwner {
                     member_id: owner.payload.member_id.clone(),
                     process_id: owner.payload.process_id.clone(),
@@ -1113,6 +1137,34 @@ impl SupervisorPool {
         Err("physical runtime changed repeatedly during retirement".into())
     }
 
+    fn mint_warm_launch(
+        &self,
+        registration: &SandboxInstanceRegistration,
+        identity: &mut PersistedSandboxIdentity,
+    ) -> Result<openshell_core::jwt::SupervisorAuthBundle, String> {
+        if identity.prepared_runtime.is_some() {
+            return Err("the sandbox generation has already claimed a runtime".into());
+        }
+        let descriptor = &registration.runtime_descriptor;
+        let mut binding =
+            PreparedRuntimeIdentity::new(descriptor.session_id, descriptor.resource_claims.clone())
+                .map_err(|error| error.to_string())?;
+        binding
+            .set_claim_source(identity.runtime_generation.clone(), identity.auth_epoch)
+            .map_err(|error| error.to_string())?;
+        identity.prepared_runtime = Some(binding);
+        identity.runtime_generation = registration.auth.runtime_generation.clone();
+        identity.auth_epoch = registration.auth.auth_epoch;
+        // Invalidate the credentials from the original launch when the
+        // sandbox adopts the warm runtime's physical generation.
+        identity.gateway_token_id = Uuid::new_v4();
+        identity.refresh_replay = None;
+        self.authority
+            .mint_persisted_launch(&registration.sandbox_id, identity)
+            .map(|authentication| authentication.supervisor)
+            .map_err(|_| "could not mint prepared runtime credentials".into())
+    }
+
     /// Replace the material and logical identity in one write, conditioned on
     /// the preparation, its owner, the Sandbox identity, and a material staging
     /// row. The owner process and capacity row never change during a claim.
@@ -1140,8 +1192,7 @@ impl SupervisorPool {
             .await
             .map_err(|e| e.to_string())?
             .ok_or("the runtime has no durable preparation")?;
-        if record.payload.dedicated != self.dedicated
-            || record.payload.phase != RecordPhase::Published
+        if !self.matches_topology(&record.payload) || record.payload.phase != RecordPhase::Published
         {
             return Err("the runtime preparation has not been admitted".into());
         }
@@ -1217,11 +1268,7 @@ impl SupervisorPool {
                 return Err("the prepared runtime has no reserved supervisor".into());
             };
             let members = self.live_members().await.map_err(|e| e.to_string())?;
-            if owner.payload.phase != OwnerPhase::Granted
-                || !owner.payload.sandbox_id.is_empty()
-                || owner.payload.generation != assignment.generation
-                || owner.payload.auth_epoch != launch_epoch
-                || record.payload.prepared_epoch != launch_epoch
+            if !owns_preparation(&owner.payload, &record.payload)
                 || !owner_alive(&owner.payload, &members)
             {
                 return Err(
@@ -1294,31 +1341,8 @@ impl SupervisorPool {
             operation.driver_operation_pending = false;
             operation.cleanup_completed_time = None;
         }
-        let mut binding = PreparedRuntimeIdentity::new(
-            prepared.runtime_descriptor.session_id,
-            prepared.runtime_descriptor.resource_claims.clone(),
-        )
-        .map_err(|e| e.to_string())?;
-        if identity.prepared_runtime.is_some() {
-            return Err("the sandbox generation has already claimed a runtime".into());
-        }
-        binding
-            .set_claim_source(identity.runtime_generation.clone(), identity.auth_epoch)
-            .map_err(|error| error.to_string())?;
-        identity.prepared_runtime = Some(binding);
-        identity.runtime_generation = registration.auth.runtime_generation.clone();
-        identity.auth_epoch = registration.auth.auth_epoch;
-        // Credentials minted for the proposed cold launch must no longer work
-        // once the Sandbox adopts the warm runtime's physical generation.
-        identity.gateway_token_id = Uuid::new_v4();
-        identity.refresh_replay = None;
-        // All replicas renew this same physical binding, including a renewal
-        // before the first authenticated Sandbox Protocol call.
-        let authentication = self
-            .authority
-            .mint_persisted_launch(&assignment.sandbox_id, &identity)
-            .map_err(|_| "could not mint prepared runtime credentials")?;
-        replace_session_tokens(&mut registration.auth, authentication.supervisor);
+        let issued = self.mint_warm_launch(&registration, &mut identity)?;
+        replace_session_tokens(&mut registration.auth, issued);
         let annotations = &mut sandbox
             .metadata
             .as_mut()

@@ -26,11 +26,9 @@ use kube::core::DynamicObject;
 use openshell_supervisor_control::{SharedSupervision, SupervisorCredential, deliver_credentials};
 use tracing::{info, warn};
 
-use crate::config::{
-    SharedSupervisorConfig, SupervisorTopology, is_dns_1123_label, managed_namespace,
-};
+use crate::config::{SharedSupervisorConfig, SupervisorTopology};
 use crate::driver::KubernetesDriverError;
-use crate::workspace_supervisor::is_owned_by_workspace_supervisor;
+use crate::workspace_supervisor::{is_owned_by_workspace_supervisor, live_supervisor_workspace};
 
 /// Supervisor placement of the current generation; absent means a dedicated
 /// supervisor Pod.
@@ -316,37 +314,10 @@ impl SharedSupervisor {
         let now = openshell_core::time::now_ms() / 1000;
         let mut live_workspaces = Vec::with_capacity(list.len());
         for ns in list {
-            if ns
-                .status
-                .as_ref()
-                .and_then(|status| status.phase.as_deref())
-                == Some("Terminating")
-            {
-                continue;
-            }
-            let Some(ns_name) = ns.metadata.name.as_deref() else {
+            let Some((workspace, ns_name)) = live_supervisor_workspace(&ns, gateway_id) else {
                 continue;
             };
-            let Some(workspace) = ns
-                .metadata
-                .labels
-                .as_ref()
-                .and_then(|labels| labels.get("openshell.ai/sandbox-workspace"))
-                .filter(|workspace| !workspace.is_empty())
-            else {
-                continue;
-            };
-            if !is_dns_1123_label(workspace) || ns_name != managed_namespace(gateway_id, workspace)
-            {
-                warn!(
-                    gateway_id = %gateway_id,
-                    workspace = %workspace,
-                    namespace = %ns_name,
-                    "skipping workspace supervisor token refresh for namespace not matching expected managed name"
-                );
-                continue;
-            }
-            live_workspaces.push((workspace.clone(), ns_name.to_string()));
+            live_workspaces.push((workspace.to_string(), ns_name.to_string()));
         }
 
         // Prune tracked entries for workspaces whose namespace no longer exists.

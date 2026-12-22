@@ -157,13 +157,13 @@ replica, independent of which replica runs the compute driver's watch:
   atomically with a version check of its live journal entry and bootstrap epoch,
   so delayed requests cannot recreate a collected route. Existing preparations
   remain recoverable without a new admission.
-  The Kubernetes driver's warm pooling is disabled by default. When enabled, its
-  reconciler derives capacity from templates with startup tuning. It stores bounded
-  creation intents in `warm_pool_journal`, scoped by workspace and immutable
-  template ID. Template deletion leaves drain targets for restart-safe cleanup; sandbox creates are
+  The Kubernetes driver's warm-pool reconciler derives capacity from templates
+  with startup tuning and acts only while the compute runtime holds the
+  reconciler lease. It stores bounded creation intents in `warm_pool_journal`,
+  scoped by workspace and immutable template ID. Template deletion leaves
+  draining journals for restart-safe cleanup that never revert; sandbox creates are
   restricted to their original template ID, recorded in a gateway-owned annotation.
-  Compare-and-swap updates and monotonically increasing configuration revisions
-  prevent replica overfill and stale configuration rollback. Public runtime
+  Compare-and-swap updates prevent overfill when the lease moves. Public runtime
   trust comes from the session authority without minting tenant credentials.
   These journals do not authorize claims; the existing assignment/owner
   transaction remains authoritative. Kubernetes creation journals its claim
@@ -644,6 +644,46 @@ credentials. Run it with `OPENSHELL_BROWSER_E2E_CHROME` pointing to Chrome:
 OPENSHELL_BROWSER_E2E_CHROME='/Applications/Google Chrome.app/Contents/MacOS/Google Chrome' \
   mise run test:gateway-service-auth:browser
 ```
+
+## Child sandboxes and `/mcp`
+
+Experimental, behind `experimental_enable_child_sandboxes`. With the setting
+off the gateway routes no `/mcp`, builds no MCP connection state, runs no child
+sync, refuses a list by parent, and a delete or a provider detach takes no
+extra lock and reads nothing extra.
+
+A list by parent names that parent in its reply (`ListSandboxesResponse.parent`),
+which a gateway without child sandboxes cannot do, so the CLI uses it to
+tell a filtered list from an unfiltered one.
+
+A child records its parent's name and id, copies its parent's latest policy
+when it is created, and may use only providers its parent has. Creating a
+child, or attaching a provider to one, takes the parent's sandbox key with the
+child's (`MutationScope::ChildSandbox`), so the per-parent child limit holds
+across replicas. A parent's delete takes the same key and is refused while a
+child exists or is still being deleted. A parent's policy commit copies the new
+revision into every child; the same pass runs at startup and every 30 seconds.
+Detaching a provider from a parent removes it from its children in the same
+store write, under the workspace key, so a later attach does not return it to
+them and a refused detach changes none of them. Each record is written at the
+version that was read, so a child whose delete has started is left alone.
+Configuration, readiness and provider token requests all treat a child's
+provider as attached only while its parent has it.
+
+`/mcp` (`mcp.rs`) is plain HTTP JSON-RPC. Each tool call is rebuilt as a gRPC
+request and sent through the connection's own gRPC stack, so authentication,
+authorization, rate limits and interceptors apply as for any caller. A sandbox
+caller reaches six methods (create, list, list templates, exec, delete, logs),
+only on requests that carry the in-process `McpOrigin` marker, and only for its
+own children. A user's request names its workspace in the
+`x-openshell-workspace` header, which `openshell mcp serve` sends. Every `/mcp`
+request that passes the Origin and protocol-version checks takes one unit of a
+counter of its own, with the gRPC rate limit's count and window, before it is
+authenticated, and answers 429 when that is used up; each RPC a tool call makes
+takes one unit of the gRPC rate limit. A request body must arrive within 30
+seconds or the request answers 408. Each tool call the endpoint runs emits one
+API Activity event, besides any record of the RPC it invokes; an exec's
+arguments are recorded only with `capture_exec_command`.
 
 ## Application URL publication
 

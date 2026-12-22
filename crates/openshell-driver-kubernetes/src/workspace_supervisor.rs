@@ -17,7 +17,7 @@ use k8s_openapi::api::apps::v1::{
 };
 use k8s_openapi::api::core::v1::{
     Capabilities, Container, ContainerPort, EnvVar, EnvVarSource, KeyToPath, LocalObjectReference,
-    ObjectFieldSelector, PodSecurityContext, PodSpec, PodTemplateSpec, Probe,
+    Namespace, ObjectFieldSelector, PodSecurityContext, PodSpec, PodTemplateSpec, Probe,
     ProjectedVolumeSource, ResourceRequirements, SeccompProfile, Secret, SecurityContext, Service,
     ServiceAccount, ServiceAccountTokenProjection, ServicePort, ServiceSpec, TCPSocketAction,
     Toleration, Volume, VolumeProjection,
@@ -40,9 +40,12 @@ use tracing::{debug, info};
 
 use crate::config::{
     KubernetesComputeConfig, KubernetesImagePullPolicy, SharedSupervisorConfig,
-    WorkspaceSupervisorPoolConfig, is_dns_1123_label, managed_namespace,
+    WorkspaceSupervisorFsGroup, WorkspaceSupervisorPoolConfig, is_dns_1123_label,
+    managed_namespace,
 };
-use crate::driver::{KUBE_API_TIMEOUT, KubernetesComputeDriver, KubernetesDriverError};
+use crate::driver::{
+    KUBE_API_TIMEOUT, KubernetesComputeDriver, KubernetesDriverError, is_namespace_owned_by_gateway,
+};
 use crate::isolation::BOUNDARY_ROLE_LABEL;
 use crate::sandbox_runtime::{
     CONTROL_HEALTH_PORT, empty_dir_volume, env_var, gateway_tls_server_name, secret_volume,
@@ -108,6 +111,36 @@ pub fn is_owned_by_workspace_supervisor(
         && labels.get(LABEL_COMPONENT).map(String::as_str)
             == Some(LABEL_COMPONENT_WORKSPACE_SUPERVISOR)
         && labels.get(LABEL_SANDBOX_WORKSPACE).map(String::as_str) == Some(workspace)
+}
+
+/// Provision and rotate credentials only for the same live, managed namespaces.
+pub(crate) fn live_supervisor_workspace<'a>(
+    ns: &'a Namespace,
+    gateway_id: &str,
+) -> Option<(&'a str, &'a str)> {
+    let name = ns.metadata.name.as_deref()?;
+    let labels = ns.metadata.labels.as_ref()?;
+    let workspace = labels.get(LABEL_SANDBOX_WORKSPACE)?.as_str();
+    if ns.metadata.deletion_timestamp.is_some()
+        || ns
+            .status
+            .as_ref()
+            .and_then(|status| status.phase.as_deref())
+            == Some("Terminating")
+        || !is_namespace_owned_by_gateway(Some(labels), gateway_id)
+    {
+        return None;
+    }
+    if !is_dns_1123_label(workspace) || name != managed_namespace(gateway_id, workspace) {
+        tracing::warn!(
+            gateway_id,
+            workspace,
+            namespace = name,
+            "skipping workspace supervisor for namespace not matching expected managed name"
+        );
+        return None;
+    }
+    Some((workspace, name))
 }
 
 fn derived_secret_name(base: &str, suffix: &str) -> String {
@@ -505,7 +538,10 @@ pub fn workspace_supervisor_deployment(
         run_as_non_root: Some(pool.run_as_non_root),
         run_as_user: pool.run_as_user,
         run_as_group: pool.run_as_group,
-        fs_group: pool.fs_group,
+        fs_group: match pool.fs_group {
+            WorkspaceSupervisorFsGroup::Id(id) => Some(id),
+            WorkspaceSupervisorFsGroup::Auto => None,
+        },
         seccomp_profile: Some(SeccompProfile {
             type_: "RuntimeDefault".to_string(),
             localhost_profile: None,
@@ -669,11 +705,6 @@ impl KubernetesComputeDriver {
         workspace: &str,
         namespace: &str,
     ) -> Result<(), KubernetesDriverError> {
-        let shared = self.shared_supervisor.as_ref().ok_or_else(|| {
-            KubernetesDriverError::Precondition(
-                "workspace supervisor topology requires a configured shared_supervisor".to_string(),
-            )
-        })?;
         // A restarted Sandbox can still carry labels from a different namespace.
         if !is_dns_1123_label(workspace)
             || namespace != managed_namespace(&self.config.gateway_id, workspace)
@@ -682,36 +713,49 @@ impl KubernetesComputeDriver {
                 "namespace {namespace} does not match managed workspace {workspace}"
             )));
         }
+        let namespaces = Api::<Namespace>::all(self.client.clone());
+        let current = tokio::time::timeout(KUBE_API_TIMEOUT, namespaces.get(namespace))
+            .await
+            .map_err(|_| {
+                KubernetesDriverError::Message(format!("timeout reading namespace {namespace}"))
+            })?
+            .map_err(KubernetesDriverError::from_kube)?;
+        self.ensure_workspace_supervisor_in_namespace(workspace, &current)
+            .await
+    }
+
+    pub(crate) async fn ensure_workspace_supervisor_in_namespace(
+        &self,
+        workspace: &str,
+        current: &Namespace,
+    ) -> Result<(), KubernetesDriverError> {
+        let shared = self.shared_supervisor.as_ref().ok_or_else(|| {
+            KubernetesDriverError::Precondition(
+                "workspace supervisor topology requires a configured shared_supervisor".to_string(),
+            )
+        })?;
+        let Some((_, namespace)) = live_supervisor_workspace(current, &self.config.gateway_id)
+            .filter(|(owner, _)| *owner == workspace)
+        else {
+            shared.untrack_workspace(workspace);
+            return Err(KubernetesDriverError::Precondition(format!(
+                "workspace {workspace} requires its active managed namespace"
+            )));
+        };
         if shared.is_workspace_reconciled(workspace, namespace) {
-            // The token and Service can outlive the Deployment. Recheck its
-            // identity on a cached launch without rewriting a healthy pool.
-            let deployments = Api::<Deployment>::namespaced(self.client.clone(), namespace);
-            let name = &shared.config().service_name;
-            let current =
-                tokio::time::timeout(KUBE_API_TIMEOUT, deployments.get_metadata_opt(name))
-                    .await
-                    .map_err(|_| {
-                        KubernetesDriverError::Message(format!(
-                            "timeout reading workspace supervisor Deployment {name} in {namespace}"
-                        ))
-                    })?
-                    .map_err(KubernetesDriverError::from_kube)?;
-            if let Some(current) = current {
-                if !is_owned_by_workspace_supervisor(
-                    current.metadata.labels.as_ref(),
-                    &self.config.gateway_id,
-                    workspace,
-                ) {
-                    shared.untrack_workspace(workspace);
-                    return Err(KubernetesDriverError::Precondition(format!(
-                        "Deployment {name} in {namespace} is not owned by this gateway's workspace supervisor"
-                    )));
-                }
-                if current.metadata.deletion_timestamp.is_some() {
-                    return Err(KubernetesDriverError::Precondition(format!(
-                        "workspace supervisor Deployment {name} in {namespace} is being deleted"
-                    )));
-                }
+            let policy_enabled = shared
+                .config()
+                .workspace_pool
+                .as_ref()
+                .is_none_or(|pool| pool.network_policy_enabled);
+            if self
+                .cached_resource_present::<Deployment>(shared, workspace, namespace)
+                .await?
+                && (!policy_enabled
+                    || self
+                        .cached_resource_present::<NetworkPolicy>(shared, workspace, namespace)
+                        .await?)
+            {
                 return Ok(());
             }
             shared.untrack_workspace(workspace);
@@ -720,6 +764,51 @@ impl KubernetesComputeDriver {
             .await?;
         shared.mark_workspace_reconciled(workspace, namespace);
         Ok(())
+    }
+
+    async fn cached_resource_present<K>(
+        &self,
+        shared: &SharedSupervisor,
+        workspace: &str,
+        namespace: &str,
+    ) -> Result<bool, KubernetesDriverError>
+    where
+        K: kube::Resource<Scope = kube::core::NamespaceResourceScope>
+            + Clone
+            + std::fmt::Debug
+            + serde::de::DeserializeOwned,
+        K::DynamicType: Default,
+    {
+        let name = &shared.config().service_name;
+        let kind = K::kind(&K::DynamicType::default()).into_owned();
+        let api = Api::<K>::namespaced(self.client.clone(), namespace);
+        let current = tokio::time::timeout(KUBE_API_TIMEOUT, api.get_metadata_opt(name))
+            .await
+            .map_err(|_| {
+                KubernetesDriverError::Message(format!(
+                    "timeout reading workspace supervisor {kind} {name} in {namespace}"
+                ))
+            })?
+            .map_err(KubernetesDriverError::from_kube)?;
+        let Some(current) = current else {
+            return Ok(false);
+        };
+        if !is_owned_by_workspace_supervisor(
+            current.metadata.labels.as_ref(),
+            &self.config.gateway_id,
+            workspace,
+        ) {
+            shared.untrack_workspace(workspace);
+            return Err(KubernetesDriverError::Precondition(format!(
+                "{kind} {name} in {namespace} is not owned by this gateway's workspace supervisor"
+            )));
+        }
+        if current.metadata.deletion_timestamp.is_some() {
+            return Err(KubernetesDriverError::Precondition(format!(
+                "workspace supervisor {kind} {name} in {namespace} is being deleted"
+            )));
+        }
+        Ok(true)
     }
 
     async fn reconcile_workspace_supervisor(
@@ -731,6 +820,29 @@ impl KubernetesComputeDriver {
         let shared_cfg = shared.config();
         let pool = shared_cfg.effective_workspace_pool();
         let labels = workspace_supervisor_selector_labels(&self.config.gateway_id, workspace);
+
+        // A Deployment can start Pods as soon as the API accepts it.
+        if pool.network_policy_enabled {
+            let policy = workspace_supervisor_network_policy(
+                namespace,
+                &shared_cfg.service_name,
+                shared_cfg.runtime_port,
+                &labels,
+            );
+            self.upsert_owned_workspace_resource(
+                workspace,
+                namespace,
+                &shared_cfg.service_name,
+                &policy,
+                |_| {
+                    Some(serde_json::json!({
+                        "metadata": {"labels": policy.metadata.labels},
+                        "spec": policy.spec,
+                    }))
+                },
+            )
+            .await?;
+        }
 
         let sa_name = shared_cfg.service_account_name.as_deref().ok_or_else(|| {
             KubernetesDriverError::Precondition(
@@ -828,27 +940,8 @@ impl KubernetesComputeDriver {
             .await?;
         }
 
-        if pool.network_policy_enabled {
-            let policy = workspace_supervisor_network_policy(
-                namespace,
-                &shared_cfg.service_name,
-                shared_cfg.runtime_port,
-                &labels,
-            );
-            self.upsert_owned_workspace_resource(
-                workspace,
-                namespace,
-                &shared_cfg.service_name,
-                &policy,
-                |_| {
-                    Some(serde_json::json!({
-                        "metadata": {"labels": policy.metadata.labels},
-                        "spec": policy.spec,
-                    }))
-                },
-            )
-            .await?;
-        } else {
+        if !pool.network_policy_enabled {
+            self.narrow_legacy_ssh_policy(namespace).await?;
             self.remove_owned_workspace_resource::<NetworkPolicy>(
                 workspace,
                 namespace,
@@ -946,7 +1039,14 @@ impl KubernetesComputeDriver {
             return Ok(None);
         }
         let source_name = &self.config.sandbox_runtime.app_listener.tls_secret_name;
-        let source = self.read_source_secret(source_name).await?;
+        let mut source = self.read_source_secret(source_name).await?;
+        let data = source.data.get_or_insert_default();
+        data.retain(|key, _| matches!(key.as_str(), "tls.crt" | "tls.key"));
+        if data.len() != 2 {
+            return Err(KubernetesDriverError::Precondition(format!(
+                "app TLS Secret {source_name} must contain tls.crt and tls.key"
+            )));
+        }
         let target_name = workspace_supervisor_app_tls_secret_name(&shared_cfg.token_secret_name);
         let copy = workspace_supervisor_copied_secret(namespace, &target_name, &source, labels);
         self.upsert_owned_workspace_secret(workspace, namespace, &target_name, &copy)
@@ -981,12 +1081,25 @@ impl KubernetesComputeDriver {
         secret_name: &str,
         secret: &Secret,
     ) -> Result<(), KubernetesDriverError> {
-        self.upsert_owned_workspace_resource(workspace, namespace, secret_name, secret, |_| {
-            Some(serde_json::json!({
-                "metadata": {"labels": secret.metadata.labels},
-                "data": secret.data,
-            }))
-        })
+        self.upsert_owned_workspace_resource(
+            workspace,
+            namespace,
+            secret_name,
+            secret,
+            |existing| {
+                let mut patch = serde_json::json!({
+                    "metadata": {"labels": secret.metadata.labels},
+                    "data": secret.data,
+                });
+                // A merge patch keeps omitted keys. Remove old entries explicitly.
+                if let (Some(old), Some(data)) = (&existing.data, patch["data"].as_object_mut()) {
+                    for key in old.keys() {
+                        data.entry(key).or_insert(serde_json::Value::Null);
+                    }
+                }
+                Some(patch)
+            },
+        )
         .await
     }
 
@@ -1186,6 +1299,16 @@ mod tests {
     }
 
     impl MockKubeStore {
+        fn with_workspace() -> Self {
+            let store = Self::default();
+            let ns = "openshell-gw1-team-a";
+            store.insert(
+                format!("/api/v1/namespaces/{ns}"),
+                managed_namespace_json(ns, "team-a", "Active"),
+            );
+            store
+        }
+
         fn insert(&self, key: impl Into<String>, value: serde_json::Value) {
             self.objects.lock().unwrap().insert(key.into(), value);
         }
@@ -1433,6 +1556,39 @@ mod tests {
     }
 
     #[test]
+    fn workspace_pool_overrides_keep_supervisor_secrets_readable() {
+        let (config, shared) = workspace_config();
+        for (settings, group) in [
+            ("replicas = 2", Some(65534)),
+            ("fs_group = 2000", Some(2000)),
+            (r#"fs_group = "auto""#, None),
+        ] {
+            let pool = toml::from_str(settings).unwrap();
+            let deployment = workspace_supervisor_deployment(
+                &config,
+                &shared,
+                &pool,
+                "team-a",
+                "openshell-gw1-team-a",
+                &WorkspaceSupervisorSecrets {
+                    image_pull_secrets: &[],
+                    gateway_ca_secret: Some("gateway-ca"),
+                    app_tls_secret: Some("app-tls"),
+                },
+            );
+            let pod = deployment.spec.unwrap().template.spec.unwrap();
+            let security = pod.security_context.unwrap();
+            assert_eq!(security.fs_group, group, "{settings}");
+            assert_eq!(security.run_as_non_root, Some(true));
+            let volumes = pod.volumes.unwrap();
+            for name in ["supervisor-token", "gateway-ca", "app-tls"] {
+                let volume = volumes.iter().find(|v| v.name == name).unwrap();
+                assert_eq!(volume.secret.as_ref().unwrap().default_mode, Some(0o440));
+            }
+        }
+    }
+
+    #[test]
     fn deployment_manifest_binds_member_id_to_workspace_and_pod() {
         let (config, shared) = workspace_config();
         let pool = shared.effective_workspace_pool();
@@ -1529,7 +1685,7 @@ mod tests {
 
     #[tokio::test]
     async fn ensure_workspace_supervisor_reconciles_caches_and_preserves_scaled_replicas() {
-        let store = MockKubeStore::default();
+        let store = MockKubeStore::with_workspace();
         let (driver, shared) = workspace_driver(&store);
         let ns = "openshell-gw1-team-a";
 
@@ -1558,7 +1714,7 @@ mod tests {
             }
         }
 
-        // A cached launch checks the Deployment without rewriting the pool.
+        // A restart checks the namespace, Deployment and policy without rewriting them.
         let requests_after_first = *store.request_count.lock().unwrap();
         driver
             .ensure_workspace_supervisor("team-a", ns)
@@ -1566,7 +1722,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             *store.request_count.lock().unwrap(),
-            requests_after_first + 1
+            requests_after_first + 3
         );
 
         // Simulate an operator manually scaling this workspace's Deployment to 4 replicas
@@ -1587,7 +1743,7 @@ mod tests {
 
     #[tokio::test]
     async fn workspace_launch_recovers_a_deleted_service_without_rescaling() {
-        let store = MockKubeStore::default();
+        let store = MockKubeStore::with_workspace();
         let (driver, shared) = workspace_driver(&store);
         let ns = "openshell-gw1-team-a";
         let service = format!("/api/v1/namespaces/{ns}/services/openshell-supervisor");
@@ -1630,38 +1786,83 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn workspace_cached_pool_recovers_deleted_deployment_and_rejects_replacement() {
+    async fn workspace_app_tls_copy_only_contains_the_current_certificate_and_key() {
         let store = MockKubeStore::default();
-        let (driver, shared) = workspace_driver(&store);
+        let (mut driver, shared) = workspace_driver(&store);
+        let app = &mut driver.config.sandbox_runtime.app_listener;
+        app.common.enabled = true;
+        app.tls_secret_name = "app".to_string();
+        let source = "/api/v1/namespaces/openshell/secrets/app";
         let ns = "openshell-gw1-team-a";
-        let key = format!("/apis/apps/v1/namespaces/{ns}/deployments/openshell-supervisor");
-        driver
-            .ensure_workspace_supervisor("team-a", ns)
-            .await
-            .unwrap();
-        let original = store.objects.lock().unwrap().remove(&key).unwrap();
-        driver
-            .ensure_workspace_supervisor("team-a", ns)
-            .await
-            .unwrap();
-        assert_eq!(store.objects.lock().unwrap()[&key], original);
+        let labels = workspace_supervisor_selector_labels("gw1", "team-a");
+        let reconcile =
+            || driver.ensure_workspace_supervisor_app_tls("team-a", ns, shared.config(), &labels);
+        let secret = |data: serde_json::Value| {
+            serde_json::json!({
+                "apiVersion": "v1", "kind": "Secret",
+                "metadata": {"name": "app", "namespace": "openshell"},
+                "data": data
+            })
+        };
+        let pair = serde_json::json!({"tls.crt": "YQ==", "tls.key": "Yg=="});
+        let mut original = pair.clone();
+        original["old.key"] = "Yw==".into();
+        store.insert(source, secret(original));
+        let name = reconcile().await.unwrap().unwrap();
+        let target = format!("/api/v1/namespaces/{ns}/secrets/{name}");
+        {
+            let mut objects = store.objects.lock().unwrap();
+            assert_eq!(objects[&target]["data"], pair);
+            objects.get_mut(&target).unwrap()["data"]["old.key"] = "Yw==".into();
+        }
+        let rotated = serde_json::json!({"tls.crt": "ZA==", "tls.key": "ZQ=="});
+        store.insert(source, secret(rotated.clone()));
+        reconcile().await.unwrap();
+        assert_eq!(store.objects.lock().unwrap()[&target]["data"], rotated);
+        store.insert(source, secret(serde_json::json!({"tls.crt": "ZA=="})));
+        assert!(reconcile().await.is_err());
+        assert_eq!(store.objects.lock().unwrap()[&target]["data"], rotated);
+    }
 
-        let mut foreign = original;
-        foreign["metadata"]["labels"] = serde_json::json!({"app": "foreign"});
-        store.insert(&key, foreign.clone());
-        assert!(
+    #[tokio::test]
+    async fn workspace_cached_pool_recovers_deleted_resources_and_rejects_replacements() {
+        let ns = "openshell-gw1-team-a";
+        for key in [
+            format!("/apis/apps/v1/namespaces/{ns}/deployments/openshell-supervisor"),
+            format!(
+                "/apis/networking.k8s.io/v1/namespaces/{ns}/networkpolicies/openshell-supervisor"
+            ),
+        ] {
+            let store = MockKubeStore::with_workspace();
+            let (driver, shared) = workspace_driver(&store);
             driver
                 .ensure_workspace_supervisor("team-a", ns)
                 .await
-                .is_err()
-        );
-        assert!(!shared.is_workspace_reconciled("team-a", ns));
-        assert_eq!(store.objects.lock().unwrap()[&key], foreign);
+                .unwrap();
+            let original = store.objects.lock().unwrap().remove(&key).unwrap();
+            driver
+                .ensure_workspace_supervisor("team-a", ns)
+                .await
+                .unwrap();
+            assert_eq!(store.objects.lock().unwrap()[&key], original);
+
+            let mut foreign = original;
+            foreign["metadata"]["labels"] = serde_json::json!({"app": "foreign"});
+            store.insert(&key, foreign.clone());
+            assert!(
+                driver
+                    .ensure_workspace_supervisor("team-a", ns)
+                    .await
+                    .is_err()
+            );
+            assert!(!shared.is_workspace_reconciled("team-a", ns));
+            assert_eq!(store.objects.lock().unwrap()[&key], foreign);
+        }
     }
 
     #[tokio::test]
     async fn workspace_reconcile_removes_stale_scheduling_fields_without_rescaling() {
-        let store = MockKubeStore::default();
+        let store = MockKubeStore::with_workspace();
         let (mut driver, shared) = workspace_driver(&store);
         let ns = "openshell-gw1-team-a";
         let key = format!("/apis/apps/v1/namespaces/{ns}/deployments/openshell-supervisor");
@@ -1690,7 +1891,7 @@ mod tests {
             pool.priority_class_name = None;
             pool.run_as_user = None;
             pool.run_as_group = None;
-            pool.fs_group = None;
+            pool.fs_group = WorkspaceSupervisorFsGroup::Auto;
             driver.config.shared_supervisor = Some(config.clone());
             driver.shared_supervisor =
                 Some(SharedSupervisor::new(config, shared.supervision().clone()));
@@ -1723,6 +1924,110 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn workspace_ssh_ingress_does_not_isolate_supervisors_after_policy_disable() {
+        use kube::core::{Selector, SelectorExt as _};
+
+        let ns = "openshell-gw1-team-a";
+        let policies = format!("/apis/networking.k8s.io/v1/namespaces/{ns}/networkpolicies");
+        let ssh = format!("{policies}/openshell-sandbox-ssh");
+        let runtime = format!("{policies}/openshell-supervisor");
+        for ssh_enabled in [false, true] {
+            let store = MockKubeStore::default();
+            store.insert(
+                "/api/v1/namespaces/openshell",
+                serde_json::json!({"apiVersion":"v1", "kind":"Namespace", "metadata":{"name":"openshell"}}),
+            );
+            let (original, _) = workspace_driver(&store);
+            original.ensure_namespace("team-a").await.unwrap();
+            assert!(store.objects.lock().unwrap().contains_key(&runtime));
+
+            let (mut driver, shared) = workspace_driver(&store);
+            let mut config = shared.config().clone();
+            config
+                .workspace_pool
+                .as_mut()
+                .unwrap()
+                .network_policy_enabled = false;
+            driver.config.shared_supervisor = Some(config.clone());
+            driver.shared_supervisor =
+                Some(SharedSupervisor::new(config, shared.supervision().clone()));
+            driver.config.managed_ssh_ingress = crate::config::ManagedSshIngressConfig {
+                enabled: ssh_enabled,
+                gateway_namespace: "openshell".into(),
+                gateway_pod_selector: BTreeMap::from([("app".into(), "gateway".into())]),
+            };
+            // The previous chart selected every managed Pod for SSH. Disabling
+            // the workspace policy must not leave that as the only ingress.
+            let legacy = serde_json::json!({
+                "apiVersion":"networking.k8s.io/v1", "kind":"NetworkPolicy",
+                "metadata":{"name":"openshell-sandbox-ssh", "namespace":ns, "uid":"ssh-uid",
+                            "resourceVersion":"17", "labels":{(LABEL_MANAGED_BY):LABEL_MANAGED_BY_VALUE}},
+                "spec":{"podSelector":{"matchLabels":{(LABEL_MANAGED_BY):LABEL_MANAGED_BY_VALUE}},
+                        "policyTypes":["Ingress"], "ingress":[{"ports":[{"port":2222,"protocol":"TCP"}],
+                            "from":[{"podSelector":{"matchLabels":{"app":"gateway"}},
+                                     "namespaceSelector":{"matchLabels":{"kubernetes.io/metadata.name":"openshell"}}}]}]}
+            });
+            store.insert(&ssh, legacy.clone());
+            driver.ensure_namespace("team-a").await.unwrap();
+            let objects = store.objects.lock().unwrap();
+            assert!(!objects.contains_key(&runtime));
+            assert_eq!(
+                store
+                    .patched
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|p| *p == &ssh)
+                    .count(),
+                1
+            );
+            let spec = &objects[&ssh]["spec"];
+            assert_eq!(spec["ingress"], legacy["spec"]["ingress"]);
+            let selector: LabelSelector =
+                serde_json::from_value(spec["podSelector"].clone()).unwrap();
+            let selector = Selector::try_from(selector).unwrap();
+            assert!(selector.matches(&BTreeMap::from([(
+                LABEL_MANAGED_BY.into(),
+                LABEL_MANAGED_BY_VALUE.into()
+            )])));
+            assert!(!selector.matches(&workspace_supervisor_selector_labels("gw1", "team-a")));
+        }
+    }
+
+    #[tokio::test]
+    async fn workspace_ssh_migration_preserves_foreign_and_concurrently_replaced_policies() {
+        let ns = "openshell-gw1-team-a";
+        let path = format!(
+            "/apis/networking.k8s.io/v1/namespaces/{ns}/networkpolicies/openshell-sandbox-ssh"
+        );
+        let store = MockKubeStore::default();
+        let (driver, _) = workspace_driver(&store);
+        let foreign = serde_json::json!({
+            "apiVersion":"networking.k8s.io/v1", "kind":"NetworkPolicy",
+            "metadata":{"name":"openshell-sandbox-ssh", "uid":"other", "resourceVersion":"2"},
+            "spec":{"podSelector":{"matchLabels":{(LABEL_MANAGED_BY):LABEL_MANAGED_BY_VALUE}}}
+        });
+        store.insert(&path, foreign.clone());
+        driver.narrow_legacy_ssh_policy(ns).await.unwrap();
+        assert!(store.patched.lock().unwrap().is_empty());
+
+        let mut owned = foreign.clone();
+        owned["metadata"]["uid"] = "original".into();
+        owned["metadata"]["resourceVersion"] = "1".into();
+        owned["metadata"]["labels"] =
+            serde_json::json!({(LABEL_MANAGED_BY):LABEL_MANAGED_BY_VALUE});
+        store.insert(&path, owned);
+        store
+            .replace_before_patch
+            .lock()
+            .unwrap()
+            .insert(path.clone(), foreign.clone());
+        assert!(driver.narrow_legacy_ssh_policy(ns).await.is_err());
+        assert_eq!(store.objects.lock().unwrap()[&path], foreign);
+        assert!(store.patched.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
     async fn workspace_review_disable_optional_resources_only_removes_owned_objects() {
         let ns = "openshell-gw1-team-a";
         let pdb =
@@ -1731,7 +2036,7 @@ mod tests {
             "/apis/networking.k8s.io/v1/namespaces/{ns}/networkpolicies/openshell-supervisor"
         );
         for owned in [true, false] {
-            let store = MockKubeStore::default();
+            let store = MockKubeStore::with_workspace();
             let (driver, _) = workspace_driver(&store);
             driver
                 .ensure_workspace_supervisor("team-a", ns)
@@ -1772,9 +2077,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn workspace_supervisor_waits_for_its_network_policy() {
+        let ns = "openshell-gw1-team-a";
+        let store = MockKubeStore::with_workspace();
+        let (driver, shared) = workspace_driver(&store);
+        let policy = format!(
+            "/apis/networking.k8s.io/v1/namespaces/{ns}/networkpolicies/openshell-supervisor"
+        );
+        let deployment = format!("/apis/apps/v1/namespaces/{ns}/deployments/openshell-supervisor");
+        let foreign = serde_json::json!({
+            "apiVersion": "networking.k8s.io/v1", "kind": "NetworkPolicy",
+            "metadata": {"name": "openshell-supervisor", "namespace": ns},
+            "spec": {"podSelector": {"matchLabels": {"app": "other"}}}
+        });
+        store.insert(&policy, foreign.clone());
+
+        let err = driver
+            .ensure_workspace_supervisor("team-a", ns)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, KubernetesDriverError::Precondition(_)));
+        assert!(!shared.is_workspace_reconciled("team-a", ns));
+        {
+            let mut objects = store.objects.lock().unwrap();
+            assert!(!objects.contains_key(&deployment));
+            assert_eq!(objects.remove(&policy), Some(foreign));
+        }
+
+        driver
+            .ensure_workspace_supervisor("team-a", ns)
+            .await
+            .unwrap();
+        let objects = store.objects.lock().unwrap();
+        assert!(objects.contains_key(&policy));
+        assert!(objects.contains_key(&deployment));
+    }
+
+    #[tokio::test]
     async fn ensure_workspace_supervisor_refuses_foreign_deployment() {
         let ns = "openshell-gw1-team-a";
-        let store = MockKubeStore::default();
+        let store = MockKubeStore::with_workspace();
         store.insert(
             format!("/apis/apps/v1/namespaces/{ns}/deployments/openshell-supervisor"),
             serde_json::json!({
@@ -1829,6 +2171,28 @@ mod tests {
             store.deleted.lock().unwrap().as_slice(),
             &[format!("/api/v1/namespaces/{ns}")]
         );
+    }
+
+    #[tokio::test]
+    async fn workspace_supervisor_rejects_namespaces_that_cannot_refresh_tokens() {
+        let ns = "openshell-gw1-team-a";
+        for (workspace, phase) in [("team-b", "Active"), ("team-a", "Terminating")] {
+            let store = MockKubeStore::default();
+            let (driver, shared) = workspace_driver(&store);
+            store.insert(
+                format!("/api/v1/namespaces/{ns}"),
+                managed_namespace_json(ns, workspace, phase),
+            );
+            let err = driver
+                .ensure_workspace_supervisor("team-a", ns)
+                .await
+                .unwrap_err();
+            assert!(matches!(err, KubernetesDriverError::Precondition(_)));
+            assert!(!shared.workspace_token_fresh("team-a"));
+            assert!(!store.objects.lock().unwrap().contains_key(&format!(
+                "/api/v1/namespaces/{ns}/secrets/openshell-supervisor-token"
+            )));
+        }
     }
 
     #[tokio::test]
@@ -1963,7 +2327,7 @@ mod tests {
 
     #[tokio::test]
     async fn workspace_conflict_reconcile_preserves_concurrent_scale() {
-        let store = MockKubeStore::default();
+        let store = MockKubeStore::with_workspace();
         let (driver, shared) = workspace_driver(&store);
         let ns = "openshell-gw1-team-a";
         driver
@@ -1995,15 +2359,11 @@ mod tests {
 
     #[tokio::test]
     async fn workspace_token_writes_require_a_resource_version() {
-        let store = MockKubeStore::default();
         let ns = "openshell-gw1-team-a";
         let path = format!("/api/v1/namespaces/{ns}/secrets/openshell-supervisor-token");
-        store.insert(
-            format!("/api/v1/namespaces/{ns}"),
-            managed_namespace_json(ns, "team-a", "Active"),
-        );
-        let (driver, shared) = workspace_driver(&store);
         for version in [serde_json::Value::Null, serde_json::json!("")] {
+            let store = MockKubeStore::with_workspace();
+            let (driver, shared) = workspace_driver(&store);
             let mut secret = token_secret_json(ns, Some("team-a"), 1);
             secret["metadata"]["resourceVersion"] = version;
             store.insert(&path, secret);
