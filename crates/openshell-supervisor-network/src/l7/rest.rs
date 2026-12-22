@@ -10213,6 +10213,24 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn relay_response_accepts_content_length_with_leading_plus() {
+        let response = b"HTTP/1.1 200 OK\r\nContent-Length: +5\r\n\r\nhello";
+        let mut delivered = Vec::new();
+        let outcome = relay_response(
+            "GET",
+            &mut response.as_slice(),
+            &mut delivered,
+            RelayResponseOptions::default(),
+            None,
+        )
+        .await
+        .unwrap();
+
+        assert!(matches!(outcome, RelayOutcome::Reusable));
+        assert_eq!(delivered, response);
+    }
+
+    #[tokio::test]
     async fn response_persistence_is_independent_of_framing_and_middleware() {
         for script in [
             None,
