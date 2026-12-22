@@ -256,11 +256,11 @@ mod tests {
     // The unused legacy lease message and envelope field are deprecated.
     // Peer discovery notifications now carry an explicit workspace selector.
     const PUBLIC_RPC_SCHEMA_SHA256: &str =
-        "1480f838b240f48cfa1b7a53b4438c9f554db4dbb7ae8bdeb1af55f6a436afac";
+        "cdf9587d5edfd0005e62e2286b3ff2474a838aa008aee8740bc2bd5373d33b62";
     // The storage.v2 refresh root adds retired handles and the first mint's
     // provider revision. All fields from the prior root retain their wire tags.
     const DURABLE_SCHEMA_SHA256: &str =
-        "d3e71c165a719efc14c5b013d75288a9bd0afd53943374f52c4362734f41ae22";
+        "a119a74fdc1b632605f4382df4585e1df4380665d64c8e0d1fbeb0d5d5a0336e";
     const PUBLIC_DURABLE_OVERLAP_SHA256: &str =
         "36719727c7cb1c9fdfbd3d1db627414063faa4d28f36542b83a370476f874919";
     // Encoded with the schema that omitted stable_placeholder. Keep these
@@ -847,6 +847,7 @@ mod tests {
         assert_eq!(endpoint.protocol, "rest");
         assert!(!endpoint.forward_request_id);
         assert!(!endpoint.forward_trace_context);
+        assert!(!endpoint.allow_plaintext_credentials);
     }
 
     #[test]

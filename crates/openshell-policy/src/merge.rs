@@ -881,6 +881,10 @@ fn endpoint_attributes_cover(loaded: &NetworkEndpoint, proposed: &NetworkEndpoin
             loaded.allow_uninspected_credentials,
             proposed.allow_uninspected_credentials,
         )
+        && flag_covers(
+            loaded.allow_plaintext_credentials,
+            proposed.allow_plaintext_credentials,
+        )
         // Fields the merge neither widens nor retains: it drops them entirely.
         // An unset proposal value asks for nothing and is satisfied by whatever
         // is loaded; a set value that differs was dropped, so the proposal is
@@ -1675,6 +1679,7 @@ fn merge_endpoint(
     existing.websocket_credential_rewrite |= incoming.websocket_credential_rewrite;
     existing.request_body_credential_rewrite |= incoming.request_body_credential_rewrite;
     existing.allow_uninspected_credentials |= incoming.allow_uninspected_credentials;
+    existing.allow_plaintext_credentials |= incoming.allow_plaintext_credentials;
     // If either declaration came directly from a user or provider, keep the
     // endpoint explicit. Clearing advisor provenance changes exact-host SSRF
     // trust, so `ensure_authorization_inheritance_is_declared` only permits
@@ -5099,6 +5104,7 @@ mod tests {
             "websocket_credential_rewrite",
             "request_body_credential_rewrite",
             "allow_uninspected_credentials",
+            "allow_plaintext_credentials",
         ] {
             let mut base = base.clone();
             if flag.starts_with("forward_") {
@@ -5112,7 +5118,8 @@ mod tests {
                 "allow_encoded_slash" => widened.allow_encoded_slash = true,
                 "websocket_credential_rewrite" => widened.websocket_credential_rewrite = true,
                 "request_body_credential_rewrite" => widened.request_body_credential_rewrite = true,
-                _ => widened.allow_uninspected_credentials = true,
+                "allow_uninspected_credentials" => widened.allow_uninspected_credentials = true,
+                _ => widened.allow_plaintext_credentials = true,
             }
             let existing = rule_with_authorizations(
                 "realtime",

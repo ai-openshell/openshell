@@ -186,7 +186,7 @@ pub async fn inject_for_selectors_correlated(
 ) -> Result<(L7Request, InjectedHeaders), TokenGrantInjectionError> {
     let selected =
         select_scoped(snapshot, ctx, request_path(&req.target), None).and_then(|grants| {
-            if !ctx.has_upstream_tls()
+            if !ctx.l4_delivers_credentials()
                 && let Some((key, _)) = grants.first()
             {
                 return Err(TokenGrantInjectionError::for_binding(

@@ -3473,6 +3473,7 @@ async fn handle_mediated_connection(
             endpoint_observation: endpoint_observation_tx,
         },
     );
+    ctx.allow_plaintext_credentials = credential_guard.allow_plaintext_credentials;
 
     // Gate a `tls: skip` tunnel before `200 Connection Established`, so a
     // denial is a plain 403. Policy validation rejects fail-closed middleware
@@ -4589,13 +4590,23 @@ fn query_endpoint_credential_guard(
         cmdline_paths: decision.cmdline_paths.clone(),
     };
     let values = engine.endpoint_credential_guards(&input)?;
-    let credentialed: Vec<_> = values
+    let guards: Vec<_> = values
         .iter()
         .map(crate::l7::parse_endpoint_credential_guard)
+        .collect();
+    let credentialed: Vec<_> = guards
+        .iter()
+        .copied()
         .filter(|guard| guard.provider_credentialed)
         .collect();
     if credentialed.is_empty() {
-        return Ok(crate::l7::EndpointCredentialGuard::default());
+        // Credentials from a provider without endpoints carry no provenance
+        // marker, so every endpoint that authorizes the route must opt in.
+        return Ok(crate::l7::EndpointCredentialGuard {
+            allow_plaintext_credentials: !guards.is_empty()
+                && guards.iter().all(|guard| guard.allow_plaintext_credentials),
+            ..Default::default()
+        });
     }
 
     Ok(crate::l7::EndpointCredentialGuard {
@@ -4603,6 +4614,11 @@ fn query_endpoint_credential_guard(
         allow_uninspected_credentials: credentialed
             .iter()
             .all(|guard| guard.allow_uninspected_credentials),
+        // An L4-only credentialed endpoint is uninspected, so plaintext
+        // delivery needs both explicit opt-ins.
+        allow_plaintext_credentials: credentialed
+            .iter()
+            .all(|guard| guard.allow_plaintext_credentials && guard.allow_uninspected_credentials),
         has_l7_protocol: credentialed.iter().all(|guard| guard.has_l7_protocol),
         tls: if credentialed
             .iter()
@@ -6313,6 +6329,20 @@ async fn handle_forward_proxy_inner(
     );
     // This relay dials a plain TCP connection to the origin.
     l7_ctx.request_default_port = Some(80);
+    if l7_ctx.provider_credentials.is_some() || l7_ctx.secret_resolver.is_some() {
+        l7_ctx.allow_plaintext_credentials = match query_endpoint_credential_guard(
+            &network_engine,
+            &decision,
+            &host_lc,
+            port,
+        ) {
+            Ok(guard) => guard.allow_plaintext_credentials,
+            Err(error) => {
+                warn!(%error, "Endpoint credential guard unavailable; requiring upstream TLS for credentials");
+                false
+            }
+        };
+    }
     let middleware_input = crate::policy_types::NetworkInput {
         host: host_lc.clone(),
         port,
@@ -17486,6 +17516,32 @@ network_policies:
         }
     }
 
+    #[tokio::test]
+    async fn l4_forward_injects_selected_grant_over_plaintext_when_policy_allows() {
+        let (mut ctx, fixture) = forward_token_grant_context(Ok("test-token"));
+        ctx.allow_plaintext_credentials = true;
+        let raw = b"GET http://api.example.test:8080/v1/projects HTTP/1.1\r\nHost: api.example.test:8080\r\n\r\n".to_vec();
+        let prepared = inject_token_grant_for_forward_request(
+            "GET",
+            "/v1/projects",
+            "/v1/projects",
+            raw,
+            &mut ctx,
+            None,
+            FORWARD_REQUEST_ID,
+            None,
+            None,
+        )
+        .await
+        .expect("policy allows plaintext credentials");
+        let prepared = String::from_utf8_lossy(&prepared);
+        assert!(
+            prepared.contains("Authorization: Bearer test-token\r\n"),
+            "{prepared}"
+        );
+        fixture.assert_one_request("api.example.test\t8080\t/v1/**\tprovider:access_token");
+    }
+
     #[test]
     fn test_rewrite_get_request() {
         let raw =
@@ -18852,9 +18908,10 @@ network_policies:
         (response, denial_stages)
     }
 
-    #[tokio::test]
+    /// Sends one placeholder-bearing forward request to an L4-only route and
+    /// returns the proxy response with the request the origin received, if any.
     #[cfg(target_os = "linux")]
-    async fn l4_forward_refuses_static_credential_before_dial() {
+    async fn l4_forward_static_credential(endpoint_options: &[&str]) -> (String, Option<String>) {
         let ip = non_loopback_test_ipv4().expect("forward test needs a non-loopback address");
         let listener = TcpListener::bind((ip, 0)).await.unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -18863,13 +18920,33 @@ network_policies:
             key.into(),
             "test-token".into(),
         )]));
-        let endpoint = format!(
-            "      - {{ host: '{ip}', port: {port}, allowed_ips: ['{ip}/32'], provider_credentialed: true, allow_uninspected_credentials: true }}\n"
-        );
+        let mut endpoint = String::new();
+        for options in endpoint_options {
+            use std::fmt::Write as _;
+            let _ = writeln!(
+                endpoint,
+                "      - {{ host: '{ip}', port: {port}, allowed_ips: ['{ip}/32'], {options} }}"
+            );
+        }
         let marker = &env[key];
         let request = format!(
-            "GET http://{ip}:{port}/status HTTP/1.1\r\nHost: {ip}:{port}\r\nAuthorization: Bearer {marker}\r\n\r\n"
+            "GET http://{ip}:{port}/status HTTP/1.1\r\nHost: {ip}:{port}\r\nAuthorization: Bearer {marker}\r\nConnection: close\r\n\r\n"
         );
+        let origin = tokio::spawn(async move {
+            let (mut stream, _) =
+                tokio::time::timeout(std::time::Duration::from_millis(500), listener.accept())
+                    .await
+                    .ok()?
+                    .unwrap();
+            let received = read_http_headers(&mut stream).await;
+            stream
+                .write_all(
+                    b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .await
+                .unwrap();
+            Some(String::from_utf8(received).unwrap())
+        });
         let (response, _) = tokio::time::timeout(
             std::time::Duration::from_secs(5),
             Box::pin(drive_forward_request_through_handler(
@@ -18879,18 +18956,63 @@ network_policies:
             )),
         )
         .await
-        .expect("credential refusal must complete locally");
-        assert!(
-            tokio::time::timeout(std::time::Duration::from_millis(50), listener.accept())
-                .await
-                .is_err(),
-            "unexpected upstream connection"
-        );
-        let response = String::from_utf8(response).unwrap();
-        assert!(
-            response.contains("credential_injection_failed"),
-            "{response}"
-        );
+        .expect("forward request must complete");
+        (
+            String::from_utf8(response).unwrap(),
+            origin.await.expect("origin task"),
+        )
+    }
+
+    #[tokio::test]
+    #[cfg(target_os = "linux")]
+    async fn l4_forward_refuses_static_credential_before_dial() {
+        const CREDENTIALED: &str =
+            "provider_credentialed: true, allow_uninspected_credentials: true";
+        const ALLOWED: &str = "provider_credentialed: true, allow_uninspected_credentials: true, allow_plaintext_credentials: true";
+        for endpoints in [
+            &[CREDENTIALED][..],
+            // Every credentialed endpoint that matches the route must opt in.
+            &[ALLOWED, CREDENTIALED],
+            // Without credential provenance, every matching endpoint must opt in.
+            &[
+                "allow_plaintext_credentials: true",
+                "allow_plaintext_credentials: false",
+            ],
+            // An uncredentialed endpoint cannot opt in for a credentialed one.
+            &[CREDENTIALED, "allow_plaintext_credentials: true"],
+            // A credentialed endpoint also needs the uninspected-traffic opt-in.
+            &["provider_credentialed: true, allow_plaintext_credentials: true"],
+        ] {
+            let (response, received) = l4_forward_static_credential(endpoints).await;
+            assert_eq!(received, None, "unexpected upstream request: {endpoints:?}");
+            assert!(
+                response.contains("credential_injection_failed"),
+                "{endpoints:?}: {response}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    #[cfg(target_os = "linux")]
+    async fn l4_forward_sends_static_credential_over_plaintext_when_policy_allows() {
+        const ALLOWED: &str = "provider_credentialed: true, allow_uninspected_credentials: true, allow_plaintext_credentials: true";
+        for endpoints in [
+            &[ALLOWED][..],
+            &["allow_plaintext_credentials: true"],
+            // Only credentialed endpoints decide when one matches.
+            &[ALLOWED, "allow_plaintext_credentials: false"],
+        ] {
+            let (response, received) = l4_forward_static_credential(endpoints).await;
+            let received = received.expect("origin must receive the request");
+            assert!(
+                received.contains("Authorization: Bearer test-token\r\n"),
+                "{endpoints:?}: {received}"
+            );
+            assert!(
+                response.starts_with("HTTP/1.1 204"),
+                "{endpoints:?}: {response}"
+            );
+        }
     }
 
     /// End-to-end regression for the gator finding on PR #2162: with no TLS
