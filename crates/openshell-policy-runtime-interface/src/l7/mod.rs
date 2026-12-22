@@ -3,9 +3,7 @@
 
 //! Parsed request metadata and policy configuration, independent of transport.
 
-use crate::policy_types::{
-    AccessSetting, EndpointConfig, EndpointProtocol, EnforcementSetting, TlsSetting,
-};
+use crate::policy_types::{AccessSetting, EndpointConfig, EnforcementSetting, TlsSetting};
 use openshell_core::mcp::McpProtocolVersion;
 pub use openshell_core::policy_l7::L7Protocol;
 use openshell_core::policy_l7::{
@@ -367,14 +365,12 @@ pub fn parse_endpoint_credential_guard(config: &EndpointConfig) -> EndpointCrede
         provider_credentialed: config.provider_credentialed,
         allow_uninspected_credentials: config.allow_uninspected_credentials,
         allow_plaintext_credentials: config.allow_plaintext_credentials,
-        // Any declared protocol counts, including explicit TCP.
-        has_l7_protocol: config.protocol != EndpointProtocol::None,
+        // Only a protocol the relay inspects counts. Native TCP is declared
+        // but uninspected.
+        has_l7_protocol: parse_l7_config(config).is_some(),
         tls: parse_tls_mode(config),
     };
-    // A declared protocol that the relay does not inspect, such as explicit
-    // TCP, still needs the uninspected-traffic opt-in.
-    let inspects_http = guard.tls != TlsMode::Skip && parse_l7_config(config).is_some();
-    guard.allow_plaintext_credentials &= inspects_http || !guard.blocks_uninspected();
+    guard.allow_plaintext_credentials &= !guard.blocks_connect();
     guard
 }
 

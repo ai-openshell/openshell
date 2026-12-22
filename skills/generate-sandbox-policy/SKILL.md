@@ -422,7 +422,7 @@ gateway checks.
 - [ ] Middleware entries with overlapping selectors use the same HTTP hook version for each HTTP operation they share
 - [ ] If inspection by an operator-run service is mandatory, the registration requires the binding (`http_request_pre_credentials`, `http_response_pre_return`, or `websocket_message_pre_credentials`), the service advertises it, and the attachment uses `on_error: fail_closed`
 - [ ] The user understands that V1 WebSocket middleware inspects client text messages only
-- [ ] Endpoints contributed by a credentialed provider are not L4-only or `tls: skip` unless `allow_uninspected_credentials: true` explicitly records the exception
+- [ ] Endpoints contributed by a credentialed provider are not L4-only, `protocol: tcp`, or `tls: skip` unless `allow_uninspected_credentials: true` explicitly records the exception
 - [ ] `allow_plaintext_credentials: true` appears only on an endpoint without `tls: skip` or a non-HTTP `protocol`, and only when the user accepts provider credentials in plaintext HTTP
 
 ### Schema Warnings (log-only, but should be fixed)

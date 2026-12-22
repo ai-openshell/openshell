@@ -19174,6 +19174,19 @@ network_policies:
         }
     }
 
+    #[tokio::test]
+    #[cfg(target_os = "linux")]
+    async fn connect_refuses_credentialed_native_tcp_endpoint_without_opt_in() {
+        let (response, received) = static_credential_through_proxy(
+            &["provider_credentialed: true, protocol: tcp"],
+            false,
+            true,
+        )
+        .await;
+        assert!(response.starts_with("HTTP/1.1 403"), "{response}");
+        assert_eq!(received, None);
+    }
+
     /// End-to-end regression for the gator finding on PR #2162: with no TLS
     /// termination state, a terminating `CONNECT` must have its 503 written as
     /// the FIRST bytes on the socket — never after a `200 Connection

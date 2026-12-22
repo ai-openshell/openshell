@@ -672,6 +672,18 @@ mod tests {
         let guard = parse_endpoint_credential_guard(&guarded);
         assert!(guard.blocks_connect());
 
+        // Native TCP is a declared protocol that the relay does not inspect.
+        let native_tcp = serde_json::from_str::<EndpointConfig>(
+            r#"{"host":"api.example.com","ports":[443],"provider_credentialed":true,"protocol":"tcp"}"#,
+        )
+        .unwrap();
+        assert!(parse_endpoint_credential_guard(&native_tcp).blocks_connect());
+        let inspected = serde_json::from_str::<EndpointConfig>(
+            r#"{"host":"api.example.com","ports":[443],"provider_credentialed":true,"protocol":"rest"}"#,
+        )
+        .unwrap();
+        assert!(!parse_endpoint_credential_guard(&inspected).blocks_connect());
+
         let opted_in = serde_json::from_str::<EndpointConfig>(
             r#"{"host":"api.example.com","ports":[443],"provider_credentialed":true,"allow_uninspected_credentials":true}"#,
         )
