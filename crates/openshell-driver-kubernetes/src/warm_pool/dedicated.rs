@@ -186,6 +186,18 @@ pub(in crate::driver) fn validate_dedicated_pod(
         .as_object_mut()
         .expect("Pod spec")
         .remove("schedulingGates");
+    // Admission (DefaultTolerationSeconds) may append tolerations after the
+    // requested ones; the requested list must remain an exact prefix.
+    if let (Some(requested), Some(stored)) = (
+        expected_spec["spec"]["tolerations"]
+            .as_array()
+            .map(Vec::len),
+        actual
+            .pointer_mut("/spec/tolerations")
+            .and_then(serde_json::Value::as_array_mut),
+    ) {
+        stored.truncate(requested);
+    }
     if expected_spec["spec"]["imagePullSecrets"]
         .as_array()
         .is_some_and(Vec::is_empty)

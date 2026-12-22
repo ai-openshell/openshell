@@ -6,8 +6,9 @@
 use crate::config::{
     DEFAULT_SANDBOX_SERVICE_ACCOUNT_NAME, DEFAULT_SANDBOX_UID, DEFAULT_WORKSPACE_STORAGE_SIZE,
     KubernetesComputeConfig, KubernetesControlConnection, OperatorNamespaceAllowlist,
-    SupervisorTopology, WorkspaceMode, WorkspaceVolume, is_dns_1123_label, managed_namespace,
-    managed_namespace_prefix, parse_quantity_bytes, validate_managed_namespace_name,
+    SupervisorTopology, WorkspaceMode, WorkspacePlacement, WorkspaceVolume, is_dns_1123_label,
+    managed_namespace, managed_namespace_prefix, parse_quantity_bytes,
+    validate_managed_namespace_name,
 };
 use crate::isolation::{
     BOUNDARY_PAIR_LABEL, BOUNDARY_ROLE_LABEL, KubernetesControlPath,
@@ -83,6 +84,7 @@ use openshell_supervisor_control::{
 };
 use serde::Deserialize;
 use sha2::{Digest as _, Sha256};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -1443,6 +1445,9 @@ impl KubernetesComputeDriver {
             .validate_sandbox_node_selector()
             .map_err(KubernetesDriverError::Precondition)?;
         config
+            .validate_workspace_placement()
+            .map_err(KubernetesDriverError::Precondition)?;
+        config
             .validate_supervisor_topology()
             .map_err(KubernetesDriverError::Precondition)?;
         // Read the bundle once at startup so an unreadable path or a
@@ -2506,7 +2511,10 @@ impl KubernetesComputeDriver {
         effective_node_selector(
             spec.and_then(|spec| spec.template.as_ref()),
             &config.pod.node_selector,
-            &self.config.sandbox_node_selector,
+            &operator_node_selector(
+                &self.config.sandbox_node_selector,
+                self.config.workspace_placement(&sandbox.workspace),
+            ),
         )
         .map_err(tonic::Status::invalid_argument)?;
         self.validate_pod_metadata_for_sandbox(sandbox)
@@ -2563,7 +2571,7 @@ impl KubernetesComputeDriver {
             self.config.image_pull_secrets.iter().cloned().collect();
         let params = SandboxPodParams {
             image_pull_secrets: &image_pull_secrets,
-            ..self.admission_pod_params()
+            ..self.admission_pod_params(&sandbox.workspace)
         };
         let rendered = sandbox_to_k8s_spec(sandbox.spec.as_ref(), &params)
             .map_err(tonic::Status::invalid_argument)?;
@@ -2581,13 +2589,14 @@ impl KubernetesComputeDriver {
 
     /// Render inputs for admission. Workspace settings must match creation so
     /// a per-sandbox size accepted at creation is not rejected here.
-    fn admission_pod_params(&self) -> SandboxPodParams<'_> {
+    fn admission_pod_params(&self, workspace: &str) -> SandboxPodParams<'_> {
         SandboxPodParams {
             trusted_sidecar: self.config.trusted_sidecar.as_ref(),
             default_image: &self.config.default_image,
             image_pull_secrets: &self.config.image_pull_secrets,
             default_runtime_class_name: &self.config.default_runtime_class_name,
             sandbox_node_selector: &self.config.sandbox_node_selector,
+            workspace_placement: self.config.workspace_placement(workspace),
             service_account_name: &self.config.service_account_name,
             workspace_default_storage_size: self.config.effective_workspace_default_storage_size(),
             workspace_volume: self.config.workspace_volume,
@@ -2939,6 +2948,7 @@ impl KubernetesComputeDriver {
             workspace_storage_class: &self.config.workspace_storage_class,
             default_runtime_class_name: &self.config.default_runtime_class_name,
             sandbox_node_selector: &self.config.sandbox_node_selector,
+            workspace_placement: self.config.workspace_placement(workspace),
             sandbox_uid: resolved_user_id,
             sandbox_gid: resolved_group_id,
             boundary_port: self.config.sandbox_runtime.boundary_port,
@@ -3884,6 +3894,9 @@ impl KubernetesComputeDriver {
             ),
             &self.config.supervisor_runtime_class_name,
         );
+        if let Some(placement) = self.config.workspace_placement_for_namespace(namespace) {
+            crate::sandbox_runtime::apply_workspace_placement(&mut pod, placement);
+        }
         if let Some(contract) = &self.config.trusted_sidecar {
             contract.mutate_pod(&mut pod);
         }
@@ -9099,6 +9112,7 @@ struct SandboxPodParams<'a> {
     workspace_storage_class: &'a str,
     default_runtime_class_name: &'a str,
     sandbox_node_selector: &'a BTreeMap<String, String>,
+    workspace_placement: Option<&'a WorkspacePlacement>,
     /// Resolved sandbox UID for supervisor `runAsUser` and env var.
     sandbox_uid: u32,
     /// Resolved sandbox GID for PVC init container operations.
@@ -9129,6 +9143,7 @@ impl Default for SandboxPodParams<'_> {
             workspace_storage_class: "",
             default_runtime_class_name: "",
             sandbox_node_selector: &EMPTY_NODE_SELECTOR,
+            workspace_placement: None,
             sandbox_uid: DEFAULT_SANDBOX_UID,
             sandbox_gid: DEFAULT_SANDBOX_UID,
             boundary_port: 5500,
@@ -9387,7 +9402,7 @@ fn sandbox_template_to_k8s_with_validated_config(
     if let Some(node_selector) = effective_node_selector(
         Some(template),
         &driver_config.pod.node_selector,
-        params.sandbox_node_selector,
+        &operator_node_selector(params.sandbox_node_selector, params.workspace_placement),
     )? {
         spec.insert("nodeSelector".to_string(), node_selector);
     }
@@ -9395,6 +9410,15 @@ fn sandbox_template_to_k8s_with_validated_config(
         spec.insert("tolerations".to_string(), tolerations);
     }
     apply_pod_driver_config(&mut spec, &driver_config.pod);
+    if let Some(placement) = params.workspace_placement {
+        extend_tolerations(
+            &mut spec,
+            placement.tolerations.iter().map(|toleration| {
+                serde_json::to_value(toleration.to_kubernetes())
+                    .expect("a Toleration always serializes")
+            }),
+        );
+    }
 
     // Per-sandbox portable intent overrides the cluster-wide default. This
     // driver owns the Kubernetes-specific `hostUsers` translation.
@@ -9541,13 +9565,27 @@ fn effective_node_selector(
                 .is_some_and(|requested| requested != value.as_str())
             {
                 return Err(format!(
-                    "pod.node_selector key {key:?} conflicts with the gateway sandbox_node_selector"
+                    "pod.node_selector key {key:?} conflicts with the gateway sandbox_node_selector or workspace_placement"
                 ));
             }
         }
         merge_string_map(selector, operator);
     }
     Ok(selector)
+}
+
+/// Gateway-wide selector with the workspace's keys merged over it.
+fn operator_node_selector<'a>(
+    gateway: &'a BTreeMap<String, String>,
+    placement: Option<&WorkspacePlacement>,
+) -> Cow<'a, BTreeMap<String, String>> {
+    placement
+        .filter(|placement| !placement.node_selector.is_empty())
+        .map_or(Cow::Borrowed(gateway), |placement| {
+            let mut selector = gateway.clone();
+            selector.extend(placement.node_selector.clone());
+            Cow::Owned(selector)
+        })
 }
 
 fn apply_pod_driver_config(
@@ -9559,15 +9597,24 @@ fn apply_pod_driver_config(
             .or_insert_with(|| serde_json::json!(config.priority_class_name));
     }
 
-    if !config.tolerations.is_empty() {
-        let tolerations = spec
-            .entry("tolerations".to_string())
-            .or_insert_with(|| serde_json::json!([]));
-        if let Some(existing) = tolerations.as_array_mut() {
-            existing.extend(config.tolerations.iter().cloned());
-        } else {
-            *tolerations = serde_json::Value::Array(config.tolerations.clone());
-        }
+    extend_tolerations(spec, config.tolerations.iter().cloned());
+}
+
+fn extend_tolerations(
+    spec: &mut serde_json::Map<String, serde_json::Value>,
+    additional: impl IntoIterator<Item = serde_json::Value>,
+) {
+    let mut additional = additional.into_iter().peekable();
+    if additional.peek().is_none() {
+        return;
+    }
+    let tolerations = spec
+        .entry("tolerations".to_string())
+        .or_insert_with(|| serde_json::json!([]));
+    if let Some(existing) = tolerations.as_array_mut() {
+        existing.extend(additional);
+    } else {
+        *tolerations = serde_json::Value::Array(additional.collect());
     }
 }
 
@@ -16093,7 +16140,7 @@ mod tests {
             template: Some(template),
             ..SandboxSpec::default()
         };
-        let cr = sandbox_to_k8s_spec(Some(&spec), &driver.admission_pod_params())
+        let cr = sandbox_to_k8s_spec(Some(&spec), &driver.admission_pod_params(""))
             .expect("a size under the gateway maximum must pass admission rendering");
         assert!(cr["spec"].get("volumeClaimTemplates").is_none());
     }
@@ -16542,8 +16589,154 @@ mod tests {
         assert_eq!(status.code(), tonic::Code::InvalidArgument);
         assert!(status.message().contains("key \"pool\" conflicts"));
         assert!(
-            sandbox_to_k8s_spec(sandbox.spec.as_ref(), &driver.admission_pod_params()).is_err()
+            sandbox_to_k8s_spec(sandbox.spec.as_ref(), &driver.admission_pod_params("")).is_err()
         );
+    }
+
+    fn team_a_placement() -> WorkspacePlacement {
+        WorkspacePlacement {
+            node_selector: BTreeMap::from([("pool".into(), "team-a".into())]),
+            tolerations: vec![crate::config::PlacementToleration {
+                key: "team".into(),
+                value: "team-a".into(),
+                effect: Some(crate::config::TaintEffect::NoSchedule),
+                ..Default::default()
+            }],
+        }
+    }
+
+    fn managed_placement_config() -> KubernetesComputeConfig {
+        KubernetesComputeConfig {
+            workspace_mode: WorkspaceMode::Managed,
+            gateway_id: "gw".into(),
+            allow_driver_config: true,
+            sandbox_node_selector: BTreeMap::from([
+                ("pool".into(), "sandboxes".into()),
+                ("kubernetes.io/os".into(), "linux".into()),
+            ]),
+            workspace_placement: BTreeMap::from([("team-a".into(), team_a_placement())]),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn workspace_placement_merges_over_gateway_selector_and_appends_tolerations() {
+        let gateway = BTreeMap::from([
+            ("pool".into(), "sandboxes".into()),
+            ("kubernetes.io/os".into(), "linux".into()),
+        ]);
+        let placement = team_a_placement();
+        let mut params = SandboxPodParams {
+            sandbox_node_selector: &gateway,
+            ..Default::default()
+        };
+        let spec = SandboxSpec {
+            template: Some(SandboxTemplate {
+                driver_config: Some(json_struct(serde_json::json!({
+                    "pod": {
+                        "node_selector": {"zone": "local"},
+                        "tolerations": [{"key": "gpu", "operator": "Exists"}]
+                    }
+                }))),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        let unplaced = sandbox_to_k8s_spec(Some(&spec), &params).unwrap();
+        let pod = &unplaced["spec"]["podTemplate"]["spec"];
+        assert_eq!(
+            pod["nodeSelector"],
+            serde_json::json!({"pool": "sandboxes", "kubernetes.io/os": "linux", "zone": "local"})
+        );
+        assert_eq!(
+            pod["tolerations"],
+            serde_json::json!([{"key": "gpu", "operator": "Exists"}])
+        );
+
+        params.workspace_placement = Some(&placement);
+        let placed = sandbox_to_k8s_spec(Some(&spec), &params).unwrap();
+        let pod = &placed["spec"]["podTemplate"]["spec"];
+        assert_eq!(
+            pod["nodeSelector"],
+            serde_json::json!({"pool": "team-a", "kubernetes.io/os": "linux", "zone": "local"})
+        );
+        assert_eq!(
+            pod["tolerations"],
+            serde_json::json!([
+                {"key": "gpu", "operator": "Exists"},
+                {"key": "team", "value": "team-a", "effect": "NoSchedule"}
+            ])
+        );
+    }
+
+    #[tokio::test]
+    async fn caller_node_selector_cannot_override_workspace_placement() {
+        let driver = KubernetesComputeDriver::new_for_test(managed_placement_config());
+        let sandbox = |workspace: &str| Sandbox {
+            workspace: workspace.into(),
+            spec: Some(SandboxSpec {
+                template: Some(SandboxTemplate {
+                    driver_config: Some(json_struct(
+                        serde_json::json!({"pod": {"node_selector": {"pool": "sandboxes"}}}),
+                    )),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let status = driver
+            .validate_sandbox_create(&sandbox("team-a"))
+            .await
+            .unwrap_err();
+        assert_eq!(status.code(), tonic::Code::InvalidArgument);
+        assert!(status.message().contains("workspace_placement"));
+        let other = sandbox("team-b");
+        let rendered =
+            sandbox_to_k8s_spec(other.spec.as_ref(), &driver.admission_pod_params("team-b"))
+                .unwrap();
+        assert_eq!(
+            rendered["spec"]["podTemplate"]["spec"]["nodeSelector"]["pool"],
+            "sandboxes"
+        );
+    }
+
+    #[tokio::test]
+    async fn dedicated_supervisor_follows_only_workspace_placement() {
+        let driver = KubernetesComputeDriver::new_for_test(managed_placement_config());
+        let render = |namespace: &str| {
+            driver
+                .render_sandbox_runtime_supervisor(
+                    namespace,
+                    &SandboxRuntimeNames::new("box"),
+                    "box",
+                    "box",
+                    OwnerReference::default(),
+                    10001,
+                    10001,
+                    "{}",
+                    "info",
+                    false,
+                    false,
+                    None,
+                )
+                .unwrap()
+                .spec
+                .unwrap()
+        };
+        let placed = render("openshell-gw-team-a");
+        assert_eq!(
+            placed.node_selector,
+            Some(BTreeMap::from([("pool".into(), "team-a".into())]))
+        );
+        assert_eq!(
+            placed.tolerations,
+            Some(vec![team_a_placement().tolerations[0].to_kubernetes()])
+        );
+        let unplaced = render("openshell-gw-team-b");
+        assert_eq!(unplaced.node_selector, None);
+        assert_eq!(unplaced.tolerations, None);
     }
 
     #[test]

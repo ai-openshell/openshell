@@ -161,6 +161,7 @@ impl KubernetesComputeDriver {
     /// Render the same canonical shape for preparation, claims and compatibility.
     fn warm_runtime_shape(
         &self,
+        workspace: &str,
         spec: Option<&SandboxSpec>,
         physical_id: &str,
         names: &SandboxRuntimeNames,
@@ -190,6 +191,7 @@ impl KubernetesComputeDriver {
                 workspace_storage_class: &self.config.workspace_storage_class,
                 default_runtime_class_name: &self.config.default_runtime_class_name,
                 sandbox_node_selector: &self.config.sandbox_node_selector,
+                workspace_placement: self.config.workspace_placement(workspace),
                 sandbox_uid: uid,
                 sandbox_gid: gid,
                 boundary_port: self.config.sandbox_runtime.boundary_port,
@@ -257,8 +259,14 @@ impl KubernetesComputeDriver {
         let (uid, gid) = self.warm_namespace_identity(&namespace).await?;
         let physical_id = request.session_id.to_string();
         let names = SandboxRuntimeNames::for_generation(&physical_id, &physical_id);
-        let (mut data, child_env) =
-            self.warm_runtime_shape(Some(&request.spec), &physical_id, &names, uid, gid)?;
+        let (mut data, child_env) = self.warm_runtime_shape(
+            &request.workspace,
+            Some(&request.spec),
+            &physical_id,
+            &names,
+            uid,
+            gid,
+        )?;
         let record = Record {
             session_id: request.session_id,
             workspace: request.workspace.clone(),

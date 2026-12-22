@@ -117,6 +117,35 @@ for each sandbox runtime generation. It removes the copy with that generation.
 See the [Kubernetes driver configuration](/how-it-works/gateways/configuration#kubernetes)
 for other image settings.
 
+### Pin a Workspace to Its Own Nodes
+
+Set `workspace_placement` to schedule a managed workspace's sandboxes only on
+that workspace's nodes. Label and, optionally, taint the nodes, then add an
+entry for the workspace:
+
+```yaml
+gatewayConfig:
+  openshell.drivers.kubernetes:
+    workspace_mode: managed
+    workspace_placement:
+      team-ml:
+        node_selector:
+          openshell.ai/pool: team-ml
+        tolerations:
+          - key: team
+            value: team-ml
+            effect: NoSchedule
+```
+
+New sandbox Pods in `team-ml`, including dedicated supervisor Pods and warm
+capacity, get this node selector and these tolerations. The workspace selector
+is merged over `sandbox_node_selector`, and its value wins for the same key.
+Workspaces without an entry keep the gateway-wide placement. Sandbox requests
+cannot override the workspace selector. Existing workload Pods keep their
+stored placement on stop/start; recreate sandboxes to apply a change. With
+`supervisor_topology = "node"`, make sure the supervisor DaemonSet runs on the
+workspace's nodes.
+
 ## Remove a Managed Workspace
 
 Delete the workspace through OpenShell after removing its sandboxes and other
