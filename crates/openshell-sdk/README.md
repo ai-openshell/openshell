@@ -289,3 +289,11 @@ or a preserved RPC transport cause. Structured certificate rejections are
 terminal; handshake alerts such as `InternalError`/`HandshakeFailure` and
 corrupted TLS records remain transient. Untyped `InvalidData` remains terminal
 when HTTP/2 has erased the underlying TLS type.
+
+## Next minor API migration
+
+Full Rust struct literals for `SandboxSpec`, `SandboxTemplateCreateSpec`, and raw
+`CreateSandboxRequest` now need `forward_ports`. Use `vec![]` for no local forwards.
+Raw `CreateSandboxRequest` also needs `parent`. Use `String::new()` for a root
+sandbox. Raw `SandboxStatus` and `ValidateSandboxCreateResponse` gain
+`ingress_admission`. Drivers advertising port admission must return `Some(...)`.

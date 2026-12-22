@@ -289,6 +289,7 @@ impl Index {
                     metadata: sandbox.metadata,
                     status: sandbox.status.map(|s| SandboxStatus {
                         phase: s.phase,
+                        ingress_admission: s.ingress_admission,
                         ..Default::default()
                     }),
                     ..Default::default()
