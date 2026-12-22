@@ -27,6 +27,10 @@ Select the Istio mode that fits your cluster:
 | Sidecar mode (Istio CNI) | Envoy traffic telemetry and `STRICT` mTLS | Your cluster runs Istio sidecars, or you need multi-node clusters or shared supervisors | [Set up sidecar mode](#set-up-sidecar-mode) |
 | Ambient mesh | Sidecarless mTLS and `ztunnel` L4 traffic monitoring with no proxy container inside sandbox Pods | Your cluster runs Istio ambient mode | [Set up ambient mesh](#set-up-ambient-mesh) |
 
+We recommend Istio CNI for sidecar mode. Without CNI, sidecar injection adds an
+istio-init container with Linux networking capabilities such as NET_ADMIN and
+NET_RAW, which OpenShell does not allow in sandbox Pods.
+
 ## Monitoring Sandbox Traffic in Istio
 
 Use your existing Istio observability stack, such as Prometheus and Kiali, to
@@ -158,7 +162,6 @@ pkiInitJob:
   podAnnotations:
     sidecar.istio.io/inject: "false"
 
-# TLS configuration is handled by Istio
 server:
   disableTls: false
 service:
@@ -359,7 +362,7 @@ kubectl -n openshell logs -l app.kubernetes.io/component=supervisor -c superviso
 ## Set Up Ambient Mesh
 
 Ambient mesh gives you sidecarless mTLS and `ztunnel` L4 traffic monitoring
-without adding a proxy container to every sandbox Pod. An OpenShell gateway interceptor 
+without adding a proxy container to every sandbox Pod. An OpenShell gateway interceptor
 can enable ambient mode through a standalone controller and gateway interceptor in
 [examples/istio-ambient](https://github.com/ai-openshell/openshell/tree/main/examples/istio-ambient).
 
