@@ -31,6 +31,7 @@ jobs:
       - run: nix build --impure --expr "$TEST_EXPR"
       - uses: google-github-actions/auth@9f7340860df7cdfaba9f643d21e26ff0024a5e77 # v3.1.0
         with:
+          token_format: access_token
           workload_identity_provider: projects/7962075713/locations/global/workloadIdentityPools/nix-cache/providers/github-actions
           service_account: nix-cache-writer@nv-openshelldev-20260515213431.iam.gserviceaccount.com
       - id: publish
