@@ -6683,31 +6683,48 @@ async fn handle_forward_proxy_inner(
             jsonrpc,
         };
 
-        if l7_config.config.protocol == crate::l7::L7Protocol::Rest
-            && let Some(reason) = crate::l7::relay::reject_ambiguous_rest_query(
+        let query_rejection = if l7_config.config.protocol == crate::l7::L7Protocol::Rest {
+            match crate::l7::relay::rest_query_rejection(
                 &forward_request_bytes,
                 &request_info,
                 &tunnel_engine,
                 &l7_ctx,
-                client,
                 &correlation,
-                endpoint_observer.as_ref(),
-            )
-            .await?
-        {
-            emit_denial_simple(
-                denial_tx,
-                &host_lc,
-                port,
-                &binary_str,
-                &decision,
-                reason,
-                "forward-l7-deny",
-            );
-            return Ok(());
-        }
-        let hard_deny_reason =
-            crate::l7::relay::l7_request_hard_deny_reason(l7_config.config.protocol, &request_info);
+            ) {
+                Ok(reason) => reason,
+                Err(error) if tunnel_engine.is_stale() => {
+                    emit_l7_tunnel_close_after_policy_change(
+                        &host_lc,
+                        port,
+                        decision.provenance(),
+                        error,
+                    );
+                    emit_activity_simple(activity_tx, true, "policy_stale");
+                    return reject_forward_policy_reload(
+                        client,
+                        request_correlation,
+                        &format!(
+                            "{method} {host_lc}:{port}{telemetry_path} not permitted by policy"
+                        ),
+                    )
+                    .await;
+                }
+                Err(error) => {
+                    correlation.emit(build_forward_l7_evaluation_error(
+                        &host_lc,
+                        port,
+                        crate::l7::EnforcementMode::Enforce,
+                        &error.to_string(),
+                    ));
+                    return Err(correlation.capture_error(error));
+                }
+            }
+        } else {
+            None
+        };
+        let hard_deny_reason = query_rejection.map(str::to_owned).or_else(|| {
+            crate::l7::relay::l7_request_hard_deny_reason(l7_config.config.protocol, &request_info)
+        });
         let force_deny = hard_deny_reason.is_some();
         let mut evaluation_error = None;
         let l7_decision = hard_deny_reason.map_or_else(
@@ -6833,6 +6850,16 @@ async fn handle_forward_proxy_inner(
                 reason,
                 "forward-l7-deny",
             );
+            if let Some(detail) = query_rejection {
+                return crate::l7::relay::send_invalid_rest_query(
+                    &l7_ctx,
+                    client,
+                    &correlation,
+                    endpoint_observer.as_ref(),
+                    detail,
+                )
+                .await;
+            }
             respond(
                 client,
                 &build_json_error_response_with_request_id(
@@ -18893,6 +18920,9 @@ network_policies:
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn forward_rest_query_separators_respect_matching_endpoints() {
+        use tracing::instrument::WithSubscriber as _;
+        use tracing_subscriber::layer::SubscriberExt as _;
+
         let endpoints = r#"      - host: "127.0.0.1"
         port: 80
         path: /catalog/items
@@ -18917,8 +18947,26 @@ network_policies:
             ("/catalog/items?label=pen;blue", "forward-l7-deny"),
         ] {
             let url = format!("http://127.0.0.1{target}");
-            let (_, stages) = Box::pin(drive_forward_through_handler(endpoints, &url)).await;
+            let capture = openshell_ocsf::test_support::OcsfCapture::default();
+            let subscriber = tracing_subscriber::registry().with(capture.clone());
+            let (response, stages) = Box::pin(drive_forward_through_handler(endpoints, &url))
+                .with_subscriber(subscriber)
+                .await;
             assert_eq!(stages, [expected_stage], "{target}");
+            if expected_stage == "forward-l7-deny" {
+                assert!(String::from_utf8_lossy(&response).contains("invalid_rest_query"));
+                let record = capture
+                    .json_events()
+                    .into_iter()
+                    .find(|event| event["class_uid"] == 4002 && event["action"] == "Denied")
+                    .expect("forward HTTP denial");
+                assert_eq!(record["src_endpoint"]["ip"], "127.0.0.1");
+                assert_eq!(
+                    record["actor"]["process"]["name"],
+                    std::env::current_exe().unwrap().to_string_lossy().as_ref()
+                );
+                assert!(!record.to_string().contains("pen;blue"));
+            }
         }
     }
 

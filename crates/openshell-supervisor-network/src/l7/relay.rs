@@ -1951,7 +1951,6 @@ where
             )
             .await
             .map_err(&capture_error)?
-            .is_some()
         {
             return Ok(());
         }
@@ -2853,7 +2852,6 @@ where
             )
             .await
             .map_err(&capture_error)?
-            .is_some()
         {
             return Ok(());
         }
@@ -4212,14 +4210,12 @@ pub(crate) fn l7_request_hard_deny_reason(
 }
 
 /// Check the validated wire target before forwarding a query-sensitive REST request.
-pub(crate) async fn reject_ambiguous_rest_query<C: AsyncWrite + Unpin>(
+pub(crate) fn rest_query_rejection(
     raw_header: &[u8],
     request: &L7RequestInfo,
     engine: &TunnelPolicyEngine,
     ctx: &L7EvalContext,
-    client: &mut C,
     correlation: &RequestCorrelation,
-    observer: Option<&EndpointObserver>,
 ) -> Result<Option<&'static str>> {
     // A percent-encoded semicolon is data in a key or value.
     let raw_query = raw_header
@@ -4229,12 +4225,28 @@ pub(crate) async fn reject_ambiguous_rest_query<C: AsyncWrite + Unpin>(
     if !raw_query.is_some_and(|query| query.contains(&b';')) {
         return Ok(None);
     }
-    let detail = match engine.rest_query_rules_apply(&ctx.policy_context(), request) {
-        Ok(false) => return Ok(None),
-        Ok(true) => {
-            "Separate REST query parameters with '&' and encode a literal semicolon as '%3B'"
-        }
-        Err(_) => "Could not determine the applicable REST query rules",
+    let applies = correlation.run_stage_sync(
+        RequestStage::PolicyEvaluate,
+        HttpOutcome::PlatformError,
+        "policy_evaluation_failed",
+        || engine.rest_query_rules_apply(&ctx.policy_context(), request),
+    )?;
+    Ok(applies.then_some(
+        "Separate REST query parameters with '&' and encode a literal semicolon as '%3B'",
+    ))
+}
+
+async fn reject_ambiguous_rest_query<C: AsyncWrite + Unpin>(
+    raw_header: &[u8],
+    request: &L7RequestInfo,
+    engine: &TunnelPolicyEngine,
+    ctx: &L7EvalContext,
+    client: &mut C,
+    correlation: &RequestCorrelation,
+    observer: Option<&EndpointObserver>,
+) -> Result<bool> {
+    let Some(detail) = rest_query_rejection(raw_header, request, engine, ctx, correlation)? else {
+        return Ok(false);
     };
     let decision = L7Decision::deny(detail, Vec::new());
     correlation.reject_inspection(403, HttpOutcome::Denied, None);
@@ -4248,6 +4260,17 @@ pub(crate) async fn reject_ambiguous_rest_query<C: AsyncWrite + Unpin>(
         &decision,
         None,
     );
+    send_invalid_rest_query(ctx, client, correlation, observer, detail).await?;
+    Ok(true)
+}
+
+pub(crate) async fn send_invalid_rest_query<C: AsyncWrite + Unpin>(
+    ctx: &L7EvalContext,
+    client: &mut C,
+    correlation: &RequestCorrelation,
+    observer: Option<&EndpointObserver>,
+    detail: &str,
+) -> Result<()> {
     if let Some(observer) = observer {
         observer.observe(EndpointResult::PolicyDenied);
     }
@@ -4258,8 +4281,7 @@ pub(crate) async fn reject_ambiguous_rest_query<C: AsyncWrite + Unpin>(
         "403 Forbidden",
         correlation.request_id(),
     )
-    .await?;
-    Ok(Some(detail))
+    .await
 }
 
 /// Check if a miette error represents a benign connection close.
@@ -14592,6 +14614,43 @@ network_policies:
 
     const NO_CONTENT_RESPONSE: &str =
         "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+
+    #[tokio::test]
+    async fn stale_rest_query_check_does_not_report_invalid_input() {
+        let data = "network_policies: {}\n";
+        let engine = OpaEngine::from_strings(TEST_POLICY, data).unwrap();
+        let tunnel = engine
+            .clone_engine_for_tunnel(engine.current_generation())
+            .unwrap();
+        engine.reload(TEST_POLICY, data).unwrap();
+        let ctx = L7EvalContext::default();
+        let raw = b"GET /items?label=pen;blue HTTP/1.1\r\nHost: example.test\r\n\r\n";
+        let request = L7RequestInfo {
+            action: "GET".into(),
+            target: "/items".into(),
+            query_params: crate::l7::rest::parse_query_params("label=pen;blue").unwrap(),
+            graphql: None,
+            jsonrpc: None,
+        };
+        let correlation = RequestCorrelation::new_http("GET", raw, &ctx);
+        let mut response = Vec::new();
+        let result = reject_ambiguous_rest_query(
+            raw,
+            &request,
+            &tunnel,
+            &ctx,
+            &mut response,
+            &correlation,
+            None,
+        )
+        .await;
+        assert!(response.is_empty(), "reload must not send a query denial");
+        assert!(
+            result
+                .unwrap_err()
+                .is::<crate::policy_types::StalePolicyGeneration>()
+        );
+    }
 
     #[tokio::test]
     async fn rest_query_separators_follow_the_request_rule() {
