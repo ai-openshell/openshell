@@ -45,7 +45,7 @@ use openshell_ocsf::{
 #[cfg(test)]
 use std::collections::BTreeMap;
 use std::collections::HashSet;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tracing::{debug, warn};
 
@@ -68,8 +68,8 @@ pub struct L7EvalContext {
     pub port: u16,
     /// Workspace the sandbox belongs to, learned from `GetSandboxConfigResponse`.
     pub workspace: String,
-    /// Default authority port for the inspected HTTP transport (80 for
-    /// plaintext, 443 after TLS termination).
+    /// Scheme default for the actual upstream transport: 80 for plaintext or
+    /// 443 after the origin TLS handshake, independently of the destination port.
     pub(crate) request_default_port: Option<u16>,
     /// Matched policy name from L4 evaluation.
     pub policy_name: String,
@@ -119,6 +119,24 @@ impl L7EvalContext {
     /// Whether the inspected transport is plaintext rather than TLS-terminated.
     fn is_plaintext(&self) -> bool {
         self.request_default_port == Some(80)
+    }
+
+    /// The CONNECT handler sets the HTTPS scheme default for the upstream TLS relay.
+    pub(crate) fn has_upstream_tls(&self) -> bool {
+        self.request_default_port == Some(443)
+    }
+
+    pub(crate) fn l4_secret_resolver<'a>(
+        &self,
+        scoped: Option<&'a SecretResolver>,
+    ) -> Option<&'a SecretResolver> {
+        static EMPTY: LazyLock<SecretResolver> = LazyLock::new(SecretResolver::default);
+        if self.has_upstream_tls() {
+            scoped
+        } else {
+            // Keep the normal placeholder checks, including Basic authentication.
+            Some(&EMPTY)
+        }
     }
 
     /// HTTP scheme of the inspected transport.
@@ -4792,7 +4810,8 @@ where
 
         // Log for observability via OCSF HTTP Activity event.
         // Uses redacted_target (path only, no query params) to avoid logging secrets.
-        let has_creds = ctx.provider_credentials.is_some() || ctx.secret_resolver.is_some();
+        let has_creds = ctx.has_upstream_tls()
+            && (ctx.provider_credentials.is_some() || ctx.secret_resolver.is_some());
         {
             let event = HttpActivityBuilder::new(openshell_ocsf::ctx::ctx())
                 .activity(ActivityId::Other)
@@ -4952,7 +4971,7 @@ where
         }
         let scoped_ctx = scoped_context_for_request(ctx, &req_with_auth);
         let ctx = scoped_ctx.as_ref().unwrap_or(ctx);
-        let resolver = ctx.secret_resolver.as_deref();
+        let resolver = ctx.l4_secret_resolver(ctx.secret_resolver.as_deref());
         let response_middleware = response_selection
             .as_ref()
             .map(|exchange| exchange.response_relay(&req_with_auth, ctx, ctx.request_scheme()));
@@ -6703,7 +6722,7 @@ network_policies:
         let ctx = L7EvalContext {
             host: "api.example.test".into(),
             port: 8080,
-            request_default_port: Some(8080),
+            request_default_port: Some(443),
             policy_name: "rest_api".into(),
             binary_path: "/usr/bin/curl".into(),
             ancestors: vec![],
@@ -8245,6 +8264,21 @@ network_policies:
         let mut forwarded = Vec::new();
         upstream.read_to_end(&mut forwarded).await.unwrap();
         (response, forwarded)
+    }
+
+    #[tokio::test]
+    async fn plaintext_passthrough_refuses_basic_provider_credentials_on_port_443() {
+        use base64::Engine as _;
+
+        let (response, forwarded) = run_bound_credential_request(443, 80, |marker| {
+            let token = base64::engine::general_purpose::STANDARD.encode(format!("user:{marker}"));
+            format!(
+                "GET /v1/items HTTP/1.1\r\nHost: api.example.test:443\r\nAuthorization: Basic {token}\r\nConnection: close\r\n\r\n"
+            )
+        })
+        .await;
+        assert!(response.contains("credential_unavailable"), "{response}");
+        assert!(forwarded.is_empty());
     }
 
     #[tokio::test]
@@ -10079,7 +10113,7 @@ network_policies:
             let ctx = L7EvalContext {
                 host: "api.example.test".into(),
                 port: 8080,
-                request_default_port: Some(8080),
+                request_default_port: Some(443),
                 policy_name: "passthrough_api".into(),
                 binary_path: "/usr/bin/curl".into(),
                 provider_credentials: Some(state),
@@ -10598,7 +10632,7 @@ network_policies:
         });
 
         app.write_all(
-            b"GET /v1/projects HTTP/1.1\r\nHost: api.example.test\r\nAuthorization: Bearer stale-token\r\nConnection: close\r\n\r\n",
+            b"GET /v1/projects HTTP/1.1\r\nHost: api.example.test:8080\r\nAuthorization: Bearer stale-token\r\nConnection: close\r\n\r\n",
         )
         .await
         .unwrap();
@@ -10661,7 +10695,7 @@ network_policies:
         });
 
         app.write_all(
-            b"GET /v1/projects HTTP/1.1\r\nHost: api.example.test\r\nConnection: close\r\n\r\n",
+            b"GET /v1/projects HTTP/1.1\r\nHost: api.example.test:8080\r\nConnection: close\r\n\r\n",
         )
         .await
         .unwrap();
@@ -10713,7 +10747,7 @@ network_policies:
         });
 
         app.write_all(
-            b"GET /v1/projects HTTP/1.1\r\nHost: api.example.test\r\nAuthorization: Bearer stale-token\r\nConnection: close\r\n\r\n",
+            b"GET /v1/projects HTTP/1.1\r\nHost: api.example.test:8080\r\nAuthorization: Bearer stale-token\r\nConnection: close\r\n\r\n",
         )
         .await
         .unwrap();
@@ -10778,7 +10812,7 @@ network_policies:
         });
 
         app.write_all(
-            b"GET /v1/projects HTTP/1.1\r\nHost: api.example.test\r\nConnection: close\r\n\r\n",
+            b"GET /v1/projects HTTP/1.1\r\nHost: api.example.test:8080\r\nConnection: close\r\n\r\n",
         )
         .await
         .unwrap();
