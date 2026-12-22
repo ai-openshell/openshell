@@ -184,7 +184,18 @@ pub async fn inject_for_selectors_correlated(
     observation_context: Option<&EndpointObservationContext>,
     correlation: Option<&RequestCorrelation>,
 ) -> Result<(L7Request, InjectedHeaders), TokenGrantInjectionError> {
-    let selected = select_scoped(snapshot, ctx, request_path(&req.target), None);
+    let selected =
+        select_scoped(snapshot, ctx, request_path(&req.target), None).and_then(|grants| {
+            if !ctx.l4_delivers_credentials()
+                && let Some((key, _)) = grants.first()
+            {
+                return Err(TokenGrantInjectionError::for_binding(
+                    injection_configuration_failure(),
+                    key,
+                ));
+            }
+            Ok(grants)
+        });
     inject_or_report(
         req,
         ctx,
@@ -1408,6 +1419,7 @@ mod tests {
         let ctx = L7EvalContext {
             host: "api.example.com".into(),
             port: 443,
+            request_default_port: Some(443),
             policy_name: "api".into(),
             binary_path: "/usr/bin/curl".into(),
             ancestors: vec![],
@@ -1440,6 +1452,7 @@ mod tests {
         L7EvalContext {
             host: "api.example.com".into(),
             port: 443,
+            request_default_port: Some(443),
             policy_name: "api".into(),
             binary_path: "/usr/bin/curl".into(),
             provider_credentials: Some(fixture.provider_credentials().with_use_tracking()),
@@ -1513,6 +1526,7 @@ mod tests {
         let ctx = L7EvalContext {
             host: "api.example.com".into(),
             port: 443,
+            request_default_port: Some(443),
             policy_name: "api".into(),
             binary_path: "/usr/bin/curl".into(),
             ancestors: vec![],
@@ -1553,6 +1567,7 @@ mod tests {
         let ctx = L7EvalContext {
             host: "api.example.com".into(),
             port: 443,
+            request_default_port: Some(443),
             policy_name: "api".into(),
             binary_path: "/usr/bin/curl".into(),
             ancestors: vec![],
@@ -1592,6 +1607,7 @@ mod tests {
         L7EvalContext {
             host: "api.example.com".into(),
             port: 443,
+            request_default_port: Some(443),
             provider_credentials: Some(fixture.provider_credentials()),
             token_grant_resolver: Some(fixture.resolver()),
             ..Default::default()
