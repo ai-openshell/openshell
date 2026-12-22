@@ -447,14 +447,11 @@ fn is_dns_label(value: &str) -> bool {
 /// Each pass may run this many Kubernetes operations concurrently per pool.
 pub const MAX_REFILL_PER_PASS: u32 = 64;
 
-/// Operator limits for template-driven spare capacity. Pools stay off until an
-/// operator sets `enabled`; templates then supply the workload and desired count.
+/// Operator limits for template-driven spare capacity. Templates supply the
+/// workload and desired count.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct WarmPoolSettings {
-    pub enabled: bool,
-    /// Increment when changing pool policy or effective runtime configuration.
-    pub revision: u64,
     /// Per-template bound, including provisioning and deleting spares.
     pub max_size: u32,
     pub max_age_secs: u64,
@@ -462,18 +459,31 @@ pub struct WarmPoolSettings {
     /// Pool operations (new spares, resumptions, retirements) started per
     /// template on each reconcile pass. Local pacing, not journal policy.
     pub refill_per_pass: u32,
+    /// Removed settings, accepted so earlier configurations still load.
+    #[serde(rename = "enabled", skip_serializing)]
+    removed_enabled: Option<bool>,
+    #[serde(rename = "revision", skip_serializing)]
+    removed_revision: Option<u64>,
 }
 
 impl Default for WarmPoolSettings {
     fn default() -> Self {
         Self {
-            enabled: false,
-            revision: 1,
             max_size: 16,
             max_age_secs: 3600,
             preparation_timeout_secs: 300,
             refill_per_pass: 4,
+            removed_enabled: None,
+            removed_revision: None,
         }
+    }
+}
+
+impl WarmPoolSettings {
+    /// The configuration still sets `enabled` or `revision`, which are ignored.
+    #[must_use]
+    pub fn has_removed_settings(&self) -> bool {
+        self.removed_enabled.is_some() || self.removed_revision.is_some()
     }
 }
 
@@ -482,23 +492,39 @@ impl Default for WarmPoolSettings {
 pub struct WarmPoolConfig {
     pub name: String,
     pub workspace: String,
-    pub revision: u64,
-    pub target_size: u32,
     pub max_size: u32,
     pub max_age_secs: u64,
     pub preparation_timeout_secs: u64,
     pub refill_per_pass: u32,
+    /// `None` once the template is gone: the pool drains every unclaimed spare.
+    pub desired: Option<ActiveWarmPool>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ActiveWarmPool {
+    pub target_size: u32,
     pub spec: openshell_core::proto::compute::v1::DriverSandboxSpec,
 }
 
 impl WarmPoolConfig {
+    #[must_use]
+    pub fn draining(&self) -> bool {
+        self.desired.is_none()
+    }
+
+    #[must_use]
+    pub fn target_size(&self) -> u32 {
+        self.desired
+            .as_ref()
+            .map_or(0, |desired| desired.target_size)
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         if !is_dns_label(&self.name)
             || !is_dns_label(&self.workspace)
-            || self.revision == 0
             || self.max_size == 0
             || self.max_size > 256
-            || self.target_size > self.max_size
+            || self.target_size() > self.max_size
             || !(60..=86_400).contains(&self.max_age_secs)
             || !(30..=3600).contains(&self.preparation_timeout_secs)
             || self.preparation_timeout_secs > self.max_age_secs
@@ -510,11 +536,44 @@ impl WarmPoolConfig {
     }
 }
 
+/// Administrator-owned admission contract for one injected, trusted sidecar.
+/// Presence opts in; sandbox requests cannot supply or override this contract.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TrustedSidecarConfig {
+    pub name: String,
+    pub image: String,
+    pub uid: u32,
+    pub gid: u32,
+    pub token_volume: String,
+    pub token_audience: String,
+    pub token_path: String,
+    pub token_mount_path: String,
+    pub max_token_expiration_seconds: u32,
+    /// Workload-denied destination ports, including sidecar management listeners.
+    #[serde(default)]
+    pub protected_ports: Vec<u16>,
+    /// Exact volume names the sidecar may mount. Private unless listed below.
+    pub allowed_volumes: Vec<String>,
+    /// Public metadata/CA volumes that may also be mounted by other containers.
+    #[serde(default)]
+    pub shared_volumes: Vec<String>,
+    #[serde(default)]
+    pub pod_labels: BTreeMap<String, String>,
+    #[serde(default)]
+    pub pod_annotations: BTreeMap<String, String>,
+    /// Control-plane DNS aliases; bootstrap `NetworkPolicy` remains operator-owned.
+    #[serde(default)]
+    pub host_aliases: BTreeMap<String, std::net::Ipv4Addr>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 #[allow(clippy::struct_excessive_bools)]
 pub struct KubernetesComputeConfig {
-    /// Template-driven spare capacity, disabled by default.
+    /// Experimental, administrator-approved injected sidecar; absent by default.
+    pub trusted_sidecar: Option<TrustedSidecarConfig>,
+    /// Limits for template-driven spare capacity.
     pub warm_pool: WarmPoolSettings,
     /// Supervise new sandbox generations with one supervisor shared by the
     /// gateway instead of a supervisor Pod per sandbox. Existing generations
@@ -674,6 +733,9 @@ pub struct KubernetesComputeConfig {
     /// Applied when a `CreateSandbox` request does not specify one.
     /// Empty string (default) = omit the field, using the cluster default.
     pub default_runtime_class_name: String,
+    /// Operator-required node labels for newly created workload Pod templates.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub sandbox_node_selector: BTreeMap<String, String>,
     /// Kubernetes `runtimeClassName` for dedicated supervisor pods. Set only
     /// by the gateway administrator; sandbox creators cannot change it, and
     /// it never inherits the workload class. Empty (default) = omit the field.
@@ -754,6 +816,7 @@ pub const ANNOTATION_SCC_SUPPLEMENTAL_GROUPS: &str = "openshift.io/sa.scc.supple
 impl Default for KubernetesComputeConfig {
     fn default() -> Self {
         Self {
+            trusted_sidecar: None,
             warm_pool: WarmPoolSettings::default(),
             supervisor_topology: None,
             shared_supervisor: None,
@@ -804,6 +867,7 @@ impl Default for KubernetesComputeConfig {
             workspace_request_ephemeral_storage: false,
             workspace_storage_class: String::new(),
             default_runtime_class_name: String::new(),
+            sandbox_node_selector: BTreeMap::new(),
             supervisor_runtime_class_name: String::new(),
             allowed_pod_annotations: Vec::new(),
             allowed_pod_labels: Vec::new(),
@@ -818,32 +882,26 @@ impl Default for KubernetesComputeConfig {
 impl KubernetesComputeConfig {
     pub fn validate_warm_pools(&self) -> Result<(), String> {
         let pool = &self.warm_pool;
-        if pool.enabled
-            && self.shared_supervisor.is_none()
-            && self.sandbox_runtime.boundary_port == crate::sandbox_runtime::CONTROL_HEALTH_PORT
-        {
-            return Err("dedicated warm supervisors reserve port 5501 for readiness; choose another sandbox_runtime.boundary_port".into());
-        }
-        if pool.revision == 0
-            || pool.revision == u64::MAX
-            || pool.max_size == 0
+        if pool.max_size == 0
             || pool.max_size > 256
             || !(60..=86_400).contains(&pool.max_age_secs)
             || !(30..=3600).contains(&pool.preparation_timeout_secs)
             || pool.preparation_timeout_secs > pool.max_age_secs
             || !(1..=MAX_REFILL_PER_PASS).contains(&pool.refill_per_pass)
         {
-            return Err("warm_pool requires a positive revision below u64::MAX, max_size 1..256, age 60..86400s, preparation timeout 30..3600s <= age, and refill_per_pass 1..64".into());
+            return Err("warm_pool requires max_size 1..256, age 60..86400s, preparation timeout 30..3600s <= age, and refill_per_pass 1..64".into());
         }
         Ok(())
     }
     /// Validate startup configuration without connecting to Kubernetes.
     pub fn validate_configuration(&self) -> Result<(), String> {
+        self.validate_trusted_sidecar()?;
         self.validate_bootstrap_windows()?;
         self.validate_warm_pools()?;
         self.validate_supervisor_topology()?;
         self.validate_workspace_mode()?;
         self.validate_workspace_sizes()?;
+        self.validate_sandbox_node_selector()?;
         self.validate_provider_spiffe_workload_api_socket_path()?;
         self.validate_sandbox_identity_config()?;
         self.validate_proxy_uid()?;
@@ -904,6 +962,25 @@ impl KubernetesComputeConfig {
         Ok(())
     }
 
+    pub(crate) fn validate_sandbox_node_selector(&self) -> Result<(), String> {
+        for (key, value) in &self.sandbox_node_selector {
+            let (prefix, name) = key
+                .split_once('/')
+                .map_or((None, key.as_str()), |(prefix, name)| (Some(prefix), name));
+            if prefix.is_some_and(|prefix| !is_dns1123_subdomain(prefix))
+                || !is_qualified_name_segment(name)
+            {
+                return Err(format!("sandbox_node_selector: invalid label key {key:?}"));
+            }
+            if !value.is_empty() && !is_qualified_name_segment(value) {
+                return Err(format!(
+                    "sandbox_node_selector: invalid label value {value:?} for {key:?}"
+                ));
+            }
+        }
+        Ok(())
+    }
+
     fn validate_bootstrap_windows(&self) -> Result<(), String> {
         for (name, value) in [
             (
@@ -932,6 +1009,10 @@ impl KubernetesComputeConfig {
                     return Err(
                         "shared_supervisor requires supervisor_topology=gateway or node".into(),
                     );
+                }
+                if self.sandbox_runtime.boundary_port == crate::sandbox_runtime::CONTROL_HEALTH_PORT
+                {
+                    return Err("dedicated supervisors reserve port 5501 for readiness; choose another sandbox_runtime.boundary_port".into());
                 }
                 Ok(())
             }
@@ -1609,12 +1690,26 @@ mod tests {
     }
 
     #[test]
-    fn dedicated_warm_boundary_cannot_use_readiness_port() {
+    fn dedicated_boundary_cannot_use_readiness_port() {
         let mut config = KubernetesComputeConfig::default();
+        assert!(config.validate_configuration().is_ok());
         config.sandbox_runtime.boundary_port = crate::sandbox_runtime::CONTROL_HEALTH_PORT;
+        assert!(
+            config
+                .validate_configuration()
+                .unwrap_err()
+                .contains("5501")
+        );
+    }
+
+    #[test]
+    fn removed_warm_pool_settings_still_load() {
+        let config: KubernetesComputeConfig =
+            toml::from_str("[warm_pool]\nenabled = true\nrevision = 3\nmax_size = 2\n").unwrap();
+        assert_eq!(config.warm_pool.max_size, 2);
+        assert!(config.warm_pool.has_removed_settings());
         assert!(config.validate_warm_pools().is_ok());
-        config.warm_pool.enabled = true;
-        assert!(config.validate_warm_pools().unwrap_err().contains("5501"));
+        assert!(toml::from_str::<KubernetesComputeConfig>("[warm_pool]\ntarget = 1\n").is_err());
     }
 
     #[test]
@@ -2045,6 +2140,31 @@ mod tests {
         });
         let cfg: KubernetesComputeConfig = serde_json::from_value(json).unwrap();
         assert_eq!(cfg.service_account_name, "openshell-sandbox");
+    }
+
+    #[test]
+    fn sandbox_node_selector_validates_kubernetes_labels() {
+        let mut cfg: KubernetesComputeConfig = toml::from_str(
+            r#"sandbox_node_selector = { "example.com/node-pool" = "sandboxes", marker = "" }"#,
+        )
+        .unwrap();
+        assert_eq!(
+            cfg.sandbox_node_selector["example.com/node-pool"],
+            "sandboxes"
+        );
+        cfg.validate_configuration().unwrap();
+        for (key, value) in [
+            ("Bad.example/pool", "sandbox"),
+            ("example.com/", "sandbox"),
+            ("pool", "bad value"),
+        ] {
+            cfg.sandbox_node_selector = BTreeMap::from([(key.to_string(), value.to_string())]);
+            assert!(
+                cfg.validate_configuration()
+                    .unwrap_err()
+                    .contains("sandbox_node_selector")
+            );
+        }
     }
 
     #[test]

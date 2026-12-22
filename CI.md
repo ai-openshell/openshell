@@ -34,8 +34,12 @@ workflow enforces it.
 `.github/workflows/e2e-suites.yml` implements this model. It downloads
 exact-revision binaries and OCI image artifacts and runs one job per row of
 `tests/suites/ci-matrix.yaml` on KVM-enabled runners, through
-`openshell-test-runner run --matrix`. The workflow caches prepared disks, while
-`tmachine` gives each run a fresh writable overlay. Core's rows use the k3s
+`openshell-test-runner run --matrix`. Nix and Cachix cache the distro bases and
+file layers. Each job pulls pinned container images, builds its inputs disk
+and combines only the selected layers into a tar archive. The first boot
+applies that archive to a writable overlay of the cached distro disk before
+systemd starts. Each test session uses a disposable overlay (see
+[tests/tmachine/README.md](tests/tmachine/README.md)). Core's rows use the k3s
 environments; the Docker and Podman rows live in `ai-openshell/desktop`.
 The Kubernetes and Windows workflows provide the coverage that has not migrated
 to tmachine.
@@ -66,10 +70,6 @@ and Git from the flake lockfile.
 It uses Buf's `FILE` policy for the `proto/`
 module, covering SDK descriptors and extension contracts. Storage-only protobufs
 remain subject to their separate durability checks.
-The seven reserved field removals in the experimental application-endpoint
-migration (#6363) are explicitly accepted by the checker. This extension requires
-gateway and driver upgrades together. Other driver changes and public APIs remain
-checked, including wire-type changes and any additional field removals.
 
 Branch Checks compares the prospective merge tree with the PR target commit,
 so additions on the target do not look like deletions in an outdated PR. Merge
@@ -118,7 +118,7 @@ Native Windows implementation and releases use the
 [`windows` branch](https://github.com/ai-openshell/openshell/tree/windows), independently
 of the `main` release train described in this document. Shared documentation on
 `main` must retain that branch placement. See [WINDOWS.md](WINDOWS.md) for the
-native MSVC build and MXC runtime requirements.
+native MSVC build and Windows driver requirements.
 
 The [Windows MSVC workflow on `windows`](https://github.com/ai-openshell/openshell/blob/windows/.github/workflows/windows-msvc.yml)
 runs native x64 and ARM64 lanes. Windows PR checks are opt-in: adding
@@ -128,8 +128,8 @@ Pushes to `windows` and manual runs on that branch seed the lint/test caches and
 release binary builds. Those jobs use `continue-on-error: true`, so inspect
 their individual results rather than treating a green workflow as qualification.
 The jobs do not upload or publish the binaries. Native Windows packages are
-not supplied through the `main` installer or release train. Real MXC runtime qualification requires a
-capable host and the [Windows runtime tests](https://github.com/ai-openshell/openshell/blob/windows/TESTING.md#native-windows-validation).
+not supplied through the `main` installer or release train. Qualifying the Windows driver on a real host requires a
+capable machine and the [Windows runtime tests](https://github.com/ai-openshell/openshell/blob/windows/TESTING.md#native-windows-validation).
 
 ### Advisory compatibility review
 
@@ -216,6 +216,9 @@ installers. The Kubernetes driver suite (`tests/suites/drivers/kubernetes`) runs
 each package on the k3s installers that configure the chart the way it needs,
 such as `k3s-workspace-managed` or `k3s-credentials-vault` (see `TESTING.md`).
 The Kubernetes driver suite runs only in `Branch E2E Checks`.
+The required core E2E result also checks five tmachine boots: Ubuntu, Fedora,
+rootful Docker on Ubuntu, and rootful and rootless Podman on Fedora.
+Without a Cachix write token, each job builds any missing tools locally.
 
 One opt-in label enables the long-running E2E suites:
 
@@ -234,7 +237,7 @@ gateway workload again. Package-upgrade continuity is tracked in #6474.
 The destructive suites (`tests/suites/destructive`) change the gateway for every
 sandbox, so each package is its own suite in `tests/suites/ci-matrix.yaml`,
 runs one test at a time, and gets a tmachine guest of its own. They run under
-`test:e2e`. See [TESTING.md](TESTING.md#destructive-suites-testssuitesdestructive).
+`test:e2e`. See [Destructive tests](tests/suites/destructive/README.md).
 
 The GitHub ruleset should require the `OpenShell / ...` statuses published by
 `Required CI Gates` plus the direct `OpenShell / Trivy Changes` result, not the
@@ -763,7 +766,7 @@ Maintainers should add ready PRs to the queue rather than pressing a direct merg
 
 | File | Role |
 |---|---|
-| `.github/workflows/branch-checks.yml` | Required non-E2E checks. Rust build modes, lint, and tests run in parallel on Linux and share one Apple silicon macOS job on `workflow_dispatch` only. Rust workspace lint and tests use `--features experimental`. |
+| `.github/workflows/branch-checks.yml` | Required non-E2E checks. Rust build modes, lint, and tests run in parallel on Linux and share one Apple silicon macOS job on `workflow_dispatch` only. The macOS job skips the telemetry build-mode checks, which both Linux rows cover. Rust workspace lint and tests use `--features experimental`. |
 | `.github/workflows/branch-e2e.yml` | Standard, Kubernetes credential-driver, and continuity E2E. PRs use the `test:e2e` label; merge groups do not run E2E. Jobs load the images this run builds from workflow artifacts, so fork PRs need no registry write access. |
 | `.github/workflows/build-binaries-{linux,macos}.yml` | Per-platform binary builds. Branch E2E uses the Linux workflows; release workflows use both platforms. Its build steps stay inline rather than in a local action because release builds check out the release tag, which may predate the action. `experimental: true` selects `--features experimental` for the gateway and supervisor; Release Dev and branch E2E enable it, while prerelease and stable builds use the default of `false`. |
 | `.github/workflows/build-images.yml` | Builds multi-platform images and uploads them as OCI archives plus per-platform Docker archives for E2E. Release callers also push them; Branch E2E Checks does not. |

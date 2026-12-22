@@ -14,12 +14,25 @@ The stack is: **k3d** (Docker-backed k3s) for the cluster, **Skaffold** for imag
 
 ## Prerequisites
 
-- Docker Desktop (macOS) or Docker Engine (Linux) running
-- `mise install` completed (provides `k3d`, `kubectl`, `skaffold`, `helm`)
+- Run `mise install`. On Linux, install `k3d` separately.
+- Check that `docker info` connects to Docker or rootful Podman.
+  For rootless Podman, see [k3d's setup instructions](https://k3d.io/stable/usage/advanced/podman/).
 
 ---
 
-## Startup
+## Quick Start
+
+```bash
+mise run gateway
+```
+
+To use an existing `podman` Docker context for this run, use `DOCKER_CONTEXT=podman mise run gateway`.
+Leave the task running and check `openshell status` in another terminal.
+Ctrl-C stops port forwarding and leaves the cluster running.
+
+---
+
+## Step-by-step startup
 
 ### 1. Create the cluster
 
@@ -318,7 +331,12 @@ and discovery withholds endpoints whose port differs from the current gateway.
 Exercise three sandboxes with distinct service responses through the proxy;
 withdraw one service and verify the other sandboxes remain reachable. The
 `features/service-router-envoy` suite runs against both the shared and dedicated
-tmachine installers. Managed/operator workspace namespaces need their own
+tmachine installers. Both install the pinned Envoy Gateway fixture with an
+internal ClusterIP data plane. The suite checks direct-router traffic and the
+chart-created Gateway/TLSRoute path using the same routing and withdrawal
+assertions. A local run needs the fixture's `eg` GatewayClass, chart-owned
+`<release>-apps` Gateway and `<release>-proxy` TLSRoute, and access to cluster IPs.
+Managed/operator workspace namespaces need their own
 NetworkPolicies allowing proxy ingress on the application port.
 
 ### 2. Deploy OpenShell
@@ -796,3 +814,36 @@ Secret). Keep the fixture disabled
 in default profiles. Dedicated and shared supervisors expose app ports on their
 Pod IPs without app Services. Select the member owning the sandbox; automatic
 owner selection belongs to the later discovery API.
+
+
+## Istio evaluation
+
+The [Istio CNI example](../../../examples/istio-sidecar/README.md) contains
+deployment policy, Helm values inheriting the chart image defaults, and separate
+verification Pods. It uses the standard gateway's administrator-owned
+`trusted_sidecar` option. The opt-in testkit suite requires a prepared disposable
+gateway; the normal CI installer does not provision Istio. Keep private CLI
+profiles and test output separate from other development gateways.
+The example reserves management ports 15000/15020/15021/15090 through
+`trusted_sidecar.protected_ports` and requires a matching sandbox runtime.
+The suite checks mediated denials and independent listener positive controls;
+Kubernetes exec is used only for the latter, outside workload mediation.
+
+For shared-supervisor sidecar evaluation, use the `istio-shared-supervisor`
+Skaffold profile and [Istio sidecar example](../../../examples/istio-sidecar/README.md).
+The example namespace enables sidecar injection; common values exclude
+certificate hook Jobs. Set `service.appProtocol: tcp` so gateway,
+peer, and per-replica Services preserve native OpenShell TLS. Shared supervisors
+retain their existing host authentication and operator-managed Pod configuration.
+For node topology, change `supervisor_topology` to `node`; retain the existing
+Pod-bound identity and node binding.
+Ready Pods alone do not establish a working
+assignment stream or native TLS through the mesh. Set
+`OPENSHELL_TEST_ISTIO_SHARED=1` to run the sidecar suite against this fixture;
+supervisor replacement requires a separate, exclusive qualification run.
+
+The standalone [ambient interceptor/controller example](../../../examples/istio-ambient/README.md)
+includes a separate one-node ambient lab, deployment manifests, and a lifecycle
+smoke test. It supports dedicated supervisors; shared supervisors remain
+unqualified. Keep ambient and sidecar test clusters separate. The standard Helm
+chart does not install this example or its controller.

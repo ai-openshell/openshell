@@ -1,6 +1,6 @@
 ---
 name: debug-openshell-cluster
-description: Debug why an OpenShell gateway deployment is unhealthy, unreachable, or unable to create sandboxes. Use for gateway health failures, Docker/Podman runtime issues, Helm failures, Kubernetes scheduling, TLS or auth, gateway interceptors, supervisor middleware startup or runtime failures, external compute-driver sockets, VM drivers, or sandbox startup. Trigger keywords - debug gateway, gateway failing, deployment failing, helm install failing, cluster health, gateway health, gateway not starting, health check failed, sandbox pending, docker driver, podman driver, kubernetes driver, external driver, compute driver socket, gateway interceptor, supervisor middleware, middleware failed, vm driver.
+description: Debug why an OpenShell gateway deployment is unhealthy, unreachable, or unable to create sandboxes. Use for gateway health failures, Docker/Podman runtime issues, Helm failures, Kubernetes scheduling, TLS or auth, gateway interceptors, supervisor middleware startup or runtime failures, external compute-driver sockets or Windows named pipes, VM drivers, or sandbox startup. Trigger keywords - debug gateway, gateway failing, deployment failing, helm install failing, cluster health, gateway health, gateway not starting, health check failed, sandbox pending, docker driver, podman driver, kubernetes driver, external driver, compute driver socket, compute driver named pipe, gateway interceptor, supervisor middleware, middleware failed, vm driver.
 ---
 
 # Debug OpenShell Gateway Deployment
@@ -30,9 +30,8 @@ configuration selects a driver that was not compiled in, the gateway treats
 the name as an external driver and reports a missing `socket_path` unless an
 endpoint is configured.
 
-On Windows, custom binaries can include MXC independently. Registrations for
-Docker, Podman, Kubernetes, and VM are rejection stubs when included; they do
-not enable those runtimes on Windows.
+On Windows, registrations for Docker, Podman, Kubernetes, and VM are rejection
+stubs when included; they do not enable those runtimes on Windows.
 
 See the [compute driver reference](https://docs.nvidia.com/openshell/latest/how-it-works/sandboxes/runtimes)
 for selective-build options and external-driver configuration.
@@ -100,7 +99,7 @@ Use gateway metadata, deployment values, or the user's setup notes to identify t
 | Kubernetes | Helm release, gateway workload, service, secrets, sandbox pods, events. |
 | OpenShift | Same as Kubernetes, plus SecurityContextConstraints (SCCs) and, for external access, an OpenShift `Route`. Detect OpenShift by the presence of the `route.openshift.io` API group (`oc api-resources --api-group=route.openshift.io`). |
 | VM | VM driver logs, rootfs availability, host virtualization support. |
-| Extension | External driver process, Unix socket ownership/mode, configured driver name, capability handshake, gateway logs. |
+| Extension | External driver process, Unix socket ownership/mode or, on Windows, named-pipe owner and access list, configured driver name, capability handshake, gateway logs. |
 
 ### Step 3: Check Gateway Startup Dependencies
 
@@ -167,6 +166,18 @@ stat /run/openshell/<driver>.sock
 journalctl -u <driver-service> --no-pager --lines=200
 journalctl -u openshell-gateway --no-pager --lines=200
 ```
+
+On Windows the driver endpoint is a named pipe, `socket_path = '\\.\pipe\<driver>'`,
+so there is no socket file to `stat`. The gateway connects only to a pipe owned by
+the account it runs as. If the gateway log says `Windows denied access to the
+pipe`, Windows refused the open and gave no reason, and the gateway does not
+retry. Check these three things:
+
+- The pipe's owner is the account the gateway runs as. A pipe owned by another
+  account is reported separately, with the owner named.
+- The driver and the gateway run as that same account. For a Windows service,
+  that is the service's logon account.
+- The pipe's access list grants that account both read and write access.
 
 Gateway configuration requires `[openshell] version = 2`, a singular
 `compute_driver` selector, and driver-owned settings under
@@ -566,6 +577,27 @@ and `openshell.ai/gateway-id`; shared Pods use the chart's supervisor selectors.
 In managed/operator workspace namespaces, allow proxy ingress on the app port
 in those namespaces as well.
 
+For Istio, consult the published
+[Istio guide](https://docs.nvidia.com/openshell/latest/kubernetes/istio). Check
+that the control Service declares `tcp-boundary`; the runtime initiates TCP but
+remains the TLS server, so protocol sniffing can stall the peer's ClientHello.
+If an injected sidecar is rejected, start with the reported admission rule and
+field, then compare the admitted Pod with the administrator's `trusted_sidecar`
+contract. Injected helpers cannot mount driver-owned workload storage or reference
+bootstrap credentials. Bootstrap
+connectivity and DNS capture remain mesh-specific operator settings. For a
+workload permission error on a local or remote destination port, check
+`trusted_sidecar.protected_ports`. Reservations apply to all destination
+addresses and change only with a new workload generation. Stop/start applies
+updated settings; broadening NetworkPolicy does not override the runtime guard.
+
+With an Istio-injected gateway, check native gateway TLS and the supervisor
+assignment stream independently of Pod readiness. Gateway and shared-supervisor
+Pods can be Ready while TLS connections fail and no supervisor host attaches.
+Keep native certificate verification enabled while diagnosing mesh transport.
+Set `service.appProtocol: tcp` for native gateway TLS through Istio and verify
+the peer Service and every per-replica Service use the same declaration.
+
 If a gateway, supervisor, or sandbox pod shows `ImagePullBackOff`, verify that
 the nodes can reach `quay.io/ai-openshell`, or the mirror set in
 `global.image.registry`, and that the requested image tag exists there. Images
@@ -594,6 +626,15 @@ set an explicit gateway class or disable the check. Set
 `storageClass.preflight.enabled=false` when reinstalling with retained gateway
 PVCs. Check `server.workspaceStorageClass` separately when the cluster has no
 default class.
+
+If `openshell sandbox get <name>` shows `Ready=False` with reason
+`WorkspaceInitFailed`, check the condition message for the failing path or exit
+code. For permission errors, verify that group 0 can read the image's files
+under `/sandbox` and read and traverse every directory, including `/sandbox`
+itself. If admission rejects the Pod before initialization, check namespace
+events. Admission policy must allow `runAsGroup: 0` for `workspace-init` only.
+Keep the agent's configured sandbox group. See
+[Sandbox User Identity](https://docs.nvidia.com/openshell/latest/how-it-works/sandboxes/runtimes#sandbox-user-identity).
 
 If Kubernetes rejects `app.kubernetes.io/version` on a resource or certgen hook,
 inspect the rendered label and chart app version. Charts normalize SemVer build
@@ -653,6 +694,13 @@ If a gateway pod stays Pending, inspect its scheduling events, confirm the
 named PriorityClass exists (`kubectl get priorityclass`), and check that topology
 spread selectors match the gateway pod labels and that eligible nodes have the
 required topology labels. These values apply only to gateway pods.
+
+For sandbox workload placement, check `sandbox_node_selector` under
+`gatewayConfig."openshell.drivers.kubernetes"` and inspect the workload Pod's
+`spec.nodeSelector` and scheduling events. The selected RuntimeClass can add
+requirements or reject conflicting selector values. With
+`supervisor_topology = "node"`, verify that the supervisor DaemonSet covers the
+selected nodes. Sandbox stop/start retains the stored selector.
 
 #### Additional destination CA ConfigMap
 
@@ -765,6 +813,21 @@ kubectl -n <namespace> get secret <external-db-secret> -o yaml
 kubectl -n <namespace> get deployment,service,pod -l app.kubernetes.io/name=<postgres-workload>
 kubectl -n <namespace> logs deployment/<postgres-workload> --tail=200
 ```
+
+With the experimental `experimental_enable_child_sandboxes` gateway setting
+on, four sandbox operations take more than their own sandbox key, so they
+can wait on another sandbox in the same workspace: creating a child or
+attaching a provider to it also takes its parent's key; copying a parent's
+policy into a child, after each parent policy change and every 30 seconds,
+takes both keys; deleting a sandbox
+that has no parent takes that sandbox's mutation lock, an advisory lock on
+PostgreSQL, where other deletes take only the process-local lock; and
+detaching a provider from a parent whose children use it takes the workspace
+key exclusively for that step. With the setting off, only attaching a
+provider to a child left from when it was on still takes its parent's key. The
+gateway serves `/mcp`, and sandboxes serve `http://openshell.local/mcp`, only
+with the setting on: an HTTP 404 from `/mcp` or from `openshell mcp serve`
+means it is off or the gateway predates it.
 
 Gateways that use an external PostgreSQL database guard cross-object
 mutations with PostgreSQL advisory locks at three levels: one global key, one
@@ -1010,6 +1073,13 @@ curl -s http://localhost:9090/metrics \
   | grep -E '^openshell_server_(supervisor_sessions|relay_pending|relay_rejected_total|routed_request_attempts_total|mutation_lock_(timeouts_total|errors_total|connections))'
 kill "${pf_pid}"
 ```
+
+For gateway-managed dedicated supervisors, check the gateway's
+`[openshell.supervisor.metrics]` table and relaunch the sandbox after the gateway
+loads a change. In Kubernetes, find the supervisor pod with the
+`openshell.ai/boundary-role=supervisor` label in the sandbox namespace and
+port-forward its configured metrics port to check `/metrics`. See
+[Dedicated Supervisor Metrics](https://docs.nvidia.com/openshell/latest/how-it-works/gateways/configuration#dedicated-supervisor-metrics).
 
 For shared supervisor app-listener metrics, enable `supervisor.metrics.enabled=true`
 and allow your scraper to reach the `metrics` Pod port (9090 by default) through
@@ -1486,13 +1556,15 @@ and does not redistribute existing owners; check individual Pod memory as well
 as the average. See the published High Availability guide for configuration
 and enabling or disabling autoscaling on an existing release.
 
-Template-driven warm pooling is off unless `warm_pool.enabled=true`. It works in managed,
-shared and operator Kubernetes workspaces with TLS and JWT signing. No spares exist until a
-template requests both
-`--ready-within` and positive `--max-burst`. Inspect the template's startup tuning,
-its workload shape, and `warm_pool.enabled` before investigating missing capacity.
+Template-driven warm pooling works in managed, shared and operator Kubernetes
+workspaces with TLS and JWT signing. No spares exist until a workspace admin
+creates a template that requests both `--ready-within` and positive
+`--max-burst`. Inspect the template's startup tuning and workload shape before
+investigating missing capacity. Only the gateway replica holding the reconciler
+lease maintains pools, so read its logs and metrics; other replicas report zero
+spares but still claim them.
 The `openshell_warm_pool_*` gateway metrics report warm and cold creates, claim
-latency, spares by state, and suspended pools; `warm_pool.refill_per_pass`
+latency, spares by state, and paused pools; `warm_pool.refill_per_pass`
 (default 4) paces refill.
 Check gateway logs for `warm template inventory unavailable`,
 `warm pool reconciliation deferred`, and `warm pool operation will be reconciled`.
@@ -1500,14 +1572,13 @@ Check gateway logs for `warm template inventory unavailable`,
 not read optional pool metadata. The gateway must still commit a cold launch
 decision or resume a concurrent warm claim. Permission and claim recovery errors
 remain fatal; inspect those errors when cold fallback does not succeed.
-Changes to pool limits, effective runtime configuration, or verification keys
-require increasing `warm_pool.revision`; gateway upgrades can change default
-runtime images. Rollbacks also need a higher revision. Compatible spares survive
-revision increases; incompatible unclaimed spares retire. Unused defaults and
+Changes to effective runtime configuration or verification keys, including
+gateway upgrades that change default runtime images, retire unclaimed spares
+and refill them automatically; creates go cold until replacements are ready.
+Limit changes apply without replacing compatible spares. Unused defaults and
 unrelated driver settings do not change compatibility. `warm provisioning
-suspended` indicates inconsistent configuration at the same revision: deploy a
-higher revision with consistent settings. Recorded expiry and retirement continue
-while preparation is suspended; stale revisions cannot overwrite the newer plan.
+paused` means the lease holder cannot read runtime trust or the namespace;
+recorded expiry and retirement continue.
 Pending and deleting spares consume `warm_pool.max_size` per template. Missing supervisor capacity keeps
 runtime Pods gated. Warm pooling requires no additional workspace Secret reads.
 Recovery uses gateway assignment and credential storage; failures reading that
@@ -1515,12 +1586,9 @@ storage leave recovery pending. Incomplete unclaimed preparations expire and are
 replaced with fresh physical identities.
 A running warm Pod is not proof of an authenticated parked connection.
 A terminating workspace drains its template pools. Dedicated warm supervisors reserve port 5501 for readiness.
-Delete a template to drain its unclaimed pool, or set `warm_pool.enabled=false`
-with a higher `warm_pool.revision` on all replicas to drain all pools even after a
-runtime configuration mismatch. First enablement also needs a revision increase
-from the disabled default. Disabled replicas still arbitrate launch ownership in
+Delete a template to drain its unclaimed pool. Draining is recorded in the
+journal and never reverts; draining pools still arbitrate launch ownership in
 gateway storage to recover claims reserved by another replica.
-Draining is recorded in the journal; re-enable with a higher `warm_pool.revision`.
 Retired route records remain for at least 24 hours and are collected once their
 physical sessions leave the pool journal. Journal read failures defer cleanup;
 `could not check warm-pool journals for retirement cleanup` identifies this case.
