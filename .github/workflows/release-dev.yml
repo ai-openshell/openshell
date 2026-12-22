@@ -60,6 +60,7 @@ jobs:
   build-binaries-linux:
     needs: compute-versions
     permissions:
+      id-token: write
       contents: read
     uses: ./.github/workflows/build-binaries-linux.yml
     with:
@@ -73,6 +74,7 @@ jobs:
   build-binaries-macos:
     needs: compute-versions
     permissions:
+      id-token: write
       contents: read
     uses: ./.github/workflows/build-binaries-macos.yml
     with:
@@ -105,6 +107,7 @@ jobs:
   prepare-integration:
     needs: [build-binaries-linux, build-binaries-macos, build-images]
     permissions:
+      id-token: write
       actions: read
       contents: read
       packages: read
@@ -114,6 +117,7 @@ jobs:
   build-conformance:
     needs: [compute-versions]
     permissions:
+      id-token: write
       contents: read
     uses: ./.github/workflows/build-conformance.yml
     with:
@@ -141,7 +145,7 @@ jobs:
       id-token: write
     uses: ./.github/workflows/e2e-suites.yml
     with:
-      gcs-cache: &gcs-cache ${{ github.repository == 'ai-openshell/openshell' && github.ref == 'refs/heads/main' }}
+      publish-cache: true
       family: conformance
       cancel-in-progress: false
       source-sha: ${{ needs.prepare-integration.outputs.source_sha }}
@@ -158,7 +162,7 @@ jobs:
       id-token: write
     uses: ./.github/workflows/e2e-suites.yml
     with:
-      gcs-cache: *gcs-cache
+      publish-cache: true
       family: continuity
       cancel-in-progress: false
       source-sha: ${{ needs.prepare-integration.outputs.source_sha }}
@@ -175,7 +179,7 @@ jobs:
       id-token: write
     uses: ./.github/workflows/e2e-suites.yml
     with:
-      gcs-cache: *gcs-cache
+      publish-cache: true
       family: features
       cancel-in-progress: false
       source-sha: ${{ needs.prepare-integration.outputs.source_sha }}
@@ -244,6 +248,7 @@ jobs:
     name: Scan Dev Images and Charts
     needs: [tag-ghcr-dev, release-helm]
     permissions:
+      id-token: write
       contents: read
       packages: read
       security-events: write

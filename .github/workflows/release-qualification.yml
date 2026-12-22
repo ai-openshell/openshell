@@ -67,6 +67,7 @@ jobs:
     name: Security Scan
     needs: image-list
     permissions:
+      id-token: write
       actions: read
       contents: read
       packages: read
@@ -96,6 +97,7 @@ jobs:
 
   prepare-integration:
     permissions:
+      id-token: write
       actions: read
       contents: read
       packages: read
@@ -106,6 +108,7 @@ jobs:
   conformance-integration:
     needs: prepare-integration
     permissions:
+      id-token: write
       actions: read
       contents: read
       packages: read
@@ -120,6 +123,7 @@ jobs:
   continuity-integration:
     needs: prepare-integration
     permissions:
+      id-token: write
       actions: read
       contents: read
       packages: read
@@ -134,6 +138,7 @@ jobs:
   feature-specific-integration:
     needs: prepare-integration
     permissions:
+      id-token: write
       actions: read
       contents: read
       packages: read
@@ -146,6 +151,10 @@ jobs:
       CACHIX_AUTH_TOKEN: ${{ secrets.CACHIX_AUTH_TOKEN }}
 
   protobuf-compatibility:
+    permissions:
+      contents: read
+      packages: read
+      id-token: write
     name: Protobuf Compatibility
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -165,6 +174,7 @@ jobs:
     # Temporarily disabled until the review is fixed.
     if: ${{ success() && false }}
     permissions:
+      id-token: write
       contents: read
       pull-requests: read
     uses: ./.github/workflows/codex-compatibility.yml

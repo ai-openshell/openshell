@@ -42,6 +42,7 @@ on:
         type: string
 
 permissions:
+  id-token: write
   contents: read
   pull-requests: read
 

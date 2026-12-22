@@ -34,6 +34,9 @@ env:
 
 jobs:
   cli:
+    permissions:
+      contents: read
+      id-token: write
     name: openshell (${{ matrix.triple }})
     env:
       PACKAGE: openshell-cli
@@ -66,6 +69,9 @@ jobs:
           extra-cargo-flags: ${{ env.EXTRA_CARGO_FLAGS }}
 
   prover:
+    permissions:
+      contents: read
+      id-token: write
     name: openshell-prover (${{ matrix.triple }})
     env:
       PACKAGE: openshell-prover-cli
@@ -82,6 +88,9 @@ jobs:
     steps: *build_steps
 
   gateway:
+    permissions:
+      contents: read
+      id-token: write
     name: openshell-gateway (${{ matrix.triple }})
     env:
       PACKAGE: openshell-gateway
@@ -142,6 +151,9 @@ jobs:
           if-no-files-found: error
 
   service-router-envoy:
+    permissions:
+      contents: read
+      id-token: write
     name: Envoy service router module (${{ matrix.arch }})
     env:
       CARGO_TERM_COLOR: always
@@ -176,6 +188,9 @@ jobs:
           cargo-version: ${{ inputs.cargo-version }}
 
   runtimes:
+    permissions:
+      contents: read
+      id-token: write
     name: ${{ matrix.binary }} (${{ matrix.triple }})
     env:
       PACKAGE: ${{ matrix.package }}

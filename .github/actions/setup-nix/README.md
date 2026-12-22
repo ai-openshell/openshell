@@ -5,19 +5,12 @@ publishes the runner and environment returned by its Nix build, including
 their runtime dependencies. Adding an environment to the E2E matrix requires
 no separate cache configuration. Manual runs only read.
 
-On eligible pushes, manual dispatches and merge groups, give the job
-`contents: read` and `id-token: write`, then enable the reader:
-
-```yaml
-- uses: ./.github/actions/setup-nix
-  with:
-    gcs-cache: true
-- run: nix build --no-link .#openshell-test-runner
-```
-
-The runner stops the proxy at job exit. Shell preparation and subsequent
-steps inherit the extra Nix settings. Leave this off for pull request events:
-Google federation excludes them.
+`setup-nix` automatically starts a reader on pushes, manual dispatches and
+merge groups in `ai-openshell/openshell`. Give the job and reusable workflow
+callers `id-token: write` alongside their existing permissions. Shell preparation
+and subsequent steps inherit the Nix settings. The runner stops the proxy at
+job exit. Pull requests, scheduled jobs and jobs where reader setup fails
+continue with the existing caches.
 
 Google Workload Identity Federation checks the repository, main push, caller
 and reusable workflow. The writer identity uploads to GCS. A separate signer

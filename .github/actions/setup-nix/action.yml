@@ -5,10 +5,6 @@ name: Setup Nix
 description: Install Determinate Nix, configure Cachix, and optionally prepare the development shell
 
 inputs:
-  gcs-cache:
-    description: Use the GCS Nix cache for this job (requires id-token write)
-    required: false
-    default: "false"
   cachix-auth-token:
     description: Token used to write build outputs to Cachix
     required: false
@@ -53,16 +49,27 @@ runs:
         pushFilter: ${{ steps.cachix.outputs.filter }}
 
     - name: Authenticate to the GCS cache as a reader
-      if: inputs.gcs-cache == 'true'
+      id: reader
+      if: >-
+        github.repository == 'ai-openshell/openshell' &&
+        contains(fromJSON('["push","workflow_dispatch","merge_group"]'), github.event_name)
+      continue-on-error: true
       uses: google-github-actions/auth@9f7340860df7cdfaba9f643d21e26ff0024a5e77 # v3.1.0
       with:
         workload_identity_provider: projects/7962075713/locations/global/workloadIdentityPools/nix-cache/providers/github-actions
         service_account: nix-cache-reader@nv-openshelldev-20260515213431.iam.gserviceaccount.com
+        export_environment_variables: false
 
     - name: Add GCS to the job's Nix substituters
-      if: inputs.gcs-cache == 'true'
+      if: steps.reader.outcome == 'success'
+      continue-on-error: true
       shell: bash
-      run: bash "$GITHUB_ACTION_PATH/gcs.sh" read
+      env:
+        GOOGLE_APPLICATION_CREDENTIALS: ${{ steps.reader.outputs.credentials_file_path }}
+      run: |
+        mv "$GOOGLE_APPLICATION_CREDENTIALS" "$RUNNER_TEMP/nix-gcs-reader.json"
+        export GOOGLE_APPLICATION_CREDENTIALS="$RUNNER_TEMP/nix-gcs-reader.json"
+        bash "$GITHUB_ACTION_PATH/gcs.sh" read
 
     - name: Prepare Nix development shell
       if: inputs.prepare-shell == 'true'

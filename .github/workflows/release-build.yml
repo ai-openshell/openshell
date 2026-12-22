@@ -34,6 +34,7 @@ on:
         required: false
 
 permissions:
+  id-token: write
   contents: read
   packages: read
 
@@ -108,6 +109,7 @@ jobs:
   build-binaries-linux:
     needs: compute-versions
     permissions:
+      id-token: write
       contents: read
     uses: ./.github/workflows/build-binaries-linux.yml
     with:
@@ -120,6 +122,7 @@ jobs:
   build-binaries-macos:
     needs: compute-versions
     permissions:
+      id-token: write
       contents: read
     uses: ./.github/workflows/build-binaries-macos.yml
     with:

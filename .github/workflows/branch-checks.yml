@@ -60,6 +60,10 @@ jobs:
           fi
 
   service-router-envoy:
+    permissions:
+      contents: read
+      packages: read
+      id-token: write
     name: Envoy service router image (${{ matrix.arch }})
     needs: service-router-changes
     if: needs.service-router-changes.outputs.changed == 'true'
@@ -130,6 +134,7 @@ jobs:
     # Temporarily disabled until the review is fixed.
     if: ${{ success() && false }}
     permissions:
+      id-token: write
       contents: read
       pull-requests: read
     uses: ./.github/workflows/codex-compatibility.yml
@@ -190,6 +195,10 @@ jobs:
             });
 
   protobuf-compatibility:
+    permissions:
+      contents: read
+      packages: read
+      id-token: write
     name: Protobuf Compatibility
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -317,6 +326,10 @@ jobs:
           base: ${{ github.event.merge_group.base_sha || github.event.pull_request.base.sha }}
 
   cargo-deny:
+    permissions:
+      contents: read
+      packages: read
+      id-token: write
     name: Cargo Deny
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -345,6 +358,10 @@ jobs:
         run: mise exec github:EmbarkStudios/cargo-deny -- env RUSTC_WRAPPER= RUSTC_WORKSPACE_WRAPPER= cargo deny check licenses bans sources
 
   rust-format:
+    permissions:
+      contents: read
+      packages: read
+      id-token: write
     name: Rust format
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -375,6 +392,10 @@ jobs:
           cargo fmt --manifest-path tests/support/Cargo.toml --all -- --check
 
   cargo-lockfiles:
+    permissions:
+      contents: read
+      packages: read
+      id-token: write
     name: Cargo lockfiles
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -393,6 +414,10 @@ jobs:
           uv run tasks/scripts/check_cargo_lockfile_alignment.py
 
   rust-checks:
+    permissions:
+      contents: read
+      packages: read
+      id-token: write
     name: Rust ${{ matrix.suite.label }} (${{ matrix.platform.system }})
     strategy:
       fail-fast: false
@@ -576,6 +601,10 @@ jobs:
           nix build --no-link "${checks[@]}" || nix build --no-link "${checks[@]}"
 
   rust-postgres-test:
+    permissions:
+      contents: read
+      packages: read
+      id-token: write
     name: Rust PostgreSQL tests
     # Bare runner: the test script starts a disposable PostgreSQL container
     # with the host's Docker.
@@ -603,6 +632,10 @@ jobs:
         run: tasks/scripts/run-postgres-tests.sh --locked --profile ci
 
   rust-feature-alias:
+    permissions:
+      contents: read
+      packages: read
+      id-token: write
     name: Rust feature alias
     runs-on: openshell-hosted-amd64-16
     timeout-minutes: 30
@@ -625,6 +658,10 @@ jobs:
           git diff --exit-code HEAD -- ':(glob)**/Cargo.lock'
 
   rust-gateway-core-features:
+    permissions:
+      contents: read
+      packages: read
+      id-token: write
     name: Rust gateway core features
     runs-on: openshell-hosted-amd64-16
     timeout-minutes: 30
@@ -652,6 +689,10 @@ jobs:
         run: tasks/scripts/verify-no-compute-drivers.sh
 
   rust-gateway-extended-features:
+    permissions:
+      contents: read
+      packages: read
+      id-token: write
     name: Rust gateway extended features
     runs-on: openshell-hosted-amd64-16
     timeout-minutes: 30

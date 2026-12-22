@@ -29,6 +29,10 @@ concurrency:
 
 jobs:
   service-router-envoy:
+    permissions:
+      contents: read
+      packages: read
+      id-token: write
     name: Service router cache (${{ matrix.arch }})
     strategy:
       fail-fast: false
@@ -65,6 +69,10 @@ jobs:
         run: cargo test --locked --manifest-path crates/openshell-service-router-envoy/Cargo.toml --no-run
 
   rust-checks:
+    permissions:
+      contents: read
+      packages: read
+      id-token: write
     name: Rust checks cache (${{ matrix.system }})
     strategy:
       fail-fast: false
@@ -119,6 +127,10 @@ jobs:
 
   # Restored by build-e2e-bundles in branch-e2e.yml.
   e2e-bundles:
+    permissions:
+      contents: read
+      packages: read
+      id-token: write
     name: E2E suite bundles cache (x86_64-unknown-linux-musl)
     runs-on: ubuntu-24.04
     timeout-minutes: 60

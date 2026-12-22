@@ -83,6 +83,9 @@ jobs:
             .github/workflows/trivy-changes.yml
 
   scan:
+    permissions:
+      contents: read
+      id-token: write
     name: Scan changed deployment configuration
     needs: changes
     if: needs.changes.outputs.should_run == 'true'

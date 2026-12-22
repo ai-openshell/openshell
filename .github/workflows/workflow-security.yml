@@ -42,6 +42,7 @@ jobs:
     name: Actionlint (informational)
     runs-on: ubuntu-latest
     permissions:
+      id-token: write
       contents: read
       security-events: write
     steps:
@@ -130,6 +131,7 @@ jobs:
     name: ${{ inputs.fail-on-findings && 'Zizmor High report' || 'Zizmor High report (informational)' }}
     runs-on: ubuntu-latest
     permissions:
+      id-token: write
       contents: read
       security-events: write
     steps:

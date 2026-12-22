@@ -63,6 +63,7 @@ jobs:
     name: Trivy
     uses: ./.github/workflows/trivy-scan.yml
     permissions:
+      id-token: write
       contents: read
       packages: read
       security-events: write
@@ -90,6 +91,7 @@ jobs:
     name: Actionlint and Zizmor
     uses: ./.github/workflows/workflow-security.yml
     permissions:
+      id-token: write
       contents: read
       security-events: write
     with:

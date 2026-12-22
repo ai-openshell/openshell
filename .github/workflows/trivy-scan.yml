@@ -88,6 +88,7 @@ jobs:
       sarif-batches: ${{ steps.sarif.outputs.batches }}
       artifact-id: ${{ steps.reports.outputs.artifact-id }}
     permissions:
+      id-token: write
       contents: read
       packages: read
     steps:
