@@ -20,13 +20,11 @@ The runner stops the proxy at job exit. Shell preparation and subsequent
 steps inherit the extra Nix settings. Leave this off for pull request events:
 Google federation excludes them.
 
-Before merging, protect the `nix-cache-publish` GitHub environment with a
-deployment branch rule allowing only `main` (no tags). Generate a dedicated
-Nix signing key outside the checkout. Store the private key as the environment
-secret `NIX_GCS_CACHE_SIGNING_KEY` and its full `nix key convert-secret-to-public`
-output as the repository variable `NIX_GCS_CACHE_PUBLIC_KEY`. Set the variable
-last: it enables GCS in Release Dev. Confirm Actions allows `google-github-actions/auth`
-and `id-token: write` for Google Workload Identity Federation.
+Google Workload Identity Federation checks the repository, main push, caller
+and reusable workflow. The writer identity uploads to GCS. A separate signer
+identity reads version 1 of `nix-cache-signing-key` from Secret Manager.
+Keep the private key out of GitHub and Terraform state. When rotating, trust
+the new public key before changing the pinned secret version.
 
 The bucket must already contain `nix-cache-info`. If an archive
 expires before its `.narinfo`, readers can fall back. `nix copy` may skip

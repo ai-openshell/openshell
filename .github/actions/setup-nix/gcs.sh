@@ -46,9 +46,12 @@ start_proxy() {
 if [[ $mode == publish && $# -gt 0 ]]; then
   umask 077
   key_file=$(mktemp)
-  printf '%s\n' "${NIX_GCS_CACHE_SIGNING_KEY:?Missing NIX_GCS_CACHE_SIGNING_KEY}" > "$key_file"
-  unset NIX_GCS_CACHE_SIGNING_KEY
-  [[ $(nix key convert-secret-to-public < "$key_file") == "$NIX_GCS_CACHE_PUBLIC_KEY" ]]
+  # Keep the key out of command arguments, workflow outputs and the checkout.
+  printf 'Authorization: Bearer %s\n' "${NIX_GCS_SIGNER_TOKEN:?}" |
+    curl -fsS -H @- 'https://secretmanager.googleapis.com/v1/projects/nv-openshelldev-20260515213431/secrets/nix-cache-signing-key/versions/1:access' |
+    jq -er '.payload.data' | base64 --decode > "$key_file"
+  unset NIX_GCS_SIGNER_TOKEN
+  nix key convert-secret-to-public < "$key_file"
 
   # Only WebDAV accepts the HTTP PUTs used by nix copy.
   start_proxy webdav

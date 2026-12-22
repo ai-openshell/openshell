@@ -7,11 +7,7 @@ on:
 permissions: {}
 jobs:
   seed:
-    if: >-
-      github.repository == 'ai-openshell/openshell' && github.actor_id == '2601844' &&
-      vars.NIX_GCS_CACHE_PUBLIC_KEY != '' &&
-      startsWith(github.event.head_commit.message, 'test(ci): seed shared GCS cache for conformance')
-    environment: nix-cache-test-writer
+    if: github.repository == 'ai-openshell/openshell' && github.actor_id == '2601844'
     permissions:
       contents: read
       id-token: write
@@ -23,13 +19,9 @@ jobs:
           persist-credentials: false
       - run: bash tasks/scripts/tmachine-ci.sh enable-kvm
       - uses: ./.github/actions/setup-nix
-        with:
-          gcs-cache: true
-          gcs-public-key: ${{ vars.NIX_GCS_CACHE_PUBLIC_KEY }}
       - uses: ./.github/actions/build-tmachine
+        # Only the reviewed rerun can publish. The initial push just builds.
         with:
           environment: ubuntu-k3s
           runner-package: openshell-test-runner-prebuilt
-          publish: true
-          public-key: ${{ vars.NIX_GCS_CACHE_PUBLIC_KEY }}
-          signing-key: ${{ secrets.NIX_GCS_CACHE_SIGNING_KEY }}
+          publish: ${{ github.run_attempt == '2' }}

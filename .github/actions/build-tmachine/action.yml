@@ -11,12 +11,6 @@ inputs:
   publish:
     description: Sign and upload the realized outputs
     default: "false"
-  public-key:
-    description: Expected cache public key
-    default: ""
-  signing-key:
-    description: Signing secret from the protected publisher environment
-    default: ""
 runs:
   using: composite
   steps:
@@ -35,13 +29,23 @@ runs:
         service_account: nix-cache-writer@nv-openshelldev-20260515213431.iam.gserviceaccount.com
         export_environment_variables: false
 
+    - uses: google-github-actions/auth@9f7340860df7cdfaba9f643d21e26ff0024a5e77 # v3.1.0
+      if: inputs.publish == 'true'
+      id: signer
+      with:
+        workload_identity_provider: projects/7962075713/locations/global/workloadIdentityPools/nix-cache/providers/github-actions
+        service_account: nix-cache-signer@nv-openshelldev-20260515213431.iam.gserviceaccount.com
+        token_format: access_token
+        access_token_lifetime: 300s
+        create_credentials_file: false
+        export_environment_variables: false
+
     - name: Publish the E2E closures
       if: inputs.publish == 'true'
       shell: bash
       env:
         GOOGLE_APPLICATION_CREDENTIALS: ${{ steps.writer.outputs.credentials_file_path }}
-        NIX_GCS_CACHE_PUBLIC_KEY: ${{ inputs.public-key }}
-        NIX_GCS_CACHE_SIGNING_KEY: ${{ inputs.signing-key }}
+        NIX_GCS_SIGNER_TOKEN: ${{ steps.signer.outputs.access_token }}
         NIX_GCS_CACHE_PORT: "18082"
       run: |
         trap 'rm -f "$GOOGLE_APPLICATION_CREDENTIALS"' EXIT
