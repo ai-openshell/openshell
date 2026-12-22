@@ -14,6 +14,7 @@ use openshell_core::proto::{
 };
 use openshell_core::rpc_error::invalid_argument;
 use prost::Message;
+use std::collections::HashSet;
 use tonic::Status;
 
 use super::{
@@ -580,7 +581,10 @@ fn validate_env_entries_inner(
 // ---------------------------------------------------------------------------
 
 /// Validate field sizes on a `Provider` before persisting a new record.
-pub(super) fn validate_provider_fields(provider: &Provider) -> Result<(), Status> {
+pub(super) fn validate_provider_fields(
+    provider: &Provider,
+    broker_keys: &HashSet<String>,
+) -> Result<(), Status> {
     let name_len = provider.metadata.as_ref().map_or(0, |m| m.name.len());
     if name_len > MAX_NAME_LEN {
         return Err(invalid_argument(
@@ -597,7 +601,7 @@ pub(super) fn validate_provider_fields(provider: &Provider) -> Result<(), Status
             ),
         ));
     }
-    validate_provider_mutable_fields(provider)
+    validate_provider_mutable_fields(provider, broker_keys)
 }
 
 /// Validate field sizes on a `Provider` before persisting an update.
@@ -607,7 +611,10 @@ pub(super) fn validate_provider_fields(provider: &Provider) -> Result<(), Status
 /// legacy record whose stored `name`/`type` predates current limits (or was
 /// written by a path that bypassed validation), even though the caller never
 /// touches those fields. See #1347.
-pub(super) fn validate_provider_mutable_fields(provider: &Provider) -> Result<(), Status> {
+pub(super) fn validate_provider_mutable_fields(
+    provider: &Provider,
+    broker_keys: &HashSet<String>,
+) -> Result<(), Status> {
     validate_string_map(
         &provider.credentials,
         MAX_PROVIDER_CREDENTIALS_ENTRIES,
@@ -615,7 +622,7 @@ pub(super) fn validate_provider_mutable_fields(provider: &Provider) -> Result<()
         MAX_MAP_VALUE_LEN,
         "provider.credentials",
     )?;
-    validate_provider_credential_handles(&provider.credential_handles)?;
+    validate_provider_credential_handles(&provider.credential_handles, broker_keys)?;
     validate_provider_credential_sources(provider)?;
     validate_string_map(
         &provider.config,
@@ -676,6 +683,7 @@ fn validate_provider_credential_sources(provider: &Provider) -> Result<(), Statu
 
 fn validate_provider_credential_handles(
     credential_handles: &std::collections::HashMap<String, CredentialHandle>,
+    broker_keys: &HashSet<String>,
 ) -> Result<(), Status> {
     if credential_handles.len() > MAX_PROVIDER_CREDENTIALS_ENTRIES {
         return Err(invalid_argument(
@@ -697,7 +705,9 @@ fn validate_provider_credential_handles(
                 ),
             ));
         }
-        if !super::provider::is_valid_env_key(credential_key) {
+        if !super::provider::is_valid_env_key(credential_key)
+            && !broker_keys.contains(credential_key)
+        {
             return Err(invalid_argument(
                 "provider.credential_handles",
                 format!(
@@ -780,7 +790,7 @@ fn validate_optional_credential_handle_string(
 /// Examples: `app`, `kubernetes.io/app`, `example.com/my-label`
 ///
 /// See: <https://kubernetes.io/docs/concepts/overview/working-with-objects/labels/>
-pub(super) fn validate_label_key(key: &str) -> Result<(), Status> {
+pub fn validate_label_key(key: &str) -> Result<(), Status> {
     if key.is_empty() {
         return Err(Status::invalid_argument("label key cannot be empty"));
     }
@@ -890,7 +900,7 @@ pub(super) fn validate_label_key(key: &str) -> Result<(), Status> {
 /// - If non-empty, must start and end with alphanumeric character
 ///
 /// See: <https://kubernetes.io/docs/concepts/overview/working-with-objects/labels/>
-pub(super) fn validate_label_value(value: &str) -> Result<(), Status> {
+pub fn validate_label_value(value: &str) -> Result<(), Status> {
     // Empty values are allowed in Kubernetes
     if value.is_empty() {
         return Ok(());
@@ -1024,11 +1034,24 @@ pub(super) fn validate_object_metadata(
 // Policy validation
 // ---------------------------------------------------------------------------
 
+/// Rejects policies unavailable in this gateway's build, independently of
+/// features unified into dependencies by other workspace members.
+pub(super) fn require_gateway_cedar_support(policy: &ProtoSandboxPolicy) -> Result<(), Status> {
+    if !cfg!(feature = "experimental") && policy.is_cedar() {
+        return Err(Status::failed_precondition(
+            "this gateway was built without Cedar policy support; Cedar policies require a \
+             development build of the gateway and supervisor",
+        ));
+    }
+    Ok(())
+}
+
 /// Validate that a policy does not contain unsafe content.
 ///
 /// Delegates to [`openshell_policy::validate_sandbox_policy`] and converts
 /// violations into a gRPC `INVALID_ARGUMENT` status.
 pub(super) fn validate_policy_safety(policy: &ProtoSandboxPolicy) -> Result<(), Status> {
+    require_gateway_cedar_support(policy)?;
     if let Err(violations) = openshell_policy::validate_sandbox_policy(policy) {
         let messages: Vec<String> = violations.iter().map(ToString::to_string).collect();
         return Err(Status::invalid_argument(format!(
@@ -1047,6 +1070,7 @@ pub(super) fn validate_policy_safety(policy: &ProtoSandboxPolicy) -> Result<(), 
 pub(super) fn validate_and_canonicalize_policy(
     policy: ProtoSandboxPolicy,
 ) -> Result<ProtoSandboxPolicy, Status> {
+    require_gateway_cedar_support(&policy)?;
     openshell_policy::validate_and_canonicalize_sandbox_policy(policy).map_err(|error| {
         Status::invalid_argument(format!("policy contains unsafe content: {error}"))
     })
@@ -1057,7 +1081,13 @@ pub(super) fn validate_no_reserved_provider_policy_keys(
     policy: &ProtoSandboxPolicy,
 ) -> Result<(), Status> {
     openshell_policy::validate_authored_rule_names(policy)
-        .map_err(|violations| Status::invalid_argument(violations.join("; ")))
+        .map_err(|violations| Status::invalid_argument(violations.join("; ")))?;
+    if !policy.provider_credential_rules.is_empty() {
+        return Err(Status::invalid_argument(
+            "provider_credential_rules is managed by the gateway from attached providers; use 'openshell policy get <sandbox> --base' for a round-trippable base policy",
+        ));
+    }
+    Ok(())
 }
 
 /// Validate that static policy fields (filesystem, landlock, process) haven't changed
@@ -1066,13 +1096,37 @@ pub(super) fn validate_static_fields_unchanged(
     baseline: &ProtoSandboxPolicy,
     new: &ProtoSandboxPolicy,
 ) -> Result<(), Status> {
+    // Checked first so a format switch is reported as such rather than as
+    // whichever static field happens to differ between the two formats.
+    // The supervisor picks its authoritative policy engine (OPA or Cedar)
+    // once at startup from whether cedar_policy was present; a live
+    // reload only ever re-evaluates within that same engine. Flipping
+    // formats via update would leave the originally-chosen engine stale
+    // (silently evaluating against the old policy) while the other engine's
+    // reload is simply never consulted.
+    if baseline.is_cedar() != new.is_cedar() {
+        return Err(Status::invalid_argument(
+            "cannot switch a live sandbox between YAML and Cedar policy formats; \
+             recreate the sandbox instead",
+        ));
+    }
     // Filesystem: allow additive changes (new paths can be added, but
     // existing paths cannot be removed and include_workdir cannot change).
     // This supports the supervisor's baseline path enrichment at startup.
     // Note: Landlock is a one-way door — adding paths to the stored policy
     // has no effect on a running child process; the enriched paths only
-    // take effect on the next restart.
-    validate_filesystem_additive(baseline.filesystem.as_ref(), new.filesystem.as_ref())?;
+    // take effect on the next restart. A policy whose grants come from its
+    // text (Cedar) follows the same rule, so a narrowing edit cannot report
+    // success while the old grants stay in force until restart.
+    let effective_filesystem = |policy: &ProtoSandboxPolicy| {
+        openshell_policy::effective_filesystem(policy).map_err(|violation| {
+            Status::invalid_argument(format!("policy contains unsafe content: {violation}"))
+        })
+    };
+    validate_filesystem_additive(
+        effective_filesystem(baseline)?.filesystem.as_ref(),
+        effective_filesystem(new)?.filesystem.as_ref(),
+    )?;
 
     if baseline.landlock != new.landlock {
         return Err(Status::invalid_argument(
@@ -1171,6 +1225,28 @@ mod tests {
     use openshell_core::rpc_error::StatusExt;
     use std::collections::HashMap;
     use tonic::Code;
+
+    #[cfg(not(feature = "experimental"))]
+    use crate::grpc::test_support::cedar_policy;
+
+    #[cfg(not(feature = "experimental"))]
+    #[test]
+    fn cedar_policies_are_rejected_without_the_cedar_feature() {
+        let policy = cedar_policy();
+        for status in [
+            require_gateway_cedar_support(&policy).expect_err("Cedar is unsupported"),
+            validate_policy_safety(&policy).expect_err("Cedar is unsupported"),
+            validate_and_canonicalize_policy(policy.clone()).expect_err("Cedar is unsupported"),
+        ] {
+            assert_eq!(status.code(), Code::FailedPrecondition, "{status:?}");
+            assert_eq!(
+                status.message(),
+                "this gateway was built without Cedar policy support; Cedar policies require a \
+                 development build of the gateway and supervisor"
+            );
+        }
+        assert!(require_gateway_cedar_support(&ProtoSandboxPolicy::default()).is_ok());
+    }
 
     #[test]
     fn sandbox_and_exec_validation_return_wire_field_paths() {
@@ -1671,7 +1747,7 @@ mod tests {
             one_credential(),
             std::iter::once(("endpoint".to_string(), "https://example.com".to_string())).collect(),
         );
-        assert!(validate_provider_fields(&provider).is_ok());
+        assert!(validate_provider_fields(&provider, &HashSet::new()).is_ok());
     }
 
     #[test]
@@ -1680,7 +1756,7 @@ mod tests {
             make_test_provider("my-provider", "claude", HashMap::new(), HashMap::new());
         provider.credential_handles = one_credential_handle();
 
-        assert!(validate_provider_fields(&provider).is_ok());
+        assert!(validate_provider_fields(&provider, &HashSet::new()).is_ok());
     }
 
     #[test]
@@ -1693,7 +1769,7 @@ mod tests {
         );
         provider.credential_handles = one_credential_handle();
 
-        let err = validate_provider_fields(&provider).unwrap_err();
+        let err = validate_provider_fields(&provider, &HashSet::new()).unwrap_err();
         assert_eq!(err.code(), Code::InvalidArgument);
         assert!(err.message().contains("provider.credentials"));
         assert!(err.message().contains("provider.credential_handles"));
@@ -1716,7 +1792,7 @@ mod tests {
         let mut provider = make_test_provider("ok", "claude", one_credential(), HashMap::new());
         provider.credential_handles = refs;
 
-        let err = validate_provider_fields(&provider).unwrap_err();
+        let err = validate_provider_fields(&provider, &HashSet::new()).unwrap_err();
         assert_eq!(err.code(), Code::InvalidArgument);
         assert!(err.message().contains("credential sources"));
     }
@@ -1735,7 +1811,7 @@ mod tests {
         ))
         .collect();
 
-        let err = validate_provider_fields(&provider).unwrap_err();
+        let err = validate_provider_fields(&provider, &HashSet::new()).unwrap_err();
         assert_eq!(err.code(), Code::InvalidArgument);
         assert!(err.message().contains("handle is required"));
     }
@@ -1748,7 +1824,7 @@ mod tests {
             one_credential(),
             HashMap::new(),
         );
-        let err = validate_provider_fields(&provider).unwrap_err();
+        let err = validate_provider_fields(&provider, &HashSet::new()).unwrap_err();
         assert_eq!(err.code(), Code::InvalidArgument);
         assert!(err.message().contains("provider.name"));
     }
@@ -1761,7 +1837,7 @@ mod tests {
             one_credential(),
             HashMap::new(),
         );
-        let err = validate_provider_fields(&provider).unwrap_err();
+        let err = validate_provider_fields(&provider, &HashSet::new()).unwrap_err();
         assert_eq!(err.code(), Code::InvalidArgument);
         assert!(err.message().contains("provider.type"));
     }
@@ -1772,7 +1848,7 @@ mod tests {
             .map(|i| (format!("K{i}"), "v".to_string()))
             .collect();
         let provider = make_test_provider("ok", "claude", creds, HashMap::new());
-        let err = validate_provider_fields(&provider).unwrap_err();
+        let err = validate_provider_fields(&provider, &HashSet::new()).unwrap_err();
         assert_eq!(err.code(), Code::InvalidArgument);
         assert!(err.message().contains("provider.credentials"));
     }
@@ -1783,7 +1859,7 @@ mod tests {
             .map(|i| (format!("K{i}"), "v".to_string()))
             .collect();
         let provider = make_test_provider("ok", "claude", one_credential(), config);
-        let err = validate_provider_fields(&provider).unwrap_err();
+        let err = validate_provider_fields(&provider, &HashSet::new()).unwrap_err();
         assert_eq!(err.code(), Code::InvalidArgument);
         assert!(err.message().contains("provider.config"));
     }
@@ -1796,7 +1872,7 @@ mod tests {
             one_credential(),
             HashMap::new(),
         );
-        assert!(validate_provider_fields(&provider).is_ok());
+        assert!(validate_provider_fields(&provider, &HashSet::new()).is_ok());
     }
 
     #[test]
@@ -1804,7 +1880,7 @@ mod tests {
         let mut creds = HashMap::new();
         creds.insert("k".repeat(MAX_MAP_KEY_LEN + 1), "v".to_string());
         let provider = make_test_provider("ok", "claude", creds, HashMap::new());
-        let err = validate_provider_fields(&provider).unwrap_err();
+        let err = validate_provider_fields(&provider, &HashSet::new()).unwrap_err();
         assert_eq!(err.code(), Code::InvalidArgument);
         assert!(err.message().contains("key"));
     }
@@ -1814,7 +1890,7 @@ mod tests {
         let mut config = HashMap::new();
         config.insert("k".to_string(), "v".repeat(MAX_MAP_VALUE_LEN + 1));
         let provider = make_test_provider("ok", "claude", one_credential(), config);
-        let err = validate_provider_fields(&provider).unwrap_err();
+        let err = validate_provider_fields(&provider, &HashSet::new()).unwrap_err();
         assert_eq!(err.code(), Code::InvalidArgument);
         assert!(err.message().contains("value"));
     }
@@ -2285,6 +2361,74 @@ mod tests {
     }
 
     #[test]
+    fn validate_no_reserved_provider_policy_keys_rejects_provider_credential_rules() {
+        use openshell_core::proto::NetworkPolicyRule;
+
+        let mut policy = ProtoSandboxPolicy {
+            cedar_policy: Some(openshell_core::proto::CedarPolicy {
+                source: "permit(principal, action, resource);".into(),
+            }),
+            ..Default::default()
+        };
+        policy
+            .provider_credential_rules
+            .insert("_provider_work".into(), NetworkPolicyRule::default());
+
+        let error = validate_no_reserved_provider_policy_keys(&policy)
+            .expect_err("user-submitted provider_credential_rules must be rejected");
+        assert!(error.message().contains("provider_credential_rules"));
+    }
+
+    #[cfg(feature = "experimental")]
+    #[test]
+    fn validate_and_canonicalize_policy_checks_endpoint_settings() {
+        use openshell_core::proto::{McpOptions, NetworkEndpoint};
+
+        let setting = NetworkEndpoint {
+            host: "mcp.example.com".into(),
+            port: 443,
+            mcp: Some(McpOptions {
+                versions: vec!["2025-11-25".into(), "2025-06-18".into()],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let cedar = ProtoSandboxPolicy {
+            cedar_policy: Some(openshell_core::proto::CedarPolicy {
+                source: r#"permit (principal, action == Sandbox::Action::"NetworkConnect",
+                resource == Sandbox::NetworkEndpoint::"mcp.example.com:443");"#
+                    .into(),
+            }),
+            endpoint_settings: vec![setting.clone()],
+            ..Default::default()
+        };
+        let canonical = validate_and_canonicalize_policy(cedar.clone())
+            .expect("Cedar policies accept endpoint settings");
+        assert_eq!(
+            canonical.endpoint_settings[0]
+                .mcp
+                .as_ref()
+                .expect("mcp")
+                .versions,
+            vec!["2025-06-18", "2025-11-25"]
+        );
+
+        let yaml = ProtoSandboxPolicy {
+            endpoint_settings: vec![setting],
+            ..openshell_policy::restrictive_default_policy()
+        };
+        let error = validate_and_canonicalize_policy(yaml).expect_err("YAML policy");
+        assert!(error.message().contains("endpoint_settings"), "{error}");
+
+        let mut access = cedar;
+        access.endpoint_settings[0].protocol = "rest".into();
+        access.endpoint_settings[0].token_grant_owner = "owner".into();
+        let error = validate_and_canonicalize_policy(access).expect_err("access field");
+        assert!(error.message().contains("'protocol'"), "{error}");
+        assert!(error.message().contains("'token_grant_owner'"), "{error}");
+    }
+
+    #[test]
     fn validate_no_reserved_provider_policy_keys_accepts_user_key() {
         use openshell_core::proto::NetworkPolicyRule;
 
@@ -2323,6 +2467,177 @@ mod tests {
             ..Default::default()
         };
         assert!(validate_static_fields_unchanged(&policy, &policy).is_ok());
+    }
+
+    #[test]
+    fn validate_static_fields_rejects_switching_from_yaml_to_cedar() {
+        let baseline = ProtoSandboxPolicy::default();
+        let new = ProtoSandboxPolicy {
+            cedar_policy: Some(openshell_core::proto::CedarPolicy {
+                source: "permit(principal, action, resource);".into(),
+            }),
+            provider_credential_rules: HashMap::default(),
+            ..Default::default()
+        };
+        let result = validate_static_fields_unchanged(&baseline, &new);
+        assert!(result.is_err(), "format flip must be rejected");
+    }
+
+    #[test]
+    fn validate_static_fields_reports_a_format_switch_before_other_static_fields() {
+        let baseline = ProtoSandboxPolicy {
+            cedar_policy: Some(openshell_core::proto::CedarPolicy {
+                source: "permit(principal, action, resource);".into(),
+            }),
+            provider_credential_rules: HashMap::default(),
+            ..Default::default()
+        };
+        let new = ProtoSandboxPolicy {
+            landlock: Some(openshell_core::proto::LandlockPolicy {
+                compatibility: "best_effort".into(),
+            }),
+            ..Default::default()
+        };
+        let error = validate_static_fields_unchanged(&baseline, &new)
+            .expect_err("format flip must be rejected");
+        assert!(
+            error.message().contains("YAML and Cedar"),
+            "{}",
+            error.message()
+        );
+    }
+
+    #[test]
+    fn validate_static_fields_rejects_switching_from_cedar_to_yaml() {
+        let baseline = ProtoSandboxPolicy {
+            cedar_policy: Some(openshell_core::proto::CedarPolicy {
+                source: "permit(principal, action, resource);".into(),
+            }),
+            provider_credential_rules: HashMap::default(),
+            ..Default::default()
+        };
+        let new = ProtoSandboxPolicy::default();
+        let result = validate_static_fields_unchanged(&baseline, &new);
+        assert!(result.is_err(), "format flip must be rejected");
+    }
+
+    /// A Cedar sandbox's process identity comes from its policy API fields, and
+    /// `policy set` with a different one is rejected as for a YAML policy.
+    #[cfg(feature = "experimental")]
+    const CONNECT_PYPI: &str = r#"permit (principal, action == Sandbox::Action::"NetworkConnect",
+        resource == Sandbox::NetworkEndpoint::"pypi.org:443");"#;
+    #[cfg(feature = "experimental")]
+    const CONNECT_EXAMPLE: &str = r#"permit (principal, action == Sandbox::Action::"NetworkConnect",
+        resource == Sandbox::NetworkEndpoint::"example.com:443");"#;
+
+    #[cfg(feature = "experimental")]
+    #[test]
+    fn validate_static_fields_rejects_process_change_within_cedar() {
+        use openshell_core::proto::ProcessPolicy;
+
+        let baseline = ProtoSandboxPolicy {
+            cedar_policy: Some(openshell_core::proto::CedarPolicy {
+                source: CONNECT_PYPI.into(),
+            }),
+            process: Some(ProcessPolicy {
+                run_as_user: "1000".into(),
+                run_as_group: "sandbox".into(),
+            }),
+            ..Default::default()
+        };
+        let same = ProtoSandboxPolicy {
+            cedar_policy: Some(openshell_core::proto::CedarPolicy {
+                source: CONNECT_EXAMPLE.into(),
+            }),
+            ..baseline.clone()
+        };
+        assert!(validate_static_fields_unchanged(&baseline, &same).is_ok());
+
+        let changed = ProtoSandboxPolicy {
+            process: Some(ProcessPolicy {
+                run_as_user: "1001".into(),
+                run_as_group: "sandbox".into(),
+            }),
+            ..baseline.clone()
+        };
+        let error = validate_static_fields_unchanged(&baseline, &changed)
+            .expect_err("a changed process identity must be rejected");
+        assert!(
+            error.message().contains("process policy cannot be changed"),
+            "{}",
+            error.message()
+        );
+
+        let dropped = ProtoSandboxPolicy {
+            process: None,
+            ..baseline.clone()
+        };
+        let error = validate_static_fields_unchanged(&baseline, &dropped)
+            .expect_err("dropping the process section must be rejected");
+        assert!(
+            error.message().contains("process policy cannot be changed"),
+            "{}",
+            error.message()
+        );
+    }
+
+    #[cfg(feature = "experimental")]
+    #[test]
+    fn validate_static_fields_allows_cedar_policy_source_change_within_cedar() {
+        let baseline = ProtoSandboxPolicy {
+            cedar_policy: Some(openshell_core::proto::CedarPolicy {
+                source: CONNECT_PYPI.into(),
+            }),
+            provider_credential_rules: HashMap::default(),
+            ..Default::default()
+        };
+        let new = ProtoSandboxPolicy {
+            cedar_policy: Some(openshell_core::proto::CedarPolicy {
+                source: CONNECT_EXAMPLE.into(),
+            }),
+            provider_credential_rules: HashMap::default(),
+            ..Default::default()
+        };
+        assert!(validate_static_fields_unchanged(&baseline, &new).is_ok());
+    }
+
+    #[cfg(feature = "experimental")]
+    fn cedar_policy_granting(paths: &[&str]) -> ProtoSandboxPolicy {
+        let cedar_policy_source = paths
+            .iter()
+            .map(|path| {
+                format!(
+                    "permit(principal, action == Sandbox::Action::\"ReadFile\", \
+                     resource in Sandbox::FilesystemPath::\"{path}\");"
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        ProtoSandboxPolicy {
+            cedar_policy: Some(openshell_core::proto::CedarPolicy {
+                source: cedar_policy_source,
+            }),
+            provider_credential_rules: HashMap::default(),
+            ..Default::default()
+        }
+    }
+
+    #[cfg(feature = "experimental")]
+    #[test]
+    fn validate_static_fields_rejects_removing_a_cedar_filesystem_grant() {
+        let baseline = cedar_policy_granting(&["/usr", "/etc"]);
+        let new = cedar_policy_granting(&["/usr"]);
+        let error = validate_static_fields_unchanged(&baseline, &new)
+            .expect_err("narrowing Landlock grants on a live sandbox must be rejected");
+        assert!(error.message().contains("/etc"), "{}", error.message());
+    }
+
+    #[cfg(feature = "experimental")]
+    #[test]
+    fn validate_static_fields_allows_adding_a_cedar_filesystem_grant() {
+        let baseline = cedar_policy_granting(&["/usr"]);
+        let new = cedar_policy_granting(&["/usr", "/etc"]);
+        assert!(validate_static_fields_unchanged(&baseline, &new).is_ok());
     }
 
     #[test]

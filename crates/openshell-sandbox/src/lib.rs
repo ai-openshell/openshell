@@ -34,6 +34,8 @@ pub mod perf;
 #[cfg(target_os = "linux")]
 pub mod process;
 #[cfg(target_os = "linux")]
+pub mod process_events;
+#[cfg(target_os = "linux")]
 mod provider_files;
 #[cfg(target_os = "linux")]
 mod pty;
@@ -41,6 +43,8 @@ mod pty;
 pub mod sandbox;
 #[cfg(target_os = "linux")]
 pub mod sftp;
+#[cfg(target_os = "linux")]
+pub mod vm_init;
 
 /// Results of actively qualifying the admitted workload runtime before the
 /// sandbox consumes protected bootstrap material.

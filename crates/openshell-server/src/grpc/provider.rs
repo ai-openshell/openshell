@@ -243,7 +243,8 @@ async fn create_provider_record_validating(
     }
 
     // Validate field sizes before any I/O.
-    validate_provider_fields(&provider)?;
+    let broker_keys = broker_only_provider_credential_keys_for_provider(catalog, &provider);
+    validate_provider_fields(&provider, &broker_keys)?;
 
     // Generate UUID for database row and update metadata.id to match
     let provider_id = uuid::Uuid::new_v4().to_string();
@@ -260,7 +261,7 @@ async fn create_provider_record_validating(
         &HashMap::new(),
     )
     .await?;
-    validate_provider_fields(&provider)?;
+    validate_provider_fields(&provider, &broker_keys)?;
 
     // Create with MustCreate condition to prevent duplicate creation race
     let labels_map = provider.object_labels();
@@ -586,7 +587,8 @@ async fn update_provider_record_validating(
         .extend(credential_update.pre_stored_handles.clone());
 
     let cas_result = async {
-        validate_provider_mutable_fields(&candidate)?;
+        let broker_keys = broker_only_provider_credential_keys_for_provider(catalog, &candidate);
+        validate_provider_mutable_fields(&candidate, &broker_keys)?;
         if let Some(profile) = get_provider_type_profile_for_scope(
             catalog,
             &candidate.r#type,
@@ -3936,6 +3938,24 @@ fn validate_material_secret_keys(
     Ok(())
 }
 
+/// The normalized token endpoint a mint of this refresh calls, as compared with
+/// a workspace secret's allowed endpoints.
+fn secret_bound_token_endpoint(
+    strategy: i32,
+    material: &HashMap<String, String>,
+    token_url: &str,
+) -> Result<String, Status> {
+    let endpoint = minter::effective_token_endpoint(&minter::MintRequest {
+        strategy,
+        material: material.clone(),
+        token_url: token_url.to_string(),
+        ..Default::default()
+    })?;
+    openshell_credential_issuer::endpoint::parse_token_endpoint(&endpoint)
+        .map(|endpoint| endpoint.to_string())
+        .map_err(|reason| Status::failed_precondition(format!("refresh token endpoint {reason}")))
+}
+
 /// Resolve referenced secrets to immutable IDs and check that the token
 /// endpoint this refresh will call is one each secret allows.
 async fn bind_material_secrets(
@@ -3950,16 +3970,7 @@ async fn bind_material_secrets(
     if material_secrets.is_empty() {
         return Ok(bindings);
     }
-    let endpoint = minter::effective_token_endpoint(&minter::MintRequest {
-        strategy: strategy as i32,
-        material: material.clone(),
-        token_url: token_url.to_string(),
-        ..Default::default()
-    })?;
-    let endpoint = openshell_credential_issuer::endpoint::normalize_token_endpoint(&endpoint)
-        .map_err(|reason| {
-            Status::failed_precondition(format!("refresh token endpoint {reason}"))
-        })?;
+    let endpoint = secret_bound_token_endpoint(strategy as i32, material, token_url)?;
     for (material_key, name) in material_secrets {
         let secret = super::secret::get_live_secret(&state.store, workspace, name)
             .await?
@@ -4368,6 +4379,9 @@ async fn profile_attached_sandbox_diagnostics(
     let validate_policy_composition =
         super::policy::provider_policy_composition_enabled(store).await?;
     for sandbox in sandboxes {
+        if super::policy::skip_sandbox_with_unsupported_cedar_policy(&sandbox) {
+            continue;
+        }
         let sandbox_name = sandbox.object_name().to_string();
         let sandbox_workspace = sandbox.object_workspace().to_string();
         let spec = sandbox.spec.as_ref().expect("filtered by scan_sandboxes");
@@ -4811,11 +4825,13 @@ async fn exchange_provider_subject_token_inner(
     let auth_code = match request.extensions().get::<Principal>() {
         Some(Principal::Sandbox(principal)) if principal.sandbox_id == req.sandbox_id => None,
         Some(
-            Principal::Sandbox(_)
+            Principal::Discovery(_)
+            | Principal::Sandbox(_)
             | Principal::User(_)
             | Principal::Operator(_)
             | Principal::Peer(_)
-            | Principal::Supervisor(_),
+            | Principal::Supervisor(_)
+            | Principal::SupervisorRegistration(_),
         ) => Some(tonic::Code::PermissionDenied),
         Some(Principal::Anonymous) | None => Some(tonic::Code::Unauthenticated),
     };
@@ -4844,14 +4860,14 @@ async fn exchange_provider_subject_token_inner(
         .map_err(|_| token_grant_store_status())?
         .ok_or_else(|| token_grant_configuration_status(tonic::Code::NotFound))?;
     let workspace = sandbox.object_workspace().to_string();
-    let spec = sandbox
+    sandbox
         .spec
         .as_ref()
         .ok_or_else(|| token_grant_configuration_status(tonic::Code::Internal))?;
-    if !spec
-        .providers
-        .iter()
-        .any(|provider| provider == &req.provider)
+    // For a child, the provider must still be attached to its parent too.
+    if !super::sandbox::provider_attached_for_delivery(state, &sandbox, &req.provider)
+        .await
+        .map_err(|_| token_grant_store_status())?
     {
         return Err(token_grant_configuration_status(
             tonic::Code::PermissionDenied,
@@ -5529,9 +5545,12 @@ pub(super) async fn handle_configure_provider_refresh(
     )
     .await?;
     let credential_key = resolved_key.as_str();
-    if !is_valid_env_key(credential_key) {
+    if !is_valid_env_key(credential_key)
+        && !broker_only_provider_credential_keys_for_provider(&catalog, &provider)
+            .contains(credential_key)
+    {
         return Err(Status::invalid_argument(
-            "credential_key must resolve to a valid environment variable name",
+            "credential_key must resolve to a valid environment variable name or a declared broker-only subject",
         ));
     }
     validate_provider_credential_key_available_for_attached_sandboxes_with_catalog(
@@ -6005,10 +6024,48 @@ pub(super) async fn handle_inline_provider_refresh_secrets(
             status: Some(crate::provider_refresh::refresh_status_from_state(&refresh)),
         }));
     }
-    let mut constraints = secret_refs::material_endpoint_constraints(refresh.metadata.as_ref())?;
-    let mut values = HashMap::new();
+    // Refuse to copy a value whose secret no longer allows this grant's
+    // endpoint. The reference stays, so the grant stays visible as a secret
+    // user, and a gateway without workspace secrets, which ignores copied
+    // endpoint constraints, never inherits a revoked endpoint. Endpoint edits
+    // hold the workspace lock held here, so the check cannot go stale.
+    //
+    // Derive the endpoint from the material a mint resolves, in the same
+    // order: stored material, then provider-owned secret material, then
+    // workspace secret values. Keys such as `installation_id` or `tenant_id`
+    // may be stored as secret material, and they select the endpoint.
+    let mut mint_material = refresh.material.clone();
+    if !refresh.secret_material_handles.is_empty() {
+        mint_material.extend(
+            state
+                .credentials
+                .resolve_refresh_material(
+                    crate::provider_refresh::refresh_material_scope(&refresh),
+                    &refresh.secret_material_handles,
+                )
+                .await?,
+        );
+    }
+    let mut reads = Vec::with_capacity(bindings.len());
     for (material_key, binding) in &bindings {
         let (value, allowed_endpoints) = read_workspace_secret(state, &workspace, binding).await?;
+        mint_material.insert(material_key.clone(), value.clone());
+        reads.push((material_key, binding, value, allowed_endpoints));
+    }
+    let endpoint =
+        secret_bound_token_endpoint(refresh.strategy, &mint_material, &refresh.token_url)?;
+    drop(mint_material);
+    let mut constraints = secret_refs::material_endpoint_constraints(refresh.metadata.as_ref())?;
+    let mut values = HashMap::new();
+    for (material_key, binding, value, allowed_endpoints) in reads {
+        if !allowed_endpoints.contains(&endpoint) {
+            // Omit the endpoint: it can embed secret material such as a
+            // `tenant_id`.
+            return Err(Status::failed_precondition(format!(
+                "workspace secret '{}' no longer allows this grant's token endpoint; delete the refresh grant or reconfigure it with an allowed endpoint",
+                binding.name
+            )));
+        }
         values.insert(material_key.clone(), value);
         constraints.insert(material_key.clone(), allowed_endpoints);
     }
@@ -7406,6 +7463,57 @@ pub(super) mod tests {
         }));
     }
 
+    /// A sandbox a Cedar-enabled gateway created must not fail profile imports
+    /// for its whole workspace on a gateway built without Cedar.
+    #[cfg(not(feature = "experimental"))]
+    #[tokio::test]
+    async fn import_provider_profile_skips_attached_cedar_sandbox_without_cedar_support() {
+        let state = test_server_state().await;
+        create_provider_record(
+            state.store.as_ref(),
+            "default",
+            provider_with_values("provider-cedar", "cedar-attached"),
+        )
+        .await
+        .unwrap();
+        state
+            .store
+            .put_message(&Sandbox {
+                metadata: Some(openshell_core::proto::datamodel::v1::ObjectMeta {
+                    id: "sandbox-cedar-id".to_string(),
+                    name: "sandbox-cedar".to_string(),
+                    workspace: "default".to_string(),
+                    ..Default::default()
+                }),
+                spec: Some(SandboxSpec {
+                    providers: vec!["provider-cedar".to_string()],
+                    policy: Some(crate::grpc::test_support::cedar_policy()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        let response = handle_import_provider_profiles(
+            &state,
+            authed_request(ImportProviderProfilesRequest {
+                request_id: String::new(),
+                profiles: vec![ProviderProfileImportItem {
+                    profile: Some(custom_profile("cedar-attached")),
+                    source: "cedar-attached.yaml".to_string(),
+                }],
+                workspace_scope: Some(openshell_core::proto::workspace_selector(
+                    "default".to_string(),
+                )),
+            }),
+        )
+        .await
+        .expect("a stored Cedar sandbox must not fail the import")
+        .into_inner();
+        assert!(response.imported, "{:?}", response.diagnostics);
+    }
+
     #[tokio::test]
     async fn import_provider_profile_waits_for_sandbox_mutation_in_workspace() {
         let state = test_server_state().await;
@@ -7488,6 +7596,79 @@ pub(super) mod tests {
             .expect("import should succeed")
             .into_inner();
         assert!(response.imported, "{:?}", response.diagnostics);
+    }
+
+    #[tokio::test]
+    async fn legacy_credential_endpoints_remain_visible_and_can_be_repaired() {
+        let state = test_server_state().await;
+        let id = "legacy-endpoints";
+        let profile = |prefix: &str| {
+            let mut profile = openshell_providers::example_profiles::load("github-app").to_proto();
+            profile.id = id.into();
+            let base = format!("https://auth.example.com/{prefix}");
+            profile.credentials[0].refresh.as_mut().unwrap().token_url =
+                format!("{base}/app/installations/{{installation_id}}/access_tokens");
+            let mut grant = token_grant_credential("dynamic");
+            grant.token_grant.as_mut().unwrap().token_endpoint = format!("{base}/exchange");
+            profile.credentials.push(grant);
+            let mut oauth = refreshable_credential("oauth", "OAUTH_TOKEN");
+            oauth.refresh.as_mut().unwrap().token_url = format!("{base}/oauth");
+            profile.credentials.push(oauth);
+            profile
+        };
+        let legacy = profile("a^b");
+        state
+            .store
+            .put_message(&stored_provider_profile(legacy.clone()))
+            .await
+            .unwrap();
+
+        let listed = handle_list_provider_profiles(
+            &state,
+            authed_request(ListProviderProfilesRequest {
+                page_size: 100,
+                workspace_scope: Some(default_workspace_selector()),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap()
+        .into_inner()
+        .profiles;
+        assert!(listed.iter().any(|profile| profile.id == "github"));
+        let fetched = listed.into_iter().find(|profile| profile.id == id).unwrap();
+        assert_eq!(fetched.credentials, legacy.credentials);
+
+        let update = |profile: ProviderProfile| {
+            authed_request(UpdateProviderProfilesRequest {
+                id: id.into(),
+                workspace_scope: Some(default_workspace_selector()),
+                expected_resource_version: fetched.resource_version,
+                profile: Some(ProviderProfileImportItem {
+                    profile: Some(profile),
+                    source: "repair.yaml".into(),
+                }),
+                ..Default::default()
+            })
+        };
+        let rejected = handle_update_provider_profiles(&state, update(legacy))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(!rejected.updated);
+        assert_eq!(rejected.diagnostics.len(), 3, "{:?}", rejected.diagnostics);
+        assert!(
+            rejected
+                .diagnostics
+                .iter()
+                .all(|d| d.message.contains("literal caret"))
+        );
+
+        let repaired = handle_update_provider_profiles(&state, update(profile("a%5Eb")))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(repaired.updated, "{:?}", repaired.diagnostics);
     }
 
     #[tokio::test]
@@ -9311,7 +9492,7 @@ pub(super) mod tests {
             .and(path("/app/installations/123/access_tokens"))
             .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
                 "token": "installation-token",
-                "expires_at": (chrono::Utc::now() + chrono::Duration::minutes(30)).to_rfc3339()
+                "expires_at": (jiff::Timestamp::now() + jiff::SignedDuration::from_mins(30)).to_string()
             })))
             .expect(1)
             .mount(&server)
@@ -9346,6 +9527,78 @@ pub(super) mod tests {
     }
 
     #[tokio::test]
+    async fn inlining_resolves_a_secret_installation_id_like_a_mint() {
+        use openshell_core::proto::{CreateSecretRequest, SecretRefreshUse};
+
+        let (mut state, server, _, mut configure) = github_app_refresh_fixture().await;
+        configure.credential_key = "GH_TOKEN".into();
+        Arc::get_mut(&mut state)
+            .unwrap()
+            .config
+            .workspace_secrets
+            .enabled = true;
+        super::super::secret::handle_create_secret(
+            &state,
+            authed_request(CreateSecretRequest {
+                name: "app-key".into(),
+                value: configure.material.remove("private_key").unwrap(),
+                refresh_use: Some(SecretRefreshUse {
+                    allowed_endpoints: vec![format!(
+                        "{}/app/installations/123/access_tokens",
+                        server.uri()
+                    )],
+                }),
+                workspace_scope: configure.workspace_scope.clone(),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        configure
+            .material_secrets
+            .insert("private_key".into(), "app-key".into());
+        configure.secret_material_keys = vec!["installation_id".into(), "private_key".into()];
+        handle_configure_provider_refresh(&state, authed_request(configure))
+            .await
+            .unwrap();
+        let provider = state
+            .store
+            .get_message_by_name::<Provider>("default", "github-app-test")
+            .await
+            .unwrap()
+            .unwrap();
+        let stored = state
+            .refresh
+            .get("default", provider.object_id(), "GH_TOKEN")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!stored.material.contains_key("installation_id"));
+        assert!(
+            stored
+                .secret_material_handles
+                .contains_key("installation_id")
+        );
+
+        // The approved installation endpoint comes from the stored ID.
+        let inlined = handle_inline_provider_refresh_secrets(
+            &state,
+            authed_request(InlineProviderRefreshSecretsRequest {
+                provider: "github-app-test".into(),
+                credential_key: "GH_TOKEN".into(),
+                workspace_scope: Some(openshell_core::proto::workspace_selector("default")),
+                ..Default::default()
+            }),
+        )
+        .await
+        .expect("inline with an approved installation endpoint")
+        .into_inner()
+        .status
+        .unwrap();
+        assert!(inlined.material_secrets.is_empty());
+    }
+
+    #[tokio::test]
     async fn github_app_refresh_aliases_resolve_through_management_and_injection() {
         use wiremock::matchers::{method, path};
         use wiremock::{Mock, ResponseTemplate};
@@ -9376,7 +9629,7 @@ pub(super) mod tests {
                 .and(path("/app/installations/123/access_tokens"))
                 .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
                     "token": "installation-token",
-                    "expires_at": (chrono::Utc::now() + chrono::Duration::minutes(30)).to_rfc3339()
+                    "expires_at": (jiff::Timestamp::now() + jiff::SignedDuration::from_mins(30)).to_string()
                 })))
                 .expect(1)
                 .mount(&server)
@@ -9481,7 +9734,7 @@ pub(super) mod tests {
         Mock::given(method("POST"))
             .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
                 "token": "installation-token",
-                "expires_at": (chrono::Utc::now() + chrono::Duration::minutes(30)).to_rfc3339(),
+                "expires_at": (jiff::Timestamp::now() + jiff::SignedDuration::from_mins(30)).to_string(),
             })))
             .expect(1)
             .mount(server)
@@ -9929,7 +10182,7 @@ pub(super) mod tests {
                 .and(path("/app/installations/123/access_tokens"))
                 .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
                     "token": token,
-                    "expires_at": (chrono::Utc::now() + chrono::Duration::minutes(30)).to_rfc3339()
+                    "expires_at": (jiff::Timestamp::now() + jiff::SignedDuration::from_mins(30)).to_string()
                 })))
                 .expect(1)
                 .mount(&server)
@@ -13022,22 +13275,19 @@ pub(super) mod tests {
     }
 
     #[tokio::test]
-    async fn handle_create_provider_accepts_broker_only_subject_token() {
-        let mut state = test_server_state().await;
-        let config = state
-            .config
-            .clone()
-            .with_credential_drivers(["test-static"]);
-        let credentials = crate::credentials::CredentialRuntime::from_config(&config).unwrap();
-        let state_mut = Arc::get_mut(&mut state).unwrap();
-        state_mut.config = config;
-        state_mut.credentials = credentials;
+    async fn broker_only_subject_accepts_logical_key_for_storage_and_refresh() {
+        let issuer = wiremock::MockServer::start().await;
+        let state = test_server_state().await;
 
         let mut profile = custom_profile("spiffe-token-exchange-demo");
         profile.credentials = vec![
             ProviderProfileCredential {
-                name: "subject_token".to_string(),
-                description: "Broker-only subject token".to_string(),
+                name: "user-token".to_string(),
+                refresh: Some(ProviderCredentialRefresh {
+                    strategy: ProviderCredentialRefreshStrategy::Oauth2RefreshToken as i32,
+                    token_url: format!("{}/token", issuer.uri()),
+                    ..Default::default()
+                }),
                 required: true,
                 ..Default::default()
             },
@@ -13054,7 +13304,7 @@ pub(super) mod tests {
                         .to_string(),
                     subject_token: Some(ProviderCredentialTokenGrantSubjectToken {
                         source: "provider_credential".to_string(),
-                        credential: "subject_token".to_string(),
+                        credential: "user-token".to_string(),
                         subject_token_type: "urn:ietf:params:oauth:token-type:access_token"
                             .to_string(),
                     }),
@@ -13094,7 +13344,7 @@ pub(super) mod tests {
                 provider: Some(provider_with_credential_value(
                     "exchange",
                     "spiffe-token-exchange-demo",
-                    "subject_token",
+                    "user-token",
                     "test-token",
                 )),
                 workspace_scope: Some(openshell_core::proto::workspace_selector(
@@ -13112,7 +13362,69 @@ pub(super) mod tests {
             .unwrap()
             .unwrap();
         assert!(stored.credentials.is_empty());
-        assert!(stored.credential_handles.contains_key("subject_token"));
+        assert!(stored.credential_handles.contains_key("user-token"));
+
+        let mut request = ConfigureProviderRefreshRequest {
+            provider: "exchange".into(),
+            credential_key: "other-token".into(),
+            strategy: ProviderCredentialRefreshStrategy::Oauth2RefreshToken as i32,
+            material: HashMap::from([
+                ("client_id".into(), "client".into()),
+                ("refresh_token".into(), "refresh".into()),
+            ]),
+            workspace_scope: Some(openshell_core::proto::workspace_selector(
+                "default".to_string(),
+            )),
+            expiration_time: Some(prost_types::Timestamp {
+                seconds: 1,
+                nanos: 0,
+            }),
+            ..Default::default()
+        };
+        let error = handle_configure_provider_refresh(&state, authed_request(request.clone()))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), Code::InvalidArgument);
+        request.credential_key = "user-token".into();
+        let status = handle_configure_provider_refresh(&state, authed_request(request))
+            .await
+            .unwrap()
+            .into_inner()
+            .status
+            .unwrap();
+        assert_eq!(status.credential_key, "user-token");
+        wiremock::Mock::given(wiremock::matchers::path("/token"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "access_token": "renewed", "expires_in": 3600
+                })),
+            )
+            .expect(1)
+            .mount(&issuer)
+            .await;
+        handle_rotate_provider_credential(
+            &state,
+            authed_request(RotateProviderCredentialRequest {
+                provider: "exchange".into(),
+                credential_key: "user-token".into(),
+                workspace_scope: Some(openshell_core::proto::workspace_selector("default")),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        let provider = state
+            .store
+            .get_message_by_name::<Provider>("default", "exchange")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            resolve_subject_token_credential(&state.credentials, &provider, "user-token")
+                .await
+                .unwrap(),
+            "renewed"
+        );
     }
 
     #[tokio::test]

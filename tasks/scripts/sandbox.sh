@@ -5,8 +5,7 @@
 
 # Create or reconnect to the persistent "dev" sandbox on the active gateway.
 #
-# Start a gateway first with `mise run gateway:docker`, a package-managed
-# openshell-gateway service, or a registered remote gateway.
+# Start a gateway first with `mise run gateway`, or register a remote gateway.
 #
 # Provisions an "anthropic" provider from $ANTHROPIC_API_KEY when available.
 
@@ -20,7 +19,7 @@ read -r -a CMD <<< "${usage_command:-claude}"
 # -------------------------------------------------------------------
 if ! openshell status >/dev/null 2>&1; then
   echo "No reachable OpenShell gateway." >&2
-  echo "Start one in another shell with: mise run gateway:docker" >&2
+  echo "Start one in another shell with: mise run gateway" >&2
   echo "Or register/select an existing gateway with: openshell gateway add <endpoint>" >&2
   exit 2
 fi

@@ -29,7 +29,7 @@ cat > "$tmp/review-threads.json" <<'JSON'
               "id": "resolved-gator-thread",
               "isResolved": true,
               "isOutdated": false,
-              "path": "tasks/scripts/package-deb.sh",
+              "path": "tasks/scripts/release.py",
               "line": 170,
               "resolvedBy": {
                 "login": "drew"
@@ -39,7 +39,8 @@ cat > "$tmp/review-threads.json" <<'JSON'
                   {
                     "databaseId": 3668742319,
                     "author": {
-                      "login": "drew"
+                      "login": "gator-review-bot",
+                      "databaseId": 363243726
                     },
                     "authorAssociation": "MEMBER",
                     "body": "> **gator-agent**\n\n**Warning:** Keep the package smoke test.",
@@ -89,7 +90,8 @@ cat > "$tmp/review-threads.json" <<'JSON'
                   {
                     "databaseId": 3669570338,
                     "author": {
-                      "login": "drew"
+                      "login": "drew",
+                      "databaseId": 42
                     },
                     "authorAssociation": "MEMBER",
                     "body": "> **gator-agent**\n\n**Warning — GATOR-11111111-03:** Document only paths present in this PR.",
@@ -109,7 +111,7 @@ cat > "$tmp/review-threads.json" <<'JSON'
             },
             {
               "id": "human-only-thread",
-              "isResolved": true,
+              "isResolved": false,
               "isOutdated": false,
               "path": "README.md",
               "line": 1,
@@ -121,10 +123,11 @@ cat > "$tmp/review-threads.json" <<'JSON'
                   {
                     "databaseId": 1,
                     "author": {
-                      "login": "reviewer"
+                      "login": "reviewer",
+                      "databaseId": 43
                     },
                     "authorAssociation": "MEMBER",
-                    "body": "This is an ordinary human review thread.",
+                    "body": "> **gator-agent**\n\nGATOR-11111111-04 — An unrelated review with a copied marker.",
                     "createdAt": "2026-07-28T18:00:00Z",
                     "updatedAt": "2026-07-28T18:00:00Z",
                     "url": "https://example.test/discussion/1",
@@ -154,6 +157,7 @@ cat > "$tmp/reviews.json" <<'JSON'
   {
     "id": 4801295794,
     "user": {
+      "id": 42,
       "login": "drew"
     },
     "author_association": "MEMBER",
@@ -181,6 +185,7 @@ cat > "$tmp/issue-comments.json" <<'JSON'
   {
     "id": 9001,
     "user": {
+      "id": 42,
       "login": "drew"
     },
     "author_association": "MEMBER",
@@ -208,6 +213,7 @@ jq -n \
   --slurpfile review_pages "$tmp/reviews.json" \
   --slurpfile issue_comment_pages "$tmp/issue-comments.json" \
   '{
+    operator_id: 42,
     thread_pages: $thread_pages,
     review_pages: $review_pages,
     issue_comment_pages: $issue_comment_pages,
@@ -220,9 +226,21 @@ jq -n \
   }' > "$tmp/raw-ledger-input.json"
 
 "$LEDGER" --input "$tmp/raw-ledger-input.json" > "$tmp/ledger.json"
+jq '
+  .review_pages[0][0].body += "\n- Specialist consults: review-networking, review-security\n" |
+  .issue_comment_pages[0][0].body += "\n- Specialist consults: none\n" |
+  .thread_pages[0].data.repository.pullRequest.reviewThreads.nodes[1].viewerCanResolve = false
+' "$tmp/raw-ledger-input.json" > "$tmp/consult-input.json"
+"$LEDGER" --input "$tmp/consult-input.json" > "$tmp/consult-ledger.json"
+jq -e '
+    any(.reviews[]; .specialist_consults == ["review-networking", "review-security"]) and
+    any(.issue_comments[]; .specialist_consults == []) and
+    any(.threads[]; .viewer_can_resolve == false)
+' "$tmp/consult-ledger.json" >/dev/null
+jq -e 'all(.dispositions[]; .specialist_consults == null)' "$tmp/ledger.json" >/dev/null
 
 jq -e '
-    .schema_version == 4 and
+    .schema_version == 5 and
     .pr_author == "drew" and
     .current_head_sha == "2222222222222222222222222222222222222222" and
     .current_base_sha == "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" and
@@ -239,16 +257,7 @@ jq -e '
     .reviews[0].payload_version == 2 and
     .issue_comments[0].finding_ids == ["GATOR-11111111-02"] and
     (.reviews[0].summary_body | contains("Keep package verification")) and
-    (.threads | length) == 2 and
-    (
-        .threads[]
-        | select(.thread_id == "resolved-gator-thread")
-        | .is_resolved == true and
-          .resolved_by == "drew" and
-          .finding_id == "gator-inline-3668742319" and
-          .comments[1].body == "This is fine, already have release canaries." and
-          .comments[1].reply_to == 3668742319
-    ) and
+    (.threads | length) == 1 and
     (
         .threads[]
         | select(.thread_id == "open-gator-thread")
@@ -265,7 +274,46 @@ jq -e '
       | .first_seen_head_sha ==
         "1111111111111111111111111111111111111111"
     )
-' "$tmp/ledger.json" >/dev/null
+ ' "$tmp/ledger.json" >/dev/null
+
+cat > "$tmp/follow-up.json" <<'JSON'
+{
+  "schema_version": 1,
+  "reviewed_head_sha": "2222222222222222222222222222222222222222",
+  "review_mode": "follow_up",
+  "findings": [],
+  "fix_checks": [
+    {"finding_id": "GATOR-11111111-03", "verdict": "fixed", "checked_at": ["README.md:1"]}
+  ]
+}
+JSON
+"$SCRIPT_DIR/validate-review-findings" "$tmp/follow-up.json" "$tmp/ledger.json" >/dev/null
+
+jq '
+  .thread_pages[0].data.repository.pullRequest.headRefOid = .review_pages[0][0].commit_id |
+  del(.operator_id)
+' "$tmp/raw-ledger-input.json" > "$tmp/app-input.json"
+"$LEDGER" --input "$tmp/app-input.json" > "$tmp/app-ledger.json"
+jq -e '
+  .review_scope.mode == "initial" and
+  .review_telemetry.finding_bearing_rounds == 0 and
+  (.dispositions | length) == 0 and
+  (.threads | length) == 1 and
+  (.threads[0] |
+    .thread_id == "resolved-gator-thread" and
+    .is_resolved == true and
+    .resolved_by == "drew" and
+    .finding_id == "gator-inline-3668742319" and
+    .comments[1].body == "This is fine, already have release canaries." and
+    .comments[1].reply_to == 3668742319)
+' "$tmp/app-ledger.json" >/dev/null
+jq '.operator_id = 44' "$tmp/app-input.json" > "$tmp/other-operator-input.json"
+"$LEDGER" --input "$tmp/other-operator-input.json" > "$tmp/other-operator-ledger.json"
+jq -e '
+  .review_scope.mode == "initial" and
+  (.dispositions | length) == 0 and
+  (.threads | length) == 0
+' "$tmp/other-operator-ledger.json" >/dev/null
 
 jq '
   .review_pages = [] |
@@ -296,7 +344,7 @@ jq '
   .review_pages[0] += [
     {
       "id": 4801295796,
-      "user": {"login": "drew"},
+       "user": {"id": 42, "login": "drew"},
       "author_association": "MEMBER",
       "body": "> **gator-agent**\n\n## PR Review Status\n\nHead SHA: `1211111111111111111111111111111111111111`\n\nGATOR-12111111-01",
       "state": "COMMENTED",
@@ -305,7 +353,7 @@ jq '
     },
     {
       "id": 4801295797,
-      "user": {"login": "drew"},
+       "user": {"id": 42, "login": "drew"},
       "author_association": "MEMBER",
       "body": "> **gator-agent**\n\n## PR Review Status\n\nHead SHA: `1311111111111111111111111111111111111111`\n\nGATOR-13111111-01",
       "state": "COMMENTED",
@@ -365,10 +413,22 @@ cat > "$tmp/mock-bin/gh" <<'SH'
 #!/usr/bin/env bash
 set -euo pipefail
 case "$*" in
+  'api user') printf '{"id":42}\n' ;;
+  *'mutation ResolveGatorReviewThread'*) touch "$LEDGER_TEST_TMP/unexpected-write"; exit 1 ;;
   *graphql*) cat "$LEDGER_TEST_TMP/live-threads.json" ;;
   *compare/*) echo "$LEDGER_TEST_BASE" ;;
   *reviews\?*) cat "$LEDGER_TEST_TMP/reviews.json" ;;
   *comments\?*) cat "$LEDGER_TEST_TMP/issue-comments.json" ;;
+  *collaborators/*/permission*)
+    actor="${2%/permission}"
+    actor="${actor##*/}"
+    echo "$actor" >> "$LEDGER_TEST_TMP/permission-queries"
+    [[ "${LEDGER_TEST_PERMISSION_FAIL:-0}" != 1 ]] || exit 1
+    case "$actor" in
+      drew) echo "${LEDGER_TEST_AUTHOR_PERMISSION:-write}" ;;
+      outsider) echo read ;;
+      *) exit 1 ;;
+    esac ;;
   *) echo 'unexpected GitHub request (full diffs unavailable)' >&2; exit 1 ;;
 esac
 SH
@@ -386,10 +446,18 @@ done
 exec "$LEDGER_TEST_REAL_GIT" "${args[@]}"
 SH
 chmod +x "$tmp/mock-bin/gh" "$tmp/mock-bin/git"
-PATH="$tmp/mock-bin:$PATH" "$LEDGER" ai-openshell openshell 4288 > "$tmp/live-ledger.json"
+OPENSHELL_AGENT_OPTION_GITHUB=user PATH="$tmp/mock-bin:$PATH" \
+    "$LEDGER" ai-openshell openshell 4288 > "$tmp/live-ledger.json"
 jq -e --arg patch "$expected_patch" --arg head "$head" '
-  .current_patch_id == $patch and .review_scope.current_head_sha == $head
+  .current_patch_id == $patch and .review_scope.current_head_sha == $head and
+   [.threads[].thread_id] == ["open-gator-thread"]
 ' "$tmp/live-ledger.json" >/dev/null
+if PATH="$tmp/mock-bin:$PATH" "$SCRIPT_DIR/resolve-gator-review-threads" \
+    "$tmp/live-ledger.json" GATOR-11111111-04 >/dev/null 2>&1; then
+    echo "expected the unrelated thread with a copied marker to be refused" >&2
+    exit 1
+fi
+[[ ! -e "$tmp/unexpected-write" ]]
 PATH="$tmp/mock-bin:$PATH" LEDGER_TEST_FETCH_FAIL=1 \
     "$LEDGER" ai-openshell openshell 4288 > "$tmp/no-patch-ledger.json"
 jq -e '
@@ -399,15 +467,94 @@ jq -e '
   (.threads | length) > 0
 ' "$tmp/no-patch-ledger.json" >/dev/null
 
+# Maintainer-authors retain repository authority on unresolved threads.
+# Keep the reply verbatim: authority is verified mechanically, but acceptance
+# must be interpreted in context rather than by a waiver keyword regex.
+jq '
+  .data.repository.pullRequest.reviewThreads.nodes[0] |= (
+    .isResolved = false |
+    .comments.nodes[1].body = "\"First result wins\" is intentional in the simplified design." |
+    .comments.nodes += [.comments.nodes[1] | .author.login = "outsider"]
+  )
+' "$tmp/live-threads.json" > "$tmp/waiver-threads.json"
+mv "$tmp/waiver-threads.json" "$tmp/live-threads.json"
+for permission in write maintain admin; do
+  : > "$tmp/permission-queries"
+  OPENSHELL_AGENT_OPTION_GITHUB=app LEDGER_TEST_AUTHOR_PERMISSION="$permission" \
+    PATH="$tmp/mock-bin:$PATH" "$LEDGER" --skip-patch-identity \
+    ai-openshell openshell 4288 > "$tmp/waiver-ledger.json"
+  jq -e --arg permission "$permission" '
+    .pr_author == "drew" and
+    .actor_permissions.drew == $permission and
+    .actor_permissions.outsider == "read" and
+    (.threads[] | select(.thread_id == "resolved-gator-thread") |
+      .is_resolved == false and
+      .comments[1].author == "drew" and
+      .comments[1].body == "\"First result wins\" is intentional in the simplified design." and
+      .comments[2].author == "outsider")
+  ' "$tmp/waiver-ledger.json" >/dev/null
+  [[ "$(grep -cx drew "$tmp/permission-queries")" == 1 ]]
+done
+# The same author reply grants no authority when permission is read-only.
+OPENSHELL_AGENT_OPTION_GITHUB=app LEDGER_TEST_AUTHOR_PERMISSION=read \
+  PATH="$tmp/mock-bin:$PATH" "$LEDGER" --skip-patch-identity \
+  ai-openshell openshell 4288 > "$tmp/nonmaintainer-ledger.json"
+jq -e '.actor_permissions.drew == "read"' "$tmp/nonmaintainer-ledger.json" >/dev/null
+# Failed verification is unknown, not authority inferred from MEMBER or author.
+OPENSHELL_AGENT_OPTION_GITHUB=app LEDGER_TEST_PERMISSION_FAIL=1 \
+  PATH="$tmp/mock-bin:$PATH" "$LEDGER" --skip-patch-identity \
+  ai-openshell openshell 4288 > "$tmp/unknown-authority-ledger.json" 2>"$tmp/authority-errors"
+jq -e '.actor_permissions | has("drew") and .drew == null' \
+  "$tmp/unknown-authority-ledger.json" >/dev/null
+grep -q 'waiver authority needs verification' "$tmp/authority-errors"
+
+jq '
+  .review_pages = [] |
+  .thread_pages[0].data.repository.pullRequest.reviewThreads.nodes = [] |
+  .issue_comment_pages = [[{
+     id: 9900,
+     user: {id: 42},
+    body: "> **gator-agent**\n\n## Blocked\n\nHead SHA: `2222222222222222222222222222222222222222`\nReview mode: `initial; reviewer deferred for process blockers`\nBlocked reason: `test_dispatch_required`",
+    created_at: "2026-07-28T20:00:00Z"
+  }]]
+' "$tmp/raw-ledger-input.json" > "$tmp/process-input.json"
+"$LEDGER" --input "$tmp/process-input.json" > "$tmp/process-ledger.json"
+jq -e '
+  (.dispositions | length) == 1 and
+  .dispositions[0].is_code_review == false and
+  .review_rounds == 0 and .last_reviewed_sha == null and
+  .review_scope.mode == "initial"
+' "$tmp/process-ledger.json" >/dev/null
+
+# Status acknowledgements preserve history but are not new review rounds or
+# repeated findings, even when they mention the original finding ID.
+jq '
+  .issue_comment_pages[0] += [{
+    id: 9901, user: {id: 42},
+    body: "> **gator-agent**\n\n## Gator Status Update\n\nResolved GATOR-11111111-01.\nHead SHA: `2222222222222222222222222222222222222222`\nGator payload: `31`",
+    created_at: "2026-12-11T00:00:00Z"
+  }]
+' "$tmp/raw-ledger-input.json" > "$tmp/status-input.json"
+"$LEDGER" --input "$tmp/status-input.json" > "$tmp/status-ledger.json"
+jq -e --slurpfile before "$tmp/ledger.json" '
+  any(.issue_comments[]; .is_status_update == true and .is_code_review == false) and
+  .last_reviewed_sha == $before[0].last_reviewed_sha and
+  .review_telemetry == $before[0].review_telemetry and
+  .review_scope == $before[0].review_scope and
+  .finding_history == $before[0].finding_history
+' "$tmp/status-ledger.json" >/dev/null
+
 rg -q 'COPY bin/review-feedback-ledger /usr/local/bin/review-feedback-ledger' \
   "$GATOR_DIR/Dockerfile"
 rg -q 'COPY bin/resolve-gator-review-threads /usr/local/bin/resolve-gator-review-threads' \
   "$GATOR_DIR/Dockerfile"
 rg -q 'COPY bin/validate-review-findings /usr/local/bin/validate-review-findings' \
   "$GATOR_DIR/Dockerfile"
+rg -q 'COPY bin/review-team /usr/local/bin/review-team' \
+  "$GATOR_DIR/Dockerfile"
 ruby -ryaml -e '
   manifest = YAML.load_file(ARGV.fetch(0))
-   abort unless manifest.fetch("payload_version") == 15
+  abort unless manifest.fetch("payload_version") == 35
   resource = manifest.fetch("resources").find {
     |entry| entry.fetch("id") == "gator-review-findings-schema"
   }
@@ -417,11 +564,46 @@ ruby -ryaml -e '
 rg -Fq 'manifest.fetch("resources", [])' "$ROOT_DIR/scripts/agents/run.sh"
 rg -Fq 'Gator payload version: {{PAYLOAD_VERSION}}' \
     "$GATOR_DIR/prompts/gator.md"
-rg -q 'review-feedback-ledger ai-openshell openshell <pr-number>' \
+rg -Fq 'Do not compare its' "$GATOR_DIR/prompts/gator.md"
+rg -Fq 'Payload upgrades require an operator restart.' "$GATOR_DIR/prompts/gator.md"
+if rg -q 'stale_gator_payload|If the published integer is greater' \
+    "$GATOR_DIR/prompts/gator.md"; then
+    echo "FAIL: Gator must not self-exit when a newer payload is published" >&2
+    exit 1
+fi
+for profile in github-gator github-app-gator; do
+    if rg -Fq '/repos/ai-openshell/openshell/contents/.agents/agents/gator/agent.yaml' \
+        "$GATOR_DIR/providers/$profile.yaml"; then
+        echo "FAIL: obsolete cross-repository payload lookup rule" >&2
+        exit 1
+    fi
+done
+rg -Fq 'review-feedback-ledger "${REPO%/*}" "${REPO#*/}" <pr-number>' \
     "$GATOR_DIR/skills/gator-gate/SKILL.md"
-rg -q 'Every prior Gator finding is a durable review disposition' \
+rg -q 'Keep the same GitHub identity for the life of a watcher' \
     "$GATOR_DIR/skills/gator-gate/SKILL.md"
 rg -q 'review feedback ledger' "$GATOR_DIR/prompts/gator.md"
+rg -Fq 'Reconcile maintainer waivers before requesting a convergence decision' \
+    "$GATOR_DIR/prompts/gator.md"
+rg -Fq 'even when the commenter is the PR author' "$GATOR_DIR/skills/gator-gate/SKILL.md"
+rg -Fq 'including replies on an already-reviewed head' "$GATOR_DIR/skills/gator-gate/SKILL.md"
+rg -Fq 'saying a fix is intentional, quoting someone else' "$GATOR_DIR/skills/gator-gate/SKILL.md"
+rg -Fq 'gh pr checks <pr-number> --required' "$GATOR_DIR/skills/gator-gate/SKILL.md"
+rg -Fq 'Non-required' "$GATOR_DIR/skills/gator-gate/SKILL.md"
+rg -Fq 'checks, including advisory compatibility review, never block review' \
+    "$GATOR_DIR/skills/gator-gate/SKILL.md"
+rg -Fq 'or approval-blocked required workflows do not defer initial or follow-up review.' \
+    "$GATOR_DIR/skills/gator-gate/SKILL.md"
+rg -Fq 'Do not defer reviewing new commits until workflow approval clears.' \
+    "$GATOR_DIR/skills/gator-gate/SKILL.md"
+rg -Fq 'Pending test dispatch or workflow approval need not clear for this first review.' \
+    "$GATOR_DIR/skills/gator-gate/SKILL.md"
+rg -Fq 'Gator approval means code review is clear; GitHub enforces CI merge requirements.' \
+    "$GATOR_DIR/skills/gator-gate/SKILL.md"
+rg -Fq 'never describe skipped suites as passing test coverage or a code approval as' \
+    "$GATOR_DIR/skills/gator-gate/SKILL.md"
+rg -Fq 'Gator approves code; GitHub enforces CI and merge requirements.' \
+    "$GATOR_DIR/prompts/gator.md"
 # Keep security routing consistent across the gate, top-level prompt, and
 # independent reviewer; PR-owned regressions must remain actionable reviews.
 rg -Fq 'PR in that PR' "$GATOR_DIR/skills/gator-gate/SKILL.md"

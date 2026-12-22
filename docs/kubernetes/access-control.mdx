@@ -25,7 +25,8 @@ For how the CLI resolves gateways and stores credentials, refer to [Gateway Auth
 Kubernetes sandbox supervisors use gateway-issued session JWTs for sandbox-specific
 RPCs. A dedicated supervisor reads its preissued credential bundle from a mounted
 Secret. A shared supervisor receives each sandbox's bundle through its assignment
-stream, authenticated with a separate supervisor-host JWT. See
+stream, authenticated with a separate supervisor-host JWT and a Pod-bound
+token for the supervisor's ServiceAccount. See
 [Getting the first credential](/about/architecture#getting-the-first-credential).
 
 The separate `IssueSandboxToken` bootstrap exchange remains available. When used,
@@ -46,7 +47,7 @@ Set `gatewayConfig.openshell.gateway.oidc.issuer` to enable OIDC. The gateway va
 
 ```shell
 helm upgrade openshell \
-  oci://ghcr.io/nvidia/openshell/helm-chart \
+  oci://quay.io/ai-openshell/charts/openshell \
   --version <version> \
   --namespace openshell \
   --set 'gatewayConfig.openshell\.gateway\.oidc.issuer=https://your-idp.example.com/realms/openshell' \
@@ -92,7 +93,7 @@ the assigned role:
 
 ```shell
 helm upgrade openshell \
-  oci://ghcr.io/nvidia/openshell/helm-chart \
+  oci://quay.io/ai-openshell/charts/openshell \
   --version <version> \
   --namespace openshell \
   --set 'gatewayConfig.openshell\.gateway\.oidc.issuer=https://your-idp.example.com/realms/openshell' \
@@ -129,7 +130,7 @@ When an access proxy, such as Cloudflare Access, ngrok, or a corporate SSO gatew
 
 ```shell
 helm upgrade openshell \
-  oci://ghcr.io/nvidia/openshell/helm-chart \
+  oci://quay.io/ai-openshell/charts/openshell \
   --version <version> \
   --namespace openshell \
   --set server.disableTls=true \

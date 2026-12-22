@@ -9,7 +9,6 @@ use std::sync::Arc;
 
 use rustls::pki_types::pem::PemObject as _;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
-use tonic::transport::{Certificate, ClientTlsConfig, Identity};
 use zeroize::Zeroizing;
 
 /// Largest TLS file read. Launch credentials carry each distinct file, and
@@ -170,23 +169,6 @@ impl OtlpTls {
             .map(|client| (client.cert_pem.as_slice(), client.key_pem.as_slice()))
     }
 
-    /// The settings as a tonic channel TLS configuration.
-    #[must_use]
-    pub fn grpc_config(&self) -> ClientTlsConfig {
-        // Tonic trusts nothing by default, so enable the platform roots.
-        let config = self.ca_pem.as_ref().map_or_else(
-            || ClientTlsConfig::new().with_enabled_roots(),
-            |ca_pem| ClientTlsConfig::new().ca_certificate(Certificate::from_pem(ca_pem)),
-        );
-        match &self.client {
-            Some(client) => config.identity(Identity::from_pem(
-                &client.cert_pem,
-                client.key_pem.as_slice(),
-            )),
-            None => config,
-        }
-    }
-
     /// A Rustls client configuration for an `https://` collector, or, with
     /// no settings, for a plaintext one, which needs no trust roots.
     pub(crate) fn http_config_for(tls: Option<&Self>) -> Result<rustls::ClientConfig, TlsError> {
@@ -280,10 +262,7 @@ mod tests {
     #[test]
     fn unusable_pem_is_rejected_when_the_settings_are_built() {
         let pki = TestPki::generate();
-        let (cert, key) = (
-            pki.client.cert_pem.as_bytes(),
-            pki.client.key_pem.as_bytes(),
-        );
+        let (cert, key) = pki.client.as_pem_bytes();
         assert!(OtlpTls::from_pem(Some(pki.ca_pem.as_bytes()), Some((cert, key))).is_ok());
         assert!(matches!(
             OtlpTls::from_pem(Some(b"not pem"), None),
@@ -380,14 +359,7 @@ mod tests {
     #[test]
     fn debug_output_omits_the_private_key() {
         let pki = TestPki::generate();
-        let tls = OtlpTls::from_pem(
-            None,
-            Some((
-                pki.client.cert_pem.as_bytes(),
-                pki.client.key_pem.as_bytes(),
-            )),
-        )
-        .unwrap();
+        let tls = OtlpTls::from_pem(None, Some(pki.client.as_pem_bytes())).unwrap();
         let debug = format!("{tls:?}");
         assert!(debug.contains("client_certificate: true"), "{debug}");
         assert!(!debug.contains("PRIVATE KEY"), "{debug}");

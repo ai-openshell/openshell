@@ -17,7 +17,10 @@ http-body-util = { workspace = true }
 hyper = { workspace = true }
 hyper-util = { workspace = true, features = ["tokio"] }
 openshell-crypto = { workspace = true }
+openshell-ocsf = { path = "../openshell-ocsf", features = ["test-support"] }
 openshell-otel = { path = "../openshell-otel" }
+opentelemetry = { workspace = true }
+opentelemetry_sdk = { workspace = true, features = ["testing"] }
 opentelemetry-proto = { version = "0.33", default-features = false, features = ["gen-tonic", "logs", "trace", "metrics"] }
 prost = { workspace = true }
 rcgen = { workspace = true }
@@ -27,6 +30,7 @@ tokio-rustls = { workspace = true }
 tokio-stream = { workspace = true }
 tonic = { workspace = true, features = ["gzip", "tls-aws-lc"] }
 tracing = { workspace = true }
+tracing-core = "0.1"
 tracing-subscriber = { workspace = true }
 
 [dev-dependencies]

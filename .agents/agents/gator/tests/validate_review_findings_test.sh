@@ -74,7 +74,21 @@ cat > "$tmp/findings.json" <<'JSON'
 }
 JSON
 
-"$VALIDATOR" "$tmp/findings.json" > "$tmp/normalized.json"
+head_sha=2222222222222222222222222222222222222222
+write_ledger() {
+    jq -n --arg mode "$1" --arg sha "$head_sha" --args '{
+        review_scope: {mode: $mode, current_head_sha: $sha},
+        threads: [$ARGS.positional[] | {finding_id: ., is_resolved: false}]
+    }' "${@:2}" > "$tmp/ledger.json"
+}
+# Marks the given finding's thread resolved in the current ledger.
+resolve_thread() {
+    jq --arg id "$1" '.threads += [{finding_id: $id, is_resolved: true}]' \
+        "$tmp/ledger.json" > "$tmp/ledger.resolved.json"
+    mv "$tmp/ledger.resolved.json" "$tmp/ledger.json"
+}
+write_ledger follow_up
+"$VALIDATOR" "$tmp/findings.json" "$tmp/ledger.json" > "$tmp/normalized.json"
 
 jq -e '
   .findings[0].blocking == true and
@@ -94,10 +108,54 @@ jq -e '
   .telemetry.blockers_lacking_reproducer == 1
 ' "$tmp/normalized.json" >/dev/null
 
-jq '.reviewed_head_sha = "short"' "$tmp/findings.json" > "$tmp/invalid.json"
-if "$VALIDATOR" "$tmp/invalid.json" >/dev/null 2>&1; then
-    echo "FAIL: malformed envelope passed validation" >&2
-    exit 1
-fi
+# In critical_only mode a supported Warning is held, not blocking; a supported
+# Critical still blocks.
+jq '.review_mode = "critical_only"
+    | .findings[1].reproducer = "Connect to a mismatched authority and assert no credential."
+    | .findings |= .[0:2]' "$tmp/findings.json" > "$tmp/critical-only.json"
+write_ledger critical_only
+"$VALIDATOR" "$tmp/critical-only.json" "$tmp/ledger.json" > "$tmp/critical-only.normalized.json"
+jq -e '
+  .findings[0].blocking == false and
+  .findings[0].classification == "held" and
+  .findings[1].blocking == true and
+  .findings[1].classification == "blocker" and
+  .telemetry.blockers == 1 and
+  .telemetry.held == 1
+' "$tmp/critical-only.normalized.json" >/dev/null
+
+reject() {
+    jq "$1" "$2" > "$tmp/invalid.json"
+    if "$VALIDATOR" "$tmp/invalid.json" "$tmp/ledger.json" >/dev/null 2>&1; then
+        echo "FAIL: accepted invalid review: $1" >&2
+        exit 1
+    fi
+}
+reject '.review_mode = "follow_up"' "$tmp/critical-only.json"
+reject '.reviewed_head_sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"' "$tmp/critical-only.json"
+write_ledger critical_only GATOR-11111111-01
+reject '.' "$tmp/critical-only.json"
+jq '.fix_checks = [{finding_id:"GATOR-11111111-01", verdict:"regressed",
+    checked_at:["server.rs:42"], new_finding:"GATOR-22222222-01"}]' \
+    "$tmp/critical-only.json" > "$tmp/with-fix.json"
+"$VALIDATOR" "$tmp/with-fix.json" "$tmp/ledger.json" >/dev/null
+reject '.fix_checks[0].new_finding = "GATOR-22222222-99"' "$tmp/with-fix.json"
+reject '.fix_checks += .fix_checks' "$tmp/with-fix.json"
+
+# A fix check for a finding whose thread is already resolved is accepted and
+# dropped. Unknown and repeated IDs are still rejected, and every unresolved
+# finding still needs a check.
+resolve_thread GATOR-33333333-01
+jq '.fix_checks += [{finding_id:"GATOR-33333333-01", verdict:"fixed",
+    checked_at:["server.rs:50"]}]' \
+    "$tmp/with-fix.json" > "$tmp/with-resolved-fix.json"
+"$VALIDATOR" "$tmp/with-resolved-fix.json" "$tmp/ledger.json" \
+    > "$tmp/with-resolved-fix.normalized.json"
+jq -e '[.fix_checks[].finding_id] == ["GATOR-11111111-01"]' \
+    "$tmp/with-resolved-fix.normalized.json" >/dev/null
+"$VALIDATOR" "$tmp/with-fix.json" "$tmp/ledger.json" >/dev/null
+reject '.fix_checks += [.fix_checks[1]]' "$tmp/with-resolved-fix.json"
+reject '.fix_checks[1].finding_id = "GATOR-44444444-01"' "$tmp/with-resolved-fix.json"
+reject '.fix_checks |= .[1:]' "$tmp/with-resolved-fix.json"
 
 printf 'PASS: gator review finding schema tests\n'

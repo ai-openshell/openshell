@@ -46,14 +46,15 @@ security posture.
 
 ```shell
 oc create ns openshell
-helm install openshell oci://ghcr.io/nvidia/openshell/helm-chart \
+helm install openshell oci://quay.io/ai-openshell/charts/openshell \
   --version <version> \
   --namespace openshell
 ```
 
 The driver reads the namespace's `openshift.io/sa.scc.uid-range` annotation and
 uses the resulting UID/GID for the sandbox, agent, trusted init containers, and
-supervisor. Each container sets `allowPrivilegeEscalation: false`, drops all
+supervisor. The `workspace-init` container uses the sandbox UID with group 0
+to read the image's `/sandbox` directory. Each container sets `allowPrivilegeEscalation: false`, drops all
 Linux capabilities, and uses `RuntimeDefault` seccomp.
 
 Wait for the gateway:
@@ -161,7 +162,7 @@ The listener TLS Secret should contain the certificate for the external hostname
 Install the chart with the GRPCRoute and BackendTLSPolicy enabled. The certgen hook automatically creates the backend CA ConfigMap from the generated PKI bundle:
 
 ```shell
-helm install openshell oci://ghcr.io/nvidia/openshell/helm-chart \
+helm install openshell oci://quay.io/ai-openshell/charts/openshell \
   --version <version> \
   --namespace openshell \
   --set podSecurityContext.fsGroup=null \
@@ -213,7 +214,7 @@ CLI users via OIDC, not mTLS, so the gateway must know the OIDC issuer URL.
 Install the chart with:
 
 ```shell
-helm install openshell oci://ghcr.io/nvidia/openshell/helm-chart \
+helm install openshell oci://quay.io/ai-openshell/charts/openshell \
   --version <version> \
   --namespace openshell \
   --set podSecurityContext.fsGroup=null \
