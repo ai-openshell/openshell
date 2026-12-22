@@ -2934,6 +2934,7 @@ mod tests {
                 run_as_user: "sandbox".to_string(),
                 run_as_group: "sandbox".to_string(),
             }),
+            ui: None,
             network_policies,
             network_middlewares: std::collections::HashMap::default(),
         }
@@ -5307,6 +5308,7 @@ process:
             }),
             network_policies,
             network_middlewares: std::collections::HashMap::default(),
+            ui: None,
         };
         let engine = OpaEngine::from_proto_with_pid_and_binary_identity_required(&proto, 0, false)
             .expect("engine from relaxed proto");
@@ -5968,6 +5970,7 @@ network_policies:
             }),
             network_policies,
             network_middlewares: std::collections::HashMap::default(),
+            ui: None,
         };
 
         let engine = OpaEngine::from_proto(&proto).expect("engine from proto");
@@ -6042,6 +6045,7 @@ network_policies:
             }),
             network_policies,
             network_middlewares: std::collections::HashMap::default(),
+            ui: None,
         };
 
         let engine = OpaEngine::from_proto(&proto).expect("engine from proto");
@@ -6121,6 +6125,7 @@ network_policies:
             }),
             network_policies,
             network_middlewares: std::collections::HashMap::default(),
+            ui: None,
         };
 
         let engine = OpaEngine::from_proto(&proto).expect("engine from proto");
@@ -8038,6 +8043,7 @@ network_policies:
             }),
             network_policies,
             network_middlewares: std::collections::HashMap::default(),
+            ui: None,
         };
 
         let engine = OpaEngine::from_proto(&proto).expect("engine from proto");
@@ -8098,6 +8104,7 @@ network_policies:
             }),
             network_policies,
             network_middlewares: std::collections::HashMap::default(),
+            ui: None,
         };
 
         let engine = OpaEngine::from_proto(&proto).expect("engine from proto");
@@ -8159,6 +8166,7 @@ network_policies:
             }),
             network_policies,
             network_middlewares: std::collections::HashMap::default(),
+            ui: None,
         };
 
         let engine = OpaEngine::from_proto(&proto).expect("engine from proto");
@@ -8222,6 +8230,7 @@ network_policies:
             }),
             network_policies,
             network_middlewares: std::collections::HashMap::default(),
+            ui: None,
         };
 
         let engine = OpaEngine::from_proto(&proto).expect("engine from proto");
@@ -8284,6 +8293,7 @@ network_policies:
             }),
             network_policies,
             network_middlewares: std::collections::HashMap::default(),
+            ui: None,
         };
 
         let engine = OpaEngine::from_proto(&proto).expect("engine from proto");
@@ -10128,6 +10138,7 @@ network_policies:
             }),
             network_policies,
             network_middlewares: std::collections::HashMap::default(),
+            ui: None,
         };
         let engine = OpaEngine::from_proto(&proto).expect("engine from proto");
         let input = NetworkInput {
@@ -10201,6 +10212,7 @@ network_policies:
             }),
             network_policies,
             network_middlewares: std::collections::HashMap::default(),
+            ui: None,
         };
         let engine = OpaEngine::from_proto(&proto).expect("Failed to create engine from proto");
 
@@ -10434,6 +10446,7 @@ network_policies:
             }),
             network_policies,
             network_middlewares: std::collections::HashMap::default(),
+            ui: None,
         };
         let engine = OpaEngine::from_proto(&proto).unwrap();
         // Port 443
@@ -11402,6 +11415,7 @@ network_policies:
             cedar_policy: None,
             provider_credential_rules: std::collections::HashMap::default(),
             endpoint_settings: Vec::new(),
+            ui: None,
         };
 
         let pid = std::process::id(); // accessible root, leaf paths absent
@@ -12165,6 +12179,7 @@ network_policies:
             cedar_policy: None,
             provider_credential_rules: std::collections::HashMap::default(),
             endpoint_settings: Vec::new(),
+            ui: None,
         };
 
         // Build engine with our PID (symlink resolution will work via /proc/self/root/)
@@ -12331,6 +12346,7 @@ process:
             cedar_policy: None,
             provider_credential_rules: std::collections::HashMap::default(),
             endpoint_settings: Vec::new(),
+            ui: None,
         };
 
         // Initial load at pid=0 — no symlink expansion

@@ -255,14 +255,15 @@ mod tests {
     // control protocols without changing durable schemas or discovery fields.
     // The unused legacy lease message and envelope field are deprecated.
     // Peer discovery notifications now carry an explicit workspace selector.
+    // SandboxPolicy gains the optional startup `ui` field (tag 10); existing payloads decode unchanged.
     const PUBLIC_RPC_SCHEMA_SHA256: &str =
-        "1480f838b240f48cfa1b7a53b4438c9f554db4dbb7ae8bdeb1af55f6a436afac";
+        "bb45e6ebdafade430d14985a69a6924e83a636bc4e32d9d4036eeef30506aed6";
     // The storage.v2 refresh root adds retired handles and the first mint's
     // provider revision. All fields from the prior root retain their wire tags.
     const DURABLE_SCHEMA_SHA256: &str =
-        "d3e71c165a719efc14c5b013d75288a9bd0afd53943374f52c4362734f41ae22";
+        "9daf906cc86bd6c0cb1bd7698915ff086ae0f2b9a26ef52034f11a02a0d1eca8";
     const PUBLIC_DURABLE_OVERLAP_SHA256: &str =
-        "36719727c7cb1c9fdfbd3d1db627414063faa4d28f36542b83a370476f874919";
+        "6d35842d011d7d8ce5ea15c99d7ce73f631b36f4aa722127ad6efe4733742f49";
     // Encoded with the schema that omitted stable_placeholder. Keep these
     // bytes fixed so the current encoder cannot hide a compatibility change.
     const LEGACY_STATIC_PROFILE: &str = "0a240a116c65676163792d70726f66696c652d6964120d6c65676163792d737461746963280712510a0d6c65676163792d73746174696312184c6567616379207374617469632063726564656e7469616c2a260a076170695f6b65791a1153594e5448455449435f4150495f4b455920012a06626561726572";
@@ -824,9 +825,9 @@ mod tests {
                 overlap_hash.as_str(),
             ),
             (
-                (374, 32),
-                (105, 23),
-                (89, 23),
+                (375, 33),
+                (106, 24),
+                (90, 24),
                 PUBLIC_RPC_SCHEMA_SHA256,
                 DURABLE_SCHEMA_SHA256,
                 PUBLIC_DURABLE_OVERLAP_SHA256

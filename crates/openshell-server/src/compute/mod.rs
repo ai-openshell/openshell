@@ -115,6 +115,13 @@ fn supports_suspend_resume(capabilities: &[String]) -> bool {
         .any(|capability| capability == openshell_core::extension_protocol::COMPUTE_SUSPEND_RESUME)
 }
 
+fn supports_ui_policy(capabilities: &[String]) -> bool {
+    openshell_core::extension_protocol::has_capability(
+        capabilities,
+        openshell_core::extension_protocol::POLICY_UI_V1,
+    )
+}
+
 use provisioning_operation::ProvisioningOperationError;
 /// Driver-specific values that must be delivered atomically with sandbox
 /// creation without expanding the public compute-driver protobuf contract.
@@ -1743,7 +1750,12 @@ impl ComputeRuntime {
         Ok(())
     }
 
+    /// Every launch builds its driver sandbox here: create, start, recovery
+    /// and the recovery create after a timed-out start. The UI capability is
+    /// checked on this path so a persisted `ui` section cannot be reprovisioned
+    /// on a driver that no longer advertises enforcement.
     fn driver_sandbox_for_launch(&self, sandbox: &Sandbox) -> Result<DriverSandbox, Status> {
+        self.require_ui_policy_support(sandbox)?;
         let mut driver_sandbox = driver_sandbox_from_public(sandbox, &self.driver_info.name)
             .map_err(|status| *status)?;
         if let Some(spec) = driver_sandbox.spec.as_mut() {
@@ -1968,6 +1980,7 @@ impl ComputeRuntime {
         runtime_inputs: &SandboxCreateRuntimeInputs,
         await_main_process_attachment: bool,
     ) -> Result<(), Status> {
+        self.require_ui_policy_support(sandbox)?;
         self.validate_caller_driver_config(
             sandbox
                 .spec
@@ -2133,6 +2146,7 @@ impl ComputeRuntime {
                 .as_ref()
                 .is_some_and(|auth| !auth.is_empty()),
         )?;
+        self.require_ui_policy_support(&sandbox)?;
         self.validate_caller_driver_config(
             sandbox
                 .spec
@@ -2604,6 +2618,29 @@ impl ComputeRuntime {
         supports_suspend_resume(&self.driver_info.negotiated_extension.supported_capabilities)
     }
 
+    /// Reject an explicit `ui` policy section when the configured driver does
+    /// not advertise the complete portable UI contract.
+    ///
+    /// The check has no side effects, so it runs before any staging, persistence
+    /// or driver call. Omitting `ui` keeps each driver's existing behavior.
+    fn require_ui_policy_support(&self, sandbox: &Sandbox) -> Result<(), Status> {
+        let has_explicit_ui = sandbox
+            .spec
+            .as_ref()
+            .and_then(|spec| spec.policy.as_ref())
+            .is_some_and(|policy| policy.ui.is_some());
+        if has_explicit_ui
+            && !supports_ui_policy(&self.driver_info.negotiated_extension.supported_capabilities)
+        {
+            return Err(Status::failed_precondition(format!(
+                "compute driver '{}' does not support the complete UI policy contract; \
+                 remove the explicit ui section or select a driver that supports it",
+                self.driver_info.name
+            )));
+        }
+        Ok(())
+    }
+
     fn require_suspend_resume(&self) -> Result<(), Status> {
         if self.supports_suspend_resume() {
             Ok(())
@@ -3005,6 +3042,10 @@ impl ComputeRuntime {
                     "sandbox must be Stopped, Suspended, Completed, or a failed main-process Error to start (current phase: {phase:?}){recovery_hint}"
                 )));
             }
+            // Reject before any side effect or lifecycle commit: once `Starting`
+            // and a new runtime generation are recorded, a later capability
+            // failure would leave a start that never reached the driver.
+            self.require_ui_policy_support(&current)?;
             if phase == SandboxPhase::Completed || is_failed_main_process_result(&current) {
                 self.cleanup_stopped_sandbox_sessions(&current)
                     .await
@@ -13121,6 +13162,261 @@ mod tests {
             tx,
             shutdown_tx,
         );
+    }
+
+    fn sandbox_with_explicit_ui(id: &str) -> Sandbox {
+        use openshell_core::proto::UiPolicy;
+
+        let mut sandbox = sandbox_record(id, "ui-policy", SandboxPhase::Provisioning);
+        sandbox.spec = Some(SandboxSpec {
+            policy: Some(PublicSandboxPolicy {
+                ui: Some(UiPolicy::default()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        sandbox
+    }
+
+    #[tokio::test]
+    async fn explicit_ui_policy_is_rejected_before_driver_validation_without_capability() {
+        let driver = Arc::new(TestDriver::default());
+        let runtime = test_runtime(driver.clone()).await;
+        let sandbox = sandbox_with_explicit_ui("ui-unsupported");
+
+        let error = runtime
+            .validate_sandbox_create(&sandbox)
+            .await
+            .expect_err("a driver without the capability must reject an explicit ui section");
+
+        assert_eq!(error.code(), Code::FailedPrecondition);
+        assert!(
+            error.message().contains("UI policy"),
+            "message: {}",
+            error.message()
+        );
+        assert_eq!(driver.validate_create_calls.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn explicit_ui_policy_is_rejected_on_the_internal_create_path_without_capability() {
+        let driver = Arc::new(TestDriver::default());
+        let runtime = test_runtime(driver.clone()).await;
+
+        let error = runtime
+            .create_sandbox(sandbox_with_explicit_ui("ui-create"), None, false)
+            .await
+            .expect_err("internal create must not bypass the capability check");
+
+        assert_eq!(error.code(), Code::FailedPrecondition);
+        assert_eq!(driver.create_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn persisted_ui_policy_is_rechecked_on_every_launch_path_without_capability() {
+        let driver = Arc::new(TestDriver::default());
+        let runtime = test_runtime(driver.clone()).await;
+        let sandbox = sandbox_with_explicit_ui("ui-relaunch");
+
+        let error = runtime
+            .driver_sandbox_for_launch(&sandbox)
+            .expect_err("the shared launch path must recheck the capability");
+        assert_eq!(error.code(), Code::FailedPrecondition);
+
+        let error = runtime
+            .driver_start_request(&sandbox, Vec::new(), String::new())
+            .expect_err("a start or recovery request must recheck the capability");
+        assert_eq!(error.code(), Code::FailedPrecondition);
+        assert!(
+            error.message().contains("UI policy"),
+            "message: {}",
+            error.message()
+        );
+    }
+
+    #[tokio::test]
+    async fn persisted_ui_policy_launches_when_the_driver_still_advertises_the_capability() {
+        let driver = Arc::new(TestDriver::default());
+        let mut runtime = test_runtime(driver.clone()).await;
+        runtime
+            .driver_info
+            .negotiated_extension
+            .supported_capabilities
+            .push(openshell_core::extension_protocol::POLICY_UI_V1.to_string());
+        let sandbox = sandbox_with_explicit_ui("ui-relaunch-ok");
+
+        runtime
+            .driver_sandbox_for_launch(&sandbox)
+            .expect("a driver that advertises the capability can launch it");
+        runtime
+            .driver_start_request(&sandbox, Vec::new(), String::new())
+            .expect("a driver that advertises the capability can start it");
+    }
+
+    #[tokio::test]
+    async fn recovery_does_not_start_a_persisted_ui_sandbox_without_capability() {
+        let driver = ControlledDriver::new();
+        let runtime = test_runtime(driver.clone()).await;
+        let mut sandbox = sandbox_with_explicit_ui("sb-ui-recovery");
+        sandbox.status =
+            sandbox_record("sb-ui-recovery", "ui-policy", SandboxPhase::Starting).status;
+        runtime.store.put_message(&sandbox).await.unwrap();
+
+        let _ = Box::pin(runtime.recover_persisted_lifecycle_transitions()).await;
+
+        assert_eq!(
+            driver.start_calls(),
+            0,
+            "a recovered start must not reach a driver without the UI capability"
+        );
+    }
+
+    fn persisted_ui_sandbox(id: &str, phase: SandboxPhase) -> Sandbox {
+        let mut sandbox = sandbox_with_explicit_ui(id);
+        sandbox.set_phase(phase as i32);
+        sandbox
+    }
+
+    async fn assert_rejected_ui_launch_left_the_record_untouched(
+        runtime: &ComputeRuntime,
+        driver: &ControlledDriver,
+        before: &Sandbox,
+        error: &Status,
+    ) {
+        assert_eq!(error.code(), Code::FailedPrecondition);
+        assert!(
+            error.message().contains("UI policy"),
+            "message: {}",
+            error.message()
+        );
+        let after = runtime
+            .store
+            .get_message::<Sandbox>(before.object_id())
+            .await
+            .unwrap()
+            .expect("the sandbox must still exist");
+        assert_eq!(
+            after.phase(),
+            before.phase(),
+            "a rejected launch must not record a phase change"
+        );
+        assert_eq!(
+            sandbox_runtime_generation(&after).unwrap(),
+            sandbox_runtime_generation(before).unwrap(),
+            "a rejected launch must not mint a new runtime generation"
+        );
+        assert_eq!(
+            sandbox_resource_version(&after),
+            sandbox_resource_version(before),
+            "a rejected launch must not write the record"
+        );
+        assert_eq!(
+            driver.start_calls(),
+            0,
+            "a rejected launch must not reach the driver"
+        );
+    }
+
+    #[tokio::test]
+    async fn start_of_a_persisted_ui_sandbox_without_capability_leaves_the_record_unchanged() {
+        let driver = ControlledDriver::new();
+        let runtime = test_runtime(driver.clone()).await;
+        let sandbox = persisted_ui_sandbox("sb-ui-start", SandboxPhase::Stopped);
+        runtime.store.put_message(&sandbox).await.unwrap();
+        let before = runtime
+            .store
+            .get_message::<Sandbox>(sandbox.object_id())
+            .await
+            .unwrap()
+            .unwrap();
+
+        let error = runtime
+            .start_sandbox("default", sandbox.object_name())
+            .await
+            .expect_err("a driver without the UI capability must reject the start");
+
+        assert_rejected_ui_launch_left_the_record_untouched(&runtime, &driver, &before, &error)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn resume_of_a_persisted_ui_sandbox_without_capability_leaves_the_record_unchanged() {
+        let driver = ControlledDriver::new();
+        let mut runtime = test_runtime(driver.clone()).await;
+        runtime
+            .driver_info
+            .negotiated_extension
+            .supported_capabilities
+            .push(openshell_core::extension_protocol::COMPUTE_SUSPEND_RESUME.to_string());
+        let sandbox = persisted_ui_sandbox("sb-ui-resume", SandboxPhase::Suspended);
+        runtime.store.put_message(&sandbox).await.unwrap();
+        let before = runtime
+            .store
+            .get_message::<Sandbox>(sandbox.object_id())
+            .await
+            .unwrap()
+            .unwrap();
+
+        let error = runtime
+            .resume_sandbox("default", sandbox.object_name(), false)
+            .await
+            .expect_err("a driver without the UI capability must reject the resume");
+
+        assert_rejected_ui_launch_left_the_record_untouched(&runtime, &driver, &before, &error)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn start_of_a_persisted_ui_sandbox_still_works_when_the_driver_has_the_capability() {
+        let driver = ControlledDriver::new();
+        let mut runtime = test_runtime(driver.clone()).await;
+        runtime
+            .driver_info
+            .negotiated_extension
+            .supported_capabilities
+            .push(openshell_core::extension_protocol::POLICY_UI_V1.to_string());
+        let sandbox = persisted_ui_sandbox("sb-ui-start-ok", SandboxPhase::Stopped);
+        runtime.store.put_message(&sandbox).await.unwrap();
+
+        let starting = runtime
+            .start_sandbox("default", sandbox.object_name())
+            .await
+            .expect("a driver that advertises the capability can start it");
+
+        assert_eq!(starting.phase(), SandboxPhase::Starting as i32);
+        assert_eq!(driver.start_calls(), 1);
+    }
+
+    #[tokio::test]
+    async fn explicit_ui_policy_reaches_a_driver_that_advertises_the_capability() {
+        let driver = Arc::new(TestDriver::default());
+        let mut runtime = test_runtime(driver.clone()).await;
+        runtime
+            .driver_info
+            .negotiated_extension
+            .supported_capabilities
+            .push(openshell_core::extension_protocol::POLICY_UI_V1.to_string());
+
+        runtime
+            .validate_sandbox_create(&sandbox_with_explicit_ui("ui-supported"))
+            .await
+            .expect("a driver with the capability accepts an explicit ui section");
+
+        assert_eq!(driver.validate_create_calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn omitted_ui_policy_never_needs_the_capability() {
+        let driver = Arc::new(TestDriver::default());
+        let runtime = test_runtime(driver.clone()).await;
+        let sandbox = sandbox_record("ui-absent", "no-ui", SandboxPhase::Provisioning);
+
+        runtime
+            .validate_sandbox_create(&sandbox)
+            .await
+            .expect("a sandbox without a ui section is unaffected");
+
+        assert_eq!(driver.validate_create_calls.load(Ordering::Relaxed), 1);
     }
 
     fn sandbox_record(id: &str, name: &str, phase: SandboxPhase) -> Sandbox {
