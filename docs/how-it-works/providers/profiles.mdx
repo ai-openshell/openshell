@@ -626,10 +626,16 @@ By default, the gateway sends scopes in the form's `scope` parameter. Set
 `scope_placement: jwt` to sign them as a `scope` claim instead. Omit `scopes`
 if the issuer requires neither.
 
-For a provider named `my-service` with credential key `ACCESS_TOKEN`, allow
-the exact token URL on the Workspace Secret `service-key` that holds the RSA key.
+Ask the gateway operator to [enable Workspace Secrets](/how-it-works/gateways/configuration#workspace-secrets).
+This example assumes you imported a profile with ID `my-service` and credential
+key `ACCESS_TOKEN` using the refresh block above. Create the provider without
+an initial token and allow the RSA key only at the profile's exact token URL.
 
 ```shell
+openshell provider create --name my-service --type my-service --runtime-credentials
+openshell secret create service-key \
+  --value-file /secure/path/service-key.pem \
+  --allowed-endpoint https://auth.example.org/token
 openshell provider refresh configure my-service \
   --credential-key ACCESS_TOKEN \
   --strategy oauth2-jwt-bearer \
@@ -638,7 +644,15 @@ openshell provider refresh configure my-service \
   --material-secret private_key=service-key
 ```
 
-The gateway signs a fresh RS256 assertion for each renewal. Only the access
+Configuration schedules the first token exchange immediately. To force an
+exchange and check the result before attaching the provider, run:
+
+```shell
+openshell provider refresh rotate my-service --credential-key ACCESS_TOKEN
+openshell provider refresh status my-service
+```
+
+The gateway signs a fresh RS256 assertion for each exchange. Only the access
 token is available through the provider binding.
 
 ### GitHub App Installation Tokens
