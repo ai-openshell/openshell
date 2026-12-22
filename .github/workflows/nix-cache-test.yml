@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Temporary branch experiment. Remove before merging #6813.
-name: Nix cache branch test
+name: Nix cache E2E (Ubuntu boot)
 on:
   push:
     branches: [ci/nix-gcs-cache/matthewgrossman]
@@ -8,13 +8,13 @@ on:
 permissions: {}
 
 env:
-  # Unique output with no runtime dependencies or production cache entries.
-  TEST_EXPR: |
-    let pkgs = (builtins.getFlake (toString ./.)).inputs.nixpkgs.legacyPackages.x86_64-linux;
-    in pkgs.runCommand "openshell-cache-test-${{ github.run_id }}-${{ github.run_attempt }}" {} "echo ok > $out"
+  # Isolate disposable signatures under the bucket's 30-day lifecycle rule.
+  GCS_TEST_PREFIX: nar/pr-6813-${{ github.run_id }}-${{ github.run_attempt }}
 
 jobs:
   publish:
+    name: Boot Ubuntu and publish tmachine
+    timeout-minutes: 60
     permissions:
       contents: read
       id-token: write
@@ -27,8 +27,12 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - run: bash tasks/scripts/tmachine-ci.sh enable-kvm
       - uses: ./.github/actions/setup-nix
-      - run: nix build --impure --expr "$TEST_EXPR"
+      - name: Run the Branch E2E Ubuntu boot smoke test
+        run: |
+          bash tasks/scripts/tmachine-ci.sh build ubuntu .#tmachine
+          nix run .#tmachine -- test ubuntu none boot
       - uses: google-github-actions/auth@9f7340860df7cdfaba9f643d21e26ff0024a5e77 # v3.1.0
         with:
           token_format: access_token
@@ -42,9 +46,11 @@ jobs:
           PUBLIC_KEY=$(nix key convert-secret-to-public <<< "$SIGNING_KEY")
           echo "public-key=$PUBLIC_KEY" >> "$GITHUB_OUTPUT"
           export SIGNING_KEY PUBLIC_KEY
-          bash .github/actions/setup-nix/gcs.sh publish "$(readlink -f result)"
+          bash .github/actions/setup-nix/gcs.sh publish .#tmachine .#tmachine-envs.ubuntu
 
   read:
+    name: Restore tmachine and boot Ubuntu again
+    timeout-minutes: 45
     permissions:
       contents: read
       id-token: write
@@ -54,11 +60,18 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - run: bash tasks/scripts/tmachine-ci.sh enable-kvm
       - uses: ./.github/actions/setup-nix
         with:
           gcs-cache: true
           gcs-public-key: ${{ needs.publish.outputs.public-key }}
-      - name: Require a cache hit on a fresh runner
+      - name: Require both E2E outputs from GCS on a fresh runner
+        shell: bash
         run: |
-          nix build --impure --expr "$TEST_EXPR" --max-jobs 0 --no-fallback
-          grep -qx ok result
+          nix build --no-link --print-out-paths --max-jobs 0 --no-fallback \
+            .#tmachine .#tmachine-envs.ubuntu 2>&1 > "$RUNNER_TEMP/paths" | tee "$RUNNER_TEMP/substitutions"
+          test "$(wc -l < "$RUNNER_TEMP/paths")" -ge 2
+          while read -r path; do
+            grep -F "copying path '$path' from 'http://127.0.0.1:18081" "$RUNNER_TEMP/substitutions"
+          done < "$RUNNER_TEMP/paths"
+      - run: nix run .#tmachine -- test ubuntu none boot

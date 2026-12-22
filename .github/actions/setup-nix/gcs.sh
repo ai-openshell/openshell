@@ -25,7 +25,14 @@ start_proxy() {
   local protocol="$1"
   local rclone
   rclone=$(nix build --no-link --print-out-paths --inputs-from . 'nixpkgs#rclone^out')
-  "$rclone/bin/rclone" serve "$protocol" ":gcs,env_auth:$bucket" \
+  local remote=":gcs,env_auth:$bucket"
+  if [[ -n ${GCS_TEST_PREFIX:-} ]]; then
+    remote="$remote/$GCS_TEST_PREFIX"
+    if [[ $protocol == webdav ]]; then
+      printf 'StoreDir: /nix/store\n' | "$rclone/bin/rclone" rcat --gcs-bucket-policy-only "$remote/nix-cache-info"
+    fi
+  fi
+  "$rclone/bin/rclone" serve "$protocol" "$remote" \
     --addr "$addr" --gcs-bucket-policy-only </dev/null >"$RUNNER_TEMP/rclone-$protocol.log" 2>&1 &
   pid=$!
 
