@@ -1,71 +1,36 @@
 # SPDX-License-Identifier: Apache-2.0
-name: Verify E2E cache warming
+name: Seed GCS for Branch E2E conformance
 on:
   push:
     branches: [ci/nix-gcs-cache/matthewgrossman]
 permissions: {}
 jobs:
-  warm:
+  seed:
     if: github.repository == 'ai-openshell/openshell' && github.actor_id == '2601844'
     environment: nix-cache-test-writer
     permissions:
       contents: read
       id-token: write
     runs-on: ubuntu-24.04
-    outputs:
-      public-key: ${{ steps.key.outputs.public-key }}
+    timeout-minutes: 75
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - run: bash tasks/scripts/tmachine-ci.sh enable-kvm
       - uses: ./.github/actions/setup-nix
-        env:
-          GCS_TEST_PREFIX: nar/pr-6813-51126083585-3
-        with:
-          gcs-cache: true
-          gcs-public-key: test-51126083585:YjEh2UTHyAPSQZHL/ca+sLT2FGHTRl4CnhvKwnzfhLo=
       - id: key
         run: |
           key=$(nix key generate-secret --key-name "test-$GITHUB_RUN_ID")
           echo "::add-mask::$key"
           echo "private-key=$key" >> "$GITHUB_OUTPUT"
-          echo "public-key=$(nix key convert-secret-to-public <<< "$key")" >> "$GITHUB_OUTPUT"
+          echo "public-key=$(nix key convert-secret-to-public <<< "$key")" | tee -a "$GITHUB_OUTPUT"
       - uses: ./.github/actions/build-tmachine
         env:
           GCS_TEST_PREFIX: nar/pr-6813-${{ github.run_id }}-${{ github.run_attempt }}
         with:
-          environment: ubuntu
-          runner-package: tmachine
+          environment: ubuntu-k3s
+          runner-package: openshell-test-runner-prebuilt
           publish: true
           public-key: ${{ steps.key.outputs.public-key }}
           signing-key: ${{ steps.key.outputs.private-key }}
-      - run: nix run .#tmachine -- test ubuntu none boot
-  replay:
-    needs: warm
-    environment: ${{ github.ref == 'refs/heads/main' && 'nix-cache-publish' || '' }}
-    permissions:
-      contents: read
-      id-token: write
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - run: bash tasks/scripts/tmachine-ci.sh enable-kvm
-      - uses: ./.github/actions/setup-nix
-        env:
-          GCS_TEST_PREFIX: nar/pr-6813-${{ github.run_id }}-${{ github.run_attempt }}
-        with:
-          gcs-cache: true
-          gcs-public-key: ${{ needs.warm.outputs.public-key }}
-      - name: Require substitution from the new cache
-        shell: bash
-        run: |
-          nix build --max-jobs 0 --no-fallback --no-link --print-out-paths \
-            --substituters 'http://127.0.0.1:18081?priority=1 https://cache.nixos.org' \
-            .#tmachine .#tmachine-envs.ubuntu 2>&1 > "$RUNNER_TEMP/paths" | tee "$RUNNER_TEMP/log"
-          while read -r path; do
-            grep -F "copying path '$path' from 'http://127.0.0.1:18081" "$RUNNER_TEMP/log"
-          done < "$RUNNER_TEMP/paths"
-      - run: nix run .#tmachine -- test ubuntu none boot
