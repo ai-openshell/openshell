@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Deprecated gateway history, allocated only by legacy log ingestion.
+//! Deprecated gateway history for accepted legacy supervisors and log ingestion.
 //! Current supervisors keep their history on the data plane.
 //! TODO(#6503): Remove this compatibility path in version 0.2.0.
 
@@ -86,6 +86,22 @@ struct Inner {
     retired: HashSet<String>,
 }
 
+impl Inner {
+    fn enforce_limits(&mut self) {
+        while self.bytes > MAX_TOTAL_BYTES || self.histories.len() > MAX_HISTORIES {
+            let oldest = self
+                .histories
+                .iter()
+                .min_by_key(|(_, history)| history.active)
+                .map(|(id, _)| id.clone())
+                .unwrap();
+            let removed = self.histories.remove(&oldest).unwrap();
+            self.bytes -= removed.bytes;
+            metrics::counter!("openshell_gateway_legacy_log_evictions_total", "reason" => "capacity").increment(1);
+        }
+    }
+}
+
 /// Record retention and readers are bounded across legacy sandboxes on this replica.
 #[derive(Clone)]
 pub struct LegacyLogs {
@@ -107,8 +123,9 @@ impl LegacyLogs {
         self.inner.lock().unwrap().histories.contains_key(id)
     }
 
-    /// Only authenticated `PushSandboxLogs` ingestion may create a history.
-    /// Gateway-origin records join it only while that history exists.
+    /// Authenticated `PushSandboxLogs` ingestion may create a history before a
+    /// legacy supervisor reconnects. Gateway-origin records join histories
+    /// established by ingestion or an accepted legacy supervisor.
     pub(crate) fn append(
         &self,
         id: &str,
@@ -183,17 +200,7 @@ impl LegacyLogs {
         }
         let new_bytes = history.bytes;
         inner.bytes = inner.bytes - old_bytes + new_bytes;
-        while inner.bytes > MAX_TOTAL_BYTES || inner.histories.len() > MAX_HISTORIES {
-            let oldest = inner
-                .histories
-                .iter()
-                .min_by_key(|(_, history)| history.active)
-                .map(|(id, _)| id.clone())
-                .unwrap();
-            let removed = inner.histories.remove(&oldest).unwrap();
-            inner.bytes -= removed.bytes;
-            metrics::counter!("openshell_gateway_legacy_log_evictions_total", "reason" => "capacity").increment(1);
-        }
+        inner.enforce_limits();
         metrics::gauge!("openshell_gateway_legacy_log_buffer_bytes").set(f64::from(
             u32::try_from(inner.bytes).expect("bounded legacy bytes"),
         ));
@@ -216,6 +223,16 @@ impl LegacyLogs {
             }
         } else {
             inner.retired.remove(id);
+            // A watch may arrive before the first legacy push after gateway
+            // restart or rollback. Establish its cursor space now so it can
+            // subscribe and receive that first record, including gateway events.
+            if !inner.closed.contains(id) {
+                inner
+                    .histories
+                    .entry(id.into())
+                    .or_insert_with(History::new);
+                inner.enforce_limits();
+            }
         }
         metrics::gauge!("openshell_gateway_legacy_log_buffer_bytes").set(f64::from(
             u32::try_from(inner.bytes).expect("bounded legacy bytes"),

@@ -99,6 +99,32 @@ fn owner_relay(state: &Arc<ServerState>, runtime: LogRuntime) -> tokio::task::Jo
     })
 }
 
+async fn legacy_watch(
+    state: &Arc<ServerState>,
+    request: WatchSandboxRequest,
+    routed: bool,
+) -> RelayStream {
+    if !routed {
+        return watch(state, "sb-a", request).await.unwrap();
+    }
+    let (_, receiver) = state
+        .supervisor_sessions
+        .open_relay_with_message(
+            "sb-a",
+            openshell_core::proto::RelayOpen {
+                channel_id: "legacy-follow".into(),
+                target: Some(relay_open::Target::Logs(SupervisorLogRequest {
+                    operation: Some(Operation::Watch(request)),
+                })),
+                ..Default::default()
+            },
+            Duration::ZERO,
+        )
+        .await
+        .unwrap();
+    receiver.await.unwrap().unwrap()
+}
+
 #[tokio::test]
 async fn legacy_log_streams_hold_drain_activity_until_the_reader_drops() {
     for routed in [false, true] {
@@ -124,26 +150,7 @@ async fn legacy_log_streams_hold_drain_activity_until_the_reader_drops() {
             log_tail_lines: 1,
             ..Default::default()
         };
-        let mut stream = if routed {
-            let (_, receiver) = state
-                .supervisor_sessions
-                .open_relay_with_message(
-                    "sb-a",
-                    openshell_core::proto::RelayOpen {
-                        channel_id: "legacy-follow".into(),
-                        target: Some(relay_open::Target::Logs(SupervisorLogRequest {
-                            operation: Some(Operation::Watch(request)),
-                        })),
-                        ..Default::default()
-                    },
-                    Duration::ZERO,
-                )
-                .await
-                .unwrap();
-            receiver.await.unwrap().unwrap()
-        } else {
-            watch(&state, "sb-a", request).await.unwrap()
-        };
+        let mut stream = legacy_watch(&state, request, routed).await;
         assert!(read_reply(&mut stream).await.unwrap().event.is_some());
         assert!(
             !state
@@ -665,6 +672,88 @@ async fn legacy_push_history_precedes_a_live_supervisor_and_filters_do_not_chang
 }
 
 #[tokio::test]
+async fn accepted_legacy_owner_supports_a_watch_before_its_first_push() {
+    for routed in [false, true] {
+        let state = test_server_state().await;
+        seed(&state).await;
+        let (tx, _rx) = mpsc::channel(16);
+        state.supervisor_sessions.register(
+            "sb-a".into(),
+            "legacy-session".into(),
+            tx,
+            oneshot::channel().0,
+        );
+        state
+            .supervisor_sessions
+            .accept_log_owner("sb-a", "legacy-session");
+        let request = WatchSandboxRequest {
+            follow_logs: true,
+            follow_events: true,
+            ..Default::default()
+        };
+        let mut stream = legacy_watch(&state, request, routed).await;
+        assert!(
+            history(&state, "sb-a", history_request())
+                .await
+                .unwrap()
+                .logs
+                .is_empty()
+        );
+        crate::record_forwarder::forward_record(
+            &state,
+            "sb-a",
+            SandboxStreamEvent {
+                payload: Some(Payload::Log(SandboxLogLine {
+                    sandbox_id: "sb-a".into(),
+                    source: "gateway".into(),
+                    message: "gateway before first push".into(),
+                    ..Default::default()
+                })),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let gateway = read_reply(&mut stream).await.unwrap().event.unwrap();
+        assert!(matches!(&gateway.payload, Some(Payload::Log(line)) if line.source == "gateway"));
+        legacy_push(&state, "sb-a", "first after reconnect")
+            .await
+            .unwrap();
+        let first = tokio::time::timeout(Duration::from_secs(1), read_reply(&mut stream))
+            .await
+            .unwrap()
+            .unwrap()
+            .event
+            .unwrap();
+        assert!(
+            matches!(&first.payload, Some(Payload::Log(line)) if line.message == "first after reconnect")
+        );
+        assert!(first.cursor > gateway.cursor);
+        crate::record_forwarder::forward_record(
+            &state,
+            "sb-a",
+            SandboxStreamEvent {
+                payload: Some(Payload::Event(openshell_core::proto::PlatformEvent {
+                    reason: "LegacyStartupEvent".into(),
+                    ..Default::default()
+                })),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let next = tokio::time::timeout(Duration::from_secs(1), read_reply(&mut stream))
+            .await
+            .unwrap()
+            .unwrap()
+            .event
+            .unwrap();
+        assert!(matches!(next.payload, Some(Payload::Event(_))));
+        assert!(next.cursor > first.cursor);
+    }
+}
+
+#[tokio::test]
 async fn legacy_push_without_supervisor_supports_history_follow_and_resume() {
     let state = test_server_state().await;
     seed(&state).await;
@@ -838,7 +927,27 @@ async fn upgrading_a_legacy_owner_retires_history_and_fences_late_pushes_until_r
     state
         .supervisor_sessions
         .accept_log_owner("sb-a", "log-session");
+    let mut rollback = watch(
+        &state,
+        "sb-a",
+        WatchSandboxRequest {
+            follow_logs: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
     legacy_push(&state, "sb-a", "rollback").await.unwrap();
+    let Some(Payload::Log(line)) = read_reply(&mut rollback)
+        .await
+        .unwrap()
+        .event
+        .unwrap()
+        .payload
+    else {
+        panic!("expected first rollback log");
+    };
+    assert_eq!(line.message, "rollback");
     assert_eq!(
         history(&state, "sb-a", history_request())
             .await
