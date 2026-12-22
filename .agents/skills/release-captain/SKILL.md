@@ -144,17 +144,24 @@ git worktree remove --force "$wt"
 
    ```shell
    CORE_SHA=$(gh api "repos/ai-openshell/openshell/commits/$VERSION" --jq .sha)
-   gh pr list --repo ai-openshell/desktop --state all --head "openshell-pin/$CORE_SHA" --json number,title,state,url,headRefOid
+   PINNED_SHA=$(gh api "repos/ai-openshell/desktop/contents/flake.lock?ref=main" --jq .content | base64 --decode | jq -er '.nodes.openshell.locked.rev')
+   gh api "repos/ai-openshell/openshell/compare/$PINNED_SHA...$CORE_SHA?per_page=1" --jq .status
+   ```
+
+   Proceed only if the comparison returns `ahead`: the current desktop pin must be a strict ancestor of the released SHA. For `identical`, `behind`, or `diverged`, record the outcome and leave the pin unchanged. Stop on lookup errors. Recheck ancestry before dispatching or approving a bump; manual dispatch skips the workflow's scheduled ancestry check.
+
+   ```shell
+   gh pr list --repo ai-openshell/desktop --state open --head "openshell-pin/$CORE_SHA" --json number,title,state,url,headRefOid
    gh run list --repo ai-openshell/desktop --workflow openshell-bump.yml --limit 5
    ```
 
-   If desktop already pins that revision or a newer descendant, record it and avoid a duplicate bump or downgrade. Otherwise, if the bump is missing, inspect the workflow run and Recovery below. After approval, request the intended tag explicitly rather than waiting for a schedule that could select a newer prerelease:
+   Follow an open matching PR. If none exists, including when only closed historical PRs match, inspect the workflow run and Recovery below. After approval, request the intended tag explicitly rather than waiting for a schedule that could select a newer prerelease:
 
    ```shell
    gh workflow run openshell-bump.yml --repo ai-openshell/desktop --ref main -f tag="$VERSION"
    ```
 
-   Once the PR exists, inspect its diff, core pin, current head SHA, and required checks. A successful Pin Bump workflow does not mean the PR's own CI passed.
+   After a dispatch, wait for the workflow to complete and repeat the open-PR lookup. Inspect the open PR's diff, core pin, current head SHA, and required checks. A successful Pin Bump workflow does not mean the PR's own CI passed.
 
    ```shell
    PR=<desktop-pr-number>
