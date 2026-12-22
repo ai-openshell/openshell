@@ -1,15 +1,75 @@
 ---
 # SPDX-License-Identifier: Apache-2.0
-title: "Istio"
+title: "Set Up Istio with OpenShell"
 sidebar-title: "Istio"
-description: "Configure Istio CNI with sidecars for OpenShell sandboxes, supervisors, and gateways, and verify supervisor-enforced networking."
-keywords: "Kubernetes, Istio, service mesh, CNI, sidecars, mTLS, NetworkPolicy"
+description: "Set up Istio with OpenShell on Kubernetes to monitor sandbox traffic and enforce mesh mTLS in sidecar or ambient mode."
+keywords: "Kubernetes, Istio, service mesh, CNI, sidecars, ambient mesh, mTLS, traffic monitoring, observability, NetworkPolicy"
 position: 8
 ---
 
-Use Istio CNI with sidecars to add mesh mTLS to OpenShell workload, supervisor,
-and gateway Pods while OpenShell's supervisor continues to enforce workload
-network policy. This guide includes all three components in the mesh.
+Integrate Istio with OpenShell on Kubernetes to monitor sandbox traffic with
+your existing Istio tooling, connect sandboxes to `STRICT` mTLS services, and
+apply mesh traffic policies without giving up OpenShell's per-sandbox network
+and DNS controls. OpenShell works with both Istio sidecar mode and Istio
+ambient mesh.
+
+With Istio enabled, you get:
+
+- Mesh traffic visibility through your configured Istio observability stack,
+  alongside OpenShell's per-sandbox [OCSF events](/observability/ocsf-events).
+- End-to-end mesh mTLS so authorized sandboxes can reach internal services
+  protected by `STRICT` mTLS and Istio authorization policies.
+- Preserved sandbox isolation, keeping OpenShell's egress rules, DNS mediation,
+  and proxy credential separation enforced.
+
+## Choose an Istio Mode
+
+Select the Istio mode that fits your cluster:
+
+| Mode | What you get | When to choose it | Setup |
+| --- | --- | --- | --- |
+| Sidecar mode (Istio CNI) | Envoy traffic telemetry and `STRICT` mTLS | Your cluster runs Istio sidecars, or you need multi-node clusters or shared supervisors | [Set up sidecar mode](#set-up-sidecar-mode) |
+| Ambient mesh | Sidecarless mTLS and `ztunnel` L4 traffic monitoring with no proxy container inside sandbox Pods | Your cluster runs Istio ambient mode and fits the current single-node, dedicated-supervisor scope | [Set up ambient mesh](#set-up-ambient-mesh) |
+
+Do not enroll the same sandbox namespace in both modes.
+
+## Monitoring Sandbox Traffic in Istio
+
+Use your existing Istio observability stack, such as Prometheus and Kiali, to
+inspect traffic that reaches the mesh. Enrollment does not install collectors
+or enable access logging or tracing. Available detail depends on your telemetry
+configuration, mesh mode, and traffic protocol:
+
+- Allowed traffic to mesh and external services originates from the supervisor.
+  Dedicated supervisors have one Pod per sandbox; shared supervisors aggregate
+  traffic from multiple sandboxes. Istio's mesh identity is the ServiceAccount,
+  so use Pod metadata and OpenShell events for sandbox attribution.
+- Internal sandbox-to-supervisor traffic appears on the boundary connection
+  between each sandbox and its supervisor.
+- Per-sandbox policy decisions (which binary requested which destination and
+  whether OpenShell allowed or denied it) continue to stream through
+  [OCSF events](/observability/ocsf-events), pairing cluster-wide mesh telemetry
+  with sandbox-level audit trails. Requests denied before reaching the mesh may
+  have no corresponding Istio traffic record.
+
+Connections carrying native OpenShell TLS or application HTTPS remain opaque to
+Istio at the HTTP layer. Those streams have connection-level telemetry;
+request-level access logs and traces require visible HTTP traffic and the
+corresponding Istio logging and tracing configuration. Ambient ztunnel provides
+L4 telemetry, not Envoy HTTP request traces.
+
+In sidecar mode, workload port reservations do not grant inbound access to proxy
+metrics. OpenShell's workload NetworkPolicy does not allow Prometheus scrapes
+by default. If needed, add a separate ingress allowance scoped to your trusted
+scrapers and the required metrics ports, with compatible mesh policies. Kubelet
+probes must also work with your Istio probe configuration.
+
+## Set Up Sidecar Mode
+
+Sidecar mode gives you Envoy-based traffic monitoring and `STRICT` mTLS through
+the standard OpenShell Helm chart. Your sandboxes, supervisors, and gateway join
+the mesh automatically once configured, while certificate setup Jobs stay
+outside the mesh so they exit cleanly.
 
 | Component | Namespace | Mesh enrollment | Role |
 | --- | --- | --- | --- |
@@ -27,10 +87,10 @@ traffic redirection outside the workload Pod without granting those capabilities
 to its containers.
 </Warning>
 
-## Prerequisites
+### Prerequisites
 
 Confirm that your cluster and OpenShell installation meet these requirements
-before configuring the integration:
+before configuring sidecar mode:
 
 - A working OpenShell gateway and Agent Sandbox controller, as described in
   [Kubernetes setup](/kubernetes/setup), with a CLI profile that reaches the gateway.
@@ -43,15 +103,15 @@ before configuring the integration:
 - Custom sandbox images whose initial `/sandbox` directory is readable by the
   sandbox's non-root identity (workspace seeding uses its UID and group).
 - Namespaces enrolled for sidecar injection through your existing Istio configuration.
-- Permission to upgrade the OpenShell Helm release and
-  manage `NetworkPolicy` and Istio `PeerAuthentication` resources.
+- Permission to upgrade the OpenShell Helm release and manage `NetworkPolicy`
+  and Istio `PeerAuthentication` resources.
 
 Compatibility limits:
 
 - Disable Kubernetes user namespaces and the optional supervisor app listener.
 - Templates receive no warm spares while `trusted_sidecar` is configured.
-- Keep OpenShell sandbox namespaces out of Istio ambient mode. See
-  [Istio ambient mode](#istio-ambient-mode) for the separate ambient integration.
+- Keep sidecar-mode sandbox namespaces out of Istio ambient mode. For ambient
+  namespaces, follow [Set up ambient mesh](#set-up-ambient-mesh) instead.
 
 <Note>
 The commands below assume Helm release `openshell`, gateway and sandbox
@@ -63,7 +123,7 @@ workspace namespaces, arrange enrollment and policy installation before workload
 start.
 </Note>
 
-## Configure Istio Integration
+## Configure Sidecar Mode
 
 <Steps>
 
@@ -268,8 +328,8 @@ Preserve these security boundaries alongside the mesh policies:
 ### Upgrade the release
 
 Confirm your operator has enrolled the gateway and sandbox namespaces so rolled
-Pods receive sidecars. Replace `<chart-version>` with your installed chart version
-shown by `helm list -n openshell`:
+Pods receive sidecars. Replace `<chart-version>` with your installed chart
+version shown by `helm list -n openshell`:
 
 ```shell
 kubectl apply -f istio-policies.yaml
@@ -285,8 +345,7 @@ helm upgrade openshell oci://quay.io/ai-openshell/charts/openshell \
 Confirm that your CLI profile still reaches the gateway:
 
 ```shell
-export OPENSHELL_GATEWAY=<gateway-profile>
-openshell status
+openshell --gateway <gateway-profile> status
 ```
 
 New sandboxes use the updated configuration immediately. To apply the sidecar
@@ -318,12 +377,51 @@ kubectl -n openshell logs -l app.kubernetes.io/component=supervisor -c superviso
 
 </Steps>
 
+## Set Up Ambient Mesh
+
+Ambient mesh gives you sidecarless mTLS and `ztunnel` L4 traffic monitoring
+without adding a proxy container to every sandbox Pod. OpenShell integrates with
+ambient mode through a standalone controller and gateway interceptor in
+[examples/istio-ambient](https://github.com/ai-openshell/openshell/tree/main/examples/istio-ambient).
+
+What the ambient integration provides:
+
+- Mesh mTLS and `ztunnel` traffic observability for sandboxes without per-Pod
+  Envoy sidecars.
+- Automatic management of ambient mesh allowances across sandbox creation,
+  stop/start, and deletion.
+- Unchanged OpenShell authentication, workload DNS mediation, and per-sandbox
+  network policy enforcement.
+
+Current scope and requirements:
+
+- Supports dedicated supervisors on a single node in the `openshell` namespace
+  (default workspace). Shared supervisors, multiple nodes, and managed or
+  operator workspace namespaces are not yet qualified.
+- Runs separately from the standard Helm chart (`trusted_sidecar` does not
+  configure ambient mode) and requires a prebuilt interceptor image, a TLS
+  Secret (`istio-ambient-tls`), and gateway interceptor registration.
+
+Follow the
+[Istio ambient integration README](https://github.com/ai-openshell/openshell/tree/main/examples/istio-ambient)
+for installation manifests, Helm registration, and cleanup, then use
+[Verify the Integration](#verify-the-integration) below to confirm allowed mesh
+HTTP and denied direct egress.
+
 ## Verify the Integration
 
+Select the gateway profile for the installation you are validating:
+
+```shell
+export OPENSHELL_GATEWAY=<gateway-profile>
+openshell status
+```
+
 Use an existing HTTP service in your mesh that requires mesh mTLS, allows your
-supervisor's identity, and returns HTTP 200 at a health path. If you need a
-disposable test receiver, see
-[examples/istio-sidecar](https://github.com/ai-openshell/openshell/tree/main/examples/istio-sidecar).
+supervisor's identity, and returns HTTP 200 at a health path. For a disposable
+receiver, use the [sidecar example](https://github.com/ai-openshell/openshell/tree/main/examples/istio-sidecar)
+for sidecar mode or the [ambient lab](https://github.com/ai-openshell/openshell/tree/main/examples/istio-ambient/lab#create-the-receiver)
+for ambient mode. Keep the receiver in the matching mesh mode.
 
 Save the following policy as `istio-check-policy.yaml`, replacing
 `<mesh-service-host>` and `<mesh-service-port>` with your target service:
@@ -368,8 +466,25 @@ print("SUPERVISED_HTTP_OK")
 '
 ```
 
-Verify the isolation boundaries from inside the same sandbox. Replace
-`<istiod-service-ip>` with Istiod's ClusterIP:
+For either mode, verify that direct access to an endpoint absent from the
+effective policy is denied. Replace `<denied-host>` and `<denied-port>` with a
+destination that policy does not permit. A timeout is not proof of policy denial:
+
+```shell
+openshell sandbox exec istio-check -- python3 -c '
+import socket
+try:
+    with socket.create_connection(("<denied-host>", <denied-port>), timeout=3):
+        pass
+except PermissionError:
+    print("POLICY_DENIED")
+else:
+    raise AssertionError("Unexpected direct connection")
+'
+```
+
+For sidecar mode, also verify the proxy management and credential boundaries.
+Replace `<istiod-service-ip>` with Istiod's ClusterIP:
 
 ```shell
 # These checks must print ISOLATION_CHECKS_OK; a timeout is not proof of policy denial.
@@ -399,12 +514,14 @@ Confirm the full checklist against your effective sandbox policy:
 | Check | Expected result |
 | --- | --- |
 | Allowed mesh service request | Returns `SUPERVISED_HTTP_OK` through the supervisor |
+| Istio traffic telemetry, when configured | Records traffic reaching the mesh at the level visible for its protocol |
 | Workload connection to an endpoint absent from policy, including Istiod | Policy denial |
-| Workload connection to a reserved proxy management port (`15000`, `15020`, `15021`, `15090`) | Permission error |
-| Workload access to `/var/run/secrets/tokens` and credential sockets | Denied or absent |
-| Workload and supervisor proxy readiness | Healthy |
+| Workload connection to a reserved proxy management port (`15000`, `15020`, `15021`, `15090`) in sidecar mode | Permission error |
+| Workload access to `/var/run/secrets/tokens` and credential sockets in sidecar mode | Denied or absent |
+| Workload and supervisor sidecars, in sidecar mode | Ready |
+| Node ztunnel, in ambient mode | Ready; workload and supervisor enrolled for HBONE transport |
 | Direct ingress to the workload application | No application response |
-| `openshell sandbox stop istio-check && openshell sandbox start istio-check` | Replacement Pods retain injection and the same policy behavior |
+| `openshell sandbox stop istio-check && openshell sandbox start istio-check` | Replacement Pods retain mesh enrollment and the same policy behavior |
 
 Global policies and attached providers can change the effective policy. See
 [Where the active policy comes from](/how-it-works/policies/overview#where-the-active-policy-comes-from)
@@ -417,6 +534,8 @@ openshell sandbox delete istio-check
 ```
 
 ## How DNS and Proxy Ports Stay Protected
+
+The following details apply to Istio CNI sidecar mode.
 
 ### OpenShell DNS mediation
 
@@ -453,8 +572,9 @@ unreserved for OpenShell's DNS relay.
 Reservations apply to every destination (including loopback aliases,
 IPv4-mapped IPv6, Pod IPs, and remote services on those port numbers), cannot be
 overridden by workload policy, and take effect in new workload generations
-(including after stop/start). Proxy and kubelet health checks keep their own
-access. See
+(including after stop/start). The reservations apply to mediated workload
+connections; they do not replace network or mesh permissions for monitoring
+and health checks. See
 [Trusted sidecar admission](/how-it-works/gateways/configuration#trusted-sidecar-admission)
 for full contract details. Set container CPU and memory limits for workloads and
 proxies, because port reservations alone do not prevent resource exhaustion
@@ -464,8 +584,8 @@ within a shared Pod.
 
 ### Istio upgrades
 
-`trusted_sidecar.image` must match the exact proxy image emitted by your
-injector. Upgrading an Istio injector in place without updating
+In sidecar mode, `trusted_sidecar.image` must match the exact proxy image
+emitted by your injector. Upgrading an Istio injector in place without updating
 `trusted_sidecar.image` (and `allowed_volumes`, if the new Istio version adds
 volumes) causes new sandbox creations to fail with `proxy.image` or
 `proxy.volumes` admission rejections. Coordinate the injector rollout and
@@ -479,7 +599,11 @@ replacement, and upgrades against your cluster's networking and identity
 policies. When the gateway is enrolled in the mesh, verify both external API
 client access and supervisor connections after every upgrade.
 
-## Remove the Integration
+## Remove Sidecar Integration
+
+To remove Istio ambient mode, follow the cleanup steps in the
+[Istio ambient integration README](https://github.com/ai-openshell/openshell/tree/main/examples/istio-ambient).
+To remove Istio CNI sidecar integration:
 
 1. Stop affected sandboxes and preserve any workload data you need.
 2. Disable Istio sidecar injection for affected OpenShell Pods before removing
@@ -503,18 +627,6 @@ rollback. Stored workload templates retain injected labels, annotations, and
 recreated.
 </Note>
 
-## Istio Ambient Mode
-
-This guide covers Istio CNI with sidecars. For ambient mode, use the standalone
-[Istio ambient interceptor and controller example](https://github.com/ai-openshell/openshell/tree/main/examples/istio-ambient).
-Its README covers setup, configuration, verification, and limitations.
-
-That example manages workload DNS settings, supervisor authorization, and
-pair-specific HBONE transport allowances across the sandbox lifecycle using
-dedicated supervisors on a single node. It runs separately from OpenShell; the
-standard chart does not install it, and `trusted_sidecar` does not configure
-ambient mode.
-
 ## Troubleshooting
 
 Check sandbox creation errors and gateway logs for admission rejections. Failed
@@ -534,6 +646,7 @@ container logs for mesh connectivity and host-attachment issues.
 ## Next Steps
 
 - Review every field and admission invariant in [Trusted sidecar admission](/how-it-works/gateways/configuration#trusted-sidecar-admission).
+- Combine Istio mesh telemetry with OpenShell sandbox logs in [OCSF Events](/observability/ocsf-events) and [Observability](/observability/overview).
 - Configure per-workspace namespaces in [Workspaces on Kubernetes](/kubernetes/workspaces).
 - Configure external gateway routing in [Ingress](/kubernetes/ingress).
 - Write fine-grained workload egress rules in [Network Rules](/how-it-works/policies/network-rules).
