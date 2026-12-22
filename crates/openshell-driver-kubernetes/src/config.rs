@@ -396,6 +396,22 @@ pub struct WorkspaceSupervisorToleration {
     pub toleration_seconds: Option<i64>,
 }
 
+/// Group that can read the workspace supervisor's mode 0440 Secret volumes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkspaceSupervisorFsGroup {
+    /// Leave the group to cluster admission, for example an `OpenShift` SCC.
+    Auto,
+    #[serde(untagged)]
+    Id(i64),
+}
+
+impl Default for WorkspaceSupervisorFsGroup {
+    fn default() -> Self {
+        Self::Id(65534)
+    }
+}
+
 /// Settings for the per-workspace shared supervisor `Deployment`, `Service`,
 /// `PodDisruptionBudget`, and `NetworkPolicy` provisioned by the driver when
 /// `supervisor_topology = "workspace"`.
@@ -436,9 +452,9 @@ pub struct WorkspaceSupervisorPoolConfig {
     /// Optional GID for the workspace supervisor Pod security context.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_as_group: Option<i64>,
-    /// Optional `fsGroup` for the workspace supervisor Pod security context.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub fs_group: Option<i64>,
+    /// Pods need a group even when only the replica count is configured.
+    #[serde(default)]
+    pub fs_group: WorkspaceSupervisorFsGroup,
     /// Node selector applied to workspace supervisor Pods.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub node_selector: BTreeMap<String, String>,
@@ -466,7 +482,7 @@ impl Default for WorkspaceSupervisorPoolConfig {
             run_as_non_root: true,
             run_as_user: Some(65534),
             run_as_group: Some(65534),
-            fs_group: Some(65534),
+            fs_group: WorkspaceSupervisorFsGroup::default(),
             node_selector: BTreeMap::new(),
             tolerations: Vec::new(),
             resource_requests: BTreeMap::new(),

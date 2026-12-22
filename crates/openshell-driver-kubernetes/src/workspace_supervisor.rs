@@ -40,7 +40,8 @@ use tracing::{debug, info};
 
 use crate::config::{
     KubernetesComputeConfig, KubernetesImagePullPolicy, SharedSupervisorConfig,
-    WorkspaceSupervisorPoolConfig, is_dns_1123_label, managed_namespace,
+    WorkspaceSupervisorFsGroup, WorkspaceSupervisorPoolConfig, is_dns_1123_label,
+    managed_namespace,
 };
 use crate::driver::{KUBE_API_TIMEOUT, KubernetesComputeDriver, KubernetesDriverError};
 use crate::isolation::BOUNDARY_ROLE_LABEL;
@@ -505,7 +506,10 @@ pub fn workspace_supervisor_deployment(
         run_as_non_root: Some(pool.run_as_non_root),
         run_as_user: pool.run_as_user,
         run_as_group: pool.run_as_group,
-        fs_group: pool.fs_group,
+        fs_group: match pool.fs_group {
+            WorkspaceSupervisorFsGroup::Id(id) => Some(id),
+            WorkspaceSupervisorFsGroup::Auto => None,
+        },
         seccomp_profile: Some(SeccompProfile {
             type_: "RuntimeDefault".to_string(),
             localhost_profile: None,
@@ -947,7 +951,14 @@ impl KubernetesComputeDriver {
             return Ok(None);
         }
         let source_name = &self.config.sandbox_runtime.app_listener.tls_secret_name;
-        let source = self.read_source_secret(source_name).await?;
+        let mut source = self.read_source_secret(source_name).await?;
+        let data = source.data.get_or_insert_default();
+        data.retain(|key, _| matches!(key.as_str(), "tls.crt" | "tls.key"));
+        if data.len() != 2 {
+            return Err(KubernetesDriverError::Precondition(format!(
+                "app TLS Secret {source_name} must contain tls.crt and tls.key"
+            )));
+        }
         let target_name = workspace_supervisor_app_tls_secret_name(&shared_cfg.token_secret_name);
         let copy = workspace_supervisor_copied_secret(namespace, &target_name, &source, labels);
         self.upsert_owned_workspace_secret(workspace, namespace, &target_name, &copy)
@@ -982,12 +993,25 @@ impl KubernetesComputeDriver {
         secret_name: &str,
         secret: &Secret,
     ) -> Result<(), KubernetesDriverError> {
-        self.upsert_owned_workspace_resource(workspace, namespace, secret_name, secret, |_| {
-            Some(serde_json::json!({
-                "metadata": {"labels": secret.metadata.labels},
-                "data": secret.data,
-            }))
-        })
+        self.upsert_owned_workspace_resource(
+            workspace,
+            namespace,
+            secret_name,
+            secret,
+            |existing| {
+                let mut patch = serde_json::json!({
+                    "metadata": {"labels": secret.metadata.labels},
+                    "data": secret.data,
+                });
+                // A merge patch keeps omitted keys. Remove old entries explicitly.
+                if let (Some(old), Some(data)) = (&existing.data, patch["data"].as_object_mut()) {
+                    for key in old.keys() {
+                        data.entry(key).or_insert(serde_json::Value::Null);
+                    }
+                }
+                Some(patch)
+            },
+        )
         .await
     }
 
@@ -1434,6 +1458,39 @@ mod tests {
     }
 
     #[test]
+    fn workspace_pool_overrides_keep_supervisor_secrets_readable() {
+        let (config, shared) = workspace_config();
+        for (settings, group) in [
+            ("replicas = 2", Some(65534)),
+            ("fs_group = 2000", Some(2000)),
+            (r#"fs_group = "auto""#, None),
+        ] {
+            let pool = toml::from_str(settings).unwrap();
+            let deployment = workspace_supervisor_deployment(
+                &config,
+                &shared,
+                &pool,
+                "team-a",
+                "openshell-gw1-team-a",
+                &WorkspaceSupervisorSecrets {
+                    image_pull_secrets: &[],
+                    gateway_ca_secret: Some("gateway-ca"),
+                    app_tls_secret: Some("app-tls"),
+                },
+            );
+            let pod = deployment.spec.unwrap().template.spec.unwrap();
+            let security = pod.security_context.unwrap();
+            assert_eq!(security.fs_group, group, "{settings}");
+            assert_eq!(security.run_as_non_root, Some(true));
+            let volumes = pod.volumes.unwrap();
+            for name in ["supervisor-token", "gateway-ca", "app-tls"] {
+                let volume = volumes.iter().find(|v| v.name == name).unwrap();
+                assert_eq!(volume.secret.as_ref().unwrap().default_mode, Some(0o440));
+            }
+        }
+    }
+
+    #[test]
     fn deployment_manifest_binds_member_id_to_workspace_and_pod() {
         let (config, shared) = workspace_config();
         let pool = shared.effective_workspace_pool();
@@ -1631,6 +1688,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn workspace_app_tls_copy_only_contains_the_current_certificate_and_key() {
+        let store = MockKubeStore::default();
+        let (mut driver, shared) = workspace_driver(&store);
+        let app = &mut driver.config.sandbox_runtime.app_listener;
+        app.common.enabled = true;
+        app.tls_secret_name = "app".to_string();
+        let source = "/api/v1/namespaces/openshell/secrets/app";
+        let ns = "openshell-gw1-team-a";
+        let labels = workspace_supervisor_selector_labels("gw1", "team-a");
+        let reconcile =
+            || driver.ensure_workspace_supervisor_app_tls("team-a", ns, shared.config(), &labels);
+        let secret = |data: serde_json::Value| {
+            serde_json::json!({
+                "apiVersion": "v1", "kind": "Secret",
+                "metadata": {"name": "app", "namespace": "openshell"},
+                "data": data
+            })
+        };
+        let pair = serde_json::json!({"tls.crt": "YQ==", "tls.key": "Yg=="});
+        let mut original = pair.clone();
+        original["old.key"] = "Yw==".into();
+        store.insert(source, secret(original));
+        let name = reconcile().await.unwrap().unwrap();
+        let target = format!("/api/v1/namespaces/{ns}/secrets/{name}");
+        {
+            let mut objects = store.objects.lock().unwrap();
+            assert_eq!(objects[&target]["data"], pair);
+            objects.get_mut(&target).unwrap()["data"]["old.key"] = "Yw==".into();
+        }
+        let rotated = serde_json::json!({"tls.crt": "ZA==", "tls.key": "ZQ=="});
+        store.insert(source, secret(rotated.clone()));
+        reconcile().await.unwrap();
+        assert_eq!(store.objects.lock().unwrap()[&target]["data"], rotated);
+        store.insert(source, secret(serde_json::json!({"tls.crt": "ZA=="})));
+        assert!(reconcile().await.is_err());
+        assert_eq!(store.objects.lock().unwrap()[&target]["data"], rotated);
+    }
+
+    #[tokio::test]
     async fn workspace_cached_pool_recovers_deleted_deployment_and_rejects_replacement() {
         let store = MockKubeStore::default();
         let (driver, shared) = workspace_driver(&store);
@@ -1691,7 +1787,7 @@ mod tests {
             pool.priority_class_name = None;
             pool.run_as_user = None;
             pool.run_as_group = None;
-            pool.fs_group = None;
+            pool.fs_group = WorkspaceSupervisorFsGroup::Auto;
             driver.config.shared_supervisor = Some(config.clone());
             driver.shared_supervisor =
                 Some(SharedSupervisor::new(config, shared.supervision().clone()));

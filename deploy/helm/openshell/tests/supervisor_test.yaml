@@ -1478,12 +1478,37 @@ tests:
         template: templates/gateway-config.yaml
       - matchRegex:
           path: data["gateway.toml"]
+          pattern: 'workspace_pool = \{.*fs_group = 65534'
+        template: templates/gateway-config.yaml
+      - matchRegex:
+          path: data["gateway.toml"]
           pattern: 'max_instances_per_member = 64'
         template: templates/gateway-config.yaml
       - matchRegex:
           path: data["gateway.toml"]
           pattern: 'recovery_timeout_secs = 90'
         template: templates/gateway-config.yaml
+  - it: lets OpenShift assign the workspace supervisor filesystem group
+    template: templates/gateway-config.yaml
+    values:
+      - ../ci/values-supervisor-workspace.yaml
+      - ../ci/values-openshift-scc.yaml
+    asserts:
+      - matchRegex:
+          path: data["gateway.toml"]
+          pattern: 'workspace_pool = \{.*fs_group = "auto"'
+      - notMatchRegex:
+          path: data["gateway.toml"]
+          pattern: 'workspace_pool = \{.*run_as_(user|group) ='
+  - it: rejects a nonnumeric workspace supervisor group instead of assigning group zero
+    template: templates/supervisor.yaml
+    values:
+      - ../ci/values-supervisor-workspace.yaml
+    set:
+      supervisor.podSecurityContext.fsGroup: auto
+    asserts:
+      - failedTemplate:
+          errorMessage: supervisor.podSecurityContext.fsGroup must be a non-negative integer or null
   - it: rejects autoscaling in the workspace topology
     template: templates/supervisor.yaml
     set:

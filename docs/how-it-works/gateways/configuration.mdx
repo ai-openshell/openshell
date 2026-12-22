@@ -1938,6 +1938,9 @@ provider_spiffe_workload_api_socket_path = "/spiffe-workload-api/spire-agent.soc
 # run_as_non_root               = true
 # run_as_user                   = 65534
 # run_as_group                  = 65534
+# The supervisor reads its token and certificates through this group.
+# Use "auto" only if your cluster assigns the group at admission.
+# In Helm, set supervisor.podSecurityContext.fsGroup to null for "auto".
 # fs_group                      = 65534
 
 [openshell.drivers.kubernetes.managed_ssh_ingress]
@@ -2884,10 +2887,16 @@ rejection reason and configuration revision.
 On Kubernetes, provide a TLS Secret with `tls.crt` and `tls.key` matching
 `*.services.example.com`. For workspace pools, create the Secret named by
 `tls_secret_name` in the Kubernetes driver's configured namespace. The driver
-copies it into each managed workspace namespace when it reconciles the pool.
+copies only the certificate and key into each managed workspace namespace.
 For other topologies, provide the Secret in each supervisor namespace. Only
-supervisor containers mount it. After rotating certificates, verify the copies
-and restart the supervisors.
+supervisor containers mount it.
+
+The gateway rotates the workspace supervisor token automatically. It caches
+the pool configuration and copies the app certificate, gateway CA, and image
+pull Secrets during pool reconciliation. After changing those source Secrets,
+roll out all gateway replicas and start a new sandbox in each affected
+workspace to trigger reconciliation. Verify the updated copies before
+restarting the supervisors.
 
 Allow your ingress clients to reach the app port through a NetworkPolicy.
 The default workspace pool policy allows only same-namespace workload Pods

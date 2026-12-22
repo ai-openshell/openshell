@@ -2787,6 +2787,17 @@ impl SupervisorPool {
                 // An intent recorded by any replica, including one that
                 // crashed before granting it.
                 Some(record) if record.payload.phase == OwnerPhase::Granting => {
+                    // A different pool may see the intent during a rolling
+                    // upgrade. Only its own pool can advance the sandbox epoch.
+                    let assignment = &instance.payload;
+                    if !self.matches_topology(assignment)
+                        || record.payload.workspace.as_deref()
+                            != assignment
+                                .workspace_scoped
+                                .then_some(assignment.workspace.as_str())
+                    {
+                        continue;
+                    }
                     self.complete_takeover(record.clone()).await
                 }
                 Some(record) if !owner_alive(&record.payload, &members) => {
@@ -4715,6 +4726,15 @@ mod tests {
                 .await
                 .unwrap();
         }
+        let other = fixture.replica("other-topology");
+        other.controller.bind_members_to_workspaces();
+        other.reconcile_once().await.unwrap();
+        assert_eq!(fixture.identity("sandbox-a").await.auth_epoch.get(), 1);
+        assert_eq!(
+            fixture.owner("rt-route-a000").await.unwrap().phase,
+            OwnerPhase::Granting
+        );
+
         pool.reconcile_once().await.unwrap();
         pool.reconcile_once().await.unwrap();
         let resumed = fixture.owner("rt-route-a000").await.unwrap();
