@@ -11,6 +11,7 @@ pub mod otel_tracing;
 pub mod prepared_runtime;
 mod resource_admission;
 mod sandbox_runtime;
+mod shared_host_admission;
 mod shared_supervisor;
 mod sidecar_admission;
 

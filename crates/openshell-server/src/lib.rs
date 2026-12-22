@@ -1139,7 +1139,8 @@ pub(crate) async fn run_server(
             ));
             state.supervisor_authenticator = Some(Arc::new(
                 auth::supervisor_token::SupervisorTokenAuthenticator::new(authority.clone())
-                    .with_identity_resolver(resolver, account.identity_required),
+                    .with_identity_resolver(resolver, account.identity_required)
+                    .with_host_admission(controller.host_admission()),
             ));
             info!(
                 namespace = %account.namespace,

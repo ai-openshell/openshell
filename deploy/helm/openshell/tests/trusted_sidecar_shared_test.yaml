@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
-suite: trusted sidecar shared Pod configuration
+suite: trusted sidecar shared host wiring
 templates:
   - templates/supervisor.yaml
+  - templates/peer-role.yaml
 release:
   name: openshell
   namespace: gateway
@@ -36,6 +37,33 @@ tests:
           content:
             ip: 10.43.0.10
             hostnames: [istiod.istio-system.svc]
+  - it: grants node admission access to the named DaemonSet and its revisions
+    template: templates/peer-role.yaml
+    documentIndex: 0
+    set:
+      gatewayConfig:
+        openshell.drivers.kubernetes:
+          supervisor_topology: node
+    asserts:
+      - contains:
+          path: rules
+          content:
+            apiGroups: [apps]
+            resources: [controllerrevisions]
+            verbs: [get]
+      - contains:
+          path: rules
+          content:
+            apiGroups: [apps]
+            resources: [daemonsets]
+            resourceNames: [openshell-supervisor]
+            verbs: [get]
+      - notContains:
+          path: rules
+          content:
+            apiGroups: [apps]
+            resources: [replicasets]
+            verbs: [get]
   - it: configures injection while preserving the native host identity
     template: templates/supervisor.yaml
     asserts:
@@ -59,3 +87,20 @@ tests:
       - equal:
           path: spec.template.spec.serviceAccountName
           value: openshell-supervisor
+  - it: grants read-only access to the native controller template
+    template: templates/peer-role.yaml
+    documentIndex: 0
+    asserts:
+      - contains:
+          path: rules
+          content:
+            apiGroups: [apps]
+            resources: [replicasets]
+            verbs: [get]
+      - contains:
+          path: rules
+          content:
+            apiGroups: [apps]
+            resources: [deployments]
+            resourceNames: [openshell-supervisor]
+            verbs: [get]

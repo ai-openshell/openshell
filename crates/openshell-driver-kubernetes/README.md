@@ -812,10 +812,18 @@ identity, projected token, and volume isolation before workload activation. The
 default continues to reject projected ServiceAccount tokens in workload Pods.
 Mesh-specific names and bootstrap settings are configuration.
 
-Shared supervisors keep their existing operator-managed Pod configuration and
-host authentication. Node topology retains Pod-bound identity and node-member
-binding. With this contract, workspace seeding uses the sandbox's non-root group
-rather than the group 0 compatibility setting.
+Shared supervisors use `src/shared_host_admission.rs`. After
+Pod-bound host authentication, it reads the live Pod and checks its immutable
+UID, ServiceAccount, and controller ownership chain. Gateway topology uses
+Pod → ReplicaSet → Deployment ownership; node topology uses Pod → DaemonSet
+ownership and a ControllerRevision owned by that DaemonSet. It uses
+the owning revision's pre-injection template to validate native containers,
+credentials, and injected helpers, including during rolling updates. Failed or
+timed-out admission prevents the host from receiving assignments. The chart
+grants read access to ReplicaSets and the named Deployment, or ControllerRevisions
+and the named DaemonSet, only when enabled. Node identity remains verified by
+the Pod-bound token and the node-member binding. With this contract, workspace seeding uses
+the sandbox's non-root group rather than the group 0 compatibility setting.
 
 See the [configuration reference](../../docs/how-it-works/gateways/configuration.mdx#trusted-sidecar-admission)
 and [Istio example](../../examples/istio-sidecar/README.md) for fields and setup.

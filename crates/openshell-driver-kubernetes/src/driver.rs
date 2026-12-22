@@ -1507,12 +1507,27 @@ impl KubernetesComputeDriver {
                     .require_host_identity(HostAccount {
                         namespace: shared.config().service_namespace.clone(),
                         service_account,
-                        identity_required: shared.config().require_identity_token || node_topology,
+                        identity_required: shared.config().require_identity_token
+                            || node_topology
+                            || config.trusted_sidecar.is_some(),
                     });
             } else {
                 warn!(
                     "shared_supervisor.service_account_name is unset; the gateway accepts supervisor tokens without verifying the supervisor Pod"
                 );
+            }
+            if let Some(contract) = &config.trusted_sidecar {
+                shared
+                    .supervision()
+                    .controller()
+                    .set_host_admission(Arc::new(
+                        crate::shared_host_admission::SharedHostAdmission {
+                            client: client.clone(),
+                            config: shared.config().clone(),
+                            contract: contract.clone(),
+                            node_topology,
+                        },
+                    ));
             }
             if node_topology {
                 shared.supervision().controller().bind_members_to_nodes();

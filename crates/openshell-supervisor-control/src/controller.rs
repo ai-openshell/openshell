@@ -392,6 +392,7 @@ struct Inner {
     gateway_replicas: AtomicUsize,
     /// Set by [`SupervisorHostController::require_host_identity`].
     supervisor_account: Mutex<Option<HostAccount>>,
+    host_admission: Mutex<Option<Arc<dyn crate::HostAdmission>>>,
     /// Set by [`SupervisorHostController::bind_members_to_nodes`].
     members_bound_to_nodes: AtomicBool,
 }
@@ -458,6 +459,7 @@ impl SupervisorHostController {
                 limits: Mutex::new(PoolLimits::default()),
                 gateway_replicas: AtomicUsize::new(1),
                 supervisor_account: Mutex::new(None),
+                host_admission: Mutex::new(None),
                 members_bound_to_nodes: AtomicBool::new(false),
             }),
         }
@@ -500,6 +502,16 @@ impl SupervisorHostController {
     #[must_use]
     pub fn host_account(&self) -> Option<HostAccount> {
         lock(&self.inner.supervisor_account).clone()
+    }
+
+    /// Require driver admission in addition to the host's verified identity.
+    pub fn set_host_admission(&self, admission: Arc<dyn crate::HostAdmission>) {
+        *lock(&self.inner.host_admission) = Some(admission);
+    }
+
+    #[must_use]
+    pub fn host_admission(&self) -> Option<Arc<dyn crate::HostAdmission>> {
+        lock(&self.inner.host_admission).clone()
     }
 
     /// Accept only supervisors whose pool member ID is the node their

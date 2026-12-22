@@ -123,7 +123,9 @@ for the complete contract.
 
 For shared supervisors, keep your existing `supervisor_topology: gateway` or
 `supervisor_topology: node` setting and shared supervisor configuration.
-The chart applies the injection settings to the Deployment or DaemonSet.
+The chart applies the same sidecar contract to the Deployment or DaemonSet.
+The chart configures the required Pod-bound supervisor identity. No additional
+Istio admission setting is needed.
 
 The `service.appProtocol: tcp` value makes gateway, peer, and per-replica Services
 treat native OpenShell TLS as opaque TCP. Preserve native client authentication

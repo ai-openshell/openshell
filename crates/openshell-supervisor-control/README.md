@@ -12,6 +12,11 @@ re-implementing the control contracts.
 
 ## Modules
 
+- `host_admission`: a compute driver's asynchronous check of a physical host
+  identified by a verified identity token. The controller exposes the callback
+  to gateway authentication; configuring it requires host identity and refuses
+  admission failures before the assignment stream opens. Kubernetes uses it for
+  shared host sidecar validation.
 - `controller`: `SupervisorHostController` serves the shared supervisor,
   which is always a pool (high availability): several hosts (pool members)
   are served at once and each instance has one durable owner: a member, its
