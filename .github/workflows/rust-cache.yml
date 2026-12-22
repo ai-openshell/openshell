@@ -45,7 +45,7 @@ jobs:
         with:
           workload_identity_provider: projects/7962075713/locations/global/workloadIdentityPools/nix-cache/providers/github-actions
           service_account: nix-cache-writer@nv-openshelldev-20260515213431.iam.gserviceaccount.com
-      - run: bash .github/actions/setup-nix/gcs.sh publish
+      - run: bash .github/actions/setup-nix/gcs.sh publish .#openshell-test-runner
         env:
           SIGNING_KEY: ${{ secrets.NIX_CACHE_SIGNING_KEY }}
           PUBLIC_KEY: ${{ vars.NIX_CACHE_PUBLIC_KEY }}
@@ -70,7 +70,7 @@ jobs:
         with:
           workload_identity_provider: projects/7962075713/locations/global/workloadIdentityPools/nix-cache/providers/github-actions
           service_account: nix-cache-reader@nv-openshelldev-20260515213431.iam.gserviceaccount.com
-      - run: bash .github/actions/setup-nix/gcs.sh read
+      - run: bash .github/actions/setup-nix/gcs.sh read nix build --no-link .#openshell-test-runner
         env:
           PUBLIC_KEY: ${{ vars.NIX_CACHE_PUBLIC_KEY }}
 

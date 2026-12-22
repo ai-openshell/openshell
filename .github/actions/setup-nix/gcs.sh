@@ -7,7 +7,13 @@ readonly port=${NIX_CACHE_PORT:-18081}
 readonly addr="127.0.0.1:$port"
 readonly url="http://$addr"
 
-umask 077
+if (( $# < 2 )); then
+  echo "Usage: $0 read COMMAND [ARGS...] | publish INSTALLABLE..." >&2
+  exit 2
+fi
+mode=$1
+shift
+
 tmp=$(mktemp -d)
 cleanup() {
   if [[ -n ${pid:-} ]]; then
@@ -27,11 +33,12 @@ start_proxy() {
   pid=$!
 
   # Wait for the proxy and verify it can read the cache.
-  curl -fsS --retry 5 --retry-connrefused "$url/nix-cache-info"
+  curl -fsS --retry 5 --retry-connrefused -o /dev/null "$url/nix-cache-info"
   kill -0 "$pid"
 }
 
-if [[ $1 == publish ]]; then
+if [[ $mode == publish ]]; then
+  umask 077
   printf '%s\n' "${SIGNING_KEY:?Missing NIX_CACHE_SIGNING_KEY}" > "$tmp/key"
   unset SIGNING_KEY
   [[ $(nix key convert-secret-to-public < "$tmp/key") == "$PUBLIC_KEY" ]]
@@ -44,12 +51,15 @@ if [[ $1 == publish ]]; then
     404) curl -fsS -X MKCOL "$url/nar" ;;
     *) echo "PROPFIND nar/ returned HTTP $status" >&2; exit 1 ;;
   esac
-  nix copy --to "$url?secret-key=$tmp/key" .#openshell-test-runner
-elif [[ $1 == read ]]; then
+  nix copy --to "$url?secret-key=$tmp/key" -- "$@"
+elif [[ $mode == read ]]; then
   # Restic serves direct Nix cache lookups without directory listings.
   start_proxy restic
-  nix build --no-link --fallback --extra-substituters "$url?priority=1" \
-    --extra-trusted-public-keys "$PUBLIC_KEY" .#openshell-test-runner
+  export NIX_CONFIG="${NIX_CONFIG:-}
+extra-substituters = $url?priority=1
+extra-trusted-public-keys = $PUBLIC_KEY
+fallback = true"
+  "$@"
 else
   exit 2
 fi

@@ -1,5 +1,15 @@
 # Rust Cache: GCS pilot
 
+From the repository root in a job with reader credentials and `PUBLIC_KEY`,
+prefix any command with `bash .github/actions/setup-nix/gcs.sh read`:
+
+```shell
+bash .github/actions/setup-nix/gcs.sh read nix develop -c cargo test
+```
+
+The proxy runs until the command exits. Child processes inherit the extra
+Nix settings. Only the protected writer job should use `publish INSTALLABLE...`.
+
 Before merging, protect the `nix-cache-publish` GitHub environment with a
 deployment branch rule allowing only `main` (no tags). Generate a dedicated
 Nix signing key outside the checkout. Store the private key as the environment
