@@ -5908,6 +5908,68 @@ network_policies:
     }
 
     #[tokio::test]
+    async fn read_only_websocket_closes_before_forwarding_a_single_binary_frame() {
+        let policy = "
+network_policies:
+  feed:
+    endpoints:
+      - {host: feed.test, port: 443, protocol: websocket, access: read-only, enforcement: enforce}
+    binaries: [{path: /usr/bin/node}]
+";
+        let engine = OpaEngine::from_strings(TEST_POLICY, policy).expect("WebSocket policy");
+        let tunnel = engine
+            .clone_engine_for_tunnel(engine.current_generation())
+            .expect("tunnel engine");
+        let ctx = L7EvalContext {
+            host: "feed.test".into(),
+            port: 443,
+            policy_name: "feed".into(),
+            binary_path: "/usr/bin/node".into(),
+            ..Default::default()
+        };
+        let options = RelayOptions {
+            policy_name: &ctx.policy_name,
+            generation_guard: Some(tunnel.generation_guard()),
+            inspector: Some(InspectionOptions {
+                engine: &tunnel,
+                ctx: &ctx,
+                enforcement: EnforcementMode::Enforce,
+                target: "/".into(),
+                query_params: HashMap::new(),
+                graphql_policy: false,
+            }),
+            ..relay_options_with_budget(WebSocketAssemblyBudget::default())
+        };
+        let (mut client, mut relay_client) = tokio::io::duplex(128);
+        let (mut relay_upstream, mut upstream) = tokio::io::duplex(128);
+        client
+            .write_all(&masked_frame(true, OPCODE_BINARY, b"data"))
+            .await
+            .unwrap();
+        client.shutdown().await.unwrap();
+
+        relay_with_options(
+            &mut relay_client,
+            &mut relay_upstream,
+            Vec::new(),
+            &ctx.host,
+            ctx.port,
+            options,
+        )
+        .await
+        .expect_err("read-only access must reject the binary message");
+
+        assert_eq!(
+            read_one_frame(&mut client).await,
+            unmasked_frame(OPCODE_CLOSE, &1008u16.to_be_bytes())
+        );
+        let close = read_one_frame(&mut upstream).await;
+        assert_eq!(close[0] & 0x0f, OPCODE_CLOSE);
+        assert_eq!(decode_masked_payload(&close), 1008u16.to_be_bytes());
+        assert_eq!(upstream.read(&mut [0]).await.unwrap(), 0);
+    }
+
+    #[tokio::test]
     async fn binary_frame_passes_through_unchanged() {
         let frame = masked_frame(true, OPCODE_BINARY, &[0, 1, 2, 3, 255]);
 
