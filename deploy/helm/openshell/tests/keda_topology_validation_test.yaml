@@ -8,13 +8,6 @@ capabilities:
 values:
   - fixtures/keda-resource-only-values.yaml
 tests:
-  - it: rejects a capacity target without shared supervisor metrics
-    template: templates/autoscaling.yaml
-    set:
-      autoscaling.targetCapacityUtilizationPercentage: 75
-    asserts:
-      - failedTemplate:
-          errorMessage: autoscaling.targetCapacityUtilizationPercentage requires a shared supervisor pool; set it to null for gateway CPU/memory autoscaling with dedicated supervisors
   - it: rejects supervisor autoscaling for dedicated supervisors
     template: templates/autoscaling.yaml
     set:
@@ -44,6 +37,7 @@ tests:
     template: templates/autoscaling.yaml
     set:
       supervisor.autoscaling.enabled: true
+      autoscaling.targetCapacityUtilizationPercentage: null
       gatewayConfig:
         openshell.drivers.kubernetes:
           supervisor_topology: gateway

@@ -54,9 +54,10 @@ Name of the value that sets the largest replica count, for error messages.
 {{- if kindIs "map" . -}}{{- get . "provider" | default "hpa" -}}{{- else -}}hpa{{- end -}}
 {{- end }}
 
-{{/* Whether the scaler has an explicit capacity target. */}}
+{{/* Capacity targets apply only when a shared supervisor pool exists. */}}
 {{- define "openshell.capacityScalingEnabled" -}}
-{{- if and (kindIs "map" .) (hasKey . "targetCapacityUtilizationPercentage") (ne (get . "targetCapacityUtilizationPercentage") nil) -}}true{{- end -}}
+{{- $settings := .settings | default dict -}}
+{{- if and (include "openshell.supervisorEnabled" .root) (hasKey $settings "targetCapacityUtilizationPercentage") (ne (get $settings "targetCapacityUtilizationPercentage") nil) -}}true{{- end -}}
 {{- end }}
 
 {{/* Component data keeps gateway/supervisor choices out of the renderers. */}}
@@ -139,13 +140,10 @@ Name of the value that sets the largest replica count, for error messages.
 {{- if ne $c.kind "Deployment" -}}
 {{- fail "KEDA autoscaling requires workload.kind = deployment" -}}
 {{- end -}}
-{{- if or $c.sharedSupervisor (include "openshell.capacityScalingEnabled" $a) -}}
+{{- if or $c.sharedSupervisor (include "openshell.capacityScalingEnabled" (dict "root" $root "settings" $a)) -}}
 {{- $target := include "openshell.wholeNumber" (get $a "targetCapacityUtilizationPercentage") -}}
 {{- if or (eq $target "") (lt (int64 $target) 1) (gt (int64 $target) 100) -}}
 {{- fail (printf "%s.targetCapacityUtilizationPercentage must be an integer between 1 and 100" $c.scope) -}}
-{{- end -}}
-{{- if not (include "openshell.supervisorEnabled" $root) -}}
-{{- fail (printf "%s.targetCapacityUtilizationPercentage requires a shared supervisor pool; set it to null for gateway CPU/memory autoscaling with dedicated supervisors" $c.scope) -}}
 {{- end -}}
 {{- else if not (or $a.targetCPUUtilizationPercentage $a.targetMemoryUtilizationPercentage $a.targetMemoryAverageValue) -}}
 {{- fail (printf "%s requires at least one CPU, memory, or capacity target" $c.scope) -}}

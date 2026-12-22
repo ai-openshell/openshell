@@ -14,7 +14,6 @@ autoscaling:
   maxReplicas: 4
   targetCPUUtilizationPercentage: 80
   targetMemoryAverageValue: 768Mi
-  targetCapacityUtilizationPercentage: null
 supervisor:
   pool:
     maxInstancesPerMember: 4

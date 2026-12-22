@@ -51,7 +51,7 @@ spec:
     {{- end }}
     {{- $context := dict "root" $root "component" $c.component }}
     {{- $triggers := list (dict "name" "membership-guard" "type" "Value" "threshold" 1 "query" (include "openshell.kedaDownscaleGuardQuery" $context)) }}
-    {{- if include "openshell.capacityScalingEnabled" $a }}
+    {{- if include "openshell.capacityScalingEnabled" (dict "root" $root "settings" $a) }}
     {{- $triggers = prepend $triggers (dict "name" "capacity" "type" "AverageValue" "threshold" (divf $a.targetCapacityUtilizationPercentage 100) "query" (include "openshell.kedaCapacityQuery" $context)) }}
     {{- end }}
     {{- range $trigger := $triggers }}

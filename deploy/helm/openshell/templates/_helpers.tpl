@@ -562,7 +562,7 @@ pool; resource-only scaling uses the minimum.
 {{- $members := int64 (include "openshell.supervisorMaxMembersPerGateway" .) -}}
 {{- $gateways := int64 (include "openshell.minReplicas" .) -}}
 {{- $gatewaySource := include "openshell.minReplicasSource" . -}}
-{{- if and (eq (include "openshell.autoscalingEnabled" .) "true") (eq (include "openshell.autoscalingProvider" .Values.autoscaling) "keda") (include "openshell.capacityScalingEnabled" .Values.autoscaling) -}}
+{{- if and (eq (include "openshell.autoscalingEnabled" .) "true") (eq (include "openshell.autoscalingProvider" .Values.autoscaling) "keda") (include "openshell.capacityScalingEnabled" (dict "root" . "settings" .Values.autoscaling)) -}}
 {{- $gateways = int64 (include "openshell.maxReplicas" .) -}}
 {{- $gatewaySource = include "openshell.maxReplicasSource" . -}}
 {{- end -}}

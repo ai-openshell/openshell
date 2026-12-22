@@ -40,6 +40,7 @@ tests:
   - it: allows gateway resource scaling with shared supervisor Deployments
     template: templates/autoscaling.yaml
     set:
+      autoscaling.targetCapacityUtilizationPercentage: null
       gatewayConfig:
         openshell.drivers.kubernetes:
           supervisor_topology: gateway
@@ -49,12 +50,13 @@ tests:
       - lengthEqual:
           path: spec.triggers
           count: 3
-      - notMatchRegex:
+      - matchRegex:
           path: spec.triggers[2].metadata.query
-          pattern: supervisor_pool
+          pattern: supervisor_pool_max_members_per_gateway
   - it: allows gateway resource scaling with a supervisor DaemonSet
     template: templates/autoscaling.yaml
     set:
+      autoscaling.targetCapacityUtilizationPercentage: null
       gatewayConfig:
         openshell.drivers.kubernetes:
           supervisor_topology: node
@@ -64,9 +66,9 @@ tests:
       - equal:
           path: spec.scaleTargetRef.kind
           value: Deployment
-      - notMatchRegex:
+      - matchRegex:
           path: spec.triggers[2].metadata.query
-          pattern: supervisor_pool
+          pattern: supervisor_pool_max_members_per_gateway
   - it: leaves the node supervisor as a DaemonSet without replicas
     template: templates/supervisor.yaml
     set:
@@ -78,10 +80,9 @@ tests:
           of: DaemonSet
       - notExists:
           path: spec.replicas
-  - it: supports explicit gateway capacity scaling with node supervisors
+  - it: enables gateway capacity scaling by default with node supervisors
     template: templates/autoscaling.yaml
     set:
-      autoscaling.targetCapacityUtilizationPercentage: 75
       gatewayConfig:
         openshell.drivers.kubernetes:
           supervisor_topology: node
@@ -94,9 +95,51 @@ tests:
       - equal:
           path: spec.triggers[2].name
           value: capacity
+      - equal:
+          path: spec.triggers[2].metadata.threshold
+          value: "0.75"
       - matchRegex:
           path: spec.triggers[2].metadata.query
           pattern: supervisor_pool_members
       - matchRegex:
           path: spec.triggers[3].metadata.query
           pattern: supervisor_pool_downscale_safe
+  - it: enables gateway capacity scaling by default with shared supervisor Deployments
+    template: templates/autoscaling.yaml
+    set:
+      gatewayConfig:
+        openshell.drivers.kubernetes:
+          supervisor_topology: gateway
+    asserts:
+      - hasDocuments:
+          count: 1
+      - lengthEqual:
+          path: spec.triggers
+          count: 4
+      - equal:
+          path: spec.triggers[2].name
+          value: capacity
+      - equal:
+          path: spec.triggers[2].metadata.threshold
+          value: "0.75"
+      - matchRegex:
+          path: spec.triggers[3].metadata.query
+          pattern: supervisor_pool_max_members_per_gateway
+  - it: bounds supervisor replicas by maximum gateways with the default capacity trigger
+    template: templates/autoscaling.yaml
+    set:
+      supervisor.autoscaling.enabled: true
+      gatewayConfig:
+        openshell.drivers.kubernetes:
+          supervisor_topology: gateway
+    asserts:
+      - hasDocuments:
+          count: 2
+      - equal:
+          path: spec.triggers[2].name
+          value: capacity
+        documentIndex: 0
+      - equal:
+          path: spec.maxReplicas
+          value: 6
+        documentIndex: 1

@@ -25,9 +25,10 @@
 A Value metric of one, with target one, tells the HPA to retain its current
 replica count without asking Prometheus for Deployment state. Zero releases
 that hold; the separate AverageValue capacity trigger still sets demand and
-can request scale-up while this guard holds. Resource-only gateway scaling
-checks gateway membership alone. Capacity-enabled scaling also checks that live
-membership can spare one member. The HPA removes at most one Pod per window.
+can request scale-up while this guard holds. Dedicated supervisors need only
+gateway membership. Shared topologies always check that live membership can
+spare one member, even without a capacity trigger. The HPA removes at most one
+Pod per window.
 Missing or stale observations return no series, blocking scale-in as an HPA
 metric error while other triggers can still request scale-up.
 */}}
@@ -36,8 +37,8 @@ metric error while other triggers can still request scale-up.
 {{- $poolFresh := include "openshell.kedaFreshSnapshot" (dict "root" .root "metric" "openshell_server_supervisor_pool_snapshot_timestamp_seconds") -}}
 {{- $gatewayFresh := include "openshell.kedaFreshSnapshot" (dict "root" .root "metric" "openshell_server_gateway_membership_snapshot_timestamp_seconds") -}}
 {{- $gatewayStable := printf "min(openshell_server_gateway_membership_stable{%s} and on(job, instance) %s)" $scope $gatewayFresh -}}
-{{- if and (eq .component "gateway") (not (include "openshell.capacityScalingEnabled" .root.Values.autoscaling)) -}}
-{{/* Resource-only gateway scaling must not depend on a shared supervisor pool. */}}
+{{- if and (eq .component "gateway") (not (include "openshell.supervisorEnabled" .root)) -}}
+{{/* Dedicated supervisors have no shared pool observations. */}}
 {{- $members := printf "min(openshell_server_gateway_members{%s} and on(job, instance) %s)" $scope $gatewayFresh -}}
 {{- printf "1 - ((%s > bool 0) * (%s > bool 1))" $gatewayStable $members -}}
 {{- else -}}

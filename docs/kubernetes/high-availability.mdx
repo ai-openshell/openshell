@@ -478,11 +478,12 @@ For an authenticated Prometheus API, set
 `keda.prometheus.authenticationRef` to an existing KEDA TriggerAuthentication
 reference.
 
-Gateway capacity scaling is opt-in. Set
-`autoscaling.targetCapacityUtilizationPercentage: 75` to enable it when shared
-supervisor pool metrics are available, including node supervisor deployments.
-Leave it null for gateway CPU/memory scaling without shared pool metrics, as
-needed for dedicated supervisors. Keep `supervisor.autoscaling.enabled: false`
+Gateway capacity scaling defaults to 75% with shared supervisor Deployments
+and node supervisor DaemonSets. Set
+`autoscaling.targetCapacityUtilizationPercentage: null` to disable that trigger
+and scale gateways on CPU/memory alone. With dedicated supervisors, the chart
+automatically omits the capacity trigger and uses CPU/memory targets without
+shared pool metrics. Keep `supervisor.autoscaling.enabled: false`
 in dedicated and node deployments; only the gateway Deployment is an autoscaling
 target in those configurations.
 
@@ -550,11 +551,13 @@ Kubernetes permissions. Missing membership observations or snapshots older than
 `keda.prometheus.snapshotMaxAgeSeconds` make the guard fail, preventing scale-in
 while the other triggers can still request scale-up.
 
-Without the gateway capacity trigger, the gateway guard uses only gateway
-membership and its freshness. It holds during membership changes and when only
-one live gateway remains, without querying shared supervisor pool metrics.
-Resource targets determine demand in this mode. The shared supervisor Deployment
-guard retains its pool ownership and capacity checks.
+With dedicated supervisors, the gateway guard uses only gateway membership
+and its freshness. It holds during membership changes and when only one live
+gateway remains, without querying shared supervisor pool metrics. Shared
+topologies retain the pool ownership and remaining-capacity checks even when
+the gateway capacity trigger is disabled, so gateway scale-in preserves the
+capacity to serve the healthy supervisors. Resource targets determine demand
+when the capacity trigger is disabled.
 
 Scale-down defaults to a five-minute stabilization window and at most one
 removal every two minutes. With KEDA, retain exactly one `Pods` scale-down policy
@@ -875,9 +878,10 @@ limit is reached, `openshell sandbox create` fails at once with
 Rendering fails when
 `supervisor.replicas` or `supervisor.autoscaling.maxReplicas` exceeds
 `replicaCount` × `maxMembersPerGateway`; with gateway autoscaling, the chart
-uses `autoscaling.minReplicas`. With the gateway's `keda` provider it uses
-`autoscaling.maxReplicas`, because the supervisor-capacity trigger adds gateways
-as the pool grows. Size the database for that maximum and rollout headroom.
+uses `autoscaling.minReplicas`. With gateway KEDA capacity scaling enabled,
+it uses `autoscaling.maxReplicas`, because the supervisor-capacity trigger adds
+gateways as the pool grows. Disabling that trigger retains the minimum-gateway
+bound. Size the database for that maximum and rollout headroom.
 
 To run more supervisors, raise `replicaCount` or `maxMembersPerGateway`. More
 than one gateway replica needs an external PostgreSQL database and a

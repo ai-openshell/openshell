@@ -423,8 +423,8 @@ autoscaling:
   targetMemoryUtilizationPercentage: null
   # -- Absolute average memory working set per gateway container for either provider. Mutually exclusive with targetMemoryUtilizationPercentage.
   targetMemoryAverageValue: null
-  # -- (int) Optional KEDA target shared supervisor members as a percentage of maxMembersPerGateway per gateway replica. Null disables the capacity trigger. Set to 75 to enable it with shared supervisor Deployments or DaemonSets; dedicated supervisors use gateway CPU/memory scaling.
-  targetCapacityUtilizationPercentage: null
+  # -- KEDA target shared supervisor members as a percentage of maxMembersPerGateway per gateway replica. Defaults to 75 for shared supervisor Deployments and DaemonSets; null disables the capacity trigger. Omitted automatically for dedicated supervisors, which use gateway CPU/memory scaling.
+  targetCapacityUtilizationPercentage: 75
   # -- Additional autoscaling/v2 MetricSpec entries appended verbatim, such as
   # Pods metrics served by prometheus-adapter.
   metrics: []
