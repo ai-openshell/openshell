@@ -25,10 +25,11 @@ Usage:
 
 Your first message to the user is the submitter stats. For an issue, the triage report comes in a later message.
 
-0. **If the user gave a GitHub login or profile URL instead of a number, resolve it to N first.** Run the search below and use the newest open issue, else the newest item of any kind. Name the item you chose in the submitter section. Treat the request as submitter-only: never start `triage-issue` from a login. If the search returns nothing, report the profile fields from `gh api users/<login>`, say the user has no issues or PRs in the repo, and end your turn.
+0. **If the user gave a GitHub login or profile URL instead of a number, resolve it to N first.** Search for the author's newest open issue. If that search succeeds with no match, search for their newest issue or PR of any state. Use the first number found. Name the item you chose in the submitter section. Treat the request as submitter-only: never start `triage-issue` from a login. Report that the user has no issues or PRs in the repo, with the profile fields from `gh api users/<login>`, only after both searches succeed with no match. If a search fails, say so instead.
 
    ```bash
-   gh search issues --repo ai-openshell/openshell --author <login> --sort created --order desc --limit 20 --json number,state,isPullRequest
+   gh search issues --repo ai-openshell/openshell --author <login> --state open --sort created --order desc --limit 1 --json number
+   gh search issues --repo ai-openshell/openshell --author <login> --include-prs --sort created --order desc --limit 1 --json number
    ```
 
 1. **Run the submitter script** (below). Its `is_pr` field says whether N is a PR.
@@ -89,7 +90,7 @@ bash <this-skill-dir>/scripts/submitter.sh <issue-or-pr-number>
 
 It prints JSON with the item type (`is_pr`), the author's profile, their association with the repository, and their PR and issue counts in the repo **excluding the item being triaged**. `counts_excluding_this_item` is null when a GitHub search failed or returned a partial result set; write "unavailable" for the PR and issue lines then. Every call it makes is a read-only GET.
 
-The scripts and the `gh` searches in this skill need network access with TLS verification. Inside the Claude Code sandbox, `gh` fails with `x509: OSStatus -26276`. When that happens, retry the same read-only command outside the sandbox and tell the user why. Fall back to the "Script denied or errors" row only if that retry is refused.
+The scripts and the `gh` searches in this skill need network access with TLS verification. Inside the Claude Code sandbox, `gh` fails with `x509: OSStatus -26276`. When that happens, retry the same read-only command outside the sandbox through the normal approval flow, and tell the user why. If the retry is denied, unavailable or unsuccessful, use the "Script denied or errors" row.
 
 The submitter message, filled from the JSON:
 
@@ -113,5 +114,5 @@ Affiliation comes only from the profile `company` field. `author_association` is
 | Counting the triaged item as one of their open issues or PRs | Use the script's counts; they already exclude it |
 | Inferring employer from association or org membership | Report the `company` field and the association as given |
 | Calling `gh` directly for a login instead of running the script | Resolve the login to an item number (step 0), then run `submitter.sh` |
-| Script fails with `x509: OSStatus -26276` | Sandbox TLS issue: retry outside the sandbox before giving up |
+| Script fails with `x509: OSStatus -26276` | Sandbox TLS issue: retry outside the sandbox through the normal approval flow; if denied or unsuccessful, use the fallback below |
 | Script denied or errors | Send the section anyway, mark fields "unavailable", and give the user the exact command to run |
