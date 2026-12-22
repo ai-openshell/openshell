@@ -3,7 +3,7 @@
 
 use super::*;
 
-const POLICY: &str = r#"
+pub(super) const POLICY: &str = r#"
 network_policies:
   rest_api:
     name: rest_api
@@ -48,6 +48,56 @@ fn forward_inspection_fixture() -> (
     ctx.provider_credentials = Some(fixture.provider_credentials());
     ctx.token_grant_resolver = Some(fixture.resolver());
     (config, engine, ctx, fixture)
+}
+
+pub(super) fn assert_transport_refusal(error: &miette::Report) {
+    use crate::l7::token_grant_injection::TokenGrantInjectionError;
+    use openshell_core::token_grant_failure::{
+        TokenGrantFailure, TokenGrantFailureKind, TokenGrantStage,
+    };
+
+    let refusal = error
+        .downcast_ref::<TokenGrantInjectionError>()
+        .expect("typed grant refusal");
+    assert_eq!(
+        refusal.failure(),
+        TokenGrantFailure::new(
+            TokenGrantFailureKind::Configuration,
+            TokenGrantStage::Injection
+        )
+    );
+}
+
+/// Exercise credential preparation after an origin TLS handshake. The direct
+/// HTTP forwarder cannot provide this transport. The relay integration tests
+/// separately exercise the handshake and the upstream write.
+pub(super) async fn prepare_https(ctx: &crate::l7::relay::L7EvalContext) -> Result<Vec<u8>> {
+    let path = "/v1/projects";
+    let mut ctx = ctx.clone();
+    ctx.request_default_port = Some(443);
+    let (config, engine, _) =
+        forward_websocket_policy_parts(POLICY, &ctx.host, ctx.port, path, &ctx.policy_name);
+    let info = crate::l7::L7RequestInfo {
+        action: "POST".into(),
+        target: path.into(),
+        query_params: TestHashMap::new(),
+        graphql: None,
+        jsonrpc: None,
+    };
+    let raw = b"POST /v1/projects HTTP/1.1\r\nHost: api.example.test:8080\r\nAuthorization: Bearer stale-token\r\nConnection: close\r\n\r\n".to_vec();
+    let request = crate::l7::rest::request_from_buffered_http_unprotected("POST", path, path, raw)?;
+    let (prepared, _, _) = crate::l7::relay::prepare_inspected_request(
+        request,
+        &ctx,
+        &engine,
+        &config,
+        &info,
+        FORWARD_REQUEST_ID,
+        None,
+        None,
+    )
+    .await?;
+    Ok(prepared.raw_header)
 }
 
 #[tokio::test]

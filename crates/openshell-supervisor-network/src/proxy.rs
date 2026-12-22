@@ -15001,17 +15001,36 @@ network_policies:
         )
     }
 
-    async fn forward_inject(
+    async fn inspected_forward_inject(
         ctx: &mut crate::l7::relay::L7EvalContext,
         raw: Vec<u8>,
     ) -> Result<Vec<u8>> {
+        let path = "/v1/projects";
+        let (config, engine, _) = forward_websocket_policy_parts(
+            token_grants::POLICY,
+            &ctx.host,
+            ctx.port,
+            path,
+            &ctx.policy_name,
+        );
+        let request_info = crate::l7::L7RequestInfo {
+            action: "POST".into(),
+            target: path.into(),
+            query_params: TestHashMap::new(),
+            graphql: None,
+            jsonrpc: None,
+        };
         inject_token_grant_for_forward_request(
-            "GET",
-            "/v1/projects",
-            "/v1/projects",
+            "POST",
+            path,
+            path,
             raw,
             ctx,
-            None,
+            Some(ForwardL7Reevaluation {
+                engine: &engine,
+                config: &config,
+                request_info: &request_info,
+            }),
             FORWARD_REQUEST_ID,
             None,
             None,
@@ -15030,9 +15049,9 @@ network_policies:
         let ctx = crate::l7::relay::L7EvalContext {
             host: "api.example.test".into(),
             port: 8080,
-            request_default_port: Some(8080),
+            request_default_port: Some(80),
             policy_name: "rest_api".into(),
-            binary_path: "/usr/bin/curl".into(),
+            binary_path: "/usr/bin/node".into(),
             ancestors: vec![],
             cmdline_paths: vec![],
             secret_resolver: None,
@@ -17352,13 +17371,18 @@ network_policies:
     // --- rewrite_forward_request tests ---
 
     #[tokio::test]
-    async fn forward_proxy_injects_token_grant_before_rewriting_request() {
+    async fn inspected_token_grant_requires_tls_before_rewriting_request() {
         let (mut ctx, fixture) = forward_token_grant_context(Ok("grant-token"));
-        let raw = b"GET http://api.example.test:8080/v1/projects HTTP/1.1\r\nHost: api.example.test:8080\r\nAuthorization: Bearer stale-token\r\nConnection: close\r\n\r\n".to_vec();
+        let raw = b"POST http://api.example.test:8080/v1/projects HTTP/1.1\r\nHost: api.example.test:8080\r\nAuthorization: Bearer stale-token\r\nConnection: close\r\n\r\n".to_vec();
 
-        let with_token = forward_inject(&mut ctx, raw)
+        let with_token = inspected_forward_inject(&mut ctx, raw)
             .await
-            .expect("forward token grant should inject");
+            .inspect_err(token_grants::assert_transport_refusal);
+        with_token.expect_err("an inspected plaintext request must fail before injection");
+        fixture.assert_no_requests();
+
+        let secured = token_grants::prepare_https(&ctx).await;
+        let with_token = secured.expect("verified HTTPS");
         let rewritten = rewrite_forward_request(
             &with_token,
             with_token.len(),
@@ -17369,7 +17393,7 @@ network_policies:
         .expect("forward request should rewrite");
         let rewritten = String::from_utf8_lossy(&rewritten);
 
-        assert!(rewritten.starts_with("GET /v1/projects HTTP/1.1\r\n"));
+        assert!(rewritten.starts_with("POST /v1/projects HTTP/1.1\r\n"));
         assert!(rewritten.contains("Authorization: Bearer grant-token\r\n"));
         assert!(!rewritten.contains("stale-token"));
         assert_eq!(authorization_header_count(&rewritten), 1);
@@ -17377,13 +17401,18 @@ network_policies:
     }
 
     #[tokio::test]
-    async fn forward_proxy_injects_token_exchange_before_rewriting_request() {
+    async fn inspected_token_exchange_requires_tls_before_rewriting_request() {
         let (mut ctx, fixture) = forward_token_exchange_context(Ok("grant-token"));
-        let raw = b"GET http://api.example.test:8080/v1/projects HTTP/1.1\r\nHost: api.example.test:8080\r\nAuthorization: Bearer stale-token\r\nConnection: close\r\n\r\n".to_vec();
+        let raw = b"POST http://api.example.test:8080/v1/projects HTTP/1.1\r\nHost: api.example.test:8080\r\nAuthorization: Bearer stale-token\r\nConnection: close\r\n\r\n".to_vec();
 
-        let with_token = forward_inject(&mut ctx, raw)
+        let with_token = inspected_forward_inject(&mut ctx, raw)
             .await
-            .expect("forward token exchange should inject");
+            .inspect_err(token_grants::assert_transport_refusal);
+        with_token.expect_err("an inspected plaintext request must fail before injection");
+        fixture.assert_no_requests();
+
+        let secured = token_grants::prepare_https(&ctx).await;
+        let with_token = secured.expect("verified HTTPS");
         let rewritten = rewrite_forward_request(
             &with_token,
             with_token.len(),
@@ -17394,7 +17423,7 @@ network_policies:
         .expect("forward request should rewrite");
         let rewritten = String::from_utf8_lossy(&rewritten);
 
-        assert!(rewritten.starts_with("GET /v1/projects HTTP/1.1\r\n"));
+        assert!(rewritten.starts_with("POST /v1/projects HTTP/1.1\r\n"));
         assert!(rewritten.contains("Authorization: Bearer grant-token\r\n"));
         assert!(!rewritten.contains("stale-token"));
         assert_eq!(authorization_header_count(&rewritten), 1);
@@ -17404,15 +17433,20 @@ network_policies:
     }
 
     #[tokio::test]
-    async fn forward_proxy_token_grant_failure_returns_error_before_rewrite() {
+    async fn inspected_http_refuses_grant_before_an_issuer_failure() {
         let (mut ctx, fixture) = forward_token_grant_context(Err(forward_grant_failure()));
-        let raw = b"GET http://api.example.test:8080/v1/projects HTTP/1.1\r\nHost: api.example.test:8080\r\nConnection: close\r\n\r\n".to_vec();
+        let raw = b"POST http://api.example.test:8080/v1/projects HTTP/1.1\r\nHost: api.example.test:8080\r\nConnection: close\r\n\r\n".to_vec();
 
-        let err = forward_inject(&mut ctx, raw)
+        let err = inspected_forward_inject(&mut ctx, raw)
             .await
             .expect_err("forward token grant failure should stop request rewriting");
 
-        // The forward proxy answers a typed refusal with the request ID header.
+        token_grants::assert_transport_refusal(&err);
+        fixture.assert_no_requests();
+
+        let err = token_grants::prepare_https(&ctx)
+            .await
+            .expect_err("on HTTPS the issuer can refuse the request");
         let refusal = err
             .downcast_ref::<crate::l7::token_grant_injection::TokenGrantInjectionError>()
             .expect("typed grant refusal");
@@ -17421,14 +17455,23 @@ network_policies:
     }
 
     #[tokio::test]
-    async fn forward_proxy_token_exchange_failure_returns_error_before_rewrite() {
+    async fn inspected_http_refuses_exchange_before_an_issuer_failure() {
         let (mut ctx, fixture) = forward_token_exchange_context(Err(forward_grant_failure()));
-        let raw = b"GET http://api.example.test:8080/v1/projects HTTP/1.1\r\nHost: api.example.test:8080\r\nConnection: close\r\n\r\n".to_vec();
+        let raw = b"POST http://api.example.test:8080/v1/projects HTTP/1.1\r\nHost: api.example.test:8080\r\nConnection: close\r\n\r\n".to_vec();
 
-        forward_inject(&mut ctx, raw)
+        inspected_forward_inject(&mut ctx, raw)
             .await
-            .expect_err("forward token exchange failure should stop request rewriting");
+            .inspect_err(token_grants::assert_transport_refusal)
+            .expect_err("an inspected plaintext request must fail before token exchange");
+        fixture.assert_no_requests();
 
+        let err = token_grants::prepare_https(&ctx)
+            .await
+            .expect_err("on HTTPS the exchange issuer can refuse the request");
+        let refusal = err
+            .downcast_ref::<crate::l7::token_grant_injection::TokenGrantInjectionError>()
+            .expect("typed grant refusal");
+        assert_eq!(refusal.failure(), forward_grant_failure());
         fixture.assert_one_token_exchange_request(
             "api.example.test\t8080\t/v1/**\tprovider:access_token",
         );
