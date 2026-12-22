@@ -18946,11 +18946,7 @@ network_policies:
             "GET http://{ip}:{port}/status HTTP/1.1\r\nHost: {ip}:{port}\r\nAuthorization: Bearer {marker}\r\nConnection: close\r\n\r\n"
         );
         let origin = tokio::spawn(async move {
-            let (mut stream, _) =
-                tokio::time::timeout(std::time::Duration::from_millis(500), listener.accept())
-                    .await
-                    .ok()?
-                    .unwrap();
+            let (mut stream, _) = listener.accept().await.unwrap();
             let received = read_http_headers(&mut stream).await;
             stream
                 .write_all(
@@ -18958,7 +18954,7 @@ network_policies:
                 )
                 .await
                 .unwrap();
-            Some(String::from_utf8(received).unwrap())
+            String::from_utf8(received).unwrap()
         });
         let (response, _) = tokio::time::timeout(
             std::time::Duration::from_secs(5),
@@ -18970,10 +18966,14 @@ network_policies:
         )
         .await
         .expect("forward request must complete");
-        (
-            String::from_utf8(response).unwrap(),
-            origin.await.expect("origin task"),
-        )
+        // The handler has returned, so any request it sent is already on the
+        // socket. Waiting only from here keeps a slow handler from racing the
+        // origin's accept.
+        let received = tokio::time::timeout(std::time::Duration::from_millis(500), origin)
+            .await
+            .ok()
+            .map(|request| request.expect("origin task"));
+        (String::from_utf8(response).unwrap(), received)
     }
 
     #[tokio::test]
