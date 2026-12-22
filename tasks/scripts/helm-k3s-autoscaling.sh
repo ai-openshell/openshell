@@ -3,9 +3,12 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-branch="$(git -C "${ROOT}" rev-parse --abbrev-ref HEAD)"
-suffix="$(printf '%s' "${branch##*/}" | tr '[:upper:]' '[:lower:]' | tr -cs 'a-z0-9' '-' | sed 's/-*$//')"
-cluster="${HELM_K3S_CLUSTER_NAME:-openshell-dev${suffix:+-${suffix}}}"
+cluster="${HELM_K3S_CLUSTER_NAME:-}"
+if [[ -z "${cluster}" ]]; then
+  branch="$(git -C "${ROOT}" rev-parse --abbrev-ref HEAD)"
+  suffix="$(printf '%s' "${branch##*/}" | tr '[:upper:]' '[:lower:]' | tr -cs 'a-z0-9' '-' | sed 's/-*$//')"
+  cluster="openshell-dev${suffix:+-${suffix}}"
+fi
 context="k3d-${cluster}"
 kubeconfig="${HELM_K3S_KUBECONFIG:-${KUBECONFIG:-${ROOT}/kubeconfig}}"
 kubectl_args=(--kubeconfig "${kubeconfig}" --context "${context}")

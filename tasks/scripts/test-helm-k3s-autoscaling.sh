@@ -6,6 +6,8 @@ root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 work_dir="$(mktemp -d)"
 trap 'rm -rf "${work_dir}"' EXIT
 export CALL_LOG="${work_dir}/calls"
+export HELM_K3S_CLUSTER_NAME=autoscaling-addon-test
+export HELM_K3S_KUBECONFIG="${work_dir}/kubeconfig"
 
 cat > "${work_dir}/kubectl" <<'STUB'
 #!/usr/bin/env bash
@@ -19,7 +21,12 @@ cat > "${work_dir}/helm" <<'STUB'
 #!/usr/bin/env bash
 echo "helm $*" >> "${CALL_LOG}"
 STUB
-chmod +x "${work_dir}/kubectl" "${work_dir}/helm"
+cat > "${work_dir}/git" <<'STUB'
+#!/usr/bin/env bash
+echo 'error: explicit cluster selection must not require Git checkout access' >&2
+exit 128
+STUB
+chmod +x "${work_dir}/kubectl" "${work_dir}/helm" "${work_dir}/git"
 export PATH="${work_dir}:${PATH}"
 
 check_delete() {
@@ -28,6 +35,11 @@ check_delete() {
   local actual=0
   LIST_STATUS="${list_status}" SCALEDOBJECTS="${objects}" \
     bash "${root}/tasks/scripts/helm-k3s-autoscaling.sh" delete > "${work_dir}/output" 2>&1 || actual=$?
+  grep -q ' get scaledobjects --all-namespaces -o name$' "${CALL_LOG}" || {
+    cat "${work_dir}/output"
+    echo 'error: add-on removal did not reach the ScaledObject safety check' >&2
+    exit 1
+  }
   if [[ "${expected}" == allow ]]; then
     [[ "${actual}" == 0 ]] || { cat "${work_dir}/output"; exit 1; }
     [[ "$(grep -c '^helm uninstall ' "${CALL_LOG}")" == 2 ]]
