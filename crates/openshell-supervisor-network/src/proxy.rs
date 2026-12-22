@@ -7252,9 +7252,9 @@ async fn handle_forward_proxy_inner(
         }
     });
     let secret_resolver = if forward_l7_reeval.is_some() {
-        endpoint_credentials.resolver.as_deref()
+        endpoint_credentials.resolver
     } else {
-        l7_ctx.l4_secret_resolver(endpoint_credentials.resolver.as_deref())
+        l7_ctx.l4_secret_resolver(endpoint_credentials.resolver)
     };
     let credential_generation = match (
         l7_ctx.provider_credentials.as_ref(),
@@ -7282,7 +7282,7 @@ async fn handle_forward_proxy_inner(
             forward_request_bytes.len(),
             &upstream_target,
             &canonical_authority,
-            secret_resolver,
+            secret_resolver.as_deref(),
         )
     });
     credential_stage.finish(&CredentialPreparation::from_static_rewrite(
@@ -7548,7 +7548,7 @@ async fn handle_forward_proxy_inner(
             generation_guard: &forward_generation_guard,
             credential_generation,
             websocket_extensions,
-            secret_resolver,
+            secret_resolver: secret_resolver.as_deref(),
             body_classifier: endpoint_credentials.body_classifier.as_deref(),
             request_body_credential_rewrite,
             deny_uninspected_credentials,
@@ -18911,7 +18911,11 @@ network_policies:
     /// Sends one placeholder-bearing forward request to an L4-only route and
     /// returns the proxy response with the request the origin received, if any.
     #[cfg(target_os = "linux")]
-    async fn l4_forward_static_credential(endpoint_options: &[&str]) -> (String, Option<String>) {
+    async fn l4_forward_static_credential(
+        endpoint_options: &[&str],
+        deny_key: bool,
+    ) -> (String, Option<String>) {
+        use std::collections::HashSet;
         let ip = non_loopback_test_ipv4().expect("forward test needs a non-loopback address");
         let listener = TcpListener::bind((ip, 0)).await.unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -18920,6 +18924,15 @@ network_policies:
             key.into(),
             "test-token".into(),
         )]));
+        let resolver = if deny_key {
+            Some(resolver.unwrap().scoped_to_env_keys(
+                &HashSet::from([key.to_string()]),
+                &HashSet::new(),
+                TestHashMap::new(),
+            ))
+        } else {
+            resolver
+        };
         let mut endpoint = String::new();
         for options in endpoint_options {
             use std::fmt::Write as _;
@@ -18965,6 +18978,22 @@ network_policies:
 
     #[tokio::test]
     #[cfg(target_os = "linux")]
+    async fn l4_forward_plaintext_preserves_endpoint_mismatch() {
+        let (response, received) = l4_forward_static_credential(
+            &["provider_credentialed: true, allow_uninspected_credentials: true"],
+            true,
+        )
+        .await;
+        assert!(received.is_none());
+        assert!(response.contains("403 Forbidden"), "{response}");
+        assert!(
+            response.contains("credential_endpoint_mismatch"),
+            "{response}"
+        );
+    }
+
+    #[tokio::test]
+    #[cfg(target_os = "linux")]
     async fn l4_forward_refuses_static_credential_before_dial() {
         const CREDENTIALED: &str =
             "provider_credentialed: true, allow_uninspected_credentials: true";
@@ -18983,7 +19012,7 @@ network_policies:
             // A credentialed endpoint also needs the uninspected-traffic opt-in.
             &["provider_credentialed: true, allow_plaintext_credentials: true"],
         ] {
-            let (response, received) = l4_forward_static_credential(endpoints).await;
+            let (response, received) = l4_forward_static_credential(endpoints, false).await;
             assert_eq!(received, None, "unexpected upstream request: {endpoints:?}");
             assert!(
                 response.contains("credential_injection_failed"),
@@ -19002,7 +19031,7 @@ network_policies:
             // Only credentialed endpoints decide when one matches.
             &[ALLOWED, "allow_plaintext_credentials: false"],
         ] {
-            let (response, received) = l4_forward_static_credential(endpoints).await;
+            let (response, received) = l4_forward_static_credential(endpoints, false).await;
             let received = received.expect("origin must receive the request");
             assert!(
                 received.contains("Authorization: Bearer test-token\r\n"),

@@ -135,16 +135,17 @@ impl L7EvalContext {
         self.has_upstream_tls() || (self.is_plaintext() && self.allow_plaintext_credentials)
     }
 
-    pub(crate) fn l4_secret_resolver<'a>(
+    pub(crate) fn l4_secret_resolver(
         &self,
-        scoped: Option<&'a SecretResolver>,
-    ) -> Option<&'a SecretResolver> {
-        static EMPTY: LazyLock<SecretResolver> = LazyLock::new(SecretResolver::default);
+        scoped: Option<Arc<SecretResolver>>,
+    ) -> Option<Arc<SecretResolver>> {
+        static EMPTY: LazyLock<Arc<SecretResolver>> = LazyLock::new(Arc::default);
         if self.l4_delivers_credentials() {
             scoped
+        } else if let Some(resolver) = scoped {
+            Some(Arc::new(resolver.without_values()))
         } else {
-            // Keep the normal placeholder checks, including Basic authentication.
-            Some(&EMPTY)
+            Some(Arc::clone(&EMPTY))
         }
     }
 
@@ -4980,7 +4981,7 @@ where
         }
         let scoped_ctx = scoped_context_for_request(ctx, &req_with_auth);
         let ctx = scoped_ctx.as_ref().unwrap_or(ctx);
-        let resolver = ctx.l4_secret_resolver(ctx.secret_resolver.as_deref());
+        let resolver = ctx.l4_secret_resolver(ctx.secret_resolver.clone());
         let response_middleware = response_selection
             .as_ref()
             .map(|exchange| exchange.response_relay(&req_with_auth, ctx, ctx.request_scheme()));
@@ -4994,7 +4995,7 @@ where
             upstream,
             crate::l7::rest::RelayRequestOptions {
                 request_id: Some(&request_id),
-                resolver,
+                resolver: resolver.as_deref(),
                 credential_generation: credential_generation_guard(ctx),
                 generation_guard: Some(generation_guard),
                 ..Default::default()
@@ -8273,6 +8274,22 @@ network_policies:
         let mut forwarded = Vec::new();
         upstream.read_to_end(&mut forwarded).await.unwrap();
         (response, forwarded)
+    }
+
+    #[tokio::test]
+    async fn plaintext_passthrough_preserves_endpoint_mismatch() {
+        let (response, forwarded) = run_bound_credential_request(80, 80, |marker| {
+            format!(
+                "GET /outside HTTP/1.1\r\nHost: api.example.test\r\nAuthorization: Bearer {marker}\r\nConnection: close\r\n\r\n"
+            )
+        })
+        .await;
+        assert!(response.contains("403 Forbidden"), "{response}");
+        assert!(
+            response.contains("credential_endpoint_mismatch"),
+            "{response}"
+        );
+        assert!(forwarded.is_empty());
     }
 
     #[tokio::test]
