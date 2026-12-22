@@ -10,7 +10,7 @@ inputs:
     required: false
     default: "false"
   gcs-public-key:
-    description: Override the repository NIX_CACHE_PUBLIC_KEY for an isolated test
+    description: Trusted Nix public key when gcs-cache is enabled
     required: false
     default: ""
   cachix-auth-token:
@@ -67,7 +67,7 @@ runs:
       if: inputs.gcs-cache == 'true'
       shell: bash
       env:
-        PUBLIC_KEY: ${{ inputs.gcs-public-key || vars.NIX_CACHE_PUBLIC_KEY }}
+        PUBLIC_KEY: ${{ inputs.gcs-public-key }}
       run: bash "$GITHUB_ACTION_PATH/gcs.sh" read
 
     - name: Prepare Nix development shell

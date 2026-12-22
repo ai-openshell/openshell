@@ -7,6 +7,7 @@ On eligible pushes, manual dispatches and merge groups, give the job
 - uses: ./.github/actions/setup-nix
   with:
     gcs-cache: true
+    gcs-public-key: ${{ vars.NIX_CACHE_PUBLIC_KEY }}
 - run: nix build --no-link .#openshell-test-runner
 ```
 
