@@ -134,3 +134,22 @@ fn history_cardinality_is_bounded_and_eviction_retires_the_cursor_space() {
     assert_eq!(inner.histories.len(), MAX_HISTORIES);
     assert!(inner.bytes <= MAX_TOTAL_BYTES);
 }
+
+#[test]
+fn empty_legacy_histories_are_bounded_and_closed_ids_do_not_reopen() {
+    let logs = LegacyLogs::default();
+    logs.set_supervisor_owned("modern", true);
+    assert!(!logs.contains("modern"));
+    logs.set_supervisor_owned("deleted", false);
+    logs.close("deleted");
+    logs.set_supervisor_owned("deleted", false);
+    assert!(!logs.contains("deleted"));
+    logs.set_supervisor_owned("oldest", false);
+    for index in 0..MAX_HISTORIES {
+        logs.set_supervisor_owned(&format!("sandbox-{index}"), false);
+    }
+    assert!(!logs.contains("oldest"));
+    let inner = logs.inner.lock().unwrap();
+    assert_eq!(inner.histories.len(), MAX_HISTORIES);
+    assert_eq!(inner.bytes, 0);
+}
