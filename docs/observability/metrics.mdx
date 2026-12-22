@@ -11,21 +11,21 @@ Use gateway metrics to monitor API traffic, readiness, and capacity. Use supervi
 
 ## Scrape with Prometheus
 
-The gateway and supervisors serve Prometheus metrics at `GET /metrics`.
+Scrape `GET /metrics` on each gateway and supervisor process.
 
-| Component | Enable the listener |
-|---|---|
-| Gateway | Set `metrics_bind_address` under `[openshell.gateway]`. Helm enables the listener on `service.metricsPort` (default `9090`). Set `metrics.enabled: false` to disable it. |
-| Dedicated supervisor | Set `bind_address` or `port` under `[openshell.supervisor.metrics]` on the gateway. See [Dedicated Supervisor Metrics](/how-it-works/gateways/configuration#dedicated-supervisor-metrics). |
-| Shared supervisor in Helm | Set `supervisor.metrics.enabled: true` with `supervisor_topology` set to `gateway` or `node`. Set `supervisor.metrics.port` to change the default port (`9090`). |
+For the gateway, set `metrics_bind_address` under `[openshell.gateway]`. Helm enables the listener on `service.metricsPort` (default `9090`). Set `metrics.enabled: false` to disable it.
 
-When launching a supervisor directly, set `--metrics-bind-address` or `OPENSHELL_METRICS_BIND_ADDRESS`. Alternatively, set `--metrics-port` or `OPENSHELL_METRICS_PORT` to bind to the runtime listener IP, or to loopback when there is no runtime listener address.
+Enable the supervisor listener where you configure the process.
+
+- For gateway-managed dedicated supervisors, use `bind_address` or `port` in [Dedicated Supervisor Metrics](/how-it-works/gateways/configuration#dedicated-supervisor-metrics).
+- For shared supervisors deployed by Helm, set `supervisor.metrics.enabled: true`. Set `supervisor.metrics.port` to change the default port (`9090`).
+- For direct launches, set `--metrics-bind-address` or `OPENSHELL_METRICS_BIND_ADDRESS`. To use the runtime listener IP, set `--metrics-port` or `OPENSHELL_METRICS_PORT`. Without a runtime listener address, this port binds to loopback.
 
 <Warning>
 Scrape endpoints use unauthenticated HTTP by default. Restrict access to your monitoring system. Helm exposes the gateway metrics port on the gateway Service. The gateway supports [TLS and mTLS for scraping](/how-it-works/gateways/configuration#metrics-listener-tls).
 </Warning>
 
-On Kubernetes, scrape each pod directly so counters stay tied to one process. Discover gateway and shared supervisor pods by their named `metrics` port. Discover dedicated supervisor pods in sandbox namespaces by the label `openshell.ai/boundary-role=supervisor` and scrape the configured numeric port. Keep pod and installation labels on each target and allow the scraper to reach each port through NetworkPolicy.
+On Kubernetes, discover pods and scrape them directly so counters stay tied to one process. Use the named `metrics` port when the chart declares it. For dedicated supervisors, select pods labeled `openshell.ai/boundary-role=supervisor` in the sandbox namespaces and use the configured numeric port. Keep pod and installation labels on each target and allow scraper ingress through NetworkPolicy.
 
 KEDA needs gateway scrapes for its scale-down guard even when you scale on CPU and memory alone. See [KEDA autoscaling](/kubernetes/high-availability#autoscale-on-cpu-memory-and-capacity-with-keda) for scrape labels and topology-specific metrics.
 
