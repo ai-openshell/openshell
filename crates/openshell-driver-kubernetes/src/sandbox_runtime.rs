@@ -335,6 +335,25 @@ pub fn with_runtime_class(mut pod: Pod, class: &str) -> Pod {
     pod
 }
 
+pub fn apply_workspace_placement(pod: &mut Pod, placement: &crate::config::WorkspacePlacement) {
+    let Some(spec) = pod.spec.as_mut() else {
+        return;
+    };
+    if !placement.node_selector.is_empty() {
+        spec.node_selector
+            .get_or_insert_default()
+            .extend(placement.node_selector.clone());
+    }
+    if !placement.tolerations.is_empty() {
+        spec.tolerations.get_or_insert_default().extend(
+            placement
+                .tolerations
+                .iter()
+                .map(crate::config::PlacementToleration::to_kubernetes),
+        );
+    }
+}
+
 #[allow(clippy::too_many_arguments, clippy::similar_names)]
 pub fn supervisor_pod(
     namespace: &str,

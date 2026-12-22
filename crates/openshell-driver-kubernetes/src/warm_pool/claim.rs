@@ -648,6 +648,7 @@ impl KubernetesComputeDriver {
         let names = record.names();
         let physical_id = record.physical_id();
         let (data, env) = self.warm_runtime_shape(
+            &record.workspace,
             sandbox.spec.as_ref(),
             &physical_id,
             &names,

@@ -3101,6 +3101,23 @@ fn dedicated_validation_accepts_a_previous_reconcilers_literal_trace_context() {
     assert!(validate_dedicated_pod(&stored, &expected).is_err());
 }
 
+#[test]
+fn dedicated_validation_binds_requested_tolerations_as_a_prefix() {
+    let requested = json!({"key": "team", "value": "team-a", "effect": "NoSchedule"});
+    let defaulted = json!({"key": "node.kubernetes.io/not-ready", "operator": "Exists", "effect": "NoExecute", "tolerationSeconds": 300});
+    let pod = |tolerations: Value| -> Pod {
+        serde_json::from_value(json!({"spec": {
+            "containers": [{"name": "supervisor"}],
+            "tolerations": tolerations,
+        }}))
+        .unwrap()
+    };
+    let expected = pod(json!([requested]));
+    validate_dedicated_pod(&pod(json!([requested, defaulted])), &expected).unwrap();
+    assert!(validate_dedicated_pod(&pod(json!([defaulted, requested])), &expected).is_err());
+    assert!(validate_dedicated_pod(&pod(json!([])), &expected).is_err());
+}
+
 #[tokio::test]
 async fn dedicated_warm_claim_persists_credentials_without_projecting_or_replacing_pods() {
     let state = Arc::new(Mutex::new(State::default()));

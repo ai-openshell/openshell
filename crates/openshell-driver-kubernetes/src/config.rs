@@ -736,6 +736,10 @@ pub struct KubernetesComputeConfig {
     /// Operator-required node labels for newly created workload Pod templates.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub sandbox_node_selector: BTreeMap<String, String>,
+    /// Per-workspace scheduling for new sandbox Pods, keyed by workspace name.
+    /// Requires `workspace_mode = "managed"`.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub workspace_placement: BTreeMap<String, WorkspacePlacement>,
     /// Kubernetes `runtimeClassName` for dedicated supervisor pods. Set only
     /// by the gateway administrator; sandbox creators cannot change it, and
     /// it never inherits the workload class. Empty (default) = omit the field.
@@ -780,6 +784,89 @@ pub struct KubernetesComputeConfig {
     /// When empty and `sandbox_uid` is set, defaults to the resolved UID.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sandbox_gid: Option<u32>,
+}
+
+/// Operator-owned scheduling for one managed workspace's sandbox Pods.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct WorkspacePlacement {
+    /// Merged over `sandbox_node_selector` for workload Pods; a key here wins.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub node_selector: BTreeMap<String, String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub tolerations: Vec<PlacementToleration>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PlacementToleration {
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub key: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub operator: Option<TolerationOperator>,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub value: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub effect: Option<TaintEffect>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub toleration_seconds: Option<i64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TolerationOperator {
+    Equal,
+    Exists,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TaintEffect {
+    NoSchedule,
+    PreferNoSchedule,
+    NoExecute,
+}
+
+impl PlacementToleration {
+    fn validate(&self) -> Result<(), String> {
+        if self.key.is_empty() {
+            if self.operator != Some(TolerationOperator::Exists) {
+                return Err("a toleration without a key requires operator \"Exists\"".into());
+            }
+        } else if !is_label_key(&self.key) {
+            return Err(format!("invalid toleration key {:?}", self.key));
+        }
+        if self.operator == Some(TolerationOperator::Exists) {
+            if !self.value.is_empty() {
+                return Err(format!(
+                    "toleration {:?} with operator \"Exists\" must not set a value",
+                    self.key
+                ));
+            }
+        } else if !self.value.is_empty() && !is_qualified_name_segment(&self.value) {
+            return Err(format!(
+                "invalid toleration value {:?} for {:?}",
+                self.value, self.key
+            ));
+        }
+        if self.toleration_seconds.is_some() && self.effect != Some(TaintEffect::NoExecute) {
+            return Err(format!(
+                "toleration {:?} sets toleration_seconds without effect \"NoExecute\"",
+                self.key
+            ));
+        }
+        Ok(())
+    }
+
+    #[must_use]
+    pub fn to_kubernetes(&self) -> k8s_openapi::api::core::v1::Toleration {
+        let text = |value: &str| (!value.is_empty()).then(|| value.to_string());
+        k8s_openapi::api::core::v1::Toleration {
+            key: text(&self.key),
+            operator: self.operator.map(|operator| format!("{operator:?}")),
+            value: text(&self.value),
+            effect: self.effect.map(|effect| format!("{effect:?}")),
+            toleration_seconds: self.toleration_seconds,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -868,6 +955,7 @@ impl Default for KubernetesComputeConfig {
             workspace_storage_class: String::new(),
             default_runtime_class_name: String::new(),
             sandbox_node_selector: BTreeMap::new(),
+            workspace_placement: BTreeMap::new(),
             supervisor_runtime_class_name: String::new(),
             allowed_pod_annotations: Vec::new(),
             allowed_pod_labels: Vec::new(),
@@ -902,6 +990,7 @@ impl KubernetesComputeConfig {
         self.validate_workspace_mode()?;
         self.validate_workspace_sizes()?;
         self.validate_sandbox_node_selector()?;
+        self.validate_workspace_placement()?;
         self.validate_provider_spiffe_workload_api_socket_path()?;
         self.validate_sandbox_identity_config()?;
         self.validate_proxy_uid()?;
@@ -963,22 +1052,56 @@ impl KubernetesComputeConfig {
     }
 
     pub(crate) fn validate_sandbox_node_selector(&self) -> Result<(), String> {
-        for (key, value) in &self.sandbox_node_selector {
-            let (prefix, name) = key
-                .split_once('/')
-                .map_or((None, key.as_str()), |(prefix, name)| (Some(prefix), name));
-            if prefix.is_some_and(|prefix| !is_dns1123_subdomain(prefix))
-                || !is_qualified_name_segment(name)
+        validate_node_selector("sandbox_node_selector", &self.sandbox_node_selector)
+    }
+
+    pub(crate) fn validate_workspace_placement(&self) -> Result<(), String> {
+        if self.workspace_placement.is_empty() {
+            return Ok(());
+        }
+        if self.workspace_mode != WorkspaceMode::Managed {
+            return Err("workspace_placement requires workspace_mode = \"managed\"".into());
+        }
+        for (workspace, placement) in &self.workspace_placement {
+            if workspace.len() > MAX_WORKSPACE_NAME_LEN
+                || !is_dns_1123_label(workspace)
+                || workspace.contains("--")
             {
-                return Err(format!("sandbox_node_selector: invalid label key {key:?}"));
-            }
-            if !value.is_empty() && !is_qualified_name_segment(value) {
                 return Err(format!(
-                    "sandbox_node_selector: invalid label value {value:?} for {key:?}"
+                    "workspace_placement: invalid workspace name {workspace:?}"
                 ));
+            }
+            validate_node_selector(
+                &format!("workspace_placement.{workspace}.node_selector"),
+                &placement.node_selector,
+            )?;
+            for toleration in &placement.tolerations {
+                toleration
+                    .validate()
+                    .map_err(|err| format!("workspace_placement.{workspace}.tolerations: {err}"))?;
             }
         }
         Ok(())
+    }
+
+    /// Operator placement for a managed workspace's sandbox Pods.
+    #[must_use]
+    pub fn workspace_placement(&self, workspace: &str) -> Option<&WorkspacePlacement> {
+        self.workspace_placement.get(workspace)
+    }
+
+    /// Placement for the managed workspace that owns `namespace`.
+    #[must_use]
+    pub fn workspace_placement_for_namespace(
+        &self,
+        namespace: &str,
+    ) -> Option<&WorkspacePlacement> {
+        if self.workspace_mode != WorkspaceMode::Managed {
+            return None;
+        }
+        namespace
+            .strip_prefix(&managed_namespace_prefix(&self.gateway_id))
+            .and_then(|workspace| self.workspace_placement.get(workspace))
     }
 
     fn validate_bootstrap_windows(&self) -> Result<(), String> {
@@ -1533,6 +1656,30 @@ pub fn validate_managed_namespace_name(gateway_id: &str, workspace: &str) -> Res
         return Err(format!(
             "managed namespace '{ns}' (from workspace '{workspace}') is not a valid DNS-1123 label"
         ));
+    }
+    Ok(())
+}
+
+/// Longest workspace name the gateway accepts.
+const MAX_WORKSPACE_NAME_LEN: usize = 19;
+
+fn is_label_key(key: &str) -> bool {
+    let (prefix, name) = key
+        .split_once('/')
+        .map_or((None, key), |(prefix, name)| (Some(prefix), name));
+    prefix.is_none_or(is_dns1123_subdomain) && is_qualified_name_segment(name)
+}
+
+fn validate_node_selector(field: &str, selector: &BTreeMap<String, String>) -> Result<(), String> {
+    for (key, value) in selector {
+        if !is_label_key(key) {
+            return Err(format!("{field}: invalid label key {key:?}"));
+        }
+        if !value.is_empty() && !is_qualified_name_segment(value) {
+            return Err(format!(
+                "{field}: invalid label value {value:?} for {key:?}"
+            ));
+        }
     }
     Ok(())
 }
@@ -2164,6 +2311,133 @@ mod tests {
                     .unwrap_err()
                     .contains("sandbox_node_selector")
             );
+        }
+    }
+
+    fn managed_placement_config() -> KubernetesComputeConfig {
+        toml::from_str(
+            r#"
+            workspace_mode = "managed"
+            gateway_id = "gw"
+
+            [workspace_placement.team-a]
+            node_selector = { "openshell.ai/pool" = "team-a" }
+            tolerations = [
+                { key = "team", value = "team-a", effect = "NoSchedule" },
+                { operator = "Exists", effect = "NoExecute", toleration_seconds = 30 },
+            ]
+            "#,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn workspace_placement_parses_and_resolves_managed_namespaces() {
+        let cfg = managed_placement_config();
+        cfg.validate_configuration().unwrap();
+        let placement = cfg.workspace_placement("team-a").unwrap();
+        assert_eq!(placement.node_selector["openshell.ai/pool"], "team-a");
+        assert_eq!(
+            placement.tolerations[0].to_kubernetes(),
+            k8s_openapi::api::core::v1::Toleration {
+                key: Some("team".into()),
+                value: Some("team-a".into()),
+                effect: Some("NoSchedule".into()),
+                ..Default::default()
+            }
+        );
+        assert_eq!(
+            placement.tolerations[1].to_kubernetes(),
+            k8s_openapi::api::core::v1::Toleration {
+                operator: Some("Exists".into()),
+                effect: Some("NoExecute".into()),
+                toleration_seconds: Some(30),
+                ..Default::default()
+            }
+        );
+        assert_eq!(
+            cfg.workspace_placement_for_namespace("openshell-gw-team-a"),
+            Some(placement)
+        );
+        assert!(cfg.workspace_placement("team-b").is_none());
+        assert!(
+            cfg.workspace_placement_for_namespace("openshell-gw-team-b")
+                .is_none()
+        );
+        assert!(cfg.workspace_placement_for_namespace("team-a").is_none());
+    }
+
+    #[test]
+    fn workspace_placement_rejects_unknown_fields_and_values() {
+        for input in [
+            "[workspace_placement.team-a]\nnodeSelector = { pool = \"a\" }",
+            "[workspace_placement.team-a]\ntolerations = [{ key = \"a\", efect = \"NoSchedule\" }]",
+            "[workspace_placement.team-a]\ntolerations = [{ key = \"a\", operator = \"In\" }]",
+            "[workspace_placement.team-a]\ntolerations = [{ key = \"a\", effect = \"NoRun\" }]",
+        ] {
+            assert!(
+                toml::from_str::<KubernetesComputeConfig>(input).is_err(),
+                "{input}"
+            );
+        }
+    }
+
+    #[test]
+    fn workspace_placement_validation_names_the_invalid_setting() {
+        let base = managed_placement_config();
+        let placement = base.workspace_placement["team-a"].clone();
+        let expect_error = |cfg: KubernetesComputeConfig, fragment: &str| {
+            let err = cfg.validate_configuration().unwrap_err();
+            assert!(err.contains(fragment), "{err:?} lacks {fragment:?}");
+        };
+
+        for mode in [WorkspaceMode::Shared, WorkspaceMode::Operator] {
+            let mut cfg = base.clone();
+            cfg.workspace_mode = mode;
+            cfg.operator_namespace_label = Some("openshell.ai/workspace=true".into());
+            expect_error(cfg, "requires workspace_mode = \"managed\"");
+        }
+        for name in ["Team-A", "team--a", "-team", &"a".repeat(20)] {
+            let mut cfg = base.clone();
+            cfg.workspace_placement = BTreeMap::from([(name.to_string(), placement.clone())]);
+            expect_error(cfg, "invalid workspace name");
+        }
+        for (key, value) in [("Bad.example/pool", "a"), ("pool", "bad value")] {
+            let mut cfg = base.clone();
+            cfg.workspace_placement
+                .get_mut("team-a")
+                .unwrap()
+                .node_selector = BTreeMap::from([(key.to_string(), value.to_string())]);
+            expect_error(cfg, "workspace_placement.team-a.node_selector");
+        }
+        for toleration in [
+            PlacementToleration {
+                value: "a".into(),
+                ..Default::default()
+            },
+            PlacementToleration {
+                key: "team".into(),
+                operator: Some(TolerationOperator::Exists),
+                value: "team-a".into(),
+                ..Default::default()
+            },
+            PlacementToleration {
+                key: "team".into(),
+                effect: Some(TaintEffect::NoSchedule),
+                toleration_seconds: Some(10),
+                ..Default::default()
+            },
+            PlacementToleration {
+                key: "bad key".into(),
+                ..Default::default()
+            },
+        ] {
+            let mut cfg = base.clone();
+            cfg.workspace_placement
+                .get_mut("team-a")
+                .unwrap()
+                .tolerations = vec![toleration];
+            expect_error(cfg, "workspace_placement.team-a.tolerations");
         }
     }
 

@@ -720,7 +720,10 @@ For sandbox workload placement, check `sandbox_node_selector` under
 `spec.nodeSelector` and scheduling events. The selected RuntimeClass can add
 requirements or reject conflicting selector values. With
 `supervisor_topology = "node"`, verify that the supervisor DaemonSet covers the
-selected nodes. Sandbox stop/start retains the stored selector.
+selected nodes. Sandbox stop/start retains the stored selector. In managed
+workspace mode, also check `workspace_placement.<workspace>`: its
+`node_selector` overrides gateway-wide keys and its tolerations are appended,
+for both workload and dedicated supervisor Pods in that workspace.
 
 #### Additional destination CA ConfigMap
 

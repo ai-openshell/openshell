@@ -1871,6 +1871,9 @@ workspace_default_storage_size = "10Gi"
 # default_runtime_class_name   = "kata-containers"
 # Required node labels for newly created sandbox workload Pod templates.
 # sandbox_node_selector       = { "example.com/node-pool" = "sandboxes" }
+# Node labels and tolerations for one managed workspace's new sandbox Pods.
+# Requires workspace_mode = "managed".
+# workspace_placement = { team-a = { node_selector = { "openshell.ai/pool" = "team-a" }, tolerations = [{ key = "team", value = "team-a", effect = "NoSchedule" }] } }
 # Kubernetes RuntimeClass for dedicated supervisor pods. Only the administrator
 # sets it. It never inherits the workload class. Empty (default) = omit.
 # supervisor_runtime_class_name = "kata-supervisor"
@@ -1950,6 +1953,20 @@ rejects conflicting values for the same key. Allowed per-sandbox or template
 selectors can add requirements but cannot override gateway requirements.
 Existing sandboxes keep their stored selectors on stop/start; recreate them to
 pick up a selector change.
+
+Set `workspace_placement` to pin a managed workspace's sandboxes to its own
+nodes. Each key is a workspace name, and each entry accepts `node_selector`
+and `tolerations` (`key`, `operator`, `value`, `effect`,
+`toleration_seconds`). For workload Pods, including warm capacity, the
+workspace `node_selector` is merged over `sandbox_node_selector`, and the
+workspace value wins when both set the same key. Its tolerations are appended
+to any template tolerations. Dedicated supervisor Pods for that workspace get
+only the workspace `node_selector` and tolerations. Workspaces without an entry
+keep the gateway-wide behavior. The gateway rejects `workspace_placement` at
+startup unless `workspace_mode = "managed"`, and rejects invalid workspace
+names, label keys or values, and tolerations. See
+[Workspaces on Kubernetes](/kubernetes/workspaces#pin-a-workspace-to-its-own-nodes)
+for an example.
 
 The Kubernetes driver always creates the workload `NetworkPolicy` before
 releasing a sandbox Pod. Your cluster CNI must enforce ingress and egress

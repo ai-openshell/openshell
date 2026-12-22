@@ -18,8 +18,8 @@ pub use config::{
     DEFAULT_GATEWAY_ID, DEFAULT_SANDBOX_SERVICE_ACCOUNT_NAME, DEFAULT_WORKSPACE_MAX_STORAGE_SIZE,
     DEFAULT_WORKSPACE_STORAGE_SIZE, KubernetesComputeConfig, KubernetesControlConnection,
     KubernetesImagePullPolicy, KubernetesSandboxRuntimeConfig, ManagedSshIngressConfig,
-    SharedSupervisorConfig, SupervisorTopology, WorkspaceMode, WorkspaceVolume,
-    managed_namespace_prefix,
+    PlacementToleration, SharedSupervisorConfig, SupervisorTopology, WorkspaceMode,
+    WorkspacePlacement, WorkspaceVolume, managed_namespace_prefix,
 };
 pub use driver::{KubernetesComputeDriver, KubernetesDriverError};
 pub use grpc::ComputeDriverService;

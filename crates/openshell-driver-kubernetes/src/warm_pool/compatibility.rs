@@ -20,8 +20,14 @@ impl KubernetesComputeDriver {
         let names = SandboxRuntimeNames::for_generation(physical_id, physical_id);
         let namespace = self.warm_runtime_namespace(&pool.workspace).await?;
         let (uid, gid) = self.warm_namespace_identity(&namespace).await?;
-        let workload =
-            self.warm_runtime_shape(Some(&desired.spec), physical_id, &names, uid, gid)?;
+        let workload = self.warm_runtime_shape(
+            &pool.workspace,
+            Some(&desired.spec),
+            physical_id,
+            &names,
+            uid,
+            gid,
+        )?;
         let supervisor = if let Some(shared) = &self.shared_supervisor {
             let config = shared.config();
             serde_json::json!({
