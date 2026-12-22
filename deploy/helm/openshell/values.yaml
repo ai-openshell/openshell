@@ -515,8 +515,6 @@ gatewayConfig:
   openshell:
     version: 2
   openshell.gateway:
-    # -- (int) Seconds membership must stay unchanged before the gateway or supervisor scale-in guard clears. Omitted by default to keep older gateway images compatible; supporting gateways default to 30. Zero skips the timed wait; ownership and capacity checks still apply. Restart gateways to apply.
-    membership_settle_secs: null
     # openshell.gateway.spiffe_broker enables gateway-owned sandbox JWT-SVID
     # acquisition over mTLS. Configure node_local_port or endpoint, an exact or
     # cluster-scoped peer identity, the Workload API socket, and the stable sandbox
