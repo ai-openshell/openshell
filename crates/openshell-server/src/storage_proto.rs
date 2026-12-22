@@ -256,13 +256,13 @@ mod tests {
     // The unused legacy lease message and envelope field are deprecated.
     // Peer discovery notifications now carry an explicit workspace selector.
     const PUBLIC_RPC_SCHEMA_SHA256: &str =
-        "1480f838b240f48cfa1b7a53b4438c9f554db4dbb7ae8bdeb1af55f6a436afac";
+        "46f7be922f88577a71eb6d4922226fd66495695149578326d38af52e281b5285";
     // The storage.v2 refresh root adds retired handles and the first mint's
     // provider revision. All fields from the prior root retain their wire tags.
     const DURABLE_SCHEMA_SHA256: &str =
-        "d3e71c165a719efc14c5b013d75288a9bd0afd53943374f52c4362734f41ae22";
+        "0276460db8be29738dfbf19eb94c72ded4c85ae6f1683b639a4223badc66ab92";
     const PUBLIC_DURABLE_OVERLAP_SHA256: &str =
-        "36719727c7cb1c9fdfbd3d1db627414063faa4d28f36542b83a370476f874919";
+        "aa89dd2f0bd8c2bf00e5f069dd57dcc3ef15bff20a47d9e69c263b5ba913aaf3";
     // Encoded with the schema that omitted stable_placeholder. Keep these
     // bytes fixed so the current encoder cannot hide a compatibility change.
     const LEGACY_STATIC_PROFILE: &str = "0a240a116c65676163792d70726f66696c652d6964120d6c65676163792d737461746963280712510a0d6c65676163792d73746174696312184c6567616379207374617469632063726564656e7469616c2a260a076170695f6b65791a1153594e5448455449435f4150495f4b455920012a06626561726572";
@@ -824,9 +824,9 @@ mod tests {
                 overlap_hash.as_str(),
             ),
             (
-                (374, 32),
-                (105, 23),
-                (89, 23),
+                (377, 34),
+                (106, 23),
+                (90, 23),
                 PUBLIC_RPC_SCHEMA_SHA256,
                 DURABLE_SCHEMA_SHA256,
                 PUBLIC_DURABLE_OVERLAP_SHA256
@@ -907,6 +907,11 @@ mod tests {
         assert!(!crate::policy_store::permits_initial_static_policy_repair(
             &sandbox
         ));
+        let resources = openshell_core::proto::ResourceRequirements::decode(&[10, 0][..]).unwrap();
+        assert!(resources.gpu.is_some());
+        assert!(resources.sampled_budget.is_none());
+        let health = openshell_core::proto::HealthResponse::decode(&[8, 1][..]).unwrap();
+        assert!(!health.supports_sampled_resource_budget);
         assert_eq!(sandbox.encode_to_vec(), bytes);
     }
 
