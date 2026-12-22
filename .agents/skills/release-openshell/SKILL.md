@@ -83,6 +83,10 @@ immutable version and advance latest only for a newer version.
 
 Watch the stable release run and report its result.
 
+After stable publication, follow the desktop pin bump step in
+[`release-captain`](../release-captain/SKILL.md#tuesday-cut-the-release), including
+approval after required CI passes or analysis and an acknowledged handoff if it fails.
+
 ## Python SDK
 
 Core no longer builds or publishes the Python SDK for releases. The stable, prerelease, and rolling `dev` GitHub Releases carry no wheel, and nothing in core publishes to PyPI. `openshell` `0.1.7` is the last core-built wheel. From `0.1.8` on, [ai-openshell/sdk-python](https://github.com/ai-openshell/sdk-python) publishes `openshell` on the same day as each stable core release, once its update PR for the core tag merges.

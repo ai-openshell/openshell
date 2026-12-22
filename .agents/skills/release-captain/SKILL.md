@@ -1,6 +1,6 @@
 ---
 name: release-captain
-description: Run the weekly OpenShell release captain checklist. Monday checks the pre-release train, triages failures and the compatibility review, and drafts the coordination post. Tuesday promotes the qualified pre-release after approval, verifies publication, and starts the next train. Trigger keywords - release captain, weekly release, Tuesday release, cut the release, release checklist, pre-release status, release train, start next train, stable release.
+description: Run the weekly OpenShell release captain checklist. Monday checks the pre-release train, triages failures and the compatibility review, and drafts the coordination post. Tuesday promotes the qualified pre-release after approval, verifies publication, follows the desktop pin bump, and starts the next train. Trigger keywords - release captain, weekly release, Tuesday release, cut the release, release checklist, pre-release status, release train, start next train, stable release.
 metadata:
   internal: true
 ---
@@ -9,17 +9,30 @@ metadata:
 
 OpenShell publishes a stable release every Tuesday from a qualified
 pre-release ([RFC 0014](../../../rfc/0014-release-stability/README.md)). The
-release captain keeps the week's pre-release train green, coordinates the last
-merges, cuts the release, and starts the next train.
+release captain oversees the release processes: keeps the week's pre-release
+train moving, coordinates the last merges, cuts and verifies the release,
+follows the desktop pin bump, and starts the next train.
+
+## Captain's responsibilities
+
+The captain makes sure the release processes happen, including updating the
+OpenShell pin in `ai-openshell/desktop`. For a desktop bump, the captain approves
+the PR once required CI passes. If CI fails, the captain analyzes the failure
+and flags it to a desktop maintainer or contributor responsible for the affected
+code, with the PR, failed checks, and findings. The captain's failure-handling
+duty ends when that person acknowledges the problem and confirms they are
+investigating it; sending a notification alone is not a handoff. Record the
+owner and acknowledgement in the PR or coordination thread. The captain may
+choose to fix it, but is not required to do so.
 
 ## How to use this skill
 
 | When | Ask | What happens |
 |---|---|---|
-| The week before your turn | "I'm release captain next week. Is the train ready?" | Checks that the next version's `-pre.1` exists. If not, ask this week's captain to start the train (Tuesday step 6). Then check each weekday that Auto-Tag's pre-release ran and passed (`gh run list --workflow release-prerelease.yml --limit 3`), and fix failures as they happen (Monday step 3) instead of on Monday. |
+| The week before your turn | "I'm release captain next week. Is the train ready?" | Checks that the next version's `-pre.1` exists. If not, ask this week's captain to start the train (Tuesday step 7). Then check each weekday that Auto-Tag's pre-release ran and passed (`gh run list --workflow release-prerelease.yml --limit 3`), and address failures as they happen (Monday step 3) instead of on Monday. |
 | Monday | "Run the release captain Monday checklist." | Monday steps 1–4. |
 | A pre-release failed | "`vX.Y.Z-pre.N` failed, help me fix it." | Monday step 3 and Recovery. |
-| Tuesday | "Cut the release." | Tuesday steps 1–6, ending with starting the next train. |
+| Tuesday | "Cut the release." | Tuesday steps 1–7, including the desktop bump and ending with starting the next train. |
 
 ## Guardrails
 
@@ -89,7 +102,7 @@ git worktree remove --force "$wt"
    gh run view "$RUN" --log-failed
    ```
 
-   If the next version has no `-pre.1`, start the train (Tuesday step 6).
+   If the next version has no `-pre.1`, start the train (Tuesday step 7).
 
 2. **Triage the compatibility review** when enabled for the candidate's run.
    Both Codex review jobs are temporarily skipped pending fixes; skip this step
@@ -121,7 +134,7 @@ git worktree remove --force "$wt"
    gh workflow run release-auto-tag.yml --ref main
    ```
 
-   Tag a specific commit by hand (as in Tuesday step 6) only when the tip of
+   Tag a specific commit by hand (as in Tuesday step 7) only when the tip of
    `main` isn't the commit you want.
 
 4. **Draft the coordination post.** Start a thread in the OpenShell channel of
@@ -181,7 +194,60 @@ git worktree remove --force "$wt"
    gh release view "$VERSION" --json isPrerelease,publishedAt,assets --jq '{isPrerelease, publishedAt, assets: (.assets | length)}'
    ```
 
-5. **Close the loop.** Draft a short reply to the coordination thread. Point
+5. **Follow the desktop pin bump.** After stable publication, check
+   `ai-openshell/desktop`'s `OpenShell Pin Bump` workflow. It runs every six hours
+   and selects the highest OpenShell tag, including prereleases. It requires
+   `ghcr.io/ai-openshell/openshell/test-inputs:<core-sha>` before opening a PR
+   that updates `flake.lock` and the Cargo lockfiles.
+
+   Find the bump by the released core revision, not just the version in its
+   title: a stable tag and its qualified prerelease share a commit, and the
+   bump may already have opened or merged for that prerelease.
+
+   ```shell
+   CORE_SHA=$(gh api "repos/ai-openshell/openshell/commits/$VERSION" --jq .sha)
+   gh pr list --repo ai-openshell/desktop --state all --head "openshell-pin/$CORE_SHA" --json number,title,state,url,headRefOid
+   gh run list --repo ai-openshell/desktop --workflow openshell-bump.yml --limit 5
+   ```
+
+   If desktop already pins that revision or a newer descendant, record it and
+   avoid a duplicate bump or downgrade. Otherwise, if the bump is missing,
+   inspect the workflow run and Recovery below. After approval, request the
+   intended tag explicitly rather than waiting for a schedule that could select
+   a newer prerelease:
+
+   ```shell
+   gh workflow run openshell-bump.yml --repo ai-openshell/desktop --ref main -f tag="$VERSION"
+   ```
+
+   Once the PR exists, inspect its diff, core pin, current head SHA, and required
+   checks. A successful Pin Bump workflow does not mean the PR's own CI passed.
+
+   ```shell
+   PR=<desktop-pr-number>
+   gh pr view "$PR" --repo ai-openshell/desktop --json url,state,headRefOid,reviewDecision,autoMergeRequest
+   gh pr diff "$PR" --repo ai-openshell/desktop
+   gh pr checks "$PR" --repo ai-openshell/desktop --required
+   ```
+
+   Check required build and test CI separately from `OpenShell / Maintainer
+   Approval`: that gate runs on reviews and can be pending until the captain
+   approves. When build and test CI passes, the captain approves the current PR
+   head after operator approval under Guardrails. Follow desktop's normal merge policy;
+   confirm the bump merges, or arrange the remaining merge action with a
+   desktop maintainer if automerge is unavailable. Do not bypass required checks
+   or approvals. Automerge support is tracked in
+   [desktop #169](https://github.com/ai-openshell/desktop/issues/169).
+
+   If CI fails, inspect the failed jobs and logs, summarize the likely cause,
+   and contact the appropriate desktop maintainer or contributor. Use desktop's
+   `MAINTAINERS.md` and the failing code's owners or recent contributors to find
+   the right person. Complete the
+   acknowledged handoff described in Captain's responsibilities; fixing the
+   failure and waiting for the repaired PR to merge are optional for the captain.
+   Keep the recorded status clear that the bump is still blocked.
+
+6. **Close the loop.** Draft a short reply to the coordination thread. Point
    to the release notes rather than repeating them:
 
    ```text
@@ -195,8 +261,10 @@ git worktree remove --force "$wt"
    ```
 
    After approval, move the milestone's open items to the next milestone.
+   Include the desktop bump PR and whether it merged, awaits approval or merge,
+   or has a failure acknowledged by a named owner.
 
-6. **Start the next train.** This is this week's captain's last duty. Until the
+7. **Start the next train.** This is this week's captain's last duty. Until the
    next `-pre.1` exists, Auto-Tag skips. Agree with the maintainers on patch
    (the default) or minor
    ([version selection](../../../rfc/0014-release-stability/release-version-selection.md)).
@@ -218,8 +286,9 @@ git worktree remove --force "$wt"
    git push origin "refs/tags/$NEXT"
    ```
 
-   You're done when that `Pre-release` run passes, or its failure is handed to
-   next week's captain.
+   The next train is ready when that `Pre-release` run passes, or its failure is
+   handed to next week's captain. Also complete the desktop bump step through
+   merge or an acknowledged failure handoff.
 
 ## Recovery
 
@@ -228,6 +297,8 @@ git worktree remove --force "$wt"
 | Transient infrastructure failure in a pre-release, including a registry push | After approval, `gh run rerun <run-id> --failed`. `Release` won't select the run until all of it passes. |
 | Pre-release run ends in `startup_failure` | The workflow file is invalid at that commit. Fix it in a new `-pre.N` (Monday step 3). |
 | Code defect or `Cargo Deny` advisory | Rerunning won't help. Fix it in a new `-pre.N` (Monday step 3). |
+| Desktop bump missing or skipped | Check `openshell-bump.yml` in `ai-openshell/desktop` and its logs. Confirm the released core revision's `test-inputs` bundle exists; a missing bundle or failed update prevents the PR from opening. Scheduled runs skip previously proposed revisions, including closed PRs, and revisions not ahead of the current pin. Reuse an open bump for the same SHA, and accept an already updated pin. After approval, dispatch with `-f tag="$VERSION"` to retry a closed bump or request the intended tag once inputs are available. Do not downgrade a newer pin. |
+| Desktop bump workflow or PR CI failed | Analyze the failed jobs and logs, then send the PR or run link and findings to the appropriate desktop maintainer or contributor. Record their acknowledgement and confirmation that they are investigating before considering the handoff complete. The captain may fix it, but the duty ends at that handoff. |
 | `Release` fails after selection | After approval, rerun only the failed jobs that haven't published. If the run's artifacts expired or its jobs were skipped, dispatch `Release` again with `-f tag=vX.Y.Z`; it publishes only what is missing. `sign-oci-artifacts` signs only what its own run built: if it fails on a kept image or chart, rerun the failed jobs of the run that published it, or release the next patch version. Never rerun all jobs (`gh run rerun <run-id>` without `--failed`) once anything is published: the rebuild cannot sign what is published. |
 
 ## Related
