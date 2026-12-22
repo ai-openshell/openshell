@@ -1153,6 +1153,23 @@ pub(crate) async fn run_server(
                  token, but the compute driver registered no ServiceAccount for shared supervisors",
             ));
         }
+        let verifier = state.supervisor_authenticator.clone().unwrap_or_else(|| {
+            Arc::new(auth::supervisor_token::SupervisorTokenAuthenticator::new(
+                authority.clone(),
+            ))
+        });
+        controller.set_credential_verifier(Arc::new(move |refresh| {
+            let verifier = verifier.clone();
+            Box::pin(async move {
+                verifier
+                    .verify(
+                        &refresh.supervisor_token,
+                        Some(refresh.identity_token.as_str()),
+                    )
+                    .await
+                    .map_err(|rejection| rejection.status)
+            })
+        }));
         supervisor_pool::SupervisorPool::new(
             state.store.clone(),
             controller.clone(),
