@@ -3660,7 +3660,7 @@ mod tests {
                 .headers_mut()
                 .insert(http::header::ORIGIN, origin.parse().unwrap());
             let status = match tokio_tungstenite::connect_async(request).await {
-                Ok((_, response)) => response.status(),
+                Ok(_) => panic!("unexpected WebSocket upgrade for Origin: {origin}"),
                 Err(Error::Http(response)) => response.status(),
                 Err(error) => panic!("unexpected WebSocket handshake error: {error}"),
             };
