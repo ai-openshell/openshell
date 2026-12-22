@@ -8,7 +8,7 @@ output as the repository variable `NIX_CACHE_PUBLIC_KEY`. Set the variable
 last: it enables both jobs. Confirm Actions allows `google-github-actions/auth`
 and `id-token: write` for Google Workload Identity Federation.
 
-The pilot expects Terraform to provision `nix-cache-info`. If an archive
+The bucket must already contain `nix-cache-info`. If an archive
 expires before its `.narinfo`, readers can fall back. `nix copy` may skip
 that path until the metadata expires and a later push republishes it.
 
