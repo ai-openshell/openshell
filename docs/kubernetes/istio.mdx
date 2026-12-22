@@ -11,13 +11,13 @@ Use Istio CNI with sidecars to add mesh mTLS to OpenShell workload, supervisor,
 and gateway Pods while OpenShell's supervisor continues to enforce workload
 network policy. This guide includes all three components in the mesh.
 
-| Component | Namespace | Istio sidecar | Role |
+| Component | Namespace | Mesh enrollment | Role |
 | --- | --- | --- | --- |
-| Workload Pod | Sandbox namespace | Yes (`trusted_sidecar`) | Runs the workload under supervisor-enforced network and DNS policy |
-| Dedicated supervisor Pod | Sandbox namespace | Yes (`trusted_sidecar`) | Enforces sandbox policy; originates mTLS to mesh destinations |
-| Shared supervisor Pod (`gateway` or `node`) | Gateway namespace | Yes | Hosts multiple sandboxes; connects to the gateway over native TLS inside mesh mTLS |
-| Gateway Pod | Gateway namespace | Yes | Serves the control plane with native OpenShell TLS preserved (`service.appProtocol: tcp`) |
-| Certificate hook Jobs (`pkiInitJob`) | Gateway namespace | No | Provisions native OpenShell certificates |
+| Workload Pod | Sandbox namespace | Enrolled | Runs the workload under supervisor-enforced network and DNS policy |
+| Dedicated supervisor Pod | Sandbox namespace | Enrolled | Enforces sandbox policy and connects to mesh destinations |
+| Shared supervisor Pod | Gateway namespace | Enrolled | Enforces policy for multiple sandboxes |
+| Gateway Pod | Gateway namespace | Enrolled | Serves the API and coordinates sandboxes |
+| Certificate setup Jobs | Gateway namespace | Excluded | Provisions OpenShell certificates |
 
 <Warning>
 Use Istio CNI with sidecars for sandbox Pods. Without Istio CNI, sidecar
