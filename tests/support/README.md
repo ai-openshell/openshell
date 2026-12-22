@@ -12,6 +12,7 @@
 | Inspect Kubernetes resources | [kube](kube/src/lib.rs) |
 | Inspect a shared supervisor pool | [shared-supervisor](shared-supervisor/src/lib.rs) |
 | Query the gateway's Docker or Podman engine | [container-engine](container-engine/src/lib.rs) |
+| Compare Podman user namespace UID mappings | [podman](podman/src/lib.rs) |
 | Inspect sandbox state inside the VM driver | [vm](vm/src/lib.rs) |
 
 Keep test-specific code in its suite.
