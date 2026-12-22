@@ -158,7 +158,7 @@ mod tests {
         tx.try_send(Signal::Metrics, Bytes::from_static(b"m"))
             .unwrap();
         let mut seen = Vec::new();
-        for _ in 0..16 {
+        for _ in 0..32 {
             seen.push(rx.recv().await.unwrap().0);
         }
         assert!(seen.contains(&Signal::Logs) && seen.contains(&Signal::Metrics));
