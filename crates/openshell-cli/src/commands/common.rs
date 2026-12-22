@@ -1570,9 +1570,18 @@ mod tests {
         let mut cleared = wait.clone();
         cleared.status.as_mut().unwrap().conditions.clear();
         let mut bound = wait.clone();
-        bound.status.as_mut().unwrap().conditions[0].status = "True".into();
+        bound.status.as_mut().unwrap().conditions[0] = SandboxCondition {
+            r#type: CONDITION_POD_SCHEDULED.into(),
+            status: "True".into(),
+            ..Default::default()
+        };
         let failure = platform_event("FailedScheduling", "Insufficient memory");
         for plain in [false, true] {
+            // An empty first snapshot is inconclusive. A verified binding is not.
+            let mut unknown = SchedulingProgress::default();
+            assert_eq!(unknown.update_snapshot(&cleared), (None, false));
+            assert!(!unknown.skip_event(&failure, plain));
+
             let mut progress = SchedulingProgress::default();
             assert_eq!(progress.update_snapshot(&bound), (None, false));
             assert!(progress.skip_event(&failure, plain));

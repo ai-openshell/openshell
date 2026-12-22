@@ -8453,19 +8453,27 @@ fn apply_pod_scheduling_conditions(
     workload: Option<&Pod>,
     supervisor: Option<&Pod>,
 ) {
-    if let Some(condition) = workload
+    let condition = if let Some(wait) = workload
         .and_then(pod_unschedulable_condition)
         .or_else(|| supervisor.and_then(pod_unschedulable_condition))
     {
-        let status = sandbox.status.get_or_insert_with(Default::default);
-        status
-            .conditions
-            .retain(|existing| existing.r#type != CONDITION_POD_SCHEDULED);
-        status.conditions.push(condition);
+        wait
     } else if workload.is_some_and(pod_is_scheduled) {
-        // Binding the supervisor tells us nothing about an unreadable workload.
-        clear_scheduling_wait(sandbox);
-    }
+        // The first snapshot can precede a replayed FailedScheduling event.
+        // An empty condition list cannot distinguish a binding from an unknown pod.
+        SandboxCondition {
+            r#type: CONDITION_POD_SCHEDULED.into(),
+            status: "True".into(),
+            ..Default::default()
+        }
+    } else {
+        return;
+    };
+    let status = sandbox.status.get_or_insert_with(Default::default);
+    status
+        .conditions
+        .retain(|existing| existing.r#type != CONDITION_POD_SCHEDULED);
+    status.conditions.push(condition);
 }
 
 fn clear_scheduling_wait(sandbox: &mut Sandbox) {
@@ -15976,7 +15984,11 @@ mod tests {
 
         let bound = pod_with("workload", Some("node-b"), "Pending", "True", None);
         apply_pod_scheduling_conditions(&mut sandbox, Some(&bound), Some(&supervisor));
-        assert!(sandbox.status.unwrap().conditions.is_empty());
+        assert!(has_condition_with_status(
+            &sandbox,
+            CONDITION_POD_SCHEDULED,
+            "True"
+        ));
     }
 
     #[test]
@@ -16000,15 +16012,16 @@ mod tests {
             );
         }
 
-        // A new CR snapshot may have no status even after the workload binds.
+        // A watch may start after binding, before the CR has any status.
         for mut snapshot in [sandbox, Sandbox::default()] {
             apply_pod_scheduling_conditions(&mut snapshot, Some(&bound), None);
-            assert!(
-                snapshot
-                    .status
-                    .expect("explicit status after binding")
-                    .conditions
-                    .is_empty()
+            assert_eq!(
+                snapshot.status.unwrap().conditions,
+                [SandboxCondition {
+                    r#type: CONDITION_POD_SCHEDULED.into(),
+                    status: "True".into(),
+                    ..Default::default()
+                }]
             );
         }
     }
