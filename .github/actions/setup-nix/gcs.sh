@@ -19,9 +19,10 @@ cleanup() {
 trap cleanup EXIT
 
 start_proxy() {
+  local protocol="$1"
   local rclone
   rclone=$(nix build --no-link --print-out-paths --inputs-from . 'nixpkgs#rclone^out')
-  "$rclone/bin/rclone" serve "$1" ":gcs,env_auth:$bucket" \
+  "$rclone/bin/rclone" serve "$protocol" ":gcs,env_auth:$bucket" \
     --addr "$addr" --gcs-bucket-policy-only &
   pid=$!
 
