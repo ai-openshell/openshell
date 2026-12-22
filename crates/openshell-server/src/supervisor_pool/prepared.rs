@@ -33,10 +33,11 @@ struct ClaimLink {
 }
 
 fn owns_preparation(owner: &OwnerPayload, preparation: &AssignmentPayload) -> bool {
+    let bootstrap_epoch = preparation.prepared_epoch;
     owner.phase == OwnerPhase::Granted
         && owner.sandbox_id.is_empty()
         && owner.generation == preparation.generation
-        && owner.auth_epoch == preparation.prepared_epoch
+        && owner.auth_epoch == bootstrap_epoch
         && owner.workspace.as_deref()
             == preparation
                 .workspace_scoped

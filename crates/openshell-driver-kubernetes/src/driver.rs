@@ -4115,8 +4115,8 @@ impl KubernetesComputeDriver {
             let service = match service {
                 Err(KubernetesDriverError::NotFound) => {
                     shared.untrack_workspace(workspace);
-                    self.ensure_workspace_supervisor(workspace, namespace)
-                        .await?;
+                    // Keep the reconciliation future out of every warm and cold launch.
+                    Box::pin(self.ensure_workspace_supervisor(workspace, namespace)).await?;
                     read().await?
                 }
                 result => result?,
