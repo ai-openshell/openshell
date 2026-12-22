@@ -16,6 +16,22 @@ failure evicts the route for the next record without retrying a potentially
 delivered record. This is best-effort routing; authorization and readiness
 reports continue to validate durable ownership.
 
+Pre-session driver platform events use a separate database outbox, keyed by
+immutable sandbox ID. Each sandbox retains at most 50 events of at most 8 KiB
+each for one hour. Native-event fingerprints deduplicate observations from
+different gateway replicas. Driver watches persist these events directly,
+without competing with tracing in the best-effort forwarding queue. Ordinary
+gateway OCSF/tracing records still use direct forwarding.
+
+Any gateway can serve pending startup progress. An opaque watch cursor carries
+both the database position and the original supervisor cursor. The authenticated
+log relay imports events idempotently into supervisor disk history and syncs
+before acknowledging them. Database copies expire one minute after handoff;
+unacknowledged entries remain eligible for retry until retention expires. A
+bounded, paginated sweep retries unattended outboxes. Deleting the sandbox
+cascades to its journal in the database, including bulk/workspace deletion;
+late events cannot recreate entries for a deleted or deleting sandbox.
+
 ## Sandbox launch identity
 
 A new start, including an automatic restart, commits a fresh runtime generation

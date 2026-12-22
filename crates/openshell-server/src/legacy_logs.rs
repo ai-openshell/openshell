@@ -368,7 +368,8 @@ impl LegacyLogs {
             return Ok(Some(read));
         }
         let Operation::Watch(req) = operation else {
-            unreachable!()
+            // Durable provisioning handoff belongs to modern supervisors.
+            return Ok(None);
         };
         if !self.contains(id) {
             return Ok(None);

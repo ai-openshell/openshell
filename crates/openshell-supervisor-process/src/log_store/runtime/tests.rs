@@ -6,6 +6,43 @@ use openshell_core::proto::{
 };
 use openshell_core::supervisor_logs::read_reply;
 
+#[tokio::test]
+async fn provisioning_handoff_is_synced_and_idempotent_after_restart() {
+    let root = tempfile::tempdir().unwrap();
+    for _ in 0..2 {
+        let (sink, worker) = LogRuntime::prepare(root.path(), "sb-a").unwrap();
+        let runtime = sink.runtime.clone().unwrap();
+        let writer = tokio::spawn(worker.run());
+        let events = ["Scheduled", "Pulling", "Pulled"]
+            .into_iter()
+            .enumerate()
+            .map(|(i, reason)| PlatformEvent {
+                reason: reason.into(),
+                metadata: [(
+                    "openshell.provisioning_event_id".into(),
+                    (i + 1).to_string(),
+                )]
+                .into(),
+                ..Default::default()
+            })
+            .collect();
+        let (mut stream, task) = serve(
+            &runtime,
+            Operation::ProvisioningEvents(openshell_core::proto::SupervisorProvisioningEvents {
+                events,
+            }),
+        );
+        assert!(read_reply(&mut stream).await.unwrap().end);
+        task.await.unwrap();
+        let records = runtime.access(|store| store.tail(100)).await.unwrap();
+        assert_eq!(records.iter().filter(|r| matches!(&r.entry, Entry::Platform { metadata, .. } if metadata.contains_key("openshell.provisioning_event_id"))).count(), 3);
+        drop(stream);
+        drop(runtime);
+        drop(sink);
+        writer.await.unwrap();
+    }
+}
+
 #[test]
 fn request_metrics_release_active_gauge_on_completion_and_cancellation() {
     let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();

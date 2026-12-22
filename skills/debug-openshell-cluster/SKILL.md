@@ -2381,6 +2381,18 @@ only if cluster API discovery advertises that version alone.
 
 ## Supervisor-owned sandbox logs
 
+Pre-session driver progress uses a shared database outbox, not the gateway's
+legacy log buffer. It retains at most 50 events of 8 KiB each per sandbox for
+one hour. Any gateway can serve this progress while the supervisor attaches.
+The supervisor imports and syncs the events before acknowledging handoff;
+database copies then expire after a one-minute grace period. Sandbox deletion
+cascades to the outbox. For missing startup progress, inspect database metrics
+with `object_type="sandbox_provisioning_event"`,
+`openshell_provisioning_journal_events_total{outcome}` and
+`openshell_provisioning_journal_handoffs_total{outcome}`. A journal `synced`
+handoff confirms disk persistence; ordinary forwarding metrics confirm queue
+admission only. Normal OCSF/tracing forwarding does not use the journal.
+
 Mirror recovery starts a new cursor space: restart observation without the old cursor after `OUT_OF_RANGE`. An intact local journal preserves its cursors. If history cannot open, supervision continues without structured history; inspect stderr and `openshell_supervisor_log_startup_failures_total`, and preserve the journal for operator recovery. Combined status/log watches warn on log failure and continue reporting provisioning status.
 
 `openshell logs` prefers retained gateway history populated by deprecated `PushSandboxLogs` ingestion, then reads from the owning dedicated or shared supervisor when gateway history is absent. An accepted legacy supervisor initializes empty gateway history, so reads are empty and watches wait for the first push after gateway restart or rollback; gateway-origin records can join immediately. Filters do not change the selected source, and a follow stream stays in one cursor space. Legacy gateway history is memory-only, bounded to 2,000 log lines and 50 events / 1 MiB per sandbox and 64 MiB per replica. Inspect `openshell_gateway_legacy_log_sandboxes`, `openshell_gateway_legacy_log_buffer_bytes` and `openshell_gateway_legacy_log_reads_total{operation}` to identify fallback use. An accepted supervisor supporting log retrieval retires its legacy buffer and fences late pushes; legacy rollback reopens ingestion. Restart retired watches without their old cursor. Gateway restart or capacity eviction also loses that history. Without gateway history, a missing supervisor returns `UNAVAILABLE`. Upgrade all gateways before supervisors and roll back supervisors first; new supervisors do not push to old gateways. Provisioning watches continue reporting status while log ownership is unavailable.

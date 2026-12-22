@@ -132,7 +132,7 @@ Use `openshell_server_service_discovery_report_failures_total` to identify gatew
 
 ### Logging
 
-These metrics use the `openshell_supervisor_` prefix. `kind` is `log` or `event`; `operation` is `history`, `watch`, or `invalid`; `code` is the gRPC status name.
+These metrics use the `openshell_supervisor_` prefix. `kind` is `log` or `event`; `operation` is `history`, `watch`, `provisioning_events`, or `invalid`; `code` is the gRPC status name.
 
 | Suffix | Type | Meaning |
 | --- | --- | --- |
@@ -144,6 +144,7 @@ These metrics use the `openshell_supervisor_` prefix. `kind` is `log` or `event`
 | `log_append_duration_seconds{kind,outcome}` | Histogram | Append duration for `written` or `failed` attempts, including recovery replay attempts. |
 | `log_storage_wait_seconds` | Histogram | Wait for a shared storage operation slot. |
 | `log_requests_total{operation,code}` | Counter | Completed or cancelled requests. |
+| `log_provisioning_import_total{outcome}` | Counter | Provisioning journal records appended or deduplicated. Successful completion of the `provisioning_events` operation confirms the batch was synced to disk. |
 | `log_request_duration_seconds{operation,code}` | Histogram | Request lifetime; for a watch, the entire stream lifetime. |
 | `log_active_requests{operation}` | Gauge | Requests currently running. |
 | `log_reader_skipped_records_total` | Counter | Broadcast deliveries missed by lagging watchers. Counts across watchers, not unique records lost from storage. |

@@ -422,7 +422,7 @@ describe the bounded forwarding transport, which holds no sandbox history.
 
 `kind` is `log`, `event`, or `other`. `code` is the gRPC status name.
 `outcome="sent"` means the owning gateway accepted the record into its supervisor
-control-stream queue or its deprecated gateway history. Local compatibility writes use `stage="legacy_buffer"`; remote owner handoffs use `stage="peer"`. It does not confirm supervisor receipt or storage. Records
+control-stream queue, its deprecated gateway history, or the provisioning journal. Local compatibility writes use `stage="legacy_buffer"`; remote owner handoffs use `stage="peer"`. It does not confirm supervisor receipt or storage. Records
 use the existing authenticated stream without a per-record acknowledgment or
 reverse relay. A remote owner is reached through an authenticated gateway-peer
 request; its response confirms queue admission only.
@@ -435,9 +435,23 @@ handoffs with supervisor receipt, stored-record, and drop counters; do not add
 these overlapping counters as unique lost records.
 
 `stage` identifies `invalid_record`, `owner_lookup`, `peer`, `control_stream`,
-`legacy_buffer`, `no_owner`, `shutdown`, `oversize`, `not_started`, `queue_full`, `queue_closed`,
+`legacy_buffer`, `provisioning_journal`, `journal`, `sandbox_deleted`, `no_owner`, `shutdown`, `oversize`, `not_started`, `queue_full`, `queue_closed`,
 `forward_timeout`, or `cancelled`. The compatibility drop counter's `reason`
 uses the same stage value for rejected and unconfirmed outcomes.
+
+Pre-session driver events are persisted directly to the provisioning journal.
+Database operation metrics classify its calls as
+`object_type="sandbox_provisioning_event"`, with operations `journal_append`,
+`journal_read`, `journal_pending`, and `journal_ack`.
+`openshell_provisioning_journal_events_total{outcome}` counts `retained` and
+`duplicate` observations; `openshell_provisioning_journal_trimmed_total` counts
+entries removed by append-time retention enforcement.
+`openshell_provisioning_journal_handoffs_total{outcome}` counts `synced`, `retry`,
+and `database_error` handoff outcomes. A `synced` handoff confirms supervisor
+disk persistence, unlike ordinary control-stream forwarding. A platform event
+which races with session loss can also reach the journal through the forwarding
+pipeline, using `stage="provisioning_journal"`; it is not counted as sent bytes
+to a supervisor.
 
 A forwarding failure fraction is:
 
