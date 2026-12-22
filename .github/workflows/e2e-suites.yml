@@ -104,9 +104,6 @@ jobs:
           nix build --no-link .#openshell-test-matrix || nix build --no-link .#openshell-test-matrix
           matrix=$(nix run .#openshell-test-matrix -- matrix \
             --file tests/suites/ci-matrix.yaml "${selection[@]}")
-          if [[ $GITHUB_EVENT_NAME == workflow_dispatch && $GITHUB_REF == refs/heads/ci/nix-gcs-cache/matthewgrossman ]]; then
-            matrix=$(jq -ce '.include |= map(select(.environment == "ubuntu-k3s" and .installer == "k3s" and .suite == "conformance")) | select(.include | length == 1)' <<< "$matrix")
-          fi
           echo "$matrix"
           echo "matrix=${matrix}" >> "$GITHUB_OUTPUT"
 
