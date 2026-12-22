@@ -28,6 +28,52 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  publish-nix:
+    if: github.repository == 'ai-openshell/openshell' && github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.NIX_CACHE_PUBLIC_KEY != ''
+    runs-on: ubuntu-24.04
+    environment: nix-cache-publish
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-nix
+      - run: nix build --no-link .#openshell-test-runner
+      - uses: google-github-actions/auth@9f7340860df7cdfaba9f643d21e26ff0024a5e77 # v3.1.0
+        with:
+          workload_identity_provider: projects/7962075713/locations/global/workloadIdentityPools/nix-cache/providers/github-actions
+          service_account: nix-cache-writer@nv-openshelldev-20260515213431.iam.gserviceaccount.com
+      - run: bash .github/actions/setup-nix/gcs.sh publish
+        env:
+          SIGNING_KEY: ${{ secrets.NIX_CACHE_SIGNING_KEY }}
+          PUBLIC_KEY: ${{ vars.NIX_CACHE_PUBLIC_KEY }}
+
+  # Exercise substitution on a fresh runner, including on manual main runs.
+  read-nix:
+    needs: publish-nix
+    if: >-
+      !cancelled() && github.repository == 'ai-openshell/openshell' &&
+      github.ref == 'refs/heads/main' && vars.NIX_CACHE_PUBLIC_KEY != '' &&
+      (github.event_name == 'workflow_dispatch' || needs.publish-nix.result == 'success')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-nix
+      - uses: google-github-actions/auth@9f7340860df7cdfaba9f643d21e26ff0024a5e77 # v3.1.0
+        with:
+          workload_identity_provider: projects/7962075713/locations/global/workloadIdentityPools/nix-cache/providers/github-actions
+          service_account: nix-cache-reader@nv-openshelldev-20260515213431.iam.gserviceaccount.com
+      - run: bash .github/actions/setup-nix/gcs.sh read
+        env:
+          PUBLIC_KEY: ${{ vars.NIX_CACHE_PUBLIC_KEY }}
+
   service-router-envoy:
     name: Service router cache (${{ matrix.arch }})
     strategy:
