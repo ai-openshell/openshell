@@ -168,7 +168,7 @@ class GitHubAdapterTests(unittest.TestCase):
             evaluate_pr_accepted_work(REPO, PR, {"maintainer"}, api=api),
             {"basis": "accepted_issue", "issue": 42, "relationship": "author"},
         )
-        api = mock.Mock(side_effect=[{"permission": "read"}, connection()])
+        api = mock.Mock(side_effect=[{"permission": "read"}, connection(), []])
         self.assertIsNone(evaluate_pr_accepted_work(REPO, PR, {"maintainer"}, api=api))
 
     def check(self, responses, *, pull=None, maintainers=None):
@@ -218,15 +218,15 @@ class GitHubAdapterTests(unittest.TestCase):
 
     def test_no_native_closing_reference_does_not_qualify(self):
         pull = {**PR, "body": "Accepted work: #42. Maintainer requested."}
-        result, _ = self.check([{"permission": "read"}, connection()], pull=pull)
+        result, _ = self.check([{"permission": "read"}, connection(), []], pull=pull)
         self.assertFalse(result)
 
     def test_cross_repository_references_are_not_fetched(self):
         result, api = self.check(
-            [{"permission": "read"}, connection(42, repository="purp/OpenShell")]
+            [{"permission": "read"}, connection(42, repository="purp/OpenShell"), []]
         )
         self.assertFalse(result)
-        self.assertEqual(api.call_count, 2)
+        self.assertEqual(api.call_count, 3)
 
     def test_prs_are_not_issues_for_acceptance(self):
         result, api = self.check(
@@ -234,10 +234,11 @@ class GitHubAdapterTests(unittest.TestCase):
                 {"permission": "read"},
                 connection(42),
                 {**issue(), "pull_request": {"url": "pull"}},
+                [],
             ]
         )
         self.assertFalse(result)
-        self.assertEqual(api.call_count, 3)
+        self.assertEqual(api.call_count, 4)
 
     def test_reaches_a_qualifying_issue_on_a_later_page(self):
         result, api = self.check(
@@ -316,6 +317,104 @@ class GitHubAdapterTests(unittest.TestCase):
                 self.assertIn("query(", call.kwargs["data"]["query"])
             else:
                 self.assertEqual(call.kwargs.get("method", "GET"), "GET")
+
+
+def label_event(kind, login, *, actor_type="User"):
+    return {
+        "event": kind,
+        "label": {"name": ACCEPTED_LABEL},
+        "actor": {"login": login, "type": actor_type},
+    }
+
+
+class MaintainerLabelTests(unittest.TestCase):
+    """A trusted account's state:accepted label on the PR is acceptance."""
+
+    def evaluate(self, events, *, permission="read", maintainers=("maintainer",)):
+        from acceptance import evaluate_pr_accepted_work
+
+        responses = [{"permission": "read"}, connection(), events]
+        if permission is not None:
+            responses.append({"permission": permission})
+        api = mock.Mock(side_effect=responses)
+        return evaluate_pr_accepted_work(REPO, PR, set(maintainers), api=api), api
+
+    def test_maintainer_applied_label_qualifies(self):
+        result, api = self.evaluate(
+            [label_event("labeled", "Maintainer")], permission=None
+        )
+        self.assertEqual(result, {"basis": "maintainer_label", "actor": "Maintainer"})
+        api.assert_any_call(f"repos/{REPO}/issues/7/events?per_page=100", pages=True)
+
+    def test_write_access_applier_qualifies(self):
+        result, _ = self.evaluate(
+            [label_event("labeled", "writer")], permission="write"
+        )
+        self.assertEqual(result, {"basis": "maintainer_label", "actor": "writer"})
+
+    def test_applier_without_write_access_does_not_qualify(self):
+        result, _ = self.evaluate([label_event("labeled", "reader")])
+        self.assertIsNone(result)
+
+    def test_applier_that_is_not_a_collaborator_does_not_qualify(self):
+        from acceptance import evaluate_pr_accepted_work
+
+        error = subprocess.CalledProcessError(1, "gh", stderr="(HTTP 404)")
+        api = mock.Mock(
+            side_effect=[
+                {"permission": "read"},
+                connection(),
+                [label_event("labeled", "stranger")],
+                error,
+            ]
+        )
+        self.assertIsNone(evaluate_pr_accepted_work(REPO, PR, {"maintainer"}, api=api))
+
+    def test_bot_applier_does_not_qualify(self):
+        result, _ = self.evaluate(
+            [label_event("labeled", "maintainer", actor_type="Bot")], permission=None
+        )
+        self.assertIsNone(result)
+
+    def test_later_removal_revokes_acceptance(self):
+        result, _ = self.evaluate(
+            [
+                label_event("labeled", "maintainer"),
+                label_event("unlabeled", "maintainer"),
+            ],
+            permission=None,
+        )
+        self.assertIsNone(result)
+
+    def test_latest_application_decides(self):
+        result, _ = self.evaluate(
+            [
+                label_event("labeled", "maintainer"),
+                label_event("unlabeled", "maintainer"),
+                label_event("labeled", "reader"),
+            ]
+        )
+        self.assertIsNone(result)
+
+    def test_other_labels_are_ignored(self):
+        other = {**label_event("labeled", "maintainer"), "label": {"name": "bug"}}
+        result, _ = self.evaluate([other], permission=None)
+        self.assertIsNone(result)
+
+    def test_existing_bases_do_not_read_events(self):
+        from acceptance import evaluate_pr_accepted_work
+
+        api = mock.Mock(return_value={"permission": "write"})
+        evaluate_pr_accepted_work(REPO, PR, {"maintainer"}, api=api)
+        api.assert_called_once()
+
+    def test_event_errors_propagate(self):
+        from acceptance import evaluate_pr_accepted_work
+
+        error = subprocess.CalledProcessError(1, "gh", stderr="(HTTP 500)")
+        api = mock.Mock(side_effect=[{"permission": "read"}, connection(), error])
+        with self.assertRaises(subprocess.CalledProcessError):
+            evaluate_pr_accepted_work(REPO, PR, {"maintainer"}, api=api)
 
 
 class IssueAdapterTests(unittest.TestCase):

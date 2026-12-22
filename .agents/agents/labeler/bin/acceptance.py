@@ -169,13 +169,52 @@ def evaluate_pr_accepted_work(
         except subprocess.CalledProcessError as exc:
             if "(HTTP 404)" not in (exc.stderr or ""):
                 raise
-    return acceptance_evidence(
+    evidence = acceptance_evidence(
         author,
         repository=repository,
         maintainers=maintainers,
         permission=permission,
         closing_issues=_closing_issue_facts(repository, pr["number"], api),
     )
+    if evidence is not None:
+        return evidence
+    return _maintainer_label_evidence(repository, pr["number"], maintainers, api)
+
+
+def _maintainer_label_evidence(
+    repository: str, number: int, maintainers: set[str], api: Callable
+):
+    """Return evidence when a trusted account currently holds the accepted label.
+
+    The latest label event decides: a later removal revokes an earlier
+    application. Only a maintainer or an account with write access qualifies;
+    bots and other contributors do not.
+    """
+    events = api(f"repos/{repository}/issues/{number}/events?per_page=100", pages=True)
+    applied_by = None
+    for event in events:
+        if (event.get("label") or {}).get("name") != ACCEPTED_LABEL:
+            continue
+        if event["event"] == "labeled":
+            applied_by = event.get("actor")
+        elif event["event"] == "unlabeled":
+            applied_by = None
+    if not applied_by or applied_by.get("type") != "User":
+        return None
+    actor = applied_by["login"]
+    if actor.lower() in {login.lower() for login in maintainers}:
+        return {"basis": "maintainer_label", "actor": actor}
+    try:
+        permission = api(
+            f"repos/{repository}/collaborators/{quote(actor, safe='')}/permission"
+        )["permission"]
+    except subprocess.CalledProcessError as exc:
+        if "(HTTP 404)" not in (exc.stderr or ""):
+            raise
+        return None
+    if permission in WRITE_PERMISSIONS:
+        return {"basis": "maintainer_label", "actor": actor}
+    return None
 
 
 def check_issue_accepted_work(
