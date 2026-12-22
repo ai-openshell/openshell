@@ -1,72 +1,71 @@
 # SPDX-License-Identifier: Apache-2.0
-# Temporary read-only replay of run 51126083585, attempt 3. Remove before merge.
-name: Nix download concurrency benchmark
+name: Verify E2E cache warming
 on:
   push:
     branches: [ci/nix-gcs-cache/matthewgrossman]
-
 permissions: {}
-
 jobs:
-  read:
-    name: ${{ matrix.cache }} ${{ matrix.limits.jobs }}/${{ matrix.limits.http }} (${{ matrix.trial }})
-    strategy:
-      fail-fast: false
-      matrix:
-        trial: [1, 2, 3]
-        limits:
-          - {jobs: 16, http: 25}
-          - {jobs: 32, http: 64}
-          - {jobs: 64, http: 128}
-        cache: [nixos-first, gcs-first]
-    timeout-minutes: 30
+  warm:
+    if: github.repository == 'ai-openshell/openshell' && github.actor_id == '2601844'
+    environment: nix-cache-test-writer
     permissions:
       contents: read
       id-token: write
     runs-on: ubuntu-24.04
-    env:
-      GCS_TEST_PREFIX: nar/pr-6813-51126083585-3
-      JOBS: ${{ matrix.limits.jobs }}
-      HTTP: ${{ matrix.limits.http }}
-      CACHE: ${{ matrix.cache }}
+    outputs:
+      public-key: ${{ steps.key.outputs.public-key }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: 10
           persist-credentials: false
       - run: bash tasks/scripts/tmachine-ci.sh enable-kvm
-      - name: Configure the Nix daemon before installation
-        run: |
-          sed -i "/^          http2 = false$/a\\          max-substitution-jobs = $JOBS\\n          http-connections = $HTTP" .github/actions/setup-nix/action.yml
       - uses: ./.github/actions/setup-nix
+        env:
+          GCS_TEST_PREFIX: nar/pr-6813-51126083585-3
         with:
           gcs-cache: true
           gcs-public-key: test-51126083585:YjEh2UTHyAPSQZHL/ca+sLT2FGHTRl4CnhvKwnzfhLo=
-      - name: Build both E2E outputs
+      - id: key
+        run: |
+          key=$(nix key generate-secret --key-name "test-$GITHUB_RUN_ID")
+          echo "::add-mask::$key"
+          echo "private-key=$key" >> "$GITHUB_OUTPUT"
+          echo "public-key=$(nix key convert-secret-to-public <<< "$key")" >> "$GITHUB_OUTPUT"
+      - uses: ./.github/actions/build-tmachine
+        env:
+          GCS_TEST_PREFIX: nar/pr-6813-${{ github.run_id }}-${{ github.run_attempt }}
+        with:
+          environment: ubuntu
+          runner-package: tmachine
+          publish: true
+          public-key: ${{ steps.key.outputs.public-key }}
+          signing-key: ${{ steps.key.outputs.private-key }}
+      - run: nix run .#tmachine -- test ubuntu none boot
+  replay:
+    needs: warm
+    environment: ${{ github.ref == 'refs/heads/main' && 'nix-cache-publish' || '' }}
+    permissions:
+      contents: read
+      id-token: write
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: bash tasks/scripts/tmachine-ci.sh enable-kvm
+      - uses: ./.github/actions/setup-nix
+        env:
+          GCS_TEST_PREFIX: nar/pr-6813-${{ github.run_id }}-${{ github.run_attempt }}
+        with:
+          gcs-cache: true
+          gcs-public-key: ${{ needs.warm.outputs.public-key }}
+      - name: Require substitution from the new cache
         shell: bash
         run: |
-          git restore .github/actions/setup-nix/action.yml
-          git checkout --detach fa4ce60b31f69b832a566612267f1be538dae272
-          nix config show | grep -E '^(max-substitution-jobs|http-connections|http2) ='
-          test "$(nix config show max-substitution-jobs)" = "$JOBS"
-          test "$(nix config show http-connections)" = "$HTTP"
-          priority=41
-          if [[ $CACHE == gcs-first ]]; then priority=1; fi
-          export TIMEFORMAT='Build seconds: %3R'
-          time nix build --no-link --print-out-paths --max-jobs 0 --no-fallback \
-            --substituters "https://cache.nixos.org http://127.0.0.1:18081?priority=$priority" \
-            .#tmachine .#tmachine-envs.ubuntu 2>&1 | tee "$RUNNER_TEMP/substitutions"
-      - name: Boot Ubuntu
-        run: nix run .#tmachine -- test ubuntu none boot
-      - name: Report cache sources
-        shell: bash
-        run: |
-          log="$RUNNER_TEMP/substitutions"
-          {
-            echo "### $CACHE: $JOBS substitutions, $HTTP connections"
-            echo '```'
-            grep 'will be fetched' "$log"
-            grep 'copying path .* from ' "$log" | cut -d "'" -f 4 | sort | uniq -c
-            grep -E "^/nix/store/|^building '" "$log"
-            echo '```'
-          } | tee -a "$GITHUB_STEP_SUMMARY"
+          nix build --max-jobs 0 --no-fallback --no-link --print-out-paths \
+            --substituters 'http://127.0.0.1:18081?priority=1 https://cache.nixos.org' \
+            .#tmachine .#tmachine-envs.ubuntu 2>&1 > "$RUNNER_TEMP/paths" | tee "$RUNNER_TEMP/log"
+          while read -r path; do
+            grep -F "copying path '$path' from 'http://127.0.0.1:18081" "$RUNNER_TEMP/log"
+          done < "$RUNNER_TEMP/paths"
+      - run: nix run .#tmachine -- test ubuntu none boot

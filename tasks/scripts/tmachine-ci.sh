@@ -27,7 +27,7 @@ case "$1" in
     shift 2
     for delay in 0 30 60 90; do
       sleep "$delay"
-      if nix build --no-link "$@" ".#tmachine-envs.${environment}"; then exit 0; fi
+      if nix build --no-link --print-out-paths "$@" ".#tmachine-envs.${environment}"; then exit 0; fi
     done
     exit 1
     ;;

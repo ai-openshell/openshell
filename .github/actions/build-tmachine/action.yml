@@ -1,0 +1,49 @@
+# SPDX-License-Identifier: Apache-2.0
+name: Build tmachine dependencies
+description: Build the selected environment and runner, optionally publishing their closures to GCS
+inputs:
+  environment:
+    description: tmachine environment name
+    required: true
+  runner-package:
+    description: Nix package for the test runner
+    required: true
+  publish:
+    description: Sign and upload the realized outputs
+    default: "false"
+  public-key:
+    description: Expected cache public key
+    default: ""
+  signing-key:
+    description: Signing secret from the protected publisher environment
+    default: ""
+runs:
+  using: composite
+  steps:
+    - name: Build the runner and environment
+      shell: bash
+      env:
+        ENVIRONMENT: ${{ inputs.environment }}
+        PACKAGE: ${{ inputs.runner-package }}
+      run: bash tasks/scripts/tmachine-ci.sh build "$ENVIRONMENT" ".#$PACKAGE" | tee "$RUNNER_TEMP/tmachine-paths"
+
+    - uses: google-github-actions/auth@9f7340860df7cdfaba9f643d21e26ff0024a5e77 # v3.1.0
+      if: inputs.publish == 'true'
+      id: writer
+      with:
+        workload_identity_provider: projects/7962075713/locations/global/workloadIdentityPools/nix-cache/providers/github-actions
+        service_account: nix-cache-writer@nv-openshelldev-20260515213431.iam.gserviceaccount.com
+        export_environment_variables: false
+
+    - name: Publish the E2E closures
+      if: inputs.publish == 'true'
+      shell: bash
+      env:
+        GOOGLE_APPLICATION_CREDENTIALS: ${{ steps.writer.outputs.credentials_file_path }}
+        PUBLIC_KEY: ${{ inputs.public-key }}
+        SIGNING_KEY: ${{ inputs.signing-key }}
+        NIX_CACHE_PORT: "18082"
+      run: |
+        trap 'rm -f "$GOOGLE_APPLICATION_CREDENTIALS"' EXIT
+        mapfile -t paths < "$RUNNER_TEMP/tmachine-paths"
+        bash "$GITHUB_ACTION_PATH/../setup-nix/gcs.sh" publish "${paths[@]}"
