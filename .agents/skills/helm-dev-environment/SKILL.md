@@ -592,7 +592,15 @@ returns one to hold the HPA's current count and zero to permit scale-in; the
 `capacity` AverageValue trigger can still request scale-up. No Deployment-state
 scraper is required. KEDA scale-down must remove at most one Pod per period,
 with a period of at least 30 + snapshotMaxAgeSeconds + 2 * pollingInterval
-seconds (120 with defaults), or selectPolicy Disabled. The Prometheus capacity
+seconds (120 with defaults), or selectPolicy Disabled. Replace the 30-second
+term with the larger of 30 and
+`gatewayConfig."openshell.gateway".membership_settle_secs` when
+overriding the settling interval (default 30, zero skips the timed wait).
+The interval applies to both gateway and supervisor membership; roll gateways
+to apply it. Guard holds enter HPA stabilization history, so each membership
+change or gateway session rebalance can delay the next removal by settling
+plus stabilization. Tune both autoscalers' stabilization windows for faster
+development checks while retaining the required removal cadence. The Prometheus capacity
 query must return one value, including an explicitly observed zero; absence is
 an error. `mise run helm:test:keda` evaluates the rendered queries against
 threshold, duplicate observation, handoff, disconnected-member, and missing-data

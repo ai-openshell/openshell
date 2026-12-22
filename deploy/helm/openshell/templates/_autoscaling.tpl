@@ -164,7 +164,16 @@ Name of the value that sets the largest replica count, for error messages.
 {{- end -}}
 {{- end -}}
 {{/* A stale successful observation must expire before a second removal. */}}
-{{- $minimumPeriod := add 30 (int64 $keda.prometheus.snapshotMaxAgeSeconds) (mul 2 (int64 $keda.pollingInterval)) -}}
+{{- $gateway := get (.Values.gatewayConfig | default dict) "openshell.gateway" | default dict -}}
+{{- $settle := 30 -}}
+{{- if hasKey $gateway "membership_settle_secs" -}}
+{{- $whole := include "openshell.wholeNumber" (get $gateway "membership_settle_secs") -}}
+{{- if or (eq $whole "") (lt (int64 $whole) 0) (gt (int64 $whole) 4294967295) -}}
+{{- fail "gatewayConfig.openshell.gateway.membership_settle_secs must be an integer between 0 and 4294967295" -}}
+{{- end -}}
+{{- $settle = int64 $whole -}}
+{{- end -}}
+{{- $minimumPeriod := add (max 30 $settle) (int64 $keda.prometheus.snapshotMaxAgeSeconds) (mul 2 (int64 $keda.pollingInterval)) -}}
 {{- range $c := include "openshell.autoscalingComponents" . | fromYamlArray -}}
 {{- if and $c.enabled (eq $c.provider "keda") -}}
 {{- $down := get ($c.settings.behavior | default dict) "scaleDown" | default dict -}}
@@ -179,7 +188,7 @@ Name of the value that sets the largest replica count, for error messages.
 {{- end -}}
 {{- $period := include "openshell.wholeNumber" $policy.periodSeconds -}}
 {{- if or (eq $period "") (lt (int64 $period) $minimumPeriod) -}}
-{{- fail (printf "%s.behavior.scaleDown.policies[0].periodSeconds must be at least %d (30 seconds for membership expiry + snapshotMaxAgeSeconds + twice pollingInterval)" $c.scope $minimumPeriod) -}}
+{{- fail (printf "%s.behavior.scaleDown.policies[0].periodSeconds must be at least %d (max(30 seconds for membership expiry, membership_settle_secs) + snapshotMaxAgeSeconds + twice pollingInterval)" $c.scope $minimumPeriod) -}}
 {{- end -}}
 {{- end -}}
 {{- end -}}

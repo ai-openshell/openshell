@@ -520,7 +520,11 @@ A 75% allocation target does not guarantee enough room to lose one member.
 A separate membership guard holds the current replica count during handoff,
 unresolved ownership, or the first 30 seconds after membership changes. It also
 holds when removing one live member would leave insufficient capacity for the
-charged sandbox slots or supervisor sessions. This protects a pool containing a
+charged sandbox slots or supervisor sessions. Configure the settling interval with
+`gatewayConfig."openshell.gateway".membership_settle_secs` (default
+`30`). Zero skips the timed wait; ownership and capacity checks remain active.
+Use the same value on all gateways; changing it requires a gateway rollout.
+The guard protects a pool containing a
 disconnected Pod even when Kubernetes still considers that Pod ready. Capacity,
 CPU, and memory triggers can still request scale-up while the guard holds.
 
@@ -534,12 +538,20 @@ while the other triggers can still request scale-up.
 Scale-down defaults to a five-minute stabilization window and at most one
 removal every two minutes. With KEDA, retain exactly one `Pods` scale-down policy
 with `value: 1`, or disable scale-down with `selectPolicy: Disabled`. The removal
-period must be at least 30 seconds plus `snapshotMaxAgeSeconds` plus twice
+period must be at least the larger of 30 seconds (membership expiry) and
+`membership_settle_secs`, plus `snapshotMaxAgeSeconds` plus twice
 `pollingInterval` (120 seconds with the defaults). This lets membership expiry
 and old metric observations settle before another removal. The chart rejects
 faster or multiple-member removals; the native HPA provider retains configurable
 scaling policies. Inspect `kubectl get scaledobjects,hpa` and
 `kubectl describe scaledobject <release>` to diagnose these conditions.
+
+The guard's hold recommendation enters the HPA stabilization history. Each
+membership change can therefore delay the next removal by the settling interval
+plus `behavior.scaleDown.stabilizationWindowSeconds`. Gateway session rebalancing
+can reset the supervisor guard too. To scale in faster, shorten stabilization
+for both autoscalers and, if needed, the membership settling interval; keep the
+required removal cadence above.
 
 ### Autoscale on Custom Metrics
 

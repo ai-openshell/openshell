@@ -42,6 +42,14 @@ the configured deadline before ending the runtime.
 
 ## Shared supervisor pool
 
+The autoscaling membership guard requires an unchanged gateway or supervisor
+membership view for `openshell.gateway.membership_settle_secs`
+(default 30 seconds). Both membership trackers use this setting; observation
+failures clear their state without changing the configured delay. Zero skips
+the timed wait, while ownership and capacity checks still gate scale-in.
+Membership expiry is independent. HPA stabilization also applies after guard
+holds, so lowering the settling delay alone may not produce faster removals.
+
 The `SharedSupervision` the gateway hands a compute driver that asks for it
 always coordinates a pool of shared supervisor hosts, at any member count; the
 driver itself is unchanged. `[openshell.gateway.supervisor_pool]` only tunes it

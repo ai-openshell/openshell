@@ -83,7 +83,52 @@ tests:
         periodSeconds: 60
     asserts:
       - failedTemplate:
-          errorMessage: autoscaling.behavior.scaleDown.policies[0].periodSeconds must be at least 120 (30 seconds for membership expiry + snapshotMaxAgeSeconds + twice pollingInterval)
+          errorMessage: autoscaling.behavior.scaleDown.policies[0].periodSeconds must be at least 120 (max(30 seconds for membership expiry, membership_settle_secs) + snapshotMaxAgeSeconds + twice pollingInterval)
+  - it: preserves membership expiry safety when the timed guard is disabled
+    set:
+      gatewayConfig:
+        openshell.gateway:
+          membership_settle_secs: 0
+      autoscaling.behavior.scaleDown.policies[0]:
+        type: Pods
+        value: 1
+        periodSeconds: 119
+    asserts:
+      - failedTemplate:
+          errorMessage: autoscaling.behavior.scaleDown.policies[0].periodSeconds must be at least 120 (max(30 seconds for membership expiry, membership_settle_secs) + snapshotMaxAgeSeconds + twice pollingInterval)
+  - it: accounts for a longer configured guard between removals
+    set:
+      gatewayConfig:
+        openshell.gateway:
+          membership_settle_secs: 90
+    asserts:
+      - failedTemplate:
+          errorMessage: autoscaling.behavior.scaleDown.policies[0].periodSeconds must be at least 180 (max(30 seconds for membership expiry, membership_settle_secs) + snapshotMaxAgeSeconds + twice pollingInterval)
+  - it: rejects a negative membership settling interval
+    set:
+      gatewayConfig:
+        openshell.gateway:
+          membership_settle_secs: -1
+    asserts:
+      - failedTemplate:
+          errorMessage: gatewayConfig.openshell.gateway.membership_settle_secs must be an integer between 0 and 4294967295
+  - it: rejects a fractional membership settling interval
+    set:
+      gatewayConfig:
+        openshell.gateway:
+          membership_settle_secs: 1.5
+    asserts:
+      - failedTemplate:
+          errorMessage: gatewayConfig.openshell.gateway.membership_settle_secs must be an integer between 0 and 4294967295
+  - it: accepts disabling only the timed guard
+    set:
+      gatewayConfig:
+        openshell.gateway:
+          membership_settle_secs: 0
+    asserts:
+      - isKind:
+          of: ScaledObject
+        documentIndex: 0
   - it: disallows removing the KEDA scale-in policy
     set:
       autoscaling.behavior.scaleDown: null

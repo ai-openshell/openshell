@@ -1124,7 +1124,13 @@ impl SupervisorPool {
     /// Install this pool as the controller's launch placement, keep the
     /// records of served members fresh, and keep the pool reconciled until
     /// shutdown.
-    pub fn start(self: &Arc<Self>, mut shutdown: tokio::sync::watch::Receiver<bool>) {
+    pub fn start(
+        self: &Arc<Self>,
+        mut shutdown: tokio::sync::watch::Receiver<bool>,
+        membership_settle_time: Duration,
+    ) {
+        *lock(&self.membership_stability) =
+            crate::autoscaling::MembershipStability::new(membership_settle_time);
         self.controller
             .install_placement(Arc::new(PoolPlacement(self.clone())));
         if self.dedicated {
@@ -6048,7 +6054,7 @@ mod tests {
     /// Start `pool`; the returned sender stops it.
     fn run(pool: &Arc<SupervisorPool>) -> tokio::sync::watch::Sender<bool> {
         let (stop, stopped) = tokio::sync::watch::channel(false);
-        pool.start(stopped);
+        pool.start(stopped, Duration::from_secs(30));
         stop
     }
 

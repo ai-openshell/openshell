@@ -62,6 +62,16 @@ still open at the deadline must reconnect. StatefulSet updates do not surge.
 The chart omits the supervisor-session table unless values explicitly override
 it; supported gateway binaries supply the rebalancing and drain defaults.
 
+For KEDA scale-in delays, inspect the HPA's stabilization reason and OpenShell's
+membership guard metrics. The gateway setting `membership_settle_secs`
+(default 30) controls settling for both gateway and supervisor membership;
+Helm exposes it under `gatewayConfig."openshell.gateway"`. Zero skips the timed
+wait, while ownership and capacity checks remain active. Apply the same value
+to all gateway replicas with a rollout. Each guard hold enters the HPA's
+scale-down stabilization history, so membership changes and session rebalancing
+can restart that delay. Shortening settling does not shorten membership expiry
+or bypass the chart's minimum interval between single-replica removals.
+
 Run diagnostics in order and stop once the root cause is clear.
 
 ### Step 1: Check CLI Reachability

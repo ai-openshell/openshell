@@ -1166,7 +1166,10 @@ pub(crate) async fn run_server(
                 .enabled
                 .then_some(config.supervisor_app_listener.port),
         )
-        .start(shutdown_rx.clone());
+        .start(
+            shutdown_rx.clone(),
+            Duration::from_secs(u64::from(config.membership_settle_secs)),
+        );
         spawn_supervisor_token_refresh(authority, ttl, controller.clone(), shutdown_rx.clone());
     }
 
@@ -1186,7 +1189,10 @@ pub(crate) async fn run_server(
             state.credentials.clone(),
             state.replica_id.clone(),
         );
-        pool.start(shutdown_rx.clone());
+        pool.start(
+            shutdown_rx.clone(),
+            Duration::from_secs(u64::from(config.membership_settle_secs)),
+        );
         state.dedicated_warm_pool = Some(pool);
     }
 

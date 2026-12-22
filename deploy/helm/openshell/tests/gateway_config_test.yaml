@@ -13,6 +13,17 @@ release:
   namespace: my-namespace
 
 tests:
+  - it: renders the configured membership settling interval including zero
+    template: templates/gateway-config.yaml
+    set:
+      gatewayConfig:
+        openshell.gateway:
+          membership_settle_secs: 0
+    asserts:
+      - matchRegex:
+          path: data["gateway.toml"]
+          pattern: '(?m)^membership_settle_secs\s*=\s*0$'
+
   - it: disables gateway service routing by default on Kubernetes
     template: templates/gateway-config.yaml
     asserts:

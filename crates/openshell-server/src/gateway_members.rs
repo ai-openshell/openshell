@@ -199,7 +199,9 @@ pub fn spawn_membership_worker(
         let mut ticker = tokio::time::interval(interval);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut last_refreshed = tokio::time::Instant::now();
-        let mut membership_stability = crate::autoscaling::MembershipStability::default();
+        let mut membership_stability = crate::autoscaling::MembershipStability::new(
+            Duration::from_secs(u64::from(state.config.membership_settle_secs)),
+        );
 
         loop {
             tokio::select! {
