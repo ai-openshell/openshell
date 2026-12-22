@@ -10,7 +10,7 @@ use crate::{
 use openssl::{
     bn::BigNumContext,
     ec::PointConversionForm,
-    hash::{Hasher, MessageDigest},
+    hash::{Hasher, MessageDigest, hash},
     nid::Nid,
     pkey::{Id, PKey, Private},
     pkey_ctx::PkeyCtx,
@@ -68,6 +68,25 @@ impl CryptoBackend for OpenSsl {
         Ok(Box::new(Sha256(
             Hasher::new(MessageDigest::sha256()).map_err(|_| CryptoError::Operation)?,
         )))
+    }
+    fn hmac_sha256(&self, key: &[u8], data: &[u8]) -> Result<[u8; 32], CryptoError> {
+        let pkey = PKey::hmac(key).map_err(|_| CryptoError::Operation)?;
+        let mut signer =
+            Signer::new(MessageDigest::sha256(), &pkey).map_err(|_| CryptoError::Operation)?;
+        signer.update(data).map_err(|_| CryptoError::Operation)?;
+        signer
+            .sign_to_vec()
+            .map_err(|_| CryptoError::Operation)?
+            .as_slice()
+            .try_into()
+            .map_err(|_| CryptoError::Operation)
+    }
+    fn sha1(&self, data: &[u8]) -> Result<[u8; 20], CryptoError> {
+        hash(MessageDigest::sha1(), data)
+            .map_err(|_| CryptoError::Operation)?
+            .as_ref()
+            .try_into()
+            .map_err(|_| CryptoError::Operation)
     }
     fn seal(&self, key: &[u8; 32], aad: &[u8], plaintext: &[u8]) -> Result<Sealed, CryptoError> {
         let mut nonce = [0; 12];
@@ -327,6 +346,25 @@ impl ProtocolBackend for OpenSsl {
 mod tests {
     use super::*;
     use crate::pki::SigningKey;
+
+    #[test]
+    fn hmac_sha256_matches_aws_lc() {
+        let key = b"a sample key that is longer than one block";
+        let data = b"the quick brown fox jumps over the lazy dog";
+        assert_eq!(
+            OpenSsl.hmac_sha256(key, data).unwrap(),
+            crate::aws_lc::AwsLc.hmac_sha256(key, data).unwrap()
+        );
+    }
+
+    #[test]
+    fn sha1_matches_aws_lc() {
+        let data = b"the quick brown fox jumps over the lazy dog";
+        assert_eq!(
+            OpenSsl.sha1(data).unwrap(),
+            crate::aws_lc::AwsLc.sha1(data).unwrap()
+        );
+    }
 
     #[test]
     fn signing_rejects_an_unmapped_algorithm() {
