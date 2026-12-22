@@ -6683,6 +6683,29 @@ async fn handle_forward_proxy_inner(
             jsonrpc,
         };
 
+        if l7_config.config.protocol == crate::l7::L7Protocol::Rest
+            && let Some(reason) = crate::l7::relay::reject_ambiguous_rest_query(
+                &forward_request_bytes,
+                &request_info,
+                &tunnel_engine,
+                &l7_ctx,
+                client,
+                &correlation,
+                endpoint_observer.as_ref(),
+            )
+            .await?
+        {
+            emit_denial_simple(
+                denial_tx,
+                &host_lc,
+                port,
+                &binary_str,
+                &decision,
+                reason,
+                "forward-l7-deny",
+            );
+            return Ok(());
+        }
         let hard_deny_reason =
             crate::l7::relay::l7_request_hard_deny_reason(l7_config.config.protocol, &request_info);
         let force_deny = hard_deny_reason.is_some();
@@ -18865,6 +18888,38 @@ network_policies:
             !resp.contains("503"),
             "SSRF runs before the fail-closed gate, so the 503 must not appear; got: {resp:?}"
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn forward_rest_query_separators_respect_matching_endpoints() {
+        let endpoints = r#"      - host: "127.0.0.1"
+        port: 80
+        path: /catalog/items
+        protocol: rest
+        enforcement: enforce
+        rules:
+          - allow: { method: GET, path: /catalog/items }
+      - host: "127.0.0.1"
+        port: 80
+        path: "/catalog/**"
+        protocol: rest
+        enforcement: enforce
+        rules:
+          - allow: { method: GET, path: "/catalog/**" }
+        deny_rules:
+          - { method: GET, path: /catalog/items, query: { sort: newest } }
+"#;
+        // Passing L7 reaches the distinct loopback destination refusal.
+        for (target, expected_stage) in [
+            ("/catalog/items?label=pen%3bblue&sort=date", "ssrf"),
+            ("/catalog/notes?label=pen;blue", "ssrf"),
+            ("/catalog/items?label=pen;blue", "forward-l7-deny"),
+        ] {
+            let url = format!("http://127.0.0.1{target}");
+            let (_, stages) = Box::pin(drive_forward_through_handler(endpoints, &url)).await;
+            assert_eq!(stages, [expected_stage], "{target}");
+        }
     }
 
     #[cfg(target_os = "linux")]
