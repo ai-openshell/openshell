@@ -49,7 +49,7 @@ values, preserving image pins. Leave `supervisor_topology` unset. For shared
 supervisors, also layer `values-shared.yaml` last, or use the
 `istio-shared-supervisor` Skaffold profile for source development. Set
 `supervisor_topology: node` in the overlay to use a DaemonSet instead of the
-gateway-wide pool. Shared hosts require Pod-bound identity and sidecar admission.
+gateway-wide pool. The overlay keeps Pod-bound supervisor identity enabled.
 
 Check admitted Pods, including restartable init sidecars, for injection and the
 absence of `istio-init`. For shared supervisors, confirm each member logs

@@ -2081,15 +2081,11 @@ Templates get no warm spares while it is set.
 
 The driver applies the configured metadata and hostname aliases to workload
 templates and supervisor Pods. Before releasing the workload scheduling
-gate, it validates the admitted sidecar and token against the contract. The
+gate, it validates the workload sidecar and token against the contract. The
 approved proxy must run in `spec.containers` or as a restartable init sidecar
 with `restartPolicy: Always`. Ordinary init containers may provide credential-free
 validation helpers, but cannot serve as the approved proxy.
 
-For shared supervisors, configure `shared_supervisor.service_account_name`.
-The gateway requires a Pod-bound identity token. The Helm chart configures the
-required identity and admission permissions.
-No additional sidecar admission option is required for shared supervisors.
 Workspace seeding uses the sandbox's non-root group when this contract is enabled;
 the image's initial `/sandbox` contents must be readable by that identity.
 

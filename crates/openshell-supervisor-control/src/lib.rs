@@ -29,7 +29,6 @@
 pub mod controller;
 pub mod coordinator;
 pub mod credential;
-pub mod host_admission;
 pub mod pool_limits;
 pub mod pool_timing;
 pub mod registration;
@@ -56,7 +55,6 @@ pub use coordinator::{
     WarmClaimInventories, WarmClaimInventory, WarmClaimLookup, WarmClaimReservation,
 };
 pub use credential::deliver_credentials;
-pub use host_admission::HostAdmission;
 /// Recovery deadlines, in seconds, a supervisor may offer a sandbox runtime.
 pub use openshell_sandbox_backend::boundary_protocol::SUPERVISOR_RECOVERY_TIMEOUT_RANGE;
 pub use pool_limits::{

@@ -16,17 +16,6 @@ impl KubernetesComputeConfig {
         {
             return Err("trusted_sidecar does not support workspace supervisor topology".into());
         }
-        if self.supervisor_topology.is_some()
-            && self
-                .shared_supervisor
-                .as_ref()
-                .and_then(|shared| shared.service_account_name.as_ref())
-                .is_none()
-        {
-            return Err(
-                "trusted_sidecar requires a shared supervisor ServiceAccount identity".into(),
-            );
-        }
         if self.enable_user_namespaces || self.sandbox_runtime.app_listener.common.enabled {
             return Err(
                 "trusted_sidecar is not qualified with user namespaces or the app listener".into(),
@@ -237,10 +226,13 @@ impl TrustedSidecarConfig {
                 &actual["metadata"]["ownerReferences"],
                 &expected["metadata"]["ownerReferences"],
             )
-            || !contains_expected(
-                &actual["spec"]["schedulingGates"],
-                &expected["spec"]["schedulingGates"],
-            )
+            || !actual["spec"]["schedulingGates"]
+                .as_array()
+                .is_some_and(|gates| {
+                    gates
+                        .iter()
+                        .any(|gate| gate["name"] == "openshell.ai/bootstrap")
+                })
         {
             return Err("supervisor.identity: security context, account, ownership, labels, or gate changed".into());
         }
@@ -652,10 +644,10 @@ fn references_secrets(value: &Value, protected: &[&str]) -> bool {
 }
 
 #[cfg(test)]
-pub mod tests {
+mod tests {
     use super::*;
 
-    pub fn contract() -> TrustedSidecarConfig {
+    fn contract() -> TrustedSidecarConfig {
         serde_json::from_value(json!({
             "name":"example-proxy", "image":"registry.example/proxy@sha256:1234", "uid":1337,"gid":1337,
             "token_volume":"proxy-token","token_audience":"mesh-ca","token_path":"token",
@@ -949,7 +941,7 @@ pub mod tests {
         config.validate_trusted_sidecar().unwrap();
         config.trusted_sidecar = Some(contract());
         config.validate_trusted_sidecar().unwrap();
-        config.supervisor_topology = Some(crate::config::SupervisorTopology::Gateway);
+        config.supervisor_topology = Some(crate::config::SupervisorTopology::Workspace);
         assert!(config.validate_trusted_sidecar().is_err());
         config.supervisor_topology = None;
         config.sandbox_uid = Some(1337);
@@ -965,17 +957,11 @@ pub mod tests {
     }
 
     #[test]
-    fn shared_sidecars_allow_gateway_and_node_topologies_with_host_identity() {
-        let mut config = KubernetesComputeConfig::default();
-        config.trusted_sidecar = Some(contract());
-        config.shared_supervisor = Some(crate::config::SharedSupervisorConfig {
-            service_name: "host".into(),
-            service_namespace: "ns".into(),
-            runtime_port: 5500,
-            token_secret_name: "host-token".into(),
-            service_account_name: Some("host".into()),
-            require_identity_token: true,
-        });
+    fn shared_sidecars_allow_gateway_and_node_topologies() {
+        let mut config = KubernetesComputeConfig {
+            trusted_sidecar: Some(contract()),
+            ..KubernetesComputeConfig::default()
+        };
         for topology in [
             crate::config::SupervisorTopology::Gateway,
             crate::config::SupervisorTopology::Node,
@@ -1063,7 +1049,7 @@ pub mod tests {
         assert_eq!(patch, once);
     }
 
-    pub fn supervisor_fixture() -> (Pod, Pod) {
+    fn supervisor_fixture() -> (Pod, Pod) {
         let native = pod()["spec"]["containers"][0].clone();
         let mut expected = json!({"metadata":{"labels":{"role":"supervisor"},"ownerReferences":[{"apiVersion":"v1","kind":"Sandbox","name":"test","uid":"owner"}]},"spec":{
             "automountServiceAccountToken":false,"serviceAccountName":"sandbox",

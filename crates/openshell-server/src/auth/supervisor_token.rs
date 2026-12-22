@@ -36,7 +36,6 @@ pub struct SupervisorTokenAuthenticator {
     authority: Arc<SandboxSessionJwtAuthority>,
     supervisor_identity: Option<Arc<dyn GatewayPeerIdentityResolver>>,
     identity_required: bool,
-    host_admission: Option<Arc<dyn openshell_supervisor_control::HostAdmission>>,
 }
 
 impl SupervisorTokenAuthenticator {
@@ -47,7 +46,6 @@ impl SupervisorTokenAuthenticator {
             authority,
             supervisor_identity: None,
             identity_required: false,
-            host_admission: None,
         }
     }
 
@@ -62,16 +60,6 @@ impl SupervisorTokenAuthenticator {
     ) -> Self {
         self.supervisor_identity = Some(resolver);
         self.identity_required = required;
-        self
-    }
-
-    #[must_use]
-    pub fn with_host_admission(
-        mut self,
-        admission: Option<Arc<dyn openshell_supervisor_control::HostAdmission>>,
-    ) -> Self {
-        self.identity_required |= admission.is_some();
-        self.host_admission = admission;
         self
     }
 
@@ -95,7 +83,7 @@ impl SupervisorTokenAuthenticator {
             .and_then(|value| value.to_str().ok())
             .filter(|value| !value.is_empty());
         let Some(resolver) = &self.supervisor_identity else {
-            if token.is_some() || self.host_admission.is_some() {
+            if token.is_some() {
                 return Err(refuse(
                     AuthFailureReason::InvalidCredential,
                     "this gateway has no supervisor ServiceAccount to verify the identity token",
@@ -131,17 +119,6 @@ impl SupervisorTokenAuthenticator {
                     "supervisor identity token is invalid",
                 )
             })?;
-        if let Some(admission) = &self.host_admission {
-            admission
-                .validate(&identity.pod_name, &identity.pod_uid)
-                .await
-                .map_err(|reason| {
-                    refuse(
-                        AuthFailureReason::InvalidCredential,
-                        &format!("supervisor host admission failed: {reason}"),
-                    )
-                })?;
-        }
         let node = identity.node_name.ok_or_else(|| {
             refuse(
                 AuthFailureReason::InvalidCredential,
@@ -248,48 +225,6 @@ mod tests {
                 node_name: node_name.map(ToString::to_string),
             },
         ))))
-    }
-
-    struct RefuseHost;
-
-    impl openshell_supervisor_control::HostAdmission for RefuseHost {
-        fn validate<'a>(
-            &'a self,
-            name: &'a str,
-            uid: &'a str,
-        ) -> std::pin::Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
-            Box::pin(async move {
-                assert_eq!((name, uid), ("openshell-supervisor-abc", "uid"));
-                Err("proxy mounts native credentials".into())
-            })
-        }
-    }
-
-    #[tokio::test]
-    async fn driver_host_admission_requires_identity_and_refuses_an_authenticated_unsafe_host() {
-        let gateway = authority("test-gateway");
-        let minted = gateway
-            .mint_supervisor_token(Duration::from_mins(15))
-            .unwrap();
-        let auth = SupervisorTokenAuthenticator::new(gateway)
-            .with_identity_resolver(resolving(Some("node")), false)
-            .with_host_admission(Some(Arc::new(RefuseHost)));
-        let missing = auth
-            .authenticate(&headers(minted.token.expose_secret()), ATTACH)
-            .await
-            .unwrap_err();
-        assert_eq!(missing.reason, AuthFailureReason::MissingCredential);
-        let refused = auth
-            .authenticate(&with_identity(minted.token.expose_secret()), ATTACH)
-            .await
-            .unwrap_err();
-        assert_eq!(refused.reason, AuthFailureReason::InvalidCredential);
-        assert!(
-            refused
-                .status
-                .message()
-                .contains("proxy mounts native credentials")
-        );
     }
 
     #[tokio::test]
