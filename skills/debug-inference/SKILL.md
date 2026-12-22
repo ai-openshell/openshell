@@ -54,9 +54,9 @@ openshell profile import -f ./provider-profile.yaml
 openshell provider create --name <provider> --type <profile-id>
 ```
 
-Add the required `--credential KEY` or `--credential KEY=VALUE` arguments shown
-by the profile. Never broaden endpoint policy merely to silence a credential
-binding error.
+Export each required credential under the environment name declared by the
+profile and pass its name with `--credential KEY`. Never broaden endpoint
+policy merely to silence a credential binding error.
 
 ### 3. Confirm Attachment
 
