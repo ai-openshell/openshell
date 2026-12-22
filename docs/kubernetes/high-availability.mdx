@@ -523,6 +523,8 @@ holds when removing one live member would leave insufficient capacity for the
 charged sandbox slots or supervisor sessions. Configure the settling interval with
 `gatewayConfig."openshell.gateway".membership_settle_secs` (default
 `30`). Zero skips the timed wait; ownership and capacity checks remain active.
+The chart omits this key unless configured, so upgrades with older gateway images
+keep working. Set it only when the gateway image supports the setting.
 Use the same value on all gateways; changing it requires a gateway rollout.
 The guard protects a pool containing a
 disconnected Pod even when Kubernetes still considers that Pod ready. Capacity,

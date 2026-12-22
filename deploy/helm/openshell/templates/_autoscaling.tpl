@@ -166,7 +166,7 @@ Name of the value that sets the largest replica count, for error messages.
 {{/* A stale successful observation must expire before a second removal. */}}
 {{- $gateway := get (.Values.gatewayConfig | default dict) "openshell.gateway" | default dict -}}
 {{- $settle := 30 -}}
-{{- if hasKey $gateway "membership_settle_secs" -}}
+{{- if and (hasKey $gateway "membership_settle_secs") (ne (get $gateway "membership_settle_secs") nil) -}}
 {{- $whole := include "openshell.wholeNumber" (get $gateway "membership_settle_secs") -}}
 {{- if or (eq $whole "") (lt (int64 $whole) 0) (gt (int64 $whole) 4294967295) -}}
 {{- fail "gatewayConfig.openshell.gateway.membership_settle_secs must be an integer between 0 and 4294967295" -}}
