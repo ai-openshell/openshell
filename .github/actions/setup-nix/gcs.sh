@@ -24,17 +24,16 @@ trap cleanup EXIT
 start_proxy() {
   local protocol="$1"
   local rclone
-  local started=$SECONDS
-  if [[ $protocol == restic && -n ${RCLONE_RELEASE_URL:-} ]]; then
-    rclone=$(mktemp -d)
+  if [[ ${RUNNER_OS:-} == Linux && ${RUNNER_ARCH:-} == X64 ]]; then
+    rclone=$(mktemp -d "$RUNNER_TEMP/rclone.XXXXXXXX")
     mkdir "$rclone/bin"
-    curl -fsSL --retry 3 "$RCLONE_RELEASE_URL" -o "$rclone/rclone.zip"
+    curl -fsSL --retry 3 https://downloads.rclone.org/v1.75.0/rclone-v1.75.0-linux-amd64.zip -o "$rclone/rclone.zip"
     echo "aa2804e08f48250e71009c727124b6341cd0288465804a9a09d14663cabafbaa  $rclone/rclone.zip" | sha256sum --check
     unzip -jq "$rclone/rclone.zip" '*/rclone' -d "$rclone/bin"
+    chmod 700 "$rclone/bin/rclone"
   else
     rclone=$(nix build --no-link --print-out-paths --inputs-from . 'nixpkgs#rclone^out')
   fi
-  echo "rclone install seconds: $((SECONDS - started))"
   local remote=":gcs,env_auth:$bucket"
   if [[ -n ${GCS_TEST_PREFIX:-} ]]; then
     remote="$remote/$GCS_TEST_PREFIX"

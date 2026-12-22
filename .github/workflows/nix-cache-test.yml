@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Temporary read-only replay of run 51126083585, attempt 3. Remove before merge.
-name: rclone installation benchmark
+name: Verify default cache priorities
 on:
   push:
     branches: [ci/nix-gcs-cache/matthewgrossman]
@@ -9,12 +9,7 @@ permissions: {}
 
 jobs:
   read:
-    name: ${{ matrix.cache }} (${{ matrix.trial }})
-    strategy:
-      fail-fast: false
-      matrix:
-        trial: [1, 2, 3]
-        cache: [baseline, nix, github, upstream]
+    name: Ubuntu boot with setup-nix defaults
     timeout-minutes: 30
     permissions:
       contents: read
@@ -22,35 +17,22 @@ jobs:
     runs-on: ubuntu-24.04
     env:
       GCS_TEST_PREFIX: nar/pr-6813-51126083585-3
-      CACHE: ${{ matrix.cache }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: 5
+          fetch-depth: 6
           persist-credentials: false
-      - name: Use the published source with the updated setup script
-        run: |
-          git checkout --detach fa4ce60b31f69b832a566612267f1be538dae272
-          git restore --source="$GITHUB_SHA" .github/actions/setup-nix/gcs.sh
-          case "$CACHE" in
-            github) echo 'RCLONE_RELEASE_URL=https://github.com/rclone/rclone/releases/download/v1.75.0/rclone-v1.75.0-linux-amd64.zip' >> "$GITHUB_ENV" ;;
-            upstream) echo 'RCLONE_RELEASE_URL=https://downloads.rclone.org/v1.75.0/rclone-v1.75.0-linux-amd64.zip' >> "$GITHUB_ENV" ;;
-          esac
       - run: bash tasks/scripts/tmachine-ci.sh enable-kvm
       - uses: ./.github/actions/setup-nix
         with:
-          gcs-cache: ${{ matrix.cache != 'baseline' }}
+          gcs-cache: true
           gcs-public-key: test-51126083585:YjEh2UTHyAPSQZHL/ca+sLT2FGHTRl4CnhvKwnzfhLo=
       - name: Build both E2E outputs
         shell: bash
         run: |
-          git restore .github/actions/setup-nix/gcs.sh
-          args=()
-          if [[ $CACHE != baseline ]]; then
-            args=(--substituters 'https://cache.nixos.org http://127.0.0.1:18081?priority=41')
-          fi
+          git checkout --detach fa4ce60b31f69b832a566612267f1be538dae272
           export TIMEFORMAT='Build seconds: %3R'
-          time nix build --no-link --print-out-paths "${args[@]}" \
+          time nix build --no-link --print-out-paths \
             .#tmachine .#tmachine-envs.ubuntu 2>&1 | tee "$RUNNER_TEMP/substitutions"
       - name: Boot Ubuntu
         run: nix run .#tmachine -- test ubuntu none boot
@@ -59,7 +41,7 @@ jobs:
         run: |
           log="$RUNNER_TEMP/substitutions"
           {
-            echo "### $CACHE"
+            echo "### Default cache sources"
             echo '```'
             grep 'will be fetched' "$log"
             grep 'copying path .* from ' "$log" | cut -d "'" -f 4 | sort | uniq -c
