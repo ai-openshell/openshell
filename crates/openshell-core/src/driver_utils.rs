@@ -60,6 +60,9 @@ pub const CONDITION_WORKSPACE_VALIDATION_FAILED: &str = "WorkspaceValidationFail
 /// Sandbox condition type reflecting pod scheduling state.
 pub const CONDITION_POD_SCHEDULED: &str = "PodScheduled";
 
+/// The driver could not refresh scheduling status for the current pod.
+pub const CONDITION_REASON_POD_READ_FAILED: &str = "PodReadFailed";
+
 /// Condition reason when a pod cannot currently be scheduled onto any node.
 pub const CONDITION_REASON_UNSCHEDULABLE: &str = "Unschedulable";
 

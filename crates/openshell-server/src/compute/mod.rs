@@ -33,7 +33,7 @@ use crate::tracing_bus::TracingLogBus;
 use futures::{Stream, StreamExt};
 #[cfg(any(unix, windows))]
 use hyper_util::rt::TokioIo;
-use openshell_core::driver_utils::CONDITION_POD_SCHEDULED;
+use openshell_core::driver_utils::{CONDITION_POD_SCHEDULED, CONDITION_REASON_POD_READ_FAILED};
 use openshell_core::extension_protocol::{
     ExtensionFamily, NegotiatedExtension, gateway_metadata, negotiate,
 };
@@ -8898,6 +8898,22 @@ fn apply_driver_snapshot(
     }
 
     if let (Some(status), Some(current_status)) = (status.as_mut(), sandbox.status.as_ref()) {
+        // Each driver snapshot starts from the sandbox resource, which does not
+        // contain the last scheduler observation. Only a failed read is inconclusive.
+        if old_phase == SandboxPhase::Provisioning
+            && phase == SandboxPhase::Provisioning
+            && status.agent_pod == current_status.agent_pod
+            && let Some(observation) = status.conditions.iter_mut().find(|c| {
+                c.r#type == CONDITION_POD_SCHEDULED
+                    && c.status == "Unknown"
+                    && c.reason == CONDITION_REASON_POD_READ_FAILED
+            })
+            && let Some(wait) = current_status.conditions.iter().find(|c| {
+                c.r#type == CONDITION_POD_SCHEDULED && c.status.eq_ignore_ascii_case("false")
+            })
+        {
+            observation.clone_from(wait);
+        }
         status
             .last_token_grant_failure
             .clone_from(&current_status.last_token_grant_failure);
@@ -14469,6 +14485,50 @@ mod tests {
             conditions: vec![condition],
             deleting: false,
             ..Default::default()
+        }
+    }
+
+    #[test]
+    fn scheduling_wait_survives_only_inconclusive_reads_of_the_same_pod() {
+        let observation = |pod: &str, scheduling: Option<DriverCondition>| {
+            let mut status = make_driver_status(make_driver_condition("DependenciesNotReady", ""));
+            status.instance_id = pod.into();
+            status.conditions.extend(scheduling);
+            DriverSandbox {
+                status: Some(status),
+                ..ready_driver_sandbox("id", "sandbox")
+            }
+        };
+        let scheduled = |status: &str, reason: &str, message: &str| DriverCondition {
+            r#type: "PodScheduled".into(),
+            status: status.into(),
+            reason: reason.into(),
+            message: message.into(),
+            ..Default::default()
+        };
+        let wait = scheduled("False", "Unschedulable", "Insufficient memory");
+        let unknown = scheduled("Unknown", "PodReadFailed", "");
+        let mut sandbox = Sandbox::default();
+        let waiting = |sandbox: &Sandbox| {
+            sandbox.status.as_ref().unwrap().conditions.iter().any(|c| {
+                c.r#type == "PodScheduled"
+                    && c.status == "False"
+                    && c.message == "Insufficient memory"
+            })
+        };
+        for next in [
+            observation("replacement", Some(unknown.clone())),
+            observation("workload", None),
+            observation("workload", Some(scheduled("True", "", ""))),
+        ] {
+            let initial = observation("workload", Some(wait.clone()));
+            apply_driver_snapshot(&mut sandbox, &initial, false, false);
+            assert!(waiting(&sandbox));
+            let retry = observation("workload", Some(unknown.clone()));
+            apply_driver_snapshot(&mut sandbox, &retry, false, false);
+            assert!(waiting(&sandbox));
+            apply_driver_snapshot(&mut sandbox, &next, false, false);
+            assert!(!waiting(&sandbox));
         }
     }
 
