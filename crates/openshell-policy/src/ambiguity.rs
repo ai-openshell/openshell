@@ -62,6 +62,19 @@ struct EndpointRef<'a> {
 /// remaining metadata, which must remain at least as restrictive.
 #[must_use]
 pub fn find_endpoint_ambiguities(policy: &SandboxPolicy) -> Vec<EndpointAmbiguity> {
+    endpoint_ambiguities(policy, true)
+}
+
+/// Check endpoints for engines that cannot distinguish upgrade and ordinary GET requests.
+#[must_use]
+pub fn find_path_only_ambiguities(policy: &SandboxPolicy) -> Vec<EndpointAmbiguity> {
+    endpoint_ambiguities(policy, false)
+}
+
+fn endpoint_ambiguities(
+    policy: &SandboxPolicy,
+    allow_websocket_pair: bool,
+) -> Vec<EndpointAmbiguity> {
     let endpoints = policy
         .network_policies
         .iter()
@@ -107,9 +120,11 @@ pub fn find_endpoint_ambiguities(policy: &SandboxPolicy) -> Vec<EndpointAmbiguit
                             match path_selector_specificity(&left.endpoint.path)
                                 .cmp(&path_selector_specificity(&right.endpoint.path))
                             {
-                                Ordering::Equal => {
-                                    request_pipeline_conflicts(left.endpoint, right.endpoint)
-                                }
+                                Ordering::Equal => request_pipeline_conflicts(
+                                    left.endpoint,
+                                    right.endpoint,
+                                    allow_websocket_pair,
+                                ),
                                 Ordering::Greater => less_restrictive_request_pipeline_conflicts(
                                     left.endpoint,
                                     right.endpoint,
@@ -393,14 +408,28 @@ fn endpoint_contributes_request_pipeline_metadata(endpoint: &NetworkEndpoint) ->
         || endpoint.credential_binding.is_some()
 }
 
-fn request_pipeline_conflicts(left: &NetworkEndpoint, right: &NetworkEndpoint) -> Vec<String> {
+pub fn is_rest_websocket_pair(left: &NetworkEndpoint, right: &NetworkEndpoint) -> bool {
+    let left_protocol = normalized_request_protocol(&left.protocol);
+    let right_protocol = normalized_request_protocol(&right.protocol);
+    matches!(
+        (left_protocol.as_str(), right_protocol.as_str()),
+        ("rest", "websocket") | ("websocket", "rest")
+    ) && left.host.eq_ignore_ascii_case(&right.host)
+        && left.path == right.path
+        && effective_ports(left) == effective_ports(right)
+}
+
+fn request_pipeline_conflicts(
+    left: &NetworkEndpoint,
+    right: &NetworkEndpoint,
+    allow_websocket_pair: bool,
+) -> Vec<String> {
     let mut conflicts = Vec::new();
-    push_conflict(
-        &mut conflicts,
-        "protocol",
-        &normalized_request_protocol(&left.protocol),
-        &normalized_request_protocol(&right.protocol),
-    );
+    if !allow_websocket_pair || !is_rest_websocket_pair(left, right) {
+        let left_protocol = normalized_request_protocol(&left.protocol);
+        let right_protocol = normalized_request_protocol(&right.protocol);
+        push_conflict(&mut conflicts, "protocol", &left_protocol, &right_protocol);
+    }
     push_conflict(
         &mut conflicts,
         "enforcement",
@@ -1082,6 +1111,36 @@ mod tests {
         right.enforcement = NetworkEnforcementMode::Enforce as i32;
 
         assert!(find_endpoint_ambiguities(&policy_with(left, right)).is_empty());
+    }
+
+    #[test]
+    fn paired_websocket_requires_identical_selectors_and_compatible_settings() {
+        let mut rest = endpoint("api.example.com", 443);
+        rest.path = "/x".into();
+        rest.protocol = "rest".into();
+        let mut ws = rest.clone();
+        ws.protocol = "websocket".into();
+        let compatible = |ws: NetworkEndpoint| {
+            find_endpoint_ambiguities(&policy_with(rest.clone(), ws)).is_empty()
+        };
+        assert!(compatible(ws.clone()));
+        assert!(!compatible(NetworkEndpoint {
+            path: "/?".into(),
+            ..ws.clone()
+        }));
+        assert!(!compatible(NetworkEndpoint {
+            port: 0,
+            ports: vec![443, 444],
+            ..ws.clone()
+        }));
+        assert!(!compatible(NetworkEndpoint {
+            allow_encoded_slash: true,
+            ..ws.clone()
+        }));
+        assert!(!compatible(NetworkEndpoint {
+            protocol: "graphql".into(),
+            ..ws
+        }));
     }
 
     #[test]

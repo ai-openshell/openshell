@@ -160,7 +160,7 @@ fn provider_token_grant_policy<S: BuildHasher>(
             error.violations().len()
         )
     })?;
-    let ambiguities = openshell_policy::find_endpoint_ambiguities(&policy);
+    let ambiguities = openshell_policy::find_path_only_ambiguities(&policy);
     if !ambiguities.is_empty() {
         return Err(miette::miette!(
             "provider credential rules have {} ambiguous endpoint selectors",
@@ -295,6 +295,38 @@ mod tests {
         L7Allow, L7DenyRule, L7QueryMatcher, L7Rule, McpOptions, NetworkBinary, NetworkEndpoint,
     };
     use openshell_policy_cedar::{ProviderEndpoint, ProviderPolicy, RuleMatcher, ValueMatcher};
+
+    #[test]
+    fn paired_websocket_providers_require_upgrade_aware_grant_selection() {
+        let endpoints = ["rest", "websocket"].map(|protocol| NetworkEndpoint {
+            host: "api.example.com".into(),
+            port: 443,
+            path: "/x".into(),
+            protocol: protocol.into(),
+            token_grant_owner: protocol.into(),
+            rules: vec![L7Rule {
+                allow: Some(L7Allow {
+                    method: "GET".into(),
+                    path: "/x".into(),
+                    ..Default::default()
+                }),
+            }],
+            ..Default::default()
+        });
+        let rule = NetworkPolicyRule {
+            name: "api".into(),
+            endpoints: endpoints.to_vec(),
+            binaries: vec![NetworkBinary {
+                path: "/usr/bin/curl".into(),
+            }],
+        };
+        let rules = HashMap::from([("api".to_string(), rule)]);
+        let err = provider_token_grant_policy(&rules).unwrap_err();
+        assert!(
+            err.to_string().contains("ambiguous endpoint selectors"),
+            "{err}"
+        );
+    }
 
     #[test]
     fn normalized_rules_round_trip_through_the_provider_compiler() {

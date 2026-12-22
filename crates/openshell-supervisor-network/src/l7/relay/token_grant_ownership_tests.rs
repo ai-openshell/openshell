@@ -826,6 +826,85 @@ async fn missing_grant_owner_metadata_rejects_only_matching_requests() {
 }
 
 #[tokio::test]
+async fn paired_websocket_requires_explicit_rest_sibling_for_fallback() {
+    for paired in [false, true] {
+        let mut routes = vec![
+            Route {
+                method: "POST",
+                ..route("broad", "/api/**")
+            },
+            Route {
+                protocol: "websocket",
+                ..route("ws", "/api/responses")
+            },
+        ];
+        if paired {
+            routes.push(route("rest", "/api/responses"));
+        }
+        let fixture = Fixture::new(&routes, &[("/api/**", "broad", "provider")], routes.len());
+        let mut connection = fixture.connect();
+        let response = connection.exchange_body("/api/responses", b"{}").await;
+        let capture = connection.finish().await;
+        if paired {
+            assert!(response.starts_with("HTTP/1.1 204"), "{response}");
+            assert_authorization(&capture.requests[0], "provider");
+        } else {
+            assert!(response.starts_with("HTTP/1.1 403"), "{response}");
+            assert_eq!(capture.bytes_seen, 0);
+            fixture.resolver.assert_calls(&[]);
+        }
+    }
+}
+
+#[tokio::test]
+async fn paired_websocket_and_rest_select_only_the_admitting_grant() {
+    for reverse in [false, true] {
+        let mut fixture = Fixture::new(
+            &[
+                Route {
+                    method: "POST",
+                    ..route("http", "/x")
+                },
+                Route {
+                    protocol: "websocket",
+                    ..route("ws", "/x")
+                },
+            ],
+            &[("/x", "http", "aud-rest"), ("/x", "ws", "aud-ws")],
+            2,
+        );
+        if reverse {
+            fixture.configs.reverse();
+        }
+        for (method, extra, audience) in [
+            ("POST", "", Some("aud-rest")),
+            ("GET", "", None),
+            ("GET", "Connection: Upgrade\r\nUpgrade: websocket\r\n", None),
+            (
+                "GET",
+                "Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n",
+                Some("aud-ws"),
+            ),
+        ] {
+            let mut connection = fixture.connect();
+            let request =
+                format!("{method} /x HTTP/1.1\r\nHost: {HOST}\r\n{extra}Content-Length: 0\r\n\r\n");
+            connection.app.write_all(request.as_bytes()).await.unwrap();
+            let response = connection.response().await;
+            let capture = connection.finish().await;
+            if let Some(audience) = audience {
+                assert!(response.starts_with("HTTP/1.1 204"), "{response}");
+                assert_eq!(capture.requests.len(), 1);
+                assert_authorization(&capture.requests[0], audience);
+            } else {
+                assert!(response.starts_with("HTTP/1.1 403"), "{response}");
+                assert_eq!(capture.bytes_seen, 0);
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn route_selected_grants_follow_a_b_a_on_one_connection() {
     let fixture = Fixture::new(
         &[route("a", "/a/**"), route("b", "/b/**")],
@@ -1419,7 +1498,7 @@ fn body_protocol_context(
         .iter()
         .map(|config| crate::l7::parse_l7_config(config).expect("body endpoint config"))
         .collect::<Vec<_>>();
-    let config = select_l7_config_for_path(&configs, target)
+    let config = select_l7_config_for_path(&configs, target, false)
         .expect("selected body endpoint")
         .clone();
     let tunnel = engine
@@ -1480,6 +1559,7 @@ fn jsonrpc_batch_requires_one_owner_to_admit_every_member() {
         assert!(jsonrpc.is_batch && jsonrpc.error.is_none());
         assert_eq!(jsonrpc.calls.len(), 2);
         let info = L7RequestInfo {
+            websocket: false,
             action: request.action.clone(),
             target: request.target.clone(),
             query_params: HashMap::new(),
@@ -1528,6 +1608,7 @@ async fn transformed_jsonrpc_body_selects_final_operation_owner() {
     let final_body = br#"{"jsonrpc":"2.0","id":1,"method":"readTransformed"}"#;
     let original = body_request("/api/rpc", original_body);
     let info = L7RequestInfo {
+        websocket: false,
         action: original.action.clone(),
         target: original.target.clone(),
         query_params: HashMap::new(),

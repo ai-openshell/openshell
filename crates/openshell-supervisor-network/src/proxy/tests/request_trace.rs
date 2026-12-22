@@ -873,20 +873,40 @@ fn inspected_forward_error_receipts_preserve_json_bodies() {
 
 #[tokio::test]
 async fn inspected_forward_http_trace_ends_before_websocket_session() {
-    forward_websocket_trace_case(true).await;
+    forward_websocket_trace_case(true, false).await;
 }
 
 #[tokio::test]
 async fn inspected_forward_websocket_frame_denial_stays_outside_http_scope() {
-    forward_websocket_trace_case(false).await;
+    forward_websocket_trace_case(false, false).await;
 }
 
-async fn forward_websocket_trace_case(allow_frame: bool) {
+#[tokio::test]
+async fn paired_websocket_forward_proxy_inspects_frames() {
+    forward_websocket_trace_case(true, true).await;
+    forward_websocket_trace_case(false, true).await;
+}
+
+async fn forward_websocket_trace_case(allow_frame: bool, paired: bool) {
     let _lock = openshell_otel_test_support::tracing_test_lock().await;
     let ip = non_loopback_test_ipv4()
         .expect("FORWARD trace qualification requires a non-loopback IPv4 address");
     let listener = TcpListener::bind((ip, 0)).await.unwrap();
     let port = listener.local_addr().unwrap().port();
+    let rest = if paired {
+        format!(
+            r#"
+      - host: "{ip}"
+        port: {port}
+        allowed_ips: ["{ip}/32"]
+        protocol: rest
+        enforcement: enforce
+        rules:
+          - allow: {{ method: POST, path: /ws }}"#
+        )
+    } else {
+        String::new()
+    };
     let frame_rule = if allow_frame {
         "          - allow: { method: WEBSOCKET_TEXT, path: /ws }"
     } else {
@@ -908,7 +928,7 @@ network_policies:
         enforcement: enforce
         rules:
           - allow: {{ method: GET, path: /ws }}
-{frame_rule}
+{frame_rule}{rest}
     binaries:
       - path: /usr/bin/python3
 "#

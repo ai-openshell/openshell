@@ -131,7 +131,7 @@ Endpoint fields fall into four groups.
 | `host` | string | Conditional | Hostname, IP address, or wildcard pattern, such as `*.example.com`. |
 | `port` | integer | Conditional | TCP port. Set `port` or `ports`. |
 | `ports` | list of integers | Conditional | TCP ports. Use instead of `port`, not with it. |
-| `path` | string | No | Path glob that selects among inspected endpoints on the same host and port. The most specific match wins. |
+| `path` | string | No | Path glob that selects among inspected endpoints on the same host and port. The most specific match wins. [REST and WebSocket endpoints](./network-rules#allow-websocket-messages) can share an identical selector. |
 | `allowed_ips` | list of strings | No | IP addresses or CIDR ranges that resolved addresses must fall within. |
 
 A wildcard host must have at least three DNS labels. `*` can appear within the

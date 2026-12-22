@@ -44,6 +44,7 @@ fn ctx() -> L7EvalContext {
 
 fn request(action: &str, target: &str) -> L7RequestInfo {
     L7RequestInfo {
+        websocket: false,
         action: action.to_string(),
         target: target.to_string(),
         query_params: HashMap::new(),

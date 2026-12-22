@@ -350,6 +350,7 @@ fn network_with_ancestors(host: &str, port: u16, binary: &str, ancestors: &[&str
 
 fn rest(method: &str, path: &str) -> L7RequestInfo {
     L7RequestInfo {
+        websocket: false,
         action: method.to_string(),
         target: path.to_string(),
         query_params: HashMap::new(),

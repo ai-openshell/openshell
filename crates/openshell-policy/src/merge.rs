@@ -2092,9 +2092,10 @@ fn find_matching_endpoint_mut<'a>(
     endpoints: &'a mut [NetworkEndpoint],
     target: &NetworkEndpoint,
 ) -> Option<&'a mut NetworkEndpoint> {
-    endpoints
-        .iter_mut()
-        .find(|endpoint| endpoints_overlap(endpoint, target))
+    endpoints.iter_mut().find(|endpoint| {
+        endpoints_overlap(endpoint, target)
+            && !crate::ambiguity::is_rest_websocket_pair(endpoint, target)
+    })
 }
 
 /// Resolve one endpoint without changing it, then require the caller to
@@ -6900,6 +6901,37 @@ mod tests {
     /// broad REST endpoint and a narrow GraphQL endpoint on one host and port
     /// are unambiguous. Rejecting them would refuse an update whose equivalent
     /// full policy the runtime supports.
+    #[test]
+    fn paired_websocket_and_rest_survive_merge() {
+        let rule = |protocol: &str| {
+            rule_with_authorizations(
+                "existing",
+                vec![NetworkEndpoint {
+                    path: "/x".to_string(),
+                    protocol: protocol.to_string(),
+                    rules: vec![rest_rule("GET", "/x")],
+                    ..endpoint("api.github.com", 443)
+                }],
+                &["/usr/bin/only"],
+            )
+        };
+        for (first, second) in [("rest", "websocket"), ("websocket", "rest")] {
+            let merged = merge_policy(
+                policy_with_rule("existing", rule(first)),
+                &[PolicyMergeOp::AddRule {
+                    rule_name: "existing".to_string(),
+                    rule: rule(second),
+                }],
+            )
+            .unwrap();
+            let endpoints = &merged.policy.network_policies["existing"].endpoints;
+            assert_eq!(endpoints.len(), 2);
+            for protocol in [first, second] {
+                assert!(endpoints.iter().any(|ep| ep.protocol == protocol));
+            }
+        }
+    }
+
     #[test]
     fn path_disambiguated_protocols_on_one_host_and_port_are_accepted() {
         let existing = rule_with_authorizations(

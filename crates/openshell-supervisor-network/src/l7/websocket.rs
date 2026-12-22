@@ -1419,6 +1419,7 @@ fn inspect_websocket_text_message(
     }
 
     let request_info = L7RequestInfo {
+        websocket: true,
         action: "WEBSOCKET_TEXT".to_string(),
         target: inspector.target.clone(),
         query_params: inspector.query_params.clone(),
@@ -1468,6 +1469,7 @@ fn inspect_graphql_websocket_message(
     match classify_graphql_websocket_message(text) {
         GraphqlWebSocketMessage::Control { message_type } => {
             let request_info = L7RequestInfo {
+                websocket: true,
                 action: "WEBSOCKET_CONTROL".to_string(),
                 target: inspector.target.clone(),
                 query_params: inspector.query_params.clone(),
@@ -1491,6 +1493,7 @@ fn inspect_graphql_websocket_message(
             graphql,
         } => {
             let request_info = L7RequestInfo {
+                websocket: true,
                 action: "WEBSOCKET_TEXT".to_string(),
                 target: inspector.target.clone(),
                 query_params: inspector.query_params.clone(),

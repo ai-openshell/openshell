@@ -74,7 +74,10 @@ when {{ {condition} }};
 /// A client text message on the WebSocket opened at `target`, as the relay
 /// evaluates it.
 fn ws_text(target: &str) -> L7RequestInfo {
-    rest("WEBSOCKET_TEXT", target)
+    L7RequestInfo {
+        websocket: true,
+        ..rest("WEBSOCKET_TEXT", target)
+    }
 }
 
 /// A GraphQL-over-WebSocket operation message on the WebSocket opened at

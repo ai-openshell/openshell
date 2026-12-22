@@ -489,10 +489,9 @@ instead of broadening the range when an address changes.
 
 ### Allow WebSocket Messages
 
-REST endpoints refuse requests carrying an `Upgrade` header with `403 Forbidden`
-in both `enforce` and `audit` mode. To migrate a REST endpoint that previously
-relayed WebSocket traffic, configure a separate `protocol: websocket` endpoint
-on its own path or port with explicit upgrade and message rules.
+REST endpoints refuse requests carrying an `Upgrade` header with `403 Forbidden` in both `enforce` and `audit` mode. To support both protocols at one URL in YAML, configure separate REST and WebSocket endpoints with identical host, ports, and path pattern. Keep enforcement and credential settings compatible.
+
+OpenShell selects the most specific path first. For a matching pair, ordinary requests use REST rules. A valid WebSocket upgrade and subsequent messages use WebSocket rules. A denied upgrade cannot fall back to REST. A more specific WebSocket endpoint alone still blocks ordinary HTTP, even when a broader REST endpoint matches.
 
 Use `protocol: websocket` to control WebSocket connections and the messages
 that clients send over them. This template requires `/usr/bin/node` and a

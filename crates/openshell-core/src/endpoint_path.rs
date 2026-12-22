@@ -86,10 +86,20 @@ pub fn select_most_specific<'a, T: 'a>(
     path: &str,
     selector: impl Fn(&T) -> &str,
 ) -> Option<&'a T> {
+    select_with_preference(endpoints, path, selector, |_| false)
+}
+
+/// Apply a protocol preference only among equally specific routes.
+pub fn select_with_preference<'a, T: 'a>(
+    endpoints: impl IntoIterator<Item = &'a T>,
+    path: &str,
+    selector: impl Fn(&T) -> &str,
+    preferred: impl Fn(&T) -> bool,
+) -> Option<&'a T> {
     endpoints
         .into_iter()
         .filter(|endpoint| matches(selector(endpoint), path))
-        .max_by_key(|endpoint| path_specificity(selector(endpoint)))
+        .max_by_key(|endpoint| (path_specificity(selector(endpoint)), preferred(endpoint)))
 }
 
 #[cfg(test)]

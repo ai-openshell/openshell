@@ -28,7 +28,7 @@ use std::path::Path;
 
 mod ambiguity;
 
-pub use ambiguity::{EndpointAmbiguity, find_endpoint_ambiguities};
+pub use ambiguity::{EndpointAmbiguity, find_endpoint_ambiguities, find_path_only_ambiguities};
 
 use hickory_proto::rr::Name;
 use miette::{IntoDiagnostic, Result, WrapErr};
