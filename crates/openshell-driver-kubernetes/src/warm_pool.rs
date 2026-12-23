@@ -250,7 +250,7 @@ impl KubernetesComputeDriver {
         }
         self.validate_pod_metadata_for_sandbox(&sandbox)
             .map_err(KubernetesDriverError::InvalidArgument)?;
-        let identities = self
+        let (identities, image_mount_record) = self
             .admit_requested_resources(&sandbox)
             .await
             .map_err(admission_error)?;
@@ -291,6 +291,10 @@ impl KubernetesComputeDriver {
             (
                 crate::resource_admission::IDENTITIES.into(),
                 serde_json::to_string(&identities).map_err(record_error)?,
+            ),
+            (
+                crate::resource_admission::IMAGE_MOUNTS.into(),
+                serde_json::to_string(&image_mount_record).map_err(record_error)?,
             ),
             (
                 crate::resource_admission::CONFIG_USED.into(),
