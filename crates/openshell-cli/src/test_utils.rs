@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 #[path = "../../../tests/support/environment.rs"]
 mod environment;
-pub use environment::Environment;
+pub use environment::{Environment, fixture_dir};
 
 pub fn with_tmp_xdg(tmp: &Path, f: impl FnOnce(&Path)) {
     with_tmp_xdg_env(tmp, Environment::new(), f);
