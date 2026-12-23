@@ -3616,9 +3616,10 @@ pub(super) async fn handle_watch_sandbox(
                         let frame =
                             openshell_core::supervisor_logs::read_reply(&mut stream).await?;
                         if let Some(event) = frame.event {
-                            if !event.cursor.is_empty()
-                                && event.cursor > read_request.resume_after_cursor
-                            {
+                            // Cursor encodings can change at journal handoff.
+                            // Resume from the last delivered token opaquely,
+                            // rather than comparing different cursor spaces.
+                            if !event.cursor.is_empty() {
                                 read_request.resume_after_cursor.clone_from(&event.cursor);
                             }
                             tx.send(Ok(event))

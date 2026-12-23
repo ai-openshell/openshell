@@ -29,6 +29,190 @@ async fn seed(state: &ServerState) {
         .unwrap();
 }
 
+#[tokio::test]
+async fn startup_watch_and_resume_can_use_different_gateway_replicas() {
+    let a = test_server_state().await;
+    let mut b = test_server_state().await;
+    seed(&a).await;
+    // Neither replica has a supervisor or gateway-memory history. The API read
+    // path uses only the shared database (independent-pool coverage lives in
+    // persistence::provisioning_events::tests).
+    Arc::get_mut(&mut b).unwrap().store = a.store.clone();
+    let request = WatchSandboxRequest {
+        sandbox: "demo".into(),
+        workspace_scope: history_request().workspace_scope,
+        follow_events: true,
+        event_tail: 50,
+        ..Default::default()
+    };
+    let service = OpenShellService::new(b.clone());
+    let mut stream = service
+        .watch_sandbox(authed_request(request.clone()))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(matches!(
+        stream.next().await.unwrap().unwrap().payload,
+        Some(Payload::Sandbox(_))
+    ));
+    a.store
+        .journal_provisioning_event(
+            "sb-a",
+            &openshell_core::proto::PlatformEvent {
+                reason: "Scheduled".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let first = tokio::time::timeout(Duration::from_secs(3), stream.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(matches!(first.payload, Some(Payload::Event(e)) if e.reason == "Scheduled"));
+    drop(stream);
+    a.store
+        .journal_provisioning_event(
+            "sb-a",
+            &openshell_core::proto::PlatformEvent {
+                reason: "Pulling".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let service = OpenShellService::new(a);
+    let mut stream = service
+        .watch_sandbox(authed_request(WatchSandboxRequest {
+            resume_after_cursor: first.cursor,
+            ..request
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    let _snapshot = stream.next().await.unwrap().unwrap();
+    let next = tokio::time::timeout(Duration::from_secs(3), stream.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(matches!(next.payload, Some(Payload::Event(e)) if e.reason == "Pulling"));
+}
+
+#[tokio::test]
+async fn provisioning_events_arrive_before_a_supervisor_and_resume_through_disk_handoff() {
+    let state = test_server_state().await;
+    seed(&state).await;
+    let request = WatchSandboxRequest {
+        follow_events: true,
+        follow_logs: true,
+        event_tail: 50,
+        log_tail_lines: 1,
+        ..Default::default()
+    };
+    let mut stream = watch(&state, "sb-a", request.clone()).await.unwrap();
+    let mut cursor = String::new();
+    for reason in ["Scheduled", "Pulling", "Pulled"] {
+        assert_eq!(
+            crate::record_forwarder::forward_record(
+                &state,
+                "sb-a",
+                SandboxStreamEvent {
+                    payload: Some(Payload::Event(openshell_core::proto::PlatformEvent {
+                        source: "kubernetes".into(),
+                        reason: reason.into(),
+                        ..Default::default()
+                    })),
+                    ..Default::default()
+                }
+            )
+            .await
+            .unwrap(),
+            "provisioning_journal"
+        );
+        let event = tokio::time::timeout(Duration::from_secs(3), read_reply(&mut stream))
+            .await
+            .unwrap()
+            .unwrap()
+            .event
+            .unwrap();
+        assert!(matches!(&event.payload, Some(Payload::Event(e)) if e.reason == reason));
+        assert!(event.cursor > cursor);
+        cursor = event.cursor;
+    }
+    drop(stream);
+    let root = tempfile::tempdir().unwrap();
+    let owner = owner(&state, root.path());
+    let mut resumed = watch(
+        &state,
+        "sb-a",
+        WatchSandboxRequest {
+            resume_after_cursor: cursor,
+            ..request.clone()
+        },
+    )
+    .await
+    .unwrap();
+    owner.sink.capture(SandboxLogLine {
+        sandbox_id: "sb-a".into(),
+        message: "after attachment".into(),
+        ..Default::default()
+    });
+    let next = tokio::time::timeout(Duration::from_secs(3), read_reply(&mut resumed))
+        .await
+        .unwrap()
+        .unwrap()
+        .event
+        .unwrap();
+    assert!(matches!(next.payload, Some(Payload::Log(line)) if line.message == "after attachment"));
+    assert!(
+        state
+            .store
+            .pending_provisioning_journals("")
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    // The original events are also in supervisor disk history; a fresh reader
+    // receives each exactly once while the database grace copy still exists.
+    let mut fresh = watch(&state, "sb-a", request).await.unwrap();
+    let mut reasons = Vec::new();
+    let mut logs = 0;
+    for _ in 0..4 {
+        let event = tokio::time::timeout(Duration::from_secs(3), read_reply(&mut fresh))
+            .await
+            .unwrap()
+            .unwrap()
+            .event
+            .unwrap();
+        match event.payload {
+            Some(Payload::Event(e)) => reasons.push(e.reason),
+            Some(Payload::Log(_)) => logs += 1,
+            other => panic!("unexpected watch payload: {other:?}"),
+        }
+    }
+    assert_eq!(reasons, ["Scheduled", "Pulling", "Pulled"]);
+    assert_eq!(logs, 1);
+    // A live supervisor owns the combined event tail; the grace copy must not
+    // increase the requested tail length or replay the omitted first event.
+    let mut tail = watch(
+        &state,
+        "sb-a",
+        WatchSandboxRequest {
+            follow_events: true,
+            event_tail: 2,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    for reason in ["Pulling", "Pulled"] {
+        let event = read_reply(&mut tail).await.unwrap().event.unwrap();
+        assert!(matches!(event.payload, Some(Payload::Event(e)) if e.reason == reason));
+    }
+}
+
 fn history_request() -> GetSandboxLogsRequest {
     GetSandboxLogsRequest {
         sandbox: "demo".into(),
@@ -524,6 +708,81 @@ async fn combined_watch_reconnects_logs_after_the_last_delivered_cursor() {
             workspace_scope: history_request().workspace_scope,
             follow_status: true,
             follow_logs: true,
+            log_tail_lines: 1,
+            ..Default::default()
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    let _snapshot = stream.next().await.unwrap().unwrap();
+    let first = stream.next().await.unwrap().unwrap();
+    assert!(matches!(first.payload, Some(Payload::Log(_))));
+    owner.relay.abort();
+    state
+        .supervisor_sessions
+        .remove_if_current("sb-a", "log-session");
+    let warning = tokio::time::timeout(Duration::from_secs(2), stream.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(matches!(warning.payload, Some(Payload::Warning(_))));
+    owner.relay = owner_relay(&state, owner.sink.runtime.clone().unwrap());
+    owner.sink.capture(SandboxLogLine {
+        sandbox_id: "sb-a".into(),
+        message: "after reconnect".into(),
+        ..Default::default()
+    });
+    let next = tokio::time::timeout(Duration::from_secs(3), stream.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(next.cursor > first.cursor);
+    let Some(Payload::Log(line)) = next.payload else {
+        panic!("expected resumed logs");
+    };
+    assert_eq!(line.message, "after reconnect");
+}
+
+#[tokio::test]
+async fn wrapped_watch_advances_an_existing_supervisor_cursor_before_reconnecting() {
+    let state = test_server_state().await;
+    seed(&state).await;
+    let root = tempfile::tempdir().unwrap();
+    let mut owner = owner(&state, root.path());
+    owner.sink.capture(SandboxLogLine {
+        sandbox_id: "sb-a".into(),
+        message: "before reconnect".into(),
+        ..Default::default()
+    });
+    let mut raw = open(
+        &state,
+        "sb-a",
+        Operation::Watch(WatchSandboxRequest {
+            follow_logs: true,
+            log_tail_lines: 1,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let raw_cursor = read_reply(&mut raw).await.unwrap().event.unwrap().cursor;
+    drop(raw);
+    owner.sink.capture(SandboxLogLine {
+        sandbox_id: "sb-a".into(),
+        message: "before wrapped reconnect".into(),
+        ..Default::default()
+    });
+    let service = OpenShellService::new(state.clone());
+    let mut stream = service
+        .watch_sandbox(authed_request(WatchSandboxRequest {
+            sandbox: "demo".into(),
+            workspace_scope: history_request().workspace_scope,
+            follow_status: true,
+            follow_logs: true,
+            follow_events: true,
+            resume_after_cursor: raw_cursor,
             log_tail_lines: 1,
             ..Default::default()
         }))
