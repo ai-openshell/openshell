@@ -243,6 +243,19 @@ SET plan_cache_mode = force_generic_plan;
             < 16,
         "{plan}"
     );
+    let collision = store
+        .put_if(
+            "service_endpoint",
+            "collision",
+            "collision",
+            "other-workspace",
+            b"",
+            Some(r#"{"service-fallback-hostname":"route-4000"}"#),
+            super::WriteCondition::MustCreate,
+        )
+        .await
+        .unwrap_err();
+    assert!(collision.is_unique_violation_on(crate::service_routing::FALLBACK_HOSTNAME_INDEX));
     connection.close().await.unwrap();
     store.close().await;
     schema.drop_schema().await;

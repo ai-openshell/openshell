@@ -237,12 +237,16 @@ async fn sandbox_service_routing_first(
     if !state.config.service_routing.enabled {
         return next.run(req).await.into_response();
     }
-    if let Some(host) = crate::service_routing::request_host(&req)
-        && let Some(target) = crate::service_routing::resolve_service_host(&state, host).await
-    {
-        return crate::service_routing::proxy_sandbox_service_request(state, req, target)
-            .await
-            .into_response();
+    if let Some(host) = crate::service_routing::request_host(&req) {
+        match crate::service_routing::resolve_service_host(&state, host).await {
+            Ok(Some(target)) => {
+                return crate::service_routing::proxy_sandbox_service_request(state, req, target)
+                    .await
+                    .into_response();
+            }
+            Ok(None) => {}
+            Err(_) => return service_route_lookup_unavailable(),
+        }
     }
     next.run(req).await.into_response()
 }
@@ -257,8 +261,10 @@ async fn sandbox_service_routing_only(
     let Some(host) = crate::service_routing::request_host(&req) else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let Some(target) = crate::service_routing::resolve_service_host(&state, host).await else {
-        return StatusCode::NOT_FOUND.into_response();
+    let target = match crate::service_routing::resolve_service_host(&state, host).await {
+        Ok(Some(target)) => target,
+        Ok(None) => return StatusCode::NOT_FOUND.into_response(),
+        Err(_) => return service_route_lookup_unavailable(),
     };
     if !browser_context_allows_plaintext_service_request(&req) {
         crate::service_routing::emit_cross_origin_service_http_rejection(&state, &req);
@@ -270,6 +276,13 @@ async fn sandbox_service_routing_only(
     crate::service_routing::proxy_sandbox_service_request(state, req, target)
         .await
         .into_response()
+}
+
+fn service_route_lookup_unavailable() -> axum::response::Response {
+    crate::service_routing::service_error_response(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "Service route lookup temporarily unavailable",
+    )
 }
 
 fn browser_context_allows_plaintext_service_request(req: &Request) -> bool {

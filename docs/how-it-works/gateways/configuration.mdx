@@ -752,7 +752,9 @@ The gateway still accepts requests for legacy composite hostnames while
 hashed format is configured.
 
 Service Get/List URLs are computed from the current configuration. Idempotent
-mutation receipts retain the URLs originally returned.
+mutation receipts retain the URLs originally returned. On a PostgreSQL-backed
+gateway in readable mode, re-expose services whose URLs use a hash after
+changing the installation name. This registers their new hostnames.
 Renaming the installation changes its hashed URLs. Changing the hostname
 format can also change the canonical URLs. Use service Get or List to obtain
 the current URLs.

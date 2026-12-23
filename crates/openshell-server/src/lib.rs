@@ -1322,11 +1322,18 @@ pub(crate) async fn run_server(
     // first snapshots observe the post-start backend state. Explicitly stopped
     // sandboxes remain stopped.
     ensure_default_workspace(&store).await?;
-    state
-        .service_route_index
-        .rebuild(&state.store)
-        .await
-        .map_err(|error| Error::config(format!("service routing index rebuild failed: {error}")))?;
+    if !service_routing::uses_indexed_fallback(
+        &store,
+        config.service_routing.service_hostname_format,
+    ) {
+        state
+            .service_route_index
+            .rebuild(&state.store)
+            .await
+            .map_err(|error| {
+                Error::config(format!("service routing index rebuild failed: {error}"))
+            })?;
+    }
     grpc::policy::validate_provider_composition_startup_preflight(&state)
         .await
         .map_err(|error| {
@@ -1495,16 +1502,6 @@ pub(crate) async fn run_server(
     // The poller and sweeper exist to observe writes made by other replicas.
     // Single-replica backends have none, so they would only add load.
     if !store.is_single_replica() {
-        if config.service_routing.enabled
-            && config.service_routing.service_hostname_format
-                == openshell_core::config::ServiceHostnameFormat::Readable
-        {
-            state.service_route_index.spawn_replica_refresh(
-                store.clone(),
-                service_routing::SERVICE_ROUTE_REBUILD_DEBOUNCE,
-                shutdown_rx.clone(),
-            );
-        }
         sandbox_watch::spawn_store_poller(
             store.clone(),
             state.sandbox_watch_bus.clone(),
