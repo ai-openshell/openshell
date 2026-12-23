@@ -464,13 +464,11 @@ keda:
 ```
 
 Prometheus must scrape each gateway with `namespace`, `openshell_release`, `job`,
-and `instance` labels. Set `openshell_release` to the Helm release name. KEDA
-uses OpenShell's `openshell_server_gateway_members*` metrics for gateway
-membership in every topology. Shared topologies also use
-`openshell_server_supervisor_pool_*` metrics for pool capacity. The pool queries
-take the maximum across gateway replicas and include prepared runtimes and
-charged reservations. Scope both data sources with `keda.prometheus.metricLabels`
-in a multi-cluster Prometheus, for example `{cluster: production}`.
+and `instance` labels. Set `openshell_release` to the Helm release name. In
+multi-cluster Prometheus, scope gateway and pool queries with
+`keda.prometheus.metricLabels`, for example `{cluster: production}`. See
+[Capacity and Autoscaling](/observability/metrics#capacity-and-autoscaling) for
+the metric names and how to read them.
 For an authenticated Prometheus API, set
 `keda.prometheus.authenticationRef` to an existing KEDA TriggerAuthentication
 reference.

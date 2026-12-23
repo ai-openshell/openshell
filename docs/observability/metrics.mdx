@@ -27,7 +27,7 @@ Scrape endpoints use unauthenticated HTTP by default. Restrict access to your mo
 
 On Kubernetes, discover pods and scrape them directly so counters stay tied to one process. Use the named `metrics` port when the chart declares it. For dedicated supervisors, select pods labeled `openshell.ai/boundary-role=supervisor` in the sandbox namespaces and use the configured numeric port. Keep pod and installation labels on each target and allow scraper ingress through NetworkPolicy.
 
-KEDA needs gateway scrapes for its scale-down guard even when you scale on CPU and memory alone. See [KEDA autoscaling](/kubernetes/high-availability#autoscale-on-cpu-memory-and-capacity-with-keda) for scrape labels and topology-specific metrics.
+For the scrape labels KEDA requires, see [KEDA autoscaling](/kubernetes/high-availability#autoscale-on-cpu-memory-and-capacity-with-keda).
 
 ## Export with OpenTelemetry
 
@@ -59,7 +59,7 @@ Use `histogram_quantile` on histogram buckets for percentiles across replicas. P
 
 Monitor supervisor session placement, relay saturation, peer routing, and mutation lock contention per gateway replica. See [Monitor Capacity](/kubernetes/high-availability#monitor-capacity) for metrics and alerts.
 
-Kubernetes autoscaling uses CPU and memory from Metrics Server. KEDA also queries Prometheus for scale-down safety and optional shared capacity scaling.
+KEDA queries these gateway metrics for scale-down safety and optional shared capacity scaling.
 
 | Signal | Gateway metrics |
 |---|---|
