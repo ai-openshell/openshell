@@ -957,12 +957,11 @@ impl<'a> CredentialGenerationGuard<'a> {
 
 /// Generation guards revalidated before each streamed request-body write.
 ///
-/// The marker-guarded relay path checked both the provider credential
-/// generation and the policy generation on every body write. Forwarding
-/// bodies verbatim (issue #5832) keeps both checks: a provider credential
-/// installation can change mid-upload without a policy reload, and the
-/// upstream must never receive the rest of a request whose authorization
-/// was prepared under the previous installation.
+/// A provider credential installation can change mid-upload without a
+/// policy reload, and the upstream must never receive the rest of a request
+/// whose authorization was prepared under the previous installation, so
+/// both the provider credential generation and the policy generation are
+/// revalidated before every body write.
 #[derive(Clone, Copy, Default)]
 struct BodyGenerationGuards<'a> {
     policy: Option<&'a PolicyGenerationGuard>,
@@ -1666,11 +1665,7 @@ where
 }
 
 fn ensure_body_generation_current(options: RelayRequestOptions<'_>) -> Result<()> {
-    ensure_credential_generation_current(options)?;
-    if let Some(guard) = options.generation_guard {
-        guard.ensure_current()?;
-    }
-    Ok(())
+    BodyGenerationGuards::from_options(&options).ensure_current()
 }
 
 /// Track final response bytes accepted by the client, excluding interim heads.
@@ -3950,16 +3945,15 @@ where
 }
 
 /// How a chunked request body's framing reaches the upstream.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ChunkFraming {
     /// Forward size lines and chunk extensions verbatim, for framing the
     /// sender may have signed (`SigV4` streams) and for sandboxes without
     /// provider credentials.
     Preserve,
     /// Re-emit each size line from its parsed size, dropping client chunk
-    /// extensions the way the marker-guarded path this replaced did, so every
-    /// endpoint in a sandbox with provider credentials — matching binding or
-    /// not — only ever receives validated framing.
+    /// extensions, so every endpoint in a sandbox with provider credentials —
+    /// matching binding or not — only ever receives validated framing.
     Normalize,
 }
 
@@ -5008,33 +5002,35 @@ mod tests {
             b"4\r\nAAAA\r\n0\r\nA: b\n\r\nGET /hidden HTTP/1.1\r\nHost: hidden.example\r\n\r\n",
         ] {
             for buffered in [false, true] {
-                let input = if buffered { Vec::new() } else { wire.to_vec() };
-                let already_read = if buffered { wire } else { &[] };
-                let mut reader = CountingReader::new(input);
-                let mut writer = CountingWriter::default();
+                for framing in [ChunkFraming::Preserve, ChunkFraming::Normalize] {
+                    let input = if buffered { Vec::new() } else { wire.to_vec() };
+                    let already_read = if buffered { wire } else { &[] };
+                    let mut reader = CountingReader::new(input);
+                    let mut writer = CountingWriter::default();
 
-                let error = relay_chunked_with_receipt_protection(
-                    &mut reader,
-                    &mut writer,
-                    already_read,
-                    BodyGenerationGuards::default(),
-                    false,
-                    ChunkFraming::Preserve,
-                )
-                .await
-                .expect_err("ambiguous chunked framing must fail closed");
+                    let error = relay_chunked_with_receipt_protection(
+                        &mut reader,
+                        &mut writer,
+                        already_read,
+                        BodyGenerationGuards::default(),
+                        false,
+                        framing,
+                    )
+                    .await
+                    .expect_err("ambiguous chunked framing must fail closed");
 
-                assert!(
-                    error.to_string().contains("chunk"),
-                    "unexpected error: {error}"
-                );
-                assert!(
-                    !writer
-                        .bytes
-                        .windows(b"GET /hidden".len())
-                        .any(|window| window == b"GET /hidden"),
-                    "the hidden request reached the peer (buffered={buffered})"
-                );
+                    assert!(
+                        error.to_string().contains("chunk"),
+                        "unexpected error: {error}"
+                    );
+                    assert!(
+                        !writer
+                            .bytes
+                            .windows(b"GET /hidden".len())
+                            .any(|window| window == b"GET /hidden"),
+                        "the hidden request reached the peer (buffered={buffered}, framing={framing:?})"
+                    );
+                }
             }
         }
     }
@@ -5888,6 +5884,30 @@ mod tests {
             };
             assert_eq!(writer, expected);
         }
+    }
+
+    /// The credentialed chunked path (`Normalize`) keeps the same trailer
+    /// protection as the verbatim path: with receipt and trace protection
+    /// on, the platform request-id and trace-context trailers are stripped
+    /// and other validated trailers forward.
+    #[tokio::test]
+    async fn relay_chunked_normalize_strips_trace_and_request_id_trailers() {
+        let body = b"3\r\nabc\r\n0\r\nTraceParent: forged\r\ntracestate: forged\r\nX-OpenShell-Request-ID: forged\r\nX-Checksum: ok\r\n\r\n";
+        let mut writer = Vec::new();
+
+        relay_chunked_with_protection(
+            &mut body.as_slice(),
+            &mut writer,
+            &[],
+            BodyGenerationGuards::default(),
+            true,
+            true,
+            ChunkFraming::Normalize,
+        )
+        .await
+        .expect("normalized chunked body must relay");
+
+        assert_eq!(writer, b"3\r\nabc\r\n0\r\nX-Checksum: ok\r\n\r\n");
     }
 
     #[tokio::test]
@@ -11863,6 +11883,153 @@ mod tests {
         }
     }
 
+    /// A provider-credentialed REST endpoint with body rewriting off
+    /// forwards a conversation body unchanged under the production option
+    /// set: the endpoint-scoped resolver and the per-request credential
+    /// generation guard. The body carries a bare placeholder prefix and a
+    /// stale revision of the provider's own key, fixed-length and chunked;
+    /// neither resolves on this path, so both forward unchanged, the client
+    /// receives the upstream's response, and the secret never reaches the
+    /// upstream.
+    #[tokio::test]
+    async fn credentialed_rest_body_forwards_reserved_markers_without_rewrite() {
+        use openshell_core::proto::{StaticCredentialBinding, StaticCredentialEndpointBinding};
+        use openshell_core::provider_credentials::ProviderCredentialState;
+
+        let state = ProviderCredentialState::from_bound_environment(
+            1,
+            HashMap::from([("API_TOKEN".into(), "private-test-secret".into())]),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::from([(
+                "API_TOKEN".into(),
+                StaticCredentialBinding {
+                    credential_identity: "provider".into(),
+                    workload_credential_handle: String::new(),
+                    endpoints: vec![StaticCredentialEndpointBinding {
+                        host: "api.example.com".into(),
+                        port: 443,
+                        path: "/**".into(),
+                    }],
+                },
+            )]),
+            vec![],
+        )
+        .unwrap();
+        let (resolver, revision) =
+            state.resolver_for_endpoint_with_revision("api.example.com", 443, "/v1/responses");
+        let resolver = resolver.expect("endpoint resolver");
+
+        let body = concat!(
+            "history mentions a bare prefix openshell:resolve:env: ",
+            "and a stale openshell:resolve:env:v999_API_TOKEN"
+        );
+        for chunked in [false, true] {
+            let mut raw_header =
+                b"POST /v1/responses HTTP/1.1\r\nHost: api.example.com\r\n".to_vec();
+            if chunked {
+                raw_header.extend_from_slice(b"Transfer-Encoding: chunked\r\n\r\n");
+                let payload = body.as_bytes();
+                raw_header.extend_from_slice(format!("{:X}\r\n", payload.len()).as_bytes());
+                raw_header.extend_from_slice(payload);
+                raw_header.extend_from_slice(b"\r\n0\r\n\r\n");
+            } else {
+                raw_header.extend_from_slice(
+                    format!("Content-Length: {}\r\n\r\n", body.len()).as_bytes(),
+                );
+                raw_header.extend_from_slice(body.as_bytes());
+            }
+            let req = L7Request {
+                action: "POST".into(),
+                target: "/v1/responses".into(),
+                query_params: HashMap::new(),
+                raw_header,
+                body_length: if chunked {
+                    BodyLength::Chunked
+                } else {
+                    BodyLength::ContentLength(body.len() as u64)
+                },
+            };
+
+            let (mut client_alive, mut proxy_client) = tokio::io::duplex(8192);
+            let (mut proxy_upstream, mut upstream) = tokio::io::duplex(8192);
+
+            let relay = relay_http_request_with_options_guarded(
+                &req,
+                &mut proxy_client,
+                &mut proxy_upstream,
+                RelayRequestOptions {
+                    host: "api.example.com",
+                    port: 443,
+                    resolver: Some(&resolver),
+                    credential_generation: Some(CredentialGenerationGuard::new(&state, revision)),
+                    request_body_credential_rewrite: false,
+                    ..Default::default()
+                },
+            );
+            let body_bytes = body.as_bytes().to_vec();
+            let probe = body_bytes.clone();
+            let upstream_task = tokio::spawn(async move {
+                let mut forwarded = Vec::new();
+                let mut buf = [0u8; 4096];
+                loop {
+                    let n = upstream.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    forwarded.extend_from_slice(&buf[..n]);
+                    let done = if chunked {
+                        forwarded.ends_with(b"0\r\n\r\n")
+                    } else {
+                        forwarded.ends_with(&probe)
+                    };
+                    if done {
+                        break;
+                    }
+                }
+                let _ = upstream
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                    .await;
+                forwarded
+            });
+            let result = relay.await;
+            // Release the upstream end so the driver sees EOF once the relay
+            // has finished.
+            drop(proxy_upstream);
+            let forwarded = upstream_task.await.unwrap();
+            result.unwrap_or_else(|error| {
+                panic!(
+                    "the credentialed non-rewriting relay must forward (chunked={chunked}): {error}"
+                )
+            });
+            let text = String::from_utf8_lossy(&forwarded);
+            assert!(
+                forwarded
+                    .windows(body_bytes.len())
+                    .any(|w| w == &body_bytes[..]),
+                "the body must arrive unchanged (chunked={chunked}): {text}"
+            );
+            // The client receives the upstream's response, not a denial.
+            drop(proxy_client);
+            let mut response = Vec::new();
+            client_alive
+                .read_to_end(&mut response)
+                .await
+                .expect("client response");
+            let response = String::from_utf8_lossy(&response);
+            assert!(
+                response.starts_with("HTTP/1.1 200 OK"),
+                "the client must see the upstream response (chunked={chunked}): {response}"
+            );
+            assert!(
+                !forwarded
+                    .windows(b"private-test-secret".len())
+                    .any(|w| w == b"private-test-secret"),
+                "the secret must never reach the upstream (chunked={chunked})"
+            );
+        }
+    }
+
     /// With `request_body_credential_rewrite` enabled, unaccountable markers
     /// still fail closed today: rewriting is the only body transformation,
     /// so a token it cannot resolve can be neither substituted nor forwarded.
@@ -11920,7 +12087,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn guarded_body_rejects_stale_credentials_before_writing() {
+    async fn body_write_stops_on_stale_credential_generation() {
         let state = openshell_core::provider_credentials::ProviderCredentialState::from_environment(
             1,
             HashMap::new(),

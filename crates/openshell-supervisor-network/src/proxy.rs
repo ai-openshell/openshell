@@ -17755,7 +17755,7 @@ network_policies:
     }
 
     #[tokio::test]
-    async fn forward_initial_body_is_classified_separately_from_auth_headers() {
+    async fn forward_rewrites_auth_headers_and_leaves_body_markers_inert() {
         use openshell_core::proto::{StaticCredentialBinding, StaticCredentialEndpointBinding};
         let state = ProviderCredentialState::from_bound_environment(
             42,
