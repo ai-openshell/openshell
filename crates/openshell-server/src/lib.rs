@@ -14,6 +14,7 @@
 //! external endpoint; it does not switch on driver names.
 
 mod auth;
+mod autoscaling;
 mod bus_sweeper;
 pub mod certgen;
 pub mod cli;
@@ -1119,6 +1120,9 @@ pub(crate) async fn run_server(
             validate_peer_endpoint_scheme(&state.config, peer_endpoint)?;
         }
         controller.set_peer_endpoint(state.peer_endpoint.clone().unwrap_or_default());
+        let mut refresh_verifier = Arc::new(
+            auth::supervisor_token::SupervisorTokenAuthenticator::new(authority.clone()),
+        );
         if let Some(account) = controller.host_account() {
             let client = kube::Client::try_default().await.map_err(|error| {
                 Error::config(format!(
@@ -1126,7 +1130,7 @@ pub(crate) async fn run_server(
                      in-cluster client failed: {error}"
                 ))
             })?;
-            let resolver = Arc::new(auth::peer::LiveGatewayPeerResolver::new(
+            let live = Arc::new(auth::peer::LiveGatewayPeerResolver::new(
                 client,
                 &account.namespace,
                 openshell_supervisor_control::SUPERVISOR_IDENTITY_TOKEN_AUDIENCE.to_string(),
@@ -1134,13 +1138,18 @@ pub(crate) async fn run_server(
                 Vec::new(),
             ));
             let resolver = Arc::new(auth::peer::CachingGatewayPeerResolver::new(
-                resolver,
+                live.clone(),
                 auth::peer::peer_token_cache_ttl_from_env(),
             ));
             state.supervisor_authenticator = Some(Arc::new(
                 auth::supervisor_token::SupervisorTokenAuthenticator::new(authority.clone())
                     .with_identity_resolver(resolver, account.identity_required),
             ));
+            // A cached proof could outlive its Pod, so refreshes look it up live.
+            refresh_verifier = Arc::new(
+                auth::supervisor_token::SupervisorTokenAuthenticator::new(authority.clone())
+                    .with_identity_resolver(live, account.identity_required),
+            );
             info!(
                 namespace = %account.namespace,
                 service_account = %account.service_account,
@@ -1153,6 +1162,18 @@ pub(crate) async fn run_server(
                  token, but the compute driver registered no ServiceAccount for shared supervisors",
             ));
         }
+        controller.set_credential_verifier(Arc::new(move |refresh| {
+            let verifier = refresh_verifier.clone();
+            Box::pin(async move {
+                verifier
+                    .verify(
+                        &refresh.supervisor_token,
+                        Some(refresh.identity_token.as_str()),
+                    )
+                    .await
+                    .map_err(|rejection| rejection.status)
+            })
+        }));
         supervisor_pool::SupervisorPool::new(
             state.store.clone(),
             controller.clone(),
@@ -1165,7 +1186,10 @@ pub(crate) async fn run_server(
                 .enabled
                 .then_some(config.supervisor_app_listener.port),
         )
-        .start(shutdown_rx.clone());
+        .start(
+            shutdown_rx.clone(),
+            Duration::from_secs(u64::from(config.membership_settle_secs)),
+        );
         spawn_supervisor_token_refresh(authority, ttl, controller.clone(), shutdown_rx.clone());
     }
 
@@ -1185,7 +1209,10 @@ pub(crate) async fn run_server(
             state.credentials.clone(),
             state.replica_id.clone(),
         );
-        pool.start(shutdown_rx.clone());
+        pool.start(
+            shutdown_rx.clone(),
+            Duration::from_secs(u64::from(config.membership_settle_secs)),
+        );
         state.dedicated_warm_pool = Some(pool);
     }
 
@@ -2561,6 +2588,13 @@ impl ComputeDriverConfigContext<'_> {
     }
 
     #[must_use]
+    pub fn spiffe_broker_configured(&self) -> bool {
+        self.driver_startup
+            .file
+            .is_some_and(|file| file.openshell.gateway.spiffe_broker.is_some())
+    }
+
+    #[must_use]
     pub fn gateway_tls_enabled(&self) -> bool {
         self.driver_startup.gateway_tls_enabled
     }
@@ -3647,6 +3681,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn websocket_tunnel_rejects_upgrades_with_an_origin() {
+        use tokio_tungstenite::tungstenite::{Error, client::IntoClientRequest};
+
+        let (addr, shutdown, handle) =
+            start_plaintext_gateway_listener_with(|config| config.enable_websocket_tunnel = true)
+                .await;
+        let url = format!("ws://{addr}/_ws_tunnel");
+        for origin in ["https://app.example", "null", &format!("http://{addr}")] {
+            let mut request = url.as_str().into_client_request().unwrap();
+            request
+                .headers_mut()
+                .insert(http::header::ORIGIN, origin.parse().unwrap());
+            let status = match tokio_tungstenite::connect_async(request).await {
+                Ok(_) => panic!("unexpected WebSocket upgrade for Origin: {origin}"),
+                Err(Error::Http(response)) => response.status(),
+                Err(error) => panic!("unexpected WebSocket handshake error: {error}"),
+            };
+            assert_eq!(status, StatusCode::FORBIDDEN, "Origin: {origin}");
+        }
+        stop_listener(shutdown, handle).await;
+    }
+
+    #[tokio::test]
     async fn websocket_tunnel_is_mounted_only_when_enabled() {
         let state = test_state("127.0.0.1:17670".parse().unwrap(), true).await;
         let response = super::http_router(state.clone())
@@ -3667,23 +3724,17 @@ mod tests {
         assert_ne!(response.status(), StatusCode::NOT_FOUND);
     }
 
-    /// The CLI's edge tunnel proxy carries gRPC over `/_ws_tunnel` to the
-    /// production gateway listener when the tunnel is enabled. The listener
-    /// is plaintext: the proxy trusts only the system store, so it can't
-    /// reach a listener with a test CA.
+    /// The SDK's edge channel carries gRPC over the production tunnel handler.
     #[tokio::test]
-    async fn edge_tunnel_proxy_reaches_grpc_through_websocket_tunnel() {
+    async fn edge_channel_reaches_grpc_through_websocket_tunnel() {
         let (addr, shutdown, handle) =
             start_plaintext_gateway_listener_with(|config| config.enable_websocket_tunnel = true)
                 .await;
-        let proxy =
-            openshell_sdk::edge_tunnel::start_tunnel_proxy(&format!("http://{addr}"), "edge-token")
+        let channel =
+            openshell_sdk::transport::build_edge_channel(&format!("http://{addr}"), "edge-token")
                 .await
                 .unwrap();
-
-        let mut client = OpenShellClient::connect(format!("http://{}", proxy.local_addr))
-            .await
-            .unwrap();
+        let mut client = OpenShellClient::new(channel);
         let response = client.health(HealthRequest {}).await.unwrap().into_inner();
         assert_eq!(response.status, ServiceStatus::Healthy as i32);
 

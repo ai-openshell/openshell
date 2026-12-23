@@ -402,6 +402,14 @@ cargo test -p openshell-driver-kubernetes --lib \
 A failed run can leave Sandbox resources behind. Delete the cluster afterwards,
 for example with `mise run helm:k3s:delete`.
 
+### Dedicated supervisor SPIFFE grants
+
+Dedicated Pods use `provider_spiffe_workload_api_socket_path` by default. With
+`provider_spiffe_identity_source = "gateway"`, the driver passes
+`--gateway-provider-tokens` to the supervisor and omits the CSI socket. This
+choice is part of the Pod spec and the warm pool compatibility fingerprint.
+The gateway validates broker availability in the configuration before launch.
+
 ### Shared supervisor topology
 
 The gateway registers supervisor application endpoints through the authenticated
@@ -491,7 +499,9 @@ fails closed.
 - **Isolation.** The supervisor token is a profile of its own, separate from
   every instance's credentials; the gateway refuses it on every other RPC and
   refuses every other identity on the assignment stream, and ends a stream
-  when the token or the Pod identity token that opened it expires. Sandboxes
+  when the token or the Pod identity token last verified on it expires. The
+  supervisor re-presents both on the stream after either rotates, and the
+  gateway re-verifies them, including the live Pod, before extending it. Sandboxes
   cannot reach the stream, and the routing preface only selects which
   generation-pinned TLS identity the supervisor demands.
 - **Workload identity.** The gateway owns SPIFFE Broker API identity acquisition and provider-token
