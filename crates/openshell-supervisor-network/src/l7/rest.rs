@@ -3953,20 +3953,27 @@ where
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ChunkFraming {
     /// Forward size lines and chunk extensions verbatim, for framing the
-    /// sender may have signed (`SigV4` streams) and for endpoints without
+    /// sender may have signed (`SigV4` streams) and for sandboxes without
     /// provider credentials.
     Preserve,
     /// Re-emit each size line from its parsed size, dropping client chunk
-    /// extensions the way the marker-guarded path this replaced did, so a
-    /// credentialed upstream only ever receives validated framing.
+    /// extensions the way the marker-guarded path this replaced did, so every
+    /// endpoint in a sandbox with provider credentials — matching binding or
+    /// not — only ever receives validated framing.
     Normalize,
 }
 
 /// Relay chunked transfer encoding from reader to writer.
 ///
-/// Copies bytes verbatim (preserving chunk framing) while parsing the stream
-/// boundaries so we can stop exactly at the end of the current message body.
-/// Handles chunk extensions and trailers per RFC 7230.
+/// Parses the stream boundaries so the relay stops exactly at the end of the
+/// current message body, and handles chunk extensions and trailers per RFC
+/// 7230. `ChunkFraming::Preserve` copies size lines and chunk extensions
+/// verbatim, keeping framing the sender may have signed (`SigV4` streams,
+/// sandboxes without provider credentials). `ChunkFraming::Normalize`
+/// re-emits each size line from its parsed size and drops client chunk
+/// extensions, so every endpoint in a sandbox with provider credentials —
+/// matching binding or not — only ever receives validated framing. In both
+/// modes the payload bytes and validated trailers forward unchanged.
 ///
 /// `already_read` are overflow bytes buffered while parsing the headers. They
 /// are validated here before being written so ambiguous framing cannot reach
