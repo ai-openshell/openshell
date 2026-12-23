@@ -24,7 +24,7 @@ The `class_uid` field identifies the event type. The shorthand prefix is how the
 | 2004 | Detection Finding | `FINDING:` | Security findings (nonce replay, proxy bypass, unsafe policy) |
 | 3002 | Authentication | `AUTH:` | Gateway authentication failures and credential logons |
 | 5019 | Device Config State Change | `CONFIG:` | Policy load/reload, Landlock, TLS setup, provider and settings changes |
-| 6002 | Application Lifecycle | `LIFECYCLE:` | Sandbox supervisor start, SSH server ready |
+| 6002 | Application Lifecycle | `LIFECYCLE:` | Sandbox supervisor start, SSH server ready, sandbox entering Error (gateway) |
 | 6003 | API Activity | `API:` | Inference calls, gateway authorization denials |
 
 HTTP Activity records include request or response details. Rejections that have
@@ -381,6 +381,10 @@ The gateway emits an API Activity (`class_uid: 6003`) event with Medium severity
 | `extension_service_not_selected` | A sandbox requested a credential for an extension service its policy does not select. A policy update can race the request, so this raises no finding. |
 
 When a sandbox principal is refused with `method_not_permitted`, `cross_sandbox`, or `platform_admin_required`, the gateway also emits a High-severity Detection Finding (`class_uid: 2004`) with `finding_info.uid` `sandbox-authorization-boundary`. Supervisors never make these requests, so the sandbox's credential may be compromised. Both events carry the same `metadata.correlation_uid`. Some methods answer a refused request with "not found" so callers cannot probe for resources; the event still records the denial.
+
+### Sandbox Error Transitions
+
+When the gateway moves a sandbox into the `Error` phase because the compute driver reports a terminal `Ready=false` condition, it emits an Application Lifecycle (`class_uid: 6002`) event with activity Stop and `status: Failure`. Examples are a lost supervisor (`SupervisionEnded`) or an exited VM (`VmExited`). The supervisor is the sandbox's event source, so after it is lost this gateway record is the only exported sign that the sandbox stopped producing events. `unmapped.sandbox_id` and `unmapped.sandbox_name` identify the sandbox, `status_detail` holds the driver's condition reason as reported, and `message` adds the driver's message and the phase the sandbox left. Severity is High when the sandbox was `Ready`, because a running sandbox lost supervision, and Medium when it failed before becoming ready. The gateway emits the event once per transition into `Error`; later status updates while the sandbox stays in `Error` emit nothing, and transient not-ready reasons emit nothing.
 
 ### Gateway Mutation Records
 

@@ -15,6 +15,7 @@ pub struct AppLifecycleBuilder<'a> {
     activity: ActivityId,
     severity: SeverityId,
     status: Option<StatusId>,
+    status_detail: Option<String>,
     message: Option<String>,
 }
 
@@ -26,8 +27,16 @@ impl<'a> AppLifecycleBuilder<'a> {
             activity: ActivityId::Unknown,
             severity: SeverityId::Informational,
             status: None,
+            status_detail: None,
             message: None,
         }
+    }
+
+    /// Set the status detail, such as the reason a sandbox stopped.
+    #[must_use]
+    pub fn status_detail(mut self, detail: impl Into<String>) -> Self {
+        self.status_detail = Some(detail.into());
+        self
     }
 
     #[must_use]
@@ -45,6 +54,9 @@ impl<'a> AppLifecycleBuilder<'a> {
         );
         self.ctx
             .apply_common_fields(&mut base, self.status, self.message);
+        if let Some(detail) = self.status_detail {
+            base.set_status_detail(detail);
+        }
 
         OcsfEvent::ApplicationLifecycle(ApplicationLifecycleEvent {
             base,
@@ -76,5 +88,22 @@ mod tests {
         assert_eq!(json["activity_name"], "Start");
         assert_eq!(json["app"]["name"], "OpenShell Sandbox Supervisor");
         assert_eq!(json["status"], "Success");
+        assert!(json.get("status_detail").is_none());
+    }
+
+    #[test]
+    fn test_app_lifecycle_builder_status_detail() {
+        let ctx = test_sandbox_context();
+        let event = AppLifecycleBuilder::new(&ctx)
+            .activity(ActivityId::Fail) // Stop
+            .severity(SeverityId::High)
+            .status(StatusId::Failure)
+            .status_detail("SupervisionEnded")
+            .build();
+
+        let json = event.to_json().unwrap();
+        assert_eq!(json["activity_name"], "Stop");
+        assert_eq!(json["status"], "Failure");
+        assert_eq!(json["status_detail"], "SupervisionEnded");
     }
 }
