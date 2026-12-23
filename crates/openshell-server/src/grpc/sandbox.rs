@@ -16560,12 +16560,15 @@ mod tests {
 
         const ASSIGNMENT: &str = "Successfully assigned default/workload-pod to private-node-17";
 
-        fn autoscaler_event(ts_ms: i64, message: &str) -> SandboxStreamEvent {
+        const NOMINATION: &str =
+            "Pod should schedule on: nodeclaim/default-abc, node/private-node-17";
+
+        fn autoscaler_event(ts_ms: i64, reason: &str, message: &str) -> SandboxStreamEvent {
             SandboxStreamEvent {
                 payload: Some(Payload::Event(PlatformEvent {
                     event_time: openshell_core::time::timestamp_from_millis(ts_ms).ok(),
                     source: "kubernetes".into(),
-                    reason: "NotTriggerScaleUp".into(),
+                    reason: reason.into(),
                     message: message.into(),
                     metadata: HashMap::from([(PROGRESS_ACTIVE_DETAIL_KEY.into(), message.into())]),
                     ..Default::default()
@@ -16574,18 +16577,25 @@ mod tests {
             }
         }
 
-        async fn assert_autoscaler_event(stream: &mut WatchSandboxStream, expected: &str) {
-            let Some(Payload::Event(ev)) = stream.next().await.unwrap().unwrap().payload else {
-                panic!("expected autoscaler platform event");
+        async fn assert_autoscaler_events(stream: &mut WatchSandboxStream, expected: &str) {
+            let nomination = if expected == WAITING_FOR_CAPACITY_MESSAGE {
+                WAITING_FOR_CAPACITY_MESSAGE
+            } else {
+                NOMINATION
             };
-            assert_eq!(ev.reason, "NotTriggerScaleUp");
-            assert_eq!(ev.message, expected);
-            assert_eq!(
-                ev.metadata
-                    .get(PROGRESS_ACTIVE_DETAIL_KEY)
-                    .map(String::as_str),
-                (expected != WAITING_FOR_CAPACITY_MESSAGE).then_some(expected),
-            );
+            for (reason, expected) in [("NotTriggerScaleUp", expected), ("Nominated", nomination)] {
+                let Some(Payload::Event(ev)) = stream.next().await.unwrap().unwrap().payload else {
+                    panic!("expected autoscaler platform event");
+                };
+                assert_eq!(ev.reason, reason);
+                assert_eq!(ev.message, expected);
+                assert_eq!(
+                    ev.metadata
+                        .get(PROGRESS_ACTIVE_DETAIL_KEY)
+                        .map(String::as_str),
+                    (expected != WAITING_FOR_CAPACITY_MESSAGE).then_some(expected),
+                );
+            }
         }
 
         fn successful_scheduling_event(ts_ms: i64) -> SandboxStreamEvent {
@@ -16771,10 +16781,14 @@ mod tests {
             .tracing_log_bus
             .platform_event_bus
             .publish(&sandbox_id, successful_scheduling_event(1_001_000));
-        state
-            .tracing_log_bus
-            .platform_event_bus
-            .publish(&sandbox_id, autoscaler_event(1_002_000, raw_message));
+        state.tracing_log_bus.platform_event_bus.publish(
+            &sandbox_id,
+            autoscaler_event(1_002_000, "NotTriggerScaleUp", raw_message),
+        );
+        state.tracing_log_bus.platform_event_bus.publish(
+            &sandbox_id,
+            autoscaler_event(1_003_000, "Nominated", NOMINATION),
+        );
         let mut streams = Vec::new();
         for (subject, role, expected) in callers {
             let mut stream = handle_watch_sandbox(
@@ -16801,7 +16815,7 @@ mod tests {
             assert_eq!(pod_scheduled_msg(&sb), expected);
             assert_scheduling_event(&mut stream, expected).await;
             assert_assignment(&mut stream, expected == WAITING_FOR_CAPACITY_MESSAGE).await;
-            assert_autoscaler_event(&mut stream, expected).await;
+            assert_autoscaler_events(&mut stream, expected).await;
             streams.push((stream, expected));
         }
 
@@ -16813,14 +16827,18 @@ mod tests {
             .tracing_log_bus
             .platform_event_bus
             .publish(&sandbox_id, successful_scheduling_event(1_006_000));
-        state
-            .tracing_log_bus
-            .platform_event_bus
-            .publish(&sandbox_id, autoscaler_event(1_007_000, raw_message));
+        state.tracing_log_bus.platform_event_bus.publish(
+            &sandbox_id,
+            autoscaler_event(1_007_000, "NotTriggerScaleUp", raw_message),
+        );
+        state.tracing_log_bus.platform_event_bus.publish(
+            &sandbox_id,
+            autoscaler_event(1_008_000, "Nominated", NOMINATION),
+        );
         for (mut stream, expected) in streams {
             assert_scheduling_event(&mut stream, expected).await;
             assert_assignment(&mut stream, expected == WAITING_FOR_CAPACITY_MESSAGE).await;
-            assert_autoscaler_event(&mut stream, expected).await;
+            assert_autoscaler_events(&mut stream, expected).await;
         }
     }
 

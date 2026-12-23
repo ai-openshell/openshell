@@ -43,7 +43,7 @@ pub fn mark_progress_detail<S: BuildHasher>(
 pub fn is_kubernetes_autoscaler_event(reason: &str) -> bool {
     matches!(
         reason,
-        "NotTriggerScaleUp" | "TriggeredScaleUp" | "FailedToScaleUp"
+        "NotTriggerScaleUp" | "TriggeredScaleUp" | "FailedToScaleUp" | "Nominated"
     )
 }
 

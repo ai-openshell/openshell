@@ -504,8 +504,13 @@ impl SchedulingProgress {
         });
         if sandbox.status.as_ref().is_some_and(|status| {
             status.conditions.iter().any(|condition| {
-                condition.r#type == CONDITION_POD_SCHEDULED
-                    && condition.status.eq_ignore_ascii_case("true")
+                // The gateway can keep a ready backend in Provisioning while
+                // it waits for the supervisor session, after the pod has bound.
+                (condition.r#type == CONDITION_POD_SCHEDULED
+                    && condition.status.eq_ignore_ascii_case("true"))
+                    || (condition.r#type == "Ready"
+                        && condition.status.eq_ignore_ascii_case("false")
+                        && condition.reason == "SupervisorNotConnected")
             })
         }) {
             self.snapshot_only = true;
@@ -1606,11 +1611,39 @@ mod tests {
     }
 
     #[test]
+    fn scheduling_ignores_replayed_failure_while_waiting_for_supervisor_session() {
+        let mut backend_ready = pending_sandbox("");
+        backend_ready.status.as_mut().unwrap().conditions[0] = SandboxCondition {
+            r#type: "Ready".into(),
+            status: "False".into(),
+            reason: "SupervisorNotConnected".into(),
+            message: "Backend ready; waiting for supervisor session".into(),
+            ..Default::default()
+        };
+        let failure = platform_event("FailedScheduling", "Insufficient memory");
+        for plain in [false, true] {
+            let mut progress = SchedulingProgress::default();
+            assert_eq!(progress.update_snapshot(&backend_ready), (None, false));
+            assert!(progress.skip_event(&failure, plain));
+            let wait = pending_sandbox("Insufficient cpu");
+            assert_eq!(
+                progress.update_snapshot(&wait),
+                (Some("Insufficient cpu"), true)
+            );
+        }
+    }
+
+    #[test]
     fn scheduling_ignores_autoscaler_replays_before_and_after_binding() {
         let mut bound = pending_sandbox("");
         bound.status.as_mut().unwrap().conditions[0].status = "True".into();
         for plain in [false, true] {
-            for reason in ["NotTriggerScaleUp", "TriggeredScaleUp", "FailedToScaleUp"] {
+            for reason in [
+                "NotTriggerScaleUp",
+                "TriggeredScaleUp",
+                "FailedToScaleUp",
+                "Nominated",
+            ] {
                 let mut progress = SchedulingProgress::default();
                 let mut notice = PlatformEvent {
                     source: "kubernetes".into(),

@@ -15658,6 +15658,7 @@ mod tests {
             "NotTriggerScaleUp",
             "TriggeredScaleUp",
             "FailedToScaleUp",
+            "Nominated",
         ] {
             event.reason = Some(reason.into());
             for name in ["annotated-workload-pod", "sb-cr-name"] {
