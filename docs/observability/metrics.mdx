@@ -49,12 +49,26 @@ Use the `/metrics` output to find available Prometheus series and labels.
 |---|---|
 | API requests | `openshell_server_grpc_requests_total` and `openshell_server_http_requests_total`, with corresponding request duration metrics. gRPC duration measures time to response headers. |
 | Database readiness | `openshell_server_readiness_database_healthy` reports the latest background probe result as `1` or `0`. |
-| Replica capacity | Supervisor sessions, pending relays, routing, and mutation locks. See [Monitor Capacity](/kubernetes/high-availability#monitor-capacity) for alerting. |
 | Configuration delivery | `openshell_supervisor_config_*` and `openshell_supervisor_policy_apply_results_total` report builds, deliveries, and policy apply results from the gateway. |
 | Gateway interceptors | `openshell_gateway_interceptor_*` covers evaluations, latency, and failures. |
 | OCSF logs | `openshell_ocsf_log_*` monitors JSONL writes, and `openshell_ocsf_otlp_*` monitors collector export. |
 
 Use `histogram_quantile` on histogram buckets for percentiles across replicas. Prometheus summary quantiles, such as those from gateway API request durations, apply to individual replicas.
+
+### Capacity and Autoscaling
+
+Monitor supervisor session placement, relay saturation, peer routing, and mutation lock contention per gateway replica. See [Monitor Capacity](/kubernetes/high-availability#monitor-capacity) for metrics and alerts.
+
+Kubernetes autoscaling uses CPU and memory from Metrics Server. KEDA also queries Prometheus for scale-down safety and optional shared capacity scaling.
+
+| Signal | Gateway metrics |
+|---|---|
+| Gateway scale-down safety | `openshell_server_gateway_members`, `openshell_server_gateway_membership_stable`, and `openshell_server_gateway_membership_snapshot_timestamp_seconds` report membership, stability, and freshness for every topology. |
+| Gateway capacity | `openshell_server_supervisor_pool_members` and `openshell_server_supervisor_pool_max_members_per_gateway` measure shared supervisor demand against each gateway's capacity. |
+| Shared supervisor capacity | `openshell_server_supervisor_pool_allocated_slots` and `openshell_server_supervisor_pool_max_instances_per_member` measure slot demand against each supervisor's capacity. Allocated slots include prepared runtimes and reservations. |
+| Shared pool scale-down safety | `openshell_server_supervisor_pool_downscale_safe` and `openshell_server_supervisor_pool_snapshot_timestamp_seconds` report whether the pool has settled and when its snapshot was taken. |
+
+Pool observations are replicated across gateways. Use the maximum of fresh observations for capacity queries. See [KEDA autoscaling](/kubernetes/high-availability#autoscale-on-cpu-memory-and-capacity-with-keda) for scrape labels, topology support, and trigger settings.
 
 ### Database Metrics
 
