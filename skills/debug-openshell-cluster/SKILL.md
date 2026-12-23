@@ -30,9 +30,8 @@ configuration selects a driver that was not compiled in, the gateway treats
 the name as an external driver and reports a missing `socket_path` unless an
 endpoint is configured.
 
-On Windows, custom binaries can include MXC independently. Registrations for
-Docker, Podman, Kubernetes, and VM are rejection stubs when included; they do
-not enable those runtimes on Windows.
+On Windows, registrations for Docker, Podman, Kubernetes, and VM are rejection
+stubs when included; they do not enable those runtimes on Windows.
 
 See the [compute driver reference](https://docs.nvidia.com/openshell/latest/how-it-works/sandboxes/runtimes)
 for selective-build options and external-driver configuration.
@@ -61,6 +60,26 @@ Shutdown transfers control ownership, then drains existing relays for up to
 still open at the deadline must reconnect. StatefulSet updates do not surge.
 The chart omits the supervisor-session table unless values explicitly override
 it; supported gateway binaries supply the rebalancing and drain defaults.
+
+For KEDA scale-in delays, inspect the HPA's stabilization reason and OpenShell's
+membership guard metrics. The gateway setting `membership_settle_secs`
+(default 30) controls settling for both gateway and supervisor membership;
+Helm exposes it under `gatewayConfig."openshell.gateway"`. Zero skips the timed
+wait, while ownership and capacity checks remain active. Apply the same value
+to all gateway replicas with a rollout. Each guard hold enters the HPA's
+scale-down stabilization history, so membership changes and session rebalancing
+can restart that delay. Shortening settling does not shorten membership expiry
+or bypass the chart's minimum interval between single-replica removals.
+
+Gateway CPU/memory KEDA is independent of supervisor topology. Its capacity
+trigger defaults to 75% for shared supervisors; set
+`autoscaling.targetCapacityUtilizationPercentage: null` to disable it. Dedicated
+installations automatically omit that trigger and their guard reads only
+gateway membership, so they need no shared-pool series. Shared topologies
+retain the pool capacity guard even when the capacity trigger is disabled.
+Dedicated supervisors are gateway-managed and DaemonSets follow node count;
+neither can receive a supervisor HPA or ScaledObject. Supervisor replica
+autoscaling remains limited to shared supervisor Deployments.
 
 Run diagnostics in order and stop once the root cause is clear.
 
@@ -578,7 +597,8 @@ and `openshell.ai/gateway-id`; shared Pods use the chart's supervisor selectors.
 In managed/operator workspace namespaces, allow proxy ingress on the app port
 in those namespaces as well.
 
-For service meshes, consult the published Kubernetes service-mesh guide. Check
+For Istio, consult the published
+[Istio guide](https://docs.nvidia.com/openshell/latest/kubernetes/istio). Check
 that the control Service declares `tcp-boundary`; the runtime initiates TCP but
 remains the TLS server, so protocol sniffing can stall the peer's ClientHello.
 If an injected sidecar is rejected, start with the reported admission rule and
@@ -590,6 +610,13 @@ workload permission error on a local or remote destination port, check
 `trusted_sidecar.protected_ports`. Reservations apply to all destination
 addresses and change only with a new workload generation. Stop/start applies
 updated settings; broadening NetworkPolicy does not override the runtime guard.
+
+With an Istio-injected gateway, check native gateway TLS and the supervisor
+assignment stream independently of Pod readiness. Gateway and shared-supervisor
+Pods can be Ready while TLS connections fail and no supervisor host attaches.
+Keep native certificate verification enabled while diagnosing mesh transport.
+Set `service.appProtocol: tcp` for native gateway TLS through Istio and verify
+the peer Service and every per-replica Service use the same declaration.
 
 If a gateway, supervisor, or sandbox pod shows `ImagePullBackOff`, verify that
 the nodes can reach `quay.io/ai-openshell`, or the mirror set in
@@ -1090,7 +1117,7 @@ Port-forward a shared supervisor Pod to inspect its
 `openshell_supervisor_app_listener_*` and `openshell_supervisor_service_discovery_*`
 series. A registered count above the advertised count indicates the supervisor
 is waiting for acknowledgement of its current installation report. See
-[Supervisor Metrics](https://docs.nvidia.com/openshell/latest/observability/supervisor-metrics).
+[Supervisor Metrics](https://docs.nvidia.com/openshell/latest/observability/metrics#supervisor-metrics).
 
 Check required Helm deployment secrets:
 
@@ -1180,6 +1207,13 @@ client CA matches the CA that signed the client certificate:
 kubectl -n openshell get statefulset openshell -o jsonpath='{.spec.template.spec.volumes[?(@.name=="tls-client-ca")]}' | jq .
 # Should show items filter for ca.crt from openshell-server-tls
 ```
+
+Shared supervisors use the gateway broker for SPIFFE grants. For dedicated
+supervisors, check that `gatewayConfig.openshell.drivers.kubernetes.provider_spiffe_identity_source`
+is `gateway` and that the supervisor Pod command contains `--gateway-provider-tokens`.
+Remove the supervisor socket setting and restart the sandbox after changing
+the source. A broker configuration alone leaves dedicated supervisors on the
+Workload API. Explicit `workload_api` requires the supervisor socket.
 
 With `gatewayConfig.openshell.gateway.spiffe_broker`, the gateway obtains
 sandbox JWT-SVIDs through the experimental SPIFFE Broker API over mTLS.
@@ -1537,7 +1571,48 @@ OpenShell chart rather than treating missing workload Pods as Pod failures.
 
 #### Shared supervisor high availability
 
-`supervisor.autoscaling.enabled=true` gives replica ownership to a separate
+Gateway and shared supervisor Deployment autoscaling support `provider: hpa`
+(the default, CPU/memory only) or `provider: keda`. Both KEDA capacity targets
+default to 75% with shared supervisors. The gateway omits its capacity trigger
+automatically for dedicated supervisors; an explicit null disables it for
+shared supervisors.
+Inspect `kubectl get scaledobjects,hpa -n
+<namespace>` before changing replicas. KEDA creates `keda-hpa-*`; the chart
+suppresses its native HPA for that deployment. The largest trigger
+recommendation wins. CPU uses Metrics Server and a positive CPU request;
+absolute memory targets do not depend on memory requests. The native HPA
+supports those same resource targets without KEDA or Prometheus.
+
+For KEDA with shared capacity signals, check Prometheus `up` and the
+`openshell_server_supervisor_pool_*` gauges. Each gateway reports a replicated
+pool snapshot, including prepared runtime capacity; do not sum snapshots.
+Queries use the `namespace` and `openshell_release` scrape labels and OpenShell's
+gateway/pool membership. No kube-state-metrics installation is required. Check
+`openshell_server_gateway_members`, `openshell_server_gateway_membership_stable`,
+and `openshell_server_gateway_membership_snapshot_timestamp_seconds` as well.
+With capacity signals, the `membership-guard` Value trigger returns one to hold
+the current replica count until membership settles, ownership resolves, and the
+live pool can spare one member. Shared topologies retain these checks even
+without a gateway capacity trigger. Dedicated gateway KEDA checks only gateway
+membership. Missing or stale observations fail the applicable guard,
+blocking scale-in. The independent capacity, CPU, and memory triggers can still
+request scale-up. KEDA policies must remove at most one Pod per period and
+allow at least 30 + snapshotMaxAgeSeconds + 2 * pollingInterval seconds between
+removals (120 seconds by default), or disable scale-down. Check
+the ScaledObject's conditions and generated HPA events. Capacity targets follow
+the cluster's standard HPA tolerance: with the usual 10% tolerance, a 75%
+target starts scale-up above approximately 82.5% allocation. Ensure no other
+HPA targets the same Deployment. To switch providers, pin the current replica
+counts and disable autoscaling first, wait for the old HPA and ScaledObject to
+disappear, then enable the new provider. See the published High Availability
+guide for configuration and provider migration.
+
+When checking a capacity threshold, confirm the expected allocation appears
+in Prometheus and allow multiple HPA sync periods before judging replica
+counts. Disable CPU/memory triggers for a capacity-only reproduction; an
+independent resource trigger can otherwise explain additional replicas.
+
+`supervisor.autoscaling.enabled=true` with the default `hpa` provider gives replica ownership to a separate
 memory HPA named `<fullname>-supervisor`; `supervisor.replicas` is then ignored.
 The default target is `512Mi` average memory per Pod, with two to four members.
 Check `kubectl describe hpa <fullname>-supervisor -n <namespace>` and
@@ -1637,7 +1712,9 @@ shared supervisor as a pool, and the `<release>-supervisor` Deployment runs
 (`supervisor.pool.maxMembersPerGateway`, 1 or more, default 32); the driver's
 `shared_supervisor` table carries no pool settings. Rendering fails when
 `supervisor.replicas` or `supervisor.autoscaling.maxReplicas` exceeds the
-gateway replica count times `maxMembersPerGateway`. A create that finds every
+gateway replica count times `maxMembersPerGateway`. With gateway autoscaling,
+the bound uses the maximum gateway count when KEDA capacity scaling is enabled;
+otherwise it uses the minimum. A create that finds every
 member at its cap, or the pool at gateway replicas × members × instances
 (never above 131072), fails with `FAILED_PRECONDITION` "sandbox capacity
 reached"; the gateway log warns "every supervisor is at its sandbox limit" or

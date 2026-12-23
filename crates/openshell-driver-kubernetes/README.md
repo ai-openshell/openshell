@@ -402,6 +402,14 @@ cargo test -p openshell-driver-kubernetes --lib \
 A failed run can leave Sandbox resources behind. Delete the cluster afterwards,
 for example with `mise run helm:k3s:delete`.
 
+### Dedicated supervisor SPIFFE grants
+
+Dedicated Pods use `provider_spiffe_workload_api_socket_path` by default. With
+`provider_spiffe_identity_source = "gateway"`, the driver passes
+`--gateway-provider-tokens` to the supervisor and omits the CSI socket. This
+choice is part of the Pod spec and the warm pool compatibility fingerprint.
+The gateway validates broker availability in the configuration before launch.
+
 ### Shared supervisor topology
 
 The gateway registers supervisor application endpoints through the authenticated
@@ -811,6 +819,11 @@ contract for an injected container. `src/sidecar_admission.rs` validates its ima
 identity, projected token, and volume isolation before workload activation. The
 default continues to reject projected ServiceAccount tokens in workload Pods.
 Mesh-specific names and bootstrap settings are configuration.
+
+Shared supervisors keep their existing operator-managed Pod configuration and
+host authentication. Node topology retains Pod-bound identity and node-member
+binding. With this contract, workspace seeding uses the sandbox's non-root group
+rather than the group 0 compatibility setting.
 
 See the [configuration reference](../../docs/how-it-works/gateways/configuration.mdx#trusted-sidecar-admission)
 and [Istio example](../../examples/istio-sidecar/README.md) for fields and setup.
