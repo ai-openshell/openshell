@@ -237,9 +237,10 @@ async fn sandbox_service_routing_first(
     if !state.config.service_routing.enabled {
         return next.run(req).await.into_response();
     }
-    let host = crate::service_routing::service_request_host(&req);
-    if crate::service_routing::is_sandbox_service_request_with_state(host, &state).await {
-        return crate::service_routing::proxy_sandbox_service_request(state, req)
+    if let Some(host) = crate::service_routing::request_host(&req)
+        && let Some(target) = crate::service_routing::resolve_service_host(&state, host).await
+    {
+        return crate::service_routing::proxy_sandbox_service_request(state, req, target)
             .await
             .into_response();
     }
@@ -253,10 +254,12 @@ async fn sandbox_service_routing_only(
     if !state.config.service_routing.enabled {
         return StatusCode::NOT_FOUND.into_response();
     }
-    let host = crate::service_routing::service_request_host(&req);
-    if !crate::service_routing::is_sandbox_service_request_with_state(host, &state).await {
+    let Some(host) = crate::service_routing::request_host(&req) else {
         return StatusCode::NOT_FOUND.into_response();
-    }
+    };
+    let Some(target) = crate::service_routing::resolve_service_host(&state, host).await else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
     if !browser_context_allows_plaintext_service_request(&req) {
         crate::service_routing::emit_cross_origin_service_http_rejection(&state, &req);
         return crate::service_routing::service_error_response(
@@ -264,7 +267,7 @@ async fn sandbox_service_routing_only(
             "Cross-origin service request rejected",
         );
     }
-    crate::service_routing::proxy_sandbox_service_request(state, req)
+    crate::service_routing::proxy_sandbox_service_request(state, req, target)
         .await
         .into_response()
 }

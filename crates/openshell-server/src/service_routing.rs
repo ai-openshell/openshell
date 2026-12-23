@@ -33,6 +33,9 @@ use crate::ServerState;
 use crate::persistence::{ObjectListQuery, ObjectType, Store};
 
 const ENDPOINT_OBJECT_TYPE: &str = "service_endpoint";
+pub const FALLBACK_HOSTNAME_LABEL: &str = "service-fallback-hostname";
+const FALLBACK_LOOKUP_MIN_INTERVAL: Duration = Duration::from_millis(50);
+const FALLBACK_LOOKUP_TIMEOUT: Duration = Duration::from_millis(250);
 const ROUTING_RULE_NAME: &str = "sandbox_service_routing";
 const ROUTING_RULE_TYPE: &str = "gateway";
 const RELAY_RULE_NAME: &str = "sandbox_service_relay";
@@ -268,6 +271,7 @@ pub struct ServiceRouteIndex {
     last_rebuild: RwLock<Option<Instant>>,
     rebuild_debounce: Duration,
     mutations: tokio::sync::RwLock<()>,
+    last_fallback_lookup: tokio::sync::Mutex<Option<Instant>>,
 }
 
 impl ServiceRouteIndex {
@@ -279,6 +283,7 @@ impl ServiceRouteIndex {
             last_rebuild: RwLock::new(None),
             rebuild_debounce: SERVICE_ROUTE_REBUILD_DEBOUNCE,
             mutations: tokio::sync::RwLock::default(),
+            last_fallback_lookup: tokio::sync::Mutex::default(),
         }
     }
 
@@ -344,6 +349,35 @@ impl ServiceRouteIndex {
 
     pub fn lookup(&self, label: &str) -> Option<ServiceRouteTarget> {
         self.entries.read().unwrap().get(label).cloned()
+    }
+
+    async fn lookup_fallback(&self, store: &Store, label: &str) -> Option<ServiceRouteTarget> {
+        if store.is_single_replica() {
+            return None;
+        }
+        // Hostnames reach this path before authentication. Admit at most one
+        // lookup at a time, with no queue and a minimum gap between starts.
+        let mut last_lookup = self.last_fallback_lookup.try_lock().ok()?;
+        let now = Instant::now();
+        if last_lookup.is_some_and(|last| now.duration_since(last) < FALLBACK_LOOKUP_MIN_INTERVAL) {
+            return None;
+        }
+        *last_lookup = Some(now);
+        let Ok(Ok(Some(endpoint))) = tokio::time::timeout(
+            FALLBACK_LOOKUP_TIMEOUT,
+            store.find_service_endpoint_by_fallback_hostname(label),
+        )
+        .await
+        else {
+            return None;
+        };
+        let target = ServiceRouteTarget::new(
+            endpoint.object_workspace(),
+            &endpoint.sandbox,
+            &endpoint.name,
+        );
+        // Verify the persisted label against this gateway's routing identity.
+        (self.route_label(&target).as_deref() == Some(label)).then_some(target)
     }
 
     #[cfg(test)]
@@ -491,9 +525,12 @@ pub async fn resolve_service_host(state: &ServerState, host: &str) -> Option<Ser
         return Some(target);
     }
 
-    // Readable mode reconciles fallback hashes off the request path.
+    // Endpoints created by older replicas remain discoverable through refresh.
     if state.config.service_routing.service_hostname_format == ServiceHostnameFormat::Readable {
-        return None;
+        return state
+            .service_route_index
+            .lookup_fallback(&state.store, label)
+            .await;
     }
 
     // A gateway can begin receiving traffic before an endpoint is exposed on
@@ -538,36 +575,11 @@ pub fn is_sandbox_service_request<B>(req: &Request<B>, config: &ServiceRoutingCo
     request_host(req).is_some_and(|host| parse_host(host, config).is_some())
 }
 
-pub fn service_request_host<B>(req: &Request<B>) -> Option<String> {
-    request_host(req).map(str::to_string)
-}
-
-pub async fn is_sandbox_service_request_with_state(
-    host: Option<String>,
-    state: &ServerState,
-) -> bool {
-    let Some(host) = host else {
-        return false;
-    };
-    resolve_service_host(state, &host).await.is_some()
-}
-
 pub async fn proxy_sandbox_service_request(
     state: Arc<ServerState>,
     mut req: Request<Body>,
+    target: ServiceRouteTarget,
 ) -> impl IntoResponse {
-    if !state.config.service_routing.enabled {
-        return service_error_response(
-            StatusCode::NOT_FOUND,
-            "Gateway service routing is disabled",
-        );
-    }
-    let Some(host) = request_host(&req).map(str::to_string) else {
-        return StatusCode::NOT_FOUND.into_response();
-    };
-    let Some(target) = resolve_service_host(&state, &host).await else {
-        return StatusCode::NOT_FOUND.into_response();
-    };
     let ServiceRouteTarget {
         workspace,
         sandbox: sandbox_name,
@@ -2470,6 +2482,59 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a disposable PostgreSQL database in OPENSHELL_TEST_POSTGRES_URL"]
+    async fn postgres_resolves_a_peer_fallback_route_before_refresh() {
+        use prost::Message as _;
+
+        let schema = crate::persistence::test_postgres::TestSchema::create("route_fallback").await;
+        let writer = schema.connect_store().await;
+        let reader = Arc::new(schema.connect_store().await);
+        let mut state = crate::grpc::test_support::test_server_state().await;
+        Arc::get_mut(&mut state).unwrap().store = Arc::clone(&reader);
+
+        let mut endpoint = endpoint();
+        endpoint.sandbox = "s".repeat(63);
+        let workspace = endpoint.object_workspace();
+        let target = ServiceRouteTarget::new(workspace, &endpoint.sandbox, &endpoint.name);
+        let label = state.service_route_index.route_label(&target).unwrap();
+        let host = format!("{label}.{}", state.config.service_routing.base_domains[0]);
+        let labels = serde_json::json!({(FALLBACK_HOSTNAME_LABEL): label}).to_string();
+        writer
+            .put_if(
+                ServiceEndpoint::object_type(),
+                endpoint.object_id(),
+                &endpoint_key(&endpoint.sandbox, &endpoint.name),
+                workspace,
+                &endpoint.encode_to_vec(),
+                Some(&labels),
+                crate::persistence::WriteCondition::MustCreate,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(resolve_service_host(&state, &host).await, Some(target));
+        assert!(
+            state
+                .service_route_index
+                .last_rebuild
+                .read()
+                .unwrap()
+                .is_none()
+        );
+        writer
+            .delete(ServiceEndpoint::object_type(), endpoint.object_id())
+            .await
+            .unwrap();
+        let fresh_index =
+            ServiceRouteIndex::new(state.config.name.clone(), ServiceHostnameFormat::Readable);
+        assert!(fresh_index.lookup_fallback(&reader, &label).await.is_none());
+        drop(state);
+        writer.close().await;
+        reader.close().await;
+        schema.drop_schema().await;
     }
 
     #[tokio::test]

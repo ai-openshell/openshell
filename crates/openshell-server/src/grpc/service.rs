@@ -180,18 +180,24 @@ pub(super) async fn expose_service_endpoint(
         )
     };
 
-    let labels_json = serde_json::to_string(&HashMap::from([(
-        "sandbox".to_string(),
-        sandbox_name.to_string(),
-    )]))
-    .map_err(|e| Status::internal(format!("serialize labels failed: {e}")))?;
+    let labels = HashMap::from([("sandbox".to_string(), sandbox_name.to_string())]);
+    let mut store_labels = labels.clone();
+    let hostname = state.config.service_hostname();
+    if !state.store.is_single_replica()
+        && hostname.format == openshell_core::config::ServiceHostnameFormat::Readable
+        && let Some(label) = hostname.hash_label(workspace, sandbox_name, service)
+    {
+        store_labels.insert(service_routing::FALLBACK_HOSTNAME_LABEL.to_string(), label);
+    }
+    let labels_json = serde_json::to_string(&store_labels)
+        .map_err(|e| Status::internal(format!("serialize labels failed: {e}")))?;
 
     let endpoint = ServiceEndpoint {
         metadata: Some(ObjectMeta {
             id: id.clone(),
             name: key.clone(),
             created_time: openshell_core::time::timestamp_from_millis(created_at_ms).ok(),
-            labels: HashMap::from([("sandbox".to_string(), sandbox_name.to_string())]),
+            labels,
             resource_version: 0,
             annotations: HashMap::new(),
             workspace: workspace.to_string(),
