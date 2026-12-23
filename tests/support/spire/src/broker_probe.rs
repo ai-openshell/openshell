@@ -109,6 +109,7 @@ impl BrokerProbe {
             .raw_grpc()
             .get_sandbox_provider_access_token(proto::GetSandboxProviderAccessTokenRequest {
                 credential_key: self.credential_key.clone(),
+                upstream_origin: String::new(),
             })
             .await
             .map_err(|status| status.code())?

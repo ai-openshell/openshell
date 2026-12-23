@@ -25,19 +25,53 @@
       url = "github:numtide/treefmt-nix";
       inputs.nixpkgs.follows = "nixpkgs";
     };
+    # Only for checks.tmachine-flake-module, which evaluates a consumer of
+    # flakeModules.tmachine the way other repositories use it.
+    flake-parts = {
+      url = "github:hercules-ci/flake-parts";
+      inputs.nixpkgs-lib.follows = "nixpkgs";
+    };
 
   };
 
   outputs =
     {
+      self,
       flake-utils,
+      flake-parts,
       nixpkgs,
       nixpkgs-test-guest,
       treefmt-nix,
       rust-overlay,
       ...
     }:
-    flake-utils.lib.eachSystem [ "x86_64-linux" "aarch64-linux" "aarch64-darwin" ] (
+    let
+      # A flake-parts module for repositories with their own tmachine
+      # environments (tests/tmachine/flake-module.nix).
+      tmachineModule = import ./tests/tmachine/flake-module.nix {
+        tmachineFor = system: self.lib.${system}.tmachine;
+      };
+      systems = [
+        "x86_64-linux"
+        "aarch64-linux"
+        "aarch64-darwin"
+      ];
+      eachSystem =
+        f:
+        let
+          perSystem = flake-utils.lib.eachSystem systems f;
+        in
+        perSystem
+        // {
+          flakeModules.tmachine = tmachineModule;
+          lib = perSystem.lib // {
+            # Exclude large delivery archives, intermediate builder disks and
+            # inputs cheaply rebuilt from pinned registry images and k3s releases.
+            cachixPushFilter = "(-tmachine-env-|-tmachine-package-builder-|-tmachine-layer-package-builder-|-tmachine-inputs-|-docker-image-|-k3s-airgap-images-)";
+          };
+        };
+    in
+    eachSystem (
       system:
       let
         pkgs = import nixpkgs {
@@ -74,8 +108,16 @@
           zstd
           buf
         ];
+        # rust-overlay's macOS cargo wrapper exports DYLD_LIBRARY_PATH, which
+        # makes dyld skip launch closures for every process Cargo starts
+        # (~25 ms each, more than doubling the workspace tests' CPU time). The
+        # unwrapped binary links the system libcurl, as rustup's cargo does.
+        # Listed before rustToolchain so it wins on PATH.
+        devShellRust =
+          pkgs.lib.optional pkgs.stdenv.hostPlatform.isDarwin rustToolchain.availableComponents.cargo
+          ++ [ rustToolchain ];
         commonDevShell = {
-          packages = [ rustToolchain ] ++ commonDevShellPackages;
+          packages = devShellRust ++ commonDevShellPackages;
           env = pkgs.lib.foldl' (env: toolchain: env // toolchain.env) { } (builtins.attrValues toolchains);
         };
         treefmtEval = treefmt-nix.lib.evalModule pkgs {
@@ -187,9 +229,27 @@
           tmachine-config = testMachines.config;
           tmachine-unwrapped = testMachines.unwrapped;
           openshell-test-runner = testMachines.testRunner;
+          # The runner without the Rust toolchains, for prebuilt tests.
+          openshell-test-runner-prebuilt = testMachines.testRunnerPrebuilt;
           # The runner without the VM tools `run` and `build` need, for
           # `matrix`, which only reads the matrix file.
           openshell-test-matrix = testMachines.testRunnerUnwrapped;
+        };
+
+        # Each tmachine environment's boot files, which tmachine builds on
+        # demand (`nix build .#tmachine-envs.<environment>`).
+        legacyPackages.tmachine-envs = testMachines.environments;
+
+        # The tmachine library, for repositories that define their own
+        # environments (tests/tmachine/README.md, "Using tmachine from
+        # another repository").
+        lib.tmachine = testMachines.lib // {
+          inherit toolchains;
+        };
+
+        checks = testMachines.checks {
+          inherit flake-parts system tmachineModule;
+          inherit (self.lib.${system}.tmachine) toolchains;
         };
 
         devShells = {
@@ -202,8 +262,7 @@
           # this shell links differently, and Cargo's fingerprints would
           # otherwise make each shell rebuild the other's dependencies.
           crypto = pkgs.mkShell {
-            packages = [
-              rustToolchain
+            packages = devShellRust ++ [
               pkgs.cmakeMinimal
               pkgs.pkg-config
               pkgs.uv
@@ -230,10 +289,6 @@
                 pkgs.sshpass
                 testMachines.package
               ];
-
-              shellHook = ''
-                export ANSIBLE_CONFIG="$(git rev-parse --show-toplevel)/tests/tmachine/ansible/ansible.cfg"
-              '';
             }
           );
         };

@@ -4,6 +4,7 @@
 [workspace]
 resolver = "2"
 members = ["crates/*", "tests/policy-conformance"]
+exclude = ["crates/openshell-service-router-envoy"]
 
 [workspace.package]
 version = "0.0.0"
@@ -70,8 +71,8 @@ terminal-colorsaurus = "1.0"
 miette = { version = "7", features = ["fancy"] }
 thiserror = "2"
 
-# Windows platform APIs (ETW/TDH audit consumer in openshell-driver-mxc; Windows-only)
-windows = { version = "0.62", features = ["Wdk_System_Threading", "Win32_Foundation", "Win32_System_Diagnostics_Etw", "Win32_System_Time"] }
+# Windows platform APIs (named-pipe owner check in openshell-server; Windows-only)
+windows = { version = "0.62", features = ["Win32_Foundation"] }
 anyhow = "1"
 
 # Logging/Tracing
@@ -212,11 +213,5 @@ missing_fields_in_debug = "allow"  # Manual Debug impls often intentionally omit
 [profile.release]
 strip = true
 
-[profile.dev]
-# Faster compile times for dev builds
-debug = 1
-
-# Executable identity hashes the (100+ MiB) test binary. Unoptimized SHA-256
-# is ~10x slower, which times out broker tests.
-[profile.dev.package.sha2]
-opt-level = 3
+# [profile.dev] lives in .cargo/config.toml, so the test and example workspaces
+# that share target/ with this one use the same dev profile.
