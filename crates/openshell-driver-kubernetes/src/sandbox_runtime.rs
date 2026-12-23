@@ -335,6 +335,11 @@ pub fn with_runtime_class(mut pod: Pod, class: &str) -> Pod {
     pod
 }
 
+pub enum ProviderIdentity<'a> {
+    WorkloadApi(&'a str),
+    Gateway,
+}
+
 #[allow(clippy::too_many_arguments, clippy::similar_names)]
 pub fn supervisor_pod(
     namespace: &str,
@@ -360,7 +365,7 @@ pub fn supervisor_pod(
     proxy_connect_by_hostname: bool,
     upstream_proxy_ca_bundle_staged: bool,
     ipv6_egress_args: &[String],
-    provider_spiffe_socket_path: Option<&str>,
+    provider_identity: Option<ProviderIdentity<'_>>,
     // Name and expected full digest of a gateway-normalized destination trust
     // generation. The ConfigMap is mounted only in this dedicated control Pod;
     // it is deliberately absent from the workload Pod and its bootstrap Secret.
@@ -552,7 +557,9 @@ pub fn supervisor_pod(
             }),
         ));
     }
-    if let Some(socket_path) = provider_spiffe_socket_path {
+    if matches!(provider_identity, Some(ProviderIdentity::Gateway)) {
+        command.push("--gateway-provider-tokens".into());
+    } else if let Some(ProviderIdentity::WorkloadApi(socket_path)) = provider_identity {
         environment.push(env_var(
             openshell_core::sandbox_env::PROVIDER_SPIFFE_WORKLOAD_API_SOCKET,
             socket_path,
