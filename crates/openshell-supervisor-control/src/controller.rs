@@ -1202,11 +1202,6 @@ impl SupervisorHostController {
         identity: HostIdentity,
         deadline: tokio::time::Instant,
     ) -> Result<i64, Status> {
-        if deadline <= tokio::time::Instant::now() {
-            return Err(Status::unauthenticated(
-                "supervisor credentials expired before their refresh was verified",
-            ));
-        }
         let mut observed = lock(&self.inner.observed);
         let session = observed
             .sessions
@@ -1223,6 +1218,13 @@ impl SupervisorHostController {
         if credential_remaining(identity.expires_at).is_zero() {
             return Err(Status::unauthenticated(
                 "refreshed supervisor credentials have expired",
+            ));
+        }
+        // Checked under the lock, so waiting for it can't carry a refresh
+        // past the deadline.
+        if deadline <= tokio::time::Instant::now() {
+            return Err(Status::unauthenticated(
+                "supervisor credentials expired before their refresh was verified",
             ));
         }
         let expires_at = identity.expires_at;
@@ -1989,7 +1991,7 @@ mod tests {
 
         /// A refresh verified before the session's deadline extends it; one
         /// verified at the deadline leaves the session's identity alone.
-        #[tokio::test(start_paused = true)]
+        #[tokio::test]
         async fn a_refresh_verified_at_the_deadline_is_refused() {
             let controller = SupervisorHostController::new();
             let (id, _) = controller
@@ -2003,7 +2005,7 @@ mod tests {
             let now = tokio::time::Instant::now();
             assert!(
                 controller
-                    .refresh_identity(id, renewed("early"), now + Duration::from_millis(1))
+                    .refresh_identity(id, renewed("early"), now + Duration::from_mins(1))
                     .is_ok()
             );
             let late = controller
@@ -2012,6 +2014,32 @@ mod tests {
             assert_eq!(late.code(), tonic::Code::Unauthenticated);
             let observed = lock(&controller.inner.observed);
             assert_eq!(observed.sessions[&id].identity.token_id, "early");
+        }
+
+        /// A refresh that reaches the deadline while waiting for the session
+        /// lock is refused and leaves the session's identity alone.
+        #[tokio::test]
+        async fn a_refresh_delayed_past_the_deadline_by_the_lock_is_refused() {
+            let controller = SupervisorHostController::new();
+            let (id, _) = controller
+                .begin_session(identity(), &member_hello("host", "process", 1))
+                .unwrap();
+            let renewed = HostIdentity {
+                token_id: "late".to_string(),
+                expires_at: unix_millis() / 1000 + 3600,
+                ..identity()
+            };
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(50);
+            let held = lock(&controller.inner.observed);
+            std::thread::scope(|scope| {
+                let refresh = scope.spawn(|| controller.refresh_identity(id, renewed, deadline));
+                std::thread::sleep(Duration::from_millis(100));
+                drop(held);
+                let refused = refresh.join().unwrap().unwrap_err();
+                assert_eq!(refused.code(), tonic::Code::Unauthenticated);
+            });
+            let observed = lock(&controller.inner.observed);
+            assert_eq!(observed.sessions[&id].identity.token_id, "token");
         }
 
         /// A host that never refreshes, as one that predates refreshes, is
