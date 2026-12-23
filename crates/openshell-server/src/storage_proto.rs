@@ -259,11 +259,11 @@ mod tests {
     // Peer discovery notifications carry an explicit workspace selector.
     // Main adds SandboxParent to the public and durable closures; logging
     // preserves that ownership and the durable/overlap fingerprints.
-    // Peer discovery notifications now carry an explicit workspace selector.
     // JWT Bearer adds strategy 8 and profile fields 8 and 9. Public profiles
     // and durable refresh rows share the JwtBearerScopePlacement enum.
+    // Provisioning-event imports add a public-only relay operation.
     const PUBLIC_RPC_SCHEMA_SHA256: &str =
-        "4441e6901ffb62def50e4b3c06d0d382f08505ba3e6a814b778688cf466545c8";
+        "5d3bb4e4451b454a12fa45f65c6b377653bff6dc7859afe598b700bbf9e7135d";
     // The storage.v2 refresh root adds retired handles and the first mint's
     // provider revision. All fields from the prior root retain their wire tags.
     // Fields 119 and 120 pin the JWT audience and scope placement at configuration.
@@ -833,7 +833,7 @@ mod tests {
                 overlap_hash.as_str(),
             ),
             (
-                (378, 33),
+                (378, 34),
                 (105, 24),
                 (89, 24),
                 PUBLIC_RPC_SCHEMA_SHA256,
