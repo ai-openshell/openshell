@@ -13,6 +13,37 @@ release:
   namespace: my-namespace
 
 tests:
+  - it: omits the membership settling key by default for pinned older gateway images
+    template: templates/gateway-config.yaml
+    set:
+      gateway.image.tag: pinned-before-membership-settling
+    asserts:
+      - notMatchRegex:
+          path: data["gateway.toml"]
+          pattern: 'membership_settle_secs'
+
+  - it: renders an explicitly configured membership settling interval
+    template: templates/gateway-config.yaml
+    set:
+      gatewayConfig:
+        openshell.gateway:
+          membership_settle_secs: 5
+    asserts:
+      - matchRegex:
+          path: data["gateway.toml"]
+          pattern: '(?m)^membership_settle_secs\s*=\s*5$'
+
+  - it: renders the configured membership settling interval including zero
+    template: templates/gateway-config.yaml
+    set:
+      gatewayConfig:
+        openshell.gateway:
+          membership_settle_secs: 0
+    asserts:
+      - matchRegex:
+          path: data["gateway.toml"]
+          pattern: '(?m)^membership_settle_secs\s*=\s*0$'
+
   - it: disables gateway service routing by default on Kubernetes
     template: templates/gateway-config.yaml
     asserts:
@@ -305,6 +336,21 @@ tests:
       - matchRegex:
           path: data["gateway.toml"]
           pattern: '(?ms)\[openshell\.drivers\.kubernetes\.resource_admission\]\s*enabled\s*=\s*false'
+
+  - it: renders the caller image-pull Secret opt-in from gatewayConfig
+    template: templates/gateway-config.yaml
+    set:
+      gatewayConfig:
+        openshell.drivers.kubernetes:
+          allow_driver_config: true
+          allow_driver_config_image_pull_secrets: true
+    asserts:
+      - matchRegex:
+          path: data["gateway.toml"]
+          pattern: '(?m)^allow_driver_config\s*=\s*true$'
+      - matchRegex:
+          path: data["gateway.toml"]
+          pattern: '(?m)^allow_driver_config_image_pull_secrets\s*=\s*true$'
 
   - it: renders replacement labels and literal workspace substitution
     template: templates/gateway-config.yaml
@@ -1084,7 +1130,10 @@ tests:
     asserts:
       - notMatchRegex:
           path: data["gateway.toml"]
-          pattern: 'image_pull_secrets\s*='
+          # Anchored to the start of a line so the opt-in flag
+          # `allow_driver_config_image_pull_secrets` is not a false match; this
+          # guards only the driver's sandbox `image_pull_secrets` list field.
+          pattern: '(?m)^\s*image_pull_secrets\s*='
 
   - it: renders allowed pod annotations and labels for the Kubernetes driver
     template: templates/gateway-config.yaml

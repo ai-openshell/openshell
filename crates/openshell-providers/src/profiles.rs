@@ -8,8 +8,8 @@ use openshell_core::mcp::{
     canonicalize_mcp_versions, parse_mcp_versions,
 };
 use openshell_core::proto::{
-    GraphqlOperation, L7Allow, L7DenyRule, L7QueryMatcher, L7Rule, McpOptions, NetworkBinary,
-    NetworkEndpoint, NetworkPolicyRule, ProviderCredentialRefresh,
+    GraphqlOperation, JwtBearerScopePlacement, L7Allow, L7DenyRule, L7QueryMatcher, L7Rule,
+    McpOptions, NetworkBinary, NetworkEndpoint, NetworkPolicyRule, ProviderCredentialRefresh,
     ProviderCredentialRefreshMaterial, ProviderCredentialRefreshOutput,
     ProviderCredentialRefreshStrategy, ProviderCredentialTokenGrantSubjectToken,
     ProviderCredentialTokenGrantType, ProviderProfile, ProviderProfileCategory,
@@ -27,6 +27,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::net::IpAddr;
 
 const PATH_TEMPLATE_CREDENTIAL_PLACEHOLDER: &str = "{credential}";
+const ACCESS_TOKEN_TYPE: &str = "urn:ietf:params:oauth:token-type:access_token";
 const MCP_VERSION_REMEDIATION: &str = "omit mcp.versions to use the pinned default revision; use an exact supported revision; or omit protocol and mcp for deliberate uninspected L4 passthrough only when that weaker boundary is acceptable";
 
 #[derive(Debug, thiserror::Error)]
@@ -254,6 +255,10 @@ pub struct CredentialRefreshProfile {
     pub strategy: ProviderCredentialRefreshStrategy,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub token_url: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub audience: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope_placement: Option<JwtBearerScopePlacement>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub scopes: Vec<String>,
     #[serde(default, skip_serializing_if = "is_zero_i64")]
@@ -289,6 +294,8 @@ impl PartialEq for CredentialRefreshProfile {
     fn eq(&self, other: &Self) -> bool {
         self.strategy == other.strategy
             && self.token_url == other.token_url
+            && self.audience == other.audience
+            && self.scope_placement == other.scope_placement
             && self.scopes == other.scopes
             && self.refresh_before_seconds == other.refresh_before_seconds
             && self.max_lifetime_seconds == other.max_lifetime_seconds
@@ -1168,6 +1175,7 @@ pub fn is_gateway_mintable_strategy(strategy: ProviderCredentialRefreshStrategy)
         strategy,
         ProviderCredentialRefreshStrategy::Oauth2RefreshToken
             | ProviderCredentialRefreshStrategy::Oauth2ClientCredentials
+            | ProviderCredentialRefreshStrategy::Oauth2JwtBearer
             | ProviderCredentialRefreshStrategy::GoogleServiceAccountJwt
             | ProviderCredentialRefreshStrategy::AwsStsAssumeRole
             | ProviderCredentialRefreshStrategy::GithubAppInstallation
@@ -1417,6 +1425,7 @@ pub fn provider_refresh_strategy_from_yaml(raw: &str) -> Option<ProviderCredenti
         "oauth2_client_credentials" => {
             Some(ProviderCredentialRefreshStrategy::Oauth2ClientCredentials)
         }
+        "oauth2_jwt_bearer" => Some(ProviderCredentialRefreshStrategy::Oauth2JwtBearer),
         "google_service_account_jwt" => {
             Some(ProviderCredentialRefreshStrategy::GoogleServiceAccountJwt)
         }
@@ -1435,6 +1444,7 @@ pub fn provider_refresh_strategy_to_yaml(
         ProviderCredentialRefreshStrategy::External => "external",
         ProviderCredentialRefreshStrategy::Oauth2RefreshToken => "oauth2_refresh_token",
         ProviderCredentialRefreshStrategy::Oauth2ClientCredentials => "oauth2_client_credentials",
+        ProviderCredentialRefreshStrategy::Oauth2JwtBearer => "oauth2_jwt_bearer",
         ProviderCredentialRefreshStrategy::GoogleServiceAccountJwt => "google_service_account_jwt",
         ProviderCredentialRefreshStrategy::AwsStsAssumeRole => "aws_sts_assume_role",
         ProviderCredentialRefreshStrategy::GithubAppInstallation => "github_app_installation",
@@ -1467,6 +1477,8 @@ fn credential_refresh_from_proto(refresh: &ProviderCredentialRefresh) -> Credent
         strategy: ProviderCredentialRefreshStrategy::try_from(refresh.strategy)
             .unwrap_or(ProviderCredentialRefreshStrategy::Unspecified),
         token_url: refresh.token_url.clone(),
+        audience: refresh.audience.clone(),
+        scope_placement: (refresh.scope_placement != 0).then(|| refresh.scope_placement()),
         scopes: refresh.scopes.clone(),
         refresh_before_seconds: 0,
         refresh_before_wkt: ProfileDurationWkt::from_proto(refresh.refresh_before),
@@ -1510,6 +1522,8 @@ fn credential_refresh_to_proto(refresh: &CredentialRefreshProfile) -> ProviderCr
     ProviderCredentialRefresh {
         strategy: refresh.strategy as i32,
         token_url: refresh.token_url.clone(),
+        audience: refresh.audience.clone(),
+        scope_placement: refresh.scope_placement.unwrap_or_default() as i32,
         scopes: refresh.scopes.clone(),
         refresh_before: profile_duration_to_proto(
             refresh.refresh_before_wkt,
@@ -2280,7 +2294,7 @@ pub fn validate_catalog_profiles(
             }
         }
 
-        let mut credential_names = HashSet::new();
+        let mut credentials_by_name = HashMap::new();
         for credential in &profile.credentials {
             for env_var in &credential.env_vars {
                 if file_env_vars.contains(env_var.as_str()) {
@@ -2309,7 +2323,10 @@ pub fn validate_catalog_profiles(
                     "credentials.name",
                     "credential name is required",
                 ));
-            } else if !credential_names.insert(credential_name.to_string()) {
+            } else if credentials_by_name
+                .insert(credential_name, credential)
+                .is_some()
+            {
                 diagnostics.push(ProfileValidationDiagnostic::error(
                     source,
                     profile_id,
@@ -2336,7 +2353,7 @@ pub fn validate_catalog_profiles(
                     format!("discovery.credentials[{index}]"),
                     format!("duplicate discovery credential: {credential_name}"),
                 ));
-            } else if !credential_names.contains(credential_name) {
+            } else if !credentials_by_name.contains_key(credential_name) {
                 diagnostics.push(ProfileValidationDiagnostic::error(
                     source,
                     profile_id,
@@ -2473,6 +2490,41 @@ pub fn validate_catalog_profiles(
             }
 
             if let Some(refresh) = credential.refresh.as_ref() {
+                if refresh.strategy == ProviderCredentialRefreshStrategy::Oauth2JwtBearer {
+                    if let Err(reason) =
+                        openshell_core::token_endpoint::parse_token_endpoint(&refresh.token_url)
+                    {
+                        diagnostics.push(ProfileValidationDiagnostic::error(
+                            source,
+                            profile_id,
+                            "credentials.refresh.token_url",
+                            format!("token_url {reason}"),
+                        ));
+                    }
+                    if refresh.audience.trim().is_empty() {
+                        diagnostics.push(ProfileValidationDiagnostic::error(
+                            source,
+                            profile_id,
+                            "credentials.refresh.audience",
+                            "oauth2_jwt_bearer requires an audience",
+                        ));
+                    }
+                    if refresh.scope_placement == Some(JwtBearerScopePlacement::Unspecified) {
+                        diagnostics.push(ProfileValidationDiagnostic::error(
+                            source,
+                            profile_id,
+                            "credentials.refresh.scope_placement",
+                            "scope_placement must be form or jwt",
+                        ));
+                    }
+                } else if !refresh.audience.is_empty() || refresh.scope_placement.is_some() {
+                    diagnostics.push(ProfileValidationDiagnostic::error(
+                        source,
+                        profile_id,
+                        "credentials.refresh",
+                        "audience and scope_placement require oauth2_jwt_bearer",
+                    ));
+                }
                 if refresh.strategy == ProviderCredentialRefreshStrategy::GithubAppInstallation {
                     if credential.env_vars.is_empty() {
                         diagnostics.push(ProfileValidationDiagnostic::error(
@@ -2777,7 +2829,7 @@ pub fn validate_catalog_profiles(
                 source,
                 profile_id,
                 credential,
-                &credential_names,
+                &credentials_by_name,
             ));
             diagnostics.extend(validate_token_grant_audience_overrides(
                 source,
@@ -3366,7 +3418,7 @@ fn validate_token_grant_subject_token(
     source: &str,
     profile_id: &str,
     credential: &CredentialProfile,
-    credential_names: &HashSet<String>,
+    credentials_by_name: &HashMap<&str, &CredentialProfile>,
 ) -> Vec<ProfileValidationDiagnostic> {
     let Some(token_grant) = credential.token_grant.as_ref() else {
         return Vec::new();
@@ -3414,7 +3466,21 @@ fn validate_token_grant_subject_token(
                     "credentials.token_grant.subject_token.credential",
                     "subject_token.credential is required",
                 ));
-            } else if !credential_names.contains(subject_credential) {
+            } else if let Some(subject) = credentials_by_name.get(subject_credential) {
+                if subject.refresh.is_some()
+                    && !subject_token.subject_token_type.trim().is_empty()
+                    && subject_token.subject_token_type != ACCESS_TOKEN_TYPE
+                {
+                    diagnostics.push(ProfileValidationDiagnostic::error(
+                        source,
+                        profile_id,
+                        "credentials.token_grant.subject_token.subject_token_type",
+                        format!(
+                            "refresh for '{subject_credential}' produces an access token; omit subject_token_type or set it to {ACCESS_TOKEN_TYPE}"
+                        ),
+                    ));
+                }
+            } else {
                 diagnostics.push(ProfileValidationDiagnostic::error(
                     source,
                     profile_id,
@@ -3446,6 +3512,22 @@ fn validate_broker_only_subject_credentials(
         let credential_name = credential.name.trim();
         if !subject_credentials.contains(credential_name) {
             continue;
+        }
+        if credential.refresh.as_ref().is_some_and(|refresh| {
+            !matches!(
+                refresh.strategy,
+                ProviderCredentialRefreshStrategy::Oauth2RefreshToken
+                    | ProviderCredentialRefreshStrategy::Oauth2ClientCredentials
+            )
+        }) {
+            diagnostics.push(ProfileValidationDiagnostic::error(
+                source,
+                profile_id,
+                "credentials.refresh.strategy",
+                format!(
+                    "subject token credential '{credential_name}' only supports oauth2_refresh_token or oauth2_client_credentials refresh"
+                ),
+            ));
         }
         if credential_has_workload_injection_metadata(credential) {
             diagnostics.push(ProfileValidationDiagnostic::error(
@@ -3485,7 +3567,6 @@ fn credential_has_workload_injection_metadata(credential: &CredentialProfile) ->
         || !credential.header_name.trim().is_empty()
         || !credential.query_param.trim().is_empty()
         || !credential.path_template.trim().is_empty()
-        || credential.refresh.is_some()
         || credential.token_grant.is_some()
 }
 
@@ -5341,6 +5422,46 @@ endpoints:
     }
 
     #[test]
+    fn jwt_bearer_profile_round_trips_and_rejects_incompatible_fields() {
+        let yaml = r"
+id: jwt-service
+display_name: JWT Service
+credentials:
+  - name: access_token
+    env_vars: [ACCESS_TOKEN]
+    refresh:
+      strategy: oauth2_jwt_bearer
+      token_url: https://auth.example.org/token
+      audience: urn:example:service
+      scope_placement: jwt
+      scopes: [read]
+";
+        let profile = parse_profile_yaml(yaml).unwrap();
+        let validate = |profile| validate_profile_set(&[("profile.yaml".into(), profile)]);
+        assert!(validate(profile.clone()).is_empty());
+        let proto = profile.to_proto();
+        let refresh = proto.credentials[0].refresh.as_ref().unwrap();
+        assert_eq!(refresh.audience, "urn:example:service");
+        assert_eq!(
+            refresh.scope_placement(),
+            super::JwtBearerScopePlacement::Jwt
+        );
+        let exported = profile_to_yaml(&ProviderTypeProfile::from_proto(&proto)).unwrap();
+        assert_eq!(parse_profile_yaml(&exported).unwrap(), profile);
+        for invalid in [
+            yaml.replace("urn:example:service", "''"),
+            yaml.replace("https://auth.example.org/token", "''"),
+            yaml.replace("oauth2_jwt_bearer", "oauth2_client_credentials"),
+        ] {
+            assert!(!validate(parse_profile_yaml(&invalid).unwrap()).is_empty());
+        }
+        assert!(
+            parse_profile_yaml(&yaml.replace("scope_placement: jwt", "scope_placement: both"))
+                .is_err()
+        );
+    }
+
+    #[test]
     fn profile_refresh_metadata_round_trips_through_proto_and_yaml() {
         let profile = parse_profile_yaml(
             r"
@@ -5515,6 +5636,9 @@ display_name: Keycloak Token Exchange
 credentials:
   - name: USER_OIDC_TOKEN
     required: true
+    refresh:
+      strategy: oauth2_refresh_token
+      token_url: https://keycloak.example.com/realms/openshell/protocol/openid-connect/token
   - name: access_token
     auth_style: bearer
     header_name: Authorization
@@ -5559,6 +5683,10 @@ credentials:
 
         let from_proto = ProviderTypeProfile::from_proto(&profile.to_proto());
         assert_eq!(
+            from_proto.credentials[0].refresh,
+            profile.credentials[0].refresh
+        );
+        assert_eq!(
             from_proto.credentials[1].token_grant,
             profile.credentials[1].token_grant
         );
@@ -5571,6 +5699,72 @@ credentials:
             reparsed.credentials[1].token_grant,
             profile.credentials[1].token_grant
         );
+    }
+
+    #[test]
+    fn validate_profile_set_accepts_client_credentials_refresh_for_exchange_subject() {
+        let profile = parse_profile_yaml(
+            r"
+id: client-subject
+display_name: Client Subject
+credentials:
+  - name: client_token
+    refresh:
+      strategy: oauth2_client_credentials
+      token_url: https://issuer.example.com/token
+  - name: access_token
+    token_grant:
+      grant_type: token_exchange
+      token_endpoint: https://issuer.example.com/token
+      subject_token:
+        source: provider_credential
+        credential: client_token
+",
+        )
+        .expect("profile should parse");
+        let diagnostics = validate_profile_set(&[("client-subject.yaml".into(), profile)]);
+        assert!(
+            diagnostics.is_empty(),
+            "unexpected diagnostics: {diagnostics:?}"
+        );
+    }
+
+    #[test]
+    fn exchange_subject_type_depends_on_referenced_credentials_refresh() {
+        for token_type in [
+            "urn:ietf:params:oauth:token-type:id_token",
+            "urn:example:custom",
+        ] {
+            let yaml = format!(
+                r"
+id: exchange
+display_name: Exchange
+credentials:
+  - name: subject
+    refresh:
+      strategy: oauth2_refresh_token
+      token_url: https://issuer.example.com/token
+  - name: api_token
+    token_grant:
+      grant_type: token_exchange
+      token_endpoint: https://issuer.example.com/token
+      subject_token:
+        source: provider_credential
+        credential: subject
+        subject_token_type: {token_type}
+"
+            );
+            let mut profiles = [("exchange.yaml".into(), parse_profile_yaml(&yaml).unwrap())];
+            let diagnostics = validate_profile_set(&profiles);
+            assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+            assert_eq!(
+                diagnostics[0].field,
+                "credentials.token_grant.subject_token.subject_token_type"
+            );
+
+            profiles[0].1.credentials[0].refresh = None;
+            assert!(validate_profile_set(&profiles).is_empty());
+        }
     }
 
     #[test]

@@ -4019,12 +4019,25 @@ fn detect_payload_mode(headers: &str) -> Result<SigV4PayloadMode> {
     )
 }
 
-/// Parse Content-Length or Transfer-Encoding from HTTP headers.
+/// Parse Content-Length or Transfer-Encoding from HTTP request headers.
 ///
 /// Per RFC 7230 Section 3.3.3, rejects requests containing both
 /// `Content-Length` and `Transfer-Encoding` headers to prevent request
 /// smuggling via CL/TE ambiguity.
 pub(crate) fn parse_body_length(headers: &str) -> Result<BodyLength> {
+    parse_body_length_with(headers, |value| {
+        let value = value.trim_matches([' ', '\t']);
+        if !value.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+        value.parse().ok()
+    })
+}
+
+fn parse_body_length_with(
+    headers: &str,
+    parse_content_length: impl Fn(&str) -> Option<u64>,
+) -> Result<BodyLength> {
     let mut transfer_codings = Vec::new();
     let mut cl_value: Option<u64> = None;
 
@@ -4042,10 +4055,8 @@ pub(crate) fn parse_body_length(headers: &str) -> Result<BodyLength> {
             }
         }
         if name.eq_ignore_ascii_case("content-length") {
-            let len: u64 = value
-                .trim()
-                .parse()
-                .map_err(|_| miette!("Request contains invalid Content-Length value"))?;
+            let len = parse_content_length(value)
+                .ok_or_else(|| miette!("Request contains invalid Content-Length value"))?;
             if let Some(prev) = cl_value
                 && prev != len
             {
@@ -5812,10 +5823,17 @@ mod tests {
 
     #[test]
     fn parse_content_length() {
-        let headers = "POST /api HTTP/1.1\r\nHost: example.com\r\nContent-Length: 42\r\n\r\n";
-        match parse_body_length(headers).unwrap() {
-            BodyLength::ContentLength(42) => {}
-            other => panic!("Expected ContentLength(42), got {other:?}"),
+        for (value, expected) in [
+            ("0", 0),
+            ("\t0042 \t", 42),
+            ("18446744073709551615", u64::MAX),
+        ] {
+            let headers =
+                format!("POST /api HTTP/1.1\r\nHost: x\r\nContent-Length: {value}\r\n\r\n");
+            assert!(matches!(
+                parse_body_length(&headers).unwrap(),
+                BodyLength::ContentLength(len) if len == expected
+            ));
         }
     }
 
@@ -6238,25 +6256,29 @@ mod tests {
         }
     }
 
-    /// SEC: Reject non-numeric Content-Length values.
     #[test]
-    fn reject_non_numeric_content_length() {
-        let headers = "POST /api HTTP/1.1\r\nHost: x\r\nContent-Length: abc\r\n\r\n";
-        assert!(
-            parse_body_length(headers).is_err(),
-            "Must reject non-numeric Content-Length"
-        );
+    fn reject_invalid_request_content_length() {
+        for value in [
+            "+5",
+            "-5",
+            "abc",
+            "",
+            "1 2",
+            "\u{a0}5",
+            "\u{0665}",
+            "18446744073709551616",
+        ] {
+            let headers =
+                format!("POST /api HTTP/1.1\r\nHost: x\r\nContent-Length: {value}\r\n\r\n");
+            assert!(parse_body_length(&headers).is_err(), "accepted {value:?}");
+        }
     }
 
-    /// SEC: Reject when second Content-Length is non-numeric (bypass test).
     #[test]
     fn reject_valid_then_invalid_content_length() {
         let headers =
-            "POST /api HTTP/1.1\r\nHost: x\r\nContent-Length: 42\r\nContent-Length: abc\r\n\r\n";
-        assert!(
-            parse_body_length(headers).is_err(),
-            "Must reject when any Content-Length is non-numeric"
-        );
+            "POST /api HTTP/1.1\r\nHost: x\r\nContent-Length: 42\r\nContent-Length: +42\r\n\r\n";
+        assert!(parse_body_length(headers).is_err());
     }
 
     /// SEC: Unsupported transfer codings must not be silently treated as no body.
@@ -10191,6 +10213,24 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn relay_response_accepts_content_length_with_leading_plus() {
+        let response = b"HTTP/1.1 200 OK\r\nContent-Length: +5\r\n\r\nhello";
+        let mut delivered = Vec::new();
+        let outcome = relay_response(
+            "GET",
+            &mut response.as_slice(),
+            &mut delivered,
+            RelayResponseOptions::default(),
+            None,
+        )
+        .await
+        .unwrap();
+
+        assert!(matches!(outcome, RelayOutcome::Reusable));
+        assert_eq!(delivered, response);
+    }
+
+    #[tokio::test]
     async fn response_persistence_is_independent_of_framing_and_middleware() {
         for script in [
             None,
@@ -12546,7 +12586,7 @@ mod tests {
 
     #[tokio::test]
     async fn relay_sigv4_signing_records_success_and_failure() {
-        use crate::test_support::request_tracing::{RequestTracing, span_attribute};
+        use crate::test_support::request_tracing::{request_tracing, span_attribute};
         use opentelemetry_sdk::trace::Sampler;
         use tracing::instrument::WithSubscriber as _;
 
@@ -12579,7 +12619,7 @@ mod tests {
         ] {
             for host in ["s3.us-east-1.amazonaws.com", "invalid host"] {
                 let succeeds = host != "invalid host";
-                let capture = RequestTracing::new(Some(Sampler::AlwaysOn));
+                let capture = request_tracing(Some(Sampler::AlwaysOn));
                 let (mut proxy_to_upstream, mut upstream_side) = tokio::io::duplex(8192);
                 let (mut _app_side, mut proxy_to_client) = tokio::io::duplex(8192);
                 upstream_side
@@ -12640,9 +12680,8 @@ mod tests {
                     !succeeds,
                 );
                 assert_eq!(
-                    span_attribute(signing, "openshell.request.failure_reason")
-                        .map(|value| value.as_str()),
-                    (!succeeds).then_some(Cow::Borrowed("credential_signing_failed")),
+                    span_attribute(signing, "openshell.request.failure_reason").as_deref(),
+                    (!succeeds).then_some("credential_signing_failed"),
                 );
                 if succeeds {
                     assert_eq!(signing.status, opentelemetry::trace::Status::Ok);
@@ -12657,11 +12696,11 @@ mod tests {
         body_length: BodyLength,
         options: RelayRequestOptions<'_>,
     ) -> Vec<opentelemetry_sdk::trace::SpanData> {
-        use crate::test_support::request_tracing::RequestTracing;
+        use crate::test_support::request_tracing::request_tracing;
         use opentelemetry_sdk::trace::Sampler;
         use tracing::instrument::WithSubscriber as _;
 
-        let capture = RequestTracing::new(Some(Sampler::AlwaysOn));
+        let capture = request_tracing(Some(Sampler::AlwaysOn));
         let req = L7Request {
             action: "GET".into(),
             target: raw_header.split(' ').nth(1).unwrap().into(),
@@ -12714,25 +12753,25 @@ mod tests {
     ) {
         use crate::test_support::request_tracing::span_attribute;
 
-        let attribute = |name| span_attribute(stage, name).map(|value| value.as_str());
+        let attribute = |name| span_attribute(stage, name);
         assert_eq!(
-            attribute("openshell.credential.preparation"),
-            Some(Cow::Borrowed(preparation)),
+            attribute("openshell.credential.preparation").as_deref(),
+            Some(preparation),
             "{context}"
         );
         assert_eq!(
-            attribute("openshell.credential.mechanism"),
-            prepared.map(|(mechanism, _)| Cow::Borrowed(mechanism)),
+            attribute("openshell.credential.mechanism").as_deref(),
+            prepared.map(|(mechanism, _)| mechanism),
             "{context}"
         );
         assert_eq!(
-            attribute("openshell.credential.placement"),
-            prepared.map(|(_, placement)| Cow::Borrowed(placement)),
+            attribute("openshell.credential.placement").as_deref(),
+            prepared.map(|(_, placement)| placement),
             "{context}"
         );
         assert_eq!(
-            attribute("openshell.request.failure_reason"),
-            failure_reason.map(Cow::Borrowed),
+            attribute("openshell.request.failure_reason").as_deref(),
+            failure_reason,
             "{context}"
         );
         assert_eq!(
@@ -13057,11 +13096,11 @@ mod tests {
 
     #[tokio::test]
     async fn sigv4_signing_describes_credentials_rotated_while_signing() {
-        use crate::test_support::request_tracing::{RequestTracing, span_attribute};
+        use crate::test_support::request_tracing::{request_tracing, span_attribute};
         use opentelemetry_sdk::trace::Sampler;
 
         let _lock = openshell_otel_test_support::tracing_test_lock().await;
-        let capture = RequestTracing::new(Some(Sampler::AlwaysOn));
+        let capture = request_tracing(Some(Sampler::AlwaysOn));
         let state = openshell_core::provider_credentials::ProviderCredentialState::from_environment(
             1,
             HashMap::new(),
@@ -13106,18 +13145,18 @@ mod tests {
             .find(|span| span.name == "openshell.http.request")
             .expect("request span");
         assert_eq!(
-            span_attribute(root, "openshell.request.failure_reason").map(|value| value.as_str()),
-            Some(Cow::Borrowed("credential_generation_stale"))
+            span_attribute(root, "openshell.request.failure_reason").as_deref(),
+            Some("credential_generation_stale")
         );
     }
 
     #[tokio::test]
     async fn body_rewrite_describes_refusal_without_credentials() {
-        use crate::test_support::request_tracing::RequestTracing;
+        use crate::test_support::request_tracing::request_tracing;
         use opentelemetry_sdk::trace::Sampler;
 
         let _lock = openshell_otel_test_support::tracing_test_lock().await;
-        let capture = RequestTracing::new(Some(Sampler::AlwaysOn));
+        let capture = request_tracing(Some(Sampler::AlwaysOn));
         let header = "POST / HTTP/1.1\r\nContent-Type: text/plain\r\nContent-Length: 2\r\n\r\n";
         tracing::subscriber::with_default(capture.subscriber(), || {
             let req = L7Request {
@@ -13156,7 +13195,7 @@ mod tests {
 
     #[tokio::test]
     async fn body_rewrite_describes_credentials_rotated_while_reading() {
-        use crate::test_support::request_tracing::RequestTracing;
+        use crate::test_support::request_tracing::request_tracing;
         use opentelemetry_sdk::trace::Sampler;
         use tracing::instrument::WithSubscriber as _;
 
@@ -13185,7 +13224,7 @@ mod tests {
                 chunked.clone(),
             ),
         ] {
-            let capture = RequestTracing::new(Some(Sampler::AlwaysOn));
+            let capture = request_tracing(Some(Sampler::AlwaysOn));
             let state =
                 openshell_core::provider_credentials::ProviderCredentialState::from_environment(
                     1,
