@@ -2851,6 +2851,15 @@ async fn build_compute_runtime(
             if supervisor_pool.is_some() && supervisor_host.is_none() {
                 return Err(Error::config(SUPERVISOR_POOL_WITHOUT_HOST));
             }
+            #[cfg(unix)]
+            if supervisor_host.is_some() {
+                let sandboxes = supervisor_pool_limits.max_pool_instances(1);
+                openshell_core::rlimit::warn_if_nofile_limit_below(
+                    sandboxes,
+                    GATEWAY_DESCRIPTORS_PER_SANDBOX,
+                    &format!("max_members_per_gateway x max_instances_per_member={sandboxes}"),
+                );
+            }
             match instance {
                 ComputeDriverInstance::InProcess(driver) => ComputeRuntime::from_driver(
                     registration.name,
@@ -3005,6 +3014,11 @@ fn validate_compute_driver_config(
 const SUPERVISOR_POOL_WITHOUT_HOST: &str = "openshell.gateway.supervisor_pool tunes the shared \
      supervisor pool, but no compute driver hosts sandboxes on it; set the Kubernetes driver's \
      supervisor_topology = \"gateway\" or remove the table";
+
+/// Descriptors the gateway holds per sandbox on a shared supervisor: the
+/// sandbox's session connection, with headroom for client connections.
+#[cfg(unix)]
+const GATEWAY_DESCRIPTORS_PER_SANDBOX: u64 = 2;
 
 /// Refuse `[openshell.gateway.supervisor_pool]` unless the selected driver
 /// hosts sandboxes on the shared supervisor pool.
