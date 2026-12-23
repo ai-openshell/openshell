@@ -180,18 +180,36 @@ pub(super) async fn expose_service_endpoint(
         )
     };
 
-    let labels_json = serde_json::to_string(&HashMap::from([(
-        "sandbox".to_string(),
-        sandbox_name.to_string(),
-    )]))
-    .map_err(|e| Status::internal(format!("serialize labels failed: {e}")))?;
+    let labels = HashMap::from([("sandbox".to_string(), sandbox_name.to_string())]);
+    let mut store_labels = labels.clone();
+    let hostname = state.config.service_hostname();
+    let indexed_fallback = service_routing::uses_indexed_fallback(&state.store, hostname.format);
+    // Persist overflow labels in either mode so switching to readable mode
+    // can use the index for endpoints created in hashed mode.
+    let fallback_label = if state.store.is_single_replica() {
+        None
+    } else {
+        openshell_core::app_listener::ServiceHostname {
+            format: openshell_core::config::ServiceHostnameFormat::Readable,
+            ..hostname
+        }
+        .hash_label(workspace, sandbox_name, service)
+    };
+    if let Some(label) = &fallback_label {
+        store_labels.insert(
+            service_routing::FALLBACK_HOSTNAME_LABEL.to_string(),
+            label.clone(),
+        );
+    }
+    let labels_json = serde_json::to_string(&store_labels)
+        .map_err(|e| Status::internal(format!("serialize labels failed: {e}")))?;
 
     let endpoint = ServiceEndpoint {
         metadata: Some(ObjectMeta {
             id: id.clone(),
             name: key.clone(),
             created_time: openshell_core::time::timestamp_from_millis(created_at_ms).ok(),
-            labels: HashMap::from([("sandbox".to_string(), sandbox_name.to_string())]),
+            labels,
             resource_version: 0,
             annotations: HashMap::new(),
             workspace: workspace.to_string(),
@@ -207,10 +225,12 @@ pub(super) async fn expose_service_endpoint(
     };
 
     let route_mutation = state.service_route_index.begin_mutation().await;
-    let route_reserved = state
-        .service_route_index
-        .reserve(workspace, sandbox_name, service)
-        .map_err(|_| Status::already_exists("service routing hostname hash collision"))?;
+    let route_reserved = !indexed_fallback
+        && state
+            .service_route_index
+            .reserve(workspace, sandbox_name, service)
+            .map_err(|_| Status::already_exists("service routing hostname hash collision"))?;
+    let observed_at = std::time::Instant::now();
 
     // Single-attempt CAS write: fails with ABORTED on concurrent modification.
     // Release a newly reserved route if the durable write did not succeed.
@@ -234,10 +254,22 @@ pub(super) async fn expose_service_endpoint(
                     .service_route_index
                     .remove(workspace, sandbox_name, service);
             }
+            if error.is_unique_violation_on(service_routing::FALLBACK_HOSTNAME_INDEX) {
+                return Err(Status::already_exists(
+                    "service routing hostname hash collision",
+                ));
+            }
             return Err(super::persistence_error_to_status(error, "expose service"));
         }
     };
 
+    if indexed_fallback && let Some(label) = fallback_label {
+        state.service_route_index.cache_fallback(
+            label,
+            service_routing::ServiceRouteTarget::new(workspace, sandbox_name, service),
+            observed_at,
+        );
+    }
     drop(route_mutation);
 
     if state.config.supervisor_app_listener.enabled {

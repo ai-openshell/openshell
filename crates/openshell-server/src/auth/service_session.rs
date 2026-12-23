@@ -628,6 +628,7 @@ async fn service_origin(state: &ServerState, value: &str) -> Result<(url::Url, S
     let target =
         crate::service_routing::resolve_service_host(state, origin.host_str().unwrap_or_default())
             .await
+            .map_err(|_| Status::unavailable("service route lookup temporarily unavailable"))?
             .ok_or_else(|| Status::invalid_argument("unknown service origin"))?;
     Ok((origin, target.workspace))
 }
@@ -812,6 +813,7 @@ pub async fn handle(
             trusted_login_origin(state, params.get("login_origin").map_or("", String::as_str))?;
         if crate::service_routing::resolve_service_host(state, login.host_str().unwrap_or_default())
             .await
+            .map_err(|_| Status::unavailable("service route lookup temporarily unavailable"))?
             .is_some()
         {
             return Err(Status::invalid_argument(
