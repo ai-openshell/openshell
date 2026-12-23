@@ -2246,6 +2246,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn workspace_restart_replaces_stale_token_with_future_expiry_once() {
+        let store = MockKubeStore::with_workspace();
+        let (_, shared) = workspace_driver(&store);
+        let ns = "openshell-gw1-team-a";
+        let path = format!("/api/v1/namespaces/{ns}/secrets/openshell-supervisor-token");
+        let expires_at = openshell_core::time::now_ms() / 1000 + 3600;
+        let mut secret = token_secret_json(ns, Some("team-a"), expires_at);
+        secret["data"] = serde_json::json!({ "token": ByteString(b"stale".to_vec()) });
+        store.insert(&path, secret);
+
+        let client = store.client();
+        shared.refresh_workspace_tokens_once(&client, "gw1").await;
+        assert_eq!(
+            store.objects.lock().unwrap()[&path]["stringData"][TOKEN_SECRET_KEY],
+            "header.payload.team-a"
+        );
+        shared.refresh_workspace_tokens_once(&client, "gw1").await;
+        assert_eq!(*store.patched.lock().unwrap(), [path.as_str()]);
+    }
+
+    #[tokio::test]
     async fn workspace_review_empty_token_overrides_cached_and_recorded_expiry() {
         let now = openshell_core::time::now_ms() / 1000;
         let ns = "openshell-gw1-team-a";

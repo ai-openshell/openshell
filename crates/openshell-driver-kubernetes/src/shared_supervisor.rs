@@ -50,9 +50,6 @@ pub const ANNOTATION_TOKEN_EXPIRES_AT: &str = "openshell.ai/supervisor-token-exp
 const TOKEN_WRITE_RETRY: Duration = Duration::from_secs(5);
 const WORKSPACE_MINTER_POLL: Duration = Duration::from_millis(250);
 const WORKSPACE_TOKEN_REFRESH_POLL: Duration = Duration::from_secs(30);
-/// Minimum remaining lifetime before a recovered workspace token Secret is
-/// proactively refreshed after a gateway restart.
-const WORKSPACE_TOKEN_RECOVERY_LEAD_SECS: i64 = 1800;
 
 /// Where a generation's supervisor runs, as recorded when it started.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -311,7 +308,6 @@ impl SharedSupervisor {
             }
         };
 
-        let now = openshell_core::time::now_ms() / 1000;
         let mut live_workspaces = Vec::with_capacity(list.len());
         for ns in list {
             let Some((workspace, ns_name)) = live_supervisor_workspace(&ns, gateway_id) else {
@@ -378,31 +374,10 @@ impl SharedSupervisor {
                 continue;
             }
 
-            // A cached expiry can outlive the mounted Secret or its token key.
-            let has_token = workspace_token_present(&existing);
-            if has_token && self.workspace_token_fresh(&workspace) {
+            // After a restart the Secret may still hold a token from a previous
+            // signing key. Only trust the renewal time of a token we wrote.
+            if workspace_token_present(&existing) && self.workspace_token_fresh(&workspace) {
                 continue;
-            }
-            let tracked = {
-                let guard = self
-                    .workspace_tokens
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                guard.contains_key(&workspace)
-            };
-            if has_token && !tracked {
-                let recorded_expiry = existing
-                    .metadata
-                    .annotations
-                    .as_ref()
-                    .and_then(|annotations| annotations.get(ANNOTATION_TOKEN_EXPIRES_AT))
-                    .and_then(|value| value.parse::<i64>().ok());
-                if let Some(expires_at) = recorded_expiry
-                    && expires_at - now > WORKSPACE_TOKEN_RECOVERY_LEAD_SECS
-                {
-                    self.record_workspace_token(&workspace, &namespace, expires_at);
-                    continue;
-                }
             }
 
             let Some(version) = existing.metadata.resource_version.filter(|v| !v.is_empty()) else {
