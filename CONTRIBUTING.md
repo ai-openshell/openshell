@@ -118,7 +118,7 @@ Contributor and maintainer skills live in `.agents/skills/`. They are marked int
 | Platform        | `build-openshell-mxc-windows` | Maintain and validate native x64 and ARM64 MSVC builds and MXC runtime on the `windows` branch |
 | Documentation   | `update-docs-from-commits` | Scan recent commits and draft doc updates for user-facing changes                                  |
 | Maintenance     | `sync-agent-infra`        | Detect and fix drift across agent-first infrastructure files                                        |
-| Maintenance     | `release-captain`         | Run the weekly Monday pre-flight and Tuesday stable release checklist                               |
+| Maintenance     | `release-captain`         | Run the weekly release checklist, including desktop pin bumps                                       |
 | Reference       | `sbom`                    | Generate SBOMs and resolve dependency licenses                                                      |
 
 ### Issue Workflow
@@ -133,10 +133,11 @@ Do not file suspected vulnerabilities as public issues. Follow [SECURITY.md](SEC
 
 Accepted work is work the project intends to pursue. Work submitted by a maintainer listed in the merged [MAINTAINERS.md](MAINTAINERS.md), or someone with repository `WRITE`, `MAINTAIN`, or `ADMIN` access, qualifies immediately. Other issues require a maintainer's acceptance, recorded with `state:accepted`.
 
-A PR represents accepted work when either:
+A PR represents accepted work when any of these holds:
 
 - Its author is a maintainer or has repository write access as described above.
 - It closes at least one issue in this repository that has `state:accepted`, and the PR author is that issue's submitter or a current assignee.
+- It carries `state:accepted`. Only accounts with triage access or above can apply labels, so the label records a deliberate decision. Removing the label revokes acceptance.
 
 Use GitHub closing references such as `Closes #123` or `Fixes #123`.
 
@@ -303,9 +304,9 @@ Run these commands in a `windows`-based checkout. To build the full set of
 Windows binaries, including `openshell-gateway.exe`, `openshell.exe`,
 `openshell-supervisor.exe`, and `openshell-windows-sandbox.exe`,
 use the `windows:build:x64` mise task instead of a
-single-crate `cargo build`. It downloads the pinned prebuilt Z3 release by default. A
-full build also compiles crates that use `bindgen` (e.g. the MXC driver on
-Windows), so it requires `libclang.dll`; if LLVM is not on the default search
+single-crate `cargo build`. It downloads the pinned prebuilt Z3 release by default. The
+task looks for `libclang.dll` (installed with the Visual Studio C++ Clang tools)
+and fails if it cannot find it; if LLVM is not on the default search
 path, set `LIBCLANG_PATH` to the directory containing `libclang.dll`:
 
 ```powershell
@@ -316,8 +317,8 @@ mise run --skip-tools windows:build:x64
 For ARM64, use `windows:build:arm64` with ARM64 MSVC components and host-native
 LLVM. Keep the matching `libz3.dll` staged by the build beside the executables.
 See [Windows validation](https://github.com/ai-openshell/openshell/blob/windows/TESTING.md#native-windows-validation)
-for native tests and MXC E2E requirements. Docker is not required for the native
-Windows build or MXC runtime.
+for the native Windows test requirements. Docker is not required for the native
+Windows build.
 
 To use a local x64 Z3 release instead of the prebuilt download, set
 `Z3_LIBRARY_PATH_OVERRIDE` and `Z3_SYS_Z3_HEADER` before running the task:
@@ -545,7 +546,7 @@ Authors with `WRITE`, `MAINTAIN`, or `ADMIN` access may open a PR that only fixe
 
 ### Automatic Acceptance Labeling
 
-The existing [review-readiness workflow](.github/workflows/review-readiness.yml) checks [accepted work](#accepted-work) when a PR is opened and adds `state:accepted` if it qualifies. The label event's `intent.rationale` contains JSON with `schema: openshell-acceptance-v1` and a `basis`: `maintainer`, `repository_permission` (with `permission`), or `accepted_issue` (with issue number and author/assignee `relationship`). This includes drafts and PRs awaiting area/topic classification. Reviewer requests still wait until a PR is ready and has an area label.
+The existing [review-readiness workflow](.github/workflows/review-readiness.yml) checks [accepted work](#accepted-work) when a PR is opened and adds `state:accepted` if it qualifies. The label event's `intent.rationale` contains JSON with `schema: openshell-acceptance-v1` and a `basis`: `maintainer`, `repository_permission` (with `permission`), `accepted_issue` (with issue number and author/assignee `relationship`), or `recorded_label`. This includes drafts and PRs awaiting area/topic classification. Reviewer requests still wait until a PR is ready and has an area label.
 
 This is an additive check at creation, not continuous reconciliation: later edits, permission changes, and issue-label or assignment changes do not refresh or remove the PR label. The shared library is read-only; review-readiness applies the label. The label does not replace the issue-acceptance gate or merge approvals.
 
