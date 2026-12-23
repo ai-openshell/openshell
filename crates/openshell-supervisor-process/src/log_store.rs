@@ -383,6 +383,37 @@ impl LocalLogStore {
         })
     }
 
+    /// Retry-safe import of a bounded gateway provisioning outbox. Inspect only
+    /// retained platform IDs, so restart/retry cannot duplicate retained data.
+    fn import_provisioning_events(&mut self, events: Vec<PlatformEvent>) -> io::Result<()> {
+        const KEY: &str = "openshell.provisioning_event_id";
+        let mut ids = std::collections::HashSet::new();
+        // Scan with bounded memory; ordinary log volume need not fit in RAM.
+        self.visit_reverse(|record, _| {
+            if let Entry::Platform { metadata, .. } = record.entry
+                && let Some(id) = metadata.get(KEY)
+            {
+                ids.insert(id.clone());
+            }
+            ids.len() < 50
+        })?;
+        for event in events {
+            let id = event
+                .metadata
+                .get(KEY)
+                .filter(|id| id.len() <= 20 && id.parse::<i64>().is_ok_and(|n| n > 0))
+                .ok_or_else(|| invalid_input("missing provisioning event identity"))?
+                .clone();
+            if ids.insert(id) {
+                self.append_platform(event)?;
+                metrics::counter!("openshell_supervisor_log_provisioning_import_total", "outcome" => "appended").increment(1);
+            } else {
+                metrics::counter!("openshell_supervisor_log_provisioning_import_total", "outcome" => "duplicate").increment(1);
+            }
+        }
+        self.sync()
+    }
+
     fn append(&mut self, entry: Entry) -> io::Result<Arc<Record>> {
         if self.failed {
             return Err(io::Error::other(

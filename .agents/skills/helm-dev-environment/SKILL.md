@@ -177,6 +177,11 @@ nix run .#openshell-test-runner -- run --matrix tests/suites/ci-matrix.yaml \
   --environment ubuntu-k3s --installer k3s-spire
 ```
 
+Run the same `drivers/kubernetes/spire` suite with `--installer k3s-spire-dedicated`
+to check dedicated supervisors with `provider_spiffe_identity_source: gateway`
+(`ci/values-dedicated-spiffe.yaml`). Both installers exercise client credentials
+and token exchange.
+
 The cluster-scoped `server_spiffe_id_prefix` accepts the concrete node
 identities, and a node alias distributes Sandbox registrations to all eligible
 agents. Exact-ID mode remains available for a fixed endpoint. The installed
@@ -560,6 +565,17 @@ per gateway. Each deployment has CPU, absolute memory, and 75% capacity triggers
 KEDA creates the HPAs; do not install another HPA or manually scale these
 Deployments during the test. Use `helm:k3s:forward` and the mTLS client setup in
 this skill to access the gateway.
+
+For gateway-only resource KEDA with shared supervisors, set
+`autoscaling.targetCapacityUtilizationPercentage: null` and
+`supervisor.autoscaling.enabled: false`. Dedicated supervisors automatically
+omit the capacity trigger. Node supervisor DaemonSets support gateway KEDA too.
+Dedicated and node supervisors receive no autoscaler;
+dedicated lifecycle stays gateway-managed and DaemonSets follow eligible nodes.
+The dedicated gateway guard must query gateway membership without any
+shared-pool series. Shared topologies retain the pool ownership and capacity
+guard even without a capacity trigger. Gateway capacity scaling defaults to
+75% for shared supervisors, as in the shared test profile above.
 
 The resource-only fallback selects `provider: hpa` in both autoscaling blocks.
 It supports the same CPU and absolute memory targets without KEDA or Prometheus.

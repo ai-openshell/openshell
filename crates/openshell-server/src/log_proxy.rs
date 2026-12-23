@@ -19,17 +19,19 @@ use crate::supervisor_drain::RelayStream;
 #[cfg(test)]
 mod tests;
 
-async fn open(
+pub async fn open(
     state: &Arc<ServerState>,
     sandbox_id: &str,
     operation: Operation,
 ) -> Result<RelayStream, Status> {
-    if let Some(stream) = state.supervisor_sessions.legacy_logs.open(
-        sandbox_id,
-        SupervisorLogRequest {
-            operation: Some(operation.clone()),
-        },
-    )? {
+    if !matches!(operation, Operation::ProvisioningEvents(_))
+        && let Some(stream) = state.supervisor_sessions.legacy_logs.open(
+            sandbox_id,
+            SupervisorLogRequest {
+                operation: Some(operation.clone()),
+            },
+        )?
+    {
         return Ok(state
             .supervisor_sessions
             .track_relay_stream(sandbox_id, stream));
@@ -106,5 +108,9 @@ pub async fn watch(
     sandbox_id: &str,
     request: WatchSandboxRequest,
 ) -> Result<RelayStream, Status> {
-    open(state, sandbox_id, Operation::Watch(request)).await
+    if request.follow_events || request.resume_after_cursor.starts_with("pj1:") {
+        crate::provisioning_journal::watch(state, sandbox_id, request).await
+    } else {
+        open(state, sandbox_id, Operation::Watch(request)).await
+    }
 }

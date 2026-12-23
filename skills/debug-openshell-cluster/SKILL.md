@@ -71,6 +71,16 @@ scale-down stabilization history, so membership changes and session rebalancing
 can restart that delay. Shortening settling does not shorten membership expiry
 or bypass the chart's minimum interval between single-replica removals.
 
+Gateway CPU/memory KEDA is independent of supervisor topology. Its capacity
+trigger defaults to 75% for shared supervisors; set
+`autoscaling.targetCapacityUtilizationPercentage: null` to disable it. Dedicated
+installations automatically omit that trigger and their guard reads only
+gateway membership, so they need no shared-pool series. Shared topologies
+retain the pool capacity guard even when the capacity trigger is disabled.
+Dedicated supervisors are gateway-managed and DaemonSets follow node count;
+neither can receive a supervisor HPA or ScaledObject. Supervisor replica
+autoscaling remains limited to shared supervisor Deployments.
+
 Run diagnostics in order and stop once the root cause is clear.
 
 ### Step 1: Check CLI Reachability
@@ -490,9 +500,11 @@ compute stop alone does not confirm that session cleanup finished.
 For a sandbox with `--restart-policy on-failure` or `always`, inspect
 `openshell sandbox get <name>` for the policy, exit code, restart count, and
 next restart time. `Last termination` keeps the latest result, such as an
-`OOMKilled` workload container, after a restart. On Kubernetes, `Error` with
-`PodFailed` resolves 30 seconds after the supervisor disconnects when
-Kubernetes reported that the agent container stopped; gateway logs show
+`OOMKilled` workload container, after a restart. On Kubernetes, a failed or
+evicted workload Pod's reason and message (for example `Evicted: ...`) appear
+in the `PodFailed` Ready message, the main-process result, and the last
+termination. `Error` with `PodFailed` resolves 30 seconds after the supervisor disconnects
+when Kubernetes reported that the agent container stopped; gateway logs show
 `Sandbox runtime terminated without a main-process result`.
 `Starting` can mean the gateway is waiting for backoff or
 for a replacement supervisor. Check gateway logs for stop or start errors if
@@ -1107,7 +1119,7 @@ Port-forward a shared supervisor Pod to inspect its
 `openshell_supervisor_app_listener_*` and `openshell_supervisor_service_discovery_*`
 series. A registered count above the advertised count indicates the supervisor
 is waiting for acknowledgement of its current installation report. See
-[Supervisor Metrics](https://docs.nvidia.com/openshell/latest/observability/supervisor-metrics).
+[Supervisor Metrics](https://docs.nvidia.com/openshell/latest/observability/metrics#supervisor-metrics).
 
 Check required Helm deployment secrets:
 
@@ -1197,6 +1209,13 @@ client CA matches the CA that signed the client certificate:
 kubectl -n openshell get statefulset openshell -o jsonpath='{.spec.template.spec.volumes[?(@.name=="tls-client-ca")]}' | jq .
 # Should show items filter for ca.crt from openshell-server-tls
 ```
+
+Shared supervisors use the gateway broker for SPIFFE grants. For dedicated
+supervisors, check that `gatewayConfig.openshell.drivers.kubernetes.provider_spiffe_identity_source`
+is `gateway` and that the supervisor Pod command contains `--gateway-provider-tokens`.
+Remove the supervisor socket setting and restart the sandbox after changing
+the source. A broker configuration alone leaves dedicated supervisors on the
+Workload API. Explicit `workload_api` requires the supervisor socket.
 
 With `gatewayConfig.openshell.gateway.spiffe_broker`, the gateway obtains
 sandbox JWT-SVIDs through the experimental SPIFFE Broker API over mTLS.
@@ -1410,11 +1429,19 @@ next reconciliation pass. If restart still loses its supervisor, compare the
 Sandbox and Pod UIDs and identify which gateway or external driver process
 performed cleanup; the local mutation gate does not coordinate separate processes.
 
+Find the Sandbox resource by its workspace and sandbox labels. New shared-mode
+Sandbox resources and managed namespaces use hashed names. Managed namespaces
+also carry the workspace label. The driver checks the hashed and legacy names
+with named namespace reads and verifies the ownership labels. Managed namespace
+lifecycle needs namespace get, create, and delete permissions. Operator label
+discovery also needs namespace list and watch permissions.
+
 ```bash
+kubectl get sandbox -A -l 'openshell.ai/sandbox-workspace=<workspace>,openshell.ai/sandbox-name=<sandbox-name>'
 helm -n openshell get values openshell | grep -A3 sandboxServiceAccount
 kubectl -n <sandbox-namespace> get serviceaccount openshell-sandbox
 kubectl -n openshell get configmap openshell-config -o jsonpath='{.data.gateway\.toml}'
-kubectl -n <sandbox-namespace> get sandbox <sandbox-name> -o jsonpath='{.spec.template.spec.serviceAccountName}{"\n"}'
+kubectl -n <sandbox-namespace> get sandbox <sandbox-resource-name> -o jsonpath='{.spec.template.spec.serviceAccountName}{"\n"}'
 ```
 
 The Kubernetes driver creates a sandbox workload Pod and a separate, directly
@@ -1457,7 +1484,7 @@ their current connection until replaced. Check the mode first when a sandbox
 never becomes ready, especially after changing images:
 
 ```bash
-kubectl -n <sandbox-namespace> get sandbox <sandbox-name> \
+kubectl -n <sandbox-namespace> get sandbox <sandbox-resource-name> \
   -o jsonpath='{.metadata.annotations.openshell\.ai/sandbox-runtime-control-connection}{"\n"}'
 kubectl -n <sandbox-namespace> get service os-boundary-<sandbox-id> -o jsonpath='{.spec.selector}{"\n"}'
 kubectl -n <sandbox-namespace> get service os-supervisor-<sandbox-id> -o jsonpath='{.spec.selector}{"\n"}'
@@ -1556,25 +1583,30 @@ OpenShell chart rather than treating missing workload Pods as Pod failures.
 
 #### Shared supervisor high availability
 
-Both gateway and shared supervisor autoscaling support `provider: hpa` (the
-default, CPU/memory only) or `provider: keda` (CPU, memory, and allocated
-capacity, default target 75%). Inspect `kubectl get scaledobjects,hpa -n
+Gateway and shared supervisor Deployment autoscaling support `provider: hpa`
+(the default, CPU/memory only) or `provider: keda`. Both KEDA capacity targets
+default to 75% with shared supervisors. The gateway omits its capacity trigger
+automatically for dedicated supervisors; an explicit null disables it for
+shared supervisors.
+Inspect `kubectl get scaledobjects,hpa -n
 <namespace>` before changing replicas. KEDA creates `keda-hpa-*`; the chart
 suppresses its native HPA for that deployment. The largest trigger
 recommendation wins. CPU uses Metrics Server and a positive CPU request;
 absolute memory targets do not depend on memory requests. The native HPA
 supports those same resource targets without KEDA or Prometheus.
 
-For KEDA, check Prometheus `up` and the
+For KEDA with shared capacity signals, check Prometheus `up` and the
 `openshell_server_supervisor_pool_*` gauges. Each gateway reports a replicated
 pool snapshot, including prepared runtime capacity; do not sum snapshots.
 Queries use the `namespace` and `openshell_release` scrape labels and OpenShell's
 gateway/pool membership. No kube-state-metrics installation is required. Check
 `openshell_server_gateway_members`, `openshell_server_gateway_membership_stable`,
 and `openshell_server_gateway_membership_snapshot_timestamp_seconds` as well.
-The `membership-guard` Value trigger returns one to hold the current replica
-count until membership settles for 30 seconds, ownership resolves, and the live
-pool can spare one member. Missing or stale observations fail that guard,
+With capacity signals, the `membership-guard` Value trigger returns one to hold
+the current replica count until membership settles, ownership resolves, and the
+live pool can spare one member. Shared topologies retain these checks even
+without a gateway capacity trigger. Dedicated gateway KEDA checks only gateway
+membership. Missing or stale observations fail the applicable guard,
 blocking scale-in. The independent capacity, CPU, and memory triggers can still
 request scale-up. KEDA policies must remove at most one Pod per period and
 allow at least 30 + snapshotMaxAgeSeconds + 2 * pollingInterval seconds between
@@ -1693,8 +1725,8 @@ shared supervisor as a pool, and the `<release>-supervisor` Deployment runs
 `shared_supervisor` table carries no pool settings. Rendering fails when
 `supervisor.replicas` or `supervisor.autoscaling.maxReplicas` exceeds the
 gateway replica count times `maxMembersPerGateway`. With gateway autoscaling,
-the bound uses the minimum gateway count for the native HPA and the maximum
-for KEDA, whose capacity trigger grows the gateway pool. A create that finds every
+the bound uses the maximum gateway count when KEDA capacity scaling is enabled;
+otherwise it uses the minimum. A create that finds every
 member at its cap, or the pool at gateway replicas × members × instances
 (never above 131072), fails with `FAILED_PRECONDITION` "sandbox capacity
 reached"; the gateway log warns "every supervisor is at its sandbox limit" or
@@ -2224,6 +2256,13 @@ an app domain need distinct gateway names; replicas of one installation share
 its name. Changing the mode or installation name requires fresh route
 installation before discovery can advertise the replacement.
 
+On PostgreSQL-backed gateways in readable mode, a service URL with a hashed
+label uses an indexed endpoint lookup on a cache miss. HTTP 503 with
+`Service route lookup temporarily unavailable` indicates a throttled or failed
+lookup. Retry the request and check database health if the response persists.
+Re-expose affected services after changing the gateway installation name to
+register their new hashed hostnames.
+
 When `enable_gateway_service_auth` is true, gateway-mediated service HTTP requests and
 WebSocket upgrades require configured gateway authentication and workspace user
 access with the app listener disabled or enabled. OIDC scope enforcement requires `sandbox:write` (or `openshell:all`),
@@ -2358,6 +2397,18 @@ unless `proxy.gateway.port` overrides external port mapping. Check TLSRoute
 only if cluster API discovery advertises that version alone.
 
 ## Supervisor-owned sandbox logs
+
+Pre-session driver progress uses a shared database outbox, not the gateway's
+legacy log buffer. It retains at most 50 events of 8 KiB each per sandbox for
+one hour. Any gateway can serve this progress while the supervisor attaches.
+The supervisor imports and syncs the events before acknowledging handoff;
+database copies then expire after a one-minute grace period. Sandbox deletion
+cascades to the outbox. For missing startup progress, inspect database metrics
+with `object_type="sandbox_provisioning_event"`,
+`openshell_provisioning_journal_events_total{outcome}` and
+`openshell_provisioning_journal_handoffs_total{outcome}`. A journal `synced`
+handoff confirms disk persistence; ordinary forwarding metrics confirm queue
+admission only. Normal OCSF/tracing forwarding does not use the journal.
 
 Mirror recovery starts a new cursor space: restart observation without the old cursor after `OUT_OF_RANGE`. An intact local journal preserves its cursors. If history cannot open, supervision continues without structured history; inspect stderr and `openshell_supervisor_log_startup_failures_total`, and preserve the journal for operator recovery. Combined status/log watches warn on log failure and continue reporting provisioning status.
 

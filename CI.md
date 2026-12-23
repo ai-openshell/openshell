@@ -229,6 +229,11 @@ One opt-in label enables the long-running E2E suites:
 `Branch E2E Checks` builds each generic multi-architecture artifact set once and fans out enabled suites in parallel. Each lane depends only on the artifact categories it consumes, and reuses the prebuilt gateway, CLI and test binaries instead of compiling them in test jobs.
 The `OpenShell / E2E` required status is evaluated from the `Core E2E result` job inside that workflow.
 
+The Kubernetes resource naming testkit suite upgrades shared and managed Helm releases
+from a pinned pre-hash gateway to the PR images. It checks that sandboxes,
+workspace data, and service URLs survive, and that the upgraded gateway
+provisions new 63-character names.
+
 The continuity suites (`tests/suites/continuity`) check that state created before
 a disruption survives it. Each continuity suite in `tests/suites/ci-matrix.yaml`
 names one disruption. CI runs `gateway-restart` on k3s, which rolls out the
@@ -650,41 +655,6 @@ missing from the candidate fails the scan; a new fixture absent from the base
 has no baseline profile. Invalid Trivy reports fail closed. Image package and
 operating-system CVEs remain the responsibility of the standalone scan.
 
-### Frozen paths
-
-`Frozen Paths` (`.github/workflows/frozen-paths.yml`) fails a pull request that
-adds or modifies a file under the `desktop-drivers` paths in `.github/frozen-paths.toml`. Those
-paths are the desktop compute drivers (Docker, Podman, VM), their support
-files and the sources of the Docker and Podman driver suites
-(`tests/suites/drivers/{docker,podman}`, without their lockfiles, which core keeps
-aligned with the root lockfile), which are moving to `ai-openshell/desktop` with their git history
-([ai-openshell/openshell#5200](https://github.com/ai-openshell/openshell/issues/5200)).
-Changes landing here after the import would be lost, so driver work goes to
-`ai-openshell/desktop` instead.
-
-Deletions pass, and so does renaming a file out of a frozen path; renaming one
-in fails. The workflow runs on `pull_request_target`, loads
-`tasks/scripts/check_frozen_paths.py` and the path list from the default branch,
-and reads the changed files through the API, so a pull request cannot edit its
-own rules.
-
-`.github/frozen-paths.toml` is the one place that lists frozen paths, each freeze
-with its own failure message. Edit the file as moves are decided.
-
-To bypass the check for a porting or removal pull request, a maintainer applies
-the `tmp:migrate` label; the check re-runs and passes. Run it
-locally with `python3 tasks/scripts/check_frozen_paths.py --base origin/main`.
-
-The `merge_group` run does not inspect files; it passes because the check ran on
-the pull request. A pull request that passed before a path was added to a freeze
-therefore keeps that result, and updating its branch does not replace it. When a
-change to `.github/frozen-paths.toml` adds paths, keep each still-open pull
-request that touches them out of the merge queue until the new list is on
-`main`. Then trigger a fresh run on that pull request by applying and removing
-any label (the workflow runs on `labeled` and `unlabeled`), and confirm that the
-check fails on the frozen files, or passes only with `tmp:migrate`, before
-queueing it.
-
 ## Commit signing
 
 Org members and collaborators sign their commits cryptographically.
@@ -744,7 +714,6 @@ GitHub merge queue is required for `main`. Repository administrators must enable
 - `OpenShell / Branch Checks`
 - `OpenShell / Helm Lint`
 - `OpenShell / Trivy Changes`
-- `OpenShell / Frozen Paths`
 
 `Required CI Gates` publishes the stable statuses for `Branch Checks`, `Helm Lint`, and `Branch E2E Checks`.
 `Trivy Changes` runs directly on pull requests and merge groups and publishes

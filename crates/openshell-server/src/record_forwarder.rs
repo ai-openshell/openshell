@@ -20,7 +20,19 @@ pub(crate) fn describe_metrics() {
     metrics::describe_counter!(
         "openshell_log_forward_records_total",
         metrics::Unit::Count,
-        "Records handed to a control stream, retained in legacy history, or rejected; sent does not confirm supervisor receipt or storage."
+        "Records handed to a control stream, retained in legacy history or the provisioning journal, or rejected; ordinary sent outcomes do not confirm supervisor storage."
+    );
+    metrics::describe_counter!(
+        "openshell_provisioning_journal_events_total",
+        "Pre-session driver events committed to the shared journal or deduplicated."
+    );
+    metrics::describe_counter!(
+        "openshell_provisioning_journal_trimmed_total",
+        "Journal entries removed by append-time count or age retention."
+    );
+    metrics::describe_counter!(
+        "openshell_provisioning_journal_handoffs_total",
+        "Provisioning journal handoff batches by synced, retry, or database_error outcome."
     );
     metrics::describe_counter!(
         "openshell_log_forward_submitted_bytes_total",
@@ -160,6 +172,25 @@ pub(crate) async fn forward_record(
     {
         return Ok("legacy_buffer");
     }
+    if !state.supervisor_sessions.has_session(id)
+        && let Some(openshell_core::proto::sandbox_stream_event::Payload::Event(event)) =
+            &event.payload
+    {
+        let retained = Box::pin(state.store.journal_provisioning_event(id, event))
+            .await
+            .map_err(|error| ForwardError {
+                stage: "journal",
+                status: tonic::Status::internal(error.to_string()),
+            })?;
+        return if retained {
+            Ok("provisioning_journal")
+        } else {
+            Err(ForwardError {
+                stage: "sandbox_deleted",
+                status: tonic::Status::not_found("sandbox deleted"),
+            })
+        };
+    }
     state
         .supervisor_sessions
         .try_forward_record(id, event)
@@ -278,6 +309,7 @@ impl SandboxRecordForwarder {
         let (tx, mut rx) = mpsc::channel::<Delivery>(64);
         *destination = Some(tx);
         crate::legacy_logs::spawn_cleanup(state);
+        crate::provisioning_journal::spawn_handoff(state);
         let state = Arc::downgrade(state);
         tokio::spawn(async move {
             let mut tasks = tokio::task::JoinSet::new();
@@ -302,7 +334,7 @@ impl SandboxRecordForwarder {
                                 Err(_) => ("unconfirmed", "forward_timeout", tonic::Code::DeadlineExceeded),
                             };
                             attempt.finish(outcome, failure_stage, code);
-                            if outcome == "sent" && failure_stage != "legacy_buffer" {
+                            if outcome == "sent" && !matches!(failure_stage, "legacy_buffer" | "provisioning_journal") {
                                 metrics::counter!("openshell_log_forward_sent_bytes_total", "kind" => kind).increment(bytes);
                             }
                         });

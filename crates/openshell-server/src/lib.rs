@@ -46,6 +46,7 @@ mod policy_analysis;
 pub(crate) mod policy_store;
 mod provider_profile_sources;
 mod provider_refresh;
+mod provisioning_journal;
 mod readiness;
 pub mod record_forwarder;
 mod reflection;
@@ -696,7 +697,8 @@ impl ServerState {
         let compute = compute.with_child_sandboxes(config.enable_child_sandboxes);
         compute.configure_ssh_identities(credentials.clone());
         let service_route_index = Arc::new(service_routing::ServiceRouteIndex::new(
-            config.service_routing_discriminator().map(str::to_string),
+            config.name.clone(),
+            config.service_routing.service_hostname_format,
         ));
         compute.configure_service_route_index(Arc::clone(&service_route_index));
         let peer_endpoint = derive_peer_endpoint(&config);
@@ -1121,6 +1123,9 @@ pub(crate) async fn run_server(
             validate_peer_endpoint_scheme(&state.config, peer_endpoint)?;
         }
         controller.set_peer_endpoint(state.peer_endpoint.clone().unwrap_or_default());
+        let mut refresh_verifier = Arc::new(
+            auth::supervisor_token::SupervisorTokenAuthenticator::new(authority.clone()),
+        );
         if let Some(account) = controller.host_account() {
             let client = kube::Client::try_default().await.map_err(|error| {
                 Error::config(format!(
@@ -1128,7 +1133,7 @@ pub(crate) async fn run_server(
                      in-cluster client failed: {error}"
                 ))
             })?;
-            let resolver = Arc::new(auth::peer::LiveGatewayPeerResolver::new(
+            let live = Arc::new(auth::peer::LiveGatewayPeerResolver::new(
                 client,
                 &account.namespace,
                 openshell_supervisor_control::SUPERVISOR_IDENTITY_TOKEN_AUDIENCE.to_string(),
@@ -1136,13 +1141,18 @@ pub(crate) async fn run_server(
                 Vec::new(),
             ));
             let resolver = Arc::new(auth::peer::CachingGatewayPeerResolver::new(
-                resolver,
+                live.clone(),
                 auth::peer::peer_token_cache_ttl_from_env(),
             ));
             state.supervisor_authenticator = Some(Arc::new(
                 auth::supervisor_token::SupervisorTokenAuthenticator::new(authority.clone())
                     .with_identity_resolver(resolver, account.identity_required),
             ));
+            // A cached proof could outlive its Pod, so refreshes look it up live.
+            refresh_verifier = Arc::new(
+                auth::supervisor_token::SupervisorTokenAuthenticator::new(authority.clone())
+                    .with_identity_resolver(live, account.identity_required),
+            );
             info!(
                 namespace = %account.namespace,
                 service_account = %account.service_account,
@@ -1155,6 +1165,18 @@ pub(crate) async fn run_server(
                  token, but the compute driver registered no ServiceAccount for shared supervisors",
             ));
         }
+        controller.set_credential_verifier(Arc::new(move |refresh| {
+            let verifier = refresh_verifier.clone();
+            Box::pin(async move {
+                verifier
+                    .verify(
+                        &refresh.supervisor_token,
+                        Some(refresh.identity_token.as_str()),
+                    )
+                    .await
+                    .map_err(|rejection| rejection.status)
+            })
+        }));
         supervisor_pool::SupervisorPool::new(
             state.store.clone(),
             controller.clone(),
@@ -1329,11 +1351,18 @@ pub(crate) async fn run_server(
     // first snapshots observe the post-start backend state. Explicitly stopped
     // sandboxes remain stopped.
     ensure_default_workspace(&store).await?;
-    state
-        .service_route_index
-        .rebuild(&state.store)
-        .await
-        .map_err(|error| Error::config(format!("service routing index rebuild failed: {error}")))?;
+    if !service_routing::uses_indexed_fallback(
+        &store,
+        config.service_routing.service_hostname_format,
+    ) {
+        state
+            .service_route_index
+            .rebuild(&state.store)
+            .await
+            .map_err(|error| {
+                Error::config(format!("service routing index rebuild failed: {error}"))
+            })?;
+    }
     grpc::policy::validate_provider_composition_startup_preflight(&state)
         .await
         .map_err(|error| {
@@ -2564,6 +2593,13 @@ impl ComputeDriverConfigContext<'_> {
     }
 
     #[must_use]
+    pub fn spiffe_broker_configured(&self) -> bool {
+        self.driver_startup
+            .file
+            .is_some_and(|file| file.openshell.gateway.spiffe_broker.is_some())
+    }
+
+    #[must_use]
     pub fn gateway_tls_enabled(&self) -> bool {
         self.driver_startup.gateway_tls_enabled
     }
@@ -2854,6 +2890,15 @@ async fn build_compute_runtime(
             if supervisor_pool.is_some() && supervisor_host.is_none() {
                 return Err(Error::config(SUPERVISOR_POOL_WITHOUT_HOST));
             }
+            #[cfg(unix)]
+            if supervisor_host.is_some() {
+                let sandboxes = supervisor_pool_limits.max_pool_instances(1);
+                openshell_core::rlimit::warn_if_nofile_limit_below(
+                    sandboxes,
+                    GATEWAY_DESCRIPTORS_PER_SANDBOX,
+                    &format!("max_members_per_gateway x max_instances_per_member={sandboxes}"),
+                );
+            }
             match instance {
                 ComputeDriverInstance::InProcess(driver) => ComputeRuntime::from_driver(
                     registration.name,
@@ -3008,6 +3053,12 @@ fn validate_compute_driver_config(
 const SUPERVISOR_POOL_WITHOUT_HOST: &str = "openshell.gateway.supervisor_pool tunes the shared \
      supervisor pool, but no compute driver hosts sandboxes on it; set the Kubernetes driver's \
      supervisor_topology = \"gateway\" or remove the table";
+
+/// Descriptors the gateway holds per sandbox on a shared supervisor in
+/// steady state: the sandbox's session connection, with headroom for client
+/// connections. A replica can hold more sessions while another fails over.
+#[cfg(unix)]
+const GATEWAY_DESCRIPTORS_PER_SANDBOX: u64 = 2;
 
 /// Refuse `[openshell.gateway.supervisor_pool]` unless the selected driver
 /// hosts sandboxes on the shared supervisor pool.

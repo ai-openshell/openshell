@@ -32,10 +32,11 @@ custom resources. It runs in-process with the gateway server and supports three
 workspace namespace modes via `workspace_mode`:
 
 - **Shared** (default): All sandboxes render into a single static namespace.
-  Resource names use `{workspace}--{name}` for collision avoidance.
+  New sandbox resources use deterministic hashed names.
 - **Managed**: The driver auto-creates/deletes a K8s namespace per workspace
-  (`openshell-{gateway_id}-{workspace_name}`) and creates a ServiceAccount in
-  each. On OpenShift, it leaves SCC annotations to the namespace allocator and
+  and creates a ServiceAccount in each. It reuses owned namespaces and uses
+  deterministic hashed names when it creates namespaces. On OpenShift, it
+  leaves SCC annotations to the namespace allocator and
   waits for the namespace's own MCS, UID-range, and supplemental-group
   annotations before provisioning sandbox resources. An existing namespace with
   a UID range but no MCS must be recreated so OpenShift can allocate a complete
@@ -402,6 +403,14 @@ cargo test -p openshell-driver-kubernetes --lib \
 A failed run can leave Sandbox resources behind. Delete the cluster afterwards,
 for example with `mise run helm:k3s:delete`.
 
+### Dedicated supervisor SPIFFE grants
+
+Dedicated Pods use `provider_spiffe_workload_api_socket_path` by default. With
+`provider_spiffe_identity_source = "gateway"`, the driver passes
+`--gateway-provider-tokens` to the supervisor and omits the CSI socket. This
+choice is part of the Pod spec and the warm pool compatibility fingerprint.
+The gateway validates broker availability in the configuration before launch.
+
 ### Shared supervisor topology
 
 The gateway registers supervisor application endpoints through the authenticated
@@ -491,7 +500,9 @@ fails closed.
 - **Isolation.** The supervisor token is a profile of its own, separate from
   every instance's credentials; the gateway refuses it on every other RPC and
   refuses every other identity on the assignment stream, and ends a stream
-  when the token or the Pod identity token that opened it expires. Sandboxes
+  when the token or the Pod identity token last verified on it expires. The
+  supervisor re-presents both on the stream after either rotates, and the
+  gateway re-verifies them, including the live Pod, before extending it. Sandboxes
   cannot reach the stream, and the routing preface only selects which
   generation-pinned TLS identity the supervisor demands.
 - **Workload identity.** The gateway owns SPIFFE Broker API identity acquisition and provider-token
@@ -541,7 +552,11 @@ scheduled on the node it claims as its pool member ID.
   The Sandbox's `openshell.ai/sandbox-runtime-node` annotation records the
   pinned node. The bootstrap Secret exists before the gate is removed; until the
   launch places the route, the supervisor refuses the runtime's dials and the
-  workload does not start.
+  workload does not start. If the kubelet terminally fails or evicts the
+  workload Pod, the driver replaces the controller's generic `Pod failed`
+  message in the `Ready=False/PodFailed` condition with the Pod's reason and
+  message (for example `Evicted: ...`). The reason stays `PodFailed`, so
+  restart and main-process handling are unchanged.
 - **Recovery and takeover.** Recovery reads the node annotation and skips a
   node-topology generation that lacks one. Placement, takeover, and recovery
   of a pinned instance only consider its own member, so a lost node

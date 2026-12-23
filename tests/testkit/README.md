@@ -81,9 +81,10 @@ fails. A killed test process skips cleanup, so names are unique to the run.
   can make, such as one with `policy_yaml(...)` or `--no-keep`. `create()`
   detaches and returns the `Sandbox`, `create_ready()` also waits for Ready,
   and `run()` returns the attached CLI output.
-- Sandbox names are limited to `testkit::MAX_SANDBOX_NAME_LEN` (19)
-  characters, so a sandbox suffix can have at most 5. `cx.sandbox`,
-  `cx.cli_sandbox` and `cx.track` panic on a longer name.
+- Sandbox names are limited to `testkit::MAX_SANDBOX_NAME_LEN` (63)
+  characters. `cx.sandbox`, `cx.cli_sandbox`, and `cx.track` panic on a
+  longer name. When testing a gateway with the legacy 19-character limit,
+  keep sandbox suffixes to five characters.
 - `cx.track(name)` to register a sandbox created some other way, such as
   through the CLI, for cleanup. Call it before the
   create, so a create that fails after the gateway accepted it is still cleaned
@@ -310,7 +311,7 @@ CI validates the entries and passes those for each row as
 entries separated by commas or whitespace:
 
 ```shell
-export OPENSHELL_TEST_UNSUPPORTED="cdi::read_only_file=https://github.com/ai-openshell/openshell/issues/1234"
+export OPENSHELL_TEST_UNSUPPORTED="resource_limits::declared_limits_are_enforced_by_the_sandbox_cgroup=https://github.com/ai-openshell/openshell/issues/1234"
 ```
 
 `<test>` is the crate name (`conformance` or `continuity`, the `[[test]]` target

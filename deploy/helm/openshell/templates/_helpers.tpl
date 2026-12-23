@@ -554,15 +554,15 @@ node topology defaults to more than the kubelet's default maxPods.
 {{/*
 Refuse more supervisors than the gateway replica bound can serve:
 supervisor.replicas, or supervisor.autoscaling.maxReplicas, must not exceed
-the gateway replica count * supervisor.pool.maxMembersPerGateway. KEDA uses
-the maximum gateway count because its capacity trigger grows that pool;
-other providers use the minimum.
+the gateway replica count * supervisor.pool.maxMembersPerGateway. A gateway
+KEDA capacity trigger uses the maximum gateway count because it grows that
+pool; resource-only scaling uses the minimum.
 */}}
 {{- define "openshell.validateSupervisorMembers" -}}
 {{- $members := int64 (include "openshell.supervisorMaxMembersPerGateway" .) -}}
 {{- $gateways := int64 (include "openshell.minReplicas" .) -}}
 {{- $gatewaySource := include "openshell.minReplicasSource" . -}}
-{{- if and (eq (include "openshell.autoscalingEnabled" .) "true") (eq (include "openshell.autoscalingProvider" .Values.autoscaling) "keda") -}}
+{{- if and (eq (include "openshell.autoscalingEnabled" .) "true") (eq (include "openshell.autoscalingProvider" .Values.autoscaling) "keda") (include "openshell.capacityScalingEnabled" (dict "root" . "settings" .Values.autoscaling)) -}}
 {{- $gateways = int64 (include "openshell.maxReplicas" .) -}}
 {{- $gatewaySource = include "openshell.maxReplicasSource" . -}}
 {{- end -}}
@@ -936,10 +936,28 @@ Validate chart values that Helm would otherwise accept silently.
 {{- if and (include "openshell.supervisorEnabled" .) (get $kubernetes "provider_spiffe_workload_api_socket_path") (empty $broker) -}}
 {{- fail "shared supervisor SPIFFE grants require spiffe_broker; remove provider_spiffe_workload_api_socket_path from the shared supervisor" -}}
 {{- end -}}
-{{- if $broker -}}
-{{- if not (include "openshell.supervisorEnabled" .) -}}
-{{- fail "spiffe_broker requires supervisor_topology=gateway or node" -}}
+{{- if hasKey $kubernetes "provider_spiffe_identity_source" -}}
+{{- $source := get $kubernetes "provider_spiffe_identity_source" -}}
+{{- $socket := get $kubernetes "provider_spiffe_workload_api_socket_path" -}}
+{{- if not (has $source (list "gateway" "workload_api")) -}}
+{{- fail "provider_spiffe_identity_source must be gateway or workload_api" -}}
+{{- else if eq $source "gateway" -}}
+{{- if empty $broker -}}
+{{- fail "provider_spiffe_identity_source=gateway requires openshell.gateway.spiffe_broker" -}}
 {{- end -}}
+{{- if $socket -}}
+{{- fail "provider_spiffe_identity_source=gateway conflicts with provider_spiffe_workload_api_socket_path" -}}
+{{- end -}}
+{{- if and (not (include "openshell.supervisorEnabled" .)) (or .Values.server.disableTls (not (hasPrefix "https://" (get $kubernetes "grpc_endpoint")))) -}}
+{{- fail "provider_spiffe_identity_source=gateway requires gateway TLS and an HTTPS grpc_endpoint" -}}
+{{- end -}}
+{{- else if include "openshell.supervisorEnabled" . -}}
+{{- fail "provider_spiffe_identity_source=workload_api requires dedicated supervisors" -}}
+{{- else if empty $socket -}}
+{{- fail "provider_spiffe_identity_source=workload_api requires provider_spiffe_workload_api_socket_path" -}}
+{{- end -}}
+{{- end -}}
+{{- if $broker -}}
 {{- include "openshell.validateSpiffeBroker" (dict "broker" $broker) -}}
 {{- end -}}
 {{- if hasKey (get (.Values.gatewayConfig | default dict) "openshell.drivers.kubernetes" | default dict) "shared_supervisor" -}}

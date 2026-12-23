@@ -361,7 +361,7 @@ struct RunArgs {
     enable_gateway_service_auth: bool,
 
     /// Hostname format for exposed sandbox services: `readable` (default)
-    /// keeps `<workspace>--<sandbox>[--<service>]` hostnames; `hashed` mints
+    /// uses readable labels up to 63 characters and hashes longer labels. `hashed` always mints
     /// opaque one-label hostnames discriminated by the gateway installation
     /// name.
     #[arg(long, env = "OPENSHELL_SERVICE_HOSTNAME_FORMAT")]
@@ -965,24 +965,6 @@ fn assemble_server_config(
         .as_ref()
         .and_then(|file| file.openshell.gateway.spiffe_broker.clone());
 
-    if let Some(kubernetes) = file
-        .as_ref()
-        .and_then(|file| file.openshell.drivers.get("kubernetes"))
-        && kubernetes
-            .get("supervisor_topology")
-            .and_then(toml::Value::as_str)
-            == Some("gateway")
-        && kubernetes
-            .get("provider_spiffe_workload_api_socket_path")
-            .and_then(toml::Value::as_str)
-            .is_some_and(|socket| !socket.is_empty())
-        && config.spiffe_broker.is_none()
-    {
-        return Err(miette::miette!(
-            "shared supervisor SPIFFE grants require spiffe_broker; remove provider_spiffe_workload_api_socket_path from the shared supervisor"
-        ));
-    }
-
     // Reject invalid broker before startup; gateway state parses it later.
     crate::spiffe_broker::validate_config(&config).map_err(|error| miette::miette!("{error}"))?;
 
@@ -1092,6 +1074,8 @@ async fn run_from_args(
             driver: compute_driver_tracing,
             gateway: gateway_resource,
         });
+    #[cfg(unix)]
+    openshell_core::rlimit::raise_nofile_limit();
 
     if !prepared.config_sources.is_empty() {
         info!(
@@ -5997,8 +5981,8 @@ enable_loopback_service_http = false
                     .expect("server config is prepared");
                 assert!(!prepared.config.service_routing.enabled);
                 assert_eq!(
-                    prepared.config.service_routing_discriminator(),
-                    Some("gateway-west")
+                    prepared.config.service_hostname().gateway_name,
+                    "gateway-west"
                 );
 
                 let invalid_path = state.path().join("invalid-gateway-name.toml");
