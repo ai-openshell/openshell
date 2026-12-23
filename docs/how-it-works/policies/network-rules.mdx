@@ -496,8 +496,9 @@ with explicit upgrade and message rules.
 
 A WebSocket endpoint participates in path selection only for WebSocket upgrades
 and messages. Ordinary HTTP requests use the most specific matching endpoint of
-another protocol, or receive `403` if none matches. For HTTP fallback on the same
-URL, declare a broader REST endpoint and a more specific WebSocket endpoint:
+another protocol, or receive `403` if none matches. When only a WebSocket endpoint
+matches, the response says that the endpoint requires a WebSocket upgrade. For HTTP
+fallback on the same URL, declare a broader REST endpoint and a more specific WebSocket endpoint:
 
 ```yaml
 endpoints:

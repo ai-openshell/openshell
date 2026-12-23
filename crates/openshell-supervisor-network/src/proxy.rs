@@ -6434,6 +6434,19 @@ async fn handle_forward_proxy_inner(
         let Some(l7_config) =
             select_l7_config_for_request(&route.configs, &redacted_path, forward_websocket_request)
         else {
+            let reason = openshell_core::endpoint_path::unmatched_http_route_reason(
+                &route.configs,
+                &redacted_path,
+                forward_websocket_request,
+                |snapshot| &snapshot.config.path,
+            );
+            let detail = if reason == openshell_core::endpoint_path::WEBSOCKET_UPGRADE_REQUIRED {
+                reason.to_string()
+            } else {
+                format!(
+                    "{method} {host_lc}:{port}{telemetry_path} did not match an L7 endpoint path"
+                )
+            };
             correlation.reject_inspection(403, HttpOutcome::Denied, None);
             emit_activity_simple(activity_tx, true, "l7_policy");
             respond(
@@ -6442,9 +6455,7 @@ async fn handle_forward_proxy_inner(
                     403,
                     "Forbidden",
                     "policy_denied",
-                    &format!(
-                        "{method} {host_lc}:{port}{telemetry_path} did not match an L7 endpoint path"
-                    ),
+                    &detail,
                     receipt_id,
                 ),
             )

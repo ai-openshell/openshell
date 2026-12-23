@@ -329,7 +329,14 @@ impl LoadedPolicy {
                     .map(|(endpoint_path, _)| endpoint_path.clone())
                     .unwrap_or_default(),
             },
-            None if plan.routes.iter().any(Route::is_inspected) => RequestRoute::Unmatched,
+            None if plan.routes.iter().any(Route::is_inspected) => RequestRoute::Unmatched {
+                reason: openshell_core::endpoint_path::unmatched_http_route_reason(
+                    plan.routes.iter().filter(|route| route.is_inspected()),
+                    path,
+                    is_websocket,
+                    |route| &route.path,
+                ),
+            },
             None => RequestRoute::Uninspected,
         }
     }
@@ -370,15 +377,11 @@ pub(super) enum RequestRoute {
     /// Cedar does not inspect the connection.
     Uninspected,
     /// Cedar inspects the connection, but no inspected path matches the
-    /// request, so the relay denies it before evaluation.
-    Unmatched,
+    /// request, so the relay denies it before evaluation with this reason.
+    Unmatched { reason: &'static str },
     /// The request is inspected as the Cedar path `endpoint_path` declares.
     Routed { endpoint_path: String },
 }
-
-/// The deny reason for a request no inspected path matches, the same reason
-/// the relay reports.
-pub(super) const UNMATCHED_PATH: &str = "no L7 endpoint path matched request";
 
 /// The endpoint configs of one allowed connection, before they are built.
 struct RoutePlan<'a> {
@@ -422,12 +425,10 @@ impl RoutePlan<'_> {
             is_websocket,
             |route| &route.path,
             |route| {
-                route.inspection.as_ref().is_some_and(|(_, endpoint)| {
-                    matches!(
-                        endpoint.protocol,
-                        L7Protocol::Websocket | L7Protocol::WebsocketGraphql
-                    )
-                })
+                route
+                    .inspection
+                    .as_ref()
+                    .is_some_and(|(_, endpoint)| endpoint.protocol.is_websocket())
             },
         )
     }

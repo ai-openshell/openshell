@@ -5,7 +5,7 @@ use openshell_core::policy_identity::deterministic_policy_hash;
 use openshell_ocsf::ActionId;
 
 use super::l7::{UNREGISTERED_PERSISTED_QUERY, staged_audit_event};
-use super::routes::{AliasTarget, BinaryAliases, RequestRoute, UNMATCHED_PATH};
+use super::routes::{AliasTarget, BinaryAliases, RequestRoute};
 use super::*;
 use crate::L7PolicyContext as L7EvalContext;
 use crate::l7::{L7Decision, L7RequestInfo};
@@ -2136,6 +2136,50 @@ when { (context.method == "GET" || context.method == "WEBSOCKET_TEXT")
     assert!(evaluate(&request("WEBSOCKET_TEXT", "/api/responses")));
 }
 
+/// The same `GET` is decided by the permits of the transport it uses, with
+/// no `resource.protocol` test in either permit.
+#[test]
+fn identical_get_requests_use_the_permits_of_their_transport() {
+    let policy = |rest: &str, websocket: &str| {
+        format!(
+            r#"
+permit (principal, action == Sandbox::Action::"NetworkConnect",
+        resource == Sandbox::NetworkEndpoint::"api.example.com:443");
+@path("/api/**")
+permit (principal, action == Sandbox::Action::"HttpRequest",
+        resource == Sandbox::NetworkEndpoint::"api.example.com:443")
+when {{ context.method == "{rest}" }};
+@path("/api/responses") @protocol("websocket")
+permit (principal, action == Sandbox::Action::"HttpRequest",
+        resource == Sandbox::NetworkEndpoint::"api.example.com:443")
+when {{ context.method == "{websocket}" }};
+"#
+        )
+    };
+    for (rest, websocket, plain_get, upgrade) in [
+        ("POST", "GET", false, true),
+        ("GET", "WEBSOCKET_TEXT", true, false),
+    ] {
+        let engine =
+            CedarOnlyEngine::from_policy_str(&policy(rest, websocket)).expect("policy loads");
+        let handle = engine.l7_handle(engine.current_generation());
+        for (is_websocket, allowed) in [(false, plain_get), (true, upgrade)] {
+            let request = L7RequestInfo {
+                is_websocket,
+                ..request("GET", "/api/responses")
+            };
+            assert_eq!(
+                handle
+                    .evaluate_request(&ctx_for("api.example.com"), &request)
+                    .unwrap()
+                    .allowed,
+                allowed,
+                "REST {rest}, WebSocket {websocket}, is_websocket={is_websocket}"
+            );
+        }
+    }
+}
+
 #[test]
 fn requests_take_the_inspection_of_their_routed_path() {
     let engine = CedarOnlyEngine::from_policy_str(PATHS_POLICY).expect("policy loads");
@@ -2148,7 +2192,7 @@ fn requests_take_the_inspection_of_their_routed_path() {
     assert!(evaluate(&request("GET", "/api/items")).allowed);
     assert_eq!(
         evaluate(&request("GET", "/other")),
-        L7Decision::deny(UNMATCHED_PATH, Vec::new()),
+        L7Decision::deny("no L7 endpoint path matched request", Vec::new()),
         "no inspected path matches, as the relay denies it"
     );
     let upgrade = L7RequestInfo {
@@ -2156,9 +2200,13 @@ fn requests_take_the_inspection_of_their_routed_path() {
         ..request("GET", "/ws")
     };
     assert!(evaluate(&upgrade).allowed, "the upgrade");
-    assert!(
-        !evaluate(&request("GET", "/ws")).allowed,
-        "ordinary HTTP has no matching route"
+    assert_eq!(
+        evaluate(&request("GET", "/ws")),
+        L7Decision::deny(
+            "websocket endpoint requires a valid WebSocket upgrade request",
+            Vec::new()
+        ),
+        "only a WebSocket path matches ordinary HTTP, as the relay reports it"
     );
     let message = |operation_type: &str| L7RequestInfo {
         graphql: Some(crate::l7::graphql::GraphqlRequestInfo {

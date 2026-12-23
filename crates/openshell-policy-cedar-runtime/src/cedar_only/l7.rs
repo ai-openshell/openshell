@@ -13,7 +13,7 @@ use openshell_ocsf::{
 };
 use openshell_policy_cedar::{CedarEngine, CedarEngineError, Decision, HttpRequestInput};
 
-use super::routes::{RequestRoute, UNMATCHED_PATH};
+use super::routes::RequestRoute;
 use super::{LoadedPolicy, PLACEHOLDER_IDENTITY};
 use crate::l7::L7Decision;
 use crate::policy_types::GraphqlPersistedQuery;
@@ -224,7 +224,7 @@ impl CedarL7TunnelEngine {
         // WebSocket message carries its upgrade path, so it is routed as its
         // upgrade was. Ordinary HTTP skips WebSocket paths.
         match policy.route_request(&ctx.host, ctx.port, &request.target, request.is_websocket) {
-            RequestRoute::Unmatched => return Ok(Prepared::Denied(UNMATCHED_PATH.to_string())),
+            RequestRoute::Unmatched { reason } => return Ok(Prepared::Denied(reason.to_string())),
             RequestRoute::Routed { endpoint_path } => base.endpoint_path = endpoint_path,
             RequestRoute::Uninspected => {}
         }
