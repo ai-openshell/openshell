@@ -39,6 +39,14 @@ pub fn mark_progress_detail<S: BuildHasher>(
     metadata.insert(PROGRESS_ACTIVE_DETAIL_KEY.to_string(), detail.into());
 }
 
+/// Autoscaler notices describe cluster capacity, but are not provisioning steps.
+pub fn is_kubernetes_autoscaler_event(reason: &str) -> bool {
+    matches!(
+        reason,
+        "NotTriggerScaleUp" | "TriggeredScaleUp" | "FailedToScaleUp"
+    )
+}
+
 pub fn is_waiting_to_schedule_event(event: &crate::proto::PlatformEvent) -> bool {
     event.reason == "FailedScheduling"
         || event

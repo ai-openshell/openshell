@@ -33,7 +33,11 @@ use crate::tracing_bus::TracingLogBus;
 use futures::{Stream, StreamExt};
 #[cfg(any(unix, windows))]
 use hyper_util::rt::TokioIo;
-use openshell_core::driver_utils::{CONDITION_POD_SCHEDULED, CONDITION_REASON_POD_READ_FAILED};
+use openshell_core::driver_utils::{
+    CONDITION_POD_SCHEDULED, CONDITION_REASON_BOTH_POD_READS_FAILED,
+    CONDITION_REASON_POD_READ_FAILED, CONDITION_REASON_SUPERVISOR_READ_FAILED,
+    CONDITION_REASON_SUPERVISOR_UNSCHEDULABLE, CONDITION_REASON_UNSCHEDULABLE,
+};
 use openshell_core::extension_protocol::{
     ExtensionFamily, NegotiatedExtension, gateway_metadata, negotiate,
 };
@@ -8903,13 +8907,22 @@ fn apply_driver_snapshot(
         if old_phase == SandboxPhase::Provisioning
             && phase == SandboxPhase::Provisioning
             && status.agent_pod == current_status.agent_pod
-            && let Some(observation) = status.conditions.iter_mut().find(|c| {
-                c.r#type == CONDITION_POD_SCHEDULED
-                    && c.status == "Unknown"
-                    && c.reason == CONDITION_REASON_POD_READ_FAILED
-            })
             && let Some(wait) = current_status.conditions.iter().find(|c| {
                 c.r#type == CONDITION_POD_SCHEDULED && c.status.eq_ignore_ascii_case("false")
+            })
+            && let Some(observation) = status.conditions.iter_mut().find(|c| {
+                c.r#type == CONDITION_POD_SCHEDULED
+                    && match c.reason.as_str() {
+                        CONDITION_REASON_POD_READ_FAILED => {
+                            c.status == "Unknown" && wait.reason == CONDITION_REASON_UNSCHEDULABLE
+                        }
+                        CONDITION_REASON_SUPERVISOR_READ_FAILED => {
+                            matches!(c.status.as_str(), "True" | "Unknown")
+                                && wait.reason == CONDITION_REASON_SUPERVISOR_UNSCHEDULABLE
+                        }
+                        CONDITION_REASON_BOTH_POD_READS_FAILED => c.status == "Unknown",
+                        _ => false,
+                    }
             })
         {
             observation.clone_from(wait);
@@ -14508,6 +14521,8 @@ mod tests {
         };
         let wait = scheduled("False", "Unschedulable", "Insufficient memory");
         let unknown = scheduled("Unknown", "PodReadFailed", "");
+        let supervisor_wait = scheduled("False", "SupervisorUnschedulable", "Insufficient memory");
+        let supervisor_timeout = scheduled("True", "SupervisorPodReadFailed", "");
         let mut sandbox = Sandbox::default();
         let waiting = |sandbox: &Sandbox| {
             sandbox.status.as_ref().unwrap().conditions.iter().any(|c| {
@@ -14516,6 +14531,37 @@ mod tests {
                     && c.message == "Insufficient memory"
             })
         };
+        for (pod, initial, retry, retained) in [
+            (
+                "workload",
+                supervisor_wait.clone(),
+                supervisor_timeout.clone(),
+                true,
+            ),
+            (
+                "workload",
+                supervisor_wait.clone(),
+                scheduled("Unknown", "BothPodReadsFailed", ""),
+                true,
+            ),
+            ("workload", supervisor_wait.clone(), unknown.clone(), false),
+            // Before the resource has status, both snapshots have an empty instance ID.
+            ("", supervisor_wait, unknown.clone(), false),
+            ("", wait.clone(), unknown.clone(), true),
+            ("workload", wait.clone(), supervisor_timeout, false),
+        ] {
+            apply_driver_snapshot(&mut sandbox, &observation(pod, Some(initial)), false, false);
+            assert!(waiting(&sandbox));
+            apply_driver_snapshot(&mut sandbox, &observation(pod, Some(retry)), false, false);
+            assert_eq!(waiting(&sandbox), retained);
+            apply_driver_snapshot(
+                &mut sandbox,
+                &observation(pod, Some(scheduled("True", "", ""))),
+                false,
+                false,
+            );
+            assert!(!waiting(&sandbox));
+        }
         for next in [
             observation("replacement", Some(unknown.clone())),
             observation("workload", None),

@@ -53,16 +53,17 @@ use kube::{Client, Error as KubeError};
 use openshell_core::NetworkSupervisorTrustBundle;
 use openshell_core::driver_mounts;
 use openshell_core::driver_utils::{
-    CONDITION_EXITED, CONDITION_POD_SCHEDULED, CONDITION_REASON_POD_READ_FAILED,
-    CONDITION_REASON_UNSCHEDULABLE, LABEL_GATEWAY_ID, LABEL_MANAGED_BY, LABEL_MANAGED_BY_VALUE,
-    LABEL_SANDBOX_ID, LABEL_SANDBOX_NAME, LABEL_SANDBOX_WORKSPACE,
-    openshell_sandbox_label_selector,
+    CONDITION_EXITED, CONDITION_POD_SCHEDULED, CONDITION_REASON_BOTH_POD_READS_FAILED,
+    CONDITION_REASON_POD_READ_FAILED, CONDITION_REASON_SUPERVISOR_READ_FAILED,
+    CONDITION_REASON_SUPERVISOR_UNSCHEDULABLE, CONDITION_REASON_UNSCHEDULABLE, LABEL_GATEWAY_ID,
+    LABEL_MANAGED_BY, LABEL_MANAGED_BY_VALUE, LABEL_SANDBOX_ID, LABEL_SANDBOX_NAME,
+    LABEL_SANDBOX_WORKSPACE, openshell_sandbox_label_selector,
 };
 use openshell_core::gpu::{driver_gpu_requirements, effective_driver_gpu_count};
 use openshell_core::progress::{
     PROGRESS_STEP_PULLING_IMAGE, PROGRESS_STEP_REQUESTING_SANDBOX, PROGRESS_STEP_STARTING_SANDBOX,
-    PROGRESS_STEP_WAITING_TO_SCHEDULE, format_bytes, mark_progress_active, mark_progress_complete,
-    mark_progress_detail,
+    PROGRESS_STEP_WAITING_TO_SCHEDULE, format_bytes, is_kubernetes_autoscaler_event,
+    mark_progress_active, mark_progress_complete, mark_progress_detail,
 };
 use openshell_core::proto::compute::v1::{
     CpuResourceCapabilities, DriverCondition as SandboxCondition,
@@ -7845,11 +7846,17 @@ fn sandbox_runtime_control_availability_from_pod(pod: &Pod) -> SandboxRuntimeCon
     }
 }
 
+#[derive(Default)]
+struct SupervisorObservation {
+    pod: Option<Pod>,
+    read_failed: bool,
+}
+
 async fn sandbox_runtime_control_availability(
     client: &Client,
     namespace: &str,
     sandbox_id: &str,
-) -> (SandboxRuntimeControlAvailability, Option<Pod>) {
+) -> (SandboxRuntimeControlAvailability, SupervisorObservation) {
     let names = SandboxRuntimeNames::new(sandbox_id);
     let pods = Api::<Pod>::namespaced(client.clone(), namespace);
     let services = Api::<Service>::namespaced(client.clone(), namespace);
@@ -7938,7 +7945,12 @@ async fn sandbox_runtime_control_availability(
     };
     let availability =
         combine_sandbox_runtime_control_availability([control, service, fence, supervisor_fence]);
-    (availability, supervisor.ok().and_then(Result::ok).flatten())
+    // A missing Service or fence can mask an inconclusive supervisor read.
+    let observation = SupervisorObservation {
+        pod: supervisor.ok().and_then(Result::ok).flatten(),
+        read_failed: control == SandboxRuntimeControlAvailability::Unknown,
+    };
+    (availability, observation)
 }
 
 /// Availability of a generation's supervision, by its recorded placement.
@@ -7960,7 +7972,7 @@ async fn generation_control_snapshot(
     namespace: &str,
     sandbox_id: &str,
     object: &DynamicObject,
-) -> (SandboxRuntimeControlAvailability, Option<Pod>) {
+) -> (SandboxRuntimeControlAvailability, SupervisorObservation) {
     match supervisor_placement(object) {
         Ok(SupervisorPlacement::Dedicated) => {
             sandbox_runtime_control_availability(
@@ -7980,11 +7992,14 @@ async fn generation_control_snapshot(
                 &route,
             )
             .await;
-            (availability, None)
+            (availability, SupervisorObservation::default())
         }
         Err(error) => {
             warn!(sandbox_id, %error, "sandbox-runtime supervisor placement is invalid");
-            (SandboxRuntimeControlAvailability::Unavailable, None)
+            (
+                SandboxRuntimeControlAvailability::Unavailable,
+                SupervisorObservation::default(),
+            )
         }
     }
 }
@@ -8271,9 +8286,10 @@ async fn populate_sandbox_snapshot(
     sandbox: &mut Sandbox,
 ) {
     let mut supervisor = None;
+    let mut supervisor_read_failed = false;
     let mut workload_read = None;
     if !sandbox.id.is_empty() && sandbox_runtime_launch_failure(obj).is_none() {
-        let ((dependencies, control_pod), (workload_generation, workload_pod)) = Box::pin(async {
+        let ((dependencies, control), (workload_generation, workload_pod)) = Box::pin(async {
             tokio::join!(
                 generation_control_snapshot(client, shared, &sandbox.namespace, &sandbox.id, obj),
                 sandbox_runtime_workload_pod(client, &sandbox.namespace, name, obj),
@@ -8306,11 +8322,13 @@ async fn populate_sandbox_snapshot(
             supervisor_placement(obj),
             Ok(SupervisorPlacement::Dedicated)
         );
-        let replaced = control_pod
+        supervisor_read_failed = control.read_failed;
+        let replaced = control
+            .pod
             .as_ref()
             .is_some_and(|pod| uid.is_some() && pod.metadata.uid.as_ref() != uid);
         if !replaced {
-            supervisor = control_pod;
+            supervisor = control.pod;
         }
         // A transient read failure is not evidence that the running boundary disappeared.
         if matches!(
@@ -8348,24 +8366,37 @@ async fn populate_sandbox_snapshot(
             }
         };
         apply_pod_scheduling_conditions(sandbox, workload.as_ref(), supervisor.as_ref());
-        // A 404 or a UID mismatch is conclusive. On transport failure, allow
-        // the gateway to retain a previous wait without losing other CR updates.
-        if availability == SandboxRuntimeControlAvailability::Unavailable {
-            // An absent status would keep the old wait even after the pod disappeared.
-            sandbox.status.get_or_insert_with(Default::default);
-        } else if availability == SandboxRuntimeControlAvailability::Unknown
-            && let Some(status) = sandbox.status.as_mut()
-            && !status
+        // An absent status tells the gateway to keep the old wait. Report
+        // a completed check even if the workload is still scheduling-gated
+        // and its supervisor has just bound.
+        let status = sandbox.status.get_or_insert_with(Default::default);
+        let workload_read_failed = availability == SandboxRuntimeControlAvailability::Unknown;
+        if workload_read_failed || supervisor_read_failed {
+            if let Some(condition) = status
                 .conditions
-                .iter()
-                .any(|c| c.r#type == CONDITION_POD_SCHEDULED)
-        {
-            status.conditions.push(SandboxCondition {
-                r#type: CONDITION_POD_SCHEDULED.into(),
-                status: "Unknown".into(),
-                reason: CONDITION_REASON_POD_READ_FAILED.into(),
-                ..Default::default()
-            });
+                .iter_mut()
+                .find(|c| c.r#type == CONDITION_POD_SCHEDULED)
+            {
+                // Keep the workload binding for replay suppression. It cannot
+                // resolve an earlier wait for the dedicated supervisor.
+                if supervisor_read_failed && condition.status == "True" {
+                    condition.reason = CONDITION_REASON_SUPERVISOR_READ_FAILED.into();
+                }
+            } else {
+                let reason = if workload_read_failed && supervisor_read_failed {
+                    CONDITION_REASON_BOTH_POD_READS_FAILED
+                } else if supervisor_read_failed {
+                    CONDITION_REASON_SUPERVISOR_READ_FAILED
+                } else {
+                    CONDITION_REASON_POD_READ_FAILED
+                };
+                status.conditions.push(SandboxCondition {
+                    r#type: CONDITION_POD_SCHEDULED.into(),
+                    status: "Unknown".into(),
+                    reason: reason.into(),
+                    ..Default::default()
+                });
+            }
         }
     } else if has_condition_with_status(sandbox, "Ready", "true") {
         clear_scheduling_wait(sandbox);
@@ -8488,10 +8519,10 @@ fn apply_pod_scheduling_conditions(
     workload: Option<&Pod>,
     supervisor: Option<&Pod>,
 ) {
-    let condition = if let Some(wait) = workload
-        .and_then(pod_unschedulable_condition)
-        .or_else(|| supervisor.and_then(pod_unschedulable_condition))
-    {
+    let condition = if let Some(wait) = workload.and_then(pod_unschedulable_condition) {
+        wait
+    } else if let Some(mut wait) = supervisor.and_then(pod_unschedulable_condition) {
+        wait.reason = CONDITION_REASON_SUPERVISOR_UNSCHEDULABLE.into();
         wait
     } else if workload.is_some_and(pod_is_scheduled) {
         // The first snapshot can precede a replayed FailedScheduling event.
@@ -8689,10 +8720,12 @@ fn map_kube_event_to_platform(
 
     // Pod names can be reused, and the event watch can replay old generations.
     if involved_kind == "Pod"
-        && matches!(
-            obj.reason.as_deref(),
-            Some("FailedScheduling" | "Scheduled" | "Pulling" | "Pulled")
-        )
+        && obj.reason.as_deref().is_some_and(|reason| {
+            matches!(
+                reason,
+                "FailedScheduling" | "Scheduled" | "Pulling" | "Pulled"
+            ) || is_kubernetes_autoscaler_event(reason)
+        })
         && let Some(uid) = watch_targets
             .get(&sandbox_id)
             .and_then(|target| target.workload_uid.as_ref())
@@ -15617,7 +15650,15 @@ mod tests {
             &sandbox,
         );
         let mut event = kube_event;
-        for reason in ["FailedScheduling", "Scheduled", "Pulling", "Pulled"] {
+        for reason in [
+            "FailedScheduling",
+            "Scheduled",
+            "Pulling",
+            "Pulled",
+            "NotTriggerScaleUp",
+            "TriggeredScaleUp",
+            "FailedToScaleUp",
+        ] {
             event.reason = Some(reason.into());
             for name in ["annotated-workload-pod", "sb-cr-name"] {
                 event.involved_object.name = Some(name.into());
@@ -16037,10 +16078,6 @@ mod tests {
                 ..Default::default()
             };
             populate_sandbox_snapshot(&client, None, &obj, "workload", &mut sandbox).await;
-            if timeout && !with_status {
-                assert!(sandbox.status.is_none());
-                continue;
-            }
             let status = sandbox.status.unwrap();
             let observation = status
                 .conditions
@@ -16049,6 +16086,97 @@ mod tests {
             assert_eq!(
                 observation.map(|c| (c.status.as_str(), c.reason.as_str())),
                 timeout.then_some(("Unknown", "PodReadFailed"))
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn scheduling_distinguishes_supervisor_timeout_from_binding_absence_and_replacement() {
+        let mut obj = sandbox_cr("workload");
+        obj.metadata.annotations = Some(BTreeMap::from([
+            (
+                ANNOTATION_SANDBOX_RUNTIME_WORKLOAD_UID.into(),
+                "agent".into(),
+            ),
+            (
+                ANNOTATION_SANDBOX_RUNTIME_SUPERVISOR_UID.into(),
+                "current".into(),
+            ),
+        ]));
+        let waiting = Some(("False", "SupervisorUnschedulable"));
+        for (gated, response, expected) in [
+            (false, "pending", waiting),
+            (false, "timeout", Some(("True", "SupervisorPodReadFailed"))),
+            (false, "bound", Some(("True", ""))),
+            (false, "missing", Some(("True", ""))),
+            (false, "replacement", Some(("True", ""))),
+            // Binding the supervisor clears its wait without binding the gated workload.
+            (true, "pending", waiting),
+            (true, "bound", None),
+        ] {
+            let client = Client::new(
+                tower::service_fn(
+                    move |request: http::Request<kube::client::Body>| async move {
+                        let path = request.uri().path();
+                        let mut pod = if path.ends_with("/pods/workload") {
+                            let mut workload = if gated {
+                                pod_with(
+                                    "workload",
+                                    None,
+                                    "Pending",
+                                    "False",
+                                    Some(("SchedulingGated", "Waiting for bootstrap")),
+                                )
+                            } else {
+                                pod_with("workload", Some("node-a"), "Running", "True", None)
+                            };
+                            workload.metadata.uid = Some("agent".into());
+                            workload
+                        } else if path.contains("/pods/") {
+                            match response {
+                                "timeout" => std::future::pending().await,
+                                "missing" => return Ok(kube_test_not_found("Pod", "supervisor")),
+                                "bound" => {
+                                    pod_with("supervisor", Some("node-b"), "Running", "True", None)
+                                }
+                                _ => pending_pod("supervisor", "Insufficient memory"),
+                            }
+                        } else {
+                            return Ok(kube_test_not_found("Resource", "dependency"));
+                        };
+                        if pod.metadata.uid.is_none() {
+                            pod.metadata.uid = Some(
+                                if response == "replacement" {
+                                    "other"
+                                } else {
+                                    "current"
+                                }
+                                .into(),
+                            );
+                        }
+                        Ok::<_, std::convert::Infallible>(kube_test_response(
+                            http::StatusCode::OK,
+                            serde_json::to_value(pod).unwrap(),
+                        ))
+                    },
+                ),
+                "openshell",
+            );
+            let mut sandbox = Sandbox {
+                id: "sandbox".into(),
+                namespace: "openshell".into(),
+                ..Default::default()
+            };
+            populate_sandbox_snapshot(&client, None, &obj, "workload", &mut sandbox).await;
+            let status = sandbox.status.unwrap();
+            let condition = status
+                .conditions
+                .iter()
+                .find(|c| c.r#type == CONDITION_POD_SCHEDULED);
+            assert_eq!(
+                condition.map(|c| (c.status.as_str(), c.reason.as_str())),
+                expected,
+                "{response}, gated={gated}"
             );
         }
     }
@@ -16066,12 +16194,18 @@ mod tests {
         let bound = pod_with("workload-pod", Some("node-a"), "Pending", "True", None);
         let mut sandbox = Sandbox::default();
 
-        for (pod, expected) in [(&workload, &workload), (&bound, &supervisor)] {
+        for (pod, expected, reason) in [
+            (&workload, &workload, CONDITION_REASON_UNSCHEDULABLE),
+            (
+                &bound,
+                &supervisor,
+                CONDITION_REASON_SUPERVISOR_UNSCHEDULABLE,
+            ),
+        ] {
             apply_pod_scheduling_conditions(&mut sandbox, Some(pod), Some(&supervisor));
-            assert_eq!(
-                sandbox.status.as_ref().unwrap().conditions,
-                [pod_unschedulable_condition(expected).unwrap()]
-            );
+            let mut condition = pod_unschedulable_condition(expected).unwrap();
+            condition.reason = reason.into();
+            assert_eq!(sandbox.status.as_ref().unwrap().conditions, [condition]);
         }
 
         // A watch may start after binding, before the CR has any status.

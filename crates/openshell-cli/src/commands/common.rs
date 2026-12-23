@@ -13,7 +13,7 @@ use openshell_core::progress::{
     PROGRESS_ACTIVE_DETAIL_KEY, PROGRESS_ACTIVE_STEP_KEY, PROGRESS_COMPLETE_LABEL_KEY,
     PROGRESS_COMPLETE_STEP_KEY, PROGRESS_STEP_PULLING_IMAGE, PROGRESS_STEP_REQUESTING_SANDBOX,
     PROGRESS_STEP_STARTING_SANDBOX, PROGRESS_STEP_WAITING_TO_SCHEDULE,
-    is_waiting_to_schedule_event,
+    is_kubernetes_autoscaler_event, is_waiting_to_schedule_event,
 };
 use openshell_core::proto::{
     PlatformEvent, Sandbox, SandboxCondition, SandboxPhase, SandboxPolicy, SandboxStatus,
@@ -526,6 +526,11 @@ impl SchedulingProgress {
     }
 
     pub fn skip_event(&mut self, event: &PlatformEvent, plain: bool) -> bool {
+        // Autoscaler notices can replay after binding. Keep their messages
+        // out of the spinner's fallback detail as well as the step display.
+        if event.source == "kubernetes" && is_kubernetes_autoscaler_event(&event.reason) {
+            return true;
+        }
         if !self.snapshot_only
             && event.source == "kubernetes"
             && matches!(event.reason.as_str(), "Scheduled" | "Pulling" | "Pulled")
@@ -1597,6 +1602,31 @@ mod tests {
                 progress.update_snapshot(&supervisor),
                 (Some("Insufficient cpu"), true)
             );
+        }
+    }
+
+    #[test]
+    fn scheduling_ignores_autoscaler_replays_before_and_after_binding() {
+        let mut bound = pending_sandbox("");
+        bound.status.as_mut().unwrap().conditions[0].status = "True".into();
+        for plain in [false, true] {
+            for reason in ["NotTriggerScaleUp", "TriggeredScaleUp", "FailedToScaleUp"] {
+                let mut progress = SchedulingProgress::default();
+                let mut notice = PlatformEvent {
+                    source: "kubernetes".into(),
+                    reason: reason.into(),
+                    message: openshell_core::driver_utils::WAITING_FOR_CAPACITY_MESSAGE.into(),
+                    ..Default::default()
+                };
+                assert!(progress.skip_event(&notice, plain));
+                let failure = platform_event("FailedScheduling", "Insufficient cpu");
+                assert!(!progress.skip_event(&failure, plain));
+                assert_eq!(progress.update_snapshot(&bound), (None, true));
+                assert!(progress.skip_event(&notice, plain));
+                assert!(progress.skip_event(&failure, plain));
+                notice.source = "custom".into();
+                assert!(!progress.skip_event(&notice, plain));
+            }
         }
     }
 
