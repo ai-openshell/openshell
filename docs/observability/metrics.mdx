@@ -65,7 +65,7 @@ Use gateway forwarding metrics together with supervisor storage metrics to monit
 | Startup progress | `openshell_provisioning_journal_events_total{outcome}`, `openshell_provisioning_journal_handoffs_total{outcome}`, and `openshell_provisioning_journal_trimmed_total` cover the bounded database journal for pre-session platform events. Database metrics classify its calls as `sandbox_provisioning_event`. |
 | Deprecated gateway history | `openshell_gateway_legacy_log_*` covers retained compatibility history, reads, and evictions. Modern supervisors use their own disk history. |
 
-A forwarding `sent` outcome means handoff to the owning gateway's supervisor control-stream queue or deprecated history; it does not acknowledge supervisor receipt or storage. An `unconfirmed` attempt may have reached the supervisor. Compare forwarding outcomes with supervisor receipt and write counters instead of adding overlapping counters as unique losses.
+A forwarding `sent` outcome means handoff to the owning gateway's supervisor control-stream queue, deprecated history, or provisioning journal; it does not acknowledge supervisor receipt or storage. An `unconfirmed` attempt may have reached the supervisor. Compare forwarding outcomes with supervisor receipt and write counters instead of adding overlapping counters as unique losses.
 
 A provisioning-journal `synced` handoff acknowledges the imported events on supervisor disk. The database copy expires after a short grace period. This acknowledgement applies to the startup journal; ordinary forwarded log lines have no per-record storage acknowledgement.
 
