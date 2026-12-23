@@ -527,7 +527,7 @@ pub fn parse_host(host: &str, config: &ServiceRoutingConfig) -> Option<(String, 
     None
 }
 
-/// PostgreSQL stores a unique label for routes that overflow the readable format.
+/// The database stores a unique label for routes that overflow the readable format.
 pub fn uses_indexed_fallback(store: &Store, format: ServiceHostnameFormat) -> bool {
     !store.is_single_replica() && format == ServiceHostnameFormat::Readable
 }

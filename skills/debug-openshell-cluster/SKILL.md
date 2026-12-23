@@ -2182,6 +2182,13 @@ an app domain need distinct gateway names; replicas of one installation share
 its name. Changing the mode or installation name requires fresh route
 installation before discovery can advertise the replacement.
 
+On PostgreSQL-backed gateways in readable mode, a service URL with a hashed
+label uses an indexed endpoint lookup on a cache miss. HTTP 503 with
+`Service route lookup temporarily unavailable` indicates a throttled or failed
+lookup. Retry the request and check database health if the response persists.
+Re-expose affected services after changing the gateway installation name to
+register their new hashed hostnames.
+
 When `enable_gateway_service_auth` is true, gateway-mediated service HTTP requests and
 WebSocket upgrades require configured gateway authentication and workspace user
 access with the app listener disabled or enabled. OIDC scope enforcement requires `sandbox:write` (or `openshell:all`),
