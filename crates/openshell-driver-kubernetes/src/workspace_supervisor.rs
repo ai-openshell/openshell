@@ -114,7 +114,7 @@ pub fn is_owned_by_workspace_supervisor(
 }
 
 /// Provision and rotate credentials only for the same live, managed namespaces.
-pub(crate) fn live_supervisor_workspace<'a>(
+pub fn live_supervisor_workspace<'a>(
     ns: &'a Namespace,
     gateway_id: &str,
 ) -> Option<(&'a str, &'a str)> {

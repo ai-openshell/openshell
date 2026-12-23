@@ -134,12 +134,12 @@ async fn gateway_requires_host_port_confirmation_without_a_compute_driver_extens
             request
                 .extensions_mut()
                 .insert(Principal::Supervisor(SupervisorPrincipal {
-                    pod_uid: None,
                     identity: openshell_supervisor_control::HostIdentity {
                         subject: "test-host".into(),
                         token_id: "test-token".into(),
                         expires_at: i64::MAX,
                         node: None,
+                        pod_uid: None,
                         workspace: None,
                         pod_name: None,
                         pod_ip: None,

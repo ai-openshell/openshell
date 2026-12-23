@@ -113,8 +113,6 @@ impl SandboxPrincipal {
 pub struct SupervisorPrincipal {
     /// Claims of the verified supervisor token.
     pub identity: openshell_supervisor_control::HostIdentity,
-    /// Immutable identity used to fence a workspace stream across namespace reuse.
-    pub pod_uid: Option<String>,
 }
 
 /// Gateway peer caller.

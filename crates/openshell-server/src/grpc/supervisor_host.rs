@@ -124,10 +124,8 @@ impl SupervisorHost for SupervisorHostService {
         &self,
         request: Request<Streaming<HostMessage>>,
     ) -> Result<Response<Self::AttachStream>, Status> {
-        let (identity, pod_uid) = match request.extensions().get::<Principal>() {
-            Some(Principal::Supervisor(supervisor)) => {
-                (supervisor.identity.clone(), supervisor.pod_uid.clone())
-            }
+        let identity = match request.extensions().get::<Principal>() {
+            Some(Principal::Supervisor(supervisor)) => supervisor.identity.clone(),
             _ => {
                 return Err(Status::permission_denied(
                     "the supervisor assignment stream requires a supervisor token",
@@ -155,7 +153,7 @@ impl SupervisorHost for SupervisorHostService {
             let (Some(auth), Some(name), Some(uid)) = (
                 state.supervisor_authenticator.clone(),
                 identity.pod_name.clone(),
-                pod_uid,
+                identity.pod_uid.clone(),
             ) else {
                 return Err(Status::permission_denied(
                     "missing workspace supervisor Pod binding",

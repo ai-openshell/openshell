@@ -4017,6 +4017,7 @@ mod tests {
             leaving: false,
             gateway_replica: "gateway".into(),
             node: None,
+            workspace: None,
         };
         let owner = OwnerRecord {
             payload: OwnerPayload {
@@ -4030,6 +4031,7 @@ mod tests {
                 gateway_token_id: None,
                 phase: OwnerPhase::Granted,
                 previous_member_id: None,
+                workspace: None,
             },
             resource_version: 1,
         };
@@ -4063,6 +4065,12 @@ mod tests {
         let mut restarted = member.clone();
         restarted.process_id = "replacement".into();
         assert!(!safe(&[restarted], &settled, &owners), "restarted owner");
+        let mut other_pool = member.clone();
+        other_pool.workspace = Some("team-b".into());
+        assert!(
+            !safe(&[other_pool], &settled, &owners),
+            "different workspace"
+        );
         let mut granting = owner;
         granting.payload.phase = OwnerPhase::Granting;
         assert!(
