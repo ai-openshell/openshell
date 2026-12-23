@@ -4524,13 +4524,13 @@ fn select_l7_config_for_request<'a>(
     path: &str,
     is_websocket: bool,
 ) -> Option<&'a L7ConfigSnapshot> {
-    configs
-        .iter()
-        .filter(|snapshot| {
-            is_websocket || snapshot.config.protocol != crate::l7::L7Protocol::Websocket
-        })
-        .filter(|snapshot| snapshot.config.matches_path(path))
-        .max_by_key(|snapshot| snapshot.config.path_specificity())
+    openshell_core::endpoint_path::select_http_route(
+        configs,
+        path,
+        is_websocket,
+        |s| &s.config.path,
+        |s| s.config.protocol == crate::l7::L7Protocol::Websocket,
+    )
 }
 
 /// Begin a pre-path observation only when an authority identifies one tool server endpoint.
@@ -6250,7 +6250,7 @@ async fn handle_forward_proxy_inner(
     let mut forward_upgrade_config: Option<crate::l7::L7EndpointConfig> = None;
     let mut forward_upgrade_target = String::new();
     let mut forward_upgrade_query_params = std::collections::HashMap::new();
-    let mut forward_websocket_request =
+    let forward_websocket_request =
         crate::l7::rest::request_is_websocket_upgrade(&forward_request_bytes);
     let mut propagation = crate::l7::UpstreamPropagation::default();
     let mut request_body_credential_rewrite = false;
@@ -6549,8 +6549,6 @@ async fn handle_forward_proxy_inner(
             .await?;
             return Ok(());
         }
-        forward_websocket_request =
-            crate::l7::rest::request_is_websocket_upgrade(&forward_request_bytes);
         websocket_extensions = crate::l7::relay::websocket_extension_mode(&l7_config.config, false);
         propagation = l7_config.config.propagation;
         request_body_credential_rewrite = l7_config.config.protocol == crate::l7::L7Protocol::Rest

@@ -416,20 +416,20 @@ impl RoutePlan<'_> {
     /// Selects the route for a request to `path` as the relay selects a
     /// config: the most specific matching path, the last one on a tie.
     fn select(&self, path: &str, is_websocket: bool) -> Option<&Route<'_>> {
-        self.routes
-            .iter()
-            .filter(|route| route.is_inspected())
-            .filter(|route| {
-                is_websocket
-                    || !route.inspection.as_ref().is_some_and(|(_, endpoint)| {
-                        matches!(
-                            endpoint.protocol,
-                            L7Protocol::Websocket | L7Protocol::WebsocketGraphql
-                        )
-                    })
-            })
-            .filter(|route| crate::l7::endpoint_path_matches(&route.path, path))
-            .max_by_key(|route| path_specificity(&route.path))
+        openshell_core::endpoint_path::select_http_route(
+            self.routes.iter().filter(|route| route.is_inspected()),
+            path,
+            is_websocket,
+            |route| &route.path,
+            |route| {
+                route.inspection.as_ref().is_some_and(|(_, endpoint)| {
+                    matches!(
+                        endpoint.protocol,
+                        L7Protocol::Websocket | L7Protocol::WebsocketGraphql
+                    )
+                })
+            },
+        )
     }
 
     /// Builds the endpoint config for `route`.

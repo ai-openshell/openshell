@@ -551,11 +551,75 @@ fn assert_authorization(request: &str, audience: &str) {
 }
 
 #[tokio::test]
+async fn websocket_fallback_in_audit_forwards_without_denied_grant() {
+    let mut rest = route("rest", "/api/**");
+    rest.enforcement = "audit";
+    let mut ws = route("ws", "/api/x");
+    ws.protocol = "websocket";
+    let fixture = Fixture::new(
+        &[rest, ws],
+        &[("/api/**", "rest", "http"), ("/api/x", "ws", "socket")],
+        2,
+    );
+    let mut connection = fixture.connect();
+    let response = connection.exchange("POST", "/api/x", false).await;
+    let capture = connection.finish().await;
+    assert!(response.starts_with("HTTP/1.1 204"), "{response}");
+    assert_eq!(capture.requests.len(), 1);
+    assert_no_authorization(&capture);
+    fixture.resolver.assert_calls(&[]);
+}
+
+#[tokio::test]
+async fn websocket_upgrade_after_rest_get_switches_grant_on_keepalive() {
+    for enforcement in ["enforce", "audit"] {
+        let mut ws = route("ws", "/api/x");
+        ws.protocol = "websocket";
+        let mut rest = route("rest", "/api/**");
+        rest.enforcement = enforcement;
+        let fixture = Fixture::new(
+            &[rest, ws],
+            &[("/api/**", "rest", "http"), ("/api/x", "ws", "socket")],
+            2,
+        );
+        let mut connection = fixture.connect();
+        let response = connection.exchange("GET", "/api/x", false).await;
+        assert!(response.starts_with("HTTP/1.1 204"), "{response}");
+        let upgrade = format!(
+            "GET /api/x HTTP/1.1\r\nHost: {HOST}:{PORT}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+        );
+        connection.app.write_all(upgrade.as_bytes()).await.unwrap();
+        let response = connection.response().await;
+        assert!(response.starts_with("HTTP/1.1 204"), "{response}");
+        let capture = connection.finish().await;
+        assert_eq!(capture.requests.len(), 2);
+        assert_authorization(&capture.requests[0], "http");
+        assert_authorization(&capture.requests[1], "socket");
+
+        let mut connection = fixture.connect();
+        let malformed = upgrade.replace("Sec-WebSocket-Version: 13", "Sec-WebSocket-Version: 12");
+        connection
+            .app
+            .write_all(malformed.as_bytes())
+            .await
+            .unwrap();
+        let response = connection.response().await;
+        assert!(response.starts_with("HTTP/1.1 403"), "{response}");
+        assert_eq!(connection.finish().await.bytes_seen, 0);
+        fixture.resolver.assert_calls(&[
+            (&fixture.grant_key("/api/**", "rest"), "http"),
+            (&fixture.grant_key("/api/x", "ws"), "socket"),
+        ]);
+    }
+}
+
+#[tokio::test]
 async fn websocket_and_http_share_a_path_with_separate_credential_admission() {
     for (websocket, rest_fallback, method, allowed) in [
         (true, true, "GET", true),
         (false, true, "POST", true),
         (false, true, "GET", false),
+        (false, true, "WEBSOCKET_TEXT", false),
         (false, false, "POST", false),
     ] {
         let mut ws = route("ws", "/api/responses");

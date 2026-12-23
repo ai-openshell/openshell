@@ -92,6 +92,24 @@ pub fn select_most_specific<'a, T: 'a>(
         .max_by_key(|endpoint| path_specificity(selector(endpoint)))
 }
 
+/// Ordinary HTTP skips WebSocket routes. Upgrades retain all inspectors so
+/// that a more specific HTTP route can still refuse the upgrade.
+pub fn select_http_route<'a, T: 'a>(
+    endpoints: impl IntoIterator<Item = &'a T>,
+    path: &str,
+    is_websocket: bool,
+    selector: impl Fn(&T) -> &str,
+    websocket_route: impl Fn(&T) -> bool,
+) -> Option<&'a T> {
+    select_most_specific(
+        endpoints
+            .into_iter()
+            .filter(|ep| is_websocket || !websocket_route(ep)),
+        path,
+        selector,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::{EndpointPathPattern, matches, select_most_specific};

@@ -517,10 +517,11 @@ endpoints:
       - allow: { method: WEBSOCKET_TEXT, path: /backend-api/codex/responses }
 ```
 
-Previously, a more specific WebSocket endpoint blocked ordinary HTTP requests
-on its path. If you relied on that behavior, restrict the REST endpoint's allow
-rules or add a REST deny rule for that path. Equally specific paths with
-different protocols remain invalid.
+Previously, a more specific WebSocket endpoint blocked ordinary HTTP on its path. Review broader endpoints before upgrading. In audit mode, the proxy can forward a request even when the policy denies it.
+
+To keep a path WebSocket-only, narrow the broader REST allows and use enforce mode. A REST deny for `GET` also blocks the WebSocket handshake. A wildcard deny can block the handshake and messages. To block only HTTP POST, deny `POST` on that path.
+
+Equally specific paths with different protocols remain invalid.
 
 Use `protocol: websocket` to control WebSocket connections and the messages
 that clients send over them. This template requires `/usr/bin/node` and a

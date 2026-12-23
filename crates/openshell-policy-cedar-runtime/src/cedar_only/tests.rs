@@ -1379,6 +1379,43 @@ fn owners(engine: &CedarOnlyEngine, method: &str, target: &str) -> Vec<String> {
 }
 
 #[test]
+fn websocket_grant_owners_distinguish_identical_get_requests() {
+    let source = r#"
+permit (principal, action == Sandbox::Action::"NetworkConnect",
+        resource == Sandbox::NetworkEndpoint::"api.example.com:443");
+@path("/a/**")
+permit (principal, action == Sandbox::Action::"HttpRequest",
+        resource == Sandbox::NetworkEndpoint::"api.example.com:443")
+when { context.method == "GET" && resource.protocol == "rest" };
+@path("/a/x") @protocol("websocket")
+permit (principal, action == Sandbox::Action::"HttpRequest",
+        resource == Sandbox::NetworkEndpoint::"api.example.com:443")
+when { context.method == "GET" && resource.protocol == "websocket" };
+"#;
+    let mut ws = owned_endpoint("ws", "/a/x", "GET");
+    ws.protocol = "websocket".into();
+    let mut policy = provider_policy(source, vec![owned_endpoint("rest", "/a/**", "GET"), ws]);
+    policy
+        .provider_credential_rules
+        .get_mut("_provider_work")
+        .unwrap()
+        .binaries
+        .push(openshell_core::proto::NetworkBinary {
+            path: "/usr/bin/curl".into(),
+        });
+    let engine = CedarOnlyEngine::from_proto(&policy).unwrap();
+    let handle = engine.l7_handle(engine.current_generation());
+    for (is_websocket, owner) in [(true, "ws"), (false, "rest")] {
+        let req = L7RequestInfo {
+            is_websocket,
+            ..request("GET", "/a/x")
+        };
+        let actual = handle.admitted_token_grant_owners(&ctx(), &req).unwrap();
+        assert_eq!(actual, std::collections::HashSet::from([owner.to_string()]));
+    }
+}
+
+#[test]
 fn token_grant_owner_requires_its_own_provider_rules_to_allow() {
     let engine = owner_engine(OWNER_POLICY);
     // Both endpoints cover the path, but only the broad endpoint's own

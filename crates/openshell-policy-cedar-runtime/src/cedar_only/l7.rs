@@ -107,7 +107,7 @@ impl CedarL7TunnelEngine {
         if hash_only || lowercase_jsonrpc {
             return Ok(none());
         }
-        match grants.admitted_owners(&requests) {
+        match grants.admitted_owners(request.is_websocket, &requests) {
             Ok(owners) => Ok(owners.into_iter().collect()),
             // Too many query combinations to evaluate, or a request field
             // over the engine's length cap, admits no owner.
