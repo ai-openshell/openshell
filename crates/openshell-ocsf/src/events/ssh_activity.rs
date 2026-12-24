@@ -5,7 +5,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::enums::{ActionId, AuthTypeId, DispositionId};
+use crate::enums::{ActionId, DispositionId};
 use crate::events::base_event::BaseEventData;
 use crate::objects::{Actor, Endpoint};
 
@@ -28,22 +28,6 @@ pub struct SshActivityEvent {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub actor: Option<Actor>,
 
-    /// Auth type.
-    #[serde(
-        rename = "auth_type_id",
-        default,
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub auth_type: Option<AuthTypeId>,
-
-    /// Custom auth type label (used when `auth_type` is Other).
-    #[serde(rename = "auth_type", default, skip_serializing_if = "Option::is_none")]
-    pub auth_type_custom_label: Option<String>,
-
-    /// SSH protocol version.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub protocol_ver: Option<String>,
-
     /// Action (Security Control profile).
     #[serde(rename = "action_id", default, skip_serializing_if = "Option::is_none")]
     pub action: Option<ActionId>,
@@ -59,9 +43,7 @@ pub struct SshActivityEvent {
 
 impl Serialize for SshActivityEvent {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        use crate::events::serde_helpers::{
-            insert_enum_pair, insert_enum_pair_custom, insert_optional,
-        };
+        use crate::events::serde_helpers::{insert_enum_pair, insert_optional};
 
         let mut base_val = serde_json::to_value(&self.base).map_err(serde::ser::Error::custom)?;
         let obj = base_val
@@ -71,13 +53,6 @@ impl Serialize for SshActivityEvent {
         insert_optional!(obj, "src_endpoint", self.src_endpoint);
         insert_optional!(obj, "dst_endpoint", self.dst_endpoint);
         insert_optional!(obj, "actor", self.actor);
-        insert_enum_pair_custom!(
-            obj,
-            "auth_type",
-            self.auth_type,
-            self.auth_type_custom_label
-        );
-        insert_optional!(obj, "protocol_ver", self.protocol_ver);
         insert_enum_pair!(obj, "action", self.action);
         insert_enum_pair!(obj, "disposition", self.disposition);
 
@@ -88,17 +63,15 @@ impl Serialize for SshActivityEvent {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::enums::{ActionId, AuthTypeId, DispositionId, SeverityId};
+    use crate::enums::{ActionId, DispositionId, SeverityId};
+    use crate::events::EventClass;
     use crate::objects::{Metadata, Product};
 
     #[test]
     fn test_ssh_activity_serialization() {
         let event = SshActivityEvent {
             base: BaseEventData::new(
-                4007,
-                "SSH Activity",
-                4,
-                "Network Activity",
+                EventClass::SshActivity,
                 1,
                 "Open",
                 SeverityId::Informational,
@@ -107,24 +80,17 @@ mod tests {
                     product: Product::openshell_sandbox("0.1.0"),
                     profiles: vec!["security_control".to_string()],
                     uid: Some("sandbox-abc123".to_string()),
-                    log_source: None,
                     correlation_uid: None,
                 },
             ),
             src_endpoint: Some(Endpoint::from_ip_str("10.42.0.1", 48201)),
             dst_endpoint: Some(Endpoint::from_ip_str("10.42.0.2", 2222)),
             actor: None,
-            auth_type: Some(AuthTypeId::Other),
-            auth_type_custom_label: Some("NSSH1".to_string()),
-            protocol_ver: Some("NSSH1".to_string()),
             action: Some(ActionId::Allowed),
             disposition: Some(DispositionId::Allowed),
         };
 
         let json = serde_json::to_value(&event).unwrap();
         assert_eq!(json["class_uid"], 4007);
-        assert_eq!(json["auth_type"], "NSSH1");
-        assert_eq!(json["auth_type_id"], 99);
-        assert_eq!(json["protocol_ver"], "NSSH1");
     }
 }

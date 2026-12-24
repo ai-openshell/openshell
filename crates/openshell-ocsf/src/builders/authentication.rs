@@ -3,9 +3,9 @@
 
 //! Builder for Authentication [3002] events.
 
-use crate::builders::ContextRef;
-use crate::enums::{ActionId, AuthProtocolId, DispositionId, SeverityId, StatusId};
-use crate::events::base_event::BaseEventData;
+use crate::builders::{CommonFields, ContextRef};
+use crate::enums::{ActionId, AuthProtocolId, DispositionId};
+use crate::events::EventClass;
 use crate::events::{AuthenticationEvent, OcsfEvent};
 use crate::objects::{Endpoint, HttpRequest, Service, User};
 
@@ -18,13 +18,10 @@ pub struct AuthenticationBuilder<'a> {
     auth_protocol_label: Option<String>,
     action: Option<ActionId>,
     disposition: Option<DispositionId>,
-    severity: SeverityId,
-    status: Option<StatusId>,
-    status_detail: Option<String>,
+    common: CommonFields,
     src_endpoint: Option<Endpoint>,
     http_request: Option<HttpRequest>,
     correlation_uid: Option<String>,
-    message: Option<String>,
 }
 
 impl<'a> AuthenticationBuilder<'a> {
@@ -38,13 +35,10 @@ impl<'a> AuthenticationBuilder<'a> {
             auth_protocol_label: None,
             action: None,
             disposition: None,
-            severity: SeverityId::Informational,
-            status: None,
-            status_detail: None,
+            common: CommonFields::default(),
             src_endpoint: None,
             http_request: None,
             correlation_uid: None,
-            message: None,
         }
     }
 
@@ -61,12 +55,6 @@ impl<'a> AuthenticationBuilder<'a> {
     pub fn auth_protocol_other(mut self, label: impl Into<String>) -> Self {
         self.auth_protocol = Some(AuthProtocolId::Other);
         self.auth_protocol_label = Some(label.into());
-        self
-    }
-
-    #[must_use]
-    pub fn status_detail(mut self, detail: impl Into<String>) -> Self {
-        self.status_detail = Some(detail.into());
         self
     }
 
@@ -94,21 +82,13 @@ impl<'a> AuthenticationBuilder<'a> {
     pub fn build(self) -> OcsfEvent {
         let mut metadata = self.ctx.metadata(&["security_control", "host"]);
         metadata.correlation_uid = self.correlation_uid;
-        let mut base = BaseEventData::new(
-            3002,
-            "Authentication",
-            3,
-            "Identity & Access Management",
+        let mut base = self.ctx.base_event(
+            EventClass::Authentication,
             1,
             "Logon",
-            self.severity,
             metadata,
+            self.common,
         );
-        self.ctx
-            .apply_common_fields(&mut base, self.status, self.message);
-        if let Some(detail) = self.status_detail {
-            base.set_status_detail(detail);
-        }
         // Authentication identifies the authenticating device, not a workload container.
         if let Some(device) = base.device.as_mut() {
             device.container = None;
@@ -135,7 +115,7 @@ impl_builder_setters!(AuthenticationBuilder);
 mod tests {
     use super::*;
     use crate::builders::test_sandbox_context;
-    use crate::enums::{HttpMethod, UserTypeId};
+    use crate::enums::{HttpMethod, SeverityId, StatusId, UserTypeId};
     use crate::objects::Url;
     use openshell_ocsf_validate::validate_event;
 

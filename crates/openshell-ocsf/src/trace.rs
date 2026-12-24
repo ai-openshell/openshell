@@ -7,6 +7,8 @@ use std::sync::OnceLock;
 
 use serde::{Deserialize, Serialize};
 
+use crate::events::EventClass;
+
 /// W3C trace ID of the span active when an OCSF event was emitted.
 ///
 /// This is a correlation hint, not an identity assertion: gateway context may
@@ -67,7 +69,10 @@ pub fn register_trace_correlation_extractor(extractor: fn() -> Option<TraceCorre
 /// HTTP Activity and API Activity: the classes OCSF 1.8.0 declares the Trace
 /// profile for.
 pub const fn accepts_trace(class_uid: u32) -> bool {
-    matches!(class_uid, 4002 | 6003)
+    matches!(
+        EventClass::from_uid(class_uid),
+        Some(EventClass::HttpActivity | EventClass::ApiActivity)
+    )
 }
 
 pub fn enrich(event: &mut crate::OcsfEvent) {

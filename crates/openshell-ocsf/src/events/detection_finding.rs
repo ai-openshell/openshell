@@ -5,9 +5,9 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::enums::{ActionId, ConfidenceId, DispositionId, RiskLevelId};
+use crate::enums::{ActionId, ConfidenceId, DispositionId};
 use crate::events::base_event::BaseEventData;
-use crate::objects::{Attack, Evidence, FindingInfo, Remediation};
+use crate::objects::{Evidence, FindingInfo, Remediation};
 
 /// OCSF Detection Finding Event [2004].
 ///
@@ -25,10 +25,6 @@ pub struct DetectionFindingEvent {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub evidences: Option<Vec<Evidence>>,
 
-    /// MITRE ATT&CK mappings.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub attacks: Option<Vec<Attack>>,
-
     /// Remediation guidance.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub remediation: Option<Remediation>,
@@ -43,13 +39,6 @@ pub struct DetectionFindingEvent {
         skip_serializing_if = "Option::is_none"
     )]
     pub confidence: Option<ConfidenceId>,
-
-    #[serde(
-        rename = "risk_level_id",
-        default,
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub risk_level: Option<RiskLevelId>,
 
     #[serde(rename = "action_id", default, skip_serializing_if = "Option::is_none")]
     pub action: Option<ActionId>,
@@ -73,11 +62,9 @@ impl Serialize for DetectionFindingEvent {
 
         insert_required!(obj, "finding_info", self.finding_info);
         insert_optional!(obj, "evidences", self.evidences);
-        insert_optional!(obj, "attacks", self.attacks);
         insert_optional!(obj, "remediation", self.remediation);
         insert_optional!(obj, "is_alert", self.is_alert);
         insert_enum_pair!(obj, "confidence", self.confidence);
-        insert_enum_pair!(obj, "risk_level", self.risk_level);
         insert_enum_pair!(obj, "action", self.action);
         insert_enum_pair!(obj, "disposition", self.disposition);
 
@@ -88,17 +75,15 @@ impl Serialize for DetectionFindingEvent {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::enums::{ActionId, ConfidenceId, DispositionId, RiskLevelId, SeverityId};
+    use crate::enums::{ActionId, ConfidenceId, DispositionId, SeverityId};
+    use crate::events::EventClass;
     use crate::objects::{Metadata, Product};
 
     #[test]
     fn test_detection_finding_serialization() {
         let event = DetectionFindingEvent {
             base: BaseEventData::new(
-                2004,
-                "Detection Finding",
-                2,
-                "Findings",
+                EventClass::DetectionFinding,
                 1,
                 "Create",
                 SeverityId::High,
@@ -107,7 +92,6 @@ mod tests {
                     product: Product::openshell_sandbox("0.1.0"),
                     profiles: vec!["security_control".to_string()],
                     uid: Some("sandbox-abc123".to_string()),
-                    log_source: None,
                     correlation_uid: None,
                 },
             ),
@@ -117,16 +101,9 @@ mod tests {
                 ("nonce", "0xdeadbeef"),
                 ("peer_ip", "10.42.0.1"),
             ])]),
-            attacks: Some(vec![Attack::mitre(
-                "T1550",
-                "Use Alternate Authentication Material",
-                "TA0008",
-                "Lateral Movement",
-            )]),
             remediation: None,
             is_alert: Some(true),
             confidence: Some(ConfidenceId::High),
-            risk_level: Some(RiskLevelId::High),
             action: Some(ActionId::Denied),
             disposition: Some(DispositionId::Blocked),
         };
@@ -136,6 +113,5 @@ mod tests {
         assert_eq!(json["finding_info"]["title"], "NSSH1 Nonce Replay Attack");
         assert_eq!(json["is_alert"], true);
         assert_eq!(json["confidence"], "High");
-        assert_eq!(json["attacks"][0]["technique"]["uid"], "T1550");
     }
 }

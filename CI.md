@@ -34,8 +34,12 @@ workflow enforces it.
 `.github/workflows/e2e-suites.yml` implements this model. It downloads
 exact-revision binaries and OCI image artifacts and runs one job per row of
 `tests/suites/ci-matrix.yaml` on KVM-enabled runners, through
-`openshell-test-runner run --matrix`. The workflow caches prepared disks, while
-`tmachine` gives each run a fresh writable overlay. Core's rows use the k3s
+`openshell-test-runner run --matrix`. Nix and Cachix cache the distro bases and
+file layers. Each job pulls pinned container images, builds its inputs disk
+and combines only the selected layers into a tar archive. The first boot
+applies that archive to a writable overlay of the cached distro disk before
+systemd starts. Each test session uses a disposable overlay (see
+[tests/tmachine/README.md](tests/tmachine/README.md)). Core's rows use the k3s
 environments; the Docker and Podman rows live in `ai-openshell/desktop`.
 The Kubernetes and Windows workflows provide the coverage that has not migrated
 to tmachine.
@@ -66,10 +70,6 @@ and Git from the flake lockfile.
 It uses Buf's `FILE` policy for the `proto/`
 module, covering SDK descriptors and extension contracts. Storage-only protobufs
 remain subject to their separate durability checks.
-The seven reserved field removals in the experimental application-endpoint
-migration (#6363) are explicitly accepted by the checker. This extension requires
-gateway and driver upgrades together. Other driver changes and public APIs remain
-checked, including wire-type changes and any additional field removals.
 
 Branch Checks compares the prospective merge tree with the PR target commit,
 so additions on the target do not look like deletions in an outdated PR. Merge
@@ -118,7 +118,7 @@ Native Windows implementation and releases use the
 [`windows` branch](https://github.com/ai-openshell/openshell/tree/windows), independently
 of the `main` release train described in this document. Shared documentation on
 `main` must retain that branch placement. See [WINDOWS.md](WINDOWS.md) for the
-native MSVC build and MXC runtime requirements.
+native MSVC build and Windows driver requirements.
 
 The [Windows MSVC workflow on `windows`](https://github.com/ai-openshell/openshell/blob/windows/.github/workflows/windows-msvc.yml)
 runs native x64 and ARM64 lanes. Windows PR checks are opt-in: adding
@@ -128,8 +128,8 @@ Pushes to `windows` and manual runs on that branch seed the lint/test caches and
 release binary builds. Those jobs use `continue-on-error: true`, so inspect
 their individual results rather than treating a green workflow as qualification.
 The jobs do not upload or publish the binaries. Native Windows packages are
-not supplied through the `main` installer or release train. Real MXC runtime qualification requires a
-capable host and the [Windows runtime tests](https://github.com/ai-openshell/openshell/blob/windows/TESTING.md#native-windows-validation).
+not supplied through the `main` installer or release train. Qualifying the Windows driver on a real host requires a
+capable machine and the [Windows runtime tests](https://github.com/ai-openshell/openshell/blob/windows/TESTING.md#native-windows-validation).
 
 ### Advisory compatibility review
 
@@ -216,6 +216,9 @@ installers. The Kubernetes driver suite (`tests/suites/drivers/kubernetes`) runs
 each package on the k3s installers that configure the chart the way it needs,
 such as `k3s-workspace-managed` or `k3s-credentials-vault` (see `TESTING.md`).
 The Kubernetes driver suite runs only in `Branch E2E Checks`.
+The required core E2E result also checks five tmachine boots: Ubuntu, Fedora,
+rootful Docker on Ubuntu, and rootful and rootless Podman on Fedora.
+Without a Cachix write token, each job builds any missing tools locally.
 
 One opt-in label enables the long-running E2E suites:
 
@@ -234,7 +237,7 @@ gateway workload again. Package-upgrade continuity is tracked in #6474.
 The destructive suites (`tests/suites/destructive`) change the gateway for every
 sandbox, so each package is its own suite in `tests/suites/ci-matrix.yaml`,
 runs one test at a time, and gets a tmachine guest of its own. They run under
-`test:e2e`. See [TESTING.md](TESTING.md#destructive-suites-testssuitesdestructive).
+`test:e2e`. See [Destructive tests](tests/suites/destructive/README.md).
 
 The GitHub ruleset should require the `OpenShell / ...` statuses published by
 `Required CI Gates` plus the direct `OpenShell / Trivy Changes` result, not the
@@ -647,41 +650,6 @@ missing from the candidate fails the scan; a new fixture absent from the base
 has no baseline profile. Invalid Trivy reports fail closed. Image package and
 operating-system CVEs remain the responsibility of the standalone scan.
 
-### Frozen paths
-
-`Frozen Paths` (`.github/workflows/frozen-paths.yml`) fails a pull request that
-adds or modifies a file under the `desktop-drivers` paths in `.github/frozen-paths.toml`. Those
-paths are the desktop compute drivers (Docker, Podman, VM), their support
-files and the sources of the Docker and Podman driver suites
-(`tests/suites/drivers/{docker,podman}`, without their lockfiles, which core keeps
-aligned with the root lockfile), which are moving to `ai-openshell/desktop` with their git history
-([ai-openshell/openshell#5200](https://github.com/ai-openshell/openshell/issues/5200)).
-Changes landing here after the import would be lost, so driver work goes to
-`ai-openshell/desktop` instead.
-
-Deletions pass, and so does renaming a file out of a frozen path; renaming one
-in fails. The workflow runs on `pull_request_target`, loads
-`tasks/scripts/check_frozen_paths.py` and the path list from the default branch,
-and reads the changed files through the API, so a pull request cannot edit its
-own rules.
-
-`.github/frozen-paths.toml` is the one place that lists frozen paths, each freeze
-with its own failure message. Edit the file as moves are decided.
-
-To bypass the check for a porting or removal pull request, a maintainer applies
-the `tmp:migrate` label; the check re-runs and passes. Run it
-locally with `python3 tasks/scripts/check_frozen_paths.py --base origin/main`.
-
-The `merge_group` run does not inspect files; it passes because the check ran on
-the pull request. A pull request that passed before a path was added to a freeze
-therefore keeps that result, and updating its branch does not replace it. When a
-change to `.github/frozen-paths.toml` adds paths, keep each still-open pull
-request that touches them out of the merge queue until the new list is on
-`main`. Then trigger a fresh run on that pull request by applying and removing
-any label (the workflow runs on `labeled` and `unlabeled`), and confirm that the
-check fails on the frozen files, or passes only with `tmp:migrate`, before
-queueing it.
-
 ## Commit signing
 
 Org members and collaborators sign their commits cryptographically.
@@ -741,7 +709,6 @@ GitHub merge queue is required for `main`. Repository administrators must enable
 - `OpenShell / Branch Checks`
 - `OpenShell / Helm Lint`
 - `OpenShell / Trivy Changes`
-- `OpenShell / Frozen Paths`
 
 `Required CI Gates` publishes the stable statuses for `Branch Checks`, `Helm Lint`, and `Branch E2E Checks`.
 `Trivy Changes` runs directly on pull requests and merge groups and publishes
@@ -763,7 +730,7 @@ Maintainers should add ready PRs to the queue rather than pressing a direct merg
 
 | File | Role |
 |---|---|
-| `.github/workflows/branch-checks.yml` | Required non-E2E checks. Rust build modes, lint, and tests run in parallel on Linux and share one Apple silicon macOS job on `workflow_dispatch` only. Rust workspace lint and tests use `--features experimental`. |
+| `.github/workflows/branch-checks.yml` | Required non-E2E checks. Rust build modes, lint, and tests run in parallel on Linux and share one Apple silicon macOS job on `workflow_dispatch` only. The macOS job skips the telemetry build-mode checks, which both Linux rows cover. Rust workspace lint and tests use `--features experimental`. |
 | `.github/workflows/branch-e2e.yml` | Standard, Kubernetes credential-driver, and continuity E2E. PRs use the `test:e2e` label; merge groups do not run E2E. Jobs load the images this run builds from workflow artifacts, so fork PRs need no registry write access. |
 | `.github/workflows/build-binaries-{linux,macos}.yml` | Per-platform binary builds. Branch E2E uses the Linux workflows; release workflows use both platforms. Its build steps stay inline rather than in a local action because release builds check out the release tag, which may predate the action. `experimental: true` selects `--features experimental` for the gateway and supervisor; Release Dev and branch E2E enable it, while prerelease and stable builds use the default of `false`. |
 | `.github/workflows/build-images.yml` | Builds multi-platform images and uploads them as OCI archives plus per-platform Docker archives for E2E. Release callers also push them; Branch E2E Checks does not. |
@@ -859,3 +826,17 @@ PR jobs only read this cache. Single-architecture Branch Checks image builds use
 Docker's default builder through the normal build task. Multi-architecture release
 builds use Buildx and its image cache; cache credentials stay within the image-build
 action, and `setup-buildx` exports none.
+
+The `features/service-router-envoy` testkit suite runs with the
+`k3s-service-router-envoy` installer. It deploys the chart's proxy with a discovery
+certificate and shared supervisors, then checks distinct application URLs,
+sandbox routing, WebSocket traffic, and independent withdrawal. Gateway-based
+service routing is disabled in this installation.
+
+After building the local artifacts with `nix run .#build-artifacts`, run the suite:
+
+```shell
+nix run .#openshell-test-runner -- run --matrix tests/suites/ci-matrix.yaml \
+  --suite features/service-router-envoy --environment ubuntu-k3s \
+  --installer k3s-service-router-envoy
+```

@@ -10,12 +10,12 @@
 use std::net::{IpAddr, Ipv4Addr};
 
 use openshell_ocsf::{
-    ActionId, ActivityId, AiModel, ApiActivityBuilder, AppLifecycleBuilder, Attack, AuthTypeId,
-    AuthenticationBuilder, BaseEventBuilder, ConfidenceId, ConfigStateChangeBuilder,
-    ConnectionInfo, DetectionFindingBuilder, DispositionId, Endpoint, EventContext, EventOrigin,
-    FindingInfo, HttpActivityBuilder, HttpMethod, HttpRequest, HttpResponse, LaunchTypeId,
-    NetworkActivityBuilder, OcsfEvent, Process, ProcessActivityBuilder, RiskLevelId,
-    SecurityLevelId, Service, SeverityId, SshActivityBuilder, StateId, StatusId, Url, User,
+    ActionId, ActivityId, AiModel, ApiActivityBuilder, AppLifecycleBuilder, AuthenticationBuilder,
+    BaseEventBuilder, ConfidenceId, ConfigStateChangeBuilder, ConnectionInfo,
+    DetectionFindingBuilder, DispositionId, Endpoint, EventContext, EventOrigin, FindingInfo,
+    HttpActivityBuilder, HttpMethod, HttpRequest, HttpResponse, LaunchTypeId,
+    NetworkActivityBuilder, OcsfEvent, Process, ProcessActivityBuilder, SecurityLevelId, Service,
+    SeverityId, SshActivityBuilder, StateId, StatusId, Url, User,
 };
 
 fn ctx() -> EventContext {
@@ -66,9 +66,7 @@ fn network_activity_round_trips() {
         )
         .firewall_rule("default-deny-egress", "opa")
         .connection_info(ConnectionInfo::new("tcp"))
-        .observation_point(3)
         .status_detail("blocked by egress policy")
-        .log_source("/dev/kmsg")
         .message("CONNECT denied api.example.com:443")
         .unmapped("policy_version", 42)
         .unmapped("engine", "opa")
@@ -109,8 +107,6 @@ fn http_activity_round_trips() {
 fn ssh_activity_round_trips() {
     let event = SshActivityBuilder::new(&ctx())
         .activity(ActivityId::Open)
-        .auth_type(AuthTypeId::Other, "publickey-nonce")
-        .protocol_ver("SSH-2.0-OpenSSH_9.6")
         .severity(SeverityId::Informational)
         .status(StatusId::Success)
         .src_endpoint_addr(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 9)), 44321)
@@ -151,17 +147,9 @@ fn detection_finding_round_trips() {
         .severity(SeverityId::High)
         .is_alert(true)
         .confidence(ConfidenceId::High)
-        .risk_level(RiskLevelId::High)
-        .attack(Attack::mitre(
-            "T1046",
-            "Network Service Discovery",
-            "TA0007",
-            "Discovery",
-        ))
         .evidence_pairs(&[("dst_host", "169.254.169.254"), ("dst_port", "80")])
-        .evidence("binary", "/usr/bin/curl")
+        .evidence_pairs(&[("binary", "/usr/bin/curl")])
         .remediation("Tighten the egress policy for this sandbox")
-        .log_source("/dev/kmsg")
         .message("bypass attempt detected")
         .unmapped("detector", "bypass_monitor")
         .build();
@@ -185,7 +173,6 @@ fn device_config_state_change_round_trips() {
     let event = ConfigStateChangeBuilder::new(&ctx())
         .state(StateId::Other, "policy-loaded")
         .security_level(SecurityLevelId::Secure)
-        .prev_security_level(SecurityLevelId::AtRisk)
         .severity(SeverityId::Informational)
         .status(StatusId::Success)
         .message("policy reloaded")
