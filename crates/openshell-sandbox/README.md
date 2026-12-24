@@ -70,7 +70,9 @@ go to the relay with the relay protocol and compression set per signal, and the
 named signal keeps its own settings. An endpoint in the image `ENV` does the
 same for the main process; exec children
 start from a cleared environment (`ChildEnvironment::Cleared`), never see the
-image's endpoint, and still get the relay default.
+image's endpoint, and still get the relay default. A traces, logs, or metrics
+protocol variable from the same layers is kept, since the relay also accepts
+gRPC.
 
 ## Supervisor takeover
 

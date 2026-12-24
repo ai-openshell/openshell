@@ -97,10 +97,11 @@ pub enum ChildEnvironment {
 /// still applies to it.
 ///
 /// For each relayed signal, an endpoint can only have come from a provider and
-/// is removed, and its protocol and compression are set, because the relay
-/// takes `http/protobuf` and refuses compressed bodies. SDKs prefer the signal
-/// variables over the generic ones. When every signal is relayed, the generic
-/// protocol and compression are set too.
+/// is removed. Its protocol defaults to `http/protobuf` unless one of those
+/// layers names one, since the relay also takes gRPC, and its compression is
+/// set to `none`, because the relay refuses compressed bodies. SDKs prefer the
+/// signal variables over the generic ones. When every signal is relayed, the
+/// generic protocol and compression are set too.
 pub fn apply_otlp_relay_env<S: BuildHasher>(
     cmd: &mut impl EnvTarget,
     relay_active: bool,
@@ -148,7 +149,9 @@ fn apply_relay_env<S: BuildHasher>(
     }
     for (endpoint, protocol, compression) in relayed {
         cmd.remove_var(endpoint);
-        cmd.set_var(protocol, OTLP_RELAY_PROTOCOL);
+        if !caller_has(protocol) {
+            cmd.set_var(protocol, OTLP_RELAY_PROTOCOL);
+        }
         cmd.set_var(compression, OTLP_RELAY_COMPRESSION);
     }
 }
@@ -407,5 +410,27 @@ mod tests {
             &[],
         );
         assert!(all.set.is_empty() && all.removed.is_empty());
+    }
+
+    #[test]
+    fn caller_signal_protocol_is_kept() {
+        let key = "OTEL_EXPORTER_OTLP_TRACES_PROTOCOL";
+        for (layer, env) in [
+            ("creation request", relay_env(&[(key, "grpc")], &[])),
+            ("image", relay_env(&[], &[key])),
+        ] {
+            assert!(!env.set.contains_key(key), "{layer}");
+            for (key, want) in [
+                ("OTEL_EXPORTER_OTLP_ENDPOINT", "http://192.0.0.8:4318"),
+                ("OTEL_EXPORTER_OTLP_TRACES_COMPRESSION", "none"),
+                ("OTEL_EXPORTER_OTLP_LOGS_PROTOCOL", "http/protobuf"),
+            ] {
+                assert_eq!(
+                    env.set.get(key).map(String::as_str),
+                    Some(want),
+                    "{layer}: {key}"
+                );
+            }
+        }
     }
 }
