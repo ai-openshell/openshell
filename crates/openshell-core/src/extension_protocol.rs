@@ -43,6 +43,9 @@ pub const COMPUTE_ISOLATION_BACKEND: &str = "openshell.compute.isolation-backend
 /// Driver implements `SuspendSandbox` and resuming through `StartSandbox`.
 pub const COMPUTE_SUSPEND_RESUME: &str = "openshell.compute.suspend-resume";
 
+/// Driver supports first-class read-only OCI image mounts on sandbox templates.
+pub const COMPUTE_IMAGE_MOUNTS: &str = "openshell.compute.image-mounts";
+
 /// Optional stopped-state workload configuration updates retaining the resource and storage.
 pub const COMPUTE_UPDATE_SANDBOX_CONFIGURATION: &str =
     "openshell.compute.update-sandbox-configuration";
@@ -471,6 +474,22 @@ mod tests {
                 .supported_capabilities
                 .iter()
                 .any(|c| c == COMPUTE_UPDATE_SANDBOX_CONFIGURATION)
+        );
+    }
+
+    #[test]
+    fn image_mount_capability_is_a_valid_namespaced_identifier() {
+        let extension = extension_metadata(
+            ExtensionFamily::Compute,
+            "example/compute",
+            "1.0.0",
+            [COMPUTE_IMAGE_MOUNTS.to_string()],
+        );
+        assert!(
+            extension
+                .supported_capabilities
+                .iter()
+                .any(|capability| capability == COMPUTE_IMAGE_MOUNTS)
         );
     }
 

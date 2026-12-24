@@ -22,7 +22,9 @@ pub mod service_discovery;
 pub mod validation;
 pub mod workspace;
 
-use openshell_core::extension_protocol::{ExtensionFamily, NegotiatedExtension};
+use openshell_core::extension_protocol::{
+    COMPUTE_IMAGE_MOUNTS, ExtensionFamily, NegotiatedExtension,
+};
 use openshell_core::proto::{
     AddWorkspaceMemberRequest, AddWorkspaceMemberResponse, ApproveAllDraftChunksRequest,
     ApproveAllDraftChunksResponse, ApproveDraftChunkRequest, ApproveDraftChunkResponse,
@@ -45,7 +47,8 @@ use openshell_core::proto::{
     GetDraftPolicyRequest, GetDraftPolicyResponse, GetGatewayConfigRequest,
     GetGatewayConfigResponse, GetGatewayInfoRequest, GetGatewayInfoResponse,
     GetProviderProfileRequest, GetProviderRefreshStatusRequest, GetProviderRefreshStatusResponse,
-    GetProviderRequest, GetSandboxConfigRequest, GetSandboxConfigResponse, GetSandboxLogsRequest,
+    GetProviderRequest, GetSandboxCapabilitiesRequest, GetSandboxCapabilitiesResponse,
+    GetSandboxConfigRequest, GetSandboxConfigResponse, GetSandboxLogsRequest,
     GetSandboxLogsResponse, GetSandboxPolicyStatusRequest, GetSandboxPolicyStatusResponse,
     GetSandboxProviderEnvironmentRequest, GetSandboxProviderEnvironmentResponse,
     GetSandboxProviderStatusRequest, GetSandboxProviderStatusResponse, GetSandboxRequest,
@@ -89,6 +92,7 @@ use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Request, Response, Status};
 
 use crate::ServerState;
+pub(crate) use openshell_core::names::MAX_ROUTABLE_NAME_LEN;
 
 /// Map a `PersistenceError` to an appropriate gRPC `Status`.
 ///
@@ -162,10 +166,6 @@ pub fn extract_principal<T>(
 
 /// Maximum length for a sandbox or provider name (Kubernetes name limit).
 const MAX_NAME_LEN: usize = 253;
-/// Maximum length for DNS-routable names (workspace, sandbox, service).
-/// Three segments plus two `--` delimiters must fit a 63-char DNS label:
-/// 19 + 2 + 19 + 2 + 19 = 61.
-const MAX_ROUTABLE_NAME_LEN: usize = 19;
 /// Maximum number of providers that can be attached to a sandbox.
 const MAX_PROVIDERS: usize = 32;
 /// Maximum length for the `log_level` field.
@@ -345,6 +345,29 @@ impl OpenShell for OpenShellService {
             gateway_version: openshell_core::VERSION.to_string(),
             compute_drivers,
             extensions,
+        }))
+    }
+
+    async fn get_sandbox_capabilities(
+        &self,
+        _request: Request<GetSandboxCapabilitiesRequest>,
+    ) -> Result<Response<GetSandboxCapabilitiesResponse>, Status> {
+        let selected_driver_supports_image_mounts = self
+            .state
+            .compute
+            .driver_info_snapshots()
+            .first()
+            .is_some_and(|driver| {
+                driver
+                    .negotiated_extension
+                    .supported_capabilities
+                    .iter()
+                    .any(|capability| capability == COMPUTE_IMAGE_MOUNTS)
+            });
+
+        Ok(Response::new(GetSandboxCapabilitiesResponse {
+            gateway_supports_image_mounts: true,
+            selected_driver_supports_image_mounts,
         }))
     }
 
@@ -1842,6 +1865,32 @@ mod tests {
         let gpu = capabilities.gpu.expect("GPU capabilities");
         assert!(gpu.default_selection_supported);
         assert!(gpu.count_selection_supported);
+    }
+
+    #[tokio::test]
+    async fn sandbox_capabilities_report_driver_support_without_operator_configuration() {
+        use crate::auth::method_authz::{AuthMode, lookup};
+
+        let state = test_support::test_server_state().await;
+        let service = OpenShellService::new(state);
+        let response = service
+            .get_sandbox_capabilities(test_support::authed_request(
+                GetSandboxCapabilitiesRequest {
+                    workspace_scope: Some(openshell_core::proto::workspace_selector("default")),
+                },
+            ))
+            .await
+            .unwrap()
+            .into_inner();
+
+        assert!(response.gateway_supports_image_mounts);
+        assert!(!response.selected_driver_supports_image_mounts);
+        let authorization = lookup("/openshell.v1.OpenShell/GetSandboxCapabilities")
+            .expect("capability RPC must participate in gateway auth");
+        assert_eq!(authorization.auth_mode, AuthMode::Bearer);
+        assert_eq!(authorization.scope.as_deref(), Some("sandbox:read"));
+        assert_eq!(authorization.workspace_role.as_deref(), Some("user"));
+        assert_eq!(authorization.global_role, None);
     }
 
     #[test]

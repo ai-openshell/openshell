@@ -55,6 +55,7 @@ use openshell_core::create_retry::{
     plan_already_exists, plan_retry, retry_stopped_suffix,
 };
 use openshell_core::net::set_tcp_nodelay_best_effort;
+use openshell_core::proto::datamodel::v1::ImageMount;
 use openshell_core::proto::{
     ApproveAllDraftChunksRequest, ApproveDraftChunkRequest, BeginRootfsTarStagingRequest,
     ClearDraftChunksRequest, CreateSandboxRequest, CreateSandboxTemplateRequest,
@@ -450,6 +451,7 @@ pub struct SandboxCreateConfig<'a> {
     pub template: Option<&'a str>,
     pub parent: Option<&'a str>,
     pub from: Option<&'a str>,
+    pub image_mounts: &'a [ImageMount],
     pub uploads: &'a [(String, Option<String>, bool)],
     pub keep: bool,
     pub gpu_requirements: Option<GpuResourceRequirements>,
@@ -487,6 +489,7 @@ impl Default for SandboxCreateConfig<'_> {
             template: None,
             parent: None,
             from: None,
+            image_mounts: &[],
             uploads: &[],
             keep: false,
             gpu_requirements: None,
@@ -514,6 +517,65 @@ impl Default for SandboxCreateConfig<'_> {
             create_retry_timeout_secs: None,
         }
     }
+}
+
+/// Parse repeatable `--image-mount image=REF,target=PATH` values.
+/// Commas delimit fields, so they cannot appear in either value.
+pub fn parse_image_mount_pairs(values: &[String]) -> Result<Vec<ImageMount>> {
+    let mut mounts = Vec::with_capacity(values.len());
+    for (index, value) in values.iter().enumerate() {
+        let mut image = None;
+        let mut target = None;
+        for field in value.split(',') {
+            let Some((key, field_value)) = field.split_once('=') else {
+                return Err(miette!(
+                    "--image-mount occurrence {} must use image=REF,target=PATH; commas delimit fields and cannot appear in values",
+                    index + 1
+                ));
+            };
+            if field_value.is_empty() {
+                return Err(miette!(
+                    "--image-mount occurrence {} has an empty '{key}' value",
+                    index + 1
+                ));
+            }
+            match key {
+                "image" => {
+                    if image.replace(field_value).is_some() {
+                        return Err(miette!(
+                            "--image-mount occurrence {} repeats the 'image' key",
+                            index + 1
+                        ));
+                    }
+                }
+                "target" => {
+                    if target.replace(field_value).is_some() {
+                        return Err(miette!(
+                            "--image-mount occurrence {} repeats the 'target' key",
+                            index + 1
+                        ));
+                    }
+                }
+                other => {
+                    return Err(miette!(
+                        "--image-mount occurrence {} has unknown key '{other}'; expected only image and target",
+                        index + 1
+                    ));
+                }
+            }
+        }
+        let image = image
+            .ok_or_else(|| miette!("--image-mount occurrence {} is missing 'image'", index + 1))?;
+        let target = target
+            .ok_or_else(|| miette!("--image-mount occurrence {} is missing 'target'", index + 1))?;
+        mounts.push(ImageMount {
+            image: image.to_string(),
+            target: target.to_string(),
+        });
+    }
+    openshell_core::image_mounts::validate_image_mounts(&mounts)
+        .map_err(|error| miette!("invalid --image-mount: {error}"))?;
+    Ok(mounts)
 }
 
 /// Upper bound on `OPENSHELL_CREATE_RETRY_TIMEOUT`, so an oversized value
@@ -1052,6 +1114,7 @@ async fn sandbox_create_boxed(
         template,
         parent,
         from,
+        image_mounts,
         uploads,
         keep,
         gpu_requirements,
@@ -1078,6 +1141,26 @@ async fn sandbox_create_boxed(
         provision_timeout_secs,
         create_retry_timeout_secs,
     } = config;
+
+    openshell_core::image_mounts::validate_image_mounts(image_mounts)
+        .map_err(|error| miette!("invalid --image-mount: {error}"))?;
+    if template.is_some() && !image_mounts.is_empty() {
+        return Err(miette!(
+            "--template cannot be combined with --image-mount; mounts belong to the saved workload template"
+        ));
+    }
+    if template.is_some()
+        && (from.is_some()
+            || gpu_requirements.is_some()
+            || cpu.is_some()
+            || memory.is_some()
+            || driver_config_json.is_some()
+            || !environment.is_empty())
+    {
+        return Err(miette!(
+            "--template cannot be combined with inline workload flags"
+        ));
+    }
 
     if editor.is_some() && !command.is_empty() {
         return Err(miette::miette!(
@@ -1129,7 +1212,9 @@ async fn sandbox_create_boxed(
     if let Some(parent) = parent {
         ensure_gateway_supports_parent(&mut client, parent, workspace).await?;
     }
-
+    if !image_mounts.is_empty() {
+        ensure_image_mount_support(&mut client, workspace).await?;
+    }
     // Provider profiles are import-only, so the catalog lives on the gateway.
     // Its only consumer is the credential warning, which is advisory: an
     // unreachable catalog degrades the warning to its generic form rather than
@@ -1138,19 +1223,6 @@ async fn sandbox_create_boxed(
         .await
         .unwrap_or_default();
     warn_credential_env_vars(&environment, &profile_catalog, suppress_credential_warnings);
-
-    if template.is_some()
-        && (from.is_some()
-            || gpu_requirements.is_some()
-            || cpu.is_some()
-            || memory.is_some()
-            || driver_config_json.is_some()
-            || !environment.is_empty())
-    {
-        return Err(miette::miette!(
-            "--template cannot be combined with inline workload flags"
-        ));
-    }
 
     // Resolve the --from flag into a container image reference, or stage a
     // rootfs tar on the gateway and retain its single-use staging token.
@@ -1211,11 +1283,13 @@ async fn sandbox_create_boxed(
         || resource_limits.is_some()
         || driver_config.is_some()
         || rootfs_tar_token.is_some()
+        || !image_mounts.is_empty()
     {
         Some(SandboxTemplate {
             image: image.unwrap_or_default(),
             resources: resource_limits,
             driver_config,
+            image_mounts: image_mounts.to_vec(),
             ..SandboxTemplate::default()
         })
     } else {
@@ -3778,7 +3852,7 @@ fn sandbox_to_json(sandbox: &Sandbox) -> serde_json::Value {
             "driver_operation_pending": record.driver_operation_pending,
             "driver_operation_id": record.driver_operation_id,
         }));
-    serde_json::json!({
+    let mut value = serde_json::json!({
         "id": sandbox.object_id(),
         "name": sandbox.object_name(),
         "workspace": sandbox.object_workspace(),
@@ -3800,7 +3874,54 @@ fn sandbox_to_json(sandbox: &Sandbox) -> serde_json::Value {
             "name": parent.name,
             "id": parent.id,
         })),
-    })
+    });
+    if let Some(image_mounts) = sandbox
+        .spec
+        .as_ref()
+        .and_then(|spec| spec.template.as_ref())
+        .filter(|template| !template.image_mounts.is_empty())
+        .map(|template| {
+            template
+                .image_mounts
+                .iter()
+                .map(|mount| serde_json::json!({"image": mount.image, "target": mount.target}))
+                .collect::<Vec<_>>()
+        })
+    {
+        value["image_mounts"] = serde_json::Value::Array(image_mounts);
+    }
+    value
+}
+
+fn image_mount_upgrade_message() -> &'static str {
+    "the gateway does not support image mounts; upgrade every gateway instance before using image mounts"
+}
+
+async fn ensure_image_mount_support(client: &mut GrpcClient, workspace: &str) -> Result<()> {
+    let response = client
+        .get_sandbox_capabilities(openshell_core::proto::GetSandboxCapabilitiesRequest {
+            workspace_scope: Some(openshell_core::proto::workspace_selector(
+                workspace.to_string(),
+            )),
+        })
+        .await
+        .map_err(|status| {
+            if status.code() == Code::Unimplemented {
+                miette!(image_mount_upgrade_message())
+            } else {
+                miette!(status.to_string())
+            }
+        })?
+        .into_inner();
+    if !response.gateway_supports_image_mounts {
+        return Err(miette!(image_mount_upgrade_message()));
+    }
+    if !response.selected_driver_supports_image_mounts {
+        return Err(miette!(
+            "the selected compute driver does not support image mounts"
+        ));
+    }
+    Ok(())
 }
 
 /// The PARENT column for one parent id, given the sandbox currently holding
@@ -4148,6 +4269,7 @@ pub async fn sandbox_template_create(
     server: &str,
     name: &str,
     image: Option<&str>,
+    image_mounts: &[ImageMount],
     cpu: Option<&str>,
     memory: Option<&str>,
     gpu_requirements: Option<GpuResourceRequirements>,
@@ -4162,6 +4284,8 @@ pub async fn sandbox_template_create(
     tls: &TlsOptions,
     suppress_credential_warnings: bool,
 ) -> Result<()> {
+    openshell_core::image_mounts::validate_image_mounts(image_mounts)
+        .map_err(|error| miette!("invalid --image-mount: {error}"))?;
     let resources = if cpu.is_some() || memory.is_some() || gpu_requirements.is_some() {
         Some(SandboxResources {
             cpu: cpu
@@ -4183,6 +4307,9 @@ pub async fn sandbox_template_create(
     let desired_service_level = build_template_service_level(ready_within, max_burst)?;
 
     let mut client = grpc_client(server, tls).await?;
+    if !image_mounts.is_empty() {
+        ensure_image_mount_support(&mut client, workspace).await?;
+    }
     let profile_catalog = fetch_provider_profile_catalog(&mut client, workspace)
         .await
         .unwrap_or_default();
@@ -4206,6 +4333,7 @@ pub async fn sandbox_template_create(
                         image: image.unwrap_or_default().to_string(),
                         environment,
                         resources,
+                        image_mounts: image_mounts.to_vec(),
                     }),
                     driver_config,
                     desired_service_level,
@@ -4440,6 +4568,22 @@ fn sandbox_template_to_json(template: &SandboxWorkloadTemplate) -> serde_json::V
     if let Some(spec) = &template.spec {
         if let Some(workload) = &spec.workload {
             obj.insert("image".to_string(), serde_json::json!(workload.image));
+            if !workload.image_mounts.is_empty() {
+                let image_mounts = workload
+                    .image_mounts
+                    .iter()
+                    .map(|mount| {
+                        serde_json::json!({
+                            "image": mount.image,
+                            "target": mount.target,
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                obj.insert(
+                    "image_mounts".to_string(),
+                    serde_json::Value::Array(image_mounts),
+                );
+            }
             if !workload.environment.is_empty() {
                 obj.insert(
                     "environment".to_string(),
@@ -8146,12 +8290,12 @@ mod tests {
         deadline_after, format_endpoint, format_log_line, forward_requires_session_token,
         git_sync_files, has_main_process_result, parse_cli_setting_value,
         parse_credential_expiry_cli_value, parse_driver_config_json, parse_env_from_pairs,
-        parse_secret_material_env_pairs, policy_revision_list_json, policy_revision_to_json,
-        proto_execution_timeout, provisioning_blocker_message, provisioning_timeout_message,
-        relay_local_socket, resolve_create_retry_timeout, resolve_from,
-        rootfs_tar_sources_supported_for_gateway, sandbox_should_persist, sandbox_upload_plan,
-        service_endpoint_to_json, service_status_error, service_url_for_gateway,
-        workspace_member_to_json,
+        parse_image_mount_pairs, parse_secret_material_env_pairs, policy_revision_list_json,
+        policy_revision_to_json, proto_execution_timeout, provisioning_blocker_message,
+        provisioning_timeout_message, relay_local_socket, resolve_create_retry_timeout,
+        resolve_from, rootfs_tar_sources_supported_for_gateway, sandbox_should_persist,
+        sandbox_upload_plan, service_endpoint_to_json, service_status_error,
+        service_url_for_gateway, workspace_member_to_json,
     };
     use openshell_core::proto::TcpForwardFrame;
 
@@ -8328,6 +8472,42 @@ mod tests {
             super::child_provider_names(&names(&["github", "slack", "github"])),
             names(&["github", "slack"])
         );
+    }
+
+    #[test]
+    fn image_mount_parser_accepts_repeated_fields_in_either_order() {
+        let digest = "a".repeat(64);
+        let values = vec![
+            format!("image=registry.example.com/tools/one@sha256:{digest},target=/opt/one"),
+            format!("target=/opt/two,image=registry.example.com/tools/two@sha256:{digest}"),
+        ];
+        let mounts = parse_image_mount_pairs(&values).unwrap();
+        assert_eq!(mounts.len(), 2);
+        assert_eq!(mounts[0].target, "/opt/one");
+        assert_eq!(mounts[1].target, "/opt/two");
+    }
+
+    #[test]
+    fn image_mount_parser_rejects_missing_duplicate_unknown_and_comma_fields() {
+        let digest = "b".repeat(64);
+        for value in [
+            format!("image=registry.example.com/tools/one@sha256:{digest}"),
+            format!(
+                "image=registry.example.com/tools/one@sha256:{digest},image=registry.example.com/tools/two@sha256:{digest},target=/opt/tools"
+            ),
+            format!(
+                "image=registry.example.com/tools/one@sha256:{digest},target=/opt/a,target=/opt/b"
+            ),
+            format!(
+                "image=registry.example.com/tools/one@sha256:{digest},target=/opt/tools,mode=ro"
+            ),
+            format!("image=registry.example.com/tools/one@sha256:{digest},target=/opt/with,comma"),
+        ] {
+            assert!(
+                parse_image_mount_pairs(&[value.clone()]).is_err(),
+                "{value}"
+            );
+        }
     }
 
     #[test]
@@ -10344,6 +10524,33 @@ mod tests {
     }
 
     #[test]
+    fn sandbox_template_to_json_preserves_image_mounts_in_cli_convention() {
+        let template = SandboxWorkloadTemplate {
+            spec: Some(SandboxWorkloadTemplateSpec {
+                workload: Some(SandboxWorkloadConfig {
+                    image_mounts: vec![openshell_core::proto::datamodel::v1::ImageMount {
+                        image: "registry.example.com/team/harness@sha256:0123456789abcdef"
+                            .to_string(),
+                        target: "/opt/agent-tools".to_string(),
+                    }],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        let json = super::sandbox_template_to_json(&template);
+
+        assert_eq!(
+            json["image_mounts"][0]["image"],
+            "registry.example.com/team/harness@sha256:0123456789abcdef"
+        );
+        assert_eq!(json["image_mounts"][0]["target"], "/opt/agent-tools");
+        assert!(json.get("imageMounts").is_none());
+    }
+
+    #[test]
     fn sandbox_template_to_json_formats_default_gpu_like_display_output() {
         let template = SandboxWorkloadTemplate {
             spec: Some(SandboxWorkloadTemplateSpec {
@@ -10362,6 +10569,7 @@ mod tests {
         let json = super::sandbox_template_to_json(&template);
 
         assert_eq!(json["resources"]["gpu"], "default");
+        assert!(json.get("image_mounts").is_none());
     }
 
     #[test]
@@ -10541,6 +10749,32 @@ mod tests {
             .error
             .clear();
         assert_eq!(super::configuration_failure_message(&sandbox), None);
+    }
+
+    #[test]
+    fn sandbox_json_includes_image_mount_identity_and_target() {
+        let sandbox = Sandbox {
+            spec: Some(SandboxSpec {
+                template: Some(openshell_core::proto::SandboxTemplate {
+                    image_mounts: vec![openshell_core::proto::datamodel::v1::ImageMount {
+                        image: format!(
+                            "registry.example.com/tools/agent@sha256:{}",
+                            "c".repeat(64)
+                        ),
+                        target: "/opt/agent-tools".into(),
+                    }],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let json = super::sandbox_to_json(&sandbox);
+        assert_eq!(
+            json["image_mounts"][0]["image"],
+            sandbox.spec.unwrap().template.unwrap().image_mounts[0].image
+        );
+        assert_eq!(json["image_mounts"][0]["target"], "/opt/agent-tools");
     }
 
     #[test]

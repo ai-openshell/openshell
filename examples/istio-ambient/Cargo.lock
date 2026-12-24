@@ -2110,6 +2110,7 @@ dependencies = [
  "prost",
  "prost-types",
  "protoc-bin-vendored",
+ "regex",
  "rustix",
  "rustls",
  "serde",

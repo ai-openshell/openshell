@@ -43,7 +43,7 @@ For local evaluation only, TLS may be disabled and the gateway can be reached th
 - The `openshell` CLI must be available for endpoint checks.
 - Know the active gateway name and endpoint, or be able to inspect local gateway metadata.
 - Know the compute platform: Docker, Podman, Kubernetes, VM, or an out-of-tree driver.
-- For Kubernetes: 1.33 is the minimum tested version; compatibility with older clusters is not guaranteed. `kubectl` must target the cluster that hosts OpenShell and Helm version 3 or later must be available.
+- For Kubernetes: 1.33 is the minimum tested version; compatibility with older clusters is not guaranteed. First-class image mounts require Kubernetes 1.36 or later on the API server and nodes. `kubectl` must target the cluster that hosts OpenShell and Helm version 3 or later must be available.
 - For Docker or Podman: the runtime socket must be reachable from the gateway host.
 
 Use `openshell --help` and nested `--help` output as the authority for the installed CLI version. Use the published [installation guide](https://docs.nvidia.com/openshell/latest/about/installation.md), [compute-driver reference](https://docs.nvidia.com/openshell/latest/how-it-works/sandboxes/runtimes), [gateway configuration reference](https://docs.nvidia.com/openshell/latest/how-it-works/gateways/configuration), and [Kubernetes setup guide](https://docs.nvidia.com/openshell/latest/kubernetes/setup.md) as the authority for deployment and configuration behavior.
@@ -160,6 +160,19 @@ alone does not grant approval. A selection returning `FailedPrecondition` with
 the flag off, or an unlabeled Secret, is expected enforcement, not a bug.
 Managed mode rejects any non-empty caller selection outright and never grants
 `get secrets` (the managed-mode ClusterRole stays `create`/`delete` only).
+
+For first-class Kubernetes image mounts, check the separate
+`resource_admission.image_mounts` rules for the exact workspace, registry, and
+repository, plus any optional digest restriction. A caller label or image
+publisher label cannot approve a mount, and approval does not grant sandbox
+filesystem access to the target. If OpenShell denies creation, correct the
+operator rule. If the sandbox cannot access mounted files, check its
+filesystem policy. If the Pod cannot pull an approved source, inspect its
+events, the configured `image_pull_secrets`, and any admitted caller-selected
+pull Secrets. Confirm the cluster runs Kubernetes 1.36 or later, when image
+volumes are stable and enabled by default. See the published [image-mount runtime
+reference](https://docs.nvidia.com/openshell/latest/how-it-works/sandboxes/runtimes#first-class-image-mounts)
+and [gateway admission configuration](https://docs.nvidia.com/openshell/latest/how-it-works/gateways/configuration#external-resource-admission).
 
 For Kubernetes mount-path conflicts, move caller PVC mounts away from
 `/.openshell` and `/run` to a data path such as `/data` or below `/sandbox`.

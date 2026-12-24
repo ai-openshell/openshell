@@ -257,15 +257,18 @@ mod tests {
     // Peer discovery notifications now carry an explicit workspace selector.
     // JWT Bearer adds strategy 8 and profile fields 8 and 9. Public profiles
     // and durable refresh rows share the JwtBearerScopePlacement enum.
+    // First-class image mounts add ImageMount to public workload APIs and
+    // durable Sandbox records. Existing rows decode an empty repeated field.
+    // Sandbox capability preflight adds one workspace-authorized public RPC.
     const PUBLIC_RPC_SCHEMA_SHA256: &str =
-        "459e70b2e59db27bfa3f01289acfe499bc0e5a13e17e6d8110afcd0539f82696";
+        "92afd95047d32247c1556ad2857ab4a8354b469073fe74eb80f1a3d56c7f55a9";
     // The storage.v2 refresh root adds retired handles and the first mint's
     // provider revision. All fields from the prior root retain their wire tags.
     // Fields 119 and 120 pin the JWT audience and scope placement at configuration.
     const DURABLE_SCHEMA_SHA256: &str =
-        "b81c378907873a035fa1d896308b4cb7cbe27184b46fa4440c99e498fd3bcb35";
+        "b6c905f90cbb584ff0e3932dab5e544d5d6372ffac862bbd4851c50e15330929";
     const PUBLIC_DURABLE_OVERLAP_SHA256: &str =
-        "8b97e8e6deadae118eb02155fc2c254e640acc2d38f769eeee4e062a6eabc7f6";
+        "2abcf41345434cb3301da382c69afd9c4438d5bd76df6b2d4b3b2e45da169986";
     // Encoded with the schema that omitted stable_placeholder. Keep these
     // bytes fixed so the current encoder cannot hide a compatibility change.
     const LEGACY_STATIC_PROFILE: &str = "0a240a116c65676163792d70726f66696c652d6964120d6c65676163792d737461746963280712510a0d6c65676163792d73746174696312184c6567616379207374617469632063726564656e7469616c2a260a076170695f6b65791a1153594e5448455449435f4150495f4b455920012a06626561726572";
@@ -312,6 +315,9 @@ mod tests {
     ];
     const PEER_CONFIG_RPC_SIGNATURES: [&str; 1] = [
         "openshell.v1.OpenShell/PeerNotifyConfigUpdate|.openshell.v1.PeerNotifyConfigUpdateRequest|.openshell.v1.PeerNotifyConfigUpdateResponse|false|false",
+    ];
+    const SANDBOX_CAPABILITY_RPC_SIGNATURES: [&str; 1] = [
+        "openshell.v1.OpenShell/GetSandboxCapabilities|.openshell.v1.GetSandboxCapabilitiesRequest|.openshell.v1.GetSandboxCapabilitiesResponse|false|false",
     ];
     // Synthetic SandboxSpec bytes with log level, provider, and command fields,
     // emitted before the gateway-owned attachment epoch field was introduced.
@@ -754,11 +760,18 @@ mod tests {
                 "peer config RPC is missing or changed: {signature}"
             );
         }
+        for signature in SANDBOX_CAPABILITY_RPC_SIGNATURES {
+            assert!(
+                methods.iter().any(|method| method == signature),
+                "sandbox capability RPC is missing or changed: {signature}"
+            );
+        }
         assert_eq!(
             compiled_method_count,
             124 + PROVIDER_READINESS_RPC_SIGNATURES.len()
                 + PEER_OWNER_RPC_SIGNATURES.len()
                 + PEER_CONFIG_RPC_SIGNATURES.len()
+                + SANDBOX_CAPABILITY_RPC_SIGNATURES.len()
                 + isolation_methods.len()
                 + sandbox_protocol_methods.len()
                 + supervisor_host_methods.len(),
@@ -768,7 +781,8 @@ mod tests {
             methods.len(),
             92 + PROVIDER_READINESS_RPC_SIGNATURES.len()
                 + PEER_OWNER_RPC_SIGNATURES.len()
-                + PEER_CONFIG_RPC_SIGNATURES.len(),
+                + PEER_CONFIG_RPC_SIGNATURES.len()
+                + SANDBOX_CAPABILITY_RPC_SIGNATURES.len(),
             "inventory every public gateway RPC"
         );
         assert_eq!(
@@ -779,6 +793,7 @@ mod tests {
             89 + PROVIDER_READINESS_RPC_SIGNATURES.len()
                 + PEER_OWNER_RPC_SIGNATURES.len()
                 + PEER_CONFIG_RPC_SIGNATURES.len()
+                + SANDBOX_CAPABILITY_RPC_SIGNATURES.len()
         );
         assert!(methods.iter().all(|method| !method.contains(".storage.")));
         assert!(
@@ -827,9 +842,9 @@ mod tests {
                 overlap_hash.as_str(),
             ),
             (
-                (374, 33),
-                (105, 24),
-                (89, 24),
+                (377, 33),
+                (106, 24),
+                (90, 24),
                 PUBLIC_RPC_SCHEMA_SHA256,
                 DURABLE_SCHEMA_SHA256,
                 PUBLIC_DURABLE_OVERLAP_SHA256

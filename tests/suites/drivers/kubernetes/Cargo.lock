@@ -1625,6 +1625,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "image-mounts"
+version = "0.0.0"
+dependencies = [
+ "openshell-testkit",
+ "serde_json",
+ "tokio",
+ "toml",
+ "tonic",
+ "uuid",
+]
+
+[[package]]
 name = "indexmap"
 version = "2.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2464,6 +2476,7 @@ dependencies = [
  "prost",
  "prost-types",
  "protoc-bin-vendored",
+ "regex",
  "reqwest",
  "rustix",
  "rustls",
