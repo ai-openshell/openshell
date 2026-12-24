@@ -112,39 +112,51 @@ const BASE_DESCRIPTORS: u64 = 1024;
 /// it after [`raise_nofile_limit`], so it reports only a limit that could not
 /// be raised far enough.
 pub fn warn_if_nofile_limit_below(sandboxes: usize, per_sandbox: u64, setting: &str) {
-    let limit = binding_limit(getrlimit(Resource::Nofile).current, kernel_ceiling());
-    if let Some(needed) = nofile_shortfall(limit.value, sandboxes, per_sandbox) {
-        tracing::warn!(
-            "open file limit {}={} is below the ~{needed} descriptors needed for {setting}; raise {} or lower that setting",
-            limit.name,
-            display_limit(limit.value),
-            limit.remedy
-        );
+    let limit = getrlimit(Resource::Nofile);
+    if let Some(warning) = nofile_warning(
+        limit.current,
+        limit.maximum,
+        kernel_ceiling(),
+        sandboxes,
+        per_sandbox,
+        setting,
+    ) {
+        tracing::warn!("{warning}");
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
-struct BindingLimit {
-    value: Option<u64>,
-    name: &'static str,
-    remedy: &'static str,
-}
-
-/// The limit that caps descriptors. The kernel ceiling wins ties: a soft limit
-/// raised to it cannot grow until the ceiling does.
-fn binding_limit(soft: Option<u64>, ceiling: Option<u64>) -> BindingLimit {
-    match ceiling {
-        Some(ceiling) if soft.is_none_or(|soft| ceiling <= soft) => BindingLimit {
-            value: Some(ceiling),
-            name: "kern.maxfilesperproc",
-            remedy: "kern.maxfilesperproc",
-        },
-        _ => BindingLimit {
-            value: soft,
-            name: "soft",
-            remedy: "the container runtime's hard RLIMIT_NOFILE",
-        },
+/// The capacity warning, naming every ceiling below the budget so raising
+/// what it names is enough. When no ceiling is short the soft limit itself is
+/// the problem, such as after a failed raise.
+fn nofile_warning(
+    soft: Option<u64>,
+    hard: Option<u64>,
+    ceiling: Option<u64>,
+    sandboxes: usize,
+    per_sandbox: u64,
+    setting: &str,
+) -> Option<String> {
+    let effective = [soft, ceiling].into_iter().flatten().min();
+    let needed = nofile_shortfall(effective, sandboxes, per_sandbox)?;
+    let short = |limit: Option<u64>| limit.is_some_and(|limit| limit < needed);
+    let mut limits = vec![format!("soft={}", display_limit(soft))];
+    let mut remedies = Vec::new();
+    if short(hard) {
+        limits.push(format!("hard={}", display_limit(hard)));
+        remedies.push("the container runtime's hard RLIMIT_NOFILE");
     }
+    if short(ceiling) {
+        limits.push(format!("kern.maxfilesperproc={}", display_limit(ceiling)));
+        remedies.push("kern.maxfilesperproc");
+    }
+    if remedies.is_empty() {
+        remedies.push("the soft RLIMIT_NOFILE");
+    }
+    Some(format!(
+        "open file limit {} is below the ~{needed} descriptors needed for {setting}; raise {} or lower that setting",
+        limits.join(" "),
+        remedies.join(" and ")
+    ))
 }
 
 /// The descriptors `sandboxes` need when `soft` cannot hold them.
@@ -178,25 +190,66 @@ mod tests {
         assert_eq!(nofile_shortfall(None, usize::MAX, u64::MAX), None);
     }
 
+    fn warning(soft: Option<u64>, hard: Option<u64>, ceiling: Option<u64>) -> Option<String> {
+        nofile_warning(soft, hard, ceiling, 1024, 16, "capacity=1024")
+    }
+
+    const SUFFIX: &str = "is below the ~17408 descriptors needed for capacity=1024";
+
     #[test]
-    fn the_kernel_ceiling_binds_at_or_below_the_soft_limit() {
-        for soft in [Some(92_160), Some(200_000), None] {
-            assert_eq!(
-                binding_limit(soft, Some(92_160)).name,
-                "kern.maxfilesperproc"
-            );
-        }
+    fn a_short_hard_limit_is_named() {
         assert_eq!(
-            binding_limit(Some(92_160), Some(92_160)).value,
-            Some(92_160)
+            warning(Some(1024), Some(1024), None).as_deref(),
+            Some(&*format!(
+                "open file limit soft=1024 hard=1024 {SUFFIX}; raise the container runtime's hard RLIMIT_NOFILE or lower that setting"
+            ))
         );
     }
 
     #[test]
-    fn the_soft_limit_binds_below_the_kernel_ceiling() {
-        assert_eq!(binding_limit(Some(1024), Some(92_160)).name, "soft");
-        assert_eq!(binding_limit(Some(1024), None).value, Some(1024));
-        assert_eq!(binding_limit(None, None).value, None);
+    fn a_kernel_ceiling_reached_by_the_raise_is_named() {
+        assert_eq!(
+            warning(Some(12_288), Some(32_768), Some(12_288)).as_deref(),
+            Some(&*format!(
+                "open file limit soft=12288 kern.maxfilesperproc=12288 {SUFFIX}; raise kern.maxfilesperproc or lower that setting"
+            ))
+        );
+    }
+
+    #[test]
+    fn a_kernel_ceiling_below_the_soft_limit_is_named() {
+        assert_eq!(
+            warning(Some(200_000), None, Some(12_288)).as_deref(),
+            Some(&*format!(
+                "open file limit soft=200000 kern.maxfilesperproc=12288 {SUFFIX}; raise kern.maxfilesperproc or lower that setting"
+            ))
+        );
+    }
+
+    #[test]
+    fn both_short_ceilings_are_named() {
+        assert_eq!(
+            warning(Some(12_288), Some(12_288), Some(12_288)).as_deref(),
+            Some(&*format!(
+                "open file limit soft=12288 hard=12288 kern.maxfilesperproc=12288 {SUFFIX}; raise the container runtime's hard RLIMIT_NOFILE and kern.maxfilesperproc or lower that setting"
+            ))
+        );
+    }
+
+    #[test]
+    fn a_soft_limit_left_below_its_ceilings_is_named() {
+        assert_eq!(
+            warning(Some(1024), Some(524_288), None).as_deref(),
+            Some(&*format!(
+                "open file limit soft=1024 {SUFFIX}; raise the soft RLIMIT_NOFILE or lower that setting"
+            ))
+        );
+    }
+
+    #[test]
+    fn limits_that_hold_the_budget_do_not_warn() {
+        assert_eq!(warning(Some(32_768), Some(32_768), Some(92_160)), None);
+        assert_eq!(warning(None, None, None), None);
     }
 
     #[test]
