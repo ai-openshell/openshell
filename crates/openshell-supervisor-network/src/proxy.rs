@@ -1090,6 +1090,7 @@ pub(crate) fn connect_destination_outcome_for_test(
         return "deny".to_string();
     }
     let mut decision = EgressDecision {
+        verified_actor: None,
         intent: EgressIntent::connect(input.host.clone(), input.port),
         action: authorization.action.clone(),
         policy_generation: authorization.generation,
@@ -4072,6 +4073,7 @@ fn authorize_egress_intent_inner(
                 cmdline_paths: Vec<PathBuf>|
      -> EgressDecision {
         EgressDecision {
+            verified_actor: None,
             intent: intent.clone(),
             action: NetworkAction::Deny { reason },
             policy_generation: engine.current_generation(),
@@ -4131,6 +4133,7 @@ fn authorize_egress_intent_inner(
 
     match metrics::authorize_egress(engine, &input) {
         Ok(authorization) => EgressDecision {
+            verified_actor: None,
             intent: intent.clone(),
             action: authorization.action.clone(),
             policy_generation: authorization.generation,
@@ -4179,6 +4182,7 @@ fn evaluate_endpoint_only_opa_inner(engine: &PolicyEngine, intent: EgressIntent)
 
     match metrics::authorize_egress(engine, &input) {
         Ok(authorization) => EgressDecision {
+            verified_actor: None,
             intent,
             action: authorization.action.clone(),
             policy_generation: authorization.generation,
@@ -4194,6 +4198,7 @@ fn evaluate_endpoint_only_opa_inner(engine: &PolicyEngine, intent: EgressIntent)
             cmdline_paths: vec![],
         },
         Err(e) => EgressDecision {
+            verified_actor: None,
             intent,
             action: NetworkAction::Deny {
                 reason: format!("policy evaluation error: {e}"),
@@ -4262,6 +4267,7 @@ fn authorize_supplied_identity_with_denial_inner(
                 process: Option<ProcessInstance>,
                 ancestors: Vec<PathBuf>,
                 cmdline_paths: Vec<PathBuf>| EgressDecision {
+        verified_actor: None,
         intent: intent.clone(),
         action: NetworkAction::Deny { reason },
         policy_generation: engine.current_generation(),
@@ -4323,8 +4329,9 @@ fn authorize_supplied_identity_with_denial_inner(
         ancestors: ancestor_paths.clone(),
         cmdline_paths: identity.cmdline_paths.clone(),
     };
-    let decision = match metrics::authorize_egress(engine, &input) {
+    let mut decision = match metrics::authorize_egress(engine, &input) {
         Ok(authorization) => EgressDecision {
+            verified_actor: None,
             intent,
             action: authorization.action.clone(),
             policy_generation: authorization.generation,
@@ -4345,6 +4352,7 @@ fn authorize_supplied_identity_with_denial_inner(
             identity.cmdline_paths.clone(),
         ),
     };
+    decision.capture_verified_actor(&identity.executable);
     SuppliedIdentityAuthorization {
         decision,
         denial: None,
@@ -4361,6 +4369,7 @@ fn authorize_egress_intent_inner(
     intent: EgressIntent,
 ) -> EgressDecision {
     EgressDecision {
+        verified_actor: None,
         intent,
         action: NetworkAction::Deny {
             reason: "identity binding unavailable on this platform".into(),
@@ -8261,6 +8270,14 @@ process:
         assert_eq!(actor["pid"], 57);
         assert_eq!(actor["created_time"], 1_793_750_400_123_i64);
         assert_eq!(actor["parent_process"]["pid"], 42);
+        assert_eq!(
+            actor["file"],
+            serde_json::json!({
+                "name": "curl",
+                "type_id": 8,
+                "hashes": [{"algorithm_id": 3, "value": "00".repeat(32)}],
+            })
+        );
         assert!(event.format_shorthand().contains("curl(57)"));
     }
 
@@ -15173,6 +15190,7 @@ network_policies:
             })
             .expect("authorize egress");
         let decision = EgressDecision {
+            verified_actor: None,
             intent: EgressIntent::forward_http(host.to_string(), port),
             action: authorization.action.clone(),
             policy_generation: authorization.generation,
@@ -19175,6 +19193,7 @@ network_policies:
                 }
             }
             let decision = EgressDecision {
+                verified_actor: None,
                 intent: EgressIntent::connect("203.0.113.10".to_string(), 443),
                 action: authorization.action.clone(),
                 policy_generation: authorization.generation,

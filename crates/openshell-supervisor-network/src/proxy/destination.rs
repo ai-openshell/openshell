@@ -613,6 +613,7 @@ mod tests {
             EgressDecision, EgressIntent, EndpointDecision, ProcessIdentityEvidence,
         };
         let mut decision = EgressDecision {
+            verified_actor: None,
             intent: EgressIntent::transparent_tcp("example.test".into(), 443),
             action: crate::policy_types::NetworkAction::Allow {
                 matched_policy: None,

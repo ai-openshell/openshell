@@ -13,9 +13,10 @@
 
 use super::destination::DestinationValidationPlan;
 use crate::policy_types::NetworkAction;
-use openshell_isolation_interface::contract::ProcessInstance;
+use openshell_isolation_interface::contract::{ExecutableIdentity, ProcessInstance};
 use openshell_ocsf::{FirewallRule, Process};
 use std::path::PathBuf;
+use std::sync::Arc;
 
 #[derive(Debug, Clone)]
 pub(super) struct L7ConfigSnapshot {
@@ -181,6 +182,8 @@ pub(super) struct EgressDecision {
     pub(super) ancestors: Vec<PathBuf>,
     /// Cmdline-derived absolute paths (for script detection).
     pub(super) cmdline_paths: Vec<PathBuf>,
+    /// OCSF actor captured after executable integrity verification.
+    pub(super) verified_actor: Option<Arc<Process>>,
 }
 
 /// The engine and policy generation behind a decision, recorded on its OCSF
@@ -244,8 +247,16 @@ impl EgressDecision {
         join_paths(&self.cmdline_paths, ", ")
     }
 
+    /// Capture the actor after the identity cache accepts the executable evidence.
+    pub(super) fn capture_verified_actor(&mut self, executable: &ExecutableIdentity) {
+        self.verified_actor = Some(Arc::new(executable_file(self.actor_process(), executable)));
+    }
+
     /// OCSF actor for the process that owns the connection.
     pub(super) fn actor_process(&self) -> Process {
+        if let Some(actor) = &self.verified_actor {
+            return Process::clone(actor);
+        }
         actor_process(
             &self.binary_display(),
             &self.pid_display(),
@@ -254,6 +265,19 @@ impl EgressDecision {
             self.process,
         )
     }
+}
+
+fn executable_file(process: Process, executable: &ExecutableIdentity) -> Process {
+    let Some(digest) = executable.digest else {
+        return process;
+    };
+    let name = executable
+        .path
+        .file_name()
+        .unwrap_or(executable.path.as_os_str())
+        .to_string_lossy()
+        .into_owned();
+    process.with_executable_sha256(name, digest.to_string())
 }
 
 pub(super) fn actor_process(
@@ -366,6 +390,7 @@ mod tests {
 
     fn decision(intent: EgressIntent, action: NetworkAction) -> EgressDecision {
         EgressDecision {
+            verified_actor: None,
             intent,
             action,
             policy_generation: 1,

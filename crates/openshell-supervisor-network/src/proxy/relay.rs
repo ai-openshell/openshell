@@ -481,6 +481,7 @@ mod tests {
 
     fn decision(policy_generation: u64) -> EgressDecision {
         EgressDecision {
+            verified_actor: None,
             intent: EgressIntent::connect("example.com".to_string(), 80),
             action: NetworkAction::Allow {
                 matched_policy: Some("test".to_string()),
@@ -882,6 +883,7 @@ network_policies:
     /// Authorize curl to example.com:80 the way the CONNECT adapter does.
     fn authorized_decision(engine: &OpaEngine) -> EgressDecision {
         let mut decision = EgressDecision {
+            verified_actor: None,
             intent: EgressIntent::connect("example.com".to_string(), 80),
             action: NetworkAction::Deny {
                 reason: String::new(),
