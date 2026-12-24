@@ -112,20 +112,38 @@ const BASE_DESCRIPTORS: u64 = 1024;
 /// it after [`raise_nofile_limit`], so it reports only a limit that could not
 /// be raised far enough.
 pub fn warn_if_nofile_limit_below(sandboxes: usize, per_sandbox: u64, setting: &str) {
-    let soft = getrlimit(Resource::Nofile).current;
-    let (limit, name, remedy) = match kernel_ceiling() {
-        Some(ceiling) if soft.is_none_or(|soft| ceiling < soft) => (
-            Some(ceiling),
-            "kern.maxfilesperproc",
-            "kern.maxfilesperproc",
-        ),
-        _ => (soft, "soft", "the container runtime's hard RLIMIT_NOFILE"),
-    };
-    if let Some(needed) = nofile_shortfall(limit, sandboxes, per_sandbox) {
+    let limit = binding_limit(getrlimit(Resource::Nofile).current, kernel_ceiling());
+    if let Some(needed) = nofile_shortfall(limit.value, sandboxes, per_sandbox) {
         tracing::warn!(
-            "open file limit {name}={} is below the ~{needed} descriptors needed for {setting}; raise {remedy} or lower that setting",
-            display_limit(limit)
+            "open file limit {}={} is below the ~{needed} descriptors needed for {setting}; raise {} or lower that setting",
+            limit.name,
+            display_limit(limit.value),
+            limit.remedy
         );
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct BindingLimit {
+    value: Option<u64>,
+    name: &'static str,
+    remedy: &'static str,
+}
+
+/// The limit that caps descriptors. The kernel ceiling wins ties: a soft limit
+/// raised to it cannot grow until the ceiling does.
+fn binding_limit(soft: Option<u64>, ceiling: Option<u64>) -> BindingLimit {
+    match ceiling {
+        Some(ceiling) if soft.is_none_or(|soft| ceiling <= soft) => BindingLimit {
+            value: Some(ceiling),
+            name: "kern.maxfilesperproc",
+            remedy: "kern.maxfilesperproc",
+        },
+        _ => BindingLimit {
+            value: soft,
+            name: "soft",
+            remedy: "the container runtime's hard RLIMIT_NOFILE",
+        },
     }
 }
 
@@ -158,6 +176,27 @@ mod tests {
         assert_eq!(nofile_shortfall(Some(3072), 128, 16), None);
         assert_eq!(nofile_shortfall(Some(524_288), 1024, 16), None);
         assert_eq!(nofile_shortfall(None, usize::MAX, u64::MAX), None);
+    }
+
+    #[test]
+    fn the_kernel_ceiling_binds_at_or_below_the_soft_limit() {
+        for soft in [Some(92_160), Some(200_000), None] {
+            assert_eq!(
+                binding_limit(soft, Some(92_160)).name,
+                "kern.maxfilesperproc"
+            );
+        }
+        assert_eq!(
+            binding_limit(Some(92_160), Some(92_160)).value,
+            Some(92_160)
+        );
+    }
+
+    #[test]
+    fn the_soft_limit_binds_below_the_kernel_ceiling() {
+        assert_eq!(binding_limit(Some(1024), Some(92_160)).name, "soft");
+        assert_eq!(binding_limit(Some(1024), None).value, Some(1024));
+        assert_eq!(binding_limit(None, None).value, None);
     }
 
     #[test]
