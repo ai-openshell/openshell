@@ -1986,6 +1986,14 @@ Sandbox controller, and a deployment with no `kubevirt` profile never calls the
 KubeVirt API. Build the guest image with `e2e/kubevirt/build-guest-image.sh`;
 see `e2e/kubevirt/README.md` for the acceptance lane and current limits.
 
+Security posture: the prepared image cache is shared read-only across
+sandboxes (the claim is mounted read-only in the virt-launcher pod), and the
+guest is offered no nested virtualization (`vmx`/`svm` are disabled in the VM
+spec). Operators should also keep node kernels patched, keep nested
+virtualization off on nodes that do not need it (`kvm_intel`/`kvm_amd`
+`nested=0`), and avoid placing sandboxes of different tenants on the same
+node.
+
 ### Sandbox identity through the SPIFFE Broker API
 
 For shared-supervisor Kubernetes sandboxes, the gateway can obtain sandbox
