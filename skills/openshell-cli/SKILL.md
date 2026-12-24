@@ -556,7 +556,7 @@ Check whether the command ran before retrying work with side effects. Use
 If the sandbox is `Provisioning` or `Starting`, such as during a shared
 supervisor takeover, exec waits up to 45 seconds for it to reach `Ready` before
 starting the command (`--exec-wait-timeout SECONDS` or
-`OPENSHELL_EXEC_WAIT_TIMEOUT`; `--no-exec-wait` fails immediately). Any other
+`OPENSHELL_EXEC_WAIT_TIMEOUT`; `0` fails immediately). Any other
 phase fails immediately, and wait progress goes to stderr.
 Use `--env` only for non-secret values. Attach credentials to the sandbox with a
 provider instead of passing API keys, tokens, or other secrets to `sandbox exec`.

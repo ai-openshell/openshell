@@ -362,6 +362,72 @@ fn require_ready_sandbox(sandbox: &Sandbox) -> Result<(), Status> {
     }
 }
 
+/// How long exec waits for a sandbox in `Provisioning` or `Starting`, such as
+/// during a supervisor takeover, before rejecting it as not ready. Matches the
+/// CLI's default wait.
+const EXEC_READY_WAIT: std::time::Duration = std::time::Duration::from_secs(45);
+
+/// Exec's readiness gate. An admitted request (one with a `request_id`) holds
+/// one of the gateway-wide admission workers, so it keeps failing fast rather
+/// than starve every other mutation during a takeover.
+async fn ready_for_exec(
+    state: &ServerState,
+    sandbox: Sandbox,
+    completion: Option<&super::mutation_replay::Completion>,
+) -> Result<Sandbox, Status> {
+    if completion.is_some() {
+        return require_ready_sandbox(&sandbox).map(|()| sandbox);
+    }
+    wait_for_ready_sandbox(state, sandbox, EXEC_READY_WAIT).await
+}
+
+/// Wait for the resolved sandbox to become `Ready` before exec opens a relay.
+///
+/// Only `Provisioning` and `Starting` wait; every other phase is decided at
+/// once. The wait follows the resolved sandbox ID, so a same-name replacement
+/// never receives the command. It sleeps on the sandbox watch bus, whose store
+/// poller also reports other replicas' writes, so a waiting exec costs one
+/// read per change of its sandbox and nothing while that sandbox is `Ready`.
+async fn wait_for_ready_sandbox(
+    state: &ServerState,
+    sandbox: Sandbox,
+    budget: std::time::Duration,
+) -> Result<Sandbox, Status> {
+    use tokio::sync::broadcast::error::RecvError;
+
+    let waitable = |sandbox: &Sandbox| {
+        openshell_core::exec_wait::exec_wait_is_waitable(
+            SandboxPhase::try_from(sandbox.phase()).unwrap_or(SandboxPhase::Unknown),
+        )
+    };
+    if !waitable(&sandbox) {
+        return require_ready_sandbox(&sandbox).map(|()| sandbox);
+    }
+    let sandbox_id = sandbox.object_id().to_string();
+    let deadline = tokio::time::Instant::now() + budget;
+    let mut changes = state.sandbox_watch_bus.subscribe(&sandbox_id);
+    loop {
+        // Read after subscribing so a change made in between is not missed.
+        let current = state
+            .store
+            .get_message::<Sandbox>(&sandbox_id)
+            .await
+            .map_err(|e| Status::internal(format!("fetch sandbox failed: {e}")))?
+            .ok_or_else(|| Status::not_found("sandbox not found"))?;
+        if !waitable(&current) {
+            return require_ready_sandbox(&current).map(|()| current);
+        }
+        match tokio::time::timeout_at(deadline, changes.recv()).await {
+            Err(_elapsed) => return require_ready_sandbox(&current).map(|()| current),
+            Ok(Ok(()) | Err(RecvError::Lagged(_))) => {}
+            // Deleting a sandbox closes its bus entry; the next read reports it.
+            Ok(Err(RecvError::Closed)) => {
+                changes = state.sandbox_watch_bus.subscribe(&sandbox_id);
+            }
+        }
+    }
+}
+
 fn generate_routable_name() -> String {
     let name = petname::petname(2, "-").unwrap_or_else(generate_name);
     let mut truncated = &name[..name.len().min(MAX_ROUTABLE_NAME_LEN)];
@@ -4221,7 +4287,7 @@ pub(super) async fn handle_exec_sandbox(
         completion.ensure_target(sandbox.object_id())?;
     }
 
-    require_ready_sandbox(&sandbox)?;
+    let sandbox = ready_for_exec(state, sandbox, completion.as_ref()).await?;
 
     // Open a relay channel through the supervisor session. Use a 15s
     // session-wait timeout, enough to cover a transient supervisor reconnect
@@ -4857,7 +4923,7 @@ pub(super) async fn handle_exec_sandbox_interactive_start(
         completion.ensure_target(sandbox.object_id())?;
     }
 
-    require_ready_sandbox(&sandbox)?;
+    let sandbox = ready_for_exec(state, sandbox, completion.as_ref()).await?;
 
     let (channel_id, relay_rx) = crate::supervisor_session::open_routed_relay_with_target(
         state,
@@ -5907,6 +5973,105 @@ mod tests {
         let info = details.error_info().expect("error reason");
         assert_eq!(info.reason, openshell_core::rpc_error::SANDBOX_NOT_READY);
         assert_eq!(info.domain, openshell_core::rpc_error::ERROR_DOMAIN);
+    }
+
+    async fn put_sandbox_in_phase(state: &ServerState, name: &str, phase: SandboxPhase) -> Sandbox {
+        let mut sandbox = test_sandbox(name, Vec::new());
+        sandbox.set_phase(phase as i32);
+        state.store.put_message(&sandbox).await.unwrap();
+        sandbox
+    }
+
+    fn assert_not_ready(status: &Status) {
+        let details = openshell_core::rpc_error::decode_details(status).expect("details");
+        let info = details.error_info().expect("error reason");
+        assert_eq!(info.reason, openshell_core::rpc_error::SANDBOX_NOT_READY);
+    }
+
+    #[tokio::test]
+    async fn exec_wait_decides_non_waitable_phases_at_once() {
+        let state = test_server_state().await;
+        let ready = put_sandbox_in_phase(&state, "ready", SandboxPhase::Ready).await;
+        let stopped = put_sandbox_in_phase(&state, "stopped", SandboxPhase::Stopped).await;
+        let long = std::time::Duration::from_mins(1);
+
+        let started = std::time::Instant::now();
+        wait_for_ready_sandbox(&state, ready, long)
+            .await
+            .expect("Ready passes");
+        let status = wait_for_ready_sandbox(&state, stopped, long)
+            .await
+            .expect_err("Stopped never waits");
+        assert_not_ready(&status);
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    }
+
+    #[tokio::test]
+    async fn exec_wait_proceeds_once_the_takeover_reports_ready() {
+        let state = test_server_state().await;
+        let provisioning =
+            put_sandbox_in_phase(&state, "takeover", SandboxPhase::Provisioning).await;
+        let waiter = {
+            let state = Arc::clone(&state);
+            tokio::spawn(async move {
+                wait_for_ready_sandbox(&state, provisioning, std::time::Duration::from_secs(30))
+                    .await
+            })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(!waiter.is_finished(), "Provisioning waits");
+
+        let ready = put_sandbox_in_phase(&state, "takeover", SandboxPhase::Ready).await;
+        state.sandbox_watch_bus.notify(ready.object_id());
+        let sandbox = tokio::time::timeout(std::time::Duration::from_secs(5), waiter)
+            .await
+            .expect("the change wakes the wait")
+            .unwrap()
+            .expect("Ready passes");
+        assert_eq!(sandbox.object_id(), ready.object_id());
+        assert_eq!(sandbox.phase(), SandboxPhase::Ready as i32);
+    }
+
+    #[tokio::test]
+    async fn exec_wait_rejects_when_the_budget_runs_out() {
+        let state = test_server_state().await;
+        let provisioning = put_sandbox_in_phase(&state, "stuck", SandboxPhase::Starting).await;
+        let status =
+            wait_for_ready_sandbox(&state, provisioning, std::time::Duration::from_millis(50))
+                .await
+                .expect_err("a sandbox that never leaves Starting is rejected");
+        assert_not_ready(&status);
+    }
+
+    #[tokio::test]
+    async fn exec_wait_never_switches_to_a_same_name_replacement() {
+        let state = test_server_state().await;
+        let original = put_sandbox_in_phase(&state, "reused", SandboxPhase::Provisioning).await;
+        let waiter = {
+            let state = Arc::clone(&state);
+            let original = original.clone();
+            tokio::spawn(async move {
+                wait_for_ready_sandbox(&state, original, std::time::Duration::from_secs(30)).await
+            })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+        state
+            .store
+            .delete(Sandbox::object_type(), original.object_id())
+            .await
+            .unwrap();
+        let mut replacement = test_sandbox("reused", Vec::new());
+        replacement.metadata.as_mut().unwrap().id = "sandbox-reused-replacement".to_string();
+        state.store.put_message(&replacement).await.unwrap();
+        state.sandbox_watch_bus.notify(original.object_id());
+
+        let status = tokio::time::timeout(std::time::Duration::from_secs(5), waiter)
+            .await
+            .expect("the deletion wakes the wait")
+            .unwrap()
+            .expect_err("the Ready replacement is not the resolved sandbox");
+        assert_eq!(status.code(), tonic::Code::NotFound);
     }
     use crate::grpc::test_support::{
         authed_request, test_server_state, test_server_state_with_compute_driver,

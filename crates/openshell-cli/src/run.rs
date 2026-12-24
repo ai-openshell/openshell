@@ -585,8 +585,7 @@ fn resolve_create_retry_timeout(flag_secs: Option<u32>) -> Duration {
 /// the environment.
 ///
 /// The flag wins; `OPENSHELL_EXEC_WAIT_TIMEOUT` follows the create-retry
-/// precedent; the default waits 45 seconds. A zero budget disables the wait,
-/// which `--no-exec-wait` selects and `--exec-wait-timeout 0` also expresses.
+/// precedent; the default waits 45 seconds. A zero budget disables the wait.
 /// Both sources are clamped to 24 hours.
 fn resolve_exec_wait_timeout(flag_secs: Option<u32>) -> Duration {
     resolve_budget(
@@ -2775,12 +2774,21 @@ fn rewait_stopped_report(name: &str, waited: Duration) -> miette::Report {
     )
 }
 
+/// Exec's failure when its sandbox name now resolves to another sandbox: the
+/// command and its stdin must never reach a same-name replacement.
+fn sandbox_replaced_report(name: &str) -> miette::Report {
+    miette::miette!(
+        "sandbox '{name}' was replaced by a new sandbox with the same name while exec waited \
+         for it; the command was not run"
+    )
+}
+
 /// Wait until `sandbox` reaches `Ready`, or stop on a phase exec cannot use.
 ///
 /// `sandbox` is the snapshot from the name resolution. With `wait`, polls
 /// `GetSandbox` with the shared jittered backoff until the sandbox is `Ready`
 /// or the budget runs out; without it, only an already-`Ready` snapshot passes,
-/// which preserves the instant failure `--no-exec-wait` selects. Every phase
+/// which preserves the instant failure a zero budget selects. Every phase
 /// other than `Provisioning` and `Starting` fails immediately, so a stopped or
 /// suspended sandbox cannot burn the budget. Progress lines go to stderr so
 /// structured stdout stays parseable. Returns the ready snapshot and the owner
@@ -2862,6 +2870,9 @@ async fn wait_for_sandbox_ready(
                 Ok(result) => result.into_diagnostic()?,
             };
         let (observed, owner) = observed;
+        if observed.object_id() != sandbox.object_id() {
+            return Err(sandbox_replaced_report(&name));
+        }
         sandbox = observed;
         if owner.is_some() {
             replica = owner;
@@ -2883,6 +2894,7 @@ async fn wait_for_sandbox_ready(
 fn rewait_after_readiness_rejection<'a>(
     client: &'a mut GrpcClient,
     name: &'a str,
+    sandbox_id: &'a str,
     workspace: &'a str,
     wait: ExecWait,
     rejection: &'a Status,
@@ -2937,6 +2949,9 @@ fn rewait_after_readiness_rejection<'a>(
                     }
                 }
             };
+            if observed.object_id() != sandbox_id {
+                return Err(sandbox_replaced_report(name));
+            }
             let (_, polled_owner) =
                 wait_for_sandbox_ready(client, observed, workspace, Some(wait)).await?;
             Ok(polled_owner.or(fetched_owner))
@@ -3145,8 +3160,15 @@ pub async fn sandbox_exec_grpc(
         .filter(|status| server_readiness_rejection(status))
         .cloned();
     if let (Some(wait), Some(request), Some(rejection)) = (exec_wait, resend.take(), rejection) {
-        if let Some(owner) =
-            rewait_after_readiness_rejection(&mut client, name, workspace, wait, &rejection).await?
+        if let Some(owner) = rewait_after_readiness_rejection(
+            &mut client,
+            name,
+            sandbox.object_id(),
+            workspace,
+            wait,
+            &rejection,
+        )
+        .await?
         {
             replica = Some(owner);
         }
@@ -3677,6 +3699,7 @@ async fn sandbox_exec_streaming_grpc(
         let owner = rewait_after_readiness_rejection(
             &mut client,
             sandbox.object_name(),
+            sandbox.object_id(),
             workspace,
             wait,
             &rejection,
@@ -8956,7 +8979,7 @@ mod tests {
         assert_eq!(
             resolve_exec_wait_timeout(Some(0)),
             Duration::ZERO,
-            "--exec-wait-timeout 0 disables the wait like --no-exec-wait"
+            "--exec-wait-timeout 0 disables the wait"
         );
         assert_eq!(
             resolve_exec_wait_timeout(Some(u32::MAX)),

@@ -133,9 +133,9 @@ const MIN_FINAL_POLL: Duration = Duration::from_millis(50);
 /// Returns the normal jittered delay when it fits strictly inside
 /// `remaining_budget`. Otherwise sleeps at most half the remainder, so the
 /// bounded read keeps a proportional share of the budget, and never less than
-/// [`MIN_FINAL_POLL`] when the remainder allows it. This keeps polling until
-/// the deadline without a sub-millisecond halving cascade. Returns `None` only
-/// when no time remains.
+/// [`MIN_FINAL_POLL`]. Returns `None` once half the remainder is below that
+/// floor: further polls could only halve toward zero, a burst of reads every
+/// waiting exec would send to a recovering gateway at once.
 #[must_use]
 pub fn exec_wait_poll_delay_within(
     poll_attempt: u32,
@@ -143,7 +143,7 @@ pub fn exec_wait_poll_delay_within(
     remaining_budget: Duration,
 ) -> Option<Duration> {
     let half = remaining_budget / 2;
-    if half.is_zero() {
+    if half < MIN_FINAL_POLL {
         return None;
     }
     let delay = exec_wait_poll_delay(poll_attempt, seed);
@@ -151,7 +151,7 @@ pub fn exec_wait_poll_delay_within(
         return Some(delay);
     }
     let sleep = remaining_budget.saturating_sub(READ_RESERVE).min(half);
-    Some(sleep.max(MIN_FINAL_POLL.min(half)))
+    Some(sleep.max(MIN_FINAL_POLL))
 }
 
 /// Suffix appended to an exec failure that ended the readiness wait.
@@ -318,7 +318,7 @@ mod tests {
             (Duration::from_millis(500), Duration::from_millis(250)),
             (Duration::from_millis(150), Duration::from_millis(50)),
             (Duration::from_millis(120), Duration::from_millis(50)),
-            (Duration::from_millis(80), Duration::from_millis(40)),
+            (Duration::from_millis(100), Duration::from_millis(50)),
         ] {
             assert_eq!(
                 sleep_of(plan_exec_wait(SandboxPhase::Provisioning, 0, 7, remaining)),
@@ -326,6 +326,11 @@ mod tests {
                 "remaining budget {remaining:?}"
             );
         }
+        assert_eq!(
+            plan_exec_wait(SandboxPhase::Provisioning, 0, 7, Duration::from_millis(99)),
+            ExecWaitPlan::Stop,
+            "a tail shorter than two floor polls stops instead of halving toward zero"
+        );
     }
 
     #[test]

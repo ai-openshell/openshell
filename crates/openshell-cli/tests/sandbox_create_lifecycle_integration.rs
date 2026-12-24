@@ -6343,14 +6343,66 @@ async fn sandbox_exec_does_not_rewait_without_a_wait() {
         outcomes.push_back(ExecOutcome::Exit(0));
     }
 
-    let output = run_cli_sandbox_exec(&server, &["--no-exec-wait"]).await;
+    let output = run_cli_sandbox_exec(&server, &["--exec-wait-timeout", "0"]).await;
     assert!(!output.status.success(), "the rejection must stay fatal");
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("sandbox is not ready"), "{stderr}");
     assert_eq!(
         server.openshell.state.exec_requests.lock().await.len(),
         1,
-        "--no-exec-wait must not resend the exec"
+        "a disabled wait must not resend the exec"
+    );
+}
+
+#[tokio::test]
+async fn sandbox_exec_wait_never_runs_on_a_same_name_replacement() {
+    let server = run_server().await;
+    {
+        let mut script = server.openshell.state.get_sandbox_script.lock().await;
+        script.push_back(GetSandboxOutcome::Phase(SandboxPhase::Provisioning));
+        script.push_back(GetSandboxOutcome::Holder {
+            id: "replacement-sandbox",
+            phase: SandboxPhase::Ready,
+        });
+    }
+
+    let output = run_cli_sandbox_exec(&server, &[]).await;
+    assert!(!output.status.success(), "the replacement must not run it");
+    let flat = flatten_report(&output.stderr);
+    assert!(flat.contains("was replaced"), "{flat}");
+    assert!(
+        server.openshell.state.exec_requests.lock().await.is_empty(),
+        "the exec must never be issued"
+    );
+}
+
+#[tokio::test]
+async fn sandbox_exec_rewait_never_resends_to_a_same_name_replacement() {
+    let server = run_server().await;
+    {
+        let mut outcomes = server.openshell.state.exec_outcomes.lock().await;
+        outcomes.push_back(ExecOutcome::Reject(Status::failed_precondition(
+            "sandbox is not ready",
+        )));
+        outcomes.push_back(ExecOutcome::Exit(0));
+    }
+    {
+        let mut script = server.openshell.state.get_sandbox_script.lock().await;
+        script.push_back(GetSandboxOutcome::Phase(SandboxPhase::Ready));
+        script.push_back(GetSandboxOutcome::Holder {
+            id: "replacement-sandbox",
+            phase: SandboxPhase::Ready,
+        });
+    }
+
+    let output = run_cli_sandbox_exec(&server, &[]).await;
+    assert!(!output.status.success(), "the replacement must not run it");
+    let flat = flatten_report(&output.stderr);
+    assert!(flat.contains("was replaced"), "{flat}");
+    assert_eq!(
+        server.openshell.state.exec_requests.lock().await.len(),
+        1,
+        "only the rejected exec may be issued"
     );
 }
 
