@@ -638,6 +638,92 @@ mod tests {
         assert!(rx.try_recv().is_err());
     }
     #[tokio::test]
+    async fn sandbox_token_failures_only_route_to_existing_log_owners() {
+        use openshell_ocsf::{AuthenticationBuilder, Service, StatusId, User};
+
+        let state = crate::grpc::test_support::test_server_state().await;
+        let (watched_tx, mut watched_rx) = mpsc::channel(4);
+        state.supervisor_sessions.register(
+            "sb-watched".into(),
+            "session-watched".into(),
+            watched_tx,
+            tokio::sync::oneshot::channel().0,
+        );
+        state
+            .supervisor_sessions
+            .set_log_retrieval("sb-watched", "session-watched", true);
+        let (closed_tx, closed_rx) = mpsc::channel(4);
+        state.supervisor_sessions.register(
+            "sb-closed".into(),
+            "session-closed".into(),
+            closed_tx,
+            tokio::sync::oneshot::channel().0,
+        );
+        state
+            .supervisor_sessions
+            .set_log_retrieval("sb-closed", "session-closed", true);
+        drop(closed_rx);
+
+        let forwarder = SandboxRecordForwarder::new();
+        let (tx, mut rx) = mpsc::channel(8);
+        *forwarder.destination.lock().unwrap() = Some(tx);
+        let capture = openshell_ocsf::test_support::OcsfCapture::default();
+        let subscriber = tracing_subscriber::registry()
+            .with(forwarder.layer())
+            .with(capture.clone());
+
+        let sandbox_ids = ["sb-watched", "sb-unseen", "sb-closed"];
+        tracing::subscriber::with_default(subscriber, || {
+            for sandbox_id in sandbox_ids {
+                let ctx = crate::gateway_ocsf::context(sandbox_id, "");
+                openshell_ocsf::ocsf_emit!(
+                    AuthenticationBuilder::new(
+                        &ctx,
+                        User::unidentified(),
+                        Service::new("openshell-gateway"),
+                    )
+                    .auth_protocol_other("sandbox_jwt")
+                    .status(StatusId::Failure)
+                    .status_detail("unknown_identity")
+                    .build()
+                );
+            }
+        });
+
+        let events = capture.events();
+        assert_eq!(events.len(), sandbox_ids.len());
+        for (event, sandbox_id) in events.iter().zip(sandbox_ids) {
+            assert_eq!(event.sandbox_id(), Some(sandbox_id));
+        }
+
+        let mut outcomes = Vec::new();
+        for sandbox_id in sandbox_ids {
+            let Delivery { id, event, .. } = rx.try_recv().unwrap();
+            assert_eq!(id, sandbox_id);
+            outcomes.push(forward_record(&state, &id, event).await);
+        }
+        assert!(rx.try_recv().is_err());
+
+        assert_eq!(outcomes[0].as_ref().unwrap(), &"control_stream");
+        assert!(matches!(
+            watched_rx.try_recv().unwrap().payload,
+            Some(openshell_core::proto::gateway_message::Payload::ForwardedRecord(_))
+        ));
+        for outcome in &outcomes[1..] {
+            assert_eq!(
+                outcome.as_ref().unwrap_err().status.code(),
+                tonic::Code::Unavailable
+            );
+        }
+        assert_eq!(outcomes[1].as_ref().unwrap_err().stage, "no_owner");
+        // A signed subject can name a deleted sandbox: its rejection must not
+        // create gateway-side history or a session for it.
+        assert!(!state.supervisor_sessions.has_session("sb-unseen"));
+        assert!(!state.supervisor_sessions.legacy_logs.contains("sb-unseen"));
+        assert!(!state.supervisor_sessions.legacy_logs.contains("sb-closed"));
+    }
+
+    #[tokio::test]
     async fn control_stream_delivery_needs_no_reverse_relay_or_acknowledgment() {
         let state = crate::grpc::test_support::test_server_state().await;
         let (tx, mut rx) = mpsc::channel(1);
