@@ -630,9 +630,11 @@ pub fn render_volumes(
         // It reaches the guest as a read-only virtio-fs share below, never as
         // a raw block disk, so the guest loop-mounts a filesystem the driver
         // formatted rather than a device the workload could have supplied.
+        // The claim is shared per image reference, so the volume itself is
+        // read-only: KubeVirt copies the flag to the launcher pod's mount.
         serde_json::json!({
             "name": "imagedisk",
-            "persistentVolumeClaim": {"claimName": image_disk_pvc}
+            "persistentVolumeClaim": {"claimName": image_disk_pvc, "readOnly": true}
         }),
         // The writable overlay upper: an emptyDisk is a fresh, sparse disk
         // per boot, so the workload's writes to its root filesystem are
@@ -1618,11 +1620,15 @@ mod tests {
             vec!["imagedisk", "writable", "cloudinit", "workspace"]
         );
         // The workload image disk is a read-only virtio-fs share of a
-        // filesystem claim: never a raw disk, so the guest mounts a
-        // filesystem the driver's prep Job made.
+        // filesystem claim, and the claim is shared per image reference, so
+        // the volume itself must be read-only.
         assert_eq!(
             volumes[0]["persistentVolumeClaim"]["claimName"],
             "os-image-0123456789ab"
+        );
+        assert_eq!(
+            volumes[0]["persistentVolumeClaim"]["readOnly"], true,
+            "the shared image claim must mount read-only in the launcher pod"
         );
         // The writable upper is a fresh emptyDisk per boot (the per-boot
         // wipe), sized by config.
