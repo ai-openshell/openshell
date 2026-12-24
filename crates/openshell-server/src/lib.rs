@@ -3015,8 +3015,9 @@ const SUPERVISOR_POOL_WITHOUT_HOST: &str = "openshell.gateway.supervisor_pool tu
      supervisor pool, but no compute driver hosts sandboxes on it; set the Kubernetes driver's \
      supervisor_topology = \"gateway\" or remove the table";
 
-/// Descriptors the gateway holds per sandbox on a shared supervisor: the
-/// sandbox's session connection, with headroom for client connections.
+/// Descriptors the gateway holds per sandbox on a shared supervisor in
+/// steady state: the sandbox's session connection, with headroom for client
+/// connections. A replica can hold more sessions while another fails over.
 #[cfg(unix)]
 const GATEWAY_DESCRIPTORS_PER_SANDBOX: u64 = 2;
 

@@ -5,13 +5,44 @@
 
 use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
 
-/// Soft limit used when the hard limit is unlimited. Linux rejects values
-/// above `fs.nr_open`, whose default is 2^20; macOS rejects values above
-/// `OPEN_MAX`.
+/// Soft limit used when neither the hard limit nor the kernel bounds it.
+/// Linux rejects values above `fs.nr_open`, whose default is 2^20; macOS
+/// accepts `OPEN_MAX` when `kern.maxfilesperproc` cannot be read.
 #[cfg(not(target_os = "macos"))]
 const UNLIMITED_HARD_TARGET: u64 = 1 << 20;
 #[cfg(target_os = "macos")]
 const UNLIMITED_HARD_TARGET: u64 = 10_240;
+
+/// The kernel's per-process descriptor ceiling. macOS enforces
+/// `kern.maxfilesperproc` even when `RLIMIT_NOFILE` reports more and rejects
+/// a soft limit above it.
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+fn kernel_ceiling() -> Option<u64> {
+    let mut value: libc::c_int = 0;
+    let mut size = size_of::<libc::c_int>();
+    // SAFETY: the name is NUL-terminated, `value` is a writable `c_int` of
+    // `size` bytes, and no new value is set.
+    let status = unsafe {
+        libc::sysctlbyname(
+            c"kern.maxfilesperproc".as_ptr(),
+            (&raw mut value).cast(),
+            &raw mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if status == 0 {
+        u64::try_from(value).ok().filter(|&ceiling| ceiling > 0)
+    } else {
+        None
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn kernel_ceiling() -> Option<u64> {
+    None
+}
 
 /// Open file limits around [`try_raise_nofile_limit`]. `None` is unlimited.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,13 +79,11 @@ pub fn raise_nofile_limit() {
 /// The kernel rejected the new soft limit.
 pub fn try_raise_nofile_limit() -> std::io::Result<NofileLimit> {
     let current = getrlimit(Resource::Nofile);
-    let target = current.maximum.map_or(UNLIMITED_HARD_TARGET, |hard| {
-        if cfg!(target_os = "macos") {
-            hard.min(UNLIMITED_HARD_TARGET)
-        } else {
-            hard
-        }
-    });
+    let target = [current.maximum, kernel_ceiling()]
+        .into_iter()
+        .flatten()
+        .min()
+        .unwrap_or(UNLIMITED_HARD_TARGET);
     if current.current.is_some_and(|soft| soft < target) {
         setrlimit(
             Resource::Nofile,
@@ -76,7 +105,7 @@ pub fn try_raise_nofile_limit() -> std::io::Result<NofileLimit> {
 /// log files, TLS material, and database and collector connections.
 const BASE_DESCRIPTORS: u64 = 1024;
 
-/// Warn when the soft `RLIMIT_NOFILE` cannot hold a configured capacity.
+/// Warn when the effective open file limit cannot hold a configured capacity.
 ///
 /// The capacity is `per_sandbox` descriptors for each of `sandboxes`
 /// sandboxes; `setting` names the configuration that sets `sandboxes`. Call
@@ -84,10 +113,18 @@ const BASE_DESCRIPTORS: u64 = 1024;
 /// be raised far enough.
 pub fn warn_if_nofile_limit_below(sandboxes: usize, per_sandbox: u64, setting: &str) {
     let soft = getrlimit(Resource::Nofile).current;
-    if let Some(needed) = nofile_shortfall(soft, sandboxes, per_sandbox) {
+    let (limit, name, remedy) = match kernel_ceiling() {
+        Some(ceiling) if soft.is_none_or(|soft| ceiling < soft) => (
+            Some(ceiling),
+            "kern.maxfilesperproc",
+            "kern.maxfilesperproc",
+        ),
+        _ => (soft, "soft", "the container runtime's hard RLIMIT_NOFILE"),
+    };
+    if let Some(needed) = nofile_shortfall(limit, sandboxes, per_sandbox) {
         tracing::warn!(
-            "open file limit soft={} is below the ~{needed} descriptors needed for {setting}; raise the container runtime's hard RLIMIT_NOFILE or lower that setting",
-            display_limit(soft)
+            "open file limit {name}={} is below the ~{needed} descriptors needed for {setting}; raise {remedy} or lower that setting",
+            display_limit(limit)
         );
     }
 }

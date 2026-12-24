@@ -1015,7 +1015,7 @@ max_members_per_gateway = 32
 
 The gateway never places more than `max_instances_per_member` sandboxes on one supervisor and refuses a create when every supervisor is full. The pool runs at most live gateway replicas × `max_members_per_gateway` × `max_instances_per_member` sandboxes, never more than 131,072. Start each supervisor with the same cap through `--pool-max-instances` or `OPENSHELL_SUPERVISOR_POOL_MAX_INSTANCES`; the chart sets it. Values outside the ranges fail at startup.
 
-The gateway and each supervisor raise their soft open file limit (`RLIMIT_NOFILE`) to the hard limit at startup and log both. A supervisor needs about 16 descriptors per sandbox and the gateway about 2. If the hard limit is too low for the configured capacity, each logs a warning naming the setting to lower. Raise the container runtime's hard limit, such as `LimitNOFILE` in its systemd unit, to clear it.
+The gateway and each supervisor raise their soft open file limit (`RLIMIT_NOFILE`) to the hard limit at startup and log both. On macOS, the raise also stops at `kern.maxfilesperproc`. A supervisor needs about 16 descriptors per sandbox. In steady state the gateway needs about 2 per sandbox it serves; a replica can briefly hold more while another replica fails over, so leave headroom. If the limit is too low for the configured capacity, each logs a warning naming the setting to lower. Raise the container runtime's hard limit, such as `LimitNOFILE` in its systemd unit, to clear it.
 
 ## OCSF JSONL Output
 
