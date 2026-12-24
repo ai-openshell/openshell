@@ -292,6 +292,7 @@ impl Fixture {
             provider_credentials: Some(self.state.clone()),
             token_grant_resolver: Some(resolver),
             endpoint_observation_tx: self.observation.clone(),
+            verified_actor: None,
             ..Default::default()
         };
         let (app, client) = tokio::io::duplex(16 * 1024);

@@ -58,6 +58,10 @@ pub fn current_request_span() -> Option<tracing::Span> {
         .map(|scope| scope.span())
 }
 
+pub(crate) fn current_verified_actor() -> Option<Arc<openshell_ocsf::Process>> {
+    current_request().and_then(|scope| scope.verified_actor.clone())
+}
+
 fn current_request() -> Option<Arc<RequestScope>> {
     CURRENT_REQUEST
         .try_with(|current| {
@@ -129,6 +133,7 @@ struct RequestScope {
     inspected: bool,
     sequence: AtomicU64,
     trace: Mutex<Option<RequestTrace>>,
+    verified_actor: Option<Arc<openshell_ocsf::Process>>,
 }
 
 impl RequestScope {
@@ -278,6 +283,7 @@ impl RequestCorrelation {
             inspected: false,
             sequence: AtomicU64::new(1),
             trace: Mutex::new(None),
+            verified_actor: None,
         })
     }
 
@@ -317,6 +323,7 @@ impl RequestCorrelation {
             inspected: true,
             sequence: AtomicU64::new(1),
             trace: Mutex::new(Some(trace)),
+            verified_actor: ctx.verified_actor.clone(),
         })
     }
 

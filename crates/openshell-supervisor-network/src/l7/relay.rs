@@ -75,6 +75,8 @@ pub struct L7EvalContext {
     pub policy_name: String,
     /// Binary path (for cross-layer Rego evaluation).
     pub binary_path: String,
+    /// Shared OCSF process identity captured when this connection was authorized.
+    pub(crate) verified_actor: Option<Arc<openshell_ocsf::Process>>,
     /// Ancestor paths.
     pub ancestors: Vec<String>,
     /// Cmdline paths.

@@ -12660,6 +12660,10 @@ network_policies:
         assert_eq!(record["status"], "Success");
         assert_eq!(record["http_request"]["url"]["path"], "/v1/incidents");
         assert_eq!(
+            record["actor"]["process"]["file"]["hashes"][0]["value"],
+            "00".repeat(32)
+        );
+        assert_eq!(
             record["actor"]["process"]["name"],
             binary.to_string_lossy().as_ref()
         );
