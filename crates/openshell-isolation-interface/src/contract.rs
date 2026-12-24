@@ -518,6 +518,12 @@ impl From<Sha256Digest> for String {
 }
 
 impl Sha256Digest {
+    /// Wrap the output of an existing SHA-256 implementation.
+    #[must_use]
+    pub const fn from_bytes(bytes: [u8; 32]) -> Self {
+        Self(bytes)
+    }
+
     fn compute(bytes: &[u8]) -> Self {
         use sha2::{Digest as _, Sha256};
 

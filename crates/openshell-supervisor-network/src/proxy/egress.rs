@@ -248,8 +248,28 @@ impl EgressDecision {
     }
 
     /// Capture the actor after the identity cache accepts the executable evidence.
-    pub(super) fn capture_verified_actor(&mut self, executable: &ExecutableIdentity) {
-        self.verified_actor = Some(Arc::new(executable_file(self.actor_process(), executable)));
+    pub(super) fn capture_verified_actor(
+        &mut self,
+        executable: &ExecutableIdentity,
+        ancestors: &[ExecutableIdentity],
+    ) {
+        let mut actor = executable_process(executable, self.binary_pid.unwrap_or_default())
+            .with_cmd_line(&self.cmdline_display());
+        let mut parent = None;
+        for executable in ancestors.iter().rev() {
+            let process = executable_process(executable, 0);
+            parent = Some(match parent {
+                Some(parent) => process.with_parent(parent),
+                None => process,
+            });
+        }
+        if let Some(parent) = parent {
+            actor = actor.with_parent(parent);
+        }
+        if let Some(process) = self.process {
+            actor = actor.with_instance(process.parent_pid, process.start_time_ms);
+        }
+        self.verified_actor = Some(Arc::new(actor));
     }
 
     /// OCSF actor for the process that owns the connection.
@@ -267,7 +287,8 @@ impl EgressDecision {
     }
 }
 
-fn executable_file(process: Process, executable: &ExecutableIdentity) -> Process {
+fn executable_process(executable: &ExecutableIdentity, pid: u32) -> Process {
+    let process = Process::new(&executable.path.to_string_lossy(), i64::from(pid));
     let Some(digest) = executable.digest else {
         return process;
     };

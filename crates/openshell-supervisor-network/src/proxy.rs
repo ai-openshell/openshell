@@ -46,7 +46,7 @@ use openshell_core::net::{
 use openshell_core::policy::ProxyPolicy;
 use openshell_core::provider_credentials::ProviderCredentialState;
 use openshell_core::secrets::{self, SecretResolver};
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(any(target_os = "linux", test, feature = "test-support"))]
 use openshell_isolation_interface::contract::ExecutableIdentity as ContractExecutableIdentity;
 use openshell_isolation_interface::contract::{
     BinaryIdentity as ContractBinaryIdentity, BoundaryDuplexStream, MediationTiming,
@@ -3823,30 +3823,31 @@ async fn handle_mediated_connection(
 /// and by the identity-chain regression tests.
 #[cfg(target_os = "linux")]
 struct ResolvedIdentity {
-    bin_path: PathBuf,
+    executable: ContractExecutableIdentity,
     binary_pid: u32,
-    ancestors: Vec<PathBuf>,
+    ancestors: Vec<ContractExecutableIdentity>,
     cmdline_paths: Vec<PathBuf>,
-    bin_hash: String,
 }
 
 #[cfg(target_os = "linux")]
 #[derive(Debug, Eq, PartialEq)]
-struct PolicyIdentityKey {
-    bin_path: PathBuf,
-    ancestors: Vec<PathBuf>,
-    cmdline_paths: Vec<PathBuf>,
-    bin_hash: String,
+struct PolicyIdentityKey<'a> {
+    executable: &'a ContractExecutableIdentity,
+    ancestors: Vec<&'a std::path::Path>,
+    cmdline_paths: &'a [PathBuf],
 }
 
 #[cfg(target_os = "linux")]
 impl ResolvedIdentity {
-    fn policy_key(&self) -> PolicyIdentityKey {
+    fn policy_key(&self) -> PolicyIdentityKey<'_> {
         PolicyIdentityKey {
-            bin_path: self.bin_path.clone(),
-            ancestors: self.ancestors.clone(),
-            cmdline_paths: self.cmdline_paths.clone(),
-            bin_hash: self.bin_hash.clone(),
+            executable: &self.executable,
+            ancestors: self
+                .ancestors
+                .iter()
+                .map(|ancestor| ancestor.path.as_path())
+                .collect(),
+            cmdline_paths: &self.cmdline_paths,
         }
     }
 }
@@ -3886,13 +3887,9 @@ fn resolve_owner_identity(
         })?;
 
     let ancestor_identities = collect_ancestor_identities(owner_pid, entrypoint_pid);
-    let ancestors: Vec<PathBuf> = ancestor_identities
-        .iter()
-        .map(|(_, path)| path.clone())
-        .collect();
-
+    let mut ancestors = Vec::with_capacity(ancestor_identities.len());
     for (ancestor_pid, ancestor) in &ancestor_identities {
-        identity_cache
+        let digest = identity_cache
             .verify_or_cache_process_exe(ancestor, *ancestor_pid)
             .map_err(|e| IdentityError {
                 reason: format!(
@@ -3901,20 +3898,32 @@ fn resolve_owner_identity(
                 ),
                 binary: Some(bin_path.clone()),
                 binary_pid: Some(owner_pid),
-                ancestors: ancestors.clone(),
+                ancestors: ancestor_identities
+                    .iter()
+                    .map(|(_, path)| path.clone())
+                    .collect(),
             })?;
+        ancestors.push(ContractExecutableIdentity {
+            path: ancestor.clone(),
+            digest: Some(digest),
+        });
     }
 
-    let mut exclude = ancestors.clone();
+    let mut exclude = ancestor_identities
+        .into_iter()
+        .map(|(_, path)| path)
+        .collect::<Vec<_>>();
     exclude.push(bin_path.clone());
     let cmdline_paths = crate::procfs::collect_cmdline_paths(owner_pid, entrypoint_pid, &exclude);
 
     Ok(ResolvedIdentity {
-        bin_path,
+        executable: ContractExecutableIdentity {
+            path: bin_path,
+            digest: Some(bin_hash),
+        },
         binary_pid: owner_pid,
         ancestors,
         cmdline_paths,
-        bin_hash,
     })
 }
 
@@ -4023,11 +4032,10 @@ fn resolve_process_identity(
         });
     }
 
-    let mut identity = identities.swap_remove(0);
-    if let Some(lowest_pid) = socket_owners.owners.iter().map(|owner| owner.pid).min() {
-        identity.binary_pid = lowest_pid;
-    }
-    Ok(identity)
+    Ok(identities
+        .into_iter()
+        .min_by_key(|identity| identity.binary_pid)
+        .expect("socket owner identities are nonempty"))
 }
 
 /// Authorize a proxied TCP connection inside an egress decision span.
@@ -4115,46 +4123,54 @@ fn authorize_egress_intent_inner(
     };
 
     let ResolvedIdentity {
-        bin_path,
+        executable,
         binary_pid,
         ancestors,
         cmdline_paths,
-        bin_hash,
     } = identity;
+    let ancestor_paths = ancestors
+        .iter()
+        .map(|ancestor| ancestor.path.clone())
+        .collect::<Vec<_>>();
 
     let input = NetworkInput {
         host: intent.destination.host.clone(),
         port: intent.destination.port,
-        binary_path: bin_path.clone(),
-        binary_sha256: bin_hash,
-        ancestors: ancestors.clone(),
+        binary_path: executable.path.clone(),
+        binary_sha256: executable
+            .digest
+            .expect("procfs verifies the executable")
+            .to_string(),
+        ancestors: ancestor_paths.clone(),
         cmdline_paths: cmdline_paths.clone(),
     };
 
-    match metrics::authorize_egress(engine, &input) {
+    let mut decision = match metrics::authorize_egress(engine, &input) {
         Ok(authorization) => EgressDecision {
             verified_actor: None,
-            intent: intent.clone(),
+            intent,
             action: authorization.action.clone(),
             policy_generation: authorization.generation,
             engine: engine.label(),
             identity: ProcessIdentityEvidence::Available,
             endpoint: EndpointDecision::from_authorization(&authorization),
-            binary: Some(bin_path),
+            binary: Some(executable.path.clone()),
             binary_pid: Some(binary_pid),
             process: None,
-            ancestors,
+            ancestors: ancestor_paths,
             cmdline_paths,
         },
         Err(e) => deny(
             format!("policy evaluation error: {e}"),
             ProcessIdentityEvidence::Available,
-            Some(bin_path),
+            Some(executable.path.clone()),
             Some(binary_pid),
-            ancestors,
+            ancestor_paths,
             cmdline_paths,
         ),
-    }
+    };
+    decision.capture_verified_actor(&executable, &ancestors);
+    decision
 }
 
 #[cfg(target_os = "linux")]
@@ -4352,7 +4368,7 @@ fn authorize_supplied_identity_with_denial_inner(
             identity.cmdline_paths.clone(),
         ),
     };
-    decision.capture_verified_actor(&identity.executable);
+    decision.capture_verified_actor(&identity.executable, &identity.ancestors);
     SuppliedIdentityAuthorization {
         decision,
         denial: None,
@@ -8237,7 +8253,7 @@ process:
                 digest: Some("00".repeat(32).parse().expect("digest")),
             },
             ancestors: vec![ContractExecutableIdentity {
-                path: executable_path("/usr/bin/sh"),
+                path: executable_path("/usr/bin/parent -> helper"),
                 digest: Some("11".repeat(32).parse().expect("digest")),
             }],
             cmdline_paths: Vec::new(),
@@ -8270,6 +8286,17 @@ process:
         assert_eq!(actor["pid"], 57);
         assert_eq!(actor["created_time"], 1_793_750_400_123_i64);
         assert_eq!(actor["parent_process"]["pid"], 42);
+        assert_eq!(
+            actor["parent_process"]["name"],
+            executable_path("/usr/bin/parent -> helper")
+                .to_string_lossy()
+                .as_ref()
+        );
+        assert_eq!(
+            actor["parent_process"]["file"]["hashes"][0]["value"],
+            "11".repeat(32)
+        );
+        assert!(actor["parent_process"].get("parent_process").is_none());
         assert_eq!(
             actor["file"],
             serde_json::json!({
@@ -19298,7 +19325,6 @@ network_policies:
         let v1_hash = cache
             .verify_or_cache(&bash_v1)
             .expect("prime cache with v1 bash hash");
-        assert!(!v1_hash.is_empty());
 
         // 4. Spawn the temp bash with a /dev/tcp one-liner that opens a real
         //    connection to the listener and blocks in bash's `read` builtin
@@ -19370,16 +19396,21 @@ network_policies:
                     "expected the hot-swapped bash child to own the socket"
                 );
                 assert_eq!(
-                    identity.bin_path, bash_v1,
+                    identity.executable.path, bash_v1,
                     "expected stripped display path to remain the original binary path"
                 );
                 assert!(
-                    !identity.bin_path.to_string_lossy().contains("(deleted)"),
+                    !identity
+                        .executable
+                        .path
+                        .to_string_lossy()
+                        .contains("(deleted)"),
                     "resolved binary path still tainted: {}",
-                    identity.bin_path.display()
+                    identity.executable.path.display()
                 );
                 assert_eq!(
-                    identity.bin_hash, v1_hash,
+                    identity.executable.digest,
+                    Some(v1_hash),
                     "expected integrity hash from the live executable, not replacement bytes"
                 );
             }

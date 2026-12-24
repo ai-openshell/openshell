@@ -21,7 +21,7 @@ use openshell_core::policy::ProxyPolicy;
 use openshell_core::proposals::AgentProposals;
 use openshell_core::proto::SandboxPolicy as ProtoSandboxPolicy;
 use openshell_core::provider_credentials::ProviderCredentialState;
-use openshell_isolation_interface::contract::{BinaryIdentity, ExecutableIdentity, Sha256Digest};
+use openshell_isolation_interface::contract::{BinaryIdentity, ExecutableIdentity};
 use openshell_ocsf::{
     ConfigStateChangeBuilder, SeverityId, StateId, StatusId, ctx::ctx as ocsf_ctx,
 };
@@ -195,9 +195,7 @@ pub async fn start_host_proxy(config: HostProxyConfig) -> Result<HostProxyHandle
             (None, None, None)
         }
     };
-    let binary_digest: Sha256Digest = crate::procfs::file_sha256(&config.binary_path)?
-        .parse()
-        .map_err(|error| miette::miette!("hash host proxy binary identity: {error}"))?;
+    let binary_digest = crate::procfs::file_sha256(&config.binary_path)?;
     let direct_listener_identity = BinaryIdentity {
         executable: ExecutableIdentity {
             path: config.binary_path,
