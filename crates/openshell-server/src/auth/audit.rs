@@ -141,7 +141,7 @@ pub fn emit_authentication_rejection(
         User::unidentified(),
         Some(rejection.mechanism),
         rejection.reason,
-        rejection.authenticated_sandbox_id.as_deref(),
+        rejection.authenticated_sandbox_id(),
     );
 }
 
@@ -159,7 +159,7 @@ pub fn reject_credential(principal: Option<&Principal>, rejection: AuthRejection
         principal.map_or_else(User::unidentified, principal_user),
         Some(rejection.mechanism),
         rejection.reason,
-        rejection.authenticated_sandbox_id.as_deref(),
+        rejection.authenticated_sandbox_id(),
     );
     rejection.status
 }

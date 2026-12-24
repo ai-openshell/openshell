@@ -265,7 +265,8 @@ async fn authenticate_refresh(
         request_hash,
         now,
     )
-    .await?;
+    .await
+    .map_err(|rejection| rejection.for_authenticated_session(&principal))?;
     Ok((principal, authorization))
 }
 
