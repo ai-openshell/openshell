@@ -359,7 +359,7 @@ The gateway emits an Authentication (`class_uid: 3002`) event when it rejects a 
 | `stale_identity` | Medium | The credential names a sandbox runtime or gateway pod that has since been replaced or stopped. |
 | `identity_provider_unavailable` | Medium | The OIDC key endpoint, Kubernetes API, compute driver, or gateway database could not verify the credential. |
 
-When a sandbox session token passes signature verification and is then rejected, for example because its sandbox was deleted or the token was superseded, the event sets `unmapped.sandbox_id` to that sandbox and appears in that sandbox's `openshell logs`. Tokens that fail verification never set it.
+When a sandbox session token passes verification but fails the persisted identity check, gateway Authentication records for gRPC requests include its signed sandbox ID in `unmapped.sandbox_id`. Examples include a deleted sandbox or a superseded token. The gateway also publishes the failure to `openshell logs` when the replica already has an open log buffer for that sandbox. Tokens that fail verification stay unattributed.
 
 `src_endpoint` holds the address of the connection's immediate peer, which is the proxy or load balancer when one fronts the gateway, or the name `edge-tunnel` for requests carried over the WebSocket tunnel. `metadata.correlation_uid` holds the request's `x-request-id` when it is a UUID. The gateway generates one when the client sends none and returns it in the response. A client-supplied ID is recorded as sent, so it identifies the request, not the client.
 
