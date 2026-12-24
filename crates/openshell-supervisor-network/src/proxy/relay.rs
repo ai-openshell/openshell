@@ -974,7 +974,7 @@ network_policies:
         let context = prepare_http_relay(Some(&route), &network, &decision, &request).unwrap();
         let (mut workload, mut client) = tokio::io::duplex(4096);
         let (mut upstream, _server) = tokio::io::duplex(4096);
-        let capture = capture_request_spans(true, async {
+        let operation = async {
             crate::telemetry::egress_emit!(build_connect_allow_ocsf_event(
                 "127.0.0.1:40000".parse().unwrap(),
                 "example.com",
@@ -984,22 +984,30 @@ network_policies:
                 decision.provenance(),
                 true,
             ));
-            let relay = relay_http_stream(&mut client, &mut upstream, context);
+            let relay = Box::pin(relay_http_stream(&mut client, &mut upstream, context));
             let exchange = async {
-                workload.write_all(b"POST /blocked HTTP/1.1\r\nHost: example.com\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
+                workload
+                    .write_all(
+                        b"POST /blocked HTTP/1.1\r\n\
+                          Host: example.com\r\n\
+                          Content-Length: 0\r\n\
+                          Connection: close\r\n\r\n",
+                    )
+                    .await
+                    .unwrap();
                 let mut status = [0; 13];
                 workload.read_exact(&mut status).await.unwrap();
                 assert_eq!(&status, b"HTTP/1.1 403 ");
                 drop(workload);
             };
-            let (relay, ()) = tokio::time::timeout(
-                std::time::Duration::from_secs(3),
-                async { tokio::join!(relay, exchange) },
-            )
+            let (relay, ()) = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+                tokio::join!(relay, exchange)
+            })
             .await
             .expect("inspected HTTP denial must finish");
             relay.unwrap();
-        }).await;
+        };
+        let capture = Box::pin(capture_request_spans(true, operation)).await;
         let connect = capture
             .events
             .iter()

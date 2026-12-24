@@ -58,7 +58,7 @@ pub fn current_request_span() -> Option<tracing::Span> {
         .map(|scope| scope.span())
 }
 
-pub(crate) fn current_verified_actor() -> Option<Arc<openshell_ocsf::Process>> {
+pub fn current_verified_actor() -> Option<Arc<openshell_ocsf::Process>> {
     current_request().and_then(|scope| scope.verified_actor.clone())
 }
 
