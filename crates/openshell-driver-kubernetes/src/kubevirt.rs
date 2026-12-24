@@ -786,7 +786,18 @@ pub fn render_virtual_machine(params: &KubeVirtSandboxParams<'_>) -> DynamicObje
                                 "kernelArgs": kernel_args
                             }
                         },
-                        "cpu": {"cores": resources.cores},
+                        // A sandbox never nests hypervisors, and the
+                        // host-model default can pass vmx/svm to the guest
+                        // (CVE-2026-53359, CVE-2026-64561), so both are
+                        // disabled; the policy passes to the domain XML
+                        // unchanged and does not affect scheduling.
+                        "cpu": {
+                            "cores": resources.cores,
+                            "features": [
+                                {"name": "vmx", "policy": "disable"},
+                                {"name": "svm", "policy": "disable"},
+                            ],
+                        },
                         "memory": {"guest": resources.guest_memory},
                         "resources": domain_resources_json,
                         "devices": {
@@ -1568,6 +1579,11 @@ mod tests {
 
         let domain = &vm.data["spec"]["template"]["spec"]["domain"];
         assert_eq!(domain["cpu"]["cores"], 2);
+        // Nested virtualization is disabled regardless of the host's
+        // vendor: the guest gets neither vmx nor svm.
+        let cpu_features = domain["cpu"]["features"].as_array().expect("cpu features");
+        assert!(cpu_features.contains(&serde_json::json!({"name": "vmx", "policy": "disable"})));
+        assert!(cpu_features.contains(&serde_json::json!({"name": "svm", "policy": "disable"})));
         assert_eq!(domain["memory"]["guest"], "2Gi");
         // Direct kernel boot from the purpose-built image.
         assert_eq!(
