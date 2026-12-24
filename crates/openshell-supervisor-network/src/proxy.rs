@@ -850,7 +850,7 @@ async fn preauthorize_transparent_open(
             &binary_identity,
             reason,
             status_detail,
-            Some(decision.provenance()),
+            Some(&decision),
         );
         if supplied_authorization.denial.is_none()
             && !is_always_blocked_ip(destination.ip())
@@ -879,7 +879,7 @@ async fn preauthorize_transparent_open(
             &binary_identity,
             &denial.reason,
             "transparent_tcp_destination_denied",
-            Some(decision.provenance()),
+            Some(&decision),
         );
         let _ = completion.send(TcpOpenDecision::Denied(TcpOpenDenial::InvalidDestination));
         return None;
@@ -921,7 +921,7 @@ async fn preauthorize_transparent_open(
                         &binary_identity,
                         &reason,
                         status_detail,
-                        Some(decision.provenance()),
+                        Some(&decision),
                     );
                     let _ =
                         completion.send(TcpOpenDecision::Denied(TcpOpenDenial::InvalidDestination));
@@ -956,7 +956,7 @@ async fn preauthorize_transparent_open(
                 &binary_identity,
                 &denial.reason,
                 "transparent_tcp_destination_denied",
-                Some(decision.provenance()),
+                Some(&decision),
             );
             let _ = completion.send(TcpOpenDecision::Denied(TcpOpenDenial::InvalidDestination));
             return None;
@@ -1143,34 +1143,30 @@ pub(crate) fn connect_destination_outcome_for_test(
     .to_string()
 }
 
-/// `decided_by` names the engine and generation of the egress decision that
-/// denied the open, or is `None` when the open failed before policy evaluation.
+/// An open that reached authorization carries that decision's actor and generation.
 fn emit_staged_transparent_denial(
     destination: SocketAddr,
     mapped_host: Option<&str>,
     identity: &Result<ContractBinaryIdentity, ResolveError>,
     reason: &str,
     status_detail: &'static str,
-    decided_by: Option<DecisionProvenance>,
+    decision: Option<&EgressDecision>,
 ) {
+    let actor = decision.map_or_else(
+        || staged_unverified_actor(identity),
+        EgressDecision::actor_process,
+    );
     egress_emit!(build_staged_transparent_denial_event(
         destination,
         mapped_host,
-        identity,
+        actor,
         reason,
         status_detail,
-        decided_by,
+        decision.map(EgressDecision::provenance),
     ));
 }
 
-fn build_staged_transparent_denial_event(
-    destination: SocketAddr,
-    mapped_host: Option<&str>,
-    identity: &Result<ContractBinaryIdentity, ResolveError>,
-    reason: &str,
-    status_detail: &'static str,
-    decided_by: Option<DecisionProvenance>,
-) -> openshell_ocsf::OcsfEvent {
+fn staged_unverified_actor(identity: &Result<ContractBinaryIdentity, ResolveError>) -> Process {
     let (binary, ancestors, cmdline, process) = identity.as_ref().map_or_else(
         |_| ("-".to_string(), "-".to_string(), "-".to_string(), None),
         |identity| {
@@ -1193,6 +1189,17 @@ fn build_staged_transparent_denial_event(
         },
     );
     let pid = process.map_or_else(|| "-".to_string(), |process| process.pid.to_string());
+    egress::actor_process(&binary, &pid, &ancestors, &cmdline, process)
+}
+
+fn build_staged_transparent_denial_event(
+    destination: SocketAddr,
+    mapped_host: Option<&str>,
+    actor: Process,
+    reason: &str,
+    status_detail: &'static str,
+    decided_by: Option<DecisionProvenance>,
+) -> openshell_ocsf::OcsfEvent {
     let mut builder = NetworkActivityBuilder::new(openshell_ocsf::ctx::ctx())
         .activity(ActivityId::Open)
         .action(ActionId::Denied)
@@ -1200,9 +1207,7 @@ fn build_staged_transparent_denial_event(
         .severity(SeverityId::Medium)
         .status(StatusId::Failure)
         .dst_endpoint(transparent_destination_endpoint(destination, mapped_host))
-        .actor_process(egress::actor_process(
-            &binary, &pid, &ancestors, &cmdline, process,
-        ));
+        .actor_process(actor);
     if let Some(provenance) = decided_by {
         builder = builder.firewall_rule_value(provenance.rule("-"));
     }
@@ -1612,13 +1617,6 @@ async fn handle_transparent_tcp_connection(
         NetworkAction::Allow { matched_policy } => matched_policy.as_deref().unwrap_or("-"),
         NetworkAction::Deny { .. } => "-",
     };
-    let binary = decision
-        .binary
-        .as_ref()
-        .map_or_else(|| "-".to_string(), |path| path.display().to_string());
-    let pid = decision
-        .binary_pid
-        .map_or_else(|| "-".to_string(), |pid| pid.to_string());
     egress_emit!(build_transparent_tcp_allow_ocsf_event(
         TransparentTcpAllowAudit {
             workload: workload_addr,
@@ -1632,8 +1630,7 @@ async fn handle_transparent_tcp_connection(
             mapping_generation: mapping.record.mapping_generation,
             mapping_policy_generation: mapping.record.policy_generation,
             authorization_policy_generation: decision.policy_generation,
-            binary: &binary,
-            pid: &pid,
+            actor: decision.actor_process(),
             policy_name,
             engine: decision.engine,
         }
@@ -1662,8 +1659,7 @@ struct TransparentTcpAllowAudit<'a> {
     mapping_generation: u64,
     mapping_policy_generation: u64,
     authorization_policy_generation: u64,
-    binary: &'a str,
-    pid: &'a str,
+    actor: Process,
     policy_name: &'a str,
     /// Engine that made the decision (`opa` or `cedar`).
     engine: &'a str,
@@ -1702,7 +1698,7 @@ fn build_transparent_tcp_allow_ocsf_event(
             audit.synthetic_destination.port(),
         ))
         .src_endpoint_addr(audit.workload.ip(), audit.workload.port())
-        .actor_process(Process::from_bypass(audit.binary, audit.pid, ""))
+        .actor_process(audit.actor)
         .firewall_rule_at_generation(
             audit.policy_name,
             audit.engine,
@@ -1874,13 +1870,6 @@ fn emit_transparent_policy_denial(
     } else {
         "transparent_tcp_destination_denied"
     };
-    let binary = decision
-        .binary
-        .as_ref()
-        .map_or_else(|| "-".to_string(), |path| path.display().to_string());
-    let pid = decision
-        .binary_pid
-        .map_or_else(|| "-".to_string(), |pid| pid.to_string());
     egress_emit!(
         NetworkActivityBuilder::new(openshell_ocsf::ctx::ctx())
             .activity(ActivityId::Open)
@@ -1890,7 +1879,7 @@ fn emit_transparent_policy_denial(
             .status(StatusId::Failure)
             .dst_endpoint(Endpoint::from_domain(host, port))
             .src_endpoint_addr(workload.ip(), workload.port())
-            .actor_process(Process::from_bypass(&binary, &pid, "-"))
+            .actor_process(decision.actor_process())
             .firewall_rule_value(decision.provenance().rule("-"))
             .message(format!("Transparent TCP denied {host}:{port}"))
             .status_detail(status_detail)
@@ -9305,10 +9294,20 @@ process: {{ run_as_user: sandbox, run_as_group: sandbox }}
         ));
         let store = policy_dns_test_store();
         let record = publish_observation(&store, "unknown.example", engine.current_generation());
-        let (open, completion) = staged_curl_open(
+        let (mut open, completion) = staged_curl_open(
             SocketAddr::new(record.synthetic_address, 443),
             engine.current_generation(),
         );
+        open.binary_identity
+            .as_mut()
+            .unwrap()
+            .ancestors
+            .push(ContractExecutableIdentity {
+                path: executable_path("/usr/bin/sh"),
+                digest: Some("11".repeat(32).parse().unwrap()),
+            });
+        let capture = openshell_ocsf::test_support::OcsfCapture::default();
+        let _capture = capture.install();
         let (denial_tx, mut denial_rx) = mpsc::unbounded_channel();
 
         assert!(
@@ -9337,6 +9336,17 @@ process: {{ run_as_user: sandbox, run_as_group: sandbox }}
         assert_eq!(
             event.binary,
             executable_path("/usr/bin/curl").to_str().unwrap()
+        );
+        let records = capture.json_events();
+        let record = records
+            .iter()
+            .find(|event| event["status_detail"] == "transparent_tcp_policy_denied")
+            .unwrap();
+        let actor = &record["actor"]["process"];
+        assert_eq!(actor["file"]["hashes"][0]["value"], "00".repeat(32));
+        assert_eq!(
+            actor["parent_process"]["file"]["hashes"][0]["value"],
+            "11".repeat(32)
         );
     }
 
@@ -10430,7 +10440,7 @@ process: { run_as_user: sandbox, run_as_group: sandbox }
         let mapped = build_staged_transparent_denial_event(
             open.destination,
             Some("blocked.invalid"),
-            &open.binary_identity,
+            staged_unverified_actor(&open.binary_identity),
             "endpoint blocked.invalid:80 is not allowed by any policy",
             "transparent_tcp_policy_denied",
             Some(DecisionProvenance::new("opa", 4)),
@@ -10452,7 +10462,7 @@ process: { run_as_user: sandbox, run_as_group: sandbox }
         let unmapped = build_staged_transparent_denial_event(
             "203.0.113.7:443".parse().unwrap(),
             None,
-            &open.binary_identity,
+            staged_unverified_actor(&open.binary_identity),
             "endpoint 203.0.113.7:443 is not allowed by any policy",
             "transparent_tcp_policy_denied",
             None,
@@ -11633,9 +11643,12 @@ process:
             binary_identity: Ok(ContractBinaryIdentity {
                 executable: ContractExecutableIdentity {
                     path: executable_path("/usr/bin/curl"),
-                    digest: None,
+                    digest: Some("00".repeat(32).parse().unwrap()),
                 },
-                ancestors: Vec::new(),
+                ancestors: vec![ContractExecutableIdentity {
+                    path: executable_path("/usr/bin/sh"),
+                    digest: None,
+                }],
                 cmdline_paths: Vec::new(),
                 process: None,
             }),
@@ -11652,6 +11665,8 @@ process:
             decision,
         };
 
+        let capture = openshell_ocsf::test_support::OcsfCapture::default();
+        let _capture = capture.install();
         assert!(
             preauthorize_transparent_open(
                 pending,
@@ -11671,6 +11686,15 @@ process:
             completion.await.unwrap(),
             TcpOpenDecision::Denied(TcpOpenDenial::IdentityUnavailable)
         );
+        let records = capture.json_events();
+        let record = records
+            .iter()
+            .find(|event| event["status_detail"] == "transparent_tcp_identity_unavailable")
+            .unwrap();
+        let actor = &record["actor"]["process"];
+        assert!(actor["name"].as_str().unwrap().ends_with("/curl"));
+        assert!(actor.get("file").is_none());
+        assert!(actor["parent_process"].get("file").is_none());
     }
 
     #[tokio::test]
@@ -13930,8 +13954,7 @@ network_policies:
             mapping_generation: 4,
             mapping_policy_generation: 7,
             authorization_policy_generation: 7,
-            binary: "/sandbox/.venv/bin/python3",
-            pid: "42",
+            actor: Process::new("/sandbox/.venv/bin/python3", 42),
             policy_name: "redis",
             engine: "opa",
         });
@@ -13984,8 +14007,7 @@ network_policies:
             mapping_generation: 4,
             mapping_policy_generation: 7,
             authorization_policy_generation: 7,
-            binary: "/usr/bin/redis-cli",
-            pid: "43",
+            actor: Process::new("/usr/bin/redis-cli", 43),
             policy_name: "redis",
             engine: "opa",
         });
