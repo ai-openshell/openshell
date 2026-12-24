@@ -27,7 +27,8 @@ use super::{DeliveryDisposition, MAX_SUPERVISOR_CONFIG_MESSAGE_BYTES, Supervisor
 use crate::ServerState;
 use crate::grpc::policy::{
     build_provider_environment_snapshot_from_inputs, build_sandbox_config_snapshot_from_inputs,
-    is_configuration_rejection, load_sandbox_config_inputs, unadmitted_sandbox_config,
+    is_configuration_rejection, load_sandbox_config_inputs, require_policy_capabilities,
+    unadmitted_sandbox_config,
 };
 use crate::persistence::ObjectId;
 use crate::supervisor_session::{AcceptedSession, SupervisorSessionRegistry};
@@ -50,6 +51,8 @@ struct ConfigFingerprint {
     provider_env_revision: u64,
     provider_attachment_epoch: String,
     policy_hash: String,
+    /// Carried by rejected configurations too, whose revision is zero.
+    child_sandboxes_enabled: bool,
 }
 
 impl ConfigFingerprint {
@@ -65,6 +68,7 @@ impl ConfigFingerprint {
             provider_env_revision: snapshot.provider_env_revision,
             provider_attachment_epoch: snapshot.provider_attachment_epoch.clone(),
             policy_hash: snapshot.policy_hash.clone(),
+            child_sandboxes_enabled: snapshot.child_sandboxes_enabled,
         }
     }
 }
@@ -165,6 +169,10 @@ struct Outgoing {
 }
 
 impl ConfigSessionState {
+    pub(crate) fn is_idle(&self) -> bool {
+        self.in_flight.is_none() && self.pending.is_none()
+    }
+
     pub fn new(tx: mpsc::Sender<GatewayMessage>) -> Self {
         Self {
             tx,
@@ -330,6 +338,16 @@ impl SupervisorSessionRegistry {
                 session.persisted_admission = persisted_admission;
             }
         });
+    }
+
+    /// Whether an update, the bootstrap included, still waits for its
+    /// result to be recorded.
+    #[cfg(test)]
+    pub(crate) fn config_update_in_flight(&self, sandbox_id: &str, session_id: &str) -> bool {
+        self.with_config_session(sandbox_id, session_id, |session| {
+            session.is_some_and(|session| session.in_flight.is_some())
+        })
+        .unwrap_or(false)
     }
 
     fn complete_config_update(
@@ -866,9 +884,11 @@ impl SessionBootstrap {
 }
 
 /// Build the bootstrap a streamed-apply session is accepted with.
+/// `supported_capabilities` is the supervisor's hello capability.
 pub async fn build_session_bootstrap(
     state: &Arc<ServerState>,
     sandbox: &Sandbox,
+    supported_capabilities: Vec<String>,
 ) -> Result<SessionBootstrap, Status> {
     // Bootstraps share the build permits with session reconciliation, so a
     // burst of reconnects, such as a replica's sessions redirected at
@@ -879,7 +899,7 @@ pub async fn build_session_bootstrap(
         .acquire()
         .await
         .expect("the build semaphore is never closed");
-    let bootstrap = build_config_bootstrap(state, sandbox).await;
+    let bootstrap = build_config_bootstrap(state, sandbox, supported_capabilities).await;
     let outcome = bootstrap
         .as_ref()
         .map_or("build_failed", |bootstrap| bootstrap.outcome.label());
@@ -896,10 +916,13 @@ pub async fn build_session_bootstrap(
 
 /// Build both parts of a session's configuration from one load of their
 /// inputs. Only a failure to read the stored configuration refuses the
-/// session; anything the supervisor can act on is delivered.
+/// session; anything the supervisor can act on is delivered. A Cedar policy
+/// a supervisor without Cedar support cannot enforce is delivered not
+/// admitted, as an invalid stored configuration is.
 async fn build_config_bootstrap(
     state: &Arc<ServerState>,
     sandbox: &Sandbox,
+    supported_capabilities: Vec<String>,
 ) -> Result<SessionBootstrap, Status> {
     tokio::time::timeout(CONFIG_BOOTSTRAP_BUILD_TIMEOUT, async {
         let built = async {
@@ -908,22 +931,26 @@ async fn build_config_bootstrap(
             Ok::<_, Status>((inputs, sandbox_config))
         }
         .await;
+        let rejected = |error: Status| {
+            let sandbox_config = unadmitted_sandbox_config(state, sandbox, &error);
+            SessionBootstrap {
+                config: SupervisorConfig {
+                    provider_environment: super::unresolved_provider_environment(&sandbox_config),
+                    sandbox_config,
+                },
+                outcome: BootstrapOutcome::Rejected,
+            }
+        };
         let (inputs, sandbox_config) = match built {
             Ok(built) => built,
-            Err(error) if is_configuration_rejection(&error) => {
-                let sandbox_config = unadmitted_sandbox_config(state, sandbox, &error);
-                return Ok(SessionBootstrap {
-                    config: SupervisorConfig {
-                        provider_environment: super::unresolved_provider_environment(
-                            &sandbox_config,
-                        ),
-                        sandbox_config,
-                    },
-                    outcome: BootstrapOutcome::Rejected,
-                });
-            }
+            Err(error) if is_configuration_rejection(&error) => return Ok(rejected(error)),
             Err(error) => return Err(error),
         };
+        if let Err(error) =
+            require_policy_capabilities(supported_capabilities, sandbox_config.policy.as_ref())
+        {
+            return Ok(rejected(error));
+        }
         let provider_environment = tokio::time::timeout(
             super::PROVIDER_ENVIRONMENT_BUILD_TIMEOUT,
             build_provider_environment_snapshot_from_inputs(state, &inputs, true, true),
@@ -2296,7 +2323,13 @@ BEGIN SELECT RAISE(ABORT, 'database unavailable'); END;
             .await
             .unwrap()
             .expect("sandbox exists");
-        let bootstrap = build_config_bootstrap(state, &sandbox).await.unwrap();
+        let bootstrap = build_config_bootstrap(
+            state,
+            &sandbox,
+            vec![openshell_core::extension_protocol::POLICY_CEDAR_V1.to_string()],
+        )
+        .await
+        .unwrap();
         assert_eq!(bootstrap.outcome, BootstrapOutcome::Built);
         bootstrap.config
     }
@@ -2487,6 +2520,65 @@ BEGIN SELECT RAISE(ABORT, 'database unavailable'); END;
         }
     }
 
+    /// A gateway that turns child sandboxes on or off changes nothing else in
+    /// a sandbox's configuration, so the door flag alone must make the update
+    /// a new one, for an admitted configuration and for a rejected one.
+    #[test]
+    fn a_door_toggle_is_delivered_and_not_suppressed_as_unchanged() {
+        let registry = SupervisorSessionRegistry::new();
+        let snapshot = SandboxConfigSnapshot {
+            configuration_admitted: true,
+            config_revision: 7,
+            ..Default::default()
+        };
+        let with = |snapshot: SandboxConfigSnapshot| SupervisorConfig {
+            sandbox_config: snapshot,
+            provider_environment: ProviderEnvironmentSnapshot::default(),
+        };
+        let (mut slots, bootstrap) =
+            register_bootstrapped_session(&registry, "sb-1", "session-1", with(snapshot.clone()));
+        answer_bootstrap(
+            &registry,
+            "sb-1",
+            "session-1",
+            &bootstrap,
+            ConfigApplyOutcome::Applied,
+        );
+        assert_eq!(
+            registry.deliver_config("sb-1", "session-1", with(snapshot.clone())),
+            DeliveryDisposition::SuppressedUnchanged
+        );
+        assert_eq!(
+            registry.deliver_config(
+                "sb-1",
+                "session-1",
+                with(SandboxConfigSnapshot {
+                    child_sandboxes_enabled: true,
+                    ..snapshot
+                })
+            ),
+            DeliveryDisposition::Queued
+        );
+        assert!(take_update(&mut slots).is_some());
+
+        // A rejected configuration has revision zero, so the flag is all that
+        // tells two of them apart.
+        let rejected = |child_sandboxes_enabled| SandboxConfigSnapshot {
+            configuration_admitted: false,
+            configuration_error: "stored policy is invalid".into(),
+            child_sandboxes_enabled,
+            ..Default::default()
+        };
+        assert_ne!(
+            ConfigFingerprint::of(&rejected(false)),
+            ConfigFingerprint::of(&rejected(true))
+        );
+        assert_eq!(
+            ConfigFingerprint::of(&rejected(true)),
+            ConfigFingerprint::of(&rejected(true))
+        );
+    }
+
     #[tokio::test]
     async fn poll_mode_gateway_does_not_enable_apply() {
         let state = state_with_sandbox("sb-poll-apply").await;
@@ -2534,6 +2626,91 @@ BEGIN SELECT RAISE(ABORT, 'database unavailable'); END;
             stored_sandbox(&state, sandbox_id).await.phase(),
             SandboxPhase::Ready as i32
         );
+    }
+
+    /// The bootstrap a push supervisor advertising `features` is accepted
+    /// with.
+    async fn accepted_bootstrap(
+        state: &Arc<ServerState>,
+        sandbox_id: &str,
+        features: StreamFeatures,
+    ) -> SandboxConfigSnapshot {
+        let mut harness =
+            crate::grpc::test_support::connect_supervisor_stream(state, sandbox_id, features)
+                .await
+                .expect("push supervisor connects");
+        let Some(gateway_message::Payload::SessionAccepted(accepted)) =
+            first_gateway_message(&mut harness).await.payload
+        else {
+            panic!("expected SessionAccepted");
+        };
+        assert!(accepted.config_push_enabled);
+        accepted
+            .bootstrap
+            .and_then(|bootstrap| bootstrap.sandbox_config)
+            .expect("bootstrap carries a sandbox configuration")
+    }
+
+    async fn push_state_with_policy(sandbox_id: &str, policy: SandboxPolicy) -> Arc<ServerState> {
+        let state = push_state().await;
+        let mut sandbox = sandbox_record(sandbox_id, sandbox_id);
+        sandbox.spec = Some(SandboxSpec {
+            policy: Some(policy),
+            ..Default::default()
+        });
+        state.store.put_message(&sandbox).await.unwrap();
+        state
+    }
+
+    #[cfg(feature = "experimental")]
+    #[tokio::test]
+    async fn push_bootstrap_withholds_cedar_from_a_supervisor_without_cedar_support() {
+        let sandbox_id = "sb-push-cedar";
+        let policy = SandboxPolicy {
+            version: 1,
+            cedar_policy: Some(openshell_core::proto::CedarPolicy {
+                source: "permit(principal, action == \
+                Sandbox::Action::\"NetworkConnect\", resource == \
+                Sandbox::NetworkEndpoint::\"api.github.com:443\");"
+                    .to_string(),
+            }),
+            ..Default::default()
+        };
+
+        let state = push_state_with_policy(sandbox_id, policy.clone()).await;
+        let capable = accepted_bootstrap(&state, sandbox_id, StreamFeatures::Apply).await;
+        assert!(capable.configuration_admitted);
+        assert_eq!(
+            capable
+                .policy
+                .expect("Cedar policy delivered")
+                .cedar_source(),
+            policy.cedar_source()
+        );
+
+        // Never an empty policy an older supervisor would apply as YAML.
+        let state = push_state_with_policy(sandbox_id, policy).await;
+        let incapable =
+            accepted_bootstrap(&state, sandbox_id, StreamFeatures::ApplyWithoutCedar).await;
+        assert!(!incapable.configuration_admitted);
+        assert!(incapable.policy.is_none(), "{incapable:?}");
+        assert!(
+            incapable.configuration_error.contains("Cedar"),
+            "{}",
+            incapable.configuration_error
+        );
+    }
+
+    #[tokio::test]
+    async fn push_bootstrap_delivers_yaml_to_a_supervisor_without_cedar_support() {
+        let sandbox_id = "sb-push-yaml";
+        let state =
+            push_state_with_policy(sandbox_id, openshell_policy::restrictive_default_policy())
+                .await;
+        let bootstrap =
+            accepted_bootstrap(&state, sandbox_id, StreamFeatures::ApplyWithoutCedar).await;
+        assert!(bootstrap.configuration_admitted);
+        assert!(bootstrap.policy.is_some());
     }
 
     #[test]

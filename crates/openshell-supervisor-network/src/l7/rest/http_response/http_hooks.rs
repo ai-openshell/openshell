@@ -1024,7 +1024,7 @@ fn emit_http_response_middleware_abort(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::request_tracing::RequestTracing;
+    use crate::test_support::request_tracing::request_tracing;
     use opentelemetry_sdk::trace::Sampler;
     use tokio::io::AsyncReadExt as _;
     use tracing::instrument::WithSubscriber as _;
@@ -1056,7 +1056,7 @@ mod tests {
 
     #[test]
     fn response_hook_invocations_keep_individual_correlated_records_without_tracing() {
-        let capture = RequestTracing::new(None);
+        let capture = request_tracing(None);
         tracing::subscriber::with_default(capture.subscriber(), || {
             let request = L7Request {
                 action: "GET".into(),
@@ -1096,6 +1096,7 @@ mod tests {
                     200,
                     &HttpStageDiagnostics {
                         invocations: vec![HttpStageInvocation {
+                            failure_kind: None,
                             config_name: "guard".into(),
                             implementation: "test/guard".into(),
                             outcome,
@@ -1145,7 +1146,7 @@ mod tests {
     #[tokio::test]
     async fn empty_pipeline_response_defers_its_protected_receipt_until_completion() {
         for sampler in [None, Some(Sampler::AlwaysOff), Some(Sampler::AlwaysOn)] {
-            let capture = RequestTracing::new(sampler);
+            let capture = request_tracing(sampler);
             async {
                 let request = L7Request {
                     action: "GET".into(),
@@ -1240,6 +1241,7 @@ mod tests {
         };
         let diagnostics = HttpStageDiagnostics {
             invocations: vec![HttpStageInvocation {
+                failure_kind: None,
                 config_name: "guard".into(),
                 implementation: "test/guard".into(),
                 outcome: HttpStageOutcome::Deny,

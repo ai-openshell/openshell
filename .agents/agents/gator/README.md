@@ -104,7 +104,7 @@ The manifest-driven launcher at `scripts/agents/run.sh` reads `agent.yaml`, whic
 The launcher:
 
 - Scans `profile_paths` in manifest order and imports or updates `providers/github-gator.yaml`.
-- Creates or updates the `github-gator` provider from `gh auth token`.
+- Creates or updates the `github-gator-<repo>` provider from `gh auth token`. With `--option github=app`, it instead imports `providers/github-app-gator.yaml`, creates the `github-gator-app-<repo>` provider, and configures gateway refresh for the `gator-review-bot` GitHub App installation token.
 - Selects the requested harness and bakes the common runtime into the immutable sandbox payload.
 - Builds with the latest Codex CLI by default. Docker can reuse the cached install layer; rebuild with that layer's cache disabled to fetch a newer release.
 - For `--harness codex`, imports `providers/codex-gator.yaml`, creates or updates the `codex-gator` provider from `$HOME/.codex/auth.json`, and stores the refresh token as gateway-only refresh material.
@@ -112,8 +112,14 @@ The launcher:
 - Passes the non-secret Codex account ID from host auth as `CODEX_ACCOUNT_ID`. The harness writes it literally into `auth.json` for local workspace discovery; access tokens remain opaque provider placeholders and refresh tokens remain gateway-only.
 - Enables `agent_policy_proposals_enabled` and `proposal_approval_mode=auto` on the gator sandbox only. Gateway-global values for these keys take precedence; the launcher does not change them.
 - Uses the gator image policy copied to `/etc/openshell/policy.yaml`.
-- Installs the gator-specific `gh` wrapper from `gator/bin/gh` as `/usr/local/bin/gh` to fail closed when same-head-SHA history cannot be checked, prevent duplicate dispositions, and require versioned review payloads.
+- Installs the Gator `gh` wrapper to check same-head history, prevent duplicate dispositions, and require versioned review payloads. It deduplicates App approvals separately from code-review comments.
+  Material changes to outstanding actions produce a separate status comment,
+  even on the same head. The wrapper suppresses unchanged status snapshots
+  without rerunning code review or resetting review budgets.
 - Installs `gator/bin/review-feedback-ledger` as `/usr/local/bin/review-feedback-ledger` so reviews receive tree- and patch-aware scope, prior summaries and findings, resolution state, convergence telemetry, and the three-round Warning budget.
+  The ledger verifies repository permissions for thread participants, including
+  PR authors, so maintainer acceptance can waive a finding without another
+  maintainer's approval. Unavailable permissions remain unknown.
   Patch identity uses fetched merge-base/head trees in a temporary bare Git
   repository, avoiding GitHub's full-diff size limit without checking out PR
   code. If those trees cannot be fetched, the ledger retains feedback and
@@ -125,15 +131,42 @@ The launcher:
 - Keeps that normalized evidence as Gator's internal review contract, then renders validated blockers for people as a read-aloud `Summary`, an actionable `Fix`, and a deterministic `Verify`. Exact paths and only the additional provenance an implementation agent needs appear in collapsed `Agent context`; raw evidence headings such as `Base` and `Head` are not posted publicly. Review-process provenance, docs and E2E disposition, SHAs, and state codes appear at the end of the summary in collapsed `Gator metadata`, while required human actions remain visible.
 - Bakes `.agents/agents/gator/skills/gator-gate/SKILL.md` into `/etc/openshell/agent-payload`.
 - Bakes `.agents/agents/principal-engineer-reviewer/prompts/principal-engineer-reviewer.md` so the selected harness can run a deterministic independent reviewer execution through `/etc/openshell/agent-payload/runtime/subagent.sh principal-engineer-reviewer < task.md`.
+- Bakes the review team: `bin/review-team`, the `prompts/review-*.md` members, and `skills/gator-gate/references/review-team.json`.
 - For `--harness codex`, optionally bakes a host Codex executable as `/etc/openshell/agent-payload/runtime/harnesses/codex/codex`.
 - Starts the selected harness without a TTY.
 - Runs gator in `watch` mode by default. The sandbox stays alive while the supervisor sleeps between bounded Codex cycles, so Codex is not connected during passive PR waits. The supervisor prints periodic heartbeat lines during active cycles and passive sleeps.
-- Makes each watch cycle compare its immutable payload version with the version published on the default branch. A stale watcher stops without GitHub writes and must be relaunched.
+- Keeps each watcher on its immutable payload until an operator restarts it.
+  Publishing a newer payload does not stop existing watchers.
 The GitHub provider profile allows read-only GraphQL queries on `api.github.com/graphql` so `gh` read paths can use GraphQL when needed. Its only GraphQL mutation is the named `ResolveGatorReviewThread` operation, restricted to the `resolveReviewThread` root field. All other writes remain REST-only and scoped to the two allowed repositories.
 
 Set `GATOR_CODEX_ACCESS_CREDENTIAL_KEY` or pass `--codex-access-key` if the gator Codex profile uses a credential key other than `CODEX_AUTH_ACCESS_TOKEN` for the short-lived access token.
 
-Use `--once` for a single reconciliation cycle. Use `--poll-interval <seconds>` to change the default 15-minute watch cadence.
+To run Gator as the `gator-review-bot` GitHub App, point `GATOR_GITHUB_APP_PRIVATE_KEY_FILE` at the App PEM and pass `--option github=app`. The gateway mints installation tokens scoped to the target repository with the permissions in `agent.yaml`; the sandbox sees only a placeholder. App launches cannot reach private advisory forks.
+
+GitHub requires **Contents: Read and write** and **Pull requests: Read and write** for the App to resolve review threads. Approve updated permissions on the installation before launching. Relaunch older watchers with the default provider name, or choose a fresh custom provider name. Refreshing an older provider keeps its original token scopes. The sandbox policy still permits thread resolution and blocks push and merge routes.
+
+To replace the PEM, launch with the new key and a new `--github-provider NAME`. The previous provider keeps serving while the replacement mints its first token. Use the new provider name on subsequent launches after it succeeds. `--reset-refresh` does not replace App keys.
+
+Each sandbox works in one repository, set with `--option repo=OWNER/NAME`.
+Any `ai-openshell/*` repository works; the default is `ai-openshell/openshell`.
+The launcher fills `{{OPTION_REPO}}` into the profiles in `providers/` and
+creates providers named for the repository, such as
+`github-gator-app-ai-openshell-desktop`, with the App token scoped to it.
+
+Gator approves maintainer-authored pull requests as the App only in
+repositories that list maintainers in `MAINTAINERS.md` and require
+`OpenShell / Maintainer Approval` from GitHub Actions on the base branch.
+Elsewhere it reviews without approving.
+
+Use `--once` for a single reconciliation cycle and `--poll-interval <seconds>`
+to change the default 15-minute watch cadence. Use `--option reviewer=team`
+to let the generalist request scoped specialist consults. Set
+`--option specialist_budget=N` to cap the number per review (default `1`;
+`0` skips consults; `any` or `-1` allows every eligible specialist). Gator
+records which specialists ran in the PR review's collapsed metadata. The
+default `--option reviewer=single` runs the generalist alone.
+The specialist budget counts consults per review. It is separate from the
+three-round budget for posting new Warnings.
 
 The launcher preserves gateway-owned Codex refresh material without reading host refresh material or forcing rotation on subsequent launches. Lookup, configuration, and rotation errors fail the launch rather than triggering an automatic reset. After reauthenticating Codex locally, pass `--reset-refresh` only when you intend to replace the shared provider's refresh ownership; this affects other sandboxes using that provider.
 
@@ -141,9 +174,27 @@ Workspace secrets are optional. Existing provider-owned refresh material remains
 
 ## GitHub workflow approval
 
+Gator reviews and approves code while test dispatch or CI is blocked. Code
+approval does not mean CI passed or the PR can merge. GitHub enforces required
+checks and CODEOWNER reviews; Gator reports CI status separately.
+
 Test labels select CI suites. Gator can approve current-head workflow runs only
 with explicit launch authorization. PRs changing `.github/` require manual
-approval. PR approval, merging, reruns, and dispatch require separate authorization.
+approval. Merging, reruns, and dispatch require separate authorization.
+
+## GitHub PR approval
+
+Selecting `--option github=app` enables guarded PR approval without extra
+instructions in the launch prompt. Gator approves the reviewed head of a
+maintainer-authored PR. Its `gh` wrapper checks for a clean exact-head App
+review and resolved feedback before submitting, independently of CI. The
+`OpenShell / Maintainer Approval` check independently verifies the App review,
+author, head, and provenance of every PR commit. Required CI and CODEOWNER
+reviews still apply. The PR author merges in GitHub.
+
+Before enabling this flow, require `OpenShell / Maintainer Approval` from
+GitHub Actions in the `main` ruleset and verify that GitHub counts the App
+review toward its native approving-review requirement.
 
 ## Tests
 
@@ -152,3 +203,6 @@ The test suite requires Bash, Ruby, Node.js, jq, and ripgrep on the host. It moc
 ```shell
 mise run test:gator
 ```
+
+To measure reviewer changes against past review misses, see
+[`evals/README.md`](evals/README.md).

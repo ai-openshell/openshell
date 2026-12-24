@@ -36,6 +36,8 @@ Use `openshell --help` and nested `--help` output as the authority for the insta
 
 - [Manage gateways](https://docs.nvidia.com/openshell/latest/how-it-works/gateways/overview)
 - [Manage sandboxes](https://docs.nvidia.com/openshell/latest/how-it-works/sandboxes/overview)
+- [Child sandboxes](https://docs.nvidia.com/openshell/latest/how-it-works/sandboxes/child-sandboxes)
+- [MCP tools](https://docs.nvidia.com/openshell/latest/how-it-works/sandboxes/mcp-tools)
 - [Manage providers](https://docs.nvidia.com/openshell/latest/how-it-works/providers/overview)
 - [Profiles](https://docs.nvidia.com/openshell/latest/how-it-works/providers/profiles)
 - [Sandbox policies](https://docs.nvidia.com/openshell/latest/how-it-works/policies/overview)
@@ -80,6 +82,14 @@ openshell sandbox create
 This creates a sandbox whose canonical main process is `/bin/bash -l` and
 attaches your terminal to that retained process. Add `--detach` to return after
 the sandbox becomes ready without attaching.
+
+Creates retry while the gateway mutation lock is busy. The CLI retries for up
+to 60 seconds by default, backing off from the gateway's suggested delay to a
+10-second ceiling and making at most five create attempts, and prints its
+progress to stderr. Change the budget with `--create-retry-timeout SECONDS` or
+`OPENSHELL_CREATE_RETRY_TIMEOUT`, or pass `--no-create-retry` to fail on the
+first busy reply. Only a `MUTATION_LOCK_TIMEOUT` failure retries; every other
+failure stops the command.
 
 An explicit trailing command is foreground even when stdin or stdout is not a
 terminal. The CLI streams its stdout and stderr and reports the command's exit
@@ -140,7 +150,7 @@ openshell provider create --name my-openai --type openai \
   --credential OPENAI_API_KEY
 ```
 
-Bare `KEY` reads the value from the environment variable of that name and avoids placing the secret in shell history. Use `KEY=VALUE` only when the user explicitly accepts that exposure.
+Export each credential under a name listed in `env_vars`. For a broker-only credential with no `env_vars`, use the credential's `name`, such as `subject_token`. Pass the exported name with `--credential KEY`.
 
 Other credential sources are `--from-gcloud-adc` for compatible profiles and `--runtime-credentials` when the gateway or sandbox resolves the required credentials at runtime.
 
@@ -247,9 +257,17 @@ openshell provider refresh configure my-provider \
 openshell provider refresh rotate my-provider --credential-key ACCESS_TOKEN
 ```
 
+For browser sign-in with a public OAuth client, use `openshell provider refresh authorize NAME --credential KEY --issuer URL --client-id ID`. This saves the refresh material and rotates the selected credential immediately. Set the requested scopes in the profile credential's `refresh.scopes`.
+
 Prefer `--secret-material-env KEY[=ENVVAR]` for secret refresh material. `--material KEY=VALUE` is for non-secret material; `--secret-material-key` marks supplied material keys as secret.
 
-When many providers share one OAuth client secret, store it once as a workspace secret and reference it with `--material-secret client_secret=NAME`. Rotating it with `openshell secret update` reaches every referencing provider at its next refresh. A secret only reaches the token endpoints it was created with (`--allowed-endpoint`); one created without them is reveal-only and cannot be referenced. and `openshell secret delete` fails while a refresh references it; run `openshell provider refresh inline-secrets` to copy the value into the provider first. The gateway operator must set `enable_workspace_secrets`. See `openshell secret --help`.
+When many providers share one OAuth client secret, store it once as a workspace secret and reference it with `--material-secret client_secret=NAME`. Rotating it with `openshell secret update` reaches every referencing provider at its next refresh. A secret only reaches its allowed token endpoints (`--allowed-endpoint` at creation); one without them is reveal-only and cannot be referenced. On a gateway with `enable_secret_endpoint_updates`, an mTLS operator can change them with `openshell secret update-endpoints NAME --add URL|--remove URL|--clear`. and `openshell secret delete` fails while a refresh references it; run `openshell provider refresh inline-secrets` to copy the value into the provider first. The gateway operator must set `enable_workspace_secrets`. See `openshell secret --help`.
+
+For OAuth JWT Bearer grants, check `openshell provider refresh configure --help`
+for `oauth2-jwt-bearer` and follow the
+[JWT Bearer setup guide](https://docs.nvidia.com/openshell/latest/how-it-works/providers/profiles#oauth-jwt-bearer-grants).
+Use `--runtime-credentials` to create the provider without an initial token.
+Check refresh status before attaching it to a sandbox.
 
 For GitHub App installations, check installed refresh help for
 `github-app-installation` and read the
@@ -355,11 +373,18 @@ Key flags:
 - `--upload <PATH>[:<DEST>]`: Upload local files into the container working directory or an explicit destination
 - `--no-git-ignore`: Disable `.gitignore` filtering for uploads
 - `--no-keep`: Delete the sandbox after main output and the exit result drain
+- `--create-retry-timeout SECONDS`: Keep retrying while the gateway mutation lock is busy for this many seconds (default 60, or `OPENSHELL_CREATE_RETRY_TIMEOUT`); at most five create attempts are made, with the delay backing off to 10 seconds. The budget bounds the waits between attempts; the attempt in flight when it runs out can still wait the gateway's 10-second lock budget before the final answer
+- `--no-create-retry`: Fail immediately instead of retrying a busy gateway mutation lock
 - `--detach`: Start the canonical main process without attaching
 - `--forward [BIND_ADDRESS:]PORT`: Forward a local port and keep the sandbox alive
 - `--editor vscode|cursor`: Open a remote editor after creation and keep the sandbox alive
 
 If the driver rejects foreground attachment during create validation, use `--detach`.
+
+A named create that hits `ALREADY_EXISTS` while the previous sandbox with that
+name is still being deleted or is still being created waits for cleanup and
+retries within the same budget. A live sandbox holding the name is reported
+immediately.
 
 `--detach` adds no attachment grace period. When the canonical process exits,
 its terminal phase is reported immediately. A foreground create declares one
@@ -417,6 +442,32 @@ Template `--image` accepts an OCI image reference. If omitted, the gateway
 applies its default sandbox image when creating a sandbox from the template.
 Create-time policy, providers, labels, uploads, forwarding, editor launch, and
 the initial command stay on `sandbox create`.
+
+### Create child sandboxes (experimental)
+
+Needs `experimental_enable_child_sandboxes` on the gateway. A child is created
+under a parent sandbox, uses the parent's policy, and can use only the
+parent's providers. A child cannot have children, and a sandbox created with
+`--no-keep` cannot be a parent.
+
+```bash
+openshell sandbox create --name reviewer --parent lead --provider anthropic
+openshell sandbox list --parent lead
+openshell sandbox delete reviewer   # delete children before their parent
+openshell sandbox delete lead
+```
+
+Do not pass `--policy` with `--parent`; change the parent's policy instead. A
+provider the parent lacks is refused. If deleting the parent is refused
+because a child's delete is still finishing, run the delete again. `sandbox list` shows a `PARENT` column
+when the page holds a child.
+
+### Serve the sandbox tools to an MCP client (experimental)
+
+`openshell mcp serve` runs a local MCP server over stdio that forwards tool
+calls to the active gateway with the CLI login, acting in `--workspace`. Add it
+to the MCP client's configuration as the command `openshell mcp serve`. Its
+stdout carries only MCP messages; diagnostics go to stderr.
 
 ### List and inspect sandboxes
 
@@ -582,6 +633,14 @@ sandbox, even under the same name, creates a different identity. See the
 [sandbox SSH documentation](https://docs.nvidia.com/openshell/latest/how-it-works/sandboxes/overview.md)
 for verification behavior and release compatibility.
 
+The CLI, the TUI, and generated SSH config entries verify the host key against
+that fingerprint on every SSH connection they open, and refuse a different key
+with `SSH host key mismatch`. They also refuse a connection they cannot
+verify: the gateway published no fingerprint, or the SSH config entry predates
+host-key verification. The output prints the fix. Set
+`OPENSHELL_SSH_REQUIRE_HOST_KEY=0` to connect anyway, with a `NOT verified`
+warning.
+
 For an infrastructure `Error` on a backend that supports restarting stopped sandboxes, fix the reported cause, run `sandbox stop`, and wait for it to succeed before running `sandbox start`. This retains the sandbox and persistent workspace but cannot recover deleted resources or storage. For a provisioning timeout, wait for cleanup to finish, then run `sandbox start` directly.
 
 ### Suspend and resume sandboxes
@@ -607,14 +666,11 @@ retained memory state.
 Do not invent a `sandbox update` command or use delete/create to change an
 existing sandbox's configuration. The separate
 `openshell.v1.SandboxUpdates/UpdateSandbox` RPC uses the same gateway listener
-and authentication as `OpenShell`. It defaults to disabled; the operator must
-complete the published
-[activation checklist](https://docs.nvidia.com/openshell/latest/kubernetes/high-availability#activate-sandbox-updates)
-before enabling `enable_sandbox_updates`. Keep it false during a rolling
-upgrade and never enable it merely to bypass a failed compatibility check.
-After activation, stopped Kubernetes sandboxes support image, command, and
-environment updates. Docker supports image-only updates for workspaces created
-with the driver's opt-in `persist_workspace` setting: both images must be cached,
+and authentication as `OpenShell`. Follow the
+[upgrade and rollback guidance](https://docs.nvidia.com/openshell/latest/kubernetes/high-availability#sandbox-update-upgrades-and-rollbacks)
+for mixed-version gateways. Stopped Kubernetes sandboxes support image,
+command, and environment updates. Docker supports image-only updates for workspaces
+created with the driver's `persist_workspace` setting: both images must be cached,
 the target must declare a numeric `USER UID:GID` matching the recorded non-root
 identity, and neither image may declare volumes. Existing Docker writable-layer
 workspaces are not migrated; command and environment updates remain unsupported.
@@ -978,8 +1034,11 @@ The application owns the native base URL, model, request shape, and timeout.
 Launch a new process after attachment readiness so it inherits the installed provider environment. Use the `debug-inference` skill for endpoint, policy, credential-binding, or migration failures.
 
 For an ordinary static provider update, wait for the update and launch a new
-client process to obtain the new reference. Readiness does not update an
-existing process's environment or guarantee that it uses the replacement value.
+client process with `openshell sandbox exec`, or restart the sandbox's main
+process with `openshell sandbox stop` and `openshell sandbox start`, to obtain
+the new reference. Readiness does not update an existing process's environment
+or guarantee that it uses the replacement value. The update command prints this
+reminder in table output when a credential update reaches attached sandboxes.
 See [Runtime Limitations](https://docs.nvidia.com/openshell/latest/how-it-works/providers/profiles#runtime-limitations)
 for retained revision and stable-placeholder behavior. Acknowledged detach
 revokes retained references and removes them from future process environments.
@@ -1065,13 +1124,16 @@ openshell sandbox create \
   --detach \
   -- ./start-server.sh
 
-# Expose and manage an HTTP service through the gateway.
+# Expose and manage a named HTTP service.
 openshell service expose my-app 8080 web \
   --authorization-mode bearer-passthrough
 openshell service list my-app
 openshell service list my-app --output json
 openshell service get my-app web
 openshell service delete my-app web
+
+# Expose a service that listens for cleartext HTTP/2, such as native gRPC.
+openshell service expose my-app 50051 agent --backend-http-version 2
 ```
 
 Use `openshell service list --all-workspaces` for a Platform Admin view across
@@ -1081,6 +1143,8 @@ workspaces. A sandbox name and `--all-workspaces` are mutually exclusive.
 request and keeps the sandbox running. Add `--output json` for automation; the
 result contains a `service_urls` map whose empty key is the unnamed endpoint.
 Use `openshell service expose` after creation to add or update named endpoints.
+An HTTP/2 backend requires the supervisor application listener. Clients use the
+application URL with HTTP/2 over TLS.
 
 Exposed services strip `Authorization` by default. Select
 `bearer-passthrough` only when the application inside the sandbox authenticates
@@ -1089,9 +1153,10 @@ one non-empty Bearer credential and forwards that value unchanged. It rejects
 duplicate, malformed, or non-Bearer authorization before contacting the
 application. The application remains responsible for validating the token, and
 the raw token reaches the sandbox process, so never log it. Service routes
-bypass control-plane RPC authorization, but they still use the gateway's
-existing listener, domain routing, and TLS configuration, including any client
-certificate requirement. See the published
+bypass control-plane RPC authorization. Gateway service URLs use the gateway's
+listener and TLS configuration, including any client certificate requirement.
+The supervisor application listener uses application or ingress authentication.
+See the published
 [sandbox service documentation](https://docs.nvidia.com/openshell/latest/how-it-works/sandboxes/overview.md)
 for the complete security contract.
 

@@ -37,6 +37,7 @@ jobs:
       release-tag: ${{ inputs.tag }}
     secrets:
       LLM_INFERENCE_API_KEY: ${{ secrets.LLM_INFERENCE_API_KEY }}
+      LLM_INFERENCE_OAUTH_TOKEN: ${{ secrets.LLM_INFERENCE_OAUTH_TOKEN }}
 
   promote:
     name: Select Qualified Prerelease
@@ -137,6 +138,7 @@ jobs:
       preview-tag: ${{ needs.promote.outputs.candidate-tag }}
     secrets:
       LLM_INFERENCE_API_KEY: ${{ secrets.LLM_INFERENCE_API_KEY }}
+      LLM_INFERENCE_OAUTH_TOKEN: ${{ secrets.LLM_INFERENCE_OAUTH_TOKEN }}
 
   publish:
     name: Publish
@@ -157,7 +159,6 @@ jobs:
       make-latest: ${{ needs.promote.outputs.make-latest == 'true' }}
     secrets:
       BUF_TOKEN: ${{ secrets.BUF_TOKEN }}
-      SNAPCRAFT_STORE_CREDENTIALS: ${{ secrets.SNAPCRAFT_STORE_CREDENTIALS }}
 
   publish-fern-docs:
     name: Sync and Publish Fern Docs

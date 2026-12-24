@@ -29,6 +29,7 @@ use tracing_subscriber::{Layer, layer::SubscriberExt, util::SubscriberInitExt};
 const COPY_SELF_SUBCOMMAND: &str = "copy-self";
 const BOOTSTRAP_SUBCOMMAND: &str = "bootstrap";
 const SEED_WORKSPACE_SUBCOMMAND: &str = "seed-workspace";
+const SEED_PRIVATE_WORKSPACE_SUBCOMMAND: &str = "seed-private-workspace";
 #[cfg(target_os = "linux")]
 const KUBERNETES_BOOTSTRAP_SECRET_FILES: [&str; 3] = ["boundary.json", "tls.crt", "tls.key"];
 #[cfg(target_os = "linux")]
@@ -40,6 +41,7 @@ const SANDBOX_STATE_ROOT: &str = "/.openshell/state";
 
 const CAPABILITY_PROBE_SUBCOMMAND: &str = "capability-probe";
 const CAPABILITY_PROBE_LAUNCH_SUBCOMMAND: &str = "capability-probe-launch";
+const VM_INIT_SUBCOMMAND: &str = "vm-init";
 const CAPABILITY_SOCKET_CHILD_SUBCOMMAND: &str = "capability-socket-child";
 const CAPABILITY_LANDLOCK_CHILD_SUBCOMMAND: &str = "capability-landlock-child";
 const CAPABILITY_FREE_LAUNCH_SUBCOMMAND: &str = "launch-capability-free";
@@ -1685,49 +1687,82 @@ fn seed_kubernetes_workspace() -> Result<()> {
     seed_kubernetes_workspace_at(Path::new("/sandbox"), Path::new("/mnt/openshell-workspace"))
 }
 
+/// Describe a workspace seeding failure with the path and the identity that
+/// could not access it, so an image that is unreadable to the sandbox
+/// identity is diagnosable from the init container log.
+#[cfg(target_os = "linux")]
+fn workspace_seed_error(action: &str, path: &Path, error: &std::io::Error) -> miette::Report {
+    miette::miette!(
+        "cannot {action} {} as uid {} gid {}: {error}",
+        path.display().to_string().escape_debug(),
+        nix::unistd::geteuid(),
+        nix::unistd::getegid(),
+    )
+}
+
 #[cfg(target_os = "linux")]
 fn copy_workspace_tree(source: &Path, destination: &Path) -> Result<()> {
     use std::fs::{self, OpenOptions};
     use std::io::{Read as _, Write as _};
     use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _, symlink};
 
-    for entry in fs::read_dir(source).into_diagnostic()? {
-        let entry = entry.into_diagnostic()?;
+    let read = |path: &Path, error: std::io::Error| workspace_seed_error("read", path, &error);
+    let write = |path: &Path, error: std::io::Error| workspace_seed_error("write", path, &error);
+    for entry in fs::read_dir(source).map_err(|error| read(source, error))? {
+        let entry = entry.map_err(|error| read(source, error))?;
         let source_path = entry.path();
         let destination_path = destination.join(entry.file_name());
-        let metadata = fs::symlink_metadata(&source_path).into_diagnostic()?;
+        let metadata =
+            fs::symlink_metadata(&source_path).map_err(|error| read(&source_path, error))?;
         if metadata.file_type().is_symlink() {
             symlink(
-                fs::read_link(&source_path).into_diagnostic()?,
+                fs::read_link(&source_path).map_err(|error| read(&source_path, error))?,
                 &destination_path,
             )
-            .into_diagnostic()?;
+            .map_err(|error| write(&destination_path, error))?;
         } else if metadata.is_dir() {
-            fs::create_dir(&destination_path).into_diagnostic()?;
-            fs::set_permissions(&destination_path, fs::Permissions::from_mode(0o700))
-                .into_diagnostic()?;
+            fs::create_dir(&destination_path).map_err(|error| write(&destination_path, error))?;
+            // Keep the setgid bit a new directory inherits from the workspace
+            // volume (fsGroup), so nested entries stay in the sandbox group
+            // even though seeding runs in group 0.
+            let inherited = fs::metadata(&destination_path)
+                .map_err(|error| write(&destination_path, error))?
+                .permissions()
+                .mode()
+                & 0o2000;
+            fs::set_permissions(
+                &destination_path,
+                fs::Permissions::from_mode(0o700 | inherited),
+            )
+            .map_err(|error| write(&destination_path, error))?;
             copy_workspace_tree(&source_path, &destination_path)?;
         } else if metadata.is_file() {
             let mut input = OpenOptions::new()
                 .read(true)
                 .open(&source_path)
-                .into_diagnostic()?;
+                .map_err(|error| read(&source_path, error))?;
             let mode = 0o600 | (metadata.permissions().mode() & 0o100);
             let mut output = OpenOptions::new()
                 .write(true)
                 .create_new(true)
                 .mode(mode)
                 .open(&destination_path)
-                .into_diagnostic()?;
+                .map_err(|error| write(&destination_path, error))?;
             let mut buffer = [0_u8; 16 * 1024];
             loop {
-                let length = input.read(&mut buffer).into_diagnostic()?;
+                let length = input
+                    .read(&mut buffer)
+                    .map_err(|error| read(&source_path, error))?;
                 if length == 0 {
                     break;
                 }
-                output.write_all(&buffer[..length]).into_diagnostic()?;
+                output
+                    .write_all(&buffer[..length])
+                    .map_err(|error| write(&destination_path, error))?;
             }
-            output.sync_all().into_diagnostic()?;
+            output
+                .sync_all()
+                .map_err(|error| write(&destination_path, error))?;
         } else {
             return Err(miette::miette!(
                 "workspace seed contains unsupported file type: {}",
@@ -1790,6 +1825,156 @@ fn seed_kubernetes_workspace() -> Result<()> {
     ))
 }
 
+/// Directory on the Kubernetes workspace volume that the agent container
+/// mounts at `/sandbox` through a `subPath`. The Kubernetes driver uses the
+/// same name.
+#[cfg(target_os = "linux")]
+const PRIVATE_WORKSPACE_DIR: &str = "sandbox";
+
+/// Staging directory for an incomplete private workspace seed.
+#[cfg(target_os = "linux")]
+const PRIVATE_WORKSPACE_STAGING_DIR: &str = ".sandbox.seeding";
+
+/// Seed the private workspace as the workload UID.
+/// The driver uses this subcommand for new sandboxes;
+/// `seed-workspace` keeps its meaning for sandboxes whose stored Pod template
+/// still mounts the volume root at `/sandbox`.
+#[cfg(target_os = "linux")]
+fn seed_private_kubernetes_workspace() -> Result<()> {
+    // Older stored templates already run with the workload GID.
+    let gid = if nix::unistd::getegid().as_raw() == 0 {
+        Some(
+            std::env::var(openshell_core::sandbox_env::SANDBOX_GID)
+                .into_diagnostic()?
+                .parse::<u32>()
+                .into_diagnostic()?,
+        )
+    } else {
+        None
+    };
+    seed_private_kubernetes_workspace_at(
+        Path::new("/sandbox"),
+        Path::new("/mnt/openshell-workspace"),
+        gid,
+    )
+}
+
+/// Create the workload's `/sandbox` as a directory on the workspace volume
+/// owned by the workload UID with mode `0700`, and seed it from
+/// the image.
+///
+/// The volume root's owner and mode come from the storage provisioner and
+/// kubelet. Some provisioners create a root-owned, world-writable root:
+/// local-path creates it with mode `0777`, and kubelet does not apply
+/// `fsGroup` to its hostPath volumes. This non-root container cannot change
+/// that, so the agent mounts `PRIVATE_WORKSPACE_DIR` instead, as the Docker
+/// and Podman drivers create `/sandbox` with mode `0700`.
+///
+/// The image contents are copied into a staging directory that is renamed into
+/// place, so the directory exists only after a complete seed, and an
+/// interrupted seed starts over on the next Pod start.
+#[cfg(target_os = "linux")]
+fn seed_private_kubernetes_workspace_at(
+    source: &Path,
+    volume: &Path,
+    workspace_gid: Option<u32>,
+) -> Result<()> {
+    use std::fs::{self, OpenOptions};
+    use std::io::ErrorKind;
+    use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _, chown};
+
+    let volume_metadata = fs::symlink_metadata(volume).into_diagnostic()?;
+    if !volume_metadata.is_dir() {
+        return Err(miette::miette!(
+            "workspace volume must be a real directory: {}",
+            volume.display()
+        ));
+    }
+
+    let workspace = volume.join(PRIVATE_WORKSPACE_DIR);
+    match fs::symlink_metadata(&workspace) {
+        Ok(metadata) => {
+            if !metadata.is_dir() {
+                return Err(miette::miette!(
+                    "workspace must be a real directory: {}",
+                    workspace.display()
+                ));
+            }
+            let uid = nix::unistd::geteuid().as_raw();
+            if metadata.uid() != uid {
+                return Err(miette::miette!(
+                    "workspace {} is owned by UID {}, not the workload UID {uid}",
+                    workspace.display(),
+                    metadata.uid()
+                ));
+            }
+            return Ok(());
+        }
+        Err(error) if error.kind() == ErrorKind::NotFound => {}
+        Err(error) => return Err(error).into_diagnostic(),
+    }
+
+    let staging = volume.join(PRIVATE_WORKSPACE_STAGING_DIR);
+    match fs::symlink_metadata(&staging) {
+        Ok(metadata) if metadata.is_dir() => fs::remove_dir_all(&staging).into_diagnostic()?,
+        Ok(_) => fs::remove_file(&staging).into_diagnostic()?,
+        Err(error) if error.kind() == ErrorKind::NotFound => {}
+        Err(error) => return Err(error).into_diagnostic(),
+    }
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&staging)
+        .into_diagnostic()?;
+    // A volume without setgid (for example local-path) does not supply
+    // fsGroup on creation. Use the driver's group for the entire copy.
+    if let Some(gid) = workspace_gid {
+        let group_error = |error: std::io::Error| {
+            workspace_seed_error(
+                &format!("prepare workspace for gid {gid} at"),
+                &staging,
+                &error,
+            )
+        };
+        if fs::metadata(&staging).map_err(group_error)?.gid() != gid {
+            chown(&staging, None, Some(gid)).map_err(group_error)?;
+        }
+        fs::set_permissions(&staging, fs::Permissions::from_mode(0o2700)).map_err(group_error)?;
+    }
+
+    if source.try_exists().into_diagnostic()? {
+        let metadata = fs::symlink_metadata(source).into_diagnostic()?;
+        if !metadata.is_dir() {
+            return Err(miette::miette!(
+                "image workspace must be a real directory: {}",
+                source.display()
+            ));
+        }
+        copy_workspace_tree(source, &staging)?;
+    }
+    fs::set_permissions(&staging, fs::Permissions::from_mode(0o700)).into_diagnostic()?;
+    OpenOptions::new()
+        .read(true)
+        .open(&staging)
+        .into_diagnostic()?
+        .sync_all()
+        .into_diagnostic()?;
+    fs::rename(&staging, &workspace).into_diagnostic()?;
+    OpenOptions::new()
+        .read(true)
+        .open(volume)
+        .into_diagnostic()?
+        .sync_all()
+        .into_diagnostic()?;
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn seed_private_kubernetes_workspace() -> Result<()> {
+    Err(miette::miette!(
+        "Kubernetes workspace seeding is supported only on Linux"
+    ))
+}
+
 #[cfg(target_os = "linux")]
 fn run_boundary(bootstrap: &Path, log_level: &str) -> Result<()> {
     let console_filter =
@@ -1810,6 +1995,16 @@ fn run_boundary(bootstrap: &Path, log_level: &str) -> Result<()> {
 #[cfg(not(target_os = "linux"))]
 fn run_boundary(_bootstrap: &Path, _log_level: &str) -> Result<()> {
     Err(miette::miette!("openshell-sandbox requires Linux"))
+}
+
+#[cfg(target_os = "linux")]
+fn run_vm_init() -> Result<()> {
+    openshell_sandbox::vm_init::run_vm_init()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn run_vm_init() -> Result<()> {
+    Err(miette::miette!("openshell-sandbox vm-init requires Linux"))
 }
 
 fn main() -> Result<()> {
@@ -1836,6 +2031,14 @@ fn main() -> Result<()> {
         }
         return seed_kubernetes_workspace();
     }
+    if raw_args.get(1).map(String::as_str) == Some(SEED_PRIVATE_WORKSPACE_SUBCOMMAND) {
+        if raw_args.len() != 2 {
+            return Err(miette::miette!(
+                "usage: openshell-sandbox {SEED_PRIVATE_WORKSPACE_SUBCOMMAND}"
+            ));
+        }
+        return seed_private_kubernetes_workspace();
+    }
     if raw_args.get(1).map(String::as_str) == Some(CAPABILITY_PROBE_SUBCOMMAND) {
         return run_capability_probe();
     }
@@ -1850,6 +2053,9 @@ fn main() -> Result<()> {
     }
     if raw_args.get(1).map(String::as_str) == Some(CAPABILITY_FREE_LAUNCH_SUBCOMMAND) {
         return launch_capability_free(&raw_args[2..]);
+    }
+    if raw_args.get(1).map(String::as_str) == Some(VM_INIT_SUBCOMMAND) {
+        return run_vm_init();
     }
 
     let args = BoundaryArgs::parse();
@@ -2011,6 +2217,193 @@ mod tests {
             0
         );
         assert!(destination.join(".openshell-initialized").is_file());
+    }
+
+    #[test]
+    fn kubernetes_workspace_seed_keeps_the_workspace_group_on_nested_directories() {
+        use std::os::unix::fs::MetadataExt as _;
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("source");
+        let destination = root.path().join("destination");
+        std::fs::create_dir_all(source.join("a/b")).unwrap();
+        std::fs::write(source.join("a/b/file"), b"nested").unwrap();
+        std::fs::create_dir(&destination).unwrap();
+        // Kubelet makes an fsGroup volume root setgid, so new entries take
+        // the sandbox group rather than the seeding process's group.
+        std::fs::set_permissions(&destination, std::fs::Permissions::from_mode(0o2770)).unwrap();
+
+        let workspace_gid = std::fs::metadata(&destination).unwrap().gid();
+        seed_private_kubernetes_workspace_at(&source, &destination, Some(workspace_gid)).unwrap();
+        let destination = destination.join(PRIVATE_WORKSPACE_DIR);
+        assert_eq!(
+            std::fs::metadata(&destination)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777,
+            0o700
+        );
+        for directory in ["a", "a/b"] {
+            let metadata = std::fs::metadata(destination.join(directory)).unwrap();
+            assert_eq!(
+                metadata.permissions().mode() & 0o7777,
+                0o2700,
+                "{directory}"
+            );
+            assert_eq!(metadata.gid(), workspace_gid, "{directory}");
+        }
+        assert_eq!(
+            std::fs::metadata(destination.join("a/b/file"))
+                .unwrap()
+                .gid(),
+            workspace_gid
+        );
+    }
+
+    #[test]
+    fn kubernetes_workspace_seed_reports_denied_group_change() {
+        if nix::unistd::geteuid().is_root() {
+            return;
+        }
+        let volume = tempfile::tempdir().unwrap();
+        let error = seed_private_kubernetes_workspace_at(
+            &volume.path().join("missing"),
+            volume.path(),
+            Some(u32::MAX - 1),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains(PRIVATE_WORKSPACE_STAGING_DIR), "{error}");
+        assert!(error.contains("4294967294"), "{error}");
+        assert!(
+            error.contains(&format!(
+                "uid {} gid {}",
+                nix::unistd::geteuid(),
+                nix::unistd::getegid()
+            )),
+            "{error}"
+        );
+        assert!(!volume.path().join(PRIVATE_WORKSPACE_DIR).exists());
+    }
+
+    #[test]
+    fn kubernetes_workspace_seed_names_the_path_and_identity_it_cannot_read() {
+        if nix::unistd::geteuid().is_root() {
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("source");
+        let destination = root.path().join("destination");
+        std::fs::create_dir_all(source.join("private")).unwrap();
+        std::fs::create_dir(&destination).unwrap();
+        std::fs::set_permissions(
+            source.join("private"),
+            std::fs::Permissions::from_mode(0o000),
+        )
+        .unwrap();
+
+        let error = seed_private_kubernetes_workspace_at(&source, &destination, None)
+            .unwrap_err()
+            .to_string();
+        std::fs::set_permissions(
+            source.join("private"),
+            std::fs::Permissions::from_mode(0o700),
+        )
+        .unwrap();
+
+        assert!(
+            error.contains(&source.join("private").display().to_string()),
+            "{error}"
+        );
+        assert!(
+            error.contains(&format!("uid {}", nix::unistd::geteuid())),
+            "{error}"
+        );
+        assert!(!destination.join(PRIVATE_WORKSPACE_DIR).exists());
+    }
+
+    #[test]
+    fn private_kubernetes_workspace_is_owned_and_not_world_writable() {
+        use std::os::unix::fs::MetadataExt as _;
+
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("source");
+        let volume = root.path().join("volume");
+        std::fs::create_dir_all(source.join("bin")).unwrap();
+        std::fs::write(source.join("README"), b"workspace").unwrap();
+        std::fs::write(source.join("bin/tool"), b"tool").unwrap();
+        std::os::unix::fs::symlink("README", source.join("latest")).unwrap();
+        // A provisioner such as local-path creates the volume root
+        // world-writable, and this identity cannot change its mode.
+        std::fs::create_dir(&volume).unwrap();
+        std::fs::set_permissions(&volume, std::fs::Permissions::from_mode(0o777)).unwrap();
+        // A seed interrupted before its rename leaves a staging directory.
+        std::fs::create_dir(volume.join(PRIVATE_WORKSPACE_STAGING_DIR)).unwrap();
+        std::fs::write(
+            volume.join(PRIVATE_WORKSPACE_STAGING_DIR).join("README"),
+            b"partial",
+        )
+        .unwrap();
+
+        seed_private_kubernetes_workspace_at(&source, &volume, None).unwrap();
+
+        let workspace = volume.join(PRIVATE_WORKSPACE_DIR);
+        let metadata = std::fs::symlink_metadata(&workspace).unwrap();
+        assert!(metadata.is_dir());
+        assert_eq!(metadata.permissions().mode() & 0o7777, 0o700);
+        assert_eq!(metadata.uid(), nix::unistd::geteuid().as_raw());
+        assert_eq!(
+            std::fs::read(workspace.join("README")).unwrap(),
+            b"workspace"
+        );
+        assert_eq!(std::fs::read(workspace.join("bin/tool")).unwrap(), b"tool");
+        assert_eq!(
+            std::fs::read_link(workspace.join("latest")).unwrap(),
+            Path::new("README")
+        );
+        assert!(!volume.join(PRIVATE_WORKSPACE_STAGING_DIR).exists());
+
+        // Later starts keep the workload's changes and do not reseed.
+        std::fs::write(workspace.join("README"), b"changed").unwrap();
+        std::fs::remove_file(workspace.join("bin/tool")).unwrap();
+        seed_private_kubernetes_workspace_at(&source, &volume, None).unwrap();
+        assert_eq!(std::fs::read(workspace.join("README")).unwrap(), b"changed");
+        assert!(!workspace.join("bin/tool").exists());
+    }
+
+    #[test]
+    fn private_kubernetes_workspace_seeds_an_image_without_sandbox() {
+        let root = tempfile::tempdir().unwrap();
+        let volume = root.path().join("volume");
+        std::fs::create_dir(&volume).unwrap();
+
+        seed_private_kubernetes_workspace_at(&root.path().join("missing"), &volume, None).unwrap();
+
+        let workspace = volume.join(PRIVATE_WORKSPACE_DIR);
+        assert_eq!(
+            std::fs::symlink_metadata(&workspace)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777,
+            0o700
+        );
+        assert_eq!(std::fs::read_dir(&workspace).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn private_kubernetes_workspace_rejects_a_symlinked_workspace() {
+        let root = tempfile::tempdir().unwrap();
+        let volume = root.path().join("volume");
+        let elsewhere = root.path().join("elsewhere");
+        std::fs::create_dir(&volume).unwrap();
+        std::fs::create_dir(&elsewhere).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, volume.join(PRIVATE_WORKSPACE_DIR)).unwrap();
+
+        let error =
+            seed_private_kubernetes_workspace_at(&root.path().join("missing"), &volume, None)
+                .unwrap_err();
+        assert!(error.to_string().contains("real directory"), "{error}");
     }
 
     /// Drives `copy_self`'s file-copy logic against an arbitrary source path

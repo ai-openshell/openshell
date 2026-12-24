@@ -3,6 +3,10 @@
 
 //! Podman helpers for driver suites.
 //!
+//! Core runs no Podman driver suite. `ai-openshell/desktop`'s Podman
+//! user-namespace suite depends on this crate through git, so keep it while
+//! desktop does.
+//!
 //! The environment runs a Podman gateway configured with one user-namespace
 //! mode and publishes the mode in `OPENSHELL_TEST_PODMAN_USERNS`:
 //!
@@ -13,10 +17,9 @@
 //! | `keep-id` | `userns = "keep-id"` |
 //! | `private` | `userns = "private"`, `uidmap` and `gidmap` `["0:0:1", "1:1:65535"]` |
 //!
-//! Under `openshell-test-runner`, the tmachine
-//! `fedora-podman-*-userns-*` environments set the mode and publish it
-//! (`tests/tmachine/ansible/playbooks/drivers/podman/userns.yaml`). A
-//! missing or unknown value fails the test; it never skips it.
+//! Desktop's `fedora-podman-*-userns-*` environments set and publish the
+//! mode in `nix/features/podman-userns.nix`. A missing or unknown value
+//! fails the test; it never skips it.
 //!
 //! [`reference_uid_map`] runs a container with the same mode through Podman
 //! directly, with the engine from the `container-engine-support` crate, so tests
@@ -42,12 +45,10 @@ pub enum Userns {
 impl Userns {
     /// Read [`USERNS_ENV`].
     pub fn from_env() -> Result<Self> {
-        let value = std::env::var(USERNS_ENV).unwrap_or_default();
-        testkit::ensure!(
-            !value.is_empty(),
-            "{USERNS_ENV} is not set; this suite needs the gateway's Podman user-namespace mode (see the podman-support crate docs)"
-        );
-        Self::parse(&value)
+        Self::parse(&testkit::required_env(
+            USERNS_ENV,
+            "the gateway's Podman user-namespace mode (see the podman-support crate docs)",
+        )?)
     }
 
     pub fn parse(value: &str) -> Result<Self> {

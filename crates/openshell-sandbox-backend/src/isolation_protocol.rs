@@ -20,6 +20,8 @@ pub const SUSPEND_RESUME_CAPABILITY: &str = "openshell.sandbox.suspend-resume";
 /// runtime advertises this; an older runtime keeps rejecting replacement
 /// supervisors.
 pub const SUPERVISOR_TAKEOVER_CAPABILITY: &str = "openshell.sandbox.supervisor-takeover";
+/// Optional: the runtime serves `ReadProcessEvents`.
+pub const PROCESS_EVENTS_CAPABILITY: &str = "openshell.sandbox.process-events";
 const PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion { major: 1, minor: 1 };
 
 /// The built-in runtime supports fresh launches and supervisor takeover;
@@ -34,6 +36,7 @@ pub fn metadata(implementation: &str) -> PeerMetadata {
         supported_capabilities: vec![
             SANDBOX_PROTOCOL_CAPABILITY.to_string(),
             SUPERVISOR_TAKEOVER_CAPABILITY.to_string(),
+            PROCESS_EVENTS_CAPABILITY.to_string(),
         ],
         required_capabilities: required,
     }
@@ -81,10 +84,36 @@ pub fn supports_suspend_resume(peer: &PeerMetadata) -> bool {
 pub fn validate_open(
     request: &OpenBoundaryRequest,
     config: &BoundaryConfig,
+    principal: &crate::sandbox_auth::SandboxProtocolPrincipal,
 ) -> Result<(), tonic::Status> {
-    if request.backend_name != crate::BACKEND_NAME
-        || request.session_id != config.session_id.to_string()
-    {
+    validate_open_for_backend(request, config, principal, crate::BACKEND_NAME)
+}
+
+/// Like [`validate_open`], for a backend that serves the Sandbox Protocol under
+/// its own `backend_name`.
+///
+/// The checks are the same: the request must name `backend_name` and the
+/// launch's session, and its runtime descriptor must match the provisioned
+/// boundary and the authenticated principal's sandbox.
+///
+/// `backend_name` is the backend's own identity, taken from the server's
+/// configuration. Never pass `request.backend_name`: the request comes from
+/// the caller, so the name check would then always succeed.
+///
+/// As with [`validate_open`], the caller must first authenticate the bearer
+/// with `SandboxProtocolAuthenticator` and pass the resulting `principal`.
+///
+/// This helper expects `request.driver_descriptor` to hold this crate's
+/// [`SandboxRuntimeDescriptor`] as JSON. A registered driver can send its own
+/// descriptor format; this helper rejects it with `InvalidArgument`, so such a
+/// backend must parse and check its own descriptor instead.
+pub fn validate_open_for_backend(
+    request: &OpenBoundaryRequest,
+    config: &BoundaryConfig,
+    principal: &crate::sandbox_auth::SandboxProtocolPrincipal,
+    backend_name: &str,
+) -> Result<(), tonic::Status> {
+    if request.backend_name != backend_name || request.session_id != config.session_id.to_string() {
         return Err(tonic::Status::permission_denied(
             "boundary launch identity does not match runtime",
         ));
@@ -92,7 +121,8 @@ pub fn validate_open(
     let descriptor: SandboxRuntimeDescriptor =
         serde_json::from_slice(&request.driver_descriptor)
             .map_err(|_| tonic::Status::invalid_argument("invalid OpenShell runtime descriptor"))?;
-    if descriptor.boundary_id != config.boundary_id
+    if descriptor.boundary_id != principal.session().sandbox_id.as_str()
+        || (!config.boundary_id.is_empty() && descriptor.boundary_id != config.boundary_id)
         || descriptor.generation != config.generation
         || descriptor.session_id != config.session_id
         || descriptor.workload_identity != config.workload_identity

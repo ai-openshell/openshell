@@ -11,11 +11,12 @@ repository.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+openshell-policy-runtime-interface = { path = "../openshell-policy-runtime-interface" }
 openshell-sandbox-backend = { path = "../openshell-sandbox-backend" }
 sha2 = { workspace = true }
 openshell-binary-identity = { path = "../openshell-binary-identity" }
 openshell-crypto = { workspace = true }
-openshell-core = { path = "../openshell-core", features = ["oauth"] }
+openshell-core = { path = "../openshell-core", features = ["oauth", "otel"] }
 openshell-isolation-interface = { path = "../openshell-isolation-interface" }
 openshell-ocsf = { path = "../openshell-ocsf" }
 openshell-policy = { path = "../openshell-policy" }
@@ -30,6 +31,7 @@ aws-sigv4 = { version = "1", features = ["sign-http", "http1"] }
 aws-credential-types = { version = "1", features = ["hardcoded-credentials"] }
 aws-smithy-runtime-api = { version = "1", features = ["client"] }
 http = { workspace = true }
+http-body-util = { workspace = true }
 base64 = { workspace = true }
 bytes = { workspace = true }
 flate2 = "1"
@@ -38,7 +40,9 @@ glob = { workspace = true }
 hex = "0.4"
 hickory-proto = "0.26.1"
 ipnet = "2"
+metrics = { workspace = true }
 miette = { workspace = true }
+mime = "0.3.18"
 opentelemetry = { workspace = true }
 opentelemetry_sdk = { workspace = true }
 prost-types = { workspace = true }
@@ -57,6 +61,7 @@ thiserror = { workspace = true }
 tokio = { workspace = true }
 tokio-rustls = { workspace = true }
 tonic = { workspace = true }
+tower = { workspace = true }
 tower-mcp-types = { workspace = true }
 tracing = { workspace = true }
 tracing-opentelemetry = { workspace = true }
@@ -64,13 +69,21 @@ uuid = { workspace = true }
 webpki-roots = { workspace = true, optional = true }
 
 [features]
+# Engine-neutral fixtures for the policy conformance suite.
+test-support = []
 default = ["bundled-ca-roots"]
 bundled-ca-roots = ["dep:webpki-roots"]
+# Forwards shared policy validation features; supervisor composition selects
+# the runtime backend.
+experimental = ["openshell-policy/experimental"]
 
 [dev-dependencies]
+hyper = { workspace = true }
+hyper-util = { workspace = true }
+metrics-exporter-prometheus = { workspace = true }
+openshell-policy-cedar-runtime = { path = "../openshell-policy-cedar-runtime" }
 openshell-sandbox-backend = { path = "../openshell-sandbox-backend", features = ["test-support"] }
 
-openshell-driver-vm = { path = "../openshell-driver-vm", default-features = false, features = ["allocation-tracking"] }
 openshell-otel-test-support = { path = "../openshell-otel-test-support" }
 openshell-ocsf = { path = "../openshell-ocsf", features = ["test-support"] }
 openshell-ocsf-validate = { path = "../openshell-ocsf-validate" }
