@@ -48,7 +48,7 @@ pub fn is_kubernetes_autoscaler_event(reason: &str) -> bool {
 }
 
 pub fn is_waiting_to_schedule_event(event: &crate::proto::PlatformEvent) -> bool {
-    event.reason == "FailedScheduling"
+    (event.source == "kubernetes" && event.reason == "FailedScheduling")
         || event
             .metadata
             .get(PROGRESS_ACTIVE_STEP_KEY)

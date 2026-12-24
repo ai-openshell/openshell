@@ -63,6 +63,9 @@ pub const CONDITION_POD_SCHEDULED: &str = "PodScheduled";
 /// The driver could not refresh scheduling status for the current pod.
 pub const CONDITION_REASON_POD_READ_FAILED: &str = "PodReadFailed";
 
+/// A ready backend cleared its wait, but the workload binding could not be refreshed.
+pub const CONDITION_REASON_READY_POD_READ_FAILED: &str = "ReadyPodReadFailed";
+
 /// A failed read must only preserve a wait for the pod we could not observe.
 pub const CONDITION_REASON_SUPERVISOR_READ_FAILED: &str = "SupervisorPodReadFailed";
 pub const CONDITION_REASON_BOTH_POD_READS_FAILED: &str = "BothPodReadsFailed";

@@ -8,14 +8,14 @@ pub use crate::commands::common::{
     parse_key_value_pairs, parse_secret_material_env_pairs, warn_credential_env_vars,
 };
 use crate::commands::common::{
-    ProvisioningDisplay, ProvisioningStep, SchedulingProgress, confirm_global_setting_delete,
-    confirm_global_setting_takeover, format_epoch_ms, format_optional_epoch_ms,
-    format_setting_value, format_timestamp, handle_platform_progress_event,
-    is_provisioning_progress_event, non_empty_or, parse_cli_setting_value, parse_duration_to_ms,
-    phase_name, print_plain_step, print_policy_merge_warnings, print_sandbox_header,
-    print_sandbox_policy, provisioning_blocker_message, provisioning_timeout_message,
-    scrub_git_env, short_hash, truncate_status_field, unscheduled_condition_summary,
-    unscheduled_pod_condition,
+    ProvisioningDisplay, ProvisioningStep, SchedulingProgress, WorkloadMilestone,
+    clear_bound_workload_wait, confirm_global_setting_delete, confirm_global_setting_takeover,
+    format_epoch_ms, format_optional_epoch_ms, format_setting_value, format_timestamp,
+    handle_platform_progress_event, is_provisioning_progress_event, non_empty_or,
+    parse_cli_setting_value, parse_duration_to_ms, phase_name, print_plain_step,
+    print_policy_merge_warnings, print_sandbox_header, print_sandbox_policy,
+    provisioning_blocker_message, provisioning_timeout_message, scrub_git_env, short_hash,
+    truncate_status_field, unscheduled_condition_summary, unscheduled_pod_condition,
 };
 pub use crate::commands::gateway::{
     gateway_add, gateway_info, gateway_info_not_configured, gateway_list, gateway_login,
@@ -168,8 +168,13 @@ impl ProgressOutput {
     }
 }
 
-fn update_provisioning_blocker(last: &mut Option<String>, previous: &Sandbox, current: &Sandbox) {
-    let message = provisioning_blocker_message(current.status.as_ref());
+fn update_provisioning_blocker(
+    last: &mut Option<String>,
+    previous: &Sandbox,
+    current: &Sandbox,
+    scheduling: &SchedulingProgress,
+) {
+    let message = scheduling.blocker_message(current);
     // Keep the last diagnostic across sparse updates, except for a resolved scheduling wait.
     if message.is_some() || unscheduled_pod_condition(previous).is_some() {
         *last = message;
@@ -1523,7 +1528,12 @@ async fn sandbox_create_boxed(
             Some(openshell_core::proto::sandbox_stream_event::Payload::Sandbox(s)) => {
                 let phase = SandboxPhase::try_from(s.phase()).unwrap_or(SandboxPhase::Unknown);
                 last_phase = s.phase();
-                update_provisioning_blocker(&mut last_condition_message, &last_sandbox, &s);
+                update_provisioning_blocker(
+                    &mut last_condition_message,
+                    &last_sandbox,
+                    &s,
+                    &scheduling,
+                );
                 last_sandbox = s.clone();
 
                 let main_process_result = has_main_process_result(&s);
@@ -1579,6 +1589,20 @@ async fn sandbox_create_boxed(
                 }
             }
             Some(openshell_core::proto::sandbox_stream_event::Payload::Event(ev)) => {
+                match clear_bound_workload_wait(
+                    &mut scheduling,
+                    &ev,
+                    &last_sandbox,
+                    &mut last_condition_message,
+                ) {
+                    WorkloadMilestone::Stale => continue,
+                    WorkloadMilestone::Resolved => {
+                        if let Some(d) = display.as_interactive_mut() {
+                            d.set_scheduling_notice(None);
+                        }
+                    }
+                    WorkloadMilestone::Unrelated => {}
+                }
                 if scheduling.skip_event(&ev, display.is_plain()) {
                     continue;
                 }
@@ -9872,7 +9896,12 @@ mod tests {
         bound.status.as_mut().unwrap().conditions.clear();
         let mut last = provisioning_blocker_message(sandbox.status.as_ref());
         assert!(last.is_some());
-        super::update_provisioning_blocker(&mut last, &sandbox, &bound);
+        super::update_provisioning_blocker(
+            &mut last,
+            &sandbox,
+            &bound,
+            &super::SchedulingProgress::default(),
+        );
         assert!(last.is_none());
     }
 

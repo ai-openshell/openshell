@@ -2138,7 +2138,15 @@ fn can_view_raw_scheduling_diagnostics(
     }
 }
 
-fn redact_sandbox_scheduling_diagnostics(sandbox: &mut Sandbox) {
+fn uses_kubernetes_driver(state: &ServerState) -> bool {
+    state
+        .compute
+        .driver_info_snapshots()
+        .iter()
+        .any(|driver| driver.driver_name == "kubernetes")
+}
+
+fn redact_sandbox_scheduling_diagnostics(sandbox: &mut Sandbox, kubernetes: bool) {
     let gpu_requested = sandbox
         .spec
         .as_ref()
@@ -2150,7 +2158,8 @@ fn redact_sandbox_scheduling_diagnostics(sandbox: &mut Sandbox) {
     for condition in &mut status.conditions {
         let is_pod_scheduled_false = condition.r#type == CONDITION_POD_SCHEDULED
             && condition.status.eq_ignore_ascii_case("false");
-        let is_non_gpu_ready_unschedulable = !gpu_requested
+        let is_non_gpu_ready_unschedulable = kubernetes
+            && !gpu_requested
             && condition.r#type == "Ready"
             && condition.status.eq_ignore_ascii_case("false")
             && condition
@@ -2168,7 +2177,7 @@ pub(super) fn redact_sandbox_for_caller(
     sandbox: &mut Sandbox,
 ) {
     if !can_view_raw_scheduling_diagnostics(state, principal) {
-        redact_sandbox_scheduling_diagnostics(sandbox);
+        redact_sandbox_scheduling_diagnostics(sandbox, uses_kubernetes_driver(state));
     }
 }
 
@@ -2203,13 +2212,14 @@ fn redact_platform_event_scheduling_diagnostics(event: &mut openshell_core::prot
 fn redact_stream_event_for_caller(
     mut event: SandboxStreamEvent,
     include_raw_scheduling: bool,
+    kubernetes: bool,
 ) -> SandboxStreamEvent {
     if include_raw_scheduling {
         return event;
     }
     match event.payload.as_mut() {
         Some(openshell_core::proto::sandbox_stream_event::Payload::Sandbox(sandbox)) => {
-            redact_sandbox_scheduling_diagnostics(sandbox);
+            redact_sandbox_scheduling_diagnostics(sandbox, kubernetes);
         }
         Some(openshell_core::proto::sandbox_stream_event::Payload::Event(platform_event)) => {
             redact_platform_event_scheduling_diagnostics(platform_event);
@@ -2375,8 +2385,9 @@ pub(super) async fn handle_list_sandboxes(
         (page.messages, page.next_cursor)
     };
     if !can_view_raw_scheduling_diagnostics(state, &principal) {
+        let kubernetes = uses_kubernetes_driver(state);
         for sandbox in &mut sandboxes {
-            redact_sandbox_scheduling_diagnostics(sandbox);
+            redact_sandbox_scheduling_diagnostics(sandbox, kubernetes);
         }
     }
     Ok(Response::new(ListSandboxesResponse {
@@ -3717,6 +3728,7 @@ pub(super) async fn handle_watch_sandbox(
     .await?;
     let sandbox_id = sandbox.object_id().to_string();
     let include_raw_scheduling = can_view_raw_scheduling_diagnostics(state, &principal);
+    let kubernetes = uses_kubernetes_driver(state);
 
     let follow_status = req.follow_status;
     let follow_logs = req.follow_logs;
@@ -3798,6 +3810,7 @@ pub(super) async fn handle_watch_sandbox(
                 tx.send(Ok(redact_stream_event_for_caller(
                     event,
                     include_raw_scheduling,
+                    kubernetes,
                 )))
             };
 
@@ -16862,10 +16875,40 @@ mod tests {
             ],
             ..Default::default()
         });
-        redact_sandbox_scheduling_diagnostics(&mut gpu_sandbox);
+        redact_sandbox_scheduling_diagnostics(&mut gpu_sandbox, true);
         let conds = &gpu_sandbox.status.as_ref().unwrap().conditions;
         assert_eq!(conds[0].message, gpu_message);
         assert_eq!(conds[1].message, WAITING_FOR_CAPACITY_MESSAGE);
+
+        let message = "waiting for host lock";
+        let mut custom = PlatformEvent {
+            source: "custom".into(),
+            reason: "FailedScheduling".into(),
+            message: message.into(),
+            ..Default::default()
+        };
+        redact_platform_event_scheduling_diagnostics(&mut custom);
+        assert_eq!(custom.message, message);
+        assert!(custom.metadata.is_empty());
+
+        let mut sandbox = test_sandbox("custom-box", Vec::new());
+        sandbox.status = Some(SandboxStatus {
+            conditions: vec![
+                unschedulable("Ready", message),
+                unschedulable(CONDITION_POD_SCHEDULED, "node-a is unavailable"),
+            ],
+            ..Default::default()
+        });
+        redact_sandbox_scheduling_diagnostics(&mut sandbox, false);
+        let conditions = &sandbox.status.as_ref().unwrap().conditions;
+        assert_eq!(conditions[0].message, message);
+        // PodScheduled explicitly reports scheduler diagnostics, even on a custom driver.
+        assert_eq!(conditions[1].message, WAITING_FOR_CAPACITY_MESSAGE);
+        redact_sandbox_scheduling_diagnostics(&mut sandbox, true);
+        assert_eq!(
+            sandbox.status.unwrap().conditions[0].message,
+            WAITING_FOR_CAPACITY_MESSAGE
+        );
 
         let mut pulling = PlatformEvent {
             source: "kubernetes".to_string(),
