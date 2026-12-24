@@ -406,6 +406,7 @@ async fn wait_for_ready_sandbox(
     let sandbox_id = sandbox.object_id().to_string();
     let deadline = tokio::time::Instant::now() + budget;
     let mut changes = state.sandbox_watch_bus.subscribe(&sandbox_id);
+    let mut closed = false;
     loop {
         // Read after subscribing so a change made in between is not missed.
         let current = state
@@ -414,16 +415,15 @@ async fn wait_for_ready_sandbox(
             .await
             .map_err(|e| Status::internal(format!("fetch sandbox failed: {e}")))?
             .ok_or_else(|| Status::not_found("sandbox not found"))?;
-        if !waitable(&current) {
+        if closed || !waitable(&current) {
             return require_ready_sandbox(&current).map(|()| current);
         }
         match tokio::time::timeout_at(deadline, changes.recv()).await {
             Err(_elapsed) => return require_ready_sandbox(&current).map(|()| current),
             Ok(Ok(()) | Err(RecvError::Lagged(_))) => {}
-            // Deleting a sandbox closes its bus entry; the next read reports it.
-            Ok(Err(RecvError::Closed)) => {
-                changes = state.sandbox_watch_bus.subscribe(&sandbox_id);
-            }
+            // Deleting a sandbox closes its bus entry. Read once more to report
+            // it: subscribing again would recreate the entry for a deleted ID.
+            Ok(Err(RecvError::Closed)) => closed = true,
         }
     }
 }
@@ -6064,7 +6064,7 @@ mod tests {
         let mut replacement = test_sandbox("reused", Vec::new());
         replacement.metadata.as_mut().unwrap().id = "sandbox-reused-replacement".to_string();
         state.store.put_message(&replacement).await.unwrap();
-        state.sandbox_watch_bus.notify(original.object_id());
+        state.sandbox_watch_bus.remove(original.object_id());
 
         let status = tokio::time::timeout(std::time::Duration::from_secs(5), waiter)
             .await
