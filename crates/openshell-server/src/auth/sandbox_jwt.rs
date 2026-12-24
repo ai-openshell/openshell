@@ -422,7 +422,9 @@ impl Authenticator for SandboxSessionJwtAuthenticator {
         // bearer can recover an already-committed successor after a lost
         // response. Every other RPC accepts only the current bearer.
         if path != REFRESH_SANDBOX_TOKEN_PATH {
-            crate::auth::sandbox_session::authorize_persisted(&self.store, &authenticated).await?;
+            crate::auth::sandbox_session::authorize_persisted(&self.store, &authenticated)
+                .await
+                .map_err(|rejection| rejection.for_authenticated_session(&authenticated))?;
         }
         Ok(Authentication::Accepted(Principal::Sandbox(
             SandboxPrincipal {
@@ -839,10 +841,7 @@ mod tests {
             panic!("a deleted sandbox's token must be rejected");
         };
         assert_eq!(rejection.reason, AuthFailureReason::UnknownIdentity);
-        assert_eq!(
-            rejection.authenticated_sandbox_id.as_deref(),
-            Some("sandbox-a")
-        );
+        assert_eq!(rejection.authenticated_sandbox_id(), Some("sandbox-a"));
 
         let forged = session_authority()
             .mint_persisted_launch("sandbox-a", &identity)
@@ -857,7 +856,7 @@ mod tests {
             panic!("a forged token must be rejected");
         };
         assert_eq!(rejection.reason, AuthFailureReason::InvalidCredential);
-        assert_eq!(rejection.authenticated_sandbox_id, None);
+        assert_eq!(rejection.authenticated_sandbox_id(), None);
     }
 
     #[test]

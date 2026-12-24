@@ -6091,7 +6091,11 @@ mod tests {
             assert_eq!(events[0]["auth_protocol"], "OpenID");
             assert_redacted(&events[0], "canary-secret-token");
             assert_redacted(&events[0], "ExpiredSignature");
-            assert!(events[0].get("unmapped").is_none(), "{:?}", events[0]);
+            assert!(
+                events[0]["unmapped"].get("sandbox_id").is_none(),
+                "{:?}",
+                events[0]
+            );
         }
 
         #[tokio::test]
@@ -6145,7 +6149,11 @@ mod tests {
 
             assert_eq!(events.len(), 1, "{events:?}");
             assert_router_authentication_failure(&events[0], path, "invalid_credential", 3);
-            assert!(events[0].get("unmapped").is_none(), "{:?}", events[0]);
+            assert!(
+                events[0]["unmapped"].get("sandbox_id").is_none(),
+                "{:?}",
+                events[0]
+            );
         }
 
         fn bearer_request(path: &str, token: &str, request_id: &str) -> Request<Full<Bytes>> {
