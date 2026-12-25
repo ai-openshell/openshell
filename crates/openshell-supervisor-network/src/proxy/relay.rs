@@ -935,18 +935,19 @@ network_policies:
             authorize_supplied_identity, build_connect_allow_ocsf_event,
         };
         use crate::l7::relay::correlation_dispatch_tests::capture_request_spans;
+        use crate::test_support::{executable_path, policy_with_native_executable_paths};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-        let engine =
-            Arc::new(OpaEngine::from_strings(POLICY_REGO, CURL_EXAMPLE_REST_POLICY).unwrap());
+        let policy = policy_with_native_executable_paths(CURL_EXAMPLE_REST_POLICY);
+        let engine = Arc::new(OpaEngine::from_strings(POLICY_REGO, &policy).unwrap());
         let network = PolicyEngine::from(engine);
         let identity = Ok(ContractBinaryIdentity {
             executable: ContractExecutableIdentity {
-                path: "/usr/bin/curl".into(),
+                path: executable_path("/usr/bin/curl"),
                 digest: Some("00".repeat(32).parse().unwrap()),
             },
             ancestors: vec![ContractExecutableIdentity {
-                path: "/usr/bin/parent -> helper".into(),
+                path: executable_path("/usr/bin/parent -> helper"),
                 digest: Some("11".repeat(32).parse().unwrap()),
             }],
             cmdline_paths: vec![],
