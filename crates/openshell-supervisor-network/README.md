@@ -37,7 +37,7 @@ gateway derives the sandbox identity,
 validates current authorization, resolves grant parameters, and obtains the
 final access token, which the resolver validates. No SPIRE client, SVID,
 intermediate token, or grant cache is used in the shared supervisor.
-`mise run e2e:kubernetes:shared-supervisor-spiffe` exercises the gateway's
+The `k3s-spire` e2e suites exercise the gateway's
 SPIFFE Broker API flow against a real server and agent. A process hosting
 several instances serves
 `/v1/denials` from a per-instance `SandboxInstanceDenialLog` instead of the shared
@@ -71,6 +71,26 @@ at debug, and emits no OCSF denial event: a standard OpenTelemetry SDK retries
 for the life of the agent, and one event per retry would flood the OCSF log.
 The supervisor installs its OTLP relay receiver as the handler while the agent
 trace relay is active.
+
+## Gateway MCP door
+
+`openshell.local` shares the sandbox-local address with `policy.local`; only
+the Host header tells them apart. The proxy serves `http://openshell.local/mcp`
+(`gateway_mcp_door`) only while the door switch is on. The supervisor sets the
+switch from `child_sandboxes_enabled` in the gateway's sandbox configuration,
+at startup and on every configuration it receives, applied or not. The switch
+is off until the gateway says otherwise, so it stays off with an older gateway
+and inside a child sandbox.
+
+While the switch is off, the name gets no reserved DNS answer and no special
+handling in the proxy: it is a host like any other, and network policy
+decides. While it is on, the door answers before network policy applies. It
+accepts a POST to `/mcp` on port 80 with a JSON body and a `Content-Length`,
+forwards the body to the gateway's `/mcp` over one reused gateway connection
+with the sandbox's own credential, and always sends `application/json`. Only
+`Accept` and `MCP-Protocol-Version` are copied from the workload. A sandbox
+has eight request slots; the request body is limited to 1 MiB and the reply
+to 4 MiB. Each request the door answers emits one HTTP Activity event.
 
 ## Static credential placement
 

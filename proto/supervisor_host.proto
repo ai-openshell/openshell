@@ -57,6 +57,7 @@ message HostMessage {
     HostStatus status = 2;
     HostHeartbeat heartbeat = 3;
     RouteLookup route_lookup = 4;
+    HostCredentialRefresh credential_refresh = 5;
   }
 }
 
@@ -87,6 +88,11 @@ message HostHello {
   // redials the replica that last accepted it. Hosts that predate
   // HostRedirect never set it.
   bool accepts_redirect = 4;
+  // Bound application-listener port. Zero provides no new confirmation.
+  // The gateway retains confirmation for the same process and configured port
+  // across reconnects. A different process or port needs fresh confirmation;
+  // assignment delivery does not depend on confirmation.
+  uint32 app_listener_port = 5;
 }
 
 // One member of a supervisor pool.
@@ -115,6 +121,20 @@ message HostAccepted {
   // The replica answers RouteLookup. A host sends no lookup on a stream
   // without it, since a replica that predates lookups ends the stream on one.
   bool route_lookups = 4;
+  // The replica accepts HostCredentialRefresh. Without it the stream ends
+  // when the credentials that opened it expire, and the host reconnects.
+  bool credential_refresh = 5;
+}
+
+// The host's current credentials, re-presented on its open stream after
+// either one rotates. The gateway verifies them as it verifies an attach and
+// moves the stream's expiry to theirs; credentials that fail verification or
+// prove another node end the stream.
+message HostCredentialRefresh {
+  // Gateway-minted supervisor token.
+  string supervisor_token = 1 [(openshell.options.v1.secret) = true];
+  // Pod-bound identity token; empty for a host that attached without one.
+  string identity_token = 2 [(openshell.options.v1.secret) = true];
 }
 
 // Another gateway replica should serve the host, which dials it at once. The

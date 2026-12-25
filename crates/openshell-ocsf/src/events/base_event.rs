@@ -5,6 +5,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use super::EventClass;
 use crate::enums::{SeverityId, StatusId};
 use crate::objects::{AiModel, Device, Metadata};
 
@@ -133,23 +134,20 @@ impl BaseEventData {
     #[allow(clippy::too_many_arguments)]
     #[must_use]
     pub fn new(
-        class_uid: u32,
-        class_name: &str,
-        category_uid: u8,
-        category_name: &str,
+        class: EventClass,
         activity_id: u8,
         activity_name: &str,
         severity_id: SeverityId,
         metadata: Metadata,
     ) -> Self {
-        let type_uid = class_uid * 100 + u32::from(activity_id);
-        let type_name = format!("{class_name}: {activity_name}");
+        let type_uid = class.uid() * 100 + u32::from(activity_id);
+        let type_name = format!("{}: {activity_name}", class.name());
 
         Self {
-            class_uid,
-            class_name: class_name.to_string(),
-            category_uid,
-            category_name: category_name.to_string(),
+            class_uid: class.uid(),
+            class_name: class.name().to_string(),
+            category_uid: class.category_uid(),
+            category_name: class.category_name().to_string(),
             activity_id,
             activity_name: activity_name.to_string(),
             type_uid,
@@ -246,7 +244,6 @@ mod tests {
             product: Product::openshell_sandbox("0.1.0"),
             profiles: vec!["container".to_string(), "host".to_string()],
             uid: Some("sandbox-abc123".to_string()),
-            log_source: None,
             correlation_uid: None,
         }
     }
@@ -254,10 +251,7 @@ mod tests {
     #[test]
     fn test_base_event_data_creation() {
         let base = BaseEventData::new(
-            0,
-            "Base Event",
-            0,
-            "Uncategorized",
+            EventClass::Base,
             99,
             "Other",
             SeverityId::Informational,
@@ -273,10 +267,7 @@ mod tests {
     #[test]
     fn test_type_uid_computation() {
         let base = BaseEventData::new(
-            4001,
-            "Network Activity",
-            4,
-            "Network Activity",
+            EventClass::NetworkActivity,
             1,
             "Open",
             SeverityId::Informational,
@@ -289,10 +280,7 @@ mod tests {
     #[test]
     fn test_base_event_serialization() {
         let mut base = BaseEventData::new(
-            0,
-            "Base Event",
-            0,
-            "Uncategorized",
+            EventClass::Base,
             99,
             "Network Namespace Created",
             SeverityId::Informational,

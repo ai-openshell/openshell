@@ -5,14 +5,15 @@
 
 mod ai_model;
 mod api;
-mod attack;
 mod connection;
 mod container;
 mod device;
 mod endpoint;
 mod finding;
 mod firewall_rule;
+mod group;
 mod http;
+mod key_value;
 mod metadata;
 mod process;
 mod resource;
@@ -21,14 +22,15 @@ mod user;
 
 pub use ai_model::AiModel;
 pub use api::Api;
-pub use attack::{Attack, Tactic, Technique};
 pub use connection::ConnectionInfo;
 pub use container::{Container, Image};
 pub use device::{Device, OsInfo};
 pub use endpoint::Endpoint;
 pub use finding::{Evidence, FindingInfo, Remediation};
 pub use firewall_rule::FirewallRule;
+pub use group::Group;
 pub use http::{HttpRequest, HttpResponse, Url};
+pub use key_value::KeyValue;
 pub use metadata::{Metadata, Product};
 pub use process::{Actor, Process};
 pub use resource::ResourceDetails;

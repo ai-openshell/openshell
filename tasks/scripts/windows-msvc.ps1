@@ -501,10 +501,6 @@ function Invoke-Lint([string] $RustTarget) {
         -LogName "lint-$RustTarget-workspace.log"
     Invoke-VsCargo `
         -RustTarget $RustTarget `
-        -CargoArgs "cargo clippy --manifest-path e2e/rust/Cargo.toml --all-targets --no-deps --target $RustTarget -- $WindowsClippyLintArgs" `
-        -LogName "lint-$RustTarget-e2e.log"
-    Invoke-VsCargo `
-        -RustTarget $RustTarget `
         -CargoArgs "cargo check --manifest-path examples/governance-interceptor/Cargo.toml --all-targets --target $RustTarget" `
         -LogName "lint-$RustTarget-governance-interceptor.log"
 }
@@ -546,7 +542,7 @@ function Invoke-UnsupportedContractTests([string] $RustTarget) {
             -LogName "test-$RustTarget-unsupported-$test.log"
     }
 
-    foreach ($features in @("", "compute-driver-mxc", "driver-launcher", "compute-driver-mxc,driver-launcher")) {
+    foreach ($features in @("", "driver-launcher")) {
         $featureArgs = if ($features) { "--features $features" } else { "" }
         $variant = if ($features) { $features.Replace(",", "-") } else { "protocol-only" }
         Invoke-VsCargo `

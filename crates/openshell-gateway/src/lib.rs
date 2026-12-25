@@ -27,12 +27,9 @@ mod podman;
 #[cfg(all(not(target_os = "windows"), feature = "driver-launcher"))]
 mod vm;
 
-#[cfg(any(
-    all(target_os = "windows", feature = "compute-driver-mxc"),
-    all(
-        not(target_os = "windows"),
-        any(feature = "driver-launcher", feature = "compute-driver-kubernetes")
-    )
+#[cfg(all(
+    not(target_os = "windows"),
+    any(feature = "driver-launcher", feature = "compute-driver-kubernetes")
 ))]
 use openshell_core::telemetry::TelemetryComputeDriver;
 #[cfg(any(
@@ -60,21 +57,9 @@ pub fn install_default_compute_drivers() -> ComputeDriverRegistry {
         any(feature = "driver-launcher", feature = "compute-driver-kubernetes")
     ))]
     install_in_tree_compute_drivers(&mut registry);
-    #[cfg(all(target_os = "windows", feature = "compute-driver-mxc"))]
-    install_mxc_compute_driver(&mut registry);
     #[cfg(target_os = "windows")]
     install_unsupported_windows_compute_drivers(&mut registry);
     registry
-}
-
-#[cfg(all(target_os = "windows", feature = "compute-driver-mxc"))]
-fn install_mxc_compute_driver(registry: &mut ComputeDriverRegistry) {
-    let registration = ComputeDriverRegistration::new("mxc", u16::MAX, None, MxcFactory)
-        .expect("first-party driver name is valid")
-        .with_telemetry_category(TelemetryComputeDriver::anonymous_category("mxc"));
-    registry
-        .install(registration)
-        .expect("first-party driver names are unique");
 }
 
 #[cfg(target_os = "windows")]
@@ -134,38 +119,6 @@ impl openshell_server::ComputeDriverFactory for UnsupportedWindowsFactory {
 #[cfg(target_os = "windows")]
 fn unsupported_windows_compute_driver(name: &str) -> openshell_core::Error {
     openshell_core::Error::config(format!("compute driver '{name}' is unsupported on Windows"))
-}
-
-#[cfg(all(target_os = "windows", feature = "compute-driver-mxc"))]
-#[derive(Clone, Copy)]
-struct MxcFactory;
-
-#[cfg(all(target_os = "windows", feature = "compute-driver-mxc"))]
-#[async_trait::async_trait]
-impl openshell_server::ComputeDriverFactory for MxcFactory {
-    fn supports_config_preflight(&self) -> bool {
-        true
-    }
-
-    fn validate_config(
-        &self,
-        context: openshell_server::ComputeDriverConfigContext<'_>,
-    ) -> openshell_core::Result<()> {
-        let _: openshell_driver_mxc::MxcComputeConfig = context.driver_config()?;
-        Ok(())
-    }
-
-    async fn build(
-        &self,
-        context: openshell_server::ComputeDriverBuildContext<'_>,
-    ) -> openshell_core::Result<openshell_server::ComputeDriverInstance> {
-        let config: openshell_driver_mxc::MxcComputeConfig = context.driver_config()?;
-        let backend = openshell_driver_mxc::MxcComputeBackend::new(context.gateway_name(), config);
-        let driver = openshell_driver_mxc::ComputeDriverService::new(backend);
-        Ok(openshell_server::ComputeDriverInstance::InProcess(
-            std::sync::Arc::new(driver),
-        ))
-    }
 }
 
 #[cfg(all(
@@ -271,10 +224,7 @@ impl openshell_server::ComputeDriverFactory for KubernetesFactory {
         config.supervisor_gateway_name = Some(context.gateway_name().to_string());
         // With the gateway supervisor topology, the gateway owns the shared
         // supervisor's assignments and token; the driver adapts them to
-        // Kubernetes objects. The experimental shared supervisor topology
-        // does not support the network supervisor additional destination CA;
-        // refuse the combination fail-closed rather than silently
-        // supervising generations without the operator's trust bundle.
+        // Kubernetes objects.
         let network_trust = context.network_trust_bundle().cloned();
         if config.scheduler == openshell_driver_kubernetes::KubernetesScheduler::Sandboxd {
             if network_trust.is_some() {
@@ -298,21 +248,24 @@ impl openshell_server::ComputeDriverFactory for KubernetesFactory {
                 None,
             ));
         }
+        let warm_pools = context.gateway_tls_enabled() && context.gateway_launch_signing_enabled();
+        if warm_pools && config.shared_supervisor.is_none() && config.trusted_sidecar.is_some() {
+            tracing::warn!(
+                "warm pools are off while trusted_sidecar is configured; templates get no spares"
+            );
+        }
         let driver = if config.shared_supervisor.is_some() {
-            if network_trust.is_some() {
-                return Err(openshell_core::Error::execution(
-                    "the experimental shared supervisor topology does not support the \
-                     network supervisor additional destination CA"
-                        .to_string(),
-                ));
-            }
             openshell_driver_kubernetes::KubernetesComputeDriver::with_shared_supervision(
                 config,
                 context.shutdown_receiver(),
                 context.shared_supervision(),
+                network_trust,
+                context
+                    .otlp_config()
+                    .map_or(0, OtlpConfig::supervisor_launch_bytes),
             )
             .await
-        } else if context.gateway_tls_enabled() && context.gateway_launch_signing_enabled() {
+        } else if warm_pools && config.trusted_sidecar.is_none() {
             openshell_driver_kubernetes::KubernetesComputeDriver::with_dedicated_warm_supervision(
                 config,
                 context.shutdown_receiver(),
@@ -332,7 +285,6 @@ impl openshell_server::ComputeDriverFactory for KubernetesFactory {
         let driver = std::sync::Arc::new(
             openshell_driver_kubernetes::ComputeDriverService::new_in_process(driver),
         );
-        context.register_app_endpoints(driver.clone())?;
         Ok((
             openshell_server::ComputeDriverInstance::InProcess(driver.clone()),
             Some(driver),
@@ -346,11 +298,12 @@ fn kubernetes_config(
 ) -> openshell_core::Result<openshell_driver_kubernetes::KubernetesComputeConfig> {
     let mut config: openshell_driver_kubernetes::KubernetesComputeConfig =
         context.driver_config()?;
-    if config.warm_pool.enabled && !context.gateway_tls_enabled() {
-        return Err(openshell_core::Error::config(
-            "warm_pool.enabled requires gateway TLS",
-        ));
-    }
+    config
+        .validate_spiffe_broker(
+            context.spiffe_broker_configured(),
+            context.gateway_tls_enabled(),
+        )
+        .map_err(openshell_core::Error::config)?;
     config.sandbox_runtime.app_listener.common = context.app_listener_config();
     config.sandbox_runtime_image = prefer_environment(
         config.sandbox_runtime_image,
@@ -391,6 +344,17 @@ fn kubernetes_config(
     }
     if let Ok(storage_class) = std::env::var("OPENSHELL_K8S_WORKSPACE_STORAGE_CLASS") {
         config.workspace_storage_class = storage_class;
+    }
+    if let Ok(volume) = std::env::var("OPENSHELL_K8S_WORKSPACE_VOLUME") {
+        config.workspace_volume = volume.parse().map_err(|err: String| {
+            openshell_core::Error::config(format!("invalid OPENSHELL_K8S_WORKSPACE_VOLUME: {err}"))
+        })?;
+    }
+    if let Ok(max_size) = std::env::var("OPENSHELL_K8S_WORKSPACE_MAX_STORAGE_SIZE") {
+        config.workspace_max_storage_size = max_size;
+    }
+    if let Ok(value) = std::env::var("OPENSHELL_K8S_WORKSPACE_REQUEST_EPHEMERAL_STORAGE") {
+        config.workspace_request_ephemeral_storage = value == "true";
     }
     Ok(config)
 }
@@ -655,10 +619,7 @@ mod windows_tests {
     #[test]
     fn windows_builtin_compute_drivers_report_unsupported() {
         let registry = install_default_compute_drivers();
-        for name in registry
-            .installed_driver_names()
-            .filter(|name| *name != "mxc")
-        {
+        for name in registry.installed_driver_names() {
             let message = unsupported_windows_compute_driver(name).to_string();
             assert!(
                 message.contains("unsupported on Windows"),
@@ -689,8 +650,6 @@ mod tests {
             "docker",
             #[cfg(feature = "compute-driver-kubernetes")]
             "kubernetes",
-            #[cfg(all(target_os = "windows", feature = "compute-driver-mxc"))]
-            "mxc",
             #[cfg(feature = "driver-launcher")]
             "podman",
             #[cfg(feature = "driver-launcher")]

@@ -34,9 +34,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use miette::Result;
 use openshell_core::proto::supervisor_host::v1::supervisor_host_client::SupervisorHostClient;
 use openshell_core::proto::supervisor_host::v1::{
-    AssignmentSnapshot, HostGatewayMessage, HostHeartbeat, HostHello, HostMessage, HostStatus,
-    PoolMember, RouteLookup, RouteOwner, SandboxInstanceAssignment, SandboxInstanceTakeover,
-    host_gateway_message, host_message,
+    AssignmentSnapshot, HostCredentialRefresh, HostGatewayMessage, HostHeartbeat, HostHello,
+    HostMessage, HostStatus, PoolMember, RouteLookup, RouteOwner, SandboxInstanceAssignment,
+    SandboxInstanceTakeover, host_gateway_message, host_message,
 };
 use openshell_extension_core::BearerTokenSlot;
 use openshell_sandbox_backend::BoundaryTakeover;
@@ -78,6 +78,10 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const SEND_TIMEOUT: Duration = Duration::from_secs(30);
 /// Host-to-gateway messages queued before the stream applies backpressure.
 const OUTBOUND_QUEUE: usize = 16;
+/// How often the host checks whether its credentials rotated. The kubelet
+/// replaces a projected token with a fifth of its lifetime left, at least two
+/// minutes for the shortest token it issues.
+const CREDENTIAL_CHECK_INTERVAL: Duration = Duration::from_secs(15);
 /// Routes whose owner the host asks the gateway for at once.
 const MAX_ROUTE_LOOKUPS: usize = 64;
 
@@ -1017,6 +1021,9 @@ impl SharedHost {
                 .as_bytes(),
         )
         .map_err(failure)?;
+        let additional_ca_bundle =
+            write_additional_ca_bundle(dir, registration.additional_ca_bundle.as_deref())
+                .map_err(failure)?;
         let trust_dir = dir.join("trust");
         crate::sandbox_instance_host::prepare_private_dir(&trust_dir).map_err(failure)?;
         let ssh_socket = dir.join("ssh.sock");
@@ -1041,11 +1048,10 @@ impl SharedHost {
             ssh_socket_path: Some(ssh_socket.to_string_lossy().into_owned()),
             shared_ssh_socket: false,
             // The Kubernetes driver refuses the gateway topology when an
-            // upstream proxy is configured,
-            // and it configures no extra CA for dedicated supervisors.
+            // upstream proxy is configured.
             upstream_proxy_args:
                 openshell_supervisor_network::upstream_proxy::UpstreamProxyArgs::default(),
-            additional_ca_bundle: None,
+            additional_ca_bundle,
             policy_dns_ipv6_egress: self.policy_dns_ipv6_egress,
             nat64_prefixes: self.nat64_prefixes.clone(),
             backend_descriptor: descriptor,
@@ -1195,6 +1201,17 @@ fn write_private_file(_path: &Path, _contents: &[u8]) -> Result<()> {
     Err(miette::miette!("shared supervision requires a Unix host"))
 }
 
+/// Write the instance's additional CA bundle into `dir`, returning the path
+/// the network supervisor reads it from.
+fn write_additional_ca_bundle(dir: &Path, pem: Option<&str>) -> Result<Option<String>> {
+    let Some(pem) = pem else {
+        return Ok(None);
+    };
+    let path = dir.join("additional-ca.pem");
+    write_private_file(&path, pem.as_bytes())?;
+    Ok(Some(path.to_string_lossy().into_owned()))
+}
+
 /// How the host reaches the gateway's supervisor host service.
 pub struct GatewayLink {
     /// Gateway gRPC endpoint; must be `https`, since the supervisor token is
@@ -1209,12 +1226,13 @@ pub struct GatewayLink {
     pub limits: PoolLimits,
     /// File holding this Pod's projected `ServiceAccount` token, which proves
     /// to the gateway that the supervisor token's holder is a supervisor Pod.
-    /// Re-read on every connection attempt, as the kubelet rotates it.
+    /// Re-read on every connection attempt and refresh, as the kubelet
+    /// rotates it.
     pub identity_token_file: Option<PathBuf>,
 }
 
 impl GatewayLink {
-    fn read_identity_token(&self) -> Result<Option<tonic::metadata::AsciiMetadataValue>> {
+    fn read_identity_token(&self) -> Result<Option<String>> {
         use miette::{IntoDiagnostic as _, WrapErr as _};
 
         let Some(path) = &self.identity_token_file else {
@@ -1227,16 +1245,19 @@ impl GatewayLink {
         if token.is_empty() {
             return Err(miette::miette!("the identity token file is empty"));
         }
-        token
-            .parse()
-            .map(Some)
-            .map_err(|_| miette::miette!("the identity token is not a valid header value"))
+        Ok(Some(token.to_string()))
     }
 
-    /// Read the current supervisor token. A missing, empty, malformed, or
-    /// already expired token is an error; the gateway keeps the file fresh,
-    /// so the caller retries later.
     fn read_token(&self) -> Result<BearerTokenSlot> {
+        let (token, expires_at) = self.read_supervisor_token()?;
+        BearerTokenSlot::new(token.expose_secret(), expires_at.saturating_mul(1000))
+            .map_err(|error| miette::miette!("{error}"))
+    }
+
+    /// Read the current supervisor token and its expiry. A missing, empty,
+    /// malformed, or already expired token is an error; the gateway keeps
+    /// the file fresh, so the caller retries later.
+    fn read_supervisor_token(&self) -> Result<(openshell_core::jwt::SecretJwt, i64)> {
         use miette::{IntoDiagnostic as _, WrapErr as _};
 
         let contents = std::fs::read_to_string(&self.token_file)
@@ -1257,8 +1278,7 @@ impl GatewayLink {
                 now.saturating_sub(expires_at)
             ));
         }
-        BearerTokenSlot::new(token.expose_secret(), expires_at.saturating_mul(1000))
-            .map_err(|error| miette::miette!("{error}"))
+        Ok((token, expires_at))
     }
 }
 
@@ -1315,6 +1335,13 @@ trait GatewayConnector: Send + Sync {
         deadline: tokio::time::Instant,
         endpoint: Option<&'a str>,
     ) -> std::pin::Pin<Box<dyn Future<Output = Result<GatewayInbound, String>> + Send + 'a>>;
+
+    /// The credentials an attach would present now, re-presented on an open
+    /// stream once they differ from what it presented; `None` while they
+    /// cannot be read.
+    fn credentials(&self) -> Option<HostCredentialRefresh> {
+        None
+    }
 }
 
 impl GatewayConnector for GatewayLink {
@@ -1334,7 +1361,10 @@ impl GatewayConnector for GatewayLink {
                 .map_err(|error| format!("no usable supervisor token: {error}"))?;
             let identity_token = self
                 .read_identity_token()
-                .map_err(|error| format!("no usable identity token: {error}"))?;
+                .map_err(|error| format!("no usable identity token: {error}"))?
+                .map(|token| token.parse::<tonic::metadata::AsciiMetadataValue>())
+                .transpose()
+                .map_err(|_| "the identity token is not a valid header value".to_string())?;
             let connect = openshell_core::grpc_client::connect_gateway_channel(endpoint);
             let channel = tokio::time::timeout_at(deadline, connect)
                 .await
@@ -1362,6 +1392,15 @@ impl GatewayConnector for GatewayLink {
                 })?;
             let inbound: GatewayInbound = Box::pin(response.into_inner());
             Ok(inbound)
+        })
+    }
+
+    fn credentials(&self) -> Option<HostCredentialRefresh> {
+        let (token, _) = self.read_supervisor_token().ok()?;
+        let identity_token = self.read_identity_token().ok()?;
+        Some(HostCredentialRefresh {
+            supervisor_token: token.expose_secret().to_string(),
+            identity_token: identity_token.unwrap_or_default(),
         })
     }
 }
@@ -1403,6 +1442,10 @@ async fn attach_with(
     loop {
         connection_epoch += 1;
         let hello = HostHello {
+            app_listener_port: host
+                .app_listener
+                .as_ref()
+                .map_or(0, |listener| u32::from(listener.bound_port())),
             instance_id: instance_id.clone(),
             connection_epoch,
             member: Some(PoolMember {
@@ -1434,7 +1477,10 @@ async fn attach_with(
                     hops = 0;
                 }
                 hops += 1;
-                stay = false;
+                // An established gateway has selected a handoff destination
+                // using fleet load. Do not let the target's older placement
+                // snapshot bounce us elsewhere and move child sessions twice.
+                stay = accepted;
                 redial = Some(peer_endpoint);
                 continue;
             }
@@ -1751,6 +1797,9 @@ async fn run_stream(
     {
         return lost(false);
     }
+    // Read before opening, so a rotation in between is refreshed rather than
+    // missed.
+    let mut presented = connector.credentials();
     let opened = tokio::time::timeout_at(deadline, connector.open(rx, deadline, endpoint))
         .await
         .unwrap_or_else(|_| Err("connecting to the gateway timed out".to_string()));
@@ -1780,6 +1829,14 @@ async fn run_stream(
     // cadence; a lone host checks on each heartbeat.
     let mut silence_check = tokio::time::interval(timings.silence_check);
     silence_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // Only a gateway that accepts refreshes is sent them; any other ends the
+    // stream when the credentials it verified expire.
+    let mut credential_refresh = false;
+    let mut credential_check = tokio::time::interval_at(
+        tokio::time::Instant::now() + CREDENTIAL_CHECK_INTERVAL,
+        CREDENTIAL_CHECK_INTERVAL,
+    );
+    credential_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let end = loop {
         tokio::select! {
             message = inbound.next() => {
@@ -1799,6 +1856,7 @@ async fn run_stream(
                         host.gateway_home.send_replace(Some(accepted_message.peer_endpoint.clone()));
                         host.route_lookups
                             .connect(accepted_message.route_lookups.then(|| tx.clone()));
+                        credential_refresh = accepted_message.credential_refresh;
                         tracing::info!(session = %accepted_message.session_id, "gateway accepted the supervisor host");
                         // A pool gateway detects failed members by silence,
                         // so it asks for more frequent heartbeats.
@@ -1889,6 +1947,20 @@ async fn run_stream(
                     break lost(accepted);
                 }
             }
+            _ = credential_check.tick(), if credential_refresh => {
+                if let Some(current) = connector.credentials()
+                    && presented.as_ref() != Some(&current)
+                {
+                    let refresh = HostMessage {
+                        payload: Some(host_message::Payload::CredentialRefresh(current.clone())),
+                    };
+                    if !send(refresh, send_deadline(last_heard)).await {
+                        break lost(accepted);
+                    }
+                    tracing::debug!("re-presented rotated supervisor credentials to the gateway");
+                    presented = Some(current);
+                }
+            }
             _ = heartbeat.tick() => {
                 let beat = HostMessage { payload: Some(host_message::Payload::Heartbeat(HostHeartbeat {})) };
                 if !send(beat, send_deadline(last_heard)).await {
@@ -1966,6 +2038,26 @@ mod tests {
                     .any(|assignment| assignment.route == "rt-00")
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn additional_ca_bundle_is_written_privately_only_when_present() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(write_additional_ca_bundle(dir.path(), None).unwrap(), None);
+        assert!(!dir.path().join("additional-ca.pem").exists());
+
+        let pem = "-----BEGIN CERTIFICATE-----\nfixture\n-----END CERTIFICATE-----\n";
+        let path = write_additional_ca_bundle(dir.path(), Some(pem))
+            .unwrap()
+            .expect("a bundle yields a path");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), pem);
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
     }
 
     /// A hosted instance whose stop path reports on `stopped`.
@@ -2500,9 +2592,14 @@ mod tests {
         plan: Mutex<std::collections::VecDeque<Attempt>>,
         calls: Mutex<Vec<tokio::time::Instant>>,
         opened: tokio::sync::mpsc::UnboundedSender<Opened>,
+        credentials: Mutex<Option<HostCredentialRefresh>>,
     }
 
     impl GatewayConnector for FakeGateway {
+        fn credentials(&self) -> Option<HostCredentialRefresh> {
+            self.credentials.lock().unwrap().clone()
+        }
+
         fn open<'a>(
             &'a self,
             outbound: tokio::sync::mpsc::Receiver<HostMessage>,
@@ -2559,6 +2656,7 @@ mod tests {
                 }),
                 peer_endpoint: peer_endpoint.to_string(),
                 route_lookups: true,
+                credential_refresh: false,
             },
         ))
     }
@@ -2626,6 +2724,7 @@ mod tests {
             plan: Mutex::new(plan.into()),
             calls: Mutex::new(Vec::new()),
             opened,
+            credentials: Mutex::new(None),
         });
         let attachment = tokio::spawn(attach_with(host.clone(), gateway.clone(), shutdown));
         (host, gateway, streams, root, attachment)
@@ -2729,6 +2828,75 @@ mod tests {
                     ));
                 }
             }
+            host.shut_down().await;
+        }
+    }
+
+    /// The credential refreshes the host sends within `period`.
+    async fn refreshes_within(
+        outbound: &mut tokio::sync::mpsc::Receiver<HostMessage>,
+        period: Duration,
+    ) -> Vec<HostCredentialRefresh> {
+        let mut refreshes = Vec::new();
+        let _ = tokio::time::timeout(period, async {
+            while let Some(message) = outbound.recv().await {
+                if let Some(host_message::Payload::CredentialRefresh(refresh)) = message.payload {
+                    refreshes.push(refresh);
+                }
+            }
+        })
+        .await;
+        refreshes
+    }
+
+    /// A host re-presents its credentials on the open stream once per
+    /// rotation, and only to a gateway that accepts refreshes; any other
+    /// keeps the stream until the credentials expire, as before.
+    #[tokio::test(start_paused = true)]
+    async fn rotated_credentials_are_refreshed_only_where_the_gateway_accepts_them() {
+        let credentials = |token: &str| HostCredentialRefresh {
+            supervisor_token: token.to_string(),
+            identity_token: format!("identity-{token}"),
+        };
+        for accepts in [false, true] {
+            let (host, gateway, mut streams, _root) = attach_pool_host(vec![Attempt::Now]);
+            *gateway.credentials.lock().unwrap() = Some(credentials("first"));
+            let mut stream = streams.recv().await.unwrap();
+            assert!(is_hello(stream.outbound.recv().await));
+            let mut accepted = accepted();
+            if let Some(host_gateway_message::Payload::Accepted(message)) = &mut accepted.payload {
+                message.credential_refresh = accepts;
+            }
+            stream.inbound.send(Ok(accepted)).await.unwrap();
+            let heartbeats = tokio::spawn({
+                let inbound = stream.inbound.clone();
+                async move {
+                    loop {
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                        if inbound.send(Ok(gateway_heartbeat())).await.is_err() {
+                            return;
+                        }
+                    }
+                }
+            });
+
+            let unchanged =
+                refreshes_within(&mut stream.outbound, CREDENTIAL_CHECK_INTERVAL * 2).await;
+            assert!(unchanged.is_empty());
+            *gateway.credentials.lock().unwrap() = Some(credentials("second"));
+            let rotated =
+                refreshes_within(&mut stream.outbound, CREDENTIAL_CHECK_INTERVAL * 3).await;
+            if accepts {
+                assert_eq!(rotated, [credentials("second")]);
+            } else {
+                assert!(rotated.is_empty());
+            }
+            assert_eq!(
+                gateway.calls.lock().unwrap().len(),
+                1,
+                "the stream stays open"
+            );
+            heartbeats.abort();
             host.shut_down().await;
         }
     }
@@ -2959,7 +3127,7 @@ mod tests {
         let mut third = streams.recv().await.unwrap();
         assert_eq!(third.endpoint.as_deref(), Some("https://gw-c:8443"));
         assert_eq!(third.at, handed_off);
-        assert!(accepts_redirect(third.outbound.recv().await));
+        assert!(!accepts_redirect(third.outbound.recv().await));
     }
 
     /// A replica that keeps writing but stops reading fills the host's

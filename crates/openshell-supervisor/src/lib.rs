@@ -709,11 +709,13 @@ pub async fn run_network_proxy(
         sandbox_name: "network-proxy".to_string(),
         container_image: String::new(),
         container_image_uid: None,
+        workload_user: Arc::default(),
         hostname,
         product_version: openshell_core::VERSION.to_string(),
         proxy_ip: listen.ip(),
         proxy_port: listen.port(),
         origin: openshell_ocsf::EventOrigin::Supervisor,
+        container_tags: openshell_ocsf::SandboxTags::default(),
     }) {
         debug!("OCSF context already initialized, keeping existing");
     }
@@ -892,11 +894,13 @@ pub fn sandbox_instance_event_context(
         sandbox_name: sandbox.unwrap_or_default().to_string(),
         container_image,
         container_image_uid: None,
+        workload_user: Arc::default(),
         hostname,
         product_version: openshell_core::VERSION.to_string(),
         proxy_ip: std::net::IpAddr::from([127, 0, 0, 1]),
         proxy_port: 3128,
         origin: openshell_ocsf::EventOrigin::Supervisor,
+        container_tags: openshell_ocsf::SandboxTags::default(),
     }
 }
 
@@ -1012,19 +1016,23 @@ pub struct SandboxInstanceBindings {
 
 impl SandboxInstanceBindings {
     /// Bindings of a process dedicated to the instance `config` launches. Its
-    /// process-wide log push and shorthand log files serve the instance.
+    /// process-wide log push and the shorthand log files in `log_dir` serve
+    /// the instance.
     #[must_use]
     pub fn dedicated(
         config: &SandboxInstanceConfig,
         gateway_credentials: openshell_core::grpc_client::GatewayCredentials,
         ocsf_json: openshell_ocsf::OcsfJsonSettings,
+        log_dir: std::path::PathBuf,
     ) -> Self {
         Self {
             gateway_credentials,
             event_context: Arc::new(config.event_context()),
             ocsf_json,
             log_sink: None,
-            denial_log: openshell_supervisor_network::policy_local::DenialLogSource::default(),
+            denial_log: openshell_supervisor_network::policy_local::DenialLogSource::ShorthandFiles(
+                log_dir,
+            ),
         }
     }
 }
@@ -1142,9 +1150,10 @@ pub async fn run_sandbox_instance(
         otlp_agent_protocol,
     } = config;
     // The owner binds the event context and log sink to the instance's
-    // threads; the instance itself uses the rest.
+    // threads.
     let SandboxInstanceBindings {
         gateway_credentials,
+        event_context,
         ocsf_json,
         denial_log,
         ..
@@ -1183,6 +1192,16 @@ pub async fn run_sandbox_instance(
         sandbox_id.as_deref(),
         &auth_bundle,
     )?;
+    let identity = selected_backend.workload_identity();
+    let recorded = event_context.set_workload_user(openshell_ocsf::User::workload(
+        identity.uid,
+        identity.gid,
+        identity.supplementary_gids.iter().copied(),
+    ));
+    debug_assert!(
+        recorded,
+        "a sandbox instance records its workload user once"
+    );
     let sandbox_bearer = gateway_credentials.sandbox_bearer().ok_or_else(|| {
         miette::miette!("supervisor gateway credentials carry no Sandbox Protocol credential")
     })?;
@@ -1250,6 +1269,7 @@ pub async fn run_sandbox_instance(
         origin: loaded_policy_origin,
         agent_proposals_enabled: initial_agent_proposals_enabled,
         extension_authentication_enabled: initial_extension_authentication_enabled,
+        child_sandboxes_enabled: initial_child_sandboxes_enabled,
         captured_provider_environment,
     } = load_policy_with_gateway(
         sandbox_id.clone(),
@@ -1525,12 +1545,33 @@ pub async fn run_sandbox_instance(
     // confirmation resumes a frozen workload, whose network opens then wait
     // for this supervisor's mediation rather than for nothing. Mediation
     // accepts start once the boundary is confirmed.
+    // The startup configuration already says whether this sandbox may have
+    // children, so the door follows it before the workload's first request:
+    // before a takeover's confirmation resumes a frozen workload, too.
+    let startup_config_revision = match &loaded_policy_origin {
+        LoadedPolicyOrigin::Gateway {
+            revision: Some(revision),
+            ..
+        } => Some(revision.config_revision),
+        _ => None,
+    };
+    let open_mcp_door = |networking: &openshell_supervisor_network::run::Networking| {
+        config_runtime::set_mcp_door(
+            &networking.policy_local_ctx,
+            initial_child_sandboxes_enabled,
+            "startup configuration",
+            startup_config_revision,
+        );
+    };
     let (remote_ready, networking) = if takeover_attach {
         let networking = start_networking.await?;
+        open_mcp_door(&networking);
         (confirm.await?, networking)
     } else {
         let ready = confirm.await?;
-        (ready, start_networking.await?)
+        let networking = start_networking.await?;
+        open_mcp_door(&networking);
+        (ready, networking)
     };
     let mut networking = Some(networking);
     if takeover_attach {
@@ -2945,6 +2986,9 @@ struct LoadedPolicy {
     origin: LoadedPolicyOrigin,
     agent_proposals_enabled: bool,
     extension_authentication_enabled: bool,
+    /// Whether this sandbox may have children: the gateway has child sandboxes
+    /// on and this sandbox is not a child. False without a gateway.
+    child_sandboxes_enabled: bool,
     captured_provider_environment: Option<CapturedProviderEnvironment>,
 }
 
@@ -3054,6 +3098,7 @@ async fn load_policy_with_gateway(
             origin: LoadedPolicyOrigin::LocalOverride,
             agent_proposals_enabled: false,
             extension_authentication_enabled: false,
+            child_sandboxes_enabled: false,
             captured_provider_environment: None,
         });
     }
@@ -3071,6 +3116,16 @@ async fn load_policy_with_gateway(
         // rebase this fence and displace a newer supervisor instance.
         let registration_snapshot =
             grpc_retry("Startup configuration fetch", || gateway.snapshot(sandbox)).await?;
+        // Labels change only while the sandbox is stopped, so the first
+        // snapshot's hold for this instance's life.
+        ocsf_ctx()
+            .container_tags
+            .set(openshell_ocsf::KeyValue::tags(
+                registration_snapshot
+                    .captured_labels
+                    .iter()
+                    .map(|(key, value)| (key.as_str(), value.as_str())),
+            ));
         grpc_retry("Supervisor registration", || {
             gateway.report(
                 id,
@@ -3428,6 +3483,7 @@ async fn load_policy_with_gateway(
                 },
                 agent_proposals_enabled: agent_proposals_enabled_from_settings(&snapshot.settings),
                 extension_authentication_enabled: snapshot.extension_authentication_enabled,
+                child_sandboxes_enabled: snapshot.child_sandboxes_enabled,
                 captured_provider_environment: Some(CapturedProviderEnvironment::new(
                     captured_provider_credentials,
                     &provider,
@@ -4879,6 +4935,7 @@ mod tests {
             traces_otlp_tls: None,
             ocsf_otlp_tls: None,
             agent_otlp_tls: None,
+            metrics: None,
         };
         let config = SandboxInstanceConfig {
             app_router: None,
@@ -4924,6 +4981,7 @@ mod tests {
             openshell_core::grpc_client::GatewayCredentials::from_auth_bundle(&config.auth_bundle)
                 .expect("credentials"),
             openshell_ocsf::OcsfJsonSettings::default(),
+            std::path::PathBuf::from(openshell_core::sandbox_env::DEFAULT_LOG_DIR),
         );
         let image = bindings.event_context.container().unwrap().image.unwrap();
         assert_eq!(image.uid, "sha256:workload");
@@ -5449,10 +5507,12 @@ network_policies:
             workspace: String::new(),
             policy_validation_failure_mode: PolicyValidationFailureMode::default(),
             extension_authentication_enabled: false,
+            child_sandboxes_enabled: false,
             configuration_admitted: true,
             configuration_error: String::new(),
             configuration_instance_id: String::new(),
             settings_revision: 0,
+            captured_labels: std::collections::HashMap::new(),
         }
     }
 
@@ -5630,6 +5690,65 @@ network_policies:
             .await
             .unwrap()
             .expect("matching repair should permit startup");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn startup_tags_the_sandbox_container_with_its_captured_labels() {
+        use openshell_core::proto::PolicySource;
+        let mut policy = proto_policy_fixture();
+        enrich_proto_baseline_paths(&mut policy);
+        policy.process = Some(openshell_core::proto::ProcessPolicy {
+            run_as_user: "sandbox".into(),
+            run_as_group: "1001".into(),
+        });
+        let mut desired = settings_poll_result(Some(policy), 1, PolicySource::Sandbox);
+        desired.captured_labels = std::collections::HashMap::from([
+            ("team".to_string(), "agents".to_string()),
+            ("run".to_string(), "r-42".to_string()),
+        ]);
+        let (reports, _reported) = tokio::sync::mpsc::unbounded_channel();
+        let gateway = TestStartupGateway {
+            desired: Arc::new(std::sync::Mutex::new(desired)),
+            reports,
+            reject_next_accept: Arc::new(AtomicBool::new(false)),
+            snapshot_error: None,
+            report_error: None,
+            pending_snapshot: false,
+            pending_acceptance: false,
+        };
+        let context = Arc::new(sandbox_instance_event_context(
+            Some("sandbox-id"),
+            Some("sandbox"),
+            String::new(),
+        ));
+        openshell_ocsf::ctx::bind_thread_ctx(Some(context.clone()));
+
+        let loaded = load_policy_with_gateway(
+            Some("sandbox-id".into()),
+            Some("sandbox".into()),
+            Some(test_gateway()),
+            None,
+            None,
+            &openshell_extension_core::ExtensionCredentialStore::new(),
+            LocalPolicyIdentity::Required,
+            Some(VmPolicyIdentity {
+                uid: 1000,
+                gid: 1001,
+            }),
+            Some(ImagePolicyDiscovery::Missing),
+            &gateway,
+        )
+        .await;
+        openshell_ocsf::ctx::bind_thread_ctx(None);
+
+        loaded.expect("startup configuration accepted");
+        assert_eq!(
+            context.container().unwrap().tags,
+            Some(openshell_ocsf::KeyValue::tags([
+                ("run", "r-42"),
+                ("team", "agents")
+            ]))
+        );
     }
 
     #[test]

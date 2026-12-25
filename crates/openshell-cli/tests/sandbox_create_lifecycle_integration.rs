@@ -15,8 +15,8 @@ use openshell_core::proto::{
     CreateSandboxRequest, CreateSandboxTemplateRequest, CreateSshSessionRequest,
     CreateSshSessionResponse, DeleteProviderRequest, DeleteProviderResponse, DeleteSandboxRequest,
     DeleteSandboxResponse, DeleteSandboxTemplateRequest, DetachSandboxProviderRequest,
-    DetachSandboxProviderResponse, ExecSandboxEvent, ExecSandboxRequest, GetGatewayConfigRequest,
-    GetGatewayConfigResponse, GetProviderRequest, GetSandboxConfigRequest,
+    DetachSandboxProviderResponse, ExecSandboxEvent, ExecSandboxExit, ExecSandboxRequest,
+    GetGatewayConfigRequest, GetGatewayConfigResponse, GetProviderRequest, GetSandboxConfigRequest,
     GetSandboxConfigResponse, GetSandboxProviderEnvironmentRequest,
     GetSandboxProviderEnvironmentResponse, GetSandboxRequest, GetSandboxTemplateRequest,
     GpuResourceRequirements, HealthRequest, HealthResponse, ListProvidersRequest,
@@ -27,8 +27,8 @@ use openshell_core::proto::{
     SandboxResponse, SandboxStatus, SandboxStreamEvent, SandboxTemplateResponse,
     SandboxWorkloadTemplate, ServiceAuthorizationMode, ServiceBackendHttpVersion, ServiceEndpoint,
     ServiceStatus, SettingValue, TcpForwardFrame, TcpForwardInit, TcpRelayTarget,
-    UpdateProviderRequest, WatchSandboxRequest, sandbox_stream_event, tcp_forward_frame,
-    tcp_forward_init,
+    UpdateProviderRequest, WatchSandboxRequest, exec_sandbox_event, sandbox_stream_event,
+    tcp_forward_frame, tcp_forward_init,
 };
 use openshell_core::rpc_error::StatusExt as _;
 use openshell_server::test_support::grpc::open_shell_server::{OpenShell, OpenShellServer};
@@ -92,6 +92,15 @@ struct SandboxState {
     /// sandboxes. Checked before `get_sandbox_failures` and
     /// `get_sandbox_phases`.
     get_sandbox_script: Arc<Mutex<VecDeque<GetSandboxOutcome>>>,
+    /// Scripted `x-openshell-owner` response headers for `get_sandbox`, oldest
+    /// first. `None` leaves that response unrouted.
+    get_sandbox_owner: Arc<Mutex<VecDeque<Option<&'static str>>>>,
+    /// Scripted `exec_sandbox` outcomes, oldest first. Empty opens an empty
+    /// relay, the response every non-exec test already got.
+    exec_outcomes: Arc<Mutex<VecDeque<ExecOutcome>>>,
+    /// The `x-openshell-replica` header of every `exec_sandbox` call, in call
+    /// order, so a test can assert where each resend was routed.
+    exec_requests: Arc<Mutex<Vec<Option<String>>>>,
     expose_service_requests: Arc<Mutex<Vec<openshell_core::proto::ExposeServiceRequest>>>,
     expose_service_supports_http2: Arc<AtomicBool>,
     fail_delete_sandbox_message: Arc<Mutex<Option<String>>>,
@@ -120,6 +129,15 @@ struct SandboxState {
     global_settings: Arc<Mutex<HashMap<String, SettingValue>>>,
     gateway_config_requests: Arc<AtomicUsize>,
     providers: Arc<Mutex<Vec<Provider>>>,
+    provider_create_requests: Arc<AtomicUsize>,
+    list_requests: Arc<Mutex<Vec<ListSandboxesRequest>>>,
+    list_response: Arc<Mutex<Vec<Sandbox>>>,
+    /// Answer a list as a gateway older than child sandboxes does: ignore
+    /// the `parent` filter, return every sandbox, and name no parent.
+    ignore_parent_filter: Arc<AtomicBool>,
+    /// Answer a list by parent as a gateway does when no sandbox has that
+    /// name.
+    parent_is_missing: Arc<AtomicBool>,
     template_create_requests: Arc<Mutex<Vec<CreateSandboxTemplateRequest>>>,
     template_get_requests: Arc<Mutex<Vec<GetSandboxTemplateRequest>>>,
     template_list_requests: Arc<Mutex<Vec<ListSandboxTemplatesRequest>>>,
@@ -155,6 +173,15 @@ enum GetSandboxOutcome {
     /// A holder response without object metadata, as an unusual gateway would
     /// omit it.
     NoMetadata(SandboxPhase),
+}
+
+/// One scripted `exec_sandbox` outcome.
+enum ExecOutcome {
+    /// Reject the exec before a relay opens, as the gateway readiness gate
+    /// does.
+    Reject(Status),
+    /// Open a relay that reports a clean exit with this code.
+    Exit(i32),
 }
 
 #[tonic::async_trait]
@@ -352,19 +379,72 @@ impl OpenShell for TestOpenShell {
             ..Sandbox::default()
         };
         sandbox.set_phase(phase as i32);
-        Ok(Response::new(SandboxResponse {
+        let owner = self
+            .state
+            .get_sandbox_owner
+            .lock()
+            .await
+            .pop_front()
+            .flatten();
+        let mut response = Response::new(SandboxResponse {
             application_service_urls: HashMap::new(),
             gateway_service_urls: HashMap::new(),
             sandbox: Some(sandbox),
             service_urls: HashMap::new(),
-        }))
+        });
+        if let Some(owner) = owner {
+            response.metadata_mut().insert(
+                openshell_core::replica_routing::OWNER_REPLICA_HEADER,
+                owner.parse().expect("ascii owner replica"),
+            );
+        }
+        Ok(response)
     }
 
     async fn list_sandboxes(
         &self,
-        _request: tonic::Request<ListSandboxesRequest>,
+        request: tonic::Request<ListSandboxesRequest>,
     ) -> Result<Response<ListSandboxesResponse>, Status> {
-        Ok(Response::new(ListSandboxesResponse::default()))
+        let request = request.into_inner();
+        let ignores_parent = self.state.ignore_parent_filter.load(Ordering::SeqCst);
+        if !request.parent.is_empty()
+            && !ignores_parent
+            && self.state.parent_is_missing.load(Ordering::SeqCst)
+        {
+            return Err(Status::not_found(format!(
+                "parent sandbox '{}' not found",
+                request.parent
+            )));
+        }
+        let sandboxes = self
+            .state
+            .list_response
+            .lock()
+            .await
+            .iter()
+            .filter(|sandbox| {
+                request.parent.is_empty()
+                    || ignores_parent
+                    || sandbox
+                        .parent
+                        .as_ref()
+                        .is_some_and(|parent| parent.name == request.parent)
+            })
+            .cloned()
+            .collect();
+        // A gateway that applies the filter names the parent it listed.
+        let parent = (!request.parent.is_empty() && !ignores_parent).then(|| {
+            openshell_core::proto::SandboxParent {
+                name: request.parent.clone(),
+                id: format!("id-{}", request.parent),
+            }
+        });
+        self.state.list_requests.lock().await.push(request);
+        Ok(Response::new(ListSandboxesResponse {
+            sandboxes,
+            next_page_token: String::new(),
+            parent,
+        }))
     }
 
     async fn create_sandbox_template(
@@ -636,6 +716,9 @@ impl OpenShell for TestOpenShell {
         &self,
         _request: tonic::Request<CreateProviderRequest>,
     ) -> Result<Response<ProviderResponse>, Status> {
+        self.state
+            .provider_create_requests
+            .fetch_add(1, Ordering::SeqCst);
         Ok(Response::new(ProviderResponse::default()))
     }
 
@@ -954,12 +1037,40 @@ impl OpenShell for TestOpenShell {
 
     async fn exec_sandbox(
         &self,
-        _request: tonic::Request<ExecSandboxRequest>,
+        request: tonic::Request<ExecSandboxRequest>,
     ) -> Result<Response<tonic::codegen::BoxStream<ExecSandboxEvent>>, Status> {
-        let (_tx, rx) = mpsc::channel(1);
-        Ok(Response::new(Box::pin(
-            tokio_stream::wrappers::ReceiverStream::new(rx),
-        )))
+        let replica = request
+            .metadata()
+            .get(openshell_core::replica_routing::ROUTE_REPLICA_HEADER)
+            .map(|value| value.to_str().expect("ascii replica header").to_string());
+        self.state.exec_requests.lock().await.push(replica);
+
+        let outcome = self.state.exec_outcomes.lock().await.pop_front();
+        match outcome {
+            Some(ExecOutcome::Reject(status)) => Err(status),
+            Some(ExecOutcome::Exit(code)) => {
+                let (tx, rx) = mpsc::channel(1);
+                tokio::spawn(async move {
+                    let _ = tx
+                        .send(Ok(ExecSandboxEvent {
+                            payload: Some(exec_sandbox_event::Payload::Exit(ExecSandboxExit {
+                                exit_code: code,
+                                timed_out: false,
+                            })),
+                        }))
+                        .await;
+                });
+                Ok(Response::new(Box::pin(
+                    tokio_stream::wrappers::ReceiverStream::new(rx),
+                )))
+            }
+            None => {
+                let (_tx, rx) = mpsc::channel(1);
+                Ok(Response::new(Box::pin(
+                    tokio_stream::wrappers::ReceiverStream::new(rx),
+                )))
+            }
+        }
     }
 
     async fn update_config(
@@ -1615,6 +1726,123 @@ async fn sandbox_delete_continues_after_entry_failure() {
     );
 }
 
+fn child_of_lead(name: &str, deleting: bool) -> Sandbox {
+    let mut child = Sandbox {
+        metadata: Some(openshell_core::proto::datamodel::v1::ObjectMeta {
+            id: format!("id-{name}"),
+            name: name.to_string(),
+            workspace: "default".to_string(),
+            ..Default::default()
+        }),
+        parent: Some(openshell_core::proto::SandboxParent {
+            name: "lead".to_string(),
+            id: "id-lead".to_string(),
+        }),
+        ..Sandbox::default()
+    };
+    let phase = if deleting {
+        SandboxPhase::Deleting
+    } else {
+        SandboxPhase::Ready
+    };
+    child.set_phase(phase as i32);
+    child
+}
+
+fn root(name: &str) -> Sandbox {
+    Sandbox {
+        metadata: Some(openshell_core::proto::datamodel::v1::ObjectMeta {
+            id: format!("id-{name}"),
+            name: name.to_string(),
+            workspace: "default".to_string(),
+            ..Default::default()
+        }),
+        ..Sandbox::default()
+    }
+}
+
+async fn delete_all(server: &TestServer) -> miette::Result<()> {
+    let tls = test_tls(server);
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        run::sandbox_delete(&server.endpoint, &[], true, "default", &tls, "openshell"),
+    )
+    .await
+    .expect("sandbox delete --all finishes")
+}
+
+#[tokio::test]
+async fn sandbox_delete_all_waits_for_the_children_it_deleted() {
+    let server = run_server().await;
+    let state = server.openshell.state.clone();
+    *state.list_response.lock().await = vec![root("lead"), child_of_lead("worker1", true)];
+    // The child's delete finishes once the CLI has asked for the root's children.
+    let finisher = {
+        let state = state.clone();
+        tokio::spawn(async move {
+            while !state
+                .list_requests
+                .lock()
+                .await
+                .iter()
+                .any(|request| request.parent == "lead")
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            *state.list_response.lock().await = vec![root("lead")];
+        })
+    };
+
+    delete_all(&server).await.expect("everything is deleted");
+    finisher.await.unwrap();
+
+    let lists = state.list_requests.lock().await;
+    assert!(lists[0].parent.is_empty(), "the listing of every sandbox");
+    assert!(lists.len() >= 3, "listed again after the child was seen");
+    assert!(lists[1..].iter().all(|request| request.parent == "lead"));
+    assert_eq!(
+        deleted_names(&server).await,
+        vec![vec!["worker1".to_string()], vec!["lead".to_string()]]
+    );
+}
+
+#[tokio::test]
+async fn sandbox_delete_all_lists_once_when_no_root_has_children() {
+    let server = run_server().await;
+    let state = server.openshell.state.clone();
+    *state.list_response.lock().await = vec![root("one"), root("two")];
+
+    delete_all(&server).await.expect("everything is deleted");
+
+    assert_eq!(state.list_requests.lock().await.len(), 1);
+    assert_eq!(
+        deleted_names(&server).await,
+        vec![vec!["one".to_string()], vec!["two".to_string()]]
+    );
+}
+
+#[tokio::test]
+async fn sandbox_delete_by_name_lists_nothing() {
+    let server = run_server().await;
+    let tls = test_tls(&server);
+    let state = server.openshell.state.clone();
+    *state.list_response.lock().await = vec![root("lead"), child_of_lead("worker1", true)];
+
+    run::sandbox_delete(
+        &server.endpoint,
+        &["lead".to_string()],
+        false,
+        "default",
+        &tls,
+        "openshell",
+    )
+    .await
+    .expect("the gateway, not the CLI, decides whether the root can go");
+
+    assert!(state.list_requests.lock().await.is_empty());
+    assert_eq!(deleted_names(&server).await, vec![vec!["lead".to_string()]]);
+}
+
 #[tokio::test]
 async fn sandbox_create_tolerates_an_unreachable_profile_catalog() {
     // The catalog's only consumer is the advisory credential warning, so a
@@ -1803,6 +2031,164 @@ async fn sandbox_create_sends_cpu_and_memory_limits_only() {
                 Some("2Gi")
             );
             assert!(!resources.fields.contains_key("requests"));
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn child_create_sends_provider_names_without_creating_providers() {
+    let server = run_server().await;
+    let fake_ssh_dir = helpers::tempdir().unwrap();
+    let xdg_dir = helpers::tempdir().unwrap();
+
+    // Local credentials a root create would turn into a new provider.
+    test_env_with(
+        &fake_ssh_dir,
+        &xdg_dir,
+        &[("ANTHROPIC_API_KEY", "sk-test".to_string())],
+    )
+    .run_async(async {
+        let tls = test_tls(&server);
+        install_fake_ssh(&fake_ssh_dir);
+
+        run::sandbox_create(
+            &server.endpoint,
+            "openshell",
+            run::SandboxCreateConfig {
+                name: Some("worker"),
+                parent: Some("lead"),
+                providers: &["anthropic".into()],
+                auto_providers_override: Some(true),
+                command: &["echo".into(), "OK".into()],
+                ..test_config()
+            },
+            "default",
+            &tls,
+        )
+        .await
+        .expect("sandbox create should succeed");
+
+        assert_eq!(
+            server
+                .openshell
+                .state
+                .provider_create_requests
+                .load(Ordering::SeqCst),
+            0
+        );
+        let requests = create_requests(&server).await;
+        assert_eq!(requests[0].parent, "lead");
+        let spec = requests[0].spec.as_ref().unwrap();
+        assert_eq!(spec.providers, vec!["anthropic".to_string()]);
+        assert!(spec.policy.is_none());
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn child_create_sends_nothing_to_a_gateway_that_ignores_the_parent() {
+    let server = run_server().await;
+    let fake_ssh_dir = helpers::tempdir().unwrap();
+    let xdg_dir = helpers::tempdir().unwrap();
+    // A gateway older than child sandboxes: it would create an independent
+    // sandbox and ignores the `parent` list filter.
+    let state = server.openshell.state.clone();
+    state.ignore_parent_filter.store(true, Ordering::SeqCst);
+    *state.list_response.lock().await = vec![root("lead")];
+
+    test_env(&fake_ssh_dir, &xdg_dir)
+        .run_async(async {
+            let tls = test_tls(&server);
+            let error = run::sandbox_create(
+                &server.endpoint,
+                "openshell",
+                run::SandboxCreateConfig {
+                    name: Some("worker"),
+                    parent: Some("lead"),
+                    ..test_config()
+                },
+                "default",
+                &tls,
+            )
+            .await
+            .expect_err("a child create must not reach a gateway without child sandboxes");
+
+            assert!(
+                error
+                    .to_string()
+                    .contains("this gateway does not support child sandboxes"),
+                "{error}"
+            );
+            assert!(create_requests(&server).await.is_empty());
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn child_create_names_a_missing_parent_before_sending() {
+    let server = run_server().await;
+    let fake_ssh_dir = helpers::tempdir().unwrap();
+    let xdg_dir = helpers::tempdir().unwrap();
+    // `lead` does not exist, and the gateway says so when asked for its
+    // children.
+    server
+        .openshell
+        .state
+        .parent_is_missing
+        .store(true, Ordering::SeqCst);
+
+    test_env(&fake_ssh_dir, &xdg_dir)
+        .run_async(async {
+            let tls = test_tls(&server);
+            let error = run::sandbox_create(
+                &server.endpoint,
+                "openshell",
+                run::SandboxCreateConfig {
+                    name: Some("worker"),
+                    parent: Some("lead"),
+                    ..test_config()
+                },
+                "default",
+                &tls,
+            )
+            .await
+            .expect_err("a child of a missing parent must not be created");
+
+            assert_eq!(error.to_string(), "parent sandbox 'lead' not found");
+            assert!(create_requests(&server).await.is_empty());
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn child_create_refuses_a_policy_before_sending() {
+    let server = run_server().await;
+    let fake_ssh_dir = helpers::tempdir().unwrap();
+    let xdg_dir = helpers::tempdir().unwrap();
+
+    test_env(&fake_ssh_dir, &xdg_dir)
+        .run_async(async {
+            let tls = test_tls(&server);
+            let error = run::sandbox_create(
+                &server.endpoint,
+                "openshell",
+                run::SandboxCreateConfig {
+                    name: Some("worker"),
+                    parent: Some("lead"),
+                    policy: Some("policy.yaml"),
+                    ..test_config()
+                },
+                "default",
+                &tls,
+            )
+            .await
+            .expect_err("a child create with a policy should be refused");
+
+            assert_eq!(
+                error.to_string(),
+                "child sandboxes use their parent's policy; omit --policy"
+            );
+            assert!(create_requests(&server).await.is_empty());
         })
         .await;
 }
@@ -3670,6 +4056,54 @@ async fn run_cli_sandbox_create_with_xdg_and_env(
     .unwrap()
 }
 
+/// Run `sandbox exec` through the CLI binary.
+///
+/// `Command::output` gives the child a closed stdin, so the exec takes the
+/// single-request path whose pre-relay rejection this suite exercises.
+async fn run_cli_sandbox_exec(server: &TestServer, extra_args: &[&str]) -> std::process::Output {
+    let xdg_dir = helpers::tempdir().unwrap();
+    prepare_cli_xdg(server, &xdg_dir, "openshell");
+    let mut cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_openshell"));
+    for (key, _) in std::env::vars().filter(|(k, _)| k.starts_with("OPENSHELL_")) {
+        cmd.env_remove(&key);
+    }
+    cmd.args([
+        "--gateway",
+        "openshell",
+        "--gateway-endpoint",
+        &server.endpoint,
+        "--color",
+        "never",
+        "sandbox",
+        "exec",
+        "--name",
+        "test-sandbox",
+        "--no-tty",
+        "--no-login-shell",
+    ])
+    .args(extra_args)
+    .arg("--")
+    .arg("test-command")
+    .env("XDG_CONFIG_HOME", xdg_dir.path())
+    .env("HOME", xdg_dir.path())
+    .output()
+    .await
+    .unwrap()
+}
+
+/// Collapse an error report to one line for substring matching.
+///
+/// miette wraps the report to the terminal width and prefixes each wrapped
+/// line with a gutter, so a wrapped message would otherwise split the text a
+/// test looks for.
+fn flatten_report(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes)
+        .split_whitespace()
+        .filter(|token| !matches!(*token, "│" | "×"))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 async fn run_cli_sandbox_create(
     server: &TestServer,
     name: &str,
@@ -4236,52 +4670,92 @@ async fn forward_retries_when_ssh_loses_the_port_after_the_check() {
     assert_eq!(attempts, 2);
 }
 
-fn spawn_service_forward(
-    server: &TestServer,
-    sandbox: &str,
-    port: u16,
-) -> tokio::task::JoinHandle<Result<(), miette::Report>> {
-    let endpoint = server.endpoint.clone();
-    let tls = test_tls(server);
-    let sandbox = sandbox.to_string();
-    tokio::spawn(async move {
-        run::service_forward_tcp(
-            &endpoint,
-            &sandbox,
-            Some(&format!("127.0.0.1:{port}")),
-            "127.0.0.1",
-            8080,
-            &tls,
+struct ServiceForward {
+    process: tokio::process::Child,
+    address: std::net::SocketAddr,
+    stderr: std::path::PathBuf,
+    _config: TempDir,
+}
+
+/// Let the forwarder bind port zero and publish its actual address before
+/// connecting, so no other test can claim a selected port during startup.
+async fn spawn_service_forward(server: &TestServer, sandbox: &str) -> ServiceForward {
+    let config = helpers::tempdir().unwrap();
+    prepare_cli_xdg(server, &config, "openshell");
+    let stderr = config.path().join("service-forward.stderr");
+    let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_openshell"));
+    for (key, _) in std::env::vars().filter(|(key, _)| key.starts_with("OPENSHELL_")) {
+        command.env_remove(key);
+    }
+    let mut process = command
+        .args([
+            "--gateway",
+            "openshell",
+            "--gateway-endpoint",
+            &server.endpoint,
+            "--workspace",
             "default",
-        )
-        .await
-    })
+            "--color",
+            "never",
+            "forward",
+            "service",
+            sandbox,
+            "--local",
+            "127.0.0.1:0",
+            "--target-host",
+            "127.0.0.1",
+            "--target-port",
+            "8080",
+        ])
+        .env("XDG_CONFIG_HOME", config.path())
+        .env("HOME", config.path())
+        .env("OPENSHELL_TELEMETRY_ENABLED", "false")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(fs::File::create(&stderr).unwrap())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let output = fs::read(&stderr).unwrap();
+        let output = String::from_utf8_lossy(&output);
+        assert!(
+            process.try_wait().unwrap().is_none(),
+            "service forward exited before the local listener opened:\n{output}"
+        );
+        if let Some(address) = output.lines().find_map(|line| {
+            let (_, rest) = line.split_once("Forwarding ")?;
+            let (address, _) = rest.split_once(" -> ")?;
+            address.parse::<std::net::SocketAddr>().ok()
+        }) {
+            assert_ne!(address.port(), 0, "forwarder must report its bound port");
+            return ServiceForward {
+                process,
+                address,
+                stderr,
+                _config: config,
+            };
+        }
+        assert!(
+            Instant::now() < deadline,
+            "service forward never reported its local listener:\n{output}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
 }
 
 /// Send `payload` through the local forward, expect the mock gateway to echo it
 /// back, then close the local connection.
-async fn echo_through_local_forward<T>(
-    forward: &tokio::task::JoinHandle<T>,
-    port: u16,
-    payload: &[u8],
-) {
-    let deadline = Instant::now() + Duration::from_secs(10);
-    let mut stream = loop {
-        assert!(
-            !forward.is_finished(),
-            "service forward exited before the local listener opened"
-        );
-        match openshell_core::net::connect_tcp_nodelay_best_effort(("127.0.0.1", port)).await {
-            Ok(stream) => break stream,
-            Err(err) => {
-                assert!(
-                    Instant::now() < deadline,
-                    "local forward on 127.0.0.1:{port} never opened: {err}"
-                );
-                tokio::time::sleep(Duration::from_millis(25)).await;
-            }
-        }
-    };
+async fn echo_through_local_forward(forward: &mut ServiceForward, payload: &[u8]) {
+    assert!(
+        forward.process.try_wait().unwrap().is_none(),
+        "service forward exited:\n{}",
+        fs::read_to_string(&forward.stderr).unwrap()
+    );
+    let mut stream = openshell_core::net::connect_tcp_nodelay_best_effort(forward.address)
+        .await
+        .expect("connect to the published local listener");
     stream.write_all(payload).await.unwrap();
     let mut echoed = vec![0u8; payload.len()];
     tokio::time::timeout(Duration::from_secs(10), stream.read_exact(&mut echoed))
@@ -4314,11 +4788,10 @@ fn forward_tokens(inits: &[TcpForwardInit]) -> Vec<&str> {
 async fn service_forward_omits_session_tokens_when_the_gateway_authorizes_the_principal() {
     let server = run_server().await;
     let state = &server.openshell.state;
-    let port = reserve_local_port();
-    let forward = spawn_service_forward(&server, "svc-sandbox", port);
+    let mut forward = spawn_service_forward(&server, "svc-sandbox").await;
 
-    echo_through_local_forward(&forward, port, b"first connection").await;
-    echo_through_local_forward(&forward, port, b"second connection").await;
+    echo_through_local_forward(&mut forward, b"first connection").await;
+    echo_through_local_forward(&mut forward, b"second connection").await;
 
     let inits = state.forward_inits.lock().await.clone();
     assert_eq!(inits.len(), 2, "one ForwardTcp stream per local connection");
@@ -4352,7 +4825,7 @@ async fn service_forward_omits_session_tokens_when_the_gateway_authorizes_the_pr
         "nothing to revoke"
     );
     assert_eq!(state.forward_token_rejections.load(Ordering::SeqCst), 0);
-    forward.abort();
+    forward.process.kill().await.unwrap();
 }
 
 #[tokio::test]
@@ -4362,12 +4835,11 @@ async fn service_forward_falls_back_to_session_tokens_once_for_a_legacy_gateway(
     state
         .forward_requires_session_token
         .store(true, Ordering::SeqCst);
-    let port = reserve_local_port();
-    let forward = spawn_service_forward(&server, "svc-sandbox", port);
+    let mut forward = spawn_service_forward(&server, "svc-sandbox").await;
 
     // First connection: the token-less open is rejected once, the CLI mints a
     // session, retries on the same local socket, and data still flows.
-    echo_through_local_forward(&forward, port, b"first connection").await;
+    echo_through_local_forward(&mut forward, b"first connection").await;
     wait_for_count(&state.ssh_session_revocations, 1, "revocation").await;
     let inits = state.forward_inits.lock().await.clone();
     assert_eq!(forward_tokens(&inits), vec!["", "token-id-svc-sandbox"]);
@@ -4376,7 +4848,7 @@ async fn service_forward_falls_back_to_session_tokens_once_for_a_legacy_gateway(
 
     // Second connection on the same forward: straight to token mode, no
     // second rejection, one more create/revoke pair.
-    echo_through_local_forward(&forward, port, b"second connection").await;
+    echo_through_local_forward(&mut forward, b"second connection").await;
     wait_for_count(&state.ssh_session_revocations, 2, "revocations").await;
     let inits = state.forward_inits.lock().await.clone();
     assert_eq!(
@@ -4390,7 +4862,7 @@ async fn service_forward_falls_back_to_session_tokens_once_for_a_legacy_gateway(
             .iter()
             .all(|init| matches!(init.target, Some(tcp_forward_init::Target::Tcp(_))))
     );
-    forward.abort();
+    forward.process.kill().await.unwrap();
 }
 
 #[tokio::test]
@@ -5824,6 +6296,301 @@ async fn sandbox_create_first_attempt_cleanup_wait_exhaustion_is_annotated() {
 }
 
 #[tokio::test]
+async fn sandbox_exec_rewait_resends_once_when_a_ready_read_goes_stale_before_the_relay() {
+    // The initial Ready read went stale: the gateway's own readiness gate
+    // rejects the exec before any relay opens, proving the command never
+    // started. With the wait on, the CLI must re-fetch the sandbox, wait for it
+    // to come back Ready, and resend the exec exactly once.
+    let server = run_server().await;
+    {
+        let mut outcomes = server.openshell.state.exec_outcomes.lock().await;
+        outcomes.push_back(ExecOutcome::Reject(Status::failed_precondition(
+            "sandbox is not ready",
+        )));
+        outcomes.push_back(ExecOutcome::Exit(0));
+    }
+    {
+        // Both the initial read and the re-fetch see Ready; only the exec
+        // between them is rejected.
+        let mut phases = server.openshell.state.get_sandbox_phases.lock().await;
+        phases.push_back(SandboxPhase::Ready);
+        phases.push_back(SandboxPhase::Ready);
+    }
+    {
+        // The re-fetch reports the new owner replica, which the resent exec
+        // must route to.
+        let mut owner = server.openshell.state.get_sandbox_owner.lock().await;
+        owner.push_back(None);
+        owner.push_back(Some("openshell-2"));
+    }
+
+    let output = run_cli_sandbox_exec(&server, &[]).await;
+    assert!(
+        output.status.success(),
+        "the rejected exec should be resent after the wait: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        *server.openshell.state.exec_requests.lock().await,
+        vec![None, Some("openshell-2".to_string())],
+        "the exec must be resent exactly once, routed to the re-fetched owner"
+    );
+}
+
+#[tokio::test]
+async fn sandbox_exec_does_not_rewait_without_a_wait() {
+    // Without a wait the gateway's readiness rejection stays fatal: deleting
+    // the re-wait block must not change this case.
+    let server = run_server().await;
+    {
+        let mut outcomes = server.openshell.state.exec_outcomes.lock().await;
+        outcomes.push_back(ExecOutcome::Reject(Status::failed_precondition(
+            "sandbox is not ready",
+        )));
+        outcomes.push_back(ExecOutcome::Exit(0));
+    }
+
+    let output = run_cli_sandbox_exec(&server, &["--exec-wait-timeout", "0"]).await;
+    assert!(!output.status.success(), "the rejection must stay fatal");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("sandbox is not ready"), "{stderr}");
+    assert_eq!(
+        server.openshell.state.exec_requests.lock().await.len(),
+        1,
+        "a disabled wait must not resend the exec"
+    );
+}
+
+#[tokio::test]
+async fn sandbox_exec_wait_never_runs_on_a_same_name_replacement() {
+    let server = run_server().await;
+    {
+        let mut script = server.openshell.state.get_sandbox_script.lock().await;
+        script.push_back(GetSandboxOutcome::Phase(SandboxPhase::Provisioning));
+        script.push_back(GetSandboxOutcome::Holder {
+            id: "replacement-sandbox",
+            phase: SandboxPhase::Ready,
+        });
+    }
+
+    let output = run_cli_sandbox_exec(&server, &[]).await;
+    assert!(!output.status.success(), "the replacement must not run it");
+    let flat = flatten_report(&output.stderr);
+    assert!(flat.contains("was replaced"), "{flat}");
+    assert!(
+        server.openshell.state.exec_requests.lock().await.is_empty(),
+        "the exec must never be issued"
+    );
+}
+
+#[tokio::test]
+async fn sandbox_exec_rewait_never_resends_to_a_same_name_replacement() {
+    let server = run_server().await;
+    {
+        let mut outcomes = server.openshell.state.exec_outcomes.lock().await;
+        outcomes.push_back(ExecOutcome::Reject(Status::failed_precondition(
+            "sandbox is not ready",
+        )));
+        outcomes.push_back(ExecOutcome::Exit(0));
+    }
+    {
+        let mut script = server.openshell.state.get_sandbox_script.lock().await;
+        script.push_back(GetSandboxOutcome::Phase(SandboxPhase::Ready));
+        script.push_back(GetSandboxOutcome::Holder {
+            id: "replacement-sandbox",
+            phase: SandboxPhase::Ready,
+        });
+    }
+
+    let output = run_cli_sandbox_exec(&server, &[]).await;
+    assert!(!output.status.success(), "the replacement must not run it");
+    let flat = flatten_report(&output.stderr);
+    assert!(flat.contains("was replaced"), "{flat}");
+    assert_eq!(
+        server.openshell.state.exec_requests.lock().await.len(),
+        1,
+        "only the rejected exec may be issued"
+    );
+}
+
+#[tokio::test]
+async fn sandbox_exec_does_not_rewait_on_a_failure_that_is_not_the_gateways_readiness_gate() {
+    // The same message under a different code does not prove the command never
+    // started, so it must not trigger a resend.
+    let server = run_server().await;
+    {
+        let mut outcomes = server.openshell.state.exec_outcomes.lock().await;
+        outcomes.push_back(ExecOutcome::Reject(Status::internal(
+            "sandbox is not ready",
+        )));
+        outcomes.push_back(ExecOutcome::Exit(0));
+    }
+
+    let output = run_cli_sandbox_exec(&server, &[]).await;
+    assert!(
+        !output.status.success(),
+        "only the readiness gate is retryable"
+    );
+    assert_eq!(
+        server.openshell.state.exec_requests.lock().await.len(),
+        1,
+        "a non-gateway failure must not be resent"
+    );
+}
+
+#[tokio::test]
+async fn sandbox_exec_wait_retries_a_transient_read_failure() {
+    // The edge proxy answers `unavailable` while gateway replicas roll. A read
+    // that fails that way says nothing about the sandbox, so the wait must poll
+    // again within the same budget instead of failing the exec.
+    let server = run_server().await;
+    {
+        // The name read sees Provisioning, so the wait polls at least once.
+        let mut script = server.openshell.state.get_sandbox_script.lock().await;
+        script.push_back(GetSandboxOutcome::Phase(SandboxPhase::Provisioning));
+    }
+    {
+        let mut failures = server.openshell.state.get_sandbox_failures.lock().await;
+        failures.push_back(Status::unavailable("no healthy upstream"));
+    }
+    {
+        let mut outcomes = server.openshell.state.exec_outcomes.lock().await;
+        outcomes.push_back(ExecOutcome::Exit(0));
+    }
+
+    let output = run_cli_sandbox_exec(&server, &["--exec-wait-timeout", "10"]).await;
+    assert!(
+        output.status.success(),
+        "a transient readiness read must not fail the exec: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        server.openshell.state.exec_requests.lock().await.len(),
+        1,
+        "the exec must still be issued exactly once"
+    );
+}
+
+#[tokio::test]
+async fn sandbox_exec_wait_timeout_names_the_budget_and_the_last_waitable_phase() {
+    // A sandbox stuck in Provisioning past the budget must fail with the wait
+    // annotation, never with a bare terminal-state message.
+    let server = run_server().await;
+    {
+        let mut phases = server.openshell.state.get_sandbox_phases.lock().await;
+        // One shortened final poll is allowed, then the wait must stop. A
+        // halving cascade would exhaust this script and fall through to Ready.
+        for _ in 0..8 {
+            phases.push_back(SandboxPhase::Provisioning);
+        }
+    }
+
+    let output = run_cli_sandbox_exec(&server, &["--exec-wait-timeout", "1"]).await;
+    assert!(
+        !output.status.success(),
+        "a sandbox stuck provisioning must time out"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let flat = flatten_report(&output.stderr);
+    assert!(flat.contains("(phase: Provisioning)"), "{stderr}");
+    assert!(
+        flat.contains("(exec wait stopped after ")
+            && flat.contains("last observed phase: Provisioning)"),
+        "an exhausted wait must name its budget and last phase: {stderr}"
+    );
+    assert_eq!(
+        server.openshell.state.exec_requests.lock().await.len(),
+        0,
+        "the exec must never be issued before the sandbox is ready"
+    );
+}
+
+#[tokio::test]
+async fn sandbox_exec_wait_observes_ready_inside_the_deadline_reserve() {
+    // The first poll sleeps until the read reserve remains. A sandbox that
+    // turns Ready inside that reserve must still be observed, so the wait
+    // cannot stop after the first shortened sleep.
+    let server = run_server().await;
+    {
+        let mut phases = server.openshell.state.get_sandbox_phases.lock().await;
+        phases.push_back(SandboxPhase::Provisioning);
+        phases.push_back(SandboxPhase::Provisioning);
+        phases.push_back(SandboxPhase::Ready);
+    }
+    {
+        let mut outcomes = server.openshell.state.exec_outcomes.lock().await;
+        outcomes.push_back(ExecOutcome::Exit(0));
+    }
+
+    let output = run_cli_sandbox_exec(&server, &["--exec-wait-timeout", "1"]).await;
+    assert!(
+        output.status.success(),
+        "a sandbox that turns Ready inside the read reserve must be observed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        server.openshell.state.exec_requests.lock().await.len(),
+        1,
+        "the exec must be issued once the sandbox is Ready"
+    );
+}
+
+#[tokio::test]
+async fn sandbox_exec_wait_leaves_room_for_a_slow_readiness_read() {
+    // The first poll sleeps half the budget, so a readiness read that takes
+    // longer than the fixed reserve still completes before the deadline.
+    let server = run_server().await;
+    *server.openshell.state.get_sandbox_delay.lock().await = Some(Duration::from_millis(200));
+    {
+        let mut phases = server.openshell.state.get_sandbox_phases.lock().await;
+        phases.push_back(SandboxPhase::Provisioning);
+        phases.push_back(SandboxPhase::Ready);
+    }
+    {
+        let mut outcomes = server.openshell.state.exec_outcomes.lock().await;
+        outcomes.push_back(ExecOutcome::Exit(0));
+    }
+
+    let output = run_cli_sandbox_exec(&server, &["--exec-wait-timeout", "1"]).await;
+    assert!(
+        output.status.success(),
+        "a slow readiness read must fit in the remaining budget: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        server.openshell.state.exec_requests.lock().await.len(),
+        1,
+        "the exec must be issued once the sandbox is Ready"
+    );
+}
+
+#[tokio::test]
+async fn sandbox_exec_not_ready_failure_omits_the_wait_suffix_for_a_terminal_phase() {
+    // A Stopped sandbox cannot reach Ready without a start, so the wait never
+    // begins and the failure must not claim one ran out.
+    let server = run_server().await;
+    {
+        let mut phases = server.openshell.state.get_sandbox_phases.lock().await;
+        phases.push_back(SandboxPhase::Stopped);
+    }
+
+    let output = run_cli_sandbox_exec(&server, &["--exec-wait-timeout", "5"]).await;
+    assert!(!output.status.success(), "a stopped sandbox must fail fast");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let flat = flatten_report(&output.stderr);
+    assert!(flat.contains("(phase: Stopped)"), "{stderr}");
+    assert!(
+        !flat.contains("exec wait stopped after"),
+        "a terminal phase never had a wait to exhaust: {stderr}"
+    );
+    assert_eq!(
+        server.openshell.state.exec_requests.lock().await.len(),
+        0,
+        "the exec must never be issued to a terminal sandbox"
+    );
+}
+
+#[tokio::test]
 async fn sandbox_create_retry_progress_goes_to_stderr() {
     let server = run_server().await;
     server
@@ -6162,4 +6929,119 @@ async fn sandbox_create_stops_a_missing_holder_retry_when_the_budget_is_spent() 
             );
         })
         .await;
+}
+
+fn listed_child(name: &str, parent: &str, parent_id: &str) -> Sandbox {
+    Sandbox {
+        metadata: Some(openshell_core::proto::datamodel::v1::ObjectMeta {
+            id: format!("id-{name}"),
+            name: name.to_string(),
+            workspace: "default".to_string(),
+            ..Default::default()
+        }),
+        parent: Some(openshell_core::proto::SandboxParent {
+            name: parent.to_string(),
+            id: parent_id.to_string(),
+        }),
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn sandbox_list_sends_the_parent_filter_and_labels_children() {
+    let server = run_server().await;
+    // The mock answers GetSandbox("lead") with id "id-lead", so worker1's
+    // parent is live and worker2's ("gone-id") was deleted.
+    *server.openshell.state.list_response.lock().await = vec![
+        listed_child("worker1", "lead", "id-lead"),
+        listed_child("worker2", "lead", "gone-id"),
+    ];
+    let tls = test_tls(&server);
+
+    run::sandbox_list(
+        &server.endpoint,
+        100,
+        "",
+        false,
+        false,
+        None,
+        Some("lead"),
+        "table",
+        "default",
+        false,
+        &tls,
+    )
+    .await
+    .expect("sandbox list should succeed");
+
+    let requests = server.openshell.state.list_requests.lock().await;
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].parent, "lead");
+}
+
+#[tokio::test]
+async fn sandbox_list_by_parent_does_not_show_an_empty_page_from_a_gateway_that_ignores_the_filter()
+{
+    let server = run_server().await;
+    // A gateway older than child sandboxes, with no sandbox in the workspace:
+    // its empty page is not "lead has no children".
+    let state = server.openshell.state.clone();
+    state.ignore_parent_filter.store(true, Ordering::SeqCst);
+    let tls = test_tls(&server);
+
+    let error = run::sandbox_list(
+        &server.endpoint,
+        100,
+        "",
+        false,
+        false,
+        None,
+        Some("lead"),
+        "table",
+        "default",
+        false,
+        &tls,
+    )
+    .await
+    .expect_err("an empty page from a gateway that ignores the filter is not shown");
+
+    assert!(
+        error
+            .to_string()
+            .contains("this gateway does not support child sandboxes"),
+        "{error}"
+    );
+}
+
+#[tokio::test]
+async fn sandbox_list_by_parent_reports_a_gateway_that_ignores_the_filter() {
+    let server = run_server().await;
+    // A gateway older than child sandboxes returns the whole workspace.
+    let state = server.openshell.state.clone();
+    state.ignore_parent_filter.store(true, Ordering::SeqCst);
+    *state.list_response.lock().await = vec![root("lead"), root("other")];
+    let tls = test_tls(&server);
+
+    let error = run::sandbox_list(
+        &server.endpoint,
+        100,
+        "",
+        false,
+        false,
+        None,
+        Some("lead"),
+        "table",
+        "default",
+        false,
+        &tls,
+    )
+    .await
+    .expect_err("an unfiltered list must not be shown as lead's children");
+
+    assert!(
+        error
+            .to_string()
+            .contains("this gateway does not support child sandboxes"),
+        "{error}"
+    );
 }

@@ -917,6 +917,9 @@ where
             request_id: Some(request_id),
             resolver: ctx.secret_resolver.as_deref(),
             body_classifier: ctx.body_classifier.as_deref(),
+            graphql_post_policy: (config.protocol == L7Protocol::Graphql
+                && request.action.eq_ignore_ascii_case("POST"))
+            .then_some(ctx.policy_name.as_str()),
             mcp_request_validation: (config.protocol == L7Protocol::Mcp).then_some(
                 crate::l7::rest::McpRequestValidation {
                     config,
@@ -931,6 +934,7 @@ where
                 && config.request_body_credential_rewrite,
             deny_uninspected_credentials: config
                 .deny_uninspected_body_credentials(ctx.secret_resolver.is_some()),
+            propagation: config.propagation,
             identity_response_coding: false,
             credential_signing: config.credential_signing,
             signing_service: &config.signing_service,
@@ -1935,6 +1939,21 @@ where
             return Ok(());
         }
 
+        if config.protocol == L7Protocol::Rest
+            && reject_ambiguous_rest_query(
+                &req.raw_header,
+                &request_info,
+                &engine,
+                ctx,
+                client,
+                &correlation,
+                observer.as_ref(),
+            )
+            .await
+            .map_err(&capture_error)?
+        {
+            return Ok(());
+        }
         let hard_deny_reason = l7_request_hard_deny_reason(config.protocol, &request_info);
         let force_deny = hard_deny_reason.is_some();
         let decision = if let Some(reason) = hard_deny_reason {
@@ -2821,6 +2840,21 @@ where
         }
 
         // Evaluate L7 policy via Rego (using redacted target)
+        if config.protocol == L7Protocol::Rest
+            && reject_ambiguous_rest_query(
+                &req.raw_header,
+                &request_info,
+                engine,
+                ctx,
+                client,
+                &correlation,
+                None,
+            )
+            .await
+            .map_err(&capture_error)?
+        {
+            return Ok(());
+        }
         let decision = correlation
             .run_stage_sync(
                 RequestStage::PolicyEvaluate,
@@ -4175,6 +4209,81 @@ pub(crate) fn l7_request_hard_deny_reason(
         })
 }
 
+/// Check the validated wire target before forwarding a query-sensitive REST request.
+pub(crate) fn rest_query_rejection(
+    raw_header: &[u8],
+    request: &L7RequestInfo,
+    engine: &TunnelPolicyEngine,
+    ctx: &L7EvalContext,
+    correlation: &RequestCorrelation,
+) -> Result<Option<&'static str>> {
+    // A percent-encoded semicolon is data in a key or value.
+    let raw_query = raw_header
+        .split(|byte| *byte == b' ')
+        .nth(1)
+        .and_then(|target| target.splitn(2, |byte| *byte == b'?').nth(1));
+    if !raw_query.is_some_and(|query| query.contains(&b';')) {
+        return Ok(None);
+    }
+    let applies = correlation.run_stage_sync(
+        RequestStage::PolicyEvaluate,
+        HttpOutcome::PlatformError,
+        "policy_evaluation_failed",
+        || engine.rest_query_rules_apply(&ctx.policy_context(), request),
+    )?;
+    Ok(applies.then_some(
+        "Separate REST query parameters with '&' and encode a literal semicolon as '%3B'",
+    ))
+}
+
+async fn reject_ambiguous_rest_query<C: AsyncWrite + Unpin>(
+    raw_header: &[u8],
+    request: &L7RequestInfo,
+    engine: &TunnelPolicyEngine,
+    ctx: &L7EvalContext,
+    client: &mut C,
+    correlation: &RequestCorrelation,
+    observer: Option<&EndpointObserver>,
+) -> Result<bool> {
+    let Some(detail) = rest_query_rejection(raw_header, request, engine, ctx, correlation)? else {
+        return Ok(false);
+    };
+    let decision = L7Decision::deny(detail, Vec::new());
+    correlation.reject_inspection(403, HttpOutcome::Denied, None);
+    emit_l7_request_log(
+        ctx,
+        &request.action,
+        &request.target,
+        "deny",
+        crate::l7::request_rule(&decision, "l7")
+            .with_policy_generation(engine.captured_generation()),
+        &decision,
+        None,
+    );
+    send_invalid_rest_query(ctx, client, correlation, observer, detail).await?;
+    Ok(true)
+}
+
+pub(crate) async fn send_invalid_rest_query<C: AsyncWrite + Unpin>(
+    ctx: &L7EvalContext,
+    client: &mut C,
+    correlation: &RequestCorrelation,
+    observer: Option<&EndpointObserver>,
+    detail: &str,
+) -> Result<()> {
+    if let Some(observer) = observer {
+        observer.observe(EndpointResult::PolicyDenied);
+    }
+    crate::l7::rest::send_json_response_with_request_id(
+        &ctx.policy_name,
+        serde_json::json!({"error": "invalid_rest_query", "detail": detail}),
+        client,
+        "403 Forbidden",
+        correlation.request_id(),
+    )
+    .await
+}
+
 /// Check if a miette error represents a benign connection close.
 ///
 /// TLS handshake EOF, missing `close_notify`, connection resets, and broken
@@ -5423,11 +5532,13 @@ mod tests {
             sandbox_name: "nightly-build".into(),
             container_image: String::new(),
             container_image_uid: None,
+            workload_user: Arc::default(),
             hostname: "h".into(),
             product_version: "0".into(),
             proxy_ip: [127, 0, 0, 1].into(),
             proxy_port: 3128,
             origin: openshell_ocsf::EventOrigin::Supervisor,
+            container_tags: openshell_ocsf::SandboxTags::default(),
         };
 
         let eval = L7EvalContext {
@@ -6260,12 +6371,12 @@ mod tests {
 
     #[tokio::test]
     async fn header_endpoint_mismatch_traces_refusal_without_failing_request_root() {
-        use crate::test_support::request_tracing::{RequestTracing, span_attribute};
+        use crate::test_support::request_tracing::{request_tracing, span_attribute};
         use opentelemetry_sdk::trace::Sampler;
         use tracing::instrument::WithSubscriber as _;
 
         let _lock = openshell_otel_test_support::tracing_test_lock().await;
-        let capture = RequestTracing::new(Some(Sampler::AlwaysOn));
+        let capture = request_tracing(Some(Sampler::AlwaysOn));
         let (_state, resolver) = endpoint_mismatch_resolver(TestHashMap::from([(
             "API_TOKEN".to_string(),
             "secret".to_string(),
@@ -11726,6 +11837,7 @@ network_policies:
             request_body_credential_rewrite: false,
             allow_uninspected_credentials: false,
             provider_credentialed: false,
+            propagation: crate::l7::UpstreamPropagation::default(),
             websocket_graphql_policy: false,
             credential_signing: crate::l7::CredentialSigning::None,
             signing_service: String::new(),
@@ -12334,6 +12446,7 @@ network_policies:
             request_body_credential_rewrite: false,
             allow_uninspected_credentials: false,
             provider_credentialed: false,
+            propagation: crate::l7::UpstreamPropagation::default(),
             websocket_graphql_policy: false,
             credential_signing: crate::l7::CredentialSigning::None,
             signing_service: String::new(),
@@ -12539,6 +12652,7 @@ network_policies:
             request_body_credential_rewrite: false,
             allow_uninspected_credentials: false,
             provider_credentialed: false,
+            propagation: crate::l7::UpstreamPropagation::default(),
             websocket_graphql_policy: false,
             credential_signing: crate::l7::CredentialSigning::None,
             signing_service: String::new(),
@@ -12668,6 +12782,7 @@ network_policies:
             request_body_credential_rewrite: false,
             allow_uninspected_credentials: false,
             provider_credentialed: false,
+            propagation: crate::l7::UpstreamPropagation::default(),
             websocket_graphql_policy: true,
             credential_signing: crate::l7::CredentialSigning::None,
             signing_service: String::new(),
@@ -14342,6 +14457,7 @@ network_policies:
         port: 8000
         path: {endpoint_path}
         protocol: {protocol}
+        forward_request_id: true
         enforcement: enforce
         rules:
           - allow: {{ {rules} }}
@@ -14420,9 +14536,18 @@ network_policies:
                             crate::l7::path::CanonicalizeOptions::default(),
                         );
                         let mut forwarded = Vec::new();
-                        while let Some(mut request) =
-                            provider.parse_request(&mut upstream).await.unwrap()
+                        let mut receipts = HashSet::new();
+                        // Read the upstream wire without stripping the supervisor's receipt.
+                        while let Some(mut request) = provider
+                            .parse_uninspected_request(&mut upstream)
+                            .await
+                            .unwrap()
                         {
+                            let receipt = response_request_id(&request.raw_header);
+                            assert!(
+                                receipts.insert(receipt.to_owned()),
+                                "reused upstream receipt"
+                            );
                             // REST streams chunked framing; the body inspectors
                             // normalize the same message to Content-Length.
                             if protocol == "rest" {
@@ -14489,6 +14614,103 @@ network_policies:
 
     const NO_CONTENT_RESPONSE: &str =
         "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+
+    #[tokio::test]
+    async fn stale_rest_query_check_does_not_report_invalid_input() {
+        let data = "network_policies: {}\n";
+        let engine = OpaEngine::from_strings(TEST_POLICY, data).unwrap();
+        let tunnel = engine
+            .clone_engine_for_tunnel(engine.current_generation())
+            .unwrap();
+        engine.reload(TEST_POLICY, data).unwrap();
+        let ctx = L7EvalContext::default();
+        let raw = b"GET /items?label=pen;blue HTTP/1.1\r\nHost: example.test\r\n\r\n";
+        let request = L7RequestInfo {
+            action: "GET".into(),
+            target: "/items".into(),
+            query_params: crate::l7::rest::parse_query_params("label=pen;blue").unwrap(),
+            graphql: None,
+            jsonrpc: None,
+        };
+        let correlation = RequestCorrelation::new_http("GET", raw, &ctx);
+        let mut response = Vec::new();
+        let result = reject_ambiguous_rest_query(
+            raw,
+            &request,
+            &tunnel,
+            &ctx,
+            &mut response,
+            &correlation,
+            None,
+        )
+        .await;
+        assert!(response.is_empty(), "reload must not send a query denial");
+        assert!(
+            result
+                .unwrap_err()
+                .is::<crate::policy_types::StalePolicyGeneration>()
+        );
+    }
+
+    #[tokio::test]
+    async fn rest_query_separators_follow_the_request_rule() {
+        let policy = r#"
+network_policies:
+  mcp_api:
+    endpoints:
+      - host: mcp.example.test
+        port: 8000
+        protocol: rest
+        enforcement: enforce
+        rules:
+          - allow: { method: GET, path: /items, query: { label: { any: [paper, "pen;blue"] } } }
+          - allow: { method: GET, path: /notes }
+          - allow: { method: POST, path: /items }
+    binaries: [{ path: /usr/bin/python3 }]
+"#;
+        for (route_selected, enforcement) in [
+            (false, "enforce"),
+            (true, "enforce"),
+            (false, "audit"),
+            (true, "audit"),
+        ] {
+            let policy = policy.replace(
+                "enforcement: enforce",
+                &format!("enforcement: {enforcement}"),
+            );
+            for (method, target, allowed) in [
+                ("GET", "/items?label=paper&sort=date", true),
+                ("GET", "/items?label=pen%3Bblue", true),
+                ("GET", "/notes?label=pen;blue", true),
+                ("POST", "/items?label=pen;blue", true),
+                ("GET", "/items?label=pen;blue", false),
+            ] {
+                let (response, forwarded) = run_http_method_relay_case(
+                    mcp_relay_context_from_data(&policy),
+                    route_selected,
+                    method,
+                    target,
+                    "",
+                    "",
+                    NO_CONTENT_RESPONSE,
+                )
+                .await;
+                if allowed {
+                    assert!(response.starts_with("HTTP/1.1 204"), "{target}: {response}");
+                    assert!(
+                        forwarded.starts_with(format!("{method} {target} HTTP/1.1\r\n").as_bytes())
+                    );
+                } else {
+                    assert!(response.starts_with("HTTP/1.1 403"), "{target}: {response}");
+                    let (_, body) = response.split_once("\r\n\r\n").unwrap();
+                    let body: serde_json::Value = serde_json::from_str(body).unwrap();
+                    assert_eq!(body["error"], "invalid_rest_query");
+                    assert!(body.get("rule_missing").is_none());
+                    assert!(forwarded.is_empty(), "{target} reached upstream");
+                }
+            }
+        }
+    }
 
     async fn run_mcp_relay_case(
         context: (L7EndpointConfig, TunnelPolicyEngine, L7EvalContext),
@@ -14895,6 +15117,7 @@ network_policies:
     /// an empty body. It rejects at `input_end` when `reject` is set, and
     /// records every preflight it receives.
     struct HookEchoRequestStage {
+        header_mutations: Vec<openshell_core::proto::HeaderMutation>,
         drop_body: bool,
         reject: bool,
         preflights: Arc<std::sync::Mutex<Vec<openshell_core::proto::HttpRequestHookPreflight>>>,
@@ -14951,6 +15174,7 @@ network_policies:
                 http_inspect, http_preflight_result, http_request_hook_event,
                 http_request_hook_result,
             };
+            let header_mutations = self.header_mutations.clone();
             let (drop_body, reject) = (self.drop_body, self.reject);
             let preflights = Arc::clone(&self.preflights);
             let (sender, receiver) = tokio::sync::mpsc::channel(4);
@@ -14976,7 +15200,7 @@ network_policies:
                         }
                         Some(http_request_hook_event::Event::Begin(_)) => {
                             http_request_hook_result::Result::OutputStart(HttpOutputStart {
-                                header_mutations: Vec::new(),
+                                header_mutations: header_mutations.clone(),
                                 output_body_bytes: declared,
                             })
                         }
@@ -15020,7 +15244,7 @@ network_policies:
 
     #[tokio::test]
     async fn live_request_body_is_completed_only_after_the_stage_finishes() {
-        use crate::test_support::request_tracing::RequestTracing;
+        use crate::test_support::request_tracing::request_tracing;
         use opentelemetry_sdk::trace::Sampler;
         use tracing::instrument::WithSubscriber as _;
 
@@ -15038,6 +15262,8 @@ network_policies:
       - host: api.example.test
         port: 8080
         protocol: rest
+        forward_request_id: true
+        forward_trace_context: true
         enforcement: enforce
         rules:
           - allow:
@@ -15055,11 +15281,26 @@ network_policies:
             ("emptied, finished", true, false, Some("")),
             ("emptied, rejected", true, true, None),
         ] {
-            let capture = RequestTracing::new(Some(Sampler::AlwaysOn));
+            let capture = request_tracing(Some(Sampler::AlwaysOn));
             let preflights = Arc::new(std::sync::Mutex::new(Vec::new()));
             let engine = OpaEngine::from_strings(TEST_POLICY, data).expect("test policy");
             engine.set_middleware_runner_for_tests(
                 openshell_supervisor_middleware::ChainRunner::new(Arc::new(HookEchoRequestStage {
+                    header_mutations: ["Traceparent", "Tracestate"]
+                        .into_iter()
+                        .map(|name| {
+                            use openshell_core::proto::{
+                                ExistingHeaderAction, HeaderMutation, WriteHeader, header_mutation,
+                            };
+                            HeaderMutation {
+                                operation: Some(header_mutation::Operation::Write(WriteHeader {
+                                    name: name.into(),
+                                    value: "middleware-forged".into(),
+                                    on_existing: ExistingHeaderAction::Overwrite as i32,
+                                })),
+                            }
+                        })
+                        .collect(),
                     drop_body,
                     reject,
                     preflights: Arc::clone(&preflights),
@@ -15116,7 +15357,7 @@ network_policies:
                 String::new()
             };
             app.write_all(
-                format!("POST /v1/items HTTP/1.1\r\nHost: api.example.test\r\n{authorization}Content-Length: 5\r\n\r\nhello").as_bytes(),
+                format!("POST /v1/items HTTP/1.1\r\nHost: api.example.test\r\n{authorization}Traceparent: forged\r\nTracestate: forged\r\nContent-Length: 5\r\n\r\nhello").as_bytes(),
             )
             .await
             .expect("send request");
@@ -15211,6 +15452,14 @@ network_policies:
                         .split_once("\r\n\r\n")
                         .unwrap_or_else(|| panic!("{name}: no forwarded head: {forwarded}"));
                     assert_eq!(forwarded_body, body, "{name}");
+                    assert_eq!(response_request_id(forwarded.as_bytes()), request_id);
+                    assert!(!head.contains("forged"));
+                    let root = stage("openshell.http.request")[0];
+                    assert!(head.contains(&format!(
+                        "traceparent: 00-{}-{}-01",
+                        root.span_context.trace_id(),
+                        root.span_context.span_id()
+                    )));
                     assert!(
                         head.to_ascii_lowercase().contains(&format!(
                             "content-length: {}",
@@ -15278,6 +15527,7 @@ network_policies:
       - host: bedrock-runtime.us-east-1.amazonaws.com
         port: 8080
         protocol: rest
+        forward_request_id: true
         enforcement: enforce
         credential_signing: sigv4
         signing_service: bedrock
@@ -15299,6 +15549,7 @@ network_policies:
             let preflights = Arc::default();
             engine.set_middleware_runner_for_tests(
                 openshell_supervisor_middleware::ChainRunner::new(Arc::new(HookEchoRequestStage {
+                    header_mutations: Vec::new(),
                     drop_body: false,
                     reject: false,
                     preflights: Arc::clone(&preflights),
@@ -15433,6 +15684,12 @@ network_policies:
                     .expect("forwarded head");
                 let head = String::from_utf8_lossy(&forwarded[..end]).to_ascii_lowercase();
                 assert!(head.contains("authorization: aws4-hmac-sha256"), "{head}");
+                assert_eq!(
+                    response_request_id(&forwarded),
+                    response_request_id(response.as_bytes())
+                );
+                assert!(head.lines().any(|line| line.starts_with("authorization:")
+                    && line.contains("x-openshell-request-id")));
                 assert!(
                     head.contains(&format!("content-length: {body_len}")),
                     "{head}"
@@ -15516,6 +15773,7 @@ network_policies:
         > {
             HookEchoRequestStage {
                 drop_body: false,
+                header_mutations: Vec::new(),
                 reject: false,
                 preflights: Arc::default(),
             }

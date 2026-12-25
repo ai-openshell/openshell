@@ -464,6 +464,8 @@ a workspace. For membership commands, refer to
 
 For gateways behind a reverse proxy that handles authentication (e.g. Cloudflare Access), the CLI uses a browser-based login flow and routes traffic through a WebSocket tunnel. The tunnel is disabled by default; enable it with `enable_websocket_tunnel = true` under `[openshell.gateway]` (Helm: `server.enableWebsocketTunnel=true`).
 
+The tunnel accepts native clients and rejects upgrades that carry an `Origin` header. Configure the reverse proxy to preserve this header when present.
+
 **Registration flow** (`openshell gateway add https://gateway.example.com`):
 
 1. The CLI stores gateway metadata with the edge authentication mode.
@@ -474,11 +476,9 @@ For gateways behind a reverse proxy that handles authentication (e.g. Cloudflare
 
 **Connection flow** (subsequent commands):
 
-1. The CLI starts a local proxy that listens on an ephemeral port.
-2. The proxy opens a WebSocket connection (`wss://`) to the gateway, attaching the stored bearer token in the upgrade headers.
-3. The reverse proxy authenticates the WebSocket upgrade request.
-4. The gateway bridges the WebSocket into the same service that handles direct mTLS connections.
-5. CLI commands send requests through the local proxy as plaintext HTTP/2 over the tunnel.
+1. The CLI opens a WebSocket connection (`wss://`) to the gateway with the stored token in the upgrade headers.
+2. The reverse proxy authenticates the upgrade request.
+3. The CLI sends gRPC requests over the WebSocket. The gateway routes them to the same service that handles direct connections.
 
 This is transparent to the user. All CLI commands work the same regardless of whether the gateway uses mTLS, OIDC, or edge authentication.
 
@@ -561,12 +561,13 @@ For OIDC gateways, `metadata.json` also stores the issuer, CLI client ID, option
 
 ### Discovery-only certificates
 
-An administrator can grant an `OU=discovery` client certificate access to route
-snapshots and watches for selected workspaces or the whole platform. These
-certificates cannot act as users or operators, even when ordinary mTLS user
-authentication or local development access is enabled, or the grants configuration
-is missing. The reserved OU takes precedence over `OU=operator`. Upgrade all
-trusted gateways before issuing reader certificates; older binaries cannot enforce
-this restriction. See
-[discovery reader configuration](./configuration#discovery-reader-grants) for
-fingerprint mappings, rotation, and revocation.
+Set `[openshell.gateway.mtls_auth] discovery_enabled = true` to accept trusted
+`OU=discovery` client certificates for discovery snapshots and watches across all
+workspaces. It defaults to `false` and requires gateway TLS with a client CA.
+Workspace selectors filter queries; certificates have no per-workspace scope.
+These identities cannot act as users or operators, even when discovery auth is
+disabled, ordinary mTLS user authentication is enabled, or local development
+access is enabled. The reserved OU takes precedence over `OU=operator`.
+Use the same external certificate issuance and renewal pattern as operator
+certificates. Discovery requests and active watches check certificate expiry. See the
+[discovery reader configuration](./configuration#discovery-reader-certificates).

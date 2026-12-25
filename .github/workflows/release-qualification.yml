@@ -36,8 +36,36 @@ defaults:
     shell: bash
 
 jobs:
+  image-list:
+    name: Select candidate images
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      images: ${{ steps.images.outputs.images }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.source-sha }}
+          persist-credentials: false
+      - id: images
+        env:
+          SOURCE_SHA: ${{ inputs.source-sha }}
+        run: |
+          components="gateway sandbox supervisor"
+          if [[ -f crates/openshell-service-router-envoy/Cargo.toml ]]; then
+            components+=" service-router-envoy"
+          fi
+          {
+            echo 'images<<EOF'
+            for component in $components; do
+              echo "ghcr.io/ai-openshell/openshell/${component}:${SOURCE_SHA}"
+            done
+            echo 'EOF'
+          } >> "$GITHUB_OUTPUT"
+
   security:
     name: Security Scan
+    needs: image-list
     permissions:
       actions: read
       contents: read
@@ -47,10 +75,7 @@ jobs:
     with:
       candidate_ref: ${{ inputs.release-tag }}
       fail-on-static-findings: false
-      images: |
-        ghcr.io/ai-openshell/openshell/gateway:${{ inputs.source-sha }}
-        ghcr.io/ai-openshell/openshell/sandbox:${{ inputs.source-sha }}
-        ghcr.io/ai-openshell/openshell/supervisor:${{ inputs.source-sha }}
+      images: ${{ needs.image-list.outputs.images }}
     secrets:
       CACHIX_AUTH_TOKEN: ${{ secrets.CACHIX_AUTH_TOKEN }}
 
@@ -87,6 +112,20 @@ jobs:
     uses: ./.github/workflows/e2e-suites.yml
     with:
       family: conformance
+      source-sha: ${{ needs.prepare-integration.outputs.source_sha }}
+      integration-inputs-artifact-id: ${{ needs.prepare-integration.outputs.integration_inputs_artifact_id }}
+    secrets:
+      CACHIX_AUTH_TOKEN: ${{ secrets.CACHIX_AUTH_TOKEN }}
+
+  continuity-integration:
+    needs: prepare-integration
+    permissions:
+      actions: read
+      contents: read
+      packages: read
+    uses: ./.github/workflows/e2e-suites.yml
+    with:
+      family: continuity
       source-sha: ${{ needs.prepare-integration.outputs.source_sha }}
       integration-inputs-artifact-id: ${{ needs.prepare-integration.outputs.integration_inputs_artifact_id }}
     secrets:
@@ -142,6 +181,7 @@ jobs:
       - protobuf-compatibility
       - security
       - conformance-integration
+      - continuity-integration
       - feature-specific-integration
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -158,6 +198,7 @@ jobs:
         id: summary
         env:
           CONFORMANCE_RESULT: ${{ needs.conformance-integration.result }}
+          CONTINUITY_RESULT: ${{ needs.continuity-integration.result }}
           FEATURE_INTEGRATION_RESULT: ${{ needs.feature-specific-integration.result }}
           IS_PRERELEASE: ${{ inputs.is-prerelease }}
           PROTO_COMPATIBILITY_RESULT: ${{ needs.protobuf-compatibility.result }}
@@ -187,6 +228,7 @@ jobs:
             echo "| Protobuf API compatibility | ${PROTO_COMPATIBILITY_RESULT} |"
             echo "| Security | ${SECURITY_RESULT} |"
             echo "| Conformance integration | ${CONFORMANCE_RESULT} |"
+            echo "| Continuity integration | ${CONTINUITY_RESULT} |"
             echo "| Feature integration | ${FEATURE_INTEGRATION_RESULT} |"
             echo
             echo "Codex Security and Compatibility Review are temporarily disabled pending fixes."

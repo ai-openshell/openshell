@@ -552,13 +552,20 @@ node topology defaults to more than the kubelet's default maxPods.
 {{- end }}
 
 {{/*
-Refuse more supervisors than the fewest gateway replicas can serve:
+Refuse more supervisors than the gateway replica bound can serve:
 supervisor.replicas, or supervisor.autoscaling.maxReplicas, must not exceed
-the gateway replica count * supervisor.pool.maxMembersPerGateway.
+the gateway replica count * supervisor.pool.maxMembersPerGateway. A gateway
+KEDA capacity trigger uses the maximum gateway count because it grows that
+pool; resource-only scaling uses the minimum.
 */}}
 {{- define "openshell.validateSupervisorMembers" -}}
 {{- $members := int64 (include "openshell.supervisorMaxMembersPerGateway" .) -}}
 {{- $gateways := int64 (include "openshell.minReplicas" .) -}}
+{{- $gatewaySource := include "openshell.minReplicasSource" . -}}
+{{- if and (eq (include "openshell.autoscalingEnabled" .) "true") (eq (include "openshell.autoscalingProvider" .Values.autoscaling) "keda") (include "openshell.capacityScalingEnabled" (dict "root" . "settings" .Values.autoscaling)) -}}
+{{- $gateways = int64 (include "openshell.maxReplicas" .) -}}
+{{- $gatewaySource = include "openshell.maxReplicasSource" . -}}
+{{- end -}}
 {{- $served := mul $gateways $members -}}
 {{- $source := "supervisor.replicas" -}}
 {{- $supervisors := 0 -}}
@@ -569,7 +576,7 @@ the gateway replica count * supervisor.pool.maxMembersPerGateway.
 {{- $supervisors = int64 (include "openshell.supervisorReplicas" .) -}}
 {{- end -}}
 {{- if gt $supervisors $served -}}
-{{- fail (printf "%s (%d) exceeds %s (%d) * supervisor.pool.maxMembersPerGateway (%d) = %d; add gateway replicas or raise maxMembersPerGateway" $source $supervisors (include "openshell.minReplicasSource" .) $gateways $members $served) -}}
+{{- fail (printf "%s (%d) exceeds %s (%d) * supervisor.pool.maxMembersPerGateway (%d) = %d; add gateway replicas or raise maxMembersPerGateway" $source $supervisors $gatewaySource $gateways $members $served) -}}
 {{- end -}}
 {{- end }}
 
@@ -624,12 +631,24 @@ matchLabels:
 {{- end -}}
 {{- end }}
 
+{{/*
+Port the gateway Service exposes. It defaults to service.port, the gateway's
+listener, which the Service always targets through the named grpc port.
+*/}}
+{{- define "openshell.servicePort" -}}
+{{- if kindIs "invalid" .Values.service.servicePort -}}
+{{- .Values.service.port -}}
+{{- else -}}
+{{- .Values.service.servicePort -}}
+{{- end -}}
+{{- end }}
+
 {{- define "openshell.grpcEndpoint" -}}
 {{- if .Values.server.grpcEndpoint -}}
 {{- .Values.server.grpcEndpoint -}}
 {{- else -}}
 {{- $scheme := ternary "http" "https" (default false .Values.server.disableTls) -}}
-{{- printf "%s://%s.%s.svc.cluster.local:%d" $scheme (include "openshell.fullname" .) .Release.Namespace (int .Values.service.port) -}}
+{{- printf "%s://%s.%s.svc.cluster.local:%d" $scheme (include "openshell.fullname" .) .Release.Namespace (int (include "openshell.servicePort" .)) -}}
 {{- end -}}
 {{- end }}
 
@@ -917,16 +936,34 @@ Validate chart values that Helm would otherwise accept silently.
 {{- if and (include "openshell.supervisorEnabled" .) (get $kubernetes "provider_spiffe_workload_api_socket_path") (empty $broker) -}}
 {{- fail "shared supervisor SPIFFE grants require spiffe_broker; remove provider_spiffe_workload_api_socket_path from the shared supervisor" -}}
 {{- end -}}
-{{- if $broker -}}
-{{- if not (include "openshell.supervisorEnabled" .) -}}
-{{- fail "spiffe_broker requires supervisor_topology=gateway or node" -}}
+{{- if hasKey $kubernetes "provider_spiffe_identity_source" -}}
+{{- $source := get $kubernetes "provider_spiffe_identity_source" -}}
+{{- $socket := get $kubernetes "provider_spiffe_workload_api_socket_path" -}}
+{{- if not (has $source (list "gateway" "workload_api")) -}}
+{{- fail "provider_spiffe_identity_source must be gateway or workload_api" -}}
+{{- else if eq $source "gateway" -}}
+{{- if empty $broker -}}
+{{- fail "provider_spiffe_identity_source=gateway requires openshell.gateway.spiffe_broker" -}}
 {{- end -}}
+{{- if $socket -}}
+{{- fail "provider_spiffe_identity_source=gateway conflicts with provider_spiffe_workload_api_socket_path" -}}
+{{- end -}}
+{{- if and (not (include "openshell.supervisorEnabled" .)) (or .Values.server.disableTls (not (hasPrefix "https://" (get $kubernetes "grpc_endpoint")))) -}}
+{{- fail "provider_spiffe_identity_source=gateway requires gateway TLS and an HTTPS grpc_endpoint" -}}
+{{- end -}}
+{{- else if include "openshell.supervisorEnabled" . -}}
+{{- fail "provider_spiffe_identity_source=workload_api requires dedicated supervisors" -}}
+{{- else if empty $socket -}}
+{{- fail "provider_spiffe_identity_source=workload_api requires provider_spiffe_workload_api_socket_path" -}}
+{{- end -}}
+{{- end -}}
+{{- if $broker -}}
 {{- include "openshell.validateSpiffeBroker" (dict "broker" $broker) -}}
 {{- end -}}
 {{- if hasKey (get (.Values.gatewayConfig | default dict) "openshell.drivers.kubernetes" | default dict) "shared_supervisor" -}}
 {{- fail "shared_supervisor is rendered by the chart; set only supervisor_topology" -}}
 {{- end -}}
-{{- include "openshell.validateSupervisorAutoscaling" . -}}
+{{- include "openshell.validateAutoscalers" . -}}
 {{- $pdb := get (.Values.supervisor | default dict) "podDisruptionBudget" | default dict -}}
 {{- if not (kindIs "map" $pdb) -}}
 {{- fail "supervisor.podDisruptionBudget must be a map" -}}
@@ -951,7 +988,6 @@ Validate chart values that Helm would otherwise accept silently.
 {{- if and (eq $workloadKind "deployment") (not .Values.server.externalDbSecret) -}}
 {{- fail "workload.kind=deployment requires server.externalDbSecret; use workload.kind=statefulset for the default SQLite database." -}}
 {{- end -}}
-{{- include "openshell.validateAutoscaling" . -}}
 {{- if and (gt $maxReplicas 1) (not .Values.server.externalDbSecret) -}}
 {{- fail (printf "%s > 1 requires server.externalDbSecret; multiple gateway replicas cannot share the default per-pod SQLite database." $maxReplicasSource) -}}
 {{- end -}}
@@ -985,6 +1021,22 @@ Validate chart values that Helm would otherwise accept silently.
 {{- if and $metricsEnabled (or (eq $metricsPort $servicePort) (eq $metricsPort $healthPort)) -}}
 {{- fail "service.metricsPort must differ from service.port and service.healthPort when metrics.enabled=true" -}}
 {{- end -}}
+{{- if not (kindIs "invalid" .Values.service.servicePort) -}}
+{{- $exposedPortValue := toString .Values.service.servicePort -}}
+{{- if or (not (regexMatch `^[0-9]+$` $exposedPortValue)) (lt (int $exposedPortValue) 1) (gt (int $exposedPortValue) 65535) -}}
+{{- fail "service.servicePort must be an integer between 1 and 65535, or null to expose service.port" -}}
+{{- end -}}
+{{- if and $metricsEnabled (eq (int $exposedPortValue) $metricsPort) -}}
+{{- fail "service.servicePort must differ from service.metricsPort when metrics.enabled=true; the gateway Service exposes both" -}}
+{{- end -}}
+{{- end -}}
+{{- if and .Values.service.loadBalancerSourceRanges (ne .Values.service.type "LoadBalancer") -}}
+{{- fail "service.loadBalancerSourceRanges requires service.type=LoadBalancer" -}}
+{{- end -}}
+{{- if and .Values.service.loadBalancerClass (ne .Values.service.type "LoadBalancer") -}}
+{{- fail "service.loadBalancerClass requires service.type=LoadBalancer" -}}
+{{- end -}}
+{{- include "openshell.validateApiTlsPassthrough" . -}}
 {{- if and .Values.grpcRoute.enabled (dig "replicaRouting" "enabled" false .Values.grpcRoute) -}}
 {{- if ne $workloadKind "statefulset" -}}
 {{- fail "grpcRoute.replicaRouting.enabled requires workload.kind=statefulset so each replica has a stable name." -}}
@@ -1022,6 +1074,7 @@ Validate chart values that Helm would otherwise accept silently.
 {{- if and (eq $workloadKind "statefulset") $dataStorageSize (not (regexMatch "^[0-9]+(\\.[0-9]+)?([KMGTPE]i|[kMGTPE])$" (toString $dataStorageSize))) -}}
 {{- fail "server.dataStorageSize must be a Kubernetes quantity with a unit, such as 20Gi" -}}
 {{- end -}}
+{{- include "openshell.validateProxy" . -}}
 {{- end }}
 
 {{/* Common app settings are separate from driver-owned TLS/Service details. */}}

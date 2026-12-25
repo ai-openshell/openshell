@@ -21,6 +21,7 @@ openshell-isolation-interface = { path = "../openshell-isolation-interface" }
 openshell-ocsf = { path = "../openshell-ocsf" }
 openshell-otel = { path = "../openshell-otel" }
 openshell-policy = { path = "../openshell-policy" }
+openshell-policy-cedar-analysis = { path = "../openshell-policy-cedar-analysis", optional = true }
 openshell-prover = { path = "../openshell-prover" }
 openshell-providers = { path = "../openshell-providers" }
 openshell-sandbox-backend = { path = "../openshell-sandbox-backend" }
@@ -111,7 +112,7 @@ async-stream = "0.3"
 url = { workspace = true }
 glob = { workspace = true }
 hex = "0.4"
-russh = "0.65.2"
+russh = { workspace = true }
 rand = { workspace = true }
 rand-ssh = { package = "rand", version = "0.10" }
 petname = "2"
@@ -125,7 +126,7 @@ notify = "8"
 [features]
 default = ["telemetry"]
 # Opt-in bundle for experimental features; stable builds leave it off.
-experimental = ["openshell-policy/experimental"]
+experimental = ["openshell-policy/experimental", "dep:openshell-policy-cedar-analysis"]
 ## Compile in anonymous telemetry emission (forwards to openshell-core/telemetry).
 ## On by default; build with `--no-default-features` for a telemetry-free gateway
 ## that contains no telemetry endpoint, HTTP client, or emission code.
@@ -144,6 +145,7 @@ protoc-bin-vendored = { workspace = true }
 windows = { workspace = true, features = ["Win32_Security_Authorization", "Win32_System_Threading"] }
 
 [dev-dependencies]
+openshell-sdk = { path = "../openshell-sdk" }
 openshell-credential-issuer = { path = "../openshell-credential-issuer", features = ["test-support"] }
 tracing-core = "0.1"
 rustls-pki-types = "1.9"
@@ -153,6 +155,7 @@ tokio = { workspace = true, features = ["test-util"] }
 openshell-providers = { path = "../openshell-providers", features = ["example-profiles"] }
 openshell-ocsf = { path = "../openshell-ocsf", features = ["test-support"] }
 openshell-ocsf-validate = { path = "../openshell-ocsf-validate" }
+jsonschema = { workspace = true }
 base64 = { workspace = true }
 hyper-rustls = { version = "0.27", default-features = false, features = ["native-tokio", "http1", "tls12", "logging"] }
 rcgen = { workspace = true }
@@ -161,8 +164,8 @@ tokio-tungstenite = { workspace = true }
 futures-util = "0.3"
 wiremock = "0.6"
 openshell-otel-test-support = { path = "../openshell-otel-test-support" }
-# `testing` provides InMemorySpanExporter, so span assertions do not need a
-# collector, a network hop, or a flush barrier.
+# `testing` provides InMemoryMetricExporter, so metric assertions do not need
+# a collector.
 opentelemetry_sdk = { workspace = true, features = ["testing"] }
 [lints]
 workspace = true

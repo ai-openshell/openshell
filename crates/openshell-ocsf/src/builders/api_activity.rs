@@ -3,9 +3,9 @@
 
 //! Builder for API Activity [6003] events.
 
-use crate::builders::{ContextRef, EventOrigin};
-use crate::enums::{ActionId, ActivityId, DispositionId, SeverityId, StatusId};
-use crate::events::base_event::BaseEventData;
+use crate::builders::{CommonFields, ContextRef, EventOrigin};
+use crate::enums::{ActionId, ActivityId, DispositionId};
+use crate::events::EventClass;
 use crate::events::{ApiActivityEvent, OcsfEvent};
 use crate::objects::{
     Actor, AiModel, Api, Endpoint, HttpRequest, Process, ResourceDetails, Service, User,
@@ -30,22 +30,18 @@ fn sanitize_model_name(name: &str) -> String {
 pub struct ApiActivityBuilder<'a> {
     ctx: ContextRef<'a>,
     activity: ActivityId,
-    severity: SeverityId,
-    status: Option<StatusId>,
-    message: Option<String>,
+    common: CommonFields,
     api_operation: String,
     api_service: Option<Service>,
     actor: Option<Actor>,
     src_endpoint: Option<Endpoint>,
     action: Option<ActionId>,
     disposition: Option<DispositionId>,
-    status_detail: Option<String>,
     correlation_uid: Option<String>,
     http_request: Option<HttpRequest>,
     dst_endpoint: Option<Endpoint>,
     resources: Vec<ResourceDetails>,
     ai_model: Option<AiModel>,
-    unmapped: serde_json::Map<String, serde_json::Value>,
 }
 
 impl<'a> ApiActivityBuilder<'a> {
@@ -54,41 +50,19 @@ impl<'a> ApiActivityBuilder<'a> {
         Self {
             ctx: ctx.into(),
             activity: ActivityId::Other,
-            severity: SeverityId::Informational,
-            status: None,
-            message: None,
+            common: CommonFields::default(),
             api_operation: operation.into(),
             api_service: None,
             actor: None,
             src_endpoint: None,
             action: None,
             disposition: None,
-            status_detail: None,
             correlation_uid: None,
             http_request: None,
             dst_endpoint: None,
             resources: Vec::new(),
             ai_model: None,
-            unmapped: serde_json::Map::new(),
         }
-    }
-
-    #[must_use]
-    pub fn severity(mut self, severity: SeverityId) -> Self {
-        self.severity = severity;
-        self
-    }
-
-    #[must_use]
-    pub fn status(mut self, status: StatusId) -> Self {
-        self.status = Some(status);
-        self
-    }
-
-    #[must_use]
-    pub fn message(mut self, message: impl Into<String>) -> Self {
-        self.message = Some(message.into());
-        self
     }
 
     /// Set the service that exposes the operation.
@@ -111,12 +85,6 @@ impl<'a> ApiActivityBuilder<'a> {
     #[must_use]
     pub fn src_endpoint(mut self, endpoint: Endpoint) -> Self {
         self.src_endpoint = Some(endpoint);
-        self
-    }
-
-    #[must_use]
-    pub fn status_detail(mut self, detail: impl Into<String>) -> Self {
-        self.status_detail = Some(detail.into());
         self
     }
 
@@ -161,12 +129,6 @@ impl<'a> ApiActivityBuilder<'a> {
     }
 
     #[must_use]
-    pub fn unmapped(mut self, key: &str, value: impl Into<serde_json::Value>) -> Self {
-        self.unmapped.insert(key.to_string(), value.into());
-        self
-    }
-
-    #[must_use]
     pub fn build(self) -> OcsfEvent {
         // Only supervisors describe a container on the producing device.
         let mut profiles: Vec<&str> = match self.ctx.origin {
@@ -181,27 +143,16 @@ impl<'a> ApiActivityBuilder<'a> {
         }
         let mut metadata = self.ctx.metadata(&profiles);
         metadata.correlation_uid = self.correlation_uid;
-        let mut base = BaseEventData::new(
-            6003,
-            "API Activity",
-            6,
-            "Application Activity",
+        let mut base = self.ctx.base_event(
+            EventClass::ApiActivity,
             self.activity.as_u8(),
             self.activity.api_label(),
-            self.severity,
             metadata,
+            self.common,
         );
-        if let Some(detail) = self.status_detail {
-            base.set_status_detail(detail);
-        }
         if let Some(ai_model) = self.ai_model {
             base.set_ai_model(ai_model);
         }
-        if !self.unmapped.is_empty() {
-            base.unmapped = Some(serde_json::Value::Object(self.unmapped));
-        }
-        self.ctx
-            .apply_common_fields(&mut base, self.status, self.message);
 
         OcsfEvent::ApiActivity(ApiActivityEvent {
             base,
@@ -226,13 +177,14 @@ impl<'a> ApiActivityBuilder<'a> {
 }
 
 impl_activity_setter!(ApiActivityBuilder);
+impl_builder_setters!(ApiActivityBuilder);
 impl_action_disposition_setters!(ApiActivityBuilder);
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::builders::{test_gateway_context, test_sandbox_context};
-    use crate::enums::{ActivityId, HttpMethod, UserTypeId};
+    use crate::enums::{ActivityId, HttpMethod, SeverityId, StatusId, UserTypeId};
     use crate::objects::Url;
 
     fn gateway_denial() -> serde_json::Value {

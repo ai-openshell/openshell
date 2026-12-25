@@ -40,6 +40,7 @@ impl openshell_core::proto::supervisor_host::v1::supervisor_host_server::Supervi
             token_id: "repro".into(),
             expires_at: i64::MAX,
             node: None,
+            pod_uid: None,
         };
         let (_, stream) = self
             .0
@@ -79,6 +80,7 @@ async fn connect_host(
                 runtime_address: "10.0.0.1:5500".into(),
             }),
             accepts_redirect: false,
+            app_listener_port: 0,
         })),
     })
     .await

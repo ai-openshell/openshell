@@ -20,7 +20,7 @@ The `class_uid` field identifies the event type. The shorthand prefix is how the
 | 4001 | Network Activity | `NET:` | TCP proxy CONNECT tunnels, bypass detection, DNS failures |
 | 4002 | HTTP Activity | `HTTP:` | HTTP FORWARD requests, L7 enforcement decisions |
 | 4007 | SSH Activity | `SSH:` | SSH handshakes, authentication, channel operations |
-| 1007 | Process Activity | `PROC:` | Process start, exit, timeout, signal failures |
+| 1007 | Process Activity | `PROC:` | Process start, exit, timeout, signal failures, denied signal and scheduling calls |
 | 2004 | Detection Finding | `FINDING:` | Security findings (nonce replay, proxy bypass, unsafe policy) |
 | 3002 | Authentication | `AUTH:` | Gateway authentication failures and credential logons |
 | 5019 | Device Config State Change | `CONFIG:` | Policy load/reload, Landlock, TLS setup, provider and settings changes |
@@ -48,6 +48,8 @@ For gateway-produced records, `device.os.name` and `device.os.type_id` identify 
 
 `metadata.uid` uniquely identifies an event and stays unchanged when that record is serialized again. For supervisor records, use `device.container.uid` to associate the event with its sandbox and `device.container.name` for the sandbox name. These records declare the `container` profile in `metadata.profiles`. Records without a sandbox association omit `device.container`.
 
+When the gateway [captures sandbox labels](/how-it-works/gateways/configuration#gateway-mutation-records), supervisor records carry them as `device.container.tags`, sorted by name. The supervisor learns them when it starts, so a few records it emits before then, such as a startup failure, carry none. `tags` on the container hold only the sandbox's labels.
+
 Docker and Podman supervisor records include `device.container.image.uid`, the immutable workload image ID resolved at launch, and `device.container.image.name` when the requested image reference is available. The UID identifies the workload image, even when a mutable tag later changes. When the driver has not supplied a resolved image UID, including Kubernetes, VM, and shared-supervisor records, events omit `device.container.image` and preserve any known image reference in `unmapped.container_image`.
 
 <Warning>
@@ -59,8 +61,9 @@ Sandbox events identify the sandbox environment with `device.type_id: 99` (Other
 Some fields depend on the event class:
 
 - SSH Activity records name the supervisor's SSH server as `dst_endpoint`, with `svc_name: "ssh"` and the listen socket path in `name`, because the server listens on a Unix socket rather than a network address.
-- Process Activity records from the sandbox name the `openshell-sandbox` launcher as `actor.process`. The supervisor records a `Launch` and a `Terminate` for the sandbox entrypoint and for the process each exec or SSH session starts. `Terminate` carries `exit_code`, which is 128 plus the signal number when a signal ended the process, and `status` `Failure` when `exit_code` is not 0. `time` is when the sandbox observed the launch or exit. A replacement supervisor can report a launch or exit again with the same `metadata.uid`, so deduplicate Process Activity on that field. `process.pid` and `process.created_time` match the network events from the same process.
+- Process Activity records from the sandbox name the `openshell-sandbox` launcher as `actor.process`, except a denied signal or scheduling call, which names the workload process that made it and the target as `process`. The supervisor records a `Launch` and a `Terminate` for the sandbox entrypoint and for the process each exec or SSH session starts. `Terminate` carries `exit_code`, which is 128 plus the signal number when a signal ended the process, and `status` `Failure` when `exit_code` is not 0. `time` is when the sandbox observed the launch or exit. A replacement supervisor can report a launch or exit again with the same `metadata.uid`, so deduplicate Process Activity on that field. `process.pid` and `process.created_time` match the network events from the same process.
 - Network and HTTP Activity records for connections the sandbox runtime mediates name the process that opened the connection as `actor.process`, with its `pid` as the sandbox sees it and its start time in `created_time`. When the parent process is identified, `parent_process` carries its `pid`. A `pid` can be reused after its process exits; `pid` and `created_time` together identify one process.
+- In Process, Network, and HTTP Activity records from the supervisor, each sandbox process the supervisor identified by `pid`, and each `parent_process` above it, carries `user`: the account the sandbox runs its workload as. `uid` is the numeric uid, and `groups` lists the primary gid with `type` `Primary` and each supplementary gid with `type` `Supplementary`. Every process in one sandbox runs as that account, which the workload cannot change. Groups a GPU runtime adds for device access are not listed.
 - `connection_info` carries `direction_id` and `direction`. OpenShell reports Unknown (`0`) where it does not track the direction.
 
 Each JSONL file line, payload after the stderr marker, and OTLP log record body is a complete OCSF v1.8.0 JSON object. Supervisor records identify the sandbox under `device.container` and validate against OCSF v1.8.0 without a top-level `container` exception. Here is an example of a network connection event:
@@ -106,9 +109,21 @@ Each JSONL file line, payload after the stderr marker, and OTLP log record body 
       "name": "/usr/bin/curl",
       "pid": 57,
       "created_time": 1775014138702,
+      "user": {
+        "uid": "1000",
+        "type_id": 1,
+        "type": "User",
+        "groups": [{ "uid": "1000", "type": "Primary" }]
+      },
       "parent_process": {
         "name": "/usr/bin/bash",
-        "pid": 42
+        "pid": 42,
+        "user": {
+          "uid": "1000",
+          "type_id": 1,
+          "type": "User",
+          "groups": [{ "uid": "1000", "type": "Primary" }]
+        }
       }
     }
   },
@@ -181,7 +196,13 @@ And a denied connection, produced when `curl https://github.com` runs in a sandb
     "process": {
       "name": "/usr/bin/curl",
       "pid": 2187,
-      "cmd_line": "curl https://github.com"
+      "cmd_line": "curl https://github.com",
+      "user": {
+        "uid": "1000",
+        "type_id": 1,
+        "type": "User",
+        "groups": [{ "uid": "1000", "type": "Primary" }]
+      }
     }
   },
   "firewall_rule": {
@@ -260,26 +281,26 @@ kubectl -n <sandbox-namespace> logs <supervisor-pod> -c supervisor --follow
 
 JSON stderr output works independently of writable log storage and the diagnostic log filter. Disabling the setting stops new JSON records. The console writer uses a bounded queue of 1,024 complete lines shared by diagnostics, shorthand, and JSON; when the queue is full, new lines are dropped rather than blocking enforcement. Delivery is best-effort, and retention depends on your runtime and external collector. The gateway log API and `openshell logs` continue to return shorthand.
 
-When file logging is available, supervisors also write plain JSONL to `/var/log/openshell-ocsf.YYYY-MM-DD.jsonl` in their own filesystem, separate from the workload. `openshell sandbox exec` cannot read those files. File output requires a writable `/var/log`; a missing file sink does not disable JSON stderr output.
+When file logging is available, supervisors also write plain JSONL to `openshell-ocsf.YYYY-MM-DD.jsonl` in their log directory (`/var/log` unless the driver sets another), in their own filesystem, separate from the workload. `openshell sandbox exec` cannot read those files. File output requires a writable log directory; a missing file sink does not disable JSON stderr output.
 
 This file contains supervisor-originated events, not the [sandbox-runtime events](/observability/logs#main-process-output) emitted into workload container logs. For where it is stored on each compute driver, its rotation, and how to copy it, refer to [Supervisor Files](/observability/logs#supervisor-files).
 
 ### Windows MXC Gateways
 
-MXC audit events originate in the Windows gateway rather than an in-sandbox
-supervisor. Enable the MXC ETW consumer in `gateway.toml`, then explicitly opt
-the gateway into durable JSONL output:
+MXC runs as an external compute driver, so a gateway built from `main` cannot
+enable ETW capture for it through `etw_audit`. Configure MXC audit capture with a build from the
+[`windows` branch](https://github.com/ai-openshell/openshell/tree/windows). That
+branch maintains the recipe in
+[MXC audit configuration](https://github.com/ai-openshell/openshell/blob/windows/docs/how-it-works/gateways/configuration.mdx#mxc-audit-configuration).
 
-```toml
-[openshell.drivers.mxc]
-etw_audit = true
-```
+The gateway can write durable JSONL audit output on any platform when you opt in
+through the environment:
 
 ```powershell
 $env:OPENSHELL_OCSF_JSON = "1"
 # Optional; defaults to %PROGRAMDATA%\OpenShell\logs.
 $env:OPENSHELL_OCSF_LOG_DIR = "D:\OpenShell\audit"
-openshell-gateway --drivers mxc --config gateway.toml
+openshell-gateway --config gateway.toml
 ```
 
 This environment-configured sink is available on all platforms independently of
@@ -320,7 +341,7 @@ Delivery is best-effort. A failed batch is retried with backoff for up to four a
 
 A collector can accept a batch while rejecting some of its records, an OTLP partial success. The exporter counts such a batch as exported and logs the number of rejected records as a warning. Gap records and `openshell_ocsf_otlp_dropped_total` cover only records the exporter dropped, so check the collector's own metrics for records it rejected.
 
-To monitor the exporter, refer to [OCSF Log Export Metrics](/observability/gateway-metrics#ocsf-log-export-metrics).
+To monitor the exporter, refer to [Gateway Metrics](/observability/metrics#gateway-metrics).
 
 ## Gateway Events
 
@@ -369,9 +390,21 @@ The gateway also emits an API Activity event for each call a user or mTLS operat
 
 `resources` names the workspace and the resources the call acted on. An exec's `exec` resource has as its `uid` the `channel_id` from the exec's `command started` line in the gateway's sandbox logs, so you can match the record to the command's log lines.
 
+When the gateway [captures sandbox labels](/how-it-works/gateways/configuration#gateway-mutation-records), a sandbox resource the call found stored carries the captured labels as `tags`, sorted by name, such as `[{"name": "team", "value": "agents"}]`. A record of a call that failed, or that found no stored sandbox, carries none. `tags` on a sandbox resource hold only its labels.
+
 For a direct SSH connection, the `ForwardTcp` event records the sandbox ID and a `forward` resource with the channel ID, `target: "ssh"` and `admission: "gateway_principal"`. The caller authenticates with its gateway credential.
 
-Records never include credentials, tokens, environment variables, or standard input. Setting values and exec command arguments appear only when [enabled](/how-it-works/gateways/configuration#gateway-mutation-records).
+Records never include credentials, tokens, environment variables, or standard input. Setting values, exec command arguments, and sandbox labels appear only when [enabled](/how-it-works/gateways/configuration#gateway-mutation-records).
+
+### MCP Tool Call Records
+
+With [child sandboxes](/how-it-works/sandboxes/child-sandboxes) enabled, the gateway emits one API Activity event for each [MCP tool](/how-it-works/sandboxes/mcp-tools) call it runs at `/mcp`. This is in addition to any record of the RPC the tool invokes, such as a mutation record for a user's call. `api.service.name` is `mcp`, `api.operation` is the tool name, and `actor.user` and `src_endpoint` name the caller.
+
+`unmapped` holds the call's main fields. `target` is the sandbox the tool acts on. Depending on the tool, it also holds `parent`, `template`, `image`, `providers`, `sandbox_id`, `already_existed`, `count`, `lines`, `workdir`, `timeout_s`, `exit_code`, and `timed_out`. A call that failed with an internal error, or because the gateway was unavailable, holds `request_id`, which the caller's error message also names, and `error_detail`, which the caller is not shown.
+
+An allowed call is Informational. A refused or failed call is Low, with the tool's error code in `status_detail`.
+
+Records never include tokens, standard input, command output, or log lines. An `exec` call's command arguments appear as `argv`, cut to 1024 bytes, only when `capture_exec_command` is [enabled](/how-it-works/gateways/configuration#gateway-mutation-records).
 
 ## Policy Attribution
 
@@ -438,6 +471,8 @@ HTTP Activity and API Activity records emitted inside a sampled OpenTelemetry sp
 OTLP log export links every OCSF record, whatever its class, to the active sampled span through the log record's own trace and span ID fields. Use those fields for log-to-trace links in your backend.
 
 With OTLP trace export enabled on a dedicated supervisor, each inspected HTTP request has an INFO `openshell.http.request` span for its allowed, denied or failed outcome. Children measure the policy, middleware, credential, upstream and response stages that actually run. HTTP upgrade tracing ends before the upgraded WebSocket session.
+
+Each remote HTTP middleware call adds a client span named for its gRPC method as a child of the active span, and the supervisor sends its trace context to the service. The span records the gRPC status code and no content or error text. A refusal returned as a result has status `OK`; a transport failure has an error status. Streaming spans stay open until the response stream ends or is dropped.
 
 The request span ends after its owned stages, not when response headers are logged. `openshell.upstream.send` measures request writes and flush, not the full upstream round trip. Response handling has a separate span.
 

@@ -278,6 +278,7 @@ impl ExternalSharedSupervision {
             workload_identity: workload_identity.clone(),
             provisioning_evidence: provisioning_evidence.clone(),
             child_env: HashMap::new(),
+            protected_ports: Vec::new(),
         };
         let tls = prepared.pending_bootstrap.client_tls.clone();
         let bootstrap = prepared.pending_bootstrap.finish(boundary_config);
@@ -307,6 +308,7 @@ impl ExternalSharedSupervision {
             workdir: None,
             container_image: prepared.container_image,
             proxy_ca: prepared.proxy_ca,
+            additional_ca_bundle: None,
             trace_context: RegistrationTraceContext::current(),
         };
 

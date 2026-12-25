@@ -378,8 +378,9 @@ mod linux {
             | BoundaryListenerConfig::RuntimeInitiatedUnix { .. }
             | BoundaryListenerConfig::RuntimeInitiatedVsock { .. } => None,
         };
-        let network_broker = NetworkBroker::start(listener, protected_control_port)
-            .map_err(|error| format!("start sandbox network broker: {error}"))?;
+        let network_broker =
+            NetworkBroker::start(listener, protected_control_port, &config.protected_ports)
+                .map_err(|error| format!("start sandbox network broker: {error}"))?;
         let process_runtime = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()
@@ -465,6 +466,9 @@ mod linux {
     }
 
     fn validate_config(config: &BoundaryConfig) -> Result<(), String> {
+        openshell_sandbox_backend::boundary_protocol::validate_protected_ports(
+            &config.protected_ports,
+        )?;
         if config.boundary_id.is_empty() && config.resource_claims.is_empty() {
             return Err("unassigned boundary requires physical resource claims".to_string());
         }
@@ -5616,6 +5620,7 @@ mod linux {
         use crate::boundary_io::test_proc_stat::{
             ProcessGroupKillGuard, process_group_of, process_parent, process_stopped,
         };
+        use crate::sandbox::linux::test_support::command_policy;
 
         struct FailedWaitProcess;
 
@@ -5928,6 +5933,7 @@ mod linux {
                 resource_claim_files: std::collections::BTreeMap::new(),
                 workload_identity: test_workload_identity(),
                 provisioning_evidence: test_provisioning_evidence(),
+                protected_ports: Vec::new(),
                 child_env: std::collections::HashMap::new(),
             };
             let debug = format!("{config:?}");
@@ -6070,6 +6076,7 @@ mod linux {
                 resource_claim_files: std::collections::BTreeMap::new(),
                 workload_identity: test_workload_identity(),
                 provisioning_evidence: test_provisioning_evidence(),
+                protected_ports: Vec::new(),
                 child_env: std::collections::HashMap::new(),
             };
             assert!(allows_runtime_supplementary_groups(&config));
@@ -6154,6 +6161,7 @@ mod linux {
                     resource_claim_files: std::collections::BTreeMap::new(),
                     workload_identity: test_workload_identity(),
                     provisioning_evidence: test_provisioning_evidence(),
+                    protected_ports: Vec::new(),
                     child_env: std::collections::HashMap::new(),
                 },
                 tokio::runtime::Handle::current(),
@@ -6518,6 +6526,109 @@ mod linux {
         }
 
         #[tokio::test(flavor = "multi_thread")]
+        async fn open_validation_applies_to_a_backend_under_its_own_name() {
+            use openshell_sandbox_backend::isolation_protocol::{
+                validate_open, validate_open_for_backend,
+            };
+
+            let (runtime, token) = availability_test_runtime();
+            let principal = runtime
+                .authenticate_request(
+                    SandboxConnectionId::new(),
+                    bearer_request((), &token).metadata(),
+                )
+                .expect("test principal");
+            let mut request = test_open_request(&runtime.config);
+            request.backend_name = "other-backend".to_string();
+
+            validate_open_for_backend(&request, &runtime.config, &principal, "other-backend")
+                .expect("a backend is checked against its own name");
+            for rejected in [
+                validate_open(&request, &runtime.config, &principal),
+                validate_open_for_backend(&request, &runtime.config, &principal, "third-backend"),
+            ] {
+                assert_eq!(
+                    rejected.expect_err("a different name is rejected").code(),
+                    tonic::Code::PermissionDenied
+                );
+            }
+
+            let mut wrong_session = request.clone();
+            wrong_session.session_id = "not-this-launch".to_string();
+            assert_eq!(
+                validate_open_for_backend(
+                    &wrong_session,
+                    &runtime.config,
+                    &principal,
+                    "other-backend"
+                )
+                .expect_err("a different session is rejected")
+                .code(),
+                tonic::Code::PermissionDenied
+            );
+
+            let mut descriptor: openshell_sandbox_backend::boundary_protocol::SandboxRuntimeDescriptor =
+                serde_json::from_slice(&request.driver_descriptor).unwrap();
+            descriptor.boundary_id = "another-sandbox".to_string();
+            let mut wrong_boundary = request;
+            wrong_boundary.driver_descriptor = serde_json::to_vec(&descriptor).unwrap();
+            assert_eq!(
+                validate_open_for_backend(
+                    &wrong_boundary,
+                    &runtime.config,
+                    &principal,
+                    "other-backend"
+                )
+                .expect_err("another sandbox's descriptor is rejected")
+                .code(),
+                tonic::Code::PermissionDenied
+            );
+
+            // The principal's sandbox and the provisioned boundary id are
+            // separate checks, so give them different values. A descriptor
+            // that names the provisioned boundary but not the authenticated
+            // sandbox is rejected ...
+            let principal_sandbox = principal.session().sandbox_id.as_str().to_string();
+            let mut provisioned = runtime.config.clone();
+            provisioned.boundary_id = "provisioned-boundary".to_string();
+            assert_ne!(principal_sandbox, provisioned.boundary_id);
+            descriptor.boundary_id = provisioned.boundary_id.clone();
+            let mut names_boundary = wrong_boundary.clone();
+            names_boundary.driver_descriptor = serde_json::to_vec(&descriptor).unwrap();
+            assert_eq!(
+                validate_open_for_backend(
+                    &names_boundary,
+                    &provisioned,
+                    &principal,
+                    "other-backend"
+                )
+                .expect_err("a descriptor for another sandbox is rejected")
+                .code(),
+                tonic::Code::PermissionDenied
+            );
+
+            // ... and one that names the authenticated sandbox must also match
+            // the provisioned boundary id, unless none was provisioned.
+            descriptor.boundary_id = principal_sandbox;
+            let mut names_sandbox = wrong_boundary;
+            names_sandbox.driver_descriptor = serde_json::to_vec(&descriptor).unwrap();
+            assert_eq!(
+                validate_open_for_backend(
+                    &names_sandbox,
+                    &provisioned,
+                    &principal,
+                    "other-backend"
+                )
+                .expect_err("a different provisioned boundary id is rejected")
+                .code(),
+                tonic::Code::PermissionDenied
+            );
+            provisioned.boundary_id = String::new();
+            validate_open_for_backend(&names_sandbox, &provisioned, &principal, "other-backend")
+                .expect("no provisioned boundary id leaves the principal check");
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
         async fn explicit_shutdown_acknowledges_terminal_session_state() {
             let (runtime, token) = availability_test_runtime();
             let supervisor_instance_id = test_supervisor_instance_id();
@@ -6627,6 +6738,7 @@ mod linux {
                             resource_claim_files: std::collections::BTreeMap::new(),
                             workload_identity: test_workload_identity(),
                             provisioning_evidence: test_provisioning_evidence(),
+                            protected_ports: Vec::new(),
                             child_env: std::collections::HashMap::new(),
                         },
                         process_runtime.handle().clone(),
@@ -7147,6 +7259,7 @@ mod linux {
                 resource_claim_files: std::collections::BTreeMap::new(),
                 workload_identity: test_workload_identity(),
                 provisioning_evidence: test_provisioning_evidence(),
+                protected_ports: Vec::new(),
                 child_env: std::collections::HashMap::new(),
             };
 
@@ -7327,6 +7440,7 @@ mod linux {
                 resource_claim_files: std::collections::BTreeMap::new(),
                 workload_identity: test_workload_identity(),
                 provisioning_evidence: test_provisioning_evidence(),
+                protected_ports: Vec::new(),
                 child_env: std::collections::HashMap::new(),
             };
             for address in [
@@ -8151,6 +8265,7 @@ mod linux {
                 )]),
                 workload_identity: test_workload_identity(),
                 provisioning_evidence: test_provisioning_evidence(),
+                protected_ports: Vec::new(),
                 child_env: std::collections::HashMap::new(),
             };
 
@@ -8448,6 +8563,7 @@ mod linux {
                         resource_claim_files: std::collections::BTreeMap::new(),
                         workload_identity: test_workload_identity(),
                         provisioning_evidence: test_provisioning_evidence(),
+                        protected_ports: Vec::new(),
                         child_env: std::collections::HashMap::new(),
                     },
                     tokio::runtime::Handle::current(),
@@ -8757,6 +8873,7 @@ mod linux {
                         resource_claim_files: std::collections::BTreeMap::new(),
                         workload_identity: test_workload_identity(),
                         provisioning_evidence: test_provisioning_evidence(),
+                        protected_ports: Vec::new(),
                         child_env: std::collections::HashMap::new(),
                     },
                     process_runtime.handle().clone(),
@@ -8766,13 +8883,7 @@ mod linux {
                 )
                 .expect("test boundary runtime"),
             );
-            let policy = SandboxPolicyWire::from(openshell_core::policy::SandboxPolicy {
-                version: 1,
-                filesystem: openshell_core::policy::FilesystemPolicy::default(),
-                network: openshell_core::policy::NetworkPolicy::default(),
-                landlock: openshell_core::policy::LandlockPolicy::default(),
-                process: openshell_core::policy::ProcessPolicy::default(),
-            });
+            let policy = SandboxPolicyWire::from(command_policy());
             let spec = AgentSpecWire {
                 program: "/bin/sleep".to_string(),
                 args: vec!["30".to_string()],
@@ -9175,6 +9286,7 @@ mod linux {
                     resource_claim_files: std::collections::BTreeMap::new(),
                     workload_identity: test_workload_identity(),
                     provisioning_evidence: test_provisioning_evidence(),
+                    protected_ports: Vec::new(),
                     child_env: std::collections::HashMap::new(),
                 },
                 process_runtime.handle().clone(),
@@ -9191,13 +9303,7 @@ mod linux {
                     bearer_request((), token).metadata(),
                 )
             };
-            let policy = SandboxPolicyWire::from(openshell_core::policy::SandboxPolicy {
-                version: 1,
-                filesystem: openshell_core::policy::FilesystemPolicy::default(),
-                network: openshell_core::policy::NetworkPolicy::default(),
-                landlock: openshell_core::policy::LandlockPolicy::default(),
-                process: openshell_core::policy::ProcessPolicy::default(),
-            });
+            let policy = SandboxPolicyWire::from(command_policy());
 
             // The launch owner attaches, confirms, and starts the workload.
             let launch_owner = test_supervisor_instance_id();
@@ -9402,6 +9508,7 @@ mod linux {
                     resource_claim_files: std::collections::BTreeMap::new(),
                     workload_identity: test_workload_identity(),
                     provisioning_evidence: test_provisioning_evidence(),
+                    protected_ports: Vec::new(),
                     child_env: std::collections::HashMap::new(),
                 },
                 process_runtime.handle().clone(),
@@ -9415,13 +9522,7 @@ mod linux {
         }
 
         fn takeover_test_policy() -> SandboxPolicyWire {
-            SandboxPolicyWire::from(openshell_core::policy::SandboxPolicy {
-                version: 1,
-                filesystem: openshell_core::policy::FilesystemPolicy::default(),
-                network: openshell_core::policy::NetworkPolicy::default(),
-                landlock: openshell_core::policy::LandlockPolicy::default(),
-                process: openshell_core::policy::ProcessPolicy::default(),
-            })
+            SandboxPolicyWire::from(command_policy())
         }
 
         /// Send one control request through `serve_one`, as a connection of
@@ -10790,16 +10891,13 @@ mod linux {
                 .build()
                 .expect("test process runtime");
             let policy = openshell_core::policy::SandboxPolicy {
-                version: 1,
-                filesystem: openshell_core::policy::FilesystemPolicy::default(),
                 network: openshell_core::policy::NetworkPolicy {
                     mode: openshell_core::policy::NetworkMode::Proxy,
                     proxy: Some(openshell_core::policy::ProxyPolicy {
                         http_addr: Some("127.0.0.1:3128".parse().expect("proxy address")),
                     }),
                 },
-                landlock: openshell_core::policy::LandlockPolicy::default(),
-                process: openshell_core::policy::ProcessPolicy::default(),
+                ..command_policy()
             };
             let (network_broker, workload_launcher) = test_network_broker();
             let prepared = PreparedBoundary {
@@ -10849,6 +10947,7 @@ mod linux {
                         resource_claim_files: std::collections::BTreeMap::new(),
                         workload_identity: test_workload_identity(),
                         provisioning_evidence: test_provisioning_evidence(),
+                        protected_ports: Vec::new(),
                         child_env: std::collections::HashMap::new(),
                     },
                     process_runtime.handle().clone(),
@@ -11279,6 +11378,7 @@ mod linux {
                         resource_claim_files: std::collections::BTreeMap::new(),
                         workload_identity: test_workload_identity(),
                         provisioning_evidence: test_provisioning_evidence(),
+                        protected_ports: Vec::new(),
                         child_env: std::collections::HashMap::new(),
                     },
                     process_runtime.handle().clone(),

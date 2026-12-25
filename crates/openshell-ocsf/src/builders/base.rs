@@ -3,19 +3,15 @@
 
 //! Builder for Base Event [0].
 
-use crate::builders::ContextRef;
-use crate::enums::{SeverityId, StatusId};
-use crate::events::base_event::BaseEventData;
+use crate::builders::{CommonFields, ContextRef};
+use crate::events::EventClass;
 use crate::events::{BaseEvent, OcsfEvent};
 
 /// Builder for Base Event [0] — events without a specific OCSF class.
 pub struct BaseEventBuilder<'a> {
     ctx: ContextRef<'a>,
-    severity: SeverityId,
-    status: Option<StatusId>,
-    message: Option<String>,
+    common: CommonFields,
     activity_name: Option<String>,
-    unmapped: serde_json::Map<String, serde_json::Value>,
 }
 
 impl<'a> BaseEventBuilder<'a> {
@@ -23,11 +19,8 @@ impl<'a> BaseEventBuilder<'a> {
     pub fn new(ctx: impl Into<ContextRef<'a>>) -> Self {
         Self {
             ctx: ctx.into(),
-            severity: SeverityId::Informational,
-            status: None,
-            message: None,
+            common: CommonFields::default(),
             activity_name: None,
-            unmapped: serde_json::Map::new(),
         }
     }
 
@@ -37,31 +30,16 @@ impl<'a> BaseEventBuilder<'a> {
         self
     }
 
-    /// Add an unmapped field.
-    #[must_use]
-    pub fn unmapped(mut self, key: &str, value: impl Into<serde_json::Value>) -> Self {
-        self.unmapped.insert(key.to_string(), value.into());
-        self
-    }
-
     #[must_use]
     pub fn build(self) -> OcsfEvent {
         let activity_name = self.activity_name.as_deref().unwrap_or("Other");
-        let mut base = BaseEventData::new(
-            0,
-            "Base Event",
-            0,
-            "Uncategorized",
+        let base = self.ctx.base_event(
+            EventClass::Base,
             99,
             activity_name,
-            self.severity,
             self.ctx.metadata(&["container", "host"]),
+            self.common,
         );
-        if !self.unmapped.is_empty() {
-            base.unmapped = Some(serde_json::Value::Object(self.unmapped));
-        }
-        self.ctx
-            .apply_common_fields(&mut base, self.status, self.message);
 
         OcsfEvent::Base(BaseEvent { base })
     }
@@ -73,6 +51,7 @@ impl_builder_setters!(BaseEventBuilder);
 mod tests {
     use super::*;
     use crate::builders::test_sandbox_context;
+    use crate::enums::{SeverityId, StatusId};
 
     #[test]
     fn test_base_event_builder() {

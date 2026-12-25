@@ -3064,6 +3064,18 @@ async fn handle_mediated_connection(
     }
 
     if policy_local_transparent {
+        // policy.local and openshell.local share one address; only the Host
+        // header tells them apart, and it is checked on every request.
+        // The switch first: with child sandboxes off, no header is read.
+        if let Some(ctx) = crate::gateway_mcp_door::open(policy_local_ctx.as_ref())
+            && method != "CONNECT"
+            && target.starts_with('/')
+            && crate::gateway_mcp_door::request_host(&buf[..used])
+                .is_some_and(|host| crate::gateway_mcp_door::is_door_host(&host))
+        {
+            return crate::gateway_mcp_door::handle(ctx, method, target, &buf[..used], &mut client)
+                .await;
+        }
         if !valid_policy_local_request(method, target, request) {
             respond(&mut client, b"HTTP/1.1 400 Bad Request\r\n\r\n").await?;
             return Ok(());
@@ -3109,6 +3121,11 @@ async fn handle_mediated_connection(
     let (raw_host, port) = parse_target(target)?;
     let host = normalize_host(&raw_host);
     let (host_lc, raw_host_lc) = (host.to_ascii_lowercase(), raw_host.to_ascii_lowercase());
+    if crate::gateway_mcp_door::is_door_host(&host_lc)
+        && crate::gateway_mcp_door::open(policy_local_ctx.as_ref()).is_some()
+    {
+        return crate::gateway_mcp_door::refuse_not_plain_http(&mut client, method).await;
+    }
     let workload_addr = socket_addrs.map_or_else(
         || SocketAddr::from(([0, 0, 0, 0], 0)),
         |(workload, _)| workload,
@@ -5735,7 +5752,9 @@ fn complete_chunked_body_prefix_len(bytes: &[u8]) -> Option<usize> {
 }
 
 struct ForwardRelayOptions<'a> {
+    propagation: crate::l7::UpstreamPropagation,
     body_classifier: Option<&'a secrets::body::BodyCredentialClassifier>,
+    graphql_post_policy: Option<&'a str>,
     generation_guard: &'a PolicyGenerationGuard,
     credential_generation: Option<crate::l7::rest::CredentialGenerationGuard<'a>>,
     websocket_extensions: crate::l7::rest::WebSocketExtensionMode,
@@ -5799,12 +5818,14 @@ where
             request_id: None,
             resolver: options.secret_resolver,
             body_classifier: options.body_classifier,
+            graphql_post_policy: options.graphql_post_policy,
             mcp_request_validation: None,
             credential_generation: options.credential_generation,
             generation_guard: Some(options.generation_guard),
             websocket_extensions: options.websocket_extensions,
             request_body_credential_rewrite: options.request_body_credential_rewrite,
             deny_uninspected_credentials: options.deny_uninspected_credentials,
+            propagation: options.propagation,
             identity_response_coding: false,
             credential_signing: options.credential_signing,
             signing_service: options.signing_service,
@@ -6007,6 +6028,15 @@ async fn handle_forward_proxy_inner(
             client,
         )
         .await;
+    }
+
+    if crate::gateway_mcp_door::is_door_host(&host_lc)
+        && let Some(ctx) = crate::gateway_mcp_door::open(policy_local_ctx.as_ref())
+    {
+        if scheme != "http" || port != 80 {
+            return crate::gateway_mcp_door::refuse_not_plain_http(client, method).await;
+        }
+        return crate::gateway_mcp_door::handle(ctx, method, &path, &buf[..used], client).await;
     }
 
     if host_lc == POLICY_LOCAL_HOST {
@@ -6218,6 +6248,7 @@ async fn handle_forward_proxy_inner(
     let mut forward_upgrade_query_params = std::collections::HashMap::new();
     let mut forward_websocket_request =
         crate::l7::rest::request_is_websocket_upgrade(&forward_request_bytes);
+    let mut propagation = crate::l7::UpstreamPropagation::default();
     let mut request_body_credential_rewrite = false;
     let mut deny_uninspected_credentials = false;
     let mut l7_activity_pending = false;
@@ -6515,6 +6546,7 @@ async fn handle_forward_proxy_inner(
         forward_websocket_request =
             crate::l7::rest::request_is_websocket_upgrade(&forward_request_bytes);
         websocket_extensions = crate::l7::relay::websocket_extension_mode(&l7_config.config, false);
+        propagation = l7_config.config.propagation;
         request_body_credential_rewrite = l7_config.config.protocol == crate::l7::L7Protocol::Rest
             && l7_config.config.request_body_credential_rewrite;
         deny_uninspected_credentials = l7_config
@@ -6651,8 +6683,48 @@ async fn handle_forward_proxy_inner(
             jsonrpc,
         };
 
-        let hard_deny_reason =
-            crate::l7::relay::l7_request_hard_deny_reason(l7_config.config.protocol, &request_info);
+        let query_rejection = if l7_config.config.protocol == crate::l7::L7Protocol::Rest {
+            match crate::l7::relay::rest_query_rejection(
+                &forward_request_bytes,
+                &request_info,
+                &tunnel_engine,
+                &l7_ctx,
+                &correlation,
+            ) {
+                Ok(reason) => reason,
+                Err(error) if tunnel_engine.is_stale() => {
+                    emit_l7_tunnel_close_after_policy_change(
+                        &host_lc,
+                        port,
+                        decision.provenance(),
+                        error,
+                    );
+                    emit_activity_simple(activity_tx, true, "policy_stale");
+                    return reject_forward_policy_reload(
+                        client,
+                        request_correlation,
+                        &format!(
+                            "{method} {host_lc}:{port}{telemetry_path} not permitted by policy"
+                        ),
+                    )
+                    .await;
+                }
+                Err(error) => {
+                    correlation.emit(build_forward_l7_evaluation_error(
+                        &host_lc,
+                        port,
+                        crate::l7::EnforcementMode::Enforce,
+                        &error.to_string(),
+                    ));
+                    return Err(correlation.capture_error(error));
+                }
+            }
+        } else {
+            None
+        };
+        let hard_deny_reason = query_rejection.map(str::to_owned).or_else(|| {
+            crate::l7::relay::l7_request_hard_deny_reason(l7_config.config.protocol, &request_info)
+        });
         let force_deny = hard_deny_reason.is_some();
         let mut evaluation_error = None;
         let l7_decision = hard_deny_reason.map_or_else(
@@ -6778,6 +6850,16 @@ async fn handle_forward_proxy_inner(
                 reason,
                 "forward-l7-deny",
             );
+            if let Some(detail) = query_rejection {
+                return crate::l7::relay::send_invalid_rest_query(
+                    &l7_ctx,
+                    client,
+                    &correlation,
+                    endpoint_observer.as_ref(),
+                    detail,
+                )
+                .await;
+            }
             respond(
                 client,
                 &build_json_error_response_with_request_id(
@@ -7476,6 +7558,12 @@ async fn handle_forward_proxy_inner(
         client,
         &mut upstream,
         ForwardRelayOptions {
+            propagation,
+            graphql_post_policy: (method.eq_ignore_ascii_case("POST")
+                && forward_upgrade_config
+                    .as_ref()
+                    .is_some_and(|config| config.protocol == crate::l7::L7Protocol::Graphql))
+            .then_some(l7_ctx.policy_name.as_str()),
             generation_guard: &forward_generation_guard,
             credential_generation,
             websocket_extensions,
@@ -10333,15 +10421,29 @@ process: { run_as_user: sandbox, run_as_group: sandbox }
         assert!(unmapped.get("firewall_rule").is_none());
     }
 
-    #[tokio::test]
-    async fn staged_policy_local_open_reaches_the_sandbox_scoped_api() {
-        let addr = crate::policy_dns::POLICY_LOCAL_ADDRESS;
-        for ip in [IpAddr::V4(addr), IpAddr::V6(addr.to_ipv6_mapped())] {
-            assert_policy_local_open_served(SocketAddr::new(ip, 80)).await;
-        }
+    /// Send one request over a transparent open to the sandbox-local address.
+    async fn staged_sandbox_local_request(destination: SocketAddr, request: &[u8]) -> String {
+        staged_sandbox_local_request_with_door(destination, request, false).await
     }
 
-    async fn assert_policy_local_open_served(destination: SocketAddr) {
+    /// [`staged_sandbox_local_request`] in a sandbox whose gateway has child
+    /// sandboxes on (`door_on`) or off, and no gateway connection.
+    async fn staged_sandbox_local_request_with_door(
+        destination: SocketAddr,
+        request: &[u8],
+        door_on: bool,
+    ) -> String {
+        staged_sandbox_local_request_through(destination, request, None, door_on).await
+    }
+
+    /// [`staged_sandbox_local_request`] in a sandbox with this `gateway`,
+    /// which has child sandboxes on (`door_on`) or off.
+    async fn staged_sandbox_local_request_through(
+        destination: SocketAddr,
+        request: &[u8],
+        gateway: Option<openshell_core::grpc_client::GatewayEndpoint>,
+        door_on: bool,
+    ) -> String {
         let engine = Arc::new(
             native_identity_engine(
                 include_str!("../data/sandbox-policy.rego"),
@@ -10399,11 +10501,12 @@ process: { run_as_user: sandbox, run_as_group: sandbox }
                 version: 1,
                 ..Default::default()
             }),
-            None,
+            gateway,
             Some("test-sandbox".to_string()),
             proposals.clone(),
             workspace_rx,
         ));
+        context.set_child_sandboxes_enabled(door_on);
         let handler = tokio::spawn(handle_mediated_connection(
             tokio::io::BufReader::new(stream),
             supplied_identity,
@@ -10426,22 +10529,251 @@ process: { run_as_user: sandbox, run_as_group: sandbox }
             None,
             None,
         ));
-        workload
-            .write_all(b"GET /v1/policy/current HTTP/1.1\r\nHost: policy.local\r\nConnection: close\r\n\r\n")
-            .await
-            .unwrap();
+        workload.write_all(request).await.unwrap();
         let mut response = Vec::new();
         tokio::time::timeout(
             std::time::Duration::from_secs(5),
             workload.read_to_end(&mut response),
         )
         .await
-        .expect("policy.local response timed out")
+        .expect("sandbox-local response timed out")
         .unwrap();
         handler.await.unwrap().unwrap();
-        let response = String::from_utf8(response).unwrap();
-        assert!(response.starts_with("HTTP/1.1 200 "), "{response}");
-        assert!(response.contains("\"format\":\"yaml\""), "{response}");
+        String::from_utf8(response).unwrap()
+    }
+
+    #[tokio::test]
+    async fn staged_policy_local_open_reaches_the_sandbox_scoped_api() {
+        let addr = crate::policy_dns::POLICY_LOCAL_ADDRESS;
+        for ip in [IpAddr::V4(addr), IpAddr::V6(addr.to_ipv6_mapped())] {
+            let response = staged_sandbox_local_request(
+                SocketAddr::new(ip, 80),
+                b"GET /v1/policy/current HTTP/1.1\r\nHost: policy.local\r\nConnection: close\r\n\r\n",
+            )
+            .await;
+            assert!(response.starts_with("HTTP/1.1 200 "), "{response}");
+            assert!(response.contains("\"format\":\"yaml\""), "{response}");
+        }
+    }
+
+    fn sandbox_local_destination() -> SocketAddr {
+        SocketAddr::new(IpAddr::V4(crate::policy_dns::POLICY_LOCAL_ADDRESS), 80)
+    }
+
+    /// A sandbox-local context with no gateway, whose gateway has child
+    /// sandboxes on (`door_on`) or off.
+    fn door_context(door_on: bool) -> Arc<PolicyLocalContext> {
+        door_context_through(None, door_on)
+    }
+
+    /// [`door_context`] with a connection to `gateway`.
+    fn door_context_through(
+        gateway: Option<openshell_core::grpc_client::GatewayEndpoint>,
+        door_on: bool,
+    ) -> Arc<PolicyLocalContext> {
+        let (_workspace_tx, workspace_rx) = tokio::sync::watch::channel("default".to_string());
+        let context = Arc::new(PolicyLocalContext::new(
+            None,
+            gateway,
+            None,
+            AgentProposals::new(false),
+            workspace_rx,
+        ));
+        context.set_child_sandboxes_enabled(door_on);
+        context
+    }
+
+    const DOOR_CONNECT: &[u8] =
+        b"CONNECT openshell.local:443 HTTP/1.1\r\nHost: openshell.local:443\r\n\r\n";
+    const DOOR_POST: &[u8] = b"POST http://openshell.local/mcp HTTP/1.1\r\nHost: openshell.local\r\nContent-Length: 2\r\n\r\n{}";
+
+    #[tokio::test]
+    async fn connect_to_the_gateway_door_is_refused_as_plain_http_only() {
+        let response = proxied_request(Some(door_context(true)), DOOR_CONNECT).await;
+        assert!(response.starts_with("HTTP/1.1 400 "), "{response}");
+        assert!(
+            response.contains("openshell.local is plain HTTP on port 80"),
+            "{response}"
+        );
+    }
+
+    /// Send one explicit-proxy request (no transparent open) and return the response.
+    async fn proxied_request(context: Option<Arc<PolicyLocalContext>>, request: &[u8]) -> String {
+        let engine = Arc::new(
+            native_identity_engine(
+                include_str!("../data/sandbox-policy.rego"),
+                "network_policies: {}\n",
+            )
+            .unwrap(),
+        );
+        let (stream, mut workload) = tokio::io::duplex(4096);
+        let stream: BoundaryDuplexStream = Box::new(stream);
+        // A request that is not for a sandbox-local name reaches policy, which
+        // needs to know which binary sent it.
+        let identity = ContractBinaryIdentity {
+            executable: ContractExecutableIdentity {
+                path: executable_path("/usr/bin/bash"),
+                digest: Some("44".repeat(32).parse().unwrap()),
+            },
+            ancestors: Vec::new(),
+            cmdline_paths: Vec::new(),
+            process: None,
+        };
+        let handler = tokio::spawn(handle_mediated_connection(
+            tokio::io::BufReader::new(stream),
+            Some(Ok(identity)),
+            None,
+            None,
+            None,
+            PolicyEngine::from(engine),
+            Arc::new(BinaryIdentityCache::new()),
+            Arc::new(AtomicU32::new(0)),
+            None,
+            context,
+            AgentProposals::new(false),
+            Arc::new(None),
+            Arc::new(None),
+            Arc::new(None),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        ));
+        workload.write_all(request).await.unwrap();
+        let mut response = Vec::new();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            workload.read_to_end(&mut response),
+        )
+        .await
+        .expect("proxied response timed out")
+        .unwrap();
+        handler.await.unwrap().unwrap();
+        String::from_utf8(response).unwrap()
+    }
+
+    fn assert_complete_body(response: &str) {
+        let (head, body) = response.split_once("\r\n\r\n").expect("response head");
+        let length: usize = head
+            .lines()
+            .find_map(|line| line.strip_prefix("Content-Length: "))
+            .expect("Content-Length")
+            .parse()
+            .unwrap();
+        assert_eq!(length, body.len(), "{response}");
+    }
+
+    #[tokio::test]
+    async fn a_proxied_post_reaches_the_gateway_door() {
+        // The door answers 503 because the test context has no gateway.
+        let door = proxied_request(Some(door_context(true)), DOOR_POST).await;
+        assert!(door.starts_with("HTTP/1.1 503 "), "{door}");
+        assert!(door.contains("no gateway connection"), "{door}");
+        assert_complete_body(&door);
+    }
+
+    /// While the gateway has child sandboxes off, or the sandbox has no
+    /// gateway context, `openshell.local` gets no special handling: network
+    /// policy decides, and this policy allows nothing.
+    #[tokio::test]
+    async fn the_gateway_door_is_an_ordinary_host_while_child_sandboxes_are_off() {
+        for context in [Some(door_context(false)), None] {
+            for request in [DOOR_POST, DOOR_CONNECT] {
+                let response = proxied_request(context.clone(), request).await;
+                assert!(response.starts_with("HTTP/1.1 403 "), "{response}");
+                assert!(!response.contains("openshell.local is"), "{response}");
+                assert!(!response.contains("no gateway connection"), "{response}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn staged_open_reaches_the_gateway_door_only_by_its_host() {
+        const DOOR: &[u8] = b"POST /mcp HTTP/1.1\r\nHost: openshell.local\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+        // The test context has no gateway, so reaching the door answers 503.
+        let door =
+            staged_sandbox_local_request_with_door(sandbox_local_destination(), DOOR, true).await;
+        assert!(door.starts_with("HTTP/1.1 503 "), "{door}");
+        assert!(door.contains("no gateway connection"), "{door}");
+
+        // A rebound name on the same address is neither door.
+        let rebound = staged_sandbox_local_request_with_door(
+            sandbox_local_destination(),
+            b"POST /mcp HTTP/1.1\r\nHost: attacker.example\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+            true,
+        )
+        .await;
+        assert!(rebound.starts_with("HTTP/1.1 400 "), "{rebound}");
+
+        // With child sandboxes off the name is not the door's either.
+        let off =
+            staged_sandbox_local_request_with_door(sandbox_local_destination(), DOOR, false).await;
+        assert!(off.starts_with("HTTP/1.1 400 "), "{off}");
+        assert!(!off.contains("no gateway connection"), "{off}");
+    }
+
+    /// A request the door supports reaches the gateway with its body intact
+    /// on both request paths.
+    #[tokio::test]
+    async fn a_door_request_body_reaches_the_gateway_intact_on_both_request_paths() {
+        const BODY: &str = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
+        const REPLY: &str = r#"{"jsonrpc":"2.0","id":1,"result":{}}"#;
+        let fake_gateway = || crate::gateway_mcp_door::tests::fake_gateway(REPLY.into());
+
+        let (gateway, seen) = fake_gateway().await;
+        let proxied = proxied_request(
+            Some(door_context_through(Some(gateway), true)),
+            format!(
+                "POST http://openshell.local/mcp HTTP/1.1\r\nHost: openshell.local\r\nContent-Length: {}\r\n\r\n{BODY}",
+                BODY.len()
+            )
+            .as_bytes(),
+        )
+        .await;
+        assert!(proxied.starts_with("HTTP/1.1 200 "), "{proxied}");
+        assert!(proxied.ends_with(REPLY), "{proxied}");
+        let (_, forwarded) = seen.lock().unwrap().take().expect("the gateway saw it");
+        assert_eq!(forwarded, BODY.as_bytes());
+
+        let (gateway, seen) = fake_gateway().await;
+        let staged = staged_sandbox_local_request_through(
+            sandbox_local_destination(),
+            format!(
+                "POST /mcp HTTP/1.1\r\nHost: openshell.local\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{BODY}",
+                BODY.len()
+            )
+            .as_bytes(),
+            Some(gateway),
+            true,
+        )
+        .await;
+        assert!(staged.starts_with("HTTP/1.1 200 "), "{staged}");
+        assert!(staged.ends_with(REPLY), "{staged}");
+        let (_, forwarded) = seen.lock().unwrap().take().expect("the gateway saw it");
+        assert_eq!(forwarded, BODY.as_bytes());
+    }
+
+    /// The door reads a body by its declared length. A chunked body would
+    /// reach the gateway empty, so the door refuses it on both request paths.
+    #[tokio::test]
+    async fn the_gateway_door_refuses_a_chunked_body_on_both_request_paths() {
+        let proxied = proxied_request(
+            Some(door_context(true)),
+            b"POST http://openshell.local/mcp HTTP/1.1\r\nHost: openshell.local\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\n\r\n",
+        )
+        .await;
+        assert!(proxied.starts_with("HTTP/1.1 411 "), "{proxied}");
+        assert_complete_body(&proxied);
+
+        let staged = staged_sandbox_local_request_with_door(
+            sandbox_local_destination(),
+            b"POST /mcp HTTP/1.1\r\nHost: openshell.local\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n2\r\n{}\r\n0\r\n\r\n",
+            true,
+        )
+        .await;
+        assert!(staged.starts_with("HTTP/1.1 411 "), "{staged}");
     }
 
     #[tokio::test]
@@ -13819,6 +14151,7 @@ network_policies:
             request_body_credential_rewrite: false,
             allow_uninspected_credentials: false,
             provider_credentialed: false,
+            propagation: crate::l7::UpstreamPropagation::default(),
             websocket_graphql_policy: false,
             credential_signing: crate::l7::CredentialSigning::None,
             signing_service: String::new(),
@@ -14452,6 +14785,8 @@ network_policies:
             &mut proxy_to_client,
             &mut proxy_to_upstream,
             ForwardRelayOptions {
+                propagation: crate::l7::UpstreamPropagation::default(),
+                graphql_post_policy: None,
                 body_classifier: None,
                 generation_guard: &guard,
                 credential_generation: None,
@@ -14542,6 +14877,8 @@ network_policies:
             &mut proxy_to_client,
             &mut proxy_to_upstream,
             ForwardRelayOptions {
+                propagation: crate::l7::UpstreamPropagation::default(),
+                graphql_post_policy: None,
                 body_classifier: None,
                 generation_guard: &guard,
                 credential_generation: None,
@@ -14665,6 +15002,8 @@ network_policies:
             &mut proxy_to_client,
             &mut proxy_to_upstream,
             ForwardRelayOptions {
+                propagation: crate::l7::UpstreamPropagation::default(),
+                graphql_post_policy: None,
                 generation_guard: &guard,
                 credential_generation: None,
                 body_classifier,
@@ -14973,6 +15312,8 @@ network_policies:
                 &mut proxy_to_client,
                 &mut proxy_to_upstream,
                 ForwardRelayOptions {
+                    propagation: crate::l7::UpstreamPropagation::default(),
+                    graphql_post_policy: None,
                     generation_guard: guard,
                     credential_generation: None,
                     body_classifier: None,
@@ -15297,6 +15638,7 @@ network_policies:
                     request_body_credential_rewrite: false,
                     allow_uninspected_credentials: false,
                     provider_credentialed: false,
+                    propagation: crate::l7::UpstreamPropagation::default(),
                     websocket_graphql_policy: false,
                     credential_signing: crate::l7::CredentialSigning::None,
                     signing_service: String::new(),
@@ -15320,6 +15662,7 @@ network_policies:
                     request_body_credential_rewrite: false,
                     allow_uninspected_credentials: false,
                     provider_credentialed: false,
+                    propagation: crate::l7::UpstreamPropagation::default(),
                     websocket_graphql_policy: false,
                     credential_signing: crate::l7::CredentialSigning::None,
                     signing_service: String::new(),
@@ -17719,6 +18062,8 @@ network_policies:
             &mut proxy_to_client,
             &mut proxy_to_upstream,
             ForwardRelayOptions {
+                propagation: crate::l7::UpstreamPropagation::default(),
+                graphql_post_policy: None,
                 generation_guard: &guard,
                 credential_generation: None,
                 body_classifier: None,
@@ -17804,6 +18149,8 @@ network_policies:
             &mut proxy_to_client,
             &mut proxy_to_upstream,
             ForwardRelayOptions {
+                propagation: crate::l7::UpstreamPropagation::default(),
+                graphql_post_policy: None,
                 generation_guard: &guard,
                 credential_generation: None,
                 body_classifier: None,
@@ -17930,6 +18277,8 @@ network_policies:
             &mut proxy_to_client,
             &mut proxy_to_upstream,
             ForwardRelayOptions {
+                propagation: crate::l7::UpstreamPropagation::default(),
+                graphql_post_policy: None,
                 generation_guard: &guard,
                 credential_generation: None,
                 body_classifier: None,
@@ -17984,6 +18333,8 @@ network_policies:
             &mut proxy_to_client,
             &mut proxy_to_upstream,
             ForwardRelayOptions {
+                propagation: crate::l7::UpstreamPropagation::default(),
+                graphql_post_policy: None,
                 generation_guard: &guard,
                 credential_generation: None,
                 body_classifier: None,
@@ -18428,6 +18779,14 @@ network_policies:
         endpoint_yaml: &str,
         target: &str,
     ) -> (Vec<u8>, Vec<String>) {
+        let request = format!("GET {target} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+        drive_forward_request_through_handler(endpoint_yaml, request).await
+    }
+
+    async fn drive_forward_request_through_handler(
+        endpoint_yaml: &str,
+        request: String,
+    ) -> (Vec<u8>, Vec<String>) {
         const POLICY_REGO: &str = include_str!("../data/sandbox-policy.rego");
 
         let exe = std::env::current_exe().expect("current_exe");
@@ -18447,12 +18806,10 @@ network_policies:
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let proxy_port = listener.local_addr().unwrap().port();
-        let target = target.to_string();
         let client = tokio::spawn(async move {
             let mut socket = connect_tcp_nodelay_best_effort(("127.0.0.1", proxy_port))
                 .await
                 .unwrap();
-            let request = format!("GET {target} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
             socket.write_all(request.as_bytes()).await.unwrap();
             let mut response = Vec::new();
             socket.read_to_end(&mut response).await.unwrap();
@@ -18562,7 +18919,60 @@ network_policies:
 
     #[cfg(target_os = "linux")]
     #[tokio::test]
-    async fn forward_graphql_get_alias_is_denied_before_the_destination_check() {
+    async fn forward_rest_query_separators_respect_matching_endpoints() {
+        use tracing::instrument::WithSubscriber as _;
+        use tracing_subscriber::layer::SubscriberExt as _;
+
+        let endpoints = r#"      - host: "127.0.0.1"
+        port: 80
+        path: /catalog/items
+        protocol: rest
+        enforcement: enforce
+        rules:
+          - allow: { method: GET, path: /catalog/items }
+      - host: "127.0.0.1"
+        port: 80
+        path: "/catalog/**"
+        protocol: rest
+        enforcement: enforce
+        rules:
+          - allow: { method: GET, path: "/catalog/**" }
+        deny_rules:
+          - { method: GET, path: /catalog/items, query: { sort: newest } }
+"#;
+        // Passing L7 reaches the distinct loopback destination refusal.
+        for (target, expected_stage) in [
+            ("/catalog/items?label=pen%3bblue&sort=date", "ssrf"),
+            ("/catalog/notes?label=pen;blue", "ssrf"),
+            ("/catalog/items?label=pen;blue", "forward-l7-deny"),
+        ] {
+            let url = format!("http://127.0.0.1{target}");
+            let capture = openshell_ocsf::test_support::OcsfCapture::default();
+            let subscriber = tracing_subscriber::registry().with(capture.clone());
+            let (response, stages) = Box::pin(drive_forward_through_handler(endpoints, &url))
+                .with_subscriber(subscriber)
+                .await;
+            assert_eq!(stages, [expected_stage], "{target}");
+            if expected_stage == "forward-l7-deny" {
+                assert!(String::from_utf8_lossy(&response).contains("invalid_rest_query"));
+                let record = capture
+                    .json_events()
+                    .into_iter()
+                    .find(|event| event["class_uid"] == 4002 && event["action"] == "Denied")
+                    .expect("forward HTTP denial");
+                assert_eq!(record["src_endpoint"]["ip"], "127.0.0.1");
+                assert_eq!(
+                    record["actor"]["process"]["name"],
+                    std::env::current_exe().unwrap().to_string_lossy().as_ref()
+                );
+                assert!(!record.to_string().contains("pen;blue"));
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn forward_graphql_checks_get_and_post_parameters_before_the_destination() {
         // Loopback is always blocked by the destination check, which runs after L7.
         // Its distinct denial stage proves whether the request passed inspection.
         for enforcement in ["enforce", "audit"] {
@@ -18603,7 +19013,60 @@ network_policies:
                 assert!(response.starts_with("HTTP/1.1 403"), "{response}");
                 assert_eq!(response.contains("noncanonical alias"), alias, "{response}");
             }
+            let body = r#"{"query":"{ viewer }","extra":"&query=mutation%7BdeleteAll%7D&x="}"#;
+            for (query, media_type, stage) in [
+                ("trace=1", "application/json", "ssrf"),
+                (
+                    "operationName=Delete",
+                    "application/json",
+                    "forward-l7-deny",
+                ),
+                (
+                    "trace=1",
+                    "application/x-www-form-urlencoded",
+                    "forward-l7-deny",
+                ),
+            ] {
+                let request = format!(
+                    "POST http://127.0.0.1/graphql?{query} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: {media_type}\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                let (_, stages) =
+                    Box::pin(drive_forward_request_through_handler(&endpoint, request)).await;
+                assert_eq!(stages, [stage], "{enforcement} {query} {media_type}");
+            }
         }
+    }
+
+    #[tokio::test]
+    #[cfg(target_os = "linux")]
+    async fn forward_graphql_rejects_a_stripped_content_type_on_the_wire() {
+        let Some(ip) = non_loopback_test_ipv4() else {
+            eprintln!("skipping: no routable non-loopback IPv4 test address");
+            return;
+        };
+        let upstream = TcpListener::bind((ip, 0)).await.unwrap();
+        let port = upstream.local_addr().unwrap().port();
+        let endpoint = format!(
+            "      - {{ host: '{ip}', port: {port}, allowed_ips: ['{ip}/32'], protocol: graphql, rules: [{{ allow: {{ operation_type: query }} }}] }}\n"
+        );
+        let body = r#"{"query":"{ viewer }"}"#;
+        let request = format!(
+            "POST http://{ip}:{port}/graphql HTTP/1.1\r\nHost: {ip}:{port}\r\nContent-Type: application/json\r\nConnection: Content-Type\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        // The upstream never responds. The proxy must reject the final headers locally.
+        let (response, _) = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            Box::pin(drive_forward_request_through_handler(&endpoint, request)),
+        )
+        .await
+        .expect("forward proxy must reject before waiting for an upstream response");
+        assert!(
+            response.starts_with(b"HTTP/1.1 415 "),
+            "{}",
+            String::from_utf8_lossy(&response)
+        );
     }
 
     #[tokio::test]

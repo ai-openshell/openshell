@@ -150,8 +150,7 @@ type = "firecracker"
 ```
 
 - Requires `supervisor_topology = "gateway"` and a configured
-  `shared_supervisor`. Incompatible with `warm_pool.enabled = true` and
-  `type = "pod"` runtimes.
+  `shared_supervisor`. Incompatible with `type = "pod"` runtimes.
 - `openshell-sandboxd` authenticates to the gateway over an outbound
   bidirectional stream using the gateway-minted token Secret and its projected
   Kubernetes ServiceAccount JWT (matching `shared_supervisor`), and the gateway

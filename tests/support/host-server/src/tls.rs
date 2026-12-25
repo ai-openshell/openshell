@@ -13,8 +13,8 @@
 //!   (`openshell.supervisor.network.additional_ca_bundle`). The environment
 //!   publishes the paths of its PEM certificate and key in
 //!   `OPENSHELL_TEST_ADDITIONAL_CA_CERT` and `OPENSHELL_TEST_ADDITIONAL_CA_KEY`.
-//!   tmachine environments do that
-//!   (`tests/tmachine/ansible/playbooks/additional-ca.yaml`).
+//!   The tmachine `<base>-additional-ca` environments do that
+//!   (`tests/tmachine/features/additional-ca/default.nix`).
 
 use std::path::Path;
 use std::sync::Arc;
@@ -195,6 +195,7 @@ fn failed<E: std::fmt::Display>(context: impl std::fmt::Display) -> impl FnOnce(
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
+    use std::time::Duration;
 
     use rustls::pki_types::ServerName;
     use tempfile::TempDir;
@@ -209,9 +210,11 @@ mod tests {
     /// Open a TLS connection to `port` on loopback as `name`, trusting `ca`.
     async fn connect(ca: &str, name: &str, port: u16) -> std::io::Result<TlsStream<TcpStream>> {
         let mut roots = rustls::RootCertStore::empty();
-        roots
-            .add(CertificateDer::from_pem_slice(ca.as_bytes()).unwrap())
-            .unwrap();
+        if !ca.is_empty() {
+            roots
+                .add(CertificateDer::from_pem_slice(ca.as_bytes()).unwrap())
+                .unwrap();
+        }
         let config = openshell_crypto::tls::try_client_builder()
             .unwrap()
             .with_root_certificates(roots)
@@ -282,6 +285,23 @@ mod tests {
             wrong_ca.is_err(),
             "a certificate from another CA was accepted"
         );
+        // An empty trust store models CA retirement. Another generated CA
+        // shares the issuer name and may instead trigger a signature alert.
+        assert!(connect("", "localhost", recorder.port).await.is_err());
+        testkit::poll_until(
+            "unknown_ca alert from the rejecting client",
+            Duration::from_secs(5),
+            Duration::from_millis(10),
+            async || {
+                Ok(if recorder.unknown_ca_alerts() == 1 {
+                    testkit::Poll::Ready(())
+                } else {
+                    testkit::Poll::Pending(format!("{} alerts", recorder.unknown_ca_alerts()))
+                })
+            },
+        )
+        .await
+        .unwrap();
         assert!(recorder.requests().is_empty());
     }
 

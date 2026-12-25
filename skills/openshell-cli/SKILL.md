@@ -36,6 +36,8 @@ Use `openshell --help` and nested `--help` output as the authority for the insta
 
 - [Manage gateways](https://docs.nvidia.com/openshell/latest/how-it-works/gateways/overview)
 - [Manage sandboxes](https://docs.nvidia.com/openshell/latest/how-it-works/sandboxes/overview)
+- [Child sandboxes](https://docs.nvidia.com/openshell/latest/how-it-works/sandboxes/child-sandboxes)
+- [MCP tools](https://docs.nvidia.com/openshell/latest/how-it-works/sandboxes/mcp-tools)
 - [Manage providers](https://docs.nvidia.com/openshell/latest/how-it-works/providers/overview)
 - [Profiles](https://docs.nvidia.com/openshell/latest/how-it-works/providers/profiles)
 - [Sandbox policies](https://docs.nvidia.com/openshell/latest/how-it-works/policies/overview)
@@ -148,7 +150,7 @@ openshell provider create --name my-openai --type openai \
   --credential OPENAI_API_KEY
 ```
 
-Bare `KEY` reads the value from the environment variable of that name and avoids placing the secret in shell history. Use `KEY=VALUE` only when the user explicitly accepts that exposure.
+Export each credential under a name listed in `env_vars`. For a broker-only credential with no `env_vars`, use the credential's `name`, such as `subject_token`. Pass the exported name with `--credential KEY`.
 
 Other credential sources are `--from-gcloud-adc` for compatible profiles and `--runtime-credentials` when the gateway or sandbox resolves the required credentials at runtime.
 
@@ -255,9 +257,17 @@ openshell provider refresh configure my-provider \
 openshell provider refresh rotate my-provider --credential-key ACCESS_TOKEN
 ```
 
+For browser sign-in with a public OAuth client, use `openshell provider refresh authorize NAME --credential KEY --issuer URL --client-id ID`. This saves the refresh material and rotates the selected credential immediately. Set the requested scopes in the profile credential's `refresh.scopes`.
+
 Prefer `--secret-material-env KEY[=ENVVAR]` for secret refresh material. `--material KEY=VALUE` is for non-secret material; `--secret-material-key` marks supplied material keys as secret.
 
 When many providers share one OAuth client secret, store it once as a workspace secret and reference it with `--material-secret client_secret=NAME`. Rotating it with `openshell secret update` reaches every referencing provider at its next refresh. A secret only reaches its allowed token endpoints (`--allowed-endpoint` at creation); one without them is reveal-only and cannot be referenced. On a gateway with `enable_secret_endpoint_updates`, an mTLS operator can change them with `openshell secret update-endpoints NAME --add URL|--remove URL|--clear`. and `openshell secret delete` fails while a refresh references it; run `openshell provider refresh inline-secrets` to copy the value into the provider first. The gateway operator must set `enable_workspace_secrets`. See `openshell secret --help`.
+
+For OAuth JWT Bearer grants, check `openshell provider refresh configure --help`
+for `oauth2-jwt-bearer` and follow the
+[JWT Bearer setup guide](https://docs.nvidia.com/openshell/latest/how-it-works/providers/profiles#oauth-jwt-bearer-grants).
+Use `--runtime-credentials` to create the provider without an initial token.
+Check refresh status before attaching it to a sandbox.
 
 For GitHub App installations, check installed refresh help for
 `github-app-installation` and read the
@@ -433,6 +443,32 @@ applies its default sandbox image when creating a sandbox from the template.
 Create-time policy, providers, labels, uploads, forwarding, editor launch, and
 the initial command stay on `sandbox create`.
 
+### Create child sandboxes (experimental)
+
+Needs `experimental_enable_child_sandboxes` on the gateway. A child is created
+under a parent sandbox, uses the parent's policy, and can use only the
+parent's providers. A child cannot have children, and a sandbox created with
+`--no-keep` cannot be a parent.
+
+```bash
+openshell sandbox create --name reviewer --parent lead --provider anthropic
+openshell sandbox list --parent lead
+openshell sandbox delete reviewer   # delete children before their parent
+openshell sandbox delete lead
+```
+
+Do not pass `--policy` with `--parent`; change the parent's policy instead. A
+provider the parent lacks is refused. If deleting the parent is refused
+because a child's delete is still finishing, run the delete again. `sandbox list` shows a `PARENT` column
+when the page holds a child.
+
+### Serve the sandbox tools to an MCP client (experimental)
+
+`openshell mcp serve` runs a local MCP server over stdio that forwards tool
+calls to the active gateway with the CLI login, acting in `--workspace`. Add it
+to the MCP client's configuration as the command `openshell mcp serve`. Its
+stdout carries only MCP messages; diagnostics go to stderr.
+
 ### List and inspect sandboxes
 
 ```bash
@@ -476,6 +512,9 @@ whether attachment is available. A nonzero main-process exit under
 `on-failure`, or any exit under `always`,
 moves the sandbox to `Starting` during backoff and resource replacement. Connect
 and exec commands resume after the new supervisor session makes it `Ready`.
+`sandbox exec` waits up to its readiness budget (45 seconds by default) for that
+`Ready` when the sandbox reads `Provisioning` or `Starting`, instead of failing
+on the first read.
 An explicit `sandbox stop` cancels a pending restart.
 
 ### Upload and download files
@@ -520,6 +559,11 @@ command exited successfully. A descendant that keeps an inherited output pipe
 open for more than 30 seconds after the command exits triggers that failure.
 Check whether the command ran before retrying work with side effects. Use
 `sandbox connect` to attach to the canonical main process.
+If the sandbox is `Provisioning` or `Starting`, such as during a shared
+supervisor takeover, exec waits up to 45 seconds for it to reach `Ready` before
+starting the command (`--exec-wait-timeout SECONDS` or
+`OPENSHELL_EXEC_WAIT_TIMEOUT`; `0` fails immediately). Any other
+phase fails immediately, and wait progress goes to stderr.
 Use `--env` only for non-secret values. Attach credentials to the sandbox with a
 provider instead of passing API keys, tokens, or other secrets to `sandbox exec`.
 
@@ -998,8 +1042,11 @@ The application owns the native base URL, model, request shape, and timeout.
 Launch a new process after attachment readiness so it inherits the installed provider environment. Use the `debug-inference` skill for endpoint, policy, credential-binding, or migration failures.
 
 For an ordinary static provider update, wait for the update and launch a new
-client process to obtain the new reference. Readiness does not update an
-existing process's environment or guarantee that it uses the replacement value.
+client process with `openshell sandbox exec`, or restart the sandbox's main
+process with `openshell sandbox stop` and `openshell sandbox start`, to obtain
+the new reference. Readiness does not update an existing process's environment
+or guarantee that it uses the replacement value. The update command prints this
+reminder in table output when a credential update reaches attached sandboxes.
 See [Runtime Limitations](https://docs.nvidia.com/openshell/latest/how-it-works/providers/profiles#runtime-limitations)
 for retained revision and stable-placeholder behavior. Acknowledged detach
 revokes retained references and removes them from future process environments.

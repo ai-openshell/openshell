@@ -239,7 +239,10 @@ pub fn boundary_service(
         spec: Some(ServiceSpec {
             selector: Some(pair_labels(sandbox_id, boundary_service_role(mode))),
             ports: Some(vec![ServicePort {
-                name: Some("boundary".to_string()),
+                // The runtime dials TCP but acts as the TLS server, waiting for
+                // the supervisor's ClientHello. Declare opaque TCP so Istio
+                // does not wait for protocol bytes from the TCP initiator.
+                name: Some("tcp-boundary".to_string()),
                 protocol: Some("TCP".to_string()),
                 port: i32::from(boundary_port),
                 target_port: Some(IntOrString::Int(i32::from(boundary_port))),
@@ -334,6 +337,11 @@ pub fn with_runtime_class(mut pod: Pod, class: &str) -> Pod {
     pod
 }
 
+pub enum ProviderIdentity<'a> {
+    WorkloadApi(&'a str),
+    Gateway,
+}
+
 #[allow(clippy::too_many_arguments, clippy::similar_names)]
 pub fn supervisor_pod(
     namespace: &str,
@@ -359,7 +367,7 @@ pub fn supervisor_pod(
     proxy_connect_by_hostname: bool,
     upstream_proxy_ca_bundle_staged: bool,
     ipv6_egress_args: &[String],
-    provider_spiffe_socket_path: Option<&str>,
+    provider_identity: Option<ProviderIdentity<'_>>,
     // Name and expected full digest of a gateway-normalized destination trust
     // generation. The ConfigMap is mounted only in this dedicated control Pod;
     // it is deliberately absent from the workload Pod and its bootstrap Secret.
@@ -551,7 +559,9 @@ pub fn supervisor_pod(
             }),
         ));
     }
-    if let Some(socket_path) = provider_spiffe_socket_path {
+    if matches!(provider_identity, Some(ProviderIdentity::Gateway)) {
+        command.push("--gateway-provider-tokens".into());
+    } else if let Some(ProviderIdentity::WorkloadApi(socket_path)) = provider_identity {
         environment.push(env_var(
             openshell_core::sandbox_env::PROVIDER_SPIFFE_WORKLOAD_API_SOCKET,
             socket_path,
@@ -836,7 +846,7 @@ fn control_labels(sandbox_id: &str, gateway_id: &str) -> BTreeMap<String, String
 /// The gateway may redirect the supervisor to a specific replica by pod
 /// address, which the server certificate does not name. Verifying every dial
 /// against the configured endpoint's host keeps those redirects valid.
-fn gateway_tls_server_name(grpc_endpoint: &str) -> Option<String> {
+pub fn gateway_tls_server_name(grpc_endpoint: &str) -> Option<String> {
     let uri = grpc_endpoint.parse::<tonic::transport::Uri>().ok()?;
     if uri.scheme_str() != Some("https") {
         return None;
@@ -945,6 +955,10 @@ mod tests {
             Some(true)
         );
         let spec = runtime_initiated.spec.unwrap();
+        assert_eq!(
+            spec.ports.as_ref().unwrap()[0].name.as_deref(),
+            Some("tcp-boundary")
+        );
         assert_eq!(spec.selector.unwrap()[BOUNDARY_ROLE_LABEL], "supervisor");
         assert_eq!(spec.publish_not_ready_addresses, Some(true));
     }
@@ -1046,6 +1060,42 @@ mod tests {
             None,
             None,
             None,
+            false,
+            false,
+            false,
+            &[],
+            None,
+            None,
+            owner(),
+            &[],
+            None,
+        )
+        .expect("render supervisor Pod")
+    }
+
+    /// A supervisor Pod whose upstream proxy is `https_proxy`, with
+    /// credentials in `auth_secret` (Secret name, key).
+    fn supervisor_pod_with_upstream_proxy(https_proxy: &str, auth_secret: (&str, &str)) -> Pod {
+        supervisor_pod(
+            "sandbox",
+            &SandboxRuntimeNames::new("pair"),
+            "pair",
+            "demo",
+            "gateway",
+            "supervisor:latest",
+            None,
+            "sandbox-sa",
+            1000,
+            1000,
+            &[],
+            "https://gateway:8080",
+            SupervisorClientTls::Disabled,
+            "{}",
+            "info",
+            600,
+            Some(https_proxy),
+            None,
+            Some(auth_secret),
             false,
             false,
             false,
@@ -1206,6 +1256,47 @@ mod tests {
         assert_eq!(
             env(Some(900))["OPENSHELL_ATTACH_REQUEST_TIMEOUT_SECONDS"],
             "900"
+        );
+    }
+
+    /// A missing or unreadable proxy credential Secret must keep the
+    /// supervisor from starting, never let it run without the credential and
+    /// fall back to connecting directly: the Secret volume is required.
+    #[test]
+    fn supervisor_pod_requires_the_upstream_proxy_auth_secret() {
+        let pod = supervisor_pod_with_upstream_proxy(
+            "https://proxy.example:3128",
+            ("corp-proxy-auth", "proxy-auth"),
+        );
+        let spec = pod.spec.expect("Pod spec");
+        let volume = spec
+            .volumes
+            .expect("volumes")
+            .into_iter()
+            .find(|volume| volume.name == "upstream-proxy-auth")
+            .expect("upstream proxy auth volume");
+        let secret = volume.secret.expect("Secret volume");
+        assert_eq!(secret.secret_name.as_deref(), Some("corp-proxy-auth"));
+        assert_ne!(secret.optional, Some(true));
+        let items = secret.items.expect("Secret items");
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].key, "proxy-auth");
+        let container = &spec.containers[0];
+        assert!(
+            container
+                .volume_mounts
+                .iter()
+                .flatten()
+                .any(|mount| mount.name == "upstream-proxy-auth" && mount.read_only == Some(true))
+        );
+        let command = container.command.as_ref().expect("command");
+        let flag = command
+            .iter()
+            .position(|arg| arg == "--upstream-proxy-auth-file")
+            .expect("--upstream-proxy-auth-file");
+        assert_eq!(
+            command[flag + 1],
+            openshell_core::container_paths::UPSTREAM_PROXY_AUTH_MOUNT_PATH
         );
     }
 

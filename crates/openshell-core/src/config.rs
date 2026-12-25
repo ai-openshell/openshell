@@ -376,6 +376,10 @@ pub struct Config {
     /// Whether supervisors poll for configuration or receive it over their session.
     pub config_delivery_mode: ConfigDeliveryMode,
 
+    /// Stable membership interval before autoscaling permits scale-in, in seconds.
+    /// Applies to gateway and shared supervisor membership; zero skips the timed wait.
+    pub membership_settle_secs: u32,
+
     /// TLS configuration.  When `None`, the server listens on plaintext HTTP.
     pub tls: Option<TlsConfig>,
 
@@ -485,6 +489,15 @@ pub struct Config {
     /// Seconds a successful mutation admission stays replayable. Must be within
     /// [`MUTATION_REPLAY_WINDOW_SECONDS_RANGE`].
     pub mutation_replay_window_seconds: u32,
+
+    /// Allow child sandboxes under a parent sandbox. Disabled by default.
+    /// While off the gateway serves no `/mcp`, creates no children and does
+    /// not sync or count the children it already has.
+    pub enable_child_sandboxes: bool,
+
+    /// Maximum number of children one parent may have at once. Must be
+    /// between 0 and 1000, inclusive; 0 allows none.
+    pub max_concurrent_children: u32,
 
     /// Maximum gRPC requests allowed per rate-limit window.
     ///
@@ -756,8 +769,8 @@ pub struct OidcConfig {
     pub scopes_claim: String,
 }
 
-/// `[openshell.gateway.audit]`: optional details gateway mutation records
-/// capture. Secrets are never captured.
+/// `[openshell.gateway.audit]`: optional details OCSF records capture.
+/// Secrets are never captured.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GatewayAuditConfig {
@@ -770,12 +783,24 @@ pub struct GatewayAuditConfig {
     /// input are never recorded.
     #[serde(default)]
     pub capture_exec_command: bool,
+    /// Keys of the sandbox labels recorded as tags of the sandbox, at most
+    /// [`MAX_CAPTURED_SANDBOX_LABELS`].
+    #[serde(default)]
+    pub capture_sandbox_labels: Vec<String>,
 }
 
-/// mTLS user authentication for gateway users.
+/// Most label keys `capture_sandbox_labels` may name, which bounds the tags
+/// of each sandbox an event records.
+pub const MAX_CAPTURED_SANDBOX_LABELS: usize = 16;
+
+/// mTLS authentication for gateway users, operators, and discovery readers.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MtlsAuthConfig {
+    /// Enable read-only, gateway-wide discovery for verified certificates with OU=discovery.
+    /// Independent of user and operator authentication; defaults off.
+    #[serde(default)]
+    pub discovery_enabled: bool,
     /// Enable gateway-wide operators authenticated by verified certificates with OU=operator.
     /// Independent of ordinary mTLS user authentication; defaults off.
     #[serde(default)]
@@ -791,9 +816,6 @@ pub struct MtlsAuthConfig {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GatewayAuthConfig {
-    /// Operator-managed JSON discovery certificate grant file, reloaded on requests/watches.
-    #[serde(default)]
-    pub discovery_grants_file: Option<PathBuf>,
     /// Concurrent discovery-watch admission limits, per gateway process.
     #[serde(default)]
     pub discovery: DiscoveryLimits,
@@ -1377,6 +1399,7 @@ impl Config {
             log_level: default_log_level(),
             policy_validation_failure_mode: PolicyValidationFailureMode::default(),
             config_delivery_mode: ConfigDeliveryMode::default(),
+            membership_settle_secs: 30,
             tls,
             oidc: None,
             auth: GatewayAuthConfig::default(),
@@ -1403,6 +1426,8 @@ impl Config {
             provisioning_repair_window_seconds: 300,
             mutation_admission_limit_per_caller: DEFAULT_MUTATION_ADMISSION_LIMIT_PER_CALLER,
             mutation_replay_window_seconds: DEFAULT_MUTATION_REPLAY_WINDOW_SECONDS,
+            enable_child_sandboxes: false,
+            max_concurrent_children: 100,
             grpc_rate_limit_requests: None,
             grpc_rate_limit_window_secs: None,
             service_routing: ServiceRoutingConfig::default(),
@@ -1492,7 +1517,8 @@ impl Config {
         self
     }
 
-    /// Register a Unix domain socket endpoint for a named remote driver.
+    /// Register the endpoint of a named remote driver: a Unix domain socket path, or on
+    /// Windows a local named pipe path such as `\\.\pipe\name`.
     #[must_use]
     pub fn with_compute_driver_endpoint(
         mut self,

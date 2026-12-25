@@ -607,6 +607,7 @@ mod tests {
             "openshell.storage.v1.DraftChunkPayload",
             "openshell.storage.v1.StoredPolicyRevision",
             "openshell.storage.v1.StoredDraftChunk",
+            "openshell.storage.placement.v1.StoredSandboxPlacement",
             "openshell.internal.pagination.v1.ObjectCursor",
         ];
         let mut violations = Vec::new();

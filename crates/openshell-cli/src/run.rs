@@ -33,6 +33,7 @@ pub use crate::commands::provider::{
     provider_refresh_inline_secrets, provider_refresh_status, provider_rotate, provider_update,
     sandbox_provider_attach, sandbox_provider_detach, sandbox_provider_list,
 };
+pub use crate::commands::provider::{ProviderRefreshAuthorizeArgs, provider_refresh_authorize};
 pub use crate::commands::provider_readiness::{ProviderWaitOptions, sandbox_provider_status};
 pub use crate::commands::secret::{
     SecretCreateInput, SecretEndpointsInput, SecretUpdateInput, SecretValueSource, secret_create,
@@ -45,6 +46,7 @@ use crate::tls::{
     GrpcClient, TlsOptions, grpc_client, owner_replica, retry_unrouted, routed_to, with_owner_hint,
 };
 use futures::StreamExt;
+use futures::future::{BoxFuture, FutureExt};
 use miette::{IntoDiagnostic, Result, WrapErr, miette};
 use openshell_bootstrap::{
     GatewayMetadata, clear_last_sandbox_if_matches, get_gateway_metadata, save_last_sandbox,
@@ -53,32 +55,39 @@ use openshell_core::create_retry::{
     AlreadyExistsPlan, CleanupPhase, HolderProvenance, RetryPlan, cleanup_wait_delay,
     plan_already_exists, plan_retry, retry_stopped_suffix,
 };
+use openshell_core::exec_wait::{
+    ExecWaitPlan, exec_wait_is_waitable, exec_wait_poll_delay_within, exec_wait_stopped_suffix,
+    plan_exec_wait,
+};
 use openshell_core::net::set_tcp_nodelay_best_effort;
 use openshell_core::proto::{
     ApproveAllDraftChunksRequest, ApproveDraftChunkRequest, BeginRootfsTarStagingRequest,
     ClearDraftChunksRequest, CreateSandboxRequest, CreateSandboxTemplateRequest,
     CreateSshSessionRequest, DeleteSandboxRequest, DeleteSandboxTemplateRequest,
-    DeleteServiceRequest, DeletionOutcome, EndpointResult, EndpointStatus, ExecSandboxRequest,
-    ExposeServiceRequest, GetCurrentUserRequest, GetDraftHistoryRequest, GetDraftPolicyRequest,
-    GetGatewayConfigRequest, GetSandboxConfigRequest, GetSandboxConfigResponse,
-    GetSandboxLogsRequest, GetSandboxPolicyStatusRequest, GetSandboxRequest,
-    GetSandboxTemplateRequest, GetServiceRequest, GpuResourceRequirements,
-    ListSandboxPoliciesRequest, ListSandboxTemplatesRequest, ListSandboxesRequest,
-    ListServicesRequest, PolicySource, PolicyStatus, RejectDraftChunkRequest, ResourceRequirements,
-    ResumeSandboxRequest, RevokeSshSessionRequest, Sandbox, SandboxCondition, SandboxPhase,
-    SandboxPolicy, SandboxResources, SandboxResponse, SandboxRestartPolicy, SandboxServiceExposure,
-    SandboxServiceLevel, SandboxSpec, SandboxStartup, SandboxTemplate, SandboxWorkloadConfig,
-    SandboxWorkloadTemplate, SandboxWorkloadTemplateSpec, ServiceAuthorizationMode,
-    ServiceBackendHttpVersion, ServiceEndpointResponse, SettingScope, StartSandboxRequest,
-    StopSandboxRequest, SuspendSandboxRequest, TcpForwardFrame, TcpForwardInit, TcpRelayTarget,
-    UpdateConfigRequest, WatchSandboxRequest, exec_sandbox_event, tcp_forward_init,
+    DeleteServiceRequest, DeletionOutcome, EndpointResult, EndpointStatus, ExecSandboxEvent,
+    ExecSandboxInput, ExecSandboxRequest, ExposeServiceRequest, GetCurrentUserRequest,
+    GetDraftHistoryRequest, GetDraftPolicyRequest, GetGatewayConfigRequest,
+    GetSandboxConfigRequest, GetSandboxConfigResponse, GetSandboxLogsRequest,
+    GetSandboxPolicyStatusRequest, GetSandboxRequest, GetSandboxTemplateRequest, GetServiceRequest,
+    GpuResourceRequirements, ListSandboxPoliciesRequest, ListSandboxTemplatesRequest,
+    ListSandboxesRequest, ListServicesRequest, PolicySource, PolicyStatus, RejectDraftChunkRequest,
+    ResourceRequirements, ResumeSandboxRequest, RevokeSshSessionRequest, Sandbox, SandboxCondition,
+    SandboxPhase, SandboxPolicy, SandboxResources, SandboxResponse, SandboxRestartPolicy,
+    SandboxServiceExposure, SandboxServiceLevel, SandboxSpec, SandboxStartup, SandboxTemplate,
+    SandboxWorkloadConfig, SandboxWorkloadTemplate, SandboxWorkloadTemplateSpec,
+    ServiceAuthorizationMode, ServiceBackendHttpVersion, ServiceEndpointResponse, SettingScope,
+    StartSandboxRequest, StopSandboxRequest, SuspendSandboxRequest, TcpForwardFrame,
+    TcpForwardInit, TcpRelayTarget, UpdateConfigRequest, WatchSandboxRequest, exec_sandbox_event,
+    tcp_forward_init,
 };
-use openshell_core::rpc_error::{MUTATION_LOCK_TIMEOUT, decode_details, is_mutation_lock_timeout};
+use openshell_core::rpc_error::{
+    MUTATION_LOCK_TIMEOUT, SANDBOX_NOT_READY, decode_details, is_mutation_lock_timeout,
+};
 use openshell_core::settings;
 use openshell_core::{ObjectId, ObjectName, ObjectWorkspace};
 use prost::Message;
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{ErrorKind, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -447,6 +456,7 @@ async fn finalize_sandbox_create_session(
 pub struct SandboxCreateConfig<'a> {
     pub name: Option<&'a str>,
     pub template: Option<&'a str>,
+    pub parent: Option<&'a str>,
     pub from: Option<&'a str>,
     pub uploads: &'a [(String, Option<String>, bool)],
     pub keep: bool,
@@ -483,6 +493,7 @@ impl Default for SandboxCreateConfig<'_> {
         Self {
             name: None,
             template: None,
+            parent: None,
             from: None,
             uploads: &[],
             keep: false,
@@ -517,6 +528,43 @@ impl Default for SandboxCreateConfig<'_> {
 /// cannot build a budget that overflows the retry deadline.
 const MAX_CREATE_RETRY_TIMEOUT_SECS: u64 = 86_400;
 
+/// Upper bound on `OPENSHELL_EXEC_WAIT_TIMEOUT`, for the same reason.
+const MAX_EXEC_WAIT_TIMEOUT_SECS: u64 = 86_400;
+
+/// Default `sandbox exec` readiness wait: it covers the observed ten to
+/// twenty seconds of a supervisor takeover with headroom.
+const DEFAULT_EXEC_WAIT_TIMEOUT_SECS: u64 = 45;
+
+/// Resolve a wall-clock budget from the flag value and an environment variable.
+///
+/// The flag wins; the environment follows the `OPENSHELL_PROVISION_TIMEOUT`
+/// precedent; `default_secs` applies when neither is set. Both sources are
+/// clamped to `ceiling`, so neither can build a budget that runs without
+/// bound. A zero budget disables the wait it feeds.
+fn resolve_budget(
+    flag_secs: Option<u32>,
+    env_var: &str,
+    default_secs: u64,
+    ceiling: u64,
+) -> Duration {
+    if let Some(secs) = flag_secs {
+        return Duration::from_secs(u64::from(secs).min(ceiling));
+    }
+    let secs = std::env::var(env_var).ok().map_or(default_secs, |value| {
+        // An all-digits value that overflows `u64` is still a budget, not
+        // garbage: clamp it to the ceiling instead of falling back to the
+        // default.
+        value.parse::<u64>().unwrap_or_else(|_| {
+            if !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit()) {
+                u64::MAX
+            } else {
+                default_secs
+            }
+        })
+    });
+    Duration::from_secs(secs.min(ceiling))
+}
+
 /// Resolve the create-retry budget from the flag value and the environment.
 ///
 /// The flag wins; `OPENSHELL_CREATE_RETRY_TIMEOUT` follows the
@@ -525,24 +573,27 @@ const MAX_CREATE_RETRY_TIMEOUT_SECS: u64 = 86_400;
 /// selects. Both sources are clamped to 24 hours, so neither can build a
 /// budget that runs without bound.
 fn resolve_create_retry_timeout(flag_secs: Option<u32>) -> Duration {
-    if let Some(secs) = flag_secs {
-        return Duration::from_secs(u64::from(secs).min(MAX_CREATE_RETRY_TIMEOUT_SECS));
-    }
-    let secs = std::env::var("OPENSHELL_CREATE_RETRY_TIMEOUT")
-        .ok()
-        .map_or(60, |value| {
-            // An all-digits value that overflows `u64` is still a budget, not
-            // garbage: clamp it to the ceiling instead of falling back to the
-            // default.
-            value.parse::<u64>().unwrap_or_else(|_| {
-                if !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit()) {
-                    u64::MAX
-                } else {
-                    60
-                }
-            })
-        });
-    Duration::from_secs(secs.min(MAX_CREATE_RETRY_TIMEOUT_SECS))
+    resolve_budget(
+        flag_secs,
+        "OPENSHELL_CREATE_RETRY_TIMEOUT",
+        60,
+        MAX_CREATE_RETRY_TIMEOUT_SECS,
+    )
+}
+
+/// Resolve the `sandbox exec` readiness-wait budget from the flag value and
+/// the environment.
+///
+/// The flag wins; `OPENSHELL_EXEC_WAIT_TIMEOUT` follows the create-retry
+/// precedent; the default waits 45 seconds. A zero budget disables the wait.
+/// Both sources are clamped to 24 hours.
+fn resolve_exec_wait_timeout(flag_secs: Option<u32>) -> Duration {
+    resolve_budget(
+        flag_secs,
+        "OPENSHELL_EXEC_WAIT_TIMEOUT",
+        DEFAULT_EXEC_WAIT_TIMEOUT_SECS,
+        MAX_EXEC_WAIT_TIMEOUT_SECS,
+    )
 }
 
 /// Deadline `budget` from now, saturating rather than panicking when the
@@ -558,13 +609,13 @@ fn deadline_after(budget: Duration) -> Instant {
     }
 }
 
-/// Seed for create-retry jitter, drawn once per create call.
+/// Seed for client-wait jitter, drawn once per command invocation.
 ///
 /// `RandomState::new()` mixes a per-process and per-thread counter, so separate
-/// CLI invocations retrying the same sandbox name pick different jitter.
-/// Deriving it from the sandbox name instead would make every contender
-/// re-collide in lockstep.
-fn create_retry_seed() -> u64 {
+/// CLI invocations waiting on the same sandbox pick different jitter. Deriving
+/// it from the sandbox name instead would make every contender re-collide in
+/// lockstep.
+fn jitter_seed() -> u64 {
     use std::hash::{BuildHasher, Hasher};
 
     std::collections::hash_map::RandomState::new()
@@ -1026,9 +1077,28 @@ pub async fn sandbox_create(
     workspace: &str,
     tls: &TlsOptions,
 ) -> Result<i32> {
+    // Boxed so callers do not hold the whole create flow inline.
+    Box::pin(sandbox_create_boxed(
+        server,
+        gateway_name,
+        config,
+        workspace,
+        tls,
+    ))
+    .await
+}
+
+async fn sandbox_create_boxed(
+    server: &str,
+    gateway_name: &str,
+    config: SandboxCreateConfig<'_>,
+    workspace: &str,
+    tls: &TlsOptions,
+) -> Result<i32> {
     let SandboxCreateConfig {
         name,
         template,
+        parent,
         from,
         uploads,
         keep,
@@ -1075,6 +1145,11 @@ pub async fn sandbox_create(
     if expose == Some(0) {
         return Err(miette::miette!("--expose port must be in 1..=65535"));
     }
+    if parent.is_some() && policy.is_some() {
+        return Err(miette::miette!(
+            "child sandboxes use their parent's policy; omit --policy"
+        ));
+    }
 
     // Plan every upload before provisioning so a rejected one leaves no sandbox.
     let upload_plans = uploads
@@ -1097,6 +1172,11 @@ pub async fn sandbox_create(
     })?;
     let effective_server = server.to_string();
     let effective_tls = tls.clone();
+
+    // Before anything is staged or created for a child.
+    if let Some(parent) = parent {
+        ensure_gateway_supports_parent(&mut client, parent, workspace).await?;
+    }
 
     // Provider profiles are import-only, so the catalog lives on the gateway.
     // Its only consumer is the credential warning, which is advisory: an
@@ -1141,11 +1221,23 @@ pub async fn sandbox_create(
             None => (None, None),
         }
     };
-    let configured_providers =
+    // A child's providers must already be on its parent, which the gateway
+    // checks, so `--parent` never creates one from local credentials.
+    let configured_providers = if parent.is_some() {
+        child_provider_names(providers)
+    } else {
         ensure_required_providers(&mut client, providers, auto_providers_override, workspace)
-            .await?;
+            .await?
+    };
 
-    let policy = load_sandbox_policy(policy)?;
+    let (policy, policy_note) = create_request_policy(
+        parent,
+        policy,
+        std::env::var("OPENSHELL_SANDBOX_POLICY").ok().as_deref(),
+    )?;
+    if let Some(note) = policy_note {
+        eprintln!("{note}");
+    }
     let resource_limits = if template.is_none() {
         build_sandbox_resource_limits(cpu, memory)?
     } else {
@@ -1200,6 +1292,7 @@ pub async fn sandbox_create(
         );
     }
     let request = CreateSandboxRequest {
+        parent: parent.unwrap_or_default().to_string(),
         request_id: String::new(),
         spec: Some(SandboxSpec {
             resource_requirements,
@@ -1249,7 +1342,7 @@ pub async fn sandbox_create(
             &mut client,
             request,
             workspace,
-            CreateRetry::new(create_retry_timeout, create_retry_seed()),
+            CreateRetry::new(create_retry_timeout, jitter_seed()),
         ))
         .await?
     };
@@ -2072,6 +2165,43 @@ fn load_sandbox_policy(cli_path: Option<&str>) -> Result<Option<SandboxPolicy>> 
     openshell_policy::load_sandbox_policy(cli_path)
 }
 
+/// A child's `--provider` names as given, each once, like a root's.
+fn child_provider_names(providers: &[String]) -> Vec<String> {
+    let mut names = Vec::with_capacity(providers.len());
+    for name in providers {
+        if !names.contains(name) {
+            names.push(name.clone());
+        }
+    }
+    names
+}
+
+const IGNORED_POLICY_ENV_NOTE: &str =
+    "note: OPENSHELL_SANDBOX_POLICY is ignored; child sandboxes use their parent's policy";
+
+/// The policy a create request sends, from `--policy` or else the
+/// `OPENSHELL_SANDBOX_POLICY` value. A child uses its parent's policy, so with
+/// `--parent` no source is read; the note says so when the variable is set.
+/// A Cedar file is carried as-is; the gateway validates it.
+fn create_request_policy(
+    parent: Option<&str>,
+    cli_path: Option<&str>,
+    env_path: Option<&str>,
+) -> Result<(Option<SandboxPolicy>, Option<&'static str>)> {
+    if parent.is_some() {
+        return Ok((None, env_path.map(|_| IGNORED_POLICY_ENV_NOTE)));
+    }
+    let Some(path) = cli_path.or(env_path) else {
+        return Ok((None, None));
+    };
+    Ok((
+        Some(openshell_policy::parse_sandbox_policy_file_auto(
+            Path::new(path),
+        )?),
+        None,
+    ))
+}
+
 /// Sync files to or from a sandbox.
 ///
 /// Dispatches to `sandbox_sync_up` or `sandbox_sync_down` based on the
@@ -2233,18 +2363,20 @@ where
     println!("  {} {}", "Phase:".dimmed(), phase_name(sandbox.phase()));
     if let Some(status) = sandbox.status.as_ref() {
         for condition in &status.conditions {
-            if matches!(
-                condition.r#type.as_str(),
-                "ConfigurationReady" | "DesiredConfigurationReady"
-            ) && condition.status.eq_ignore_ascii_case("false")
-            {
-                println!(
-                    "  {} {}: {}",
-                    "Configuration:".dimmed(),
-                    condition.reason,
-                    condition.message
-                );
+            if !condition.status.eq_ignore_ascii_case("false") {
+                continue;
             }
+            let label = match condition.r#type.as_str() {
+                "Ready" => "Ready:",
+                "ConfigurationReady" | "DesiredConfigurationReady" => "Configuration:",
+                _ => continue,
+            };
+            println!(
+                "  {} {}: {}",
+                label.dimmed(),
+                condition.reason,
+                condition.message
+            );
         }
     }
     if let Some(exit_code) = sandbox.status.as_ref().and_then(|status| status.exit_code) {
@@ -2280,6 +2412,17 @@ where
                 .exit_code
                 .map_or_else(|| "-".to_string(), |code| code.to_string())
         );
+        if let Some(last_termination) = status
+            .conditions
+            .iter()
+            .find(|condition| condition.r#type == "LastTermination")
+        {
+            println!(
+                "  {} {}",
+                "Last termination:".dimmed(),
+                last_termination.message
+            );
+        }
         println!("  {} {}", "Restart count:".dimmed(), status.restart_count);
         println!(
             "  {} {}",
@@ -2522,6 +2665,364 @@ fn piped_stdin_limit_error() -> miette::Report {
     miette::miette!("piped stdin exceeds the 4 MiB limit; use `sandbox upload` for larger input")
 }
 
+/// The gateway's pre-relay readiness rejection.
+///
+/// The server's readiness gate returns `failed_precondition` with the
+/// [`SANDBOX_NOT_READY`] reason before it opens a relay, so the command
+/// provably never started. The CLI's own readiness failure carries
+/// `(phase: ...)` and a hint instead, which keeps the two distinguishable.
+///
+/// Older gateways send only the bare message without error details, so that
+/// exact message stays a fallback; a newer gateway's structured reason is
+/// authoritative and survives wording drift on either side.
+const SERVER_NOT_READY_MESSAGE: &str = "sandbox is not ready";
+
+/// The machine-readable reason the gateway attached to `status`, when present.
+fn status_reason(status: &Status) -> Option<String> {
+    Some(decode_details(status)?.error_info()?.reason.clone())
+}
+
+/// Whether `status` is the gateway's readiness gate, before any relay opened.
+fn server_readiness_rejection(status: &Status) -> bool {
+    if status.code() != Code::FailedPrecondition {
+        return false;
+    }
+    status_reason(status).map_or_else(
+        || status.message() == SERVER_NOT_READY_MESSAGE,
+        |reason| reason == SANDBOX_NOT_READY,
+    )
+}
+
+/// Wall-clock budget and jitter seed shared by one exec readiness wait.
+#[derive(Debug, Clone, Copy)]
+struct ExecWait {
+    budget: Duration,
+    deadline: Instant,
+    seed: u64,
+}
+
+impl ExecWait {
+    fn new(budget: Duration, seed: u64) -> Self {
+        Self {
+            budget,
+            deadline: deadline_after(budget),
+            seed,
+        }
+    }
+
+    /// Time left for polls.
+    fn remaining(&self) -> Duration {
+        self.deadline.saturating_duration_since(Instant::now())
+    }
+
+    /// Time spent waiting so far.
+    fn elapsed(&self) -> Duration {
+        self.budget.saturating_sub(self.remaining())
+    }
+}
+
+/// Resolve the sandbox by name and learn which gateway replica owns it.
+///
+/// Errors stay [`Status`] so a wait loop can tell a transient read failure from
+/// a fatal one before the caller turns it into a report.
+async fn fetch_sandbox(
+    client: &mut GrpcClient,
+    name: &str,
+    workspace: &str,
+) -> std::result::Result<(Sandbox, Option<AsciiMetadataValue>), Status> {
+    let response = client
+        .get_sandbox(with_owner_hint(GetSandboxRequest {
+            name: name.to_string(),
+            workspace_scope: Some(openshell_core::proto::workspace_selector(
+                workspace.to_string(),
+            )),
+        }))
+        .await?;
+    let replica = owner_replica(&response);
+    let sandbox = response
+        .into_inner()
+        .sandbox
+        .ok_or_else(|| Status::not_found("sandbox not found"))?;
+    Ok((sandbox, replica))
+}
+
+/// Exec's readiness failure, with the wait outcome when a bounded wait ended
+/// without reaching `Ready`.
+fn sandbox_not_ready_report(
+    name: &str,
+    phase: SandboxPhase,
+    wait_suffix: Option<&str>,
+) -> miette::Report {
+    miette::miette!(
+        "sandbox '{name}' is not ready (phase: {}){}; wait for it to reach Ready state",
+        phase_name(phase as i32),
+        wait_suffix.unwrap_or_default()
+    )
+}
+
+/// Exec's readiness failure when the rewait's entry read never observed a
+/// phase.
+///
+/// Naming the pre-rejection snapshot here would contradict itself with "not
+/// ready (phase: Ready)", and the rewait's own span is the time it can
+/// honestly report.
+fn rewait_stopped_report(name: &str, waited: Duration) -> miette::Report {
+    miette::miette!(
+        "sandbox '{name}' is not ready; the readiness re-check after the gateway rejected the \
+         exec stopped after {}s without observing a phase; wait for it to reach Ready state",
+        waited.as_secs()
+    )
+}
+
+/// Exec's failure when its sandbox name now resolves to another sandbox: the
+/// command and its stdin must never reach a same-name replacement.
+fn sandbox_replaced_report(name: &str) -> miette::Report {
+    miette::miette!(
+        "sandbox '{name}' was replaced by a new sandbox with the same name while exec waited \
+         for it; the command was not run"
+    )
+}
+
+/// Wait until `sandbox` reaches `Ready`, or stop on a phase exec cannot use.
+///
+/// `sandbox` is the snapshot from the name resolution. With `wait`, polls
+/// `GetSandbox` with the shared jittered backoff until the sandbox is `Ready`
+/// or the budget runs out; without it, only an already-`Ready` snapshot passes,
+/// which preserves the instant failure a zero budget selects. Every phase
+/// other than `Provisioning` and `Starting` fails immediately, so a stopped or
+/// suspended sandbox cannot burn the budget. Progress lines go to stderr so
+/// structured stdout stays parseable. Returns the ready snapshot and the owner
+/// replica the latest read reported.
+async fn wait_for_sandbox_ready(
+    client: &mut GrpcClient,
+    mut sandbox: Sandbox,
+    workspace: &str,
+    wait: Option<ExecWait>,
+) -> Result<(Sandbox, Option<AsciiMetadataValue>)> {
+    let name = sandbox.object_name().to_string();
+    let mut replica = None;
+    let mut poll_attempt: u32 = 0;
+    loop {
+        let phase = SandboxPhase::try_from(sandbox.phase()).unwrap_or(SandboxPhase::Unknown);
+        let plan = match wait {
+            Some(wait) => plan_exec_wait(phase, poll_attempt, wait.seed, wait.remaining()),
+            None if phase == SandboxPhase::Ready => ExecWaitPlan::Proceed,
+            None => ExecWaitPlan::Stop,
+        };
+        let delay = match plan {
+            ExecWaitPlan::Proceed => return Ok((sandbox, replica)),
+            ExecWaitPlan::Stop => {
+                // Name the wait only when the sandbox was waitable: a stopped
+                // or suspended phase never had a wait to exhaust.
+                let suffix = wait
+                    .filter(|_| exec_wait_is_waitable(phase))
+                    .map(|wait| exec_wait_stopped_suffix(wait.elapsed(), phase_name(phase as i32)));
+                return Err(sandbox_not_ready_report(&name, phase, suffix.as_deref()));
+            }
+            ExecWaitPlan::Sleep(delay) => delay,
+        };
+        let wait = wait.expect("only a configured wait polls");
+        eprintln!(
+            "waiting for sandbox '{name}' to become ready (phase: {}); budget {} left",
+            phase_name(phase as i32),
+            format_retry_budget(wait.remaining())
+        );
+        tokio::time::sleep(delay).await;
+        poll_attempt = poll_attempt.saturating_add(1);
+        let remaining = wait.remaining();
+        if remaining.is_zero() {
+            // A late timer wake must not start a read outside the budget.
+            return Err(sandbox_not_ready_report(
+                &name,
+                phase,
+                Some(&exec_wait_stopped_suffix(
+                    wait.elapsed(),
+                    phase_name(phase as i32),
+                )),
+            ));
+        }
+        // Bound the read itself: a stuck GetSandbox must not keep the exec
+        // pending past its budget.
+        let observed =
+            match tokio::time::timeout(remaining, fetch_sandbox(client, &name, workspace)).await {
+                Err(_elapsed) => {
+                    return Err(sandbox_not_ready_report(
+                        &name,
+                        phase,
+                        Some(&exec_wait_stopped_suffix(
+                            wait.elapsed(),
+                            phase_name(phase as i32),
+                        )),
+                    ));
+                }
+                // A transient read failure says nothing about the sandbox: ask
+                // again after the next poll interval while the budget allows.
+                // The plan reserves time for a bounded read and floors the
+                // deadline polls, and the edge proxy answers `unavailable`
+                // while gateway replicas roll.
+                Ok(Err(transient)) if transient.code() == Code::Unavailable => {
+                    eprintln!(
+                        "sandbox '{name}' readiness status unavailable; retrying (budget {} left)",
+                        format_retry_budget(wait.remaining()),
+                    );
+                    continue;
+                }
+                Ok(result) => result.into_diagnostic()?,
+            };
+        let (observed, owner) = observed;
+        if observed.object_id() != sandbox.object_id() {
+            return Err(sandbox_replaced_report(&name));
+        }
+        sandbox = observed;
+        if owner.is_some() {
+            replica = owner;
+        }
+    }
+}
+
+/// Re-enter the bounded wait after the gateway's pre-relay readiness
+/// rejection.
+///
+/// The rejection proves the command never started, so a caller may resend it
+/// once after the sandbox comes back. The entry read is bounded by the wait's
+/// remaining budget: a hung `GetSandbox` must not hold the exec past it. Every
+/// failure carries the original gate rejection as context, so the user sees
+/// both what rejected the exec and what ended the wait.
+///
+/// The future is boxed so it does not bloat every caller's state machine, the
+/// way the gateway boxes its create handler.
+fn rewait_after_readiness_rejection<'a>(
+    client: &'a mut GrpcClient,
+    name: &'a str,
+    sandbox_id: &'a str,
+    workspace: &'a str,
+    wait: ExecWait,
+    rejection: &'a Status,
+) -> BoxFuture<'a, Result<Option<AsciiMetadataValue>>> {
+    let context = format!(
+        "the exec was first rejected by the gateway readiness gate: {}",
+        rejection.message()
+    );
+    async move {
+        // Only the entry read can stop the rewait before the shared wait loop
+        // takes over, and it observes no phase: reporting the pre-rejection
+        // snapshot here would contradict itself with "not ready (phase:
+        // Ready)", and charging the whole exec wait's elapsed time would
+        // overstate this re-check.
+        let rewait_started = Instant::now();
+        let stopped = move || rewait_stopped_report(name, rewait_started.elapsed());
+        let outcome = async {
+            let mut poll_attempt: u32 = 0;
+            let (observed, fetched_owner) = loop {
+                let remaining = wait.remaining();
+                if remaining.is_zero() {
+                    return Err(stopped());
+                }
+                let fetched =
+                    match tokio::time::timeout(remaining, fetch_sandbox(client, name, workspace))
+                        .await
+                    {
+                        Err(_elapsed) => return Err(stopped()),
+                        Ok(fetched) => fetched,
+                    };
+                match fetched {
+                    Ok(fetched) => break fetched,
+                    // The edge proxy answers `unavailable` while gateway
+                    // replicas roll, which is exactly when this wait
+                    // re-enters. Mirror the main loop's tolerance exactly:
+                    // the shared jittered poll delay, and the wall-clock
+                    // budget as the only bound — no attempt cap, which could
+                    // only truncate the budget the caller advertised.
+                    Err(transient) if transient.code() == Code::Unavailable => {
+                        let Some(delay) =
+                            exec_wait_poll_delay_within(poll_attempt, wait.seed, wait.remaining())
+                        else {
+                            return Err(stopped());
+                        };
+                        tokio::time::sleep(delay).await;
+                        poll_attempt = poll_attempt.saturating_add(1);
+                    }
+                    Err(fatal) => {
+                        // Keep the status diagnostic the main loop would show.
+                        let failed: std::result::Result<_, Status> = Err(fatal);
+                        return failed.into_diagnostic();
+                    }
+                }
+            };
+            if observed.object_id() != sandbox_id {
+                return Err(sandbox_replaced_report(name));
+            }
+            let (_, polled_owner) =
+                wait_for_sandbox_ready(client, observed, workspace, Some(wait)).await?;
+            Ok(polled_owner.or(fetched_owner))
+        }
+        .await;
+        outcome.wrap_err(context)
+    }
+    .boxed()
+}
+
+/// Send one exec request, retrying once without routing when no gateway
+/// received it.
+async fn send_exec(
+    client: &mut GrpcClient,
+    request: ExecSandboxRequest,
+    replica: Option<&AsciiMetadataValue>,
+) -> std::result::Result<tonic::Response<tonic::Streaming<ExecSandboxEvent>>, Status> {
+    let retry = replica.is_some().then(|| request.clone());
+    match (
+        client.exec_sandbox(routed_to(request, replica)).await,
+        retry,
+    ) {
+        (Err(status), Some(unrouted)) if retry_unrouted(replica, &status) => {
+            client.exec_sandbox(unrouted).await
+        }
+        (response, _) => response,
+    }
+}
+
+/// Raw interactive exec response, kept un-converted so a caller can still
+/// classify a gateway readiness rejection.
+type InteractiveExecResponse =
+    std::result::Result<tonic::Response<tonic::Streaming<ExecSandboxEvent>>, Status>;
+
+/// Send one interactive exec request, retrying once without routing when no
+/// gateway received it.
+///
+/// Returns the input sender the caller must keep alive for the stream's
+/// lifetime, alongside the raw response. Both the first attempt and the
+/// post-readiness resend go through here so the unrouted fallback cannot
+/// drift between them.
+async fn send_exec_interactive(
+    client: &mut GrpcClient,
+    start: &ExecSandboxInput,
+    replica: Option<&AsciiMetadataValue>,
+) -> Result<(
+    tokio::sync::mpsc::Sender<ExecSandboxInput>,
+    InteractiveExecResponse,
+)> {
+    use tokio_stream::wrappers::ReceiverStream;
+
+    let (tx, rx) = tokio::sync::mpsc::channel::<ExecSandboxInput>(64);
+    tx.send(start.clone()).await.into_diagnostic()?;
+    let response = client
+        .exec_sandbox_interactive(routed_to(ReceiverStream::new(rx), replica))
+        .await;
+    if let Err(status) = &response
+        && retry_unrouted(replica, status)
+    {
+        // No gateway received the first request, so the unrouted retry cannot
+        // double-start the command.
+        let (tx, rx) = tokio::sync::mpsc::channel::<ExecSandboxInput>(64);
+        tx.send(start.clone()).await.into_diagnostic()?;
+        let retried = client
+            .exec_sandbox_interactive(ReceiverStream::new(rx))
+            .await;
+        return Ok((tx, retried));
+    }
+    Ok((tx, response))
+}
+
 /// Execute a command in a running sandbox via gRPC, streaming output to the terminal.
 ///
 /// Returns the remote command's exit code, or an error if the event stream
@@ -2533,6 +3034,7 @@ pub async fn sandbox_exec_grpc(
     command: &[String],
     workdir: Option<&str>,
     timeout_seconds: u32,
+    exec_wait_timeout_secs: Option<u32>,
     tty_override: Option<bool>,
     environment: &HashMap<String, String>,
     no_login_shell: bool,
@@ -2542,29 +3044,22 @@ pub async fn sandbox_exec_grpc(
     let mut client = grpc_client(server, tls).await?;
 
     // Resolve sandbox name to id.
-    let response = client
-        .get_sandbox(with_owner_hint(GetSandboxRequest {
-            name: name.to_string(),
-            workspace_scope: Some(openshell_core::proto::workspace_selector(
-                workspace.to_string(),
-            )),
-        }))
+    let (sandbox, fetched_replica) = fetch_sandbox(&mut client, name, workspace)
         .await
         .into_diagnostic()?;
-    let replica = owner_replica(&response);
-    let sandbox = response
-        .into_inner()
-        .sandbox
-        .ok_or_else(|| miette::miette!("sandbox not found"))?;
+    let exec_wait_budget = resolve_exec_wait_timeout(exec_wait_timeout_secs);
+    let exec_wait =
+        (!exec_wait_budget.is_zero()).then(|| ExecWait::new(exec_wait_budget, jitter_seed()));
 
-    // Verify the sandbox is ready before issuing the exec.
-    if SandboxPhase::try_from(sandbox.phase()) != Ok(SandboxPhase::Ready) {
-        return Err(miette::miette!(
-            "sandbox '{}' is not ready (phase: {}); wait for it to reach Ready state",
-            name,
-            phase_name(sandbox.phase())
-        ));
-    }
+    // Wait for the sandbox to come back before collecting stdin or issuing
+    // anything: exec is not idempotent and piped input cannot be replayed. A
+    // supervisor takeover leaves a shared sandbox in `Provisioning` or
+    // `Starting` for ten to twenty seconds, and failing on the first
+    // observation turns that window into an instant error. Without a budget
+    // this only keeps the previous fail-fast behavior.
+    let (sandbox, polled_replica) =
+        wait_for_sandbox_ready(&mut client, sandbox, workspace, exec_wait).await?;
+    let mut replica = polled_replica.or(fetched_replica);
 
     // Resolve TTY mode: explicit --tty / --no-tty wins, otherwise auto-detect.
     let stdin_is_terminal = std::io::stdin().is_terminal();
@@ -2631,6 +3126,7 @@ pub async fn sandbox_exec_grpc(
         return sandbox_exec_streaming_grpc(
             client,
             &sandbox,
+            workspace,
             command,
             workdir,
             timeout_seconds,
@@ -2641,25 +3137,44 @@ pub async fn sandbox_exec_grpc(
             std::mem::take(&mut request.stdin),
             stdin_rest,
             replica.as_ref(),
+            exec_wait,
         )
         .await;
     }
 
-    // Make the streaming gRPC call.
-    let retry = replica.is_some().then(|| request.clone());
-    let mut stream = match (
-        client
-            .exec_sandbox(routed_to(request, replica.as_ref()))
-            .await,
-        retry,
-    ) {
-        (Err(status), Some(request)) if retry_unrouted(replica.as_ref(), &status) => {
-            client.exec_sandbox(request).await
+    // Send the exec, retrying once without routing only when no gateway
+    // received it.
+    //
+    // A Ready read can go stale before the gateway sees the request: when the
+    // supervisor died in that window, the gateway rejects with its own
+    // readiness gate before it opens the relay, so the command provably never
+    // started and nothing has been streamed. Wait again within the same budget
+    // in that one case, when the wait is on, and send the exec once more. Every
+    // other failure, including a relay timeout and a post-stream error, stays
+    // fatal.
+    let mut resend = exec_wait.map(|_| request.clone());
+    let mut response = send_exec(&mut client, request, replica.as_ref()).await;
+    let rejection = response
+        .as_ref()
+        .err()
+        .filter(|status| server_readiness_rejection(status))
+        .cloned();
+    if let (Some(wait), Some(request), Some(rejection)) = (exec_wait, resend.take(), rejection) {
+        if let Some(owner) = rewait_after_readiness_rejection(
+            &mut client,
+            name,
+            sandbox.object_id(),
+            workspace,
+            wait,
+            &rejection,
+        )
+        .await?
+        {
+            replica = Some(owner);
         }
-        (response, _) => response,
+        response = send_exec(&mut client, request, replica.as_ref()).await;
     }
-    .into_diagnostic()?
-    .into_inner();
+    let mut stream = response.into_diagnostic()?.into_inner();
 
     // Stream output to terminal in real-time.
     let mut exit_code = 0i32;
@@ -3123,6 +3638,7 @@ impl Drop for TaskGuard {
 async fn sandbox_exec_streaming_grpc(
     mut client: GrpcClient,
     sandbox: &Sandbox,
+    workspace: &str,
     command: &[String],
     workdir: Option<&str>,
     timeout_seconds: u32,
@@ -3133,11 +3649,11 @@ async fn sandbox_exec_streaming_grpc(
     stdin_prefix: Vec<u8>,
     stdin_rest: Option<tokio::sync::mpsc::Receiver<std::io::Result<Vec<u8>>>>,
     replica: Option<&AsciiMetadataValue>,
+    exec_wait: Option<ExecWait>,
 ) -> Result<i32> {
     #[cfg(unix)]
     use openshell_core::proto::ExecSandboxWindowResize;
-    use openshell_core::proto::{ExecSandboxInput, exec_sandbox_input};
-    use tokio_stream::wrappers::ReceiverStream;
+    use openshell_core::proto::exec_sandbox_input;
 
     let (cols, rows) = if tty {
         local_terminal_size().unwrap_or((80, 24))
@@ -3165,24 +3681,36 @@ async fn sandbox_exec_streaming_grpc(
         })),
     };
 
-    let (mut input_tx, input_rx) = tokio::sync::mpsc::channel::<ExecSandboxInput>(64);
-    input_tx.send(start.clone()).await.into_diagnostic()?;
-    let mut stream = match client
-        .exec_sandbox_interactive(routed_to(ReceiverStream::new(input_rx), replica))
-        .await
-    {
-        Err(status) if retry_unrouted(replica, &status) => {
-            let (tx, rx) = tokio::sync::mpsc::channel::<ExecSandboxInput>(64);
-            tx.send(start).await.into_diagnostic()?;
-            input_tx = tx;
-            client
-                .exec_sandbox_interactive(ReceiverStream::new(rx))
-                .await
-        }
-        response => response,
+    let (mut input_tx, mut response) = send_exec_interactive(&mut client, &start, replica).await?;
+
+    // A Ready read can go stale before the gateway sees the start message, so
+    // the gateway can reject with its own readiness gate before it opens the
+    // relay: the command provably never started. The start message and the
+    // collected stdin prefix are replayable, so wait again within the same
+    // budget and resend once. Piped stdin that is still open (`stdin_rest`) is
+    // not replayable — its receiver is consumed once into the input channel —
+    // so that rejection stays fatal, as does every post-stream failure.
+    let rejection = response
+        .as_ref()
+        .err()
+        .filter(|status| server_readiness_rejection(status))
+        .cloned();
+    if let (Some(wait), Some(rejection), true) = (exec_wait, rejection, stdin_rest.is_none()) {
+        let owner = rewait_after_readiness_rejection(
+            &mut client,
+            sandbox.object_name(),
+            sandbox.object_id(),
+            workspace,
+            wait,
+            &rejection,
+        )
+        .await?;
+        let (tx, resend) =
+            send_exec_interactive(&mut client, &start, owner.as_ref().or(replica)).await?;
+        input_tx = tx;
+        response = resend;
     }
-    .into_diagnostic()?
-    .into_inner();
+    let mut stream = response.into_diagnostic()?.into_inner();
 
     // Raw mode is only appropriate for an interactive terminal, not a pipe.
     let raw_guard = if tty && stdin_is_terminal {
@@ -3402,6 +3930,7 @@ pub async fn sandbox_list(
     ids_only: bool,
     names_only: bool,
     label_selector: Option<&str>,
+    parent: Option<&str>,
     output: &str,
     workspace: &str,
     all_workspaces: bool,
@@ -3414,6 +3943,7 @@ pub async fn sandbox_list(
             page_size,
             page_token: page_token.to_string(),
             label_selector: label_selector.unwrap_or("").to_string(),
+            parent: parent.unwrap_or_default().to_string(),
             workspace_scope: Some(if all_workspaces {
                 openshell_core::proto::all_workspaces_selector()
             } else {
@@ -3424,6 +3954,9 @@ pub async fn sandbox_list(
         .into_diagnostic()?;
 
     let response = response.into_inner();
+    if parent.is_some() {
+        ensure_parent_filter_was_applied(&response)?;
+    }
     let next_page_token = response.next_page_token;
     let sandboxes = response.sandboxes;
 
@@ -3482,26 +4015,53 @@ pub async fn sandbox_list(
         0
     };
 
-    // Print header
-    if all_workspaces {
-        println!(
-            "{:<ws_width$}  {:<name_width$}  {:<created_width$}  {}",
-            "WORKSPACE".bold(),
-            "NAME".bold(),
-            "CREATED".bold(),
-            "PHASE".bold(),
-        );
+    // A PARENT column only when the page holds a child, so lists without
+    // children look as before.
+    let parent_labels = if sandboxes.iter().any(|s| s.parent.is_some()) {
+        Some(parent_column_labels(&mut client, &sandboxes).await)
     } else {
-        println!(
-            "{:<name_width$}  {:<created_width$}  {}",
-            "NAME".bold(),
-            "CREATED".bold(),
-            "PHASE".bold(),
-        );
-    }
+        None
+    };
+    let parent_cell = |sandbox: &Sandbox| -> String {
+        sandbox.parent.as_ref().map_or_else(
+            || "-".to_string(),
+            |parent| {
+                parent_labels
+                    .as_ref()
+                    .and_then(|labels| labels.get(&parent.id).cloned())
+                    .unwrap_or_else(|| parent.name.clone())
+            },
+        )
+    };
+    let parent_width = parent_labels.as_ref().map_or(0, |_| {
+        sandboxes
+            .iter()
+            .map(|s| parent_cell(s).len())
+            .max()
+            .unwrap_or(6)
+            .max(6)
+    });
+
+    // Print header
+    let ws_header = if all_workspaces {
+        format!("{:<ws_width$}  ", "WORKSPACE".bold())
+    } else {
+        String::new()
+    };
+    let parent_header = if parent_labels.is_some() {
+        format!("{:<parent_width$}  ", "PARENT".bold())
+    } else {
+        String::new()
+    };
+    println!(
+        "{ws_header}{:<name_width$}  {parent_header}{:<created_width$}  {}",
+        "NAME".bold(),
+        "CREATED".bold(),
+        "PHASE".bold(),
+    );
 
     // Print rows
-    for sandbox in sandboxes {
+    for sandbox in &sandboxes {
         let phase = phase_name(sandbox.phase());
         let phase_colored = match SandboxPhase::try_from(sandbox.phase()) {
             Ok(SandboxPhase::Ready | SandboxPhase::Completed) => phase.green().to_string(),
@@ -3524,22 +4084,22 @@ pub async fn sandbox_list(
                 .as_ref()
                 .map_or(0, |m| proto_timestamp_ms(m.created_time.as_ref())),
         );
-        if all_workspaces {
-            println!(
-                "{:<ws_width$}  {:<name_width$}  {:<created_width$}  {}",
-                sandbox.object_workspace().to_string(),
-                sandbox.object_name().to_string(),
-                created,
-                phase_colored,
-            );
+        let ws_cell = if all_workspaces {
+            format!("{:<ws_width$}  ", sandbox.object_workspace())
         } else {
-            println!(
-                "{:<name_width$}  {:<created_width$}  {}",
-                sandbox.object_name().to_string(),
-                created,
-                phase_colored,
-            );
-        }
+            String::new()
+        };
+        let parent_cell = if parent_labels.is_some() {
+            format!("{:<parent_width$}  ", parent_cell(sandbox))
+        } else {
+            String::new()
+        };
+        println!(
+            "{ws_cell}{:<name_width$}  {parent_cell}{:<created_width$}  {}",
+            sandbox.object_name(),
+            created,
+            phase_colored,
+        );
     }
 
     Ok(())
@@ -3669,7 +4229,107 @@ fn sandbox_to_json(sandbox: &Sandbox) -> serde_json::Value {
         "configuration_admission": admission,
         "provisioning": provisioning,
         "created_from_workload_template": created_from_workload_template,
+        "parent": sandbox.parent.as_ref().map(|parent| serde_json::json!({
+            "name": parent.name,
+            "id": parent.id,
+        })),
     })
+}
+
+/// The PARENT column for one parent id, given the sandbox currently holding
+/// the parent's name, or the error from looking it up. Only "not found" or a
+/// different id means the parent was deleted; any other error keeps the
+/// recorded name.
+fn parent_column_label(
+    parent: &openshell_core::proto::SandboxParent,
+    lookup: Result<Option<&str>, Code>,
+) -> String {
+    match lookup {
+        Ok(Some(id)) if id == parent.id => parent.name.clone(),
+        Ok(_) | Err(Code::NotFound) => format!("deleted ({})", parent.id),
+        Err(_) => parent.name.clone(),
+    }
+}
+
+/// Check that a list by parent was filtered. A gateway that supports child
+/// sandboxes names the parent it listed in its reply. One that predates them
+/// ignores the filter, returns the workspace's sandboxes, and names none.
+fn ensure_parent_filter_was_applied(
+    response: &openshell_core::proto::ListSandboxesResponse,
+) -> Result<()> {
+    if response.parent.is_some() {
+        return Ok(());
+    }
+    Err(miette::miette!(
+        "this gateway does not support child sandboxes: it ignored `--parent`. Upgrade the gateway, then try again"
+    ))
+}
+
+/// Check that the gateway knows about parents before a create names one. A
+/// gateway that predates child sandboxes ignores the field and would create
+/// an independent sandbox under the ordinary rules, so nothing is sent to it.
+/// A gateway that supports them also says here when the parent is missing,
+/// before anything is staged.
+async fn ensure_gateway_supports_parent(
+    client: &mut GrpcClient,
+    parent: &str,
+    workspace: &str,
+) -> Result<()> {
+    let response = client
+        .list_sandboxes(ListSandboxesRequest {
+            page_size: 1,
+            parent: parent.to_string(),
+            workspace_scope: Some(openshell_core::proto::workspace_selector(workspace)),
+            ..Default::default()
+        })
+        .await
+        .map_err(|status| {
+            if status.code() == Code::NotFound {
+                miette::miette!("parent sandbox '{parent}' not found")
+            } else {
+                miette::miette!("failed to look up parent sandbox '{parent}': {status}")
+            }
+        })?
+        .into_inner();
+    ensure_parent_filter_was_applied(&response)
+}
+
+/// PARENT column labels by parent id. A parent listed in the same response
+/// needs no lookup; any other is looked up once by name.
+async fn parent_column_labels(
+    client: &mut GrpcClient,
+    sandboxes: &[Sandbox],
+) -> HashMap<String, String> {
+    let mut labels = HashMap::new();
+    for sandbox in sandboxes {
+        let Some(parent) = sandbox.parent.as_ref() else {
+            continue;
+        };
+        if labels.contains_key(&parent.id) {
+            continue;
+        }
+        let label = if sandboxes.iter().any(|s| s.object_id() == parent.id) {
+            parent.name.clone()
+        } else {
+            let lookup = client
+                .get_sandbox(GetSandboxRequest {
+                    name: parent.name.clone(),
+                    workspace_scope: Some(openshell_core::proto::workspace_selector(
+                        sandbox.object_workspace(),
+                    )),
+                })
+                .await;
+            match lookup {
+                Ok(response) => {
+                    let current = response.into_inner().sandbox;
+                    parent_column_label(parent, Ok(current.as_ref().map(ObjectId::object_id)))
+                }
+                Err(status) => parent_column_label(parent, Err(status.code())),
+            }
+        };
+        labels.insert(parent.id.clone(), label);
+    }
+    labels
 }
 
 fn sandbox_condition_to_json(condition: &SandboxCondition) -> serde_json::Value {
@@ -4539,6 +5199,9 @@ pub async fn sandbox_delete(
 ) -> Result<()> {
     let mut client = grpc_client(server, tls).await?;
 
+    // Roots that had a child in the `--all` listing. Their children are
+    // deleted first, and the gateway refuses a root until those deletes finish.
+    let mut roots_with_children = HashSet::new();
     let names_to_delete: Vec<String> = if all {
         let mut page_token = String::new();
         let mut sandboxes = Vec::new();
@@ -4548,6 +5211,7 @@ pub async fn sandbox_delete(
                     page_size: 1000,
                     page_token,
                     label_selector: String::new(),
+                    parent: String::new(),
                     workspace_scope: Some(openshell_core::proto::workspace_selector(workspace)),
                 })
                 .await
@@ -4563,6 +5227,14 @@ pub async fn sandbox_delete(
             println!("No sandboxes to delete.");
             return Ok(());
         }
+        // A root cannot be deleted while it has children.
+        sandboxes.sort_by_key(|sandbox| sandbox.parent.is_none());
+        roots_with_children.extend(
+            sandboxes
+                .iter()
+                .filter_map(|sandbox| sandbox.parent.as_ref())
+                .map(|parent| parent.name.clone()),
+        );
         sandboxes
             .into_iter()
             .map(|s| s.object_name().to_string())
@@ -4583,6 +5255,9 @@ pub async fn sandbox_delete(
             }
         }
 
+        if roots_with_children.contains(name) {
+            wait_for_child_deletes(&mut client, workspace, name).await;
+        }
         let response = match client
             .delete_sandbox(DeleteSandboxRequest {
                 request_id: String::new(),
@@ -4627,6 +5302,54 @@ pub async fn sandbox_delete(
     }
 
     aggregate_delete_failures("sandbox", &failures)
+}
+
+/// How long `sandbox delete --all` waits for a root's children to finish
+/// deleting.
+const CHILD_DELETE_WAIT: Duration = Duration::from_mins(2);
+
+/// Wait until a root has no children left whose delete has started, since the
+/// gateway refuses to delete a root while any child remains. Only `--all`
+/// waits, and only on a root whose children it just deleted. Returns at once
+/// when a child is not being deleted or the children cannot be listed, and
+/// after [`CHILD_DELETE_WAIT`]; the delete then reports why it is refused.
+async fn wait_for_child_deletes(client: &mut GrpcClient, workspace: &str, name: &str) {
+    let deadline = Instant::now() + CHILD_DELETE_WAIT;
+    let mut announced = false;
+    loop {
+        let Ok(response) = client
+            .list_sandboxes(ListSandboxesRequest {
+                page_size: 1000,
+                page_token: String::new(),
+                label_selector: String::new(),
+                parent: name.to_string(),
+                workspace_scope: Some(openshell_core::proto::workspace_selector(workspace)),
+            })
+            .await
+        else {
+            return;
+        };
+        let children = response.into_inner().sandboxes;
+        let all_deleting = children
+            .iter()
+            .all(|child| child.phase() == SandboxPhase::Deleting as i32);
+        if children.is_empty() || !all_deleting || Instant::now() >= deadline {
+            return;
+        }
+        if !announced {
+            let noun = if children.len() == 1 {
+                "child sandbox"
+            } else {
+                "child sandboxes"
+            };
+            eprintln!(
+                "Waiting for {} {noun} of {name} to finish deleting",
+                children.len()
+            );
+            announced = true;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
 }
 
 /// Stop a sandbox while retaining its persistent workspace.
@@ -7409,6 +8132,22 @@ fn format_log_line(log: &openshell_core::proto::SandboxLogLine) -> String {
 // Network rule commands
 // ---------------------------------------------------------------------------
 
+/// Keep review values on one line and preserve printable text, including paths.
+fn rule_review_text(value: &str) -> String {
+    let mut text = String::with_capacity(value.len());
+    for c in value.chars() {
+        // Unicode line separators and bidi controls are outside the C0/C1 sets.
+        if c.is_control()
+            || matches!(c, '\u{061c}' | '\u{200e}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        {
+            text.extend(c.escape_default());
+        } else {
+            text.push(c);
+        }
+    }
+    text
+}
+
 /// Show network rules for a sandbox.
 pub async fn sandbox_draft_get(
     server: &str,
@@ -7451,57 +8190,76 @@ pub async fn sandbox_draft_get(
             "pending" => chunk.status.yellow().to_string(),
             "approved" => chunk.status.green().to_string(),
             "rejected" => chunk.status.red().to_string(),
-            _ => chunk.status.clone(),
+            _ => rule_review_text(&chunk.status),
         };
 
-        println!("  {} {}", "Chunk:".dimmed(), chunk.id);
+        println!("  {} {}", "Chunk:".dimmed(), rule_review_text(&chunk.id));
         println!("  {} {}", "Status:".dimmed(), status_colored);
-        println!("  {} {}", "Rule:".dimmed(), chunk.rule_name);
+        println!(
+            "  {} {}",
+            "Rule:".dimmed(),
+            rule_review_text(&chunk.rule_name)
+        );
         if !chunk.binary.is_empty() {
-            println!("  {} {}", "Binary:".dimmed(), chunk.binary);
+            println!(
+                "  {} {}",
+                "Binary:".dimmed(),
+                rule_review_text(&chunk.binary)
+            );
         }
         println!(
             "  {} {:.0}%",
             "Confidence:".dimmed(),
             chunk.confidence * 100.0
         );
-        println!("  {} {}", "Rationale:".dimmed(), chunk.rationale);
+        println!(
+            "  {} {}",
+            "Rationale:".dimmed(),
+            rule_review_text(&chunk.rationale)
+        );
 
         if !chunk.security_notes.is_empty() {
             println!(
                 "  {} {}",
                 "Security:".dimmed(),
-                chunk.security_notes.yellow()
+                rule_review_text(&chunk.security_notes).yellow()
             );
         }
         if !chunk.validation_result.is_empty() {
             println!(
                 "  {} {}",
                 "Prover:".dimmed(),
-                chunk.validation_result.cyan()
+                rule_review_text(&chunk.validation_result).cyan()
             );
         }
         if !chunk.application_error.is_empty() {
             println!(
                 "  {} {}",
                 "Application:".dimmed(),
-                chunk.application_error.red()
+                rule_review_text(&chunk.application_error).red()
             );
         }
         if !chunk.candidate_effective_policy_hash.is_empty() {
             println!(
-                "  {} {}",
+                "  {} {:.12}",
                 "Candidate:".dimmed(),
-                &chunk.candidate_effective_policy_hash
-                    [..12.min(chunk.candidate_effective_policy_hash.len())]
+                rule_review_text(&chunk.candidate_effective_policy_hash)
             );
         }
 
         if let Some(ref rule) = chunk.proposed_rule {
-            println!("  {} {}", "Endpoints:".dimmed(), format_endpoints(rule));
+            println!(
+                "  {} {}",
+                "Endpoints:".dimmed(),
+                rule_review_text(&format_endpoints(rule))
+            );
             if !rule.binaries.is_empty() {
                 let bins: Vec<&str> = rule.binaries.iter().map(|b| b.path.as_str()).collect();
-                println!("  {} {}", "Binaries:".dimmed(), bins.join(", "));
+                println!(
+                    "  {} {}",
+                    "Binaries:".dimmed(),
+                    rule_review_text(&bins.join(", "))
+                );
             }
         }
 
@@ -7757,16 +8515,17 @@ fn format_endpoints(rule: &openshell_core::proto::NetworkPolicyRule) -> String {
         .join(", ")
 }
 
-/// Render an endpoint as `host:port [layer, …allows…, …denies…]` so a reader
-/// can tell L4-only access apart from a method/path-scoped L7 grant. The L7
-/// fields (`protocol: rest`, `rules`, `access`) materially change what gets
-/// allowed; surfacing them in the default text output is what makes
-/// `openshell rule get` useful for approval review.
+/// Show the ports, protocol, and applicable L7 settings for proposal review.
 fn format_endpoint(endpoint: &openshell_core::proto::NetworkEndpoint) -> String {
-    let host_port = if endpoint.port > 0 {
-        format!("{}:{}", endpoint.host, endpoint.port)
-    } else {
+    let ports = openshell_policy::effective_endpoint_ports(endpoint)
+        .iter()
+        .map(u32::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
+    let host_port = if ports.is_empty() {
         endpoint.host.clone()
+    } else {
+        format!("{}:{ports}", endpoint.host)
     };
 
     let mut tags: Vec<String> = Vec::new();
@@ -7781,6 +8540,13 @@ fn format_endpoint(endpoint: &openshell_core::proto::NetworkEndpoint) -> String 
         return format!("{host_port} [{layer_tag}, no HTTP method/path filter]");
     }
     tags.push(layer_tag.to_string());
+    let enforcement = match openshell_policy::network_enforcement_mode_to_str(endpoint.enforcement)
+    {
+        Some("") => "audit (default)".to_string(),
+        Some(mode) => mode.to_string(),
+        None => format!("unknown({})", endpoint.enforcement),
+    };
+    tags.push(format!("enforcement={enforcement}"));
 
     if endpoint.access != 0 {
         tags.push(format!(
@@ -7809,16 +8575,17 @@ fn format_endpoint(endpoint: &openshell_core::proto::NetworkEndpoint) -> String 
 mod tests {
     use super::{
         CreateAttemptPlan, CreateRetry, ForwardTcpConnectionError, MAX_CREATE_RETRY_TIMEOUT_SECS,
-        PolicyGetView, ProvisioningStep, build_sandbox_resource_limits, create_retry_annotation,
-        deadline_after, format_endpoint, format_log_line, forward_requires_session_token,
-        git_sync_files, has_main_process_result, parse_cli_setting_value,
-        parse_credential_expiry_cli_value, parse_driver_config_json, parse_env_from_pairs,
-        parse_secret_material_env_pairs, policy_revision_list_json, policy_revision_to_json,
-        proto_execution_timeout, provisioning_blocker_message, provisioning_timeout_message,
-        relay_local_socket, resolve_create_retry_timeout, resolve_from,
-        rootfs_tar_sources_supported_for_gateway, sandbox_should_persist, sandbox_upload_plan,
-        service_endpoint_to_json, service_status_error, service_url_for_gateway,
-        workspace_member_to_json,
+        MAX_EXEC_WAIT_TIMEOUT_SECS, PolicyGetView, ProvisioningStep, build_sandbox_resource_limits,
+        create_retry_annotation, deadline_after, format_endpoint, format_log_line,
+        forward_requires_session_token, git_sync_files, has_main_process_result,
+        parse_cli_setting_value, parse_credential_expiry_cli_value, parse_driver_config_json,
+        parse_env_from_pairs, parse_secret_material_env_pairs, policy_revision_list_json,
+        policy_revision_to_json, proto_execution_timeout, provisioning_blocker_message,
+        provisioning_timeout_message, relay_local_socket, resolve_create_retry_timeout,
+        resolve_exec_wait_timeout, resolve_from, rewait_stopped_report,
+        rootfs_tar_sources_supported_for_gateway, sandbox_not_ready_report, sandbox_should_persist,
+        sandbox_upload_plan, server_readiness_rejection, service_endpoint_to_json,
+        service_status_error, service_url_for_gateway, workspace_member_to_json,
     };
     use openshell_core::proto::TcpForwardFrame;
 
@@ -7923,6 +8690,78 @@ mod tests {
         let expected = update.clone();
         keep_policy_api_configuration(&mut update, yaml);
         assert_eq!(update, expected);
+    }
+
+    #[test]
+    fn the_parent_column_shows_deleted_only_when_the_parent_is_gone() {
+        use super::parent_column_label;
+        use tonic::Code;
+
+        let parent = openshell_core::proto::SandboxParent {
+            name: "lead".to_string(),
+            id: "lead-id".to_string(),
+        };
+        assert_eq!(parent_column_label(&parent, Ok(Some("lead-id"))), "lead");
+        // A new root under the old name is not this child's parent.
+        assert_eq!(
+            parent_column_label(&parent, Ok(Some("new-id"))),
+            "deleted (lead-id)"
+        );
+        assert_eq!(
+            parent_column_label(&parent, Err(Code::NotFound)),
+            "deleted (lead-id)"
+        );
+        assert_eq!(parent_column_label(&parent, Err(Code::Unavailable)), "lead");
+        assert_eq!(
+            parent_column_label(&parent, Err(Code::PermissionDenied)),
+            "lead"
+        );
+    }
+
+    #[test]
+    fn sandbox_json_includes_the_parent() {
+        use openshell_core::proto::{Sandbox, SandboxParent};
+
+        let root = Sandbox::default();
+        assert!(super::sandbox_to_json(&root)["parent"].is_null());
+
+        let child = Sandbox {
+            parent: Some(SandboxParent {
+                name: "lead".to_string(),
+                id: "lead-id".to_string(),
+            }),
+            ..Default::default()
+        };
+        let json = super::sandbox_to_json(&child);
+        assert_eq!(json["parent"]["name"], "lead");
+        assert_eq!(json["parent"]["id"], "lead-id");
+    }
+
+    #[test]
+    fn a_child_create_ignores_the_policy_env_var_with_a_note() {
+        use super::{IGNORED_POLICY_ENV_NOTE, create_request_policy};
+
+        // The path does not exist, so any attempt to read it fails.
+        let missing = "/nonexistent/openshell-policy.yaml";
+        let (policy, note) = create_request_policy(Some("lead"), None, Some(missing))
+            .expect("a child create never reads the env policy");
+        assert!(policy.is_none());
+        assert_eq!(note, Some(IGNORED_POLICY_ENV_NOTE));
+
+        assert!(create_request_policy(None, None, Some(missing)).is_err());
+        assert_eq!(
+            create_request_policy(Some("lead"), None, None).unwrap().1,
+            None
+        );
+    }
+
+    #[test]
+    fn a_child_create_sends_each_provider_once() {
+        let names = |list: &[&str]| list.iter().map(ToString::to_string).collect::<Vec<_>>();
+        assert_eq!(
+            super::child_provider_names(&names(&["github", "slack", "github"])),
+            names(&["github", "slack"])
+        );
     }
 
     #[test]
@@ -8176,6 +9015,155 @@ mod tests {
                 });
         }
     }
+
+    #[test]
+    fn exec_wait_timeout_prefers_the_flag_then_the_environment() {
+        assert_eq!(resolve_exec_wait_timeout(Some(5)), Duration::from_secs(5));
+        assert_eq!(
+            resolve_exec_wait_timeout(Some(0)),
+            Duration::ZERO,
+            "--exec-wait-timeout 0 disables the wait"
+        );
+        assert_eq!(
+            resolve_exec_wait_timeout(Some(u32::MAX)),
+            Duration::from_secs(MAX_EXEC_WAIT_TIMEOUT_SECS),
+            "the flag is clamped to 24 hours like the environment"
+        );
+        Environment::new()
+            .set("OPENSHELL_EXEC_WAIT_TIMEOUT", "7")
+            .run(|| {
+                assert_eq!(
+                    resolve_exec_wait_timeout(None),
+                    Duration::from_secs(7),
+                    "the environment supplies the budget when the flag is absent"
+                );
+                assert_eq!(
+                    resolve_exec_wait_timeout(Some(3)),
+                    Duration::from_secs(3),
+                    "the flag wins over the environment"
+                );
+            });
+        Environment::new()
+            .remove("OPENSHELL_EXEC_WAIT_TIMEOUT")
+            .run(|| {
+                assert_eq!(
+                    resolve_exec_wait_timeout(None),
+                    Duration::from_secs(45),
+                    "the wait stays on by default"
+                );
+            });
+        Environment::new()
+            .set("OPENSHELL_EXEC_WAIT_TIMEOUT", "0")
+            .run(|| {
+                assert_eq!(
+                    resolve_exec_wait_timeout(None),
+                    Duration::ZERO,
+                    "a zero environment budget disables the wait"
+                );
+            });
+        for value in ["90000", "18446744073709551615", "18446744073709551616"] {
+            Environment::new()
+                .set("OPENSHELL_EXEC_WAIT_TIMEOUT", value)
+                .run(|| {
+                    assert_eq!(
+                        resolve_exec_wait_timeout(None),
+                        Duration::from_secs(MAX_EXEC_WAIT_TIMEOUT_SECS),
+                        "an oversized environment budget is clamped to 24 hours, \
+                         including a value above u64::MAX"
+                    );
+                });
+        }
+        for value in ["abc", "-1"] {
+            Environment::new()
+                .set("OPENSHELL_EXEC_WAIT_TIMEOUT", value)
+                .run(|| {
+                    assert_eq!(
+                        resolve_exec_wait_timeout(None),
+                        Duration::from_secs(45),
+                        "an unparseable environment budget falls back to the default"
+                    );
+                });
+        }
+    }
+
+    #[test]
+    fn only_the_gateways_pre_relay_rejection_counts_as_not_ready() {
+        // The current gateway attaches SANDBOX_NOT_READY, so the classification
+        // holds even if either side rewords the prose.
+        assert!(server_readiness_rejection(
+            &openshell_core::rpc_error::failed_precondition(
+                openshell_core::rpc_error::SANDBOX_NOT_READY,
+                "sandbox is not ready"
+            )
+        ));
+        assert!(server_readiness_rejection(
+            &openshell_core::rpc_error::failed_precondition(
+                openshell_core::rpc_error::SANDBOX_NOT_READY,
+                "sandbox not ready yet"
+            )
+        ));
+        // A structured reason under another name is a different rejection, even
+        // when its prose happens to match the gate's.
+        assert!(!server_readiness_rejection(
+            &openshell_core::rpc_error::failed_precondition(
+                "SOMETHING_ELSE",
+                "sandbox is not ready"
+            )
+        ));
+        // An older gateway sends only the bare message, so keep the exact-match
+        // fallback for it.
+        assert!(server_readiness_rejection(&Status::failed_precondition(
+            "sandbox is not ready"
+        )));
+        // The CLI's own failure carries the phase and a hint; it must never be
+        // mistaken for the gateway's pre-start rejection.
+        assert!(!server_readiness_rejection(&Status::failed_precondition(
+            "sandbox 'a' is not ready (phase: Provisioning); wait for it to reach Ready state"
+        )));
+        for other in [
+            Status::unavailable("sandbox is not ready"),
+            Status::internal("sandbox is not ready"),
+        ] {
+            assert!(
+                !server_readiness_rejection(&other),
+                "only failed_precondition is the readiness gate"
+            );
+        }
+    }
+
+    #[test]
+    fn not_ready_report_appends_the_wait_suffix_only_when_given_one() {
+        use openshell_core::proto::SandboxPhase;
+
+        // A terminal phase never had a wait, so its failure carries no suffix.
+        assert_eq!(
+            sandbox_not_ready_report("x", SandboxPhase::Stopped, None).to_string(),
+            "sandbox 'x' is not ready (phase: Stopped); wait for it to reach Ready state"
+        );
+        // A waitable phase whose wait ran out names the budget and last phase
+        // without turning the timeout into a terminal-state message.
+        assert_eq!(
+            sandbox_not_ready_report(
+                "x",
+                SandboxPhase::Provisioning,
+                Some(" (exec wait stopped after 45s; last observed phase: Provisioning)"),
+            )
+            .to_string(),
+            "sandbox 'x' is not ready (phase: Provisioning) (exec wait stopped after 45s; last observed phase: Provisioning); wait for it to reach Ready state"
+        );
+    }
+
+    #[test]
+    fn rewait_stopped_report_never_names_the_pre_rejection_phase() {
+        // The rewait's entry read can stop before it observes a phase, and the
+        // snapshot that passed the wait is always Ready; naming it would
+        // produce a contradictory "not ready (phase: Ready)".
+        let message = rewait_stopped_report("x", Duration::from_secs(3)).to_string();
+        assert!(message.contains("after 3s"), "{message}");
+        assert!(message.contains("without observing a phase"), "{message}");
+        assert!(!message.contains("phase: Ready"), "{message}");
+    }
+
     use crate::TEST_ENV_LOCK;
     use crate::commands::common::{
         parse_credential_expiry_pairs, parse_credential_pairs, progress_step_from_metadata,
@@ -8381,6 +9369,17 @@ mod tests {
                     parsed.get("NAV_PARSE_CREDENTIAL_TEST_KEY"),
                     Some(&"from-env".to_string())
                 );
+            });
+    }
+
+    #[test]
+    fn parse_credential_pairs_preserves_explicit_empty_value_for_removal() {
+        Environment::new()
+            .set("NAV_PARSE_CREDENTIAL_TO_REMOVE", "existing")
+            .run(|| {
+                let parsed = parse_credential_pairs(&["NAV_PARSE_CREDENTIAL_TO_REMOVE=".into()])
+                    .expect("empty value removes the credential on update");
+                assert_eq!(parsed["NAV_PARSE_CREDENTIAL_TO_REMOVE"], "");
             });
     }
 
@@ -9804,7 +10803,9 @@ mod tests {
 
     #[test]
     fn format_endpoint_distinguishes_l4_from_l7_rest() {
-        use openshell_core::proto::{L7Allow, L7DenyRule, L7Rule, NetworkEndpoint};
+        use openshell_core::proto::{
+            L7Allow, L7DenyRule, L7Rule, NetworkEndpoint, NetworkEnforcementMode,
+        };
 
         let l4 = NetworkEndpoint {
             host: "host.example.test".to_string(),
@@ -9843,13 +10844,14 @@ mod tests {
         };
         assert_eq!(
             format_endpoint(&l7_readonly),
-            "host.example.test:443 [L7 rest, access=read-only]"
+            "host.example.test:443 [L7 rest, enforcement=audit (default), access=read-only]"
         );
 
         let l7_scoped = NetworkEndpoint {
             host: "host.example.test".to_string(),
             port: 443,
             protocol: "rest".to_string(),
+            enforcement: NetworkEnforcementMode::Enforce as i32,
             rules: vec![L7Rule {
                 allow: Some(L7Allow {
                     method: "PUT".to_string(),
@@ -9866,7 +10868,35 @@ mod tests {
         };
         assert_eq!(
             format_endpoint(&l7_scoped),
-            "host.example.test:443 [L7 rest, allow PUT /v1/example/resource, deny DELETE /v1/example/resource]"
+            "host.example.test:443 [L7 rest, enforcement=enforce, allow PUT /v1/example/resource, deny DELETE /v1/example/resource]"
+        );
+    }
+
+    #[test]
+    fn format_endpoint_shows_ports_and_enforcement() {
+        use openshell_core::proto::{NetworkEndpoint, NetworkEnforcementMode};
+
+        let mut endpoint = NetworkEndpoint {
+            host: "host.example.test".into(),
+            ports: vec![443],
+            protocol: "rest".into(),
+            enforcement: NetworkEnforcementMode::Audit as i32,
+            ..Default::default()
+        };
+        assert_eq!(
+            format_endpoint(&endpoint),
+            "host.example.test:443 [L7 rest, enforcement=audit]"
+        );
+        endpoint.ports.push(8443);
+        endpoint.port = 80;
+        assert_eq!(
+            format_endpoint(&endpoint),
+            "host.example.test:443,8443 [L7 rest, enforcement=audit]"
+        );
+        endpoint.enforcement = NetworkEnforcementMode::Enforce as i32;
+        assert_eq!(
+            format_endpoint(&endpoint),
+            "host.example.test:443,8443 [L7 rest, enforcement=enforce]"
         );
     }
 

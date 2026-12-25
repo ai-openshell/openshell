@@ -77,7 +77,7 @@ client certificates and private keys stay outside the sandbox boundary.
 
 ### Extension Drivers
 
-Any name other than a built-in driver selects an extension driver. Point the gateway at the Unix socket where the driver listens:
+Any name other than a built-in driver selects an extension driver. Point the gateway at the Unix socket where the driver listens (on Windows, a local named pipe):
 
 ```toml
 [openshell.gateway]
@@ -87,7 +87,7 @@ compute_driver = "kyma"
 socket_path = "/run/openshell/kyma.sock"
 ```
 
-The gateway does not start or supervise extension drivers. Restrict the socket so only the gateway user can access it.
+The gateway does not start or supervise extension drivers. Restrict the socket so only the gateway user can access it. On Windows, set `socket_path` to a local named pipe such as `'\\.\pipe\kyma-compute-driver'` and run the driver and the gateway as the same account; see [Drivers](/extensibility/drivers).
 
 ## Size Sandboxes
 
@@ -298,6 +298,11 @@ On Linux with a non-root gateway, the sandbox can create files in a read-write m
 
 The Kubernetes driver runs sandboxes as pods in a sandbox namespace. It requires the [Agent Sandbox](https://github.com/kubernetes-sigs/agent-sandbox) controller. Install the gateway with the Helm chart; see [Kubernetes setup](/kubernetes/setup).
 
+For injected mesh proxies, the administrator-owned
+[`trusted_sidecar` contract](/how-it-works/gateways/configuration#trusted-sidecar-admission)
+preserves workload credential isolation. It is disabled by default. See
+[Istio](/kubernetes/istio) for the Istio CNI with sidecars example and compatibility limits.
+
 <Warning>
 The cluster CNI must enforce `NetworkPolicy` in every sandbox namespace. Without it, sandbox pods can bypass OpenShell network policy.
 
@@ -315,8 +320,11 @@ Only the OpenShell gateway and the Agent Sandbox controller should be able to ma
 | `client_tls_secret_name` | `server.tls.clientTlsSecretName` | Project or stage only `ca.crt` into supervisor Pods to authenticate the gateway. |
 | `sandbox_runtime_image` | `sandboxRuntime.image.*` | Override the sandbox runtime image. |
 | `supervisor_image` | `supervisor.image.*` | Override the supervisor image. |
-| `workspace_default_storage_size` | `server.workspaceDefaultStorageSize` | Default workspace PVC size. |
-| `workspace_storage_class` | `server.workspaceStorageClass` | `StorageClass` for workspace PVCs. Set this if the cluster has no default `StorageClass`. |
+| `workspace_volume` | `gatewayConfig["openshell.drivers.kubernetes"].workspace_volume` | `persistent_volume_claim` (default) or `empty_dir`. `empty_dir` needs no `StorageClass`. |
+| `workspace_default_storage_size` | `server.workspaceDefaultStorageSize` | Default workspace size: the PVC request, or the `empty_dir` size limit. |
+| `workspace_max_storage_size` | `gatewayConfig["openshell.drivers.kubernetes"].workspace_max_storage_size` | Upper bound for a per-sandbox `workspace_storage_size` override. Defaults to `10Gi`, or to `workspace_default_storage_size` when that is larger. |
+| `workspace_request_ephemeral_storage` | `gatewayConfig["openshell.drivers.kubernetes"].workspace_request_ephemeral_storage` | With `empty_dir`, request `ephemeral-storage` equal to the workspace size so sandboxes only schedule on nodes with that much free disk. Defaults to `false`. |
+| `workspace_storage_class` | `server.workspaceStorageClass` | `StorageClass` for workspace PVCs. Set this if the cluster has no default `StorageClass`. Ignored for `empty_dir`. |
 | `allowed_pod_annotations` | `gatewayConfig["openshell.drivers.kubernetes"].allowed_pod_annotations` | Pod annotation keys that sandbox templates may set, as exact keys or `<domain>/*` wildcards. Empty (default) rejects all template annotations. Keys under `openshell.ai` and `agents.x-k8s.io` are reserved and can't be allowlisted. |
 | `allowed_pod_labels` | `gatewayConfig["openshell.drivers.kubernetes"].allowed_pod_labels` | Pod label keys that sandbox templates may set, in the same format as `allowed_pod_annotations`. Empty (default) rejects all template labels. Labels select pods for NetworkPolicy rules and Services, so only allow keys that no other rule in the sandbox namespace selects on. |
 | `sandbox_uid` / `sandbox_gid` | `server.sandboxUid` / `server.sandboxGid` | Sandbox pod UID and GID. Takes priority over OpenShift SCC namespace annotations. `sandbox_gid` defaults to the UID. |
@@ -343,7 +351,7 @@ Workspace storage settings cannot change after a sandbox is created. Delete and 
 
 ### Kubernetes PVC Mounts
 
-Mount existing PersistentVolumeClaims into the agent container through driver config. Any mount under `/sandbox` replaces the default workspace PVC for that sandbox.
+Mount existing PersistentVolumeClaims into the agent container through driver config. Any mount under `/sandbox` replaces the default workspace volume for that sandbox.
 
 ```shell
 openshell sandbox create \
@@ -376,6 +384,58 @@ openshell sandbox create \
 | `containers.agent.volume_mounts[].sub_path` | Optional relative path within the PVC. |
 | `containers.agent.volume_mounts[].read_only` | Defaults to `true`. Read-write mounts require a read-write volume. |
 
+### Ephemeral Workspaces
+
+Set `workspace_volume = "empty_dir"` to back `/sandbox` with a size-capped `emptyDir` instead of a per-sandbox PVC. This runs on clusters with no dynamic provisioning or no default `StorageClass`, and kubelet reclaims the workspace with the pod. The init container still seeds `/sandbox` from the image on every pod start, and exceeding its size limit evicts the pod.
+
+<Warning>
+With `empty_dir`, files in `/sandbox` are deleted when the sandbox stops, restarts, is rescheduled, or is evicted. Store anything you need to keep outside the sandbox.
+</Warning>
+
+On gateways with `allow_driver_config = true`, a sandbox can override the gateway default per creation through `driver_config.kubernetes`:
+
+```shell
+openshell sandbox create \
+  --from registry.example.com/team/claude-code:1.0 \
+  --driver-config-json '{
+    "kubernetes": {
+      "workspace_volume": "empty_dir",
+      "workspace_storage_size": "5Gi"
+    }
+  }' \
+  -- claude
+```
+
+| Field | Description |
+|---|---|
+| `workspace_volume` | `persistent_volume_claim` or `empty_dir`. Overrides the gateway default for this sandbox. |
+| `workspace_storage_size` | Workspace size: the `emptyDir` size limit or the PVC request, as a positive decimal quantity such as `5Gi` or `500M`. Exponent notation is not accepted. Rejected when it exceeds the gateway `workspace_max_storage_size`. |
+
+### Kubernetes Image-Pull Secrets
+
+Select existing registry pull Secrets per sandbox through driver config. The
+gateway appends them to any operator-configured pull Secrets. This path is
+opt-in: because the selection arrives in driver config, the operator must enable
+both `allow_driver_config = true` and `allow_driver_config_image_pull_secrets =
+true`, and it is rejected in managed workspace mode. Each Secret is
+reference-only — the gateway never uploads or copies credentials — must already
+exist in the sandbox namespace, and must carry the same
+`openshell.ai/sandbox-attachable` and `openshell.ai/sandbox-attachable-workspace`
+labels as caller PVCs. List up to eight Secret names. Sandboxes that select pull
+Secrets are never served from a warm pool, and warm pool templates cannot select
+them.
+
+```shell
+openshell sandbox create \
+  --from registry.example.com/team/claude-code:1.0 \
+  --driver-config-json '{
+    "kubernetes": {
+      "pod": {"image_pull_secrets": ["acme-registry"]}
+    }
+  }' \
+  -- claude
+```
+
 ## Sandbox User Identity
 
 On Docker and Podman, set `process.run_as_user` and `process.run_as_group` in the creation policy to choose the sandbox user. Selectors accept `sandbox` or numeric IDs from `1` through `4294967294`. Kubernetes and MicroVM select the identity through driver configuration. When a field is unset, the driver supplies it:
@@ -391,5 +451,11 @@ MicroVM persists the resolved UID:GID with the writable overlay and retains it a
 On Docker and Podman, the image's `WORKDIR` becomes the workspace. Images with no `WORKDIR`, `/`, or `/sandbox` use `/sandbox`. Any other `WORKDIR` must exist in the image and be writable by the sandbox user. Kubernetes and MicroVM always use `/sandbox`.
 
 The default `/sandbox` workspace, which is also the sandbox user's `HOME`, belongs to the sandbox user, and other users cannot write to it. Docker, Podman, and Kubernetes create it with mode `0700`. MicroVM gives the image's `/sandbox` to the sandbox user and keeps the image's mode, so an image for MicroVM must not make `/sandbox` group- or world-writable. On Kubernetes, new sandboxes store the `seed-private-workspace` init command, which earlier `openshell-sandbox` binaries do not recognize; delete and recreate those sandboxes after rolling back to an earlier release.
+
+On Kubernetes, `workspace-init` copies the image's `/sandbox` into a new workspace on first use. If the image has no `/sandbox`, the workspace starts empty. Restarting with the same workspace preserves your changes.
+
+For new sandboxes, the copy runs as the sandbox UID with group 0. Restarting an existing sandbox keeps its stored init group. To use group 0 with an older template, back up your workspace and recreate the sandbox. For OpenShift images, give group 0 read access to files and read and execute access to directories under `/sandbox`, including `/sandbox` itself. The agent runs with its configured sandbox group, not group 0.
+
+Finish upgrading all gateway replicas before creating or restarting sandboxes with group 0 initialization. An older gateway can restart a sandbox with a binary that leaves newly copied files in group 0 instead of the sandbox group. Cluster admission policy must allow group 0 for `workspace-init`.
 
 Custom Docker and Podman workspaces use the workload container's writable layer, not a managed named volume. Files survive stop/start of the same container, but removing or replacing that container removes its workspace changes. Export files you need to retain before deleting the sandbox.

@@ -14,6 +14,7 @@
 //! external endpoint; it does not switch on driver names.
 
 mod auth;
+mod autoscaling;
 mod bus_sweeper;
 pub mod certgen;
 pub mod cli;
@@ -31,6 +32,7 @@ mod gateway_ocsf;
 mod gateway_ring;
 mod grpc;
 mod http;
+mod mcp;
 mod middleware;
 mod multiplex;
 mod network_trust;
@@ -38,6 +40,8 @@ mod ocsf_log;
 mod otel_tracing;
 mod pagination;
 mod persistence;
+#[cfg(feature = "experimental")]
+mod policy_analysis;
 pub(crate) mod policy_store;
 mod provider_profile_sources;
 mod provider_refresh;
@@ -52,6 +56,7 @@ mod spiffe_broker;
 mod ssh_identity;
 mod ssh_sessions;
 mod storage_proto;
+mod supervisor_drain;
 mod supervisor_owner;
 mod supervisor_pool;
 pub mod supervisor_session;
@@ -86,8 +91,6 @@ use std::collections::{BTreeMap, HashMap};
 use std::io::ErrorKind;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-#[cfg(test)]
-use std::sync::LazyLock;
 use std::sync::{
     Arc, Mutex, OnceLock,
     atomic::{AtomicBool, AtomicU64, Ordering},
@@ -96,10 +99,6 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 use tracing::{debug, error, info, warn};
-
-/// Serializes tests that assert on captured spans, which share one exporter.
-#[cfg(test)]
-pub(crate) static TEST_TRACING_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 
 pub(crate) fn install_jsonwebtoken_crypto_provider() {
     openshell_crypto::install_jwt_provider();
@@ -337,6 +336,10 @@ pub struct ServerState {
     /// Persistence store.
     pub store: Arc<Store>,
 
+    /// Symbolic analysis of Cedar policies.
+    #[cfg(feature = "experimental")]
+    pub(crate) policy_analysis: policy_analysis::PolicyAnalysis,
+
     /// Compute orchestration over the configured driver.
     pub compute: ComputeRuntime,
 
@@ -377,6 +380,7 @@ pub struct ServerState {
     /// Set once graceful gateway shutdown begins so stream handlers can
     /// distinguish expected transport closes from runtime failures.
     pub(crate) gateway_shutting_down: AtomicBool,
+    pub(crate) gateway_connections: supervisor_drain::GatewayConnections,
     /// Per-session delivery tasks for supervisor configuration.
     pub(crate) config_delivery: config_delivery::ConfigDelivery,
 
@@ -408,6 +412,7 @@ pub struct ServerState {
 
     /// Which gateway replica serves each shared supervisor, for placing them.
     pub supervisor_spread: Arc<supervisor_spread::SupervisorSpread>,
+    pub(crate) supervisor_session_config: supervisor_drain::SupervisorSessionsConfig,
 
     /// Validated built-in and operator-registered supervisor middleware.
     pub middleware_registry: Arc<MiddlewareRegistry>,
@@ -440,6 +445,9 @@ pub struct ServerState {
     /// Gateway-wide gRPC request rate limiter shared by every multiplex path.
     pub(crate) grpc_rate_limiter: Option<multiplex::GrpcRateLimiter>,
     pub(crate) provider_token_rate_limiter: Option<multiplex::GrpcRateLimiter>,
+    /// Gateway-wide `/mcp` request rate limiter, counted apart from the gRPC
+    /// calls its tools make. `None` with child sandboxes off.
+    pub(crate) mcp_rate_limiter: Option<multiplex::GrpcRateLimiter>,
 
     /// Immutable public reflection index and its per-query rate limiter.
     pub(crate) reflection_service: reflection::GatewayReflectionServer,
@@ -474,6 +482,7 @@ fn is_benign_tls_handshake_failure(error: &std::io::Error) -> bool {
 }
 
 const METRICS_TLS_HANDSHAKE_WARNING_INTERVAL: Duration = Duration::from_mins(1);
+const CHILD_SANDBOX_SYNC_INTERVAL: Duration = Duration::from_secs(30);
 
 #[derive(Default)]
 struct MetricsTlsHandshakeLogState {
@@ -683,6 +692,7 @@ impl ServerState {
         let sandbox_identity =
             spiffe_broker::sandbox_identity_provider(&config).map_err(Error::config)?;
         let replica_id = compute::lease::replica_id();
+        let compute = compute.with_child_sandboxes(config.enable_child_sandboxes);
         compute.configure_ssh_identities(credentials.clone());
         let service_route_index = Arc::new(service_routing::ServiceRouteIndex::new(
             config.service_routing_discriminator().map(str::to_string),
@@ -691,6 +701,7 @@ impl ServerState {
         let peer_endpoint = derive_peer_endpoint(&config);
         let grpc_rate_limiter = multiplex::GrpcRateLimiter::from_config(&config);
         let provider_token_rate_limiter = multiplex::GrpcRateLimiter::from_config(&config);
+        let mcp_rate_limiter = multiplex::GrpcRateLimiter::for_mcp(&config);
         let reflection_service = reflection::build_gateway_reflection_service(&config)
             .expect("compiled public gateway descriptors must be valid");
         let admin_role = config
@@ -703,6 +714,8 @@ impl ServerState {
         Ok(Self {
             config,
             store,
+            #[cfg(feature = "experimental")]
+            policy_analysis: policy_analysis::PolicyAnalysis::discover(),
             compute,
             credentials,
             refresh,
@@ -715,6 +728,7 @@ impl ServerState {
             service_connections_by_sandbox: Mutex::new(HashMap::new()),
             supervisor_sessions,
             gateway_shutting_down: AtomicBool::new(false),
+            gateway_connections: supervisor_drain::GatewayConnections::default(),
             config_delivery,
             replica_id,
             peer_endpoint,
@@ -724,6 +738,7 @@ impl ServerState {
             gateway_ring: Arc::new(std::sync::RwLock::new(gateway_ring::GatewayRing::default())),
             gateway_peers: Arc::new(std::sync::RwLock::new(HashMap::new())),
             supervisor_spread: Arc::default(),
+            supervisor_session_config: supervisor_drain::SupervisorSessionsConfig::default(),
             discovery,
             discovery_watches,
             extension_mint_limiter: auth::extension_mint_limit::ExtensionMintLimiter::default(),
@@ -738,6 +753,7 @@ impl ServerState {
             logons: auth::audit::Logons::default(),
             grpc_rate_limiter,
             provider_token_rate_limiter,
+            mcp_rate_limiter,
             reflection_service,
             gateway_interceptors: None,
             provider_profile_sources:
@@ -961,6 +977,15 @@ pub(crate) async fn run_server(
         gateway_tls_enabled: config.tls.is_some(),
         endpoint_overrides: &config.compute_driver_endpoints,
     };
+    let supervisor_metrics = config_file
+        .as_ref()
+        .and_then(|file| file.openshell.supervisor.metrics.as_ref())
+        .and_then(config_file::SupervisorMetricsFileConfig::launch_settings);
+    if supervisor_metrics.is_some() && config.gateway_jwt.is_none() {
+        return Err(Error::config(
+            "openshell.supervisor.metrics requires gateway launch signing",
+        ));
+    }
     let compute = build_compute_runtime(
         &compute_drivers,
         &compute_driver,
@@ -974,11 +999,20 @@ pub(crate) async fn run_server(
         shutdown_rx.clone(),
     )
     .await?;
+    if let Some(settings) = supervisor_metrics {
+        compute.configure_supervisor_metrics(settings);
+    }
     compute.configure_supervisor_otlp_headers(supervisor_otlp_headers(
         config_file
             .as_ref()
             .and_then(|file| file.openshell.gateway.otlp.as_ref()),
     ));
+    if let Some(otlp) = config_file
+        .as_ref()
+        .and_then(|file| file.openshell.gateway.otlp.as_ref())
+    {
+        otel_tracing::reload_collector_tls(otlp).map_err(|error| Error::tls(error.to_string()))?;
+    }
     compute.configure_supervisor_otlp_tls(otel_tracing::supervisor_otlp_tls(
         config_file
             .as_ref()
@@ -1040,6 +1074,10 @@ pub(crate) async fn run_server(
         credentials,
     )?;
     state.middleware_registry = middleware_registry;
+    state.supervisor_session_config = config_file
+        .as_ref()
+        .and_then(|file| file.openshell.gateway.supervisor_sessions)
+        .unwrap_or_default();
     state.gateway_interceptors = gateway_interceptors;
     state.provider_profile_sources = provider_profile_sources;
     state.extension_jwt_issuer = extension_jwt_issuer.clone();
@@ -1082,6 +1120,9 @@ pub(crate) async fn run_server(
             validate_peer_endpoint_scheme(&state.config, peer_endpoint)?;
         }
         controller.set_peer_endpoint(state.peer_endpoint.clone().unwrap_or_default());
+        let mut refresh_verifier = Arc::new(
+            auth::supervisor_token::SupervisorTokenAuthenticator::new(authority.clone()),
+        );
         if let Some(account) = controller.host_account() {
             let client = kube::Client::try_default().await.map_err(|error| {
                 Error::config(format!(
@@ -1089,7 +1130,7 @@ pub(crate) async fn run_server(
                      in-cluster client failed: {error}"
                 ))
             })?;
-            let resolver = Arc::new(auth::peer::LiveGatewayPeerResolver::new(
+            let live = Arc::new(auth::peer::LiveGatewayPeerResolver::new(
                 client,
                 &account.namespace,
                 openshell_supervisor_control::SUPERVISOR_IDENTITY_TOKEN_AUDIENCE.to_string(),
@@ -1097,13 +1138,18 @@ pub(crate) async fn run_server(
                 Vec::new(),
             ));
             let resolver = Arc::new(auth::peer::CachingGatewayPeerResolver::new(
-                resolver,
+                live.clone(),
                 auth::peer::peer_token_cache_ttl_from_env(),
             ));
             state.supervisor_authenticator = Some(Arc::new(
                 auth::supervisor_token::SupervisorTokenAuthenticator::new(authority.clone())
                     .with_identity_resolver(resolver, account.identity_required),
             ));
+            // A cached proof could outlive its Pod, so refreshes look it up live.
+            refresh_verifier = Arc::new(
+                auth::supervisor_token::SupervisorTokenAuthenticator::new(authority.clone())
+                    .with_identity_resolver(live, account.identity_required),
+            );
             info!(
                 namespace = %account.namespace,
                 service_account = %account.service_account,
@@ -1116,6 +1162,18 @@ pub(crate) async fn run_server(
                  token, but the compute driver registered no ServiceAccount for shared supervisors",
             ));
         }
+        controller.set_credential_verifier(Arc::new(move |refresh| {
+            let verifier = refresh_verifier.clone();
+            Box::pin(async move {
+                verifier
+                    .verify(
+                        &refresh.supervisor_token,
+                        Some(refresh.identity_token.as_str()),
+                    )
+                    .await
+                    .map_err(|rejection| rejection.status)
+            })
+        }));
         supervisor_pool::SupervisorPool::new(
             state.store.clone(),
             controller.clone(),
@@ -1128,7 +1186,10 @@ pub(crate) async fn run_server(
                 .enabled
                 .then_some(config.supervisor_app_listener.port),
         )
-        .start(shutdown_rx.clone());
+        .start(
+            shutdown_rx.clone(),
+            Duration::from_secs(u64::from(config.membership_settle_secs)),
+        );
         spawn_supervisor_token_refresh(authority, ttl, controller.clone(), shutdown_rx.clone());
     }
 
@@ -1148,7 +1209,10 @@ pub(crate) async fn run_server(
             state.credentials.clone(),
             state.replica_id.clone(),
         );
-        pool.start(shutdown_rx.clone());
+        pool.start(
+            shutdown_rx.clone(),
+            Duration::from_secs(u64::from(config.membership_settle_secs)),
+        );
         state.dedicated_warm_pool = Some(pool);
     }
 
@@ -1251,6 +1315,11 @@ pub(crate) async fn run_server(
 
     let state = Arc::new(state);
     state.configure_lifecycle_notifications();
+    #[cfg(feature = "experimental")]
+    {
+        let analysis = state.policy_analysis.clone();
+        tokio::spawn(async move { analysis.log_availability().await });
+    }
 
     // Install the recorder before the endpoint-status startup reconciliation so
     // the lock waits and timeouts recorded there are exported. Its listener
@@ -1263,6 +1332,12 @@ pub(crate) async fn run_server(
         store.mutation_lock_connections(),
     )
     .map_err(|e| Error::config(format!("failed to install metrics recorder: {e}")))?;
+    if let Some(handle) = prometheus_handle.clone() {
+        tokio::spawn(gateway_metrics::run_prometheus_upkeep(
+            shutdown_rx.clone(),
+            move || handle.run_upkeep(),
+        ));
+    }
     let metrics_endpoint = config.metrics_bind_address.zip(prometheus_handle);
 
     grpc::policy::backfill_legacy_policy_history(&state)
@@ -1300,7 +1375,7 @@ pub(crate) async fn run_server(
     // Create the multiplexed service
     let service = MultiplexService::new(state.clone());
 
-    health_listener.serve(store.clone()).await?;
+    health_listener.bind().await?;
 
     // Bind the Prometheus metrics endpoint on a dedicated port when configured.
     if let Some((metrics_bind_address, prometheus_handle)) = metrics_endpoint {
@@ -1418,6 +1493,31 @@ pub(crate) async fn run_server(
     }
 
     startup_tx.send_replace(true);
+    // Bring children up to their roots now, for changes made while the
+    // gateway was down, and then every 30 seconds, for copies a failed or
+    // cancelled request or another replica left undone.
+    if config.enable_child_sandboxes {
+        let state = state.clone();
+        let mut shutdown_rx = shutdown_rx.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(CHILD_SANDBOX_SYNC_INTERVAL);
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tokio::select! {
+                    _ = interval.tick() => {}
+                    changed = shutdown_rx.changed() => {
+                        if changed.is_err() || *shutdown_rx.borrow() {
+                            return;
+                        }
+                        continue;
+                    }
+                }
+                if let Err(error) = grpc::sync_all_children(&state).await {
+                    warn!(error = %error, "child sandbox policy sync failed");
+                }
+            }
+        });
+    }
     // The poller and sweeper exist to observe writes made by other replicas.
     // Single-replica backends have none, so they would only add load.
     if !store.is_single_replica() {
@@ -1438,6 +1538,9 @@ pub(crate) async fn run_server(
         gateway_members::MEMBER_REFRESH_INTERVAL,
         shutdown_rx.clone(),
     );
+    health_listener
+        .serve(store.clone(), Some(state.clone()))
+        .await?;
     ssh_sessions::spawn_session_reaper(store.clone(), Duration::from_hours(1));
     supervisor_session::spawn_relay_reaper(state.clone(), Duration::from_secs(30));
     grpc::service_advertisement::spawn_cleanup(state.clone(), shutdown_rx.clone());
@@ -1474,6 +1577,23 @@ pub(crate) async fn run_server(
         .await;
     if let Err(err) = &session_cleanup {
         warn!(error = %err, "Gateway supervisor session cleanup incomplete");
+    }
+    // Relays own their transport independently of the control session. Keep
+    // this runtime alive while the old streams finish on the departing pod.
+    let drain_timeout = Duration::from_secs(u64::from(
+        state.supervisor_session_config.drain_timeout_secs,
+    ));
+    let drain_deadline = tokio::time::Instant::now() + drain_timeout;
+    // Pending reverse handshakes still need an HTTP/2 stream. Send GOAWAY
+    // only after the admitted relays finish, then flush their final bytes
+    // within the same deadline.
+    let relays_drained = state.supervisor_sessions.drain_relays(drain_timeout).await;
+    let connections_drained = state
+        .gateway_connections
+        .drain(drain_deadline.saturating_duration_since(tokio::time::Instant::now()))
+        .await;
+    if !relays_drained || !connections_drained {
+        warn!("Gateway relay drain deadline expired; closing remaining streams");
     }
     compute_cleanup
         .map_err(|err| Error::execution(format!("gateway shutdown cleanup failed: {err}")))?;
@@ -1659,8 +1779,11 @@ fn spawn_gateway_connection(
     tls_acceptor: Option<TlsAcceptor>,
     enable_loopback_service_http: bool,
 ) {
+    // Register before spawning so even an unfinished TLS handshake is included.
+    let connection = service.track_connection();
     if let Some(acceptor) = tls_acceptor {
         tokio::spawn(async move {
+            let _connection = connection;
             match classify_connection_protocol(&stream).await {
                 Ok(ConnectionProtocol::PlainHttp)
                     if allow_plaintext_service_http(
@@ -1734,6 +1857,7 @@ fn spawn_gateway_connection(
         });
     } else {
         tokio::spawn(async move {
+            let _connection = connection;
             if let Err(e) = service.serve(stream, ConnectionSource::Peer(addr)).await {
                 if is_benign_connection_close(e.as_ref()) {
                     debug!(error = %e, client = %addr, "Connection closed");
@@ -1806,13 +1930,15 @@ async fn connect_store(
 struct HealthListener {
     address: Option<SocketAddr>,
     state: Option<watch::Sender<readiness::HealthState>>,
+    ready: watch::Sender<bool>,
 }
 
 impl HealthListener {
-    const fn new(address: Option<SocketAddr>) -> Self {
+    fn new(address: Option<SocketAddr>) -> Self {
         Self {
             address,
             state: None,
+            ready: watch::Sender::new(false),
         }
     }
 
@@ -1830,7 +1956,7 @@ impl HealthListener {
             .map_err(|e| Error::transport(format!("failed to bind health port {address}: {e}")))?;
         info!(address = %address, "Health server listening");
         let (sender, receiver) = watch::channel(readiness::HealthState::Initializing);
-        let router = http::health_router_from_receiver(receiver);
+        let router = http::health_router_with_readiness(receiver, Some(self.ready.subscribe()));
         tokio::spawn(async move {
             if let Err(e) = axum::serve(listener, router.into_make_service()).await {
                 error!("Health server error: {e}");
@@ -1841,10 +1967,30 @@ impl HealthListener {
     }
 
     /// Bind if not yet serving and publish `store`'s health from now on.
-    async fn serve(mut self, store: Arc<Store>) -> Result<()> {
+    async fn serve(mut self, store: Arc<Store>, gateway: Option<Arc<ServerState>>) -> Result<()> {
         self.bind().await?;
         if let Some(sender) = self.state {
             readiness::DatabaseHealthMonitor::spawn_into(store, sender);
+            self.ready.send_replace(gateway.is_none());
+            if let Some(gateway) = gateway {
+                tokio::spawn(async move {
+                    let mut tick = tokio::time::interval(Duration::from_millis(100));
+                    loop {
+                        let stopping = gateway.gateway_shutting_down.load(Ordering::Acquire);
+                        let member_ready = gateway.store.is_single_replica()
+                            || gateway.peer_endpoint.is_none()
+                            || gateway
+                                .gateway_ring
+                                .read()
+                                .is_ok_and(|ring| ring.contains(&gateway.replica_id));
+                        self.ready.send_replace(!stopping && member_ready);
+                        if stopping {
+                            break;
+                        }
+                        tick.tick().await;
+                    }
+                });
+            }
         } else {
             info!("Health server disabled");
         }
@@ -1887,8 +2033,7 @@ async fn terminate_signal() {
 
 pub use compute::{
     AcquiredRemoteDriverEndpoint, DriverProcessState, DriverWatchStream, GracefulStop,
-    ManagedDriverProcess, SharedComputeDriver, SharedComputeDriverAppEndpoints,
-    SharedComputeDriverConfigurationUpdates,
+    ManagedDriverProcess, SharedComputeDriver, SharedComputeDriverConfigurationUpdates,
 };
 
 /// Driver instance returned by a compiled compute-driver factory.
@@ -2447,6 +2592,13 @@ impl ComputeDriverConfigContext<'_> {
     }
 
     #[must_use]
+    pub fn spiffe_broker_configured(&self) -> bool {
+        self.driver_startup
+            .file
+            .is_some_and(|file| file.openshell.gateway.spiffe_broker.is_some())
+    }
+
+    #[must_use]
     pub fn gateway_tls_enabled(&self) -> bool {
         self.driver_startup.gateway_tls_enabled
     }
@@ -2480,7 +2632,8 @@ pub struct ComputeDriverBuildContext<'a> {
     shutdown_rx: watch::Receiver<bool>,
     shared_supervision: &'a OnceLock<openshell_supervisor_control::SharedSupervision>,
     dedicated_warm_supervision: &'a OnceLock<openshell_supervisor_control::SharedSupervision>,
-    app_endpoint_resolver: &'a OnceLock<SharedComputeDriverAppEndpoints>,
+    /// Shared by both supervision handles and the compute runtime.
+    reconciler_leadership: openshell_supervisor_control::warm_pool::ReconcilerLeadership,
     /// Recovery deadline from `[openshell.gateway.supervisor_pool]`, when
     /// configured.
     supervisor_recovery_timeout_secs: Option<u32>,
@@ -2522,14 +2675,6 @@ impl ComputeDriverBuildContext<'_> {
         }
     }
 
-    /// Register an optional in-process application endpoint resolver during build.
-    /// Existing factories need not provide this extension.
-    pub fn register_app_endpoints(&self, resolver: SharedComputeDriverAppEndpoints) -> Result<()> {
-        self.app_endpoint_resolver
-            .set(resolver)
-            .map_err(|_| Error::config("application endpoint resolver already registered"))
-    }
-
     /// Whether this gateway can mint authenticated runtime launch material.
     #[must_use]
     pub fn gateway_launch_signing_enabled(&self) -> bool {
@@ -2548,7 +2693,11 @@ impl ComputeDriverBuildContext<'_> {
     /// This does not enable the shared supervisor stream or mint host tokens.
     pub fn dedicated_warm_supervision(&self) -> openshell_supervisor_control::SharedSupervision {
         self.dedicated_warm_supervision
-            .get_or_init(openshell_supervisor_control::SharedSupervision::new)
+            .get_or_init(|| {
+                openshell_supervisor_control::SharedSupervision::with_reconciler_leadership(
+                    self.reconciler_leadership.clone(),
+                )
+            })
             .clone()
     }
 
@@ -2562,7 +2711,10 @@ impl ComputeDriverBuildContext<'_> {
     pub fn shared_supervision(&self) -> openshell_supervisor_control::SharedSupervision {
         self.shared_supervision
             .get_or_init(|| {
-                let supervision = openshell_supervisor_control::SharedSupervision::new();
+                let supervision =
+                    openshell_supervisor_control::SharedSupervision::with_reconciler_leadership(
+                        self.reconciler_leadership.clone(),
+                    );
                 if let Some(recovery_timeout_secs) = self.supervisor_recovery_timeout_secs {
                     supervision.set_recovery_timeout_secs(recovery_timeout_secs);
                 }
@@ -2721,7 +2873,8 @@ async fn build_compute_runtime(
         ConfiguredComputeDriver::Registered(registration) => {
             let shared_supervision = OnceLock::new();
             let dedicated_warm_supervision = OnceLock::new();
-            let app_endpoint_resolver = OnceLock::new();
+            let reconciler_leadership =
+                openshell_supervisor_control::warm_pool::ReconcilerLeadership::default();
             let build_context = ComputeDriverBuildContext {
                 config: ComputeDriverConfigContext {
                     driver_name: &registration.name,
@@ -2733,7 +2886,7 @@ async fn build_compute_runtime(
                 shutdown_rx,
                 shared_supervision: &shared_supervision,
                 dedicated_warm_supervision: &dedicated_warm_supervision,
-                app_endpoint_resolver: &app_endpoint_resolver,
+                reconciler_leadership: reconciler_leadership.clone(),
                 gateway_launch_signing_enabled: config.gateway_jwt.is_some(),
                 supervisor_recovery_timeout_secs: supervisor_pool
                     .and_then(|pool| pool.recovery_timeout_secs),
@@ -2758,6 +2911,15 @@ async fn build_compute_runtime(
             if supervisor_pool.is_some() && supervisor_host.is_none() {
                 return Err(Error::config(SUPERVISOR_POOL_WITHOUT_HOST));
             }
+            #[cfg(unix)]
+            if supervisor_host.is_some() {
+                let sandboxes = supervisor_pool_limits.max_pool_instances(1);
+                openshell_core::rlimit::warn_if_nofile_limit_below(
+                    sandboxes,
+                    GATEWAY_DESCRIPTORS_PER_SANDBOX,
+                    &format!("max_members_per_gateway x max_instances_per_member={sandboxes}"),
+                );
+            }
             match instance {
                 ComputeDriverInstance::InProcess(driver) => ComputeRuntime::from_driver(
                     registration.name,
@@ -2774,9 +2936,9 @@ async fn build_compute_runtime(
                     Error::execution(format!("failed to create compute runtime: {error}"))
                 })?
                 .with_dedicated_warm_supervision(dedicated_warm_supervision.into_inner())
+                .with_reconciler_leadership(reconciler_leadership)
                 .with_supervisor_host(supervisor_host)
-                .with_image_update_driver(image_updates)
-                .with_app_endpoint_resolver(app_endpoint_resolver.into_inner()),
+                .with_image_update_driver(image_updates),
                 ComputeDriverInstance::ManagedRemote(_) if supervisor_host.is_some() => {
                     return Err(Error::config(
                         "only an in-process compute driver can use the gateway's shared supervision",
@@ -2917,6 +3079,12 @@ fn validate_compute_driver_config(
 const SUPERVISOR_POOL_WITHOUT_HOST: &str = "openshell.gateway.supervisor_pool tunes the shared \
      supervisor pool, but no compute driver hosts sandboxes on it; set the Kubernetes driver's \
      supervisor_topology = \"gateway\" or remove the table";
+
+/// Descriptors the gateway holds per sandbox on a shared supervisor in
+/// steady state: the sandbox's session connection, with headroom for client
+/// connections. A replica can hold more sessions while another fails over.
+#[cfg(unix)]
+const GATEWAY_DESCRIPTORS_PER_SANDBOX: u64 = 2;
 
 /// Refuse `[openshell.gateway.supervisor_pool]` unless the selected driver and
 /// gateway settings can serve the shared supervisor pool.
@@ -3086,7 +3254,7 @@ mod tests {
     use axum::{Router, routing::get};
     use openshell_core::{
         Config, MetricsTlsConfig, NetworkSupervisorTrustBundle,
-        proto::{HealthRequest, open_shell_client::OpenShellClient},
+        proto::{HealthRequest, ServiceStatus, open_shell_client::OpenShellClient},
     };
     use rcgen::{CertificateParams, KeyUsagePurpose};
     use rustls_pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
@@ -3455,7 +3623,8 @@ mod tests {
                 detected: crate::DetectedSlot::default(),
                 image_preparation_timeout: Duration::from_mins(30),
                 dedicated_warm_supervision: &std::sync::OnceLock::new(),
-                app_endpoint_resolver: &std::sync::OnceLock::new(),
+                reconciler_leadership:
+                    openshell_supervisor_control::warm_pool::ReconcilerLeadership::default(),
                 supervisor_recovery_timeout_secs: configured,
                 supervisor_pool_limits: limits,
                 gateway_launch_signing_enabled: false,
@@ -3569,6 +3738,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn websocket_tunnel_rejects_upgrades_with_an_origin() {
+        use tokio_tungstenite::tungstenite::{Error, client::IntoClientRequest};
+
+        let (addr, shutdown, handle) =
+            start_plaintext_gateway_listener_with(|config| config.enable_websocket_tunnel = true)
+                .await;
+        let url = format!("ws://{addr}/_ws_tunnel");
+        for origin in ["https://app.example", "null", &format!("http://{addr}")] {
+            let mut request = url.as_str().into_client_request().unwrap();
+            request
+                .headers_mut()
+                .insert(http::header::ORIGIN, origin.parse().unwrap());
+            let status = match tokio_tungstenite::connect_async(request).await {
+                Ok(_) => panic!("unexpected WebSocket upgrade for Origin: {origin}"),
+                Err(Error::Http(response)) => response.status(),
+                Err(error) => panic!("unexpected WebSocket handshake error: {error}"),
+            };
+            assert_eq!(status, StatusCode::FORBIDDEN, "Origin: {origin}");
+        }
+        stop_listener(shutdown, handle).await;
+    }
+
+    #[tokio::test]
     async fn websocket_tunnel_is_mounted_only_when_enabled() {
         let state = test_state("127.0.0.1:17670".parse().unwrap(), true).await;
         let response = super::http_router(state.clone())
@@ -3587,6 +3779,23 @@ mod tests {
             .await
             .unwrap();
         assert_ne!(response.status(), StatusCode::NOT_FOUND);
+    }
+
+    /// The SDK's edge channel carries gRPC over the production tunnel handler.
+    #[tokio::test]
+    async fn edge_channel_reaches_grpc_through_websocket_tunnel() {
+        let (addr, shutdown, handle) =
+            start_plaintext_gateway_listener_with(|config| config.enable_websocket_tunnel = true)
+                .await;
+        let channel =
+            openshell_sdk::transport::build_edge_channel(&format!("http://{addr}"), "edge-token")
+                .await
+                .unwrap();
+        let mut client = OpenShellClient::new(channel);
+        let response = client.health(HealthRequest {}).await.unwrap().into_inner();
+        assert_eq!(response.status, ServiceStatus::Healthy as i32);
+
+        stop_listener(shutdown, handle).await;
     }
 
     async fn start_tls_gateway_listener(
@@ -3621,22 +3830,18 @@ mod tests {
 
     async fn start_plaintext_gateway_listener()
     -> (SocketAddr, watch::Sender<bool>, tokio::task::JoinHandle<()>) {
-        start_plaintext_gateway_listener_with_service_routing(true).await
+        start_plaintext_gateway_listener_with(|config| config.service_routing.enabled = true).await
     }
 
-    async fn start_plaintext_gateway_listener_with_service_routing(
-        enabled: bool,
+    async fn start_plaintext_gateway_listener_with(
+        configure: impl FnOnce(&mut Config),
     ) -> (SocketAddr, watch::Sender<bool>, tokio::task::JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
             .expect("failed to bind test listener");
         let listen_addr = listener.local_addr().expect("failed to read local addr");
         let mut state = test_state(listen_addr, false).await;
-        Arc::get_mut(&mut state)
-            .unwrap()
-            .config
-            .service_routing
-            .enabled = enabled;
+        configure(&mut Arc::get_mut(&mut state).unwrap().config);
         let service = MultiplexService::new(state);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let handle = tokio::spawn(serve_gateway_listener(
@@ -3655,7 +3860,8 @@ mod tests {
     #[tokio::test]
     async fn gateway_routing_opt_out_keeps_control_plane_available() {
         let (addr, shutdown, handle) =
-            start_plaintext_gateway_listener_with_service_routing(false).await;
+            start_plaintext_gateway_listener_with(|config| config.service_routing.enabled = false)
+                .await;
         let mut client = OpenShellClient::connect(format!("http://{addr}"))
             .await
             .unwrap();
@@ -4364,11 +4570,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn discovery_certificates_never_gain_user_or_operator_authority_without_grants() {
-        for (restricted, mixed_operator) in
-            [(false, false), (true, false), (false, true), (true, true)]
-        {
-            use rustls::pki_types::CertificateDer;
+    async fn discovery_certificates_are_opt_in_and_never_gain_user_or_operator_authority() {
+        for (restricted, mixed_operator, user_auth) in [
+            (false, false, false),
+            (false, false, true),
+            (true, false, false),
+            (true, false, true),
+            (false, true, false),
+            (false, true, true),
+            (true, true, false),
+            (true, true, true),
+        ] {
             let dir = tempdir().unwrap();
             let (ca, ca_key) = generate_test_certs_with_ca(dir.path());
             let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
@@ -4389,21 +4601,17 @@ mod tests {
             let client_key = openshell_crypto::pki::generate_keypair().unwrap();
             let client =
                 openshell_crypto::pki::signed_by(params, &client_key, &ca, &ca_key).unwrap();
-            let client_cert = CertificateDer::from(client.der().to_vec());
             let key_pem = client_key.serialize_pem().unwrap();
             let client_pem_key = key_pem.clone();
-            let fingerprint = hex::encode(openshell_crypto::sha256(client_cert.as_ref()).unwrap());
-            fs::write(dir.path().join("grants.json"),serde_json::to_vec(&serde_json::json!({"readers":[{"certificate_sha256":fingerprint,"all_workspaces":true}]})).unwrap()).unwrap();
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
             let mut state = test_state(addr, false).await;
             let inner = Arc::get_mut(&mut state).unwrap();
-            inner.config.auth.allow_unauthenticated_users = false;
-            inner.config.mtls_auth.enabled = true;
+            inner.config.auth.allow_unauthenticated_users = !restricted;
+            inner.config.mtls_auth.enabled = user_auth;
             inner.config.mtls_auth.operator_enabled = mixed_operator;
             inner.admin_role.clear();
-            inner.config.auth.discovery_grants_file =
-                restricted.then(|| dir.path().join("grants.json"));
+            inner.config.mtls_auth.discovery_enabled = restricted;
             inner.config.supervisor_app_listener.enabled = true;
             inner.config.tls = Some(openshell_core::TlsConfig {
                 cert_path: dir.path().join("server-cert.pem"),
@@ -4534,23 +4742,6 @@ mod tests {
                 .unwrap()
                 .into_inner();
             assert!(watch.message().await.unwrap().is_some());
-            fs::write(dir.path().join("grants.json"), r#"{"readers":[]}"#).unwrap();
-            assert_eq!(
-                tokio::time::timeout(Duration::from_secs(3), watch.message())
-                    .await
-                    .unwrap()
-                    .unwrap_err()
-                    .code(),
-                tonic::Code::PermissionDenied
-            );
-            assert_eq!(
-                discovery
-                    .get_service_route_snapshot(request())
-                    .await
-                    .unwrap_err()
-                    .code(),
-                tonic::Code::PermissionDenied
-            );
             stop_listener(shutdown, handle).await;
         }
     }
@@ -5174,7 +5365,7 @@ mod tests {
         store.ping().await.expect("ping the connected store");
 
         health
-            .serve(Arc::new(store))
+            .serve(Arc::new(store), None)
             .await
             .expect("keep serving the bound health listener");
         wait_for_http_status(health_address, "/readyz", 200).await;

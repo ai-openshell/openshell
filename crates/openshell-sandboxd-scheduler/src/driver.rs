@@ -693,6 +693,7 @@ impl NodeSchedulerDriver {
                 certificate_pem: proxy_ca.0,
                 private_key_pem: SecretPem::new(proxy_ca.1),
             },
+            additional_ca_bundle: None,
             trace_context: None,
         };
 
@@ -1047,6 +1048,7 @@ impl NodeSchedulerDriver {
                 deleting,
                 resolved_identity,
                 fence_evidence,
+                runtime_termination: None,
             }),
             workspace: record.workspace.clone(),
         }

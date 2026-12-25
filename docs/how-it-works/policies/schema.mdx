@@ -74,7 +74,8 @@ filesystem_policy:
 | `compatibility` | string | `best_effort` | `best_effort` or `hard_requirement` |
 
 Both values skip individual paths that are missing or that the workload cannot
-open. If none of the listed paths can be applied, launch fails in either mode.
+open. Launch on Linux requires at least one usable path after OpenShell adds
+any runtime paths and applies `include_workdir`.
 They differ when Landlock fails to build or enforce the policy's rules:
 
 | Value | Behavior |
@@ -165,6 +166,33 @@ the gateway host.
 | `rules` | list | None | Allow rules. |
 | `deny_rules` | list | None | Deny rules, which take precedence over allow rules. |
 | `allow_encoded_slash` | bool | `false` | Accepts `%2F` in request paths, as used by npm scoped packages. |
+| `forward_request_id` | bool | `false` | Sends the same `X-OpenShell-Request-ID` that the workload receives and OCSF records as `metadata.correlation_uid`. |
+| `forward_trace_context` | bool | `false` | Replaces `traceparent` and `tracestate` with the supervisor request span's W3C trace context. |
+
+Enable either option only for an upstream you trust with these identifiers.
+Both options work on inspected HTTP requests, including REST and MCP. For
+example, this endpoint lets an operator join upstream logs and spans with
+OpenShell decisions.
+
+```yaml showLineNumbers={false}
+network_policies:
+  reports:
+    endpoints:
+      - host: reports.example.com
+        port: 443
+        protocol: rest
+        enforcement: enforce
+        access: read-only
+        forward_request_id: true
+        forward_trace_context: true
+```
+
+OpenShell strips workload-supplied request IDs on inspected requests.
+With trace forwarding enabled, OpenShell links a valid workload trace to its
+own request span. Upstream spans can use that request span as their parent.
+If the supervisor has no valid span context, it omits both trace headers.
+With trace forwarding disabled, OpenShell leaves trace headers to the workload
+and middleware.
 
 #### Credential Fields
 
@@ -275,7 +303,8 @@ The matcher fields depend on the endpoint's `protocol`.
 
 In an allow rule, every value of a repeated query parameter must match. In a
 deny rule, every configured parameter must be present, and one matching value
-per parameter is enough.
+per parameter is enough. When a REST query rule applies, separate parameters
+with `&` and encode a semicolon in a name or value as `%3B`.
 
 ```yaml showLineNumbers={false}
 rules:
@@ -345,6 +374,20 @@ Use the exact names `query`, `operationName`, `extensions`, `id`, `documentId`,
 and `queryId` in HTTP and WebSocket operations. The WebSocket wrapper uses
 `type`, `id`, and `payload`. A nonempty GET `extensions` parameter must contain
 one JSON value. Apollo APQ uses `extensions.persistedQuery.sha256Hash`.
+
+For GraphQL POST requests, put `query`, `operationName`, `variables`,
+`extensions`, `id`, `documentId`, and `queryId` in the JSON body. OpenShell
+rejects these names in the URL query string regardless of ASCII casing.
+Other URL parameters are forwarded on allowed requests.
+
+OpenShell inspects POST bodies as UTF-8 JSON. Use `Content-Type: application/json`
+or an application media type with a `+json` suffix. If you specify a charset,
+use `charset=utf-8`. OpenShell rejects requests with a missing or duplicate
+`Content-Type` or a non-JSON media type such as `application/x-www-form-urlencoded`.
+Use the plain `charset` parameter. OpenShell rejects parameter names starting
+with `charset*`, including numbered continuations. It also rejects a backslash
+immediately before a double quote in this header because servers can disagree
+about where the quoted parameter ends.
 
 OpenShell denies repeated protocol fields and case aliases, including in audit
 mode. A second `extensions` key in one object or a lone `Query` field causes a

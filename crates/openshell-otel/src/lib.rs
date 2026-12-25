@@ -5,9 +5,9 @@
 //!
 //! The crate has two tiers:
 //!
-//! - Trace-context propagation, always compiled in: W3C `traceparent` /
-//!   `tracestate` extraction and injection for HTTP headers, tonic metadata,
-//!   and process environments.
+//! - Trace-context propagation and span status, always compiled in: W3C
+//!   `traceparent` / `tracestate` extraction and injection for HTTP headers,
+//!   tonic metadata, and process environments, and marking failed spans.
 //! - The `export` feature (on by default): OTLP tracer and meter providers, tracing
 //!   layers, compute-driver and gRPC tracing machinery, and the OCSF log
 //!   bridge. Services that report to a collector keep the default; clients
@@ -16,12 +16,15 @@
 //!   binaries.
 
 mod propagation;
+mod span_status;
+
+pub use span_status::{ErrorStatusGuard, mark_error, record_error_result};
 
 pub use propagation::{
     EnvTraceContextInterceptor, HeaderMapExtractor, MetadataMapInjector, TRACEPARENT_ENV,
     TRACESTATE_ENV, TraceContextInterceptor, current_trace_context_carrier,
-    current_trace_context_environment, set_parent_from_environment, set_parent_from_trace_context,
-    trace_context_environment,
+    current_trace_context_environment, set_parent_from_environment, set_parent_from_headers,
+    set_parent_from_trace_context, trace_context_environment,
 };
 
 #[cfg(feature = "export")]
@@ -41,6 +44,8 @@ mod ocsf;
 #[cfg(feature = "export")]
 mod otlp_recorder;
 #[cfg(feature = "export")]
+mod reload;
+#[cfg(feature = "export")]
 mod setup;
 #[cfg(feature = "export")]
 mod tls;
@@ -56,15 +61,16 @@ pub use correlation::current_ocsf_trace_correlation;
 
 #[cfg(feature = "export")]
 pub use driver::{
-    BoxGrpcStream, ComputeDriverTracing, DeferredDriverTracing, DeferredExportConfig,
+    ComputeDriverTracing, DeferredDriverTracing, DeferredExportConfig, DriverProviderConfig,
     DriverTracingConfig, DriverTracingHandle, IN_PROCESS_COMPUTE_DRIVER_TARGET, InProcessRpcTracer,
     install_deferred_driver_tracing, install_driver_tracing,
 };
 #[cfg(feature = "export")]
 pub use grpc::{
-    COMPUTE_DRIVER_RPC_SERVICE, ComputeDriverRpc, ComputeDriverRpcSpan, RecordGrpcFailure,
-    RecordGrpcStatus, TracedGrpcStream, compute_driver_rpc_layer, compute_driver_rpc_operation,
-    grpc_status_code_name, record_grpc_status, rpc,
+    BoxGrpcStream, COMPUTE_DRIVER_RPC_SERVICE, ComputeDriverRpc, ComputeDriverRpcSpan,
+    RecordGrpcFailure, RecordGrpcStatus, TracedGrpcStream, client_rpc_span,
+    compute_driver_rpc_layer, compute_driver_rpc_operation, grpc_status_code_name,
+    record_grpc_status, rpc, trace_client_stream, trace_client_unary, trace_rpc,
 };
 #[cfg(feature = "export")]
 pub use headers::{encode_otlp_headers, merge_otlp_headers, parse_otlp_headers};
@@ -75,15 +81,19 @@ pub use opentelemetry_sdk::metrics::SdkMeterProvider;
 #[cfg(feature = "export")]
 pub use otlp_recorder::{HistogramBuckets, OtlpRecorder};
 #[cfg(feature = "export")]
+pub use reload::{ReloadableTls, TlsFiles, TlsReload};
+#[cfg(feature = "export")]
 pub use tls::{MAX_TLS_FILE_BYTES, OtlpTls, TlsError, TlsFileError};
 #[cfg(feature = "export")]
-pub use transport::{
-    CONNECT_TIMEOUT, OtlpHttpClient, TCP_KEEPALIVE_IDLE, TCP_KEEPALIVE_INTERVAL,
-    TCP_KEEPALIVE_RETRIES, signal_url,
-};
+pub use transport::{OtlpHttpClient, grpc_channel, signal_url};
 
 #[cfg(feature = "export")]
 pub use setup::*;
+
+#[cfg(feature = "export")]
+fn is_exportable_span(metadata: &tracing::Metadata<'_>) -> bool {
+    metadata.is_span() && !metadata.target().starts_with("opentelemetry")
+}
 
 #[cfg(test)]
 pub(crate) fn test_lock() -> std::sync::MutexGuard<'static, ()> {
