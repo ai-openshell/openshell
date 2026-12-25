@@ -640,7 +640,8 @@ impl SupervisorPool {
             // claims. Verify that the resulting assignment fits before fencing
             // the cold path or binding any Kubernetes resources.
             let mut registration = intent.registration.clone();
-            let issued = self.mint_warm_launch(&registration, &mut identity)?;
+            let issued =
+                self.mint_warm_launch(&registration, &mut identity, sandbox.spec.as_ref())?;
             replace_session_tokens(&mut registration.auth, issued);
             if encode(&registration)?.len() > limit {
                 return Ok(None);
@@ -849,9 +850,11 @@ impl SupervisorPool {
             return Err(refused());
         }
         if expired {
-            let issued = self
-                .authority
-                .mint_persisted_launch(&payload.sandbox_id, &identity)?;
+            let issued = self.authority.mint_for_spec(
+                &payload.sandbox_id,
+                &identity,
+                sandbox.spec.as_ref(),
+            )?;
             replace_session_tokens(&mut registration.auth, issued.supervisor);
             return Ok((
                 stamp,
@@ -1131,6 +1134,7 @@ impl SupervisorPool {
         &self,
         registration: &SandboxInstanceRegistration,
         identity: &mut PersistedSandboxIdentity,
+        spec: Option<&openshell_core::proto::SandboxSpec>,
     ) -> Result<openshell_core::jwt::SupervisorAuthBundle, String> {
         if identity.prepared_runtime.is_some() {
             return Err("the sandbox generation has already claimed a runtime".into());
@@ -1150,7 +1154,7 @@ impl SupervisorPool {
         identity.gateway_token_id = Uuid::new_v4();
         identity.refresh_replay = None;
         self.authority
-            .mint_persisted_launch(&registration.sandbox_id, identity)
+            .mint_for_spec(&registration.sandbox_id, identity, spec)
             .map(|authentication| authentication.supervisor)
             .map_err(|_| "could not mint prepared runtime credentials".into())
     }
@@ -1286,6 +1290,9 @@ impl SupervisorPool {
             .as_ref()
             .and_then(|meta| PersistedSandboxIdentity::read(&meta.annotations).ok())
             .ok_or("the claiming sandbox identity is invalid")?;
+        if sandbox.spec.as_ref().is_some_and(|spec| spec.privileged) {
+            return Err("guest root cannot claim a prepared runtime".into());
+        }
         if sandbox.object_workspace() != record.payload.workspace
             || crate::compute::provisioning_deadline::timed_out(&sandbox)
             || identity.runtime_generation != request.expected_generation
@@ -1336,7 +1343,7 @@ impl SupervisorPool {
             operation.driver_operation_pending = false;
             operation.cleanup_completed_time = None;
         }
-        let issued = self.mint_warm_launch(&registration, &mut identity)?;
+        let issued = self.mint_warm_launch(&registration, &mut identity, sandbox.spec.as_ref())?;
         replace_session_tokens(&mut registration.auth, issued);
         let annotations = &mut sandbox
             .metadata

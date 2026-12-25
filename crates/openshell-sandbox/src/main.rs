@@ -66,6 +66,17 @@ struct BoundaryArgs {
     log_level: String,
 }
 
+/// Arguments for the guest runtime that runs as VM guest root.
+#[derive(Parser, Debug)]
+struct GuestBoundaryArgs {
+    #[command(flatten)]
+    boundary: BoundaryArgs,
+
+    /// Separately mounted workload root that every workload pivots into.
+    #[arg(long, default_value = "/newroot")]
+    workload_root: std::path::PathBuf,
+}
+
 /// Run the active Phase 0 probe inside the exact workload runtime profile.
 #[cfg(target_os = "linux")]
 #[allow(unsafe_code)]
@@ -1944,12 +1955,7 @@ fn seed_private_kubernetes_workspace() -> Result<()> {
 }
 
 #[cfg(target_os = "linux")]
-fn run_boundary(bootstrap: &Path, log_level: &str) -> Result<()> {
-    run_boundary_source(Some(bootstrap), log_level)
-}
-
-#[cfg(target_os = "linux")]
-fn run_boundary_source(bootstrap: Option<&Path>, log_level: &str) -> Result<()> {
+fn init_boundary_logging(log_level: &str) {
     let console_filter =
         EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(log_level));
     let _ = tracing_subscriber::registry()
@@ -1961,6 +1967,16 @@ fn run_boundary_source(bootstrap: Option<&Path>, log_level: &str) -> Result<()> 
             .with_filter(console_filter),
         )
         .try_init();
+}
+
+#[cfg(target_os = "linux")]
+fn run_boundary(bootstrap: &Path, log_level: &str) -> Result<()> {
+    run_boundary_source(Some(bootstrap), log_level)
+}
+
+#[cfg(target_os = "linux")]
+fn run_boundary_source(bootstrap: Option<&Path>, log_level: &str) -> Result<()> {
+    init_boundary_logging(log_level);
     let (qualification, _) = qualify_runtime()?;
     bootstrap.map_or_else(
         || openshell_sandbox::run_remote(qualification),
@@ -1981,6 +1997,60 @@ fn run_vm_init() -> Result<()> {
 #[cfg(not(target_os = "linux"))]
 fn run_vm_init() -> Result<()> {
     Err(miette::miette!("openshell-sandbox vm-init requires Linux"))
+}
+
+fn run_guest_role(role: &str, args: &[String]) -> Option<Result<()>> {
+    #[cfg(target_os = "linux")]
+    {
+        use openshell_sandbox::guest::{
+            FREEZE_CANARY_ROLE, SEAL_PROBE_ROLE, SFTP_ROLE, WORKLOAD_HOLD_ROLE,
+        };
+        match role {
+            openshell_sandbox::guest::BOUNDARY_ROLE => {
+                let parsed = GuestBoundaryArgs::parse_from(
+                    std::iter::once(role).chain(args.iter().map(String::as_str)),
+                );
+                init_boundary_logging(&parsed.boundary.log_level);
+                return Some(openshell_sandbox::run_guest(
+                    parsed.boundary.join_file.as_deref(),
+                    &parsed.workload_root,
+                ));
+            }
+            WORKLOAD_HOLD_ROLE => {
+                return Some(match args {
+                    [flag, root] if flag == "--root" => {
+                        openshell_sandbox::guest::placement::run_workload_hold(Path::new(root))
+                            .into_diagnostic()
+                    }
+                    _ => Err(miette::miette!(
+                        "usage: openshell-sandbox {WORKLOAD_HOLD_ROLE} --root <DIR>"
+                    )),
+                });
+            }
+            FREEZE_CANARY_ROLE => {
+                return Some(openshell_sandbox::guest::run_freeze_canary().into_diagnostic());
+            }
+            SEAL_PROBE_ROLE => {
+                return Some(openshell_sandbox::guest::run_seal_probe().into_diagnostic());
+            }
+            SFTP_ROLE => {
+                return Some(match args {
+                    [flag, root, fd_flag, raw_fd] if flag == "--root" && fd_flag == "--root-fd" => {
+                        raw_fd.parse().into_diagnostic().and_then(|fd| {
+                            openshell_sandbox::guest::run_sftp_helper(root.into(), fd)
+                        })
+                    }
+                    _ => Err(miette::miette!(
+                        "usage: openshell-sandbox {SFTP_ROLE} --root <DIR> --root-fd <FD>"
+                    )),
+                });
+            }
+            _ => {}
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (role, args);
+    None
 }
 
 fn main() -> Result<()> {
@@ -2032,6 +2102,11 @@ fn main() -> Result<()> {
     }
     if raw_args.get(1).map(String::as_str) == Some(VM_INIT_SUBCOMMAND) {
         return run_vm_init();
+    }
+    if let Some(role) = raw_args.get(1)
+        && let Some(result) = run_guest_role(role, &raw_args[2..])
+    {
+        return result;
     }
 
     let args = BoundaryArgs::parse();

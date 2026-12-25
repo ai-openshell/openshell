@@ -3535,7 +3535,7 @@ impl SupervisorPool {
         };
         let launch = self
             .authority
-            .mint_persisted_launch(&owner.sandbox_id, &identity)
+            .mint_for_spec(&owner.sandbox_id, &identity, sandbox.spec.as_ref())
             .map_err(|status| status.message().to_string())?;
         let grant = self
             .authority

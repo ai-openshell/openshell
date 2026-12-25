@@ -1686,7 +1686,7 @@ impl ComputeRuntime {
                 .map_err(|error| Status::failed_precondition(error.to_string()))?;
         self.encode_launch_authentication(
             sandbox,
-            authority.mint_persisted_launch(sandbox.object_id(), &identity)?,
+            authority.mint_for_spec(sandbox.object_id(), &identity, sandbox.spec.as_ref())?,
         )
         .await
     }
@@ -1803,6 +1803,13 @@ impl ComputeRuntime {
     }
 
     fn driver_sandbox_for_launch(&self, sandbox: &Sandbox) -> Result<DriverSandbox, Status> {
+        if sandbox.spec.as_ref().is_some_and(|spec| spec.privileged)
+            && !self.requires_authenticated_launch()
+        {
+            return Err(Status::failed_precondition(
+                "guest root requires authenticated launch",
+            ));
+        }
         let mut driver_sandbox = driver_sandbox_from_public(sandbox, &self.driver_info.name)
             .map_err(|status| *status)?;
         if let Some(spec) = driver_sandbox.spec.as_mut() {
@@ -2081,7 +2088,7 @@ impl ComputeRuntime {
     }
 
     /// Check the selected driver's launch contract without contacting the driver.
-    pub(crate) fn validate_launch_signer_configured(&self, configured: bool) -> Result<(), Status> {
+    fn requires_authenticated_launch(&self) -> bool {
         // AuthenticateSandbox handles driver-native bootstrap credentials. It
         // does not declare whether launches require a gateway signing bundle.
         let required = self
@@ -2092,7 +2099,11 @@ impl ComputeRuntime {
             .any(|capability| {
                 capability == openshell_core::extension_protocol::COMPUTE_LAUNCH_AUTHENTICATION
             });
-        if (required || self.isolation_backend.is_some()) && !configured {
+        required || self.isolation_backend.is_some()
+    }
+
+    pub(crate) fn validate_launch_signer_configured(&self, configured: bool) -> Result<(), Status> {
+        if self.requires_authenticated_launch() && !configured {
             return Err(Status::failed_precondition(
                 "the selected runtime requires sandbox launch signing; configure \
                  [openshell.gateway.gateway_jwt] or provide jwt/signing.pem, jwt/public.pem, \
@@ -3153,7 +3164,11 @@ impl ComputeRuntime {
             let launch_authentication = if let Some(authority) = authority {
                 self.encode_launch_authentication(
                     &current,
-                    authority.mint_persisted_launch(current.object_id(), &next_identity)?,
+                    authority.mint_for_spec(
+                        current.object_id(),
+                        &next_identity,
+                        current.spec.as_ref(),
+                    )?,
                 )
                 .await?
             } else {

@@ -19,6 +19,15 @@ use openshell_isolation_interface::contract::{
 };
 use openshell_sandbox_backend::BoundBoundary;
 
+fn vm_policy_identity(
+    descriptor: &openshell_sandbox_backend::boundary_protocol::SandboxRuntimeDescriptor,
+) -> Result<Option<super::WorkloadAuthority>, BackendError> {
+    super::WorkloadAuthority::policy_identity(
+        &descriptor.resource_claims,
+        &descriptor.workload_identity,
+    )
+}
+
 /// Coordinates decoded by the selected trusted backend. Shared startup checks
 /// these against admission before credentials or discovery reach that backend.
 pub struct LaunchIdentity {
@@ -27,7 +36,7 @@ pub struct LaunchIdentity {
     pub session_id: SandboxSessionId,
     pub workload_identity: ResolvedWorkloadIdentity,
     /// Preserve driver-fixed VM selectors during shared startup and reload.
-    pub vm_policy_identity: Option<super::VmPolicyIdentity>,
+    pub vm_policy_identity: Option<super::WorkloadAuthority>,
 }
 
 /// Runtime state remains owned by the supervisor.
@@ -129,6 +138,16 @@ impl SelectedBackend {
                 "runtime descriptor does not match admitted sandbox"
             ));
         }
+        if auth.guest_root
+            != matches!(
+                identity.vm_policy_identity,
+                Some(super::WorkloadAuthority::GuestRoot)
+            )
+        {
+            return Err(miette::miette!(
+                "requested workload authority requires a matching protected guest runtime"
+            ));
+        }
         if identity.session_id != auth.session_id {
             return Err(miette::miette!(
                 "supervisor authentication bundle does not match runtime session"
@@ -151,13 +170,13 @@ impl SelectedBackend {
         &self.descriptor.backend_name
     }
 
-    /// The account the runtime and workload run as.
+    /// The driver-owned identity (workspace owner for privileged guests).
     pub fn workload_identity(&self) -> &ResolvedWorkloadIdentity {
         &self.identity.workload_identity
     }
 
     /// Carry the selected backend's VM identity constraint into policy handling.
-    pub fn vm_policy_identity(&self) -> Option<super::VmPolicyIdentity> {
+    pub fn vm_policy_identity(&self) -> Option<super::WorkloadAuthority> {
         self.identity.vm_policy_identity
     }
 
@@ -235,13 +254,7 @@ impl BackendSetup for OpenShellBackendSetup {
             generation: descriptor.generation.clone(),
             session_id: descriptor.session_id,
             workload_identity: descriptor.workload_identity.clone(),
-            vm_policy_identity: descriptor
-                .resource_claims
-                .contains_key("vm.generation")
-                .then_some(super::VmPolicyIdentity {
-                    uid: descriptor.workload_identity.uid,
-                    gid: descriptor.workload_identity.gid,
-                }),
+            vm_policy_identity: vm_policy_identity(&descriptor)?,
         };
         let transport = openshell_sandbox_backend::BoundaryTransport::for_descriptor(&descriptor)?;
         Ok((
@@ -320,7 +333,7 @@ impl BackendSetup for RoutedBackendSetup {
             generation: descriptor.generation.clone(),
             session_id: descriptor.session_id,
             workload_identity: descriptor.workload_identity.clone(),
-            vm_policy_identity: None,
+            vm_policy_identity: vm_policy_identity(&descriptor)?,
         };
         Ok((
             identity,

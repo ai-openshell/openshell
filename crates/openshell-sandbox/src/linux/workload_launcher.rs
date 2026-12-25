@@ -16,7 +16,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::thread;
 
-use crate::linux::seccomp_notify::{NotificationListener, install_workload_listener};
+use crate::linux::seccomp_notify::{
+    NotificationListener, install_guest_network_listener, install_workload_listener,
+};
 
 type LaunchJob = Box<dyn FnOnce() + Send + 'static>;
 
@@ -26,9 +28,25 @@ type LaunchJob = Box<dyn FnOnce() + Send + 'static>;
 pub struct WorkloadLauncher {
     jobs: mpsc::SyncSender<LaunchJob>,
     alive: Arc<AtomicBool>,
+    guest_placement: Option<Arc<crate::guest::placement::GuestPlacement>>,
 }
 
 impl WorkloadLauncher {
+    /// Bind a guest placement to every launch through this launcher.
+    #[must_use]
+    pub fn with_guest_placement(
+        mut self,
+        placement: Arc<crate::guest::placement::GuestPlacement>,
+    ) -> Self {
+        self.guest_placement = Some(placement);
+        self
+    }
+
+    /// The guest placement, for a VM-backed launcher.
+    #[must_use]
+    pub fn guest_placement(&self) -> Option<&Arc<crate::guest::placement::GuestPlacement>> {
+        self.guest_placement.as_ref()
+    }
     /// Execute one prebuilt spawn operation on the filtered launcher thread.
     ///
     /// The closure must only perform audited launch work. It must not open an
@@ -72,6 +90,18 @@ impl WorkloadLauncher {
 /// Start the only workload launcher and return its listener to an unfiltered
 /// sandbox thread.
 pub fn start() -> io::Result<(WorkloadLauncher, NotificationListener)> {
+    start_with(install_workload_listener)
+}
+
+/// Start a launcher whose inherited listener mediates only INET networking
+/// without `PR_SET_NO_NEW_PRIVS` (guest launchers drop credentials in the child).
+pub fn start_guest_networking() -> io::Result<(WorkloadLauncher, NotificationListener)> {
+    start_with(install_guest_network_listener)
+}
+
+fn start_with(
+    install: fn() -> io::Result<NotificationListener>,
+) -> io::Result<(WorkloadLauncher, NotificationListener)> {
     let (jobs_tx, jobs_rx) = mpsc::sync_channel::<LaunchJob>(64);
     let (ready_tx, ready_rx) = mpsc::sync_channel(1);
     let alive = Arc::new(AtomicBool::new(true));
@@ -79,7 +109,7 @@ pub fn start() -> io::Result<(WorkloadLauncher, NotificationListener)> {
     thread::Builder::new()
         .name("openshell-workload-launcher".to_string())
         .spawn(move || {
-            match install_workload_listener() {
+            match install() {
                 Ok(listener) => {
                     if ready_tx.send(Ok(listener)).is_err() {
                         thread_alive.store(false, Ordering::Release);
@@ -152,6 +182,7 @@ pub fn start() -> io::Result<(WorkloadLauncher, NotificationListener)> {
         WorkloadLauncher {
             jobs: jobs_tx,
             alive,
+            guest_placement: None,
         },
         listener,
     ))

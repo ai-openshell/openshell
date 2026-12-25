@@ -1919,7 +1919,7 @@ async fn handle_create_sandbox_inner(
         runtime_identity.write(&mut metadata.annotations);
     }
     let launch_authentication = if let Some(authority) = &state.sandbox_session_jwt_authority {
-        Some(authority.mint_persisted_launch(&id, &runtime_identity)?)
+        Some(authority.mint_for_spec(&id, &runtime_identity, sandbox.spec.as_ref())?)
     } else {
         None
     };
@@ -2081,6 +2081,11 @@ fn validate_template_create_governance_spec(spec: &SandboxSpec) -> Result<(), St
     if spec.resource_requirements.is_some() {
         return Err(Status::invalid_argument(
             "spec.resource_requirements cannot be set when workload_template_name is set",
+        ));
+    }
+    if spec.privileged {
+        return Err(Status::invalid_argument(
+            "spec.privileged cannot be set when workload_template_name is set",
         ));
     }
     Ok(())
@@ -3592,7 +3597,8 @@ pub async fn mint_persisted_authentication(
     let identity =
         crate::auth::sandbox_session::PersistedSandboxIdentity::read(&metadata.annotations)
             .map_err(|error| Status::failed_precondition(error.to_string()))?;
-    let mut authentication = authority.mint_persisted_launch(sandbox.object_id(), &identity)?;
+    let mut authentication =
+        authority.mint_for_spec(sandbox.object_id(), &identity, sandbox.spec.as_ref())?;
     let mut with_identity = sandbox.clone();
     state
         .compute
@@ -14534,6 +14540,7 @@ mod tests {
                 "environment",
                 "template",
                 "resource_requirements",
+                "privileged",
             ],
             &["provider_attachment_epoch"],
         );

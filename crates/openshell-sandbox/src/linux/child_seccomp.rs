@@ -59,6 +59,17 @@ impl ChildHardeningProgram {
     pub fn install(&mut self) -> io::Result<()> {
         mark_inherited_descriptors_close_on_exec()?;
         set_no_new_privileges()?;
+        self.install_filter()
+    }
+
+    /// Install this filter on the calling thread without setting
+    /// `PR_SET_NO_NEW_PRIVS` (requires `CAP_SYS_ADMIN` in the caller).
+    pub fn install_privileged(&mut self) -> io::Result<()> {
+        mark_inherited_descriptors_close_on_exec()?;
+        self.install_filter()
+    }
+
+    fn install_filter(&mut self) -> io::Result<()> {
         let len = u16::try_from(self.instructions.len()).map_err(|_| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -144,6 +155,58 @@ pub fn prepare(sandbox_tgid: u32) -> io::Result<ChildHardeningProgram> {
     build(sandbox_tgid, Mediation::Brokered)
 }
 
+/// Build the minimal hardening filter for privileged (true guest root) VM
+/// workloads.
+///
+/// The boot-once BPF LSM protects the shim, runtime mounts, freezer cgroup,
+/// `bpf()`, and `AF_VSOCK`/`init_net`. This filter denies `io_uring`, nested
+/// notification listeners, and filesystem contexts that bypass `sb_mount`.
+/// Ordinary seccomp filters (used by Chrome and `bwrap`), namespaces, mounts,
+/// `ptrace`/`strace`/`gdb`, and `clone3` stay allowed.
+pub fn prepare_privileged() -> io::Result<ChildHardeningProgram> {
+    const SECCOMP_FILTER_FLAG_NEW_LISTENER: u32 = 1 << 3;
+    let mut instructions = vec![
+        stmt(BPF_LD_W_ABS, SECCOMP_DATA_ARCH_OFFSET),
+        jump(BPF_JMP_JEQ_K, native_audit_arch(), 1, 0),
+        stmt(BPF_RET_K, SECCOMP_RET_KILL_PROCESS),
+        stmt(BPF_LD_W_ABS, SECCOMP_DATA_NR_OFFSET),
+    ];
+    #[cfg(target_arch = "x86_64")]
+    instructions.extend([
+        jump(BPF_JMP_JSET_K, X32_SYSCALL_BIT, 0, 1),
+        stmt(BPF_RET_K, SECCOMP_RET_KILL_PROCESS),
+    ]);
+
+    for syscall in [
+        libc::SYS_io_uring_setup,
+        libc::SYS_io_uring_enter,
+        libc::SYS_io_uring_register,
+    ] {
+        append_unconditional_deny(&mut instructions, syscall)?;
+    }
+    // fsopen/fspick create filesystem contexts without traversing sb_mount.
+    // Return ENOSYS so mount utilities fall back to the checked mount(2) path.
+    for syscall in [
+        libc::SYS_fsopen,
+        libc::SYS_fspick,
+        libc::SYS_fsconfig,
+        libc::SYS_fsmount,
+    ] {
+        append_unconditional_errno(&mut instructions, syscall, libc::ENOSYS)?;
+    }
+    // Block nested seccomp user-notification listeners while keeping ordinary
+    // seccomp filters (used by Chrome and bubblewrap) allowed.
+    append_argument_masked_deny(
+        &mut instructions,
+        libc::SYS_seccomp,
+        1,
+        SECCOMP_FILTER_FLAG_NEW_LISTENER,
+    )?;
+
+    instructions.push(stmt(BPF_RET_K, SECCOMP_RET_ALLOW));
+    Ok(ChildHardeningProgram { instructions })
+}
+
 /// Build the self-protection program for a child no broker mediates.
 ///
 /// Nothing can check a named scheduling, priority, or resource-limit target
@@ -162,6 +225,13 @@ enum Mediation {
     Brokered,
     /// No broker: this program decides alone.
     Unbrokered,
+    Guest,
+}
+
+/// Guest PID 1 is the namespace holder. The shim lives outside this PID
+/// namespace, so its broker must never interpret workload-local numeric PIDs.
+pub(crate) fn prepare_guest() -> io::Result<ChildHardeningProgram> {
+    build(1, Mediation::Guest)
 }
 
 fn build(sandbox_tgid: u32, mediation: Mediation) -> io::Result<ChildHardeningProgram> {
@@ -189,7 +259,6 @@ fn build(sandbox_tgid: u32, mediation: Mediation) -> io::Result<ChildHardeningPr
         libc::SYS_process_vm_readv,
         libc::SYS_process_vm_writev,
         libc::SYS_pidfd_getfd,
-        libc::SYS_pidfd_send_signal,
         libc::SYS_kcmp,
         libc::SYS_process_madvise,
         libc::SYS_process_mrelease,
@@ -231,9 +300,40 @@ fn build(sandbox_tgid: u32, mediation: Mediation) -> io::Result<ChildHardeningPr
     // Modern launchers fall back from clone3 and pidfd_open only for ENOSYS.
     // Returning EPERM here breaks otherwise portable process creation. The
     // fallback paths remain constrained: namespace creation is denied from
-    // clone's scalar flags and no pidfd can be acquired.
+    // clone's scalar flags. Only guests with signal scoping get native pidfds.
     append_unconditional_errno(&mut instructions, libc::SYS_clone3, libc::ENOSYS)?;
-    append_unconditional_errno(&mut instructions, libc::SYS_pidfd_open, libc::ENOSYS)?;
+    if matches!(mediation, Mediation::Guest) {
+        append_argument_equal_deny(&mut instructions, libc::SYS_pidfd_open, 0, 1)?;
+        append_argument_nonzero_deny(&mut instructions, libc::SYS_pidfd_open, 1)?;
+        append_argument_nonzero_deny(&mut instructions, libc::SYS_pidfd_send_signal, 3)?;
+        // siginfo must be NULL, including the upper half of the pointer.
+        instructions.extend([
+            stmt(BPF_LD_W_ABS, SECCOMP_DATA_NR_OFFSET),
+            jump(
+                BPF_JMP_JEQ_K,
+                syscall_number(libc::SYS_pidfd_send_signal)?,
+                0,
+                5,
+            ),
+            stmt(BPF_LD_W_ABS, argument_word_offset(2)),
+            jump(BPF_JMP_JEQ_K, 0, 0, 2),
+            stmt(BPF_LD_W_ABS, argument_word_offset(2) + 4),
+            jump(BPF_JMP_JEQ_K, 0, 1, 0),
+            errno(libc::EPERM),
+        ]);
+        // Block the pidfs ioctl family (PIDFS_IOCTL_MAGIC = 0xff).
+        instructions.extend([
+            stmt(BPF_LD_W_ABS, SECCOMP_DATA_NR_OFFSET),
+            jump(BPF_JMP_JEQ_K, syscall_number(libc::SYS_ioctl)?, 0, 4),
+            stmt(BPF_LD_W_ABS, argument_word_offset(1)),
+            stmt(0x54, 0xff00), // BPF_ALU | BPF_AND | BPF_K
+            jump(BPF_JMP_JEQ_K, 0xff00, 0, 1),
+            errno(libc::EPERM),
+        ]);
+    } else {
+        append_unconditional_deny(&mut instructions, libc::SYS_pidfd_send_signal)?;
+        append_unconditional_errno(&mut instructions, libc::SYS_pidfd_open, libc::ENOSYS)?;
+    }
     append_argument_masked_deny(&mut instructions, libc::SYS_clone, 0, CLONE_NAMESPACE_FLAGS)?;
 
     for (syscall, argument) in [
@@ -262,26 +362,24 @@ fn build(sandbox_tgid: u32, mediation: Mediation) -> io::Result<ChildHardeningPr
                     sandbox_tgid,
                 )?;
             }
-            Mediation::Unbrokered if mediated.has_selector() => {
+            Mediation::Unbrokered | Mediation::Guest if mediated.has_selector() => {
                 append_unconditional_deny(&mut instructions, mediated.number)?;
             }
-            Mediation::Unbrokered => {
+            Mediation::Unbrokered | Mediation::Guest => {
                 append_argument_nonzero_deny(&mut instructions, mediated.number, argument)?;
             }
         }
     }
-    for syscall in [libc::SYS_kill, libc::SYS_rt_sigqueueinfo] {
-        // PID zero targets the caller's process group. Deny it even though
-        // OpenShell normally gives each workload a dedicated process group:
-        // an untrusted child can otherwise rejoin a trusted group first.
-        append_argument_equal_deny(&mut instructions, syscall, 0, 0)?;
-    }
-    // Negative PID arguments target process groups or every signalable
-    // process. The workload never needs that authority and must not be able
-    // to include the trusted sandbox workers in a broad signal operation.
-    append_argument_masked_deny(&mut instructions, libc::SYS_kill, 0, 1 << 31)?;
+    append_argument_equal_deny(&mut instructions, libc::SYS_rt_sigqueueinfo, 0, 0)?;
     append_argument_masked_deny(&mut instructions, libc::SYS_rt_sigqueueinfo, 0, 1 << 31)?;
-
+    if matches!(mediation, Mediation::Guest) {
+        // Landlock confines group delivery to this launch. Keep broadcast denied.
+        append_argument_equal_deny(&mut instructions, libc::SYS_kill, 0, u32::MAX)?;
+    } else {
+        // In the shim's PID namespace, a group can contain trusted workers.
+        append_argument_equal_deny(&mut instructions, libc::SYS_kill, 0, 0)?;
+        append_argument_masked_deny(&mut instructions, libc::SYS_kill, 0, 1 << 31)?;
+    }
     // The ordinary workload filter is installed after this program and owns
     // the final ban on further seccomp installation. Blocking it here would
     // prevent the sandbox from completing the prepared filter stack.
@@ -482,6 +580,33 @@ mod tests {
             prepare(0).err().expect("zero TGID must fail").kind(),
             io::ErrorKind::InvalidInput
         );
+    }
+
+    #[test]
+    fn privileged_filter_requires_the_mount_api_checked_by_the_lsm() {
+        // Seccomp is per-thread. Use a short-lived thread so the test runner
+        // keeps its original filter and descriptor flags.
+        std::thread::spawn(|| {
+            let mut filter = prepare_privileged().unwrap();
+            set_no_new_privileges().unwrap();
+            filter.install_filter().unwrap();
+            for syscall in [
+                libc::SYS_fsopen,
+                libc::SYS_fspick,
+                libc::SYS_fsconfig,
+                libc::SYS_fsmount,
+            ] {
+                // SAFETY: all pointer arguments are null and fd arguments invalid.
+                let rc = unsafe { libc::syscall(syscall, 0, 0, 0, 0, 0) };
+                assert_eq!(rc, -1);
+                assert_eq!(
+                    io::Error::last_os_error().raw_os_error(),
+                    Some(libc::ENOSYS)
+                );
+            }
+        })
+        .join()
+        .unwrap();
     }
 
     #[test]

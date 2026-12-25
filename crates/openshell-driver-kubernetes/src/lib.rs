@@ -22,8 +22,7 @@ pub use config::{
     KubernetesImagePullPolicy, KubernetesRuntimeConfig, KubernetesSandboxRuntimeConfig,
     KubernetesSandboxdConfig, KubernetesScheduler, ManagedSshIngressConfig, PodRuntimeConfig,
     ResolvedRuntime, SandboxdRuntimeConfig, SharedSupervisorConfig, SupervisorTopology,
-    WorkspaceMode, WorkspaceVolume,
-    managed_namespace_prefix,
+    WorkspaceMode, WorkspaceVolume, managed_namespace_prefix,
 };
 pub use driver::{KubernetesComputeDriver, KubernetesDriverError};
 pub use grpc::ComputeDriverService;

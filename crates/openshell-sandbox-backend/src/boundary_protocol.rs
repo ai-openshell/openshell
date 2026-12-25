@@ -529,6 +529,14 @@ impl fmt::Debug for SandboxRuntimeDescriptor {
 }
 
 impl SandboxRuntimeDescriptor {
+    /// Decode and validate the driver-admitted VM guest profile, if present.
+    pub fn guest_profile(&self) -> Result<Option<crate::guest::WorkloadAuthority>, BackendError> {
+        crate::guest::WorkloadAuthority::for_workload(
+            &self.resource_claims,
+            &self.workload_identity,
+        )
+    }
+
     /// Encode this runtime configuration for the `openshell-sandbox` backend.
     pub fn backend_descriptor(&self) -> Result<BackendDescriptor, BackendError> {
         let payload = serde_json::to_vec(self).map_err(|error| {
@@ -586,6 +594,24 @@ pub struct BoundaryConfig {
     /// Empty is omitted so unchanged configurations remain readable by older runtimes.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub protected_ports: Vec<u16>,
+}
+
+impl BoundaryConfig {
+    /// Whether the driver provisioned GPU access for this workload.
+    #[must_use]
+    pub fn gpu_requested(&self) -> bool {
+        self.resource_claims
+            .get(crate::GPU_RESOURCE_CLAIM)
+            .is_some_and(|value| value == "true")
+    }
+
+    /// Decode and validate the driver-admitted VM guest profile, if present.
+    pub fn guest_profile(&self) -> Result<Option<crate::guest::WorkloadAuthority>, BackendError> {
+        crate::guest::WorkloadAuthority::for_workload(
+            &self.resource_claims,
+            &self.workload_identity,
+        )
+    }
 }
 
 /// Default time a runtime keeps a workload frozen, after losing its

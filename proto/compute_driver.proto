@@ -279,6 +279,7 @@ message DriverSandboxSpec {
   // has connected shared supervisors. Drivers that do not use shared
   // supervision ignore this field and omit shared_supervision on responses.
   SharedSupervisionLaunch shared_supervision = 18;
+  reserved "privileged";
 }
 
 // Gateway-owned shared supervision parameters supplied to an external compute

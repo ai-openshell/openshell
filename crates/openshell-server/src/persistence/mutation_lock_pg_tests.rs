@@ -81,6 +81,7 @@ async fn postgres_concurrent_sandbox_creates_with_ssh_identity_do_not_exhaust_lo
     );
     let authentication = SandboxLaunchAuthentication {
         supervisor: SupervisorAuthBundle {
+            guest_root: false,
             session_id: SandboxSessionId::new(),
             runtime_generation: SandboxGenerationId::parse("generation").unwrap(),
             session_rotation: SessionRotation::new(1).unwrap(),
@@ -204,6 +205,7 @@ fn ssh_launch_authentication() -> openshell_core::jwt::SandboxLaunchAuthenticati
 
     SandboxLaunchAuthentication {
         supervisor: SupervisorAuthBundle {
+            guest_root: false,
             session_id: SandboxSessionId::new(),
             runtime_generation: SandboxGenerationId::parse("generation").unwrap(),
             session_rotation: SessionRotation::new(1).unwrap(),

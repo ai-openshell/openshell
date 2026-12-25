@@ -150,6 +150,7 @@ impl TestSetup {
     fn new() -> Self {
         Self {
             auth: SupervisorAuthBundle {
+                guest_root: false,
                 session_id: SandboxSessionId::new(),
                 runtime_generation: SandboxGenerationId::parse("generation-1").unwrap(),
                 session_rotation: SessionRotation::new(1).unwrap(),
@@ -519,7 +520,19 @@ fn shared_identity_rejection_stops_before_discovery() {
         )
         .is_err()
     );
-    assert_eq!(setup.observed.events(), vec!["decode"; 5]);
+    auth = setup.auth.clone();
+    auth.guest_root = true;
+    assert!(
+        SelectedBackend::select(
+            &setup,
+            TestSetup::descriptor(),
+            Some(TEST_BACKEND),
+            Some("sandbox-1"),
+            &auth
+        )
+        .is_err()
+    );
+    assert_eq!(setup.observed.events(), vec!["decode"; 6]);
     assert_eq!(setup.observed.starts.load(Ordering::SeqCst), 0);
 }
 
@@ -743,7 +756,13 @@ fn standard_setup_decodes_native_descriptor_and_preserves_vm_identity() {
         let projected = selected.vm_policy_identity();
         assert_eq!(projected.is_some(), is_vm);
         if let Some(projected) = projected {
-            assert_eq!((projected.uid, projected.gid), (1000, 1001));
+            assert!(matches!(
+                projected,
+                crate::WorkloadAuthority::Unprivileged {
+                    uid: 1000,
+                    gid: 1001
+                }
+            ));
             for (user, group, accepted) in [
                 ("1000", "1001", true),
                 ("1001", "sandbox", false),
@@ -757,7 +776,7 @@ fn standard_setup_decodes_native_descriptor_and_preserves_vm_identity() {
                     ..Default::default()
                 };
                 assert_eq!(
-                    projected.validate(&policy).is_ok(),
+                    crate::validate_vm_policy(projected, &policy).is_ok(),
                     accepted,
                     "{user}:{group}"
                 );

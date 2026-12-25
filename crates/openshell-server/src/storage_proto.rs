@@ -267,13 +267,15 @@ mod tests {
     // Peer discovery notifications now carry an explicit workspace selector.
     // JWT Bearer adds strategy 8 and profile fields 8 and 9. Public profiles
     // and durable refresh rows share the JwtBearerScopePlacement enum.
+    // SandboxSpec.privileged (tag 16) is additive and defaults to false for
+    // legacy records across both public and durable schemas.
     const PUBLIC_RPC_SCHEMA_SHA256: &str =
-        "404e5cc0414d766a3f4476f729dd604e289deec60c26d3db840d1cb7c834a500";
+        "2bfb982c2766420e42ea429f3f7009f4453bf25616df4b3daa840ed02d23933e";
     // The storage.v2 refresh root adds retired handles and the first mint's
     // provider revision. All fields from the prior root retain their wire tags.
     // Fields 119 and 120 pin the JWT audience and scope placement at configuration.
     const DURABLE_SCHEMA_SHA256: &str =
-        "b76871865cba1066d961ea4a9d6f31a4ff4ee8b2c971a4cf1fa87f6e37f02577";
+        "c147b02e7d9c4ce5497d69ba821bcc248fd6ce50e394ae9b524f34d9442d8fb4";
     const PUBLIC_DURABLE_OVERLAP_SHA256: &str =
         "8b97e8e6deadae118eb02155fc2c254e640acc2d38f769eeee4e062a6eabc7f6";
     // Encoded with the schema that omitted stable_placeholder. Keep these

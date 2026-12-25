@@ -5,7 +5,7 @@
 //! Runs directly as guest PID 1 inside libkrun (`KRUN_INIT_PID1=1`) and QEMU
 //! (`init=/opt/openshell/bin/openshell-sandbox -- vm-init`), mounts the overlay
 //! rootfs and system filesystems, stages bootstrap material, forks and execs
-//! `openshell-sandbox` as PID 2, reaps orphans until PID 2 exits, then syncs,
+//! `openshell-sandbox` as its child, reaps orphans until the child exits, then syncs,
 //! unmounts `/overlay`, and triggers a clean guest reboot (`RB_AUTOBOOT`) to
 //! terminate the VMM without a kernel panic.
 
@@ -20,10 +20,9 @@ use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _, PermissionsExt as _}
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicI32, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 const SANDBOX_BINARY_PATH: &str = "/opt/openshell/bin/openshell-sandbox";
-const SANDBOX_BINARY_IN_CHROOT: &str = "/.openshell-bootstrap/opt/openshell/bin/openshell-sandbox";
 const UMOCI_BINARY_PATH: &str = "/opt/openshell/bin/umoci";
 const DEFAULT_SANDBOX_UID: u32 = 1000;
 const DEFAULT_SANDBOX_GID: u32 = 1000;
@@ -51,12 +50,6 @@ impl Logger {
         let millis = elapsed.subsec_millis();
         println!("[{secs}.{millis:03}s] {msg}");
     }
-}
-
-struct ChildLaunchSpec {
-    chroot_dir: Option<CString>,
-    exec_path: CString,
-    argv: Vec<CString>,
 }
 
 /// Entrypoint for `openshell-sandbox vm-init`.
@@ -171,6 +164,30 @@ fn run_vm_init_inner(log: &Logger, is_pid1: bool) -> Result<i32, String> {
         }
     }
 
+    let boot_root = Path::new("/overlay/config");
+    validate_guest_inputs(boot_root)?;
+    let bootstrap_guest = env_or_default("OPENSHELL_VM_SANDBOX_BOOTSTRAP", DEFAULT_BOOTSTRAP_PATH);
+    if Path::new(&bootstrap_guest).parent() != Some(Path::new("/.openshell/state")) {
+        return Err("invalid guest bootstrap path".into());
+    }
+    let bootstrap = root_path(boot_root, &bootstrap_guest);
+    if !fs::symlink_metadata(&bootstrap).is_ok_and(|m| m.is_file() && m.nlink() == 1) {
+        return Err("missing or unsafe guest bootstrap".into());
+    }
+    let bytes = fs::read(&bootstrap).map_err(|e| format!("read guest bootstrap: {e}"))?;
+    let _: openshell_sandbox_backend::bootstrap::Credentials =
+        serde_json::from_slice(&bytes).map_err(|e| format!("decode guest bootstrap: {e}"))?;
+    // The supervisor delivers the admitted profile only after the Join token
+    // is redeemed, and the guest runtime enforces that profile. These driver
+    // hints only prepare the overlay and devices before the runtime starts.
+    prepare_guest_overlay(
+        Path::new("/overlay/upper"),
+        std::env::var("OPENSHELL_VM_GUEST_ROOT").as_deref() == Ok("true"),
+    )?;
+    if std::env::var("GPU_ENABLED").as_deref() == Ok("true") {
+        setup_gpu(log)?;
+    }
+
     // Overlayfs takes the root's owner and mode from upper, which the host
     // creates under the gateway's umask. Normalize before mounting overlayfs.
     chown_path(Path::new("/overlay/upper"), 0, 0)
@@ -191,33 +208,15 @@ fn run_vm_init_inner(log: &Logger, is_pid1: bool) -> Result<i32, String> {
     )
     .map_err(|e| format!("mount overlay -> /newroot: {e}"))?;
 
-    let bootstrap_mp = Path::new("/newroot/.openshell-bootstrap");
-    fs::create_dir_all(bootstrap_mp)
-        .map_err(|e| format!("mkdir {}: {e}", bootstrap_mp.display()))?;
-    mount_call(Some("/lower"), bootstrap_mp, None, libc::MS_BIND, None)
-        .map_err(|e| format!("bind-mount /lower -> {}: {e}", bootstrap_mp.display()))?;
-
-    if std::env::var("GPU_ENABLED").as_deref() == Ok("true")
-        && let Err(err) = setup_gpu(log)
-    {
-        log.log(&format!(
-            "WARNING: GPU init failed ({err}); continuing without GPU"
-        ));
-    }
-
     let root = Path::new("/newroot");
-    for path in ["/proc", "/sys", "/tmp", "/dev", "/run"] {
-        bind_mount_into_root(Path::new(path), root);
-    }
-    for (rel, fstype) in [
-        ("dev/pts", "devpts"),
-        ("dev/shm", "tmpfs"),
-        ("sys/fs/cgroup", "cgroup2"),
-    ] {
-        let target = root.join(rel);
-        let _ = fs::create_dir_all(&target);
-        let _ = mount_call(Some(fstype), &target, Some(fstype), 0, None);
-    }
+    let _ = fs::create_dir_all("/sys/fs/cgroup");
+    let _ = mount_call(
+        Some("cgroup2"),
+        Path::new("/sys/fs/cgroup"),
+        Some("cgroup2"),
+        0,
+        None,
+    );
 
     reconcile_sandbox_account_from_env(root, log)?;
     setup_sandbox_workdir(root, log)?;
@@ -238,8 +237,8 @@ fn run_vm_init_inner(log: &Logger, is_pid1: bool) -> Result<i32, String> {
         std::env::set_var("USER", "sandbox");
     }
 
-    run_openshell_init_dropins(root, Path::new("/overlay/config"), log)?;
-    mount_virtiofs_shares(root, log)?;
+    run_openshell_init_dropins(root, boot_root, log)?;
+    mount_virtiofs_shares(root, &boot_root.join(".openshell/mounts.manifest"), log)?;
 
     if let Ok(sandbox_id) = std::env::var("OPENSHELL_SANDBOX_ID")
         && !sandbox_id.is_empty()
@@ -248,19 +247,16 @@ fn run_vm_init_inner(log: &Logger, is_pid1: bool) -> Result<i32, String> {
     }
 
     log.log("starting OpenShell VM sandbox");
-    let bootstrap_guest = env_or_default("OPENSHELL_VM_SANDBOX_BOOTSTRAP", DEFAULT_BOOTSTRAP_PATH);
-    let bootstrap_in_root = root_path(root, &bootstrap_guest);
-    if !bootstrap_in_root.is_file() {
-        return Err("sandbox bootstrap is missing".to_string());
-    }
-    let state_dir_in_root = bootstrap_in_root
-        .parent()
-        .ok_or_else(|| format!("bootstrap path '{bootstrap_guest}' has no parent"))?;
 
-    let launch =
-        prepare_capability_free_launch(root, &init_mode, &bootstrap_guest, state_dir_in_root, log)?;
-
-    let sandbox_pid = spawn_sandbox_child(&launch)?;
+    let guest_bootstrap = stage_guest_bootstrap(&bootstrap)?;
+    let child = Command::new(SANDBOX_BINARY_PATH)
+        .arg(crate::guest::BOUNDARY_ROLE)
+        .arg("--join-file")
+        .arg(guest_bootstrap)
+        .spawn()
+        .map_err(|e| format!("start guest runtime: {e}"))?;
+    // PID 1 waits for this child and adopted orphans together via waitpid(-1).
+    let sandbox_pid = libc::pid_t::try_from(child.id()).map_err(|e| e.to_string())?;
     if is_pid1 {
         SANDBOX_CHILD_PID.store(sandbox_pid, Ordering::Release);
         install_signal_forwarders();
@@ -271,95 +267,61 @@ fn run_vm_init_inner(log: &Logger, is_pid1: bool) -> Result<i32, String> {
     Ok(exit_code)
 }
 
-fn prepare_capability_free_launch(
-    root: &Path,
-    init_mode: &str,
-    bootstrap_guest: &str,
-    state_dir_in_root: &Path,
-    log: &Logger,
-) -> Result<ChildLaunchSpec, String> {
-    let (uid, gid) = sandbox_owner_for_root(root);
-    chown_path(state_dir_in_root, uid, gid)
-        .map_err(|e| format!("chown {}: {e}", state_dir_in_root.display()))?;
-    chmod_path(state_dir_in_root, 0o700)
-        .map_err(|e| format!("chmod {}: {e}", state_dir_in_root.display()))?;
+fn stage_guest_bootstrap(bootstrap_in_root: &Path) -> Result<PathBuf, String> {
+    let state_dir_in_root = bootstrap_in_root
+        .parent()
+        .ok_or("missing guest state directory")?;
+    let run_dir = Path::new("/run/openshell");
+    fs::create_dir_all(run_dir).map_err(|e| format!("mkdir {}: {e}", run_dir.display()))?;
+    // Mount a dedicated runtime-private tmpfs on `/run/openshell` so its
+    // superblock (`runtime_sb_dev`) is distinct from `/run` and `/` and holds
+    // bootstrap secrets before `openshell-sandbox guest-boundary` starts.
+    let run_dev = fs::metadata(run_dir)
+        .map_err(|e| format!("stat {}: {e}", run_dir.display()))?
+        .dev();
+    let parent_dev = fs::metadata("/run")
+        .map_err(|e| format!("stat /run: {e}"))?
+        .dev();
+    if run_dev == parent_dev {
+        mount_call(
+            Some("tmpfs"),
+            run_dir,
+            Some("tmpfs"),
+            libc::MS_NOSUID | libc::MS_NODEV,
+            Some("mode=0700"),
+        )
+        .map_err(|e| format!("mount tmpfs on {}: {e}", run_dir.display()))?;
+    }
+    let bootstrap_dir = run_dir.join("bootstrap");
+    let tls_dir = run_dir.join("tls");
+    fs::create_dir_all(&bootstrap_dir)
+        .map_err(|e| format!("mkdir {}: {e}", bootstrap_dir.display()))?;
+    fs::create_dir_all(&tls_dir).map_err(|e| format!("mkdir {}: {e}", tls_dir.display()))?;
+    chmod_path(run_dir, 0o700).map_err(|e| format!("chmod /run/openshell: {e}"))?;
+    chmod_path(&bootstrap_dir, 0o700)
+        .map_err(|e| format!("chmod /run/openshell/bootstrap: {e}"))?;
+    chmod_path(&tls_dir, 0o755).map_err(|e| format!("chmod /run/openshell/tls: {e}"))?;
 
     for entry in fs::read_dir(state_dir_in_root)
         .map_err(|e| format!("read {}: {e}", state_dir_in_root.display()))?
     {
         let entry = entry.map_err(|e| format!("read dir entry: {e}"))?;
-        let path = entry.path();
-        if !path.is_file() {
-            continue;
+        let src = entry.path();
+        if !entry.file_type().map_err(|e| e.to_string())?.is_file() {
+            return Err(format!("unexpected guest state entry {}", src.display()));
         }
-        chown_path(&path, uid, gid).map_err(|e| format!("chown {}: {e}", path.display()))?;
-        chmod_path(&path, 0o600).map_err(|e| format!("chmod {}: {e}", path.display()))?;
+        let dst = bootstrap_dir.join(entry.file_name());
+        fs::copy(&src, &dst)
+            .map_err(|e| format!("copy {} -> {}: {e}", src.display(), dst.display()))?;
+        chmod_path(&dst, 0o600).map_err(|e| format!("chmod {}: {e}", dst.display()))?;
     }
+    fs::remove_dir_all(state_dir_in_root)
+        .map_err(|e| format!("remove {}: {e}", state_dir_in_root.display()))?;
 
-    let uid_str = uid.to_string();
-    let gid_str = gid.to_string();
-    let argv = if init_mode == "capability-probe" {
-        log.log(&format!(
-            "starting capability-free VM qualification as {uid}:{gid}"
-        ));
-        vec![
-            to_cstring(SANDBOX_BINARY_IN_CHROOT)?,
-            to_cstring("capability-probe-launch")?,
-            to_cstring(&uid_str)?,
-            to_cstring(&gid_str)?,
-        ]
-    } else {
-        vec![
-            to_cstring(SANDBOX_BINARY_IN_CHROOT)?,
-            to_cstring("launch-capability-free")?,
-            to_cstring(&uid_str)?,
-            to_cstring(&gid_str)?,
-            to_cstring(bootstrap_guest)?,
-        ]
-    };
-
-    Ok(ChildLaunchSpec {
-        chroot_dir: Some(to_cstring(
-            root.to_str()
-                .ok_or_else(|| "non-UTF-8 chroot dir".to_string())?,
-        )?),
-        exec_path: to_cstring(SANDBOX_BINARY_IN_CHROOT)?,
-        argv,
-    })
-}
-
-fn spawn_sandbox_child(spec: &ChildLaunchSpec) -> Result<libc::pid_t, String> {
-    let mut argv_ptrs: Vec<*const libc::c_char> = spec.argv.iter().map(|s| s.as_ptr()).collect();
-    argv_ptrs.push(std::ptr::null());
-    let slash = CString::new("/").map_err(|e| format!("cstring /: {e}"))?;
-
-    // SAFETY: vm-init is single-threaded here; child performs only async-signal-safe
-    // syscalls (chroot, chdir, execv, _exit) using pre-allocated CStrings.
-    let pid = unsafe { libc::fork() };
-    if pid < 0 {
-        return Err(format!(
-            "fork sandbox child: {}",
-            io::Error::last_os_error()
-        ));
-    }
-    if pid == 0 {
-        if let Some(chroot_dir) = &spec.chroot_dir {
-            // SAFETY: chroot_dir and slash are valid NUL-terminated paths.
-            let ok = unsafe {
-                libc::chroot(chroot_dir.as_ptr()) == 0 && libc::chdir(slash.as_ptr()) == 0
-            };
-            if !ok {
-                // SAFETY: immediate termination in forked child on setup failure.
-                unsafe { libc::_exit(127) };
-            }
-        }
-        // SAFETY: exec_path and argv_ptrs are valid NUL-terminated C strings.
-        unsafe {
-            libc::execv(spec.exec_path.as_ptr(), argv_ptrs.as_ptr());
-            libc::_exit(127);
-        }
-    }
-    Ok(pid)
+    let bootstrap_file_name = bootstrap_in_root
+        .file_name()
+        .ok_or_else(|| "bootstrap path has no file name".to_string())?;
+    Ok(bootstrap_dir.join(bootstrap_file_name))
 }
 
 extern "C" fn forward_signal_to_sandbox(sig: libc::c_int) {
@@ -405,30 +367,13 @@ fn reap_until_child_exits(sandbox_pid: libc::pid_t) -> i32 {
                 continue;
             }
             if err.raw_os_error() == Some(libc::ECHILD) {
-                return 0;
+                return 1;
             }
         }
     }
 }
 
 fn shutdown_and_reboot(log: &Logger, exit_code: i32) -> ! {
-    // Signal any remaining guest processes, wait briefly, then SIGKILL stragglers.
-    // SAFETY: PID 1 shutting down the guest VM.
-    unsafe {
-        libc::kill(-1, libc::SIGTERM);
-    }
-    let deadline = Instant::now() + Duration::from_millis(500);
-    while Instant::now() < deadline {
-        let mut status: libc::c_int = 0;
-        // SAFETY: non-blocking waitpid drains exited processes during shutdown.
-        let pid = unsafe { libc::waitpid(-1, &raw mut status, libc::WNOHANG) };
-        if pid < 0 && io::Error::last_os_error().raw_os_error() == Some(libc::ECHILD) {
-            break;
-        }
-        if pid <= 0 {
-            std::thread::sleep(Duration::from_millis(25));
-        }
-    }
     // SAFETY: PID 1 final termination sweep before unmounting and rebooting.
     unsafe {
         libc::kill(-1, libc::SIGKILL);
@@ -503,32 +448,48 @@ fn setup_fd_links(dev_dir: &Path, log: &Logger) -> Result<(), String> {
     Ok(())
 }
 
-fn bind_mount_into_root(source: &Path, newroot: &Path) {
-    let rel = source.strip_prefix("/").unwrap_or(source);
-    let target = newroot.join(rel);
-    let _ = fs::create_dir_all(&target);
-    let Some(src_str) = source.to_str() else {
-        return;
-    };
-    if mount_call(
-        Some(src_str),
-        &target,
-        None,
-        libc::MS_BIND | libc::MS_REC,
-        None,
-    )
-    .is_err()
-    {
-        let _ = mount_call(Some(src_str), &target, None, libc::MS_BIND, None);
-    }
-}
-
 fn remove_path_entry(path: &Path) -> Result<(), String> {
     let meta = fs::symlink_metadata(path).map_err(|e| format!("lstat {}: {e}", path.display()))?;
     if meta.file_type().is_dir() {
         fs::remove_dir_all(path).map_err(|e| format!("remove_dir_all {}: {e}", path.display()))?;
     } else {
         fs::remove_file(path).map_err(|e| format!("remove_file {}: {e}", path.display()))?;
+    }
+    Ok(())
+}
+
+// Driver-staged files must never be sourced from the persistent workload overlay.
+fn validate_guest_inputs(config: &Path) -> Result<(), String> {
+    let inputs = config.join(".openshell");
+    for dir in [&inputs, &inputs.join("state")] {
+        if !fs::symlink_metadata(dir).is_ok_and(|meta| meta.is_dir()) {
+            return Err(format!(
+                "missing or unsafe boot directory {}",
+                dir.display()
+            ));
+        }
+    }
+    let manifest = inputs.join("mounts.manifest");
+    if !fs::symlink_metadata(&manifest).is_ok_and(|meta| meta.is_file() && meta.nlink() == 1) {
+        return Err("missing or unsafe guest mount manifest".into());
+    }
+    Ok(())
+}
+
+fn prepare_guest_overlay(upper: &Path, guest_root: bool) -> Result<(), String> {
+    if !guest_root {
+        return Ok(());
+    }
+    for entry in fs::read_dir(upper).map_err(|e| format!("read {}: {e}", upper.display()))? {
+        let entry = entry.map_err(|e| format!("read dir entry: {e}"))?;
+        let name = entry.file_name();
+        if name == "sandbox" {
+            if !entry.file_type().map_err(|e| e.to_string())?.is_dir() {
+                return Err("privileged workspace must be a directory".into());
+            }
+            continue;
+        }
+        remove_path_entry(&entry.path())?;
     }
     Ok(())
 }
@@ -655,7 +616,7 @@ fn ensure_target_runtime(image_root: &Path) -> Result<(), String> {
 }
 
 fn setup_gpu(log: &Logger) -> Result<(), String> {
-    log.log("GPU_ENABLED=true — initializing GPU passthrough");
+    log.log("initializing GPU passthrough");
 
     let fw_src = Path::new("/lib/firmware/nvidia");
     if fw_src.is_dir() {
@@ -670,107 +631,65 @@ fn setup_gpu(log: &Logger) -> Result<(), String> {
     }
 
     log.log("loading nvidia kernel modules");
-    let status = Command::new("modprobe")
-        .arg("nvidia")
-        .status()
-        .map_err(|e| format!("modprobe nvidia: {e}"))?;
-    if !status.success() {
-        return Err(format!("modprobe nvidia exited with {status}"));
+    for module in ["nvidia", "nvidia_uvm"] {
+        let status = Command::new("modprobe")
+            .arg(module)
+            .status()
+            .map_err(|e| format!("modprobe {module}: {e}"))?;
+        if !status.success() {
+            return Err(format!("modprobe {module} exited with {status}"));
+        }
     }
-    let _ = Command::new("modprobe").arg("nvidia_uvm").status();
-    let _ = Command::new("modprobe").arg("nvidia_modeset").status();
     let _ = fs::remove_dir_all("/run/firmware");
 
-    match Command::new("nvidia-smi").output() {
-        Ok(out) if out.status.success() => {
-            log.log("GPU initialization successful");
-        }
-        Ok(out) => {
-            log.log(&format!(
-                "WARNING: nvidia-smi failed ({}); falling back to mknod",
-                out.status
-            ));
-            create_gpu_device_nodes_mknod(log);
-        }
-        Err(_) => {
-            log.log("nvidia-smi not found; creating device nodes via mknod");
-            create_gpu_device_nodes_mknod(log);
-        }
+    // The VM driver assigns one GPU. Module registration alone does not
+    // prove that a PCI device bound to the driver.
+    let detected = fs::read_dir("/proc/driver/nvidia/gpus")
+        .is_ok_and(|mut entries| entries.any(|e| e.is_ok_and(|e| e.path().is_dir())));
+    if !detected {
+        return Err("requested GPU was not detected by the NVIDIA driver".into());
     }
-    Ok(())
-}
-
-fn create_gpu_device_nodes_mknod(log: &Logger) {
-    let devices = fs::read_to_string("/proc/devices").unwrap_or_default();
-    let find_major = |name: &str| -> Option<u32> {
-        devices.lines().find_map(|line| {
-            let mut parts = line.split_whitespace();
-            let major = parts.next()?.parse::<u32>().ok()?;
-            let dev = parts.next()?;
-            (dev == name).then_some(major)
-        })
-    };
-
-    let Some(nv_major) = find_major("nvidia") else {
-        log.log("WARNING: 'nvidia' not in /proc/devices; device nodes unavailable");
-        return;
-    };
-    let _ = mknod_char(Path::new("/dev/nvidiactl"), nv_major, 255, 0o666);
-
-    let mut gpu_count = 0u32;
-    if let Ok(entries) = fs::read_dir("/proc/driver/nvidia/gpus") {
-        for entry in entries.flatten() {
-            if entry.path().is_dir() {
-                let _ = mknod_char(
-                    Path::new(&format!("/dev/nvidia{gpu_count}")),
-                    nv_major,
-                    gpu_count,
-                    0o666,
-                );
-                gpu_count += 1;
+    // PID 1 runs without udev. Only stage the compute devices, using the
+    // majors registered by this kernel rather than guessing UVM's major.
+    let devices =
+        fs::read_to_string("/proc/devices").map_err(|e| format!("read /proc/devices: {e}"))?;
+    for (name, driver, minor) in [
+        ("nvidiactl", "nvidia", 255),
+        ("nvidia0", "nvidia", 0),
+        ("nvidia-uvm", "nvidia-uvm", 0),
+    ] {
+        let major = devices
+            .lines()
+            .find_map(|line| {
+                let mut fields = line.split_whitespace();
+                let number = fields.next()?.parse::<u32>().ok()?;
+                (fields.next()? == driver).then_some(number)
+            })
+            .ok_or_else(|| format!("no registered GPU driver for {name}"))?;
+        let path = Path::new("/dev").join(name);
+        let dev = libc::makedev(major, minor);
+        if !path.exists() {
+            let cpath = CString::new(path.as_os_str().as_bytes()).map_err(|e| e.to_string())?;
+            // SAFETY: cpath is a fixed device name on the private guest devtmpfs.
+            if unsafe { libc::mknod(cpath.as_ptr(), libc::S_IFCHR | 0o666, dev) } != 0 {
+                return Err(format!("create {name}: {}", io::Error::last_os_error()));
             }
         }
+        if !fs::symlink_metadata(&path)
+            .is_ok_and(|m| m.file_type().is_char_device() && m.rdev() == dev)
+        {
+            return Err(format!("unexpected GPU device {name}"));
+        }
+        // Placement copies these modes into the workload's private /dev.
+        chmod_path(&path, 0o666).map_err(|e| format!("chmod {name}: {e}"))?;
+        fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .map_err(|e| format!("open requested GPU device {name}: {e}"))?;
     }
-    if gpu_count == 0 {
-        let _ = mknod_char(Path::new("/dev/nvidia0"), nv_major, 0, 0o666);
-    }
-    if let Some(modeset_major) = find_major("nvidia-modeset") {
-        let _ = mknod_char(Path::new("/dev/nvidia-modeset"), modeset_major, 254, 0o666);
-    }
-    if let Some(uvm_major) = find_major("nvidia-uvm") {
-        let _ = mknod_char(Path::new("/dev/nvidia-uvm"), uvm_major, 0, 0o666);
-        let _ = mknod_char(Path::new("/dev/nvidia-uvm-tools"), uvm_major, 1, 0o666);
-    }
-    if let Some(caps_major) = find_major("nvidia-caps") {
-        let _ = fs::create_dir_all("/dev/nvidia-caps");
-        let _ = mknod_char(
-            Path::new("/dev/nvidia-caps/nvidia-cap1"),
-            caps_major,
-            1,
-            0o666,
-        );
-        let _ = mknod_char(
-            Path::new("/dev/nvidia-caps/nvidia-cap2"),
-            caps_major,
-            2,
-            0o666,
-        );
-    }
-    log.log(&format!(
-        "GPU device nodes created via mknod ({gpu_count} GPU(s), major={nv_major})"
-    ));
-}
-
-fn mknod_char(path: &Path, major: u32, minor: u32, mode: u32) -> io::Result<()> {
-    let cpath = CString::new(path.as_os_str().as_bytes())
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in path"))?;
-    let dev = libc::makedev(major, minor);
-    // SAFETY: cpath is a valid NUL-terminated path; mknod creates a char device node.
-    if unsafe { libc::mknod(cpath.as_ptr(), libc::S_IFCHR | mode, dev) } != 0 {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(())
-    }
+    log.log("GPU initialization successful");
+    Ok(())
 }
 
 fn reconcile_sandbox_account_from_env(root: &Path, log: &Logger) -> Result<(), String> {
@@ -1085,9 +1004,8 @@ fn prepare_virtiofs_target(
     Ok(path)
 }
 
-fn mount_virtiofs_shares(root: &Path, log: &Logger) -> Result<(), String> {
-    let manifest = root.join(".openshell/mounts.manifest");
-    let content = match fs::read_to_string(&manifest) {
+fn mount_virtiofs_shares(root: &Path, manifest: &Path, log: &Logger) -> Result<(), String> {
+    let content = match fs::read_to_string(manifest) {
         Ok(c) if !c.trim().is_empty() => c,
         _ => return Ok(()),
     };
@@ -1173,6 +1091,9 @@ fn load_env_file_if_present(path: &Path) {
         return;
     };
     for (key, value) in parse_env_file(&content) {
+        if key == "PATH" {
+            continue;
+        }
         // SAFETY: vm-init is single-threaded.
         unsafe {
             std::env::set_var(key, value);
@@ -1203,10 +1124,6 @@ fn root_path(root: &Path, guest_path: &str) -> PathBuf {
 
 fn is_block_device(path: &Path) -> bool {
     fs::metadata(path).is_ok_and(|m| m.file_type().is_block_device())
-}
-
-fn to_cstring(s: &str) -> Result<CString, String> {
-    CString::new(s).map_err(|e| format!("invalid C string '{s}': {e}"))
 }
 
 fn mount_call(
@@ -1366,14 +1283,14 @@ mod tests {
     #[test]
     fn parse_env_file_round_trips_shell_escaped_values() {
         let content = "\
-export GPU_ENABLED=\"true\"
+export EXAMPLE=\"true\"
 export OPENSHELL_MSG=\"hello \\\"world\\\" \\$1 \\\\path\\nline2\"
 ";
         let vars = parse_env_file(content);
         assert_eq!(
             vars,
             vec![
-                ("GPU_ENABLED".to_string(), "true".to_string()),
+                ("EXAMPLE".to_string(), "true".to_string()),
                 (
                     "OPENSHELL_MSG".to_string(),
                     "hello \"world\" $1 \\path\nline2".to_string()
@@ -1405,6 +1322,54 @@ export OPENSHELL_MSG=\"hello \\\"world\\\" \\$1 \\\\path\\nline2\"
         assert_eq!(sandbox_owner_for_root(dir.path()), (20001, 20002));
         let passwd = fs::read_to_string(etc.join("passwd")).unwrap();
         assert!(passwd.contains("sandbox:x:20001:20002:Custom:/home/sb:/bin/bash"));
+    }
+
+    #[test]
+    fn standard_overlay_preserves_changes_and_isolates_boot_inputs() {
+        let upper = tempfile::tempdir().unwrap();
+        let config = tempfile::tempdir().unwrap();
+        fs::create_dir_all(config.path().join(".openshell/state")).unwrap();
+        fs::write(config.path().join(".openshell/mounts.manifest"), b"").unwrap();
+        fs::write(upper.path().join("persist"), b"keep").unwrap();
+        validate_guest_inputs(config.path()).unwrap();
+        prepare_guest_overlay(upper.path(), false).unwrap();
+        assert_eq!(fs::read(upper.path().join("persist")).unwrap(), b"keep");
+        assert!(!upper.path().join(".openshell").exists());
+        assert!(config.path().join(".openshell/state").is_dir());
+    }
+
+    #[test]
+    fn privileged_overlay_keeps_workspace_and_isolates_boot_inputs() {
+        let upper = tempfile::tempdir().unwrap();
+        let config = tempfile::tempdir().unwrap();
+        fs::create_dir_all(upper.path().join("sandbox")).unwrap();
+        fs::create_dir_all(config.path().join(".openshell/state")).unwrap();
+        fs::create_dir_all(upper.path().join("opt/openshell/init.d")).unwrap();
+        fs::write(upper.path().join("opt/openshell/init.d/00-ext.sh"), b"ok").unwrap();
+        fs::write(
+            upper.path().join("opt/openshell/init.d.manifest"),
+            b"00-ext.sh\n",
+        )
+        .unwrap();
+        fs::write(upper.path().join("opt/openshell/extra"), b"wipe").unwrap();
+        fs::create_dir_all(upper.path().join("opt/other")).unwrap();
+        fs::create_dir_all(upper.path().join("etc")).unwrap();
+        fs::write(upper.path().join("etc/shadow"), b"mutated").unwrap();
+        fs::write(upper.path().join(".hidden"), b"tmp").unwrap();
+
+        let manifest = config.path().join(".openshell/mounts.manifest");
+        std::os::unix::fs::symlink("/etc/passwd", &manifest).unwrap();
+        assert!(validate_guest_inputs(config.path()).is_err());
+        fs::remove_file(&manifest).unwrap();
+        fs::write(&manifest, b"").unwrap();
+        validate_guest_inputs(config.path()).unwrap();
+        prepare_guest_overlay(upper.path(), true).unwrap();
+        assert!(upper.path().join("sandbox").is_dir());
+        assert!(!upper.path().join(".openshell").exists());
+        assert!(config.path().join(".openshell/state").is_dir());
+        assert!(!upper.path().join("opt").exists());
+        assert!(!upper.path().join("etc").exists());
+        assert!(!upper.path().join(".hidden").exists());
     }
 
     #[test]

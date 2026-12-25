@@ -22,6 +22,8 @@ pub mod container_log;
 #[cfg(target_os = "linux")]
 pub(crate) mod delegated;
 #[cfg(target_os = "linux")]
+pub mod guest;
+#[cfg(target_os = "linux")]
 pub mod linux;
 #[cfg(target_os = "linux")]
 pub mod main_session;
@@ -92,6 +94,16 @@ pub fn run(
 #[cfg(target_os = "linux")]
 pub fn run_remote(qualification: RuntimeQualification) -> miette::Result<()> {
     boundary_server::run_remote_boundary(qualification).map_err(|error| miette::miette!(error))
+}
+
+/// Run the VM guest runtime sealed by boot-once BPF LSM. Without a launch
+/// credentials file, the Join token comes from the environment.
+pub fn run_guest(
+    config_path: Option<&std::path::Path>,
+    workload_root: &std::path::Path,
+) -> miette::Result<()> {
+    boundary_server::run_guest_boundary(config_path, workload_root)
+        .map_err(|error| miette::miette!(error))
 }
 
 #[cfg(target_os = "linux")]

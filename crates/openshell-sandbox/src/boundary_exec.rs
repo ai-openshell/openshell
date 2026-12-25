@@ -66,7 +66,19 @@ impl LocalBoundaryExec {
             .as_deref()
             .ok_or_else(|| "SFTP requires a workload directory".to_string())
             .and_then(|path| {
-                crate::sftp::WorkspaceRoot::open(std::path::Path::new(path))
+                #[cfg(target_os = "linux")]
+                let opened = launcher.guest_placement().map_or_else(
+                    || crate::sftp::WorkspaceRoot::open(std::path::Path::new(path)),
+                    |placement| {
+                        crate::sftp::WorkspaceRoot::open_in_root(
+                            placement.pivot_root(),
+                            std::path::Path::new(path),
+                        )
+                    },
+                );
+                #[cfg(not(target_os = "linux"))]
+                let opened = crate::sftp::WorkspaceRoot::open(std::path::Path::new(path));
+                opened
                     .map(Arc::new)
                     .map_err(|error| format!("open SFTP workspace: {error}"))
             });
@@ -85,21 +97,8 @@ impl LocalBoundaryExec {
     }
 
     #[cfg(target_os = "linux")]
-    fn runtime_helper(&self, spec: ExecSpec) -> Result<ExecSession, BackendError> {
+    fn runtime_helper(&self) -> Result<ExecSession, BackendError> {
         self.runtime.ensure_active()?;
-        if spec.pty
-            || spec.runtime_helper
-                != Some(openshell_isolation_interface::contract::RuntimeHelper::Sftp)
-        {
-            return Err(BackendError::Process(
-                "unsupported sandbox runtime helper request".to_string(),
-            ));
-        }
-        if spec.workdir.is_some() {
-            return Err(BackendError::Process(
-                "SFTP does not accept a working directory override".to_string(),
-            ));
-        }
         let root = self.sftp_root.clone().map_err(BackendError::Process)?;
 
         let (stdin_client, stdin_helper) = helper_socket_pair()?;
@@ -149,9 +148,17 @@ impl LocalBoundaryExec {
         })
     }
 
+    fn login_shell(&self) -> Option<String> {
+        #[cfg(target_os = "linux")]
+        if let Some(placement) = self.launcher.guest_placement() {
+            return crate::guest::find_workload_login_shell(placement.workload_root());
+        }
+        openshell_core::shell::find_login_shell()
+    }
+
     fn command(&self, spec: &ExecSpec) -> Result<Command, BackendError> {
         let (program, args) = if let Some(shell_spec) = &spec.shell {
-            let shell = openshell_core::shell::find_login_shell().ok_or_else(|| {
+            let shell = self.login_shell().ok_or_else(|| {
                 BackendError::Process(
                     "sandbox image does not provide an executable shell at /bin/bash, /usr/bin/bash, or /bin/sh"
                         .to_string(),
@@ -184,15 +191,30 @@ impl LocalBoundaryExec {
         let effective_workdir = spec.workdir.as_deref().or(self.base_workdir.as_deref());
         let (session_user, session_home) =
             crate::process::session_user_and_home(&self.policy, effective_workdir);
-        let path = std::env::var("PATH").unwrap_or_else(|_| "/usr/local/bin:/usr/bin:/bin".into());
+        #[cfg(target_os = "linux")]
+        let is_guest = self.launcher.guest_placement().is_some();
+        #[cfg(not(target_os = "linux"))]
+        let is_guest = false;
+        let path = if is_guest {
+            crate::process::GUEST_WORKLOAD_PATH.to_string()
+        } else {
+            std::env::var("PATH").unwrap_or_else(|_| "/usr/local/bin:/usr/bin:/bin".into())
+        };
+        #[cfg(target_os = "linux")]
+        let effective_user = self
+            .launcher
+            .guest_placement()
+            .map_or(session_user, |placement| placement.user_name().to_string());
+        #[cfg(not(target_os = "linux"))]
+        let effective_user = session_user;
         command
             .env_clear()
             .env(openshell_core::sandbox_env::SANDBOX, "1")
             .env("HOME", session_home)
-            .env("USER", session_user)
+            .env("USER", effective_user)
             .env("PATH", path)
             .env("TERM", if spec.pty { "xterm-256color" } else { "dumb" });
-        if let Some(shell) = openshell_core::shell::find_login_shell() {
+        if let Some(shell) = self.login_shell() {
             command.env("SHELL", shell);
         }
         for (key, value) in &self.user_environment {
@@ -230,7 +252,8 @@ impl LocalBoundaryExec {
                 command.env(key, value);
             }
         }
-        if let Some(workdir) = spec.workdir.as_deref().or(self.base_workdir.as_deref()) {
+        if !is_guest && let Some(workdir) = spec.workdir.as_deref().or(self.base_workdir.as_deref())
+        {
             command.current_dir(workdir);
         }
         Ok(command)
@@ -250,6 +273,20 @@ impl LocalBoundaryExec {
 
     fn spawn_piped(&self, spec: &ExecSpec) -> Result<SpawnedExec, BackendError> {
         self.runtime.ensure_active()?;
+        #[cfg(target_os = "linux")]
+        let sftp = if spec.runtime_helper.is_some() {
+            Some(self.sftp_root.clone().map_err(BackendError::Process)?)
+        } else {
+            None
+        };
+        #[cfg(target_os = "linux")]
+        let mut command = if sftp.is_some() {
+            // The placed helper gets a fixed argv and empty environment via execveat.
+            Command::new("/proc/self/exe")
+        } else {
+            self.command(spec)?
+        };
+        #[cfg(not(target_os = "linux"))]
         let mut command = self.command(spec)?;
         let program = command.get_program().to_string_lossy().into_owned();
         command
@@ -258,36 +295,66 @@ impl LocalBoundaryExec {
             .stderr(Stdio::piped());
         let effective_workdir = spec.workdir.as_deref().or(self.base_workdir.as_deref());
         #[cfg(target_os = "linux")]
-        let prepared = self.prepare_sandbox(effective_workdir)?;
-        #[cfg(target_os = "linux")]
-        let child_hardening = crate::linux::child_seccomp::prepare(std::process::id())
+        let landlock_report = if let Some(placement) = self.launcher.guest_placement() {
+            placement
+                .install(
+                    &mut command,
+                    effective_workdir.unwrap_or("/"),
+                    crate::guest::placement::ChildSession::Pipes,
+                    &self.policy,
+                    sftp.is_some(),
+                )
+                .map_err(|error| {
+                    BackendError::Process(format!("prepare guest exec placement: {error}"))
+                })?;
+            if let Some(root) = sftp {
+                crate::guest::placement::install_sftp_exec(&mut command, &root).map_err(
+                    |error| BackendError::Process(format!("prepare privileged SFTP: {error}")),
+                )?;
+            }
+            None
+        } else {
+            let prepared = self.prepare_sandbox(effective_workdir)?;
+            let child_hardening = crate::linux::child_seccomp::prepare(std::process::id())
+                .map_err(|error| BackendError::Process(error.to_string()))?;
+            let landlock_report = crate::sandbox::linux::LandlockReportPipe::new()
+                .map_err(|error| BackendError::Process(error.to_string()))?;
+            let landlock_report_fd = landlock_report.child_fd();
+            crate::pty::install_dedicated_process_group(&mut command);
+            crate::pty::install_pre_exec_no_pty(
+                &mut command,
+                self.policy.clone(),
+                effective_workdir.map(str::to_string),
+                crate::sandbox::linux::ChildSandboxInstall::new(
+                    prepared,
+                    child_hardening,
+                    landlock_report_fd,
+                ),
+            )
             .map_err(|error| BackendError::Process(error.to_string()))?;
-        #[cfg(target_os = "linux")]
-        let landlock_report = crate::sandbox::linux::LandlockReportPipe::new()
+            Some(landlock_report)
+        };
+        #[cfg(not(target_os = "linux"))]
+        {
+            crate::pty::install_dedicated_process_group(&mut command);
+            crate::pty::install_pre_exec_no_pty(
+                &mut command,
+                self.policy.clone(),
+                effective_workdir.map(str::to_string),
+            )
             .map_err(|error| BackendError::Process(error.to_string()))?;
-        #[cfg(target_os = "linux")]
-        let landlock_report_fd = landlock_report.child_fd();
-        crate::pty::install_dedicated_process_group(&mut command);
-        crate::pty::install_pre_exec_no_pty(
-            &mut command,
-            self.policy.clone(),
-            effective_workdir.map(str::to_string),
-            #[cfg(target_os = "linux")]
-            crate::sandbox::linux::ChildSandboxInstall::new(
-                prepared,
-                child_hardening,
-                landlock_report_fd,
-            ),
-        )
-        .map_err(|error| BackendError::Process(error.to_string()))?;
+        }
         #[cfg(target_os = "linux")]
         let mut child_registry = crate::managed_children::lock();
         #[cfg(target_os = "linux")]
-        let mut child = landlock_report
-            .spawn_and_drain(|| {
+        let mut child = if let Some(landlock_report) = landlock_report {
+            landlock_report.spawn_and_drain(|| {
                 crate::process::spawn_std_command_with_workload_launcher(&self.launcher, command)
             })
-            .map_err(|error| BackendError::Process(error.to_string()))?;
+        } else {
+            crate::process::spawn_std_command_with_workload_launcher(&self.launcher, command)
+        }
+        .map_err(|error| BackendError::Process(error.to_string()))?;
         #[cfg(not(target_os = "linux"))]
         let mut child = command
             .spawn()
@@ -407,36 +474,59 @@ impl LocalBoundaryExec {
         command.stdin(stdin).stdout(stdout).stderr(slave);
         let effective_workdir = spec.workdir.as_deref().or(self.base_workdir.as_deref());
         #[cfg(target_os = "linux")]
-        let prepared = self.prepare_sandbox(effective_workdir)?;
-        #[cfg(target_os = "linux")]
-        let child_hardening = crate::linux::child_seccomp::prepare(std::process::id())
+        let landlock_report = if let Some(placement) = self.launcher.guest_placement() {
+            placement
+                .install(
+                    &mut command,
+                    effective_workdir.unwrap_or("/"),
+                    crate::guest::placement::ChildSession::Terminal,
+                    &self.policy,
+                    false,
+                )
+                .map_err(|error| {
+                    BackendError::Process(format!("prepare guest PTY placement: {error}"))
+                })?;
+            None
+        } else {
+            let prepared = self.prepare_sandbox(effective_workdir)?;
+            let child_hardening = crate::linux::child_seccomp::prepare(std::process::id())
+                .map_err(|error| BackendError::Process(error.to_string()))?;
+            let landlock_report = crate::sandbox::linux::LandlockReportPipe::new()
+                .map_err(|error| BackendError::Process(error.to_string()))?;
+            let landlock_report_fd = landlock_report.child_fd();
+            crate::pty::install_pre_exec(
+                &mut command,
+                self.policy.clone(),
+                effective_workdir.map(str::to_string),
+                slave_fd,
+                crate::sandbox::linux::ChildSandboxInstall::new(
+                    prepared,
+                    child_hardening,
+                    landlock_report_fd,
+                ),
+            )
             .map_err(|error| BackendError::Process(error.to_string()))?;
-        #[cfg(target_os = "linux")]
-        let landlock_report = crate::sandbox::linux::LandlockReportPipe::new()
-            .map_err(|error| BackendError::Process(error.to_string()))?;
-        #[cfg(target_os = "linux")]
-        let landlock_report_fd = landlock_report.child_fd();
+            Some(landlock_report)
+        };
+        #[cfg(not(target_os = "linux"))]
         crate::pty::install_pre_exec(
             &mut command,
             self.policy.clone(),
             effective_workdir.map(str::to_string),
             slave_fd,
-            #[cfg(target_os = "linux")]
-            crate::sandbox::linux::ChildSandboxInstall::new(
-                prepared,
-                child_hardening,
-                landlock_report_fd,
-            ),
         )
         .map_err(|error| BackendError::Process(error.to_string()))?;
         #[cfg(target_os = "linux")]
         let mut child_registry = crate::managed_children::lock();
         #[cfg(target_os = "linux")]
-        let mut child = landlock_report
-            .spawn_and_drain(|| {
+        let mut child = if let Some(landlock_report) = landlock_report {
+            landlock_report.spawn_and_drain(|| {
                 crate::process::spawn_std_command_with_workload_launcher(&self.launcher, command)
             })
-            .map_err(|error| BackendError::Process(error.to_string()))?;
+        } else {
+            crate::process::spawn_std_command_with_workload_launcher(&self.launcher, command)
+        }
+        .map_err(|error| BackendError::Process(error.to_string()))?;
         #[cfg(not(target_os = "linux"))]
         let mut child = command
             .spawn()
@@ -510,7 +600,22 @@ impl BoundaryExec for LocalBoundaryExec {
     async fn exec(&self, spec: ExecSpec) -> Result<ExecSession, BackendError> {
         #[cfg(target_os = "linux")]
         if spec.runtime_helper.is_some() {
-            return self.runtime_helper(spec);
+            if spec.pty
+                || spec.runtime_helper
+                    != Some(openshell_isolation_interface::contract::RuntimeHelper::Sftp)
+            {
+                return Err(BackendError::Process(
+                    "unsupported sandbox runtime helper request".to_string(),
+                ));
+            }
+            if spec.workdir.is_some() {
+                return Err(BackendError::Process(
+                    "SFTP does not accept a working directory override".to_string(),
+                ));
+            }
+            if self.launcher.guest_placement().is_none() {
+                return self.runtime_helper();
+            }
         }
         let executor = self.clone();
         let (send, receive) = tokio::sync::oneshot::channel();

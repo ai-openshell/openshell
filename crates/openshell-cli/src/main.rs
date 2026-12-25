@@ -1873,6 +1873,10 @@ enum SandboxCommands {
         #[arg(long, value_parser = ["manual", "auto"], default_value = "manual")]
         approval_mode: String,
 
+        /// Run as root inside a dedicated VM with the protected guest runtime.
+        #[arg(long, visible_alias = "priv")]
+        privileged: bool,
+
         /// Output format.
         #[arg(short = 'o', long = "output", value_enum, default_value_t = OutputFormat::Table, conflicts_with_all = ["editor", "no_keep", "forward"])]
         output: OutputFormat,
@@ -3882,6 +3886,7 @@ async fn run_async() -> Result<()> {
                     env_from,
                     no_credential_warnings,
                     approval_mode,
+                    privileged,
                     output,
                     command,
                 } => {
@@ -3981,6 +3986,7 @@ async fn run_async() -> Result<()> {
                             restart_policy: &restart_policy,
                             provision_timeout_secs: timeout.map(std::num::NonZeroU32::get),
                             create_retry_timeout_secs,
+                            privileged,
                         },
                         &cli.workspace,
                         &tls,

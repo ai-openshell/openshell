@@ -260,6 +260,7 @@ async fn config_push_regression_legacy_gateway_never_observes_ready_before_workl
     );
     let session_id = openshell_core::SandboxSessionId::new();
     let auth_bundle = openshell_core::jwt::SupervisorAuthBundle {
+        guest_root: false,
         session_id,
         runtime_generation: openshell_core::sandbox_generation::SandboxGenerationId::parse(
             "generation-1",

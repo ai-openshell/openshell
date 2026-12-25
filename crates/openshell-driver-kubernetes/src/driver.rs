@@ -12004,6 +12004,7 @@ mod tests {
         let session_id = openshell_core::SandboxSessionId::new();
         let launch_authentication = openshell_core::jwt::SandboxLaunchAuthentication {
             supervisor: openshell_core::jwt::SupervisorAuthBundle {
+                guest_root: false,
                 session_id,
                 runtime_generation: openshell_core::sandbox_generation::SandboxGenerationId::parse(
                     "generation-1",

@@ -1789,6 +1789,7 @@ mod tests {
             ..OtlpTlsMaterial::default()
         };
         let bundle = SupervisorAuthBundle {
+            guest_root: false,
             session_id: openshell_core::SandboxSessionId::new(),
             runtime_generation: openshell_core::sandbox_generation::SandboxGenerationId::parse(
                 "generation-1",

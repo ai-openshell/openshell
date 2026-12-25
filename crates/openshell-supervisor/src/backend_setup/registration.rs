@@ -77,7 +77,7 @@ impl BackendSetup for RegisteredBackendSetup {
                 generation: self.descriptor.generation.clone(),
                 session_id: self.descriptor.session_id,
                 workload_identity: self.descriptor.workload_identity.clone(),
-                vm_policy_identity: None,
+                vm_policy_identity: super::vm_policy_identity(&self.descriptor)?,
             },
             Box::new(RegisteredLaunch {
                 name: self.name.clone(),

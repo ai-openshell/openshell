@@ -14,6 +14,7 @@ mod audit;
 pub mod bootstrap;
 pub mod boundary_protocol;
 pub mod delegated;
+pub mod guest;
 pub mod isolation_protocol;
 pub mod mediation;
 pub mod protobuf;
@@ -45,6 +46,10 @@ pub const GPU_RESOURCE_CLAIM: &str = "openshell.gpu";
 /// addition to the image-derived workload identity.
 pub const ALLOW_EXTRA_SUPPLEMENTARY_GROUPS_RESOURCE_CLAIM: &str =
     "openshell.identity.allow_extra_supplementary_groups";
+
+/// Resource claim carrying the JSON-encoded [`guest::WorkloadAuthority`]
+/// for both workload identities. Keep the original wire key so older peers reject unknown profiles.
+pub const GUEST_RUNTIME_PROFILE_RESOURCE_CLAIM: &str = "openshell.privileged.profile";
 
 /// Memory-backed parent used for supervisor CA material.
 pub const SUPERVISOR_CA_RUNTIME_ROOT: &str = "/run/openshell-supervisor-ca";

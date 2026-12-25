@@ -94,6 +94,15 @@ impl std::fmt::Debug for SandboxProtocolAuthenticator {
 
 impl SandboxProtocolAuthenticator {
     #[must_use]
+    pub fn with_guest_root(mut self) -> Self {
+        self.resource_binding.insert(
+            openshell_core::jwt::GUEST_ROOT_BINDING.into(),
+            "true".into(),
+        );
+        self
+    }
+
+    #[must_use]
     pub const fn new(
         verifier: SessionJwtVerifier,
         expected_sandbox_id: SandboxId,
@@ -117,7 +126,10 @@ impl SandboxProtocolAuthenticator {
         expected_runtime_generation: SandboxGenerationId,
         launch_auth_epoch: CredentialEpoch,
     ) -> Result<Self, SandboxAuthError> {
-        if resource_binding.is_empty() || resource_binding.values().any(String::is_empty) {
+        if resource_binding.is_empty()
+            || resource_binding.contains_key(openshell_core::jwt::GUEST_ROOT_BINDING)
+            || resource_binding.values().any(String::is_empty)
+        {
             return Err(SandboxAuthError::WrongSandbox);
         }
         Ok(Self {
@@ -183,6 +195,11 @@ impl SandboxProtocolAuthenticator {
         }
         if session.auth_epoch < self.launch_auth_epoch {
             return Err(SandboxAuthError::StaleCredentialEpoch);
+        }
+        // Check authority on every connection, including refresh and takeover.
+        let key = openshell_core::jwt::GUEST_ROOT_BINDING;
+        if session.resource_binding.get(key) != self.resource_binding.get(key) {
+            return Err(SandboxAuthError::WrongSandbox);
         }
         let mut assigned = self
             .expected_sandbox_id
@@ -954,6 +971,48 @@ mod tests {
 
     fn epoch(value: u64) -> CredentialEpoch {
         CredentialEpoch::new(value).expect("epoch")
+    }
+
+    #[test]
+    fn guest_root_requires_a_matching_signed_binding_on_every_connection() {
+        let mut gateway = Gateway::new();
+        let ordinary = metadata(&gateway.token(1));
+        let root = |term| {
+            let token = gateway
+                .issuer
+                .mint_bound_sandbox_token(
+                    &SandboxRuntimeIdentity {
+                        sandbox_id: SandboxId::parse("sandbox-a").unwrap(),
+                        runtime_generation: SandboxGenerationId::parse("generation-1").unwrap(),
+                        auth_epoch: epoch(term),
+                    },
+                    [(
+                        openshell_core::jwt::GUEST_ROOT_BINDING.into(),
+                        "true".into(),
+                    )]
+                    .into(),
+                )
+                .unwrap();
+            metadata(token.token.expose_secret())
+        };
+        let connect = |auth: &SandboxProtocolAuthenticator, token: &MetadataMap| {
+            auth.authenticate(SandboxConnectionId::new(), token)
+        };
+        assert_eq!(
+            connect(&gateway.authenticator, &root(1)),
+            Err(SandboxAuthError::WrongSandbox)
+        );
+        gateway.authenticator = gateway.authenticator.with_guest_root();
+        assert_eq!(
+            connect(&gateway.authenticator, &ordinary),
+            Err(SandboxAuthError::WrongSandbox)
+        );
+        assert!(connect(&gateway.authenticator, &root(1)).is_ok());
+        assert!(connect(&gateway.authenticator, &root(2)).is_ok());
+        assert_eq!(
+            connect(&gateway.authenticator, &metadata(&gateway.token(2))),
+            Err(SandboxAuthError::WrongSandbox)
+        );
     }
 
     #[test]

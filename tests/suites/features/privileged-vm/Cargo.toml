@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: Apache-2.0
+
+[package]
+name = "privileged-vm"
+description = "Features suite: privileged VM sandbox isolation"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.95"
+license = "Apache-2.0"
+repository = "https://github.com/ai-openshell/openshell"
+publish = false
+
+[[test]]
+name = "privileged-vm"
+path = "tests/privileged_vm.rs"
+harness = false
+
+[dependencies]
+openshell-testkit = { path = "../../../testkit/testkit" }

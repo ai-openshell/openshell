@@ -139,7 +139,7 @@ fn safe_component(value: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-'))
 }
 
-fn validate_path(path: &str) -> io::Result<()> {
+pub fn validate_path(path: &str) -> io::Result<(&str, &str)> {
     let suffix = path.strip_prefix(PREFIX).ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -158,7 +158,7 @@ fn validate_path(path: &str) -> io::Result<()> {
             "invalid provider file path",
         ));
     }
-    Ok(())
+    Ok((provider, name))
 }
 
 /// Serve a write open of the caller's own thread name file.

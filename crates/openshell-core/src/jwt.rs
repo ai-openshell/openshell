@@ -29,6 +29,9 @@ pub fn parse_exp_secs(token: &str) -> Option<i64> {
     value.get("exp")?.as_i64()
 }
 
+/// Signed Sandbox Protocol binding for a dedicated guest-root launch.
+pub const GUEST_ROOT_BINDING: &str = "openshell.guest_root";
+
 #[cfg(feature = "jwt")]
 mod session {
     use std::collections::BTreeMap;
@@ -521,6 +524,9 @@ mod session {
     #[derive(Clone, Serialize, Deserialize)]
     #[serde(deny_unknown_fields)]
     pub struct SupervisorAuthBundle {
+        /// Gateway request, checked against the runtime before attachment.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        pub guest_root: bool,
         /// Correlates the two ends of one Sandbox Protocol launch. This value
         /// is not carried in JWTs and is not an authorization identity.
         pub session_id: SandboxSessionId,
@@ -1923,6 +1929,7 @@ mod tests {
                 .expect("non-expiring bearer remains available");
 
             let bundle = SupervisorAuthBundle {
+                guest_root: false,
                 session_id: SandboxSessionId::new(),
                 session_rotation: SessionRotation::new(1).expect("session rotation"),
                 runtime_generation: identity.runtime_generation,
@@ -2072,6 +2079,7 @@ mod tests {
                 client: None,
             };
             let bundle = SupervisorAuthBundle {
+                guest_root: false,
                 session_id: SandboxSessionId::new(),
                 session_rotation: SessionRotation::new(1).expect("session rotation"),
                 runtime_generation: identity.runtime_generation.clone(),
@@ -2112,6 +2120,7 @@ mod tests {
             let (issuer, _gateway, _sandbox, identity) = fixture();
             let pair = issuer.mint_pair(&identity).expect("token pair");
             let bundle = SupervisorAuthBundle {
+                guest_root: false,
                 session_id: SandboxSessionId::new(),
                 session_rotation: SessionRotation::new(1).expect("session rotation"),
                 runtime_generation: identity.runtime_generation.clone(),

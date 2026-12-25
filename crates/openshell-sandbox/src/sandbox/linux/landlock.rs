@@ -104,9 +104,46 @@ pub struct PreparedRuleset {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PathOpenMode {
+enum PathOpenMode<'a> {
+    Guest(&'a Path, &'a [PathBuf], bool),
     Privileged,
     CurrentUser,
+}
+
+/// Each independent launch gets its own signal domain. Descendants inherit
+/// it across fork, exec, and reparenting. Never enable guest pidfds without it.
+pub(super) fn prepare_guest(
+    policy: &SandboxPolicy,
+    workdir: &str,
+    root: &Path,
+    sftp: bool,
+) -> Result<Vec<PreparedRuleset>> {
+    let signals = Ruleset::default()
+        .set_compatibility(CompatLevel::HardRequirement)
+        .scope(landlock::Scope::Signal)
+        .into_diagnostic()?
+        .create()
+        .into_diagnostic()?;
+    let mut rules = vec![PreparedRuleset {
+        ruleset: signals,
+        compatibility: LandlockCompatibility::HardRequirement,
+    }];
+    let mut policy = policy.clone();
+    if policy.filesystem.include_workdir {
+        policy.filesystem.read_write.push(PathBuf::from(workdir));
+    }
+    if !policy.filesystem.read_only.is_empty() || !policy.filesystem.read_write.is_empty() {
+        policy.filesystem.read_only.extend([
+            PathBuf::from(crate::guest::WORKLOAD_TLS_DIR),
+            PathBuf::from(crate::guest::WORKLOAD_PROVIDERS_ROOT),
+        ]);
+        rules.extend(prepare_with_path_open_mode(
+            &policy,
+            None,
+            PathOpenMode::Guest(root, &policy.filesystem.read_write, sftp),
+        )?);
+    }
+    Ok(rules)
 }
 
 /// Phase 1: Open `PathFds` and build the Landlock ruleset with strict path opening.
@@ -248,7 +285,7 @@ fn capability_free_baseline_entries(
 fn prepare_with_path_open_mode(
     policy: &SandboxPolicy,
     workdir: Option<&str>,
-    path_open_mode: PathOpenMode,
+    path_open_mode: PathOpenMode<'_>,
 ) -> Result<Option<PreparedRuleset>> {
     let read_only = policy.filesystem.read_only.clone();
     let mut read_write = policy.filesystem.read_write.clone();
@@ -343,6 +380,13 @@ fn prepare_with_path_open_mode(
             .into_diagnostic()?;
 
         let mut ruleset = ruleset.create().into_diagnostic()?;
+        if matches!(path_open_mode, PathOpenMode::Guest(_, _, true)) {
+            // Only the fixed SFTP helper executes the shim by descriptor.
+            let exe = std::fs::File::open("/proc/self/exe").into_diagnostic()?;
+            ruleset = ruleset
+                .add_rule(PathBeneath::new(exe, AccessFs::Execute))
+                .into_diagnostic()?;
+        }
         for (path, path_fd) in read_only {
             let allowed_access = access_for_path_fd(&path_fd, access_read, abi)?;
             debug!(path = %path.display(), "Landlock allow read-only");
@@ -859,7 +903,7 @@ fn open_policy_path(path: &Path) -> Result<OwnedFd, PolicyPathError> {
 fn open_policy_paths(
     paths: &[PathBuf],
     compatibility: &LandlockCompatibility,
-    path_open_mode: PathOpenMode,
+    path_open_mode: PathOpenMode<'_>,
 ) -> Result<Vec<(PathBuf, OwnedFd)>> {
     let mut opened = Vec::new();
     for path in paths {
@@ -881,9 +925,20 @@ fn open_policy_paths(
 fn try_open_path(
     path: &Path,
     compatibility: &LandlockCompatibility,
-    path_open_mode: PathOpenMode,
+    path_open_mode: PathOpenMode<'_>,
 ) -> Result<Option<OwnedFd>> {
-    match open_policy_path(path) {
+    let opened = if let PathOpenMode::Guest(root, writable, _) = path_open_mode {
+        use crate::guest::path_view;
+        path_view::open_policy_path_in_root(root, path, writable)
+            .map(|(fd, ..)| fd)
+            .map_err(|error| match error {
+                path_view::PolicyPathError::UnsafeSymlink => PolicyPathError::UnsafeSymlink,
+                path_view::PolicyPathError::Io(error) => PolicyPathError::Io(error),
+            })
+    } else {
+        open_policy_path(path)
+    };
+    match opened {
         Ok(fd) => Ok(Some(fd)),
         Err(PolicyPathError::UnsafeSymlink) => Err(miette::miette!(
             "Landlock policy path traverses a symlink beneath a workload-modifiable directory: {}",

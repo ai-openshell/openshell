@@ -453,6 +453,7 @@ async fn finalize_sandbox_create_session(
 /// on the function signature, following the `provider_refresh_config(server, input, tls)`
 /// precedent. This struct captures sandbox-specific options.
 #[derive(Debug)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct SandboxCreateConfig<'a> {
     pub name: Option<&'a str>,
     pub template: Option<&'a str>,
@@ -486,6 +487,7 @@ pub struct SandboxCreateConfig<'a> {
     /// disables retries; `None` reads `OPENSHELL_CREATE_RETRY_TIMEOUT` or the
     /// 60s default.
     pub create_retry_timeout_secs: Option<u32>,
+    pub privileged: bool,
 }
 
 impl Default for SandboxCreateConfig<'_> {
@@ -520,6 +522,7 @@ impl Default for SandboxCreateConfig<'_> {
             restart_policy: "never",
             provision_timeout_secs: None,
             create_retry_timeout_secs: None,
+            privileged: false,
         }
     }
 }
@@ -1125,6 +1128,7 @@ async fn sandbox_create_boxed(
         restart_policy,
         provision_timeout_secs,
         create_retry_timeout_secs,
+        privileged,
     } = config;
 
     if editor.is_some() && !command.is_empty() {
@@ -1312,6 +1316,7 @@ async fn sandbox_create_boxed(
                 "always" => SandboxRestartPolicy::Always as i32,
                 value => return Err(miette::miette!("invalid restart policy '{value}'")),
             },
+            privileged,
             ..SandboxSpec::default()
         }),
         name: name.unwrap_or_default().to_string(),
