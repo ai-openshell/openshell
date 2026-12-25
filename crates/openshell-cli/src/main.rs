@@ -2033,6 +2033,14 @@ enum SandboxCommands {
         #[arg(long)]
         no_login_shell: bool,
 
+        /// Seconds to wait for the sandbox to become Ready before running the
+        /// command (default: 45, or `OPENSHELL_EXEC_WAIT_TIMEOUT`). Only a
+        /// sandbox in Provisioning or Starting waits, such as during a
+        /// supervisor takeover; every other phase fails immediately. `0`
+        /// disables the wait.
+        #[arg(long, value_name = "SECONDS")]
+        exec_wait_timeout: Option<u32>,
+
         /// Set a non-secret environment variable for the command.
         /// Do not use this option for API keys, tokens, or other secrets; attach
         /// a provider to the sandbox instead. Repeatable.
@@ -4135,6 +4143,7 @@ async fn run_async() -> Result<()> {
                             envs,
                             command,
                             no_login_shell,
+                            exec_wait_timeout,
                         } => {
                             let name =
                                 resolve_sandbox_name(name.or(sandbox), &ctx.name, &cli.workspace)?;
@@ -4153,6 +4162,7 @@ async fn run_async() -> Result<()> {
                                 &command,
                                 workdir.as_deref(),
                                 timeout,
+                                exec_wait_timeout,
                                 tty_override,
                                 &env_map,
                                 no_login_shell,
@@ -7207,6 +7217,41 @@ mod tests {
         assert_eq!(
             create_retry_flags(&["--create-retry-timeout", "30", "--no-create-retry"]),
             (None, true)
+        );
+    }
+
+    fn exec_wait_flags(args: &[&str]) -> Option<u32> {
+        let cli = Cli::try_parse_from(
+            ["openshell", "sandbox", "exec", "test-sandbox"]
+                .into_iter()
+                .chain(args.iter().copied())
+                .chain(["--", "true"]),
+        )
+        .unwrap();
+        match cli.command {
+            Some(Commands::Sandbox {
+                command:
+                    Some(SandboxCommands::Exec {
+                        exec_wait_timeout, ..
+                    }),
+                ..
+            }) => exec_wait_timeout,
+            other => panic!("expected SandboxCommands::Exec, got: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn sandbox_exec_wait_flags_parse() {
+        assert_eq!(exec_wait_flags(&["--exec-wait-timeout", "5"]), Some(5));
+        assert_eq!(
+            exec_wait_flags(&["--exec-wait-timeout", "0"]),
+            Some(0),
+            "a zero budget must parse: it disables the wait"
+        );
+        assert_eq!(
+            exec_wait_flags(&[]),
+            None,
+            "no flag leaves it unset so the 45s default applies"
         );
     }
 
