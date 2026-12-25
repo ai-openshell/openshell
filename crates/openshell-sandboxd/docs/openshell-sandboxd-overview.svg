@@ -1,0 +1,127 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="900" viewBox="0 0 1600 900" role="img" aria-labelledby="openshell-sandboxd-overview-title openshell-sandboxd-overview-desc">
+<title id="openshell-sandboxd-overview-title">OpenShell Sandboxd architecture overview</title>
+<desc id="openshell-sandboxd-overview-desc">In the openshell-sandboxd deployment model, a privileged openshell-sandboxd DaemonSet manages node-local microVMs directly on dedicated VM worker nodes through pluggable VM backends (Firecracker today, with Cloud Hypervisor, QEMU, and others supported by the backend interface), without per-sandbox Kubernetes Pods. The gateway runs the Kubernetes compute driver with its in-process node scheduler (scheduler = &quot;sandboxd&quot;) and communicates with node daemons over mTLS. A separate shared supervisor Deployment handles per-sandbox policy, process control, DNS/TCP mediation, and L4/L7 egress. Each guest initiates a TCP + pinned TLS connection to the supervisor; host nftables restricts each guest TAP interface to allowed supervisor endpoints only. Solid teal arrows show data traffic; dashed blue arrows show API, control, and policy paths.</desc>
+<defs>
+<marker id="arrow-12345A" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="9" markerHeight="9" orient="auto-start-reverse" markerUnits="userSpaceOnUse"><path d="M0 0 L10 5 L0 10 Z" fill="#12345A"/></marker>
+<marker id="arrow-176BFF" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="9" markerHeight="9" orient="auto-start-reverse" markerUnits="userSpaceOnUse"><path d="M0 0 L10 5 L0 10 Z" fill="#176BFF"/></marker>
+<marker id="arrow-009C9C" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="9" markerHeight="9" orient="auto-start-reverse" markerUnits="userSpaceOnUse"><path d="M0 0 L10 5 L0 10 Z" fill="#009C9C"/></marker>
+<marker id="arrow-CB8900" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="9" markerHeight="9" orient="auto-start-reverse" markerUnits="userSpaceOnUse"><path d="M0 0 L10 5 L0 10 Z" fill="#CB8900"/></marker>
+<marker id="arrow-D7193F" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="9" markerHeight="9" orient="auto-start-reverse" markerUnits="userSpaceOnUse"><path d="M0 0 L10 5 L0 10 Z" fill="#D7193F"/></marker>
+</defs>
+<rect width="1600" height="900" fill="white"/>
+<text x="60" y="82" text-anchor="start" font-family="Arial, Liberation Sans, sans-serif" font-size="47" font-weight="700"><tspan fill="#00AF50">OPENSHELL </tspan><tspan fill="#111111">SANDBOXD OVERVIEW</tspan></text>
+<rect x="500" y="150" width="830" height="650" rx="4" fill="#FFFFFF" stroke="#12345A" stroke-width="2"/>
+<text x="520" y="180" text-anchor="start" font-family="Arial, Liberation Sans, sans-serif" font-size="22" font-weight="700" fill="#12345A">Kubernetes cluster</text>
+<rect x="520" y="205" width="350" height="220" rx="4" fill="#FFFFFF" stroke="#12345A" stroke-width="1.8"/>
+<text x="540" y="232" text-anchor="start" font-family="Arial, Liberation Sans, sans-serif" font-size="21" font-weight="700" fill="#12345A">Gateway Deployment</text>
+<text x="540" y="251" text-anchor="start" font-family="Arial, Liberation Sans, sans-serif" font-size="15" font-weight="400" fill="#566476">Scale API / scheduling</text>
+<rect x="806" y="214" width="44" height="25" rx="4" fill="#EDF8EF" stroke="#C9D4E0" stroke-width="1.6"/>
+<text x="828" y="232" text-anchor="middle" font-family="Arial, Liberation Sans, sans-serif" font-size="16" font-weight="700" fill="#00AF50">× N</text>
+<rect x="890" y="205" width="420" height="220" rx="4" fill="#FFFFFF" stroke="#12345A" stroke-width="1.8"/>
+<text x="910" y="232" text-anchor="start" font-family="Arial, Liberation Sans, sans-serif" font-size="21" font-weight="700" fill="#12345A">Supervisor Deployment</text>
+<text x="910" y="251" text-anchor="start" font-family="Arial, Liberation Sans, sans-serif" font-size="15" font-weight="400" fill="#566476">Scale runtime / egress capacity</text>
+<rect x="1246" y="214" width="44" height="25" rx="4" fill="#EDF8EF" stroke="#C9D4E0" stroke-width="1.6"/>
+<text x="1268" y="232" text-anchor="middle" font-family="Arial, Liberation Sans, sans-serif" font-size="16" font-weight="700" fill="#00AF50">× M</text>
+<rect x="520" y="510" width="790" height="272" rx="4" fill="#FFFFFF" stroke="#12345A" stroke-width="1.8"/>
+<text x="540" y="539" text-anchor="start" font-family="Arial, Liberation Sans, sans-serif" font-size="22" font-weight="700" fill="#12345A">VM worker node</text>
+<rect x="540" y="260" width="310" height="145" rx="3" fill="#FFFFFF" stroke="#C9D4E0" stroke-width="1.6"/>
+<text x="695" y="279" text-anchor="middle" font-family="Arial, Liberation Sans, sans-serif" font-size="15" font-weight="400" fill="#566476">In-process · scheduler = &quot;sandboxd&quot;</text>
+<polyline points="435,159 470,159 470,335 555,335" stroke="#176BFF" stroke-width="2.4" fill="none" stroke-linejoin="round" stroke-dasharray="8 6" marker-end="url(#arrow-176BFF)"/>
+<text x="462" y="255" text-anchor="end" font-family="Arial, Liberation Sans, sans-serif" font-size="15" font-weight="400" fill="#176BFF">API</text>
+<polyline points="555,312 508,312 508,190 1085,190 1085,205" stroke="#176BFF" stroke-width="2.4" fill="none" stroke-linejoin="round" stroke-dasharray="8 6" marker-end="url(#arrow-176BFF)"/>
+<text x="1105" y="182" text-anchor="middle" font-family="Arial, Liberation Sans, sans-serif" font-size="14" font-weight="400" fill="#176BFF">Assignments / policy</text>
+<polyline points="775,385 775,460 530,460 530,604 540,604" stroke="#176BFF" stroke-width="2.4" fill="none" stroke-linejoin="round" stroke-dasharray="8 6" marker-end="url(#arrow-176BFF)"/>
+<text x="550" y="491" text-anchor="start" font-family="Arial, Liberation Sans, sans-serif" font-size="16" font-weight="400" fill="#176BFF">mTLS node RPCs</text>
+<polyline points="872,580 872,480" stroke="#009C9C" stroke-width="2.4" fill="none" stroke-linejoin="round"/>
+<polyline points="1037,580 1037,480" stroke="#009C9C" stroke-width="2.4" fill="none" stroke-linejoin="round"/>
+<polyline points="1202,580 1202,480" stroke="#009C9C" stroke-width="2.4" fill="none" stroke-linejoin="round"/>
+<polyline points="872,480 1202,480" stroke="#009C9C" stroke-width="2.4" fill="none" stroke-linejoin="round"/>
+<polyline points="1085,480 1085,405" stroke="#009C9C" stroke-width="2.4" fill="none" stroke-linejoin="round" marker-end="url(#arrow-009C9C)"/>
+<text x="1110" y="449" text-anchor="start" font-family="Arial, Liberation Sans, sans-serif" font-size="17" font-weight="400" fill="#009C9C">Guest-initiated</text>
+<text x="1110" y="471" text-anchor="start" font-family="Arial, Liberation Sans, sans-serif" font-size="17" font-weight="400" fill="#009C9C">TCP + pinned TLS</text>
+<polyline points="1290,332 1390,332" stroke="#009C9C" stroke-width="2.4" fill="none" stroke-linejoin="round" marker-end="url(#arrow-009C9C)"/>
+<text x="1360" y="316" text-anchor="middle" font-family="Arial, Liberation Sans, sans-serif" font-size="16" font-weight="400" fill="#009C9C">Allow</text>
+<rect x="555" y="292" width="125" height="93" rx="4" fill="#F7D8C8" stroke="#12345A" stroke-width="1.6"/>
+<text x="617.5" y="330" text-anchor="middle" font-family="Arial, Liberation Sans, sans-serif" font-size="21" font-weight="700" fill="#12345A">OpenShell</text>
+<text x="617.5" y="355" text-anchor="middle" font-family="Arial, Liberation Sans, sans-serif" font-size="21" font-weight="700" fill="#12345A">gateway</text>
+<rect x="710" y="292" width="125" height="93" rx="4" fill="#F1F6FD" stroke="#12345A" stroke-width="1.6"/>
+<text x="772.5" y="330" text-anchor="middle" font-family="Arial, Liberation Sans, sans-serif" font-size="20" font-weight="700" fill="#12345A">sandboxd</text>
+<text x="772.5" y="355" text-anchor="middle" font-family="Arial, Liberation Sans, sans-serif" font-size="20" font-weight="700" fill="#12345A">scheduler</text>
+<polyline points="680,339 710,339" stroke="#176BFF" stroke-width="1.8" fill="none" stroke-linejoin="round" stroke-dasharray="8 6" marker-start="url(#arrow-176BFF)" marker-end="url(#arrow-176BFF)"/>
+<rect x="910" y="275" width="380" height="130" rx="4" fill="#EDF8EF" stroke="#12345A" stroke-width="1.6"/>
+<text x="1100.0" y="306" text-anchor="middle" font-family="Arial, Liberation Sans, sans-serif" font-size="23" font-weight="700" fill="#12345A">Shared supervisor</text>
+<text x="1100.0" y="336" text-anchor="middle" font-family="Arial, Liberation Sans, sans-serif" font-size="18" font-weight="400" fill="#12345A">Per-sandbox policy + process control</text>
+<text x="1100.0" y="360" text-anchor="middle" font-family="Arial, Liberation Sans, sans-serif" font-size="18" font-weight="400" fill="#12345A">DNS / TCP mediation + L4/L7 egress</text>
+<rect x="1390" y="283" width="170" height="98" rx="4" fill="#FFFFFF" stroke="#12345A" stroke-width="1.6"/>
+<text x="1475.0" y="314" text-anchor="middle" font-family="Arial, Liberation Sans, sans-serif" font-size="20" font-weight="700" fill="#12345A">Models / APIs</text>
+<text x="1475.0" y="344" text-anchor="middle" font-family="Arial, Liberation Sans, sans-serif" font-size="17" font-weight="400" fill="#12345A">Allowed services</text>
+<rect x="540" y="552" width="225" height="214" rx="4" fill="#F1F6FD" stroke="#12345A" stroke-width="1.6"/>
+<text x="652.5" y="576" text-anchor="middle" font-family="Arial, Liberation Sans, sans-serif" font-size="19" font-weight="700" fill="#12345A">openshell-sandboxd</text>
+<text x="652.5" y="598" text-anchor="middle" font-family="Arial, Liberation Sans, sans-serif" font-size="17" font-weight="400" fill="#176BFF">DaemonSet</text>
+<text x="652.5" y="624" text-anchor="middle" font-family="Arial, Liberation Sans, sans-serif" font-size="16" font-weight="400" fill="#12345A">Capacity · cache · disks</text>
+<text x="652.5" y="645" text-anchor="middle" font-family="Arial, Liberation Sans, sans-serif" font-size="16" font-weight="400" fill="#12345A">TAPs · nftables · recovery</text>
+<rect x="555" y="662" width="195" height="34" rx="4" fill="#FFFFFF" stroke="#12345A" stroke-width="1.6"/>
+<text x="652.5" y="685" text-anchor="middle" font-family="Arial, Liberation Sans, sans-serif" font-size="16" font-weight="700" fill="#12345A">Firecracker backend</text>
+<rect x="555" y="704" width="195" height="48" rx="4" fill="#F8FAFC" stroke="#566476" stroke-width="1.4" stroke-dasharray="5 4"/>
+<text x="652.5" y="724" text-anchor="middle" font-family="Arial, Liberation Sans, sans-serif" font-size="13.5" font-weight="700" fill="#12345A">Pluggable VM backends</text>
+<text x="652.5" y="742" text-anchor="middle" font-family="Arial, Liberation Sans, sans-serif" font-size="12.5" font-weight="400" fill="#566476">Cloud Hypervisor · QEMU · …</text>
+<polyline points="765,648 800,648" stroke="#176BFF" stroke-width="1.8" fill="none" stroke-linejoin="round" stroke-dasharray="8 6" marker-end="url(#arrow-176BFF)"/>
+<text x="782" y="637" text-anchor="middle" font-family="Arial, Liberation Sans, sans-serif" font-size="12" font-weight="400" fill="#176BFF">VMM</text>
+<rect x="800" y="580" width="145" height="154" rx="4" fill="#FFFFFF" stroke="#12345A" stroke-width="1.6"/>
+<text x="872.5" y="605" text-anchor="middle" font-family="Arial, Liberation Sans, sans-serif" font-size="20" font-weight="700" fill="#12345A">VM #1</text>
+<rect x="810" y="620" width="125" height="47" rx="4" fill="#EDF8EF" stroke="#12345A" stroke-width="1"/>
+<text x="872.5" y="639" text-anchor="middle" font-family="Arial, Liberation Sans, sans-serif" font-size="16" font-weight="700" fill="#12345A">openshell-</text>
+<text x="872.5" y="657" text-anchor="middle" font-family="Arial, Liberation Sans, sans-serif" font-size="16" font-weight="700" fill="#12345A">sandbox</text>
+<rect x="810" y="683" width="125" height="35" rx="4" fill="#F7D8C8" stroke="#12345A" stroke-width="1"/>
+<text x="872.5" y="707" text-anchor="middle" font-family="Arial, Liberation Sans, sans-serif" font-size="16" font-weight="400" fill="#12345A">Agent + tools</text>
+<rect x="965" y="580" width="145" height="154" rx="4" fill="#FFFFFF" stroke="#12345A" stroke-width="1.6"/>
+<text x="1037.5" y="605" text-anchor="middle" font-family="Arial, Liberation Sans, sans-serif" font-size="20" font-weight="700" fill="#12345A">VM #2</text>
+<rect x="975" y="620" width="125" height="47" rx="4" fill="#EDF8EF" stroke="#12345A" stroke-width="1"/>
+<text x="1037.5" y="639" text-anchor="middle" font-family="Arial, Liberation Sans, sans-serif" font-size="16" font-weight="700" fill="#12345A">openshell-</text>
+<text x="1037.5" y="657" text-anchor="middle" font-family="Arial, Liberation Sans, sans-serif" font-size="16" font-weight="700" fill="#12345A">sandbox</text>
+<rect x="975" y="683" width="125" height="35" rx="4" fill="#F7D8C8" stroke="#12345A" stroke-width="1"/>
+<text x="1037.5" y="707" text-anchor="middle" font-family="Arial, Liberation Sans, sans-serif" font-size="16" font-weight="400" fill="#12345A">Agent + tools</text>
+<rect x="1130" y="580" width="145" height="154" rx="4" fill="#FFFFFF" stroke="#12345A" stroke-width="1.6"/>
+<text x="1202.5" y="605" text-anchor="middle" font-family="Arial, Liberation Sans, sans-serif" font-size="20" font-weight="700" fill="#12345A">VM #N</text>
+<rect x="1140" y="620" width="125" height="47" rx="4" fill="#EDF8EF" stroke="#12345A" stroke-width="1"/>
+<text x="1202.5" y="639" text-anchor="middle" font-family="Arial, Liberation Sans, sans-serif" font-size="16" font-weight="700" fill="#12345A">openshell-</text>
+<text x="1202.5" y="657" text-anchor="middle" font-family="Arial, Liberation Sans, sans-serif" font-size="16" font-weight="700" fill="#12345A">sandbox</text>
+<rect x="1140" y="683" width="125" height="35" rx="4" fill="#F7D8C8" stroke="#12345A" stroke-width="1"/>
+<text x="1202.5" y="707" text-anchor="middle" font-family="Arial, Liberation Sans, sans-serif" font-size="16" font-weight="400" fill="#12345A">Agent + tools</text>
+<text x="1038" y="762" text-anchor="middle" font-family="Arial, Liberation Sans, sans-serif" font-size="15" font-weight="400" fill="#566476">Node-managed VMs · one sandbox per VM</text>
+<rect x="60" y="130" width="375" height="58" rx="4" fill="#F7D8C8" stroke="#12345A" stroke-width="1.6"/>
+<text x="247.5" y="167" text-anchor="middle" font-family="Arial, Liberation Sans, sans-serif" font-size="23" font-weight="700" fill="#12345A">CLI / SDK / orchestrators</text>
+<text x="60" y="227" text-anchor="start" font-family="Arial, Liberation Sans, sans-serif" font-size="20" font-weight="700" fill="#00AF50">DEPLOYMENT MODEL</text>
+<text x="60" y="267" text-anchor="start" font-family="Arial, Liberation Sans, sans-serif" font-size="23" font-weight="400" fill="#00AF50">•</text>
+<text x="83" y="267" text-anchor="start" font-family="Arial, Liberation Sans, sans-serif" font-size="21" font-weight="400" fill="#111111">Deployment: Kubernetes</text>
+<text x="60" y="305" text-anchor="start" font-family="Arial, Liberation Sans, sans-serif" font-size="23" font-weight="400" fill="#00AF50">•</text>
+<text x="83" y="305" text-anchor="start" font-family="Arial, Liberation Sans, sans-serif" font-size="21" font-weight="400" fill="#111111">Scheduler: sandboxd</text>
+<text x="60" y="343" text-anchor="start" font-family="Arial, Liberation Sans, sans-serif" font-size="23" font-weight="400" fill="#00AF50">•</text>
+<text x="83" y="343" text-anchor="start" font-family="Arial, Liberation Sans, sans-serif" font-size="21" font-weight="400" fill="#111111">Gateway scales independently</text>
+<text x="60" y="381" text-anchor="start" font-family="Arial, Liberation Sans, sans-serif" font-size="23" font-weight="400" fill="#00AF50">•</text>
+<text x="83" y="381" text-anchor="start" font-family="Arial, Liberation Sans, sans-serif" font-size="21" font-weight="400" fill="#111111">Supervisor scales independently</text>
+<text x="60" y="419" text-anchor="start" font-family="Arial, Liberation Sans, sans-serif" font-size="23" font-weight="400" fill="#00AF50">•</text>
+<text x="83" y="419" text-anchor="start" font-family="Arial, Liberation Sans, sans-serif" font-size="21" font-weight="400" fill="#111111">One sandboxd per worker node</text>
+<text x="60" y="457" text-anchor="start" font-family="Arial, Liberation Sans, sans-serif" font-size="23" font-weight="400" fill="#00AF50">•</text>
+<text x="83" y="457" text-anchor="start" font-family="Arial, Liberation Sans, sans-serif" font-size="21" font-weight="400" fill="#111111">Many microVMs per node</text>
+<text x="60" y="495" text-anchor="start" font-family="Arial, Liberation Sans, sans-serif" font-size="23" font-weight="400" fill="#00AF50">•</text>
+<text x="83" y="495" text-anchor="start" font-family="Arial, Liberation Sans, sans-serif" font-size="21" font-weight="400" fill="#111111">One VM = one sandbox</text>
+<text x="60" y="533" text-anchor="start" font-family="Arial, Liberation Sans, sans-serif" font-size="23" font-weight="400" fill="#00AF50">•</text>
+<text x="83" y="533" text-anchor="start" font-family="Arial, Liberation Sans, sans-serif" font-size="21" font-weight="400" fill="#111111">Egress via supervisor tier</text>
+<text x="60" y="571" text-anchor="start" font-family="Arial, Liberation Sans, sans-serif" font-size="23" font-weight="400" fill="#00AF50">•</text>
+<text x="83" y="571" text-anchor="start" font-family="Arial, Liberation Sans, sans-serif" font-size="21" font-weight="400" fill="#111111">No per-sandbox Pod / API call</text>
+<rect x="60" y="601" width="375" height="145" rx="4" fill="#EDF8EF" stroke="#C9D4E0" stroke-width="1.6"/>
+<text x="78" y="629" text-anchor="start" font-family="Arial, Liberation Sans, sans-serif" font-size="18" font-weight="700" fill="#00AF50">INDEPENDENT SCALING</text>
+<text x="78" y="659" text-anchor="start" font-family="Arial, Liberation Sans, sans-serif" font-size="18" font-weight="400" fill="#12345A">Gateway and supervisor scale</text>
+<text x="78" y="684" text-anchor="start" font-family="Arial, Liberation Sans, sans-serif" font-size="18" font-weight="400" fill="#12345A">as separate deployments; workers</text>
+<text x="78" y="709" text-anchor="start" font-family="Arial, Liberation Sans, sans-serif" font-size="18" font-weight="400" fill="#12345A">focus on VM density and fencing.</text>
+<polyline points="60,822 103,822" stroke="#009C9C" stroke-width="2" fill="none" stroke-linejoin="round" marker-end="url(#arrow-009C9C)"/>
+<text x="115" y="827" text-anchor="start" font-family="Arial, Liberation Sans, sans-serif" font-size="17" font-weight="400" fill="#566476">Traffic</text>
+<polyline points="250,822 293,822" stroke="#176BFF" stroke-width="2" fill="none" stroke-linejoin="round" stroke-dasharray="8 6" marker-end="url(#arrow-176BFF)"/>
+<text x="305" y="827" text-anchor="start" font-family="Arial, Liberation Sans, sans-serif" font-size="17" font-weight="400" fill="#566476">Control / policy</text>
+<polyline points="555,822 598,822" stroke="#12345A" stroke-width="2" fill="none" stroke-linejoin="round"/>
+<text x="610" y="827" text-anchor="start" font-family="Arial, Liberation Sans, sans-serif" font-size="17" font-weight="400" fill="#566476">Deployment / VM boundaries</text>
+<text x="60" y="875" text-anchor="start" font-family="Arial, Liberation Sans, sans-serif" font-size="13" font-weight="400" fill="#566476">openshell-sandboxd · direct microVM scheduling on Kubernetes</text>
+</svg>

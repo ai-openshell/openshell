@@ -11,6 +11,8 @@ Firecracker microVMs for the gateway's in-process node scheduler
 it lets you scale sandboxed workloads past Kubernetes Pod density and API limits
 for workloads like RL rollouts or agent swarms.
 
+![OpenShell Sandboxd architecture overview](docs/openshell-sandboxd-overview.svg)
+
 ## Development
 
 Requires a Linux host with `/dev/kvm`, `/dev/net/tun`, Docker, and `kind`
