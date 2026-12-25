@@ -800,7 +800,8 @@ fn available_proposal_rule_name(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn evaluate_proposal_candidate(
+async fn evaluate_proposal_candidate(
+    pool: &crate::prover_pool::Pool,
     base_policy: &ProtoSandboxPolicy,
     current_effective_policy: &ProtoSandboxPolicy,
     requested_rule_name: &str,
@@ -919,16 +920,21 @@ fn evaluate_proposal_candidate(
             };
         }
     };
-    let validation_result = reuse_validation_result.map_or_else(
-        || {
-            proposal_prover_result(
-                current_effective_policy,
-                &candidate_effective_policy,
-                credentials,
-            )
-        },
-        ToString::to_string,
-    );
+    let validation_result = if let Some(cached) = reuse_validation_result {
+        cached.to_owned()
+    } else {
+        // Keep both native models on a single worker. Only owned input data
+        // and the existing validation string cross the thread boundary.
+        let baseline = current_effective_policy.clone();
+        let candidate = candidate_effective_policy.clone();
+        let credentials = credentials.clone();
+        pool.run(move || proposal_prover_result(&baseline, &candidate, &credentials))
+            .await
+            .unwrap_or_else(|reason| {
+                warn!("z3 pool rejected: {reason}");
+                "validation unavailable".to_string()
+            })
+    };
     let application_error = if validation_result == "validation unavailable" {
         "prover validation unavailable; proposal cannot be reviewed".to_string()
     } else {
@@ -1643,6 +1649,7 @@ async fn evaluate_stored_chunk_against_live_inputs(
     .await?;
     let credential_binding_context = merge_validation.credential_binding_context();
     Ok(evaluate_proposal_candidate(
+        &state.prover_pool,
         &current_base,
         &current_effective,
         &chunk.rule_name,
@@ -1654,7 +1661,8 @@ async fn evaluate_stored_chunk_against_live_inputs(
             credential_binding: Some(&credential_binding_context),
         },
         reuse_validation_result,
-    ))
+    )
+    .await)
 }
 
 /// Store a re-evaluation of `chunk` only if the stored proposal is still the
@@ -6170,6 +6178,7 @@ pub(super) async fn handle_submit_policy_analysis(
             .filter(|existing| existing.status == "pending" && !existing.review_token.is_empty())
             .map(|existing| existing.validation_result.as_str());
         let mut evaluation = evaluate_proposal_candidate(
+            &state.prover_pool,
             &current_base_policy,
             &current_policy,
             evaluation_rule_name,
@@ -6178,12 +6187,14 @@ pub(super) async fn handle_submit_policy_analysis(
             &credential_set,
             proposal_validation_context,
             reusable_validation,
-        );
+        )
+        .await;
         if let Some(existing) = &existing_mechanistic
             && !existing.review_token.is_empty()
             && evaluation.review_token != existing.review_token
         {
             evaluation = evaluate_proposal_candidate(
+                &state.prover_pool,
                 &current_base_policy,
                 &current_policy,
                 evaluation_rule_name,
@@ -6192,7 +6203,8 @@ pub(super) async fn handle_submit_policy_analysis(
                 &credential_set,
                 proposal_validation_context,
                 None,
-            );
+            )
+            .await;
         }
         if req.analysis_mode != "mechanistic" && !evaluation.application_error.is_empty() {
             rejected += 1;
@@ -9297,8 +9309,8 @@ mod tests {
         assert_eq!(round_tripped, decoded);
     }
 
-    #[test]
-    fn agent_authored_candidate_avoids_explicit_rule_name_collision() {
+    #[tokio::test]
+    async fn agent_authored_candidate_avoids_explicit_rule_name_collision() {
         let mut base = ProtoSandboxPolicy::default();
         base.network_policies.insert(
             "allow_index_crates_io_443".to_string(),
@@ -9326,7 +9338,9 @@ mod tests {
             }],
         };
 
+        let pool = crate::prover_pool::Pool::from_env().unwrap();
         let evaluation = evaluate_proposal_candidate(
+            &pool,
             &base,
             &base,
             "allow_index_crates_io_443",
@@ -9338,9 +9352,18 @@ mod tests {
                 credential_binding: None,
             },
             None,
-        );
+        )
+        .await;
 
         assert!(evaluation.application_error.is_empty());
+        assert_eq!(
+            evaluation.validation_result,
+            proposal_prover_result(
+                &base,
+                evaluation.candidate_effective_policy.as_ref().unwrap(),
+                &CredentialSet::default(),
+            )
+        );
         assert_eq!(evaluation.rule_name, "allow_index_crates_io_443_2");
         assert!(evaluation.rule.endpoints[0].advisor_proposed);
         let candidate = evaluation.candidate_effective_policy.unwrap();
