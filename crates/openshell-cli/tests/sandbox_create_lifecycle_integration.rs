@@ -10,7 +10,7 @@ use helpers::{Environment, build_ca, build_client_cert, build_server_cert};
 use openshell_bootstrap::load_last_sandbox;
 use openshell_cli::run;
 use openshell_cli::tls::TlsOptions;
-use openshell_core::driver_utils::CONDITION_POD_EVICTION;
+use openshell_core::driver_utils::{CONDITION_POD_EVICTION, CONDITION_POD_FAILED};
 use openshell_core::proto::{
     AttachSandboxProviderRequest, AttachSandboxProviderResponse, CreateProviderRequest,
     CreateSandboxRequest, CreateSandboxTemplateRequest, CreateSshSessionRequest,
@@ -108,8 +108,8 @@ struct SandboxState {
     provisional_container_exit_sent: Arc<Notify>,
     /// Notified when the fixture sends the evicted sandbox event.
     evicted_sent: Arc<Notify>,
-    /// Report a terminal `Error` sandbox whose `Ready` condition names the
-    /// kubelet eviction reason, with no exit code and no canonical result
+    /// Report a terminal `Error` sandbox whose `PodFailed` Ready message names
+    /// the kubelet eviction reason, with no exit code and no canonical result
     /// following.
     terminal_evicted: Arc<AtomicBool>,
     ssh_session_failures_remaining: Arc<AtomicUsize>,
@@ -867,8 +867,10 @@ impl OpenShell for TestOpenShell {
                 .as_mut()
                 .and_then(|status| status.conditions.first_mut())
             {
-                ready.reason = CONDITION_POD_EVICTION.to_string();
-                ready.message = "The node was low on resource: memory. Threshold quantity: 100Mi, available: 0Ki.".to_string();
+                ready.reason = CONDITION_POD_FAILED.to_string();
+                ready.message = format!(
+                    "{CONDITION_POD_EVICTION}: The node was low on resource: memory. Threshold quantity: 100Mi, available: 0Ki."
+                );
             }
 
             let _ = tx
@@ -3203,7 +3205,7 @@ async fn sandbox_create_fails_fast_on_eviction_reason() {
 
     let rendered = err.to_string();
     let expected = format!(
-        "{CONDITION_POD_EVICTION}: The node was low on resource: memory. Threshold quantity: 100Mi, available: 0Ki."
+        "{CONDITION_POD_FAILED}: {CONDITION_POD_EVICTION}: The node was low on resource: memory. Threshold quantity: 100Mi, available: 0Ki."
     );
     assert!(
         rendered.contains(&expected),

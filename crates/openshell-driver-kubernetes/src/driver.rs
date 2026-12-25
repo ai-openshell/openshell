@@ -53,10 +53,9 @@ use kube::{Client, Error as KubeError};
 use openshell_core::NetworkSupervisorTrustBundle;
 use openshell_core::driver_mounts;
 use openshell_core::driver_utils::{
-    CONDITION_CONTROLLER_POD_FAILED, CONDITION_POD_EVICTION, CONDITION_POD_FAILED,
-    LABEL_GATEWAY_ID, LABEL_MANAGED_BY, LABEL_MANAGED_BY_VALUE, LABEL_SANDBOX_ID,
-    LABEL_SANDBOX_NAME, LABEL_SANDBOX_WORKSPACE, TERMINAL_KUBELET_POD_REASONS,
-    openshell_sandbox_label_selector,
+    CONDITION_POD_EVICTION, CONDITION_POD_FAILED, LABEL_GATEWAY_ID, LABEL_MANAGED_BY,
+    LABEL_MANAGED_BY_VALUE, LABEL_SANDBOX_ID, LABEL_SANDBOX_NAME, LABEL_SANDBOX_WORKSPACE,
+    POD_FAILED_MESSAGE, TERMINAL_KUBELET_POD_REASONS, openshell_sandbox_label_selector,
 };
 use openshell_core::gpu::{driver_gpu_requirements, effective_driver_gpu_count};
 use openshell_core::progress::{
@@ -8381,13 +8380,14 @@ fn is_terminally_failed_pod(status: &PodStatus) -> bool {
             .is_some_and(|reason| TERMINAL_KUBELET_POD_REASONS.contains(&reason))
 }
 
-/// Rewrite the Ready condition with the workload Pod's terminal reason.
+/// Name the workload Pod's terminal reason in the Ready condition's message.
 ///
-/// The agent-sandbox controller reports a failed Pod only through the
-/// generic `PodFailed` reason. When the kubelet evicts the workload Pod
-/// (node pressure, priority preemption), the Pod's `status.reason` names
-/// the real cause, so surface it and the kubelet message instead of the
-/// generic verdict.
+/// The agent-sandbox controller reports a failed Pod as `PodFailed` with the
+/// generic message `Pod failed`. When the kubelet fails or evicts the
+/// workload Pod (node pressure, priority preemption), the Pod's
+/// `status.reason` and `status.message` name the real cause, so they replace
+/// that generic message. The reason stays `PodFailed`, so the gateway's
+/// classification, restart policy, and main-process handling are unchanged.
 ///
 /// Fires regardless of `deletionTimestamp` and container status: an evicted
 /// Pod is often already mid-deletion, which is exactly the window this
@@ -8419,11 +8419,12 @@ fn enrich_pod_failed_condition_with_pod_status(
         return;
     }
     let pod_message = status.message.as_deref().unwrap_or_default();
-    let message = if pod_message.is_empty() {
-        // Never blank the verdict: restore the controller's wording.
+    let message = if ready.message != POD_FAILED_MESSAGE {
         ready.message.clone()
+    } else if pod_message.is_empty() {
+        pod_reason.to_string()
     } else {
-        pod_message.to_string()
+        format!("{pod_reason}: {pod_message}")
     };
     let Some(status) = sandbox.status.as_mut() else {
         return;
@@ -8438,37 +8439,11 @@ fn enrich_pod_failed_condition_with_pod_status(
     else {
         return;
     };
-    condition.reason = pod_reason.to_string();
+    // Restores the controller's verdict if the downgrade above rewrote it.
+    condition.reason = CONDITION_POD_FAILED.to_string();
     condition.message = message;
     // Keep the live condition's transition time (already CR-validated at
     // capture) rather than minting a fresh one.
-    mark_controller_pod_failed(sandbox);
-}
-
-/// Record that the controller's generic `PodFailed` verdict was enriched.
-///
-/// The Ready reason now carries the kubelet's more specific verdict, but the
-/// gateway still needs the original runtime-failure classification for restart
-/// and driver-termination decisions.
-fn mark_controller_pod_failed(sandbox: &mut Sandbox) {
-    let status = sandbox.status.get_or_insert_with(Default::default);
-    if let Some(condition) = status
-        .conditions
-        .iter_mut()
-        .find(|condition| condition.r#type == CONDITION_CONTROLLER_POD_FAILED)
-    {
-        condition.status = "True".to_string();
-        condition.reason = CONDITION_POD_FAILED.to_string();
-        condition.message = "The controller reported the workload Pod as failed.".to_string();
-        return;
-    }
-    status.conditions.push(SandboxCondition {
-        r#type: CONDITION_CONTROLLER_POD_FAILED.to_string(),
-        status: "True".to_string(),
-        reason: CONDITION_POD_FAILED.to_string(),
-        message: "The controller reported the workload Pod as failed.".to_string(),
-        transition_time: None,
-    });
 }
 
 fn sandbox_runtime_should_run(obj: &DynamicObject) -> bool {
@@ -14069,8 +14044,11 @@ mod tests {
 
         let ready = ready_condition(&snapshot);
         assert_eq!(ready.status, "False");
-        assert_eq!(ready.reason, CONDITION_POD_EVICTION);
-        assert_eq!(ready.message, "The node was low on resource: memory.");
+        assert_eq!(ready.reason, CONDITION_POD_FAILED);
+        assert_eq!(
+            ready.message,
+            "Evicted: The node was low on resource: memory."
+        );
         // The CR-validated transition time survives the rewrite; a freshly
         // minted one would be rejected by validate_driver_sandbox_timestamps.
         let captured_time: prost_types::Timestamp =
@@ -14108,8 +14086,11 @@ mod tests {
 
         let ready = ready_condition(&snapshot);
         assert_eq!(ready.status, "False");
-        assert_eq!(ready.reason, CONDITION_POD_EVICTION);
-        assert_eq!(ready.message, "The node was low on resource: memory.");
+        assert_eq!(ready.reason, CONDITION_POD_FAILED);
+        assert_eq!(
+            ready.message,
+            "Evicted: The node was low on resource: memory."
+        );
     }
 
     #[tokio::test]
@@ -14228,7 +14209,7 @@ mod tests {
                 .expect("status")
                 .conditions
                 .iter()
-                .any(|condition| condition.reason == CONDITION_POD_EVICTION),
+                .any(|condition| condition.message.contains(CONDITION_POD_EVICTION)),
             "the kubelet reason must not leak into a held launch failure"
         );
     }
@@ -19011,16 +18992,6 @@ mod tests {
             .expect("ready condition")
     }
 
-    fn has_controller_pod_failed(sandbox: &Sandbox) -> bool {
-        sandbox.status.as_ref().is_some_and(|status| {
-            status.conditions.iter().any(|condition| {
-                condition.r#type == CONDITION_CONTROLLER_POD_FAILED
-                    && condition.status == "True"
-                    && condition.reason == CONDITION_POD_FAILED
-            })
-        })
-    }
-
     fn enrich_test_sandbox(
         pod_status: Option<serde_json::Value>,
         deletion_timestamp: bool,
@@ -19040,7 +19011,7 @@ mod tests {
     }
 
     #[test]
-    fn eviction_enrichment_replaces_the_controller_reason() {
+    fn eviction_enrichment_names_the_kubelet_reason_in_the_message() {
         let (mut sandbox, pod) = enrich_test_sandbox(
             Some(serde_json::json!({
                 "phase": "Failed",
@@ -19062,9 +19033,11 @@ mod tests {
         );
         let ready = ready_condition(&sandbox);
         assert_eq!(ready.status, "False");
-        assert_eq!(ready.reason, CONDITION_POD_EVICTION);
-        assert_eq!(ready.message, "The node was low on resource: memory.");
-        assert!(has_controller_pod_failed(&sandbox));
+        assert_eq!(ready.reason, CONDITION_POD_FAILED);
+        assert_eq!(
+            ready.message,
+            "Evicted: The node was low on resource: memory."
+        );
     }
 
     #[test]
@@ -19083,7 +19056,10 @@ mod tests {
             Some(&controller_ready),
             pod.as_ref(),
         );
-        assert_eq!(ready_condition(&sandbox).reason, CONDITION_POD_EVICTION);
+        assert_eq!(
+            ready_condition(&sandbox).message,
+            "Evicted: The node was low on resource: memory."
+        );
     }
 
     #[test]
@@ -19104,7 +19080,10 @@ mod tests {
             Some(&controller_ready),
             pod.as_ref(),
         );
-        assert_eq!(ready_condition(&sandbox).reason, CONDITION_POD_EVICTION);
+        assert_eq!(
+            ready_condition(&sandbox).message,
+            "Evicted: The node was low on resource: memory."
+        );
     }
 
     #[test]
@@ -19123,12 +19102,14 @@ mod tests {
             Some(&controller_ready),
             pod.as_ref(),
         );
-        assert_eq!(ready_condition(&sandbox).reason, "Preempted");
-        assert!(has_controller_pod_failed(&sandbox));
+        assert_eq!(
+            ready_condition(&sandbox).message,
+            "Preempted: Pod was preempted."
+        );
     }
 
     #[test]
-    fn eviction_enrichment_marks_a_node_shutdown_failure() {
+    fn eviction_enrichment_names_a_node_shutdown_failure() {
         let (mut sandbox, pod) = enrich_test_sandbox(
             Some(serde_json::json!({
                 "phase": "Failed",
@@ -19143,8 +19124,10 @@ mod tests {
             Some(&controller_ready),
             pod.as_ref(),
         );
-        assert_eq!(ready_condition(&sandbox).reason, "Terminated");
-        assert!(has_controller_pod_failed(&sandbox));
+        assert_eq!(
+            ready_condition(&sandbox).message,
+            "Terminated: Pod was terminated in response to imminent node shutdown."
+        );
     }
 
     #[test]
@@ -19166,8 +19149,7 @@ mod tests {
             Some(&controller_ready),
             pod.as_ref(),
         );
-        assert_eq!(ready_condition(&sandbox).reason, CONDITION_POD_FAILED);
-        assert!(!has_controller_pod_failed(&sandbox));
+        assert_eq!(ready_condition(&sandbox).message, POD_FAILED_MESSAGE);
     }
 
     #[test]
@@ -19208,7 +19190,7 @@ mod tests {
     }
 
     #[test]
-    fn eviction_enrichment_keeps_the_controller_message_without_a_pod_message() {
+    fn eviction_enrichment_uses_the_reason_without_a_pod_message() {
         let (mut sandbox, pod) = enrich_test_sandbox(
             Some(serde_json::json!({ "phase": "Failed", "reason": CONDITION_POD_EVICTION })),
             false,
@@ -19220,8 +19202,28 @@ mod tests {
             pod.as_ref(),
         );
         let ready = ready_condition(&sandbox);
-        assert_eq!(ready.reason, CONDITION_POD_EVICTION);
-        assert_eq!(ready.message, "Pod failed");
+        assert_eq!(ready.reason, CONDITION_POD_FAILED);
+        assert_eq!(ready.message, CONDITION_POD_EVICTION);
+    }
+
+    #[test]
+    fn eviction_enrichment_keeps_a_specific_controller_message() {
+        let message = "Pod failed: Evicted: The node was low on resource: memory.";
+        let mut sandbox = sandbox_with_ready("False", CONDITION_POD_FAILED, message);
+        let controller_ready = ready_condition(&sandbox).clone();
+        let pod = workload_pod(serde_json::json!({
+            "phase": "Failed",
+            "reason": CONDITION_POD_EVICTION,
+            "message": "The node was low on resource: memory."
+        }));
+        enrich_pod_failed_condition_with_pod_status(
+            &mut sandbox,
+            Some(&controller_ready),
+            Some(&pod),
+        );
+        let ready = ready_condition(&sandbox);
+        assert_eq!(ready.reason, CONDITION_POD_FAILED);
+        assert_eq!(ready.message, message);
     }
 
     #[test]
@@ -19279,8 +19281,12 @@ mod tests {
                 pod.as_ref(),
             );
             let ready = ready_condition(&sandbox);
-            assert_eq!(ready.reason, reason, "{reason}");
-            assert_eq!(ready.message, "node reclaiming the pod", "{reason}");
+            assert_eq!(ready.reason, CONDITION_POD_FAILED, "{reason}");
+            assert_eq!(
+                ready.message,
+                format!("{reason}: node reclaiming the pod"),
+                "{reason}"
+            );
         }
     }
 
