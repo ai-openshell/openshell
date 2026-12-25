@@ -20,6 +20,7 @@ use openshell_sandbox_backend::boundary_protocol::{
     BoundaryConfig, BoundaryListener, GatewayVerificationKey, SandboxRuntimeDescriptor,
     SandboxTlsClientConfig, SandboxTlsServerConfig, SandboxTransport,
 };
+use openshell_sandbox_backend::guest::WorkloadAuthority;
 use openshell_sandboxd_backend_interface::ValidatedFenceEvidence;
 use openshell_sandboxd_common::boot::{
     GUEST_NIC_ADDRESS_PATH, GUEST_TLS_CERTIFICATE_PATH, GUEST_TLS_PRIVATE_KEY_PATH,
@@ -53,6 +54,9 @@ pub struct NodeBoundarySpec {
     pub workload_identity: ResolvedWorkloadIdentity,
     pub child_env: HashMap<String, String>,
     pub host_gateway_ip: Option<IpAddr>,
+    /// The gateway granted guest root. Both halves carry the guest profile so
+    /// the supervisor and guest runtime agree on the workload authority.
+    pub guest_root: bool,
 }
 
 /// Symmetrically provisioned halves of one authenticated boundary.
@@ -79,6 +83,9 @@ impl NodeBoundarySpec {
         resource_claims.insert(CLAIM_GUEST_MAC.to_string(), self.fence.guest_mac);
         resource_claims.insert(CLAIM_FENCE_DIGEST.to_string(), self.fence.ruleset_digest);
         resource_claims.insert(CLAIM_ROUTE.to_string(), self.route.clone());
+        if self.guest_root {
+            WorkloadAuthority::GuestRoot.insert_claim(&mut resource_claims)?;
+        }
 
         Ok(NodeBoundaryProvisioning {
             boundary_config: BoundaryConfig {
@@ -183,6 +190,7 @@ mod tests {
             .unwrap(),
             child_env: HashMap::new(),
             host_gateway_ip: None,
+            guest_root: false,
         }
     }
 
@@ -222,6 +230,27 @@ mod tests {
             &vec!["10.96.0.10:7443".parse::<SocketAddr>().unwrap()]
         );
         openshell_sandbox_backend::validate_runtime_coordinates(descriptor).unwrap();
+    }
+
+    #[test]
+    fn guest_root_binds_the_guest_profile_on_both_sides() {
+        let mut spec = sample_spec(sample_fence(&"a".repeat(64)));
+        spec.guest_root = true;
+        let provisioned = spec.provision().unwrap();
+        assert_eq!(
+            provisioned.boundary_config.guest_profile().unwrap(),
+            Some(WorkloadAuthority::GuestRoot)
+        );
+        assert_eq!(
+            WorkloadAuthority::from_claims(&provisioned.runtime_descriptor.resource_claims)
+                .unwrap(),
+            Some(WorkloadAuthority::GuestRoot)
+        );
+
+        let standard = sample_spec(sample_fence(&"a".repeat(64)))
+            .provision()
+            .unwrap();
+        assert_eq!(standard.boundary_config.guest_profile().unwrap(), None);
     }
 
     #[test]

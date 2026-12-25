@@ -663,6 +663,7 @@ impl NodeSchedulerDriver {
             workload_identity,
             child_env,
             host_gateway_ip: self.config.host_gateway_ip,
+            guest_root: authentication.supervisor.guest_root,
         }
         .provision()
         .map_err(|error| Status::internal(error.to_string()))?;
@@ -748,7 +749,7 @@ impl NodeSchedulerDriver {
             join_credentials: serde_json::to_string(&join_credentials)
                 .map_err(|_| Status::internal("encode Join credentials"))?,
             runtime_env: std::collections::BTreeMap::new(),
-            privileged: false,
+            privileged: authentication.supervisor.guest_root,
         };
         let drive = bundle
             .encode_config_drive()

@@ -8,6 +8,10 @@
 //! overlayfs, stages boundary configuration and TLS identity on a private
 //! tmpfs, pivots root, restricts block devices, and supervises
 //! `openshell-sandbox` with a host-initiated vsock shutdown channel.
+//!
+//! A privileged guest does not pivot. The guest runtime keeps this read-only
+//! runtime disk as its root and places every workload, as guest root, inside
+//! its own namespaces rooted at the image overlay.
 
 #[cfg(not(target_os = "linux"))]
 fn main() {
@@ -31,9 +35,9 @@ mod linux {
     use nix::mount::{MntFlags, MsFlags, mount, umount2};
     use openshell_sandboxd_common::boot::{
         BootBundle, CONTROL_FLUSHED_REPLY, CONTROL_SHUTDOWN_REQUEST, GUEST_BOUNDARY_CONFIG_PATH,
-        GUEST_CONTROL_VSOCK_PORT, GUEST_SANDBOX_BINARY, GUEST_STOP_GRACE_SECONDS,
-        GUEST_SUPERVISOR_CA_ROOT, GuestMode, MAX_BUNDLE_BYTES, PRIVILEGED_BOUNDARY_CONFIG_PATH,
-        PRIVILEGED_RUNTIME_DIR,
+        GUEST_CONTROL_VSOCK_PORT, GUEST_RUNTIME_ROLE, GUEST_SANDBOX_BINARY,
+        GUEST_STOP_GRACE_SECONDS, GUEST_SUPERVISOR_CA_ROOT, GuestMode, MAX_BUNDLE_BYTES,
+        PRIVILEGED_BOUNDARY_CONFIG_PATH, PRIVILEGED_RUNTIME_DIR,
     };
 
     const NEW_ROOT: &str = "/run/root";
@@ -143,9 +147,22 @@ mod linux {
         ));
 
         assemble_root(&arguments)?;
+        if bundle.privileged {
+            mount_fs(
+                "cgroup2",
+                "/sys/fs/cgroup",
+                "cgroup2",
+                nosuid_nodev_noexec,
+                None,
+            )?;
+        } else {
+            mount_workload_system(nosuid_nodev_noexec)?;
+        }
         stage_runtime(&bundle)?;
         configure_guest(&bundle)?;
-        pivot()?;
+        if !bundle.privileged {
+            pivot()?;
+        }
         lock_down_devices(&arguments)?;
         exec_sandbox(&bundle)
     }
@@ -185,8 +202,26 @@ mod linux {
             MsFlags::MS_NODEV,
             Some(&options),
         )?;
+        for directory in ["run", "tmp"] {
+            mount_fs(
+                "tmpfs",
+                &format!("{NEW_ROOT}/{directory}"),
+                "tmpfs",
+                MsFlags::MS_NOSUID | MsFlags::MS_NODEV,
+                Some(if directory == "tmp" {
+                    "mode=1777"
+                } else {
+                    "mode=0755"
+                }),
+            )?;
+        }
+        Ok(())
+    }
 
-        let nosuid_nodev_noexec = MsFlags::MS_NOSUID | MsFlags::MS_NODEV | MsFlags::MS_NOEXEC;
+    /// Runtime binaries and system filesystems for a guest that pivots into
+    /// the image root. The privileged guest runtime mounts fresh ones inside
+    /// each workload's namespaces instead.
+    fn mount_workload_system(nosuid_nodev_noexec: MsFlags) -> InitResult<()> {
         let bin = format!("{NEW_ROOT}{RUNTIME_BIN_DIR}");
         fs::create_dir_all(&bin).map_err(|error| format!("create {bin}: {error}"))?;
         mount(
@@ -264,20 +299,6 @@ mod linux {
             nosuid_nodev_noexec,
             Some("mode=1777"),
         )?;
-        mount_fs(
-            "tmpfs",
-            &format!("{NEW_ROOT}/run"),
-            "tmpfs",
-            MsFlags::MS_NOSUID | MsFlags::MS_NODEV,
-            Some("mode=0755"),
-        )?;
-        mount_fs(
-            "tmpfs",
-            &format!("{NEW_ROOT}/tmp"),
-            "tmpfs",
-            MsFlags::MS_NOSUID | MsFlags::MS_NODEV,
-            Some("mode=1777"),
-        )?;
         Ok(())
     }
 
@@ -339,23 +360,23 @@ mod linux {
         Ok(())
     }
 
+    /// Stage the Join credentials on the runtime root, which no workload can
+    /// reach. A dedicated tmpfs gives the runtime state its own superblock.
     fn stage_privileged_runtime(bundle: &BootBundle) -> InitResult<()> {
-        let guest = |path: &str| Path::new(NEW_ROOT).join(path.trim_start_matches('/'));
-        let runtime = guest(PRIVILEGED_RUNTIME_DIR);
         mount_fs(
             "tmpfs",
-            runtime.to_str().ok_or("privileged runtime path")?,
+            PRIVILEGED_RUNTIME_DIR,
             "tmpfs",
             MsFlags::MS_NOSUID | MsFlags::MS_NODEV,
             Some("mode=0700,size=16m"),
         )?;
-        let config = guest(PRIVILEGED_BOUNDARY_CONFIG_PATH);
+        let config = Path::new(PRIVILEGED_BOUNDARY_CONFIG_PATH);
         let bootstrap = config.parent().ok_or("privileged bootstrap directory")?;
         fs::create_dir_all(bootstrap)
             .map_err(|error| format!("create bootstrap directory: {error}"))?;
         fs::set_permissions(bootstrap, fs::Permissions::from_mode(0o700))
             .map_err(|error| format!("chmod bootstrap directory: {error}"))?;
-        write_private(&config, bundle.join_credentials.as_bytes(), 0, 0)
+        write_private(config, bundle.join_credentials.as_bytes(), 0, 0)
     }
 
     fn replace_file(path: &Path, contents: &str) -> InitResult<()> {
@@ -480,11 +501,11 @@ mod linux {
         let arguments: Vec<String> = match bundle.mode {
             GuestMode::Sandbox if bundle.privileged => vec![
                 GUEST_SANDBOX_BINARY.to_string(),
+                GUEST_RUNTIME_ROLE.to_string(),
                 "--join-file".to_string(),
                 PRIVILEGED_BOUNDARY_CONFIG_PATH.to_string(),
-                "--privileged".to_string(),
                 "--workload-root".to_string(),
-                "/".to_string(),
+                NEW_ROOT.to_string(),
             ],
             GuestMode::Sandbox => vec![
                 GUEST_SANDBOX_BINARY.to_string(),

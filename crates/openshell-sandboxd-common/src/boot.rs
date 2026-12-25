@@ -28,6 +28,8 @@ pub const GUEST_TLS_PRIVATE_KEY_PATH: &str = "/.openshell/state/sandbox.key";
 /// it out of the workload's mount namespace and its BPF LSM seal guards it
 /// from guest root.
 pub const PRIVILEGED_RUNTIME_DIR: &str = "/run/openshell";
+/// `openshell-sandbox` role that runs the BPF LSM sealed guest runtime.
+pub const GUEST_RUNTIME_ROLE: &str = "guest-boundary";
 /// Privileged-guest counterpart of the Join credentials path above.
 pub const PRIVILEGED_BOUNDARY_CONFIG_PATH: &str = "/run/openshell/bootstrap/bootstrap.json";
 /// Guest path of the static sandbox runtime binary.
@@ -95,8 +97,8 @@ pub struct BootBundle {
     /// workload environment travels inside the boundary configuration).
     #[serde(default)]
     pub runtime_env: BTreeMap<String, String>,
-    /// Run `openshell-sandbox --privileged`: the workload runs as guest root
-    /// behind the boot-once BPF LSM seal instead of capability-free as
+    /// Run the `openshell-sandbox` guest runtime: the workload runs as guest
+    /// root behind the boot-once BPF LSM seal instead of capability-free as
     /// `uid`/`gid`.
     #[serde(default)]
     pub privileged: bool,
