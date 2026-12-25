@@ -979,8 +979,18 @@ async fn keep_alive_parse_rejection_does_not_reuse_the_completed_request_scope()
         config,
         tunnel_engine,
         middleware_engine,
-        ctx,
+        mut ctx,
     } = rest_fixture("GET", false);
+    let leaf_hash = "00".repeat(32);
+    let parent_hash = "11".repeat(32);
+    ctx.verified_actor = Some(Arc::new(
+        openshell_ocsf::Process::new("curl", 123)
+            .with_executable_sha256("curl".into(), leaf_hash.clone())
+            .with_parent(
+                openshell_ocsf::Process::new("parent", 122)
+                    .with_executable_sha256("parent".into(), parent_hash.clone()),
+            ),
+    ));
     let evidence = capture_request_spans(
         true,
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
@@ -1049,6 +1059,12 @@ async fn keep_alive_parse_rejection_does_not_reuse_the_completed_request_scope()
     assert!(rejection["unmapped"]["request_sequence"].is_null());
     assert!(rejection["unmapped"]["http_event_kind"].is_null());
     assert!(rejection["trace"]["uid"].is_null());
+    let process = &rejection["actor"]["process"];
+    assert_eq!(process["file"]["hashes"][0]["value"], leaf_hash);
+    assert_eq!(
+        process["parent_process"]["file"]["hashes"][0]["value"],
+        parent_hash
+    );
 }
 
 #[derive(Clone, Copy, Debug)]
