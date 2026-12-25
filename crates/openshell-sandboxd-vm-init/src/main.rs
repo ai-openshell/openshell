@@ -155,6 +155,15 @@ mod linux {
                 nosuid_nodev_noexec,
                 None,
             )?;
+            // The guest runtime allocates the agent's terminal from its own
+            // /dev/ptmx, which resolves through a devpts mounted at /dev/pts.
+            mount_fs(
+                "devpts",
+                "/dev/pts",
+                "devpts",
+                MsFlags::MS_NOSUID | MsFlags::MS_NOEXEC,
+                Some("newinstance,ptmxmode=0666,mode=0620"),
+            )?;
         } else {
             mount_workload_system(nosuid_nodev_noexec)?;
         }
