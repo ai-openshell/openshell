@@ -370,15 +370,24 @@ const EXEC_READY_WAIT: std::time::Duration = std::time::Duration::from_secs(45);
 /// Exec's readiness gate. An admitted request (one with a `request_id`) holds
 /// one of the gateway-wide admission workers, so it keeps failing fast rather
 /// than starve every other mutation during a takeover.
-async fn ready_for_exec(
+///
+/// `resolve` repeats the caller's lookup and access check after a wait, since
+/// access can be revoked while the exec is suspended.
+async fn ready_for_exec<F: Future<Output = Result<Sandbox, Status>>>(
     state: &ServerState,
     sandbox: Sandbox,
     completion: Option<&super::mutation_replay::Completion>,
+    resolve: impl Fn() -> F,
 ) -> Result<Sandbox, Status> {
-    if completion.is_some() {
+    if completion.is_some() || require_ready_sandbox(&sandbox).is_ok() {
         return require_ready_sandbox(&sandbox).map(|()| sandbox);
     }
-    wait_for_ready_sandbox(state, sandbox, EXEC_READY_WAIT).await
+    let waited = wait_for_ready_sandbox(state, sandbox, EXEC_READY_WAIT).await?;
+    let current = resolve().await?;
+    if current.object_id() != waited.object_id() {
+        return Err(Status::not_found("sandbox not found"));
+    }
+    require_ready_sandbox(&current).map(|()| current)
 }
 
 /// Wait for the resolved sandbox to become `Ready` before exec opens a relay.
@@ -4269,25 +4278,33 @@ pub(super) async fn handle_exec_sandbox(
 
     // Only `/mcp` lets a sandbox caller reach this method, and it may act on
     // its own children only, never on itself.
-    let sandbox = if let crate::auth::principal::Principal::Sandbox(caller) = &principal {
+    if matches!(principal, crate::auth::principal::Principal::Sandbox(_)) {
         refuse_exec_fields_for_sandbox_caller(&req)?;
-        resolve_caller_child(state, caller, &req.sandbox).await?
-    } else {
-        resolve_and_authorize_sandbox_name(
-            state,
-            &principal,
-            &req.sandbox,
-            crate::auth::workspace_authz::selected_workspace_name(req.workspace_scope.as_ref())?,
-            MinWorkspaceRole::User,
-        )
-        .await?
+    }
+    let (by, target) = (&principal, &req);
+    let resolve = move || async move {
+        if let crate::auth::principal::Principal::Sandbox(caller) = by {
+            resolve_caller_child(state, caller, &target.sandbox).await
+        } else {
+            resolve_and_authorize_sandbox_name(
+                state,
+                by,
+                &target.sandbox,
+                crate::auth::workspace_authz::selected_workspace_name(
+                    target.workspace_scope.as_ref(),
+                )?,
+                MinWorkspaceRole::User,
+            )
+            .await
+        }
     };
+    let sandbox = resolve().await?;
 
     if let Some(completion) = &completion {
         completion.ensure_target(sandbox.object_id())?;
     }
 
-    let sandbox = ready_for_exec(state, sandbox, completion.as_ref()).await?;
+    let sandbox = ready_for_exec(state, sandbox, completion.as_ref(), resolve).await?;
 
     // Open a relay channel through the supervisor session. Use a 15s
     // session-wait timeout, enough to cover a transient supervisor reconnect
@@ -4910,20 +4927,24 @@ pub(super) async fn handle_exec_sandbox_interactive_start(
     let req = super::mutation_replay::streaming::start(request.get_ref())?;
     validate_exec_start(req)?;
 
-    let sandbox = resolve_and_authorize_sandbox_name(
-        state,
-        &principal,
-        &req.sandbox,
-        crate::auth::workspace_authz::selected_workspace_name(req.workspace_scope.as_ref())?,
-        MinWorkspaceRole::User,
-    )
-    .await?;
+    let by = &principal;
+    let resolve = move || async move {
+        resolve_and_authorize_sandbox_name(
+            state,
+            by,
+            &req.sandbox,
+            crate::auth::workspace_authz::selected_workspace_name(req.workspace_scope.as_ref())?,
+            MinWorkspaceRole::User,
+        )
+        .await
+    };
+    let sandbox = resolve().await?;
 
     if let Some(completion) = &completion {
         completion.ensure_target(sandbox.object_id())?;
     }
 
-    let sandbox = ready_for_exec(state, sandbox, completion.as_ref()).await?;
+    let sandbox = ready_for_exec(state, sandbox, completion.as_ref(), resolve).await?;
 
     let (channel_id, relay_rx) = crate::supervisor_session::open_routed_relay_with_target(
         state,
@@ -6041,6 +6062,33 @@ mod tests {
                 .await
                 .expect_err("a sandbox that never leaves Starting is rejected");
         assert_not_ready(&status);
+    }
+
+    #[tokio::test]
+    async fn exec_wait_rechecks_access_only_after_waiting() {
+        let state = test_server_state().await;
+        let rechecks = std::sync::atomic::AtomicUsize::new(0);
+        let revoked = || async {
+            rechecks.fetch_add(1, Ordering::SeqCst);
+            Err(Status::not_found("sandbox not found"))
+        };
+
+        let ready = put_sandbox_in_phase(&state, "ready", SandboxPhase::Ready).await;
+        ready_for_exec(&state, ready, None, revoked)
+            .await
+            .expect("a Ready sandbox needs no recheck");
+        assert_eq!(rechecks.load(Ordering::SeqCst), 0);
+
+        let starting = put_sandbox_in_phase(&state, "revoked", SandboxPhase::Starting).await;
+        let promote = async {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            let ready = put_sandbox_in_phase(&state, "revoked", SandboxPhase::Ready).await;
+            state.sandbox_watch_bus.notify(ready.object_id());
+        };
+        let (result, ()) = tokio::join!(ready_for_exec(&state, starting, None, revoked), promote);
+        let status = result.expect_err("access revoked during the wait is enforced");
+        assert_eq!(status.code(), tonic::Code::NotFound);
+        assert_eq!(rechecks.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
