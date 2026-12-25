@@ -2284,7 +2284,7 @@ async fn warm_claim_requires_matching_runtime_profile() {
     let state = Arc::new(Mutex::new(State::default()));
     let mut driver = fixture(state.clone());
     // Profiles without their own RuntimeClass render identical pod shapes.
-    let pod = crate::KubernetesRuntimeConfig::Pod(crate::PodRuntimeConfig::default());
+    let pod = KubernetesRuntimeConfig::Pod(crate::PodRuntimeConfig::default());
     driver.config.runtimes =
         BTreeMap::from([("gvisor".into(), pod.clone()), ("isolated".into(), pod)]);
     let mut request = request();
@@ -3375,6 +3375,7 @@ async fn restarted_warm_sandbox_authenticates_its_new_dedicated_supervisor() {
             &sandbox.id,
             &sandbox.name,
             sandbox_runtime_sandbox_owner_reference(
+                "Sandbox",
                 &prepared.resource.name,
                 &prepared.resource.uid,
                 &api.resource.api_version,

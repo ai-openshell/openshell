@@ -7,6 +7,8 @@ pub mod config;
 pub mod driver;
 pub mod grpc;
 pub mod isolation;
+mod kubevirt;
+pub mod kubevirt_boundary;
 mod lifecycle;
 pub mod otel_tracing;
 pub mod prepared_runtime;
@@ -16,10 +18,11 @@ mod shared_supervisor;
 
 pub use config::{
     DEFAULT_GATEWAY_ID, DEFAULT_RUNTIME_NAME, DEFAULT_SANDBOX_SERVICE_ACCOUNT_NAME,
-    DEFAULT_WORKSPACE_STORAGE_SIZE, KubernetesComputeConfig, KubernetesControlConnection,
-    KubernetesImagePullPolicy, KubernetesRuntimeConfig, KubernetesSandboxRuntimeConfig,
-    KubernetesScheduler, ManagedSshIngressConfig, PodRuntimeConfig, ResolvedRuntime,
-    SharedSupervisorConfig, SupervisorTopology, WorkspaceMode, managed_namespace_prefix,
+    DEFAULT_WORKSPACE_STORAGE_SIZE, KubeVirtConfig, KubernetesComputeConfig,
+    KubernetesControlConnection, KubernetesImagePullPolicy, KubernetesRuntimeConfig,
+    KubernetesSandboxRuntimeConfig, KubernetesScheduler, ManagedSshIngressConfig, PodRuntimeConfig,
+    ResolvedRuntime, SharedSupervisorConfig, SupervisorTopology, WorkspaceMode,
+    managed_namespace_prefix,
 };
 pub use driver::{KubernetesComputeDriver, KubernetesDriverError};
 pub use grpc::ComputeDriverService;
