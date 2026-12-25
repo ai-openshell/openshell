@@ -3820,15 +3820,21 @@ mod linux {
                     provider_env_revision,
                     provider_env,
                     provider_files,
-                } => self.start_agent(
-                    sandbox_id,
-                    spec,
-                    ca_cert,
-                    ca_bundle,
-                    provider_env_revision,
-                    provider_env,
-                    provider_files,
-                ),
+                } => {
+                    let response = self.start_agent(
+                        sandbox_id,
+                        spec,
+                        ca_cert,
+                        ca_bundle,
+                        provider_env_revision,
+                        provider_env,
+                        provider_files,
+                    );
+                    if let Response::Error { kind, message } = &response {
+                        tracing::warn!(?kind, %message, "start_agent failed");
+                    }
+                    response
+                }
                 Request::UpdateProviderEnvironment {
                     generation,
                     revision,
