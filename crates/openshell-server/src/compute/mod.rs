@@ -7909,7 +7909,10 @@ fn record_main_process_exit(
         (
             SandboxPhase::Completed,
             "MainProcessCompleted",
-            "Canonical main process completed successfully".to_string(),
+            with_pod_failure_detail(
+                "Canonical main process completed successfully".to_string(),
+                pod_failure,
+            ),
         )
     } else {
         (
@@ -9003,9 +9006,10 @@ fn apply_runtime_termination(
     termination: &DriverRuntimeTermination,
     now_ms: i64,
 ) {
+    let pod_failure = pod_failure_detail(sandbox);
     let detail = with_pod_failure_detail(
         runtime_termination_detail(termination),
-        pod_failure_detail(sandbox).as_deref(),
+        pod_failure.as_deref(),
     );
     let exit_code = termination.exit_code;
     let restart = sandbox
@@ -9035,7 +9039,7 @@ fn apply_runtime_termination(
             restart_ready_condition_after(&detail, restart_count, restart_delay_ms(restart_count)),
         );
     } else {
-        record_main_process_exit(sandbox, &instance_id, exit_code, None);
+        record_main_process_exit(sandbox, &instance_id, exit_code, pod_failure.as_deref());
         if exit_code != 0 {
             upsert_ready_condition(
                 &mut sandbox.status,
@@ -10535,6 +10539,43 @@ mod tests {
                 "Canonical main process exited with status 143"
             )
         );
+    }
+
+    #[test]
+    fn clean_exit_results_keep_the_eviction_detail() {
+        let ready = format!("Canonical main process completed successfully ({EVICTION_DETAIL})");
+        let clean_eviction = DriverRuntimeTermination {
+            exit_code: 0,
+            ..eviction_termination()
+        };
+        let mut from_driver = evicted_sandbox(SandboxRestartPolicy::Never);
+        apply_runtime_termination(&mut from_driver, &clean_eviction, 0);
+        let mut from_supervisor = evicted_sandbox(SandboxRestartPolicy::Never);
+        apply_main_process_exit(&mut from_supervisor, "instance-1", 0);
+
+        for (mut sandbox, termination) in [
+            (
+                from_driver,
+                format!("Sandbox runtime was evicted (exit code 0) ({EVICTION_DETAIL})"),
+            ),
+            (
+                from_supervisor,
+                format!("Canonical main process exited with status 0 ({EVICTION_DETAIL})"),
+            ),
+        ] {
+            apply_driver_snapshot(
+                &mut sandbox,
+                &suspended_driver_sandbox("sb-1", "sandbox-a"),
+                false,
+                false,
+            );
+            assert_eq!(sandbox.phase(), SandboxPhase::Completed as i32);
+            assert_eq!(
+                ready_message(&sandbox),
+                ("MainProcessCompleted", ready.as_str())
+            );
+            assert_eq!(last_termination(&sandbox).message, termination);
+        }
     }
 
     fn eviction_termination() -> DriverRuntimeTermination {
