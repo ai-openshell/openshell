@@ -1326,6 +1326,20 @@ LIMIT ?2
                 sql.push(" AND o.workspace = ").push_bind(workspace);
                 push_label_selector(&mut sql, label_selector)?;
             }
+            ObjectListQuery::Workspaces {
+                workspaces,
+                label_selector,
+            } => {
+                sql.push(" AND o.workspace IN (");
+                let mut separated = sql.separated(", ");
+                for workspace in workspaces {
+                    separated.push_bind(workspace);
+                }
+                separated.push_unseparated(")");
+                if !label_selector.is_empty() {
+                    push_label_selector(&mut sql, label_selector)?;
+                }
+            }
             ObjectListQuery::AllWorkspacesSelector(label_selector) => {
                 push_label_selector(&mut sql, label_selector)?;
             }

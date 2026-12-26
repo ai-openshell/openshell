@@ -194,21 +194,38 @@ When `--workspace` is omitted, the CLI intentionally selects the `default`
 workspace. An empty workspace name is invalid and never means either `default`
 or all workspaces.
 
-Platform Admins can opt into cross-workspace list operations:
+Platform Admins can list all workspaces. Members can select specific workspaces:
 
 ```shell
 openshell sandbox list --all-workspaces
 openshell provider list --all-workspaces
 openshell service list --all-workspaces
+
+# Select a bounded set without requiring platform-wide access
+openshell sandbox list --workspaces team-ml team-research
+openshell sandbox template list --workspaces team-ml team-research
+openshell provider list --workspaces team-ml team-research
+openshell service list --workspaces team-ml team-research
 ```
 
 Workspace-scoped public requests use the `workspace_scope` field with a
 `WorkspaceSelector`. Single-workspace requests select a non-empty canonical
-name, including the literal `default`. Only sandbox, sandbox template,
-provider, and service collection list requests also accept `all_workspaces`.
-The all-workspaces selection requires Platform Admin access. For services,
-choose either a sandbox name or `--all-workspaces`; the options are mutually
-exclusive.
+name, including the literal `default`. Sandbox, sandbox template, provider,
+and service lists accept `all_workspaces` and `workspaces`. Service-route
+snapshots and watches also accept both cross-workspace selectors.
+Supply 1 to 100 names, counting duplicates. The gateway deduplicates and sorts
+the names before authorizing the request. A missing or terminating workspace
+fails the whole request. Watches end if any selected workspace becomes
+unavailable or access is revoked.
+
+Lists use a single ordering by creation time, name, workspace, then ID.
+Keep the same workspace set and filters when continuing with a page token.
+Reordering names or repeating a name does not change the selection.
+
+A user must be a member of every selected workspace. Platform Admins and
+operators may select any active workspace. The all-workspaces
+selection still requires Platform Admin access. For services, choose either a
+sandbox name or a cross-workspace selector; the options are mutually exclusive.
 
 Every sandbox-scoped RPC identifies the sandbox by its human-readable name and
 keeps workspace selection in a separate field:
@@ -229,6 +246,10 @@ The Rust and Python SDKs expose separate all-workspaces list methods. The Go
 SDK passes `AllWorkspaces: true` in `ListOptions` to `ListAll`, and the
 TypeScript SDK uses a discriminated option type, so a caller cannot select a
 named workspace and all workspaces in one typed call.
+The Rust SDK exposes `list_sandboxes_in_workspaces` and
+`list_sandbox_templates_in_workspaces`; pass the same finite workspace names
+to either method. The SDK pager sends the selection with every page request,
+so continuation tokens remain bound to that selection.
 The TUI starts in the `default` workspace and sends that name explicitly. Its
 all-workspaces collection views send the selector marker instead.
 

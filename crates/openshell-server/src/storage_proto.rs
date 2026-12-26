@@ -255,10 +255,11 @@ mod tests {
     // control protocols without changing durable schemas or discovery fields.
     // The unused legacy lease message and envelope field are deprecated.
     // Peer discovery notifications now carry an explicit workspace selector.
+    // WorkspaceSet extends public selectors without changing durable messages.
     // JWT Bearer adds strategy 8 and profile fields 8 and 9. Public profiles
     // and durable refresh rows share the JwtBearerScopePlacement enum.
     const PUBLIC_RPC_SCHEMA_SHA256: &str =
-        "459e70b2e59db27bfa3f01289acfe499bc0e5a13e17e6d8110afcd0539f82696";
+        "f9c9c5438a89e3998916785856d33496a310f0a4fdd9763be8978fcc7b5439ba";
     // The storage.v2 refresh root adds retired handles and the first mint's
     // provider revision. All fields from the prior root retain their wire tags.
     // Fields 119 and 120 pin the JWT audience and scope placement at configuration.
@@ -827,7 +828,7 @@ mod tests {
                 overlap_hash.as_str(),
             ),
             (
-                (374, 33),
+                (375, 33),
                 (105, 24),
                 (89, 24),
                 PUBLIC_RPC_SCHEMA_SHA256,

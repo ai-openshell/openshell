@@ -122,6 +122,26 @@ Use `raw_grpc_fresh()` for RPCs that the curated API does not yet wrap. The raw
 client returns generated protobuf types and requires callers to assemble full
 requests.
 
+## List Across Selected Workspaces
+
+Pass a list of workspace names to `list_sandboxes_in_workspaces` or
+`list_sandbox_templates_in_workspaces`. The pager keeps the selection on
+every request. The gateway checks access to all selected workspaces before
+returning results.
+
+```rust
+let names = vec!["team-a".to_string(), "team-b".to_string()];
+let mut pages = client.list_sandboxes_in_workspaces(&names, Default::default());
+while let Some(page) = pages.next_page().await? {
+    for sandbox in page.items {
+        println!("{}/{}", sandbox.workspace, sandbox.name);
+    }
+}
+```
+
+To collect every page, use `list_all_sandboxes_in_workspaces` or
+`list_all_sandbox_templates_in_workspaces`.
+
 ## Next Steps
 
 - Review [Gateway Authentication](/how-it-works/gateways/authentication) for transport and identity choices.

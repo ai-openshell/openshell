@@ -16,9 +16,7 @@ use tonic::{Request, Response, Status};
 use uuid::Uuid;
 
 use crate::ServerState;
-use crate::auth::workspace_authz::{
-    AuthorizedWorkspaceScope, MinWorkspaceRole, authorize_list_workspace_selector,
-};
+use crate::auth::workspace_authz::{MinWorkspaceRole, authorize_list_workspace_selector};
 use crate::compute::MutationScope;
 use crate::pagination::Pagination;
 use crate::persistence::{ObjectListQuery, ObjectType, WriteCondition};
@@ -307,44 +305,17 @@ pub(super) async fn handle_list_services(
         MinWorkspaceRole::User,
     )
     .await?;
-    let workspace = if matches!(scope, AuthorizedWorkspaceScope::AllWorkspaces) {
-        if !req.sandbox.is_empty() {
-            return Err(Status::invalid_argument(
-                "sandbox filter is not supported with all_workspaces",
-            ));
-        }
-        None
-    } else {
-        let AuthorizedWorkspaceScope::Workspace(authz) = scope else {
-            unreachable!("all-workspaces scope handled above")
-        };
-        let workspace = super::workspace::resolve_workspace(state.store.as_ref(), &authz.workspace)
-            .await?
-            .name;
-        Some(workspace)
-    };
-    let scope_fingerprint = workspace.as_deref().unwrap_or("*");
+    let scope = scope.resolve(state.store.as_ref()).await?;
+    let scope_fingerprint = scope.fingerprint();
     let pagination = Pagination::new(
         req.page_size,
         &req.page_token,
         "ListServices",
-        &[&req.sandbox, scope_fingerprint],
+        &[&req.sandbox, &scope_fingerprint],
     )?;
     let after = pagination.object_cursor()?;
     let selector = (!req.sandbox.is_empty()).then(|| format!("sandbox={}", req.sandbox));
-    let query = match (workspace.as_deref(), selector.as_deref()) {
-        (None, None) => ObjectListQuery::AllWorkspaces,
-        (Some(workspace), None) => ObjectListQuery::Workspace(workspace),
-        (Some(workspace), Some(selector)) => ObjectListQuery::WorkspaceSelector {
-            workspace,
-            label_selector: selector,
-        },
-        (None, Some(_)) => {
-            return Err(Status::invalid_argument(
-                "sandbox filter cannot be combined with all_workspaces",
-            ));
-        }
-    };
+    let query = scope.query(selector.as_deref().unwrap_or(""));
     let page = state
         .store
         .list_message_page::<ServiceEndpoint>(query, after.as_ref(), pagination.page_size())
@@ -1848,6 +1819,25 @@ mod tests {
         .unwrap()
         .into_inner();
         assert_eq!(listed.services.len(), 2);
+
+        let mut finite = ListServicesRequest {
+            workspace_scope: Some(openshell_core::proto::workspaces_selector([
+                "beta".to_string(),
+                "default".to_string(),
+            ])),
+            ..Default::default()
+        };
+        let scoped = handle_list_services(&state, authed_request(finite.clone()))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(scoped.services, listed.services);
+
+        finite.sandbox = "my-sandbox".to_string();
+        let error = handle_list_services(&state, authed_request(finite))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), tonic::Code::InvalidArgument);
     }
 
     /// Non-member callers must receive `PERMISSION_DENIED` — not `NOT_FOUND` —

@@ -35,7 +35,8 @@ fn selected_workspace(scope: &Option<proto::datamodel::v1::WorkspaceSelector>) -
         proto::datamodel::v1::workspace_selector::Selection::Workspace(workspace) => {
             Some(workspace)
         }
-        proto::datamodel::v1::workspace_selector::Selection::AllWorkspaces(_) => None,
+        proto::datamodel::v1::workspace_selector::Selection::AllWorkspaces(_)
+        | proto::datamodel::v1::workspace_selector::Selection::Workspaces(_) => None,
     }
 }
 
@@ -44,6 +45,17 @@ fn selects_all_workspaces(scope: &Option<proto::datamodel::v1::WorkspaceSelector
         scope.as_ref().and_then(|scope| scope.selection.as_ref()),
         Some(proto::datamodel::v1::workspace_selector::Selection::AllWorkspaces(_))
     )
+}
+
+fn selected_workspaces(
+    scope: &Option<proto::datamodel::v1::WorkspaceSelector>,
+) -> Option<&[String]> {
+    match scope.as_ref()?.selection.as_ref()? {
+        proto::datamodel::v1::workspace_selector::Selection::Workspaces(workspaces) => {
+            Some(&workspaces.names)
+        }
+        _ => None,
+    }
 }
 
 /// Captured fixture state — what the mock observed and the canned replies it
@@ -2436,6 +2448,41 @@ async fn list_sandboxes_propagates_filters() {
     assert_eq!(observed.page_size, 25);
     assert!(observed.page_token.is_empty());
     assert_eq!(observed.label_selector, "team=core");
+}
+
+#[tokio::test]
+async fn finite_workspace_list_methods_send_the_selected_set() {
+    let state = Arc::new(MockState {
+        paginate_list: true,
+        ..Default::default()
+    });
+    let endpoint = start_mock(state.clone()).await;
+    let client = connect(&endpoint).await;
+    let workspaces = vec!["team-b".to_string(), "team-a".to_string()];
+
+    let sandboxes = client
+        .list_all_sandboxes_in_workspaces(&workspaces, ListOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(sandboxes.len(), 2);
+    let requests = state.list_requests.lock().await.clone();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[1].page_token, "page-2");
+    for request in requests {
+        assert_eq!(
+            selected_workspaces(&request.workspace_scope),
+            Some(workspaces.as_slice())
+        );
+    }
+
+    let mut templates = client
+        .list_sandbox_templates_in_workspaces(&workspaces, SandboxTemplateListOptions::default());
+    templates.next_page().await.unwrap().unwrap();
+    let observed = state.last_template_list.lock().await.clone().unwrap();
+    assert_eq!(
+        selected_workspaces(&observed.workspace_scope),
+        Some(workspaces.as_slice())
+    );
 }
 
 #[tokio::test]

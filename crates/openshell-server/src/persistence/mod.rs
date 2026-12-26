@@ -181,6 +181,10 @@ pub enum ObjectListQuery<'a> {
         workspace: &'a str,
         label_selector: &'a str,
     },
+    Workspaces {
+        workspaces: &'a [String],
+        label_selector: &'a str,
+    },
     AllWorkspacesSelector(&'a str),
     Membership {
         member_type: &'a str,

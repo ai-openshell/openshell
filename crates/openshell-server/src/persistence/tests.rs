@@ -10,6 +10,82 @@ use openshell_core::proto::{ObjectForTest, Sandbox, SandboxPolicy, SandboxSpec};
 use prost::Message;
 use std::collections::HashMap as StdHashMap;
 
+async fn finite_workspace_query_pages_are_scoped_and_label_filtered(store: &Store) {
+    for (id, workspace, labels) in [
+        ("a-1", "team-a", r#"{"team":"core"}"#),
+        ("a-2", "team-a", r#"{"team":"other"}"#),
+        ("b-1", "team-b", r#"{"team":"core"}"#),
+        ("c-1", "team-c", r#"{"team":"core"}"#),
+    ] {
+        store
+            .put(
+                "finite-query-test",
+                id,
+                id,
+                workspace,
+                id.as_bytes(),
+                Some(labels),
+            )
+            .await
+            .unwrap();
+    }
+
+    let workspaces = ["team-a".to_string(), "team-b".to_string()];
+    let unfiltered = store
+        .list_object_page(
+            "finite-query-test",
+            ObjectListQuery::Workspaces {
+                workspaces: &workspaces,
+                label_selector: "",
+            },
+            None,
+            10,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        unfiltered
+            .records
+            .iter()
+            .map(|row| row.id.as_str())
+            .collect::<Vec<_>>(),
+        ["a-1", "a-2", "b-1"]
+    );
+
+    let query = ObjectListQuery::Workspaces {
+        workspaces: &workspaces,
+        label_selector: "team=core",
+    };
+    let first = store
+        .list_object_page("finite-query-test", query, None, 1)
+        .await
+        .unwrap();
+    assert_eq!(first.records.len(), 1);
+    assert_eq!(first.records[0].id, "a-1");
+    let second = store
+        .list_object_page("finite-query-test", query, first.next_cursor.as_ref(), 1)
+        .await
+        .unwrap();
+    assert_eq!(second.records.len(), 1);
+    assert_eq!(second.records[0].id, "b-1");
+    assert!(second.next_cursor.is_none());
+}
+
+#[tokio::test]
+async fn sqlite_finite_workspace_query_pages_are_scoped_and_label_filtered() {
+    finite_workspace_query_pages_are_scoped_and_label_filtered(&test_store().await).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database in OPENSHELL_TEST_POSTGRES_URL; run mise run test:rust:postgres"]
+async fn postgres_finite_workspace_query_pages_are_scoped_and_label_filtered() {
+    let schema = super::test_postgres::TestSchema::create("finite_workspace_query").await;
+    let store = schema.connect_store().await;
+    finite_workspace_query_pages_are_scoped_and_label_filtered(&store).await;
+    store.close().await;
+    schema.drop_schema().await;
+}
+
 async fn object_stamps_are_batched_and_scoped(store: &Store) {
     let names: Vec<_> = (0..=super::OBJECT_STAMPS_BATCH_SIZE)
         .map(|index| format!("route-{index}"))

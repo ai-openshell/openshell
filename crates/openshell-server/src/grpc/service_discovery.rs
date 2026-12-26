@@ -300,6 +300,7 @@ async fn authorize(
 #[derive(Clone, Debug)]
 enum Selection {
     Named(Vec<String>),
+    Finite(Vec<String>),
     All,
 }
 
@@ -309,6 +310,9 @@ fn selection(
     use openshell_core::proto::workspace_selector::Selection as Scope;
     match scope.and_then(|scope| scope.selection.as_ref()) {
         Some(Scope::AllWorkspaces(_)) => Ok(Selection::All),
+        Some(Scope::Workspaces(workspaces)) => Ok(Selection::Finite(
+            crate::auth::workspace_authz::normalize_workspace_names(&workspaces.names)?,
+        )),
         _ => Ok(Selection::Named(vec![
             selected_workspace_name(scope)?.to_string(),
         ])),
@@ -318,7 +322,7 @@ fn selection(
 impl Selection {
     fn tenant_scope(&self) -> Option<&[String]> {
         match self {
-            Self::Named(names) => Some(names),
+            Self::Named(names) | Self::Finite(names) => Some(names),
             Self::All => None,
         }
     }
@@ -349,7 +353,7 @@ async fn authorize_selection(
             }
             require_platform_admin(&state.admin_role, principal)
         }
-        Selection::Named(names) => {
+        Selection::Named(names) | Selection::Finite(names) => {
             for name in names {
                 authorize(state, principal, name).await?;
             }
@@ -408,6 +412,16 @@ async fn selection_workspaces(
                     Err(error) if error.code() == tonic::Code::NotFound => {}
                     Err(error) => return Err(error),
                 }
+            }
+            Ok(active)
+        }
+        Selection::Finite(names) => {
+            let mut active = Vec::with_capacity(names.len());
+            for name in names {
+                super::workspace::resolve_workspace(state.store.as_ref(), name)
+                    .await?
+                    .ensure_active()?;
+                active.push(name.clone());
             }
             Ok(active)
         }
@@ -1207,6 +1221,21 @@ mod tests {
         assert_eq!(
             get_snapshot(&state, outsider).await.unwrap_err().code(),
             tonic::Code::PermissionDenied
+        );
+        let mut partial_set = authed_request(GetServiceRouteSnapshotRequest {
+            workspace_scope: Some(openshell_core::proto::workspaces_selector([
+                "default".to_string(),
+                "team-not-granted".to_string(),
+            ])),
+        });
+        if let Some(Principal::User(user)) = partial_set.extensions_mut().get_mut::<Principal>() {
+            user.identity.roles = vec!["openshell-user".into()];
+            user.identity.subject = "discovery-reader".into();
+        }
+        assert_eq!(
+            get_snapshot(&state, partial_set).await.unwrap_err().code(),
+            tonic::Code::PermissionDenied,
+            "a finite selector must not return a partial snapshot"
         );
         let mut anonymous = Request::new(request());
         anonymous.extensions_mut().insert(Principal::Anonymous);
@@ -2373,14 +2402,21 @@ mod tests {
         )
         .await
         .unwrap();
-        let selected = Selection::Named(vec!["default".into(), "team-b".into()]);
-        let both = selected_snapshot(
+        let both = get_snapshot(
             &state,
-            &principal,
-            &selected,
-            &["default".into(), "team-b".into()],
+            reader_request(
+                GetServiceRouteSnapshotRequest {
+                    workspace_scope: Some(openshell_core::proto::workspaces_selector([
+                        "team-b", "default", "team-b",
+                    ])),
+                },
+                &principal,
+            ),
         )
         .await
+        .unwrap()
+        .into_inner()
+        .snapshot
         .unwrap();
         assert_eq!(
             both.routes
@@ -2406,6 +2442,14 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(
+            selection_workspaces(&state, &Selection::Finite(vec!["team-b".into()]))
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::NotFound,
+            "a finite selection fails when a selected workspace disappears"
+        );
+        assert_eq!(
             selected_snapshot(&state, &principal, &Selection::All, &["default".into()])
                 .await
                 .unwrap()
@@ -2414,6 +2458,52 @@ mod tests {
             1
         );
     }
+
+    #[tokio::test]
+    async fn finite_watch_ends_when_a_selected_workspace_disappears() {
+        use openshell_core::proto::{ObjectMeta, Workspace};
+        let (state, principal) = reader_fixture().await;
+        state
+            .store
+            .put_message(&Workspace {
+                metadata: Some(ObjectMeta {
+                    id: "workspace-b".into(),
+                    name: "team-b".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let mut stream = watch(
+            &state,
+            reader_request(
+                WatchServiceRoutesRequest {
+                    workspace_scope: Some(openshell_core::proto::workspaces_selector([
+                        "default", "team-b",
+                    ])),
+                },
+                &principal,
+            ),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        assert!(stream.next().await.unwrap().is_ok());
+        state
+            .store
+            .delete("workspace", "workspace-b")
+            .await
+            .unwrap();
+        let error = tokio::time::timeout(Duration::from_secs(3), stream.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(error.code(), tonic::Code::NotFound);
+        assert!(stream.next().await.is_none());
+    }
+
     #[tokio::test]
     async fn all_workspace_watch_ignores_new_tenant_permit_saturation() {
         use openshell_core::proto::{ObjectMeta, Workspace};
