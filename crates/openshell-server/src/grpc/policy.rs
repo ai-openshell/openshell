@@ -1745,6 +1745,16 @@ async fn clear_pending_application_error(state: &Arc<ServerState>, chunk_id: &st
     }
 }
 
+/// Message of the failed-precondition returned when a stored proposal's review
+/// token no longer matches the live inputs. The stored evaluation has been
+/// refreshed by then, so a second evaluation sees the current token.
+const STALE_REVIEW_TOKEN_MESSAGE: &str =
+    "proposal inputs changed; evaluation refreshed, refetch and review again";
+
+fn is_stale_review_token(status: &Status) -> bool {
+    status.code() == Code::FailedPrecondition && status.message() == STALE_REVIEW_TOKEN_MESSAGE
+}
+
 async fn require_current_proposal_evaluation(
     state: &Arc<ServerState>,
     workspace: &str,
@@ -1787,9 +1797,7 @@ async fn require_current_proposal_evaluation(
             evaluate_stored_chunk_against_live_inputs(state, workspace, sandbox, chunk, None)
                 .await?;
         persist_refreshed_evaluation(state, chunk, &refreshed).await?;
-        return Err(Status::failed_precondition(
-            "proposal inputs changed; evaluation refreshed, refetch and review again",
-        ));
+        return Err(Status::failed_precondition(STALE_REVIEW_TOKEN_MESSAGE));
     }
     Ok(live)
 }
@@ -1818,27 +1826,42 @@ async fn auto_approve_chunk(
     // chunk pending.
     require_no_global_policy(state).await?;
 
-    let chunk = state
-        .store
-        .get_draft_chunk(chunk_id)
+    // Another approval can change the live policy between this proposal being
+    // stored and evaluated (two binaries reaching the same new host at once).
+    // The check then refreshes the stored evaluation and reports a stale review
+    // token. Nobody refetches on the automatic path, so reload the chunk and
+    // evaluate once more instead of leaving it pending for a human.
+    let mut retried_stale_token = false;
+    let (chunk, live_evaluation) = loop {
+        let chunk = state
+            .store
+            .get_draft_chunk(chunk_id)
+            .await
+            .map_err(|e| Status::internal(format!("fetch chunk failed: {e}")))?
+            .ok_or_else(|| Status::not_found("chunk not found"))?;
+
+        // The chunk may have been superseded or rejected by something else
+        // between persist and auto-approve. Only approve from a pending state.
+        if chunk.status != "pending" {
+            return Ok(());
+        }
+
+        match require_current_proposal_evaluation(
+            state,
+            context.workspace,
+            context.sandbox,
+            &chunk,
+            None,
+        )
         .await
-        .map_err(|e| Status::internal(format!("fetch chunk failed: {e}")))?
-        .ok_or_else(|| Status::not_found("chunk not found"))?;
-
-    // The chunk may have been superseded or rejected by something else
-    // between persist and auto-approve. Only approve from a pending state.
-    if chunk.status != "pending" {
-        return Ok(());
-    }
-
-    let live_evaluation = require_current_proposal_evaluation(
-        state,
-        context.workspace,
-        context.sandbox,
-        &chunk,
-        None,
-    )
-    .await?;
+        {
+            Ok(live_evaluation) => break (chunk, live_evaluation),
+            Err(status) if !retried_stale_token && is_stale_review_token(&status) => {
+                retried_stale_token = true;
+            }
+            Err(status) => return Err(status),
+        }
+    };
     let validation_result = live_evaluation.validation_result;
     if validation_result != "prover: no new findings" {
         info!(
@@ -20085,7 +20108,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn auto_approval_refreshes_legacy_verdict_and_blocks_unavailable_validation() {
+    async fn auto_approval_refreshes_a_stale_verdict_and_approves_on_retry() {
         let state = test_server_state().await;
         let sandbox = test_sandbox(
             "sb-verdict-refresh",
@@ -20158,20 +20181,81 @@ mod tests {
             source: "agent_authored",
             resolved_from: "sandbox",
         };
-        let error = auto_approve_chunk(&state, chunk_id, context())
+        // The stored verdict predates the live inputs. The check refreshes it
+        // and the automatic path evaluates once more, so nobody has to refetch.
+        auto_approve_chunk(&state, chunk_id, context())
             .await
-            .unwrap_err();
-        assert_eq!(error.code(), Code::FailedPrecondition);
+            .unwrap();
+        let approved = state
+            .store
+            .get_draft_chunk(chunk_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(approved.status, "approved");
+        assert!(
+            !current_base_policy_for_sandbox(state.store.as_ref(), &sandbox)
+                .await
+                .unwrap()
+                .network_policies
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn auto_approval_blocks_unavailable_validation() {
+        let state = test_server_state().await;
+        let sandbox = test_sandbox(
+            "sb-validation-unavailable",
+            "validation-unavailable",
+            ProtoSandboxPolicy::default(),
+            vec![],
+        );
+        state.store.put_message(&sandbox).await.unwrap();
+        let response = handle_submit_policy_analysis(
+            &state,
+            with_sandbox(
+                Request::new(SubmitPolicyAnalysisRequest {
+                    workspace_scope: Some(openshell_core::proto::workspace_selector("default")),
+                    name: "validation-unavailable".to_string(),
+                    analysis_mode: "agent_authored".to_string(),
+                    proposed_chunks: vec![PolicyChunk {
+                        rule_name: "example".to_string(),
+                        proposed_rule: Some(NetworkPolicyRule {
+                            name: "example".to_string(),
+                            endpoints: vec![NetworkEndpoint {
+                                host: "example.com".to_string(),
+                                port: 443,
+                                ..Default::default()
+                            }],
+                            binaries: vec![NetworkBinary {
+                                path: "/usr/bin/curl".to_string(),
+                            }],
+                        }),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }),
+                "sb-validation-unavailable",
+            ),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        let chunk_id = &response.accepted_chunk_ids[0];
         let mut refreshed = state
             .store
             .get_draft_chunk(chunk_id)
             .await
             .unwrap()
             .unwrap();
-        assert_ne!(refreshed.review_token, chunk.review_token);
-        assert_eq!(refreshed.review_token, evaluation.review_token);
-        assert_eq!(refreshed.status, "pending");
 
+        let context = || AutoApproveChunkContext {
+            sandbox: &sandbox,
+            workspace: "default",
+            source: "agent_authored",
+            resolved_from: "sandbox",
+        };
         refreshed.validation_result = "validation unavailable".to_string();
         assert!(
             state
