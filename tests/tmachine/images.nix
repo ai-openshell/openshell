@@ -103,36 +103,43 @@ let
       '';
     };
 
-  ubuntuCloudImage = pkgs.fetchurl {
-    name = "ubuntu-24.04-server-cloudimg-${ubuntuArchitecture}.img";
-    url = "https://cloud-images.ubuntu.com/releases/noble/release-20260826/ubuntu-24.04-server-cloudimg-${ubuntuArchitecture}.img";
-    sha256 =
-      if isAarch64 then
-        "sha256-r6E5usbyYpweHy+PNCFfOprZd5gBvLlFUhuhpFAWdD8="
-      else
-        "0c0f7yvcjr9f7y9i31py7i610c3g20n8xqkbz8jk91c0byxq9znh";
-  };
-
-  fedoraCloudImage = pkgs.fetchurl {
-    name = "Fedora-Cloud-Base-Generic-44-1.7.${architecture}.qcow2";
-    url = "https://download.fedoraproject.org/pub/fedora/linux/releases/44/Cloud/${architecture}/images/Fedora-Cloud-Base-Generic-44-1.7.${architecture}.qcow2";
-    hash =
-      if isAarch64 then
-        "sha256-VcYKO4DTYWoIcFr9BFnnX+nwPFSrp6RuQAKkGnL6DVs="
-      else
-        "sha256-KGgP5bNxpaguv0OjGSbghqFo5ZlJ0DlpxQk+cHH5C38=";
+  # The upstream image of each distro and guest architecture. The package lock
+  # (lock-packages.nix) reads the package databases of both architectures'.
+  ubuntuCloudImage =
+    arch: sha256:
+    pkgs.fetchurl {
+      name = "ubuntu-24.04-server-cloudimg-${arch}.img";
+      url = "https://cloud-images.ubuntu.com/releases/noble/release-20260826/ubuntu-24.04-server-cloudimg-${arch}.img";
+      inherit sha256;
+    };
+  fedoraCloudImage =
+    arch: hash:
+    pkgs.fetchurl {
+      name = "Fedora-Cloud-Base-Generic-44-1.7.${arch}.qcow2";
+      url = "https://download.fedoraproject.org/pub/fedora/linux/releases/44/Cloud/${arch}/images/Fedora-Cloud-Base-Generic-44-1.7.${arch}.qcow2";
+      inherit hash;
+    };
+  cloudImages = {
+    ubuntu = {
+      aarch64 = ubuntuCloudImage "arm64" "sha256-r6E5usbyYpweHy+PNCFfOprZd5gBvLlFUhuhpFAWdD8=";
+      x86_64 = ubuntuCloudImage "amd64" "0c0f7yvcjr9f7y9i31py7i610c3g20n8xqkbz8jk91c0byxq9znh";
+    };
+    fedora = {
+      aarch64 = fedoraCloudImage "aarch64" "sha256-VcYKO4DTYWoIcFr9BFnnX+nwPFSrp6RuQAKkGnL6DVs=";
+      x86_64 = fedoraCloudImage "x86_64" "sha256-KGgP5bNxpaguv0OjGSbghqFo5ZlJ0DlpxQk+cHH5C38=";
+    };
   };
 
   ubuntu = mkExtractedDistro {
     name = "ubuntu-24.04-${ubuntuArchitecture}-distro-base";
-    baseImage = ubuntuCloudImage;
+    baseImage = cloudImages.ubuntu.${architecture};
   };
 
   fedora = mkExtractedDistro {
     name = "fedora-44-${architecture}-distro-base";
-    baseImage = fedoraCloudImage;
+    baseImage = cloudImages.fedora.${architecture};
   };
 in
 {
-  inherit ubuntu fedora;
+  inherit ubuntu fedora cloudImages;
 }

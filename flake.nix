@@ -216,6 +216,13 @@
           };
           test-guest = testGuest.app;
           test-guest-cache = testGuest.cacheApp;
+        }
+        # apt and btrfs-progs are only packaged for Linux.
+        // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+          lock-tmachine-packages = {
+            type = "app";
+            program = "${testMachines.lockPackages}/bin/lock-tmachine-packages";
+          };
         };
 
         packages = {

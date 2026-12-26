@@ -15,7 +15,7 @@ A test VM uses a read-only distro disk and up to two writable qcow2 overlays:
 ### 1. The pieces: Nix-built, mostly shared through Cachix
 
 - **Distro bases (`images.nix`).** A Nix build boots each pinned Ubuntu 24.04 or Fedora 44 cloud image once to provision the test user and first-boot script. After shutdown, `qemu-img convert` flattens the writable overlay into a standalone compressed qcow2. The original partitions, filesystem metadata and package database stay intact. Direct boots use the distro kernel and initrd with the root UUID and, on Fedora, the Btrfs root subvolume.
-- **Pinned inputs.** Everything is pinned by hash. `guest-inputs.nix` holds what core's boot and k3s layers use (`cargo-nextest`, k3s and its images, Helm, the Agent Sandbox, OpenBao and SPIRE fixtures); the Docker debs and Fedora RPMs are in `packages.nix`, and each feature's images are in its own file.
+- **Pinned inputs.** Everything is pinned by hash. `guest-inputs.nix` holds what core's boot and k3s layers use (`cargo-nextest`, k3s and its images, Helm, the Agent Sandbox, OpenBao and SPIRE fixtures); the Docker debs and Fedora RPMs are in `packages-lock.json`, generated from the requests in `packages.nix` (see [Change a distro package](#change-a-distro-package)), and each feature's images are in its own file.
 - **File layers (`layers.nix`, `boot.nix`, `runtimes/`, `features/`).** Small `.tar.zst` archives of files written by `scripts/build-layer.py`: one boot layer per distro, one per container runtime's configuration (Docker, k3s, rootful or rootless Podman), and one per feature (Keycloak, OTLP, ...). Every file layer adds a `tmpfiles.d` rule so Fedora relabels its files for SELinux at boot, and each runtime layer writes `/etc/ansible/facts.d/tmachine.fact` naming the container runtime and its socket for the installers.
 - **Package-manager layers (`mkPackageLayer` in `packages.nix`).** Pinned packages installed by the distro's own package manager, so their scripts run and the package database lists them: `ubuntuDocker` (Docker's debs) and `fedora` (`git-core`). A Nix build (`run-in-vm.nix`, shared with base extraction) boots the base and boot layers in QEMU; a oneshot unit (`scripts/package-layer.sh`) chroots into an overlay of the root, runs `dpkg -i` or `rpm -U` offline (with `policy-rc.d` on Ubuntu, so services don't start), and saves the overlay's upper directory, the files the install wrote, as the layer. Package databases don't stack, so an environment has at most one, directly after its boot layers. The build fails if the install deletes a file from below, which layers can't express. It reruns only when the base or the packages change.
 - **Inputs disks.** Large container images (k3s airgap images, Keycloak, OTLP) ship on a small read-only ext4 disk rather than in the root filesystem: each environment gets one built from its base's images and its layers' `images`. QEMU attaches it as `/dev/vdb`, and `tmachine-inputs.service` mounts it at `/mnt/tmachine-inputs` (bind-mounting `k3s-airgap-images/` where k3s imports images at startup). Inputs disks and the images on them aren't pushed to Cachix: each image is pinned by digest and pulled from its registry, and the disk is built from them in about 13 s, where storing it would add up to a gigabyte to the cache whenever any image changes.
@@ -90,7 +90,8 @@ Nothing relies on byte-identical outputs: an environment records a digest of its
 |---|---|
 | `images.nix` | One-time upstream Ubuntu 24.04 / Fedora 44 Cloud initialization into `{vmlinuz, initrd, root-args, rootfs.qcow2, dirs, identity}` |
 | `guest-inputs.nix` | Pinned guest artifacts for core's boot and k3s layers (`cargo-nextest`, `k3s`, `helm`, fixture charts and container images) |
-| `packages.nix` | `mkPackageLayer`, and the Docker and Fedora package-manager layers with their pinned packages |
+| `packages.nix` | `mkPackageLayer`, and the Docker and Fedora package-manager layers with the packages they request |
+| `packages-lock.json`, `lock-packages.nix` | The package-manager layers' pinned packages, and the `lock-tmachine-packages` app that generates them |
 | `run-in-vm.nix` | Runs a VM inside a Nix build and collects its output (base extraction, package-manager layers) |
 | `layers.nix` | File-layer primitives (`mkLayer`, `unit`, `gatewayOverrideFile`, `testEnvFile`, `homeDirs`, `containerFile`), inputs disks (`mkInputsDisk`), and the wiring of the files below |
 | `boot.nix` | Shared boot configuration combined with Ubuntu or Fedora settings, including `tmachine-ready.target` and the inputs disk mount |
@@ -104,7 +105,7 @@ Nothing relies on byte-identical outputs: an environment records a digest of its
 | `checks.nix` | The `tmachine-layers` and `tmachine-flake-module` flake checks |
 | `assemble.nix` | Packages the selected layers with links to the distro and inputs disks |
 | `artifacts.nix` | `nix run .#build-artifacts`: builds the installers' inputs into `artifacts/` |
-| `scripts/` | `build-layer.py` (PAX tar layer builder), `finish-layers.py` (missing parents and relabel rules), `layer-init.sh` (first-boot extraction), `package-layer.sh` and `check-no-deletions.py` (package-manager layers) |
+| `scripts/` | `build-layer.py` (PAX tar layer builder), `finish-layers.py` (missing parents and relabel rules), `layer-init.sh` (first-boot extraction), `package-layer.sh` and `check-no-deletions.py` (package-manager layers), `lock_packages.py` (their pins) |
 | `fixtures/` | Guest helper script (`operator-client-cert.sh`) |
 | `src/` | Rust `tmachine` crate: QEMU lifecycle, `Session` API, and the installer and testsuite Ansible runner |
 | `ansible/` | Installers (`openshell*.yaml`, `gateway.yaml`, `k3s-*.yaml`, `content-guard.yaml`) and the `boot.yaml` and `shell.yaml` testsuites |
@@ -237,9 +238,23 @@ Pair it with `k3s-autoscaling` for the
 the official KEDA and Prometheus charts and their images; the installer
 provisions the controllers, metric storage, and PostgreSQL before OpenShell.
 
+## Change a distro package
+
+`requests` in [packages.nix](packages.nix) lists the packages each package-manager layer asks for. After changing it, or a cloud image in [images.nix](images.nix), regenerate the pins on Linux (either architecture, no KVM needed) and commit both files:
+
+```shell
+nix run .#lock-tmachine-packages
+```
+
+For `x86_64` and `aarch64` guests, it reads the package database in the pinned cloud image, lets `apt` or `dnf` resolve what the base lacks, and writes permanent URLs and hashes to `packages-lock.json`. Running it again without changes gives the same file. Evaluating an environment fails if its pins were made for another image or request.
+
+- **Ubuntu** packages resolve from and are pinned to `snapshot.ubuntu.com` at the layer's `snapshot` time. Move it forward to pick up updates; keep it no older than the cloud image.
+- **Docker** packages come from `download.docker.com`, which has no snapshots, so request exact versions (`docker-ce=5:29.10.1-1~ubuntu.24.04~noble`).
+- **Fedora** packages resolve from the frozen release repository and are pinned to Koji, which keeps unsigned RPMs. The command checks that each has the same contents as the signed one.
+
 ## When a layer isn't enough
 
-Distro packages belong in the distro's package-manager layer (`packages.nix`): add the pinned package and the dependencies the base lacks there. If a feature needs something else to run, use one of:
+Distro packages belong in the distro's package-manager layer (`packages.nix`): see [Change a distro package](#change-a-distro-package). If a feature needs something else to run, use one of:
 
 1. **Boot-time unit in a layer.** Ship the package or script as a file and run it from a oneshot unit with `requiredBy = [ "tmachine-ready.target" ]`. It runs on every boot (session disks are discarded), so keep it fast and idempotent.
 2. **Environment `install` hook.** Give a feature an `install = { playbooks = [ ... ]; inputs = { ... }; vars = { ... }; }` (`vars` optional). The playbooks run in a booted VM during the install step and can use `apt`, `dnf` or anything else. The result is cached in the install disk, which is rebuilt whenever the artifacts under test change. There is no cached equivalent for setup layers: work that must run in a VM is redone for each new build under test.

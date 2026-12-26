@@ -152,8 +152,8 @@ run_windows = "echo Skipping test:postgres-runner: the Unix PostgreSQL test runn
 hide = true
 
 ["test:python-scripts"]
-description = "Test the release, test-guest gateway config, and license header tooling"
-run = "uv run --no-project --with pytest --with pyyaml pytest -o \"python_files=*_test.py\" tasks/scripts/release_formula_test.py tasks/scripts/release_tooling_test.py tasks/scripts/check_proto_compatibility_test.py nix/test-guest/gateway_config_test.py scripts/update_license_headers_test.py"
+description = "Test the release, test-guest gateway config, tmachine package lock, and license header tooling"
+run = "uv run --no-project --with pytest --with pyyaml pytest -o \"python_files=*_test.py\" tasks/scripts/release_formula_test.py tasks/scripts/release_tooling_test.py tasks/scripts/check_proto_compatibility_test.py nix/test-guest/gateway_config_test.py tests/tmachine/scripts/lock_packages_test.py scripts/update_license_headers_test.py"
 hide = true
 
 ["e2e:cedar"]
