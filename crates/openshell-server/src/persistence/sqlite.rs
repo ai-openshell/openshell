@@ -12,7 +12,7 @@ use crate::policy_store::{
     policy_record_for_atomic_write, policy_record_from_parts, project_policy_revision_onto_sandbox,
 };
 use openshell_core::SetResourceVersion;
-use openshell_core::paths::set_file_owner_only;
+use openshell_core::paths::{create_dir_restricted, set_file_owner_only};
 use openshell_core::proto::Sandbox;
 use prost::Message;
 use sqlx::sqlite::{
@@ -266,6 +266,10 @@ impl SqliteStore {
                 options = options.filename(format!("file:openshell-in-memory-{sequence}"));
             }
             options = options.shared_cache(true);
+        }
+
+        if !is_in_memory {
+            create_missing_parent_dir(options.get_filename())?;
         }
 
         let mut pool_options = SqlitePoolOptions::new()
@@ -2251,6 +2255,17 @@ WHERE "object_type" = ?1 AND "scope" = ?2
             max_version = max_version.max(wrapper.draft_version);
         }
         Ok(max_version)
+    }
+}
+
+/// Create a missing parent directory of the database file with owner-only
+/// permissions. An existing directory is left as it is.
+pub(super) fn create_missing_parent_dir(path: &Path) -> PersistenceResult<()> {
+    match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() && !parent.exists() => {
+            create_dir_restricted(parent).map_err(|err| PersistenceError::Database(err.to_string()))
+        }
+        _ => Ok(()),
     }
 }
 
