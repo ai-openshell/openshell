@@ -14,18 +14,11 @@
 [![Documentation](https://img.shields.io/badge/docs-latest-brightgreen)](https://docs.nvidia.com/openshell/latest/index.html)
 
 > [!NOTE]
-> OpenShell is now part of the CNCF! Development has moved to [ai-openshell/openshell](https://github.com/ai-openshell/openshell). Use this repository for code, issues, and pull requests.
-
-<!-- Separate the two GitHub alert blocks. -->
-
-> [!IMPORTANT]
-> **New in OpenShell 0.1.x:** a stable release cadence, new isolation primitives, an expanded extension surface, and new APIs. [Read the 0.1.0 upgrade guide](https://docs.nvidia.com/openshell/latest/upgrade/0-1-0).
+> OpenShell is now part of the CNCF. Core development has moved to [ai-openshell/openshell](https://github.com/ai-openshell/openshell). The Docker, Podman, and VM drivers have moved to [ai-openshell/desktop](https://github.com/ai-openshell/desktop).
 
 OpenShell is the safe, private runtime for fleets of autonomous AI agents. Agents are most useful when they can read files, install packages, call APIs, and use credentials. OpenShell gives them that capability without giving them unrestricted access to your data, secrets, or network. You declare what each agent can touch in a policy, and OpenShell enforces it.
 
 ## How It Works
-
-OpenShell governs what agents can do in two ways: it instruments the kernel to enforce policy on every file access, system call, and network connection at runtime, and it uses formal verification to check what a policy change would allow before it is applied.
 
 - **Kernel-level enforcement.** Each agent runs in an isolated sandbox. Kernel controls confine which files it can access and which system calls it can make, and every network connection passes through a policy check before it leaves the sandbox. Agents never see real credentials; OpenShell adds them only to requests bound for approved endpoints.
 - **Formally verified policy changes.** Before a policy change is approved, OpenShell uses formal verification to flag risky new access it would grant, such as reaching a new host with credentials or calling a new API method, so those changes wait for human review.
@@ -34,14 +27,13 @@ See [Architecture](https://docs.nvidia.com/openshell/latest/about/architecture) 
 
 ## Quickstart
 
-You need Linux, macOS on Apple Silicon, or Windows with WSL 2 (experimental), plus Docker, Podman, or host virtualization. See the [Support Matrix](https://docs.nvidia.com/openshell/latest/about/support-matrix) for details.
+[Install the CLI and a local gateway](https://docs.nvidia.com/openshell/latest/about/installation), then create a sandbox. On Linux, the installer requires an earlier release with Debian or RPM packages. See the [support matrix](https://docs.nvidia.com/openshell/latest/about/support-matrix) for platform requirements.
 
 ```shell
-curl -LsSf https://raw.githubusercontent.com/ai-openshell/openshell/main/install.sh | sh
 openshell sandbox create --name demo
 ```
 
-The installer sets up the CLI and a local gateway. The default sandbox image is minimal Ubuntu with no agent installed. To run a real agent, follow [Run Your First Agent](https://docs.nvidia.com/openshell/latest/about/run-your-first-agent): it runs OpenCode against a free OpenRouter model and shows how to approve new access as the agent needs it.
+The default sandbox image is minimal Ubuntu with no agent installed. To run a real agent, follow [Run Your First Agent](https://docs.nvidia.com/openshell/latest/about/run-your-first-agent): it runs OpenCode against a free OpenRouter model and shows how to approve new access as the agent needs it.
 
 For native Windows support through Microsoft MXC, see the [Windows build and runtime guide](https://github.com/ai-openshell/openshell/blob/windows/WINDOWS.md) for setup and current limitations.
 
@@ -80,7 +72,7 @@ SDKs connect applications to an OpenShell gateway. They do not install the CLI. 
 ## Community
 
 - **Questions and discussion:** [GitHub Discussions](https://github.com/ai-openshell/openshell/discussions)
-- **Bug reports and feature requests:** [GitHub Issues](https://github.com/ai-openshell/openshell/issues), using the issue templates
+- **Bug reports and feature requests:** [desktop issues](https://github.com/ai-openshell/desktop/issues) for Docker, Podman, and VM drivers, or [OpenShell issues](https://github.com/ai-openshell/openshell/issues) for core features.
 - **Security vulnerabilities:** follow [SECURITY.md](SECURITY.md). Do not open a GitHub issue.
 - **Roadmap:** [OpenShell Roadmap](https://github.com/orgs/NVIDIA/projects/233) and the [RFC board](https://github.com/orgs/NVIDIA/projects/233/views/6)
 - **Try it in the cloud:** [Brev Launchable](https://brev.nvidia.com/launchable/deploy/now?launchableID=env-3Ap3tL55zq4a8kew1AuW0FpSLsg)
