@@ -285,18 +285,22 @@ pub fn runtime_control_policy(namespace: &str, name: &str, pair: &str, port: u16
     }
 }
 
-/// Per-sandbox allowance for runtime-initiated control to a shared supervisor.
+/// Namespace-wide allowance for runtime-initiated control to a shared supervisor.
 ///
-/// It selects only this pair's workload Pod and admits one egress flow, to the
-/// shared supervisor Pods in their namespace on the runtime port. The
-/// namespace fence keeps denying every other workload connection. Which
-/// sandbox instance a connection reaches is decided by its routing preface
-/// and pinned TLS identity, not by this policy.
+/// Every sandbox on this gateway's shared supervisor dials the same supervisor
+/// Pods, and which sandbox instance a connection reaches is decided by its
+/// routing preface and pinned TLS identity, not by this policy. The allowance
+/// is therefore identical for every sandbox, so one namespace-scoped policy
+/// expresses exactly the same reachability as the per-sandbox rules it
+/// replaces, without emitting one `NetworkPolicy` per sandbox.
+///
+/// It selects every workload Pod in the namespace and admits one egress flow,
+/// to the shared supervisor Pods in their namespace on the runtime port. The
+/// namespace workload fence keeps denying every other workload connection.
 #[must_use]
 pub fn shared_runtime_control_policy(
     namespace: &str,
     name: &str,
-    pair: &str,
     supervisor_namespace: &str,
     supervisor_selector: BTreeMap<String, String>,
     port: u16,
@@ -309,7 +313,7 @@ pub fn shared_runtime_control_policy(
         },
         spec: Some(NetworkPolicySpec {
             pod_selector: Some(LabelSelector {
-                match_labels: Some(pair_role_labels(pair, WORKLOAD_ROLE)),
+                match_labels: Some(role_labels(WORKLOAD_ROLE)),
                 ..Default::default()
             }),
             policy_types: Some(vec!["Egress".to_string()]),
@@ -850,5 +854,64 @@ mod tests {
             policy_spec.egress,
             Some(vec![NetworkPolicyEgressRule::default()])
         );
+    }
+
+    #[test]
+    fn shared_control_policy_is_one_namespace_wide_allowance() {
+        let supervisor_namespace = "openshell";
+        let selector = BTreeMap::from([("app".to_string(), "supervisor".to_string())]);
+        let first = shared_runtime_control_policy(
+            "sandbox-ns",
+            "os-shared-control",
+            supervisor_namespace,
+            selector.clone(),
+            5500,
+        );
+        // Identical irrespective of which sandbox asked, so one object per
+        // namespace replaces the former one-per-sandbox policy set.
+        let second = shared_runtime_control_policy(
+            "sandbox-ns",
+            "os-shared-control",
+            supervisor_namespace,
+            selector.clone(),
+            5500,
+        );
+        assert_eq!(first, second);
+
+        let policy_spec = first.spec.expect("policy has a spec");
+        assert_eq!(policy_spec.policy_types, Some(vec!["Egress".to_string()]));
+        assert_eq!(
+            policy_spec.pod_selector.unwrap().match_labels,
+            Some(role_labels(WORKLOAD_ROLE))
+        );
+        let egress = policy_spec
+            .egress
+            .expect("policy has egress rules")
+            .pop()
+            .expect("policy has one egress rule");
+        let peer = egress
+            .to
+            .expect("rule has peers")
+            .pop()
+            .expect("rule has one peer");
+        assert_eq!(
+            peer.pod_selector.expect("peer has a pod selector").match_labels,
+            Some(selector)
+        );
+        assert_eq!(
+            peer.namespace_selector
+                .expect("peer has a namespace selector")
+                .match_labels,
+            Some(BTreeMap::from([(
+                "kubernetes.io/metadata.name".to_string(),
+                supervisor_namespace.to_string(),
+            )]))
+        );
+        let port = egress
+            .ports
+            .expect("rule has ports")
+            .pop()
+            .expect("rule has one port");
+        assert_eq!(port.port, Some(IntOrString::Int(5500)));
     }
 }

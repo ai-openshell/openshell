@@ -75,6 +75,9 @@ pub const ADDITIONAL_CA_MOUNT_PATH: &str = openshell_core::driver_utils::ADDITIO
 const ADDITIONAL_CA_KEY: &str = "ca.crt";
 pub const NAMESPACE_WORKLOAD_POLICY_NAME: &str = "openshell-sandbox-workloads";
 pub const NAMESPACE_SUPERVISOR_EGRESS_POLICY_NAME: &str = "openshell-sandbox-supervisors";
+/// One namespace-wide egress allowance from workload Pods to the shared
+/// supervisor, replacing the former per-sandbox `os-shared-control-<id>`.
+pub const NAMESPACE_SHARED_CONTROL_POLICY_NAME: &str = "os-shared-control";
 pub const SUPERVISOR_TERMINATION_GRACE_PERIOD_SECONDS: i64 = 30;
 
 /// Gateway CA material staged into the supervisor bootstrap Secret.
@@ -128,7 +131,10 @@ pub struct SandboxRuntimeNames {
     pub supervisor_service: String,
     /// Per-sandbox egress allowance used only by runtime-initiated control.
     pub control_policy: String,
-    /// Per-sandbox egress allowance to the gateway's shared supervisor.
+    /// Namespace-wide egress allowance to the gateway's shared supervisor.
+    ///
+    /// One policy covers every sandbox on the shared supervisor, so this name
+    /// is constant within the namespace rather than per-sandbox.
     pub shared_control_policy: String,
     pub supervisor_pod: String,
     pub workload_policy: String,
@@ -146,7 +152,7 @@ impl SandboxRuntimeNames {
             boundary_service: format!("os-boundary-{suffix}"),
             supervisor_service: format!("os-supervisor-{suffix}"),
             control_policy: format!("os-control-{suffix}"),
-            shared_control_policy: format!("os-shared-control-{suffix}"),
+            shared_control_policy: NAMESPACE_SHARED_CONTROL_POLICY_NAME.to_string(),
             supervisor_pod: format!("os-supervisor-{suffix}"),
             workload_policy: NAMESPACE_WORKLOAD_POLICY_NAME.to_string(),
             supervisor_policy: NAMESPACE_SUPERVISOR_EGRESS_POLICY_NAME.to_string(),
@@ -298,27 +304,31 @@ pub fn control_policy(
     policy
 }
 
-/// Egress allowance from this sandbox's workload Pod to the shared supervisor.
+/// Namespace-wide egress allowance from workload Pods to the shared supervisor.
+///
+/// The policy is shared by every sandbox on the gateway's shared supervisor,
+/// so it carries no per-sandbox identity and no sandbox owner reference: it
+/// must outlive any individual sandbox. The gateway's namespace teardown
+/// removes it.
 #[must_use]
 pub fn shared_control_policy(
     namespace: &str,
     names: &SandboxRuntimeNames,
-    sandbox_id: &str,
     supervisor_namespace: &str,
     supervisor_selector: BTreeMap<String, String>,
     runtime_port: u16,
-    owner: OwnerReference,
 ) -> NetworkPolicy {
     let mut policy = crate::isolation::shared_runtime_control_policy(
         namespace,
         &names.shared_control_policy,
-        &pair_label_value(sandbox_id),
         supervisor_namespace,
         supervisor_selector,
         runtime_port,
     );
-    policy.metadata.owner_references = Some(vec![owner]);
-    policy.metadata.labels = Some(common_labels(sandbox_id, "sandbox-shared-control-egress"));
+    policy.metadata.labels = Some(BTreeMap::from([(
+        "openshell.ai/component".to_string(),
+        "sandbox-shared-control-egress".to_string(),
+    )]));
     policy
 }
 

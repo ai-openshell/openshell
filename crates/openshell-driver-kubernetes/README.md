@@ -442,10 +442,13 @@ fails closed.
   admits no caller. The gateway topology may omit the account, which validation
   refuses with the node topology or `require_identity_token`; the gateway then
   accepts the supervisor token alone and refuses a projected token.
-- **Create and start.** The driver creates a per-sandbox egress allowance
-  `os-shared-control-<id>` from the workload Pod to the Pods the shared
-  supervisor's Service selects, on the runtime port, binds its UID and
-  resourceVersion into the boundary evidence, and builds the instance's
+- **Create and start.** The driver creates one namespace-wide egress
+  allowance `os-shared-control` for every workload Pod in the namespace to
+  reach the Pods the shared supervisor's Service selects, on the runtime port.
+  Because every sandbox on the shared supervisor dials the same supervisor
+  Pods, a single policy covers them all instead of one per sandbox; the driver
+  observes its UID and resourceVersion and binds both into each generation's
+  boundary evidence. It then builds the instance's
   registration (route, sandbox name, main process spec and agent image from
   the Sandbox resource, the provisioned runtime descriptor, the generation's
   launch credentials, its proxy CA, and the current trace context). The

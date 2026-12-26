@@ -438,13 +438,7 @@ impl KubernetesComputeDriver {
         if self.shared_supervisor.is_some() {
             let (_, target) = self.shared_supervisor_target().await?;
             let policy = self
-                .ensure_sandbox_runtime_shared_control_policy(
-                    &resource.namespace,
-                    &names,
-                    &record.physical_id(),
-                    &target,
-                    owner,
-                )
+                .ensure_sandbox_runtime_shared_control_policy(&resource.namespace, &names, &target)
                 .await?;
             return Ok(WarmTarget {
                 supervisor: KubernetesSupervisorClaim::SandboxInstance(record.route()),
