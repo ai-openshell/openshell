@@ -69,7 +69,7 @@ jobs:
         if: inputs['test-inputs-artifact-name'] == ''
 
       - name: Download CLI artifact
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: openshell-x86_64-unknown-linux-musl
           path: artifacts/binaries/x86_64-unknown-linux-musl
@@ -77,7 +77,7 @@ jobs:
           run-id: ${{ inputs['artifact-run-id'] || github.run_id }}
 
       - name: Download gateway artifact
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: openshell-gateway-x86_64-unknown-linux-gnu
           path: artifacts/binaries/x86_64-unknown-linux-gnu
@@ -86,7 +86,7 @@ jobs:
 
       - name: Download Kubernetes driver artifact
         if: inputs['kubernetes-driver']
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: openshell-driver-kubernetes-x86_64-unknown-linux-gnu
           path: artifacts/binaries/x86_64-unknown-linux-gnu
@@ -121,7 +121,7 @@ jobs:
 
       - name: Download test inputs
         if: inputs['test-inputs-artifact-name'] != ''
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: ${{ inputs['test-inputs-artifact-name'] }}
           path: artifacts

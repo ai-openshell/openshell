@@ -34,7 +34,7 @@ jobs:
       SOURCE_SHA: ${{ inputs['source-sha'] }}
     steps:
       - name: Download tmachine inputs
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: openshell-tmachine-inputs
           path: bundle/tmachine-inputs
@@ -43,21 +43,21 @@ jobs:
       # Each pattern keeps one directory per artifact (no merge) so names stay
       # visible in the bundle. macOS artifacts are not part of the bundle.
       - name: Download conformance program
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: openshell-conformance-*-linux-musl
           path: bundle/conformance
           github-token: ${{ github.token }}
 
       - name: Download supervisor, sandbox and guest init
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: openshell-{supervisor,sandbox,vm-init}-*-unknown-linux-*
           path: bundle/runtime
           github-token: ${{ github.token }}
 
       - name: Download compute drivers
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: openshell-driver-*-unknown-linux-gnu
           path: bundle/drivers
