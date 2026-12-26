@@ -143,6 +143,34 @@ policy invocation. Review source changes as well as manifests, extend the catalo
 when introducing a crypto library, and document every new exception here with
 its scope and migration requirement. Do not weaken the policy merely to pass CI.
 
+## FIPS readiness check
+
+The dependency guardrail above keeps unapproved crypto implementations out of
+the workspace graph. It does not answer the deployment question: is what we
+ship in the FIPS gateway image made only of cryptography the system OpenSSL
+FIPS module provides? The root `fips-check.toml` configures
+[cargo-fips-check](https://github.com/praxis-proxy/cargo-fips-check) to answer
+that per shipped binary. Its denylist and symbol rules mirror
+openshift/check-payload (Rust support, PR 360), so a clean report predicts a
+clean payload scan. Unlike cargo-deny, it resolves the production graph of the
+declared package for the exact feature set that ships, so development
+dependencies and workspace-wide feature unification cannot hide or invent
+findings.
+
+Run the graph-only report with:
+
+```shell
+mise run rust:fips-check
+```
+
+The report targets the gateway's FIPS feature set (`crypto-openssl`), staged
+in #6224. Until that feature set lands on main, the check only resolves on
+the branch that carries it, and the workflow stays manual
+(`workflow_dispatch`); it gains pull-request gating once the report is green
+on main. The full binary report, which additionally checks dynamic linking
+against the system `libcrypto.so.3`, bundled-backend symbols, and the
+auditable manifest, belongs to the FIPS gateway image build.
+
 ## OpenSSL and FIPS follow-up
 
 Backend capability reporting describes that backend's operations. A backend name,
