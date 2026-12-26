@@ -5953,6 +5953,7 @@ mod tests {
             activity_tx: Some(activity_tx),
             ..Default::default()
         };
+        let correlation = RequestCorrelation::new(&request, &ctx);
         let (mut client_read, mut client_write) = tokio::io::duplex(8192);
         let (mut upstream_read, mut upstream_write) = tokio::io::duplex(1024);
         let outcome = relay_http_request_with_body_observed(
@@ -5970,7 +5971,7 @@ mod tests {
             None,
             RelayHttpInstrumentation {
                 observer: None,
-                correlation: None,
+                correlation: Some(&correlation),
             },
         )
         .await
@@ -5980,6 +5981,7 @@ mod tests {
         drop(upstream_write);
         let mut response = Vec::new();
         client_read.read_to_end(&mut response).await.unwrap();
+        assert_eq!(response_request_id(&response), correlation.request_id());
         let response = String::from_utf8(response).unwrap();
         assert!(response.starts_with("HTTP/1.1 415 Unsupported Media Type\r\n"));
         assert!(response.contains("unsupported_content_encoding"));

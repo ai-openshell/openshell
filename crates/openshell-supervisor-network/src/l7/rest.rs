@@ -3102,6 +3102,10 @@ async fn answer_request_body_coding<C: AsyncWrite + Unpin>(
     if let Some(observer) = observer {
         observer.observe(EndpointResult::PolicyDenied);
     }
+    let mut rule = openshell_ocsf::FirewallRule::new("-", "l7");
+    if let Some(guard) = options.generation_guard {
+        rule = rule.with_policy_generation(guard.captured_generation());
+    }
     let event = openshell_ocsf::HttpActivityBuilder::new(ocsf_ctx())
         .activity(openshell_ocsf::ActivityId::for_http_method(method))
         .http_request(openshell_ocsf::HttpRequest {
@@ -3117,7 +3121,7 @@ async fn answer_request_body_coding<C: AsyncWrite + Unpin>(
             options.host,
             options.port,
         ))
-        .firewall_rule("-", "l7")
+        .firewall_rule_value(rule)
         .message(format!(
             "request body content-encoding denied for {method} {}:{}",
             options.host, options.port
@@ -3130,7 +3134,7 @@ async fn answer_request_body_coding<C: AsyncWrite + Unpin>(
     } else {
         crate::telemetry::egress_emit!(event);
     }
-    send_json_response(
+    send_json_response_internal(
         "-",
         serde_json::json!({
             "error": error.reason,
@@ -3139,6 +3143,10 @@ async fn answer_request_body_coding<C: AsyncWrite + Unpin>(
         }),
         client,
         error.status_line,
+        None,
+        correlation
+            .map(RequestCorrelation::request_id)
+            .or(options.request_id),
     )
     .await
 }
@@ -7395,6 +7403,12 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn compressed_coding_denial_omits_body_from_the_ocsf_event() {
+        use crate::policy_types::generation_guard_for;
+        use std::sync::atomic::AtomicU64;
+
+        let generation = Arc::new(AtomicU64::new(7));
+        let (tx, _) = tokio::sync::watch::channel(7);
+        let guard = generation_guard_for(7, 7, &generation, &tx).unwrap();
         let secret = "rewritten-body-secret";
         let body = secret.as_bytes();
         let header = framed_header("application/json", Some("zstd"), body.len());
@@ -7417,6 +7431,7 @@ mod tests {
                         &mut client_write,
                         &mut upstream_write,
                         RelayRequestOptions {
+                            generation_guard: Some(&guard),
                             request_body_credential_rewrite: true,
                             host: "api.example.com",
                             port: 443,
@@ -7441,6 +7456,7 @@ mod tests {
             .expect("denial event");
         assert_eq!(event["action"], "Denied");
         assert_eq!(event["http_response"]["code"], 415);
+        assert_eq!(event["firewall_rule"]["version"], "7");
         let encoded = event.to_string();
         assert!(!encoded.contains(secret));
         assert!(!encoded.contains("openshell:resolve:env:"));
