@@ -60,8 +60,8 @@ use openshell_core::proto::{
     ListWorkspaceMembersRequest, ListWorkspaceMembersResponse, ListWorkspacesRequest,
     ListWorkspacesResponse, MemoryResourceCapabilities, NegotiatedExtensionInfo,
     PeerNotifyConfigUpdateRequest, PeerNotifyConfigUpdateResponse, PeerRelayFrame,
-    ProviderProfileResponse, ProviderResponse, PushSandboxLogsRequest, PushSandboxLogsResponse,
-    RedeemJoinTokenRequest, RedeemJoinTokenResponse, RefreshSandboxTokenRequest,
+    ProviderProfileResponse, ProviderResponse, RedeemJoinTokenRequest,
+    RedeemJoinTokenResponse, RefreshSandboxTokenRequest,
     RefreshSandboxTokenResponse, RejectDraftChunkRequest, RejectDraftChunkResponse, RelayFrame,
     RemoveWorkspaceMemberRequest, RemoveWorkspaceMemberResponse, ReportEndpointStatusRequest,
     ReportEndpointStatusResponse, ReportMainProcessExitRequest, ReportMainProcessExitResponse,
@@ -253,6 +253,7 @@ impl OpenShellService {
     #[must_use]
     #[allow(clippy::missing_const_for_fn)]
     pub fn new(state: Arc<ServerState>) -> Self {
+        state.record_forwarder.start(&state);
         Self { state }
     }
 }
@@ -1090,18 +1091,23 @@ impl OpenShell for OpenShellService {
 
     // --- Sandbox logs ---
 
+    #[allow(deprecated)]
+    async fn push_sandbox_logs(
+        &self,
+        request: Request<tonic::Streaming<openshell_core::proto::PushSandboxLogsRequest>>,
+    ) -> Result<Response<openshell_core::proto::PushSandboxLogsResponse>, Status> {
+        let principal = extract_principal(&request)?;
+        crate::legacy_logs::ingest(&self.state, principal, request.into_inner()).await?;
+        Ok(Response::new(
+            openshell_core::proto::PushSandboxLogsResponse {},
+        ))
+    }
+
     async fn get_sandbox_logs(
         &self,
         request: Request<GetSandboxLogsRequest>,
     ) -> Result<Response<GetSandboxLogsResponse>, Status> {
         policy::handle_get_sandbox_logs(&self.state, request).await
-    }
-
-    async fn push_sandbox_logs(
-        &self,
-        request: Request<tonic::Streaming<PushSandboxLogsRequest>>,
-    ) -> Result<Response<PushSandboxLogsResponse>, Status> {
-        policy::handle_push_sandbox_logs(&self.state, request).await
     }
 
     // --- Draft policy recommendations ---
@@ -1405,6 +1411,13 @@ impl OpenShell for OpenShellService {
         provider_readiness::handle_peer_get_sandbox_provider_status(&self.state, request).await
     }
 
+    async fn peer_forward_sandbox_record(
+        &self,
+        request: Request<openshell_core::proto::PeerForwardSandboxRecordRequest>,
+    ) -> Result<Response<openshell_core::proto::PeerForwardSandboxRecordResponse>, Status> {
+        crate::record_forwarder::handle_peer_record(&self.state, request)
+    }
+
     async fn peer_notify_config_update(
         &self,
         request: Request<PeerNotifyConfigUpdateRequest>,
@@ -1470,10 +1483,10 @@ pub mod test_support {
         NoopTestDriver, new_test_runtime, new_test_runtime_for_driver, new_test_runtime_with_driver,
     };
     use crate::persistence::Store;
+    use crate::record_forwarder::SandboxRecordForwarder;
     use crate::sandbox_index::SandboxIndex;
     use crate::sandbox_watch::SandboxWatchBus;
     use crate::supervisor_session::SupervisorSessionRegistry;
-    use crate::tracing_bus::TracingLogBus;
     use openshell_core::Config;
     use openshell_core::proto::open_shell_client::OpenShellClient;
     use openshell_core::proto::open_shell_server::OpenShellServer;
@@ -1577,6 +1590,7 @@ pub mod test_support {
         outbound
             .send(SupervisorMessage {
                 payload: Some(supervisor_message::Payload::Hello(SupervisorHello {
+                    supports_log_retrieval: false,
                     supports_service_advertisements: features == StreamFeatures::AdvertiseServices,
                     sandbox_id: sandbox_id.into(),
                     instance_id: "instance".into(),
@@ -1722,7 +1736,7 @@ pub mod test_support {
             compute,
             SandboxIndex::new(),
             SandboxWatchBus::new(),
-            TracingLogBus::new(),
+            SandboxRecordForwarder::new(),
             Arc::new(SupervisorSessionRegistry::new()),
             None,
         )))
@@ -1754,7 +1768,7 @@ pub mod test_support {
             compute,
             SandboxIndex::new(),
             SandboxWatchBus::new(),
-            TracingLogBus::new(),
+            SandboxRecordForwarder::new(),
             Arc::new(SupervisorSessionRegistry::new()),
             None,
         )))
@@ -1782,7 +1796,7 @@ pub mod test_support {
             compute,
             SandboxIndex::new(),
             SandboxWatchBus::new(),
-            TracingLogBus::new(),
+            SandboxRecordForwarder::new(),
             Arc::new(SupervisorSessionRegistry::new()),
             None,
         )))

@@ -52,6 +52,14 @@ pub struct TestOpenShell;
 
 #[tonic::async_trait]
 impl OpenShell for TestOpenShell {
+    #[allow(deprecated)]
+    async fn push_sandbox_logs(
+        &self,
+        _request: tonic::Request<tonic::Streaming<openshell_core::proto::PushSandboxLogsRequest>>,
+    ) -> Result<Response<openshell_core::proto::PushSandboxLogsResponse>, Status> {
+        Err(Status::unimplemented("unused compatibility ingestion"))
+    }
+
     async fn get_sandbox_provider_access_token(
         &self,
         _request: tonic::Request<openshell_core::proto::GetSandboxProviderAccessTokenRequest>,
@@ -65,6 +73,13 @@ impl OpenShell for TestOpenShell {
         _request: tonic::Request<openshell_core::proto::RedeemJoinTokenRequest>,
     ) -> Result<Response<openshell_core::proto::RedeemJoinTokenResponse>, Status> {
         Err(Status::unimplemented("unused by this test"))
+    }
+
+    async fn peer_forward_sandbox_record(
+        &self,
+        _request: tonic::Request<openshell_core::proto::PeerForwardSandboxRecordRequest>,
+    ) -> Result<Response<openshell_core::proto::PeerForwardSandboxRecordResponse>, Status> {
+        Err(Status::unimplemented("not used by this test server"))
     }
 
     async fn peer_notify_config_update(
@@ -600,13 +615,6 @@ impl OpenShell for TestOpenShell {
         &self,
         _request: tonic::Request<openshell_core::proto::GetSandboxLogsRequest>,
     ) -> Result<Response<openshell_core::proto::GetSandboxLogsResponse>, Status> {
-        Err(Status::unimplemented("not implemented in test"))
-    }
-
-    async fn push_sandbox_logs(
-        &self,
-        _request: tonic::Request<tonic::Streaming<openshell_core::proto::PushSandboxLogsRequest>>,
-    ) -> Result<Response<openshell_core::proto::PushSandboxLogsResponse>, Status> {
         Err(Status::unimplemented("not implemented in test"))
     }
 
