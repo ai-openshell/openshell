@@ -313,9 +313,15 @@ impl LoadedPolicy {
     /// Selected as the relay selects it: among the configs it inspects with,
     /// the one whose path matches with the highest specificity, the last
     /// such config on a tie.
-    pub(super) fn route_request(&self, host: &str, port: u16, path: &str) -> RequestRoute {
+    pub(super) fn route_request(
+        &self,
+        host: &str,
+        port: u16,
+        path: &str,
+        is_websocket: bool,
+    ) -> RequestRoute {
         let plan = self.route_plan(host, port);
-        match plan.select(path) {
+        match plan.select(path, is_websocket) {
             Some(route) => RequestRoute::Routed {
                 endpoint_path: route
                     .inspection
@@ -323,7 +329,14 @@ impl LoadedPolicy {
                     .map(|(endpoint_path, _)| endpoint_path.clone())
                     .unwrap_or_default(),
             },
-            None if plan.routes.iter().any(Route::is_inspected) => RequestRoute::Unmatched,
+            None if plan.routes.iter().any(Route::is_inspected) => RequestRoute::Unmatched {
+                reason: openshell_core::endpoint_path::unmatched_http_route_reason(
+                    plan.routes.iter().filter(|route| route.is_inspected()),
+                    path,
+                    is_websocket,
+                    |route| &route.path,
+                ),
+            },
             None => RequestRoute::Uninspected,
         }
     }
@@ -334,9 +347,11 @@ impl LoadedPolicy {
         host: &str,
         port: u16,
         path: &str,
+        is_websocket: bool,
     ) -> Option<EndpointConfig> {
         let plan = self.route_plan(host, port);
-        plan.select(path).map(|route| plan.build(route))
+        plan.select(path, is_websocket)
+            .map(|route| plan.build(route))
     }
 
     /// Returns the `allowed_ips` of each provider endpoint matching
@@ -362,15 +377,11 @@ pub(super) enum RequestRoute {
     /// Cedar does not inspect the connection.
     Uninspected,
     /// Cedar inspects the connection, but no inspected path matches the
-    /// request, so the relay denies it before evaluation.
-    Unmatched,
+    /// request, so the relay denies it before evaluation with this reason.
+    Unmatched { reason: &'static str },
     /// The request is inspected as the Cedar path `endpoint_path` declares.
     Routed { endpoint_path: String },
 }
-
-/// The deny reason for a request no inspected path matches, the same reason
-/// the relay reports.
-pub(super) const UNMATCHED_PATH: &str = "no L7 endpoint path matched request";
 
 /// The endpoint configs of one allowed connection, before they are built.
 struct RoutePlan<'a> {
@@ -407,12 +418,19 @@ impl Route<'_> {
 impl RoutePlan<'_> {
     /// Selects the route for a request to `path` as the relay selects a
     /// config: the most specific matching path, the last one on a tie.
-    fn select(&self, path: &str) -> Option<&Route<'_>> {
-        self.routes
-            .iter()
-            .filter(|route| route.is_inspected())
-            .filter(|route| crate::l7::endpoint_path_matches(&route.path, path))
-            .max_by_key(|route| path_specificity(&route.path))
+    fn select(&self, path: &str, is_websocket: bool) -> Option<&Route<'_>> {
+        openshell_core::endpoint_path::select_http_route(
+            self.routes.iter().filter(|route| route.is_inspected()),
+            path,
+            is_websocket,
+            |route| &route.path,
+            |route| {
+                route
+                    .inspection
+                    .as_ref()
+                    .is_some_and(|(_, endpoint)| endpoint.protocol.is_websocket())
+            },
+        )
     }
 
     /// Builds the endpoint config for `route`.

@@ -1725,8 +1725,15 @@ where
                 return Ok(());
             }
         };
-        let Some(config) = select_l7_config_for_path(configs, &route_target) else {
-            let reason = "no L7 endpoint path matched request";
+        let is_websocket = crate::l7::rest::request_is_websocket_upgrade(&req.raw_header);
+        let Some(config) = select_l7_config_for_request(configs, &route_target, is_websocket)
+        else {
+            let reason = openshell_core::endpoint_path::unmatched_http_route_reason(
+                configs,
+                &route_target,
+                is_websocket,
+                |config| &config.path,
+            );
             let no_route = L7Decision::deny(reason, Vec::new());
             correlation.reject_inspection(403, HttpOutcome::Denied, None);
             emit_l7_request_log(
@@ -1913,15 +1920,16 @@ where
             jsonrpc_info = Some(inspected);
         }
         let request_info = L7RequestInfo {
+            is_websocket,
             action: req.action.clone(),
             target: redacted_target.clone(),
             query_params: req.query_params.clone(),
             graphql: graphql_info.clone(),
             jsonrpc: jsonrpc_info.clone(),
         };
-        let websocket_request = crate::l7::rest::request_is_websocket_upgrade(&req.raw_header);
+        let websocket_request = request_info.is_websocket;
         if config.protocol == L7Protocol::Websocket && !websocket_request {
-            let reason = "websocket endpoint requires a valid WebSocket upgrade request";
+            let reason = openshell_core::endpoint_path::WEBSOCKET_UPGRADE_REQUIRED;
             correlation.reject_inspection(403, HttpOutcome::Denied, None);
             let deny_context = crate::l7::rest::DenyResponseContext::from_l7_context(ctx)
                 .with_request_id(correlation.request_id());
@@ -2301,11 +2309,20 @@ where
     }
 }
 
-pub(crate) fn select_l7_config_for_path<'a>(
+/// Select by path after excluding WebSocket endpoints from ordinary HTTP.
+/// Upgrades retain path precedence so a more specific inspector cannot be bypassed.
+pub(crate) fn select_l7_config_for_request<'a>(
     configs: &'a [L7EndpointConfig],
     path: &str,
+    is_websocket: bool,
 ) -> Option<&'a L7EndpointConfig> {
-    openshell_core::endpoint_path::select_most_specific(configs, path, |config| &config.path)
+    openshell_core::endpoint_path::select_http_route(
+        configs,
+        path,
+        is_websocket,
+        |config| &config.path,
+        |config| config.protocol == L7Protocol::Websocket,
+    )
 }
 
 /// Firewall rule naming the connection's policy for an L7 record that no
@@ -2812,15 +2829,16 @@ where
         };
 
         let request_info = L7RequestInfo {
+            is_websocket: crate::l7::rest::request_is_websocket_upgrade(&req.raw_header),
             action: req.action.clone(),
             target: redacted_target.clone(),
             query_params: req.query_params.clone(),
             graphql: None,
             jsonrpc: None,
         };
-        let websocket_request = crate::l7::rest::request_is_websocket_upgrade(&req.raw_header);
+        let websocket_request = request_info.is_websocket;
         if config.protocol == L7Protocol::Websocket && !websocket_request {
-            let reason = "websocket endpoint requires a valid WebSocket upgrade request";
+            let reason = openshell_core::endpoint_path::WEBSOCKET_UPGRADE_REQUIRED;
             correlation.reject_inspection(403, HttpOutcome::Denied, None);
             provider
                 .deny_with_redacted_target(
@@ -3478,6 +3496,7 @@ where
         };
 
         let request_info = L7RequestInfo {
+            is_websocket: crate::l7::rest::request_is_websocket_upgrade(&req.raw_header),
             action: req.action.clone(),
             target: redacted_target.clone(),
             query_params: req.query_params.clone(),
@@ -3870,6 +3889,7 @@ where
         };
 
         let request_info = L7RequestInfo {
+            is_websocket: crate::l7::rest::request_is_websocket_upgrade(&req.raw_header),
             action: req.action.clone(),
             target: redacted_target.clone(),
             query_params: req.query_params.clone(),
@@ -4469,6 +4489,7 @@ fn jsonrpc_request_for_call(
     call: &crate::l7::jsonrpc::JsonRpcCallInfo,
 ) -> L7RequestInfo {
     L7RequestInfo {
+        is_websocket: request.is_websocket,
         action: request.action.clone(),
         target: request.target.clone(),
         query_params: request.query_params.clone(),
@@ -10963,6 +10984,7 @@ network_policies:
             ..Default::default()
         };
         let request = L7RequestInfo {
+            is_websocket: true,
             action: "WEBSOCKET_TEXT".into(),
             target: "/ws".into(),
             query_params: std::collections::HashMap::new(),
@@ -11067,6 +11089,7 @@ network_policies:
             ..Default::default()
         };
         let request = L7RequestInfo {
+            is_websocket: false,
             action: "POST".into(),
             target: "/rpc".into(),
             query_params: std::collections::HashMap::new(),
@@ -11134,6 +11157,7 @@ network_policies:
             ..Default::default()
         };
         let batch = |body: &[u8]| L7RequestInfo {
+            is_websocket: false,
             action: "POST".into(),
             target: "/rpc".into(),
             query_params: std::collections::HashMap::new(),
@@ -11168,6 +11192,7 @@ network_policies:
     #[test]
     fn jsonrpc_batch_error_after_denial_fails_only_where_errors_propagate() {
         let request = L7RequestInfo {
+            is_websocket: false,
             action: "POST".into(),
             target: "/rpc".into(),
             query_params: std::collections::HashMap::new(),
@@ -11242,6 +11267,7 @@ network_policies:
             ..Default::default()
         };
         let mut request = L7RequestInfo {
+            is_websocket: false,
             action: "POST".into(),
             target: "/rpc".into(),
             query_params: std::collections::HashMap::new(),
@@ -11371,6 +11397,7 @@ network_policies:
             ..Default::default()
         };
         let mut request = L7RequestInfo {
+            is_websocket: false,
             action: "POST".into(),
             target: "/rpc".into(),
             query_params: std::collections::HashMap::new(),
@@ -11439,6 +11466,7 @@ network_policies:
             ..Default::default()
         };
         let mut request = L7RequestInfo {
+            is_websocket: false,
             action: "POST".into(),
             target: "/mcp".into(),
             query_params: std::collections::HashMap::new(),
@@ -11704,7 +11732,9 @@ network_policies:
         assert_eq!(configs.len(), 2);
         if denied {
             assert_eq!(
-                select_l7_config_for_path(&configs, path).unwrap().path,
+                select_l7_config_for_request(&configs, path, false)
+                    .unwrap()
+                    .path,
                 selector
             );
         }
@@ -13522,6 +13552,118 @@ network_policies:
     }
 
     #[tokio::test]
+    async fn unrouted_requests_say_whether_an_upgrade_was_missing() {
+        let data = r"
+network_policies:
+  api:
+    name: api
+    binaries: [{path: /usr/bin/python3}]
+    endpoints:
+      - {host: api.example.test, port: 8000, path: /ws, protocol: websocket, access: full, enforcement: enforce}
+      - {host: api.example.test, port: 8000, path: /api/**, protocol: rest, access: full, enforcement: enforce}
+";
+        let upgrade = "Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n";
+        for (path, headers, reason) in [
+            (
+                "/ws",
+                "",
+                "websocket endpoint requires a valid WebSocket upgrade request",
+            ),
+            ("/other", "", "no L7 endpoint path matched request"),
+            ("/other", upgrade, "no L7 endpoint path matched request"),
+        ] {
+            let (configs, engine, ctx) =
+                two_endpoint_route_configs(data, "api.example.test", "api");
+            let request =
+                format!("GET {path} HTTP/1.1\r\nHost: api.example.test:8000\r\n{headers}\r\n");
+            let scenario =
+                run_upgrade_scenario(request.as_bytes(), b"", move |mut client, mut upstream| {
+                    tokio::spawn(async move {
+                        relay_with_route_selection(
+                            &configs,
+                            engine,
+                            &mut client,
+                            &mut upstream,
+                            &ctx,
+                        )
+                        .await
+                    })
+                })
+                .await;
+            assert!(
+                scenario.response.starts_with("HTTP/1.1 403"),
+                "{path}: {}",
+                scenario.response
+            );
+            assert!(scenario.body.contains(reason), "{path}: {}", scenario.body);
+            assert!(scenario.upstream_seen.is_empty(), "{path}");
+        }
+    }
+
+    #[tokio::test]
+    async fn overlapping_websocket_uses_message_rules_after_upgrade() {
+        for allow_text in [false, true] {
+            let text_rule = if allow_text {
+                "- allow: {method: WEBSOCKET_TEXT, path: /x}"
+            } else {
+                ""
+            };
+            let data = format!(
+                r"
+network_policies:
+  api:
+    name: api
+    binaries: [{{path: /usr/bin/python3}}]
+    endpoints:
+      - host: api.example.test
+        port: 8000
+        path: /x
+        protocol: websocket
+        enforcement: enforce
+        rules:
+          - allow: {{method: GET, path: /x}}
+          {text_rule}
+      - host: api.example.test
+        port: 8000
+        path: /**
+        protocol: rest
+        enforcement: enforce
+        rules:
+          - allow: {{method: '*', path: /x}}
+"
+            );
+            let (configs, engine, ctx) =
+                two_endpoint_route_configs(&data, "api.example.test", "api");
+            let scenario = run_upgrade_scenario(
+                b"GET /x HTTP/1.1\r\nHost: api.example.test:8000\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+                b"hello",
+                move |mut client, mut upstream| tokio::spawn(async move {
+                    relay_with_route_selection(&configs, engine, &mut client, &mut upstream, &ctx).await
+                }),
+            ).await;
+            assert!(
+                scenario.response.starts_with("HTTP/1.1 101"),
+                "{}",
+                scenario.response
+            );
+            let bytes = scenario.upstream_seen;
+            let start = bytes.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+            let mut frames = &bytes[start..];
+            if allow_text {
+                assert_eq!(
+                    read_text_frame(&mut frames).await.unwrap(),
+                    (true, "hello".into())
+                );
+            } else {
+                assert!(
+                    frames.is_empty() || frames[0] & 0xf == 8,
+                    "only a close frame is allowed"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn route_selected_rest_websocket_upgrade_is_refused_beside_mcp() {
         // Both per-request protocols refuse upgrades on their selected path.
         let (configs, tunnel_engine, ctx) = jsonrpc_and_rest_route_configs("mcp", "enforce");
@@ -14626,6 +14768,7 @@ network_policies:
         let ctx = L7EvalContext::default();
         let raw = b"GET /items?label=pen;blue HTTP/1.1\r\nHost: example.test\r\n\r\n";
         let request = L7RequestInfo {
+            is_websocket: false,
             action: "GET".into(),
             target: "/items".into(),
             query_params: crate::l7::rest::parse_query_params("label=pen;blue").unwrap(),
