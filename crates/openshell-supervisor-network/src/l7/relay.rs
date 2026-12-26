@@ -45,7 +45,7 @@ use openshell_ocsf::{
 #[cfg(test)]
 use std::collections::BTreeMap;
 use std::collections::HashSet;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tracing::{debug, warn};
 
@@ -68,8 +68,8 @@ pub struct L7EvalContext {
     pub port: u16,
     /// Workspace the sandbox belongs to, learned from `GetSandboxConfigResponse`.
     pub workspace: String,
-    /// Default authority port for the inspected HTTP transport (80 for
-    /// plaintext, 443 after TLS termination).
+    /// Scheme default for the actual upstream transport: 80 for plaintext or
+    /// 443 after the origin TLS handshake, independently of the destination port.
     pub(crate) request_default_port: Option<u16>,
     /// Matched policy name from L4 evaluation.
     pub policy_name: String,
@@ -102,6 +102,9 @@ pub struct L7EvalContext {
     pub(crate) agent_proposals: openshell_core::proposals::AgentProposals,
     /// Bounded, nonblocking sink for privacy-safe tool server endpoint outcomes.
     pub(crate) endpoint_observation_tx: Option<EndpointObservationSender>,
+    /// Every endpoint that governs credentials for this route sets
+    /// `allow_plaintext_credentials`.
+    pub(crate) allow_plaintext_credentials: bool,
 }
 
 impl L7EvalContext {
@@ -119,6 +122,32 @@ impl L7EvalContext {
     /// Whether the inspected transport is plaintext rather than TLS-terminated.
     fn is_plaintext(&self) -> bool {
         self.request_default_port == Some(80)
+    }
+
+    /// Only the verified origin TLS relay sets the HTTPS scheme default.
+    /// This is independent of the destination port in the endpoint policy.
+    fn has_upstream_tls(&self) -> bool {
+        self.request_default_port == Some(443)
+    }
+
+    /// Provider credentials go to the upstream over verified TLS, or over
+    /// plaintext HTTP when the policy explicitly allows it.
+    pub(crate) fn delivers_credentials(&self) -> bool {
+        self.has_upstream_tls() || (self.is_plaintext() && self.allow_plaintext_credentials)
+    }
+
+    pub(crate) fn l4_secret_resolver(
+        &self,
+        scoped: Option<Arc<SecretResolver>>,
+    ) -> Option<Arc<SecretResolver>> {
+        static EMPTY: LazyLock<Arc<SecretResolver>> = LazyLock::new(Arc::default);
+        if self.delivers_credentials() {
+            scoped
+        } else if let Some(resolver) = scoped {
+            Some(Arc::new(resolver.without_values()))
+        } else {
+            Some(Arc::clone(&EMPTY))
+        }
     }
 
     /// HTTP scheme of the inspected transport.
@@ -272,7 +301,15 @@ pub(crate) async fn prepare_inspected_request(
     if let Some(guard) = credential_generation_guard(&scoped) {
         guard.ensure_current()?;
     }
-    let scoped = scoped_context_for_request(&scoped, &req).unwrap_or(scoped);
+    let mut scoped = scoped_context_for_request(&scoped, &req).unwrap_or(scoped);
+    if !scoped.delivers_credentials()
+        && let Some(resolver) = &mut scoped.secret_resolver
+    {
+        // Keep placeholder validation, including Basic auth, without exposing
+        // provider secrets. Uncredentialed routes retain their usual fast path.
+        static EMPTY: LazyLock<Arc<SecretResolver>> = LazyLock::new(Arc::default);
+        *resolver = Arc::clone(&EMPTY);
+    }
     Ok((req, scoped, injected))
 }
 
@@ -2643,8 +2680,9 @@ pub(crate) fn upgrade_options<'a>(
     query_params: &std::collections::HashMap<String, Vec<String>>,
     engine: Option<&'a TunnelPolicyEngine>,
 ) -> UpgradeRelayOptions<'a> {
-    let websocket_credential_rewrite =
-        config.protocol == L7Protocol::Websocket && config.websocket_credential_rewrite;
+    let websocket_credential_rewrite = config.protocol == L7Protocol::Websocket
+        && config.websocket_credential_rewrite
+        && ctx.delivers_credentials();
     let deny_uninspected_credentials =
         config.provider_credentialed && !config.allow_uninspected_credentials;
     let websocket_message_policy = if config.protocol == L7Protocol::Websocket {
@@ -4897,7 +4935,8 @@ where
 
         // Log for observability via OCSF HTTP Activity event.
         // Uses redacted_target (path only, no query params) to avoid logging secrets.
-        let has_creds = ctx.provider_credentials.is_some() || ctx.secret_resolver.is_some();
+        let has_creds = ctx.delivers_credentials()
+            && (ctx.provider_credentials.is_some() || ctx.secret_resolver.is_some());
         {
             let event = HttpActivityBuilder::new(openshell_ocsf::ctx::ctx())
                 .activity(ActivityId::Other)
@@ -5057,7 +5096,7 @@ where
         }
         let scoped_ctx = scoped_context_for_request(ctx, &req_with_auth);
         let ctx = scoped_ctx.as_ref().unwrap_or(ctx);
-        let resolver = ctx.secret_resolver.as_deref();
+        let resolver = ctx.l4_secret_resolver(ctx.secret_resolver.clone());
         let response_middleware = response_selection
             .as_ref()
             .map(|exchange| exchange.response_relay(&req_with_auth, ctx, ctx.request_scheme()));
@@ -5071,7 +5110,7 @@ where
             upstream,
             crate::l7::rest::RelayRequestOptions {
                 request_id: Some(&request_id),
-                resolver,
+                resolver: resolver.as_deref(),
                 credential_generation: credential_generation_guard(ctx),
                 generation_guard: Some(generation_guard),
                 ..Default::default()
@@ -5663,6 +5702,7 @@ mod tests {
         resolver: Arc<SecretResolver>,
     ) -> (String, Vec<u8>) {
         ctx.secret_resolver = Some(resolver);
+        ctx.request_default_port = Some(443);
         let (mut app, mut relay_client) = tokio::io::duplex(8192);
         let (mut relay_upstream, mut upstream) = tokio::io::duplex(8192);
         let relay = tokio::spawn(async move {
@@ -6610,14 +6650,7 @@ mod tests {
         assert!(body.get("next_steps").is_none());
     }
 
-    fn rest_token_grant_relay_context(
-        resolver_response: std::result::Result<&str, TokenGrantFailure>,
-    ) -> (
-        L7EndpointConfig,
-        TunnelPolicyEngine,
-        L7EvalContext,
-        crate::l7::token_grant_injection::test_support::TokenGrantTestFixture,
-    ) {
+    fn rest_relay_test_context() -> (L7EndpointConfig, TunnelPolicyEngine, L7EvalContext) {
         let data = r#"
 network_policies:
   rest_api:
@@ -6649,6 +6682,30 @@ network_policies:
             .unwrap();
         let config = crate::l7::parse_l7_config(&endpoint_config.unwrap()).unwrap();
         let tunnel_engine = engine.clone_engine_for_tunnel(generation).unwrap();
+        let ctx = L7EvalContext {
+            host: "api.example.test".into(),
+            port: 8080,
+            request_default_port: Some(443),
+            policy_name: "rest_api".into(),
+            binary_path: "/usr/bin/curl".into(),
+            ancestors: vec![],
+            cmdline_paths: vec![],
+            secret_resolver: None,
+            ..Default::default()
+        };
+
+        (config, tunnel_engine, ctx)
+    }
+
+    fn rest_token_grant_relay_context(
+        resolver_response: std::result::Result<&str, TokenGrantFailure>,
+    ) -> (
+        L7EndpointConfig,
+        TunnelPolicyEngine,
+        L7EvalContext,
+        crate::l7::token_grant_injection::test_support::TokenGrantTestFixture,
+    ) {
+        let (config, tunnel_engine, mut ctx) = rest_relay_test_context();
         let provider_key = "api.example.test\t8080\t/v1/**\tprovider:access_token";
         let fixture = match resolver_response {
             Ok(token) => {
@@ -6664,21 +6721,62 @@ network_policies:
                 )
             }
         };
-        let ctx = L7EvalContext {
-            host: "api.example.test".into(),
-            port: 8080,
-            request_default_port: Some(8080),
-            policy_name: "rest_api".into(),
-            binary_path: "/usr/bin/curl".into(),
-            ancestors: vec![],
-            cmdline_paths: vec![],
-            secret_resolver: None,
-            provider_credentials: Some(fixture.provider_credentials()),
-            token_grant_resolver: Some(fixture.resolver()),
-            ..Default::default()
-        };
-
+        ctx.provider_credentials = Some(fixture.provider_credentials());
+        ctx.token_grant_resolver = Some(fixture.resolver());
         (config, tunnel_engine, ctx, fixture)
+    }
+
+    #[tokio::test]
+    async fn inspected_http_substitutes_bound_static_credentials_over_tls_or_plaintext_opt_in() {
+        for route_selected in [false, true] {
+            for (scheme_port, with_credential, opt_in) in [
+                (80, false, false),
+                (80, true, false),
+                (80, true, true),
+                (443, true, false),
+            ] {
+                let (config, engine, mut ctx) = rest_relay_test_context();
+                let state = bound_relay_api_token(&ctx.host, ctx.port, "/v1/**");
+                let header = if with_credential {
+                    format!(
+                        "Authorization: Bearer {}\r\n",
+                        state.snapshot().child_env["API_TOKEN"]
+                    )
+                } else {
+                    String::new()
+                };
+                ctx.provider_credentials = Some(state);
+                ctx.request_default_port = Some(scheme_port);
+                ctx.allow_plaintext_credentials = opt_in;
+                let (response, forwarded) = run_http_method_relay_case(
+                    (config, engine, ctx),
+                    route_selected,
+                    "GET",
+                    "/v1/projects",
+                    &header,
+                    "",
+                    "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .await;
+                if scheme_port == 80 && with_credential && !opt_in {
+                    assert!(
+                        forwarded.is_empty(),
+                        "credentialed plaintext request reached the origin"
+                    );
+                    assert!(
+                        response.starts_with("HTTP/1.1 ") && response.contains("credential"),
+                        "{response}"
+                    );
+                } else {
+                    assert!(response.starts_with("HTTP/1.1 204"), "{response}");
+                    let request = std::str::from_utf8(&forwarded).unwrap();
+                    assert_eq!(
+                        request.contains("Authorization: Bearer secret\r\n"),
+                        with_credential
+                    );
+                }
+            }
+        }
     }
 
     fn rest_token_exchange_relay_context(
@@ -6808,7 +6906,7 @@ network_policies:
         let ctx = L7EvalContext {
             host: "api.example.test".into(),
             port: 8080,
-            request_default_port: Some(8080),
+            request_default_port: Some(443),
             policy_name: "rest_api".into(),
             binary_path: "/usr/bin/curl".into(),
             ancestors: vec![],
@@ -7039,7 +7137,7 @@ network_policies:
         let ctx = L7EvalContext {
             host: "api.example.test".into(),
             port: 8080,
-            request_default_port: Some(8080),
+            request_default_port: Some(443),
             policy_name: "rest_api".into(),
             binary_path: "/usr/bin/curl".into(),
             provider_credentials: Some(fixture.provider_credentials()),
@@ -7060,7 +7158,7 @@ network_policies:
         });
 
         app.write_all(
-            b"GET /v1/ws HTTP/1.1\r\nHost: api.example.test\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+            b"GET /v1/ws HTTP/1.1\r\nHost: api.example.test:8080\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
         )
         .await
         .expect("send upgrade request");
@@ -7369,7 +7467,7 @@ network_policies:
         )]));
         let body = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}"#;
         let request = format!(
-            "POST /rpc/openshell:resolve:env:v1_API_TOKEN HTTP/1.1\r\nHost: jsonrpc.example.test\r\nAuthorization: Bearer openshell:resolve:env:v1_API_TOKEN\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            "POST /rpc/openshell:resolve:env:v1_API_TOKEN HTTP/1.1\r\nHost: jsonrpc.example.test:8000\r\nAuthorization: Bearer openshell:resolve:env:v1_API_TOKEN\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
             body.len()
         );
 
@@ -7400,7 +7498,7 @@ network_policies:
         )]));
         let body = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}"#;
         let request = format!(
-            "POST /mcp HTTP/1.1\r\nHost: mcp.example.test\r\nAuthorization: Bearer openshell:resolve:env:v1_API_TOKEN\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            "POST /mcp HTTP/1.1\r\nHost: mcp.example.test:8000\r\nAuthorization: Bearer openshell:resolve:env:v1_API_TOKEN\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
             body.len()
         );
 
@@ -7419,7 +7517,7 @@ network_policies:
         )]));
         let body = r#"{"query":"query { viewer }"}"#;
         let request = format!(
-            "POST /graphql HTTP/1.1\r\nHost: graphql.example.test\r\nAuthorization: Bearer openshell:resolve:env:v1_API_TOKEN\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            "POST /graphql HTTP/1.1\r\nHost: graphql.example.test:8000\r\nAuthorization: Bearer openshell:resolve:env:v1_API_TOKEN\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
             body.len()
         );
 
@@ -7538,7 +7636,7 @@ network_policies:
             )
             .await
         });
-        app.write_all(b"GET /v1/projects HTTP/1.1\r\nHost: api.example.test\r\nAuthorization: Bearer agent-token\r\nX-Workload-Jwt: agent-identity\r\nConnection: close\r\n\r\n")
+        app.write_all(b"GET /v1/projects HTTP/1.1\r\nHost: api.example.test:8080\r\nAuthorization: Bearer agent-token\r\nX-Workload-Jwt: agent-identity\r\nConnection: close\r\n\r\n")
             .await.unwrap();
         if identity_result.is_ok() {
             let mut request = [0u8; 2048];
@@ -7613,7 +7711,7 @@ network_policies:
         });
 
         app.write_all(
-            b"GET /v1/projects HTTP/1.1\r\nHost: api.example.test\r\nAuthorization: Bearer stale-token\r\nConnection: close\r\n\r\n",
+            b"GET /v1/projects HTTP/1.1\r\nHost: api.example.test:8080\r\nAuthorization: Bearer stale-token\r\nConnection: close\r\n\r\n",
         )
         .await
         .unwrap();
@@ -7679,7 +7777,7 @@ network_policies:
         });
 
         app.write_all(
-            b"GET /v1/projects HTTP/1.1\r\nHost: api.example.test\r\nConnection: close\r\n\r\n",
+            b"GET /v1/projects HTTP/1.1\r\nHost: api.example.test:8080\r\nConnection: close\r\n\r\n",
         )
         .await
         .unwrap();
@@ -7731,7 +7829,7 @@ network_policies:
         });
 
         app.write_all(
-            b"GET /v1/projects HTTP/1.1\r\nHost: api.example.test\r\nAuthorization: Bearer stale-token\r\nConnection: close\r\n\r\n",
+            b"GET /v1/projects HTTP/1.1\r\nHost: api.example.test:8080\r\nAuthorization: Bearer stale-token\r\nConnection: close\r\n\r\n",
         )
         .await
         .unwrap();
@@ -7799,7 +7897,7 @@ network_policies:
         });
 
         app.write_all(
-            b"GET /v1/projects HTTP/1.1\r\nHost: api.example.test\r\nConnection: close\r\n\r\n",
+            b"GET /v1/projects HTTP/1.1\r\nHost: api.example.test:8080\r\nConnection: close\r\n\r\n",
         )
         .await
         .unwrap();
@@ -8273,6 +8371,29 @@ network_policies:
         );
     }
 
+    fn bound_relay_api_token(host: &str, port: u16, path: &str) -> ProviderCredentialState {
+        ProviderCredentialState::from_bound_environment(
+            1,
+            TestHashMap::from([("API_TOKEN".to_string(), "secret".to_string())]),
+            TestHashMap::new(),
+            TestHashMap::new(),
+            TestHashMap::from([(
+                "API_TOKEN".to_string(),
+                StaticCredentialBinding {
+                    endpoints: vec![StaticCredentialEndpointBinding {
+                        host: host.to_string(),
+                        port: u32::from(port),
+                        path: path.to_string(),
+                    }],
+                    credential_identity: "provider-a:API_TOKEN".to_string(),
+                    workload_credential_handle: String::new(),
+                },
+            )]),
+            Vec::new(),
+        )
+        .expect("bound provider state")
+    }
+
     async fn run_bound_credential_request(
         port: u16,
         request_default_port: u16,
@@ -8282,26 +8403,7 @@ network_policies:
         let generation_guard = engine
             .generation_guard(engine.current_generation())
             .unwrap();
-        let state = ProviderCredentialState::from_bound_environment(
-            1,
-            TestHashMap::from([("API_TOKEN".to_string(), "secret".to_string())]),
-            TestHashMap::new(),
-            TestHashMap::new(),
-            TestHashMap::from([(
-                "API_TOKEN".to_string(),
-                StaticCredentialBinding {
-                    endpoints: vec![StaticCredentialEndpointBinding {
-                        host: "api.example.test".to_string(),
-                        port: u32::from(port),
-                        path: "/v1/**".to_string(),
-                    }],
-                    credential_identity: "provider-a:API_TOKEN".to_string(),
-                    workload_credential_handle: String::new(),
-                },
-            )]),
-            Vec::new(),
-        )
-        .expect("bound provider state");
+        let state = bound_relay_api_token("api.example.test", port, "/v1/**");
         let placeholder = state
             .snapshot()
             .child_env
@@ -8350,6 +8452,123 @@ network_policies:
         let mut forwarded = Vec::new();
         upstream.read_to_end(&mut forwarded).await.unwrap();
         (response, forwarded)
+    }
+
+    #[tokio::test]
+    async fn plaintext_passthrough_preserves_endpoint_mismatch() {
+        let (response, forwarded) = run_bound_credential_request(80, 80, |marker| {
+            format!(
+                "GET /outside HTTP/1.1\r\nHost: api.example.test\r\nAuthorization: Bearer {marker}\r\nConnection: close\r\n\r\n"
+            )
+        })
+        .await;
+        assert!(response.contains("403 Forbidden"), "{response}");
+        assert!(
+            response.contains("credential_endpoint_mismatch"),
+            "{response}"
+        );
+        assert!(forwarded.is_empty());
+    }
+
+    #[tokio::test]
+    async fn plaintext_passthrough_refuses_basic_provider_credentials_on_port_443() {
+        use base64::Engine as _;
+
+        let (response, forwarded) = run_bound_credential_request(443, 80, |marker| {
+            let token = base64::engine::general_purpose::STANDARD.encode(format!("user:{marker}"));
+            format!(
+                "GET /v1/items HTTP/1.1\r\nHost: api.example.test:443\r\nAuthorization: Basic {token}\r\nConnection: close\r\n\r\n"
+            )
+        })
+        .await;
+        assert!(response.contains("credential_unavailable"), "{response}");
+        assert!(forwarded.is_empty());
+    }
+
+    #[tokio::test]
+    async fn plaintext_passthrough_delivers_provider_credentials_when_policy_allows() {
+        let engine = OpaEngine::from_strings(TEST_POLICY, "network_policies: {}\n").unwrap();
+        let generation_guard = engine
+            .generation_guard(engine.current_generation())
+            .unwrap();
+        let state = ProviderCredentialState::from_bound_environment(
+            1,
+            TestHashMap::from([("API_TOKEN".to_string(), "secret".to_string())]),
+            TestHashMap::new(),
+            TestHashMap::new(),
+            TestHashMap::from([(
+                "API_TOKEN".to_string(),
+                StaticCredentialBinding {
+                    endpoints: vec![StaticCredentialEndpointBinding {
+                        host: "api.example.test".to_string(),
+                        port: 8080,
+                        path: "/v1/**".to_string(),
+                    }],
+                    credential_identity: "provider-a:API_TOKEN".to_string(),
+                    workload_credential_handle: String::new(),
+                },
+            )]),
+            Vec::new(),
+        )
+        .expect("bound provider state");
+        let placeholder = state.snapshot().child_env["API_TOKEN"].clone();
+        let ctx = L7EvalContext {
+            host: "api.example.test".into(),
+            port: 8080,
+            request_default_port: Some(80),
+            policy_name: "passthrough_api".into(),
+            binary_path: "/usr/bin/curl".into(),
+            provider_credentials: Some(state),
+            allow_plaintext_credentials: true,
+            ..Default::default()
+        };
+        let (mut app, mut relay_client) = tokio::io::duplex(8192);
+        let (mut relay_upstream, mut upstream) = tokio::io::duplex(8192);
+        let relay = async move {
+            relay_passthrough_with_credentials(
+                &mut relay_client,
+                &mut relay_upstream,
+                &ctx,
+                &generation_guard,
+                None,
+            )
+            .await
+        };
+        let request = format!(
+            "GET /v1/items HTTP/1.1\r\nHost: api.example.test:8080\r\nAuthorization: Bearer {placeholder}\r\nConnection: close\r\n\r\n"
+        );
+        let exchange = async {
+            tokio::join!(
+                relay,
+                async {
+                    app.write_all(request.as_bytes()).await.unwrap();
+                    let mut response = String::new();
+                    app.read_to_string(&mut response).await.unwrap();
+                    response
+                },
+                async {
+                    let forwarded = read_http_headers(&mut upstream).await;
+                    upstream
+                        .write_all(
+                            b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        )
+                        .await
+                        .unwrap();
+                    forwarded
+                },
+            )
+        };
+        let (relay, response, forwarded) =
+            tokio::time::timeout(std::time::Duration::from_secs(5), Box::pin(exchange))
+                .await
+                .expect("plaintext credential exchange");
+        relay.unwrap();
+        let forwarded = String::from_utf8(forwarded).unwrap();
+        assert!(
+            forwarded.contains("Authorization: Bearer secret\r\n"),
+            "{forwarded}"
+        );
+        assert!(response.starts_with("HTTP/1.1 204"), "{response}");
     }
 
     #[tokio::test]
@@ -10184,7 +10403,7 @@ network_policies:
             let ctx = L7EvalContext {
                 host: "api.example.test".into(),
                 port: 8080,
-                request_default_port: Some(8080),
+                request_default_port: Some(443),
                 policy_name: "passthrough_api".into(),
                 binary_path: "/usr/bin/curl".into(),
                 provider_credentials: Some(state),
@@ -10703,7 +10922,7 @@ network_policies:
         });
 
         app.write_all(
-            b"GET /v1/projects HTTP/1.1\r\nHost: api.example.test\r\nAuthorization: Bearer stale-token\r\nConnection: close\r\n\r\n",
+            b"GET /v1/projects HTTP/1.1\r\nHost: api.example.test:8080\r\nAuthorization: Bearer stale-token\r\nConnection: close\r\n\r\n",
         )
         .await
         .unwrap();
@@ -10766,7 +10985,7 @@ network_policies:
         });
 
         app.write_all(
-            b"GET /v1/projects HTTP/1.1\r\nHost: api.example.test\r\nConnection: close\r\n\r\n",
+            b"GET /v1/projects HTTP/1.1\r\nHost: api.example.test:8080\r\nConnection: close\r\n\r\n",
         )
         .await
         .unwrap();
@@ -10818,7 +11037,7 @@ network_policies:
         });
 
         app.write_all(
-            b"GET /v1/projects HTTP/1.1\r\nHost: api.example.test\r\nAuthorization: Bearer stale-token\r\nConnection: close\r\n\r\n",
+            b"GET /v1/projects HTTP/1.1\r\nHost: api.example.test:8080\r\nAuthorization: Bearer stale-token\r\nConnection: close\r\n\r\n",
         )
         .await
         .unwrap();
@@ -10883,7 +11102,7 @@ network_policies:
         });
 
         app.write_all(
-            b"GET /v1/projects HTTP/1.1\r\nHost: api.example.test\r\nConnection: close\r\n\r\n",
+            b"GET /v1/projects HTTP/1.1\r\nHost: api.example.test:8080\r\nConnection: close\r\n\r\n",
         )
         .await
         .unwrap();
@@ -12610,8 +12829,7 @@ network_policies:
         );
     }
 
-    #[tokio::test]
-    async fn route_selected_websocket_rewrites_text_credentials_after_upgrade() {
+    async fn assert_websocket_credential_transport(upstream_scheme_port: u16, opt_in: bool) {
         let data = r#"
 network_policies:
   route_api:
@@ -12658,19 +12876,18 @@ network_policies:
             signing_service: String::new(),
             signing_region: String::new(),
         }];
-        let (child_env, resolver) = SecretResolver::from_provider_env(
-            std::iter::once(("DISCORD_BOT_TOKEN".to_string(), "real-token".to_string())).collect(),
-        );
-        let placeholder = child_env.get("DISCORD_BOT_TOKEN").expect("placeholder env");
+        let state = bound_relay_api_token("gateway.example.test", 443, "/ws");
+        let placeholder = state.snapshot().child_env["API_TOKEN"].clone();
         let ctx = L7EvalContext {
             host: "gateway.example.test".into(),
             port: 443,
-            request_default_port: Some(443),
+            request_default_port: Some(upstream_scheme_port),
+            allow_plaintext_credentials: opt_in,
             policy_name: "route_api".into(),
             binary_path: "/usr/bin/node".into(),
             ancestors: vec![],
             cmdline_paths: vec![],
-            secret_resolver: resolver.map(Arc::new),
+            provider_credentials: Some(state),
             ..Default::default()
         };
 
@@ -12688,7 +12905,7 @@ network_policies:
         });
 
         app.write_all(
-            b"GET /ws HTTP/1.1\r\nHost: gateway.example.test\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+            b"GET /ws HTTP/1.1\r\nHost: gateway.example.test:443\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
         )
         .await
         .unwrap();
@@ -12718,10 +12935,39 @@ network_policies:
             .unwrap();
         assert!(String::from_utf8_lossy(&response[..n]).contains("101 Switching Protocols"));
 
+        app.write_all(&masked_text_frame(b"ordinary message"))
+            .await
+            .unwrap();
+        let (masked, ordinary) = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            read_text_frame(&mut upstream),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(masked);
+        assert_eq!(ordinary, "ordinary message");
+
         let payload = format!(r#"{{"op":2,"d":{{"token":"{placeholder}"}}}}"#);
         app.write_all(&masked_text_frame(payload.as_bytes()))
             .await
             .unwrap();
+
+        if upstream_scheme_port == 80 && !opt_in {
+            let mut first_byte = [0_u8; 1];
+            let count = tokio::time::timeout(
+                std::time::Duration::from_secs(1),
+                upstream.read(&mut first_byte),
+            )
+            .await
+            .expect("plaintext credential message should close the connection")
+            .unwrap();
+            assert!(
+                count == 0 || first_byte[0] == 0x88,
+                "unexpected data frame sent over the plaintext WebSocket"
+            );
+            return;
+        }
 
         let (masked, rewritten) = tokio::time::timeout(
             std::time::Duration::from_secs(1),
@@ -12731,12 +12977,27 @@ network_policies:
         .expect("rewritten websocket text should reach upstream")
         .unwrap();
         assert!(masked, "client-to-server frame must remain masked");
-        assert_eq!(rewritten, r#"{"op":2,"d":{"token":"real-token"}}"#);
-        assert!(!rewritten.contains(placeholder));
+        assert_eq!(rewritten, r#"{"op":2,"d":{"token":"secret"}}"#);
+        assert!(!rewritten.contains(&placeholder));
 
         drop(app);
         drop(upstream);
         let _ = tokio::time::timeout(std::time::Duration::from_secs(1), relay).await;
+    }
+
+    #[tokio::test]
+    async fn route_selected_websocket_rewrites_text_credentials_after_upgrade() {
+        assert_websocket_credential_transport(443, false).await;
+    }
+
+    #[tokio::test]
+    async fn plaintext_websocket_withholds_bound_credentials_after_upgrade() {
+        assert_websocket_credential_transport(80, false).await;
+    }
+
+    #[tokio::test]
+    async fn plaintext_websocket_rewrites_bound_credentials_when_policy_allows() {
+        assert_websocket_credential_transport(80, true).await;
     }
 
     #[tokio::test]
@@ -15330,7 +15591,7 @@ network_policies:
             let ctx = L7EvalContext {
                 host: "api.example.test".into(),
                 port: 8080,
-                request_default_port: Some(8080),
+                request_default_port: Some(443),
                 policy_name: "rest_api".into(),
                 binary_path: "/usr/bin/curl".into(),
                 secret_resolver: credentialed.then(|| Arc::new(resolver.unwrap())),
@@ -15357,7 +15618,7 @@ network_policies:
                 String::new()
             };
             app.write_all(
-                format!("POST /v1/items HTTP/1.1\r\nHost: api.example.test\r\n{authorization}Traceparent: forged\r\nTracestate: forged\r\nContent-Length: 5\r\n\r\nhello").as_bytes(),
+                format!("POST /v1/items HTTP/1.1\r\nHost: api.example.test:8080\r\n{authorization}Traceparent: forged\r\nTracestate: forged\r\nContent-Length: 5\r\n\r\nhello").as_bytes(),
             )
             .await
             .expect("send request");
@@ -15586,7 +15847,7 @@ network_policies:
             let ctx = L7EvalContext {
                 host: "bedrock-runtime.us-east-1.amazonaws.com".into(),
                 port: 8080,
-                request_default_port: Some(8080),
+                request_default_port: Some(443),
                 policy_name: "bedrock".into(),
                 binary_path: "/usr/bin/curl".into(),
                 secret_resolver: Some(Arc::new(resolver.expect("resolver"))),
@@ -15610,7 +15871,7 @@ network_policies:
             let upload = tokio::spawn(async move {
                 let head = format!(
                     "POST /model/test-model/converse HTTP/1.1\r\n\
-                     Host: bedrock-runtime.us-east-1.amazonaws.com\r\n\
+                     Host: bedrock-runtime.us-east-1.amazonaws.com:8080\r\n\
                      Content-Type: application/json\r\n\
                      Content-Length: {body_len}\r\n\r\n"
                 );
@@ -16704,6 +16965,7 @@ network_policies:
                     "route_selected={route_selected}, inventory_revision=1, parent_revision=1, scoped_revision={scoped_revision}"
                 );
                 let (mut config, engine, mut ctx) = mcp_test_relay_context();
+                ctx.request_default_port = Some(443);
                 config.provider_credentialed = true;
                 let mut receiver = install_mcp_test_observation(&mut config, &mut ctx).await;
                 // The tunnel retains revision 1 while request scoping may obtain
