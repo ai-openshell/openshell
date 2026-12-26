@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::*;
+use crate::test_support::merge;
 use http_body_util::BodyExt;
 use openshell_supervisor_control::{
     ActivationRequest, InstancePlacement, PlacementFuture, PlacementRequest, PreparationRelease,
@@ -511,10 +512,128 @@ impl InstancePlacement for Placement {
         })
     }
     fn recorded(&self) -> PlacementFuture<BTreeMap<String, i64>> {
-        panic!("unexpected recovery")
+        self.0.lock().unwrap().events.push("recorded".into());
+        Box::pin(async { Ok(BTreeMap::new()) })
     }
     fn record_recovered(&self, _: SandboxInstanceAssignment, _: Option<String>) -> PlacementFuture {
         panic!("unexpected recovery")
+    }
+}
+
+#[tokio::test]
+async fn workspace_recovery_only_reads_generation_secrets_for_compatible_non_workspace_pools() {
+    for (recorded, active) in [
+        ("workspace", SupervisorTopology::Workspace),
+        ("gateway", SupervisorTopology::Gateway),
+        ("workspace", SupervisorTopology::Gateway),
+        ("workspace", SupervisorTopology::Node),
+        ("gateway", SupervisorTopology::Workspace),
+        ("node", SupervisorTopology::Workspace),
+    ] {
+        let state = Arc::new(Mutex::new(State::default()));
+        let mut driver = fixture(state.clone());
+        driver.config.supervisor_topology = Some(active);
+        let supervision = driver.shared_supervisor.as_ref().unwrap().supervision();
+        if active == SupervisorTopology::Workspace {
+            supervision.controller().bind_members_to_workspaces();
+        }
+        let object: DynamicObject = serde_json::from_value(json!({
+            "apiVersion": "agents.x-k8s.io/v1beta1",
+            "kind": "Sandbox",
+            "metadata": {
+                "name": "sb-a",
+                "namespace": "openshell-gateway-team-a",
+                "labels": { (LABEL_SANDBOX_ID): "sb-a", (LABEL_SANDBOX_WORKSPACE): "team-a" },
+                "annotations": {
+                    (ANNOTATION_SUPERVISOR_SESSION): "rt-running-route-0001",
+                    (ANNOTATION_SUPERVISOR_TOPOLOGY): recorded,
+                    (ANNOTATION_SANDBOX_RUNTIME_GENERATION): "generation-a"
+                }
+            },
+            "spec": { "operatingMode": "Running" }
+        }))
+        .unwrap();
+        assert_eq!(
+            runnable_shared_generations(std::slice::from_ref(&object)).len(),
+            1
+        );
+        driver
+            .recover_shared_instances(supervision.begin_recovery(), &[object])
+            .await;
+        let mut expected = vec![String::from("recorded")];
+        if recorded != "workspace" && recorded == shared_topology(Some(active)) {
+            let names = SandboxRuntimeNames::for_generation("sb-a", "generation-a");
+            expected.push(format!(
+                "GET /api/v1/namespaces/openshell-gateway-team-a/secrets/{}",
+                names.supervisor_secret
+            ));
+        }
+        assert_eq!(state.lock().unwrap().events, expected);
+    }
+}
+
+#[tokio::test]
+async fn workspace_review_cached_pool_rechecks_service_before_allowing_egress() {
+    let state = Arc::new(Mutex::new(State::default()));
+    let mut driver = fixture(state.clone());
+    driver.config.supervisor_topology = Some(SupervisorTopology::Workspace);
+    driver.config.workspace_mode = WorkspaceMode::Managed;
+    let ns = "openshell-gateway-team-a";
+    let shared = driver.shared_supervisor.as_ref().unwrap();
+    shared.mark_workspace_reconciled("team-a", ns);
+    let path = format!("/api/v1/namespaces/{ns}/services/supervisor");
+    let labels =
+        crate::workspace_supervisor::workspace_supervisor_selector_labels("gateway", "team-a");
+    state.lock().unwrap().objects.extend([
+        (
+            format!("/api/v1/namespaces/{ns}"),
+            json!({
+                "apiVersion": "v1", "kind": "Namespace",
+                "metadata": {"name": ns, "labels": labels}
+            }),
+        ),
+        (
+            format!("/apis/apps/v1/namespaces/{ns}/deployments/supervisor"),
+            json!({
+                "apiVersion": "apps/v1", "kind": "Deployment",
+                "metadata": {"name": "supervisor", "namespace": ns, "labels": labels}
+            }),
+        ),
+        (
+            format!("/apis/networking.k8s.io/v1/namespaces/{ns}/networkpolicies/supervisor"),
+            json!(
+                crate::workspace_supervisor::workspace_supervisor_network_policy(
+                    ns,
+                    "supervisor",
+                    5500,
+                    &labels
+                )
+            ),
+        ),
+    ]);
+    let service = json!({
+        "apiVersion": "v1", "kind": "Service",
+        "metadata": {"name": "supervisor", "namespace": ns, "labels": labels},
+        "spec": {"clusterIP": "10.0.0.8", "selector": labels}
+    });
+    state
+        .lock()
+        .unwrap()
+        .objects
+        .insert(path.clone(), service.clone());
+    assert!(driver.shared_supervisor_target(ns).await.is_ok());
+    for field in ["/metadata/labels", "/spec/selector"] {
+        let mut changed = service.clone();
+        *changed.pointer_mut(field).unwrap() = json!({"openshell.ai/boundary-role": "workload"});
+        state.lock().unwrap().objects.insert(path.clone(), changed);
+        driver
+            .ensure_workspace_supervisor("team-a", ns)
+            .await
+            .unwrap();
+        assert!(matches!(
+            driver.shared_supervisor_target(ns).await,
+            Err(KubernetesDriverError::Precondition(_))
+        ));
     }
 }
 
@@ -534,20 +653,6 @@ fn error(code: u16) -> http::Response<http_body_util::Full<bytes::Bytes>> {
         json!({"apiVersion":"v1","kind":"Status","status":"Failure",
             "message":"fixture error","reason": if code == 404 {"NotFound"} else {"fixture"}, "code":code}),
     )
-}
-
-fn merge(target: &mut Value, patch: &Value) {
-    if let (Some(target), Some(patch)) = (target.as_object_mut(), patch.as_object()) {
-        for (key, value) in patch {
-            if value.is_null() {
-                target.remove(key);
-            } else {
-                merge(target.entry(key).or_insert(Value::Null), value);
-            }
-        }
-    } else {
-        *target = patch.clone();
-    }
 }
 
 fn fixture(state: Arc<Mutex<State>>) -> KubernetesComputeDriver {
@@ -783,6 +888,7 @@ fn fixture(state: Arc<Mutex<State>>) -> KubernetesComputeDriver {
         token_secret_name: "token".into(),
         service_account_name: Some("supervisor".into()),
         require_identity_token: false,
+        workspace_pool: None,
     };
     let config = KubernetesComputeConfig {
         namespace: "openshell".into(),
@@ -1297,6 +1403,7 @@ fn mark_prepared_ready(driver: &KubernetesComputeDriver, prepared: &[WarmRuntime
                 supervisor_instance_id: None,
                 takeover: None,
                 pinned_node: None,
+                workspace: None,
             },
         );
         view.desired.insert(route.clone());
@@ -1401,6 +1508,7 @@ async fn create_claims_ready_capacity_and_preserves_physical_resources() {
     assert!(
         driver
             .read_shared_instance_material(SharedInstanceSecretRecord {
+                workspace_scoped: false,
                 namespace: resource.namespace.clone(),
                 sandbox_id: sandbox.id,
                 generation: resource.session_id.to_string(),
@@ -3660,6 +3768,7 @@ async fn corrupt_warm_records_do_not_enable_workspace_secret_recovery() {
     assert!(
         driver
             .read_shared_instance_material(SharedInstanceSecretRecord {
+                workspace_scoped: false,
                 namespace: prepared.resource.namespace,
                 sandbox_id: "logical".into(),
                 generation: prepared.resource.session_id.to_string(),

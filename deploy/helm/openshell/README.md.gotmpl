@@ -661,7 +661,7 @@ Disabling autoscaling renders `spec.replicas` from `replicaCount` again,
 which defaults to 1, so set `replicaCount` to the replica count you want in
 that upgrade.
 
-Set `supervisor.autoscaling.enabled=true` with the shared supervisor topology
+Set `supervisor.autoscaling.enabled=true` with `supervisor_topology: gateway`
 to autoscale its Deployment independently of the gateway. It uses average
 memory per Pod (`supervisor.autoscaling.targetMemoryAverageValue`, default
 `512Mi`) through the resource metrics API, usually provided by Metrics Server.
@@ -678,13 +678,24 @@ Set `supervisor_topology: node` in `gatewayConfig.openshell.drivers.kubernetes`
 to run one shared supervisor per node as a DaemonSet. See the
 [per-node supervisor guide](https://docs.nvidia.com/openshell/latest/kubernetes/high-availability#run-one-supervisor-per-node).
 
+Set `supervisor_topology: workspace` with `workspace_mode: managed` in
+`gatewayConfig.openshell.drivers.kubernetes` to run one shared supervisor pool
+(`Deployment`, `Service`, workspace-scoped token `Secret`, optional `PDB`, and
+same-namespace `NetworkPolicy`) inside each managed workspace namespace. The
+gateway provisions the pool when it first needs the workspace namespace,
+for example when creating the first sandbox. Deleting the workspace removes
+the pool. Operators can scale individual Deployments with `kubectl scale`
+without affecting other workspaces. The chart cannot autoscale these
+workspace Deployments. See the
+[per-workspace supervisor guide](https://docs.nvidia.com/openshell/latest/kubernetes/high-availability#run-one-supervisor-per-workspace).
+
 Select `autoscaling.provider: keda` for gateway CPU/memory scaling in any
 supervisor topology. Gateway capacity scaling defaults to 75% for shared
 supervisors; set `autoscaling.targetCapacityUtilizationPercentage: null` to
 disable that trigger. The chart automatically omits it for dedicated
 supervisors. Dedicated supervisors remain gateway-managed; node DaemonSets follow
 their eligible nodes. Neither gets a supervisor autoscaler.
-For a shared supervisor Deployment, `supervisor.autoscaling.provider: keda`
+For the gateway topology, `supervisor.autoscaling.provider: keda`
 combines its resource and capacity targets with membership guarding.
 Install KEDA, Prometheus, and Metrics Server separately.
 Set `keda.prometheus.serverAddress` and preserve the scraper labels
@@ -801,7 +812,8 @@ The gateway verifies supervisor JWT-SVIDs with JWT bundles fetched from the
 SPIFFE Workload API, so this path does not require access to the SPIRE OIDC
 discovery endpoint or its TLS CA.
 
-Shared supervisors use the gateway's SPIFFE broker for both topologies.
+Shared supervisors in the `gateway`, `node`, and `workspace` topologies use
+the gateway's SPIFFE broker.
 To use it with dedicated supervisors, enable gateway TLS, use an HTTPS
 `grpc_endpoint`, remove the supervisor socket setting
 and select `gateway` explicitly. Configuring the broker alone leaves dedicated

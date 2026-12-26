@@ -660,7 +660,7 @@ Disabling autoscaling renders `spec.replicas` from `replicaCount` again,
 which defaults to 1, so set `replicaCount` to the replica count you want in
 that upgrade.
 
-Set `supervisor.autoscaling.enabled=true` with the shared supervisor topology
+Set `supervisor.autoscaling.enabled=true` with `supervisor_topology: gateway`
 to autoscale its Deployment independently of the gateway. It uses average
 memory per Pod (`supervisor.autoscaling.targetMemoryAverageValue`, default
 `512Mi`) through the resource metrics API, usually provided by Metrics Server.
@@ -677,13 +677,24 @@ Set `supervisor_topology: node` in `gatewayConfig.openshell.drivers.kubernetes`
 to run one shared supervisor per node as a DaemonSet. See the
 [per-node supervisor guide](https://docs.nvidia.com/openshell/latest/kubernetes/high-availability#run-one-supervisor-per-node).
 
+Set `supervisor_topology: workspace` with `workspace_mode: managed` in
+`gatewayConfig.openshell.drivers.kubernetes` to run one shared supervisor pool
+(`Deployment`, `Service`, workspace-scoped token `Secret`, optional `PDB`, and
+same-namespace `NetworkPolicy`) inside each managed workspace namespace. The
+gateway provisions the pool when it first needs the workspace namespace,
+for example when creating the first sandbox. Deleting the workspace removes
+the pool. Operators can scale individual Deployments with `kubectl scale`
+without affecting other workspaces. The chart cannot autoscale these
+workspace Deployments. See the
+[per-workspace supervisor guide](https://docs.nvidia.com/openshell/latest/kubernetes/high-availability#run-one-supervisor-per-workspace).
+
 Select `autoscaling.provider: keda` for gateway CPU/memory scaling in any
 supervisor topology. Gateway capacity scaling defaults to 75% for shared
 supervisors; set `autoscaling.targetCapacityUtilizationPercentage: null` to
 disable that trigger. The chart automatically omits it for dedicated
 supervisors. Dedicated supervisors remain gateway-managed; node DaemonSets follow
 their eligible nodes. Neither gets a supervisor autoscaler.
-For a shared supervisor Deployment, `supervisor.autoscaling.provider: keda`
+For the gateway topology, `supervisor.autoscaling.provider: keda`
 combines its resource and capacity targets with membership guarding.
 Install KEDA, Prometheus, and Metrics Server separately.
 Set `keda.prometheus.serverAddress` and preserve the scraper labels
@@ -800,7 +811,8 @@ The gateway verifies supervisor JWT-SVIDs with JWT bundles fetched from the
 SPIFFE Workload API, so this path does not require access to the SPIRE OIDC
 discovery endpoint or its TLS CA.
 
-Shared supervisors use the gateway's SPIFFE broker for both topologies.
+Shared supervisors in the `gateway`, `node`, and `workspace` topologies use
+the gateway's SPIFFE broker.
 To use it with dedicated supervisors, enable gateway TLS, use an HTTPS
 `grpc_endpoint`, remove the supervisor socket setting
 and select `gateway` explicitly. Configuring the broker alone leaves dedicated
@@ -1099,7 +1111,7 @@ for peer identity policies, multi-node registrations, and authorization.
 | supervisor.autoscaling.targetCPUUtilizationPercentage | string | `nil` | Target CPU utilization against supervisor.resources.requests.cpu for either provider. Null disables the CPU trigger. |
 | supervisor.autoscaling.targetCapacityUtilizationPercentage | int | `75` | KEDA target allocated sandbox slots as a percentage of maxInstancesPerMember per replica. |
 | supervisor.autoscaling.targetMemoryAverageValue | string | `"512Mi"` | Target average memory working set per supervisor Pod, as a positive Kubernetes quantity. This is an absolute value, not a percentage of requests. Scaling up adds capacity for new sandboxes; it does not move existing sandboxes away from a busy member. |
-| supervisor.extraEnv | list | `[]` | Additional environment variables for shared supervisors, such as OPENSHELL_OTLP_METRICS_ENDPOINT. Entries can read from a Secret with valueFrom. The chart reserves OPENSHELL_METRICS_PORT and OPENSHELL_METRICS_BIND_ADDRESS. |
+| supervisor.extraEnv | list | `[]` | Additional environment variables for gateway and node supervisors, such as OPENSHELL_OTLP_METRICS_ENDPOINT. Entries can read from a Secret with valueFrom. The chart reserves OPENSHELL_METRICS_PORT and OPENSHELL_METRICS_BIND_ADDRESS. |
 | supervisor.image.digest | string | `""` | Supervisor image digest. When set, this takes precedence over tag. |
 | supervisor.image.pullPolicy | string | `nil` | Supervisor image pull policy. Empty uses global.image.pullPolicy. Prefer always, if_not_present, or never; the chart also accepts legacy Kubernetes spellings Always, IfNotPresent, and Never. |
 | supervisor.image.registry | string | `""` | Supervisor image registry. Empty uses global.image.registry. |
@@ -1110,18 +1122,18 @@ for peer identity policies, multi-node registrations, and authorization.
 | supervisor.metrics.port | int | `9090` | Pod port for the supervisor's Prometheus listener. |
 | supervisor.network.additionalCaConfigMapName | string | `""` | Name of an operator-owned ConfigMap with a `ca.crt` key containing additional destination CA certificates for sandbox supervisors. Empty disables additional destination trust. |
 | supervisor.nodeSelector | object | `{}` | Node selector for the shared supervisor pod. With supervisor_topology = "node", it must cover every node that can host sandboxes. |
-| supervisor.podDisruptionBudget.enabled | bool | `true` | Render a PodDisruptionBudget with maxUnavailable 1 for the shared supervisor, used only when gatewayConfig selects supervisor_topology = "gateway". Disable it only when maintenance must evict more than one supervisor Pod at a time, or evict a member while another is unavailable. |
+| supervisor.podDisruptionBudget.enabled | bool | `true` | Render a PodDisruptionBudget with maxUnavailable 1 for the shared supervisor, used when gatewayConfig selects supervisor_topology = "gateway" or "workspace". Disable it only when maintenance must evict more than one supervisor Pod at a time, or evict a member while another is unavailable. |
 | supervisor.podSecurityContext.fsGroup | int | `65534` | fsGroup assigned to the shared supervisor pod. |
 | supervisor.podSecurityContext.runAsGroup | int | `65534` | Primary GID assigned to the shared supervisor pod. |
 | supervisor.podSecurityContext.runAsNonRoot | bool | `true` | Require the shared supervisor to run as a non-root user. |
 | supervisor.podSecurityContext.runAsUser | int | `65534` | UID assigned to the shared supervisor pod. |
-| supervisor.podSecurityContext.seccompProfile.type | string | `"RuntimeDefault"` | Seccomp profile applied to the shared supervisor pod. |
+| supervisor.podSecurityContext.seccompProfile.type | string | `"RuntimeDefault"` | Seccomp profile for gateway and node supervisors. Workspace supervisors always use RuntimeDefault. |
 | supervisor.pool.maxInstancesPerMember | int | 128, or 300 with supervisor_topology = "node" | Most sandboxes one supervisor runs, rendered as [openshell.gateway.supervisor_pool] max_instances_per_member and passed to each supervisor. Must be an integer from 1 to 1024. The gateway refuses a sandbox when every supervisor is full. With supervisor_topology = "node", set it to at least the kubelet maxPods of your sandbox nodes. |
 | supervisor.pool.maxMembersPerGateway | int | `32` | Most supervisors one gateway replica serves, rendered as [openshell.gateway.supervisor_pool] max_members_per_gateway. Must be a positive integer. The pool runs at most gateway replicas times maxMembersPerGateway times maxInstancesPerMember sandboxes, never more than 131072. |
 | supervisor.priorityClassName | string | `""` | PriorityClass of the shared supervisor Pods, such as system-node-critical for node supervisors; empty omits it. |
 | supervisor.recoveryTimeoutSeconds | int | `60` | Seconds a sandbox workload stays frozen after losing its pool member's supervision before the sandbox runtime terminates it, rendered as [openshell.gateway.supervisor_pool] recovery_timeout_secs. Must be an integer from 30 to 300. Null leaves the gateway's pool default of 60 seconds. |
-| supervisor.replicas | int | `1` | Shared supervisor pool members, used only when gatewayConfig selects supervisor_topology = "gateway". The gateway always coordinates the shared supervisor as a high-availability pool: when a member fails or leaves, another member takes over its sandboxes without restarting their workloads. 1 has no failover; use 2 or more to survive losing a member. Only the supervisor Deployment's replica count depends on this value, so changing it neither restarts the gateway nor replaces running members. Ignored when supervisor.autoscaling.enabled is true or supervisor_topology = "node". Must fit the gateway capacity bound described in the High Availability guide. |
-| supervisor.requireIdentityToken | bool | `false` | Refuse gateway-topology supervisors that attach without their pod-bound identity token. The node topology always requires it. |
+| supervisor.replicas | int | `1` | Number of replicas in the gateway supervisor Deployment or the initial replica count for each new workspace supervisor Deployment. Changing this setting leaves existing workspace pools at their current size. Use at least two replicas for failover so another member can take over without restarting workloads. Changing the gateway supervisor replica count does not restart the gateway or replace running members. Keep it within the gateway capacity bound in the High Availability guide. The chart ignores this setting in node topology and when supervisor.autoscaling.enabled is true. |
+| supervisor.requireIdentityToken | bool | `false` | Refuse gateway-topology supervisors that attach without their pod-bound identity token. The node and workspace topologies always require it. |
 | supervisor.resources | object | `{}` | Resources of each shared supervisor container, unset by default. Memory grows with the sandboxes a supervisor runs; for the default of 128 sandboxes, request 250m CPU and 768Mi memory, and allow for failover. Refer to Size Sandbox Capacity in the High Availability guide. |
 | supervisor.sandboxRuntime.boundaryPort | int | `5500` | Workload boundary TLS listener port. |
 | supervisor.tolerations | list | `[]` | Tolerations for the shared supervisor pod. With supervisor_topology = "node", tolerate every taint sandboxes tolerate. |

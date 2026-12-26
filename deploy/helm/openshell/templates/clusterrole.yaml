@@ -138,8 +138,9 @@ rules:
     verbs:
       - create
       - get
-  {{- if $managedSshIngressEnabled }}
-  # Server-side apply needs patch only for the fixed SSH policy name.
+  {{- if or $managedSshIngressEnabled (include "openshell.supervisorWorkspaceTopology" .) }}
+  # Workspace upgrades must also narrow the old SSH selector when disabling
+  # network policies. Only the fixed SSH policy needs patch permission.
   # The shared rule above provides get/create for runtime policies.
   - apiGroups:
       - networking.k8s.io
@@ -149,6 +150,73 @@ rules:
       - openshell-sandbox-ssh
     verbs:
       - patch
+  {{- end }}
+  {{- if include "openshell.supervisorWorkspaceTopology" . }}
+  {{- $supervisorName := include "openshell.supervisorName" . }}
+  {{- $workspaceSupervisorSecrets := include "openshell.workspaceSupervisorSecretNames" . | fromJsonArray }}
+  # Per-workspace shared supervisor lifecycle in managed workspace namespaces.
+  # Restrict changes to fixed supervisor names. Disabling a PDB or policy
+  # replaces patch access with permission to delete the old object.
+  - apiGroups:
+      - apps
+    resources:
+      - deployments
+    verbs:
+      - create
+  - apiGroups:
+      - apps
+    resources:
+      - deployments
+    resourceNames:
+      - {{ $supervisorName | quote }}
+    verbs:
+      - get
+      - patch
+  - apiGroups:
+      - ""
+    resources:
+      - services
+    resourceNames:
+      - {{ $supervisorName | quote }}
+    verbs:
+      - patch
+  - apiGroups:
+      - ""
+    resources:
+      - secrets
+    resourceNames:
+      {{- range $workspaceSupervisorSecrets }}
+      - {{ . | quote }}
+      {{- end }}
+    verbs:
+      - get
+      - patch
+  {{- $pdbEnabled := eq (include "openshell.supervisorPodDisruptionBudgetEnabled" .) "true" }}
+  {{- if $pdbEnabled }}
+  - apiGroups:
+      - policy
+    resources:
+      - poddisruptionbudgets
+    verbs:
+      - create
+  {{- end }}
+  - apiGroups:
+      - policy
+    resources:
+      - poddisruptionbudgets
+    resourceNames:
+      - {{ $supervisorName | quote }}
+    verbs:
+      - get
+      - {{ ternary "patch" "delete" $pdbEnabled }}
+  - apiGroups:
+      - networking.k8s.io
+    resources:
+      - networkpolicies
+    resourceNames:
+      - {{ $supervisorName | quote }}
+    verbs:
+      - {{ ternary "patch" "delete" (.Values.networkPolicy.enabled | default false) }}
   {{- end }}
   {{- end }}
 {{- end }}

@@ -101,7 +101,7 @@ Name of the value that sets the largest replica count, for error messages.
 {{- if not (has $c.provider (list "hpa" "keda")) -}}
 {{- fail (printf "%s.provider must be hpa or keda" $c.scope) -}}
 {{- end -}}
-{{- if and $c.sharedSupervisor (or (not (include "openshell.supervisorEnabled" $root)) (include "openshell.supervisorNodeTopology" $root)) -}}
+{{- if and $c.sharedSupervisor (or (not (include "openshell.supervisorChartWorkloadEnabled" $root)) (include "openshell.supervisorNodeTopology" $root)) -}}
 {{- fail (printf "%s.enabled requires supervisor_topology = gateway" $c.scope) -}}
 {{- end -}}
 {{- if not (and (hasKey $a "minReplicas") (hasKey $a "maxReplicas")) -}}

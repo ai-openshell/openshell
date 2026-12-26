@@ -108,6 +108,7 @@ async fn gateway_requires_host_port_confirmation_without_a_compute_driver_extens
                     supervisor_instance_id: None,
                     takeover: None,
                     pinned_node: None,
+                    workspace: None,
                 },
             )]),
             desired: BTreeSet::from([route.into()]),
@@ -139,6 +140,9 @@ async fn gateway_requires_host_port_confirmation_without_a_compute_driver_extens
                         expires_at: i64::MAX,
                         node: None,
                         pod_uid: None,
+                        workspace: None,
+                        pod_name: None,
+                        pod_ip: None,
                     },
                 }));
             Ok(request)
@@ -345,12 +349,14 @@ async fn port_change_reconciles_discovery_after_supervisor_rollout() {
         ..Default::default()
     };
     assert!(
-        app_registration::cached(&state, &hello)
+        app_registration::cached(&state, &hello, None)
             .await
             .unwrap()
             .is_none()
     );
-    let endpoint = app_registration::register(&state, &hello).await.unwrap();
+    let endpoint = app_registration::register(&state, &hello, None)
+        .await
+        .unwrap();
     assert!(endpoint.is_none());
     let pool = SupervisorPool::new(
         state.store.clone(),
@@ -370,6 +376,7 @@ async fn port_change_reconciles_discovery_after_supervisor_rollout() {
         leaving: false,
         connected_at_ms: 1,
         node: None,
+        workspace: None,
     };
     pool.write_member(&member).await.unwrap();
     report.lease_sequence += 1;
@@ -392,7 +399,9 @@ async fn port_change_reconciles_discovery_after_supervisor_rollout() {
     hello.app_listener_port = 9444;
     member.process_id.clone_from(&hello.instance_id);
     member.app_listener_port = hello.app_listener_port;
-    member.app_endpoint = app_registration::register(&state, &hello).await.unwrap();
+    member.app_endpoint = app_registration::register(&state, &hello, None)
+        .await
+        .unwrap();
     member.connected_at_ms = 2;
     pool.write_member(&member).await.unwrap();
     let route = "pool-route:sandbox";
@@ -473,6 +482,67 @@ async fn port_change_reconciles_discovery_after_supervisor_rollout() {
 }
 
 #[tokio::test]
+async fn workspace_registration_binds_the_listener_and_reconnect_to_one_pool() {
+    let (state, _, _) = installed_fixture().await;
+    let mut hello = HostHello {
+        instance_id: "host-process".into(),
+        app_listener_port: 9443,
+        member: Some(PoolMember {
+            member_id: "team-a/sup-0".into(),
+            runtime_address: "10.0.0.9:5500".into(),
+        }),
+        ..Default::default()
+    };
+    let scope = Some("team-a");
+    let endpoint = app_registration::register(&state, &hello, scope)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(endpoint.host, "10.0.0.9");
+    assert_eq!(endpoint.port, 9443);
+    assert_eq!(
+        app_registration::register(&state, &hello, Some("team-b"))
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::FailedPrecondition
+    );
+
+    // A reconnect without a new listener confirmation may only reuse its own endpoint.
+    let id = member_object_id("team-a/sup-0");
+    let mut row = serde_json::json!({
+        "member_id": "team-a/sup-0", "process_id": "host-process",
+        "workspace": "team-a", "runtime_address": "10.0.0.9:5500",
+        "gateway_replica": "replica", "app_endpoint": endpoint,
+    });
+    hello.app_listener_port = 0;
+    for workspace in ["team-a", "team-b"] {
+        row["workspace"] = workspace.into();
+        crate::grpc::service_advertisement::test_support::put_authority(
+            &state,
+            MEMBER_OBJECT_TYPE,
+            &id,
+            "team-a/sup-0",
+            row.clone(),
+        )
+        .await;
+        let cached = app_registration::cached(&state, &hello, scope).await;
+        if workspace == "team-a" {
+            assert_eq!(cached.unwrap().as_ref(), Some(&endpoint));
+        } else {
+            assert_eq!(cached.unwrap_err().code(), tonic::Code::FailedPrecondition);
+        }
+    }
+    hello.member.as_mut().unwrap().member_id = "team-b/sup-0".into();
+    assert!(
+        app_registration::register(&state, &hello, Some("team-b"))
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
 async fn unconfirmed_process_cannot_register_an_application_endpoint() {
     let (state, _owner, _report) = installed_fixture().await;
     state
@@ -492,13 +562,13 @@ async fn unconfirmed_process_cannot_register_an_application_endpoint() {
             ..Default::default()
         };
         assert!(
-            app_registration::cached(&state, &hello)
+            app_registration::cached(&state, &hello, None)
                 .await
                 .unwrap()
                 .is_none()
         );
         assert!(
-            app_registration::register(&state, &hello)
+            app_registration::register(&state, &hello, None)
                 .await
                 .unwrap()
                 .is_none()
@@ -551,14 +621,14 @@ async fn unsafe_cached_application_addresses_are_not_reused() {
             ..Default::default()
         };
         assert!(
-            app_registration::cached(&state, &hello)
+            app_registration::cached(&state, &hello, None)
                 .await
                 .unwrap()
                 .is_none(),
             "{address}"
         );
         assert_eq!(
-            app_registration::register(&state, &hello)
+            app_registration::register(&state, &hello, None)
                 .await
                 .unwrap_err()
                 .code(),
@@ -605,6 +675,7 @@ async fn confirmed_process_admits_installations_after_reconnect_to_a_slower_cloc
         leaving: false,
         connected_at_ms: 200,
         node: None,
+        workspace: None,
     };
     pool.write_member(&member).await.unwrap();
     let report_id = report_object_id("pool-route:sandbox", owner.auth_epoch.unwrap().get());

@@ -479,8 +479,8 @@ and node supervisor DaemonSets. Set
 and scale gateways on CPU/memory alone. With dedicated supervisors, the chart
 automatically omits the capacity trigger and uses CPU/memory targets without
 shared pool metrics. Keep `supervisor.autoscaling.enabled: false`
-in dedicated and node deployments; only the gateway Deployment is an autoscaling
-target in those configurations.
+in dedicated, node, and workspace deployments. Only the gateway Deployment
+can autoscale in those configurations.
 
 With a 75% capacity target, the capacity recommendations are
 `ceil(supervisors / (maxMembersPerGateway × 0.75))` for gateways and
@@ -748,7 +748,8 @@ replicas so sandboxes can fail over:
 gatewayConfig:
   openshell.drivers.kubernetes:
     # Creates a supervisor Deployment alongside the gateway.
-    # Use supervisor_topology: node for one supervisor per node.
+    # Use supervisor_topology: node for one supervisor per node, or workspace
+    # for one shared supervisor pool per managed workspace namespace.
     supervisor_topology: gateway
 
 supervisor:
@@ -970,6 +971,70 @@ in the release namespace.
 Switching `supervisor_topology` between `gateway` and `node` terminates
 running shared sandboxes at the recovery timeout. Restart them to run under
 the new topology.
+
+### Run one supervisor per workspace
+
+With `supervisor_topology: workspace` and `workspace_mode: managed`, the
+Kubernetes driver reconciles a dedicated shared supervisor pool inside each
+managed workspace namespace (`openshell-<gateway-id>-<workspace>`) instead of
+deploying a release-wide supervisor workload. Each workspace's sandboxes connect
+only to the supervisor pool in their own namespace.
+
+```yaml
+gatewayConfig:
+  openshell.drivers.kubernetes:
+    workspace_mode: managed
+    supervisor_topology: workspace
+
+supervisor:
+  replicas: 2
+```
+
+Each workspace receives its own supervisor `ServiceAccount`, workspace-scoped
+token `Secret`, gateway CA copy, `Service`, `Deployment`, `PodDisruptionBudget`
+(when `supervisor.podDisruptionBudget.enabled` is `true`), and same-namespace
+`NetworkPolicy` (when `networkPolicy.enabled` is `true`). If you disable either
+setting, the gateway removes the corresponding resource the next time it
+reconciles that workspace after the upgrade. The managed SSH policy applies
+to sandbox Pods and excludes workspace supervisors. On upgrade, the gateway
+narrows the old SSH selector before removing the supervisor policy so
+workloads can still reach the runtime port. It leaves resources owned by
+other workspaces or applications alone.
+
+The supervisor's session JWT is bound to its workspace. Each time a supervisor
+connects, the gateway checks its Pod-bound token and verifies the live Pod's
+namespace, UID, and labels. Before sending assignments or routing information,
+the gateway checks the Pod again. If you delete and recreate a workspace with
+the same name, a supervisor from the old workspace cannot receive new assignments.
+
+Because the driver provisions each workspace supervisor lazily when the
+namespace is created, the first sandbox in a new workspace waits up to
+`runtime_bootstrap_grace_seconds` (300 seconds by default) for its supervisor
+Pod to attach. Manual replica scaling with `kubectl scale` on a workspace
+Deployment is preserved across subsequent reconciliations. The chart skips
+the release-wide supervisor workload and rejects supervisor autoscaling.
+Gateway autoscaling remains available. Kubernetes removes the pool when you
+delete its managed workspace namespace.
+
+### Switch to or from workspace supervisors
+
+Drain warm pools and wait for pending sandbox creates to finish on every
+gateway replica. Only the replica that holds the reconciler lease drains
+the pools, but any replica can accept a claim. A gateway cannot resume a
+warm claim across this change.
+
+Back up any data you need and delete the affected sandboxes, including stopped
+ones, before switching. Recreate them after the rollout. A restart keeps the
+sandbox's `os-shared-control-<sandbox-id>` NetworkPolicy, which still allows
+egress to the old supervisor pool. The driver rejects that policy when the
+supervisor namespace or selector changes.
+
+When you switch away from `workspace` and keep the namespaces, Helm leaves
+the driver-created pools in place. After all gateway replicas have switched,
+remove each old supervisor Deployment, Service, ServiceAccount, Secrets,
+PodDisruptionBudget and NetworkPolicy. Check the `openshell.ai/component=workspace-supervisor`,
+`openshell.ai/gateway-id` and `openshell.ai/sandbox-workspace` labels first
+so you remove only the old pool's resources.
 
 ## Next Steps
 

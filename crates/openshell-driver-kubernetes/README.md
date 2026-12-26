@@ -418,6 +418,9 @@ IP with its configured application-listener port and binds it to the host proces
 The Kubernetes compute driver does not resolve application endpoints or perform
 Pod/Service lookups for registration. Assignment ownership and attachment reports
 continue to control which services each supervisor can advertise.
+In workspace topology, the gateway checks the advertised IP against the Pod IP
+from the same workspace identity check. A supervisor can only register or reuse
+a listener for its own workspace.
 
 With `supervisor_topology = "gateway"`, each new runtime
 generation becomes a sandbox instance on one supervisor process that Helm
@@ -469,12 +472,12 @@ fails closed.
   registration (route, sandbox name, main process spec and agent image from
   the Sandbox resource, the provisioned runtime descriptor, the generation's
   launch credentials, its proxy CA, and the current trace context). The
-  coordinator validates and encodes it, persists the launch material through
-  the driver into the generation's `os-supervisor-<id>-<generation>` Secret (key
-  `instance.json`, owned by the workload Pod), and then assigns the instance
-  before the driver releases the workload Pod. Assignment does not wait for
-  the supervisor, so create still returns before the gateway persists the
-  generation. The runtime identity's last component is the instance route,
+  coordinator validates and encodes the registration. Gateway and node pools
+  also save launch material in the generation's `os-supervisor-<id>-<generation>`
+  Secret (key `instance.json`, owned by the workload Pod). Workspace pools
+  instead use the gateway's credential store and durable assignment record.
+  The driver releases the workload Pod only after placement succeeds.
+  The runtime identity's last component is the instance route,
   which no Pod UID can equal, so `authenticate_sandbox` cannot vouch for a
   shared generation.
 - **Readiness.** A shared generation is available while the coordinator
@@ -486,14 +489,14 @@ fails closed.
   reconciled to the assignment is degraded; neither suspends anything.
   Bootstrap completion waits on the same verdict within the bootstrap grace.
 - **Stop and delete.** The driver withdraws the instance before suspending or
-  deleting the workload, and the generation cleanup deletes its launch
-  Secret. Every reconciliation also recovers the desired set from the Sandbox
-  resources that may run: the driver begins the recovery before it lists
-  them, lists the shared generations that may run with their routes, and
-  reads each launch Secret's bytes on request; the coordinator reuses current
-  assignments, decodes and binds persisted material to the recorded route and
-  sandbox, keeps the previous set when any read fails, and refuses a list
-  that raced a lifecycle edit. Instances of deleted Sandboxes and of stops
+  deleting the workload. Generation cleanup deletes any launch Secret.
+  Recovery starts before the driver lists runnable generations and their
+  routes. The coordinator reuses existing assignments. For gateway and node
+  pools it can recover a missing assignment from the generation Secret after
+  verifying the route and sandbox. A workspace launch interrupted before
+  admission stays gated and follows the normal stale bootstrap rollback.
+  Recovery keeps the previous set on read errors and rejects a list that
+  raced a lifecycle edit. Instances of deleted Sandboxes and of stops
   made while the gateway was down are withdrawn, and a restarted gateway
   recovers its assignments before it sends anything.
 - **Isolation.** The supervisor token is a profile of its own, separate from
@@ -561,6 +564,41 @@ scheduled on the node it claims as its pool member ID.
   of a pinned instance only consider its own member, so a lost node
   supervisor's instances wait for it to return. A restart clears the
   annotation, and the new generation records its own node.
+
+#### Workspace topology
+
+Set `workspace_mode = "managed"`, an HTTPS `grpc_endpoint` and
+`client_tls_secret_name` for the gateway CA. With `supervisor_topology = "workspace"`,
+the driver reconciles an isolated shared supervisor pool inside each managed workspace
+namespace (`openshell-{gateway_id}-{workspace}`). The driver binds pool members
+to workspaces (`bind_members_to_workspaces`) with member IDs of the form
+`<workspace>/<pod_name>`.
+
+- **Identity and token isolation.** Each workspace receives its own supervisor
+  `ServiceAccount`, a workspace-scoped supervisor JWT (`sub =
+  openshell-supervisor:<gateway_id>:workspace:<workspace>`) rotated into that
+  namespace's `token_secret_name` `Secret`, and copied gateway CA, app TLS, and
+  image-pull secrets. The gateway verifies the supervisor's Pod-bound token via
+  `TokenReview`, confirms the live Pod belongs to that managed namespace with
+  the required `openshell.ai/sandbox-workspace` label, and rejects cross-workspace
+  registrations or route placements.
+- **Reconciliation and isolation.** When creating a managed namespace or
+  starting a workspace-topology sandbox generation, the driver reconciles the
+  workspace's `ServiceAccount`, secrets, ClusterIP `Service`, `Deployment`
+  (`RollingUpdate` with `maxSurge=1`, `maxUnavailable=0`),
+  `PodDisruptionBudget` (`maxUnavailable: 1`, when
+  `pod_disruption_budget_enabled` is `true`), and same-namespace `NetworkPolicy`
+  (matching only workload Pods in the same namespace, with no
+  `namespaceSelector`). A cached launch checks Deployment ownership and
+  recreates a missing Deployment. Reconciliation removes obsolete scheduling
+  settings, preserves manual replica counts on existing Deployments and
+  refuses to overwrite foreign resources.
+- **Placement, takeover, and cleanup.** Workload Pods dial the local
+  `<service_name>.<workspace_namespace>.svc:<runtime_port>` service. Pool
+  placement, takeover, and ring routing only consider live members belonging to
+  the sandbox's workspace. Deleting a managed workspace namespace untracks its
+  token rotation entry and disconnects any live supervisor sessions for that
+  workspace before deleting the namespace.
 
 ## Sandbox Resource
 

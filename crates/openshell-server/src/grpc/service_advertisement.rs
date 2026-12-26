@@ -1064,7 +1064,7 @@ pub mod test_support {
             }),
             ..Default::default()
         };
-        let endpoint = crate::supervisor_pool::app_registration::register(state, &hello)
+        let endpoint = crate::supervisor_pool::app_registration::register(state, &hello, None)
             .await
             .unwrap()
             .unwrap();
