@@ -202,8 +202,11 @@ mod linux {
             fs::create_dir_all(Path::new(DATA_MOUNT).join(directory))
                 .map_err(|error| format!("create writable layer: {error}"))?;
         }
-        let options =
-            format!("lowerdir={IMAGE_MOUNT},upperdir={DATA_MOUNT}/upper,workdir={DATA_MOUNT}/work");
+        // xino keeps overlay inode numbers unique across the image and data
+        // layers; the privileged guest's BPF LSM keys policy by (dev, ino).
+        let options = format!(
+            "lowerdir={IMAGE_MOUNT},upperdir={DATA_MOUNT}/upper,workdir={DATA_MOUNT}/work,xino=on"
+        );
         mount_fs(
             "overlay",
             NEW_ROOT,
