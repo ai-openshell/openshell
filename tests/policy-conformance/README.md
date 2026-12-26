@@ -24,3 +24,17 @@ remain in networking.
 All dependencies are test-only. Networking's `test-support` feature exposes
 engine-neutral probes without exposing internal DNS stores or credential fields.
 No product crate depends on this package.
+
+## HEAD under a GET rule
+
+YAML matches `HEAD` against `GET` in both allow and deny rules. Cedar compares
+the method literally. The REST scenarios record both directions of the difference.
+
+| Rule translated with `context.method == "GET"` | YAML decision for `HEAD` | Cedar decision for `HEAD` |
+| --- | --- | --- |
+| Allow rule with no other permit | Allow | Deny (stricter) |
+| Deny rule with a matching permit | Deny | Allow (weaker) |
+
+To match YAML, use `["GET", "HEAD"].contains(context.method)` in the Cedar
+`permit` or `forbid`. In `rest_get_deny_rule`, the corrected `forbid` blocks
+both methods under `/admin/**` and still allows `HEAD /public/x`.
