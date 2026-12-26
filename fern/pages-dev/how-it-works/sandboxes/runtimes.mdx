@@ -303,6 +303,8 @@ For injected mesh proxies, the administrator-owned
 preserves workload credential isolation. It is disabled by default. See
 [Istio](/kubernetes/istio) for the Istio CNI with sidecars example and compatibility limits.
 
+When the kubelet fails or evicts a workload Pod, the sandbox's `Ready=False/PodFailed` condition carries the Pod's reason and message (for example `Evicted: Pod ephemeral local storage usage exceeds the total limit of containers 1Gi.`) instead of the generic `Pod failed`, so the CLI error and `openshell sandbox get` name the real cause. The restart policy is unchanged, and the main-process result and last termination keep the same detail after the Pod is gone.
+
 <Warning>
 The cluster CNI must enforce `NetworkPolicy` in every sandbox namespace. Without it, sandbox pods can bypass OpenShell network policy.
 
