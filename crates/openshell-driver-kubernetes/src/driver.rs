@@ -4020,25 +4020,22 @@ impl KubernetesComputeDriver {
         Ok(Some(node_supervisor_pod_affinity(&target)))
     }
 
-    /// Create or validate this sandbox's egress allowance to the shared
-    /// supervisor and return the stored coordinates bound into its evidence.
+    /// Create or validate the namespace-wide egress allowance to the shared
+    /// supervisor and return the stored coordinates bound into each sandbox's
+    /// evidence.
     async fn ensure_sandbox_runtime_shared_control_policy(
         &self,
         namespace: &str,
         names: &SandboxRuntimeNames,
-        sandbox_id: &str,
         target: &SharedSupervisorTarget,
-        owner: OwnerReference,
     ) -> Result<VerifiedControlPolicy, KubernetesDriverError> {
         let policies: Api<NetworkPolicy> = Api::namespaced(self.client.clone(), namespace);
         let expected = shared_control_policy(
             namespace,
             names,
-            sandbox_id,
             &target.namespace,
             target.selector.clone(),
             target.address.port(),
-            owner,
         );
         create_or_validate_sandbox_runtime_fence(&policies, &expected).await?;
         let stored =
@@ -4121,13 +4118,7 @@ impl KubernetesComputeDriver {
             GenerationSupervisor::Shared { route } => {
                 let (shared, target) = self.shared_supervisor_target().await?;
                 let control_policy = self
-                    .ensure_sandbox_runtime_shared_control_policy(
-                        namespace,
-                        names,
-                        sandbox_id,
-                        &target,
-                        policy_owner,
-                    )
+                    .ensure_sandbox_runtime_shared_control_policy(namespace, names, &target)
                     .await?;
                 Ok(GenerationLaunchTarget::Shared {
                     shared: Box::new(shared),
