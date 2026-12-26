@@ -15,6 +15,15 @@ tests:
           path: metadata.name
           value: openshell-node-reader-my-namespace
 
+  - it: lets the gateway list DRA devices
+    asserts:
+      - contains:
+          path: rules
+          content:
+            apiGroups: ["resource.k8s.io"]
+            resources: ["deviceclasses", "resourceslices"]
+            verbs: ["list"]
+
   - it: restricts managed SSH policy mutation to its fixed name
     set:
       server.drivers.kubernetes.workspaceMode: managed
