@@ -459,6 +459,7 @@ network_policies:
                     None,
                     None,
                     None,
+                    None::<&PolicyDnsService>,
                 ))
                 .await;
                 drop(proxy);
@@ -962,6 +963,7 @@ network_policies:
                 None,
                 None,
                 None,
+                None::<&PolicyDnsService>,
             ))
             .await
         }

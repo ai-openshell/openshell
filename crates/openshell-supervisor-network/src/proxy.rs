@@ -39,9 +39,10 @@ use openshell_core::denial::DenialEvent;
 use openshell_core::endpoint_status::{
     EndpointObservationContext, EndpointObservationSender, EndpointResult,
 };
+#[cfg(test)]
+use openshell_core::net::connect_tcp_nodelay_best_effort;
 use openshell_core::net::{
-    connect_tcp_nodelay_best_effort, is_always_blocked_ip, is_internal_ip, is_link_local_ip,
-    set_tcp_nodelay_best_effort,
+    is_always_blocked_ip, is_internal_ip, is_link_local_ip, set_tcp_nodelay_best_effort,
 };
 use openshell_core::policy::ProxyPolicy;
 use openshell_core::provider_credentials::ProviderCredentialState;
@@ -141,7 +142,7 @@ fn is_reserved_relay_destination(destination: SocketAddr) -> bool {
 
 use self::destination::{
     DestinationDenial, DestinationDenialKind, DestinationRequest, DestinationValidationPlan,
-    build_validation_plan, validate_destination,
+    GuardedConnectError, build_validation_plan, connect_addrs_guarded, validate_destination,
 };
 use self::egress::{
     DecisionProvenance, EgressDecision, EgressIntent, EndpointDecision, IdentityUnavailableReason,
@@ -150,6 +151,156 @@ use self::egress::{
 
 const MAX_HEADER_BYTES: usize = 8192;
 const MEDIATION_ACCEPT_WINDOW: usize = 32;
+
+fn addrs_allowed_without_live_nat64_probe(addrs: &[SocketAddr]) -> bool {
+    !addrs.is_empty()
+        && addrs.iter().all(|addr| match addr.ip() {
+            IpAddr::V4(_) => true,
+            IpAddr::V6(v6) => {
+                v6.to_ipv4_mapped().is_some()
+                    || openshell_core::net::nat64::is_unambiguously_configured(v6)
+            }
+        })
+}
+
+async fn validate_destination_with_nat64<R: TrustedResolver>(
+    request: DestinationRequest<'_>,
+    policy_dns: Option<&PolicyDnsService<R>>,
+    pinned_nat64_epoch: Option<u64>,
+    is_mapped_transparent: bool,
+) -> std::result::Result<destination::UpstreamConnector, DestinationDenial> {
+    if is_mapped_transparent {
+        return validate_destination(request)
+            .await
+            .map(|connector| connector.with_nat64_epoch(pinned_nat64_epoch));
+    }
+    if request.host.parse::<std::net::Ipv4Addr>().is_ok() {
+        return validate_destination(request).await;
+    }
+    let nat64_unavailable = || {
+        DestinationDenial::new(
+            DestinationDenialKind::DeclaredEndpoint,
+            "NAT64 verification could not be confirmed before destination validation".to_string(),
+        )
+    };
+    let host_is_ipv6_literal = normalize_host_lookup_key(request.host)
+        .parse::<std::net::Ipv6Addr>()
+        .is_ok();
+    let (mut pre_epoch, mut pre_refresh_status) = match policy_dns {
+        Some(service) if host_is_ipv6_literal => service.ensure_nat64_current().await.map_or_else(
+            |_| (Some(service.nat64_epoch()), Some(false)),
+            |epoch| (Some(epoch), Some(true)),
+        ),
+        Some(service) => (Some(service.nat64_epoch()), None),
+        None => (None, None),
+    };
+    let mut connector = match validate_destination(request).await {
+        Ok(connector) => connector,
+        Err(denial)
+            if !host_is_ipv6_literal
+                && !matches!(denial.kind, DestinationDenialKind::Resolution)
+                && openshell_core::net::nat64::is_discovery_unverified() =>
+        {
+            let Some(service) = policy_dns else {
+                return Err(denial);
+            };
+            match service.ensure_nat64_current().await {
+                Ok(epoch) => {
+                    pre_epoch = Some(epoch);
+                    pre_refresh_status = Some(true);
+                    // Explicit proxy requests have no synthetic mapping. Apply
+                    // the same address policy, metadata and port checks under the
+                    // startup epoch before handing the pin to the connector.
+                    if let destination::AddressAuthorization::BackendPinnedGateway {
+                        expected_ip: ip,
+                        ..
+                    } = request.plan.address_authorization
+                        && service.startup_gateway(pre_epoch) == Some(ip)
+                    {
+                        service
+                            .with_current_nat64_epoch(pre_epoch, || {
+                                destination::filter_mapping_addresses(
+                                    request.plan,
+                                    request.host,
+                                    request.port,
+                                    &[ip],
+                                    Some(ip),
+                                )
+                            })
+                            .ok_or_else(nat64_unavailable)??;
+                        destination::UpstreamConnector::new(
+                            request.host,
+                            request.port,
+                            vec![SocketAddr::new(ip, request.port)],
+                        )
+                    } else {
+                        validate_destination(request).await?
+                    }
+                }
+                Err(_) => return Err(denial),
+            }
+        }
+        Err(denial) => return Err(denial),
+    };
+    if connector.addrs().iter().any(|addr| addr.ip().is_ipv6()) {
+        if let Some(service) = policy_dns {
+            match pre_refresh_status {
+                Some(false) => {
+                    if service.with_current_nat64_epoch(pre_epoch, || {
+                        addrs_allowed_without_live_nat64_probe(connector.addrs())
+                    }) != Some(true)
+                    {
+                        return Err(nat64_unavailable());
+                    }
+                }
+                Some(true) if service.with_current_nat64_epoch(pre_epoch, || ()).is_some() => {}
+                Some(true) | None => match service.ensure_nat64_current().await {
+                    Ok(refreshed) => {
+                        if Some(refreshed) != pre_epoch {
+                            pre_epoch = Some(refreshed);
+                            connector = validate_destination(request).await?;
+                        }
+                    }
+                    Err(_) => {
+                        if service.with_current_nat64_epoch(pre_epoch, || {
+                            addrs_allowed_without_live_nat64_probe(connector.addrs())
+                        }) != Some(true)
+                        {
+                            return Err(nat64_unavailable());
+                        }
+                    }
+                },
+            }
+        }
+        let nat64_epoch = connector
+            .addrs()
+            .iter()
+            .any(|addr| addr.ip().is_ipv6())
+            .then_some(pre_epoch)
+            .flatten();
+        Ok(connector.with_nat64_epoch(nat64_epoch))
+    } else {
+        Ok(connector)
+    }
+}
+
+async fn refresh_connector_nat64_epoch<R: TrustedResolver>(
+    policy_dns: Option<&PolicyDnsService<R>>,
+    expected_epoch: Option<u64>,
+    addrs: &[SocketAddr],
+) -> bool {
+    let (Some(service), Some(expected)) = (policy_dns, expected_epoch) else {
+        return true;
+    };
+    service.ensure_nat64_current().await.map_or_else(
+        |_| {
+            service.with_current_nat64_epoch(Some(expected), || {
+                addrs_allowed_without_live_nat64_probe(addrs)
+            }) == Some(true)
+        },
+        |current| current == expected,
+    )
+}
 
 struct NetworkOpenTimingGuard {
     timing: MediationTiming,
@@ -383,8 +534,7 @@ impl ProxyHandle {
         if let Some(ref ip) = *trusted_host_gateway {
             tracing::info!(
                 %ip,
-                "Trusted host gateway detected from /etc/hosts; \
-                 host-gateway aliases exempt from SSRF always-blocked check"
+                "Recorded host gateway from /etc/hosts for destination validation"
             );
         }
         let agent_proposals = policy_local_ctx
@@ -930,20 +1080,27 @@ async fn preauthorize_transparent_open(
             }
         }
     };
-    if let Some(plan) = pinned_plan {
-        decision.endpoint.destination = Some(plan);
+    let is_mapped_transparent = pinned_plan.is_some();
+    let pinned_nat64_epoch = pinned_plan.as_ref().and_then(|pinned| pinned.nat64_epoch);
+    if let Some(pinned) = pinned_plan {
+        decision.endpoint.destination = Some(pinned.plan);
     }
     let plan = decision
         .endpoint
         .destination
         .as_ref()
         .expect("destination plan hydrated");
-    let connector = match validate_destination(DestinationRequest {
-        host: &host,
-        port: destination.port(),
-        sandbox_entrypoint_pid: 0,
-        plan,
-    })
+    let connector = match validate_destination_with_nat64(
+        DestinationRequest {
+            host: &host,
+            port: destination.port(),
+            sandbox_entrypoint_pid: 0,
+            plan,
+        },
+        policy_dns.map(Arc::as_ref),
+        pinned_nat64_epoch,
+        is_mapped_transparent,
+    )
     .instrument(egress::resolve_span(&connect_span))
     .await
     {
@@ -962,8 +1119,38 @@ async fn preauthorize_transparent_open(
             return None;
         }
     };
-    if completion.send(TcpOpenDecision::RelayReady).is_err() {
-        return None;
+    let mut completion = Some(completion);
+    let mut send_ready = || {
+        completion
+            .take()
+            .expect("completion is available")
+            .send(TcpOpenDecision::RelayReady)
+            .is_ok()
+    };
+    let handoff_result = match policy_dns {
+        Some(service) => service.with_current_nat64_epoch(connector.nat64_epoch(), send_ready),
+        None => Some(send_ready()),
+    };
+    match handoff_result {
+        Some(true) => {}
+        Some(false) => return None,
+        None => {
+            let reason =
+                "NAT64 verification changed before transparent connection handoff".to_string();
+            warn!(%destination, %reason, "Denied staged transparent connection");
+            emit_staged_transparent_denial(
+                destination,
+                mapped_host,
+                &binary_identity,
+                &reason,
+                "transparent_tcp_destination_denied",
+                Some(decision.provenance()),
+            );
+            if let Some(completion) = completion {
+                let _ = completion.send(TcpOpenDecision::Denied(TcpOpenDenial::InvalidDestination));
+            }
+            return None;
+        }
     }
     Some((
         stream,
@@ -1123,6 +1310,16 @@ pub(crate) fn connect_destination_outcome_for_test(
         destination::AddressAuthorization::ExplicitAllowedIps(networks) => {
             validate_allowed_ips_for_resolved_addrs(host, port, &addrs, networks)
         }
+        destination::AddressAuthorization::PublicIpLiteral(ip) => {
+            reject_internal_resolved_addrs(host, &addrs).and_then(|()| {
+                validate_allowed_ips_for_resolved_addrs(
+                    host,
+                    port,
+                    &addrs,
+                    &[ipnet::IpNet::from(*ip)],
+                )
+            })
+        }
         destination::AddressAuthorization::ImplicitIpLiteral(ip) => {
             validate_allowed_ips_for_resolved_addrs(host, port, &addrs, &[ipnet::IpNet::from(*ip)])
         }
@@ -1256,6 +1453,12 @@ async fn resolve_transparent_target(
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct PinnedTransparentPlan {
+    plan: DestinationValidationPlan,
+    nat64_epoch: Option<u64>,
+}
+
 /// Pin a policy DNS destination to the mapping's addresses that `decision`'s
 /// hydrated destination rules permit. The mapping may predate the policy that
 /// made the decision; only its addresses are used. A mapping that expired
@@ -1265,26 +1468,58 @@ async fn pinned_transparent_plan<R: TrustedResolver>(
     dns: &PolicyDnsService<R>,
     destination: SocketAddr,
     decision: &EgressDecision,
-) -> std::result::Result<DestinationValidationPlan, MappingLookupError> {
+) -> std::result::Result<PinnedTransparentPlan, MappingLookupError> {
     let plan = decision
         .endpoint
         .destination
         .as_ref()
         .ok_or(MappingLookupError::InvalidMapping)?;
-    let pinned = dns
-        .lookup_for_pin(destination.ip(), destination.port())
-        .await?
-        .pinned_plan(plan)?;
-    let destination::AddressAuthorization::PinnedResolved(addresses) = pinned.address_authorization
-    else {
-        return Err(MappingLookupError::InvalidMapping);
-    };
-    destination::build_pinned_validation_plan(policy_admitted_addresses(
-        decision,
-        destination.port(),
-        addresses,
-    ))
-    .map_err(|_| MappingLookupError::InvalidMapping)
+    for _ in 0..2 {
+        let lookup = dns
+            .lookup_for_pin(destination.ip(), destination.port())
+            .await?;
+        let nat64_epoch = lookup.record.nat64_epoch;
+        let startup_gateway = match plan.address_authorization {
+            destination::AddressAuthorization::BackendPinnedGateway {
+                expected_ip: ip, ..
+            } => dns.startup_gateway(nat64_epoch).filter(|&pin| pin == ip),
+            _ => None,
+        };
+        let validated = dns.with_current_nat64_epoch(nat64_epoch, || {
+            if std::time::Instant::now() >= lookup.record.expires_at {
+                return Err(MappingLookupError::Expired);
+            }
+            let pinned = lookup.pinned_plan_for_gateway(plan, startup_gateway)?;
+            // The mapping filter already checked the backend pin against the
+            // captured policy, including any startup exception.
+            if matches!(
+                plan.address_authorization,
+                destination::AddressAuthorization::BackendPinnedGateway { .. }
+            ) {
+                return Ok(PinnedTransparentPlan {
+                    plan: pinned,
+                    nat64_epoch,
+                });
+            }
+            let destination::AddressAuthorization::PinnedResolved(addresses) =
+                pinned.address_authorization
+            else {
+                return Err(MappingLookupError::InvalidMapping);
+            };
+            destination::build_pinned_validation_plan(policy_admitted_addresses(
+                decision,
+                destination.port(),
+                addresses,
+            ))
+            .map(|plan| PinnedTransparentPlan { plan, nat64_epoch })
+            .map_err(|_| MappingLookupError::InvalidMapping)
+        });
+        match validated {
+            Some(Err(MappingLookupError::Expired)) | None => {}
+            Some(result) => return result,
+        }
+    }
+    Err(MappingLookupError::InvalidMapping)
 }
 
 fn policy_admitted_addresses(
@@ -1566,14 +1801,57 @@ async fn handle_transparent_tcp_connection(
         crate::l7::middleware::emit_middleware_uninspectable(&ctx, "transparent tcp", false);
     }
     let approved_real_ip_candidates = connector.addrs().to_vec();
+    let emit_stale_nat64 = || {
+        emit_transparent_mapping_denial(
+            workload_addr,
+            original,
+            Some(&host),
+            MappingLookupError::InvalidMapping,
+            Some(decision.provenance()),
+        );
+        emit_activity(&activity_tx, true, "transparent_tcp_mapping");
+    };
+    if !refresh_connector_nat64_epoch(
+        Some(dns.as_ref()),
+        connector.nat64_epoch(),
+        &approved_real_ip_candidates,
+    )
+    .await
+    {
+        emit_stale_nat64();
+        return Ok(());
+    }
     generation_guard.ensure_current()?;
     let dial_span = egress::dial_span(&connect_span);
-    let mut upstream =
-        dial_transparent_upstream(&upstream_proxy, &host, port, &approved_real_ip_candidates)
-            .instrument(dial_span.clone())
-            .await
-            .inspect_err(|_| egress::mark_error(&dial_span))
-            .into_diagnostic()?;
+    let mut upstream = match dial_transparent_upstream(
+        &upstream_proxy,
+        &host,
+        port,
+        &approved_real_ip_candidates,
+        Some(dns.as_ref()),
+        connector.nat64_epoch(),
+    )
+    .instrument(dial_span.clone())
+    .await
+    {
+        Ok(upstream) => upstream,
+        Err(GuardedConnectError::StaleNat64) => {
+            emit_stale_nat64();
+            return Ok(());
+        }
+        Err(GuardedConnectError::Io(error)) => {
+            egress::mark_error(&dial_span);
+            return Err(error).into_diagnostic();
+        }
+    };
+    if dns
+        .with_current_nat64_epoch(connector.nat64_epoch(), || ())
+        .is_none()
+    {
+        drop(upstream);
+        emit_stale_nat64();
+        return Ok(());
+    }
     drop(dial_span);
     drop(connect_span);
     let upstream_socket_peer = upstream.peer_addr().into_diagnostic()?;
@@ -1794,17 +2072,26 @@ async fn pin_transparent_tcp<R: TrustedResolver>(
         .map_err(TransparentPinRefusal::Destination)?;
     let generation_guard = relay::pin_policy_generation(network_engine, decision, None)
         .map_err(|_| TransparentPinRefusal::Mapping(MappingLookupError::PolicyChanged))?;
-    let plan = pinned_transparent_plan(dns, original, decision)
+    let pinned = pinned_transparent_plan(dns, original, decision)
         .await
         .map_err(TransparentPinRefusal::Mapping)?;
     let connector = validate_destination(DestinationRequest {
         host: &decision.intent.destination.host,
         port: original.port(),
         sandbox_entrypoint_pid: 0,
-        plan: &plan,
+        plan: &pinned.plan,
     })
     .await
-    .map_err(|_| TransparentPinRefusal::Mapping(MappingLookupError::InvalidMapping))?;
+    .map_err(|_| TransparentPinRefusal::Mapping(MappingLookupError::InvalidMapping))?
+    .with_nat64_epoch(pinned.nat64_epoch);
+    if dns
+        .with_current_nat64_epoch(connector.nat64_epoch(), || ())
+        .is_none()
+    {
+        return Err(TransparentPinRefusal::Mapping(
+            MappingLookupError::InvalidMapping,
+        ));
+    }
     Ok((generation_guard, connector))
 }
 
@@ -3114,6 +3401,7 @@ async fn handle_mediated_connection(
             denial_tx.as_ref(),
             activity_tx.as_ref(),
             endpoint_observation_tx,
+            policy_dns.as_deref(),
         ))
         .await;
     }
@@ -3269,11 +3557,12 @@ async fn handle_mediated_connection(
 
     let sandbox_entrypoint_pid = entrypoint_pid.load(Ordering::Acquire);
 
+    let mut pinned_nat64_epoch = None;
     if prevalidated_connector.is_none() {
         let destination_result = async {
             hydrate_destination_plan(&mut decision, *backend_host_gateway, *trusted_host_gateway)?;
             if let Some(destination) = mapped_transparent_destination {
-                let plan = match policy_dns.as_ref() {
+                let pinned = match policy_dns.as_ref() {
                     Some(service) => {
                         pinned_transparent_plan(service.as_ref(), destination, &decision).await
                     }
@@ -3283,7 +3572,8 @@ async fn handle_mediated_connection(
                     kind: DestinationDenialKind::DeclaredEndpoint,
                     reason: format!("transparent destination mapping is unavailable: {error}"),
                 })?;
-                decision.endpoint.destination = Some(plan);
+                pinned_nat64_epoch = pinned.nat64_epoch;
+                decision.endpoint.destination = Some(pinned.plan);
             }
             Ok::<(), DestinationDenial>(())
         }
@@ -3321,12 +3611,17 @@ async fn handle_mediated_connection(
     let connector = if let Some(connector) = prevalidated_connector {
         connector
     } else {
-        match validate_destination(DestinationRequest {
-            host: &raw_host,
-            port,
-            sandbox_entrypoint_pid,
-            plan: destination_plan,
-        })
+        match validate_destination_with_nat64(
+            DestinationRequest {
+                host: &raw_host,
+                port,
+                sandbox_entrypoint_pid,
+                plan: destination_plan,
+            },
+            policy_dns.as_deref(),
+            pinned_nat64_epoch,
+            mapped_transparent_destination.is_some(),
+        )
         .instrument(egress::resolve_span(&connect_span))
         .await
         {
@@ -3504,11 +3799,67 @@ async fn handle_mediated_connection(
         }
     }
 
+    let nat64_epoch_is_current = || {
+        policy_dns.as_ref().is_none_or(|service| {
+            service
+                .with_current_nat64_epoch(connector.nat64_epoch(), || ())
+                .is_some()
+        })
+    };
+    let deny_stale_nat64 = async |client: &mut tokio::io::BufReader<BoundaryDuplexStream>,
+                                  reason: &'static str| {
+        let denial = DestinationDenial {
+            kind: DestinationDenialKind::DeclaredEndpoint,
+            reason: reason.to_string(),
+        };
+        if let Some(observer) = connect_endpoint_observer.as_ref() {
+            observer.observe(endpoint_result_for_destination_failure(denial.kind));
+        }
+        deny_connect_destination(
+            client,
+            &denial,
+            workload_addr,
+            &host_lc,
+            port,
+            &binary_str,
+            &actor,
+            &decision,
+            &denial_tx,
+            &activity_tx,
+        )
+        .await
+    };
+    if !refresh_connector_nat64_epoch(
+        policy_dns.as_deref(),
+        connector.nat64_epoch(),
+        connector.addrs(),
+    )
+    .await
+    {
+        deny_stale_nat64(
+            &mut client,
+            "NAT64 verification changed before CONNECT handoff",
+        )
+        .await?;
+        return Ok(());
+    }
+
     let dial_span = egress::dial_span(&connect_span);
     let upstream_result = tokio::select! {
-        result = dial_upstream(&upstream_proxy, &host_lc, &raw_host_lc, port, connector.addrs())
-            .instrument(dial_span.clone()) => Some(result),
+        // The policy may have changed during NAT64 refresh. Check it before
+        // polling the dial future, which can immediately start a connection.
+        biased;
         () = connect_generation_guard.wait_until_stale() => None,
+        result = dial_upstream(
+            &upstream_proxy,
+            &host_lc,
+            &raw_host_lc,
+            port,
+            connector.addrs(),
+            policy_dns.as_deref(),
+            connector.nat64_epoch(),
+        )
+            .instrument(dial_span.clone()) => Some(result),
     };
     let Some(upstream_result) = upstream_result else {
         reject_stale_connect_policy(
@@ -3529,7 +3880,15 @@ async fn handle_mediated_connection(
     };
     let mut upstream = match upstream_result {
         Ok(upstream) => upstream,
-        Err(error) => {
+        Err(GuardedConnectError::StaleNat64) => {
+            deny_stale_nat64(
+                &mut client,
+                "NAT64 verification changed before CONNECT handoff",
+            )
+            .await?;
+            return Ok(());
+        }
+        Err(GuardedConnectError::Io(error)) => {
             egress::mark_error(&dial_span);
             if let Some(observer) = connect_endpoint_observer.as_ref() {
                 observer.observe(EndpointResult::TransportFailed);
@@ -3545,6 +3904,15 @@ async fn handle_mediated_connection(
             activity_tx.as_ref(),
             decision.provenance(),
             error,
+        )
+        .await?;
+        return Ok(());
+    }
+    if !nat64_epoch_is_current() {
+        drop(upstream);
+        deny_stale_nat64(
+            &mut client,
+            "NAT64 verification changed while CONNECT was dialing upstream",
         )
         .await?;
         return Ok(());
@@ -4650,34 +5018,57 @@ pub(crate) fn is_host_gateway_alias(host: &str) -> bool {
         .any(|alias| alias.eq_ignore_ascii_case(h))
 }
 
-/// Returns `true` if `ip` is a known cloud instance metadata endpoint that
-/// must never be exempted from SSRF blocking.
+/// A failed startup probe tells us nothing about the translator. Reject
+/// any backend pin that could reach metadata under any RFC 6052 layout.
+fn backend_pin_excludes_metadata(ip: IpAddr) -> bool {
+    let IpAddr::V6(v6) = ip else {
+        return false;
+    };
+    !CLOUD_METADATA_IPS.contains(&ip.to_canonical())
+        && v6 != std::net::Ipv6Addr::new(0xfd00, 0xec2, 0, 0, 0, 0, 0, 0x254)
+        && !openshell_core::net::nat64::Nat64Prefix::possible_ipv4_destinations(v6)
+            .any(|v4| CLOUD_METADATA_IPS.contains(&IpAddr::V4(v4)))
+}
+
+/// Block cloud metadata endpoints and addresses whose NAT64 classification
+/// is still unknown.
 ///
 /// IPv4-mapped IPv6 addresses (e.g. `::ffff:169.254.169.254`) and NAT64
 /// addresses (e.g. `64:ff9b::a9fe:a9fe`) are normalized to their embedded IPv4
 /// representation before comparison, so the invariant holds regardless of how
 /// the address is represented.
 fn is_cloud_metadata_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(_) => CLOUD_METADATA_IPS.contains(&ip),
-        IpAddr::V6(v6) => v6
-            .to_ipv4_mapped()
-            .or_else(|| openshell_core::net::nat64::embedded_ipv4(v6))
-            .is_some_and(|v4| CLOUD_METADATA_IPS.contains(&IpAddr::V4(v4))),
-    }
+    cloud_metadata_status(ip).unwrap_or(true)
 }
 
-/// Read the proxy's own `/etc/hosts` at startup and return the IP mapped to
-/// `host.openshell.internal`, if present and safe.
-///
-/// This is called once before user code runs, so the returned value is immune
-/// to later `/etc/hosts` tampering by sandbox workloads. Returns `None` if no
-/// entry exists, the entry cannot be parsed, or the mapped IP is a cloud
-/// metadata address.
+/// Unknown while discovery is unavailable. An unknown address cannot be
+/// published or dialed, but can still be remembered for later verification.
+fn cloud_metadata_status(ip: IpAddr) -> Option<bool> {
+    use openshell_core::net::nat64::{self, Classification};
+    let canonical = match ip.to_canonical() {
+        v4 @ IpAddr::V4(_) => v4,
+        IpAddr::V6(v6) => match nat64::classify(v6) {
+            Classification::Native => return Some(false),
+            Classification::Translated(v4) => IpAddr::V4(v4),
+            Classification::Unverified => return None,
+        },
+    };
+    Some(CLOUD_METADATA_IPS.contains(&canonical))
+}
+
+/// Remember the link-local address for `host.openshell.internal` before
+/// sandbox code can change `/etc/hosts`. Reject known metadata addresses at
+/// startup. If NAT64 discovery is pending, DNS publication and connection
+/// checks must verify the saved address before use.
 #[cfg(any(target_os = "linux", test))]
 pub(crate) fn detect_trusted_host_gateway() -> Option<IpAddr> {
     let contents = std::fs::read_to_string("/etc/hosts").ok()?;
-    let ips = parse_hosts_file_for_host(&contents, "host.openshell.internal");
+    trusted_host_gateway_from_hosts(&contents)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn trusted_host_gateway_from_hosts(contents: &str) -> Option<IpAddr> {
+    let ips = parse_hosts_file_for_host(contents, "host.openshell.internal");
 
     // Multiple distinct IPs for the alias is unexpected — compute drivers
     // always inject exactly one. Warn loudly so operators can diagnose the
@@ -4697,7 +5088,9 @@ pub(crate) fn detect_trusted_host_gateway() -> Option<IpAddr> {
 
     let ip = ips.into_iter().next()?;
 
-    if is_cloud_metadata_ip(ip) {
+    // Pin only the startup file's link-local candidate. Publication and
+    // connection checks still deny it until discovery is verified.
+    if cloud_metadata_status(ip) == Some(true) {
         warn!(
             %ip,
             "host.openshell.internal resolves to a cloud metadata IP; \
@@ -5058,42 +5451,63 @@ fn validate_declared_endpoint_resolved_addrs(
 /// Both paths return a [`upstream_proxy::PrefixedStream`]: for proxied
 /// dials it replays any tunneled bytes that arrived in the same read as the
 /// CONNECT response; for direct dials it is a plain passthrough.
-async fn dial_upstream(
+async fn dial_upstream<R: TrustedResolver>(
     upstream_proxy: &Option<UpstreamProxyConfig>,
     host_lc: &str,
     raw_host_lc: &str,
     port: u16,
     addrs: &[SocketAddr],
-) -> std::io::Result<upstream_proxy::PrefixedStream> {
+    policy_dns: Option<&PolicyDnsService<R>>,
+    nat64_epoch: Option<u64>,
+) -> Result<upstream_proxy::PrefixedStream, GuardedConnectError> {
     if let Some(cfg) = upstream_proxy.as_ref() {
         return match cfg.decision(host_lc, port, addrs) {
             upstream_proxy::ProxyDecision::Proxy(endpoint) => {
-                metrics::connect(Route::Proxy, async {
+                metrics::connect_guarded(Route::Proxy, async {
                     if cfg.connect_by_hostname() {
-                        upstream_proxy::connect_via(
+                        upstream_proxy::connect_via_guarded(
                             endpoint,
                             raw_host_lc,
                             port,
                             upstream_proxy::ConnectTarget::Hostname,
+                            policy_dns,
+                            nat64_epoch,
                         )
                         .await
                     } else {
                         // Try every validated address in order, as on the direct path.
-                        upstream_proxy::connect_via_validated(endpoint, host_lc, port, addrs).await
+                        upstream_proxy::connect_via_validated_guarded(
+                            endpoint,
+                            host_lc,
+                            port,
+                            addrs,
+                            policy_dns,
+                            nat64_epoch,
+                        )
+                        .await
                     }
                 })
                 .await
             }
-            upstream_proxy::ProxyDecision::Direct(direct_addrs) => dial_direct(&direct_addrs).await,
+            upstream_proxy::ProxyDecision::Direct(direct_addrs) => {
+                dial_direct(&direct_addrs, policy_dns, nat64_epoch).await
+            }
         };
     }
-    dial_direct(addrs).await
+    dial_direct(addrs, policy_dns, nat64_epoch).await
 }
 
-async fn dial_direct(addrs: &[SocketAddr]) -> std::io::Result<upstream_proxy::PrefixedStream> {
-    metrics::connect(Route::Direct, connect_tcp_nodelay_best_effort(addrs))
-        .await
-        .map(upstream_proxy::PrefixedStream::without_prefix)
+async fn dial_direct<R: TrustedResolver>(
+    addrs: &[SocketAddr],
+    policy_dns: Option<&PolicyDnsService<R>>,
+    nat64_epoch: Option<u64>,
+) -> Result<upstream_proxy::PrefixedStream, GuardedConnectError> {
+    metrics::connect_guarded(
+        Route::Direct,
+        connect_addrs_guarded(addrs, policy_dns, nat64_epoch),
+    )
+    .await
+    .map(upstream_proxy::PrefixedStream::without_prefix)
 }
 
 /// Dial a policy-DNS-correlated transparent TCP destination.
@@ -5103,25 +5517,36 @@ async fn dial_direct(addrs: &[SocketAddr]) -> std::io::Result<upstream_proxy::Pr
 /// receive one of the resolver-approved addresses so it cannot perform a
 /// second, policy-bypassing DNS resolution.
 #[cfg(target_os = "linux")]
-async fn dial_transparent_upstream(
+async fn dial_transparent_upstream<R: TrustedResolver>(
     upstream_proxy: &Option<UpstreamProxyConfig>,
     host_lc: &str,
     port: u16,
     addrs: &[SocketAddr],
-) -> std::io::Result<upstream_proxy::PrefixedStream> {
+    policy_dns: Option<&PolicyDnsService<R>>,
+    nat64_epoch: Option<u64>,
+) -> Result<upstream_proxy::PrefixedStream, GuardedConnectError> {
     if let Some(cfg) = upstream_proxy.as_ref() {
         return match cfg.decision(host_lc, port, addrs) {
             upstream_proxy::ProxyDecision::Proxy(endpoint) => {
-                metrics::connect(
+                metrics::connect_guarded(
                     Route::Proxy,
-                    upstream_proxy::connect_via_validated(endpoint, host_lc, port, addrs),
+                    upstream_proxy::connect_via_validated_guarded(
+                        endpoint,
+                        host_lc,
+                        port,
+                        addrs,
+                        policy_dns,
+                        nat64_epoch,
+                    ),
                 )
                 .await
             }
-            upstream_proxy::ProxyDecision::Direct(direct_addrs) => dial_direct(&direct_addrs).await,
+            upstream_proxy::ProxyDecision::Direct(direct_addrs) => {
+                dial_direct(&direct_addrs, policy_dns, nat64_epoch).await
+            }
         };
     }
-    dial_direct(addrs).await
+    dial_direct(addrs, policy_dns, nat64_epoch).await
 }
 
 /// Resolve a host:port using the supervisor resolver, then reject if any
@@ -5912,7 +6337,7 @@ async fn inject_token_grant_for_forward_request(
 // Many distinct, non-related context parameters are required for forward proxy
 // dispatch; bundling them into a struct would just shift the noise into call sites.
 #[allow(clippy::too_many_arguments)]
-async fn handle_forward_proxy(
+async fn handle_forward_proxy<R: TrustedResolver>(
     method: &str,
     target_uri: &str,
     buf: &[u8],
@@ -5932,6 +6357,7 @@ async fn handle_forward_proxy(
     denial_tx: Option<&mpsc::UnboundedSender<DenialEvent>>,
     activity_tx: Option<&ActivitySender>,
     endpoint_observation_tx: Option<EndpointObservationSender>,
+    policy_dns: Option<&PolicyDnsService<R>>,
 ) -> Result<()> {
     Box::pin(crate::l7::correlation::scope_connection(
         handle_forward_proxy_inner(
@@ -5954,13 +6380,14 @@ async fn handle_forward_proxy(
             denial_tx,
             activity_tx,
             endpoint_observation_tx,
+            policy_dns,
         ),
     ))
     .await
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn handle_forward_proxy_inner(
+async fn handle_forward_proxy_inner<R: TrustedResolver>(
     method: &str,
     target_uri: &str,
     buf: &[u8],
@@ -5980,6 +6407,7 @@ async fn handle_forward_proxy_inner(
     denial_tx: Option<&mpsc::UnboundedSender<DenialEvent>>,
     activity_tx: Option<&ActivitySender>,
     endpoint_observation_tx: Option<EndpointObservationSender>,
+    policy_dns: Option<&PolicyDnsService<R>>,
 ) -> Result<()> {
     let endpoint_observation_context = endpoint_observation_tx
         .as_ref()
@@ -6924,12 +7352,17 @@ async fn handle_forward_proxy_inner(
         egress::resolve_span(&connect_span)
     };
     correlation.inspection(Timer::pause);
-    let resolved = validate_destination(DestinationRequest {
-        host: &raw_host,
-        port,
-        sandbox_entrypoint_pid,
-        plan: destination_plan,
-    })
+    let resolved = validate_destination_with_nat64(
+        DestinationRequest {
+            host: &raw_host,
+            port,
+            sandbox_entrypoint_pid,
+            plan: destination_plan,
+        },
+        policy_dns,
+        None,
+        false,
+    )
     .instrument(resolve_span.clone())
     .await;
     correlation.inspection(Timer::resume);
@@ -7423,6 +7856,9 @@ async fn handle_forward_proxy_inner(
         _ => rewritten,
     };
 
+    // A refresh can yield even when it returns the same NAT64 epoch.
+    let nat64_current =
+        refresh_connector_nat64_epoch(policy_dns, connector.nat64_epoch(), connector.addrs()).await;
     if let Err(e) = forward_generation_guard.ensure_current() {
         warn!(
             host = %host_lc,
@@ -7445,6 +7881,54 @@ async fn handle_forward_proxy_inner(
         )
         .await;
     }
+    let nat64_epoch_is_current = || {
+        policy_dns.is_none_or(|service| {
+            service
+                .with_current_nat64_epoch(connector.nat64_epoch(), || ())
+                .is_some()
+        })
+    };
+    let deny_stale_nat64 =
+        async |client: &mut ProxyClient,
+               session: Option<openshell_supervisor_middleware::WebSocketSession>,
+               reason: &'static str| {
+            if let Some(session) = session {
+                session
+                    .end(openshell_core::proto::MiddlewareSessionEndReason::Cancellation)
+                    .await;
+            }
+            let denial = DestinationDenial {
+                kind: DestinationDenialKind::DeclaredEndpoint,
+                reason: reason.to_string(),
+            };
+            deny_forward_destination(
+                client,
+                &connect_span,
+                &denial,
+                workload_addr,
+                method,
+                &host_lc,
+                port,
+                &telemetry_path,
+                &binary_str,
+                &actor,
+                policy_str,
+                &decision,
+                denial_tx,
+                activity_tx,
+                request_correlation,
+            )
+            .await
+        };
+    if !nat64_current {
+        deny_stale_nat64(
+            client,
+            middleware_session.take(),
+            "NAT64 verification changed before forward proxy handoff",
+        )
+        .await?;
+        return Ok(());
+    }
     // Plain-HTTP requests dial the destination directly: only TLS (CONNECT)
     // tunnels chain through the corporate proxy, since plain-HTTP forwarding
     // would need absolute-form requests rather than a CONNECT tunnel. Dial
@@ -7456,9 +7940,10 @@ async fn handle_forward_proxy_inner(
         egress::dial_span(&connect_span)
     };
     correlation.inspection(Timer::pause);
-    let dial_result = metrics::connect(Route::Direct, connector.connect())
-        .instrument(dial_span.clone())
-        .await;
+    let dial_result =
+        metrics::connect_guarded(Route::Direct, connector.connect_guarded(policy_dns))
+            .instrument(dial_span.clone())
+            .await;
     correlation.inspection(Timer::resume);
     let mut upstream = match dial_result {
         Ok(s) => {
@@ -7467,7 +7952,17 @@ async fn handle_forward_proxy_inner(
             }
             s
         }
-        Err(e) => {
+        Err(GuardedConnectError::StaleNat64) => {
+            drop(dial_span);
+            deny_stale_nat64(
+                client,
+                middleware_session.take(),
+                "NAT64 verification changed before forward proxy handoff",
+            )
+            .await?;
+            return Ok(());
+        }
+        Err(GuardedConnectError::Io(e)) => {
             egress::mark_error(&dial_span);
             if inspected {
                 correlation.finish_inspection(Outcome::from_io(&e));
@@ -7514,6 +8009,16 @@ async fn handle_forward_proxy_inner(
             return Ok(());
         }
     };
+    if !nat64_epoch_is_current() {
+        drop(upstream);
+        deny_stale_nat64(
+            client,
+            middleware_session.take(),
+            "NAT64 verification changed while forward proxy was dialing upstream",
+        )
+        .await?;
+        return Ok(());
+    }
     drop(dial_span);
     drop(connect_span);
 
@@ -8709,6 +9214,7 @@ process: { run_as_user: sandbox, run_as_group: sandbox }
                     policy_generation: generation,
                     ttl: std::time::Duration::from_secs(30),
                     pinned_addresses: vec!["203.0.113.8".parse().unwrap()],
+                    nat64_epoch: None,
                 },
                 generation,
                 std::time::Instant::now(),
@@ -9115,6 +9621,7 @@ process: { run_as_user: sandbox, run_as_group: sandbox }
 
     #[tokio::test]
     async fn staged_transparent_pins_preserve_process_destination_authorization() {
+        let _nat64_guard = crate::test_support::lock_nat64_test().await;
         for (family, private, public, second_public) in [
             (
                 crate::policy_dns::AddressFamily::Ipv4,
@@ -9194,6 +9701,7 @@ process: {{ run_as_user: sandbox, run_as_group: sandbox }}
                                 policy_generation: engine.current_generation(),
                                 ttl: std::time::Duration::from_secs(30),
                                 pinned_addresses,
+                                nat64_epoch: None,
                             },
                             engine.current_generation(),
                             std::time::Instant::now(),
@@ -9399,7 +9907,10 @@ process: {{ run_as_user: sandbox, run_as_group: sandbox }}
 
         assert_eq!(
             pinned_transparent_plan(&dns, mapped_destination, &decide("db.example", 5432)).await,
-            Ok(pinned.clone())
+            Ok(PinnedTransparentPlan {
+                plan: pinned.clone(),
+                nat64_epoch: None,
+            })
         );
         assert!(matches!(
             pinned_transparent_plan(
@@ -9424,8 +9935,1141 @@ process: {{ run_as_user: sandbox, run_as_group: sandbox }}
         assert!(matches!(reloaded.action, NetworkAction::Allow { .. }));
         assert_eq!(
             pinned_transparent_plan(&dns, mapped_destination, &reloaded).await,
-            Ok(pinned)
+            Ok(PinnedTransparentPlan {
+                plan: pinned,
+                nat64_epoch: None,
+            })
         );
+    }
+
+    struct EpochSwitchResolver {
+        epoch: std::sync::atomic::AtomicU64,
+        answer: Option<IpAddr>,
+        switch_on_call: usize,
+        guard_calls: std::sync::atomic::AtomicUsize,
+        new_prefix: Option<openshell_core::net::nat64::Nat64Prefix>,
+    }
+
+    impl EpochSwitchResolver {
+        fn new(
+            answer: Option<IpAddr>,
+            switch_on_call: usize,
+            new_prefix: Option<openshell_core::net::nat64::Nat64Prefix>,
+        ) -> Self {
+            Self {
+                epoch: std::sync::atomic::AtomicU64::new(1),
+                answer,
+                switch_on_call,
+                guard_calls: std::sync::atomic::AtomicUsize::new(0),
+                new_prefix,
+            }
+        }
+    }
+
+    impl TrustedResolver for EpochSwitchResolver {
+        async fn resolve(
+            &self,
+            _: &crate::policy_dns::NormalizedName,
+            _: crate::policy_dns::AddressFamily,
+        ) -> std::result::Result<
+            crate::policy_dns::TrustedAnswer,
+            crate::policy_dns::TrustedResolveError,
+        > {
+            let Some(answer) = self.answer else {
+                return Err(crate::policy_dns::TrustedResolveError::NoData);
+            };
+            Ok(crate::policy_dns::TrustedAnswer {
+                addresses: vec![answer],
+                ttl: std::time::Duration::from_mins(1),
+                config_epoch: None,
+                nat64_epoch: Some(self.epoch.load(Ordering::Acquire)),
+            })
+        }
+
+        fn nat64_epoch(&self) -> u64 {
+            self.epoch.load(Ordering::Acquire)
+        }
+
+        fn with_current_nat64_epoch<T>(&self, expected: u64, f: impl FnOnce() -> T) -> Option<T> {
+            let call = self.guard_calls.fetch_add(1, Ordering::AcqRel) + 1;
+            if call == self.switch_on_call {
+                if let Some(prefix) = self.new_prefix {
+                    openshell_core::net::nat64::replace_discovered_prefixes(vec![prefix]);
+                }
+                self.epoch.fetch_add(1, Ordering::AcqRel);
+            }
+            (self.nat64_epoch() == expected).then(f)
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn guarded_connect_retries_unsupported_family_only_while_epoch_is_current() {
+        let _guard = crate::test_support::lock_nat64_test().await;
+        let engine = Arc::new(
+            native_identity_engine(
+                include_str!("../data/sandbox-policy.rego"),
+                POLICY_DNS_OPEN_POLICY,
+            )
+            .unwrap(),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ipv4 = listener.local_addr().unwrap();
+        let ipv6 = "[::1]:80".parse().unwrap();
+        let attempts = std::cell::RefCell::new(Vec::new());
+        let dial = async |addr: SocketAddr| {
+            attempts.borrow_mut().push(addr);
+            if addr.is_ipv6() {
+                return Err(std::io::Error::from_raw_os_error(libc::EAFNOSUPPORT));
+            }
+            tokio::net::TcpSocket::new_v4()?.connect(addr).await
+        };
+        let service = |switch_on_call| {
+            PolicyDnsService::new(
+                engine.clone(),
+                EpochSwitchResolver::new(None, switch_on_call, None),
+                policy_dns_test_store(),
+                None,
+            )
+        };
+        let addrs = [ipv6, ipv4];
+        let dns = service(usize::MAX);
+        let stream = destination::connect_each_guarded(&addrs, &dns, 1, &dial)
+            .await
+            .unwrap();
+        assert_eq!(stream.peer_addr().unwrap(), ipv4);
+        assert!(stream.nodelay().unwrap());
+        assert_eq!(attempts.take(), addrs);
+
+        // The resolver changes after the first error, before the IPv4 dial.
+        let revoked = service(2);
+        assert!(matches!(
+            destination::connect_each_guarded(&addrs, &revoked, 1, &dial).await,
+            Err(GuardedConnectError::StaleNat64)
+        ));
+        assert_eq!(attempts.take(), [ipv6]);
+    }
+
+    #[tokio::test]
+    async fn pinned_transparent_plan_refuses_nat64_epoch_change_during_validation() {
+        let _nat64_guard = crate::test_support::lock_nat64_test().await;
+        let rego = include_str!("../data/sandbox-policy.rego");
+        let opa = Arc::new(native_identity_engine(rego, POLICY_DNS_OPEN_POLICY).unwrap());
+        let engine = PolicyEngine::from(opa.clone());
+        let metadata_under_new_prefix: IpAddr = "3fff:7601::a9fe:a9fe".parse().unwrap();
+        let new_prefix: openshell_core::net::nat64::Nat64Prefix = "3fff:7601::/96".parse().unwrap();
+        let setup = |switch_on_call: usize| {
+            let engine = engine.clone();
+            let opa = Arc::clone(&opa);
+            async move {
+                openshell_core::net::nat64::replace_discovered_prefixes(Vec::new());
+                let dns = PolicyDnsService::new(
+                    engine.clone(),
+                    EpochSwitchResolver::new(
+                        Some(metadata_under_new_prefix),
+                        switch_on_call,
+                        Some(new_prefix),
+                    ),
+                    policy_dns_test_store(),
+                    None,
+                );
+                let mapped = dns
+                    .answer_query(
+                        "db.example",
+                        crate::policy_dns::AddressFamily::Ipv6,
+                        std::time::Instant::now(),
+                    )
+                    .await
+                    .unwrap();
+                let destination = SocketAddr::new(mapped.address, 5432);
+                let (open, _) = staged_curl_open(destination, opa.current_generation());
+                let mut decision = authorize_supplied_identity(
+                    &engine,
+                    &BinaryIdentityCache::new(),
+                    EgressIntent::connect("db.example".to_string(), 5432),
+                    &open.binary_identity,
+                );
+                hydrate_destination_plan(&mut decision, None, None).unwrap();
+                (dns, destination, decision)
+            }
+        };
+
+        // Call 1: answer_query publication; Call 2: pinned_transparent_plan validation;
+        // Call 3: post-validate_destination handoff check in pin_transparent_tcp.
+        let (dns, destination, decision) = setup(2).await;
+        assert!(
+            pinned_transparent_plan(&dns, destination, &decision)
+                .await
+                .is_err()
+        );
+
+        let (dns, destination, mut decision) = setup(3).await;
+        assert!(matches!(
+            pin_transparent_tcp(&dns, &engine, None, destination, &mut decision).await,
+            Err(TransparentPinRefusal::Mapping(
+                MappingLookupError::InvalidMapping
+            ))
+        ));
+    }
+
+    async fn discovery_server(
+        start_failed: bool,
+        translated: bool,
+    ) -> (SocketTrustedResolver, JoinHandle<()>) {
+        use crate::policy_dns::{dns_response, spawn_mock_dns};
+        use hickory_proto::op::ResponseCode;
+        use hickory_proto::rr::{RData, Record, rdata::AAAA};
+        let fail = AtomicBool::new(start_failed);
+        let (addr, _, server) = spawn_mock_dns(move |req| {
+            assert_eq!(req.queries[0].name.to_ascii(), "ipv4only.arpa.");
+            if fail.swap(false, Ordering::AcqRel) {
+                return Some(dns_response(req, ResponseCode::ServFail, vec![]));
+            }
+            let records = if translated {
+                vec![Record::from_rdata(
+                    req.queries[0].name.clone(),
+                    120,
+                    RData::AAAA(AAAA("3fff:7608::c000:aa".parse().unwrap())),
+                )]
+            } else {
+                vec![]
+            };
+            Some(dns_response(req, ResponseCode::NoError, records))
+        })
+        .await;
+        (SocketTrustedResolver::new(addr), server)
+    }
+
+    async fn check_literal_after_discovery(host: &str, port: u16, translated: bool) {
+        use openshell_core::net::nat64;
+        let _guard = crate::test_support::lock_nat64_test().await;
+        nat64::replace_discovered_prefixes(Vec::new());
+        if !translated {
+            nat64::mark_discovery_unverified();
+        }
+        let plan = build_validation_plan(host, host, None, None, &[], false, None).unwrap();
+        let (resolver, task) = discovery_server(false, translated).await;
+        let engine = Arc::new(
+            native_identity_engine(
+                include_str!("../data/sandbox-policy.rego"),
+                POLICY_DNS_OPEN_POLICY,
+            )
+            .unwrap(),
+        );
+        let service = PolicyDnsService::new(engine, resolver, policy_dns_test_store(), None);
+        let denied = validate_destination_with_nat64(
+            DestinationRequest {
+                host,
+                port,
+                sandbox_entrypoint_pid: 0,
+                plan: &plan,
+            },
+            Some(&service),
+            None,
+            false,
+        )
+        .await
+        .is_err();
+        assert!(!nat64::is_discovery_unverified());
+        if translated {
+            assert_eq!(
+                nat64::embedded_ipv4(host.parse().unwrap()),
+                Some(Ipv4Addr::new(10, 0, 0, 5))
+            );
+        }
+        let fresh = build_validation_plan(host, host, None, None, &[], false, None);
+        if let Ok(fresh) = fresh {
+            assert!(
+                validate_destination(DestinationRequest {
+                    host,
+                    port,
+                    sandbox_entrypoint_pid: 0,
+                    plan: &fresh
+                })
+                .await
+                .is_err()
+            );
+        }
+        task.abort();
+        assert!(
+            denied,
+            "a plan made before discovery accepted {host}:{port} while the fresh plan denied it"
+        );
+    }
+
+    #[tokio::test]
+    async fn resolver_reload_translated_private_literal() {
+        check_literal_after_discovery("3fff:7608::a00:5", 443, true).await;
+    }
+
+    #[tokio::test]
+    async fn resolver_reload_recovered_literal_port() {
+        check_literal_after_discovery("2001:4860:4860::8888", 6443, false).await;
+    }
+
+    #[tokio::test]
+    async fn startup_gateway_pin_rechecks_authorization_and_epoch_before_dial() {
+        use crate::policy_dns::{AddressFamily, GatewayPin, dns_response, spawn_mock_dns};
+        use hickory_proto::op::ResponseCode;
+        let _guard = crate::test_support::lock_nat64_test().await;
+        let recovered = Arc::new(AtomicBool::new(false));
+        let ready = recovered.clone();
+        let (server, _, task) = spawn_mock_dns(move |request| {
+            assert_eq!(request.queries[0].name.to_ascii(), "ipv4only.arpa.");
+            let status = if ready.load(Ordering::Acquire) {
+                ResponseCode::NoError
+            } else {
+                ResponseCode::ServFail
+            };
+            Some(dns_response(request, status, vec![]))
+        })
+        .await;
+        let resolver = SocketTrustedResolver::new(server);
+        assert!(resolver.discover_nat64().await.is_err());
+        let engine = Arc::new(
+            native_identity_engine(
+                include_str!("../data/sandbox-policy.rego"),
+                HOST_GATEWAY_CURL_POLICY,
+            )
+            .unwrap(),
+        );
+        let host = "host.openshell.internal";
+        let gateway: IpAddr = "fd00:10::5054:ff:fe12:3456".parse().unwrap();
+        let dns = PolicyDnsService::new(
+            engine.clone(),
+            resolver.clone(),
+            policy_dns_test_store(),
+            Some(GatewayPin::Backend(gateway)),
+        );
+        let answer = dns
+            .answer_query(host, AddressFamily::Ipv6, std::time::Instant::now())
+            .await
+            .unwrap();
+        let target = SocketAddr::new(answer.address, 8080);
+        let mut decision = direct_decision(&engine, host, 8080);
+        assert!(matches!(decision.action, NetworkAction::Allow { .. }));
+        hydrate_destination_plan(&mut decision, Some(gateway), None).unwrap();
+        let pinned = pinned_transparent_plan(&dns, target, &decision)
+            .await
+            .unwrap();
+        assert_eq!(
+            pinned.plan.address_authorization,
+            destination::AddressAuthorization::PinnedResolved(vec![gateway])
+        );
+        let epoch = pinned.nat64_epoch.unwrap();
+        let addrs = [SocketAddr::new(gateway, 8080)];
+        let explicit = DestinationRequest {
+            host,
+            port: 8080,
+            sandbox_entrypoint_pid: 0,
+            plan: decision.endpoint.destination.as_ref().unwrap(),
+        };
+        let connector = validate_destination_with_nat64(explicit, Some(&dns), None, false)
+            .await
+            .expect("explicit proxy requests must honor the same backend pin");
+        assert_eq!(connector.addrs(), &addrs);
+        assert_eq!(connector.nat64_epoch(), Some(epoch));
+        assert!(
+            validate_destination_with_nat64(
+                DestinationRequest {
+                    port: 10250,
+                    ..explicit
+                },
+                Some(&dns),
+                None,
+                false,
+            )
+            .await
+            .is_err()
+        );
+        assert!(refresh_connector_nat64_epoch(Some(&dns), Some(epoch), &addrs).await);
+        recovered.store(true, Ordering::Release);
+        assert!(resolver.discover_nat64().await.unwrap().is_empty());
+        assert!(!refresh_connector_nat64_epoch(Some(&dns), Some(epoch), &addrs).await);
+        assert!(matches!(
+            connect_addrs_guarded(&addrs, Some(&dns), Some(epoch)).await,
+            Err(GuardedConnectError::StaleNat64)
+        ));
+        let fresh = pinned_transparent_plan(&dns, target, &decision)
+            .await
+            .unwrap();
+        assert_ne!(fresh.nat64_epoch, Some(epoch));
+        assert_eq!(fresh.plan, pinned.plan);
+        task.abort();
+    }
+
+    #[cfg(feature = "experimental")]
+    const CEDAR_GATEWAY_ENDPOINT: &str = r#"(
+    principal is Sandbox::Process,
+    action == Sandbox::Action::"NetworkConnect",
+    resource == Sandbox::NetworkEndpoint::"host.openshell.internal:8080"
+)"#;
+
+    #[cfg(feature = "experimental")]
+    #[tokio::test]
+    async fn cedar_startup_gateway_pin_survives_discovery_servfail() {
+        use crate::policy_dns::startup_servfail_resolver;
+
+        let _guard = crate::test_support::lock_nat64_test().await;
+        let gateway: IpAddr = "fd00:10::5054:ff:fe12:3456".parse().unwrap();
+        let host = "host.openshell.internal";
+        let endpoint = CEDAR_GATEWAY_ENDPOINT;
+        let condition = r#"when { context has destination_ip &&
+    context.destination_ip.isInRange(ip("fd00:10::5054:ff:fe12:3456/128")) }"#;
+        let permit = format!("permit {endpoint};");
+        let restricted = format!("permit {endpoint} {condition};");
+        let conflicting = restricted.replace("3456/128", "3457/128");
+        for (source, provider_range, gateway_allowed, pin_allowed) in [
+            (
+                format!("{permit} forbid {endpoint} {condition};"),
+                None,
+                false,
+                false,
+            ),
+            (format!("{restricted} {conflicting}"), None, true, false),
+            (permit.clone(), Some("fd00:11::/64"), true, false),
+            (permit.clone(), Some("fd00:10::/64"), true, true),
+            (permit, None, true, true),
+            (restricted, None, true, true),
+        ] {
+            let (resolver, backup, tasks) = startup_servfail_resolver().await;
+            let cedar = Arc::new(provider_range.map_or_else(
+                || crate::cedar_only::CedarOnlyEngine::from_policy_str(&source).unwrap(),
+                |range| destination::tests::cedar_with_provider(&source, host, 8080, &[range]),
+            ));
+            check_cedar_gateway(
+                &resolver,
+                gateway,
+                cedar,
+                gateway_allowed,
+                pin_allowed,
+                pin_allowed.then_some(backup),
+            )
+            .await;
+            for task in tasks {
+                task.abort();
+            }
+        }
+    }
+
+    #[cfg(feature = "experimental")]
+    #[tokio::test]
+    async fn cedar_startup_gateway_provider_ranges_on_classified_addresses() {
+        use crate::policy_dns::startup_servfail_resolver;
+        use openshell_core::net::nat64;
+
+        let _guard = crate::test_support::lock_nat64_test().await;
+        // A configured prefix is usable even while discovery returns SERVFAIL.
+        nat64::register_network_prefix("3fff:7540::/96".parse().unwrap());
+        let (resolver, _, tasks) = startup_servfail_resolver().await;
+        let configured = "3fff:7540::5db8:d822".parse().unwrap();
+        assert!(nat64::is_unambiguously_configured(configured));
+        check_gateway_provider_ranges(&resolver, IpAddr::V6(configured), "3fff:7540::/96").await;
+        assert!(nat64::is_discovery_unverified());
+        for task in tasks {
+            task.abort();
+        }
+
+        // A successful probe retires the startup exception for a native gateway.
+        let (resolver, task) = discovery_server(true, false).await;
+        assert!(resolver.discover_nat64().await.is_err());
+        assert!(resolver.discover_nat64().await.unwrap().is_empty());
+        let native = "fd00:10::5054:ff:fe12:3456".parse().unwrap();
+        assert_eq!(nat64::classify(native), nat64::Classification::Native);
+        check_gateway_provider_ranges(&resolver, IpAddr::V6(native), "fd00:10::/64").await;
+        task.abort();
+    }
+
+    #[cfg(feature = "experimental")]
+    async fn check_gateway_provider_ranges(
+        resolver: &SocketTrustedResolver,
+        gateway: IpAddr,
+        matching_range: &str,
+    ) {
+        let permit = format!("permit {CEDAR_GATEWAY_ENDPOINT};");
+        for (range, allowed) in [(matching_range, true), ("fd00:11::/64", false)] {
+            let cedar = destination::tests::cedar_with_provider(
+                &permit,
+                "host.openshell.internal",
+                8080,
+                &[range],
+            );
+            check_cedar_gateway(resolver, gateway, Arc::new(cedar), true, allowed, None).await;
+        }
+    }
+
+    #[cfg(feature = "experimental")]
+    async fn check_cedar_gateway(
+        resolver: &SocketTrustedResolver,
+        gateway: IpAddr,
+        cedar: Arc<crate::cedar_only::CedarOnlyEngine>,
+        gateway_allowed: bool,
+        pin_allowed: bool,
+        backup: Option<SocketAddr>,
+    ) {
+        use crate::policy_dns::{AddressFamily, GatewayPin, NormalizedName};
+
+        let host = "host.openshell.internal";
+        let generation = cedar.current_generation();
+        let engine = PolicyEngine::from(cedar);
+        let dns = PolicyDnsService::new(
+            engine.clone(),
+            resolver.clone(),
+            policy_dns_test_store(),
+            Some(GatewayPin::Backend(gateway)),
+        );
+        let answer = dns
+            .answer_query(host, AddressFamily::Ipv6, std::time::Instant::now())
+            .await
+            .expect("the backend gateway alias should have a synthetic AAAA address");
+        let target = SocketAddr::new(answer.address, 8080);
+        let (open, _) = staged_curl_open(target, generation);
+        let epoch = dns.nat64_epoch();
+        let mut authorized = Vec::new();
+        for intent in [
+            EgressIntent::transparent_tcp(host.into(), 8080),
+            EgressIntent::connect(host.into(), 8080),
+            EgressIntent::forward_http(host.into(), 8080),
+        ] {
+            let transport = intent.transport;
+            let mut decision = authorize_supplied_identity(
+                &engine,
+                &BinaryIdentityCache::new(),
+                intent,
+                &open.binary_identity,
+            );
+            assert!(matches!(decision.action, NetworkAction::Allow { .. }));
+            let policy = decision.endpoint.destination_policy.as_ref().unwrap();
+            assert_eq!(policy.allows_gateway(gateway).unwrap(), gateway_allowed);
+            if !gateway_allowed {
+                assert!(hydrate_destination_plan(&mut decision, Some(gateway), None).is_err());
+                continue;
+            }
+            let connector =
+                startup_gateway_connector(&dns, &engine, gateway, target, &mut decision).await;
+            assert_eq!(
+                connector.is_some(),
+                pin_allowed,
+                "{transport:?} returned the wrong connector decision for gateway {gateway}"
+            );
+            if let Some(connector) = connector {
+                assert_eq!(connector.addrs(), &[SocketAddr::new(gateway, 8080)]);
+                assert_eq!(connector.nat64_epoch(), Some(epoch));
+                authorized.push((decision, connector));
+            }
+        }
+        if let Some(backup) = backup {
+            // Promote a backup that also returns SERVFAIL for NAT64 discovery.
+            resolver
+                .resolve(
+                    &NormalizedName::parse("svc.example").unwrap(),
+                    AddressFamily::Ipv4,
+                )
+                .await
+                .unwrap();
+            assert_eq!(resolver.servers_snapshot()[0], backup);
+            for (mut decision, connector) in authorized {
+                assert!(
+                    !refresh_connector_nat64_epoch(
+                        Some(&dns),
+                        connector.nat64_epoch(),
+                        connector.addrs()
+                    )
+                    .await
+                );
+                assert!(
+                    startup_gateway_connector(&dns, &engine, gateway, target, &mut decision)
+                        .await
+                        .is_none()
+                );
+            }
+        }
+    }
+
+    // Stop at authorization. A failed socket connection would mask a bad pin.
+    #[cfg(feature = "experimental")]
+    async fn startup_gateway_connector(
+        dns: &PolicyDnsService,
+        engine: &PolicyEngine,
+        gateway: IpAddr,
+        target: SocketAddr,
+        decision: &mut EgressDecision,
+    ) -> Option<destination::UpstreamConnector> {
+        if decision.intent.transport == egress::EgressTransport::TransparentTcp {
+            return pin_transparent_tcp(dns, engine, Some(gateway), target, decision)
+                .await
+                .ok()
+                .map(|(_, connector)| connector);
+        }
+        hydrate_destination_plan(decision, Some(gateway), None).unwrap();
+        validate_destination_with_nat64(
+            DestinationRequest {
+                host: &decision.intent.destination.host,
+                port: target.port(),
+                sandbox_entrypoint_pid: 0,
+                plan: decision.endpoint.destination.as_ref().unwrap(),
+            },
+            Some(dns),
+            None,
+            false,
+        )
+        .await
+        .ok()
+    }
+
+    #[tokio::test]
+    async fn startup_hosts_gateway_recovers_after_servfail() {
+        use crate::policy_dns::{AddressFamily, Nat64Setup};
+        let _guard = crate::test_support::lock_nat64_test().await;
+        let (resolver, task) = discovery_server(true, false).await;
+        let setup = Nat64Setup::apply(Vec::new(), &resolver).await;
+        assert!(setup.discovery_error.is_some());
+        let host = "host.openshell.internal";
+        let ip: IpAddr = "fe80::1".parse().unwrap();
+        let pin = trusted_host_gateway_from_hosts("fe80::1 host.openshell.internal\n");
+        assert!(
+            is_cloud_metadata_ip(ip),
+            "unverified IPv6 must still fail closed"
+        );
+        assert_eq!(
+            trusted_host_gateway_from_hosts("169.254.169.254 host.openshell.internal\n"),
+            None
+        );
+        assert_eq!(
+            trusted_host_gateway_from_hosts("::ffff:169.254.169.254 host.openshell.internal\n"),
+            None
+        );
+        assert_eq!(
+            trusted_host_gateway_from_hosts("fd00::1 host.openshell.internal\n"),
+            None
+        );
+        let plan = build_validation_plan(host, host, None, pin, &[], true, None).unwrap();
+        assert!(destination::filter_resolved_addresses(&plan, host, 5432, &[ip]).is_err());
+        let engine = Arc::new(
+            native_identity_engine(
+                include_str!("../data/sandbox-policy.rego"),
+                &POLICY_DNS_OPEN_POLICY.replace("db.example", host),
+            )
+            .unwrap(),
+        );
+        let dns = PolicyDnsService::new(
+            engine,
+            resolver.clone(),
+            policy_dns_test_store(),
+            pin.map(crate::policy_dns::GatewayPin::Hosts),
+        );
+        let answer = dns
+            .answer_query(host, AddressFamily::Ipv6, std::time::Instant::now())
+            .await;
+        assert!(resolver.discover_nat64().await.unwrap().is_empty());
+        let live = trusted_host_gateway_from_hosts("fe80::1 host.openshell.internal\n");
+        assert_eq!(live, Some(ip));
+        task.abort();
+        let answer = answer
+            .unwrap_or_else(|err| panic!("startup pin {pin:?}, after recovery {live:?}: {err:?}"));
+        let mapping = dns.lookup_for_pin(answer.address, 5432).await.unwrap();
+        assert_eq!(mapping.record.pinned_addresses, [ip]);
+    }
+
+    #[tokio::test]
+    async fn resolver_reload_standalone_dns_recovery() {
+        use crate::policy_dns::Nat64Setup;
+        let _guard = crate::test_support::lock_nat64_test().await;
+        let (resolver, task) = discovery_server(true, false).await;
+        let setup = Nat64Setup::apply(Vec::new(), &resolver).await;
+        assert!(setup.discovery_error.is_some());
+        assert!(openshell_core::net::nat64::is_discovery_unverified());
+        let host = "2001:4860:4860::8888";
+        let engine = PolicyEngine::from(Arc::new(
+            native_identity_engine(
+                include_str!("../data/sandbox-policy.rego"),
+                POLICY_DNS_OPEN_POLICY,
+            )
+            .unwrap(),
+        ));
+        let service = PolicyDnsService::for_proxy(None, &engine, Some(resolver.clone())).unwrap();
+        let validate = || async {
+            let plan = build_validation_plan(host, host, None, None, &[], true, None).unwrap();
+            validate_destination_with_nat64::<SocketTrustedResolver>(
+                DestinationRequest {
+                    host,
+                    port: 443,
+                    sandbox_entrypoint_pid: 0,
+                    plan: &plan,
+                },
+                service.as_deref(),
+                None,
+                false,
+            )
+            .await
+            .is_ok()
+        };
+        let recovered = validate().await;
+        assert!(resolver.discover_nat64().await.unwrap().is_empty());
+        assert!(
+            validate().await,
+            "manual discovery should restore native IPv6"
+        );
+        task.abort();
+        assert!(
+            recovered,
+            "the proxy with no policy DNS runtime did not reprobe after SERVFAIL"
+        );
+    }
+
+    #[tokio::test]
+    async fn forward_proxy_refuses_nat64_epoch_change_before_and_after_dial() {
+        struct StaleRefreshResolver {
+            epoch: std::sync::atomic::AtomicU64,
+            new_prefix: openshell_core::net::nat64::Nat64Prefix,
+        }
+
+        impl TrustedResolver for StaleRefreshResolver {
+            async fn resolve(
+                &self,
+                _: &crate::policy_dns::NormalizedName,
+                _: crate::policy_dns::AddressFamily,
+            ) -> std::result::Result<
+                crate::policy_dns::TrustedAnswer,
+                crate::policy_dns::TrustedResolveError,
+            > {
+                Err(crate::policy_dns::TrustedResolveError::NoData)
+            }
+
+            async fn ensure_nat64_current(
+                &self,
+            ) -> std::result::Result<u64, crate::policy_dns::TrustedResolveError> {
+                openshell_core::net::nat64::replace_discovered_prefixes(vec![self.new_prefix]);
+                Ok(self.epoch.fetch_add(1, Ordering::AcqRel) + 1)
+            }
+
+            fn nat64_epoch(&self) -> u64 {
+                self.epoch.load(Ordering::Acquire)
+            }
+        }
+
+        struct TimeoutNat64Resolver {
+            ensure_calls: Arc<std::sync::atomic::AtomicUsize>,
+        }
+
+        impl TrustedResolver for TimeoutNat64Resolver {
+            async fn resolve(
+                &self,
+                _: &crate::policy_dns::NormalizedName,
+                _: crate::policy_dns::AddressFamily,
+            ) -> std::result::Result<
+                crate::policy_dns::TrustedAnswer,
+                crate::policy_dns::TrustedResolveError,
+            > {
+                Err(crate::policy_dns::TrustedResolveError::Timeout)
+            }
+
+            async fn ensure_nat64_current(
+                &self,
+            ) -> std::result::Result<u64, crate::policy_dns::TrustedResolveError> {
+                self.ensure_calls.fetch_add(1, Ordering::AcqRel);
+                Err(crate::policy_dns::TrustedResolveError::Timeout)
+            }
+
+            fn nat64_epoch(&self) -> u64 {
+                7
+            }
+        }
+
+        struct RevokeOnRefresh {
+            engine: Arc<OpaEngine>,
+            calls: Arc<std::sync::atomic::AtomicUsize>,
+        }
+
+        impl TrustedResolver for RevokeOnRefresh {
+            async fn resolve(
+                &self,
+                _: &crate::policy_dns::NormalizedName,
+                _: crate::policy_dns::AddressFamily,
+            ) -> std::result::Result<
+                crate::policy_dns::TrustedAnswer,
+                crate::policy_dns::TrustedResolveError,
+            > {
+                unreachable!("the backend supplies the gateway IP")
+            }
+
+            async fn ensure_nat64_current(
+                &self,
+            ) -> std::result::Result<u64, crate::policy_dns::TrustedResolveError> {
+                if self.calls.fetch_add(1, Ordering::AcqRel) == 1 {
+                    tokio::task::yield_now().await;
+                    self.engine
+                        .reload(
+                            include_str!("../data/sandbox-policy.rego"),
+                            &policy_with_native_executable_paths(POLICY_DNS_OPEN_POLICY),
+                        )
+                        .unwrap();
+                }
+                Ok(self.nat64_epoch())
+            }
+        }
+
+        enum Denial {
+            Destination(&'static str),
+            Policy,
+        }
+
+        async fn run_case<R: TrustedResolver>(
+            rego: &str,
+            identity: &std::result::Result<ContractBinaryIdentity, ResolveError>,
+            policy_yaml: String,
+            host_header: String,
+            backend_gw: Option<IpAddr>,
+            make_resolver: impl FnOnce(Arc<OpaEngine>) -> R,
+            expected: Denial,
+        ) {
+            let engine = Arc::new(native_identity_engine(rego, &policy_yaml).unwrap());
+            let resolver = make_resolver(engine.clone());
+            let dns = PolicyDnsService::new(
+                PolicyEngine::from(engine.clone()),
+                resolver,
+                policy_dns_test_store(),
+                None,
+            );
+            let (mut app, proxy) = tokio::io::duplex(8192);
+            let mut proxy: ProxyClient = tokio::io::BufReader::new(Box::new(proxy));
+            let (denial_tx, mut denial_rx) = mpsc::unbounded_channel();
+            let target = format!("http://{host_header}/v1/test");
+            let request = format!(
+                "GET {target} HTTP/1.1\r\nHost: {host_header}\r\nConnection: close\r\n\r\n"
+            );
+            let (result, response) = tokio::join!(
+                async {
+                    let res = Box::pin(handle_forward_proxy(
+                        "GET",
+                        &target,
+                        request.as_bytes(),
+                        request.len(),
+                        &mut proxy,
+                        Some(identity),
+                        Some((
+                            "192.0.2.20:42123".parse().unwrap(),
+                            "192.0.2.10:3128".parse().unwrap(),
+                        )),
+                        engine.into(),
+                        Arc::new(BinaryIdentityCache::new()),
+                        Arc::new(AtomicU32::new(0)),
+                        None,
+                        AgentProposals::default(),
+                        Arc::new(backend_gw),
+                        Arc::new(None),
+                        None,
+                        None,
+                        Some(&denial_tx),
+                        None,
+                        None,
+                        Some(&dns),
+                    ))
+                    .await;
+                    drop(proxy);
+                    res
+                },
+                async {
+                    let mut buf = Vec::new();
+                    app.read_to_end(&mut buf).await.unwrap();
+                    buf
+                },
+            );
+            result.unwrap();
+            let response_text = String::from_utf8_lossy(&response);
+            assert!(
+                response_text.starts_with("HTTP/1.1 403 Forbidden\r\n"),
+                "{response_text}"
+            );
+            match expected {
+                Denial::Destination(reason) => {
+                    assert!(response_text.contains("ssrf_denied"), "{response_text}");
+                    let denial = denial_rx.try_recv().expect("denial emitted");
+                    assert!(
+                        denial.deny_reason.contains(reason),
+                        "{}",
+                        denial.deny_reason
+                    );
+                }
+                Denial::Policy => {
+                    assert!(response_text.contains("policy_denied"), "{response_text}");
+                }
+            }
+        }
+
+        let _nat64_guard = crate::test_support::lock_nat64_test().await;
+        openshell_core::net::nat64::replace_discovered_prefixes(Vec::new());
+        let rego = include_str!("../data/sandbox-policy.rego");
+        let identity = Ok(ContractBinaryIdentity {
+            executable: ContractExecutableIdentity {
+                path: executable_path("/usr/bin/curl"),
+                digest: Some("00".repeat(32).parse().unwrap()),
+            },
+            ancestors: Vec::new(),
+            cmdline_paths: Vec::new(),
+            process: None,
+        });
+
+        // 1. Stale NAT64 state is refreshed before explicit IPv6 forward-proxy
+        //    validation so a newly discovered prefix denies metadata translation.
+        run_case(
+            rego,
+            &identity,
+            r#"
+network_policies:
+  ipv6_stale:
+    name: ipv6_stale
+    endpoints:
+      - host: "3fff:7602::a9fe:a9fe"
+        port: 8080
+        allowed_ips: ["3fff:7602::a9fe:a9fe/128"]
+    binaries:
+      - path: /usr/bin/curl
+"#
+            .to_string(),
+            "[3fff:7602::a9fe:a9fe]:8080".to_string(),
+            None,
+            |_| StaleRefreshResolver {
+                epoch: std::sync::atomic::AtomicU64::new(1),
+                new_prefix: "3fff:7602::/96".parse().unwrap(),
+            },
+            Denial::Destination("always-blocked address"),
+        )
+        .await;
+        openshell_core::net::nat64::replace_discovered_prefixes(Vec::new());
+
+        // 2. Pre-dial NAT64 transition at the guarded connect(2) boundary
+        //    denies the IPv6 forward request without initiating a TCP dial.
+        let Ok(listener) = TcpListener::bind((Ipv6Addr::LOCALHOST, 0)).await else {
+            run_case(
+                rego,
+                &identity,
+                r#"
+network_policies:
+  ipv6_plain:
+    name: ipv6_plain
+    endpoints:
+      - host: "2001:db8:40::1"
+        port: 8080
+        allowed_ips: ["2001:db8:40::1/128"]
+    binaries:
+      - path: /usr/bin/curl
+"#
+                .to_string(),
+                "[2001:db8:40::1]:8080".to_string(),
+                None,
+                |_| EpochSwitchResolver::new(None, 1, None),
+                Denial::Destination("NAT64 verification changed before forward proxy handoff"),
+            )
+            .await;
+            return;
+        };
+        let port = listener.local_addr().unwrap().port();
+        let gateway_policy = format!(
+            r#"
+network_policies:
+  ipv6_gateway:
+    name: ipv6_gateway
+    endpoints:
+      - host: host.openshell.internal
+        port: {port}
+    binaries:
+      - path: /usr/bin/curl
+"#
+        );
+        run_case(
+            rego,
+            &identity,
+            gateway_policy.clone(),
+            format!("host.openshell.internal:{port}"),
+            Some(IpAddr::V6(Ipv6Addr::LOCALHOST)),
+            |_| EpochSwitchResolver::new(None, 1, None),
+            Denial::Destination("NAT64 verification changed before forward proxy handoff"),
+        )
+        .await;
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), listener.accept())
+                .await
+                .is_err(),
+            "stale pre-dial epoch must never initiate a TCP connection"
+        );
+
+        // Revoking the gateway during the refresh must prevent even a TCP
+        // handshake, including when the NAT64 epoch stays the same.
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        run_case(
+            rego,
+            &identity,
+            gateway_policy.clone(),
+            format!("host.openshell.internal:{port}"),
+            Some(IpAddr::V6(Ipv6Addr::LOCALHOST)),
+            |engine| RevokeOnRefresh {
+                engine,
+                calls: calls.clone(),
+            },
+            Denial::Policy,
+        )
+        .await;
+        assert_eq!(calls.load(Ordering::Acquire), 2);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(100), listener.accept())
+                .await
+                .is_err(),
+            "the upstream received TCP contact after the policy was revoked during NAT64 refresh"
+        );
+
+        // 3. Post-dial NAT64 transition drops the IPv6 upstream before relaying bytes.
+        let ((), upstream_bytes) = tokio::join!(
+            run_case(
+                rego,
+                &identity,
+                gateway_policy,
+                format!("host.openshell.internal:{port}"),
+                Some(IpAddr::V6(Ipv6Addr::LOCALHOST)),
+                |_| EpochSwitchResolver::new(None, 2, None),
+                Denial::Destination(
+                    "NAT64 verification changed while forward proxy was dialing upstream"
+                ),
+            ),
+            async {
+                let (mut upstream, _) = listener.accept().await.unwrap();
+                let mut received = Vec::new();
+                upstream.read_to_end(&mut received).await.unwrap();
+                received
+            },
+        );
+        assert_eq!(upstream_bytes, Vec::<u8>::new());
+
+        // 4. When NAT64 discovery is unverified and times out, pure IPv4 and
+        //    unambiguous operator-configured NAT64 IPv6 still succeed while
+        //    unconfigured IPv6 fails closed.
+        openshell_core::net::nat64::register_network_prefix("3fff:7603::/96".parse().unwrap());
+        openshell_core::net::nat64::mark_discovery_unverified();
+        let timeout_engine = Arc::new(
+            native_identity_engine(
+                rego,
+                r#"
+network_policies:
+  fallback_v4_v6:
+    name: fallback_v4_v6
+    endpoints:
+      - host: "93.184.216.34"
+        port: 443
+      - host: "3fff:7603::5db8:d822"
+        port: 443
+      - host: "2001:db8:40::1"
+        port: 443
+    binaries:
+      - path: /usr/bin/curl
+"#,
+            )
+            .unwrap(),
+        );
+        let timeout_ensure_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let timeout_dns = PolicyDnsService::new(
+            PolicyEngine::from(timeout_engine),
+            TimeoutNat64Resolver {
+                ensure_calls: Arc::clone(&timeout_ensure_calls),
+            },
+            policy_dns_test_store(),
+            None,
+        );
+        let v4_plan = build_validation_plan(
+            "93.184.216.34",
+            "93.184.216.34",
+            None,
+            None,
+            &[],
+            false,
+            None,
+        )
+        .unwrap();
+        let v4_connector = validate_destination_with_nat64(
+            DestinationRequest {
+                host: "93.184.216.34",
+                port: 443,
+                sandbox_entrypoint_pid: 0,
+                plan: &v4_plan,
+            },
+            Some(&timeout_dns),
+            None,
+            false,
+        )
+        .await
+        .expect("pure IPv4 must not fail when NAT64 probe times out");
+        assert_eq!(v4_connector.nat64_epoch(), None);
+        assert_eq!(
+            timeout_ensure_calls.load(Ordering::Acquire),
+            0,
+            "pure IPv4 validation must not stall on NAT64 discovery"
+        );
+
+        let v6_configured_plan = build_validation_plan(
+            "3fff:7603::5db8:d822",
+            "3fff:7603::5db8:d822",
+            None,
+            None,
+            &[],
+            false,
+            None,
+        )
+        .unwrap();
+        let v6_unconfigured_plan = build_validation_plan(
+            "2606:2800:220:1:248:1893:25c8:1946",
+            "2606:2800:220:1:248:1893:25c8:1946",
+            None,
+            None,
+            &[],
+            true,
+            None,
+        )
+        .unwrap();
+        for unverified in [true, false] {
+            if unverified {
+                openshell_core::net::nat64::mark_discovery_unverified();
+            } else {
+                openshell_core::net::nat64::replace_discovered_prefixes(Vec::new());
+            }
+            let v6_configured = validate_destination_with_nat64(
+                DestinationRequest {
+                    host: "3fff:7603::5db8:d822",
+                    port: 443,
+                    sandbox_entrypoint_pid: 0,
+                    plan: &v6_configured_plan,
+                },
+                Some(&timeout_dns),
+                None,
+                false,
+            )
+            .await
+            .expect("configured NAT64 prefix should remain usable while discovery times out");
+            assert_eq!(v6_configured.nat64_epoch(), Some(7));
+            assert!(
+                refresh_connector_nat64_epoch(
+                    Some(&timeout_dns),
+                    v6_configured.nat64_epoch(),
+                    v6_configured.addrs(),
+                )
+                .await
+            );
+
+            assert!(
+                validate_destination_with_nat64(
+                    DestinationRequest {
+                        host: "2606:2800:220:1:248:1893:25c8:1946",
+                        port: 443,
+                        sandbox_entrypoint_pid: 0,
+                        plan: &v6_unconfigured_plan,
+                    },
+                    Some(&timeout_dns),
+                    None,
+                    false,
+                )
+                .await
+                .is_err()
+            );
+        }
+        openshell_core::net::nat64::replace_discovered_prefixes(Vec::new());
     }
 
     /// Whether a staged curl open to `destination` is admitted, and the
@@ -10960,6 +12604,7 @@ network_policies:
             AddressFamily, NormalizedName, PublishRequest, ResolvedEndpointStore, StoreConfig,
             SyntheticPools,
         };
+        let _nat64_guard = crate::test_support::lock_nat64_test().await;
 
         let engine = Arc::new(
             OpaEngine::from_strings(
@@ -11004,6 +12649,7 @@ process:
                     policy_generation: engine.current_generation(),
                     ttl: std::time::Duration::from_secs(30),
                     pinned_addresses: vec![upstream],
+                    nat64_epoch: None,
                 },
                 engine.current_generation(),
                 std::time::Instant::now(),
@@ -11205,6 +12851,7 @@ process:
         use hickory_proto::op::{Message, ResponseCode};
         use hickory_proto::rr::{RData, RecordType};
         use openshell_isolation_interface::contract::{DnsTransport, PendingDnsQuery};
+        let _nat64_guard = crate::test_support::lock_nat64_test().await;
 
         let engine = Arc::new(
             OpaEngine::from_strings(
@@ -11504,6 +13151,7 @@ process:
         use hickory_proto::op::Message;
         use hickory_proto::rr::RecordType;
         use openshell_isolation_interface::contract::{DnsTransport, PendingDnsQuery};
+        let _nat64_guard = crate::test_support::lock_nat64_test().await;
 
         // Nothing listens here, so every upstream exchange fails.
         let closed = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
@@ -12549,7 +14197,7 @@ network_policies:
                         Some(("192.0.2.20:42123".parse().unwrap(), "192.0.2.10:3128".parse().unwrap())),
                         engine.into(), Arc::new(BinaryIdentityCache::new()), Arc::new(AtomicU32::new(0)),
                         None, AgentProposals::default(), Arc::new(None), Arc::new(None),
-                        None, None, None, None, None,
+                        None, None, None, None, None, None::<&PolicyDnsService>,
                     )).await;
                     drop(proxy);
                     result
@@ -12673,6 +14321,7 @@ network_policies:
                 None,
                 Some(&activity),
                 None,
+                None::<&PolicyDnsService>,
             ))
             .await
             .unwrap();
@@ -12870,6 +14519,7 @@ network_policies:
                     None,
                     None,
                     None,
+                    None::<&PolicyDnsService>,
                 )),
             ))
             .await
@@ -13029,6 +14679,7 @@ when {{
                 None,
                 None,
                 None,
+                None::<&PolicyDnsService>,
             )),
         ))
         .await
@@ -13138,6 +14789,7 @@ network_policies:
                 None,
                 None,
                 None,
+                None::<&PolicyDnsService>,
             )),
         )
         .await
@@ -13257,6 +14909,7 @@ network_policies:
                 None,
                 None,
                 None,
+                None::<&PolicyDnsService>,
             )),
         )
         .await
@@ -13385,6 +15038,7 @@ network_policies:
                 None,
                 None,
                 None,
+                None::<&PolicyDnsService>,
             )),
         )
         .await
@@ -13528,6 +15182,7 @@ network_policies:
                 None,
                 None,
                 None,
+                None::<&PolicyDnsService>,
             ))
             .await
         });
@@ -13635,6 +15290,8 @@ network_policies:
             "api.example.com.",
             443,
             &[], // addrs unused in the hostname branch
+            None::<&PolicyDnsService>,
+            None,
         )
         .await
         .unwrap();
@@ -13988,10 +15645,16 @@ network_policies:
         .unwrap();
         let approved = "203.0.113.27:6379".parse().unwrap();
 
-        let stream =
-            dial_transparent_upstream(&Some(config), "redis.openshell.demo", 6379, &[approved])
-                .await
-                .unwrap();
+        let stream = dial_transparent_upstream(
+            &Some(config),
+            "redis.openshell.demo",
+            6379,
+            &[approved],
+            None::<&PolicyDnsService>,
+            None,
+        )
+        .await
+        .unwrap();
         let request = String::from_utf8(request_rx.await.unwrap()).unwrap();
 
         assert!(request.starts_with("CONNECT 203.0.113.27:6379 HTTP/1.1\r\n"));
@@ -15821,6 +17484,7 @@ network_policies:
 
     #[test]
     fn test_allows_ipv6_public() {
+        let _nat64_guard = crate::test_support::lock_nat64_test_blocking();
         // 2001:4860:4860::8888 (Google DNS)
         assert!(!is_internal_ip(IpAddr::V6(Ipv6Addr::new(
             0x2001, 0x4860, 0x4860, 0, 0, 0, 0, 0x8888
@@ -16078,12 +17742,14 @@ network_policies:
 
     #[test]
     fn test_is_cloud_metadata_ip_blocks_nat64_metadata() {
+        let _nat64_guard = crate::test_support::lock_nat64_test_blocking();
         assert!(is_cloud_metadata_ip("64:ff9b::a9fe:a9fe".parse().unwrap()));
         assert!(!is_cloud_metadata_ip("64:ff9b::a9fe:102".parse().unwrap()));
     }
 
     #[test]
     fn test_nat64_answers_follow_ipv4_ssrf_tiers() {
+        let _nat64_guard = crate::test_support::lock_nat64_test_blocking();
         let addr = |raw: &str| vec![SocketAddr::new(raw.parse().unwrap(), 443)];
         // DNS64 answer wrapping 10.1.2.3: internal without allowed_ips.
         assert!(
@@ -16135,7 +17801,11 @@ network_policies:
 
     #[test]
     fn test_is_cloud_metadata_ip_allows_other_ipv4_mapped_link_local() {
-        // Other IPv4-mapped link-local addresses are NOT metadata.
+        let _guard = crate::test_support::lock_nat64_test_blocking();
+        openshell_core::net::nat64::mark_discovery_unverified();
+        assert!(is_cloud_metadata_ip(
+            "::ffff:169.254.169.254".parse().unwrap()
+        ));
         let mapped = Ipv4Addr::new(169, 254, 1, 2).to_ipv6_mapped();
         assert!(
             !is_cloud_metadata_ip(IpAddr::V6(mapped)),
@@ -16193,6 +17863,7 @@ network_policies:
 
     #[test]
     fn test_detect_trusted_host_gateway_rejects_loopback_v6() {
+        let _guard = crate::test_support::lock_nat64_test_blocking();
         let ip = IpAddr::V6(Ipv6Addr::LOCALHOST);
         assert!(!is_cloud_metadata_ip(ip));
         assert!(!is_link_local_ip(ip));
@@ -16617,6 +18288,7 @@ network_policies:
 
     #[test]
     fn test_always_blocked_allows_public() {
+        let _nat64_guard = crate::test_support::lock_nat64_test_blocking();
         assert!(!is_always_blocked_ip(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8))));
         assert!(!is_always_blocked_ip(IpAddr::V6(Ipv6Addr::new(
             0x2001, 0x4860, 0x4860, 0, 0, 0, 0, 0x8888

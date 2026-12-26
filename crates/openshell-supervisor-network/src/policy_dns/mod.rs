@@ -17,6 +17,11 @@
     reason = "the policy DNS boundary retains metrics and helpers for later runtime integrations"
 )]
 
+#[cfg(all(test, feature = "experimental"))]
+pub(crate) use resolver::tests::startup_servfail_resolver;
+#[cfg(test)]
+pub(crate) use resolver::tests::{dns_response, spawn_mock_dns};
+
 mod egress;
 mod name;
 mod resolver;
@@ -36,7 +41,7 @@ pub(crate) use store::{
 
 use crate::policy_engine::PolicyEngine;
 use crate::proxy::destination::{
-    DestinationDenialKind, build_validation_plan, filter_resolved_addresses,
+    DestinationDenialKind, build_validation_plan, filter_mapping_addresses,
 };
 use crate::proxy::is_host_gateway_alias;
 use crate::telemetry::egress_emit;
@@ -85,6 +90,20 @@ pub(crate) enum PolicyDnsError {
     Policy(String),
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum GatewayPin {
+    Backend(IpAddr),
+    Hosts(IpAddr),
+}
+
+impl GatewayPin {
+    fn address(self) -> IpAddr {
+        match self {
+            Self::Backend(ip) | Self::Hosts(ip) => ip,
+        }
+    }
+}
+
 /// Policy-gated DNS evaluator and synthetic mapping publisher.
 ///
 /// No socket is bound by this type. A later runtime adapter owns listener and
@@ -93,7 +112,7 @@ pub(crate) struct PolicyDnsService<R = SocketTrustedResolver> {
     policy: PolicyEngine,
     resolver: R,
     store: Arc<ResolvedEndpointStore>,
-    trusted_host_gateway: Option<IpAddr>,
+    trusted_host_gateway: Option<GatewayPin>,
     refreshes: Mutex<BTreeMap<IpAddr, RefreshLock>>,
     mcp_door: crate::gateway_mcp_door::DoorSwitch,
 }
@@ -122,11 +141,19 @@ impl ConnectLookupError {
 }
 
 impl<R: TrustedResolver> PolicyDnsService<R> {
+    /// Answer `openshell.local` while `switch` is on. Without this the name
+    /// is never answered.
+    #[must_use]
+    pub(crate) fn with_mcp_door(mut self, switch: crate::gateway_mcp_door::DoorSwitch) -> Self {
+        self.mcp_door = switch;
+        self
+    }
+
     pub(crate) fn new(
         policy: impl Into<PolicyEngine>,
         resolver: R,
         store: Arc<ResolvedEndpointStore>,
-        trusted_host_gateway: Option<IpAddr>,
+        trusted_host_gateway: Option<GatewayPin>,
     ) -> Self {
         Self {
             policy: policy.into(),
@@ -138,12 +165,64 @@ impl<R: TrustedResolver> PolicyDnsService<R> {
         }
     }
 
-    /// Answer `openshell.local` while `switch` is on. Without this the name
-    /// is never answered.
-    #[must_use]
-    pub(crate) fn with_mcp_door(mut self, switch: crate::gateway_mcp_door::DoorSwitch) -> Self {
-        self.mcp_door = switch;
-        self
+    pub(crate) fn lookup_timeout(&self) -> Duration {
+        self.resolver.lookup_timeout()
+    }
+
+    pub(crate) fn nat64_epoch(&self) -> u64 {
+        self.resolver.nat64_epoch()
+    }
+
+    pub(crate) async fn ensure_nat64_current(&self) -> Result<u64, resolver::ResolveError> {
+        self.resolver.ensure_nat64_current().await
+    }
+
+    /// Obtain the candidate before taking the epoch guard. Callers use
+    /// it only inside that guard, never across a resolver transition.
+    pub(crate) fn startup_gateway(&self, epoch: Option<u64>) -> Option<IpAddr> {
+        let GatewayPin::Backend(ip) = self.trusted_host_gateway? else {
+            return None;
+        };
+        (ip.is_ipv6() && self.resolver.startup_servfail_epoch()? == epoch?).then_some(ip)
+    }
+
+    pub(crate) fn with_current_nat64_epoch<T>(
+        &self,
+        expected: Option<u64>,
+        f: impl FnOnce() -> T,
+    ) -> Option<T> {
+        match expected {
+            Some(epoch) => self.resolver.with_current_nat64_epoch(epoch, f),
+            None => Some(f()),
+        }
+    }
+
+    fn refresh_lock(&self, address: IpAddr) -> Result<RefreshLock, MappingLookupError> {
+        Ok(self
+            .refreshes
+            .lock()
+            .map_err(|_| MappingLookupError::LockPoisoned)?
+            .entry(address)
+            .or_default()
+            .clone())
+    }
+
+    async fn refresh_mapping(
+        &self,
+        name: &str,
+        family: AddressFamily,
+        synthetic_address: IpAddr,
+        failed_at: &mut Option<Instant>,
+    ) -> Result<(), ConnectLookupError> {
+        let answer = self.answer_query(name, family, Instant::now()).await;
+        *failed_at = answer.as_ref().err().map(|_| Instant::now());
+        let answer = answer?;
+        // The refresh is judged by the current policy. A name it no longer
+        // approves is staged as an observation at another address.
+        if answer.address != synthetic_address {
+            return Err(MappingLookupError::PolicyChanged.into());
+        }
+        Ok(())
     }
 
     /// Return connection intent, refreshing only expired policy-backed mappings.
@@ -161,13 +240,7 @@ impl<R: TrustedResolver> PolicyDnsService<R> {
         let record = self.store.expired_for_connect(address)?;
         // Only known, eligible allocations acquire entries, bounded by the
         // store's allocation budget. Concurrent connects share one refresh.
-        let refresh = self
-            .refreshes
-            .lock()
-            .map_err(|_| MappingLookupError::LockPoisoned)?
-            .entry(address)
-            .or_default()
-            .clone();
+        let refresh = self.refresh_lock(address)?;
         let mut failed_at = refresh.lock().await;
         match lookup() {
             Err(MappingLookupError::Expired) => {}
@@ -176,20 +249,13 @@ impl<R: TrustedResolver> PolicyDnsService<R> {
         if failed_at.is_some_and(|failed| failed.elapsed() < MIN_MAPPING_TTL) {
             return Err(ConnectLookupError::Backoff);
         }
-        let answer = self
-            .answer_query(
-                record.normalized_name.as_str(),
-                record.family,
-                Instant::now(),
-            )
-            .await;
-        *failed_at = answer.as_ref().err().map(|_| Instant::now());
-        let answer = answer?;
-        // The refresh is judged by the current policy. A name it no longer
-        // approves is staged as an observation at another address.
-        if answer.address != record.synthetic_address {
-            return Err(MappingLookupError::PolicyChanged.into());
-        }
+        self.refresh_mapping(
+            record.normalized_name.as_str(),
+            record.family,
+            record.synthetic_address,
+            &mut failed_at,
+        )
+        .await?;
         lookup().map_err(Into::into)
     }
 
@@ -209,7 +275,59 @@ impl<R: TrustedResolver> PolicyDnsService<R> {
         if lookup.record.is_observation() {
             return Err(MappingLookupError::EndpointMismatch);
         }
-        Ok(lookup)
+        if lookup.record.nat64_epoch.is_none() {
+            return Ok(lookup);
+        }
+        let ensure_err = self.resolver.ensure_nat64_current().await.err();
+        let current_live = || -> Result<Option<MappingLookup>, MappingLookupError> {
+            let Ok(live) = self.store.lookup_intent(address, port, Instant::now()) else {
+                return Ok(None);
+            };
+            if live.record.is_observation() {
+                return Err(MappingLookupError::EndpointMismatch);
+            }
+            Ok((live.record.nat64_epoch == Some(self.resolver.nat64_epoch())).then_some(live))
+        };
+        if let Some(err) = ensure_err {
+            if !matches!(err, TrustedResolveError::Timeout) {
+                return Err(MappingLookupError::InvalidMapping);
+            }
+            let Some(live) = current_live()? else {
+                return Err(MappingLookupError::InvalidMapping);
+            };
+            let fallback_ok = self
+                .with_current_nat64_epoch(live.record.nat64_epoch, || {
+                    !live.record.pinned_addresses.is_empty()
+                        && live.record.pinned_addresses.iter().all(|ip| match ip {
+                            IpAddr::V4(_) => true,
+                            IpAddr::V6(v6) => {
+                                v6.to_ipv4_mapped().is_some()
+                                    || openshell_core::net::nat64::is_unambiguously_configured(*v6)
+                            }
+                        })
+                })
+                .unwrap_or(false);
+            return fallback_ok
+                .then_some(live)
+                .ok_or(MappingLookupError::InvalidMapping);
+        }
+        if let Some(live) = current_live()? {
+            return Ok(live);
+        }
+        let refresh = self.refresh_lock(address)?;
+        let mut failed_at = refresh.lock().await;
+        if let Some(live) = current_live()? {
+            return Ok(live);
+        }
+        self.refresh_mapping(
+            lookup.record.normalized_name.as_str(),
+            lookup.record.family,
+            lookup.record.synthetic_address,
+            &mut failed_at,
+        )
+        .await
+        .map_err(|error| error.mapping_error())?;
+        current_live()?.ok_or(MappingLookupError::InvalidMapping)
     }
 
     pub(crate) async fn answer_query(
@@ -217,6 +335,17 @@ impl<R: TrustedResolver> PolicyDnsService<R> {
         raw_name: &str,
         family: AddressFamily,
         now: Instant,
+    ) -> Result<SyntheticAnswer, PolicyDnsError> {
+        self.answer_query_with_deadline(raw_name, family, now, None)
+            .await
+    }
+
+    pub(crate) async fn answer_query_with_deadline(
+        &self,
+        raw_name: &str,
+        family: AddressFamily,
+        now: Instant,
+        resolve_deadline: Option<tokio::time::Instant>,
     ) -> Result<SyntheticAnswer, PolicyDnsError> {
         let started = Instant::now();
         let normalized_name =
@@ -275,14 +404,29 @@ impl<R: TrustedResolver> PolicyDnsService<R> {
         let trusted_answer = if is_host_gateway_alias(normalized_name.as_str()) {
             let address = self
                 .trusted_host_gateway
+                .map(GatewayPin::address)
                 .filter(|address| family.accepts(*address))
                 .ok_or(PolicyDnsError::NoValidAddress)?;
+            // A gateway pin comes from the backend or the startup hosts file.
+            // Its IPv6 address still needs current NAT64 classification for
+            // the metadata check and for later connections to this mapping.
+            let nat64_epoch = if address.is_ipv6() {
+                Some(self.resolver.ensure_nat64_current().await?)
+            } else {
+                None
+            };
             TrustedAnswer {
                 addresses: vec![address],
                 ttl: MAX_MAPPING_TTL,
+                config_epoch: None,
+                nat64_epoch,
             }
         } else {
-            match self.resolver.resolve(&normalized_name, family).await {
+            match self
+                .resolver
+                .resolve_with_deadline(&normalized_name, family, resolve_deadline)
+                .await
+            {
                 Ok(answer) => answer,
                 Err(error) => {
                     emit_dns_failure(
@@ -301,54 +445,39 @@ impl<R: TrustedResolver> PolicyDnsService<R> {
         // Start the lease after resolution: a TTL-zero answer must still be
         // usable when the trusted resolver takes longer than the TTL floor.
         let now = now + started.elapsed();
-        // Pin every answer some eligible endpoint permits on one of its ports.
-        // Each connection is filtered again through its own endpoint's rules.
-        let mut permitted = BTreeSet::new();
-        let mut ports = BTreeSet::new();
-        for endpoint in &eligible {
-            for &port in &endpoint.ports {
-                let Ok(addresses) = filter_resolved_addresses(
-                    &endpoint.destination_plan,
-                    normalized_name.as_str(),
-                    port,
-                    &trusted_answer.addresses,
-                ) else {
-                    continue;
-                };
-                if !addresses.is_empty() {
-                    permitted.extend(addresses);
-                    ports.insert(port);
-                }
-            }
-        }
-        let pinned_addresses = trusted_answer
-            .addresses
-            .iter()
-            .copied()
-            .filter(|address| permitted.contains(address))
-            .collect::<Vec<_>>();
-        if pinned_addresses.is_empty() {
-            emit_dns_denial(
-                &normalized_name,
-                "policy_dns_no_valid_address",
-                "Policy DNS rejected every trusted resolver address",
-            );
-            return Err(PolicyDnsError::NoValidAddress);
-        }
-
-        let request = PublishRequest {
-            normalized_name: normalized_name.clone(),
-            family,
-            policy_generation: snapshot.generation,
-            ttl,
-            pinned_addresses,
-        };
-        let record = self.publish_guarded(
+        let nat64_epoch = (family == AddressFamily::Ipv6)
+            .then_some(trusted_answer.nat64_epoch)
+            .flatten();
+        let startup_gateway = self.startup_gateway(nat64_epoch);
+        let (record, ports) = self.publish_guarded(
             &normalized_name,
             family,
             &endpoint_context,
             snapshot.generation,
-            |current_generation| self.store.publish(request, current_generation, now),
+            Some(&trusted_answer),
+            |current_generation| {
+                let (pinned_addresses, ports) = filter_eligible_addresses(
+                    &eligible,
+                    &normalized_name,
+                    &trusted_answer.addresses,
+                    startup_gateway,
+                );
+                if pinned_addresses.is_empty() {
+                    return Err(PolicyDnsError::NoValidAddress);
+                }
+                let request = PublishRequest {
+                    normalized_name: normalized_name.clone(),
+                    family,
+                    policy_generation: snapshot.generation,
+                    ttl,
+                    pinned_addresses,
+                    nat64_epoch,
+                };
+                self.store
+                    .publish(request, current_generation, now)
+                    .map(|record| (record, ports))
+                    .map_err(PolicyDnsError::Publish)
+            },
         )?;
         emit_mapping_publication(&record, &ports);
         Ok(SyntheticAnswer {
@@ -370,15 +499,24 @@ impl<R: TrustedResolver> PolicyDnsService<R> {
         now: Instant,
     ) -> Result<SyntheticAnswer, PolicyDnsError> {
         let record = self
-            .publish_guarded(name, family, &[], policy_generation, |current_generation| {
-                self.store.publish_observation(
-                    name.clone(),
-                    family,
-                    policy_generation,
-                    current_generation,
-                    now,
-                )
-            })
+            .publish_guarded(
+                name,
+                family,
+                &[],
+                policy_generation,
+                None,
+                |current_generation| {
+                    self.store
+                        .publish_observation(
+                            name.clone(),
+                            family,
+                            policy_generation,
+                            current_generation,
+                            now,
+                        )
+                        .map_err(PolicyDnsError::Publish)
+                },
+            )
             .map_err(|error| match error {
                 // Without capacity, keep the refusal unknown names received
                 // before observations existed.
@@ -397,23 +535,50 @@ impl<R: TrustedResolver> PolicyDnsService<R> {
         })
     }
 
-    /// Publish only while `policy_generation` is current. The store rejects
-    /// invalid or stale mappings, exhausted capacity, and a poisoned lock;
-    /// every rejection stays observable.
-    fn publish_guarded(
+    /// Publish only while the policy and resolver generations are current.
+    /// The store rejects invalid or stale mappings, exhausted
+    /// capacity, and a poisoned lock; every rejection stays observable.
+    fn publish_guarded<T>(
         &self,
         name: &NormalizedName,
         family: AddressFamily,
         endpoint_context: &[PolicyEndpointId],
         policy_generation: u64,
-        publish: impl FnOnce(u64) -> Result<ResolvedEndpointRecord, PublishError>,
-    ) -> Result<ResolvedEndpointRecord, PolicyDnsError> {
+        answer: Option<&TrustedAnswer>,
+        publish: impl FnOnce(u64) -> Result<T, PolicyDnsError>,
+    ) -> Result<T, PolicyDnsError> {
+        // A reload also advances the NAT64 epoch. Hold one resolver read
+        // lock through publication, without coupling IPv4 to IPv6 probes.
+        let guarded = |current_generation| {
+            let commit = || publish(current_generation);
+            match (family, answer) {
+                (
+                    AddressFamily::Ipv4,
+                    Some(TrustedAnswer {
+                        config_epoch: Some(epoch),
+                        ..
+                    }),
+                ) => self.resolver.with_current_config_epoch(*epoch, commit),
+                (AddressFamily::Ipv6, Some(answer)) => {
+                    self.with_current_nat64_epoch(answer.nat64_epoch, commit)
+                }
+                _ => Some(commit()),
+            }
+        };
         match self
             .policy
-            .with_current_generation(policy_generation, publish)
+            .with_current_generation(policy_generation, guarded)
         {
-            Ok(Some(Ok(record))) => Ok(record),
-            Ok(Some(Err(error))) => {
+            Ok(Some(Some(Ok(value)))) => Ok(value),
+            Ok(Some(Some(Err(PolicyDnsError::NoValidAddress)))) => {
+                emit_dns_denial(
+                    name,
+                    "policy_dns_no_valid_address",
+                    "Policy DNS rejected every trusted resolver address",
+                );
+                Err(PolicyDnsError::NoValidAddress)
+            }
+            Ok(Some(Some(Err(PolicyDnsError::Publish(error))))) => {
                 emit_dns_failure(
                     name,
                     family,
@@ -423,6 +588,19 @@ impl<R: TrustedResolver> PolicyDnsService<R> {
                     "Policy DNS resolved-endpoint mapping publication failed",
                 );
                 Err(PolicyDnsError::Publish(error))
+            }
+            Ok(Some(Some(Err(error)))) => Err(error),
+            Ok(Some(None)) => {
+                let error = resolver::ResolveError::UpstreamChanged;
+                emit_dns_failure(
+                    name,
+                    family,
+                    endpoint_context,
+                    policy_generation,
+                    resolver_failure_detail(&error),
+                    "Policy DNS trusted resolver query failed",
+                );
+                Err(PolicyDnsError::Resolver(error))
             }
             Ok(None) => {
                 emit_dns_failure(
@@ -471,10 +649,45 @@ struct EligibleEndpoint {
     destination_plan: crate::proxy::destination::DestinationValidationPlan,
 }
 
+fn filter_eligible_addresses(
+    eligible: &[EligibleEndpoint],
+    normalized_name: &NormalizedName,
+    addresses: &[IpAddr],
+    startup_gateway: Option<IpAddr>,
+) -> (Vec<IpAddr>, BTreeSet<u16>) {
+    // Pin every answer some eligible endpoint permits on one of its ports.
+    // Each connection is filtered again through its own endpoint's rules.
+    let mut permitted = BTreeSet::new();
+    let mut ports = BTreeSet::new();
+    for endpoint in eligible {
+        for &port in &endpoint.ports {
+            let Ok(allowed) = filter_mapping_addresses(
+                &endpoint.destination_plan,
+                normalized_name.as_str(),
+                port,
+                addresses,
+                startup_gateway,
+            ) else {
+                continue;
+            };
+            if !allowed.is_empty() {
+                permitted.extend(allowed);
+                ports.insert(port);
+            }
+        }
+    }
+    let pinned_addresses = addresses
+        .iter()
+        .copied()
+        .filter(|address| permitted.contains(address))
+        .collect::<Vec<_>>();
+    (pinned_addresses, ports)
+}
+
 fn eligible_endpoints(
     endpoints: &[crate::policy_types::MatchedEndpoint],
     name: &NormalizedName,
-    trusted_host_gateway: Option<IpAddr>,
+    trusted_host_gateway: Option<GatewayPin>,
 ) -> Result<Vec<EligibleEndpoint>, PolicyDnsError> {
     let mut eligible = Vec::new();
     for endpoint in endpoints {
@@ -499,11 +712,16 @@ fn eligible_endpoints(
         let exact_declared_host = !pattern.contains('*')
             && pattern == name.as_str()
             && !endpoint.endpoint.advisor_proposed;
+        let (backend, hosts) = match trusted_host_gateway {
+            Some(GatewayPin::Backend(ip)) => (Some(ip), None),
+            Some(GatewayPin::Hosts(ip)) => (None, Some(ip)),
+            None => (None, None),
+        };
         let destination_plan = match build_validation_plan(
             name.as_str(),
             name.as_str(),
-            trusted_host_gateway,
-            None,
+            backend,
+            hosts,
             &raw_allowed_ips,
             exact_declared_host,
             None,
@@ -594,6 +812,7 @@ fn resolver_failure_detail(error: &resolver::ResolveError) -> &'static str {
         resolver::ResolveError::Response(_) => "policy_dns_upstream_error_response",
         resolver::ResolveError::NoData => "policy_dns_upstream_no_data",
         resolver::ResolveError::CnameLimit => "policy_dns_upstream_cname_limit",
+        resolver::ResolveError::UpstreamChanged => "policy_dns_upstream_changed",
     }
 }
 
@@ -766,6 +985,8 @@ pub(crate) fn test_service_with_gateway(
             Ok(TrustedAnswer {
                 addresses: self.0.clone(),
                 ttl: MAX_MAPPING_TTL,
+                config_epoch: None,
+                nat64_epoch: None,
             })
         }
     }
@@ -774,7 +995,7 @@ pub(crate) fn test_service_with_gateway(
         policy,
         FixedResolver(addresses),
         store,
-        trusted_host_gateway,
+        trusted_host_gateway.map(GatewayPin::Backend),
     )
 }
 
@@ -839,12 +1060,14 @@ mod tests {
                 answer: TrustedAnswer {
                     addresses,
                     ttl: Duration::from_mins(5),
+                    config_epoch: None,
+                    nat64_epoch: None,
                 },
             },
             Arc::new(ResolvedEndpointStore::new(
                 StoreConfig::new(pools, 16).unwrap(),
             )),
-            trusted_host_gateway,
+            trusted_host_gateway.map(GatewayPin::Backend),
         );
         (policy, service)
     }
@@ -872,6 +1095,11 @@ mod tests {
                 .await,
             Err(PolicyDnsError::Resolver(resolver::ResolveError::NoData))
         ));
+    }
+
+    pub(super) fn service_with_resolver(resolver: SocketTrustedResolver) -> PolicyDnsService {
+        let base = service(BASE_POLICY, vec![]);
+        PolicyDnsService::new(base.policy, resolver, base.store, None)
     }
 
     #[tokio::test]
@@ -927,6 +1155,8 @@ process: { run_as_user: sandbox, run_as_group: sandbox }
         TrustedAnswer {
             addresses: addresses.iter().map(|ip| ip.parse().unwrap()).collect(),
             ttl: Duration::ZERO,
+            config_epoch: None,
+            nat64_epoch: None,
         }
     }
 
@@ -1771,6 +2001,7 @@ network_policies:
 
     #[tokio::test]
     async fn advisor_endpoints_filter_private_answers_without_losing_public_or_explicit_ips() {
+        let _nat64_guard = crate::test_support::lock_nat64_test().await;
         for protocol in [
             "",
             "tcp",
@@ -1958,6 +2189,8 @@ process: { run_as_user: sandbox, run_as_group: sandbox }
             Ok(TrustedAnswer {
                 addresses: vec!["8.8.8.8".parse().unwrap()],
                 ttl: Duration::ZERO,
+                config_epoch: None,
+                nat64_epoch: None,
             })
         }
     }
@@ -2003,6 +2236,8 @@ process: { run_as_user: sandbox, run_as_group: sandbox }
                 answer: TrustedAnswer {
                     addresses: vec!["8.8.4.4".parse().unwrap()],
                     ttl: Duration::from_secs(10),
+                    config_epoch: None,
+                    nat64_epoch: None,
                 },
             },
             store.clone(),
@@ -2144,6 +2379,8 @@ process: { run_as_user: sandbox, run_as_group: sandbox }
                 answer: TrustedAnswer {
                     addresses: vec!["8.8.8.8".parse().unwrap()],
                     ttl: Duration::from_mins(5),
+                    config_epoch: None,
+                    nat64_epoch: None,
                 },
             },
             Arc::new(ResolvedEndpointStore::new(
@@ -2252,5 +2489,240 @@ process: { run_as_user: sandbox, run_as_group: sandbox }
                 "10.2.3.4".parse().unwrap()
             ]
         );
+    }
+
+    struct EpochResolver {
+        epoch: std::sync::atomic::AtomicU64,
+        fail_ensure: std::sync::atomic::AtomicBool,
+        answer: Mutex<IpAddr>,
+        ttl: Duration,
+        ensure_delay: Duration,
+        ensure_gate: Option<(Arc<Notify>, Arc<Notify>)>,
+        bump_on_resolve: bool,
+        calls: AtomicUsize,
+    }
+
+    impl EpochResolver {
+        fn new(ip: IpAddr, ttl: Duration) -> Self {
+            Self {
+                epoch: std::sync::atomic::AtomicU64::new(1),
+                fail_ensure: std::sync::atomic::AtomicBool::new(false),
+                answer: Mutex::new(ip),
+                ttl,
+                ensure_delay: Duration::ZERO,
+                ensure_gate: None,
+                bump_on_resolve: false,
+                calls: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    impl TrustedResolver for EpochResolver {
+        async fn resolve(
+            &self,
+            _: &NormalizedName,
+            _: AddressFamily,
+        ) -> Result<TrustedAnswer, TrustedResolveError> {
+            self.calls.fetch_add(1, Ordering::AcqRel);
+            let captured = self.epoch.load(Ordering::Acquire);
+            if self.bump_on_resolve {
+                self.epoch.store(captured + 1, Ordering::Release);
+            }
+            Ok(TrustedAnswer {
+                addresses: vec![*self.answer.lock().unwrap()],
+                ttl: self.ttl,
+                config_epoch: None,
+                nat64_epoch: Some(captured),
+            })
+        }
+
+        async fn ensure_nat64_current(&self) -> Result<u64, TrustedResolveError> {
+            if let Some((started, release)) = &self.ensure_gate {
+                started.notify_one();
+                release.notified().await;
+            }
+            if !self.ensure_delay.is_zero() {
+                tokio::time::sleep(self.ensure_delay).await;
+            }
+            if self.fail_ensure.load(Ordering::Acquire) {
+                return Err(TrustedResolveError::Timeout);
+            }
+            Ok(self.epoch.load(Ordering::Acquire))
+        }
+
+        fn nat64_epoch(&self) -> u64 {
+            self.epoch.load(Ordering::Acquire)
+        }
+    }
+
+    #[tokio::test]
+    async fn ipv6_publication_and_pin_revalidate_nat64_epoch_and_expiry() {
+        let _nat64_guard = crate::test_support::lock_nat64_test().await;
+        let old_ip: IpAddr = "2001:db8:40::1".parse().unwrap();
+        let new_ip: IpAddr = "2001:db8:40::2".parse().unwrap();
+
+        // 1. Stale epoch at publication refuses the answer without storing a mapping.
+        let (opa, base) = service_with_opa(BASE_POLICY, vec![], None);
+        let store = base.store.clone();
+        let mut stale = EpochResolver::new(
+            "3fff:7401::a9fe:a9fe".parse().unwrap(),
+            Duration::from_mins(1),
+        );
+        stale.bump_on_resolve = true;
+        let svc = PolicyDnsService::new(opa, stale, store.clone(), None);
+        assert!(matches!(
+            svc.answer_query("db.example", AddressFamily::Ipv6, Instant::now())
+                .await,
+            Err(PolicyDnsError::Resolver(
+                TrustedResolveError::UpstreamChanged
+            ))
+        ));
+        assert_eq!(
+            store
+                .lookup_intent("fd00:1::1".parse().unwrap(), 5432, Instant::now())
+                .unwrap_err(),
+            MappingLookupError::Missing
+        );
+
+        // 2. lookup_for_pin fails closed on ensure error, refreshes on epoch bump,
+        //    and the store rejects delayed publications carrying an older nat64_epoch.
+        let (opa, base) = service_with_opa(BASE_POLICY, vec![], None);
+        let store = base.store.clone();
+        let current_gen = opa.current_generation();
+        let svc = PolicyDnsService::new(
+            opa,
+            EpochResolver::new(old_ip, Duration::from_mins(5)),
+            store.clone(),
+            None,
+        );
+        let initial = svc
+            .answer_query("db.example", AddressFamily::Ipv6, Instant::now())
+            .await
+            .unwrap();
+        assert_eq!(
+            svc.lookup_for_pin(initial.address, 5432)
+                .await
+                .unwrap()
+                .record
+                .pinned_addresses,
+            vec![old_ip]
+        );
+        svc.resolver.fail_ensure.store(true, Ordering::Release);
+        assert_eq!(
+            svc.lookup_for_pin(initial.address, 5432).await.unwrap_err(),
+            MappingLookupError::InvalidMapping
+        );
+        svc.resolver.fail_ensure.store(false, Ordering::Release);
+        *svc.resolver.answer.lock().unwrap() = new_ip;
+        svc.resolver.epoch.store(2, Ordering::Release);
+        let refreshed = svc.lookup_for_pin(initial.address, 5432).await.unwrap();
+        assert_eq!(refreshed.record.pinned_addresses, vec![new_ip]);
+        assert_eq!(refreshed.record.nat64_epoch, Some(2));
+        assert_eq!(
+            store
+                .publish(
+                    PublishRequest {
+                        normalized_name: NormalizedName::parse("db.example").unwrap(),
+                        family: AddressFamily::Ipv6,
+                        policy_generation: current_gen,
+                        ttl: Duration::from_secs(30),
+                        pinned_addresses: vec![old_ip],
+                        nat64_epoch: Some(1),
+                    },
+                    current_gen,
+                    Instant::now(),
+                )
+                .unwrap_err(),
+            PublishError::StalePolicy
+        );
+        assert_eq!(
+            store
+                .lookup(initial.address, 5432, Instant::now())
+                .unwrap()
+                .record
+                .pinned_addresses,
+            vec![new_ip]
+        );
+
+        // 3. Mapping that expires while ensure_nat64_current awaits is refreshed instead of returned stale.
+        let (opa, base) = service_with_opa(BASE_POLICY, vec![], None);
+        let mut delayed = EpochResolver::new(old_ip, Duration::ZERO);
+        delayed.ensure_delay = MIN_MAPPING_TTL + Duration::from_millis(100);
+        let svc = PolicyDnsService::new(opa, delayed, base.store, None);
+        let initial = svc
+            .answer_query("db.example", AddressFamily::Ipv6, Instant::now())
+            .await
+            .unwrap();
+        *svc.resolver.answer.lock().unwrap() = new_ip;
+        let pinned = svc.lookup_for_pin(initial.address, 5432).await.unwrap();
+        assert_eq!(pinned.record.pinned_addresses, vec![new_ip]);
+        assert_eq!(svc.resolver.calls.load(Ordering::Acquire), 2);
+
+        // 4. Mapping replaced during ensure_nat64_current returns the live replacement, not pre-discovery addresses.
+        let (opa, base) = service_with_opa(BASE_POLICY, vec![], None);
+        let started = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let mut gated = EpochResolver::new(old_ip, Duration::from_mins(5));
+        gated.ensure_gate = Some((Arc::clone(&started), Arc::clone(&release)));
+        let svc = Arc::new(PolicyDnsService::new(opa, gated, base.store, None));
+        let initial = svc
+            .answer_query("db.example", AddressFamily::Ipv6, Instant::now())
+            .await
+            .unwrap();
+        let svc_pin = Arc::clone(&svc);
+        let pin_task =
+            tokio::spawn(async move { svc_pin.lookup_for_pin(initial.address, 5432).await });
+        started.notified().await;
+        *svc.resolver.answer.lock().unwrap() = new_ip;
+        svc.answer_query("db.example", AddressFamily::Ipv6, Instant::now())
+            .await
+            .unwrap();
+        release.notify_one();
+        let pinned = pin_task.await.unwrap().unwrap();
+        assert_eq!(pinned.record.pinned_addresses, vec![new_ip]);
+
+        // 5. Configured NAT64 pins survive a discovery timeout at the same
+        //    nat64_epoch (both verified and unverified), while still failing
+        //    closed if the epoch advances.
+        let configured_ip: IpAddr = "3fff:7540::5db8:d822".parse().unwrap();
+        openshell_core::net::nat64::register_network_prefix("3fff:7540::/96".parse().unwrap());
+        openshell_core::net::nat64::replace_discovered_prefixes(Vec::new());
+        let (opa, base) = service_with_opa(BASE_POLICY, vec![], None);
+        let svc = PolicyDnsService::new(
+            opa,
+            EpochResolver::new(configured_ip, Duration::from_mins(5)),
+            base.store,
+            None,
+        );
+        let configured_answer = svc
+            .answer_query("db.example", AddressFamily::Ipv6, Instant::now())
+            .await
+            .unwrap();
+        svc.resolver.fail_ensure.store(true, Ordering::Release);
+        assert_eq!(
+            svc.lookup_for_pin(configured_answer.address, 5432)
+                .await
+                .unwrap()
+                .record
+                .pinned_addresses,
+            vec![configured_ip]
+        );
+        openshell_core::net::nat64::mark_discovery_unverified();
+        assert_eq!(
+            svc.lookup_for_pin(configured_answer.address, 5432)
+                .await
+                .unwrap()
+                .record
+                .pinned_addresses,
+            vec![configured_ip]
+        );
+        svc.resolver.epoch.store(2, Ordering::Release);
+        assert_eq!(
+            svc.lookup_for_pin(configured_answer.address, 5432)
+                .await
+                .unwrap_err(),
+            MappingLookupError::InvalidMapping
+        );
+        openshell_core::net::nat64::replace_discovered_prefixes(Vec::new());
     }
 }

@@ -84,11 +84,13 @@ pub fn is_always_blocked_ip(ip: IpAddr) -> bool {
             if let Some(v4) = v6.to_ipv4_mapped() {
                 return v4.is_loopback() || v4.is_unspecified();
             }
-            // A NAT64 address reaches its embedded IPv4 address.
-            if let Some(v4) = nat64::embedded_ipv4(v6) {
-                return is_always_blocked_ip(IpAddr::V4(v4));
+            // A NAT64 address reaches its embedded IPv4 address; unverified
+            // discovery fails closed for unconfigured IPv6.
+            match nat64::classify(v6) {
+                nat64::Classification::Native => false,
+                nat64::Classification::Translated(v4) => is_always_blocked_ip(IpAddr::V4(v4)),
+                nat64::Classification::Unverified => true,
             }
-            false
         }
     }
 }
@@ -266,14 +268,13 @@ pub fn is_internal_ip(ip: IpAddr) -> bool {
             if let Some(v4) = v6.to_ipv4_mapped() {
                 return is_internal_v4(v4);
             }
-            // A NAT64 address reaches its embedded IPv4 address.
-            if let Some(v4) = nat64::embedded_ipv4(v6) {
-                return is_internal_v4(v4);
+            // A NAT64 address reaches its embedded IPv4 address; unverified
+            // discovery fails closed for unconfigured IPv6.
+            match nat64::classify(v6) {
+                nat64::Classification::Native => nat64::LOCAL_USE_NET.contains(&v6),
+                nat64::Classification::Translated(v4) => is_internal_v4(v4),
+                nat64::Classification::Unverified => true,
             }
-            // 64:ff9b:1::/48 is local-use translation space (RFC 8215) and
-            // not globally reachable; without a registered prefix its
-            // embedding is unknown.
-            nat64::LOCAL_USE_NET.contains(&v6)
         }
     }
 }
@@ -284,12 +285,17 @@ pub fn is_internal_ip(ip: IpAddr) -> bool {
 /// `10.0.0.0/8` covers the DNS64 answer `64:ff9b::a00:5` exactly as it covers
 /// `10.0.0.5`. Callers apply the always-blocked check first.
 pub fn allowed_net_contains(net: &IpNet, ip: IpAddr) -> bool {
-    if net.contains(&ip) {
-        return true;
-    }
     match ip {
-        IpAddr::V6(v6) => nat64::embedded_ipv4(v6).is_some_and(|v4| net.contains(&IpAddr::V4(v4))),
-        IpAddr::V4(_) => false,
+        IpAddr::V4(_) => net.contains(&ip),
+        // IPv4-mapped addresses are not DNS64 translations.
+        IpAddr::V6(v6) if v6.to_ipv4_mapped().is_some() => net.contains(&ip),
+        IpAddr::V6(v6) => match nat64::classify(v6) {
+            nat64::Classification::Unverified => false,
+            nat64::Classification::Native => net.contains(&ip),
+            nat64::Classification::Translated(v4) => {
+                net.contains(&ip) || net.contains(&IpAddr::V4(v4))
+            }
+        },
     }
 }
 

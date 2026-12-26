@@ -555,7 +555,9 @@ pub async fn run_networking(
 
     // Register NAT64 prefixes before any egress path starts, so SSRF checks
     // classify translated addresses by their embedded IPv4 address.
-    configure_nat64(nat64_prefixes).await;
+    let trusted_resolver = crate::policy_dns::trusted_resolver();
+    configure_nat64(nat64_prefixes, trusted_resolver.as_ref()).await;
+    let shared_resolver = trusted_resolver.ok();
 
     // One decision for every policy DNS runtime this supervisor starts.
     let ipv6_egress = crate::policy_dns::Ipv6EgressDecision::resolve(
@@ -579,13 +581,58 @@ pub async fn run_networking(
             source,
             host_gateway_ip,
             crate::policy_dns::PolicyDnsRuntimeConfig::for_epoch(0)?
+                .with_mcp_door(policy_local_ctx.mcp_door_switch().clone())
                 .with_ipv6_egress(ipv6_egress.enabled)
-                .with_mcp_door(policy_local_ctx.mcp_door_switch().clone()),
+                .with_resolver(shared_resolver.clone()),
             engine_ready_rx.clone(),
         )?)
     } else {
         None
     };
+
+    #[cfg(target_os = "linux")]
+    let (policy_dns, transparent_setup) = if let Some(runtime) = transparent_runtime {
+        let active_network_engine = network_engine.clone().ok_or_else(|| {
+            miette::miette!("transparent TCP requires a network policy engine (OPA or Cedar)")
+        })?;
+        let cache = identity_cache
+            .clone()
+            .ok_or_else(|| miette::miette!("transparent TCP requires a process identity cache"))?;
+        let trusted_gateway = crate::proxy::detect_trusted_host_gateway();
+        let dns = crate::policy_dns::PolicyDnsRuntime::start(
+            active_network_engine.clone(),
+            runtime.dns_udp,
+            runtime.dns_tcp,
+            trusted_gateway,
+            runtime
+                .config
+                .with_mcp_door(policy_local_ctx.mcp_door_switch().clone())
+                .with_ipv6_egress(ipv6_egress.enabled)
+                .with_resolver(shared_resolver.clone()),
+            policy_dns_engine_ready_rx,
+        )?;
+        (
+            Some(dns),
+            Some((
+                runtime.listeners,
+                active_network_engine,
+                cache,
+                trusted_gateway,
+            )),
+        )
+    } else {
+        (None, None)
+    };
+
+    #[cfg(target_os = "linux")]
+    let proxy_policy_dns = mediated_policy_dns
+        .as_ref()
+        .or(policy_dns.as_ref())
+        .map(|runtime| runtime.service.clone());
+    #[cfg(not(target_os = "linux"))]
+    let proxy_policy_dns = mediated_policy_dns
+        .as_ref()
+        .map(|runtime| runtime.service.clone());
 
     let proxy_handle = if matches!(policy.network.mode, NetworkMode::Proxy) {
         let proxy_policy = policy.network.proxy.as_ref().ok_or_else(|| {
@@ -617,6 +664,11 @@ pub async fn run_networking(
             miette::miette!("Proxy mode requires a network policy engine (OPA or Cedar)")
         })?;
 
+        let proxy_policy_dns = crate::policy_dns::PolicyDnsService::for_proxy(
+            proxy_policy_dns,
+            &active_network_engine,
+            shared_resolver,
+        )?;
         let proxy_handle = ProxyHandle::start_with_bind_addr(
             proxy_policy,
             bind_addr,
@@ -633,9 +685,7 @@ pub async fn run_networking(
             upstream_proxy_args,
             host_gateway_ip,
             network_mediation_source,
-            mediated_policy_dns
-                .as_ref()
-                .map(|runtime| runtime.service.clone()),
+            proxy_policy_dns,
             proxy_listener
                 .as_ref()
                 .map(|proxy| proxy.binary_identity.clone()),
@@ -651,42 +701,26 @@ pub async fn run_networking(
     };
 
     #[cfg(target_os = "linux")]
-    let (policy_dns, transparent_tcp) = if let Some(runtime) = transparent_runtime {
-        let active_network_engine = network_engine.clone().ok_or_else(|| {
-            miette::miette!("transparent TCP requires a network policy engine (OPA or Cedar)")
-        })?;
-        let cache = identity_cache
-            .clone()
-            .ok_or_else(|| miette::miette!("transparent TCP requires a process identity cache"))?;
-        let trusted_gateway = crate::proxy::detect_trusted_host_gateway();
-        let dns = crate::policy_dns::PolicyDnsRuntime::start(
-            active_network_engine.clone(),
-            runtime.dns_udp,
-            runtime.dns_tcp,
-            trusted_gateway,
-            runtime
-                .config
-                .with_ipv6_egress(ipv6_egress.enabled)
-                .with_mcp_door(policy_local_ctx.mcp_door_switch().clone()),
-            policy_dns_engine_ready_rx,
-        )?;
-        let transparent = crate::proxy::TransparentTcpHandle::start(
-            runtime.listeners,
-            dns.service.clone(),
-            active_network_engine,
-            cache,
-            entrypoint_pid,
-            agent_proposals,
-            denial_tx,
-            activity_tx,
-            upstream_proxy_args,
-            transparent_engine_ready_rx,
-            trusted_gateway,
-        )?;
-        (Some(dns), Some(transparent))
-    } else {
-        (None, None)
-    };
+    let transparent_tcp =
+        if let (Some(dns), Some((listeners, active_network_engine, cache, trusted_gateway))) =
+            (policy_dns.as_ref(), transparent_setup)
+        {
+            Some(crate::proxy::TransparentTcpHandle::start(
+                listeners,
+                dns.service.clone(),
+                active_network_engine,
+                cache,
+                entrypoint_pid,
+                agent_proposals,
+                denial_tx,
+                activity_tx,
+                upstream_proxy_args,
+                transparent_engine_ready_rx,
+                trusted_gateway,
+            )?)
+        } else {
+            None
+        };
 
     Ok(Networking {
         proxy: proxy_handle,
@@ -809,16 +843,13 @@ mod transparent_runtime_tests {
 }
 
 /// Register configured NAT64 prefixes and discover the network's prefix
-/// through the trusted resolver, then report the prefixes in effect.
-async fn configure_nat64(configured: Vec<Nat64Prefix>) {
-    let setup = match crate::policy_dns::trusted_resolver() {
-        Ok(server) => {
-            crate::policy_dns::Nat64Setup::apply(
-                configured,
-                &crate::policy_dns::SocketTrustedResolver::new(server),
-            )
-            .await
-        }
+/// through the shared trusted resolver, then report the prefixes in effect.
+async fn configure_nat64(
+    configured: Vec<Nat64Prefix>,
+    resolver: std::result::Result<&crate::policy_dns::SocketTrustedResolver, &miette::Report>,
+) {
+    let setup = match resolver {
+        Ok(resolver) => crate::policy_dns::Nat64Setup::apply(configured, resolver).await,
         Err(error) => {
             for prefix in &configured {
                 openshell_core::net::nat64::register_network_prefix(*prefix);

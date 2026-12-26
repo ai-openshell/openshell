@@ -131,6 +131,7 @@ async fn metadata_stays_blocked_in_both_forms() {
 
 #[tokio::test]
 async fn native_ipv6_preserves_scope_and_flowinfo() {
+    let _nat64_guard = crate::test_support::lock_nat64_test().await;
     let engine = engine_for("2001:db8::7");
     let destination = SocketAddr::V6(std::net::SocketAddrV6::new(
         "2001:db8::7".parse().unwrap(),
