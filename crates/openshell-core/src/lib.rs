@@ -28,6 +28,7 @@ pub mod endpoint_failure;
 pub mod endpoint_path;
 pub mod endpoint_status;
 pub mod error;
+pub mod exec_wait;
 pub mod extension_protocol;
 #[cfg(unix)]
 pub mod external_driver_socket;
@@ -60,6 +61,8 @@ pub mod provider_credentials;
 pub mod replica_routing;
 pub mod resource_admission;
 pub mod resource_indicator;
+#[cfg(unix)]
+pub mod rlimit;
 pub mod rpc_error;
 pub mod sandbox_env;
 pub mod sandbox_generation;

@@ -8,6 +8,10 @@
 /// the Pod's termination grace period.
 #[cfg(unix)]
 const POOL_LEAVE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(40);
+/// Descriptors one sandbox instance holds open in a shared supervisor, with
+/// headroom over the ~10 an idle instance was measured to use.
+#[cfg(unix)]
+const DESCRIPTORS_PER_SANDBOX: u64 = 16;
 
 use miette::Result;
 #[cfg(unix)]
@@ -110,6 +114,12 @@ from sandbox runtimes)",
                 .with_filter(tracing_subscriber::filter::LevelFilter::INFO),
             )
             .init();
+        openshell_core::rlimit::raise_nofile_limit();
+        openshell_core::rlimit::warn_if_nofile_limit_below(
+            args.pool_max_instances as usize,
+            DESCRIPTORS_PER_SANDBOX,
+            &format!("max_instances_per_member={}", args.pool_max_instances),
+        );
 
         // Install shutdown handlers before the health listener starts
         // answering probes.
