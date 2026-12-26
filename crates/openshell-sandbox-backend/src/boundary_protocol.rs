@@ -33,6 +33,14 @@ use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 pub const MAX_CONTROL_FRAME_BYTES: usize = 1024 * 1024;
+/// File written beside the combined CA bundle, holding the sandbox CA and the
+/// operator-configured CAs but not the system root certificates.
+///
+/// `StartAgent` carries the combined bundle in a frame limited to
+/// [`MAX_CONTROL_FRAME_BYTES`]. When system roots push the request over that
+/// limit, the runtime sends this file's contents instead so the sandbox still
+/// starts and still trusts the configured CAs.
+pub const CA_BUNDLE_WITHOUT_SYSTEM_ROOTS_FILE: &str = "ca-bundle-without-system-roots.pem";
 /// Exec admission and recovery share one deadline; it never limits process runtime.
 pub const EXEC_REQUEST_RETRY_WINDOW: Duration = Duration::from_secs(30);
 pub const STREAM_STDIN: u8 = 0;

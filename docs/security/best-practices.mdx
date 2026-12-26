@@ -132,6 +132,15 @@ This enables credential injection and L7 inspection without explicit configurati
 | Risk if relaxed | `tls: skip` disables placeholder credential rewriting, dynamic token grant injection, and L7 inspection for that endpoint. The proxy relays encrypted traffic without seeing the contents. |
 | Recommendation | Use auto-detect (the default) for most endpoints. Use `tls: skip` only when the upstream requires the client's own TLS certificate (mTLS) or uses a non-HTTP protocol. A provider-credentialed endpoint also requires the explicit `allow_uninspected_credentials: true` exception. |
 
+On Windows, the trust-store variables replace a client's own trust, so the injected bundle also holds the root certificates from the Windows certificate store.
+These are the current user's `ROOT` store, limited to certificates that are currently valid and usable for server authentication.
+`SSL_CERT_FILE` or `SSL_CERT_DIR` in the supervisor's environment replaces the store.
+A client that trusts only the injected bundle can then verify upstream servers on endpoints with `tls: skip`, where the proxy does not terminate TLS.
+The bundle reaches the sandbox in a start request limited to 1 MiB.
+If the roots alone are larger than 896 KiB, or the roots plus the sandbox CA and any configured CA bundles make the request too large, OpenShell leaves the system roots out and logs a warning.
+The sandbox CA and the configured CAs are always kept.
+If a client cannot verify a `tls: skip` endpoint on Windows, check the supervisor log for a warning that the system root certificates were left out.
+
 ### SSRF Protection
 
 After OPA policy allows a connection, the proxy resolves DNS and rejects undeclared internal destinations.
