@@ -339,7 +339,7 @@ struct RunArgs {
     #[arg(long, env = "OPENSHELL_GRPC_RATE_LIMIT_WINDOW_SECONDS")]
     grpc_rate_limit_window_seconds: Option<u64>,
 
-    /// Supervisor configuration delivery: poll (default) or push over the supervisor session.
+    /// Supervisor configuration delivery: push over the supervisor session (default) or poll.
     #[arg(long, env = "OPENSHELL_CONFIG_DELIVERY_MODE")]
     config_delivery_mode: Option<ConfigDeliveryMode>,
 

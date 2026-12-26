@@ -399,10 +399,11 @@ experimental_max_concurrent_children = 100
 # "retain_last_valid" only when availability takes priority.
 policy_validation_failure_mode = "fail_closed"
 
-# How supervisors receive configuration. "poll" keeps periodic polling.
-# "push" sends configuration over the supervisor session to supervisors that
-# apply it; supervisors that do not support streamed configuration keep polling.
-config_delivery_mode = "poll"
+# How supervisors receive configuration. "push" (the default) sends
+# configuration over the supervisor session to supervisors that apply it;
+# supervisors that do not support streamed configuration keep polling.
+# "poll" keeps periodic polling for every supervisor.
+config_delivery_mode = "push"
 
 # Seconds gateway and shared supervisor membership must remain unchanged
 # before the autoscaling scale-in guard clears. Default 30; zero skips the

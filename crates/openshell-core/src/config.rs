@@ -93,14 +93,15 @@ pub const MUTATION_REPLAY_WINDOW_SECONDS_RANGE: std::ops::RangeInclusive<u32> = 
 
 /// Gateway delivery path for supervisor configuration.
 ///
-/// `Push` sends configuration over the supervisor session to supervisors that
-/// apply streamed configuration, which then stop polling. Other supervisors
-/// keep polling.
+/// `Push` (the default) sends configuration over the supervisor session to
+/// supervisors that apply streamed configuration, which then stop polling.
+/// Other supervisors keep polling. `Poll` keeps periodic polling for every
+/// supervisor.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ConfigDeliveryMode {
-    #[default]
     Poll,
+    #[default]
     Push,
 }
 
@@ -1790,10 +1791,10 @@ mod tests {
     }
 
     #[test]
-    fn config_delivery_defaults_to_poll_and_rejects_unknown_modes() {
+    fn config_delivery_defaults_to_push_and_rejects_unknown_modes() {
         assert_eq!(
             Config::new(None).config_delivery_mode,
-            ConfigDeliveryMode::Poll
+            ConfigDeliveryMode::Push
         );
         assert_eq!(
             "push".parse::<ConfigDeliveryMode>().unwrap(),
