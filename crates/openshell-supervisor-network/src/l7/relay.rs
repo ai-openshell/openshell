@@ -75,6 +75,8 @@ pub struct L7EvalContext {
     pub policy_name: String,
     /// Binary path (for cross-layer Rego evaluation).
     pub binary_path: String,
+    /// Shared OCSF process identity captured when this connection was authorized.
+    pub(crate) verified_actor: Option<Arc<openshell_ocsf::Process>>,
     /// Ancestor paths.
     pub ancestors: Vec<String>,
     /// Cmdline paths.
@@ -1462,7 +1464,7 @@ fn emit_parse_rejection(ctx: &L7EvalContext, detail: &str, engine_type: &str) {
     } else {
         &ctx.policy_name
     };
-    let event = NetworkActivityBuilder::new(openshell_ocsf::ctx::ctx())
+    let mut builder = NetworkActivityBuilder::new(openshell_ocsf::ctx::ctx())
         .activity(ActivityId::Open)
         .action(ActionId::Denied)
         .disposition(DispositionId::Blocked)
@@ -1474,9 +1476,11 @@ fn emit_parse_rejection(ctx: &L7EvalContext, detail: &str, engine_type: &str) {
             "HTTP request rejected before policy evaluation for {}:{}",
             ctx.host, ctx.port
         ))
-        .status_detail(detail)
-        .build();
-    egress_emit!(event);
+        .status_detail(detail);
+    if let Some(process) = ctx.verified_actor.as_deref() {
+        builder = builder.actor_process(process.clone());
+    }
+    egress_emit!(builder.build());
     emit_activity(ctx, true, "l7_parse_rejection");
 }
 

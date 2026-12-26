@@ -66,6 +66,8 @@ Some fields depend on the event class:
 - In Process, Network, and HTTP Activity records from the supervisor, each sandbox process the supervisor identified by `pid`, and each `parent_process` above it, carries `user`: the account the sandbox runs its workload as. `uid` is the numeric uid, and `groups` lists the primary gid with `type` `Primary` and each supplementary gid with `type` `Supplementary`. Every process in one sandbox runs as that account, which the workload cannot change. Groups a GPU runtime adds for device access are not listed.
 - `connection_info` carries `direction_id` and `direction`. OpenShell reports Unknown (`0`) where it does not track the direction.
 
+For a verified executable, Network and HTTP Activity records include its SHA-256 in `actor.process.file.hashes` with algorithm ID `3`. Verified ancestors carry their own fingerprints under `parent_process.file.hashes`. An inspected HTTP request uses the executable identity captured when its connection was authorized. The fingerprint identifies the executable by content after a rename or move. The `file` field is omitted when OpenShell lacks verified evidence.
+
 Each JSONL file line, payload after the stderr marker, and OTLP log record body is a complete OCSF v1.8.0 JSON object. Supervisor records identify the sandbox under `device.container` and validate against OCSF v1.8.0 without a top-level `container` exception. Here is an example of a network connection event:
 
 ```json
@@ -109,6 +111,16 @@ Each JSONL file line, payload after the stderr marker, and OTLP log record body 
       "name": "/usr/bin/curl",
       "pid": 57,
       "created_time": 1775014138702,
+      "file": {
+        "name": "curl",
+        "type_id": 8,
+        "hashes": [
+          {
+            "algorithm_id": 3,
+            "value": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+          }
+        ]
+      },
       "user": {
         "uid": "1000",
         "type_id": 1,

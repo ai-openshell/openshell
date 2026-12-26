@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
-use openshell_ocsf::{ActionId, HttpActivityEvent, OcsfEvent};
+use openshell_ocsf::{ActionId, Actor, HttpActivityEvent, OcsfEvent, Process};
 use tracing_opentelemetry::OpenTelemetrySpanExt;
 
 /// Emit one egress event, entering an INFO deny span if it is denied HTTP Activity.
@@ -80,8 +80,19 @@ pub fn emit_inspected_decision(
     events: impl IntoIterator<Item = OcsfEvent>,
     parent: Option<&tracing::Span>,
 ) {
+    let actor = crate::l7::correlation::current_verified_actor();
     let emit = || {
-        for event in events {
+        for mut event in events {
+            if let Some(process) = &actor {
+                let actor = match &mut event {
+                    OcsfEvent::NetworkActivity(event) => Some(&mut event.actor),
+                    OcsfEvent::HttpActivity(event) => Some(&mut event.actor),
+                    _ => None,
+                };
+                if let Some(actor) = actor {
+                    actor.get_or_insert_with(|| Actor::process(Process::clone(process)));
+                }
+            }
             openshell_ocsf::ocsf_emit!(event);
         }
     };

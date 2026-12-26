@@ -46,7 +46,7 @@ use openshell_core::net::{
 use openshell_core::policy::ProxyPolicy;
 use openshell_core::provider_credentials::ProviderCredentialState;
 use openshell_core::secrets::{self, SecretResolver};
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(any(target_os = "linux", test, feature = "test-support"))]
 use openshell_isolation_interface::contract::ExecutableIdentity as ContractExecutableIdentity;
 use openshell_isolation_interface::contract::{
     BinaryIdentity as ContractBinaryIdentity, BoundaryDuplexStream, MediationTiming,
@@ -850,7 +850,7 @@ async fn preauthorize_transparent_open(
             &binary_identity,
             reason,
             status_detail,
-            Some(decision.provenance()),
+            Some(&decision),
         );
         if supplied_authorization.denial.is_none()
             && !is_always_blocked_ip(destination.ip())
@@ -879,7 +879,7 @@ async fn preauthorize_transparent_open(
             &binary_identity,
             &denial.reason,
             "transparent_tcp_destination_denied",
-            Some(decision.provenance()),
+            Some(&decision),
         );
         let _ = completion.send(TcpOpenDecision::Denied(TcpOpenDenial::InvalidDestination));
         return None;
@@ -921,7 +921,7 @@ async fn preauthorize_transparent_open(
                         &binary_identity,
                         &reason,
                         status_detail,
-                        Some(decision.provenance()),
+                        Some(&decision),
                     );
                     let _ =
                         completion.send(TcpOpenDecision::Denied(TcpOpenDenial::InvalidDestination));
@@ -956,7 +956,7 @@ async fn preauthorize_transparent_open(
                 &binary_identity,
                 &denial.reason,
                 "transparent_tcp_destination_denied",
-                Some(decision.provenance()),
+                Some(&decision),
             );
             let _ = completion.send(TcpOpenDecision::Denied(TcpOpenDenial::InvalidDestination));
             return None;
@@ -1090,6 +1090,7 @@ pub(crate) fn connect_destination_outcome_for_test(
         return "deny".to_string();
     }
     let mut decision = EgressDecision {
+        verified_actor: None,
         intent: EgressIntent::connect(input.host.clone(), input.port),
         action: authorization.action.clone(),
         policy_generation: authorization.generation,
@@ -1142,34 +1143,30 @@ pub(crate) fn connect_destination_outcome_for_test(
     .to_string()
 }
 
-/// `decided_by` names the engine and generation of the egress decision that
-/// denied the open, or is `None` when the open failed before policy evaluation.
+/// An open that reached authorization carries that decision's actor and generation.
 fn emit_staged_transparent_denial(
     destination: SocketAddr,
     mapped_host: Option<&str>,
     identity: &Result<ContractBinaryIdentity, ResolveError>,
     reason: &str,
     status_detail: &'static str,
-    decided_by: Option<DecisionProvenance>,
+    decision: Option<&EgressDecision>,
 ) {
+    let actor = decision.map_or_else(
+        || staged_unverified_actor(identity),
+        EgressDecision::actor_process,
+    );
     egress_emit!(build_staged_transparent_denial_event(
         destination,
         mapped_host,
-        identity,
+        actor,
         reason,
         status_detail,
-        decided_by,
+        decision.map(EgressDecision::provenance),
     ));
 }
 
-fn build_staged_transparent_denial_event(
-    destination: SocketAddr,
-    mapped_host: Option<&str>,
-    identity: &Result<ContractBinaryIdentity, ResolveError>,
-    reason: &str,
-    status_detail: &'static str,
-    decided_by: Option<DecisionProvenance>,
-) -> openshell_ocsf::OcsfEvent {
+fn staged_unverified_actor(identity: &Result<ContractBinaryIdentity, ResolveError>) -> Process {
     let (binary, ancestors, cmdline, process) = identity.as_ref().map_or_else(
         |_| ("-".to_string(), "-".to_string(), "-".to_string(), None),
         |identity| {
@@ -1192,6 +1189,17 @@ fn build_staged_transparent_denial_event(
         },
     );
     let pid = process.map_or_else(|| "-".to_string(), |process| process.pid.to_string());
+    egress::actor_process(&binary, &pid, &ancestors, &cmdline, process)
+}
+
+fn build_staged_transparent_denial_event(
+    destination: SocketAddr,
+    mapped_host: Option<&str>,
+    actor: Process,
+    reason: &str,
+    status_detail: &'static str,
+    decided_by: Option<DecisionProvenance>,
+) -> openshell_ocsf::OcsfEvent {
     let mut builder = NetworkActivityBuilder::new(openshell_ocsf::ctx::ctx())
         .activity(ActivityId::Open)
         .action(ActionId::Denied)
@@ -1199,9 +1207,7 @@ fn build_staged_transparent_denial_event(
         .severity(SeverityId::Medium)
         .status(StatusId::Failure)
         .dst_endpoint(transparent_destination_endpoint(destination, mapped_host))
-        .actor_process(egress::actor_process(
-            &binary, &pid, &ancestors, &cmdline, process,
-        ));
+        .actor_process(actor);
     if let Some(provenance) = decided_by {
         builder = builder.firewall_rule_value(provenance.rule("-"));
     }
@@ -1611,13 +1617,6 @@ async fn handle_transparent_tcp_connection(
         NetworkAction::Allow { matched_policy } => matched_policy.as_deref().unwrap_or("-"),
         NetworkAction::Deny { .. } => "-",
     };
-    let binary = decision
-        .binary
-        .as_ref()
-        .map_or_else(|| "-".to_string(), |path| path.display().to_string());
-    let pid = decision
-        .binary_pid
-        .map_or_else(|| "-".to_string(), |pid| pid.to_string());
     egress_emit!(build_transparent_tcp_allow_ocsf_event(
         TransparentTcpAllowAudit {
             workload: workload_addr,
@@ -1631,8 +1630,7 @@ async fn handle_transparent_tcp_connection(
             mapping_generation: mapping.record.mapping_generation,
             mapping_policy_generation: mapping.record.policy_generation,
             authorization_policy_generation: decision.policy_generation,
-            binary: &binary,
-            pid: &pid,
+            actor: decision.actor_process(),
             policy_name,
             engine: decision.engine,
         }
@@ -1661,8 +1659,7 @@ struct TransparentTcpAllowAudit<'a> {
     mapping_generation: u64,
     mapping_policy_generation: u64,
     authorization_policy_generation: u64,
-    binary: &'a str,
-    pid: &'a str,
+    actor: Process,
     policy_name: &'a str,
     /// Engine that made the decision (`opa` or `cedar`).
     engine: &'a str,
@@ -1701,7 +1698,7 @@ fn build_transparent_tcp_allow_ocsf_event(
             audit.synthetic_destination.port(),
         ))
         .src_endpoint_addr(audit.workload.ip(), audit.workload.port())
-        .actor_process(Process::from_bypass(audit.binary, audit.pid, ""))
+        .actor_process(audit.actor)
         .firewall_rule_at_generation(
             audit.policy_name,
             audit.engine,
@@ -1873,13 +1870,6 @@ fn emit_transparent_policy_denial(
     } else {
         "transparent_tcp_destination_denied"
     };
-    let binary = decision
-        .binary
-        .as_ref()
-        .map_or_else(|| "-".to_string(), |path| path.display().to_string());
-    let pid = decision
-        .binary_pid
-        .map_or_else(|| "-".to_string(), |pid| pid.to_string());
     egress_emit!(
         NetworkActivityBuilder::new(openshell_ocsf::ctx::ctx())
             .activity(ActivityId::Open)
@@ -1889,7 +1879,7 @@ fn emit_transparent_policy_denial(
             .status(StatusId::Failure)
             .dst_endpoint(Endpoint::from_domain(host, port))
             .src_endpoint_addr(workload.ip(), workload.port())
-            .actor_process(Process::from_bypass(&binary, &pid, "-"))
+            .actor_process(decision.actor_process())
             .firewall_rule_value(decision.provenance().rule("-"))
             .message(format!("Transparent TCP denied {host}:{port}"))
             .status_detail(status_detail)
@@ -3822,30 +3812,31 @@ async fn handle_mediated_connection(
 /// and by the identity-chain regression tests.
 #[cfg(target_os = "linux")]
 struct ResolvedIdentity {
-    bin_path: PathBuf,
+    executable: ContractExecutableIdentity,
     binary_pid: u32,
-    ancestors: Vec<PathBuf>,
+    ancestors: Vec<ContractExecutableIdentity>,
     cmdline_paths: Vec<PathBuf>,
-    bin_hash: String,
 }
 
 #[cfg(target_os = "linux")]
 #[derive(Debug, Eq, PartialEq)]
-struct PolicyIdentityKey {
-    bin_path: PathBuf,
-    ancestors: Vec<PathBuf>,
-    cmdline_paths: Vec<PathBuf>,
-    bin_hash: String,
+struct PolicyIdentityKey<'a> {
+    executable: &'a ContractExecutableIdentity,
+    ancestors: Vec<&'a std::path::Path>,
+    cmdline_paths: &'a [PathBuf],
 }
 
 #[cfg(target_os = "linux")]
 impl ResolvedIdentity {
-    fn policy_key(&self) -> PolicyIdentityKey {
+    fn policy_key(&self) -> PolicyIdentityKey<'_> {
         PolicyIdentityKey {
-            bin_path: self.bin_path.clone(),
-            ancestors: self.ancestors.clone(),
-            cmdline_paths: self.cmdline_paths.clone(),
-            bin_hash: self.bin_hash.clone(),
+            executable: &self.executable,
+            ancestors: self
+                .ancestors
+                .iter()
+                .map(|ancestor| ancestor.path.as_path())
+                .collect(),
+            cmdline_paths: &self.cmdline_paths,
         }
     }
 }
@@ -3885,13 +3876,9 @@ fn resolve_owner_identity(
         })?;
 
     let ancestor_identities = collect_ancestor_identities(owner_pid, entrypoint_pid);
-    let ancestors: Vec<PathBuf> = ancestor_identities
-        .iter()
-        .map(|(_, path)| path.clone())
-        .collect();
-
+    let mut ancestors = Vec::with_capacity(ancestor_identities.len());
     for (ancestor_pid, ancestor) in &ancestor_identities {
-        identity_cache
+        let digest = identity_cache
             .verify_or_cache_process_exe(ancestor, *ancestor_pid)
             .map_err(|e| IdentityError {
                 reason: format!(
@@ -3900,20 +3887,32 @@ fn resolve_owner_identity(
                 ),
                 binary: Some(bin_path.clone()),
                 binary_pid: Some(owner_pid),
-                ancestors: ancestors.clone(),
+                ancestors: ancestor_identities
+                    .iter()
+                    .map(|(_, path)| path.clone())
+                    .collect(),
             })?;
+        ancestors.push(ContractExecutableIdentity {
+            path: ancestor.clone(),
+            digest: Some(digest),
+        });
     }
 
-    let mut exclude = ancestors.clone();
+    let mut exclude = ancestor_identities
+        .into_iter()
+        .map(|(_, path)| path)
+        .collect::<Vec<_>>();
     exclude.push(bin_path.clone());
     let cmdline_paths = crate::procfs::collect_cmdline_paths(owner_pid, entrypoint_pid, &exclude);
 
     Ok(ResolvedIdentity {
-        bin_path,
+        executable: ContractExecutableIdentity {
+            path: bin_path,
+            digest: Some(bin_hash),
+        },
         binary_pid: owner_pid,
         ancestors,
         cmdline_paths,
-        bin_hash,
     })
 }
 
@@ -4022,11 +4021,10 @@ fn resolve_process_identity(
         });
     }
 
-    let mut identity = identities.swap_remove(0);
-    if let Some(lowest_pid) = socket_owners.owners.iter().map(|owner| owner.pid).min() {
-        identity.binary_pid = lowest_pid;
-    }
-    Ok(identity)
+    Ok(identities
+        .into_iter()
+        .min_by_key(|identity| identity.binary_pid)
+        .expect("socket owner identities are nonempty"))
 }
 
 /// Authorize a proxied TCP connection inside an egress decision span.
@@ -4072,6 +4070,7 @@ fn authorize_egress_intent_inner(
                 cmdline_paths: Vec<PathBuf>|
      -> EgressDecision {
         EgressDecision {
+            verified_actor: None,
             intent: intent.clone(),
             action: NetworkAction::Deny { reason },
             policy_generation: engine.current_generation(),
@@ -4113,45 +4112,54 @@ fn authorize_egress_intent_inner(
     };
 
     let ResolvedIdentity {
-        bin_path,
+        executable,
         binary_pid,
         ancestors,
         cmdline_paths,
-        bin_hash,
     } = identity;
+    let ancestor_paths = ancestors
+        .iter()
+        .map(|ancestor| ancestor.path.clone())
+        .collect::<Vec<_>>();
 
     let input = NetworkInput {
         host: intent.destination.host.clone(),
         port: intent.destination.port,
-        binary_path: bin_path.clone(),
-        binary_sha256: bin_hash,
-        ancestors: ancestors.clone(),
+        binary_path: executable.path.clone(),
+        binary_sha256: executable
+            .digest
+            .expect("procfs verifies the executable")
+            .to_string(),
+        ancestors: ancestor_paths.clone(),
         cmdline_paths: cmdline_paths.clone(),
     };
 
-    match metrics::authorize_egress(engine, &input) {
+    let mut decision = match metrics::authorize_egress(engine, &input) {
         Ok(authorization) => EgressDecision {
-            intent: intent.clone(),
+            verified_actor: None,
+            intent,
             action: authorization.action.clone(),
             policy_generation: authorization.generation,
             engine: engine.label(),
             identity: ProcessIdentityEvidence::Available,
             endpoint: EndpointDecision::from_authorization(&authorization),
-            binary: Some(bin_path),
+            binary: Some(executable.path.clone()),
             binary_pid: Some(binary_pid),
             process: None,
-            ancestors,
+            ancestors: ancestor_paths,
             cmdline_paths,
         },
         Err(e) => deny(
             format!("policy evaluation error: {e}"),
             ProcessIdentityEvidence::Available,
-            Some(bin_path),
+            Some(executable.path.clone()),
             Some(binary_pid),
-            ancestors,
+            ancestor_paths,
             cmdline_paths,
         ),
-    }
+    };
+    decision.capture_verified_actor(&executable, &ancestors);
+    decision
 }
 
 #[cfg(target_os = "linux")]
@@ -4179,6 +4187,7 @@ fn evaluate_endpoint_only_opa_inner(engine: &PolicyEngine, intent: EgressIntent)
 
     match metrics::authorize_egress(engine, &input) {
         Ok(authorization) => EgressDecision {
+            verified_actor: None,
             intent,
             action: authorization.action.clone(),
             policy_generation: authorization.generation,
@@ -4194,6 +4203,7 @@ fn evaluate_endpoint_only_opa_inner(engine: &PolicyEngine, intent: EgressIntent)
             cmdline_paths: vec![],
         },
         Err(e) => EgressDecision {
+            verified_actor: None,
             intent,
             action: NetworkAction::Deny {
                 reason: format!("policy evaluation error: {e}"),
@@ -4262,6 +4272,7 @@ fn authorize_supplied_identity_with_denial_inner(
                 process: Option<ProcessInstance>,
                 ancestors: Vec<PathBuf>,
                 cmdline_paths: Vec<PathBuf>| EgressDecision {
+        verified_actor: None,
         intent: intent.clone(),
         action: NetworkAction::Deny { reason },
         policy_generation: engine.current_generation(),
@@ -4323,8 +4334,9 @@ fn authorize_supplied_identity_with_denial_inner(
         ancestors: ancestor_paths.clone(),
         cmdline_paths: identity.cmdline_paths.clone(),
     };
-    let decision = match metrics::authorize_egress(engine, &input) {
+    let mut decision = match metrics::authorize_egress(engine, &input) {
         Ok(authorization) => EgressDecision {
+            verified_actor: None,
             intent,
             action: authorization.action.clone(),
             policy_generation: authorization.generation,
@@ -4345,6 +4357,7 @@ fn authorize_supplied_identity_with_denial_inner(
             identity.cmdline_paths.clone(),
         ),
     };
+    decision.capture_verified_actor(&identity.executable, &identity.ancestors);
     SuppliedIdentityAuthorization {
         decision,
         denial: None,
@@ -4361,6 +4374,7 @@ fn authorize_egress_intent_inner(
     intent: EgressIntent,
 ) -> EgressDecision {
     EgressDecision {
+        verified_actor: None,
         intent,
         action: NetworkAction::Deny {
             reason: "identity binding unavailable on this platform".into(),
@@ -8228,7 +8242,7 @@ process:
                 digest: Some("00".repeat(32).parse().expect("digest")),
             },
             ancestors: vec![ContractExecutableIdentity {
-                path: executable_path("/usr/bin/sh"),
+                path: executable_path("/usr/bin/parent -> helper"),
                 digest: Some("11".repeat(32).parse().expect("digest")),
             }],
             cmdline_paths: Vec::new(),
@@ -8261,6 +8275,25 @@ process:
         assert_eq!(actor["pid"], 57);
         assert_eq!(actor["created_time"], 1_793_750_400_123_i64);
         assert_eq!(actor["parent_process"]["pid"], 42);
+        assert_eq!(
+            actor["parent_process"]["name"],
+            executable_path("/usr/bin/parent -> helper")
+                .to_string_lossy()
+                .as_ref()
+        );
+        assert_eq!(
+            actor["parent_process"]["file"]["hashes"][0]["value"],
+            "11".repeat(32)
+        );
+        assert!(actor["parent_process"].get("parent_process").is_none());
+        assert_eq!(
+            actor["file"],
+            serde_json::json!({
+                "name": "curl",
+                "type_id": 8,
+                "hashes": [{"algorithm_id": 3, "value": "00".repeat(32)}],
+            })
+        );
         assert!(event.format_shorthand().contains("curl(57)"));
     }
 
@@ -9261,10 +9294,20 @@ process: {{ run_as_user: sandbox, run_as_group: sandbox }}
         ));
         let store = policy_dns_test_store();
         let record = publish_observation(&store, "unknown.example", engine.current_generation());
-        let (open, completion) = staged_curl_open(
+        let (mut open, completion) = staged_curl_open(
             SocketAddr::new(record.synthetic_address, 443),
             engine.current_generation(),
         );
+        open.binary_identity
+            .as_mut()
+            .unwrap()
+            .ancestors
+            .push(ContractExecutableIdentity {
+                path: executable_path("/usr/bin/sh"),
+                digest: Some("11".repeat(32).parse().unwrap()),
+            });
+        let capture = openshell_ocsf::test_support::OcsfCapture::default();
+        let _capture = capture.install();
         let (denial_tx, mut denial_rx) = mpsc::unbounded_channel();
 
         assert!(
@@ -9293,6 +9336,17 @@ process: {{ run_as_user: sandbox, run_as_group: sandbox }}
         assert_eq!(
             event.binary,
             executable_path("/usr/bin/curl").to_str().unwrap()
+        );
+        let records = capture.json_events();
+        let record = records
+            .iter()
+            .find(|event| event["status_detail"] == "transparent_tcp_policy_denied")
+            .unwrap();
+        let actor = &record["actor"]["process"];
+        assert_eq!(actor["file"]["hashes"][0]["value"], "00".repeat(32));
+        assert_eq!(
+            actor["parent_process"]["file"]["hashes"][0]["value"],
+            "11".repeat(32)
         );
     }
 
@@ -10386,7 +10440,7 @@ process: { run_as_user: sandbox, run_as_group: sandbox }
         let mapped = build_staged_transparent_denial_event(
             open.destination,
             Some("blocked.invalid"),
-            &open.binary_identity,
+            staged_unverified_actor(&open.binary_identity),
             "endpoint blocked.invalid:80 is not allowed by any policy",
             "transparent_tcp_policy_denied",
             Some(DecisionProvenance::new("opa", 4)),
@@ -10408,7 +10462,7 @@ process: { run_as_user: sandbox, run_as_group: sandbox }
         let unmapped = build_staged_transparent_denial_event(
             "203.0.113.7:443".parse().unwrap(),
             None,
-            &open.binary_identity,
+            staged_unverified_actor(&open.binary_identity),
             "endpoint 203.0.113.7:443 is not allowed by any policy",
             "transparent_tcp_policy_denied",
             None,
@@ -11589,9 +11643,12 @@ process:
             binary_identity: Ok(ContractBinaryIdentity {
                 executable: ContractExecutableIdentity {
                     path: executable_path("/usr/bin/curl"),
-                    digest: None,
+                    digest: Some("00".repeat(32).parse().unwrap()),
                 },
-                ancestors: Vec::new(),
+                ancestors: vec![ContractExecutableIdentity {
+                    path: executable_path("/usr/bin/sh"),
+                    digest: None,
+                }],
                 cmdline_paths: Vec::new(),
                 process: None,
             }),
@@ -11608,6 +11665,8 @@ process:
             decision,
         };
 
+        let capture = openshell_ocsf::test_support::OcsfCapture::default();
+        let _capture = capture.install();
         assert!(
             preauthorize_transparent_open(
                 pending,
@@ -11627,6 +11686,15 @@ process:
             completion.await.unwrap(),
             TcpOpenDecision::Denied(TcpOpenDenial::IdentityUnavailable)
         );
+        let records = capture.json_events();
+        let record = records
+            .iter()
+            .find(|event| event["status_detail"] == "transparent_tcp_identity_unavailable")
+            .unwrap();
+        let actor = &record["actor"]["process"];
+        assert!(actor["name"].as_str().unwrap().ends_with("/curl"));
+        assert!(actor.get("file").is_none());
+        assert!(actor["parent_process"].get("file").is_none());
     }
 
     #[tokio::test]
@@ -12591,6 +12659,10 @@ network_policies:
         assert_eq!(record["action"], "Allowed");
         assert_eq!(record["status"], "Success");
         assert_eq!(record["http_request"]["url"]["path"], "/v1/incidents");
+        assert_eq!(
+            record["actor"]["process"]["file"]["hashes"][0]["value"],
+            "00".repeat(32)
+        );
         assert_eq!(
             record["actor"]["process"]["name"],
             binary.to_string_lossy().as_ref()
@@ -13886,8 +13958,7 @@ network_policies:
             mapping_generation: 4,
             mapping_policy_generation: 7,
             authorization_policy_generation: 7,
-            binary: "/sandbox/.venv/bin/python3",
-            pid: "42",
+            actor: Process::new("/sandbox/.venv/bin/python3", 42),
             policy_name: "redis",
             engine: "opa",
         });
@@ -13940,8 +14011,7 @@ network_policies:
             mapping_generation: 4,
             mapping_policy_generation: 7,
             authorization_policy_generation: 7,
-            binary: "/usr/bin/redis-cli",
-            pid: "43",
+            actor: Process::new("/usr/bin/redis-cli", 43),
             policy_name: "redis",
             engine: "opa",
         });
@@ -15173,6 +15243,7 @@ network_policies:
             })
             .expect("authorize egress");
         let decision = EgressDecision {
+            verified_actor: None,
             intent: EgressIntent::forward_http(host.to_string(), port),
             action: authorization.action.clone(),
             policy_generation: authorization.generation,
@@ -19175,6 +19246,7 @@ network_policies:
                 }
             }
             let decision = EgressDecision {
+                verified_actor: None,
                 intent: EgressIntent::connect("203.0.113.10".to_string(), 443),
                 action: authorization.action.clone(),
                 policy_generation: authorization.generation,
@@ -19279,7 +19351,6 @@ network_policies:
         let v1_hash = cache
             .verify_or_cache(&bash_v1)
             .expect("prime cache with v1 bash hash");
-        assert!(!v1_hash.is_empty());
 
         // 4. Spawn the temp bash with a /dev/tcp one-liner that opens a real
         //    connection to the listener and blocks in bash's `read` builtin
@@ -19351,16 +19422,21 @@ network_policies:
                     "expected the hot-swapped bash child to own the socket"
                 );
                 assert_eq!(
-                    identity.bin_path, bash_v1,
+                    identity.executable.path, bash_v1,
                     "expected stripped display path to remain the original binary path"
                 );
                 assert!(
-                    !identity.bin_path.to_string_lossy().contains("(deleted)"),
+                    !identity
+                        .executable
+                        .path
+                        .to_string_lossy()
+                        .contains("(deleted)"),
                     "resolved binary path still tainted: {}",
-                    identity.bin_path.display()
+                    identity.executable.path.display()
                 );
                 assert_eq!(
-                    identity.bin_hash, v1_hash,
+                    identity.executable.digest,
+                    Some(v1_hash),
                     "expected integrity hash from the live executable, not replacement bytes"
                 );
             }
