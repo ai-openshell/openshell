@@ -12025,12 +12025,13 @@ network_policies:
                 ..Default::default()
             };
 
+            let decision = L7Decision::allow(vec!["api".into()]);
             let event = build_l7_request_event(
                 &ctx,
                 "GET",
                 "/v1",
                 "allow",
-                l7_rejection_rule(&ctx, "l7"),
+                crate::l7::request_rule(&decision, "l7").with_policy_generation(0),
                 "ok",
                 None,
                 None,

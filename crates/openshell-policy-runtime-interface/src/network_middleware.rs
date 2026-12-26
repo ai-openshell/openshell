@@ -196,6 +196,23 @@ impl MiddlewareState {
         )
     }
 
+    /// Pins the active configuration and records the decision generation
+    /// `decision_generation` returns. It runs under the read lock, so a commit
+    /// cannot publish between the two reads.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the lock is poisoned.
+    pub fn configuration_guard(
+        &self,
+        decision_generation: impl FnOnce() -> u64,
+    ) -> Result<PolicyGenerationGuard> {
+        let _active = self.read()?;
+        Ok(self
+            .generation_guard(self.current_generation())?
+            .with_decision_generation(decision_generation()))
+    }
+
     /// Selects the chain for `host` and returns the generation it came from.
     ///
     /// # Errors

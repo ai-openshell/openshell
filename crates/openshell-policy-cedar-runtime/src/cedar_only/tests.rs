@@ -537,14 +537,20 @@ fn decision_generation_reports_the_cedar_generation_after_a_commit() {
         decision.generation,
         "the configuration guard pins the middleware generation"
     );
-    assert_eq!(engine.decision_generation(&guard), decision.generation);
+    assert_eq!(guard.decision_generation(), decision.generation);
     let startup_guard = engine
         .configuration_generation_guard()
         .expect("configuration guard");
-    assert_eq!(
-        engine.decision_generation(&startup_guard),
-        decision.generation
-    );
+    assert_eq!(startup_guard.decision_generation(), decision.generation);
+
+    // Advancing Cedar's generation afterwards, as a credential change does,
+    // must not move what the earlier guards report.
+    let advanced = engine
+        .publish_credential_change()
+        .expect("credential change");
+    assert!(advanced > decision.generation);
+    assert_eq!(guard.decision_generation(), decision.generation);
+    assert_eq!(startup_guard.decision_generation(), decision.generation);
 }
 
 /// Existing Cedar guards become stale before credentials change, as the
