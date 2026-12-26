@@ -287,6 +287,29 @@ fi
     printf 'ok - runtime prompt is literal and stable across cycles\n'
 }
 
+test_prompt_falls_back_without_dev_stdin() {
+    local tmp
+    tmp="$(mktemp -d)"
+    if [[ ! -r /proc/self/fd/0 ]]; then
+        printf 'ok - prompt fallback skipped without procfs\n'
+        return
+    fi
+    # Simulate a guest without /dev/stdin by pointing the probe at a missing path.
+    sed 's#prompt_source=/dev/stdin#prompt_source=/nonexistent/stdin#' "$SUPERVISOR_UNDER_TEST" > "$tmp/supervisor.sh"
+    printf '%s\n' '{{USER_PROMPT}}' > "$tmp/prompt.md"
+    SUPERVISOR_UNDER_TEST="$tmp/supervisor.sh" make_payload "$tmp/payload" '
+cat "$1" > "${OPENSHELL_AGENT_TEST_STATE}.prompt"
+printf "%s\n" "OPENSHELL_AGENT_RESULT {\"status\":\"complete\",\"reason\":\"done\"}"
+exit 7
+'
+    cp "$tmp/prompt.md" "$tmp/payload/agent-prompt.md"
+    local status=0
+    OPENSHELL_AGENT_TASK='fallback task' OPENSHELL_AGENT_TEST_STATE="$tmp/count" \
+        run_supervisor "$tmp/payload" once "$tmp/output" || status=$?
+    assert_contains "$tmp/count.prompt" 'fallback task'
+    printf 'ok - prompt reaches the adapter without /dev/stdin (supervisor status %s)\n' "$status"
+}
+
 test_missing_runtime_task_fails_closed() {
     local tmp
     tmp="$(mktemp -d)"
@@ -334,4 +357,5 @@ test_watch_prints_active_cycle_heartbeat
 test_persists_agent_notes_and_terminal_state
 test_bounds_state_history
 test_runtime_prompt_is_literal_and_stable
+test_prompt_falls_back_without_dev_stdin
 test_missing_runtime_task_fails_closed

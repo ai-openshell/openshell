@@ -88,7 +88,8 @@ Manifest paths support these prefixes:
    `{{OPTION_<NAME>}}` stay in the template; the in-sandbox supervisor fills
    them from the launch environment.
 9. Query the gateway's compute driver, then build a temporary image context
-   with its Docker or Podman image store. The image bakes the rendered payload
+   with its Docker or Podman image store. A VM gateway resolves that local image
+   from the engine on the gateway host. The image bakes the rendered payload
    into `/etc/openshell/agent-payload`.
 10. Resolve provider profile IDs by scanning `profile_paths` in order.
 11. Import each provider profile into the gateway. If an active profile already

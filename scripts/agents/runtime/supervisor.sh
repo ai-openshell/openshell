@@ -314,7 +314,12 @@ run_cycle() {
     fi
 
     set +e
-    bash "$ADAPTER" /dev/stdin <<< "$AGENT_PROMPT_CONTENT" 2>&1 | tee "$output_file"
+    # WORKAROUND: VM drivers that predate ai-openshell/desktop#48 boot guests
+    # without a /dev/stdin link. Fall back to the procfs path until those
+    # drivers are gone, then pass /dev/stdin directly again.
+    local prompt_source=/dev/stdin
+    [[ -e "$prompt_source" ]] || prompt_source=/proc/self/fd/0
+    bash "$ADAPTER" "$prompt_source" <<< "$AGENT_PROMPT_CONTENT" 2>&1 | tee "$output_file"
     local status=${PIPESTATUS[0]}
     set -e
 
