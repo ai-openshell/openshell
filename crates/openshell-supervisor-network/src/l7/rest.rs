@@ -37,7 +37,7 @@ use crate::policy_types::PolicyGenerationGuard;
 use aws_sigv4::http_request::SignableBody;
 use base64::Engine as _;
 use flate2::Compression;
-use flate2::bufread::{GzDecoder, ZlibDecoder};
+use flate2::bufread::GzDecoder;
 use flate2::write::{GzEncoder, ZlibEncoder};
 use miette::{IntoDiagnostic, Result, miette};
 use openshell_core::endpoint_status::EndpointResult;
@@ -1371,8 +1371,7 @@ where
         }
         // SigV4 re-signing needs the body before forwarding. If the client
         // sent `Expect: 100-continue`, acknowledge it so the client transmits
-        // the body. Scoped to SigV4 paths only — non-SigV4 traffic forwards
-        // the Expect header to upstream for normal handling.
+        // the body. Buffered credential rewrites handle this during collection.
         if has_expect_continue(header_str) {
             client
                 .write_all(b"HTTP/1.1 100 Continue\r\n\r\n")
@@ -1561,7 +1560,16 @@ where
                         correlation,
                     )
                     .await?;
-                    return Err(miette::Report::new(denial));
+                    // A header or wire-size refusal can precede the upload.
+                    // Send the final response before doing a bounded drain.
+                    if matches!(
+                        denial,
+                        RequestBodyCodingError::UNSUPPORTED
+                            | RequestBodyCodingError::MALFORMED_HEADER
+                            | RequestBodyCodingError::WIRE_TOO_LARGE
+                    ) {
+                        crate::l7::middleware::close_after_early_response(client).await?;
+                    }
                 }
                 return Err(error);
             }
@@ -2076,11 +2084,6 @@ fn emit_uninspected_body_credential_denial(
     crate::telemetry::egress_emit!(finding);
 }
 
-struct PreparedRequestBody {
-    headers: Vec<u8>,
-    body: Vec<u8>,
-}
-
 #[derive(Debug)]
 pub(crate) struct BufferedRequestBody {
     pub(crate) headers: Vec<u8>,
@@ -2111,9 +2114,29 @@ pub(crate) async fn buffer_request_body_for_middleware<C: AsyncRead + AsyncWrite
         .windows(4)
         .position(|w| w == b"\r\n\r\n")
         .map_or(req.raw_header.len(), |p| p + 4);
-    let mut headers = req.raw_header[..header_end].to_vec();
-    let already_read = &req.raw_header[header_end..];
-    match req.body_length {
+    buffer_request_body(
+        req.body_length,
+        &req.raw_header[..header_end],
+        &req.raw_header[header_end..],
+        client,
+        generation_guard,
+        max_body_bytes,
+    )
+    .await
+}
+
+/// Collect a framed body before middleware inspection or credential rewriting.
+/// Both paths own Expect handling and count chunk framing toward the wire cap.
+async fn buffer_request_body<C: AsyncRead + AsyncWrite + Unpin>(
+    body_length: BodyLength,
+    headers: &[u8],
+    already_read: &[u8],
+    client: &mut C,
+    generation_guard: Option<&PolicyGenerationGuard>,
+    max_body_bytes: usize,
+) -> Result<BufferResult> {
+    let mut headers = headers.to_vec();
+    match body_length {
         BodyLength::None => {
             // Leftover bytes after `\r\n\r\n` on a no-body request are
             // read-ahead or pipelined data, not a framed body. Promoting them
@@ -2281,7 +2304,7 @@ pub(crate) fn rebuild_request_with_buffered_body(
     })
 }
 
-async fn collect_and_rewrite_request_body<C: AsyncRead + Unpin>(
+async fn collect_and_rewrite_request_body<C: AsyncRead + AsyncWrite + Unpin>(
     req: &L7Request,
     client: &mut C,
     rewritten_headers: &[u8],
@@ -2289,110 +2312,62 @@ async fn collect_and_rewrite_request_body<C: AsyncRead + Unpin>(
     already_read: &[u8],
     options: &RelayRequestOptions<'_>,
     correlation: Option<&RequestCorrelation>,
-) -> Result<PreparedRequestBody> {
-    let generation_guard = options.generation_guard;
-    match req.body_length {
-        BodyLength::None => {
-            match request_content_coding(original_header_str) {
-                Ok(ContentCoding::Identity) => {}
-                Ok(_) => {
-                    return Err(miette::Report::new(RequestBodyCodingError::MALFORMED_BODY));
-                }
-                Err(error) => return Err(miette::Report::new(error)),
-            }
-            if body_bytes_contain_reserved_marker(already_read) {
-                CredentialStage::open(correlation).finish(&CredentialPreparation::Refused(
-                    "credential_resolution_refused",
-                ));
-                return Err(miette!(
-                    "request body credential rewrite cannot resolve placeholders without explicit body framing"
-                ));
-            }
-            Ok(PreparedRequestBody {
-                headers: rewritten_headers.to_vec(),
-                body: already_read.to_vec(),
-            })
+) -> Result<BufferedRequestBody> {
+    let coding = request_content_coding(original_header_str)?;
+    if matches!(req.body_length, BodyLength::None) {
+        if coding != ContentCoding::Identity {
+            return Err(miette::Report::new(RequestBodyCodingError::MALFORMED_BODY));
         }
-        BodyLength::ContentLength(len) => {
-            let Ok(len) = usize::try_from(len) else {
-                let coding = request_content_coding(original_header_str);
-                if matches!(coding, Ok(ContentCoding::Identity)) {
-                    return Err(miette!("request body is too large for credential rewrite"));
-                }
-                discard_unread_body(client, REFUSED_BODY_DRAIN_BYTES).await;
-                return Err(coding_limit_error(coding));
-            };
-            if len > MAX_REWRITE_BODY_BYTES {
-                let coding = request_content_coding(original_header_str);
-                if matches!(coding, Ok(ContentCoding::Identity)) {
-                    return Err(miette!(
-                        "request body credential rewrite buffers at most {MAX_REWRITE_BODY_BYTES} bytes"
-                    ));
-                }
-                let already = already_read.len().min(len);
-                discard_unread_body(client, len.saturating_sub(already)).await;
-                return Err(coding_limit_error(coding));
-            }
-            let mut body = Vec::with_capacity(len);
-            let initial_len = already_read.len().min(len);
-            body.extend_from_slice(&already_read[..initial_len]);
-            let mut remaining = len.saturating_sub(initial_len);
-            let mut buf = [0u8; RELAY_BUF_SIZE];
-            while remaining > 0 {
-                let to_read = remaining.min(buf.len());
-                let n = client.read(&mut buf[..to_read]).await.into_diagnostic()?;
-                if n == 0 {
-                    return Err(miette!(
-                        "Connection closed with {remaining} body bytes remaining"
-                    ));
-                }
-                if let Some(guard) = generation_guard {
-                    guard.ensure_current()?;
-                }
-                body.extend_from_slice(&buf[..n]);
-                remaining -= n;
-            }
-            let (headers, body) = rewrite_buffered_body(
-                rewritten_headers,
-                original_header_str,
-                body,
-                options,
-                correlation,
-            )?;
-            Ok(PreparedRequestBody { headers, body })
-        }
-        BodyLength::Chunked => {
-            let coding = request_content_coding(original_header_str);
-            let body = match collect_chunked_body(
-                client,
-                already_read,
-                generation_guard,
-                Some(MAX_REWRITE_BODY_BYTES),
-            )
-            .await
-            {
-                Ok(body) => body,
-                Err(CollectChunkedError::OverCapacity)
-                    if !matches!(coding, Ok(ContentCoding::Identity)) =>
-                {
-                    discard_unread_body(client, REFUSED_BODY_DRAIN_BYTES).await;
-                    return Err(coding_limit_error(coding));
-                }
-                Err(error) => return Err(error.into_report()),
-            };
-            let (mut headers, body) = rewrite_buffered_body(
-                rewritten_headers,
-                original_header_str,
-                body,
-                options,
-                correlation,
-            )?;
-            headers = set_content_length(&headers, body.len())?;
-            headers = strip_header(&headers, "transfer-encoding")?;
-            headers = strip_header(&headers, "trailer")?;
-            Ok(PreparedRequestBody { headers, body })
+        if body_bytes_contain_reserved_marker(already_read) {
+            CredentialStage::open(correlation).finish(&CredentialPreparation::Refused(
+                "credential_resolution_refused",
+            ));
+            return Err(miette!(
+                "request body credential rewrite cannot resolve placeholders without explicit body framing"
+            ));
         }
     }
+
+    let BufferedRequestBody { headers, body } = match buffer_request_body(
+        req.body_length,
+        rewritten_headers,
+        already_read,
+        client,
+        options.generation_guard,
+        MAX_REWRITE_BODY_BYTES,
+    )
+    .await?
+    {
+        BufferResult::Buffered(buffered) if matches!(req.body_length, BodyLength::None) => {
+            return Ok(buffered);
+        }
+        BufferResult::Buffered(buffered) => buffered,
+        BufferResult::OverCapacity { .. } if coding != ContentCoding::Identity => {
+            return Err(miette::Report::new(RequestBodyCodingError::WIRE_TOO_LARGE));
+        }
+        BufferResult::OverCapacity { recoverable: true } => {
+            return Err(miette!(
+                "request body credential rewrite buffers at most {MAX_REWRITE_BODY_BYTES} bytes"
+            ));
+        }
+        BufferResult::OverCapacity { recoverable: false } => {
+            return Err(CollectChunkedError::OverCapacity.into_report());
+        }
+    };
+    let (mut headers, body) = rewrite_buffered_body(
+        &headers,
+        original_header_str,
+        body,
+        coding,
+        options,
+        correlation,
+    )?;
+    if matches!(req.body_length, BodyLength::Chunked) {
+        headers = set_content_length(&headers, body.len())?;
+        headers = strip_header(&headers, "transfer-encoding")?;
+        headers = strip_header(&headers, "trailer")?;
+    }
+    Ok(BufferedRequestBody { headers, body })
 }
 
 /// Resolve credential placeholders in a request head inside a described
@@ -2441,9 +2416,6 @@ impl BodyRewriteError {
             }
             Self::Refused(message) => miette!("{message}"),
             Self::Unresolved(error) => miette::Report::new(error),
-            Self::Failed(error) if error.downcast_ref::<RequestBodyCodingError>().is_some() => {
-                error
-            }
             Self::Failed(_) if compressed => {
                 miette::Report::new(RequestBodyCodingError::REWRITE_FAILED)
             }
@@ -2464,12 +2436,6 @@ impl From<UnresolvedPlaceholderError> for BodyRewriteError {
     }
 }
 
-impl From<BodyRewriteError> for miette::Report {
-    fn from(error: BodyRewriteError) -> Self {
-        error.into_report(false)
-    }
-}
-
 impl From<RequestBodyCodingError> for BodyRewriteError {
     fn from(error: RequestBodyCodingError) -> Self {
         Self::Coding(error)
@@ -2480,18 +2446,16 @@ fn rewrite_buffered_body(
     headers: &[u8],
     original_header_str: &str,
     body: Vec<u8>,
+    coding: ContentCoding,
     options: &RelayRequestOptions<'_>,
     correlation: Option<&RequestCorrelation>,
 ) -> Result<(Vec<u8>, Vec<u8>)> {
-    let compressed = matches!(
-        request_content_coding(original_header_str),
-        Ok(ContentCoding::Gzip | ContentCoding::Deflate)
-    );
     let resolver = options.resolver;
     let needed = resolver.is_some() || body_bytes_contain_reserved_marker(&body);
     let mut stage = CredentialStage::open(correlation.filter(|_| needed));
-    let result = stage
-        .in_scope(|| rewrite_buffered_body_reported(headers, original_header_str, body, resolver));
+    let result = stage.in_scope(|| {
+        rewrite_buffered_body_reported(headers, original_header_str, body, coding, resolver)
+    });
     if !needed && result.is_err() {
         stage = CredentialStage::open(correlation);
     }
@@ -2514,7 +2478,7 @@ fn rewrite_buffered_body(
     });
     result
         .map(|(headers, body, _)| (headers, body))
-        .map_err(|error| error.into_report(compressed))
+        .map_err(|error| error.into_report(coding != ContentCoding::Identity))
 }
 
 /// Rewrite placeholders in a buffered body, also reporting whether any were
@@ -2523,9 +2487,9 @@ fn rewrite_buffered_body_reported(
     headers: &[u8],
     original_header_str: &str,
     body: Vec<u8>,
+    coding: ContentCoding,
     resolver: Option<&SecretResolver>,
 ) -> std::result::Result<(Vec<u8>, Vec<u8>, bool), BodyRewriteError> {
-    let coding = request_content_coding(original_header_str)?;
     let (body, preserved_encoded) = match coding {
         ContentCoding::Identity => (body, None),
         ContentCoding::Gzip | ContentCoding::Deflate => {
@@ -2962,6 +2926,10 @@ impl RequestBodyCodingError {
         reason: "decompressed_body_too_large",
         detail: "request body credential rewrite decoded body exceeds the size limit",
     };
+    const WIRE_TOO_LARGE: Self = Self {
+        detail: "request body credential rewrite encoded body exceeds the size limit",
+        ..Self::TOO_LARGE
+    };
     const REWRITE_FAILED: Self = Self {
         status: 400,
         status_line: "400 Bad Request",
@@ -2998,51 +2966,29 @@ enum ContentCoding {
 
 /// `deflate` is the zlib wrapper from RFC 9110, not raw DEFLATE.
 fn request_content_coding(headers: &str) -> Result<ContentCoding, RequestBodyCodingError> {
-    let mut codings = Vec::new();
+    let mut coding = None;
     for line in headers.lines().skip(1) {
         let Some((name, value)) = line.split_once(':') else {
             continue;
         };
-        if !name.trim().eq_ignore_ascii_case("content-encoding") {
+        if !name.eq_ignore_ascii_case("content-encoding") {
             continue;
         }
-        for coding in value.split(',') {
-            let coding = coding.trim();
-            if coding.is_empty() || !is_http_token(coding) {
+        for token in value.split(',') {
+            let token = token.trim_matches([' ', '\t']);
+            if !is_http_token(token) {
                 return Err(RequestBodyCodingError::MALFORMED_HEADER);
             }
-            codings.push(coding);
+            if coding.replace(token).is_some() {
+                return Err(RequestBodyCodingError::UNSUPPORTED);
+            }
         }
     }
-    match codings.as_slice() {
-        [] => Ok(ContentCoding::Identity),
-        [coding] if coding.eq_ignore_ascii_case("identity") => Ok(ContentCoding::Identity),
-        [coding] if coding.eq_ignore_ascii_case("gzip") => Ok(ContentCoding::Gzip),
-        [coding] if coding.eq_ignore_ascii_case("deflate") => Ok(ContentCoding::Deflate),
+    match coding.unwrap_or("identity") {
+        value if value.eq_ignore_ascii_case("identity") => Ok(ContentCoding::Identity),
+        value if value.eq_ignore_ascii_case("gzip") => Ok(ContentCoding::Gzip),
+        value if value.eq_ignore_ascii_case("deflate") => Ok(ContentCoding::Deflate),
         _ => Err(RequestBodyCodingError::UNSUPPORTED),
-    }
-}
-
-/// Upper bound on bytes discarded from a refused request so the client can
-/// finish sending and still read the HTTP error.
-const REFUSED_BODY_DRAIN_BYTES: usize = 1024 * 1024;
-
-fn coding_limit_error(coding: Result<ContentCoding, RequestBodyCodingError>) -> miette::Report {
-    match coding {
-        Ok(_) => miette::Report::new(RequestBodyCodingError::TOO_LARGE),
-        Err(error) => miette::Report::new(error),
-    }
-}
-
-async fn discard_unread_body<C: AsyncRead + Unpin>(client: &mut C, mut remaining: usize) {
-    remaining = remaining.min(REFUSED_BODY_DRAIN_BYTES);
-    let mut buf = [0u8; RELAY_BUF_SIZE];
-    while remaining > 0 {
-        let to_read = remaining.min(buf.len());
-        match client.read(&mut buf[..to_read]).await {
-            Ok(0) | Err(_) => break,
-            Ok(read) => remaining -= read,
-        }
     }
 }
 
@@ -3070,8 +3016,7 @@ fn decompress_bounded(
     coding: ContentCoding,
     limit: usize,
 ) -> Result<Vec<u8>, RequestBodyCodingError> {
-    // BufRead decoders stop at the end of one member, so leftover input is a
-    // truncated or trailing payload rather than a second coding.
+    // Only one complete stream is supported; reject trailing bytes.
     match coding {
         ContentCoding::Gzip => {
             let mut decoder = GzDecoder::new(input);
@@ -3082,16 +3027,38 @@ fn decompress_bounded(
                 .then_some(out)
                 .ok_or(RequestBodyCodingError::MALFORMED_BODY)
         }
-        ContentCoding::Deflate => {
-            let mut decoder = ZlibDecoder::new(input);
-            let out = read_bounded(&mut decoder, limit)?;
-            decoder
-                .get_ref()
-                .is_empty()
-                .then_some(out)
-                .ok_or(RequestBodyCodingError::MALFORMED_BODY)
-        }
+        ContentCoding::Deflate => decode_zlib_bounded(input, limit),
         ContentCoding::Identity => Ok(input.to_vec()),
+    }
+}
+
+fn decode_zlib_bounded(input: &[u8], limit: usize) -> Result<Vec<u8>, RequestBodyCodingError> {
+    use flate2::{Decompress, FlushDecompress, Status};
+
+    // ZlibDecoder's Read interface can return EOF for a truncated stream.
+    // Require StreamEnd (including the zlib checksum) and exact consumption.
+    let mut decoder = Decompress::new(true);
+    let mut out = Vec::new();
+    let mut scratch = [0u8; RELAY_BUF_SIZE];
+    loop {
+        let before = usize::try_from(decoder.total_in()).expect("bounded input");
+        let status = decoder
+            .decompress(&input[before..], &mut scratch, FlushDecompress::None)
+            .map_err(|_| RequestBodyCodingError::MALFORMED_BODY)?;
+        let total = usize::try_from(decoder.total_out()).expect("bounded output");
+        if total > limit {
+            return Err(RequestBodyCodingError::TOO_LARGE);
+        }
+        let produced = total - out.len();
+        out.extend_from_slice(&scratch[..produced]);
+        if status == Status::StreamEnd {
+            return (decoder.total_in() == input.len() as u64)
+                .then_some(out)
+                .ok_or(RequestBodyCodingError::MALFORMED_BODY);
+        }
+        if produced == 0 && decoder.total_in() == before as u64 {
+            return Err(RequestBodyCodingError::MALFORMED_BODY);
+        }
     }
 }
 
@@ -6955,24 +6922,6 @@ mod tests {
         out
     }
 
-    fn header_end_and_length(bytes: &[u8]) -> usize {
-        let Some(end) = bytes.windows(4).position(|window| window == b"\r\n\r\n") else {
-            return usize::MAX;
-        };
-        let header_end = end + 4;
-        let headers = String::from_utf8_lossy(&bytes[..header_end]);
-        let len = headers
-            .lines()
-            .find_map(|line| {
-                let (name, value) = line.split_once(':')?;
-                name.eq_ignore_ascii_case("content-length")
-                    .then(|| value.trim().parse::<usize>().ok())
-                    .flatten()
-            })
-            .unwrap_or(0);
-        header_end + len
-    }
-
     fn header_value(headers: &[u8], name: &str) -> Option<String> {
         let headers = std::str::from_utf8(headers).unwrap();
         headers.lines().find_map(|line| {
@@ -7004,6 +6953,7 @@ mod tests {
             header.as_bytes(),
             header,
             body,
+            request_content_coding(header)?,
             &RelayRequestOptions {
                 resolver,
                 request_body_credential_rewrite: true,
@@ -7033,57 +6983,6 @@ mod tests {
         }
         header.push_str("\r\n");
         header
-    }
-
-    #[test]
-    fn gzip_body_rewrite_substitutes_credential_and_keeps_encoding() {
-        let (placeholder, resolver) = body_rewrite_resolver();
-        let plain = format!(r#"{{"token":"{placeholder}"}}"#);
-        let compressed = encode_gzip(plain.as_bytes());
-        let header = framed_header("application/json", Some("GZip"), compressed.len());
-        let (headers, body) =
-            rewrite_with(&header, compressed, Some(&resolver)).expect("gzip rewrite");
-        let rewritten = String::from_utf8(decode_gzip(&body)).unwrap();
-        assert_eq!(
-            rewritten, r#"{"token":"rewritten-body-secret"}"#,
-            "decoded upstream body"
-        );
-        assert!(!rewritten.contains(&placeholder));
-        assert!(!String::from_utf8_lossy(&body).contains(&placeholder));
-        assert_eq!(
-            header_value(&headers, "content-encoding").as_deref(),
-            Some("GZip")
-        );
-        assert_eq!(
-            header_value(&headers, "content-length").as_deref(),
-            Some(body.len().to_string()).as_deref()
-        );
-        assert!(header_value(&headers, "transfer-encoding").is_none());
-    }
-
-    #[test]
-    fn deflate_body_rewrite_substitutes_credential_and_keeps_encoding() {
-        let (placeholder, resolver) = body_rewrite_resolver();
-        let plain = format!("token={placeholder}&channel=C1");
-        let compressed = encode_zlib(plain.as_bytes());
-        let header = framed_header(
-            "application/x-www-form-urlencoded",
-            Some("deflate"),
-            compressed.len(),
-        );
-        let (headers, body) =
-            rewrite_with(&header, compressed, Some(&resolver)).expect("deflate rewrite");
-        let rewritten = String::from_utf8(decode_zlib(&body)).unwrap();
-        assert_eq!(rewritten, "token=rewritten-body-secret&channel=C1");
-        assert!(!rewritten.contains(&placeholder));
-        assert_eq!(
-            header_value(&headers, "content-encoding").as_deref(),
-            Some("deflate")
-        );
-        assert_eq!(
-            header_value(&headers, "content-length").as_deref(),
-            Some(body.len().to_string()).as_deref()
-        );
     }
 
     #[test]
@@ -7120,65 +7019,47 @@ mod tests {
     }
 
     #[test]
-    fn malformed_and_unsupported_content_encodings_are_refused() {
-        let (placeholder, resolver) = body_rewrite_resolver();
-        let json = format!(r#"{{"token":"{placeholder}"}}"#);
-        let cases = [
-            (
-                "gzip",
-                json.as_bytes().to_vec(),
-                "malformed_content_encoding",
-                400,
-            ),
-            (
-                "gzip",
-                b"not-gzip".to_vec(),
-                "malformed_content_encoding",
-                400,
-            ),
-            (
-                "deflate",
-                encode_gzip(json.as_bytes()),
-                "malformed_content_encoding",
-                400,
-            ),
-            (
-                "br",
-                json.as_bytes().to_vec(),
-                "unsupported_content_encoding",
-                415,
-            ),
-            (
-                "zstd",
-                json.as_bytes().to_vec(),
-                "unsupported_content_encoding",
-                415,
-            ),
-            (
-                "gzip, deflate",
-                encode_gzip(json.as_bytes()),
-                "unsupported_content_encoding",
-                415,
-            ),
-            (
-                "gzip;",
-                encode_gzip(json.as_bytes()),
-                "malformed_content_encoding",
-                400,
-            ),
-        ];
-        for (encoding, body, reason, status) in cases {
-            let header = framed_header("application/json", Some(encoding), body.len());
-            let error = expect_coding_error(rewrite_with(&header, body, Some(&resolver)));
-            assert_eq!(error.reason, reason, "{encoding}");
-            assert_eq!(error.status, status, "{encoding}");
-            assert!(!error.detail.contains(&placeholder));
-            assert!(!error.detail.contains("rewritten-body-secret"));
+    fn rejects_incomplete_corrupt_and_trailing_compressed_data() {
+        for (coding, encoded) in [
+            ("gzip", encode_gzip(b"{}")),
+            ("deflate", encode_zlib(b"{}")),
+        ] {
+            let check = |body: &[u8]| {
+                let header = framed_header("application/json", Some(coding), body.len());
+                let error = expect_coding_error(rewrite_with(&header, body.to_vec(), None));
+                assert_eq!(error, RequestBodyCodingError::MALFORMED_BODY, "{coding}");
+            };
+            for end in 0..encoded.len() {
+                check(&encoded[..end]);
+            }
+            check(&[encoded.as_slice(), b"x"].concat());
+            check(&encoded.repeat(2));
+            let mut corrupt = encoded;
+            *corrupt.last_mut().unwrap() ^= 1;
+            check(&corrupt);
         }
+    }
 
-        let header = "POST /submit HTTP/1.1\r\nContent-Type: application/json\r\nContent-Encoding:\r\nContent-Length: 2\r\n\r\n";
-        let error = expect_coding_error(rewrite_with(header, b"{}".to_vec(), None));
-        assert_eq!(error.reason, "malformed_content_encoding");
+    #[test]
+    fn rejects_malformed_and_stacked_content_encodings() {
+        for (value, expected) in [
+            ("", RequestBodyCodingError::MALFORMED_HEADER),
+            ("gzip;", RequestBodyCodingError::MALFORMED_HEADER),
+            ("gzip;level=1", RequestBodyCodingError::MALFORMED_HEADER),
+            ("gzip,", RequestBodyCodingError::MALFORMED_HEADER),
+            ("gzip\u{a0}", RequestBodyCodingError::MALFORMED_HEADER),
+            ("br", RequestBodyCodingError::UNSUPPORTED),
+            ("zstd", RequestBodyCodingError::UNSUPPORTED),
+            ("gzip, deflate", RequestBodyCodingError::UNSUPPORTED),
+            (
+                "gzip\r\ncontent-encoding: gzip",
+                RequestBodyCodingError::UNSUPPORTED,
+            ),
+        ] {
+            let header = framed_header("application/json", Some(value), 2);
+            let error = expect_coding_error(rewrite_with(&header, b"{}".to_vec(), None));
+            assert_eq!(error, expected, "{value:?}");
+        }
     }
 
     #[test]
@@ -7194,18 +7075,21 @@ mod tests {
     }
 
     #[test]
-    fn decompression_bomb_and_oversized_compressed_body_are_refused() {
-        let compressed = encode_gzip(&vec![0_u8; MAX_REWRITE_BODY_BYTES + 1]);
-        assert!(compressed.len() < MAX_REWRITE_BODY_BYTES);
-        let header = framed_header("application/json", Some("gzip"), compressed.len());
-        let error = expect_coding_error(rewrite_with(&header, compressed, None));
-        assert_eq!(error.reason, "decompressed_body_too_large");
-        assert_eq!(error.status, 413);
+    fn decoded_size_limit_is_inclusive_for_both_codings() {
+        let gzip: fn(&[u8]) -> Vec<u8> = encode_gzip;
+        for (coding, encode) in [("gzip", gzip), ("deflate", encode_zlib)] {
+            let text = vec![b'a'; MAX_REWRITE_BODY_BYTES + 1];
+            let encoded = encode(&text);
+            assert!(encoded.len() < MAX_REWRITE_BODY_BYTES);
+            let header = framed_header("text/plain", Some(coding), encoded.len());
+            let error = expect_coding_error(rewrite_with(&header, encoded, None));
+            assert_eq!(error, RequestBodyCodingError::TOO_LARGE);
 
-        let within = encode_gzip(&vec![b'a'; MAX_REWRITE_BODY_BYTES]);
-        let header = framed_header("text/plain", Some("gzip"), within.len());
-        let (_headers, body) = rewrite_with(&header, within.clone(), None).expect("limit fits");
-        assert_eq!(body, within);
+            let within = encode(&text[..MAX_REWRITE_BODY_BYTES]);
+            let header = framed_header("text/plain", Some(coding), within.len());
+            let (_, body) = rewrite_with(&header, within.clone(), None).expect("limit fits");
+            assert_eq!(body, within);
+        }
     }
 
     #[tokio::test]
@@ -7311,126 +7195,148 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn rewrite_disabled_forwards_gzip_unchanged() {
-        let plain = br#"{"token":"openshell:resolve:env:BODY_TOKEN"}"#;
-        let compressed = encode_gzip(plain);
-        let header = framed_header("application/json", Some("gzip"), compressed.len());
-        let mut raw = header.into_bytes();
-        raw.extend_from_slice(&compressed);
-        let req = L7Request {
-            action: "POST".into(),
-            target: "/submit".into(),
-            query_params: HashMap::new(),
-            raw_header: raw,
-            body_length: BodyLength::ContentLength(compressed.len() as u64),
+    // Preload the response on the independent read half. Capture every upstream
+    // byte, even when a broken Content-Length would make a mock server wait.
+    async fn relay_encoded_body(
+        header: String,
+        body: &[u8],
+        resolver: Option<&SecretResolver>,
+        rewrite: bool,
+    ) -> (Result<RelayOutcome>, Vec<u8>, String) {
+        let req =
+            request_from_buffered_http("POST", "/submit", "/submit", header.into_bytes()).unwrap();
+        let (mut client, mut app) = tokio::io::duplex(8192);
+        let (mut upstream, mut server) = tokio::io::duplex(8192);
+        server
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+            .await
+            .unwrap();
+        let send = async {
+            app.write_all(body).await.unwrap();
+            app.shutdown().await.unwrap();
+            let mut response = String::new();
+            app.read_to_string(&mut response).await.unwrap();
+            response
         };
-        let (mut proxy_to_upstream, mut upstream_side) = tokio::io::duplex(8192);
-        let (_client_read, mut client_write) = tokio::io::duplex(1024);
-        let upstream = tokio::spawn(async move {
-            let mut forwarded = Vec::new();
-            let mut buf = [0u8; 1024];
-            loop {
-                let n = upstream_side.read(&mut buf).await.unwrap();
-                if n == 0 {
-                    break;
-                }
-                forwarded.extend_from_slice(&buf[..n]);
-                if forwarded.windows(4).any(|window| window == b"\r\n\r\n")
-                    && forwarded.len() >= header_end_and_length(&forwarded)
-                {
-                    break;
-                }
-            }
-            upstream_side
-                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
-                .await
-                .unwrap();
-            forwarded
-        });
-        relay_http_request_with_options_guarded(
-            &req,
-            &mut client_write,
-            &mut proxy_to_upstream,
-            RelayRequestOptions {
-                request_body_credential_rewrite: false,
-                ..Default::default()
-            },
-        )
-        .await
-        .expect("rewrite-disabled path forwards gzip");
-        let forwarded = upstream.await.unwrap();
-        let text = String::from_utf8_lossy(&forwarded);
-        assert!(text.to_ascii_lowercase().contains("content-encoding: gzip"));
-        assert!(
-            forwarded
-                .windows(compressed.len())
-                .any(|window| window == compressed),
-            "gzip payload should be forwarded unchanged"
-        );
-        assert!(!text.contains("rewritten-body-secret"));
-    }
-
-    #[tokio::test]
-    async fn compressed_coding_rejections_answer_http_and_record_denial() {
-        let secret = "rewritten-body-secret";
-        let deflate_body = encode_gzip(b"[]");
-        let cases = [
-            (
-                "gzip",
-                b"not-gzip".as_slice(),
-                "400 Bad Request",
-                "malformed_content_encoding",
-            ),
-            (
-                "br",
-                secret.as_bytes(),
-                "415 Unsupported Media Type",
-                "unsupported_content_encoding",
-            ),
-            (
-                "deflate",
-                deflate_body.as_slice(),
-                "400 Bad Request",
-                "malformed_content_encoding",
-            ),
-        ];
-        for (encoding, body, status, reason) in cases {
-            let header = framed_header("application/json", Some(encoding), body.len());
-            let mut raw = header.into_bytes();
-            raw.extend_from_slice(body);
-            let req = L7Request {
-                action: "POST".into(),
-                target: "/submit".into(),
-                query_params: HashMap::new(),
-                raw_header: raw,
-                body_length: BodyLength::ContentLength(body.len() as u64),
-            };
-            let (mut client_read, mut client_write) = tokio::io::duplex(8192);
-            let (mut upstream_read, mut upstream_write) = tokio::io::duplex(1024);
-            let relay = relay_http_request_with_options_guarded(
+        let relay = async {
+            let result = relay_http_request_with_options_guarded(
                 &req,
-                &mut client_write,
-                &mut upstream_write,
+                &mut client,
+                &mut upstream,
                 RelayRequestOptions {
-                    request_body_credential_rewrite: true,
+                    resolver,
+                    request_body_credential_rewrite: rewrite,
                     host: "api.example.com",
                     port: 443,
                     ..Default::default()
                 },
             )
             .await;
+            drop(client);
+            drop(upstream);
+            result
+        };
+        let mut forwarded = Vec::new();
+        let (result, response, read) =
+            tokio::join!(relay, send, server.read_to_end(&mut forwarded));
+        read.unwrap();
+        (result, forwarded, response)
+    }
+
+    #[tokio::test]
+    async fn gzip_and_deflate_rewrites_reach_upstream_with_matching_headers() {
+        let (placeholder, resolver) = body_rewrite_resolver();
+        for (coding, content_type, body, expected) in [
+            (
+                "GZip",
+                "application/json",
+                encode_gzip(format!(r#"{{"token":"{placeholder}"}}"#).as_bytes()),
+                r#"{"token":"rewritten-body-secret"}"#,
+            ),
+            (
+                "Deflate",
+                "application/x-www-form-urlencoded",
+                encode_zlib(format!("token={placeholder}&channel=C1").as_bytes()),
+                "token=rewritten-body-secret&channel=C1",
+            ),
+        ] {
+            let header = framed_header(content_type, Some(coding), body.len());
+            let header = header.replace("\r\n\r\n", "\r\nExpect: 100-continue\r\n\r\n");
+            let (result, forwarded, response) =
+                relay_encoded_body(header, &body, Some(&resolver), true).await;
+            result.expect("compressed rewrite");
+            assert!(response.starts_with("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK"));
+            let (headers, encoded) =
+                forwarded.split_at(request_body::request_header_end(&forwarded));
+            assert_eq!(
+                header_value(headers, "content-encoding").as_deref(),
+                Some(coding)
+            );
+            assert_eq!(
+                header_value(headers, "content-length"),
+                Some(encoded.len().to_string())
+            );
+            assert!(header_value(headers, "transfer-encoding").is_none());
+            assert!(header_value(headers, "expect").is_none());
+            let decoded = if coding == "GZip" {
+                decode_gzip(encoded)
+            } else {
+                decode_zlib(encoded)
+            };
+            assert_eq!(decoded, expected.as_bytes());
+        }
+    }
+
+    #[tokio::test]
+    async fn rewrite_disabled_forwards_gzip_unchanged() {
+        let (placeholder, resolver) = body_rewrite_resolver();
+        let body = encode_gzip(placeholder.as_bytes());
+        let header = framed_header("text/plain", Some("gzip"), body.len());
+        let (result, forwarded, _) =
+            relay_encoded_body(header.clone(), &body, Some(&resolver), false).await;
+        result.expect("rewrite-disabled path forwards gzip");
+        assert_eq!(forwarded, [header.as_bytes(), &body].concat());
+    }
+
+    #[tokio::test]
+    async fn compressed_coding_rejections_answer_http_without_forwarding() {
+        let secret = "rewritten-body-secret";
+        for (encoding, body, status, reason) in [
+            (
+                "gzip",
+                b"not-gzip".to_vec(),
+                "400 Bad Request",
+                "malformed_content_encoding",
+            ),
+            (
+                "br",
+                secret.as_bytes().to_vec(),
+                "415 Unsupported Media Type",
+                "unsupported_content_encoding",
+            ),
+            (
+                "deflate",
+                encode_gzip(b"[]"),
+                "400 Bad Request",
+                "malformed_content_encoding",
+            ),
+            (
+                "gzip",
+                vec![b'x'; MAX_REWRITE_BODY_BYTES + 1],
+                "413 Payload Too Large",
+                "decompressed_body_too_large",
+            ),
+        ] {
+            let header = framed_header("application/json", Some(encoding), body.len());
+            let (relay, forwarded, response) = relay_encoded_body(header, &body, None, true).await;
             let error = relay.expect_err("coding refusal");
-            let denial = error
-                .downcast_ref::<RequestBodyCodingError>()
-                .copied()
-                .unwrap_or_else(|| panic!("typed denial, got {error}"));
-            assert_eq!(denial.reason, reason, "{encoding}");
-            drop(client_write);
-            drop(upstream_write);
-            let mut response = Vec::new();
-            client_read.read_to_end(&mut response).await.unwrap();
-            let response = String::from_utf8(response).unwrap();
+            assert_eq!(
+                error
+                    .downcast_ref::<RequestBodyCodingError>()
+                    .unwrap()
+                    .reason,
+                reason
+            );
             assert!(
                 response.starts_with(&format!("HTTP/1.1 {status}\r\n")),
                 "{encoding}: {response}"
@@ -7440,225 +7346,51 @@ mod tests {
             assert!(response.to_ascii_lowercase().contains("connection: close"));
             assert!(!response.contains(secret));
             assert!(!response.contains("openshell:resolve:env:"));
-            let mut forwarded = Vec::new();
-            let n = upstream_read.read_to_end(&mut forwarded).await.unwrap();
-            assert_eq!(n, 0, "{encoding} must not reach upstream");
-            assert!(forwarded.is_empty());
+            assert!(forwarded.is_empty(), "{encoding} must not reach upstream");
         }
     }
 
-    async fn relay_encoded_body(
-        encoding: &str,
-        body: &[u8],
-        resolver: Option<&SecretResolver>,
-    ) -> (Result<RelayOutcome>, Vec<u8>, Vec<u8>) {
-        let header = framed_header("application/json", Some(encoding), body.len());
-        let req = L7Request {
-            action: "POST".into(),
-            target: "/submit".into(),
-            query_params: HashMap::new(),
-            raw_header: header.into_bytes(),
-            body_length: BodyLength::ContentLength(body.len() as u64),
-        };
-        let (mut client_read, mut client_write) = tokio::io::duplex(512 * 1024);
-        let (mut proxy_to_upstream, mut upstream_side) = tokio::io::duplex(512 * 1024);
-        client_write.write_all(body).await.unwrap();
-        let upstream = tokio::spawn(async move {
-            let mut forwarded = Vec::new();
-            let mut buf = [0u8; 4096];
-            loop {
-                let n = upstream_side.read(&mut buf).await.unwrap();
-                if n == 0 {
-                    break;
-                }
-                forwarded.extend_from_slice(&buf[..n]);
-                if forwarded.windows(4).any(|window| window == b"\r\n\r\n")
-                    && forwarded.len() >= header_end_and_length(&forwarded)
-                {
-                    break;
-                }
-            }
-            if !forwarded.is_empty() {
-                upstream_side
-                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
-                    .await
-                    .unwrap();
-            }
-            forwarded
-        });
-        let relay = relay_http_request_with_options_guarded(
-            &req,
-            &mut client_read,
-            &mut proxy_to_upstream,
-            RelayRequestOptions {
-                resolver,
-                request_body_credential_rewrite: true,
-                host: "api.example.com",
-                port: 443,
-                ..Default::default()
-            },
-        )
-        .await;
-        drop(proxy_to_upstream);
-        drop(client_read);
-        let forwarded = upstream.await.unwrap();
-        let mut response = Vec::new();
-        client_write.read_to_end(&mut response).await.unwrap();
-        (relay, forwarded, response)
-    }
-
-    #[tokio::test]
-    async fn gzip_and_deflate_rewrites_reach_upstream_with_matching_headers() {
-        let (placeholder, resolver) = body_rewrite_resolver();
-        let plain = format!(r#"{{"token":"{placeholder}"}}"#);
-
-        let gzip_body = encode_gzip(plain.as_bytes());
-        let (relay, forwarded, _) = relay_encoded_body("gzip", &gzip_body, Some(&resolver)).await;
-        relay.expect("gzip rewrite");
-        assert_rewritten_upstream(&forwarded, "gzip", &decode_gzip(forwarded_body(&forwarded)));
-
-        let deflate_body = encode_zlib(plain.as_bytes());
-        let (relay, forwarded, _) =
-            relay_encoded_body("Deflate", &deflate_body, Some(&resolver)).await;
-        relay.expect("deflate rewrite");
-        assert_rewritten_upstream(
-            &forwarded,
-            "Deflate",
-            &decode_zlib(forwarded_body(&forwarded)),
+    #[tokio::test(start_paused = true)]
+    async fn coding_rejections_reply_before_waiting_for_more_input() {
+        let over = MAX_REWRITE_BODY_BYTES + 1;
+        let chunked = format!(
+            "POST /submit HTTP/1.1\r\nHost: api.example.com\r\nContent-Encoding: gzip\r\n\
+             Transfer-Encoding: chunked\r\n\r\n{over:x}\r\n"
         );
-        assert!(!placeholder.is_empty());
-    }
-
-    fn forwarded_body(forwarded: &[u8]) -> &[u8] {
-        let header_end = forwarded
-            .windows(4)
-            .position(|window| window == b"\r\n\r\n")
-            .expect("upstream request headers")
-            + 4;
-        &forwarded[header_end..]
-    }
-
-    fn assert_rewritten_upstream(forwarded: &[u8], encoding: &str, decoded: &[u8]) {
-        let header_end = forwarded
-            .windows(4)
-            .position(|window| window == b"\r\n\r\n")
-            .expect("upstream request headers")
-            + 4;
-        let headers = &forwarded[..header_end];
-        let body = &forwarded[header_end..];
-        assert_eq!(
-            header_value(headers, "content-encoding").as_deref(),
-            Some(encoding)
-        );
-        assert_eq!(
-            header_value(headers, "content-length").as_deref(),
-            Some(body.len().to_string()).as_deref()
-        );
-        assert_eq!(decoded, br#"{"token":"rewritten-body-secret"}"#);
-    }
-
-    #[tokio::test]
-    async fn delayed_encoded_body_refusal_still_returns_http() {
-        let body = b"not-gzip-body";
-        let header = framed_header("application/json", Some("br"), body.len());
-        let req = L7Request {
-            action: "POST".into(),
-            target: "/submit".into(),
-            query_params: HashMap::new(),
-            raw_header: header.into_bytes(),
-            body_length: BodyLength::ContentLength(body.len() as u64),
-        };
-        let (mut client_read, mut client_write) = tokio::io::duplex(8192);
-        let (mut proxy_to_upstream, mut upstream_side) = tokio::io::duplex(1024);
-        let sender = tokio::spawn(async move {
-            client_write.write_all(body).await.unwrap();
-            let mut response = Vec::new();
-            client_write.read_to_end(&mut response).await.unwrap();
-            response
-        });
-        let relay = relay_http_request_with_options_guarded(
-            &req,
-            &mut client_read,
-            &mut proxy_to_upstream,
-            RelayRequestOptions {
-                request_body_credential_rewrite: true,
-                host: "api.example.com",
-                port: 443,
-                ..Default::default()
-            },
-        )
-        .await;
-        assert!(relay.is_err());
-        drop(client_read);
-        drop(proxy_to_upstream);
-        let response = String::from_utf8(sender.await.unwrap()).unwrap();
-        assert!(
-            response.starts_with("HTTP/1.1 415 Unsupported Media Type\r\n"),
-            "{response}"
-        );
-        let mut forwarded = Vec::new();
-        assert_eq!(upstream_side.read_to_end(&mut forwarded).await.unwrap(), 0);
-    }
-
-    #[tokio::test]
-    async fn oversized_gzip_body_is_refused_with_http_413() {
-        let oversized = MAX_REWRITE_BODY_BYTES + 1;
-        let header = framed_header("application/json", Some("gzip"), oversized);
-        let req = L7Request {
-            action: "POST".into(),
-            target: "/submit".into(),
-            query_params: HashMap::new(),
-            raw_header: header.into_bytes(),
-            body_length: BodyLength::ContentLength(oversized as u64),
-        };
-        let (mut client_read, mut client_write) = tokio::io::duplex(512 * 1024);
-        let (mut proxy_to_upstream, mut upstream_side) = tokio::io::duplex(1024);
-        let sender = tokio::spawn(async move {
-            client_write
-                .write_all(&vec![b'x'; oversized])
-                .await
+        for (header, status) in [
+            (framed_header("text/plain", Some("gzip"), over), 413),
+            (chunked, 413),
+            (framed_header("text/plain", Some("br"), 10), 415),
+        ] {
+            let req = request_from_buffered_http("POST", "/submit", "/submit", header.into_bytes())
                 .unwrap();
-            let mut response = Vec::new();
-            client_write.read_to_end(&mut response).await.unwrap();
-            response
-        });
-        let relay = relay_http_request_with_options_guarded(
-            &req,
-            &mut client_read,
-            &mut proxy_to_upstream,
-            RelayRequestOptions {
-                request_body_credential_rewrite: true,
-                host: "api.example.com",
-                port: 443,
-                ..Default::default()
-            },
-        )
-        .await;
-        let error = relay.expect_err("oversize gzip");
-        assert_eq!(
-            error
-                .downcast_ref::<RequestBodyCodingError>()
-                .map(|error| error.reason),
-            Some("decompressed_body_too_large")
-        );
-        drop(client_read);
-        drop(proxy_to_upstream);
-        let response = String::from_utf8(sender.await.unwrap()).unwrap();
-        assert!(
-            response.starts_with("HTTP/1.1 413 Payload Too Large\r\n"),
-            "{response}"
-        );
-        assert!(response.contains("decompressed_body_too_large"));
-        let mut forwarded = Vec::new();
-        assert_eq!(upstream_side.read_to_end(&mut forwarded).await.unwrap(), 0);
-    }
-
-    #[test]
-    fn content_encoding_parameters_are_refused() {
-        let header = framed_header("application/json", Some("gzip;level=1"), 2);
-        let error = expect_coding_error(rewrite_with(&header, b"{}".to_vec(), None));
-        assert_eq!(error.reason, "malformed_content_encoding");
-        assert_eq!(error.status, 400);
+            let (mut client, mut peer) = tokio::io::duplex(1024);
+            let (mut upstream, _server) = tokio::io::duplex(1024);
+            let relay = relay_http_request_with_options_guarded(
+                &req,
+                &mut client,
+                &mut upstream,
+                RelayRequestOptions {
+                    request_body_credential_rewrite: true,
+                    ..Default::default()
+                },
+            );
+            // Withhold the upload until the relay has sent its final response.
+            let receive = async {
+                let mut response = String::new();
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(1),
+                    peer.read_to_string(&mut response),
+                )
+                .await
+                .expect("reply before draining")
+                .unwrap();
+                assert!(response.starts_with(&format!("HTTP/1.1 {status} ")));
+                peer.shutdown().await.unwrap();
+            };
+            let (result, ()) = tokio::join!(relay, receive);
+            assert!(result.is_err());
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -14309,6 +14041,7 @@ mod tests {
                 header.as_bytes(),
                 header,
                 vec![0xff, 0xfe],
+                ContentCoding::Identity,
                 &RelayRequestOptions::default(),
                 Some(&correlation),
             );
