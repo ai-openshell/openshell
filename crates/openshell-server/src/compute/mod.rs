@@ -3551,8 +3551,9 @@ impl ComputeRuntime {
                 let backend_phase = derive_phase(snapshot.status.as_ref());
                 let observed_stopped = backend_phase == SandboxPhase::Stopped
                     || driver_snapshot_confirms_stopped(&snapshot);
-                let suspension_progressing =
-                    expected_stopped && driver_snapshot_confirms_stopping(&snapshot);
+                let suspension_progressing = expected_stopped
+                    && !observed_stopped
+                    && driver_snapshot_confirms_stopping(&snapshot);
                 let runtime_restart_during_stop =
                     expected_stopped && driver_snapshot_reports_runtime_restart(&snapshot);
                 // A suspended runtime looks exited or failed to the driver.
@@ -9386,15 +9387,15 @@ fn driver_snapshot_reports_runtime_restart(incoming: &DriverSandbox) -> bool {
     })
 }
 
+fn is_termination_in_progress_reason(reason: &str) -> bool {
+    reason.eq_ignore_ascii_case("PodTerminating") || reason.eq_ignore_ascii_case("PodNotTerminated")
+}
+
 fn driver_snapshot_confirms_stopping(incoming: &DriverSandbox) -> bool {
     incoming.status.as_ref().is_some_and(|status| {
         status.conditions.iter().any(|condition| {
-            condition.r#type.eq_ignore_ascii_case("Suspended")
-                && condition.status.eq_ignore_ascii_case("false")
-                && matches!(
-                    condition.reason.to_ascii_lowercase().as_str(),
-                    "podterminating" | "podnotterminated"
-                )
+            condition.status.eq_ignore_ascii_case("false")
+                && is_termination_in_progress_reason(&condition.reason)
         })
     })
 }
@@ -9859,6 +9860,9 @@ fn serialize_launch_authentication(
 }
 
 fn is_terminal_failure_reason(reason: &str) -> bool {
+    if is_termination_in_progress_reason(reason) {
+        return false;
+    }
     let reason = reason.to_ascii_lowercase();
     let transient_reasons = [
         "reconcilererror",
@@ -10402,6 +10406,7 @@ mod sandbox_update_conflict_hook {
 #[cfg(test)]
 mod tests {
     mod error_recovery;
+    mod pod_termination;
     mod stale_snapshots;
     mod suspend_resume;
 
@@ -14638,6 +14643,21 @@ mod tests {
         }
     }
 
+    fn suspended_condition(status: &str, reason: &str) -> DriverCondition {
+        DriverCondition {
+            r#type: "Suspended".to_string(),
+            status: status.to_string(),
+            reason: reason.to_string(),
+            ..Default::default()
+        }
+    }
+
+    fn snapshot_with_conditions(sandbox: &Sandbox, conds: Vec<DriverCondition>) -> DriverSandbox {
+        let mut snapshot = ready_driver_sandbox(sandbox.object_id(), sandbox.object_name());
+        snapshot.status.as_mut().unwrap().conditions = conds;
+        snapshot
+    }
+
     fn make_driver_status(condition: DriverCondition) -> DriverSandboxStatus {
         DriverSandboxStatus {
             name: "test".to_string(),
@@ -14923,6 +14943,8 @@ mod tests {
                 "Backend ready; waiting for supervisor session",
             ),
             ("Starting", "VM is starting"),
+            ("PodTerminating", "Workload pod is terminating"),
+            ("PodNotTerminated", "Workload pod has not terminated"),
             (
                 "ContainerCreated",
                 "Podman created the container before starting it",
@@ -14964,6 +14986,8 @@ mod tests {
                 "Pod exists with phase: Pending; Service Exists",
             ),
             ("Starting", "VM is starting"),
+            ("PodTerminating", "Workload pod is terminating"),
+            ("PodNotTerminated", "Workload pod has not terminated"),
             (
                 "ContainerCreated",
                 "Container exists but has not started yet",
@@ -17430,6 +17454,17 @@ mod tests {
                 "DependenciesNotReady",
                 "sandbox-runtime enforcement dependencies are not ready",
             )));
+            let terminating_ready = snapshot_with_conditions(
+                &sandbox,
+                vec![
+                    make_driver_condition("PodTerminating", "Pod terminating"),
+                    suspended_condition("False", "PodTerminating"),
+                ],
+            );
+            let terminating_ready_only = snapshot_with_conditions(
+                &sandbox,
+                vec![make_driver_condition("PodTerminating", "Pod terminating")],
+            );
             let mut settled_status = make_driver_status(make_driver_condition(
                 "SandboxSuspended",
                 "Sandbox is suspended",
@@ -17446,6 +17481,16 @@ mod tests {
 
             for (step, snapshot, expected) in [
                 ("in-flight stop", &in_flight, SandboxPhase::Stopping),
+                (
+                    "terminating readiness",
+                    &terminating_ready,
+                    SandboxPhase::Stopping,
+                ),
+                (
+                    "terminating ready only",
+                    &terminating_ready_only,
+                    SandboxPhase::Stopping,
+                ),
                 ("completed stop", &settled, SandboxPhase::Stopped),
                 ("late in-flight stop", &in_flight, SandboxPhase::Stopped),
             ] {
