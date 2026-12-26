@@ -415,6 +415,7 @@ pub struct ServerState {
     pub(crate) supervisor_session_config: supervisor_drain::SupervisorSessionsConfig,
 
     /// Validated built-in and operator-registered supervisor middleware.
+    // Assembled at startup and immutable while configuration sessions run.
     pub middleware_registry: Arc<MiddlewareRegistry>,
 
     /// OIDC JWKS cache for JWT validation. `None` when OIDC is not configured.

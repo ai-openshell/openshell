@@ -3,8 +3,13 @@
 
 //! Build and deliver complete supervisor configuration.
 
+mod inputs;
 pub mod session;
 mod task;
+
+#[cfg(test)]
+#[path = "tests.rs"]
+mod input_tests;
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -31,8 +36,11 @@ use crate::grpc::policy::{
     build_sandbox_config_snapshot_from_inputs, is_configuration_rejection,
     load_sandbox_config_inputs, require_policy_capabilities, unadmitted_sandbox_config,
 };
+use crate::persistence::ObjectId;
 use crate::supervisor_owner::{OWNER_TTL, SupervisorOwnerIndex, dialable_peer_endpoint};
 
+pub use inputs::BuildInputs;
+use inputs::{InputVersions, InventoryCheck};
 pub use task::Registration;
 use task::{Deliver, FanoutScope, SessionRecord};
 
@@ -40,6 +48,8 @@ use task::{Deliver, FanoutScope, SessionRecord};
 /// envelope fields.
 pub const MAX_SUPERVISOR_CONFIG_MESSAGE_BYTES: usize =
     openshell_core::grpc_client::MAX_SUPERVISOR_STREAM_MESSAGE_BYTES - 1024 * 1024;
+/// A slow inventory must leave time for the full configuration build.
+const CONFIG_INPUT_VERSIONS_TIMEOUT: Duration = Duration::from_millis(500);
 /// Loading inputs and building the sandbox configuration only read the store,
 /// which answers in milliseconds when healthy; anything slower means the
 /// store is in trouble.
@@ -345,6 +355,24 @@ pub fn unregister_session(state: &ServerState, sandbox_id: &str, session_id: &st
     }
 }
 
+async fn optional_inventory<T>(
+    sandbox_id: &str,
+    read: impl Future<Output = Result<T, Status>>,
+) -> Option<T> {
+    match tokio::time::timeout(CONFIG_INPUT_VERSIONS_TIMEOUT, read).await {
+        Ok(Ok(value)) => return Some(value),
+        Ok(Err(error)) => warn!(sandbox_id, code = ?error.code(), "config input inventory failed"),
+        Err(_) => warn!(sandbox_id, "config input inventory timed out"),
+    }
+    None
+}
+
+async fn capture_for_build(state: &ServerState, sandbox: &Sandbox) -> Option<InputVersions> {
+    optional_inventory(sandbox.object_id(), InputVersions::capture(state, sandbox))
+        .await
+        .flatten()
+}
+
 /// Builds and delivers a session's configuration.
 struct Builder<'a>(&'a Arc<ServerState>);
 
@@ -353,14 +381,41 @@ impl Deliver for Builder<'_> {
         let state = self.0;
         let sandbox_id = record.sandbox_id.as_str();
         let started = Instant::now();
+        let previous = record
+            .inputs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        let capture_versions = if let Some(mut previous) = previous
+            && state.supervisor_sessions.config_acknowledged(
+                sandbox_id,
+                &record.session_id,
+                &previous.fingerprint,
+            ) {
+            match optional_inventory(sandbox_id, previous.unchanged(state)).await {
+                Some(InventoryCheck::Unchanged) => {
+                    *record.inputs.lock().unwrap_or_else(PoisonError::into_inner) = Some(previous);
+                    return (false, None);
+                }
+                Some(InventoryCheck::Changed) => true,
+                Some(InventoryCheck::Unavailable) | None => false,
+            }
+        } else {
+            true
+        };
         let built = tokio::time::timeout(
             SANDBOX_CONFIG_BUILD_TIMEOUT,
-            build_sandbox_config(state, sandbox_id, record.supported_capabilities.clone()),
+            build_sandbox_config(
+                state,
+                sandbox_id,
+                record.supported_capabilities.clone(),
+                capture_versions,
+            ),
         )
         .await;
-        let (inputs, sandbox_config) = match built {
-            Ok(Ok(Some(BuiltSandboxConfig::Built(inputs, sandbox_config)))) => {
-                (*inputs, sandbox_config)
+        let (inputs, sandbox_config, build_inputs) = match built {
+            Ok(Ok(Some(BuiltSandboxConfig::Built(inputs, sandbox_config, build_inputs)))) => {
+                (*inputs, sandbox_config, build_inputs.map(|inputs| *inputs))
             }
             Ok(Ok(Some(BuiltSandboxConfig::Rejected {
                 sandbox_config,
@@ -416,6 +471,9 @@ impl Deliver for Builder<'_> {
         if matches!(owner, OwnerCheck::Remote) {
             notify_peer(state, PeerNotifyTarget::Sandbox(record.sandbox_id.clone()));
         }
+        if failed.is_none() && matches!(owner, OwnerCheck::Current) {
+            *record.inputs.lock().unwrap_or_else(PoisonError::into_inner) = build_inputs;
+        }
         if let Some((outcome, error_code)) = failed {
             record_build_failure(sandbox_id, outcome, error_code, started.elapsed());
         }
@@ -427,7 +485,11 @@ impl Deliver for Builder<'_> {
 }
 
 enum BuiltSandboxConfig {
-    Built(Box<SandboxConfigInputs>, SandboxConfigSnapshot),
+    Built(
+        Box<SandboxConfigInputs>,
+        SandboxConfigSnapshot,
+        Option<Box<BuildInputs>>,
+    ),
     /// The stored configuration is invalid, or is a Cedar policy the
     /// supervisor cannot enforce, so the supervisor receives a not-admitted
     /// configuration and fails closed.
@@ -444,6 +506,7 @@ async fn build_sandbox_config(
     state: &Arc<ServerState>,
     sandbox_id: &str,
     supported_capabilities: Vec<String>,
+    capture_versions: bool,
 ) -> Result<Option<BuiltSandboxConfig>, Status> {
     let Some(sandbox) = state
         .store
@@ -454,9 +517,14 @@ async fn build_sandbox_config(
         return Ok(None);
     };
     let built = async {
+        let versions = if capture_versions {
+            capture_for_build(state, &sandbox).await
+        } else {
+            None
+        };
         let inputs = load_sandbox_config_inputs(state, sandbox.clone()).await?;
         let snapshot = build_sandbox_config_snapshot_from_inputs(state, &inputs).await?;
-        Ok::<_, Status>((inputs, snapshot))
+        Ok::<_, Status>((inputs, snapshot, versions))
     }
     .await;
     let rejected = |error: Status| BuiltSandboxConfig::Rejected {
@@ -469,9 +537,12 @@ async fn build_sandbox_config(
         error_code: error.code(),
     };
     match built {
-        Ok((inputs, snapshot)) => Ok(Some(
+        Ok((inputs, snapshot, versions)) => Ok(Some(
             match require_policy_capabilities(supported_capabilities, snapshot.policy.as_ref()) {
-                Ok(()) => BuiltSandboxConfig::Built(Box::new(inputs), snapshot),
+                Ok(()) => {
+                    let build_inputs = BuildInputs::new(versions, &inputs, &snapshot).map(Box::new);
+                    BuiltSandboxConfig::Built(Box::new(inputs), snapshot, build_inputs)
+                }
                 Err(error) => rejected(error),
             },
         )),
@@ -933,6 +1004,7 @@ fn register_test_apply_session_after(
                 .map(|spec| spec.providers.iter().cloned().collect())
                 .unwrap_or_default(),
             provider_environment: None,
+            inputs: None,
             captured_seq,
             rebuild: false,
             supported_capabilities,
@@ -1407,6 +1479,88 @@ mod tests {
         })
         .await
         .expect("accepted session is registered for configuration delivery")
+    }
+
+    async fn wait_for_ack(
+        state: &ServerState,
+        record: &SessionRecord,
+        snapshot: &SandboxConfigSnapshot,
+    ) {
+        let fingerprint = session::ConfigFingerprint::of(snapshot);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !state.supervisor_sessions.config_acknowledged(
+                &record.sandbox_id,
+                &record.session_id,
+                &fingerprint,
+            ) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("configuration acknowledged and persisted");
+    }
+
+    #[tokio::test]
+    async fn inventory_failure_keeps_publishing_and_recovers_idle_skips() {
+        let state = push_state().await;
+        put_sandbox(&state, "sandbox", &[]).await;
+        change_policy(&state, "sandbox", 1).await;
+        let (mut harness, session_id, bootstrap) =
+            accepted_session_with_bootstrap(&state, "sandbox").await;
+        let record = registered_record(&state, "sandbox", &session_id).await;
+        wait_for_ack(&state, &record, &bootstrap.unwrap().sandbox_config.unwrap()).await;
+        assert!(record.inputs.lock().unwrap().is_some());
+
+        let capture = crate::gateway_metrics::MetricsCapture::install();
+        for version in 2..=4 {
+            change_policy(&state, "sandbox", version).await;
+            input_tests::fail_inventory(&state).await;
+            publish_sandbox(&state, "sandbox");
+            let message = next_update(&mut harness, Duration::from_secs(5))
+                .await
+                .expect("policy update");
+            state.store.execute_for_test("DROP VIEW temp.objects").await;
+            let Some(gateway_message::Payload::ConfigUpdate(update)) = message.payload else {
+                panic!("expected a configuration update");
+            };
+            let snapshot = update.sandbox_config.as_ref().unwrap();
+            assert_eq!(i64::from(snapshot.version), version);
+            assert!(snapshot.configuration_admitted);
+            assert!(record.inputs.lock().unwrap().is_none());
+            assert_eq!(
+                capture.value(input_tests::INVENTORY_ERRORS),
+                Some(version - 1)
+            );
+            harness
+                .outbound
+                .send(openshell_core::proto::SupervisorMessage {
+                    payload: Some(
+                        openshell_core::proto::supervisor_message::Payload::ConfigUpdateResult(
+                            session::applied_result(&update),
+                        ),
+                    ),
+                })
+                .await
+                .unwrap();
+            wait_for_ack(&state, &record, snapshot).await;
+        }
+
+        change_policy(&state, "sandbox", 5).await;
+        publish_sandbox(&state, "sandbox");
+        let restored = next_applied_config(&mut harness, "inventory recovery").await;
+        assert_eq!(restored.version, 5);
+        wait_for_ack(&state, &record, &restored).await;
+        assert!(record.inputs.lock().unwrap().is_some());
+        assert_eq!(Builder(&state).deliver(&record).await, (false, None));
+        assert_eq!(capture.value(input_tests::BUILDS), Some(4));
+        for outcome in ["failed", "timeout", "rejected"] {
+            assert_eq!(
+                capture.value(&format!(
+                    r#"openshell_supervisor_config_builds_total{{outcome="{outcome}"}}"#
+                )),
+                None
+            );
+        }
     }
 
     #[tokio::test]
@@ -1908,6 +2062,7 @@ mod tests {
                     workspace: "ws".into(),
                     providers: HashSet::new(),
                     provider_environment: None,
+                    inputs: None,
                     captured_seq: 0,
                     rebuild: false,
                     supported_capabilities: vec![
@@ -2181,6 +2336,7 @@ mod tests {
             workspace: "default".into(),
             providers: HashSet::from(["provider".to_string()]),
             provider_environment: bootstrap.and_then(|bootstrap| bootstrap.provider_environment),
+            inputs: None,
             captured_seq: 0,
             rebuild: false,
             supported_capabilities: vec![
