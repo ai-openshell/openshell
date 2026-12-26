@@ -14,23 +14,22 @@
 #                    /sandbox/.local/share/cortex/*/cortex. These are example
 #                    install paths. Check where the CLI lands in your image and
 #                    edit `binaries` before importing.
-# Credential scope:  SNOWFLAKE_TOKEN, a programmatic access token. The sandbox
-#                    holds a placeholder. The proxy substitutes it only in the
-#                    body of POST /session/v1/login-request on the account host
-#                    below. The path placement is unused on purpose, so the
-#                    token is not written into Authorization, another header, a
-#                    query string, or a path segment.
+# Credential scope:  SNOWFLAKE_TOKEN, a programmatic access token. Configure
+#                    cortex to use the sandbox placeholder for this account.
+#                    The proxy substitutes the token only in the sign-in POST
+#                    body. The unused path placement prevents the default
+#                    Authorization substitution without granting a matching path.
 # Endpoint access:   one account host, port 443, L7 enforced, POST
 #                    /session/v1/login-request only. The other standard methods
 #                    on that path are denied. No other host is declared, so the
 #                    token cannot be sent to a different Snowflake account.
 #                    Replace myorg-myaccount.snowflakecomputing.com before
 #                    importing. Do not widen it to *.snowflakecomputing.com.
-#                    Other paths on this host are not granted here. A second
-#                    endpoint on the same host must agree on
-#                    request_body_credential_rewrite, and enabling rewrite for
-#                    the rest of the host would substitute the token into other
-#                    request bodies. Grant later API paths from sandbox policy.
+#                    Grant other API paths in sandbox policy, not here: every
+#                    profile endpoint binds the token. Use endpoint `path`
+#                    selectors that exclude sign-in. Overlapping inspected
+#                    endpoints must agree on request_body_credential_rewrite
+#                    and their allow rules combine.
 # Smoke test:        openshell sandbox create --provider <name> -- cortex
 #
 # Not verified against Snowflake, the programmatic access token sign-in body,

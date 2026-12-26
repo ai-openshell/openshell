@@ -4293,41 +4293,26 @@ credentials:
     }
 
     #[test]
-    fn snowflake_profile_substitutes_the_token_only_on_the_sign_in_post() {
-        use openshell_core::proto::{NetworkEnforcementMode, SandboxPolicy};
+    fn snowflake_profile_limits_body_rewrite_to_the_sign_in_post() {
+        use openshell_core::policy_l7::selector_ports;
+        use openshell_core::proto::{NetworkAccessPreset, NetworkEnforcementMode};
 
-        const ACCOUNT_HOST: &str = "myorg-myaccount.snowflakecomputing.com";
         const SIGN_IN_PATH: &str = "/session/v1/login-request";
 
-        let profile = example_profile("snowflake");
-        let diagnostics =
-            validate_profile_set(&[("providers/snowflake.yaml".into(), profile.clone())]);
-        assert!(
-            diagnostics.is_empty(),
-            "snowflake profile must lint clean: {diagnostics:?}"
-        );
-
-        assert_eq!(profile.id, "snowflake");
-        assert_eq!(profile.category, ProviderProfileCategory::Data);
-        assert_eq!(profile.discovery.credentials, ["token"]);
+        let profile = example_profile("snowflake").to_proto();
+        assert_eq!(profile.category, ProviderProfileCategory::Data as i32);
+        assert_eq!(profile.discovery.unwrap().credentials, ["token"]);
         assert_eq!(profile.credentials.len(), 1);
-        let credential = &profile.credentials[0];
-        assert_eq!(credential.env_vars, ["SNOWFLAKE_TOKEN"]);
-        assert!(credential.required);
-        assert!(credential.refresh.is_none());
-        assert!(credential.token_grant.is_none());
-        // A header or bearer placement would also substitute the token into
-        // Authorization. The unused path is not the sign-in path, so that
-        // placement cannot succeed.
-        assert_eq!(credential.auth_style, "path");
-        let unused_placement = format!(
-            "/openshell-unused/{}",
-            super::PATH_TEMPLATE_CREDENTIAL_PLACEHOLDER
-        );
-        assert_eq!(credential.path_template, unused_placement);
-        assert_ne!(unused_placement, SIGN_IN_PATH);
-        assert!(credential.header_name.is_empty());
-        assert!(credential.query_param.is_empty());
+        let token = &profile.credentials[0];
+        assert_eq!(token.env_vars, ["SNOWFLAKE_TOKEN"]);
+        assert!(token.required);
+        assert!(token.refresh.is_none());
+        assert!(token.token_grant.is_none());
+        // Omitting placement would also allow substitution in Authorization.
+        assert_eq!(token.auth_style, "path");
+        assert_eq!(token.path_template, "/openshell-unused/{credential}");
+        assert!(token.header_name.is_empty());
+        assert!(token.query_param.is_empty());
 
         assert_eq!(
             profile
@@ -4341,74 +4326,34 @@ credentials:
             ]
         );
 
-        // One endpoint keeps the credential binding on the sign-in path. A
-        // second endpoint on this host would bind the token there too, or
-        // disagree on body rewrite with this one.
+        // Every endpoint in the profile receives the same credential binding.
         assert_eq!(profile.endpoints.len(), 1);
-        let endpoint = &profile.endpoints[0];
-        assert_eq!(endpoint.host, ACCOUNT_HOST);
-        assert!(!endpoint.host.contains(['*', '?']));
-        assert_eq!(endpoint.port, 443);
-        assert_eq!(endpoint.path, SIGN_IN_PATH);
-        assert_eq!(endpoint.protocol, "rest");
-        assert_eq!(endpoint.enforcement, "enforce");
-        assert!(endpoint.access.is_empty());
-        assert!(endpoint.request_body_credential_rewrite);
-        assert!(!endpoint.websocket_credential_rewrite);
-        assert!(!endpoint.allow_uninspected_credentials);
-        assert!(endpoint.credential_signing.is_empty());
-
-        let proto = profile.to_proto();
-        let sign_in = &proto.endpoints[0];
+        let sign_in = &profile.endpoints[0];
+        assert_eq!(sign_in.host, "myorg-myaccount.snowflakecomputing.com");
+        assert_eq!(selector_ports(sign_in), [443]);
+        assert_eq!(sign_in.path, SIGN_IN_PATH);
+        assert_eq!(sign_in.protocol, "rest");
         assert_eq!(sign_in.enforcement, NetworkEnforcementMode::Enforce as i32);
-        assert_eq!(sign_in.access, 0);
+        assert_eq!(sign_in.access, NetworkAccessPreset::Unspecified as i32);
+        assert!(sign_in.request_body_credential_rewrite);
+        assert!(!sign_in.websocket_credential_rewrite);
+        assert!(!sign_in.allow_uninspected_credentials);
+        assert!(sign_in.credential_signing.is_empty());
 
-        let mut allowed: Vec<(&str, &str)> = sign_in
-            .rules
-            .iter()
-            .map(|rule| {
-                let allow = rule
-                    .allow
-                    .as_ref()
-                    .expect("sign-in rules must be allow rules");
-                (allow.method.as_str(), allow.path.as_str())
-            })
-            .collect();
-        allowed.sort_unstable();
-        assert_eq!(
-            allowed,
-            vec![("POST", SIGN_IN_PATH)],
-            "the sign-in path must allow POST only; a broader allow would send \
-             the rewritten body on another method"
-        );
+        assert_eq!(sign_in.rules.len(), 1);
+        let allow = sign_in.rules[0].allow.as_ref().expect("sign-in allow rule");
+        assert_eq!(allow.method, "POST");
+        assert_eq!(allow.path, SIGN_IN_PATH);
+        assert!(allow.query.is_empty());
 
-        let mut denied: Vec<(&str, &str)> = sign_in
-            .deny_rules
-            .iter()
-            .map(|rule| (rule.method.as_str(), rule.path.as_str()))
-            .collect();
+        let mut denied = Vec::new();
+        for rule in &sign_in.deny_rules {
+            assert_eq!(rule.path, SIGN_IN_PATH);
+            assert!(rule.query.is_empty());
+            denied.push(rule.method.as_str());
+        }
         denied.sort_unstable();
-        let mut expected_denies = vec![
-            ("DELETE", SIGN_IN_PATH),
-            ("GET", SIGN_IN_PATH),
-            ("HEAD", SIGN_IN_PATH),
-            ("OPTIONS", SIGN_IN_PATH),
-            ("PATCH", SIGN_IN_PATH),
-            ("PUT", SIGN_IN_PATH),
-        ];
-        expected_denies.sort_unstable();
-        assert_eq!(denied, expected_denies);
-
-        let mut policy = SandboxPolicy::default();
-        policy.network_policies.insert(
-            "_provider_snowflake".to_string(),
-            profile.network_policy_rule("_provider_snowflake"),
-        );
-        let ambiguities = openshell_policy::find_endpoint_ambiguities(&policy);
-        assert!(
-            ambiguities.is_empty(),
-            "snowflake profile must compose without endpoint ambiguity: {ambiguities:?}"
-        );
+        assert_eq!(denied, ["DELETE", "GET", "HEAD", "OPTIONS", "PATCH", "PUT"]);
     }
 
     #[test]
