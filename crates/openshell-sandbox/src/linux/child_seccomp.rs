@@ -139,9 +139,17 @@ pub fn mark_inherited_descriptors_close_on_exec() -> io::Result<()> {
 /// lets those calls reach any other same-UID task. A child without that
 /// listener takes [`prepare_without_broker`] instead.
 ///
+/// The caller must already have matching real, effective, and saved IDs. Those
+/// IDs are captured before `fork` so workload `setresuid`/`setresgid` calls can
+/// preserve the identity without gaining authority to change it.
+///
 /// [`install_workload_listener`]: crate::linux::seccomp_notify::install_workload_listener
 pub fn prepare(sandbox_tgid: u32) -> io::Result<ChildHardeningProgram> {
-    build(sandbox_tgid, Mediation::Brokered)
+    build(
+        sandbox_tgid,
+        ProcessIdentity::current()?,
+        Mediation::Brokered,
+    )
 }
 
 /// Build the self-protection program for a child no broker mediates.
@@ -150,8 +158,47 @@ pub fn prepare(sandbox_tgid: u32) -> io::Result<ChildHardeningProgram> {
 /// for such a child, so the program decides those calls alone: `prlimit64` and
 /// the `sched_set*` calls are limited to `pid == 0`, the caller itself, and
 /// `setpriority` is denied.
+///
+/// As with [`prepare`], the caller must already have matching real, effective,
+/// and saved IDs.
 pub fn prepare_without_broker(sandbox_tgid: u32) -> io::Result<ChildHardeningProgram> {
-    build(sandbox_tgid, Mediation::Unbrokered)
+    build(
+        sandbox_tgid,
+        ProcessIdentity::current()?,
+        Mediation::Unbrokered,
+    )
+}
+
+/// The fixed workload UID and GID that `setresuid`/`setresgid` may preserve.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ProcessIdentity {
+    uid: u32,
+    gid: u32,
+}
+
+impl ProcessIdentity {
+    /// Read the calling process's identity before `fork`.
+    fn current() -> io::Result<Self> {
+        Self::from_res_ids(nix::unistd::getresuid()?, nix::unistd::getresgid()?)
+    }
+
+    /// Accept only an identity whose real, effective, and saved IDs match.
+    fn from_res_ids(user: nix::unistd::ResUid, group: nix::unistd::ResGid) -> io::Result<Self> {
+        if user.real != user.effective
+            || user.saved != user.effective
+            || group.real != group.effective
+            || group.saved != group.effective
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "child hardening requires matching real, effective, and saved IDs",
+            ));
+        }
+        Ok(Self {
+            uid: user.effective.as_raw(),
+            gid: group.effective.as_raw(),
+        })
+    }
 }
 
 /// Whether a broker behind the inherited workload listener decides the calls
@@ -164,7 +211,11 @@ enum Mediation {
     Unbrokered,
 }
 
-fn build(sandbox_tgid: u32, mediation: Mediation) -> io::Result<ChildHardeningProgram> {
+fn build(
+    sandbox_tgid: u32,
+    identity: ProcessIdentity,
+    mediation: Mediation,
+) -> io::Result<ChildHardeningProgram> {
     if sandbox_tgid == 0 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -216,8 +267,6 @@ fn build(sandbox_tgid: u32, mediation: Mediation) -> io::Result<ChildHardeningPr
         libc::SYS_setgid,
         libc::SYS_setreuid,
         libc::SYS_setregid,
-        libc::SYS_setresuid,
-        libc::SYS_setresgid,
         libc::SYS_setfsuid,
         libc::SYS_setfsgid,
         libc::SYS_setgroups,
@@ -225,8 +274,14 @@ fn build(sandbox_tgid: u32, mediation: Mediation) -> io::Result<ChildHardeningPr
         libc::SYS_setdomainname,
         libc::SYS_ioprio_set,
     ] {
-        append_unconditional_deny(&mut instructions, syscall)?;
+        append_unconditional_errno(&mut instructions, syscall, libc::EPERM)?;
     }
+
+    // Programs may reset their IDs to the values they already hold. Permit
+    // only the fixed workload ID or the kernel's "leave unchanged" sentinel in
+    // every slot; changing any real, effective, or saved ID remains denied.
+    append_identity_preserving_setres(&mut instructions, libc::SYS_setresuid, identity.uid)?;
+    append_identity_preserving_setres(&mut instructions, libc::SYS_setresgid, identity.gid)?;
 
     // Modern launchers fall back from clone3 and pidfd_open only for ENOSYS.
     // Returning EPERM here breaks otherwise portable process creation. The
@@ -263,7 +318,7 @@ fn build(sandbox_tgid: u32, mediation: Mediation) -> io::Result<ChildHardeningPr
                 )?;
             }
             Mediation::Unbrokered if mediated.has_selector() => {
-                append_unconditional_deny(&mut instructions, mediated.number)?;
+                append_unconditional_errno(&mut instructions, mediated.number, libc::EPERM)?;
             }
             Mediation::Unbrokered => {
                 append_argument_nonzero_deny(&mut instructions, mediated.number, argument)?;
@@ -303,17 +358,23 @@ fn build(sandbox_tgid: u32, mediation: Mediation) -> io::Result<ChildHardeningPr
     Ok(ChildHardeningProgram { instructions })
 }
 
-fn append_unconditional_deny(
+fn append_identity_preserving_setres(
     instructions: &mut Vec<libc::sock_filter>,
     syscall: i64,
+    identity: u32,
 ) -> io::Result<()> {
-    let syscall = syscall_number(syscall)?;
-    instructions.extend([
-        stmt(BPF_LD_W_ABS, SECCOMP_DATA_NR_OFFSET),
-        jump(BPF_JMP_JEQ_K, syscall, 0, 1),
-        errno(libc::EPERM),
-    ]);
-    Ok(())
+    let mut body = Vec::with_capacity(13);
+    for argument in 0..3 {
+        // Linux consumes uid_t/gid_t as 32-bit values, including (uid_t)-1.
+        body.extend([
+            stmt(BPF_LD_W_ABS, argument_word_offset(argument)),
+            jump(BPF_JMP_JEQ_K, identity, 2, 0),
+            jump(BPF_JMP_JEQ_K, u32::MAX, 1, 0),
+            errno(libc::EPERM),
+        ]);
+    }
+    body.push(stmt(BPF_RET_K, SECCOMP_RET_ALLOW));
+    append_syscall_rule(instructions, syscall, &body)
 }
 
 fn append_unconditional_errno(
@@ -321,13 +382,7 @@ fn append_unconditional_errno(
     syscall: i64,
     error: i32,
 ) -> io::Result<()> {
-    let syscall = syscall_number(syscall)?;
-    instructions.extend([
-        stmt(BPF_LD_W_ABS, SECCOMP_DATA_NR_OFFSET),
-        jump(BPF_JMP_JEQ_K, syscall, 0, 1),
-        errno(error),
-    ]);
-    Ok(())
+    append_syscall_rule(instructions, syscall, &[errno(error)])
 }
 
 fn append_argument_equal_deny(
@@ -336,15 +391,15 @@ fn append_argument_equal_deny(
     argument: u32,
     value: u32,
 ) -> io::Result<()> {
-    let syscall = syscall_number(syscall)?;
-    instructions.extend([
-        stmt(BPF_LD_W_ABS, SECCOMP_DATA_NR_OFFSET),
-        jump(BPF_JMP_JEQ_K, syscall, 0, 3),
-        stmt(BPF_LD_W_ABS, argument_word_offset(argument)),
-        jump(BPF_JMP_JEQ_K, value, 0, 1),
-        errno(libc::EPERM),
-    ]);
-    Ok(())
+    append_syscall_rule(
+        instructions,
+        syscall,
+        &[
+            stmt(BPF_LD_W_ABS, argument_word_offset(argument)),
+            jump(BPF_JMP_JEQ_K, value, 0, 1),
+            errno(libc::EPERM),
+        ],
+    )
 }
 
 fn append_argument_nonzero_deny(
@@ -352,15 +407,15 @@ fn append_argument_nonzero_deny(
     syscall: i64,
     argument: u32,
 ) -> io::Result<()> {
-    let syscall = syscall_number(syscall)?;
-    instructions.extend([
-        stmt(BPF_LD_W_ABS, SECCOMP_DATA_NR_OFFSET),
-        jump(BPF_JMP_JEQ_K, syscall, 0, 3),
-        stmt(BPF_LD_W_ABS, argument_word_offset(argument)),
-        jump(BPF_JMP_JEQ_K, 0, 1, 0),
-        errno(libc::EPERM),
-    ]);
-    Ok(())
+    append_syscall_rule(
+        instructions,
+        syscall,
+        &[
+            stmt(BPF_LD_W_ABS, argument_word_offset(argument)),
+            jump(BPF_JMP_JEQ_K, 0, 1, 0),
+            errno(libc::EPERM),
+        ],
+    )
 }
 
 fn append_argument_masked_deny(
@@ -369,14 +424,37 @@ fn append_argument_masked_deny(
     argument: u32,
     mask: u32,
 ) -> io::Result<()> {
+    append_syscall_rule(
+        instructions,
+        syscall,
+        &[
+            stmt(BPF_LD_W_ABS, argument_word_offset(argument)),
+            jump(BPF_JMP_JSET_K, mask, 0, 1),
+            errno(libc::EPERM),
+        ],
+    )
+}
+
+/// Append `body` guarded by a syscall-number match. Other syscalls jump past
+/// the whole body to the next rule, so `body` must end in a return or fall
+/// through to it.
+fn append_syscall_rule(
+    instructions: &mut Vec<libc::sock_filter>,
+    syscall: i64,
+    body: &[libc::sock_filter],
+) -> io::Result<()> {
     let syscall = syscall_number(syscall)?;
+    let skip = u8::try_from(body.len()).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "child seccomp rule is too long",
+        )
+    })?;
     instructions.extend([
         stmt(BPF_LD_W_ABS, SECCOMP_DATA_NR_OFFSET),
-        jump(BPF_JMP_JEQ_K, syscall, 0, 3),
-        stmt(BPF_LD_W_ABS, argument_word_offset(argument)),
-        jump(BPF_JMP_JSET_K, mask, 0, 1),
-        errno(libc::EPERM),
+        jump(BPF_JMP_JEQ_K, syscall, 0, skip),
     ]);
+    instructions.extend_from_slice(body);
     Ok(())
 }
 
@@ -431,370 +509,4 @@ fn set_no_new_privileges() -> io::Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn inherited_sockets_are_marked_close_on_exec_but_stdio_is_not() {
-        // The sweep changes every descriptor in the calling process, so run
-        // it in a fresh copy of this test binary rather than the harness.
-        const CHILD_MARKER: &str = "OPENSHELL_CLOEXEC_SWEEP_CHILD";
-        if std::env::var_os(CHILD_MARKER).is_some() {
-            let socket = rustix::net::socket(
-                rustix::net::AddressFamily::INET,
-                rustix::net::SocketType::STREAM,
-                None,
-            )
-            .expect("inheritable socket");
-            assert!(
-                !rustix::io::fcntl_getfd(&socket)
-                    .unwrap()
-                    .contains(rustix::io::FdFlags::CLOEXEC)
-            );
-            mark_inherited_descriptors_close_on_exec().expect("sweep descriptors");
-            assert!(
-                rustix::io::fcntl_getfd(&socket)
-                    .unwrap()
-                    .contains(rustix::io::FdFlags::CLOEXEC)
-            );
-            assert!(
-                !rustix::io::fcntl_getfd(io::stderr())
-                    .unwrap()
-                    .contains(rustix::io::FdFlags::CLOEXEC)
-            );
-            return;
-        }
-        let status = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "linux::child_seccomp::tests::inherited_sockets_are_marked_close_on_exec_but_stdio_is_not",
-                "--nocapture",
-            ])
-            .env(CHILD_MARKER, "1")
-            .status()
-            .expect("run isolated sweep test");
-        assert!(status.success(), "isolated sweep test failed");
-    }
-
-    #[test]
-    fn rejects_zero_sandbox_tgid() {
-        assert_eq!(
-            prepare(0).err().expect("zero TGID must fail").kind(),
-            io::ErrorKind::InvalidInput
-        );
-    }
-
-    #[test]
-    fn filter_blocks_same_uid_sandbox_control() {
-        // SAFETY: the child uses only raw syscalls after fork and exits with
-        // `_exit`, so it does not run copied Rust cleanup state.
-        let child = unsafe { libc::fork() };
-        assert!(child >= 0, "fork: {}", io::Error::last_os_error());
-        if child == 0 {
-            let sandbox_tgid = unsafe { libc::getppid() };
-            let Ok(mut filter) = prepare(u32::try_from(sandbox_tgid).unwrap_or(0)) else {
-                unsafe { libc::_exit(1) };
-            };
-            if filter.install().is_err() {
-                unsafe { libc::_exit(2) };
-            }
-            let mut local = 0_u8;
-            let mut remote = 0_u8;
-            let local_iov = libc::iovec {
-                iov_base: std::ptr::addr_of_mut!(local).cast(),
-                iov_len: 1,
-            };
-            let remote_iov = libc::iovec {
-                iov_base: std::ptr::addr_of_mut!(remote).cast(),
-                iov_len: 1,
-            };
-            let process_vm = unsafe {
-                libc::process_vm_readv(
-                    sandbox_tgid,
-                    std::ptr::addr_of!(local_iov),
-                    1,
-                    std::ptr::addr_of!(remote_iov),
-                    1,
-                    0,
-                )
-            };
-            if process_vm != -1 || io::Error::last_os_error().raw_os_error() != Some(libc::EPERM) {
-                unsafe { libc::_exit(3) };
-            }
-            if unsafe { libc::kill(sandbox_tgid, 0) } != -1
-                || io::Error::last_os_error().raw_os_error() != Some(libc::EPERM)
-            {
-                unsafe { libc::_exit(4) };
-            }
-            if unsafe { libc::kill(0, 0) } != -1
-                || io::Error::last_os_error().raw_os_error() != Some(libc::EPERM)
-            {
-                unsafe { libc::_exit(10) };
-            }
-            let sandbox_group = -unsafe { libc::getpgrp() };
-            if unsafe { libc::kill(sandbox_group, 0) } != -1
-                || io::Error::last_os_error().raw_os_error() != Some(libc::EPERM)
-            {
-                unsafe { libc::_exit(7) };
-            }
-            if unsafe { libc::syscall(libc::SYS_prlimit64, sandbox_tgid, libc::RLIMIT_CORE, 0, 0) }
-                != -1
-                || io::Error::last_os_error().raw_os_error() != Some(libc::EPERM)
-            {
-                unsafe { libc::_exit(5) };
-            }
-            if unsafe {
-                libc::syscall(
-                    libc::SYS_sched_setattr,
-                    sandbox_tgid,
-                    std::ptr::null::<libc::c_void>(),
-                    0,
-                )
-            } != -1
-                || io::Error::last_os_error().raw_os_error() != Some(libc::EPERM)
-            {
-                unsafe { libc::_exit(11) };
-            }
-            // `setpriority` carries its PID in argument 1, so the trusted
-            // leader deny is pinned separately from the argument-0 calls.
-            if unsafe {
-                libc::syscall(
-                    libc::SYS_setpriority,
-                    libc::c_long::from(libc::PRIO_PROCESS),
-                    libc::c_long::from(sandbox_tgid),
-                    0,
-                )
-            } != -1
-                || io::Error::last_os_error().raw_os_error() != Some(libc::EPERM)
-            {
-                unsafe { libc::_exit(12) };
-            }
-            if unsafe { libc::fcntl(libc::STDIN_FILENO, libc::F_SETOWN, sandbox_tgid) } != -1
-                || io::Error::last_os_error().raw_os_error() != Some(libc::EPERM)
-            {
-                unsafe { libc::_exit(8) };
-            }
-            let mut owner = sandbox_tgid;
-            if unsafe {
-                libc::ioctl(
-                    libc::STDIN_FILENO,
-                    libc::c_ulong::from(FIOSETOWN_REQUEST),
-                    &raw mut owner,
-                )
-            } != -1
-                || io::Error::last_os_error().raw_os_error() != Some(libc::EPERM)
-            {
-                unsafe { libc::_exit(9) };
-            }
-            unsafe { libc::_exit(0) };
-        }
-
-        let mut status = 0;
-        // SAFETY: `child` names our live direct child and status is writable.
-        assert_eq!(unsafe { libc::waitpid(child, &raw mut status, 0) }, child);
-        assert!(libc::WIFEXITED(status));
-        assert_eq!(libc::WEXITSTATUS(status), 0);
-    }
-
-    #[test]
-    fn filter_allows_own_group_scheduling_and_limit_calls() {
-        // SAFETY: the child uses only raw syscalls after fork and exits with
-        // `_exit`, so it does not run copied Rust cleanup state.
-        let child = unsafe { libc::fork() };
-        assert!(child >= 0, "fork: {}", io::Error::last_os_error());
-        if child == 0 {
-            let sandbox_tgid = unsafe { libc::getppid() };
-            let Ok(mut filter) = prepare(u32::try_from(sandbox_tgid).unwrap_or(0)) else {
-                unsafe { libc::_exit(1) };
-            };
-            if filter.install().is_err() {
-                unsafe { libc::_exit(2) };
-            }
-            // SAFETY: every call names this child's own thread group or
-            // re-applies its current settings, so the kernel performs it.
-            unsafe {
-                let mut mask: libc::cpu_set_t = std::mem::zeroed();
-                let size = size_of::<libc::cpu_set_t>();
-                if libc::sched_getaffinity(0, size, &raw mut mask) != 0
-                    || libc::sched_setaffinity(libc::getpid(), size, &raw const mask) != 0
-                {
-                    libc::_exit(3);
-                }
-                // `getpriority` returns -1 both for a valid nice value and on
-                // error, so a failed read must not be fed back into
-                // `setpriority` where it would look like a filter regression.
-                *libc::__errno_location() = 0;
-                let nice = libc::getpriority(libc::PRIO_PROCESS, 0);
-                if nice == -1 && *libc::__errno_location() != 0 {
-                    libc::_exit(7);
-                }
-                if libc::setpriority(libc::PRIO_PROCESS, libc::getpid().cast_unsigned(), nice) != 0
-                {
-                    libc::_exit(4);
-                }
-                let mut limits = [0_u64; 2];
-                if libc::syscall(
-                    libc::SYS_prlimit64,
-                    libc::getpid(),
-                    libc::c_long::from(libc::RLIMIT_CORE),
-                    std::ptr::null::<u64>(),
-                    limits.as_mut_ptr(),
-                ) != 0
-                {
-                    libc::_exit(5);
-                }
-                let mut param: libc::sched_param = std::mem::zeroed();
-                if libc::sched_getparam(0, &raw mut param) != 0
-                    || libc::sched_setparam(libc::getpid(), &raw const param) != 0
-                {
-                    libc::_exit(6);
-                }
-            }
-            unsafe { libc::_exit(0) };
-        }
-
-        let mut status = 0;
-        // SAFETY: `child` names our live direct child and status is writable.
-        assert_eq!(unsafe { libc::waitpid(child, &raw mut status, 0) }, child);
-        assert!(libc::WIFEXITED(status));
-        assert_eq!(libc::WEXITSTATUS(status), 0);
-    }
-
-    /// Without a broker the program alone narrows the target: only `pid == 0`
-    /// passes, even for the child's own PID, and `setpriority` is denied.
-    #[test]
-    fn filter_without_broker_limits_scheduling_and_limit_calls_to_pid_zero() {
-        // SAFETY: the child uses only raw syscalls after fork and exits with
-        // `_exit`, so it does not run copied Rust cleanup state.
-        let child = unsafe { libc::fork() };
-        assert!(child >= 0, "fork: {}", io::Error::last_os_error());
-        if child == 0 {
-            let sandbox_tgid = unsafe { libc::getppid() };
-            let Ok(mut filter) = prepare_without_broker(u32::try_from(sandbox_tgid).unwrap_or(0))
-            else {
-                unsafe { libc::_exit(1) };
-            };
-            if filter.install().is_err() {
-                unsafe { libc::_exit(2) };
-            }
-            // SAFETY: the mask and limit buffers are live for each call, which
-            // re-applies or reads this child's own settings.
-            unsafe {
-                let mut mask: libc::cpu_set_t = std::mem::zeroed();
-                let size = size_of::<libc::cpu_set_t>();
-                if libc::sched_getaffinity(0, size, &raw mut mask) != 0
-                    || libc::sched_setaffinity(0, size, &raw const mask) != 0
-                {
-                    libc::_exit(3);
-                }
-                if libc::sched_setaffinity(libc::getpid(), size, &raw const mask) != -1
-                    || io::Error::last_os_error().raw_os_error() != Some(libc::EPERM)
-                {
-                    libc::_exit(4);
-                }
-                let mut limits = [0_u64; 2];
-                if libc::syscall(
-                    libc::SYS_prlimit64,
-                    0,
-                    libc::c_long::from(libc::RLIMIT_CORE),
-                    std::ptr::null::<u64>(),
-                    limits.as_mut_ptr(),
-                ) != 0
-                {
-                    libc::_exit(5);
-                }
-                if libc::syscall(
-                    libc::SYS_prlimit64,
-                    libc::getpid(),
-                    libc::c_long::from(libc::RLIMIT_CORE),
-                    std::ptr::null::<u64>(),
-                    limits.as_mut_ptr(),
-                ) != -1
-                    || io::Error::last_os_error().raw_os_error() != Some(libc::EPERM)
-                {
-                    libc::_exit(6);
-                }
-                if libc::syscall(libc::SYS_setpriority, 0, 0, 0) != -1
-                    || io::Error::last_os_error().raw_os_error() != Some(libc::EPERM)
-                {
-                    libc::_exit(7);
-                }
-            }
-            unsafe { libc::_exit(0) };
-        }
-
-        let mut status = 0;
-        // SAFETY: `child` names our live direct child and status is writable.
-        assert_eq!(unsafe { libc::waitpid(child, &raw mut status, 0) }, child);
-        assert!(libc::WIFEXITED(status));
-        assert_eq!(libc::WEXITSTATUS(status), 0);
-    }
-
-    #[test]
-    fn filter_preserves_thread_and_process_creation() {
-        if std::env::var_os("OPENSHELL_CHILD_SECCOMP_CREATION_PROBE").is_some() {
-            let mut filter = prepare(std::process::id().saturating_add(1))
-                .expect("prepare child hardening filter");
-            filter.install().expect("install child hardening filter");
-
-            // A direct clone3 request must report ENOSYS so libc can use its
-            // established clone fallback.
-            let result =
-                unsafe { libc::syscall(libc::SYS_clone3, std::ptr::null::<libc::c_void>(), 0) };
-            assert_eq!(result, -1);
-            assert_eq!(
-                io::Error::last_os_error().raw_os_error(),
-                Some(libc::ENOSYS)
-            );
-
-            // Process launchers such as uv also probe pidfd_open and require
-            // ENOSYS to select their non-pidfd fallback.
-            let result = unsafe { libc::syscall(libc::SYS_pidfd_open, libc::getpid(), 0) };
-            assert_eq!(result, -1);
-            assert_eq!(
-                io::Error::last_os_error().raw_os_error(),
-                Some(libc::ENOSYS)
-            );
-
-            let joined = std::thread::spawn(|| 17_u8)
-                .join()
-                .expect("pthread-style child must start");
-            assert_eq!(joined, 17);
-            assert!(
-                std::process::Command::new("/bin/true")
-                    .status()
-                    .expect("posix-spawn-style child must start")
-                    .success()
-            );
-
-            let namespaced = unsafe {
-                libc::syscall(
-                    libc::SYS_clone,
-                    u64::from(CLONE_NAMESPACE_FLAGS & libc::CLONE_NEWUSER as u32)
-                        | u64::from(libc::SIGCHLD as u32),
-                    0,
-                    0,
-                    0,
-                    0,
-                )
-            };
-            assert_eq!(namespaced, -1);
-            assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::EPERM));
-            return;
-        }
-
-        let output =
-            std::process::Command::new(std::env::current_exe().expect("current test executable"))
-                .arg("--exact")
-                .arg("linux::child_seccomp::tests::filter_preserves_thread_and_process_creation")
-                .arg("--nocapture")
-                .env("OPENSHELL_CHILD_SECCOMP_CREATION_PROBE", "1")
-                .output()
-                .expect("run isolated child-hardening probe");
-        assert!(
-            output.status.success(),
-            "isolated probe failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-    }
-}
+mod tests;
