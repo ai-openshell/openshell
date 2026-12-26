@@ -6,7 +6,10 @@
 use std::future::Future;
 use std::sync::{Arc, Mutex, OnceLock};
 
+use opentelemetry::trace::{SpanBuilder, Tracer};
+use opentelemetry_sdk::trace::SdkTracer;
 use tracing_subscriber::EnvFilter;
+use tracing_subscriber::filter::{FilterExt, dynamic_filter_fn, filter_fn};
 use tracing_subscriber::prelude::*;
 use tracing_subscriber::registry::LookupSpan;
 
@@ -305,11 +308,6 @@ pub fn install_driver_tracing(
     DriverTracingHandle { provider }
 }
 
-type ExportLayer = tracing_opentelemetry::OpenTelemetryLayer<
-    tracing_subscriber::Registry,
-    opentelemetry_sdk::trace::Tracer,
->;
-
 /// Collector settings supplied after a launched driver is already logging.
 #[derive(Debug, Clone, Copy)]
 pub struct DeferredExportConfig<'a> {
@@ -353,102 +351,25 @@ fn report_tls_reload(reload: crate::TlsReload) {
     }
 }
 
-/// A tracing layer whose OpenTelemetry export is installed once, later.
-///
-/// Unlike `reload::Layer`, it forwards `downcast_raw` to the installed layer.
-/// `OpenTelemetrySpanExt::set_parent` finds the OpenTelemetry layer through
-/// that downcast, so a reloadable slot would silently drop the gateway's
-/// parent trace context.
-struct DeferredLayer {
-    slot: Arc<OnceLock<ExportLayer>>,
+/// The tracer used by the OpenTelemetry layer installed at startup.
+struct DeferredTracer {
+    slot: Arc<OnceLock<SdkTracer>>,
 }
 
-impl tracing_subscriber::Layer<tracing_subscriber::Registry> for DeferredLayer {
-    fn on_new_span(
-        &self,
-        attrs: &tracing::span::Attributes<'_>,
-        id: &tracing::span::Id,
-        ctx: tracing_subscriber::layer::Context<'_, tracing_subscriber::Registry>,
-    ) {
-        if let Some(layer) = self.slot.get() {
-            layer.on_new_span(attrs, id, ctx);
-        }
-    }
+impl Tracer for DeferredTracer {
+    type Span = opentelemetry_sdk::trace::Span;
 
-    fn on_record(
+    fn build_with_context(
         &self,
-        id: &tracing::span::Id,
-        values: &tracing::span::Record<'_>,
-        ctx: tracing_subscriber::layer::Context<'_, tracing_subscriber::Registry>,
-    ) {
-        if let Some(layer) = self.slot.get() {
-            layer.on_record(id, values, ctx);
-        }
-    }
-
-    fn on_follows_from(
-        &self,
-        id: &tracing::span::Id,
-        follows: &tracing::span::Id,
-        ctx: tracing_subscriber::layer::Context<'_, tracing_subscriber::Registry>,
-    ) {
-        if let Some(layer) = self.slot.get() {
-            layer.on_follows_from(id, follows, ctx);
-        }
-    }
-
-    fn on_event(
-        &self,
-        event: &tracing::Event<'_>,
-        ctx: tracing_subscriber::layer::Context<'_, tracing_subscriber::Registry>,
-    ) {
-        if let Some(layer) = self.slot.get() {
-            layer.on_event(event, ctx);
-        }
-    }
-
-    fn on_enter(
-        &self,
-        id: &tracing::span::Id,
-        ctx: tracing_subscriber::layer::Context<'_, tracing_subscriber::Registry>,
-    ) {
-        if let Some(layer) = self.slot.get() {
-            layer.on_enter(id, ctx);
-        }
-    }
-
-    fn on_exit(
-        &self,
-        id: &tracing::span::Id,
-        ctx: tracing_subscriber::layer::Context<'_, tracing_subscriber::Registry>,
-    ) {
-        if let Some(layer) = self.slot.get() {
-            layer.on_exit(id, ctx);
-        }
-    }
-
-    fn on_close(
-        &self,
-        id: tracing::span::Id,
-        ctx: tracing_subscriber::layer::Context<'_, tracing_subscriber::Registry>,
-    ) {
-        if let Some(layer) = self.slot.get() {
-            layer.on_close(id, ctx);
-        }
-    }
-
-    // `downcast_raw` is an unsafe trait method; this implementation only
-    // returns pointers the installed layer itself returns, or to `self`.
-    #[allow(unsafe_code)]
-    unsafe fn downcast_raw(&self, id: std::any::TypeId) -> Option<*const ()> {
-        if id == std::any::TypeId::of::<Self>() {
-            return Some(std::ptr::from_ref(self).cast());
-        }
-        // SAFETY: the slot is set at most once, and the layer stays at the
-        // same address in the `Arc` for as long as this layer exists.
+        builder: SpanBuilder,
+        parent: &opentelemetry::Context,
+    ) -> Self::Span {
+        // The layer admits spans only after this slot has been set, and the
+        // tracer stays installed for the lifetime of the layer.
         self.slot
             .get()
-            .and_then(|layer| unsafe { layer.downcast_raw(id) })
+            .expect("exportable spans require a configured tracer")
+            .build_with_context(builder, parent)
     }
 }
 
@@ -464,7 +385,7 @@ pub struct DeferredDriverTracing {
 struct DeferredInner {
     handle: Mutex<DriverTracingHandle>,
     descriptor: ComputeDriverTracing,
-    slot: Arc<OnceLock<ExportLayer>>,
+    slot: Arc<OnceLock<SdkTracer>>,
 }
 
 impl DeferredDriverTracing {
@@ -495,9 +416,8 @@ impl DeferredDriverTracing {
                 },
             )?
             .tracer_provider()?;
-        let layer =
-            tracing_opentelemetry::layer().with_tracer(provider.tracer(descriptor.service_name()));
-        if self.inner.slot.set(layer).is_err() {
+        let tracer = provider.tracer(descriptor.service_name());
+        if self.inner.slot.set(tracer).is_err() {
             let _ = provider.shutdown();
             return Ok(());
         }
@@ -518,17 +438,18 @@ pub fn install_deferred_driver_tracing(
     ansi: bool,
 ) -> DeferredDriverTracing {
     let slot = Arc::new(OnceLock::new());
-    // The span filter stays on the deferred layer's wrapper, so it is
-    // registered before the OpenTelemetry layer exists.
+    let ready = Arc::clone(&slot);
+    // Check readiness at span creation. The dynamic filter also lets an
+    // existing callsite start exporting spans after the tracer is installed.
+    let filter = filter_fn(crate::is_exportable_span)
+        .and(dynamic_filter_fn(move |_, _| ready.get().is_some()));
+    let layer = tracing_opentelemetry::layer()
+        .with_tracer(DeferredTracer {
+            slot: Arc::clone(&slot),
+        })
+        .with_filter(filter);
     tracing_subscriber::registry()
-        .with(
-            DeferredLayer {
-                slot: Arc::clone(&slot),
-            }
-            .with_filter(tracing_subscriber::filter::filter_fn(
-                crate::is_exportable_span,
-            )),
-        )
+        .with(layer)
         .with(EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(log_level)))
         .with(
             tracing_subscriber::fmt::layer()
