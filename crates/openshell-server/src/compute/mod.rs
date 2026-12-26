@@ -2303,9 +2303,7 @@ impl ComputeRuntime {
                 }
                 let status = match status.code() {
                     Code::AlreadyExists => Status::already_exists("sandbox already exists"),
-                    Code::FailedPrecondition => {
-                        Status::failed_precondition(status.message().to_string())
-                    }
+                    Code::FailedPrecondition => status,
                     Code::ResourceExhausted => Status::resource_exhausted(format!(
                         "create sandbox failed: {}",
                         status.message()
@@ -24081,6 +24079,31 @@ endpoint = { kind = "unix", socket_path = "/run/agent-substrate/isolation.sock" 
                 .is_none(),
             "failed-create cleanup did not finish: {}",
             error.message()
+        );
+    }
+
+    #[tokio::test]
+    async fn create_failed_precondition_keeps_driver_error_reason() {
+        let driver = ControlledDriver::new();
+        *driver.create_error.lock().unwrap() =
+            Some(openshell_core::rpc_error::failed_precondition(
+                "IdentityResolutionFailed",
+                "cannot resolve the image user",
+            ));
+        // Rejection left no compute resource, so DELETE confirms absence.
+        driver.set_delete_outcome(ControlledDeleteOutcome::Ok(false));
+        let runtime = test_runtime(driver).await;
+        let sandbox = sandbox_record("sb-identity", "identity", SandboxPhase::Provisioning);
+        let error = runtime
+            .create_sandbox(sandbox, None, false)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), Code::FailedPrecondition);
+        let details = openshell_core::rpc_error::decode_details(&error)
+            .unwrap_or_else(|| panic!("details must survive: {error:?}"));
+        assert_eq!(
+            details.error_info().expect("error info").reason,
+            "IdentityResolutionFailed"
         );
     }
 
