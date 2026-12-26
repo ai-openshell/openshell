@@ -513,11 +513,14 @@ impl russh_sftp::server::Handler for SftpHandler {
         })
     }
 
+    /// OpenSSH, and clients that copy it such as sshfs, send the target before
+    /// the link path, the reverse of the SFTP specification. `russh_sftp`
+    /// decodes in specification order, so its first path is the target here.
     async fn symlink(
         &mut self,
         id: u32,
-        linkpath: String,
         targetpath: String,
+        linkpath: String,
     ) -> Result<Status, Self::Error> {
         let (parent, leaf) = self.parent(&linkpath)?;
         symlinkat(OsStr::new(&targetpath), parent, leaf).map_err(status_code)?;
@@ -658,6 +661,22 @@ mod tests {
         let canonical = client.canonicalize("incoming/tree").await.unwrap();
 
         assert_eq!(canonical, PathBuf::from("/incoming/tree"));
+    }
+
+    #[tokio::test]
+    async fn symlink_uses_openssh_argument_order() {
+        let root = tempfile::tempdir().unwrap();
+        let client = RawSftpSession::new(client_stream(root.path()).await);
+        client.init().await.unwrap();
+
+        // The arguments go on the wire in this order, as OpenSSH sends them
+        // for `ln -s target.txt /link`.
+        client.symlink("target.txt", "/link").await.unwrap();
+
+        assert_eq!(
+            std::fs::read_link(root.path().join("link")).unwrap(),
+            PathBuf::from("target.txt")
+        );
     }
 
     #[tokio::test]
