@@ -138,6 +138,10 @@ jobs:
 
             ### Quick install
 
+            For Debian or RPM packages on Linux, follow the [installation guide](https://docs.nvidia.com/openshell/latest/about/installation) to install v0.1.12.
+
+            On macOS with Apple Silicon:
+
             ```bash
             curl -LsSf https://raw.githubusercontent.com/ai-openshell/openshell/main/install.sh | OPENSHELL_VERSION=${{ inputs.release-tag }} sh
             ```

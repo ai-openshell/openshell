@@ -63,10 +63,12 @@ NOTES:
     from ${GITHUB_URL}/releases/latest.
     Desktop development builds and prereleases have moved to ${DESKTOP_URL}.
 
+    New releases omit Debian and RPM packages. For a native Linux install,
+    use OPENSHELL_VERSION=v0.1.12 sh install.sh.
     Linux installs the Debian package on amd64/arm64 or the RPM packages on
     x86_64/aarch64, depending on the host package manager. Set
-    OPENSHELL_INSTALL_METHOD=snap to install the OpenShell snap instead; hosts
-    that already have the OpenShell snap keep refreshing it from latest/stable.
+    OPENSHELL_INSTALL_METHOD=snap to install the OpenShell snap instead.
+    To refresh an existing snap from latest/stable, leave OPENSHELL_VERSION unset.
     The snap uses the Store channel in place of a release tag and requires a running
     Docker Engine installed from a system package or Docker's package
     repository. The Docker snap is not currently compatible with OpenShell.
@@ -1041,7 +1043,7 @@ install_linux_deb() {
 
   _deb_file="$(find_deb_asset "${_tmpdir}/${CHECKSUMS_NAME}" "$_arch")"
   if [ -z "$_deb_file" ]; then
-    error "${RELEASE_TAG} publishes no Debian package for ${_arch}; deb and rpm packages are no longer published, so set OPENSHELL_VERSION to an earlier release that has them"
+    error "${RELEASE_TAG} publishes no Debian package for ${_arch}; for Debian or RPM packages, rerun with OPENSHELL_VERSION=v0.1.12"
   fi
 
   _deb_path="${_tmpdir}/${_deb_file}"
@@ -1078,17 +1080,17 @@ install_linux_rpm() {
 
   _rpm_file="$(find_rpm_asset "${_tmpdir}/${CHECKSUMS_NAME}" "$_arch" openshell)"
   if [ -z "$_rpm_file" ]; then
-    error "${RELEASE_TAG} publishes no openshell RPM package for ${_arch}; deb and rpm packages are no longer published, so set OPENSHELL_VERSION to an earlier release that has them"
+    error "${RELEASE_TAG} publishes no openshell RPM package for ${_arch}; for Debian or RPM packages, rerun with OPENSHELL_VERSION=v0.1.12"
   fi
 
   _gateway_rpm_file="$(find_rpm_asset "${_tmpdir}/${CHECKSUMS_NAME}" "$_arch" openshell-gateway)"
   if [ -z "$_gateway_rpm_file" ]; then
-    error "${RELEASE_TAG} publishes no openshell-gateway RPM package for ${_arch}; deb and rpm packages are no longer published, so set OPENSHELL_VERSION to an earlier release that has them"
+    error "${RELEASE_TAG} publishes no openshell-gateway RPM package for ${_arch}; for Debian or RPM packages, rerun with OPENSHELL_VERSION=v0.1.12"
   fi
 
   _prover_rpm_file="$(find_rpm_asset "${_tmpdir}/${CHECKSUMS_NAME}" "$_arch" openshell-prover)"
   if [ -z "$_prover_rpm_file" ]; then
-    error "${RELEASE_TAG} publishes no openshell-prover RPM package for ${_arch}; deb and rpm packages are no longer published, so set OPENSHELL_VERSION to an earlier release that has them"
+    error "${RELEASE_TAG} publishes no openshell-prover RPM package for ${_arch}; for Debian or RPM packages, rerun with OPENSHELL_VERSION=v0.1.12"
   fi
 
   info "selected ${_rpm_file}, ${_gateway_rpm_file}, and ${_prover_rpm_file}"
