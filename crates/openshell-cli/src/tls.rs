@@ -131,9 +131,7 @@ pub struct TlsMaterials {
 
 /// Resolve the TLS cert directory for a known gateway name.
 fn tls_dir_for_gateway(name: &str) -> Option<PathBuf> {
-    let safe_name = sanitize_name(name);
-    let base = xdg_config_dir().ok()?.join("openshell").join("gateways");
-    Some(base.join(safe_name).join("mtls"))
+    openshell_bootstrap::mtls::cli_mtls_dir(name).ok()
 }
 
 /// Fallback TLS directory resolution from a server URL.
@@ -158,26 +156,7 @@ fn default_tls_dir(server: &str) -> Option<PathBuf> {
     }
 
     let name = name.unwrap_or_else(|| "openshell".to_string());
-    let safe_name = sanitize_name(&name);
-    let base = xdg_config_dir().ok()?.join("openshell").join("gateways");
-    Some(base.join(safe_name).join("mtls"))
-}
-
-fn sanitize_name(value: &str) -> String {
-    value
-        .chars()
-        .map(|ch| {
-            if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '_') {
-                ch
-            } else {
-                '_'
-            }
-        })
-        .collect()
-}
-
-fn xdg_config_dir() -> Result<PathBuf> {
-    openshell_core::paths::xdg_config_dir()
+    tls_dir_for_gateway(&name)
 }
 
 pub fn require_tls_materials(server: &str, tls: &TlsOptions) -> Result<TlsMaterials> {
@@ -397,6 +376,7 @@ pub async fn grpc_client(server: &str, tls: &TlsOptions) -> Result<GrpcClient> {
 mod tests {
     use super::{GatewayInterceptor, TlsOptions, sdk_client_config};
     use crate::TEST_ENV_LOCK;
+    use crate::test_utils::with_tmp_xdg;
     use openshell_otel::EnvTraceContextInterceptor;
     use openshell_sdk::{AuthConfig, EdgeAuthInterceptor};
     use std::io::Write;
@@ -444,6 +424,23 @@ mod tests {
                 );
             },
         );
+    }
+
+    #[test]
+    fn default_paths_match_the_stored_mtls_dir_for_any_gateway_name() {
+        let tmp = tempfile::tempdir().unwrap();
+        with_tmp_xdg(tmp.path(), |_| {
+            for name in ["my gw", "dev@box", "网关"] {
+                let stored = openshell_bootstrap::mtls::cli_mtls_dir(name).unwrap();
+                let tls = TlsOptions::new(None, None, None)
+                    .with_gateway_name(name)
+                    .with_default_paths("https://127.0.0.1:8443");
+
+                assert_eq!(tls.ca, Some(stored.join("ca.crt")), "{name}");
+                assert_eq!(tls.cert, Some(stored.join("tls.crt")), "{name}");
+                assert_eq!(tls.key, Some(stored.join("tls.key")), "{name}");
+            }
+        });
     }
 
     #[test]
