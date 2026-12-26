@@ -487,9 +487,13 @@ struct SharedSupervisorTarget {
 }
 
 /// Stored coordinates of a validated runtime-initiated control policy.
+///
+/// The UID and generation identify the exact enforced spec. The
+/// `resourceVersion` is deliberately not bound: other controllers write policy
+/// metadata (the EKS network-policy controller adds a finalizer to every
+/// `NetworkPolicy`), which changes it but not the generation or enforcement.
 struct VerifiedControlPolicy {
     uid: String,
-    resource_version: String,
     generation: i64,
 }
 
@@ -500,11 +504,6 @@ impl VerifiedControlPolicy {
         };
         Ok(Self {
             uid: policy.metadata.uid.clone().ok_or_else(|| missing("UID"))?,
-            resource_version: policy
-                .metadata
-                .resource_version
-                .clone()
-                .ok_or_else(|| missing("resourceVersion"))?,
             generation: policy
                 .metadata
                 .generation
@@ -3173,7 +3172,7 @@ impl KubernetesComputeDriver {
                 supervisor_address: service_address,
                 supervisor_listen: unspecified,
                 control_policy_uid: policy.uid.clone(),
-                control_policy_resource_version: policy.resource_version.clone(),
+                control_policy_generation: policy.generation,
             },
         }
     }
@@ -4175,11 +4174,6 @@ impl KubernetesComputeDriver {
         let fence_generation = fence.metadata.generation.ok_or_else(|| {
             KubernetesDriverError::Message("workload NetworkPolicy has no generation".to_string())
         })?;
-        let fence_resource_version = fence.metadata.resource_version.ok_or_else(|| {
-            KubernetesDriverError::Message(
-                "workload NetworkPolicy has no resourceVersion".to_string(),
-            )
-        })?;
         let target = self
             .resolve_generation_launch_target(
                 namespace,
@@ -4286,7 +4280,7 @@ impl KubernetesComputeDriver {
                     supervisor_namespace: target.namespace.clone(),
                     route: route.clone(),
                     control_policy_uid: control_policy.uid.clone(),
-                    control_policy_resource_version: control_policy.resource_version.clone(),
+                    control_policy_generation: control_policy.generation,
                 },
             ),
         };
@@ -4307,7 +4301,7 @@ impl KubernetesComputeDriver {
             workload_pod_uid_path: PathBuf::from(SANDBOX_POD_UID_PATH),
             supervisor: supervisor_claim,
             egress_policy_uid: fence_uid,
-            egress_policy_resource_version: fence_resource_version,
+            egress_policy_generation: fence_generation,
             control_path,
             sandbox_tls: SandboxTlsServerConfig {
                 certificate_chain_path: PathBuf::from(BOUNDARY_CERTIFICATE_PATH),
@@ -12034,14 +12028,14 @@ mod tests {
             workload_pod_uid_path: PathBuf::from(SANDBOX_POD_UID_PATH),
             supervisor: KubernetesSupervisorClaim::SandboxInstance(route.clone()),
             egress_policy_uid: "fence-uid".to_string(),
-            egress_policy_resource_version: "1".to_string(),
+            egress_policy_generation: 1,
             control_path: KubernetesControlPath::RuntimeInitiatedShared {
                 control_authority: target.authority.clone(),
                 supervisor_address: target.address,
                 supervisor_namespace: target.namespace.clone(),
                 route: route.clone(),
                 control_policy_uid: "control-uid".to_string(),
-                control_policy_resource_version: "1".to_string(),
+                control_policy_generation: 1,
             },
             sandbox_tls: SandboxTlsServerConfig {
                 certificate_chain_path: PathBuf::from(BOUNDARY_CERTIFICATE_PATH),
@@ -12090,7 +12084,6 @@ mod tests {
                 target,
                 control_policy: VerifiedControlPolicy {
                     uid: "control-uid".to_string(),
-                    resource_version: "1".to_string(),
                     generation: 1,
                 },
             },

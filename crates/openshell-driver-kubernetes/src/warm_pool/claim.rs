@@ -1117,8 +1117,8 @@ fn verify_claim_policy(
 ) -> Result<(), KubernetesDriverError> {
     let claims = &descriptor.resource_claims;
     if claims.get(&format!("kubernetes.{kind}_policy_uid")) != policy.metadata.uid.as_ref()
-        || claims.get(&format!("kubernetes.{kind}_policy_resource_version"))
-            != policy.metadata.resource_version.as_ref()
+        || claims.get(&format!("kubernetes.{kind}_policy_generation"))
+            != policy.metadata.generation.map(|g| g.to_string()).as_ref()
     {
         return Err(KubernetesDriverError::StalePreparation);
     }

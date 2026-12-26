@@ -687,16 +687,14 @@ impl KubernetesComputeDriver {
                         workload_pod_uid_path: SANDBOX_POD_UID_PATH.into(),
                         supervisor: target.supervisor.clone(),
                         egress_policy_uid: fence_coordinates.uid.clone(),
-                        egress_policy_resource_version: fence_coordinates.resource_version.clone(),
+                        egress_policy_generation: fence_coordinates.generation,
                         control_path: KubernetesControlPath::RuntimeInitiatedShared {
                             control_authority: target.authority.clone(),
                             supervisor_address: target.address,
                             supervisor_namespace: target.namespace.clone(),
                             route: route.clone(),
                             control_policy_uid: control_policy.uid.clone(),
-                            control_policy_resource_version: control_policy
-                                .resource_version
-                                .clone(),
+                            control_policy_generation: control_policy.generation,
                         },
                         sandbox_tls: SandboxTlsServerConfig {
                             certificate_chain_path: BOUNDARY_CERTIFICATE_PATH.into(),
@@ -757,9 +755,9 @@ impl KubernetesComputeDriver {
         let current_target = self.warm_target(api, &mut current, &record).await?;
         let current_control = &current_target.control_policy;
         if current_fence.metadata.uid != fence.metadata.uid
-            || current_fence.metadata.resource_version != fence.metadata.resource_version
+            || current_fence.metadata.generation != fence.metadata.generation
             || current_control.uid != control_policy.uid
-            || current_control.resource_version != control_policy.resource_version
+            || current_control.generation != control_policy.generation
         {
             return Err(KubernetesDriverError::StalePreparation);
         }

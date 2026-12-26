@@ -53,6 +53,9 @@ struct State {
     retired: BTreeMap<String, PreparationRetirement>,
     claim_sandboxes: BTreeMap<String, Sandbox>,
     retire_on_claim: Option<String>,
+    /// Like the EKS network-policy controller: right after a `NetworkPolicy`
+    /// is first read, add a finalizer, which bumps only its resourceVersion.
+    finalize_policies: bool,
 }
 
 #[derive(Debug)]
@@ -659,8 +662,19 @@ fn fixture(state: Arc<Mutex<State>>) -> KubernetesComputeDriver {
                             200,
                             json!({"apiVersion":"agents.x-k8s.io/v1beta1","kind":"SandboxList","metadata":{},"items":items}),
                         )
-                    } else if let Some(object) = state.objects.get(&path) {
-                        response(200, object.clone())
+                    } else if let Some(object) = state.objects.get(&path).cloned() {
+                        if state.finalize_policies
+                            && object["kind"] == "NetworkPolicy"
+                            && object["metadata"].get("finalizers").is_none()
+                        {
+                            state.version += 1;
+                            let version = state.version.to_string();
+                            let stored = state.objects.get_mut(&path).unwrap();
+                            stored["metadata"]["finalizers"] =
+                                json!(["networking.k8s.aws/resources"]);
+                            stored["metadata"]["resourceVersion"] = json!(version);
+                        }
+                        response(200, object)
                     } else {
                         error(404)
                     }
@@ -1711,7 +1725,7 @@ async fn a_recreated_launch_skips_bootstrap_epoch_spares() {
 }
 
 #[tokio::test]
-async fn changed_control_policy_version_retires_the_spare_before_launch_selection_continues() {
+async fn changed_control_policy_generation_retires_the_spare_before_launch_selection_continues() {
     for ready in [1, 2] {
         let state = Arc::new(Mutex::new(State::default()));
         let (driver, request, prepared) = Box::pin(ready_pool(state.clone(), ready)).await;
@@ -1727,8 +1741,9 @@ async fn changed_control_policy_version_retires_the_spare_before_launch_selectio
                     object["kind"] == "NetworkPolicy" && object["metadata"]["name"] == policy_name
                 })
                 .unwrap();
-            policy["metadata"]["annotations"]["example.com/review"] = json!("approved");
+            policy["spec"]["egress"] = json!([]);
             policy["metadata"]["resourceVersion"] = json!("updated");
+            policy["metadata"]["generation"] = json!(2);
         }
         let sandbox = claiming_sandbox(&request, "stale-policy");
         let selected = driver
@@ -1741,6 +1756,72 @@ async fn changed_control_policy_version_retires_the_spare_before_launch_selectio
         assert_eq!(selected.is_some(), ready == 2);
         assert_eq!(state.cold_launches.len(), usize::from(ready == 1));
     }
+}
+
+#[tokio::test]
+async fn metadata_only_control_policy_update_keeps_the_spare_claimable() {
+    let state = Arc::new(Mutex::new(State::default()));
+    let (driver, request, prepared) = Box::pin(ready_pool(state.clone(), 1)).await;
+    let (_, _, record) = claim_object(&driver, &prepared[0].resource).await;
+    let policy_name = record.control_policy_name(false);
+    {
+        let mut state = state.lock().unwrap();
+        let policy = state
+            .objects
+            .values_mut()
+            .find(|object| {
+                object["kind"] == "NetworkPolicy" && object["metadata"]["name"] == policy_name
+            })
+            .unwrap();
+        // Writes by other controllers that leave the spec, and so the
+        // generation, unchanged.
+        policy["metadata"]["annotations"]["example.com/review"] = json!("approved");
+        policy["metadata"]["finalizers"] = json!(["networking.k8s.aws/resources"]);
+        policy["metadata"]["resourceVersion"] = json!("updated");
+    }
+    let sandbox = claiming_sandbox(&request, "metadata-only-policy-update");
+    let selected = driver
+        .try_claim_warm_runtime(&sandbox, "openshell")
+        .await
+        .unwrap();
+    assert!(selected.is_some());
+    let state = state.lock().unwrap();
+    assert!(!state.retired.contains_key(&prepared[0].registration.route));
+    assert!(state.cold_launches.is_empty());
+}
+
+#[tokio::test]
+async fn policy_finalizer_added_during_preparation_keeps_the_spare_ready() {
+    let state = Arc::new(Mutex::new(State {
+        finalize_policies: true,
+        ..State::default()
+    }));
+    let (driver, request, prepared) = Box::pin(ready_pool(state.clone(), 1)).await;
+    // Every policy the spare is bound to was rewritten after it was first read.
+    assert!(
+        state
+            .lock()
+            .unwrap()
+            .objects
+            .values()
+            .filter(|object| object["kind"] == "NetworkPolicy")
+            .all(|object| object["metadata"].get("finalizers").is_some())
+    );
+    // A later reconcile pass resumes the same preparation without staleness.
+    let resumed = driver
+        .resume_warm_runtime(&prepared[0].resource)
+        .await
+        .unwrap();
+    assert_eq!(resumed.registration, prepared[0].registration);
+    let sandbox = claiming_sandbox(&request, "finalized-policy");
+    let selected = driver
+        .try_claim_warm_runtime(&sandbox, "openshell")
+        .await
+        .unwrap();
+    assert!(selected.is_some());
+    let state = state.lock().unwrap();
+    assert!(!state.retired.contains_key(&prepared[0].registration.route));
+    assert!(state.cold_launches.is_empty());
 }
 
 #[test]
@@ -2078,6 +2159,7 @@ async fn recovery_cancels_a_lost_pod_or_stale_policy_then_collects_the_reserved_
                     })
                     .unwrap();
                 policy["metadata"]["resourceVersion"] = json!("changed");
+                policy["metadata"]["generation"] = json!(2);
             } else {
                 state
                     .objects
