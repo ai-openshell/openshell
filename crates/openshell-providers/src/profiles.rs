@@ -8776,4 +8776,94 @@ binaries:
         let diagnostics = validate_profile_set(&[("invalid.yaml".to_string(), invalid)]);
         assert!(diagnostics.iter().any(|d| d.field == "files.content"));
     }
+
+    #[test]
+    fn salesforce_example_pins_one_org_and_keeps_the_token_endpoint_gateway_only() {
+        use std::collections::BTreeSet;
+
+        let yaml = include_str!("../../../examples/salesforce-provider/salesforce.yaml")
+            .replace("MYDOMAIN.my.salesforce.com", "acme.my.salesforce.com");
+        let profile = parse_profile_yaml(&yaml).expect("example profile parses");
+        assert!(profile.allows_runtime_provider_credentials());
+        let proto = profile.to_proto();
+        let diagnostics = validate_profile_set(&[("salesforce.yaml".into(), profile)]);
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+
+        assert_eq!(proto.id, "salesforce");
+        assert_eq!(proto.credentials.len(), 1);
+        let credential = &proto.credentials[0];
+        assert_eq!(credential.env_vars, ["SF_ACCESS_TOKEN"]);
+        assert_eq!(credential.auth_style, "bearer");
+        assert_eq!(credential.header_name, "authorization");
+        let refresh = credential.refresh.as_ref().expect("gateway refresh");
+        assert_eq!(
+            refresh.strategy(),
+            super::ProviderCredentialRefreshStrategy::Oauth2ClientCredentials
+        );
+        assert_eq!(
+            refresh.token_url,
+            "https://acme.my.salesforce.com/services/oauth2/token"
+        );
+        assert_eq!(
+            refresh.max_lifetime.expect("fallback lifetime").seconds,
+            3600
+        );
+        assert_eq!(refresh.refresh_before.expect("refresh margin").seconds, 300);
+        let material = refresh
+            .material
+            .iter()
+            .map(|field| (field.name.as_str(), field.required, field.secret))
+            .collect::<BTreeSet<_>>();
+        assert_eq!(
+            material,
+            BTreeSet::from([("client_id", true, false), ("client_secret", true, true)])
+        );
+
+        assert_eq!(proto.endpoints.len(), 1, "one org per profile");
+        let endpoint = &proto.endpoints[0];
+        assert_eq!(endpoint.host, "acme.my.salesforce.com");
+        assert_eq!(endpoint.port, 443);
+        assert_eq!(endpoint.protocol, "rest");
+        assert_eq!(
+            endpoint.enforcement(),
+            openshell_core::proto::NetworkEnforcementMode::Enforce
+        );
+        let allowed = endpoint
+            .rules
+            .iter()
+            .map(|rule| {
+                let allow = rule.allow.as_ref().expect("REST allow rule");
+                (allow.method.as_str(), allow.path.as_str())
+            })
+            .collect::<BTreeSet<_>>();
+        assert_eq!(
+            allowed,
+            BTreeSet::from([
+                ("GET", "/services/data"),
+                ("GET", "/services/data/**"),
+                ("POST", "/services/data/**"),
+                ("PATCH", "/services/data/**"),
+                ("GET", "/services/oauth2/userinfo"),
+            ])
+        );
+        for path in ["/services/oauth2/token", "/services/oauth2/revoke"] {
+            assert!(
+                endpoint
+                    .deny_rules
+                    .iter()
+                    .any(|rule| rule.method == "*" && rule.path == path),
+                "expected all methods denied at {path}"
+            );
+        }
+
+        let binaries = proto
+            .binaries
+            .iter()
+            .map(|binary| binary.path.as_str())
+            .collect::<BTreeSet<_>>();
+        assert_eq!(
+            binaries,
+            BTreeSet::from(["/usr/local/bin/node", "/usr/bin/curl"])
+        );
+    }
 }
