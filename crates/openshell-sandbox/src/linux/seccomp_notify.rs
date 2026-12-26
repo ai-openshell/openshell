@@ -349,11 +349,11 @@ pub fn install_listener(syscalls: &[i64]) -> io::Result<NotificationListener> {
 /// reconfigure an INET endpoint, and every scheduling, priority, and
 /// resource-limit call whose target must be checked against the caller's
 /// thread group. The same calls with a caller-only target (`pid == 0`, and
-/// `PRIO_PROCESS` for `setpriority`) run natively. Connected
-/// `send()`/null-destination
-/// `sendto()` retains the audited cBPF fast path. `accept`/`accept4` run
-/// natively: the broker binds every INET socket to loopback before injecting
-/// it, and accepted sockets inherit their listener's binding.
+/// the single-process selector for `setpriority` and `ioprio_set`) run
+/// natively. Connected `send()`/null-destination `sendto()` retains the audited
+/// cBPF fast path. `accept`/`accept4` run natively: the broker binds every INET
+/// socket to loopback before injecting it, and accepted sockets inherit their
+/// listener's binding.
 pub fn install_workload_listener() -> io::Result<NotificationListener> {
     #[allow(unused_mut)] // SYS_open is unavailable on some architectures.
     let mut syscalls = vec![
