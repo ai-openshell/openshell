@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: Apache-2.0
+
+# Middleware registration for the ANS identity example. The smoke test renders
+# the complete gateway configuration, including gateway authentication and the
+# Docker driver, with the addresses and certificates of the run. This fragment
+# shows the registration it adds. Run `smoke.sh --print-config` for the rest.
+#
+# OpenShell authenticates the service by the CA that issued its serving
+# certificate and requires the request operation, so OpenShell refuses a
+# service that stops advertising it instead of skipping the service.
+
+[[openshell.supervisor.middleware]]
+name = "ans-identity-smoke"
+grpc_endpoint = "https://<reachable-middleware-host>:50051"
+tls_ca_cert_path = "/path/to/example-ca.pem"
+max_payload_bytes = 1048576
+timeout = "2s"
+binding_policy = "allowlist"
+bindings = ["http_request_pre_credentials"]
