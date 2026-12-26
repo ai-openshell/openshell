@@ -551,28 +551,17 @@ pub async fn run_with_gateway_insecure(
 /// Refresh the list of known gateways from disk.
 fn refresh_gateway_list(app: &mut App) {
     if let Ok(gateways) = list_gateways_with_source() {
-        app.gateways = gateways
-            .into_iter()
-            .map(|m| GatewayEntry {
-                source: Some(m.source),
-                name: m.metadata.name,
-                endpoint: m.metadata.gateway_endpoint,
-                is_remote: m.metadata.is_remote,
-            })
-            .collect();
-
-        // Keep selection in bounds.
-        if app.gateway_selected >= app.gateways.len() && !app.gateways.is_empty() {
-            app.gateway_selected = app.gateways.len() - 1;
-        }
-
-        // If the active gateway appears in the list, move cursor to it on first load.
-        if let Some(idx) = app.gateways.iter().position(|g| g.name == app.gateway_name) {
-            // Only snap the cursor when it's still at 0 (initial state).
-            if app.gateway_selected == 0 {
-                app.gateway_selected = idx;
-            }
-        }
+        app.set_gateways(
+            gateways
+                .into_iter()
+                .map(|m| GatewayEntry {
+                    source: Some(m.source),
+                    name: m.metadata.name,
+                    endpoint: m.metadata.gateway_endpoint,
+                    is_remote: m.metadata.is_remote,
+                })
+                .collect(),
+        );
     }
 }
 

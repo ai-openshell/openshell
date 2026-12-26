@@ -1208,6 +1208,26 @@ impl App {
             .collect()
     }
 
+    /// Replace the gateway list, keeping the cursor in bounds. On the first
+    /// load the cursor starts on the active gateway; later refreshes leave it
+    /// where the user put it.
+    pub fn set_gateways(&mut self, gateways: Vec<GatewayEntry>) {
+        let first_load = self.gateways.is_empty();
+        self.gateways = gateways;
+
+        if first_load
+            && let Some(idx) = self
+                .gateways
+                .iter()
+                .position(|g| g.name == self.gateway_name)
+        {
+            self.gateway_selected = idx;
+        }
+        if self.gateway_selected >= self.gateways.len() {
+            self.gateway_selected = self.gateways.len().saturating_sub(1);
+        }
+    }
+
     // ------------------------------------------------------------------
     // Key handling
     // ------------------------------------------------------------------
@@ -4148,6 +4168,37 @@ mod tests {
 
         assert_eq!(user_gateway.source_label(), "user");
         assert_eq!(system_gateway.source_label(), "system");
+    }
+
+    #[tokio::test]
+    async fn gateway_refresh_keeps_the_cursor_where_the_user_moved_it() {
+        let gateways = |names: &[&str]| -> Vec<GatewayEntry> {
+            names
+                .iter()
+                .map(|name| GatewayEntry {
+                    name: (*name).to_string(),
+                    endpoint: format!("https://{name}.example.com"),
+                    is_remote: true,
+                    source: None,
+                })
+                .collect()
+        };
+        let mut app = test_app();
+        app.gateway_name = "prod".to_string();
+
+        app.set_gateways(gateways(&["alpha", "beta", "prod"]));
+        assert_eq!(
+            app.gateway_selected, 2,
+            "first load starts on the active one"
+        );
+
+        app.gateway_selected = 0;
+        app.set_gateways(gateways(&["alpha", "beta", "prod"]));
+        assert_eq!(app.gateway_selected, 0, "a refresh keeps the user's choice");
+
+        app.gateway_selected = 2;
+        app.set_gateways(gateways(&["alpha"]));
+        assert_eq!(app.gateway_selected, 0, "a shorter list clamps the cursor");
     }
 
     #[test]
