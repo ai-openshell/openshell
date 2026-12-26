@@ -9,9 +9,10 @@ use axum::{
 };
 use http::{HeaderMap, HeaderValue, Method, Request, Response, StatusCode, header};
 use hyper_util::rt::TokioIo;
+use openshell_core::app_listener::ServiceHostname;
+#[cfg(test)]
 pub use openshell_core::app_listener::service_route_hash_label;
-use openshell_core::app_listener::service_route_label;
-use openshell_core::config::ServiceRoutingConfig;
+use openshell_core::config::{ServiceHostnameFormat, ServiceRoutingConfig};
 use openshell_core::proto::{
     Sandbox, SandboxPhase, ServiceAuthorizationMode, ServiceBackendHttpVersion, ServiceEndpoint,
     TcpRelayTarget, relay_open,
@@ -32,6 +33,12 @@ use crate::ServerState;
 use crate::persistence::{ObjectListQuery, ObjectType, Store};
 
 const ENDPOINT_OBJECT_TYPE: &str = "service_endpoint";
+pub const FALLBACK_HOSTNAME_LABEL: &str = "service-fallback-hostname";
+pub const FALLBACK_HOSTNAME_INDEX: &str = "objects_service_fallback_hostname_idx";
+const FALLBACK_CACHE_TTL: Duration = Duration::from_secs(5);
+const FALLBACK_CACHE_CAPACITY: usize = 4096;
+const FALLBACK_LOOKUP_MIN_INTERVAL: Duration = Duration::from_millis(50);
+const FALLBACK_LOOKUP_TIMEOUT: Duration = Duration::from_millis(250);
 const ROUTING_RULE_NAME: &str = "sandbox_service_routing";
 const ROUTING_RULE_TYPE: &str = "gateway";
 const RELAY_RULE_NAME: &str = "sandbox_service_relay";
@@ -168,7 +175,7 @@ pub fn endpoint_url(
         return None;
     }
     let host = endpoint_host(
-        config.service_routing_discriminator(),
+        config.service_hostname(),
         &config.service_routing,
         workspace,
         sandbox,
@@ -197,7 +204,7 @@ fn endpoint_scheme(config: &openshell_core::Config) -> &'static str {
 }
 
 fn endpoint_host(
-    discriminator: Option<&str>,
+    hostname: ServiceHostname<'_>,
     config: &ServiceRoutingConfig,
     workspace: &str,
     sandbox: &str,
@@ -206,7 +213,7 @@ fn endpoint_host(
     let base_domain = config.base_domains.first()?;
     Some(format!(
         "{}.{base_domain}",
-        service_route_label(discriminator, workspace, sandbox, service)
+        hostname.label(workspace, sandbox, service)
     ))
 }
 
@@ -219,7 +226,7 @@ pub struct ServiceRouteTarget {
 }
 
 impl ServiceRouteTarget {
-    fn new(workspace: &str, sandbox: &str, service: &str) -> Self {
+    pub fn new(workspace: &str, sandbox: &str, service: &str) -> Self {
         Self {
             workspace: workspace.to_string(),
             sandbox: sandbox.to_string(),
@@ -258,22 +265,30 @@ pub const SERVICE_ROUTE_REBUILD_DEBOUNCE: Duration = Duration::from_secs(5);
 /// In-memory lookup table for opaque service-routing host labels.
 #[derive(Debug)]
 pub struct ServiceRouteIndex {
-    gateway_name: Option<String>,
+    gateway_name: String,
+    hostname_format: ServiceHostnameFormat,
     entries: Arc<RwLock<HashMap<String, ServiceRouteTarget>>>,
     /// Timestamp of the last rebuild attempt, gating miss-triggered
     /// rebuilds. `None` means the index has never been rebuilt and the
     /// first miss may trigger one immediately.
     last_rebuild: RwLock<Option<Instant>>,
     rebuild_debounce: Duration,
+    mutations: tokio::sync::RwLock<()>,
+    fallback_cache: RwLock<HashMap<String, (ServiceRouteTarget, Instant)>>,
+    last_fallback_lookup: tokio::sync::Mutex<Option<Instant>>,
 }
 
 impl ServiceRouteIndex {
-    pub fn new(gateway_name: Option<String>) -> Self {
+    pub fn new(gateway_name: String, hostname_format: ServiceHostnameFormat) -> Self {
         Self {
             gateway_name,
+            hostname_format,
             entries: Arc::new(RwLock::new(HashMap::new())),
             last_rebuild: RwLock::new(None),
             rebuild_debounce: SERVICE_ROUTE_REBUILD_DEBOUNCE,
+            mutations: tokio::sync::RwLock::default(),
+            fallback_cache: RwLock::default(),
+            last_fallback_lookup: tokio::sync::Mutex::default(),
         }
     }
 
@@ -283,14 +298,15 @@ impl ServiceRouteIndex {
     }
 
     fn route_label(&self, target: &ServiceRouteTarget) -> Option<String> {
-        self.gateway_name.as_deref().map(|gateway_name| {
-            service_route_hash_label(
-                gateway_name,
-                &target.workspace,
-                &target.sandbox,
-                target.service.as_deref(),
-            )
-        })
+        ServiceHostname {
+            gateway_name: &self.gateway_name,
+            format: self.hostname_format,
+        }
+        .hash_label(
+            &target.workspace,
+            &target.sandbox,
+            target.service.as_deref().unwrap_or(""),
+        )
     }
 
     pub fn register(
@@ -334,15 +350,88 @@ impl ServiceRouteIndex {
         if entries.get(&label) == Some(&target) {
             entries.remove(&label);
         }
+        self.fallback_cache.write().unwrap().remove(&label);
     }
 
     pub fn lookup(&self, label: &str) -> Option<ServiceRouteTarget> {
         self.entries.read().unwrap().get(label).cloned()
     }
 
+    fn cached_fallback(&self, label: &str) -> Option<ServiceRouteTarget> {
+        let cache = self.fallback_cache.read().unwrap();
+        let (target, expires_at) = cache.get(label)?;
+        (*expires_at > Instant::now()).then(|| target.clone())
+    }
+
+    // A route is cached only after a durable write or a successful lookup.
+    // Hits leave the expiration fixed so peer deletions age out even under load.
+    pub fn cache_fallback(&self, label: String, target: ServiceRouteTarget, observed_at: Instant) {
+        let mut cache = self.fallback_cache.write().unwrap();
+        if cache.len() >= FALLBACK_CACHE_CAPACITY {
+            let now = Instant::now();
+            cache.retain(|_, (_, expires_at)| *expires_at > now);
+        }
+        if cache.len() < FALLBACK_CACHE_CAPACITY || cache.contains_key(&label) {
+            cache.insert(label, (target, observed_at + FALLBACK_CACHE_TTL));
+        }
+    }
+
+    async fn lookup_fallback(
+        &self,
+        store: &Store,
+        label: &str,
+    ) -> Result<Option<ServiceRouteTarget>, ServiceRouteLookupUnavailable> {
+        if let Some(target) = self.cached_fallback(label) {
+            return Ok(Some(target));
+        }
+        // Hostnames reach this path before authentication. Admit at most one
+        // lookup at a time, with no queue and a minimum gap between starts.
+        let mut last_lookup = self
+            .last_fallback_lookup
+            .try_lock()
+            .map_err(|_| ServiceRouteLookupUnavailable)?;
+        // The preceding lookup may have filled the cache just before we took
+        // the admission lock.
+        if let Some(target) = self.cached_fallback(label) {
+            return Ok(Some(target));
+        }
+        let now = Instant::now();
+        if last_lookup.is_some_and(|last| now.duration_since(last) < FALLBACK_LOOKUP_MIN_INTERVAL) {
+            return Err(ServiceRouteLookupUnavailable);
+        }
+        *last_lookup = Some(now);
+        let Ok(Ok(endpoint)) = tokio::time::timeout(
+            FALLBACK_LOOKUP_TIMEOUT,
+            store.find_service_endpoint_by_fallback_hostname(label),
+        )
+        .await
+        else {
+            return Err(ServiceRouteLookupUnavailable);
+        };
+        let Some(endpoint) = endpoint else {
+            return Ok(None);
+        };
+        let target = ServiceRouteTarget::new(
+            endpoint.object_workspace(),
+            &endpoint.sandbox,
+            &endpoint.name,
+        );
+        // Verify the persisted label against this gateway's routing identity.
+        if self.route_label(&target).as_deref() != Some(label) {
+            return Ok(None);
+        }
+        self.cache_fallback(label.to_string(), target.clone(), now);
+        Ok(Some(target))
+    }
+
     #[cfg(test)]
     pub(crate) fn seed_for_test(&self, label: String, target: ServiceRouteTarget) {
         self.entries.write().unwrap().insert(label, target);
+    }
+
+    /// Keep a local durable endpoint write and its index update together.
+    pub(crate) async fn begin_mutation(&self) -> tokio::sync::RwLockReadGuard<'_, ()> {
+        self.mutations.read().await
     }
 
     /// Rebuild from durable state unconditionally. Startup hydration and
@@ -369,9 +458,7 @@ impl ServiceRouteIndex {
     }
 
     async fn rebuild_inner(&self, store: &Store) -> Result<(), CollisionError> {
-        let Some(gateway_name) = self.gateway_name.as_deref() else {
-            return Ok(());
-        };
+        let _mutations = self.mutations.write().await;
         let endpoints = store
             .collect_messages::<ServiceEndpoint>(ObjectListQuery::AllWorkspaces)
             .await
@@ -388,12 +475,9 @@ impl ServiceRouteIndex {
                 &endpoint.sandbox,
                 &endpoint.name,
             );
-            let label = service_route_hash_label(
-                gateway_name,
-                &target.workspace,
-                &target.sandbox,
-                target.service.as_deref(),
-            );
+            let Some(label) = self.route_label(&target) else {
+                continue;
+            };
             if let Some(existing) = rebuilt.get(&label)
                 && existing != &target
             {
@@ -416,6 +500,9 @@ pub fn parse_host(host: &str, config: &ServiceRoutingConfig) -> Option<(String, 
         let Some(encoded) = host.strip_suffix(&expected_suffix) else {
             continue;
         };
+        if encoded.len() > 63 {
+            return None;
+        }
         let (workspace, rest) = encoded.split_once("--")?;
         if workspace.is_empty() || workspace.contains("--") {
             return None;
@@ -440,19 +527,41 @@ pub fn parse_host(host: &str, config: &ServiceRoutingConfig) -> Option<(String, 
     None
 }
 
+/// The database stores a unique label for routes that overflow the readable format.
+pub fn uses_indexed_fallback(store: &Store, format: ServiceHostnameFormat) -> bool {
+    !store.is_single_replica() && format == ServiceHostnameFormat::Readable
+}
+
+/// The indexed lookup was throttled, timed out, or encountered a database error.
+#[derive(Debug)]
+pub struct ServiceRouteLookupUnavailable;
+
 /// Resolve either a legacy readable service host or an opaque hashed host.
-pub async fn resolve_service_host(state: &ServerState, host: &str) -> Option<ServiceRouteTarget> {
-    if let Some((workspace, sandbox, service)) = parse_host(host, &state.config.service_routing) {
-        return Some(ServiceRouteTarget::new(&workspace, &sandbox, &service));
+pub async fn resolve_service_host(
+    state: &ServerState,
+    host: &str,
+) -> Result<Option<ServiceRouteTarget>, ServiceRouteLookupUnavailable> {
+    let config = &state.config.service_routing;
+    if let Some((workspace, sandbox, service)) = parse_host(host, config) {
+        return Ok(Some(ServiceRouteTarget::new(
+            &workspace, &sandbox, &service,
+        )));
     }
 
-    let gateway_name = state.config.service_routing_discriminator()?;
-    let label = service_host_label(host, &state.config.service_routing)?;
-    if !is_hash_label(label) {
-        return None;
+    let Some(label) = service_host_label(host, config).filter(|label| is_hash_label(label)) else {
+        return Ok(None);
+    };
+    if uses_indexed_fallback(&state.store, config.service_hostname_format) {
+        return state
+            .service_route_index
+            .lookup_fallback(&state.store, label)
+            .await;
     }
     if let Some(target) = state.service_route_index.lookup(label) {
-        return Some(target);
+        return Ok(Some(target));
+    }
+    if config.service_hostname_format == ServiceHostnameFormat::Readable {
+        return Ok(None);
     }
 
     // A gateway can begin receiving traffic before an endpoint is exposed on
@@ -465,10 +574,10 @@ pub async fn resolve_service_host(state: &ServerState, host: &str) -> Option<Ser
         .rebuild_if_stale(&state.store)
         .await
     {
-        warn!(error = %error, gateway_name, "failed to refresh service routing index");
-        return None;
+        warn!(%error, gateway_name = %state.config.name, "failed to rebuild service routing index");
+        return Ok(None);
     }
-    state.service_route_index.lookup(label)
+    Ok(state.service_route_index.lookup(label))
 }
 
 fn service_host_label<'a>(host: &'a str, config: &ServiceRoutingConfig) -> Option<&'a str> {
@@ -497,36 +606,11 @@ pub fn is_sandbox_service_request<B>(req: &Request<B>, config: &ServiceRoutingCo
     request_host(req).is_some_and(|host| parse_host(host, config).is_some())
 }
 
-pub fn service_request_host<B>(req: &Request<B>) -> Option<String> {
-    request_host(req).map(str::to_string)
-}
-
-pub async fn is_sandbox_service_request_with_state(
-    host: Option<String>,
-    state: &ServerState,
-) -> bool {
-    let Some(host) = host else {
-        return false;
-    };
-    resolve_service_host(state, &host).await.is_some()
-}
-
 pub async fn proxy_sandbox_service_request(
     state: Arc<ServerState>,
     mut req: Request<Body>,
+    target: ServiceRouteTarget,
 ) -> impl IntoResponse {
-    if !state.config.service_routing.enabled {
-        return service_error_response(
-            StatusCode::NOT_FOUND,
-            "Gateway service routing is disabled",
-        );
-    }
-    let Some(host) = request_host(&req).map(str::to_string) else {
-        return StatusCode::NOT_FOUND.into_response();
-    };
-    let Some(target) = resolve_service_host(&state, &host).await else {
-        return StatusCode::NOT_FOUND.into_response();
-    };
     let ServiceRouteTarget {
         workspace,
         sandbox: sandbox_name,
@@ -1228,27 +1312,30 @@ pub fn emit_cross_origin_service_http_rejection(state: &ServerState, req: &Reque
 /// Recover the sandbox/service identity of a hashed service host for
 /// cross-origin rejection events.
 ///
-/// Mirrors the hashed-host half of `resolve_service_host`, but consults only
-/// the in-memory route index: this emitter runs on the request path, and
-/// `resolve_service_host` rebuilds the index from durable state on a miss —
-/// a step a hostile client must not be able to trigger per rejected request.
+/// Consults the in-memory index without initiating a durable refresh.
 fn hashed_host_event_identity(state: &ServerState, host: &str) -> Option<(String, String)> {
-    // Hashed service hosts only exist when hashed hostname format is
-    // enabled; without it a hash-shaped label is an ordinary hostname.
-    state.config.service_routing_discriminator()?;
     let label = service_host_label(host, &state.config.service_routing)?;
     if !is_hash_label(label) {
         return None;
     }
-    Some(match state.service_route_index.lookup(label) {
-        Some(target) => (target.sandbox, target.service.unwrap_or_default()),
+    match state
+        .service_route_index
+        .lookup(label)
+        .or_else(|| state.service_route_index.cached_fallback(label))
+    {
+        Some(target) => Some((target.sandbox, target.service.unwrap_or_default())),
         // Unknown label (e.g. the endpoint was removed after the request was
         // classified as a service request). Attribute the event to the raw
         // label so the rejection stays visible: a hashed host carries no
         // readable sandbox/service split, and the full hostname is already
         // recorded in the event's dst_endpoint.
-        None => (label.to_string(), String::new()),
-    })
+        None if state.config.service_routing.service_hostname_format
+            == ServiceHostnameFormat::Hashed =>
+        {
+            Some((label.to_string(), String::new()))
+        }
+        None => None,
+    }
 }
 
 fn emit_service_http_failure(
@@ -1447,7 +1534,6 @@ fn http_activity_for_method(method: &Method) -> ActivityId {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use openshell_core::config::ServiceHostnameFormat;
 
     #[tokio::test]
     async fn disabled_gateway_routing_does_not_rebuild_the_hashed_index() {
@@ -1458,7 +1544,10 @@ mod tests {
         inner.config.service_routing.enabled = false;
         inner.config.name = "gateway-a".into();
         inner.config.service_routing.service_hostname_format = ServiceHostnameFormat::Hashed;
-        inner.service_route_index = Arc::new(ServiceRouteIndex::new(Some("gateway-a".into())));
+        inner.service_route_index = Arc::new(ServiceRouteIndex::new(
+            "gateway-a".into(),
+            ServiceHostnameFormat::Hashed,
+        ));
 
         for router in [
             crate::http_router(state.clone()),
@@ -1534,8 +1623,10 @@ mod tests {
                     } else {
                         ServiceHostnameFormat::Readable
                     };
-                    inner.service_route_index =
-                        Arc::new(ServiceRouteIndex::new(Some("gateway-a".into())));
+                    inner.service_route_index = Arc::new(ServiceRouteIndex::new(
+                        "gateway-a".into(),
+                        inner.config.service_routing.service_hostname_format,
+                    ));
                     inner
                         .service_route_index
                         .register("default", "my-sandbox", "web")
@@ -2334,12 +2425,7 @@ mod tests {
                 for service in ["", "web"] {
                     let application_url = cfg
                         .supervisor_app_listener
-                        .service_url(
-                            workspace,
-                            "my-sandbox",
-                            service,
-                            cfg.service_routing_discriminator(),
-                        )
+                        .service_url(workspace, "my-sandbox", service, cfg.service_hostname())
                         .unwrap();
                     // Switching to gateway ingress removes listener configuration,
                     // but preserves the installation identity and public origin.
@@ -2389,9 +2475,135 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn readable_routing_preserves_short_hosts_and_resolves_long_hosts_by_hash() {
+        let state = crate::grpc::test_support::test_server_state().await;
+        let workspace = "w".repeat(63);
+        let sandbox = "s".repeat(63);
+        let service = "a".repeat(63);
+        let hostname = state.config.service_hostname();
+        assert_eq!(hostname.format, ServiceHostnameFormat::Readable);
+        assert_eq!(
+            hostname.label("default", "demo", "web"),
+            "default--demo--web"
+        );
+        let label = hostname.label(&workspace, &sandbox, &service);
+        assert!(is_hash_label(&label));
+
+        state
+            .service_route_index
+            .register(&workspace, &sandbox, &service)
+            .unwrap();
+        let host = format!("{label}.{}", state.config.service_routing.base_domains[0]);
+        assert_eq!(
+            resolve_service_host(&state, &host).await.unwrap(),
+            Some(ServiceRouteTarget::new(&workspace, &sandbox, &service)),
+        );
+    }
+
+    #[tokio::test]
+    async fn readable_hash_misses_never_rebuild_on_request() {
+        let state = crate::grpc::test_support::test_server_state().await;
+        let host = format!(
+            "aaaaaaaaaaaaaaaa.{}",
+            state.config.service_routing.base_domains[0]
+        );
+        assert!(resolve_service_host(&state, &host).await.unwrap().is_none());
+        assert!(
+            state
+                .service_route_index
+                .last_rebuild
+                .read()
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a disposable PostgreSQL database in OPENSHELL_TEST_POSTGRES_URL"]
+    async fn postgres_caches_peer_fallback_route_and_expires_it_after_deletion() {
+        use prost::Message as _;
+
+        let schema = crate::persistence::test_postgres::TestSchema::create("route_fallback").await;
+        let writer = schema.connect_store().await;
+        let reader = Arc::new(schema.connect_store().await);
+        let mut state = crate::grpc::test_support::test_server_state().await;
+        Arc::get_mut(&mut state).unwrap().store = Arc::clone(&reader);
+
+        let mut endpoint = endpoint();
+        endpoint.sandbox = "s".repeat(63);
+        let workspace = endpoint.object_workspace();
+        let target = ServiceRouteTarget::new(workspace, &endpoint.sandbox, &endpoint.name);
+        let label = state.service_route_index.route_label(&target).unwrap();
+        let host = format!("{label}.{}", state.config.service_routing.base_domains[0]);
+        let labels = serde_json::json!({(FALLBACK_HOSTNAME_LABEL): label}).to_string();
+        writer
+            .put_if(
+                ServiceEndpoint::object_type(),
+                endpoint.object_id(),
+                &endpoint_key(&endpoint.sandbox, &endpoint.name),
+                workspace,
+                &endpoint.encode_to_vec(),
+                Some(&labels),
+                crate::persistence::WriteCondition::MustCreate,
+            )
+            .await
+            .unwrap();
+
+        let index = &state.service_route_index;
+        assert_eq!(
+            resolve_service_host(&state, &host).await.unwrap(),
+            Some(target.clone())
+        );
+        assert!(index.last_rebuild.read().unwrap().is_none());
+
+        // Force the miss budget to be exhausted. A cached route still resolves,
+        // while an unknown hostname receives a retryable error.
+        let lookup_guard = index.last_fallback_lookup.lock().await;
+        assert_eq!(
+            resolve_service_host(&state, &host).await.unwrap(),
+            Some(target.clone())
+        );
+        let unknown_host = format!(
+            "aaaaaaaaaaaaaaaa.{}",
+            state.config.service_routing.base_domains[0]
+        );
+        assert!(resolve_service_host(&state, &unknown_host).await.is_err());
+        drop(lookup_guard);
+
+        writer
+            .delete(ServiceEndpoint::object_type(), endpoint.object_id())
+            .await
+            .unwrap();
+        // A stale cached hostname can still classify the request, but normal
+        // proxying checks the endpoint in durable storage before connecting.
+        assert_eq!(index.cached_fallback(&label), Some(target));
+        assert_eq!(
+            load_endpoint(&reader, workspace, &endpoint.sandbox, &endpoint.name)
+                .await
+                .unwrap_err()
+                .status,
+            StatusCode::NOT_FOUND
+        );
+        index
+            .fallback_cache
+            .write()
+            .unwrap()
+            .get_mut(&label)
+            .unwrap()
+            .1 = Instant::now();
+        *index.last_fallback_lookup.lock().await = None;
+        assert!(resolve_service_host(&state, &host).await.unwrap().is_none());
+
+        drop(state);
+        writer.close().await;
+        reader.close().await;
+        schema.drop_schema().await;
+    }
+
     #[test]
     fn service_route_index_is_idempotent_and_removes_matching_target() {
-        let index = ServiceRouteIndex::new(Some("gateway-a".to_string()));
+        let index = ServiceRouteIndex::new("gateway-a".to_string(), ServiceHostnameFormat::Hashed);
         index.register("default", "my-sandbox", "web").unwrap();
         index.register("default", "my-sandbox", "web").unwrap();
         let label = service_route_hash_label("gateway-a", "default", "my-sandbox", Some("web"));
@@ -2420,7 +2632,7 @@ mod tests {
             )
             .await
             .unwrap();
-        let index = ServiceRouteIndex::new(Some("gateway-a".to_string()));
+        let index = ServiceRouteIndex::new("gateway-a".to_string(), ServiceHostnameFormat::Hashed);
         index.rebuild(&store).await.unwrap();
         let label = service_route_hash_label("gateway-a", "default", "my-sandbox", Some("web"));
         assert_eq!(
@@ -2449,7 +2661,8 @@ mod tests {
             .unwrap();
         let label = service_route_hash_label("gateway-a", "default", "my-sandbox", Some("web"));
 
-        let mut index = ServiceRouteIndex::new(Some("gateway-a".to_string()));
+        let mut index =
+            ServiceRouteIndex::new("gateway-a".to_string(), ServiceHostnameFormat::Hashed);
         // A long debounce makes the test deterministic without a clock.
         index.set_rebuild_debounce(Duration::from_mins(10));
 
@@ -2494,7 +2707,8 @@ mod tests {
             .unwrap();
         let label = service_route_hash_label("gateway-a", "default", "my-sandbox", Some("web"));
 
-        let mut index = ServiceRouteIndex::new(Some("gateway-a".to_string()));
+        let mut index =
+            ServiceRouteIndex::new("gateway-a".to_string(), ServiceHostnameFormat::Hashed);
         index.set_rebuild_debounce(Duration::ZERO);
         assert!(index.rebuild_if_stale(&store).await.unwrap());
         index.remove("default", "my-sandbox", "web");
@@ -2508,7 +2722,7 @@ mod tests {
 
     #[test]
     fn service_route_index_rejects_seeded_collision() {
-        let index = ServiceRouteIndex::new(Some("gateway-a".to_string()));
+        let index = ServiceRouteIndex::new("gateway-a".to_string(), ServiceHostnameFormat::Hashed);
         let label = service_route_hash_label("gateway-a", "default", "my-sandbox", Some("web"));
         index
             .entries
@@ -2527,8 +2741,10 @@ mod tests {
             .with_server_sans(["*.dev.openshell.localhost"])
             .with_name("gateway-a")
             .with_service_hostname_format(ServiceHostnameFormat::Hashed);
-        state_mut.service_route_index =
-            Arc::new(ServiceRouteIndex::new(Some("gateway-a".to_string())));
+        state_mut.service_route_index = Arc::new(ServiceRouteIndex::new(
+            "gateway-a".to_string(),
+            ServiceHostnameFormat::Hashed,
+        ));
         state
     }
 
@@ -2542,15 +2758,21 @@ mod tests {
 
         let hash = service_route_hash_label("gateway-a", "default", "my-sandbox", Some("web"));
         assert_eq!(
-            resolve_service_host(&state, &format!("{hash}.dev.openshell.localhost")).await,
+            resolve_service_host(&state, &format!("{hash}.dev.openshell.localhost"))
+                .await
+                .unwrap(),
             Some(ServiceRouteTarget::new("default", "my-sandbox", "web"))
         );
         assert_eq!(
-            resolve_service_host(&state, "aaaaaaaaaaaaaaaa.dev.openshell.localhost").await,
+            resolve_service_host(&state, "aaaaaaaaaaaaaaaa.dev.openshell.localhost")
+                .await
+                .unwrap(),
             None
         );
         assert_eq!(
-            resolve_service_host(&state, "default--my-sandbox--web.dev.openshell.localhost").await,
+            resolve_service_host(&state, "default--my-sandbox--web.dev.openshell.localhost")
+                .await
+                .unwrap(),
             Some(ServiceRouteTarget::new("default", "my-sandbox", "web"))
         );
     }
@@ -2628,7 +2850,7 @@ mod tests {
 
         for host in [
             "api.dev.openshell.localhost",
-            // Hash-shaped, but hashed service hosts require a gateway name.
+            // A hash-shaped hostname without a route in readable mode.
             "aaaaaaaaaaaaaaaa.dev.openshell.localhost",
             "127.0.0.1:8080",
         ] {
