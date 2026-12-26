@@ -8426,7 +8426,8 @@ pub(super) mod tests {
                 "oci-genai",
                 "openai",
                 "openrouter",
-                "pypi"
+                "pypi",
+                "slack"
             ]
         );
 
