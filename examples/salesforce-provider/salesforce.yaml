@@ -1,0 +1,54 @@
+# SPDX-License-Identifier: Apache-2.0
+
+# Set token_url and host to the same org's exact My Domain host before
+# importing. A wildcard would trust other orgs.
+# The gateway uses the External Client App's consumer key and secret to mint
+# a bearer token for its Run As user. Keep max_lifetime below the org's
+# session timeout when the response omits expires_in.
+#
+# The accompanying image runs sf as /usr/local/bin/node. Any program using
+# that Node.js binary or /usr/bin/curl can use the token at this host.
+# See README.md for import, sf-login.sh and a sample query.
+
+id: salesforce
+display_name: Salesforce
+description: One Salesforce org with a gateway-minted access token
+category: data
+credentials:
+  - name: access_token
+    description: Salesforce access token minted with OAuth client credentials
+    env_vars: [SF_ACCESS_TOKEN]
+    required: true
+    auth_style: bearer
+    header_name: authorization
+    refresh:
+      strategy: oauth2_client_credentials
+      token_url: https://MYDOMAIN.my.salesforce.com/services/oauth2/token
+      refresh_before: 300s
+      max_lifetime: 3600s
+      material:
+        - name: client_id
+          description: External Client App consumer key
+          required: true
+          secret: false
+        - name: client_secret
+          description: External Client App consumer secret
+          required: true
+          secret: true
+# The sandbox never calls the token endpoint; only the gateway does.
+endpoints:
+  - host: MYDOMAIN.my.salesforce.com
+    port: 443
+    protocol: rest
+    enforcement: enforce
+    rules:
+      # sf discovers API versions at the bare path, which /** does not match.
+      - allow: { method: GET, path: "/services/data" }
+      - allow: { method: GET, path: "/services/data/**" }
+      - allow: { method: POST, path: "/services/data/**" }
+      - allow: { method: PATCH, path: "/services/data/**" }
+      - allow: { method: GET, path: "/services/oauth2/userinfo" }
+    deny_rules:
+      - { method: "*", path: "/services/oauth2/token" }
+      - { method: "*", path: "/services/oauth2/revoke" }
+binaries: [/usr/local/bin/node, /usr/bin/curl]
