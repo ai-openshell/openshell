@@ -7,7 +7,7 @@ gatewayConfig:
   openshell.gateway:
     experimental_enable_child_sandboxes: true
 
-server:
+gateway:
   extraEnv:
     - name: OPENSHELL_OCSF_JSON
       value: "1"

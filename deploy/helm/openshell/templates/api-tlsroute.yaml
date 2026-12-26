@@ -1,3 +1,4 @@
+{{- include "openshell.resolveValues" . -}}
 {{/* SPDX-License-Identifier: Apache-2.0 */}}
 {{- if and .Values.grpcRoute.enabled (eq .Values.grpcRoute.gateway.listener.protocol "TLS") }}
 {{- include "openshell.validateApiTlsPassthrough" . }}

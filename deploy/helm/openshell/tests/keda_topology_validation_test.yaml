@@ -28,19 +28,19 @@ tests:
   - it: rejects a resource-only scaler with no resource targets
     template: templates/autoscaling.yaml
     set:
-      autoscaling.targetCPUUtilizationPercentage: null
-      autoscaling.targetMemoryAverageValue: null
+      gateway.autoscaling.targetCPUUtilizationPercentage: null
+      gateway.autoscaling.targetMemoryAverageValue: null
     asserts:
       - failedTemplate:
-          errorMessage: autoscaling requires at least one CPU, memory, or capacity target
+          errorMessage: gateway.autoscaling requires at least one CPU, memory, or capacity target
   - it: bounds supervisor replicas by minimum gateways without a capacity trigger
     template: templates/autoscaling.yaml
     set:
       supervisor.autoscaling.enabled: true
-      autoscaling.targetCapacityUtilizationPercentage: null
+      gateway.autoscaling.targetCapacityUtilizationPercentage: null
       gatewayConfig:
         openshell.drivers.kubernetes:
           supervisor_topology: gateway
     asserts:
       - failedTemplate:
-          errorMessage: supervisor.autoscaling.maxReplicas (6) exceeds autoscaling.minReplicas (2) * supervisor.pool.maxMembersPerGateway (2) = 4; add gateway replicas or raise maxMembersPerGateway
+          errorMessage: supervisor.autoscaling.maxReplicas (6) exceeds gateway.autoscaling.minReplicas (2) * supervisor.pool.maxMembersPerGateway (2) = 4; add gateway replicas or raise maxMembersPerGateway

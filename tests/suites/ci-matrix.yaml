@@ -34,6 +34,7 @@ installers:
   k3s-app-listener-push:      {}
   k3s-app-listener-shared:    {}
   k3s-child-sandboxes:        {}
+  k3s-component-values-upgrade: {}
   k3s-service-router-envoy:   {}
   k3s-service-router-envoy-dedicated: {}
   k3s-autoscaling:            {}
@@ -70,6 +71,7 @@ suites:
   destructive/kubernetes-spire:       { family: destructive, package: kubernetes-spire, test_threads: 1, test_timeout: 300 }
   destructive/kubernetes-spire-node-local: { family: destructive, package: kubernetes-spire-node-local, test_threads: 1, test_timeout: 300 }
   destructive/kubernetes-warm-pool:   { family: destructive, package: kubernetes-warm-pool, test_threads: 1, test_timeout: 300 }
+  destructive/kubernetes-component-values-upgrade: { family: destructive, package: kubernetes-component-values-upgrade, test_threads: 1, test_timeout: 900 }
   drivers/kubernetes/additional-ca:   { family: drivers/kubernetes, package: additional-ca }
   drivers/kubernetes/app-listener:    { family: drivers/kubernetes, package: app-listener, test_threads: 1, test_timeout: 420 }
   drivers/kubernetes/app-listener-disabled: { family: drivers/kubernetes, package: app-listener-disabled, test_timeout: 300 }
@@ -110,6 +112,7 @@ rows:
   - { suite: conformance,                        environment: ubuntu-k3s,                                  installer: k3s }
   - { suite: continuity/gateway-restart,         environment: ubuntu-k3s,                                  installer: k3s }
   - { suite: destructive/global-settings,        environment: ubuntu-k3s,                                  installer: k3s }
+  - { suite: destructive/kubernetes-component-values-upgrade, environment: ubuntu-k3s,                   installer: k3s-component-values-upgrade }
   - { suite: drivers/kubernetes/runtime,         environment: ubuntu-k3s,                                  installer: k3s }
   - { suite: features/connect-ssh-supervision,   environment: ubuntu-k3s,                                  installer: k3s }
   - { suite: features/host-gateway,              environment: ubuntu-k3s,                                  installer: k3s }

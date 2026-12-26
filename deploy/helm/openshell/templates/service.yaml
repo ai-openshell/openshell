@@ -1,3 +1,4 @@
+{{- include "openshell.resolveValues" . -}}
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
@@ -7,16 +8,16 @@ metadata:
   name: {{ include "openshell.fullname" . }}
   labels:
     {{- include "openshell.labels" . | nindent 4 }}
-  {{- with .Values.service.annotations }}
+  {{- with .Values.gateway.service.annotations }}
   annotations:
     {{- toYaml . | nindent 4 }}
   {{- end }}
 spec:
-  type: {{ .Values.service.type }}
-  {{- with .Values.service.loadBalancerClass }}
+  type: {{ .Values.gateway.service.type }}
+  {{- with .Values.gateway.service.loadBalancerClass }}
   loadBalancerClass: {{ . | quote }}
   {{- end }}
-  {{- with .Values.service.loadBalancerSourceRanges }}
+  {{- with .Values.gateway.service.loadBalancerSourceRanges }}
   loadBalancerSourceRanges:
     {{- toYaml . | nindent 4 }}
   {{- end }}
@@ -28,11 +29,11 @@ spec:
       {{- with include "openshell.serviceAppProtocol" . }}
       appProtocol: {{ . | quote }}
       {{- end }}
-      {{- if and (eq .Values.service.type "NodePort") .Values.service.nodePort }}
-      nodePort: {{ .Values.service.nodePort }}
+      {{- if and (eq .Values.gateway.service.type "NodePort") .Values.gateway.service.nodePort }}
+      nodePort: {{ .Values.gateway.service.nodePort }}
       {{- end }}
     {{- if include "openshell.metricsEnabled" . }}
-    - port: {{ .Values.service.metricsPort }}
+    - port: {{ .Values.gateway.service.metricsPort }}
       targetPort: metrics
       protocol: TCP
       name: metrics

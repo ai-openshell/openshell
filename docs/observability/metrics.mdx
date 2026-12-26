@@ -13,7 +13,7 @@ Use gateway metrics to monitor API traffic, readiness, and capacity. Use supervi
 
 Scrape `GET /metrics` on each gateway and supervisor process.
 
-For the gateway, set `metrics_bind_address` under `[openshell.gateway]`. Helm enables the listener on `service.metricsPort` (default `9090`). Set `metrics.enabled: false` to disable it.
+For the gateway, set `metrics_bind_address` under `[openshell.gateway]`. Helm enables the listener on `gateway.service.metricsPort` (default `9090`). Set `gateway.metrics.enabled: false` to disable it.
 
 Enable the supervisor listener where you configure the process.
 

@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
-service:
-  type: LoadBalancer
-  servicePort: 443
-metrics:
-  enabled: false
+gateway:
+  service:
+    type: LoadBalancer
+    servicePort: 443
+  metrics:
+    enabled: false

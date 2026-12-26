@@ -1,0 +1,13 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+# Quoted canonical numbers must stay TOML strings; do not coerce them.
+gatewayConfig:
+  openshell.gateway:
+    grpc_rate_limit_requests: "120"
+    grpc_rate_limit_window_seconds: "60"
+  openshell.gateway.ocsf_log:
+    path: /tmp/gateway-ocsf.jsonl
+    rotation: daily
+    queue_capacity: "20000"
+    queue_max_bytes: "33554432"
+    max_files: "14"

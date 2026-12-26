@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 
 # Use the PostgreSQL Secret provided by the tmachine installer.
-server:
+gateway:
   externalDbSecret: openshell-e2e-postgres-credentials

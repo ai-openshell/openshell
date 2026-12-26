@@ -1,0 +1,14 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+# Quoted legacy numbers must render as TOML integers (50475eec5 conversion).
+server:
+  ocsfLog:
+    enabled: true
+    path: /tmp/gateway-ocsf.jsonl
+    rotation: daily
+    queueCapacity: "20000"
+    queueMaxBytes: "33554432"
+    maxFiles: "14"
+  grpcRateLimit:
+    requests: "120"
+    windowSeconds: "60"

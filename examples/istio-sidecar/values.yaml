@@ -5,12 +5,11 @@ pkiInitJob:
   podAnnotations:
     sidecar.istio.io/inject: "false"
 
-server:
+gateway:
   disableTls: false
-
-# Preserve native gateway TLS on gateway, peer, and per-replica Services.
-service:
-  appProtocol: tcp
+  # Preserve native gateway TLS on gateway, peer, and per-replica Services.
+  service:
+    appProtocol: tcp
 
 gatewayConfig:
   openshell.drivers.kubernetes:

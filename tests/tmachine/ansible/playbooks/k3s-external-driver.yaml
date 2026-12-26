@@ -77,7 +77,7 @@
         group: "{{ driver_uid }}"
         mode: "0600"
 
-    # As openshell-k3s.yaml does for server.hostGatewayIP.
+    # As openshell-k3s.yaml does for openshell.drivers.kubernetes.host_gateway_ip.
     - name: Discover the K3s node address
       ansible.builtin.command:
         argv:

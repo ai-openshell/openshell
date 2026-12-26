@@ -162,10 +162,10 @@ pkiInitJob:
   podAnnotations:
     sidecar.istio.io/inject: "false"
 
-server:
+gateway:
   disableTls: false
-service:
-  appProtocol: tcp
+  service:
+    appProtocol: tcp
 
 # Configure the gateway to enable istio-proxy as a trusted sidecar,
 # and configure the allowed volumes, etc.
@@ -215,7 +215,7 @@ Review these fields before upgrading:
   name, change the `host_aliases` key to `istiod-<revision>.istio-system.svc`.
 
 <Warning>
-The chart defaults `service.appProtocol` to `grpc`. Setting `tcp` makes the
+The chart defaults `gateway.service.appProtocol` to `grpc`. Setting `tcp` makes the
 gateway, peer, and per-replica Services treat native OpenShell TLS as opaque TCP
 inside the mesh, which can break an existing L7 `GRPCRoute` or HTTP-terminating
 ingress. Verify that your external ingress supports TLS passthrough before
@@ -590,7 +590,7 @@ container logs for mesh connectivity and host-attachment issues.
 | Malformed TCP DNS probe | Workload Pod annotations and Istio mesh config | Confirm workload DNS capture is disabled for your mode (`ISTIO_META_DNS_CAPTURE: "false"` for sidecars or `ambient.istio.io/dns-capture: "false"` for ambient) and OpenShell's virtual resolver at `127.0.0.53:53` is active. |
 | Proxy cannot obtain configuration or certificates | `kubectl -n openshell logs <pod> -c istio-proxy` and Pod `spec.hostAliases` | Confirm the `host_aliases` IP matches `istiod`'s current `clusterIP`, `istiod-bootstrap` allows TCP 15012 to the right Istiod selectors, and Istio CA trust is valid. |
 | Injected Pods are Ready, but the control handshake stalls | Sandbox boundary Service port definition | Preserve the driver-generated `tcp-boundary` port name to avoid protocol sniffing, and use matching gateway, supervisor, and sandbox versions. |
-| Injected gateway is Ready, but native TLS or shared supervisor assignments fail | `kubectl -n openshell logs -l app.kubernetes.io/component=supervisor -c supervisor` and gateway Services | Confirm each supervisor logs `gateway accepted the supervisor host`, `service.appProtocol: tcp` is set on gateway, peer, and per-replica Services, and external ingress uses TLS passthrough. |
+| Injected gateway is Ready, but native TLS or shared supervisor assignments fail | `kubectl -n openshell logs -l app.kubernetes.io/component=supervisor -c supervisor` and gateway Services | Confirm each supervisor logs `gateway accepted the supervisor host`, `gateway.service.appProtocol: tcp` is set on gateway, peer, and per-replica Services, and external ingress uses TLS passthrough. |
 | Application works, but Pods remain unready | `kubectl -n openshell describe pod <pod>` | Inspect kubelet probe failures, Istio probe-rewrite behavior, and mesh-rewritten source addresses. |
 
 ## Next Steps

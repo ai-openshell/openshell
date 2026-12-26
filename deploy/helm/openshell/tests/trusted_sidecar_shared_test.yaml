@@ -59,3 +59,72 @@ tests:
       - equal:
           path: spec.template.spec.serviceAccountName
           value: openshell-supervisor
+
+  - it: merges component metadata under trusted sidecar settings and keeps chart-owned selectors
+    template: templates/supervisor.yaml
+    set:
+      supervisor:
+        podLabels:
+          sidecar.istio.io/inject: "false"
+          app.kubernetes.io/name: component-must-not-win
+          app.kubernetes.io/instance: component-instance
+          app.kubernetes.io/component: component-component
+          openshell.example.com/from-component: "true"
+        podAnnotations:
+          proxy.istio.io/config: '{"holdApplicationUntilProxyStarts":true}'
+          openshell.example.com/component-annotation: keep-me
+        serviceAccount:
+          create: false
+          name: custom-supervisor-sa
+      gatewayConfig:
+        openshell.drivers.kubernetes:
+          supervisor_topology: gateway
+          trusted_sidecar:
+            pod_labels:
+              sidecar.istio.io/inject: "true"
+              app.kubernetes.io/name: must-not-replace-selector
+              openshell.example.com/from-trusted: "true"
+            pod_annotations:
+              proxy.istio.io/config: '{"proxyMetadata":{"ISTIO_META_DNS_CAPTURE":"false"}}'
+              traffic.sidecar.istio.io/excludeInboundPorts: "5500,5501"
+            host_aliases:
+              istiod.istio-system.svc: 10.43.0.10
+    asserts:
+      - equal:
+          path: spec.template.metadata.labels["sidecar.istio.io/inject"]
+          value: "true"
+      - equal:
+          path: spec.template.metadata.labels["app.kubernetes.io/name"]
+          value: openshell-supervisor
+      - equal:
+          path: spec.template.metadata.labels["app.kubernetes.io/instance"]
+          value: openshell
+      - equal:
+          path: spec.template.metadata.labels["app.kubernetes.io/component"]
+          value: supervisor
+      - equal:
+          path: spec.template.metadata.labels["openshell.example.com/from-component"]
+          value: "true"
+      - equal:
+          path: spec.template.metadata.labels["openshell.example.com/from-trusted"]
+          value: "true"
+      - equal:
+          path: spec.template.metadata.annotations["proxy.istio.io/config"]
+          value: '{"proxyMetadata":{"ISTIO_META_DNS_CAPTURE":"false"}}'
+      - equal:
+          path: spec.template.metadata.annotations["openshell.example.com/component-annotation"]
+          value: keep-me
+      - equal:
+          path: spec.template.metadata.annotations["traffic.sidecar.istio.io/excludeInboundPorts"]
+          value: "5500,5501"
+      - contains:
+          path: spec.template.spec.hostAliases
+          content:
+            ip: 10.43.0.10
+            hostnames: [istiod.istio-system.svc]
+      - equal:
+          path: spec.template.spec.serviceAccountName
+          value: custom-supervisor-sa
+      - equal:
+          path: spec.template.spec.automountServiceAccountToken
+          value: false

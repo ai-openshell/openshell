@@ -359,7 +359,9 @@ def main():
                 }
             }
             if not capacity_enabled:
-                settings["autoscaling"] = {"targetCapacityUtilizationPercentage": None}
+                settings["gateway"] = {
+                    "autoscaling": {"targetCapacityUtilizationPercentage": None}
+                }
             override.write_text(yaml.safe_dump(settings))
             command += ["--values", str(override)]
         result = subprocess.run(

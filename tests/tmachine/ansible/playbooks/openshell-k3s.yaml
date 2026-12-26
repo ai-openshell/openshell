@@ -18,6 +18,7 @@
   gather_facts: false
   vars:
     k3s_tls: "{{ openshell_k3s_tls | default(false) | bool }}"
+    k3s_legacy_values: "{{ openshell_k3s_legacy_values | default(false) | bool }}"
     k3s_agent_sandbox_manifest: >-
       {{ 'agent-sandbox-' ~ openshell_k3s_agent_sandbox ~ '.yaml'
          if openshell_k3s_agent_sandbox is defined else 'agent-sandbox.yaml' }}
@@ -117,6 +118,7 @@
         dest: /var/lib/openshell/artifacts/values.yaml
         mode: "0600"
         content: |
+          {% if k3s_legacy_values %}
           gateway:
             listenAddress: "{{ '::' if k3s_ipv6 else '0.0.0.0' }}"
             image:
@@ -125,20 +127,83 @@
           sandboxRuntime:
             image:
               tag: tmachine
-              pullPolicy: never
+              pullPolicy: Never
           supervisor:
             listenAddress: "{{ '::' if k3s_ipv6 else '0.0.0.0' }}"
             image:
               tag: tmachine
               pullPolicy: never
-          networkPolicy:
-            enabled: true
           server:
+            disableTls: {{ (not k3s_tls) | string | lower }}
+            telemetryEnabled: false
             auth:
               allowUnauthenticatedUsers: true
-            disableTls: {{ (not k3s_tls) | string | lower }}
             hostGatewayIP: "{{ k3s_node_ip }}"
+          podAnnotations:
+            openshell.ai/component-values-upgrade: baseline
+          pkiInitJob:
+            timeoutSeconds: 90
+          {% else %}
+          gateway:
+            listenAddress: "{{ '::' if k3s_ipv6 else '0.0.0.0' }}"
+            image:
+              tag: tmachine
+              pullPolicy: Never
+            disableTls: {{ (not k3s_tls) | string | lower }}
             telemetryEnabled: false
+          sandbox:
+            runtime:
+              image:
+                tag: tmachine
+                pullPolicy: never
+            networkPolicy:
+              enabled: true
+          supervisor:
+            listenAddress: "{{ '::' if k3s_ipv6 else '0.0.0.0' }}"
+            image:
+              tag: tmachine
+              pullPolicy: never
+          gatewayConfig:
+            openshell.gateway.auth:
+              allow_unauthenticated_users: true
+            openshell.drivers.kubernetes:
+              host_gateway_ip: "{{ k3s_node_ip }}"
+          {% endif %}
+
+    - name: Write canonical Helm values for the upgrade reset
+      ansible.builtin.copy:
+        dest: /var/lib/openshell/artifacts/canonical-values.yaml
+        mode: "0600"
+        content: |
+          gateway:
+            listenAddress: "{{ '::' if k3s_ipv6 else '0.0.0.0' }}"
+            image:
+              tag: tmachine
+              pullPolicy: Never
+            disableTls: {{ (not k3s_tls) | string | lower }}
+            telemetryEnabled: false
+            podAnnotations:
+              openshell.ai/component-values-upgrade: baseline
+          sandbox:
+            runtime:
+              image:
+                tag: tmachine
+                pullPolicy: never
+            networkPolicy:
+              enabled: true
+          supervisor:
+            listenAddress: "{{ '::' if k3s_ipv6 else '0.0.0.0' }}"
+            image:
+              tag: tmachine
+              pullPolicy: never
+          gatewayConfig:
+            openshell.gateway.auth:
+              allow_unauthenticated_users: true
+            openshell.drivers.kubernetes:
+              host_gateway_ip: "{{ k3s_node_ip }}"
+          pkiInitJob:
+            timeoutSeconds: 90
+      when: k3s_legacy_values
 
     - name: Copy the installer's Helm values
       ansible.builtin.copy:
@@ -215,7 +280,7 @@
         KUBECONFIG: /etc/rancher/k3s/k3s.yaml
 
     # The chart runs the gateway as a StatefulSet, or as a Deployment when
-    # workload.kind is deployment (k3s-ha).
+    # gateway.workload.kind is deployment (k3s-ha).
     - name: Discover the gateway workload
       ansible.builtin.command:
         argv:
@@ -276,12 +341,19 @@
       ansible.builtin.include_tasks: test-env.yaml
       vars:
         test_env_name: kube
-        test_env_vars:
-          OPENSHELL_TEST_KUBECONFIG: /etc/openshell-test/kubeconfig
-          OPENSHELL_TEST_KUBE_NAMESPACE: openshell
-          OPENSHELL_TEST_KUBE_RELEASE: openshell
-          OPENSHELL_TEST_KILL_CONTAINER: /var/lib/openshell-qualification/disruptions/kill-container
-          OPENSHELL_TEST_KUBE_CHART: /etc/openshell-test/openshell.tgz
+        test_env_vars: >-
+          {{
+            {
+              'OPENSHELL_TEST_KUBECONFIG': '/etc/openshell-test/kubeconfig',
+              'OPENSHELL_TEST_KUBE_NAMESPACE': 'openshell',
+              'OPENSHELL_TEST_KUBE_RELEASE': 'openshell',
+              'OPENSHELL_TEST_KILL_CONTAINER': '/var/lib/openshell-qualification/disruptions/kill-container',
+              'OPENSHELL_TEST_KUBE_CHART': '/etc/openshell-test/openshell.tgz'
+            } | combine(
+              {'OPENSHELL_TEST_KUBE_CANONICAL_VALUES': '/etc/openshell-test/openshell-canonical-values.yaml'}
+              if k3s_legacy_values else {}
+            )
+          }}
 
     # Destructive tests upgrade the release with the chart it was installed
     # from.
@@ -293,6 +365,16 @@
         owner: tmachine
         group: tmachine
         mode: "0644"
+
+    - name: Give tests the canonical upgrade values
+      ansible.builtin.copy:
+        src: /var/lib/openshell/artifacts/canonical-values.yaml
+        remote_src: true
+        dest: /etc/openshell-test/openshell-canonical-values.yaml
+        owner: tmachine
+        group: tmachine
+        mode: "0644"
+      when: k3s_legacy_values
 
     - name: Publish the installer's test variables
       ansible.builtin.include_tasks: test-env.yaml

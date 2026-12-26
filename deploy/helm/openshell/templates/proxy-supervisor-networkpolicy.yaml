@@ -1,5 +1,6 @@
+{{- include "openshell.resolveValues" . -}}
 {{/* SPDX-License-Identifier: Apache-2.0 */}}
-{{- if and (include "openshell.proxyEnabled" .) .Values.networkPolicy.enabled .Values.proxy.networkPolicy.enabled }}
+{{- if and (include "openshell.proxyEnabled" .) .Values.sandbox.networkPolicy.enabled .Values.proxy.networkPolicy.enabled }}
 {{- $app := include "openshell.appListenerConfig" . | fromYaml }}
 {{- $appPort := get $app "port" | default 8443 }}
 apiVersion: networking.k8s.io/v1

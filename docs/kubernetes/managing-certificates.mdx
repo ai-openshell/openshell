@@ -92,9 +92,9 @@ helm upgrade --install openshell oci://quay.io/ai-openshell/charts/openshell \
 
 The gateway must trust the CA issuing the client certificate. Keep the default
 `certManager.clientCaFromServerTlsSecret: true` and a non-empty
-`server.tls.clientCaSecretName`. Alternatively, set
+`gateway.tls.clientCaSecretName`. Alternatively, set
 `certManager.clientCaFromServerTlsSecret: false` and point
-`server.tls.clientCaSecretName` at `certManager.caSecretName`.
+`gateway.tls.clientCaSecretName` at `certManager.caSecretName`.
 
 Save this standalone manifest as `operator-certificate.yaml`. It assumes a
 release named `openshell` in namespace `openshell`; adjust the namespace and

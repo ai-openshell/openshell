@@ -211,7 +211,7 @@ tests:
       service.servicePort: 9090
     asserts:
       - failedTemplate:
-          errorPattern: "service.servicePort must differ from service.metricsPort"
+          errorPattern: "gateway.service.servicePort must differ from gateway.service.metricsPort"
 
   - it: rejects source ranges on a Service that is not a LoadBalancer
     template: templates/statefulset.yaml
@@ -221,7 +221,7 @@ tests:
         - 10.0.0.0/8
     asserts:
       - failedTemplate:
-          errorPattern: "service.loadBalancerSourceRanges requires service.type=LoadBalancer"
+          errorPattern: "gateway.service.loadBalancerSourceRanges requires gateway.service.type=LoadBalancer"
 
   - it: rejects a load balancer class on a Service that is not a LoadBalancer
     template: templates/statefulset.yaml
@@ -229,7 +229,7 @@ tests:
       service.loadBalancerClass: service.k8s.aws/nlb
     asserts:
       - failedTemplate:
-          errorPattern: "service.loadBalancerClass requires service.type=LoadBalancer"
+          errorPattern: "gateway.service.loadBalancerClass requires gateway.service.type=LoadBalancer"
 
   - it: keeps replica backends on the listener port while the main backend uses servicePort
     template: templates/grpcroute.yaml

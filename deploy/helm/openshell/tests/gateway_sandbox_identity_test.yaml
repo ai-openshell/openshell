@@ -55,39 +55,39 @@ tests:
       server.sandboxUid: 0
     asserts:
       - failedTemplate:
-          errorPattern: "server.sandboxUid must be an integer between 1 and 4294967294"
+          errorPattern: "gatewayConfig.openshell.drivers.kubernetes.sandbox_uid must be an integer between 1 and 4294967294"
 
   - it: rejects a sandbox GID above the allowed range
     set:
       server.sandboxGid: 4294967295
     asserts:
       - failedTemplate:
-          errorPattern: "server.sandboxGid must be an integer between 1 and 4294967294"
+          errorPattern: "gatewayConfig.openshell.drivers.kubernetes.sandbox_gid must be an integer between 1 and 4294967294"
 
   - it: rejects a non-numeric sandbox UID
     set:
       server.sandboxUid: abc
     asserts:
       - failedTemplate:
-          errorPattern: "server.sandboxUid must be an integer between 1 and 4294967294"
+          errorPattern: "gatewayConfig.openshell.drivers.kubernetes.sandbox_uid must be an integer between 1 and 4294967294"
 
   - it: rejects a fractional sandbox UID
     set:
       server.sandboxUid: 1500.5
     asserts:
       - failedTemplate:
-          errorPattern: "server.sandboxUid must be an integer between 1 and 4294967294"
+          errorPattern: "gatewayConfig.openshell.drivers.kubernetes.sandbox_uid must be an integer between 1 and 4294967294"
 
   - it: rejects a boolean sandbox UID
     set:
       server.sandboxUid: true
     asserts:
       - failedTemplate:
-          errorPattern: "server.sandboxUid must be an integer between 1 and 4294967294"
+          errorPattern: "gatewayConfig.openshell.drivers.kubernetes.sandbox_uid must be an integer between 1 and 4294967294"
 
   - it: rejects a boolean sandbox GID
     set:
       server.sandboxGid: true
     asserts:
       - failedTemplate:
-          errorPattern: "server.sandboxGid must be an integer between 1 and 4294967294"
+          errorPattern: "gatewayConfig.openshell.drivers.kubernetes.sandbox_gid must be an integer between 1 and 4294967294"

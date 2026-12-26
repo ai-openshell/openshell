@@ -300,6 +300,14 @@ in
     values = [ (chartValues "values-workspace-empty-dir.yaml") ];
   })
   (k3sInstaller {
+    name = "k3s-component-values-upgrade";
+    fixtures = [ "component-values-upgrade" ];
+    values = [ "${ansible}/playbooks/files/k3s-values-legacy-baseline.yaml" ];
+    inputs.openshell_helm_chart = "helm/openshell-0.0.0-baseline.tgz";
+    inputs.openshell_candidate_helm_chart = "helm/openshell-0.0.0.tgz";
+    vars.openshell_k3s_legacy_values = "true";
+  })
+  (k3sInstaller {
     name = "k3s-workspace-operator";
     fixtures = [ "workspace-chart" ];
     values = [ (chartValues "values-workspace-operator.yaml") ];

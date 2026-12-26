@@ -1106,7 +1106,7 @@ tests:
           supervisor_topology: gateway
     asserts:
       - failedTemplate:
-          errorMessage: supervisor.replicas (3) exceeds replicaCount (1) * supervisor.pool.maxMembersPerGateway (2) = 2; add gateway replicas or raise maxMembersPerGateway
+          errorMessage: supervisor.replicas (3) exceeds gateway.replicaCount (1) * supervisor.pool.maxMembersPerGateway (2) = 2; add gateway replicas or raise maxMembersPerGateway
   - it: rejects a supervisor HPA maximum above what the gateways serve
     template: templates/supervisor.yaml
     set:
@@ -1121,7 +1121,7 @@ tests:
           supervisor_topology: gateway
     asserts:
       - failedTemplate:
-          errorMessage: supervisor.autoscaling.maxReplicas (4) exceeds replicaCount (1) * supervisor.pool.maxMembersPerGateway (3) = 3; add gateway replicas or raise maxMembersPerGateway
+          errorMessage: supervisor.autoscaling.maxReplicas (4) exceeds gateway.replicaCount (1) * supervisor.pool.maxMembersPerGateway (3) = 3; add gateway replicas or raise maxMembersPerGateway
   - it: rejects zero supervisor replicas
     template: templates/supervisor.yaml
     set:
@@ -1458,3 +1458,69 @@ tests:
           path: spec.template.spec.containers[0].args
           content: https://openshell.gateway.svc.cluster.local:443
         documentIndex: 0
+
+  - it: uses openshell.supervisorName for the default ServiceAccount at 53 characters
+    set:
+      fullnameOverride: nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn
+      gatewayConfig:
+        openshell.drivers.kubernetes:
+          supervisor_topology: gateway
+    asserts:
+      - equal:
+          path: metadata.name
+          value: nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn-90eee452-supervisor
+        template: templates/supervisor.yaml
+      - equal:
+          path: spec.template.spec.serviceAccountName
+          value: nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn-90eee452-supervisor
+        template: templates/supervisor.yaml
+      - equal:
+          path: metadata.name
+          value: nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn-90eee452-supervisor
+        template: templates/supervisor-serviceaccount.yaml
+      - equal:
+          path: metadata.name
+          value: nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn-90eee452-supervisor
+        template: templates/supervisor-service.yaml
+      - matchRegex:
+          path: data["gateway.toml"]
+          pattern: 'service_account_name = "nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn-90eee452-supervisor"'
+        template: templates/gateway-config.yaml
+  - it: uses openshell.supervisorName for the default ServiceAccount at 63 characters
+    set:
+      fullnameOverride: nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn
+      gatewayConfig:
+        openshell.drivers.kubernetes:
+          supervisor_topology: gateway
+    asserts:
+      - equal:
+          path: metadata.name
+          value: nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn-73dcf996-supervisor
+        template: templates/supervisor.yaml
+      - equal:
+          path: spec.template.spec.serviceAccountName
+          value: nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn-73dcf996-supervisor
+        template: templates/supervisor.yaml
+      - equal:
+          path: metadata.name
+          value: nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn-73dcf996-supervisor
+        template: templates/supervisor-serviceaccount.yaml
+  - it: uses an explicit supervisor ServiceAccount name
+    set:
+      supervisor.serviceAccount.name: custom-supervisor
+      gatewayConfig:
+        openshell.drivers.kubernetes:
+          supervisor_topology: gateway
+    asserts:
+      - equal:
+          path: spec.template.spec.serviceAccountName
+          value: custom-supervisor
+        template: templates/supervisor.yaml
+      - equal:
+          path: metadata.name
+          value: custom-supervisor
+        template: templates/supervisor-serviceaccount.yaml
+      - matchRegex:
+          path: data["gateway.toml"]
+          pattern: 'service_account_name = "custom-supervisor"'
+        template: templates/gateway-config.yaml

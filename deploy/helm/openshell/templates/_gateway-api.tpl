@@ -10,7 +10,7 @@ gateway.networking.k8s.io/v1alpha2
 
 {{- define "openshell.validateApiTlsPassthrough" -}}
 {{- if and .Values.grpcRoute.enabled (eq .Values.grpcRoute.gateway.listener.protocol "TLS") -}}
-{{- if .Values.server.disableTls -}}
+{{- if .Values.gateway.disableTls -}}
 {{- fail "API TLS passthrough requires server.disableTls=false; the OpenShell gateway terminates client TLS" -}}
 {{- end -}}
 {{- if .Values.grpcRoute.backendTLSPolicy.enabled -}}

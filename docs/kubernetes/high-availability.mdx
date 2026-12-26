@@ -28,7 +28,7 @@ An HA gateway deployment requires:
 - PostgreSQL reachable from every gateway pod.
 - A Kubernetes Secret in the OpenShell namespace with the PostgreSQL connection
   URI in a key named `uri`.
-- `workload.kind: deployment`. The default StatefulSet and per-pod SQLite
+- `gateway.workload.kind: deployment`. The default StatefulSet and per-pod SQLite
   database are intended for a single gateway replica.
 - An ingress or load balancer that routes clients to the gateway Service. Refer
   to [Ingress](/kubernetes/ingress) for a Gateway API configuration.
@@ -36,9 +36,9 @@ An HA gateway deployment requires:
   starting or terminating during a rollout. Refer to
   [Size PostgreSQL Connections](#size-postgresql-connections).
 
-The Helm chart rejects `replicaCount` values above `1` unless
-`server.externalDbSecret` is set. It also rejects a multi-replica StatefulSet
-unless `workload.allowMultiReplicaStatefulSet` is explicitly enabled. Use a
+The Helm chart rejects `gateway.replicaCount` values above `1` unless
+`gateway.externalDbSecret` is set. It also rejects a multi-replica StatefulSet
+unless `gateway.workload.allowMultiReplicaStatefulSet` is explicitly enabled. Use a
 Deployment for the standard HA configuration.
 
 ## Create the PostgreSQL Secret
@@ -61,22 +61,19 @@ Keep the Secret in the same namespace as the gateway release.
 Create `values-ha.yaml`:
 
 ```yaml
-replicaCount: 2
-
-workload:
-  kind: deployment
-
-server:
+gateway:
+  replicaCount: 2
+  workload:
+    kind: deployment
   externalDbSecret: openshell-postgres
-
-affinity:
-  podAntiAffinity:
-    requiredDuringSchedulingIgnoredDuringExecution:
-      - labelSelector:
-          matchLabels:
-            app.kubernetes.io/name: openshell
-            app.kubernetes.io/instance: openshell
-        topologyKey: kubernetes.io/hostname
+  affinity:
+    podAntiAffinity:
+      requiredDuringSchedulingIgnoredDuringExecution:
+        - labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: openshell
+              app.kubernetes.io/instance: openshell
+          topologyKey: kubernetes.io/hostname
 ```
 
 The anti-affinity rule places the two replicas on different nodes. The
@@ -206,7 +203,7 @@ With the defaults, transfers begin after ten seconds of stable membership and
 each gateway initiates at most one transfer every ten seconds. Allow successive
 transfers and placement updates to settle; busy hosts can delay convergence.
 
-Gateway Deployments default to `workload.rollout.maxSurge: 1`,
+Gateway Deployments default to `gateway.workload.rollout.maxSurge: 1`,
 `maxUnavailable: 0`, and `minReadySeconds: 10`. A replacement joins gateway
 placement before becoming ready. Reserve scheduling and database connection
 capacity for surge and terminating pods. These values do not change StatefulSet updates;
@@ -214,7 +211,7 @@ use a Deployment with external PostgreSQL for surge rollouts.
 
 On graceful shutdown, the gateway rejects new requests, redirects control
 sessions, and allows existing relays to finish for up to 30 seconds after
-control-session cleanup. The chart defaults `podLifecycle.terminationGracePeriodSeconds`
+control-session cleanup. The chart defaults `gateway.podLifecycle.terminationGracePeriodSeconds`
 to 60. Increase it when increasing the relay drain deadline, leaving time for
 ownership cleanup. Configure rebalancing and draining through
 [`gatewayConfig."openshell.gateway.supervisor_sessions"`](../how-it-works/gateways/configuration.mdx#supervisor-session-transfers).
@@ -229,7 +226,8 @@ client requests remain routable through peer relay.
 
 ## Monitor Capacity
 
-Capacity metrics describe one gateway replica. See
+Capacity metrics describe one gateway replica. Each replica exposes Prometheus
+metrics on `gateway.service.metricsPort` (default `9090`). See
 [Scrape with Prometheus](/observability/metrics#scrape-with-prometheus) to
 collect metrics from each gateway pod.
 
@@ -331,7 +329,7 @@ PostgreSQL and the cluster nodes for the largest replica count.
 
 ### Scale Manually
 
-Change `replicaCount` in `values-ha.yaml`, then apply the release again:
+Change `gateway.replicaCount` in `values-ha.yaml`, then apply the release again:
 
 ```shell
 helm upgrade openshell \
@@ -344,39 +342,39 @@ helm upgrade openshell \
 
 ### Autoscale with a HorizontalPodAutoscaler
 
-Set `autoscaling.enabled` to render an `autoscaling/v2`
+Set `gateway.autoscaling.enabled` to render an `autoscaling/v2`
 HorizontalPodAutoscaler for the gateway Deployment, or for a StatefulSet with
-`workload.allowMultiReplicaStatefulSet`. Add these values to
+`gateway.workload.allowMultiReplicaStatefulSet`. Add these values to
 `values-ha.yaml`:
 
 ```yaml
-resources:
-  requests:
-    cpu: 500m
-    memory: 512Mi
-
-autoscaling:
-  enabled: true
-  minReplicas: 2
-  maxReplicas: 6
-  targetCPUUtilizationPercentage: 70
+gateway:
+  resources:
+    requests:
+      cpu: 500m
+      memory: 512Mi
+  autoscaling:
+    enabled: true
+    minReplicas: 2
+    maxReplicas: 6
+    targetCPUUtilizationPercentage: 70
 ```
 
 With autoscaling enabled, the chart stops setting `spec.replicas` and ignores
-`replicaCount`. Kubernetes computes CPU and memory utilization against the
-container request, so those targets need a matching `resources.requests`
-entry. A `resources.limits` entry also works, because Kubernetes copies a
-limit into an unset request. The chart rejects an `autoscaling.maxReplicas`
-above `1` without `server.externalDbSecret`. Each scale-down hands the removed
+`gateway.replicaCount`. Kubernetes computes CPU and memory utilization against the
+container request, so those targets need a matching `gateway.resources.requests`
+entry. A `gateway.resources.limits` entry also works, because Kubernetes copies a
+limit into an unset request. The chart rejects an `gateway.autoscaling.maxReplicas`
+above `1` without `gateway.externalDbSecret`. Each scale-down hands the removed
 replica's supervisor sessions to the remaining replicas, so the default behavior removes at most one pod every two minutes
 after a five-minute stabilization window. Override it with
-`autoscaling.behavior`, or set `autoscaling.behavior.scaleDown` to `null` to
+`gateway.autoscaling.behavior`, or set `gateway.autoscaling.behavior.scaleDown` to `null` to
 drop the default. New replicas gradually receive idle established sessions.
 
 <Note>
 A scale-down moves every supervisor session on the removed pod at once, and
 requests still open after its drain deadline must be retried. To choose when that happens,
-set `autoscaling.behavior.scaleDown.selectPolicy` to `Disabled` so the
+set `gateway.autoscaling.behavior.scaleDown.selectPolicy` to `Disabled` so the
 autoscaler only adds replicas, and remove replicas yourself with
 `kubectl scale` at a quiet time.
 </Note>
@@ -391,7 +389,7 @@ kubectl -n openshell describe hpa openshell
 <Warning>
 Enabling autoscaling on an existing release removes `spec.replicas` from the
 workload in that upgrade. Kubernetes can reset the workload to one replica
-until the HPA scales it back to at least `autoscaling.minReplicas`, which moves
+until the HPA scales it back to at least `gateway.autoscaling.minReplicas`, which moves
 supervisor sessions from the other gateway pods to the remaining replica. Enable autoscaling
 when you install the chart, or during a maintenance window. On an existing
 release, upgrade with `--reset-then-reuse-values`, which needs Helm 3.14 or
@@ -401,8 +399,8 @@ later. With an older Helm, save the values with
 previous chart version's defaults, which lack the autoscaling values,
 including the scale-down `behavior`, when that release predates them. For background, refer to
 [Migrating Deployments and StatefulSets to horizontal autoscaling](https://kubernetes.io/docs/tasks/run-application/horizontal-pod-autoscale/#migrating-deployments-and-statefulsets-to-horizontal-autoscaling).
-Disabling autoscaling renders `spec.replicas` from `replicaCount` again,
-which defaults to 1, so set `replicaCount` to the replica count you want in
+Disabling autoscaling renders `spec.replicas` from `gateway.replicaCount` again,
+which defaults to 1, so set `gateway.replicaCount` to the replica count you want in
 that upgrade.
 </Warning>
 
@@ -426,22 +424,22 @@ Both autoscaling providers default to `hpa`; existing installations keep their
 current behavior unless you select `keda`.
 
 ```yaml
-workload:
-  kind: deployment
-server:
+gateway:
+  workload:
+    kind: deployment
   externalDbSecret: openshell-postgres
-resources:
-  requests:
-    cpu: 500m
-    memory: 512Mi
-autoscaling:
-  enabled: true
-  provider: keda
-  minReplicas: 2
-  maxReplicas: 4
-  targetCPUUtilizationPercentage: 80
-  targetMemoryAverageValue: 768Mi
-  targetCapacityUtilizationPercentage: 75
+  resources:
+    requests:
+      cpu: 500m
+      memory: 512Mi
+  autoscaling:
+    enabled: true
+    provider: keda
+    minReplicas: 2
+    maxReplicas: 4
+    targetCPUUtilizationPercentage: 80
+    targetMemoryAverageValue: 768Mi
+    targetCapacityUtilizationPercentage: 75
 gatewayConfig:
   openshell.drivers.kubernetes:
     supervisor_topology: gateway
@@ -475,7 +473,7 @@ reference.
 
 Gateway capacity scaling defaults to 75% with shared supervisor Deployments
 and node supervisor DaemonSets. Set
-`autoscaling.targetCapacityUtilizationPercentage: null` to disable that trigger
+`gateway.autoscaling.targetCapacityUtilizationPercentage: null` to disable that trigger
 and scale gateways on CPU/memory alone. With dedicated supervisors, the chart
 automatically omits the capacity trigger and uses CPU/memory targets without
 shared pool metrics. Keep `supervisor.autoscaling.enabled: false`
@@ -487,9 +485,9 @@ With a 75% capacity target, the capacity recommendations are
 `ceil(allocated slots / (maxInstancesPerMember × 0.75))` for supervisors.
 Targets and CPU/memory settings are independent for each deployment. Set a
 CPU or memory target to null to disable it. Use either
-`autoscaling.targetMemoryAverageValue` or
-`autoscaling.targetMemoryUtilizationPercentage` for gateway memory, not both.
-`autoscaling.metrics` remains specific to the native `hpa` provider.
+`gateway.autoscaling.targetMemoryAverageValue` or
+`gateway.autoscaling.targetMemoryUtilizationPercentage` for gateway memory, not both.
+`gateway.autoscaling.metrics` remains specific to the native `hpa` provider.
 
 The default `hpa` provider supports resource-only autoscaling without KEDA or
 Prometheus. Both native HPAs accept CPU utilization and absolute memory targets.
@@ -502,8 +500,8 @@ To switch between `hpa` and `keda`, use two Helm upgrades in a maintenance
 window. A single upgrade can create the new autoscaler before Helm removes
 the old one, and KEDA rejects a Deployment already controlled by another HPA.
 
-1. Record each Deployment's current replica count. Set `replicaCount` and
-   `supervisor.replicas` to those counts and disable both `autoscaling.enabled`
+1. Record each Deployment's current replica count. Set `gateway.replicaCount` and
+   `supervisor.replicas` to those counts and disable both `gateway.autoscaling.enabled`
    and `supervisor.autoscaling.enabled`. Apply that values file. Wait until
    both ScaledObjects and their HPAs are gone with
    `kubectl -n openshell get scaledobjects,hpa`. For a native HPA installation
@@ -575,7 +573,7 @@ required removal cadence above.
 ### Autoscale on Custom Metrics
 
 The HPA can also scale on a per-pod metric that a metrics adapter publishes.
-The chart passes `autoscaling.metrics` to the HPA unchanged and does not
+The chart passes `gateway.autoscaling.metrics` to the HPA unchanged and does not
 install Prometheus or an adapter. A custom metric needs these pieces:
 
 - Prometheus scrapes every gateway pod and labels each series with
@@ -583,7 +581,7 @@ install Prometheus or an adapter. A custom metric needs these pieces:
 - A metrics adapter, such as prometheus-adapter, maps those labels to
   Kubernetes resources and publishes a per-pod metric through the
   `custom.metrics.k8s.io` API.
-- `autoscaling.metrics` references that metric as a `Pods` metric with an
+- `gateway.autoscaling.metrics` references that metric as a `Pods` metric with an
   `AverageValue` target.
 
 Scale on signals that fall when you add replicas, such as CPU utilization. Do
@@ -594,19 +592,20 @@ the replica count. These signals do not fall promptly or proportionally when
 replicas are added. Alert on them instead.
 
 ```yaml
-autoscaling:
-  enabled: true
-  minReplicas: 2
-  maxReplicas: 6
-  targetCPUUtilizationPercentage: 70
-  metrics:
-    - type: Pods
-      pods:
-        metric:
-          name: <metric-name>
-        target:
-          type: AverageValue
-          averageValue: "100"
+gateway:
+  autoscaling:
+    enabled: true
+    minReplicas: 2
+    maxReplicas: 6
+    targetCPUUtilizationPercentage: 70
+    metrics:
+      - type: Pods
+        pods:
+          metric:
+            name: <metric-name>
+          target:
+            type: AverageValue
+            averageValue: "100"
 ```
 
 Replace `<metric-name>` with the name your adapter publishes, and set
@@ -636,7 +635,7 @@ once, and an eviction or an autoscaler scale-down during the rollout adds more
 terminating pods. Set PostgreSQL `max_connections` to at least
 `(2 × replicas + surge) × (data + lock connections)`, which leaves one surge
 of margin for those pods, plus headroom for your other clients and
-administration. Use `autoscaling.maxReplicas` as the replica count when
+administration. Use `gateway.autoscaling.maxReplicas` as the replica count when
 autoscaling is enabled. With the defaults, that is
 `(2 × replicas + surge) × 14`:
 
@@ -654,11 +653,11 @@ rollout finish before you start another, because each overlapping rollout adds
 its own terminating pods.
 
 If you run several replicas as a StatefulSet with
-`workload.allowMultiReplicaStatefulSet`, a rollout adds no surge pods. It
+`gateway.workload.allowMultiReplicaStatefulSet`, a rollout adds no surge pods. It
 replaces one pod at a time and creates each replacement only after the old pod
 exits. Set `max_connections` to at least
 `replicas × (data + lock connections)`, 14 per replica with the defaults,
-using `autoscaling.maxReplicas` when autoscaling is enabled, plus headroom for
+using `gateway.autoscaling.maxReplicas` when autoscaling is enabled, plus headroom for
 your other clients and administration.
 
 Raise `database_lock_max_connections` only when mutation lock timeouts on a
@@ -868,22 +867,22 @@ Three values set how many sandboxes the cluster can run:
 |---|---|---|---|
 | `supervisor.pool.maxInstancesPerMember` | `128` (`300` with `supervisor_topology: node`) | `1` to `1024` | Sandboxes one supervisor runs. |
 | `supervisor.pool.maxMembersPerGateway` | `32` | `1` or more | Supervisors one gateway replica serves. |
-| `replicaCount` | `1` | | Gateway replicas. |
+| `gateway.replicaCount` | `1` | | Gateway replicas. |
 
-The pool runs at most `replicaCount` × `maxMembersPerGateway` ×
+The pool runs at most `gateway.replicaCount` × `maxMembersPerGateway` ×
 `maxInstancesPerMember` sandboxes, and never more than 131,072. The gateway
 places each new sandbox on the supervisor running the fewest. When either
 limit is reached, `openshell sandbox create` fails at once with
 `sandbox capacity reached`.
 Rendering fails when
 `supervisor.replicas` or `supervisor.autoscaling.maxReplicas` exceeds
-`replicaCount` × `maxMembersPerGateway`; with gateway autoscaling, the chart
-uses `autoscaling.minReplicas`. With gateway KEDA capacity scaling enabled,
-it uses `autoscaling.maxReplicas`, because the supervisor-capacity trigger adds
+`gateway.replicaCount` × `maxMembersPerGateway`; with gateway autoscaling, the chart
+uses `gateway.autoscaling.minReplicas`. With gateway KEDA capacity scaling enabled,
+it uses `gateway.autoscaling.maxReplicas`, because the supervisor-capacity trigger adds
 gateways as the pool grows. Disabling that trigger retains the minimum-gateway
 bound. Size the database for that maximum and rollout headroom.
 
-To run more supervisors, raise `replicaCount` or `maxMembersPerGateway`. More
+To run more supervisors, raise `gateway.replicaCount` or `maxMembersPerGateway`. More
 than one gateway replica needs an external PostgreSQL database and a
 Deployment workload; refer to
 [Size PostgreSQL Connections](#size-postgresql-connections). For example,
@@ -891,8 +890,8 @@ three gateways serve up to 96 supervisors at the default 32 each:
 
 ```shell
 helm install openshell <chart> -n openshell \
-  --set replicaCount=3 --set workload.kind=deployment \
-  --set server.externalDbSecret=<secret> --set supervisor.replicas=80
+  --set gateway.replicaCount=3 --set gateway.workload.kind=deployment \
+  --set gateway.externalDbSecret=<secret> --set supervisor.replicas=80
 ```
 
 Supervisor memory grows with the sandboxes it runs. The chart sets no
@@ -909,7 +908,7 @@ use. Pull the chart to get the file, then install from the extracted copy:
 ```shell
 helm pull oci://quay.io/ai-openshell/charts/openshell --version <version> --untar
 helm install openshell ./openshell -n openshell \
-  -f openshell/values-scale-10k.yaml --set server.externalDbSecret=<secret>
+  -f openshell/values-scale-10k.yaml --set gateway.externalDbSecret=<secret>
 ```
 
 ### Run one supervisor per node
@@ -953,7 +952,7 @@ Each supervisor accepts `supervisor.pool.maxInstancesPerMember` sandboxes, 300
 by default in this topology; set it to at least the kubelet `maxPods` of your
 sandbox nodes. Switching an existing release with `--reuse-values` keeps the
 earlier default of 128; use `--reset-then-reuse-values`. Size
-`supervisor.resources` for the sandboxes per node, and keep `replicaCount` ×
+`supervisor.resources` for the sandboxes per node, and keep `gateway.replicaCount` ×
 `supervisor.pool.maxMembersPerGateway` at or above your sandbox node count. If
 your CNI allocates from each node's Pod CIDR, a `/24` holds about 250 Pods.
 

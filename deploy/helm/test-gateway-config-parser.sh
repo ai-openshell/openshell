@@ -110,7 +110,7 @@ fi
 
 # Secrets remain outside the ConfigMap even when their Secret reference is
 # rendered into the workload environment.
-render "${work_dir}/secret-boundary.yaml" --set server.externalDbSecret=parser-database
+render "${work_dir}/secret-boundary.yaml" --set gateway.externalDbSecret=parser-database
 extract_toml "${work_dir}/secret-boundary.yaml" "${work_dir}/secret-boundary.toml"
 if grep -Eqi 'parser-database|postgresql:|password' "${work_dir}/secret-boundary.toml"; then
   echo "gateway.toml contains Secret-backed database material" >&2
@@ -153,7 +153,7 @@ for limits in "1 1" "128 32" "1024 500"; do
   grep -Fx "max_members_per_gateway = ${members}" "${work_dir}/${name}.toml" >/dev/null
 done
 render "${work_dir}/scale-10k.yaml" \
-  --values "${chart}/values-scale-10k.yaml" --set server.externalDbSecret=parser-database
+  --values "${chart}/values-scale-10k.yaml" --set gateway.externalDbSecret=parser-database
 extract_toml "${work_dir}/scale-10k.yaml" "${work_dir}/scale-10k.toml"
 preflight "${work_dir}/scale-10k.toml"
 pool_with() {
@@ -175,5 +175,36 @@ for invalid in "max_instances_per_member = 0" "max_instances_per_member = 1025" 
   fi
   grep -F 'category=malformed' "${work_dir}/pool-edited.err" >/dev/null
 done
+
+# Quoted legacy OCSF and gRPC rate-limit numbers follow the 50475eec5
+# conversions: the rendered TOML must be integers the loader accepts.
+render "${work_dir}/legacy-numeric.yaml" \
+  --values "${chart}/tests/fixtures/parser-legacy-numeric-values.yaml"
+extract_toml "${work_dir}/legacy-numeric.yaml" "${work_dir}/legacy-numeric.toml"
+preflight "${work_dir}/legacy-numeric.toml"
+for line in "queue_capacity = 20000" "queue_max_bytes = 33554432" "max_files = 14" \
+  "grpc_rate_limit_requests = 120" "grpc_rate_limit_window_seconds = 60"; do
+  grep -Fx "${line}" "${work_dir}/legacy-numeric.toml" >/dev/null
+done
+if grep -Eq 'queue_capacity = "20000"|grpc_rate_limit_requests = "120"' \
+  "${work_dir}/legacy-numeric.toml"; then
+  echo "legacy quoted numerics must render as TOML integers" >&2
+  exit 1
+fi
+
+# Canonical quoted numbers stay strings. Do not coerce them, and do not treat
+# loader rejection of those strings as a chart serialization failure.
+render "${work_dir}/canonical-numeric.yaml" \
+  --values "${chart}/tests/fixtures/parser-canonical-numeric-values.yaml"
+extract_toml "${work_dir}/canonical-numeric.yaml" "${work_dir}/canonical-numeric.toml"
+for line in 'queue_capacity = "20000"' 'queue_max_bytes = "33554432"' 'max_files = "14"' \
+  'grpc_rate_limit_requests = "120"' 'grpc_rate_limit_window_seconds = "60"'; do
+  grep -Fx "${line}" "${work_dir}/canonical-numeric.toml" >/dev/null
+done
+if grep -Eq '^queue_capacity = 20000$|^grpc_rate_limit_requests = 120$' \
+  "${work_dir}/canonical-numeric.toml"; then
+  echo "canonical quoted numerics must not be coerced to TOML integers" >&2
+  exit 1
+fi
 
 echo "rendered gateway TOML passed Rust loader validation"

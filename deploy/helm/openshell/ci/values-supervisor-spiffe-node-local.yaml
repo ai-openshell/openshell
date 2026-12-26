@@ -1,9 +1,9 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 # The test supplies external PostgreSQL so the gateway can move across nodes.
-workload:
-  kind: deployment
-server:
+gateway:
+  workload:
+    kind: deployment
   externalDbSecret: e2e-spiffe-postgres
 supervisor:
   replicas: 2

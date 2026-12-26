@@ -139,8 +139,8 @@ deploy:
           gateway.image.tag: '{{.IMAGE_TAG_gateway}}'
           supervisor.image.repository: '{{.IMAGE_REPO_supervisor}}'
           supervisor.image.tag: '{{.IMAGE_TAG_supervisor}}'
-          sandboxRuntime.image.repository: '{{.IMAGE_REPO_sandbox}}'
-          sandboxRuntime.image.tag: '{{.IMAGE_TAG_sandbox}}'
+          sandbox.runtime.image.repository: '{{.IMAGE_REPO_sandbox}}'
+          sandbox.runtime.image.tag: '{{.IMAGE_TAG_sandbox}}'
           gatewayConfig.openshell\.drivers\.kubernetes.supervisor_image: '{{.IMAGE_REPO_supervisor}}:{{.IMAGE_TAG_supervisor}}'
 profiles:
   - name: shared-supervisor-autoscaling
@@ -178,7 +178,7 @@ profiles:
       - op: add
         path: /deploy/helm/releases/0/setValues
         value:
-          server.disableTls: "false"
+          gateway.disableTls: "false"
   # Istio sidecars on gateway, supervisor, and workload Pods; PKI hooks opt out.
   # Replace the example Istiod Service IP before using this profile.
   - name: istio-shared-supervisor
