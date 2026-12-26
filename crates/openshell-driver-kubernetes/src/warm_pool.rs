@@ -707,6 +707,7 @@ impl KubernetesComputeDriver {
                         workload_identity: workload_identity.clone(),
                         child_env: record.child_env.clone().into_iter().collect(),
                         protected_ports: Vec::new(),
+                        gpu_requested: pod_requests_gpu(&pod),
                     }
                     .provision_prepared()
                 },
