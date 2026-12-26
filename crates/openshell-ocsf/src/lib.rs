@@ -56,8 +56,8 @@ pub use enums::{
 // --- Object types ---
 pub use objects::{
     Actor, AiModel, Api, ConnectionInfo, Container, Device, Endpoint, Evidence, FindingInfo,
-    FirewallRule, Group, HttpRequest, HttpResponse, Image, KeyValue, Metadata, OsInfo, Process,
-    Product, Remediation, ResourceDetails, Service, Url, User,
+    FirewallRule, Group, HttpRequest, HttpResponse, Image, KeyValue, Metadata, NetworkTraffic,
+    OsInfo, Process, Product, Remediation, ResourceDetails, Service, Url, User,
 };
 
 // --- Sanitizers ---

@@ -3,6 +3,8 @@
 
 //! HTTP CONNECT proxy with OPA policy evaluation and process-identity binding.
 
+mod connection_close;
+use connection_close::{CloseRecord, ConnectionClose};
 pub(crate) mod destination;
 mod egress;
 mod relay;
@@ -53,9 +55,9 @@ use openshell_isolation_interface::contract::{
     PendingTcpOpen, ProcessInstance, ResolveError, TcpOpenDecision, TcpOpenDenial,
 };
 use openshell_ocsf::{
-    ActionId, ActivityId, BaseEventBuilder, DispositionId, Endpoint, HttpActivityBuilder,
-    HttpRequest, HttpResponse, NetworkActivityBuilder, Process, SeverityId, StatusId,
-    Url as OcsfUrl,
+    ActionId, ActivityId, BaseEventBuilder, ConnectionInfo, DispositionId, Endpoint,
+    HttpActivityBuilder, HttpRequest, HttpResponse, NetworkActivityBuilder, Process, SeverityId,
+    StatusId, Url as OcsfUrl,
 };
 use openshell_sandbox_backend::NetworkMediationSource;
 use std::future::Future;
@@ -1568,7 +1570,7 @@ async fn handle_transparent_tcp_connection(
     let approved_real_ip_candidates = connector.addrs().to_vec();
     generation_guard.ensure_current()?;
     let dial_span = egress::dial_span(&connect_span);
-    let mut upstream =
+    let upstream =
         dial_transparent_upstream(&upstream_proxy, &host, port, &approved_real_ip_candidates)
             .instrument(dial_span.clone())
             .await
@@ -1618,6 +1620,13 @@ async fn handle_transparent_tcp_connection(
     let pid = decision
         .binary_pid
         .map_or_else(|| "-".to_string(), |pid| pid.to_string());
+    let connection = ConnectionClose::open(CloseRecord {
+        host: host.clone(),
+        port,
+        workload: workload_addr,
+        actor: Process::from_bypass(&binary, &pid, ""),
+        firewall_rule: decision.provenance().rule(policy_name),
+    });
     egress_emit!(build_transparent_tcp_allow_ocsf_event(
         TransparentTcpAllowAudit {
             workload: workload_addr,
@@ -1635,17 +1644,22 @@ async fn handle_transparent_tcp_connection(
             pid: &pid,
             policy_name,
             engine: decision.engine,
+            connection_uid: connection.uid(),
         }
     ));
     emit_activity(&activity_tx, false, "transparent_tcp");
-    relay::relay_tcp(
-        &mut client,
-        &mut upstream,
-        &generation_guard,
-        &ctx,
-        decision.engine,
-    )
-    .await
+    connection
+        .relay(upstream, async |mut upstream| {
+            relay::relay_tcp(
+                &mut client,
+                &mut upstream,
+                &generation_guard,
+                &ctx,
+                decision.engine,
+            )
+            .await
+        })
+        .await
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -1666,6 +1680,7 @@ struct TransparentTcpAllowAudit<'a> {
     policy_name: &'a str,
     /// Engine that made the decision (`opa` or `cedar`).
     engine: &'a str,
+    connection_uid: &'a str,
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -1731,6 +1746,7 @@ fn build_transparent_tcp_allow_ocsf_event(
             "authorization_policy_generation",
             audit.authorization_policy_generation,
         )
+        .connection_info(ConnectionInfo::new("tcp").with_uid(audit.connection_uid))
         .message(message)
         .status_detail("transparent_tcp_allowed");
     if let Some(destination) = audit.connected_real_destination {
@@ -2305,6 +2321,7 @@ fn build_connect_allow_ocsf_event(
     policy: &str,
     provenance: DecisionProvenance,
     l7_inspection: bool,
+    connection_uid: &str,
 ) -> openshell_ocsf::OcsfEvent {
     let connect_msg = if l7_inspection {
         "CONNECT_L7"
@@ -2321,6 +2338,7 @@ fn build_connect_allow_ocsf_event(
         .src_endpoint_addr(peer_addr.ip(), peer_addr.port())
         .actor_process(actor.clone())
         .firewall_rule_value(provenance.rule(policy))
+        .connection_info(ConnectionInfo::new("tcp").with_uid(connection_uid))
         .message(format!("{connect_msg} allowed {host}:{port}"))
         .build()
 }
@@ -3462,7 +3480,7 @@ async fn handle_mediated_connection(
     }
 
     // Build request-processing context shared by CONNECT and forward HTTP.
-    let mut ctx = relay::http_context(
+    let ctx = relay::http_context(
         &decision,
         provider_credentials,
         secret_resolver.clone(),
@@ -3527,7 +3545,7 @@ async fn handle_mediated_connection(
         .await?;
         return Ok(());
     };
-    let mut upstream = match upstream_result {
+    let upstream = match upstream_result {
         Ok(upstream) => upstream,
         Err(error) => {
             egress::mark_error(&dial_span);
@@ -3557,6 +3575,13 @@ async fn handle_mediated_connection(
 
     let should_inspect_l7 = l7_inspection_active(l7_route);
 
+    let connection = ConnectionClose::open(CloseRecord {
+        host: host_lc.clone(),
+        port,
+        workload: workload_addr,
+        actor: actor.clone(),
+        firewall_rule: decision.provenance().rule(policy_str),
+    });
     // Log the allowed CONNECT — use CONNECT_L7 when L7 inspection follows,
     // so log consumers can distinguish L4-only decisions from tunnel lifecycle events.
     egress_emit!(build_connect_allow_ocsf_event(
@@ -3567,252 +3592,318 @@ async fn handle_mediated_connection(
         policy_str,
         decision.provenance(),
         should_inspect_l7,
+        connection.uid(),
     ));
     emit_connect_activity_if_l4_only(&activity_tx, l7_route);
 
-    // `effective_tls_skip` was resolved before the `200` above (the fail-closed
-    // gate needs it) and drives the raw-tunnel branch below.
+    connection
+        .relay(upstream, async |upstream| {
+            let tunnel: Pin<Box<dyn Future<Output = Result<relay::RelayEnd>> + Send + '_>> =
+                Box::pin(relay_established_tunnel(
+                    client,
+                    upstream,
+                    ctx,
+                    EstablishedTunnel {
+                        host: &host_lc,
+                        port,
+                        workload: workload_addr,
+                        actor: &actor,
+                        policy_name: policy_str,
+                        binary: &binary_str,
+                        decision: &decision,
+                        route: l7_route,
+                        network_engine: &network_engine,
+                        tls_state: tls_state.as_ref(),
+                        // Resolved before the `200` above: the fail-closed gate needs it.
+                        tls_skip: effective_tls_skip,
+                        inspect_l7: should_inspect_l7,
+                        endpoint_observer: connect_endpoint_observer.as_ref(),
+                        activity_tx: activity_tx.as_ref(),
+                        denial_tx: &denial_tx,
+                    },
+                ));
+            tunnel.await
+        })
+        .await
+}
 
-    if effective_tls_skip {
+/// An allowed CONNECT tunnel after `200 Connection Established`.
+struct EstablishedTunnel<'a> {
+    host: &'a str,
+    port: u16,
+    workload: SocketAddr,
+    actor: &'a Process,
+    policy_name: &'a str,
+    binary: &'a str,
+    decision: &'a EgressDecision,
+    route: Option<&'a L7RouteSnapshot>,
+    network_engine: &'a PolicyEngine,
+    tls_state: Option<&'a Arc<ProxyTlsState>>,
+    tls_skip: bool,
+    inspect_l7: bool,
+    endpoint_observer: Option<&'a crate::l7::EndpointObserver>,
+    activity_tx: Option<&'a ActivitySender>,
+    denial_tx: &'a Option<mpsc::UnboundedSender<DenialEvent>>,
+}
+
+/// Choose the relay for an established tunnel's payload and run it.
+async fn relay_established_tunnel<U>(
+    mut client: ProxyClient,
+    mut upstream: U,
+    mut ctx: crate::l7::relay::L7EvalContext,
+    tunnel: EstablishedTunnel<'_>,
+) -> Result<relay::RelayEnd>
+where
+    U: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send,
+{
+    let EstablishedTunnel {
+        host,
+        port,
+        workload,
+        actor,
+        policy_name,
+        binary,
+        decision,
+        route,
+        network_engine,
+        tls_state,
+        tls_skip,
+        inspect_l7,
+        endpoint_observer,
+        activity_tx,
+        denial_tx,
+    } = tunnel;
+
+    if tls_skip {
         // tls: skip — raw tunnel, no termination, no credential injection.
         debug!(
-            host = %host_lc,
-            port = port,
-            "tls: skip — bypassing TLS auto-detection, raw tunnel"
+            host,
+            port, "tls: skip — bypassing TLS auto-detection, raw tunnel"
         );
-        let Some(generation_guard) = relay::prepare_raw_relay(l7_route, &network_engine, &decision)
+        let Some(generation_guard) = relay::prepare_raw_relay(route, network_engine, decision)
         else {
-            return Ok(());
+            return Ok(relay::RelayEnd::PolicyChanged);
         };
-        relay::relay_tcp(
+        return relay::relay_tcp(
             &mut client,
             &mut upstream,
             &generation_guard,
             &ctx,
             decision.engine,
         )
-        .await?;
-        return Ok(());
+        .await;
     }
 
     // Auto-detect the tunnel payload. L7-configured endpoints must only
     // enter relays that can enforce their configured protocol; unsupported
     // bytes fail closed below instead of falling through to raw relay.
     let Some(tunnel_protocol) = peek_tunnel_protocol(&mut client).await? else {
-        return Ok(());
+        return Ok(relay::RelayEnd::Closed);
     };
 
-    if tunnel_protocol == TunnelProtocol::Tls {
-        // TLS detected — terminate unconditionally.
-        if let Some(ref tls) = tls_state {
+    match tunnel_protocol {
+        TunnelProtocol::Tls => {
+            let Some(tls) = tls_state else {
+                // Defense in depth; unreachable in normal operation. The pre-200
+                // fail-closed gate already refuses terminating routes when no TLS
+                // termination state exists, and `tls: skip` routes raw-tunnel
+                // before this peek. Reaching here means a future refactor bypassed
+                // that gate. The `200 Connection Established` was already sent, so
+                // the tunnel is live: any HTTP bytes now would be decoded as a TLS
+                // protocol error, so we fail closed by DROPPING the connection
+                // rather than raw-tunneling (which would forward the client's TLS
+                // stream upstream and leak any `openshell:resolve:env:*`
+                // placeholder verbatim).
+                const DETAIL: &str = "TLS termination unavailable after tunnel establishment; \
+                     closing connection - credential rewrite would be bypassed";
+                let event = NetworkActivityBuilder::new(openshell_ocsf::ctx::ctx())
+                    .activity(ActivityId::Open)
+                    .action(ActionId::Denied)
+                    .disposition(DispositionId::Blocked)
+                    .severity(SeverityId::High)
+                    .status(StatusId::Failure)
+                    .dst_endpoint(Endpoint::from_domain(host, port))
+                    .src_endpoint_addr(workload.ip(), workload.port())
+                    .actor_process(actor.clone())
+                    .firewall_rule(policy_name, "tls")
+                    .message(format!("CONNECT refused for {host}:{port}: {DETAIL}"))
+                    .status_detail(DETAIL)
+                    .build();
+                egress_emit!(event);
+                emit_activity_simple(activity_tx, true, "tls_termination_unavailable");
+                emit_denial(
+                    denial_tx,
+                    host,
+                    port,
+                    binary,
+                    decision,
+                    DETAIL,
+                    "connect-tls-termination-unavailable",
+                );
+                // No HTTP response: the tunnel is already established, so writing
+                // bytes here would corrupt the client's TLS handshake. Drop instead.
+                return Ok(relay::RelayEnd::stopped(DETAIL));
+            };
             ctx.request_default_port = Some(443);
             // Complete the client handshake before observing the upstream
             // connection. A malformed client handshake provides no evidence
             // of an endpoint network failure.
-            let mut tls_client =
-                match crate::l7::tls::tls_terminate_client(client, tls, &host_lc).await {
-                    Ok(client) => client,
-                    Err(error) => {
-                        debug!(host = %host_lc, port, "client TLS handshake failed");
-                        return Err(error);
-                    }
-                };
-            let mut tls_upstream = match crate::l7::tls::tls_connect_upstream(
-                upstream,
-                &host_lc,
-                tls.upstream_config(),
-            )
-            .await
+            let mut tls_client = match crate::l7::tls::tls_terminate_client(client, tls, host).await
             {
-                Ok(upstream) => upstream,
+                Ok(client) => client,
                 Err(error) => {
-                    if let Some(observer) = connect_endpoint_observer.as_ref() {
-                        observer.observe(EndpointResult::TlsFailed);
-                    }
-                    let event = NetworkActivityBuilder::new(openshell_ocsf::ctx::ctx())
-                        .activity(ActivityId::Fail)
-                        .severity(SeverityId::Low)
-                        .status(StatusId::Failure)
-                        .dst_endpoint(Endpoint::from_domain(&host_lc, port))
-                        .message("Upstream TLS establishment failed")
-                        .build();
-                    egress_emit!(event);
+                    debug!(host, port, "client TLS handshake failed");
                     return Err(error);
                 }
             };
-            let tls_result = async {
-                let Some(relay_context) =
-                    relay::prepare_http_relay(l7_route, &network_engine, &decision, &ctx)
-                else {
-                    return Ok(());
+            let mut tls_upstream =
+                match crate::l7::tls::tls_connect_upstream(upstream, host, tls.upstream_config())
+                    .await
+                {
+                    Ok(upstream) => upstream,
+                    Err(error) => {
+                        if let Some(observer) = endpoint_observer {
+                            observer.observe(EndpointResult::TlsFailed);
+                        }
+                        let event = NetworkActivityBuilder::new(openshell_ocsf::ctx::ctx())
+                            .activity(ActivityId::Fail)
+                            .severity(SeverityId::Low)
+                            .status(StatusId::Failure)
+                            .dst_endpoint(Endpoint::from_domain(host, port))
+                            .message("Upstream TLS establishment failed")
+                            .build();
+                        egress_emit!(event);
+                        return Err(error);
+                    }
                 };
-
-                relay::relay_http_stream(&mut tls_client, &mut tls_upstream, relay_context).await
+            let Some(relay_context) =
+                relay::prepare_http_relay(route, network_engine, decision, &ctx)
+            else {
+                return Ok(relay::RelayEnd::PolicyChanged);
             };
-            if let Err(e) = Box::pin(tls_result).await {
-                if is_benign_relay_error(&e) {
-                    debug!(
-                        host = %host_lc,
-                        port = port,
-                        error = %e,
-                        "TLS connection closed"
-                    );
-                } else {
-                    let event = NetworkActivityBuilder::new(openshell_ocsf::ctx::ctx())
-                        .activity(ActivityId::Fail)
-                        .severity(SeverityId::Low)
-                        .status(StatusId::Failure)
-                        .dst_endpoint(Endpoint::from_domain(&host_lc, port))
-                        .message(format!("TLS relay error: {e}"))
-                        .build();
-                    crate::l7::correlation::emit_error_event(event, &e);
-                }
-            }
-        } else {
-            // Defense in depth; unreachable in normal operation. The pre-200
-            // fail-closed gate already refuses terminating routes when no TLS
-            // termination state exists, and `tls: skip` routes raw-tunnel
-            // before this peek. Reaching here means a future refactor bypassed
-            // that gate. The `200 Connection Established` was already sent, so
-            // the tunnel is live: any HTTP bytes now would be decoded as a TLS
-            // protocol error, so we fail closed by DROPPING the connection
-            // rather than raw-tunneling (which would forward the client's TLS
-            // stream upstream and leak any `openshell:resolve:env:*`
-            // placeholder verbatim).
-            const DETAIL: &str = "TLS termination unavailable after tunnel establishment; \
-                 closing connection - credential rewrite would be bypassed";
-            let event = NetworkActivityBuilder::new(openshell_ocsf::ctx::ctx())
-                .activity(ActivityId::Open)
-                .action(ActionId::Denied)
-                .disposition(DispositionId::Blocked)
-                .severity(SeverityId::High)
-                .status(StatusId::Failure)
-                .dst_endpoint(Endpoint::from_domain(&host_lc, port))
-                .src_endpoint_addr(workload_addr.ip(), workload_addr.port())
-                .actor_process(actor.clone())
-                .firewall_rule(policy_str, "tls")
-                .message(format!("CONNECT refused for {host_lc}:{port}: {DETAIL}"))
-                .status_detail(DETAIL)
-                .build();
-            egress_emit!(event);
-            emit_activity_simple(activity_tx.as_ref(), true, "tls_termination_unavailable");
-            emit_denial(
-                &denial_tx,
-                &host_lc,
-                port,
-                &binary_str,
-                &decision,
-                DETAIL,
-                "connect-tls-termination-unavailable",
-            );
-            // No HTTP response: the tunnel is already established, so writing
-            // bytes here would corrupt the client's TLS handshake. Drop instead.
-            return Ok(());
+            let result = Box::pin(relay::relay_http_stream(
+                &mut tls_client,
+                &mut tls_upstream,
+                relay_context,
+            ))
+            .await;
+            Ok(http_relay_end(result, host, port, "TLS"))
         }
-    } else if tunnel_protocol == TunnelProtocol::Http1 {
-        // Plaintext HTTP detected.
-        ctx.request_default_port = Some(80);
-        let is_l7_relay = l7_route.is_some_and(|route| !route.configs.is_empty());
-        let Some(relay_context) =
-            relay::prepare_http_relay(l7_route, &network_engine, &decision, &ctx)
-        else {
-            return Ok(());
-        };
-        if let Err(e) = relay::relay_http_stream(&mut client, &mut upstream, relay_context).await {
-            if is_benign_relay_error(&e) {
-                if is_l7_relay {
-                    debug!(host = %host_lc, port = port, error = %e, "L7 connection closed");
-                } else {
-                    debug!(host = %host_lc, port = port, error = %e, "HTTP relay closed");
-                }
+        TunnelProtocol::Http1 => {
+            ctx.request_default_port = Some(80);
+            let label = if route.is_some_and(|route| !route.configs.is_empty()) {
+                "L7"
             } else {
-                let message = if is_l7_relay {
-                    format!("L7 relay error: {e}")
-                } else {
-                    format!("HTTP relay error: {e}")
-                };
+                "HTTP"
+            };
+            let Some(relay_context) =
+                relay::prepare_http_relay(route, network_engine, decision, &ctx)
+            else {
+                return Ok(relay::RelayEnd::PolicyChanged);
+            };
+            let result = relay::relay_http_stream(&mut client, &mut upstream, relay_context).await;
+            Ok(http_relay_end(result, host, port, label))
+        }
+        _ => {
+            let middleware_gate = middleware_uninspectable_gate(network_engine, &ctx)?;
+            let requirement = inspection_requirement(inspect_l7, middleware_gate);
+            if let Some(protocol_detail) =
+                unsupported_l7_tunnel_protocol_detail(tunnel_protocol, requirement)
+            {
+                if requirement == InspectionRequirement::RequiredMiddleware {
+                    crate::l7::middleware::emit_middleware_uninspectable(
+                        &ctx,
+                        protocol_detail,
+                        true,
+                    );
+                }
                 let event = NetworkActivityBuilder::new(openshell_ocsf::ctx::ctx())
-                    .activity(ActivityId::Fail)
-                    .severity(SeverityId::Low)
+                    .activity(ActivityId::Open)
+                    .action(ActionId::Denied)
+                    .disposition(DispositionId::Blocked)
+                    .severity(SeverityId::Medium)
                     .status(StatusId::Failure)
-                    .dst_endpoint(Endpoint::from_domain(&host_lc, port))
-                    .message(message)
+                    .dst_endpoint(Endpoint::from_domain(host, port))
+                    .src_endpoint_addr(workload.ip(), workload.port())
+                    .actor_process(actor.clone())
+                    .firewall_rule(policy_name, "l7")
+                    .message(format!(
+                        "CONNECT_L7 blocked unsupported tunnel protocol for {host}:{port}"
+                    ))
+                    .status_detail(protocol_detail)
                     .build();
-                crate::l7::correlation::emit_error_event(event, &e);
-            }
-        }
-    } else {
-        let middleware_gate = middleware_uninspectable_gate(&network_engine, &ctx)?;
-        let requirement = inspection_requirement(should_inspect_l7, middleware_gate);
-        if let Some(protocol_detail) =
-            unsupported_l7_tunnel_protocol_detail(tunnel_protocol, requirement)
-        {
-            if requirement == InspectionRequirement::RequiredMiddleware {
-                crate::l7::middleware::emit_middleware_uninspectable(&ctx, protocol_detail, true);
-            }
-            let event = NetworkActivityBuilder::new(openshell_ocsf::ctx::ctx())
-                .activity(ActivityId::Open)
-                .action(ActionId::Denied)
-                .disposition(DispositionId::Blocked)
-                .severity(SeverityId::Medium)
-                .status(StatusId::Failure)
-                .dst_endpoint(Endpoint::from_domain(&host_lc, port))
-                .src_endpoint_addr(workload_addr.ip(), workload_addr.port())
-                .actor_process(actor.clone())
-                .firewall_rule(policy_str, "l7")
-                .message(format!(
-                    "CONNECT_L7 blocked unsupported tunnel protocol for {host_lc}:{port}"
-                ))
-                .status_detail(protocol_detail)
-                .build();
-            egress_emit!(event);
-            emit_activity_simple(activity_tx.as_ref(), true, "l7_parse_rejection");
-            emit_denial(
-                &denial_tx,
-                &host_lc,
-                port,
-                &binary_str,
-                &decision,
-                protocol_detail,
-                "connect-l7-parse-rejection",
-            );
-            respond(
-                &mut client,
-                &build_json_error_response(
-                    403,
-                    "Forbidden",
-                    "unsupported_l7_protocol",
+                egress_emit!(event);
+                emit_activity_simple(activity_tx, true, "l7_parse_rejection");
+                emit_denial(
+                    denial_tx,
+                    host,
+                    port,
+                    binary,
+                    decision,
                     protocol_detail,
-                ),
+                    "connect-l7-parse-rejection",
+                );
+                respond(
+                    &mut client,
+                    &build_json_error_response(
+                        403,
+                        "Forbidden",
+                        "unsupported_l7_protocol",
+                        protocol_detail,
+                    ),
+                )
+                .await?;
+                return Ok(relay::RelayEnd::stopped(protocol_detail));
+            }
+
+            if middleware_gate == crate::l7::middleware::UninspectableTrafficGate::BypassWithFinding
+            {
+                crate::l7::middleware::emit_middleware_uninspectable(&ctx, "non-http tcp", false);
+            }
+            // Neither TLS nor HTTP — raw binary relay.
+            debug!(host, port, "Non-TLS non-HTTP traffic detected, raw tunnel");
+            let Some(generation_guard) = relay::prepare_raw_relay(route, network_engine, decision)
+            else {
+                return Ok(relay::RelayEnd::PolicyChanged);
+            };
+            relay::relay_tcp(
+                &mut client,
+                &mut upstream,
+                &generation_guard,
+                &ctx,
+                decision.engine,
             )
-            .await?;
-            return Ok(());
+            .await
         }
-
-        if middleware_gate == crate::l7::middleware::UninspectableTrafficGate::BypassWithFinding {
-            crate::l7::middleware::emit_middleware_uninspectable(&ctx, "non-http tcp", false);
-        }
-        // Neither TLS nor HTTP — raw binary relay.
-        debug!(
-            host = %host_lc,
-            port = port,
-            "Non-TLS non-HTTP traffic detected, raw tunnel"
-        );
-        let Some(generation_guard) = relay::prepare_raw_relay(l7_route, &network_engine, &decision)
-        else {
-            return Ok(());
-        };
-        relay::relay_tcp(
-            &mut client,
-            &mut upstream,
-            &generation_guard,
-            &ctx,
-            decision.engine,
-        )
-        .await?;
     }
+}
 
-    Ok(())
+/// Classify how an HTTP relay inside a tunnel ended, logging relay errors.
+fn http_relay_end(
+    result: Result<relay::RelayEnd>,
+    host: &str,
+    port: u16,
+    label: &str,
+) -> relay::RelayEnd {
+    match result {
+        Ok(end) => end,
+        Err(e) if is_benign_relay_error(&e) => {
+            debug!(host, port, error = %e, "{label} connection closed");
+            relay::RelayEnd::Closed
+        }
+        Err(e) => {
+            let message = format!("{label} relay error: {e}");
+            let event = NetworkActivityBuilder::new(openshell_ocsf::ctx::ctx())
+                .activity(ActivityId::Fail)
+                .severity(SeverityId::Low)
+                .status(StatusId::Failure)
+                .dst_endpoint(Endpoint::from_domain(host, port))
+                .message(message.clone())
+                .build();
+            crate::l7::correlation::emit_error_event(event, &e);
+            relay::RelayEnd::Stopped(message)
+        }
+    }
 }
 
 /// Resolved process identity for a TCP peer: binary path, PID, ancestor chain,
@@ -7612,7 +7703,9 @@ async fn handle_forward_proxy_inner(
                 if !error.response_started {
                     correlation.record_response_status(502);
                 }
-                Ok(crate::l7::provider::RelayOutcome::Consumed)
+                Ok(crate::l7::provider::RelayOutcome::Consumed(
+                    crate::l7::relay::RelayEnd::stopped(crate::l7::relay::UPSTREAM_HTTP_FAILURE),
+                ))
             } else {
                 if let Some(error) = report.downcast_ref::<secrets::body::BodyCredentialError>() {
                     if let Some(session) = middleware_session.take() {
@@ -7679,7 +7772,7 @@ async fn handle_forward_proxy_inner(
 
     match outcome {
         crate::l7::provider::RelayOutcome::Reusable
-        | crate::l7::provider::RelayOutcome::Consumed => {
+        | crate::l7::provider::RelayOutcome::Consumed(_) => {
             if let Some(session) = middleware_session.take() {
                 session
                     .end(openshell_core::proto::MiddlewareSessionEndReason::UpstreamFailure)
@@ -8096,6 +8189,7 @@ fn is_benign_relay_error(err: &miette::Report) -> bool {
     reason = "Test code: test fixtures and explicit control-flow markers are idiomatic in tests."
 )]
 mod tests {
+    mod connection_close;
     mod destination_policy;
     mod ipv4_mapped;
     mod request_attribution;
@@ -8254,6 +8348,7 @@ process:
             "api",
             decision.provenance(),
             false,
+            "conn-1",
         );
 
         let json = serde_json::to_value(&event).unwrap();
@@ -13890,6 +13985,7 @@ network_policies:
             pid: "42",
             policy_name: "redis",
             engine: "opa",
+            connection_uid: "conn-1",
         });
         let json = event.to_json().unwrap();
 
@@ -13917,6 +14013,7 @@ network_policies:
         assert_eq!(json["unmapped"]["mapping_policy_generation"], 7);
         assert_eq!(json["unmapped"]["matched_policy"], "redis");
         assert_eq!(json["unmapped"]["dial_mode"], "direct");
+        assert_eq!(json["connection_info"]["uid"], "conn-1");
 
         let shorthand = event.format_shorthand();
         assert!(shorthand.contains("/sandbox/.venv/bin/python3(42)"));
@@ -13944,6 +14041,7 @@ network_policies:
             pid: "43",
             policy_name: "redis",
             engine: "opa",
+            connection_uid: "conn-1",
         });
         let json = event.to_json().unwrap();
 
@@ -14904,7 +15002,7 @@ network_policies:
         .expect("plaintext forward response denial");
         assert!(matches!(
             outcome,
-            crate::l7::provider::RelayOutcome::Consumed
+            crate::l7::provider::RelayOutcome::Consumed(_)
         ));
         upstream_task.await.unwrap();
         drop(proxy_to_client);

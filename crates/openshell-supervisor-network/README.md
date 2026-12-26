@@ -143,6 +143,24 @@ and borrows unchanged header blocks. It removes only protected receipt fields
 and their `Connection` or `Trailer` nominations, including folded continuations,
 without adding general response-header validation.
 
+## Connection accounting
+
+`proxy::connection_close` meters the destination stream of each allowed CONNECT
+and transparent TCP connection with atomic counters. The `ConnectionClose`
+guard is created where the allowed Open is emitted and gives it a
+`connection_info.uid`. `ConnectionClose::relay` meters the stream, runs the
+relay, and records how it ended; the guard emits the Close record when dropped.
+While the relay runs, `telemetry` stamps the same uid on Network and HTTP
+Activity records the connection's task emits. Records from tasks it spawns
+are not stamped.
+
+Every relay returns a `RelayEnd` saying why it stopped: closed by a peer, policy
+changed, or stopped by the supervisor with a reason. An HTTP exchange that ends
+the connection carries its `RelayEnd` in `RelayOutcome::Consumed`. The guard
+maps that, a relay error, or a cancelled handler to the Close status in one
+place, treating connection resets and broken pipes as a peer close. Relays must
+not emit their own Close records. The forward proxy is not metered.
+
 ## Policy engines
 
 Networking consumes `PolicyEngine` and `TunnelPolicyEngine` from

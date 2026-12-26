@@ -74,7 +74,7 @@ async fn tcp_pair() -> (TcpStream, TcpStream) {
     (client, server)
 }
 
-async fn relay_fixture<C, U>(protocol: &str, mut client: C, mut upstream: U) -> Result<()>
+async fn relay_fixture<C, U>(protocol: &str, mut client: C, mut upstream: U) -> Result<RelayEnd>
 where
     C: AsyncRead + AsyncWrite + Unpin + Send,
     U: AsyncRead + AsyncWrite + Unpin + Send,
@@ -178,7 +178,7 @@ async fn keep_alive_propagates_upstream_idle_close_over_tcp() {
             let mut rest = Vec::new();
             app.read_to_end(&mut rest).await.unwrap();
             assert!(rest.is_empty(), "idle close must not invent an HTTP response");
-            relay.await.unwrap().unwrap();
+            assert_eq!(relay.await.unwrap().unwrap(), RelayEnd::Closed, "{protocol}");
         }
     }).await.expect("idle upstream close must reach the client promptly");
 }
@@ -231,7 +231,8 @@ async fn queued_request_handles_upstream_close_without_replay() {
                 } else {
                     assert_eq!(without_request_id(&received), response.unwrap());
                 }
-                relay.await.unwrap().unwrap();
+                let end = relay.await.unwrap().unwrap();
+                assert!(matches!(end, RelayEnd::Stopped(_)), "{protocol}: {end:?}");
                 if let Some(server) = server {
                     server.await.unwrap();
                 }
@@ -431,14 +432,16 @@ async fn ready_request_does_not_consume_unsolicited_upstream_response() {
                 forwarded.is_empty(),
                 "request must not reach the invalid upstream"
             );
-            relay.await.unwrap().unwrap();
+            let end = relay.await.unwrap().unwrap();
+            assert!(matches!(end, RelayEnd::Stopped(_)), "{protocol}: {end:?}");
 
             let (mut app, mut client) = tokio::io::duplex(8192);
             app.write_all(REQUEST).await.unwrap();
             let mut reset = ResetAfterPrefix(b"", false, 0);
-            relay_fixture(protocol, &mut client, &mut reset)
+            let end = relay_fixture(protocol, &mut client, &mut reset)
                 .await
                 .unwrap();
+            assert!(matches!(end, RelayEnd::Stopped(_)), "{protocol}: {end:?}");
             assert_eq!(reset.2, 0, "a ready upstream reset must prevent forwarding");
             drop(client);
             let mut response = Vec::new();

@@ -201,6 +201,7 @@ impl HttpActivityBuilder<'_, HasHttpContext> {
             action: self.action,
             disposition: self.disposition,
             observation_point_id: Some(2),
+            connection_info: None,
         })
     }
 }

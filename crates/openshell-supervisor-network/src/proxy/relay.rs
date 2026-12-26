@@ -30,6 +30,8 @@ enum PreparedHttpPolicy<'a> {
     },
 }
 
+pub(super) use crate::l7::relay::RelayEnd;
+
 /// Everything an HTTP relay needs after authorization is complete.
 ///
 /// The relay deliberately owns generation-pinned policy primitives instead
@@ -323,7 +325,7 @@ pub(super) async fn relay_http_stream<C, U>(
     client: &mut C,
     upstream: &mut U,
     context: RelayContext<'_>,
-) -> Result<()>
+) -> Result<RelayEnd>
 where
     C: AsyncRead + AsyncWrite + Unpin + Send,
     U: AsyncRead + AsyncWrite + Unpin + Send,
@@ -336,7 +338,7 @@ async fn relay_http_stream_inner<C, U>(
     client: &mut C,
     upstream: &mut U,
     context: RelayContext<'_>,
-) -> Result<()>
+) -> Result<RelayEnd>
 where
     C: AsyncRead + AsyncWrite + Unpin + Send,
     U: AsyncRead + AsyncWrite + Unpin + Send,
@@ -352,7 +354,7 @@ where
                     upstream,
                     context.request,
                 ) => result,
-                () = close_stale_http_relay(context.request, context.engine, &generation_guard) => Ok(())
+                () = close_stale_http_relay(context.request, context.engine, &generation_guard) => Ok(RelayEnd::PolicyChanged)
             }
         }
         PreparedHttpPolicy::Inspect { configs, evaluator } => {
@@ -365,7 +367,7 @@ where
                     upstream,
                     context.request,
                 ) => result,
-                () = close_stale_http_relay(context.request, context.engine, &generation_guard) => Ok(())
+                () = close_stale_http_relay(context.request, context.engine, &generation_guard) => Ok(RelayEnd::PolicyChanged)
             }
         }
         PreparedHttpPolicy::Passthrough {
@@ -380,7 +382,7 @@ where
                     &generation_guard,
                     Some(&middleware),
                 ) => result,
-                () = close_stale_http_relay(context.request, context.engine, &generation_guard) => Ok(())
+                () = close_stale_http_relay(context.request, context.engine, &generation_guard) => Ok(RelayEnd::PolicyChanged)
             }
         }
     }
@@ -425,6 +427,7 @@ where
         },
     )
     .await
+    .map(|_| ())
 }
 
 /// Relay a policy-authorized raw TCP stream.
@@ -434,7 +437,7 @@ pub(super) async fn relay_tcp<C, U>(
     generation_guard: &PolicyGenerationGuard,
     request: &L7EvalContext,
     engine: &'static str,
-) -> Result<()>
+) -> Result<RelayEnd>
 where
     C: AsyncRead + AsyncWrite + Unpin,
     U: AsyncRead + AsyncWrite + Unpin,
@@ -442,12 +445,13 @@ where
     tokio::select! {
         result = tokio::io::copy_bidirectional(client, upstream) => {
             result.into_diagnostic()?;
+            Ok(RelayEnd::Closed)
         }
         () = generation_guard.wait_until_stale() => {
             emit_stale_relay_close(request, engine, generation_guard);
+            Ok(RelayEnd::PolicyChanged)
         }
     }
-    Ok(())
 }
 
 /// The relay's guard carries the last generation that authorized it; an
