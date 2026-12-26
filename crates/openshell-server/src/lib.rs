@@ -43,6 +43,7 @@ mod persistence;
 #[cfg(feature = "experimental")]
 mod policy_analysis;
 pub(crate) mod policy_store;
+mod prover_pool;
 mod provider_profile_sources;
 mod provider_refresh;
 mod readiness;
@@ -397,6 +398,7 @@ pub struct ServerState {
     /// Idle HTTP/1 upstreams to sandbox services, so routed requests reuse a
     /// relay instead of opening one per request.
     pub service_upstreams: Arc<service_routing::ServiceUpstreamPool>,
+    pub(crate) prover_pool: prover_pool::Pool,
 
     /// In-memory hostname-to-service index for opaque service routing labels.
     pub service_route_index: Arc<service_routing::ServiceRouteIndex>,
@@ -734,6 +736,7 @@ impl ServerState {
             peer_endpoint,
             peer_routes: Arc::new(supervisor_session::PeerRouteCache::default()),
             service_upstreams: Arc::new(service_routing::ServiceUpstreamPool::default()),
+            prover_pool: prover_pool::Pool::from_env().map_err(Error::config)?,
             service_route_index,
             gateway_ring: Arc::new(std::sync::RwLock::new(gateway_ring::GatewayRing::default())),
             gateway_peers: Arc::new(std::sync::RwLock::new(HashMap::new())),

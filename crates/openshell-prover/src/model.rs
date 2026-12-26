@@ -58,6 +58,17 @@ pub struct ReachabilityModel {
     binary_can_construct_http: HashMap<String, Bool>,
 }
 
+// Z3 interns string symbols beyond the lifetime of a solver. Keep authored
+// keys in Rust and reuse a small vocabulary across independent models.
+// A repeated key must reuse its atom without advancing the next slot.
+fn fact(facts: &mut HashMap<String, Bool>, family: &str, key: String) -> Bool {
+    let slot = facts.len();
+    facts
+        .entry(key)
+        .or_insert_with(|| Bool::new_const(format!("{family}_{slot}")))
+        .clone()
+}
+
 impl ReachabilityModel {
     /// Build a new reachability model from the given inputs.
     pub fn new(
@@ -130,9 +141,8 @@ impl ReachabilityModel {
                     };
                     for b in &rule.binaries {
                         let key = format!("{}:{}:{}", b.path.len(), b.path, eid.key());
-                        let var = Bool::new_const(format!("policy_allows_{key}"));
+                        let var = fact(&mut self.policy_allows, "policy_allows", key);
                         self.solver.assert(&var);
-                        self.policy_allows.insert(key, var);
                     }
                 }
             }
@@ -152,13 +162,12 @@ impl ReachabilityModel {
                     let ek = eid.key();
 
                     // L7 enforced?
-                    let l7_var = Bool::new_const(format!("l7_enforced_{ek}"));
+                    let l7_var = fact(&mut self.l7_enforced, "l7_enforced", ek.clone());
                     if ep.is_l7_enforced() {
                         self.solver.assert(&l7_var);
                     } else {
                         self.solver.assert(&!l7_var.clone());
                     }
-                    self.l7_enforced.insert(ek.clone(), l7_var);
 
                     // L7 allows write?
                     let allowed = ep.allowed_methods();
@@ -169,7 +178,7 @@ impl ReachabilityModel {
                         allowed.iter().any(|m| write_set.contains(m.as_str()))
                     };
 
-                    let l7_write_var = Bool::new_const(format!("l7_allows_write_{ek}"));
+                    let l7_write_var = fact(&mut self.l7_allows_write, "l7_allows_write", ek);
                     if ep.is_l7_enforced() {
                         if has_write {
                             self.solver.assert(&l7_write_var);
@@ -180,7 +189,6 @@ impl ReachabilityModel {
                         // L4-only: all methods pass through
                         self.solver.assert(&l7_write_var);
                     }
-                    self.l7_allows_write.insert(ek, l7_write_var);
                 }
             }
         }
@@ -190,30 +198,38 @@ impl ReachabilityModel {
         for bpath in &self.binary_paths.clone() {
             let cap = self.binary_registry.get_or_unknown(bpath);
 
-            let bypass_var = Bool::new_const(format!("binary_bypasses_l7_{bpath}"));
+            let bypass_var = fact(
+                &mut self.binary_bypasses_l7,
+                "binary_bypasses_l7",
+                bpath.clone(),
+            );
             if cap.bypasses_l7() {
                 self.solver.assert(&bypass_var);
             } else {
                 self.solver.assert(&!bypass_var.clone());
             }
-            self.binary_bypasses_l7.insert(bpath.clone(), bypass_var);
 
-            let exfil_var = Bool::new_const(format!("binary_can_exfil_{bpath}"));
+            let exfil_var = fact(
+                &mut self.binary_can_exfil,
+                "binary_can_exfil",
+                bpath.clone(),
+            );
             if cap.can_exfiltrate {
                 self.solver.assert(&exfil_var);
             } else {
                 self.solver.assert(&!exfil_var.clone());
             }
-            self.binary_can_exfil.insert(bpath.clone(), exfil_var);
 
-            let http_var = Bool::new_const(format!("binary_can_construct_http_{bpath}"));
+            let http_var = fact(
+                &mut self.binary_can_construct_http,
+                "binary_can_construct_http",
+                bpath.clone(),
+            );
             if cap.can_construct_http {
                 self.solver.assert(&http_var);
             } else {
                 self.solver.assert(&!http_var.clone());
             }
-            self.binary_can_construct_http
-                .insert(bpath.clone(), http_var);
         }
     }
 
@@ -304,6 +320,36 @@ pub fn build_model(
 mod tests {
     use super::*;
     use crate::queries::{check_credential_safety, run_all_queries};
+
+    #[test]
+    fn solver_names_depend_on_model_size_not_policy_input() {
+        fn symbols(suffix: &str) -> HashSet<String> {
+            let text = format!(
+                "version: 1\nnetwork_policies:\n  rule_{suffix}:\n    name: example\n    endpoints:\n      - host: example.invalid\n        port: 443\n      - host: other.invalid\n        port: 443\n    binaries:\n      - path: /usr/bin/{suffix}\n      - path: /usr/bin/curl\n"
+            );
+            let model = build_model(
+                crate::policy::parse_policy_str(&text).unwrap(),
+                CredentialSet::default(),
+                crate::registry::load_embedded_binary_registry().unwrap(),
+            );
+            let names: HashSet<_> = model
+                .policy_allows
+                .values()
+                .chain(model.l7_enforced.values())
+                .chain(model.l7_allows_write.values())
+                .chain(model.binary_bypasses_l7.values())
+                .chain(model.binary_can_exfil.values())
+                .chain(model.binary_can_construct_http.values())
+                .map(ToString::to_string)
+                .collect();
+            // Four access facts, two L7 facts per endpoint, three per binary.
+            assert_eq!(names.len(), 4 + 2 * 2 + 3 * 2);
+            model.validate().unwrap();
+            names
+        }
+
+        assert_eq!(symbols("first"), symbols("second"));
+    }
 
     #[test]
     fn inconsistent_base_model_is_an_error_even_without_query_paths() {
