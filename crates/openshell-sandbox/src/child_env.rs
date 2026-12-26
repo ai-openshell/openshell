@@ -6,9 +6,16 @@ use std::hash::BuildHasher;
 use std::path::Path;
 
 use openshell_core::sandbox_env::{
-    OTEL_EXPORTER_OTLP_COMPRESSION, OTEL_EXPORTER_OTLP_ENDPOINT, OTEL_EXPORTER_OTLP_PROTOCOL,
-    OTEL_EXPORTER_OTLP_TRACES_COMPRESSION, OTEL_EXPORTER_OTLP_TRACES_ENDPOINT, OTLP_RELAY_ENDPOINT,
+    OTEL_EXPORTER_OTLP_COMPRESSION, OTEL_EXPORTER_OTLP_ENDPOINT,
+    OTEL_EXPORTER_OTLP_LOGS_COMPRESSION, OTEL_EXPORTER_OTLP_LOGS_ENDPOINT,
+    OTEL_EXPORTER_OTLP_LOGS_PROTOCOL, OTEL_EXPORTER_OTLP_METRICS_COMPRESSION,
+    OTEL_EXPORTER_OTLP_METRICS_ENDPOINT, OTEL_EXPORTER_OTLP_METRICS_PROTOCOL,
+    OTEL_EXPORTER_OTLP_PROTOCOL, OTEL_EXPORTER_OTLP_TRACES_COMPRESSION,
+    OTEL_EXPORTER_OTLP_TRACES_ENDPOINT, OTEL_EXPORTER_OTLP_TRACES_PROTOCOL, OTLP_RELAY_ENDPOINT,
 };
+
+const OTLP_RELAY_PROTOCOL: &str = "http/protobuf";
+const OTLP_RELAY_COMPRESSION: &str = "none";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TlsEnvironmentMode {
@@ -46,31 +53,24 @@ pub fn tls_env_vars_for_mode<S: BuildHasher>(
         .collect()
 }
 
-/// Variables that name where an OpenTelemetry SDK exports traces. A layer of
-/// the workload environment that sets one has chosen a destination.
-const OTLP_ENDPOINT_VARS: [&str; 2] = [
-    OTEL_EXPORTER_OTLP_ENDPOINT,
-    OTEL_EXPORTER_OTLP_TRACES_ENDPOINT,
+/// Endpoint, protocol, and compression variables of each OTLP signal.
+const OTLP_SIGNAL_VARS: [(&str, &str, &str); 3] = [
+    (
+        OTEL_EXPORTER_OTLP_TRACES_ENDPOINT,
+        OTEL_EXPORTER_OTLP_TRACES_PROTOCOL,
+        OTEL_EXPORTER_OTLP_TRACES_COMPRESSION,
+    ),
+    (
+        OTEL_EXPORTER_OTLP_LOGS_ENDPOINT,
+        OTEL_EXPORTER_OTLP_LOGS_PROTOCOL,
+        OTEL_EXPORTER_OTLP_LOGS_COMPRESSION,
+    ),
+    (
+        OTEL_EXPORTER_OTLP_METRICS_ENDPOINT,
+        OTEL_EXPORTER_OTLP_METRICS_PROTOCOL,
+        OTEL_EXPORTER_OTLP_METRICS_COMPRESSION,
+    ),
 ];
-
-/// OpenTelemetry exporter variables that point agent SDKs at the
-/// supervisor's OTLP relay.
-///
-/// Only the generic endpoint and protocol are set. Signal-specific variables
-/// take precedence over them in every SDK, so an endpoint the workload sets
-/// later at any layer, generic or traces-specific, wins over this default.
-/// Compression is disabled for both the generic and the traces-specific
-/// variable because the relay refuses compressed bodies, and a `gzip` value
-/// from the image or the creation request would otherwise make every export
-/// fail.
-pub fn otlp_relay_env_vars() -> [(&'static str, &'static str); 4] {
-    [
-        (OTEL_EXPORTER_OTLP_ENDPOINT, OTLP_RELAY_ENDPOINT),
-        (OTEL_EXPORTER_OTLP_PROTOCOL, "http/protobuf"),
-        (OTEL_EXPORTER_OTLP_COMPRESSION, "none"),
-        (OTEL_EXPORTER_OTLP_TRACES_COMPRESSION, "none"),
-    ]
-}
 
 /// Whether a child process starts from the sandbox's own environment, which
 /// carries the image `ENV`.
@@ -83,43 +83,25 @@ pub enum ChildEnvironment {
     Cleared,
 }
 
-/// Whether one layer of the workload environment names an OTLP endpoint,
-/// generic or traces-specific.
-pub fn names_otlp_endpoint<S: BuildHasher>(environment: &HashMap<String, String, S>) -> bool {
-    OTLP_ENDPOINT_VARS
-        .iter()
-        .any(|key| environment.contains_key(*key))
-}
-
-/// Whether the relay default applies: the relay is active and no layer the
-/// caller controls names an endpoint. `inherited` reports whether the
-/// sandbox's own environment, which carries the image `ENV`, sets a variable.
-fn relay_default_applies<S: BuildHasher>(
-    relay_active: bool,
-    user_environment: &HashMap<String, String, S>,
-    exec_environment: &[(String, String)],
-    inherited: impl Fn(&str) -> bool,
-) -> bool {
-    relay_active
-        && !names_otlp_endpoint(user_environment)
-        && !exec_environment
-            .iter()
-            .any(|(key, _)| OTLP_ENDPOINT_VARS.contains(&key.as_str()))
-        && !OTLP_ENDPOINT_VARS.iter().any(|key| inherited(key))
-}
-
 /// Applies the relay default to `cmd` after every other layer except a
 /// per-exec environment.
 ///
 /// Nothing is injected while the relay is inactive, or when the creation
-/// request (`user_environment`), the image, or `exec_environment` names an
-/// endpoint: the agent then exports where it was told to, subject to the
-/// sandbox's network policy and outside relay attribution. The image only
-/// counts for a child that inherits the sandbox environment; a child started
-/// from a cleared environment never sees the image's endpoint, so the relay
-/// default still applies to it. When the default is injected, a
-/// traces-specific endpoint can only have come from a provider, and is
-/// removed so a provider cannot redirect traces.
+/// request (`user_environment`), the image, or `exec_environment` names the
+/// generic endpoint: the agent then exports where it was told to, subject to
+/// the sandbox's network policy and outside relay attribution. A
+/// signal-specific endpoint from those layers leaves out the default for that
+/// signal only; the other signals still go to the relay. The image only counts
+/// for a child that inherits the sandbox environment; a child started from a
+/// cleared environment never sees the image's endpoint, so the relay default
+/// still applies to it.
+///
+/// For each relayed signal, an endpoint can only have come from a provider and
+/// is removed. Its protocol defaults to `http/protobuf` unless one of those
+/// layers names one, since the relay also takes gRPC, and its compression is
+/// set to `none`, because the relay refuses compressed bodies. SDKs prefer the
+/// signal variables over the generic ones. When every signal is relayed, the
+/// generic protocol and compression are set too.
 pub fn apply_otlp_relay_env<S: BuildHasher>(
     cmd: &mut impl EnvTarget,
     relay_active: bool,
@@ -127,14 +109,50 @@ pub fn apply_otlp_relay_env<S: BuildHasher>(
     user_environment: &HashMap<String, String, S>,
     exec_environment: &[(String, String)],
 ) {
-    if !relay_default_applies(relay_active, user_environment, exec_environment, |key| {
-        child_environment == ChildEnvironment::Inherited && std::env::var_os(key).is_some()
-    }) {
+    apply_relay_env(
+        cmd,
+        relay_active,
+        user_environment,
+        exec_environment,
+        |key| child_environment == ChildEnvironment::Inherited && std::env::var_os(key).is_some(),
+    );
+}
+
+/// [`apply_otlp_relay_env`], where `inherited` reports whether the sandbox's
+/// own environment, which carries the image `ENV`, sets a variable.
+fn apply_relay_env<S: BuildHasher>(
+    cmd: &mut impl EnvTarget,
+    relay_active: bool,
+    user_environment: &HashMap<String, String, S>,
+    exec_environment: &[(String, String)],
+    inherited: impl Fn(&str) -> bool,
+) {
+    let caller_has = |key: &str| {
+        user_environment.contains_key(key)
+            || exec_environment.iter().any(|(name, _)| name == key)
+            || inherited(key)
+    };
+    if !relay_active || caller_has(OTEL_EXPORTER_OTLP_ENDPOINT) {
         return;
     }
-    cmd.remove_var(OTEL_EXPORTER_OTLP_TRACES_ENDPOINT);
-    for (key, value) in otlp_relay_env_vars() {
-        cmd.set_var(key, value);
+    let relayed: Vec<_> = OTLP_SIGNAL_VARS
+        .iter()
+        .filter(|(endpoint, ..)| !caller_has(endpoint))
+        .collect();
+    if relayed.is_empty() {
+        return;
+    }
+    cmd.set_var(OTEL_EXPORTER_OTLP_ENDPOINT, OTLP_RELAY_ENDPOINT);
+    if relayed.len() == OTLP_SIGNAL_VARS.len() {
+        cmd.set_var(OTEL_EXPORTER_OTLP_PROTOCOL, OTLP_RELAY_PROTOCOL);
+        cmd.set_var(OTEL_EXPORTER_OTLP_COMPRESSION, OTLP_RELAY_COMPRESSION);
+    }
+    for (endpoint, protocol, compression) in relayed {
+        cmd.remove_var(endpoint);
+        if !caller_has(protocol) {
+            cmd.set_var(protocol, OTLP_RELAY_PROTOCOL);
+        }
+        cmd.set_var(compression, OTLP_RELAY_COMPRESSION);
     }
 }
 
@@ -222,19 +240,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn otlp_relay_env_points_sdks_at_the_reserved_endpoint() {
-        assert_eq!(
-            otlp_relay_env_vars(),
-            [
-                ("OTEL_EXPORTER_OTLP_ENDPOINT", "http://192.0.0.8:4318"),
-                ("OTEL_EXPORTER_OTLP_PROTOCOL", "http/protobuf"),
-                ("OTEL_EXPORTER_OTLP_COMPRESSION", "none"),
-                ("OTEL_EXPORTER_OTLP_TRACES_COMPRESSION", "none"),
-            ]
-        );
-    }
-
     #[derive(Default)]
     struct RecordedEnv {
         set: HashMap<String, String>,
@@ -265,7 +270,14 @@ mod tests {
                 .map(String::as_str),
             Some("http://192.0.0.8:4318")
         );
-        assert_eq!(env.removed, ["OTEL_EXPORTER_OTLP_TRACES_ENDPOINT"]);
+        assert_eq!(
+            env.removed,
+            [
+                "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
+                "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT",
+                "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT"
+            ]
+        );
 
         let mut env = RecordedEnv::default();
         apply_otlp_relay_env(
@@ -284,46 +296,141 @@ mod tests {
         );
     }
 
+    const COLLECTOR: &str = "http://collector.example:4318";
+
+    fn relay_env(user: &[(&str, &str)], inherited: &[&str]) -> RecordedEnv {
+        let user: HashMap<String, String> = user
+            .iter()
+            .map(|(key, value)| ((*key).to_string(), (*value).to_string()))
+            .collect();
+        let mut env = RecordedEnv::default();
+        apply_relay_env(&mut env, true, &user, &[], |key| inherited.contains(&key));
+        env
+    }
+
     #[test]
     fn relay_default_applies_only_while_active_and_unconfigured() {
         let none: HashMap<String, String> = HashMap::new();
-        let nothing_inherited = |_: &str| false;
-        assert!(relay_default_applies(true, &none, &[], nothing_inherited));
+        let mut env = RecordedEnv::default();
+        apply_relay_env(&mut env, false, &none, &[], |_| false);
         assert!(
-            !relay_default_applies(false, &none, &[], nothing_inherited),
+            env.set.is_empty() && env.removed.is_empty(),
             "an inactive relay gets no default"
         );
 
         // Protocol or compression alone do not name a destination.
-        let protocol_only = HashMap::from([(
-            "OTEL_EXPORTER_OTLP_PROTOCOL".to_string(),
-            "grpc".to_string(),
-        )]);
-        assert!(relay_default_applies(
-            true,
-            &protocol_only,
-            &[],
-            nothing_inherited
-        ));
+        let env = relay_env(&[("OTEL_EXPORTER_OTLP_PROTOCOL", "grpc")], &[]);
+        assert_eq!(
+            env.set
+                .get("OTEL_EXPORTER_OTLP_ENDPOINT")
+                .map(String::as_str),
+            Some("http://192.0.0.8:4318")
+        );
+        assert_eq!(
+            env.set
+                .get("OTEL_EXPORTER_OTLP_PROTOCOL")
+                .map(String::as_str),
+            Some("http/protobuf")
+        );
+        assert_eq!(
+            env.set
+                .get("OTEL_EXPORTER_OTLP_COMPRESSION")
+                .map(String::as_str),
+            Some("none")
+        );
 
-        for key in [
-            "OTEL_EXPORTER_OTLP_ENDPOINT",
-            "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
+        // A generic endpoint, from any layer, leaves every signal alone.
+        let key = "OTEL_EXPORTER_OTLP_ENDPOINT";
+        for env in [relay_env(&[(key, COLLECTOR)], &[]), relay_env(&[], &[key])] {
+            assert!(env.set.is_empty() && env.removed.is_empty());
+        }
+        let mut env = RecordedEnv::default();
+        let exec = [(key.to_string(), COLLECTOR.to_string())];
+        apply_relay_env(&mut env, true, &none, &exec, |_| false);
+        assert!(env.set.is_empty() && env.removed.is_empty());
+    }
+
+    /// A sandbox that sends logs straight to its own collector still gets
+    /// attributed traces and metrics through the relay, and keeps its logs
+    /// protocol and compression.
+    #[test]
+    fn signal_endpoint_leaves_out_only_that_signal() {
+        for (layer, env) in [
+            (
+                "creation request",
+                relay_env(&[("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT", COLLECTOR)], &[]),
+            ),
+            (
+                "image",
+                relay_env(&[], &["OTEL_EXPORTER_OTLP_LOGS_ENDPOINT"]),
+            ),
         ] {
-            let value = "http://collector.example:4318".to_string();
-            let declared = HashMap::from([(key.to_string(), value.clone())]);
-            assert!(
-                !relay_default_applies(true, &declared, &[], nothing_inherited),
-                "{key} in the creation request names a destination"
+            assert_eq!(
+                env.set
+                    .get("OTEL_EXPORTER_OTLP_ENDPOINT")
+                    .map(String::as_str),
+                Some("http://192.0.0.8:4318"),
+                "{layer}"
             );
-            assert!(
-                !relay_default_applies(true, &none, &[(key.to_string(), value)], nothing_inherited),
-                "{key} in the exec environment names a destination"
+            assert_eq!(
+                env.removed,
+                [
+                    "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
+                    "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT"
+                ],
+                "{layer}"
             );
-            assert!(
-                !relay_default_applies(true, &none, &[], |inherited| inherited == key),
-                "{key} in the image environment names a destination"
-            );
+            for signal in ["TRACES", "METRICS"] {
+                for (suffix, want) in [("PROTOCOL", "http/protobuf"), ("COMPRESSION", "none")] {
+                    assert_eq!(
+                        env.set
+                            .get(&format!("OTEL_EXPORTER_OTLP_{signal}_{suffix}"))
+                            .map(String::as_str),
+                        Some(want),
+                        "{layer}"
+                    );
+                }
+            }
+            for key in [
+                "OTEL_EXPORTER_OTLP_PROTOCOL",
+                "OTEL_EXPORTER_OTLP_COMPRESSION",
+                "OTEL_EXPORTER_OTLP_LOGS_PROTOCOL",
+                "OTEL_EXPORTER_OTLP_LOGS_COMPRESSION",
+            ] {
+                assert!(!env.set.contains_key(key), "{layer}: {key}");
+            }
+        }
+
+        let all = relay_env(
+            &[
+                ("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", COLLECTOR),
+                ("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT", COLLECTOR),
+                ("OTEL_EXPORTER_OTLP_METRICS_ENDPOINT", COLLECTOR),
+            ],
+            &[],
+        );
+        assert!(all.set.is_empty() && all.removed.is_empty());
+    }
+
+    #[test]
+    fn caller_signal_protocol_is_kept() {
+        let key = "OTEL_EXPORTER_OTLP_TRACES_PROTOCOL";
+        for (layer, env) in [
+            ("creation request", relay_env(&[(key, "grpc")], &[])),
+            ("image", relay_env(&[], &[key])),
+        ] {
+            assert!(!env.set.contains_key(key), "{layer}");
+            for (key, want) in [
+                ("OTEL_EXPORTER_OTLP_ENDPOINT", "http://192.0.0.8:4318"),
+                ("OTEL_EXPORTER_OTLP_TRACES_COMPRESSION", "none"),
+                ("OTEL_EXPORTER_OTLP_LOGS_PROTOCOL", "http/protobuf"),
+            ] {
+                assert_eq!(
+                    env.set.get(key).map(String::as_str),
+                    Some(want),
+                    "{layer}: {key}"
+                );
+            }
         }
     }
 }

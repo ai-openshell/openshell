@@ -545,8 +545,9 @@ pub const OCI_IMAGE_USER: &str = "OPENSHELL_OCI_IMAGE_USER";
 /// workload processes to [`OTLP_RELAY_ENDPOINT`] as a lowest-precedence
 /// default, so agent SDKs export to the relay without configuration. It is
 /// not set when the creation request, the image, or a per-exec environment
-/// names an endpoint, generic or traces-specific, and any signal-specific
-/// endpoint the workload sets later takes precedence over it in the SDK.
+/// names a generic endpoint, and any signal-specific endpoint the workload
+/// sets later takes precedence over it in the SDK. A signal-specific endpoint
+/// leaves out the relay default for that signal only.
 pub const OTEL_EXPORTER_OTLP_ENDPOINT: &str = "OTEL_EXPORTER_OTLP_ENDPOINT";
 
 /// Standard OpenTelemetry environment variable for the OTLP exporter protocol.
@@ -555,8 +556,23 @@ pub const OTEL_EXPORTER_OTLP_ENDPOINT: &str = "OTEL_EXPORTER_OTLP_ENDPOINT";
 pub const OTEL_EXPORTER_OTLP_PROTOCOL: &str = "OTEL_EXPORTER_OTLP_PROTOCOL";
 
 /// Signal-specific endpoint variable. Never injected; a layer that sets it
-/// has chosen where traces go, so the relay default is left out.
+/// has chosen where traces go, so the relay default is left out for traces.
 pub const OTEL_EXPORTER_OTLP_TRACES_ENDPOINT: &str = "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT";
+
+/// Logs-specific endpoint variable. Never injected; handled like the traces one.
+pub const OTEL_EXPORTER_OTLP_LOGS_ENDPOINT: &str = "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT";
+
+/// Metrics-specific endpoint variable. Never injected; handled like the traces one.
+pub const OTEL_EXPORTER_OTLP_METRICS_ENDPOINT: &str = "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT";
+
+/// Traces-specific protocol variable, set with the relay default for traces.
+pub const OTEL_EXPORTER_OTLP_TRACES_PROTOCOL: &str = "OTEL_EXPORTER_OTLP_TRACES_PROTOCOL";
+
+/// Logs-specific protocol variable, set with the relay default for logs.
+pub const OTEL_EXPORTER_OTLP_LOGS_PROTOCOL: &str = "OTEL_EXPORTER_OTLP_LOGS_PROTOCOL";
+
+/// Metrics-specific protocol variable, set with the relay default for metrics.
+pub const OTEL_EXPORTER_OTLP_METRICS_PROTOCOL: &str = "OTEL_EXPORTER_OTLP_METRICS_PROTOCOL";
 
 /// Standard OpenTelemetry environment variable for OTLP exporter compression.
 ///
@@ -571,6 +587,12 @@ pub const OTEL_EXPORTER_OTLP_COMPRESSION: &str = "OTEL_EXPORTER_OTLP_COMPRESSION
 /// from the image or the creation request would otherwise still compress
 /// every trace export.
 pub const OTEL_EXPORTER_OTLP_TRACES_COMPRESSION: &str = "OTEL_EXPORTER_OTLP_TRACES_COMPRESSION";
+
+/// Logs-specific compression variable, set to `none` like the traces one.
+pub const OTEL_EXPORTER_OTLP_LOGS_COMPRESSION: &str = "OTEL_EXPORTER_OTLP_LOGS_COMPRESSION";
+
+/// Metrics-specific compression variable, set to `none` like the traces one.
+pub const OTEL_EXPORTER_OTLP_METRICS_COMPRESSION: &str = "OTEL_EXPORTER_OTLP_METRICS_COMPRESSION";
 
 /// Reserved destination agent processes export OTLP to.
 ///
