@@ -551,7 +551,11 @@ scheduled on the node it claims as its pool member ID.
   The Sandbox's `openshell.ai/sandbox-runtime-node` annotation records the
   pinned node. The bootstrap Secret exists before the gate is removed; until the
   launch places the route, the supervisor refuses the runtime's dials and the
-  workload does not start.
+  workload does not start. If the kubelet terminally fails or evicts the
+  workload Pod, the driver replaces the controller's generic `Pod failed`
+  message in the `Ready=False/PodFailed` condition with the Pod's reason and
+  message (for example `Evicted: ...`). The reason stays `PodFailed`, so
+  restart and main-process handling are unchanged.
 - **Recovery and takeover.** Recovery reads the node annotation and skips a
   node-topology generation that lacks one. Placement, takeover, and recovery
   of a pinned instance only consider its own member, so a lost node
