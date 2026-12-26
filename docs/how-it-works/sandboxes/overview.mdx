@@ -1290,6 +1290,14 @@ After a gateway restart, an existing sandbox can return to `Provisioning`
 temporarily while its supervisor reconnects. Wait for the phase to return to
 `Ready` before you connect to the sandbox or execute commands.
 
+On Kubernetes, a sandbox stays in `Provisioning` while its workload pod or
+dedicated supervisor waits for a node. `openshell sandbox create`,
+`openshell sandbox get`, and `openshell sandbox list` show the wait.
+The `PodScheduled=False` condition reports `Unschedulable` for the workload
+or `SupervisorUnschedulable` for its dedicated supervisor. Local operators
+and platform admins see the scheduler's message. Other users see a capacity
+message that keeps cluster details private.
+
 On Kubernetes, `Ready=False` with reason `WorkspaceInitFailed` means the init container failed before the agent started. Check the condition message for the failing path or exit code. For permission errors, check the [image's workspace permissions](/how-it-works/sandboxes/runtimes).
 
 The gateway records a successful canonical main-process exit as `Ready=False`

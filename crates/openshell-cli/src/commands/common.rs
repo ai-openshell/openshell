@@ -8,13 +8,18 @@ use dialoguer::{Confirm, theme::ColorfulTheme};
 use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
 use jiff::Timestamp;
 use miette::{IntoDiagnostic, Result};
+use openshell_core::driver_utils::{
+    CONDITION_POD_SCHEDULED, CONDITION_REASON_READY_POD_READ_FAILED, CONDITION_REASON_UNSCHEDULABLE,
+};
 use openshell_core::progress::{
     PROGRESS_ACTIVE_DETAIL_KEY, PROGRESS_ACTIVE_STEP_KEY, PROGRESS_COMPLETE_LABEL_KEY,
     PROGRESS_COMPLETE_STEP_KEY, PROGRESS_STEP_PULLING_IMAGE, PROGRESS_STEP_REQUESTING_SANDBOX,
-    PROGRESS_STEP_STARTING_SANDBOX,
+    PROGRESS_STEP_STARTING_SANDBOX, PROGRESS_STEP_WAITING_TO_SCHEDULE,
+    is_kubernetes_autoscaler_event, is_waiting_to_schedule_event,
 };
 use openshell_core::proto::{
-    PlatformEvent, SandboxPhase, SandboxPolicy, SettingValue, setting_value,
+    PlatformEvent, Sandbox, SandboxCondition, SandboxPhase, SandboxPolicy, SandboxStatus,
+    SettingValue, setting_value,
 };
 use openshell_core::settings::{self, SettingValueKind};
 use std::collections::HashMap;
@@ -254,6 +259,8 @@ pub fn print_policy_merge_warnings(warnings: &[openshell_policy::PolicyMergeWarn
 pub enum ProvisioningStep {
     /// Sandbox CRD created, waiting for pod to be scheduled.
     RequestingSandbox,
+    /// Pod could not be scheduled yet and is waiting for cluster capacity or a compatible node.
+    WaitingToSchedule,
     /// Pulling the sandbox container image.
     PullingSandboxImage,
     /// Container is starting up.
@@ -265,6 +272,7 @@ impl ProvisioningStep {
     pub fn completed_label(self) -> &'static str {
         match self {
             Self::RequestingSandbox => "Sandbox allocated",
+            Self::WaitingToSchedule => "Sandbox scheduled",
             Self::PullingSandboxImage => "Image pulled",
             Self::StartingSandbox => "Sandbox ready",
         }
@@ -274,6 +282,7 @@ impl ProvisioningStep {
     pub fn active_label(self) -> &'static str {
         match self {
             Self::RequestingSandbox => "Requesting sandbox...",
+            Self::WaitingToSchedule => "Waiting to be scheduled...",
             Self::PullingSandboxImage => "Pulling image...",
             Self::StartingSandbox => "Starting sandbox...",
         }
@@ -298,6 +307,8 @@ pub struct ProvisioningDisplay {
     active_label: String,
     /// Detail text shown next to the active step (e.g. image name).
     active_detail: String,
+    /// A live scheduling condition can refer to a different pod than the workload.
+    scheduling_notice: Option<String>,
     /// When the current active step started (for elapsed time).
     step_start: Instant,
 }
@@ -330,6 +341,7 @@ impl ProvisioningDisplay {
                 .active_label()
                 .to_string(),
             active_detail: String::new(),
+            scheduling_notice: None,
             step_start: now,
         }
     }
@@ -364,11 +376,39 @@ impl ProvisioningDisplay {
 
     /// Set the active (in-progress) step shown on the spinner.
     pub fn set_active(&mut self, label: &str) {
+        if self.active_label == label && label == ProvisioningStep::WaitingToSchedule.active_label()
+        {
+            self.set_active_detail("");
+            return;
+        }
         self.active_label = label.to_string();
         self.active_detail.clear();
         self.spinner.reset_elapsed();
         self.step_start = Instant::now();
         self.update_spinner();
+    }
+
+    /// Return the currently active step label shown on the spinner.
+    pub fn active_label(&self) -> &str {
+        if self.scheduling_notice.is_some() {
+            ProvisioningStep::WaitingToSchedule.active_label()
+        } else {
+            &self.active_label
+        }
+    }
+
+    /// A dedicated supervisor can still be pending after the workload starts pulling.
+    /// Keep recording workload progress so clearing the condition restores that step.
+    pub fn set_scheduling_notice(&mut self, notice: Option<&str>) {
+        if notice.is_none()
+            && self.active_label == ProvisioningStep::WaitingToSchedule.active_label()
+        {
+            self.scheduling_notice = None;
+            self.set_active_step(ProvisioningStep::RequestingSandbox);
+        } else if self.scheduling_notice.as_deref() != notice {
+            self.scheduling_notice = notice.map(str::to_owned);
+            self.update_spinner();
+        }
     }
 
     /// Set the active step from a known provisioning step enum.
@@ -383,10 +423,14 @@ impl ProvisioningDisplay {
     }
 
     fn update_spinner(&self) {
-        let msg = if self.active_detail.is_empty() {
-            self.active_label.clone()
+        let detail = self
+            .scheduling_notice
+            .as_deref()
+            .unwrap_or(&self.active_detail);
+        let msg = if detail.is_empty() {
+            self.active_label().to_owned()
         } else {
-            format!("{} {}", self.active_label, self.active_detail.dimmed())
+            format!("{} {}", self.active_label(), detail.dimmed())
         };
         self.spinner.set_message(msg);
     }
@@ -421,6 +465,7 @@ impl ProvisioningDisplay {
 pub fn progress_step_from_metadata(value: &str) -> Option<ProvisioningStep> {
     match value {
         PROGRESS_STEP_REQUESTING_SANDBOX => Some(ProvisioningStep::RequestingSandbox),
+        PROGRESS_STEP_WAITING_TO_SCHEDULE => Some(ProvisioningStep::WaitingToSchedule),
         PROGRESS_STEP_PULLING_IMAGE => Some(ProvisioningStep::PullingSandboxImage),
         PROGRESS_STEP_STARTING_SANDBOX => Some(ProvisioningStep::StartingSandbox),
         _ => None,
@@ -429,6 +474,176 @@ pub fn progress_step_from_metadata(value: &str) -> Option<ProvisioningStep> {
 
 pub fn noninteractive_active_label(step: ProvisioningStep) -> String {
     step.active_label().trim_end_matches('.').to_string()
+}
+
+pub fn print_plain_step(provision_start: Instant, step: ProvisioningStep, detail: Option<&str>) {
+    let ts = format_timestamp(provision_start.elapsed());
+    let label = noninteractive_active_label(step);
+    match detail.filter(|detail| !detail.is_empty()) {
+        Some(detail) => println!("{} {} {}", ts.dimmed(), label, detail),
+        None => println!("{} {}", ts.dimmed(), label),
+    }
+}
+
+/// The workload event stream can replay old failures after the pod binds.
+/// Current snapshots may still report an unschedulable dedicated supervisor.
+#[derive(Default)]
+pub struct SchedulingProgress {
+    // Once a snapshot reports a wait or binding, prefer later snapshots over replayed events.
+    snapshot_only: bool,
+    last_notice: Option<String>,
+    bound_pod: String,
+    bound_at: Option<(i64, i32)>,
+    resolved_wait: Option<SandboxCondition>,
+}
+
+impl SchedulingProgress {
+    // A failed pod read can repeat the last condition. A delayed snapshot may
+    // also be the first time we see a wait that preceded the binding event.
+    fn repeats_resolved_wait(&self, sandbox: &Sandbox) -> bool {
+        let Some(wait) = unscheduled_pod_condition(sandbox) else {
+            return false;
+        };
+        wait.reason == CONDITION_REASON_UNSCHEDULABLE
+            && sandbox
+                .status
+                .as_ref()
+                .is_some_and(|status| status.agent_pod == self.bound_pod)
+            && (self.resolved_wait.as_ref() == Some(wait)
+                || matches!((&wait.transition_time, self.bound_at),
+                    (Some(time), Some(bound)) if (time.seconds, time.nanos) < bound))
+    }
+
+    pub fn blocker_message(&self, sandbox: &Sandbox) -> Option<String> {
+        if self.repeats_resolved_wait(sandbox) {
+            return false_conditions(sandbox.status.as_ref()?, "Ready").find_map(condition_summary);
+        }
+        provisioning_blocker_message(sandbox.status.as_ref())
+    }
+
+    /// Both the create response and the first watch snapshot can precede replayed events.
+    pub fn update_snapshot(&mut self, sandbox: &Sandbox) -> (Option<&str>, bool) {
+        if self.repeats_resolved_wait(sandbox) {
+            return (None, self.update_notice(None));
+        }
+        if sandbox
+            .status
+            .as_ref()
+            .is_some_and(|status| status.agent_pod != self.bound_pod)
+        {
+            self.bound_at = None;
+            self.resolved_wait = None;
+        }
+        let notice = unscheduled_pod_condition(sandbox).map(|condition| {
+            let message = condition.message.trim();
+            if message.is_empty() {
+                condition.reason.trim()
+            } else {
+                message
+            }
+        });
+        let bound = sandbox.status.as_ref().is_some_and(|status| {
+            // A connected runtime can clear the wait before the next pod read.
+            // Configuration admission can then replace the Ready condition.
+            status.main_process_started_time.is_some()
+                || status.conditions.iter().any(|condition| {
+                    // The gateway can keep a ready backend in Provisioning while
+                    // it waits for the supervisor session, after the pod has bound.
+                    (condition.r#type == CONDITION_POD_SCHEDULED
+                        && (condition.status.eq_ignore_ascii_case("true")
+                            || (condition.status.eq_ignore_ascii_case("unknown")
+                                && condition.reason == CONDITION_REASON_READY_POD_READ_FAILED)))
+                        || (condition.r#type == "Ready"
+                            && condition.status.eq_ignore_ascii_case("false")
+                            && condition.reason == "SupervisorNotConnected")
+                })
+        });
+        self.snapshot_only |= notice.is_some() || bound;
+        let changed = self.update_notice(notice);
+        (self.last_notice.as_deref(), changed)
+    }
+
+    fn update_notice(&mut self, notice: Option<&str>) -> bool {
+        if self.last_notice.as_deref() == notice {
+            return false;
+        }
+        if notice.is_none() {
+            self.snapshot_only = true;
+        }
+        self.last_notice = notice.map(str::to_owned);
+        true
+    }
+
+    pub fn skip_event(&mut self, event: &PlatformEvent, plain: bool) -> bool {
+        // Autoscaler notices can replay after binding. Keep their messages
+        // out of the spinner's fallback detail as well as the step display.
+        if event.source == "kubernetes" && is_kubernetes_autoscaler_event(&event.reason) {
+            return true;
+        }
+        if !self.snapshot_only
+            && event.source == "kubernetes"
+            && matches!(event.reason.as_str(), "Scheduled" | "Pulling" | "Pulled")
+        {
+            self.snapshot_only = true;
+            self.last_notice = None;
+        }
+        if !is_waiting_to_schedule_event(event) {
+            return false;
+        }
+        if self.snapshot_only && event.source == "kubernetes" {
+            return true;
+        }
+        let notice = event
+            .metadata
+            .get(PROGRESS_ACTIVE_DETAIL_KEY)
+            .filter(|detail| !detail.is_empty())
+            .map_or_else(|| event.message.trim(), |detail| detail.trim());
+        let changed = self.update_notice(Some(notice));
+        plain && !changed
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum WorkloadMilestone {
+    Unrelated,
+    Stale,
+    Resolved,
+}
+
+/// A workload milestone cannot settle a dedicated supervisor's scheduling wait.
+pub fn clear_bound_workload_wait(
+    progress: &mut SchedulingProgress,
+    event: &PlatformEvent,
+    snapshot: &Sandbox,
+    blocker: &mut Option<String>,
+) -> WorkloadMilestone {
+    if event.source != "kubernetes"
+        || !matches!(event.reason.as_str(), "Scheduled" | "Pulling" | "Pulled")
+    {
+        return WorkloadMilestone::Unrelated;
+    }
+    let Some(status) = snapshot.status.as_ref() else {
+        return WorkloadMilestone::Unrelated;
+    };
+    let wait = unscheduled_pod_condition(snapshot)
+        .filter(|wait| wait.reason == CONDITION_REASON_UNSCHEDULABLE);
+    let observed = event
+        .event_time
+        .as_ref()
+        .map(|time| (time.seconds, time.nanos));
+    if let (Some(event), Some(wait)) = (observed, wait.and_then(|w| w.transition_time.as_ref()))
+        && event < (wait.seconds, wait.nanos)
+    {
+        return WorkloadMilestone::Stale;
+    }
+    progress.bound_pod.clone_from(&status.agent_pod);
+    progress.bound_at = progress.bound_at.max(observed);
+    if wait.is_none() || !progress.update_notice(None) {
+        return WorkloadMilestone::Unrelated;
+    }
+    progress.resolved_wait = wait.cloned();
+    *blocker = progress.blocker_message(snapshot);
+    WorkloadMilestone::Resolved
 }
 
 pub fn handle_platform_progress_event(
@@ -476,25 +691,29 @@ pub fn handle_platform_progress_event(
     if let Some(detail) = active_detail {
         if let Some(d) = display {
             d.set_active_detail(detail);
+        } else if let Some(step) = active_step {
+            print_plain_step(provision_start, step, Some(detail));
         } else {
             let ts = format_timestamp(provision_start.elapsed());
-            if let Some(step) = active_step {
-                println!(
-                    "{} {} {}",
-                    ts.dimmed(),
-                    noninteractive_active_label(step),
-                    detail
-                );
-            } else {
-                println!("{} {}", ts.dimmed(), detail);
-            }
+            println!("{} {}", ts.dimmed(), detail);
         }
+    } else if display.is_none()
+        && let Some(step @ ProvisioningStep::WaitingToSchedule) = active_step
+    {
+        print_plain_step(provision_start, step, None);
     }
 
     true
 }
 
 pub fn is_provisioning_progress_event(event: &PlatformEvent) -> bool {
+    // Waiting for pod scheduling is diagnostic feedback rather than forward
+    // provisioning progress, so repeated FailedScheduling events must not keep
+    // extending the provisioning idle timeout indefinitely.
+    if is_waiting_to_schedule_event(event) {
+        return false;
+    }
+
     if event.metadata.contains_key(PROGRESS_COMPLETE_STEP_KEY)
         || event.metadata.contains_key(PROGRESS_ACTIVE_STEP_KEY)
         || event.metadata.contains_key(PROGRESS_ACTIVE_DETAIL_KEY)
@@ -524,10 +743,7 @@ pub fn is_provisioning_progress_event(event: &PlatformEvent) -> bool {
 // Sandbox header
 // ---------------------------------------------------------------------------
 
-pub fn print_sandbox_header(
-    sandbox: &openshell_core::proto::Sandbox,
-    display: Option<&ProvisioningDisplay>,
-) {
+pub fn print_sandbox_header(sandbox: &Sandbox, display: Option<&ProvisioningDisplay>) {
     use openshell_core::ObjectName;
 
     let lines = [
@@ -563,23 +779,37 @@ pub fn print_sandbox_header(
 /// scheduler's "0/N nodes are available" message) is preferred because the
 /// `Ready` condition may be replaced by a less specific reason such as
 /// `ConfigurationPending` while the pod cannot be placed.
-pub fn provisioning_blocker_message(
-    status: Option<&openshell_core::proto::SandboxStatus>,
-) -> Option<String> {
-    let conditions = &status?.conditions;
-    let false_condition_message = |condition_type: &str| {
-        conditions
-            .iter()
-            .filter(|condition| {
-                condition.r#type == condition_type && condition.status.eq_ignore_ascii_case("false")
-            })
-            .find_map(condition_summary)
-    };
-
-    false_condition_message("PodScheduled").or_else(|| false_condition_message("Ready"))
+pub fn provisioning_blocker_message(status: Option<&SandboxStatus>) -> Option<String> {
+    let status = status?;
+    [CONDITION_POD_SCHEDULED, "Ready"]
+        .into_iter()
+        .find_map(|kind| false_conditions(status, kind).find_map(condition_summary))
 }
 
-fn condition_summary(condition: &openshell_core::proto::SandboxCondition) -> Option<String> {
+fn false_conditions<'a>(
+    status: &'a SandboxStatus,
+    kind: &'a str,
+) -> impl Iterator<Item = &'a SandboxCondition> {
+    status.conditions.iter().filter(move |condition| {
+        condition.r#type == kind && condition.status.eq_ignore_ascii_case("false")
+    })
+}
+
+pub fn unscheduled_pod_condition(sandbox: &Sandbox) -> Option<&SandboxCondition> {
+    if sandbox.phase() != SandboxPhase::Provisioning as i32 {
+        return None;
+    }
+    false_conditions(sandbox.status.as_ref()?, CONDITION_POD_SCHEDULED).next()
+}
+
+/// Single-line summary of why a `Provisioning` sandbox is waiting to be scheduled.
+pub fn unscheduled_condition_summary(sandbox: &Sandbox) -> Option<String> {
+    let condition = unscheduled_pod_condition(sandbox)?;
+    let summary = condition_summary(condition)?;
+    Some(summary.replace(['\r', '\n'], " "))
+}
+
+fn condition_summary(condition: &SandboxCondition) -> Option<String> {
     if condition.message.is_empty() {
         if condition.reason.is_empty() {
             None
@@ -1181,6 +1411,24 @@ pub fn scrub_git_env(command: &mut Command) -> &mut Command {
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
+pub fn pending_sandbox(message: &str) -> Sandbox {
+    Sandbox {
+        status: Some(SandboxStatus {
+            phase: SandboxPhase::Provisioning as i32,
+            conditions: vec![SandboxCondition {
+                r#type: CONDITION_POD_SCHEDULED.into(),
+                status: "False".into(),
+                reason: "Unschedulable".into(),
+                message: message.into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1249,6 +1497,17 @@ mod tests {
     }
 
     #[test]
+    fn requesting_sandbox_renders_the_initial_spinner_label() {
+        let mut display = ProvisioningDisplay::new();
+        display.set_active_step(ProvisioningStep::RequestingSandbox);
+        assert_eq!(
+            display.spinner.message(),
+            ProvisioningStep::RequestingSandbox.active_label()
+        );
+        display.clear();
+    }
+
+    #[test]
     fn platform_progress_events_update_borrowed_display_without_duplicate_steps() {
         let event = PlatformEvent {
             metadata: HashMap::from([
@@ -1286,6 +1545,445 @@ mod tests {
             ProvisioningStep::StartingSandbox.active_label()
         );
         display.clear();
+    }
+
+    fn platform_event(reason: &str, detail: &str) -> PlatformEvent {
+        let step = match reason {
+            "FailedScheduling" => PROGRESS_STEP_WAITING_TO_SCHEDULE,
+            "Scheduled" | "Pulling" => PROGRESS_STEP_PULLING_IMAGE,
+            "Pulled" => PROGRESS_STEP_STARTING_SANDBOX,
+            _ => panic!("unsupported test event {reason}"),
+        };
+        let mut event = PlatformEvent {
+            source: "kubernetes".into(),
+            reason: reason.into(),
+            message: detail.into(),
+            ..Default::default()
+        };
+        openshell_core::progress::mark_progress_active(&mut event.metadata, step);
+        if !detail.is_empty() {
+            openshell_core::progress::mark_progress_detail(&mut event.metadata, detail);
+        }
+        event
+    }
+
+    #[test]
+    fn waiting_to_schedule_updates_display_without_resetting_elapsed_and_clears_on_scheduled() {
+        let mut display = ProvisioningDisplay::new();
+        let mut wait_started = None;
+        for detail in [
+            "0/3 nodes are available: 3 Insufficient memory.",
+            "0/3 nodes are available: 3 Insufficient cpu.",
+            "",
+        ] {
+            assert!(handle_platform_progress_event(
+                &platform_event("FailedScheduling", detail),
+                Some(&mut display),
+                Instant::now()
+            ));
+            assert_eq!(
+                display.active_label(),
+                ProvisioningStep::WaitingToSchedule.active_label()
+            );
+            assert_eq!(display.active_detail, detail);
+            assert_eq!(
+                display.step_start,
+                *wait_started.get_or_insert(display.step_start)
+            );
+        }
+
+        let mut scheduled = platform_event("Scheduled", "");
+        openshell_core::progress::mark_progress_complete(
+            &mut scheduled.metadata,
+            PROGRESS_STEP_REQUESTING_SANDBOX,
+            "Sandbox allocated",
+        );
+        assert!(handle_platform_progress_event(
+            &scheduled,
+            Some(&mut display),
+            Instant::now()
+        ));
+        assert_eq!(
+            display.completed_steps,
+            vec![ProvisioningStep::RequestingSandbox]
+        );
+        assert_eq!(
+            display.active_label(),
+            ProvisioningStep::PullingSandboxImage.active_label()
+        );
+        assert_eq!(display.active_detail, "");
+        display.clear();
+    }
+
+    #[test]
+    fn scheduling_ignores_a_delayed_workload_wait_after_binding() {
+        let mut sandbox = pending_sandbox("Insufficient cpu");
+        let status = sandbox.status.as_mut().unwrap();
+        status.agent_pod = "alpha".into();
+        let mut wait = status.conditions.pop().unwrap();
+        wait.transition_time = Some(openshell_core::time::timestamp_from_millis(20).unwrap());
+        let mut progress = SchedulingProgress::default();
+        assert_eq!(progress.update_snapshot(&sandbox), (None, false));
+        let mut event = platform_event("Scheduled", "");
+        event.event_time = Some(openshell_core::time::timestamp_from_millis(30).unwrap());
+        let mut blocker = None;
+        clear_bound_workload_wait(&mut progress, &event, &sandbox, &mut blocker);
+        assert!(!progress.skip_event(&event, false));
+
+        sandbox.status.as_mut().unwrap().conditions.push(wait);
+        assert_eq!(progress.blocker_message(&sandbox), None);
+        assert_eq!(progress.update_snapshot(&sandbox), (None, false));
+        sandbox.status.as_mut().unwrap().conditions[0].reason = "SupervisorUnschedulable".into();
+        assert_eq!(
+            progress.update_snapshot(&sandbox),
+            (Some("Insufficient cpu"), true)
+        );
+        sandbox.status.as_mut().unwrap().conditions[0].reason = "Unschedulable".into();
+        assert_eq!(progress.update_snapshot(&sandbox).0, None);
+        sandbox.status.as_mut().unwrap().agent_pod = "beta".into();
+        assert_eq!(
+            progress.update_snapshot(&sandbox),
+            (Some("Insufficient cpu"), true)
+        );
+    }
+
+    #[test]
+    fn scheduling_milestones_clear_only_current_workload_waits_and_timeouts() {
+        for reason in ["Scheduled", "Pulling", "Pulled"] {
+            for supervisor in [false, true] {
+                let mut snapshot = pending_sandbox("Insufficient memory");
+                let wait = &mut snapshot.status.as_mut().unwrap().conditions[0];
+                if supervisor {
+                    wait.reason = "SupervisorUnschedulable".into();
+                }
+                wait.transition_time =
+                    Some(openshell_core::time::timestamp_from_millis(20).unwrap());
+                let mut progress = SchedulingProgress::default();
+                let mut blocker = provisioning_blocker_message(snapshot.status.as_ref());
+                let mut display = ProvisioningDisplay::new();
+                display.set_scheduling_notice(progress.update_snapshot(&snapshot).0);
+                let mut ev = platform_event(reason, "");
+                ev.event_time = Some(openshell_core::time::timestamp_from_millis(10).unwrap());
+                assert_eq!(
+                    clear_bound_workload_wait(&mut progress, &ev, &snapshot, &mut blocker),
+                    if supervisor {
+                        WorkloadMilestone::Unrelated
+                    } else {
+                        WorkloadMilestone::Stale
+                    }
+                );
+                assert!(blocker.is_some());
+                ev.event_time = Some(openshell_core::time::timestamp_from_millis(30).unwrap());
+                if clear_bound_workload_wait(&mut progress, &ev, &snapshot, &mut blocker)
+                    == WorkloadMilestone::Resolved
+                {
+                    display.set_scheduling_notice(None);
+                }
+                handle_platform_progress_event(&ev, Some(&mut display), Instant::now());
+                assert_eq!(
+                    display.spinner.message().contains("Insufficient memory"),
+                    supervisor
+                );
+                assert_eq!(blocker.is_some(), supervisor);
+                assert_eq!(progress.blocker_message(&snapshot), blocker);
+                assert_eq!(progress.update_snapshot(&snapshot).0.is_some(), supervisor);
+                if !supervisor {
+                    let status = snapshot.status.as_mut().unwrap();
+                    status.conditions[0].transition_time =
+                        Some(openshell_core::time::timestamp_from_millis(40).unwrap());
+                    assert_eq!(
+                        progress.update_snapshot(&snapshot),
+                        (Some("Insufficient memory"), true)
+                    );
+                }
+                assert!(progress.skip_event(&platform_event("FailedScheduling", "old"), true));
+                display.clear();
+            }
+        }
+    }
+
+    #[test]
+    fn pending_supervisor_overrides_workload_progress_until_snapshot_clears() {
+        for snapshot_first in [false, true] {
+            let mut d = ProvisioningDisplay::new();
+            let scheduled = platform_event("Scheduled", "");
+            let notice = "0/4 nodes are available: 4 Insufficient cpu.";
+            if snapshot_first {
+                d.set_scheduling_notice(Some(notice));
+            }
+            handle_platform_progress_event(&scheduled, Some(&mut d), Instant::now());
+            if !snapshot_first {
+                d.set_scheduling_notice(Some(notice));
+            }
+            assert_eq!(
+                d.active_label(),
+                ProvisioningStep::WaitingToSchedule.active_label()
+            );
+            assert!(d.spinner.message().contains(notice));
+            let pulled = platform_event("Pulled", "");
+            handle_platform_progress_event(&pulled, Some(&mut d), Instant::now());
+            assert!(d.spinner.message().contains(notice));
+            d.set_scheduling_notice(None);
+            assert_eq!(
+                d.active_label(),
+                ProvisioningStep::StartingSandbox.active_label()
+            );
+            assert!(!d.spinner.message().contains(notice));
+            d.clear();
+        }
+    }
+
+    #[test]
+    fn replay_after_cleared_snapshot_without_scheduled_event() {
+        for plain in [false, true] {
+            let mut progress = SchedulingProgress::default();
+            let failure = platform_event("FailedScheduling", "insufficient memory");
+            // An initial snapshot without a wait does not rule out a live failure.
+            assert!(!progress.update_notice(None));
+            assert!(!progress.skip_event(&failure, plain));
+            assert!(!progress.update_notice(Some("insufficient memory")));
+            assert!(progress.update_notice(None));
+            assert!(progress.skip_event(&failure, plain));
+            // A fresh snapshot can still report a supervisor wait.
+            assert!(progress.update_notice(Some("Insufficient cpu")));
+        }
+    }
+
+    #[test]
+    fn pending_supervisor_replay() {
+        let stale = platform_event("FailedScheduling", "Insufficient memory");
+        for plain in [true, false] {
+            for reason in ["SupervisorUnschedulable", "Unschedulable"] {
+                let mut progress = SchedulingProgress::default();
+                let mut current = pending_sandbox("Insufficient cpu");
+                current.status.as_mut().unwrap().conditions[0].reason = reason.into();
+                let notice = Some("Insufficient cpu");
+                assert_eq!(progress.update_snapshot(&current), (notice, true));
+                assert!(progress.skip_event(&stale, plain));
+                assert_eq!(progress.update_snapshot(&current), (notice, false));
+
+                current.status.as_mut().unwrap().conditions[0].message =
+                    "Insufficient nvidia.com/gpu".into();
+                assert_eq!(
+                    progress.update_snapshot(&current),
+                    (Some("Insufficient nvidia.com/gpu"), true)
+                );
+                current.status.as_mut().unwrap().conditions.clear();
+                assert_eq!(progress.update_snapshot(&current), (None, true));
+                assert!(progress.skip_event(&stale, plain));
+            }
+        }
+    }
+
+    #[test]
+    fn configuration_pending_is_not_itself_a_binding() {
+        let failure = platform_event("FailedScheduling", "Insufficient memory");
+        let mut current = pending_sandbox("");
+        current.status.as_mut().unwrap().conditions[0] = SandboxCondition {
+            r#type: "Ready".into(),
+            status: "False".into(),
+            reason: "ConfigurationPending".into(),
+            ..Default::default()
+        };
+        for (bound, started) in [(false, false), (true, false), (false, true)] {
+            let mut snapshot = current.clone();
+            if started {
+                snapshot.status.as_mut().unwrap().main_process_started_time =
+                    Some(openshell_core::time::timestamp_from_millis(1).unwrap());
+            }
+            if bound {
+                snapshot
+                    .status
+                    .as_mut()
+                    .unwrap()
+                    .conditions
+                    .push(SandboxCondition {
+                        r#type: CONDITION_POD_SCHEDULED.into(),
+                        status: "True".into(),
+                        ..Default::default()
+                    });
+            }
+            for plain in [false, true] {
+                let mut progress = SchedulingProgress::default();
+                assert_eq!(progress.update_snapshot(&snapshot), (None, false));
+                assert_eq!(progress.skip_event(&failure, plain), bound || started);
+            }
+        }
+    }
+
+    #[test]
+    fn bound_with_pending_config_distinguishes_ready_and_ordinary_read_failures() {
+        let failure = platform_event("FailedScheduling", "Insufficient memory");
+        for (reason, skip) in [
+            (CONDITION_REASON_READY_POD_READ_FAILED, true),
+            ("PodReadFailed", false),
+        ] {
+            let mut sandbox = pending_sandbox("");
+            let conditions = &mut sandbox.status.as_mut().unwrap().conditions;
+            conditions[0].status = "Unknown".into();
+            conditions[0].reason = reason.into();
+            conditions.push(SandboxCondition {
+                r#type: "Ready".into(),
+                status: "False".into(),
+                reason: "ConfigurationPending".into(),
+                ..Default::default()
+            });
+            for plain in [true, false] {
+                let mut progress = SchedulingProgress::default();
+                assert_eq!(progress.update_snapshot(&sandbox), (None, false));
+                assert_eq!(progress.skip_event(&failure, plain), skip);
+            }
+        }
+    }
+
+    #[test]
+    fn scheduling_snapshots_prevent_replay_from_restoring_a_cleared_wait() {
+        let wait = pending_sandbox("Insufficient memory");
+        let mut cleared = wait.clone();
+        cleared.status.as_mut().unwrap().conditions.clear();
+        let mut bound = wait.clone();
+        bound.status.as_mut().unwrap().conditions[0] = SandboxCondition {
+            r#type: CONDITION_POD_SCHEDULED.into(),
+            status: "True".into(),
+            ..Default::default()
+        };
+        let failure = platform_event("FailedScheduling", "Insufficient memory");
+        for plain in [false, true] {
+            // An empty first snapshot is inconclusive. A verified binding is not.
+            let mut unknown = SchedulingProgress::default();
+            assert_eq!(unknown.update_snapshot(&cleared), (None, false));
+            assert!(!unknown.skip_event(&failure, plain));
+
+            let mut progress = SchedulingProgress::default();
+            assert_eq!(progress.update_snapshot(&bound), (None, false));
+            assert!(progress.skip_event(&failure, plain));
+
+            let mut progress = SchedulingProgress::default();
+            let notice = Some("Insufficient memory");
+            assert_eq!(progress.update_snapshot(&wait), (notice, true));
+            assert_eq!(progress.update_snapshot(&wait), (notice, false));
+            assert_eq!(progress.update_snapshot(&cleared), (None, true));
+            assert!(progress.skip_event(&failure, plain));
+            let supervisor = pending_sandbox("Insufficient cpu");
+            assert_eq!(
+                progress.update_snapshot(&supervisor),
+                (Some("Insufficient cpu"), true)
+            );
+        }
+    }
+
+    #[test]
+    fn scheduling_ignores_replayed_failure_while_waiting_for_supervisor_session() {
+        let mut backend_ready = pending_sandbox("");
+        backend_ready.status.as_mut().unwrap().conditions[0] = SandboxCondition {
+            r#type: "Ready".into(),
+            status: "False".into(),
+            reason: "SupervisorNotConnected".into(),
+            message: "Backend ready; waiting for supervisor session".into(),
+            ..Default::default()
+        };
+        let failure = platform_event("FailedScheduling", "Insufficient memory");
+        for plain in [false, true] {
+            let mut progress = SchedulingProgress::default();
+            assert_eq!(progress.update_snapshot(&backend_ready), (None, false));
+            assert!(progress.skip_event(&failure, plain));
+            let wait = pending_sandbox("Insufficient cpu");
+            assert_eq!(
+                progress.update_snapshot(&wait),
+                (Some("Insufficient cpu"), true)
+            );
+        }
+    }
+
+    #[test]
+    fn scheduling_ignores_autoscaler_replays_before_and_after_binding() {
+        let mut bound = pending_sandbox("");
+        bound.status.as_mut().unwrap().conditions[0].status = "True".into();
+        for plain in [false, true] {
+            for reason in [
+                "NotTriggerScaleUp",
+                "TriggeredScaleUp",
+                "FailedToScaleUp",
+                "Nominated",
+            ] {
+                let mut progress = SchedulingProgress::default();
+                let mut notice = PlatformEvent {
+                    source: "kubernetes".into(),
+                    reason: reason.into(),
+                    message: openshell_core::driver_utils::WAITING_FOR_CAPACITY_MESSAGE.into(),
+                    ..Default::default()
+                };
+                assert!(progress.skip_event(&notice, plain));
+                let failure = platform_event("FailedScheduling", "Insufficient cpu");
+                assert!(!progress.skip_event(&failure, plain));
+                assert_eq!(progress.update_snapshot(&bound), (None, true));
+                assert!(progress.skip_event(&notice, plain));
+                assert!(progress.skip_event(&failure, plain));
+                notice.source = "custom".into();
+                assert!(!progress.skip_event(&notice, plain));
+            }
+        }
+    }
+
+    #[test]
+    fn replayed_scheduling_failure_cannot_undo_workload_binding() {
+        for plain in [false, true] {
+            for reason in ["Scheduled", "Pulling", "Pulled"] {
+                let mut progress = SchedulingProgress::default();
+                let failure = platform_event("FailedScheduling", "insufficient memory");
+                assert!(!progress.skip_event(&failure, plain));
+                assert_eq!(progress.skip_event(&failure, plain), plain);
+                assert!(!progress.skip_event(&platform_event(reason, ""), plain));
+                assert!(progress.skip_event(&failure, plain));
+                assert!(progress.update_notice(Some("Insufficient cpu")));
+            }
+        }
+    }
+
+    #[test]
+    fn custom_driver_scheduling_waits_require_an_explicit_step() {
+        let mut event = platform_event("FailedScheduling", "waiting for host lock");
+        event.source = "custom".into();
+        assert!(!is_provisioning_progress_event(&event));
+        openshell_core::progress::mark_progress_active(
+            &mut event.metadata,
+            PROGRESS_STEP_PULLING_IMAGE,
+        );
+        assert!(is_provisioning_progress_event(&event));
+        let mut progress = SchedulingProgress::default();
+        assert!(!progress.skip_event(&event, true));
+        assert!(!progress.skip_event(&event, true));
+    }
+
+    #[test]
+    fn waiting_to_schedule_events_do_not_extend_provisioning_idle_timeout() {
+        let mut failure = platform_event(
+            "FailedScheduling",
+            "Waiting for cluster capacity or a compatible node",
+        );
+        assert!(!is_provisioning_progress_event(&failure));
+        failure.metadata.clear();
+        failure.message.clear();
+        assert!(!is_provisioning_progress_event(&failure));
+        assert!(is_provisioning_progress_event(&platform_event(
+            "Pulling", ""
+        )));
+    }
+
+    #[test]
+    fn unscheduled_condition_summary_only_applies_to_provisioning_sandboxes() {
+        let mut sandbox = pending_sandbox("0/3 nodes are available:\n3 Insufficient memory.");
+        assert_eq!(
+            unscheduled_condition_summary(&sandbox).as_deref(),
+            Some("Unschedulable: 0/3 nodes are available: 3 Insufficient memory.")
+        );
+
+        sandbox.status.as_mut().unwrap().phase = SandboxPhase::Ready as i32;
+        assert!(unscheduled_condition_summary(&sandbox).is_none());
+
+        sandbox.status.as_mut().unwrap().phase = SandboxPhase::Provisioning as i32;
+        sandbox.status.as_mut().unwrap().conditions[0].status = "True".to_string();
+        assert!(unscheduled_condition_summary(&sandbox).is_none());
     }
 
     // helper for building input

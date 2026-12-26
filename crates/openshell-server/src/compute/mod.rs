@@ -33,6 +33,12 @@ use crate::tracing_bus::TracingLogBus;
 use futures::{Stream, StreamExt};
 #[cfg(any(unix, windows))]
 use hyper_util::rt::TokioIo;
+use openshell_core::driver_utils::{
+    CONDITION_POD_SCHEDULED, CONDITION_REASON_BOTH_POD_READS_FAILED,
+    CONDITION_REASON_POD_READ_FAILED, CONDITION_REASON_READY_POD_READ_FAILED,
+    CONDITION_REASON_SUPERVISOR_READ_FAILED, CONDITION_REASON_SUPERVISOR_UNSCHEDULABLE,
+    CONDITION_REASON_UNSCHEDULABLE,
+};
 use openshell_core::extension_protocol::{
     ExtensionFamily, NegotiatedExtension, gateway_metadata, negotiate,
 };
@@ -6319,7 +6325,13 @@ impl ComputeRuntime {
         {
             return Ok(());
         }
-        if !revalidate && !snapshot_needs_live_check(existing_phase, incoming) {
+        let needs_live_check = snapshot_needs_live_check(existing_phase, incoming);
+        if !needs_live_check && workload_wait_after_binding(existing_sandbox.as_ref(), incoming) {
+            // Leave this conflict to the version-checked reconciliation sweep.
+            // A driver lookup here would stall the watch for all sandboxes.
+            return Ok(());
+        }
+        if !revalidate && !needs_live_check {
             // Boxed so this update's future stays small for its callers.
             return Box::pin(self.apply_sandbox_update_locked(incoming, existing)).await;
         }
@@ -6382,6 +6394,7 @@ impl ComputeRuntime {
             }
             Ok(Some(_) | None) | Err(_)
                 if snapshot_needs_live_check(current_phase, incoming)
+                    || workload_wait_after_binding(current_sandbox.as_ref(), incoming)
                     || matches!(current_phase, SandboxPhase::Ready | SandboxPhase::Stopped) =>
             {
                 warn!(
@@ -6393,10 +6406,12 @@ impl ComputeRuntime {
             Ok(Some(_) | None) | Err(_) => incoming,
         };
 
-        // An init failure has no agent termination timestamp. Another replica
-        // may have replaced the runtime while the driver read was in flight.
+        // Neither an init failure nor a scheduling wait identifies the runtime
+        // generation. Another replica may have replaced it during the read.
         // A remote start can also own the previous pod before replacing it.
-        if (workspace_failure || driver_snapshot_reports_workspace_failure(incoming))
+        if (workspace_failure
+            || driver_snapshot_reports_workspace_failure(incoming)
+            || workload_wait_after_binding(current_sandbox.as_ref(), incoming))
             && (existing_phase != current_phase
                 || previous_version != existing.as_ref().map(|record| record.resource_version)
                 || (current_phase == SandboxPhase::Starting
@@ -8897,6 +8912,37 @@ fn apply_driver_snapshot(
     }
 
     if let (Some(status), Some(current_status)) = (status.as_mut(), sandbox.status.as_ref()) {
+        // Each driver snapshot starts from the sandbox resource, which does not
+        // contain the last scheduler observation. Only a failed read is inconclusive.
+        if old_phase == SandboxPhase::Provisioning
+            && phase == SandboxPhase::Provisioning
+            && status.agent_pod == current_status.agent_pod
+            && let Some(previous) = current_status.conditions.iter().find(|c| {
+                c.r#type == CONDITION_POD_SCHEDULED && matches!(c.status.as_str(), "True" | "False")
+            })
+            && let Some(observation) = status.conditions.iter_mut().find(|c| {
+                c.r#type == CONDITION_POD_SCHEDULED
+                    && match c.reason.as_str() {
+                        CONDITION_REASON_POD_READ_FAILED => {
+                            c.status == "Unknown"
+                                && (previous.status == "True"
+                                    || previous.reason == CONDITION_REASON_UNSCHEDULABLE)
+                        }
+                        CONDITION_REASON_SUPERVISOR_READ_FAILED => {
+                            matches!(c.status.as_str(), "True" | "Unknown")
+                                && previous.status == "False"
+                                && previous.reason == CONDITION_REASON_SUPERVISOR_UNSCHEDULABLE
+                        }
+                        CONDITION_REASON_READY_POD_READ_FAILED => {
+                            c.status == "Unknown" && previous.status == "True"
+                        }
+                        CONDITION_REASON_BOTH_POD_READS_FAILED => c.status == "Unknown",
+                        _ => false,
+                    }
+            })
+        {
+            observation.clone_from(previous);
+        }
         status
             .last_token_grant_failure
             .clone_from(&current_status.last_token_grant_failure);
@@ -9236,6 +9282,26 @@ pub fn apply_configuration_readiness(sandbox: &mut Sandbox) {
     provisioning_deadline::reconcile_readiness(sandbox, openshell_core::time::now_ms());
 }
 
+// An independent reconciliation can observe binding while a watch read is
+// still in flight. Only a fresh read can distinguish an old workload wait
+// from a replacement with the same name. A supervisor can still wait.
+fn workload_wait_after_binding(current: Option<&Sandbox>, incoming: &DriverSandbox) -> bool {
+    incoming.status.as_ref().is_some_and(|status| {
+        status.conditions.iter().any(|condition| {
+            condition.r#type == CONDITION_POD_SCHEDULED
+                && condition.status == "False"
+                && condition.reason == CONDITION_REASON_UNSCHEDULABLE
+        })
+    }) && current.is_some_and(|sandbox| {
+        sandbox.phase() == SandboxPhase::Provisioning as i32
+            && sandbox.status.as_ref().is_some_and(|status| {
+                status.conditions.iter().any(|condition| {
+                    condition.r#type == CONDITION_POD_SCHEDULED && condition.status == "True"
+                })
+            })
+    })
+}
+
 fn driver_snapshot_reports_workspace_failure(incoming: &DriverSandbox) -> bool {
     incoming.status.as_ref().is_some_and(|status| {
         status.conditions.iter().any(|condition| {
@@ -9349,6 +9415,13 @@ fn driver_snapshot_confirms_stopping(incoming: &DriverSandbox) -> bool {
 }
 
 fn ensure_supervisor_ready_status(status: &mut Option<SandboxStatus>) {
+    // The supervisor can connect before the driver reports that the pod bound.
+    if let Some(status) = status {
+        status.conditions.retain(|condition| {
+            !(condition.r#type == CONDITION_POD_SCHEDULED
+                && condition.status.eq_ignore_ascii_case("false"))
+        });
+    }
     upsert_ready_condition(
         status,
         SandboxCondition {
@@ -14464,6 +14537,203 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn scheduling_watch_defers_conflicting_waits_to_reconciliation() {
+        for pod in ["", "workload"] {
+            let driver = ControlledDriver::new();
+            let runtime = test_runtime(driver.clone()).await;
+            let sandbox = sandbox_record("sb-1", "sandbox-a", SandboxPhase::Provisioning);
+            runtime.store.put_message(&sandbox).await.unwrap();
+            let snapshot = |state: &str, reason: &str| {
+                let mut status =
+                    make_driver_status(make_driver_condition("DependenciesNotReady", ""));
+                status.instance_id = pod.into();
+                status.conditions.push(DriverCondition {
+                    r#type: "PodScheduled".into(),
+                    status: state.into(),
+                    reason: reason.into(),
+                    ..Default::default()
+                });
+                DriverSandbox {
+                    status: Some(status),
+                    ..ready_driver_sandbox("sb-1", "sandbox-a")
+                }
+            };
+            let bound = snapshot("True", "");
+            let wait = snapshot("False", "Unschedulable");
+            driver.set_get_outcome(ControlledGetOutcome::Sandbox(Box::new(bound.clone())));
+            runtime
+                .reconcile_snapshot_sandbox(bound.clone(), i64::MAX)
+                .await
+                .unwrap();
+            let scheduling = |sandbox: Sandbox| {
+                sandbox
+                    .status
+                    .unwrap()
+                    .conditions
+                    .into_iter()
+                    .find(|c| c.r#type == "PodScheduled")
+                    .unwrap()
+            };
+            assert_eq!(scheduling(stored_sandbox(&runtime).await).status, "True");
+            let calls = driver.get_calls();
+            runtime.apply_sandbox_update(wait.clone()).await.unwrap();
+            assert_eq!(driver.get_calls(), calls);
+            assert_eq!(scheduling(stored_sandbox(&runtime).await).status, "True");
+            for outcome in [
+                ControlledGetOutcome::Missing,
+                ControlledGetOutcome::Sandbox(Box::new(snapshot("Unknown", "PodReadFailed"))),
+            ] {
+                driver.set_get_outcome(outcome);
+                runtime
+                    .reconcile_snapshot_sandbox(wait.clone(), i64::MAX)
+                    .await
+                    .unwrap();
+                assert_eq!(scheduling(stored_sandbox(&runtime).await).status, "True");
+            }
+
+            // A separate supervisor may still need a node.
+            runtime
+                .apply_sandbox_update(snapshot("False", "SupervisorUnschedulable"))
+                .await
+                .unwrap();
+            assert_eq!(
+                scheduling(stored_sandbox(&runtime).await).reason,
+                "SupervisorUnschedulable"
+            );
+
+            // A live read can confirm a new workload wait under the same name.
+            runtime.apply_sandbox_update(bound).await.unwrap();
+            driver.set_get_outcome(ControlledGetOutcome::Sandbox(Box::new(wait.clone())));
+            runtime
+                .reconcile_snapshot_sandbox(wait, i64::MAX)
+                .await
+                .unwrap();
+            assert_eq!(
+                scheduling(stored_sandbox(&runtime).await).reason,
+                "Unschedulable"
+            );
+        }
+    }
+
+    #[test]
+    fn scheduling_wait_survives_only_inconclusive_reads_of_the_same_pod() {
+        let observation = |pod: &str, scheduling: Option<DriverCondition>| {
+            let mut status = make_driver_status(make_driver_condition("DependenciesNotReady", ""));
+            status.instance_id = pod.into();
+            status.conditions.extend(scheduling);
+            DriverSandbox {
+                status: Some(status),
+                ..ready_driver_sandbox("id", "sandbox")
+            }
+        };
+        let scheduled = |status: &str, reason: &str, message: &str| DriverCondition {
+            r#type: "PodScheduled".into(),
+            status: status.into(),
+            reason: reason.into(),
+            message: message.into(),
+            ..Default::default()
+        };
+        let wait = scheduled("False", "Unschedulable", "Insufficient memory");
+        let unknown = scheduled("Unknown", "PodReadFailed", "");
+        let supervisor_wait = scheduled("False", "SupervisorUnschedulable", "Insufficient memory");
+        let supervisor_timeout = scheduled("True", "SupervisorPodReadFailed", "");
+        let mut sandbox = Sandbox::default();
+        let waiting = |sandbox: &Sandbox| {
+            sandbox.status.as_ref().unwrap().conditions.iter().any(|c| {
+                c.r#type == "PodScheduled"
+                    && c.status == "False"
+                    && c.message == "Insufficient memory"
+            })
+        };
+        for (pod, initial, retry, retained) in [
+            (
+                "workload",
+                supervisor_wait.clone(),
+                supervisor_timeout.clone(),
+                true,
+            ),
+            (
+                "workload",
+                supervisor_wait.clone(),
+                scheduled("Unknown", "BothPodReadsFailed", ""),
+                true,
+            ),
+            ("workload", supervisor_wait.clone(), unknown.clone(), false),
+            // Before the resource has status, both snapshots have an empty instance ID.
+            ("", supervisor_wait, unknown.clone(), false),
+            ("", wait.clone(), unknown.clone(), true),
+            ("workload", wait.clone(), supervisor_timeout, false),
+            (
+                "workload",
+                wait.clone(),
+                scheduled("Unknown", "ReadyPodReadFailed", ""),
+                false,
+            ),
+        ] {
+            apply_driver_snapshot(&mut sandbox, &observation(pod, Some(initial)), false, false);
+            assert!(waiting(&sandbox));
+            apply_driver_snapshot(&mut sandbox, &observation(pod, Some(retry)), false, false);
+            assert_eq!(waiting(&sandbox), retained);
+            apply_driver_snapshot(
+                &mut sandbox,
+                &observation(pod, Some(scheduled("True", "", ""))),
+                false,
+                false,
+            );
+            assert!(!waiting(&sandbox));
+        }
+        for (pod, retry, bound) in [
+            ("workload", unknown.clone(), true),
+            (
+                "workload",
+                scheduled("Unknown", "ReadyPodReadFailed", ""),
+                true,
+            ),
+            (
+                "workload",
+                scheduled("Unknown", "BothPodReadsFailed", ""),
+                true,
+            ),
+            ("replacement", unknown.clone(), false),
+            (
+                "workload",
+                scheduled("Unknown", "SupervisorPodReadFailed", ""),
+                false,
+            ),
+        ] {
+            let initial = observation("workload", Some(scheduled("True", "", "")));
+            apply_driver_snapshot(&mut sandbox, &initial, false, false);
+            apply_driver_snapshot(&mut sandbox, &observation(pod, Some(retry)), false, false);
+            assert_eq!(
+                sandbox
+                    .status
+                    .as_ref()
+                    .unwrap()
+                    .conditions
+                    .iter()
+                    .any(|condition| {
+                        condition.r#type == "PodScheduled" && condition.status == "True"
+                    }),
+                bound
+            );
+        }
+        for next in [
+            observation("replacement", Some(unknown.clone())),
+            observation("workload", None),
+            observation("workload", Some(scheduled("True", "", ""))),
+        ] {
+            let initial = observation("workload", Some(wait.clone()));
+            apply_driver_snapshot(&mut sandbox, &initial, false, false);
+            assert!(waiting(&sandbox));
+            let retry = observation("workload", Some(unknown.clone()));
+            apply_driver_snapshot(&mut sandbox, &retry, false, false);
+            assert!(waiting(&sandbox));
+            apply_driver_snapshot(&mut sandbox, &next, false, false);
+            assert!(!waiting(&sandbox));
+        }
+    }
+
     #[test]
     fn public_status_reports_driver_identity_without_rewriting_policy_or_readiness() {
         let mut driver_status =
@@ -18985,6 +19255,26 @@ mod tests {
 
         let (shutdown_tx, watch_handle) = start_watch_loop(&runtime, &driver).await;
         let mut sandbox_b_rx = runtime.sandbox_watch_bus.subscribe("sb-b");
+        // The watch can still be delivering a wait from before A bound.
+        // It must not start another lookup ahead of B's deletion.
+        let mut bound = snapshot.clone();
+        let mut status = make_driver_status(make_driver_condition("DependenciesNotReady", ""));
+        status.conditions.push(DriverCondition {
+            r#type: "PodScheduled".into(),
+            status: "True".into(),
+            ..Default::default()
+        });
+        bound.status = Some(status);
+        runtime.apply_sandbox_update(bound.clone()).await.unwrap();
+        let wait = bound
+            .status
+            .as_mut()
+            .unwrap()
+            .conditions
+            .last_mut()
+            .unwrap();
+        wait.status = "False".into();
+        wait.reason = "Unschedulable".into();
         let reconcile_runtime = runtime.clone();
         let reconcile = tokio::spawn(async move {
             reconcile_runtime
@@ -18995,6 +19285,7 @@ mod tests {
             .await
             .expect("reconciliation did not reach the driver lookup");
 
+        driver.send_event(sandbox_watch_event(bound));
         driver.send_event(deleted_watch_event("sb-b"));
         tokio::time::timeout(Duration::from_secs(1), sandbox_b_rx.recv())
             .await
@@ -19300,25 +19591,62 @@ mod tests {
 
     #[tokio::test]
     async fn supervisor_session_connected_promotes_store_state_without_driver_refresh() {
-        let runtime = test_runtime(Arc::new(TestDriver::default())).await;
-        let sandbox = sandbox_record("sb-1", "sandbox-a", SandboxPhase::Provisioning);
-        runtime.store.put_message(&sandbox).await.unwrap();
+        use openshell_core::proto::{ConfigurationAdmissionState, SandboxConfigurationAdmission};
 
-        runtime
-            .supervisor_session_connected("sb-1", "test-generation")
-            .await
-            .unwrap();
+        for pending in [false, true] {
+            let runtime = test_runtime(Arc::new(TestDriver::default())).await;
+            let mut sandbox = sandbox_record("sb-1", "sandbox-a", SandboxPhase::Provisioning);
+            sandbox
+                .status
+                .as_mut()
+                .unwrap()
+                .conditions
+                .push(SandboxCondition {
+                    r#type: "PodScheduled".into(),
+                    status: "False".into(),
+                    reason: "Unschedulable".into(),
+                    message: "0/4 nodes are available: 4 Insufficient cpu.".into(),
+                    ..Default::default()
+                });
+            if pending {
+                sandbox.status.as_mut().unwrap().configuration_admission =
+                    Some(SandboxConfigurationAdmission {
+                        state: ConfigurationAdmissionState::Pending.into(),
+                        ..Default::default()
+                    });
+            }
+            runtime.store.put_message(&sandbox).await.unwrap();
 
-        let stored = runtime
-            .store
-            .get_message::<Sandbox>("sb-1")
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            SandboxPhase::try_from(stored.phase()).unwrap(),
-            SandboxPhase::Ready
-        );
+            runtime
+                .supervisor_session_connected("sb-1", "test-generation")
+                .await
+                .unwrap();
+
+            let stored = runtime
+                .store
+                .get_message::<Sandbox>("sb-1")
+                .await
+                .unwrap()
+                .unwrap();
+            let phase = if pending {
+                SandboxPhase::Provisioning
+            } else {
+                SandboxPhase::Ready
+            };
+            assert_eq!(SandboxPhase::try_from(stored.phase()).unwrap(), phase);
+            let status = stored.status.unwrap();
+            assert!(status.main_process_started_time.is_some());
+            if pending {
+                assert!(status.conditions.iter().any(|condition| {
+                    condition.r#type == "Ready"
+                        && condition.status == "False"
+                        && condition.reason == "ConfigurationPending"
+                }));
+            }
+            assert!(!status.conditions.iter().any(|condition| {
+                condition.r#type == "PodScheduled" && condition.status == "False"
+            }));
+        }
     }
 
     #[tokio::test]
