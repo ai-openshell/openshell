@@ -4293,6 +4293,70 @@ credentials:
     }
 
     #[test]
+    fn snowflake_profile_limits_body_rewrite_to_the_sign_in_post() {
+        use openshell_core::policy_l7::selector_ports;
+        use openshell_core::proto::{NetworkAccessPreset, NetworkEnforcementMode};
+
+        const SIGN_IN_PATH: &str = "/session/v1/login-request";
+
+        let profile = example_profile("snowflake").to_proto();
+        assert_eq!(profile.category, ProviderProfileCategory::Data as i32);
+        assert_eq!(profile.discovery.unwrap().credentials, ["token"]);
+        assert_eq!(profile.credentials.len(), 1);
+        let token = &profile.credentials[0];
+        assert_eq!(token.env_vars, ["SNOWFLAKE_TOKEN"]);
+        assert!(token.required);
+        assert!(token.refresh.is_none());
+        assert!(token.token_grant.is_none());
+        // Omitting placement would also allow substitution in Authorization.
+        assert_eq!(token.auth_style, "path");
+        assert_eq!(token.path_template, "/openshell-unused/{credential}");
+        assert!(token.header_name.is_empty());
+        assert!(token.query_param.is_empty());
+
+        assert_eq!(
+            profile
+                .binaries
+                .iter()
+                .map(|binary| binary.path.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "/sandbox/coco-*/cortex",
+                "/sandbox/.local/share/cortex/*/cortex",
+            ]
+        );
+
+        // Every endpoint in the profile receives the same credential binding.
+        assert_eq!(profile.endpoints.len(), 1);
+        let sign_in = &profile.endpoints[0];
+        assert_eq!(sign_in.host, "myorg-myaccount.snowflakecomputing.com");
+        assert_eq!(selector_ports(sign_in), [443]);
+        assert_eq!(sign_in.path, SIGN_IN_PATH);
+        assert_eq!(sign_in.protocol, "rest");
+        assert_eq!(sign_in.enforcement, NetworkEnforcementMode::Enforce as i32);
+        assert_eq!(sign_in.access, NetworkAccessPreset::Unspecified as i32);
+        assert!(sign_in.request_body_credential_rewrite);
+        assert!(!sign_in.websocket_credential_rewrite);
+        assert!(!sign_in.allow_uninspected_credentials);
+        assert!(sign_in.credential_signing.is_empty());
+
+        assert_eq!(sign_in.rules.len(), 1);
+        let allow = sign_in.rules[0].allow.as_ref().expect("sign-in allow rule");
+        assert_eq!(allow.method, "POST");
+        assert_eq!(allow.path, SIGN_IN_PATH);
+        assert!(allow.query.is_empty());
+
+        let mut denied = Vec::new();
+        for rule in &sign_in.deny_rules {
+            assert_eq!(rule.path, SIGN_IN_PATH);
+            assert!(rule.query.is_empty());
+            denied.push(rule.method.as_str());
+        }
+        denied.sort_unstable();
+        assert_eq!(denied, ["DELETE", "GET", "HEAD", "OPTIONS", "PATCH", "PUT"]);
+    }
+
+    #[test]
     fn credential_env_vars_are_deduplicated_in_profile_order() {
         let profile = example_profile("claude-code");
         assert_eq!(
