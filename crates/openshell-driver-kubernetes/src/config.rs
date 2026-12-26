@@ -581,6 +581,8 @@ pub struct TrustedSidecarConfig {
 pub struct KubernetesComputeConfig {
     /// Experimental, administrator-approved injected sidecar; absent by default.
     pub trusted_sidecar: Option<TrustedSidecarConfig>,
+    /// Manage the namespace-wide allow-all egress policy for supervisor Pods.
+    pub create_supervisor_allow_all_egress_policy: bool,
     /// Limits for template-driven spare capacity.
     pub warm_pool: WarmPoolSettings,
     /// Supervise new sandbox generations with one supervisor shared by the
@@ -830,6 +832,7 @@ impl Default for KubernetesComputeConfig {
         Self {
             trusted_sidecar: None,
             warm_pool: WarmPoolSettings::default(),
+            create_supervisor_allow_all_egress_policy: true,
             supervisor_topology: None,
             shared_supervisor: None,
             workspace_mode: WorkspaceMode::default(),
