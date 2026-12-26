@@ -50,6 +50,12 @@ replacement starts a new supervisor and main process. It retains the sandbox
 identity and configuration; filesystem persistence follows the compute driver's stop and
 start behavior. It does not restore process memory or terminal history.
 
+If the driver reports a terminal failure while provisioning the replacement,
+the sandbox enters `Error` with the driver's reason and message. A stop or
+start RPC that returns `NotFound` also ends the restart. For other RPC errors,
+the gateway retries with backoff while the restart is pending. There is no
+attempt limit because a temporary driver outage can outlast a fixed retry budget.
+
 On Kubernetes, the restart policy also applies when the workload container
 stops before the supervisor reports a result, such as when it exceeds its
 memory limit. When the supervisor disconnects, OpenShell waits 30 seconds for
