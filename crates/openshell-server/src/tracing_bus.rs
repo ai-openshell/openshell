@@ -8,14 +8,21 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use openshell_core::proto::{SandboxLogLine, SandboxStreamEvent};
-use openshell_ocsf::OCSF_TARGET;
+use openshell_ocsf::{OCSF_TARGET, OcsfEvent, StatusId};
 use tokio::sync::broadcast;
 use tracing::{Event, Subscriber};
 use tracing_subscriber::Layer;
 use tracing_subscriber::layer::Context;
 use uuid::Uuid;
 
+use crate::auth::authenticator::AuthMechanism;
 use crate::watch_cursor::WatchCursor;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LogBufferPolicy {
+    CreateIfMissing,
+    ExistingOnly,
+}
 
 /// Bus that publishes server log lines keyed by sandbox id.
 #[derive(Debug, Clone)]
@@ -490,17 +497,32 @@ impl TracingLogBus {
             // cursor space.
             cursor: String::new(),
         };
-        self.publish(&log.sandbox_id, evt, Self::DEFAULT_TAIL);
+        self.publish(
+            &log.sandbox_id,
+            evt,
+            Self::DEFAULT_TAIL,
+            LogBufferPolicy::CreateIfMissing,
+        );
     }
 
     /// Default tail buffer capacity (lines per sandbox).
     const DEFAULT_TAIL: usize = 2000;
 
-    fn publish(&self, sandbox_id: &str, mut event: SandboxStreamEvent, tail_cap: usize) {
+    fn publish(
+        &self,
+        sandbox_id: &str,
+        mut event: SandboxStreamEvent,
+        tail_cap: usize,
+        policy: LogBufferPolicy,
+    ) {
         // Hold the cursor space across the tail insert so a teardown cannot
         // reset the counter between allocation and insertion. Lock order is
         // allocator -> bus map, matching `remove` and `close`.
         let mut spaces = self.seq.lock();
+        let mut inner = self.inner.lock().expect("tracing bus lock poisoned");
+        if policy == LogBufferPolicy::ExistingOnly && !inner.per_id.contains_key(sandbox_id) {
+            return;
+        }
         // A closed space is over: drop the event instead of allocating a
         // cursor and re-creating the buffers `close` freed.
         let Some((epoch, seq)) = SeqAllocator::next_locked(&mut spaces, sandbox_id) else {
@@ -508,7 +530,6 @@ impl TracingLogBus {
         };
         event.cursor = WatchCursor::new(epoch, seq).encode();
 
-        let mut inner = self.inner.lock().expect("tracing bus lock poisoned");
         inner
             .per_id
             .entry(sandbox_id.to_string())
@@ -531,6 +552,7 @@ where
         let meta = event.metadata();
         let mut visitor = LogVisitor::default();
         event.record(&mut visitor);
+        let mut policy = LogBufferPolicy::CreateIfMissing;
 
         if meta.target() == OCSF_TARGET
             && let Some(ocsf) = openshell_ocsf::clone_current_event()
@@ -539,6 +561,16 @@ where
             // trusted context identity, never by request-supplied resources.
             visitor.sandbox_id = ocsf.sandbox_id().map(str::to_string);
             visitor.message = Some(ocsf.format_shorthand());
+            if matches!(
+                &ocsf,
+                OcsfEvent::Authentication(auth)
+                    if auth.base.status == Some(StatusId::Failure)
+                        && auth.auth_protocol_label.as_deref() == Some(AuthMechanism::SandboxJwt.as_str())
+            ) {
+                // The signed subject can name a deleted sandbox whose buffer
+                // this replica never had or already closed.
+                policy = LogBufferPolicy::ExistingOnly;
+            }
         }
 
         let Some(sandbox_id) = visitor.sandbox_id else {
@@ -566,7 +598,8 @@ where
             // cursor space.
             cursor: String::new(),
         };
-        self.bus.publish(&sandbox_id, evt, self.default_tail);
+        self.bus
+            .publish(&sandbox_id, evt, self.default_tail, policy);
     }
 }
 
@@ -708,6 +741,49 @@ mod tests {
             assert!(bus.tail("", 10).is_empty());
             assert!(receiver.try_recv().is_err());
         }
+    }
+
+    #[test]
+    fn sandbox_token_failures_only_route_to_existing_log_buffers() {
+        use openshell_ocsf::{AuthenticationBuilder, Service, StatusId, User};
+        use tracing_subscriber::prelude::*;
+
+        let bus = TracingLogBus::new();
+        let mut watched = bus.subscribe("sb-watched");
+        bus.close("sb-closed");
+        let capture = openshell_ocsf::test_support::OcsfCapture::default();
+        let subscriber = tracing_subscriber::registry()
+            .with(bus.layer())
+            .with(capture.clone());
+
+        let sandbox_ids = ["sb-watched", "sb-unseen", "sb-closed"];
+        tracing::subscriber::with_default(subscriber, || {
+            for sandbox_id in sandbox_ids {
+                let ctx = crate::gateway_ocsf::context(sandbox_id, "");
+                openshell_ocsf::ocsf_emit!(
+                    AuthenticationBuilder::new(
+                        &ctx,
+                        User::unidentified(),
+                        Service::new("openshell-gateway"),
+                    )
+                    .auth_protocol_other("sandbox_jwt")
+                    .status(StatusId::Failure)
+                    .status_detail("unknown_identity")
+                    .build()
+                );
+            }
+        });
+
+        let events = capture.events();
+        assert_eq!(events.len(), sandbox_ids.len());
+        for (event, sandbox_id) in events.iter().zip(sandbox_ids) {
+            assert_eq!(event.sandbox_id(), Some(sandbox_id));
+        }
+        assert!(watched.try_recv().is_ok());
+        assert_eq!(bus.tail("sb-watched", 10).len(), 1);
+        assert!(!bus.inner.lock().unwrap().per_id.contains_key("sb-unseen"));
+        assert!(!bus.seq.lock().contains_key("sb-unseen"));
+        assert!(bus.tail("sb-closed", 10).is_empty());
     }
 
     fn make_log_event(sandbox_id: &str, message: &str) -> SandboxLogLine {

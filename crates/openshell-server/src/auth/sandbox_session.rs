@@ -718,6 +718,24 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn identity_lookup_rejections_carry_no_audit_attribution() {
+        let store = Store::connect("sqlite::memory:").await.expect("store");
+
+        let error = authorize_persisted(&store, &principal(1, Uuid::from_u128(1)))
+            .await
+            .expect_err("a deleted sandbox's token must be rejected");
+        assert_eq!(error.reason, AuthFailureReason::UnknownIdentity);
+        assert!(error.authenticated_sandbox_id().is_none());
+
+        let request_hash = RefreshRequestHash::from_extension_services(&[]).expect("hash");
+        let error = authorize_refresh(&store, &principal(1, Uuid::from_u128(1)), &request_hash, 1)
+            .await
+            .expect_err("a deleted sandbox's token must not refresh");
+        assert_eq!(error.reason, AuthFailureReason::UnknownIdentity);
+        assert!(error.authenticated_sandbox_id().is_none());
+    }
+
+    #[tokio::test]
     async fn shared_identity_authorizes_every_replica_and_revokes_old_epochs() {
         let store = Store::connect("sqlite::memory:").await.expect("store");
         persist_sandbox(&store, SandboxPhase::Ready).await;
@@ -734,6 +752,7 @@ mod tests {
             .expect_err("a different token lineage must be rejected");
         assert_eq!(error.status.code(), tonic::Code::Unauthenticated);
         assert_eq!(error.reason, AuthFailureReason::StaleIdentity);
+        assert_eq!(error.authenticated_sandbox_id(), None);
 
         store
             .update_message_cas::<Sandbox, _>("sandbox-a", 0, |sandbox| {
