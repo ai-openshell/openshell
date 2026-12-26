@@ -2367,7 +2367,7 @@ where
                 continue;
             }
             let label = match condition.r#type.as_str() {
-                "Ready" => "Ready:",
+                "Ready" => "Not ready:",
                 "ConfigurationReady" | "DesiredConfigurationReady" => "Configuration:",
                 _ => continue,
             };
