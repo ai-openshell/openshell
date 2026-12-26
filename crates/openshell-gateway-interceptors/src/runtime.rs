@@ -4,6 +4,8 @@
 //! Gateway request evaluation and interceptor execution.
 
 use std::collections::BTreeMap;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -11,6 +13,7 @@ use json_patch::{PatchOperation, patch};
 use metrics::{counter, histogram};
 use openshell_core::config::GatewayInterceptorConfig;
 use openshell_core::extension_protocol::NegotiatedExtension;
+use openshell_core::proto::datamodel::v1::ObjectMeta;
 use openshell_core::proto::gateway_interceptor::v1::{
     InterceptorEvaluation, InterceptorResult, JsonPatch, ModifyOperationEvaluation,
     PostCommitEvaluation, ValidateEvaluation, interceptor_evaluation,
@@ -27,6 +30,24 @@ use crate::profile_source::GatewayInterceptorProfileSource;
 use crate::{InterceptorError, ProtoJsonCodec, Result, routes};
 
 const GRPC_HEADER_LEN: usize = 5;
+const OBJECT_META_TYPE: &str = "openshell.datamodel.v1.ObjectMeta";
+
+/// Current metadata of the existing objects an operation touches, keyed by
+/// object kind, such as `sandbox` or `provider`.
+pub type CurrentObjects = BTreeMap<&'static str, ObjectMeta>;
+
+/// Future returned by [`CurrentStateSource::load`].
+pub type CurrentStateFuture<'a> =
+    Pin<Box<dyn Future<Output = std::result::Result<Option<CurrentObjects>, Status>> + Send + 'a>>;
+
+/// Loads the current metadata of the objects a validated operation touches.
+pub trait CurrentStateSource: Send + Sync {
+    /// Load metadata for `operation`, the encoded request message after the
+    /// `modify_operation` phase. Return `None` when the method does not touch
+    /// existing objects, and omit objects that do not exist.
+    fn load<'a>(&'a self, selector: &'a RpcSelector, operation: &'a [u8])
+    -> CurrentStateFuture<'a>;
+}
 
 #[derive(Debug, Clone)]
 pub struct GatewayInterceptorRuntime {
@@ -124,6 +145,20 @@ impl GatewayInterceptorRuntime {
         body: &[u8],
         context: &EvaluationContext,
     ) -> std::result::Result<InterceptedRequest, Status> {
+        self.evaluate_request_with_current_state(path, body, context, None)
+            .await
+    }
+
+    /// Evaluate a request and, when the method has `validate` bindings, send
+    /// the metadata that `current_state` loads after `modify_operation` as
+    /// `ValidateEvaluation.current_state`.
+    pub async fn evaluate_request_with_current_state(
+        &self,
+        path: &str,
+        body: &[u8],
+        context: &EvaluationContext,
+        current_state: Option<&dyn CurrentStateSource>,
+    ) -> std::result::Result<InterceptedRequest, Status> {
         let selector = RpcSelector::from_grpc_path(path)
             .ok_or_else(|| Status::invalid_argument("invalid gRPC method path"))?;
         let input_type = self
@@ -148,8 +183,26 @@ impl GatewayInterceptorRuntime {
                 context,
             )
             .await?;
+        let validate_context = match current_state {
+            Some(source) if self.plan.has_binding(&selector, Phase::Validate) => {
+                let objects = source.load(&selector, &operation.encoded).await?;
+                let mut context = context.clone();
+                context.validate_current_state = objects
+                    .map(|objects| current_state_json(&self.codec, &objects))
+                    .transpose()
+                    .map_err(|err| Status::internal(err.to_string()))?;
+                Some(context)
+            }
+            _ => None,
+        };
         operation = self
-            .evaluate_phase(&selector, Phase::Validate, &input_type, operation, context)
+            .evaluate_phase(
+                &selector,
+                Phase::Validate,
+                &input_type,
+                operation,
+                validate_context.as_ref().unwrap_or(context),
+            )
             .await?;
 
         let encoded_operation = self
@@ -288,6 +341,18 @@ fn apply_evaluation_result(
         emit_evaluation_log(plan, result, "allow", 0);
         Ok(operation)
     }
+}
+
+/// Render object metadata as protobuf JSON keyed by object kind.
+fn current_state_json(codec: &ProtoJsonCodec, objects: &CurrentObjects) -> Result<Value> {
+    let mut state = Map::new();
+    for (kind, metadata) in objects {
+        state.insert(
+            (*kind).to_string(),
+            codec.decode_message_to_json(OBJECT_META_TYPE, metadata)?,
+        );
+    }
+    Ok(Value::Object(state))
 }
 
 fn validate_patch_visibility(
@@ -951,6 +1016,59 @@ mod tests {
             panic!("expected post_commit payload");
         };
         assert_eq!(payload.committed_response, Some(operation));
+    }
+
+    #[test]
+    fn current_state_renders_object_metadata_as_protobuf_json_by_kind() {
+        let codec = ProtoJsonCodec::openshell().unwrap();
+        let objects = CurrentObjects::from([
+            (
+                "sandbox",
+                ObjectMeta {
+                    id: "sb-1".into(),
+                    name: "dev-1".into(),
+                    workspace: "agents".into(),
+                    labels: HashMap::from([("owner".into(), "user-42".into())]),
+                    resource_version: 12,
+                    ..ObjectMeta::default()
+                },
+            ),
+            (
+                "provider",
+                ObjectMeta {
+                    id: "pr-1".into(),
+                    name: "llm".into(),
+                    workspace: "agents".into(),
+                    resource_version: 3,
+                    ..ObjectMeta::default()
+                },
+            ),
+        ]);
+
+        let state = current_state_json(&codec, &objects).unwrap();
+
+        assert_eq!(
+            state,
+            json!({
+                "sandbox": {
+                    "id": "sb-1",
+                    "name": "dev-1",
+                    "workspace": "agents",
+                    "labels": {"owner": "user-42"},
+                    "resourceVersion": "12",
+                },
+                "provider": {
+                    "id": "pr-1",
+                    "name": "llm",
+                    "workspace": "agents",
+                    "resourceVersion": "3",
+                },
+            })
+        );
+        assert_eq!(
+            current_state_json(&codec, &CurrentObjects::new()).unwrap(),
+            json!({})
+        );
     }
 
     #[tokio::test]
