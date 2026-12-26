@@ -3434,7 +3434,7 @@ async fn handle_start_sandbox_inner(
         .start_sandbox_authenticated(
             &workspace,
             &name,
-            state.sandbox_session_jwt_authority.as_deref(),
+            state.sandbox_session_jwt_authority.clone(),
         )
         .await?;
     let remote_authority =
@@ -3558,7 +3558,7 @@ async fn handle_resume_sandbox_inner(
             &workspace,
             &name,
             req.restart_if_restore_fails,
-            state.sandbox_session_jwt_authority.as_deref(),
+            state.sandbox_session_jwt_authority.clone(),
         )
         .await?;
     let remote_authority =
