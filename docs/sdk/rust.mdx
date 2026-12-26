@@ -118,6 +118,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
+Use `watch_sandbox_status(name)` to display provisioning progress in a long-running
+client. It streams the current `SandboxRef` and later status snapshots. Read
+`phase` for the lifecycle state, `conditions` for gateway or platform reasons
+and messages, and `provisioning` for attempt timing and timeout details. For a
+one-time status check, the same fields are available through `get_sandbox(name)`.
+Older gateways may omit the details. Use `client.workspace("team")` for a named
+workspace.
+
 Use `raw_grpc_fresh()` for RPCs that the curated API does not yet wrap. The raw
 client returns generated protobuf types and requires callers to assemble full
 requests.
