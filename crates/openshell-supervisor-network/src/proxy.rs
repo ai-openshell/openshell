@@ -27,7 +27,7 @@ use crate::policy_dns::{
     ConnectLookupError, MappingLookup, MappingLookupError, PolicyDnsService, TrustedResolver,
 };
 use crate::policy_engine::PolicyEngine;
-use crate::policy_local::{POLICY_LOCAL_HOST, PolicyLocalContext};
+use crate::policy_local::PolicyLocalContext;
 use crate::policy_types::{NetworkAction, PolicyGenerationGuard};
 use crate::telemetry::egress_emit;
 use crate::upstream_proxy::{self, UpstreamProxyConfig};
@@ -40,8 +40,9 @@ use openshell_core::endpoint_status::{
     EndpointObservationContext, EndpointObservationSender, EndpointResult,
 };
 use openshell_core::net::{
+    BLOCKED_CONTROL_PLANE_PORTS, POLICY_LOCAL_ADDRESS, POLICY_LOCAL_HOST,
     connect_tcp_nodelay_best_effort, is_always_blocked_ip, is_internal_ip, is_link_local_ip,
-    set_tcp_nodelay_best_effort,
+    normalize_host_lookup_key, set_tcp_nodelay_best_effort,
 };
 use openshell_core::policy::ProxyPolicy;
 use openshell_core::provider_credentials::ProviderCredentialState;
@@ -276,16 +277,6 @@ fn emit_credential_endpoint_mismatch(
         crate::telemetry::emit_decision([event, finding], Some(connect_span));
     }
 }
-
-/// Hostnames injected by compute drivers as `/etc/hosts` aliases for the host
-/// machine. Traffic to these names is eligible for the trusted-gateway SSRF
-/// exemption when the resolved IP matches the driver-injected value read from
-/// `/etc/hosts` at proxy startup.
-pub(crate) const HOST_GATEWAY_ALIASES: &[&str] = &[
-    "host.openshell.internal",
-    "host.containers.internal",
-    "host.docker.internal",
-];
 
 /// Cloud instance metadata IPs that are NEVER exempted from SSRF blocking,
 /// even when they coincidentally match a host-gateway alias resolution.
@@ -748,7 +739,7 @@ async fn preauthorize_transparent_open(
             }),
         ));
     }
-    if destination.ip() == IpAddr::V4(crate::policy_dns::POLICY_LOCAL_ADDRESS) {
+    if destination.ip() == IpAddr::V4(POLICY_LOCAL_ADDRESS) {
         if destination.port() != 80 || !has_policy_local {
             emit_staged_transparent_denial(
                 destination,
@@ -2932,7 +2923,7 @@ async fn handle_mediated_connection(
             if openshell_core::google_cloud::is_metadata_destination(destination) {
                 metadata_transparent = true;
                 (None, None, None)
-            } else if destination.ip() == IpAddr::V4(crate::policy_dns::POLICY_LOCAL_ADDRESS)
+            } else if destination.ip() == IpAddr::V4(POLICY_LOCAL_ADDRESS)
                 && destination.port() == 80
             {
                 policy_local_transparent = true;
@@ -4633,23 +4624,6 @@ fn implicit_allowed_ips_for_ip_host(host: &str) -> Vec<String> {
     }
 }
 
-fn normalize_host_lookup_key(host: &str) -> &str {
-    let h = host
-        .strip_prefix('[')
-        .and_then(|trimmed| trimmed.strip_suffix(']'))
-        .unwrap_or(host);
-    h.strip_suffix('.').unwrap_or(h)
-}
-
-/// Returns `true` if `host` is one of the well-known driver-injected aliases
-/// for the host machine (e.g. `host.openshell.internal`).
-pub(crate) fn is_host_gateway_alias(host: &str) -> bool {
-    let h = normalize_host_lookup_key(host);
-    HOST_GATEWAY_ALIASES
-        .iter()
-        .any(|alias| alias.eq_ignore_ascii_case(h))
-}
-
 /// Returns `true` if `ip` is a known cloud instance metadata endpoint that
 /// must never be exempted from SSRF blocking.
 ///
@@ -5186,17 +5160,6 @@ async fn resolve_and_check_declared_endpoint(
 /// CIDRs broader than /16 (65,536+ addresses) may unintentionally expose
 /// control-plane services on the same network.
 const MIN_SAFE_PREFIX_LEN: u8 = 16;
-
-/// Ports that are always blocked in `resolve_and_check_allowed_ips`, even
-/// when the resolved IP matches an `allowed_ips` entry.  These ports belong
-/// to control-plane services that should never be reachable from a sandbox.
-const BLOCKED_CONTROL_PLANE_PORTS: &[u16] = &[
-    2379,  // etcd client
-    2380,  // etcd peer
-    6443,  // Kubernetes API server
-    10250, // kubelet API
-    10255, // kubelet read-only
-];
 
 /// Parse CIDR/IP strings into `IpNet` values, rejecting invalid entries and
 /// entries that overlap always-blocked ranges (loopback, link-local,
@@ -8096,6 +8059,7 @@ fn is_benign_relay_error(err: &miette::Report) -> bool {
     reason = "Test code: test fixtures and explicit control-flow markers are idiomatic in tests."
 )]
 mod tests {
+    use openshell_core::net::is_host_gateway_alias;
     mod destination_policy;
     mod ipv4_mapped;
     mod request_attribution;
@@ -10544,7 +10508,7 @@ process: { run_as_user: sandbox, run_as_group: sandbox }
 
     #[tokio::test]
     async fn staged_policy_local_open_reaches_the_sandbox_scoped_api() {
-        let addr = crate::policy_dns::POLICY_LOCAL_ADDRESS;
+        let addr = POLICY_LOCAL_ADDRESS;
         for ip in [IpAddr::V4(addr), IpAddr::V6(addr.to_ipv6_mapped())] {
             let response = staged_sandbox_local_request(
                 SocketAddr::new(ip, 80),
@@ -10557,7 +10521,7 @@ process: { run_as_user: sandbox, run_as_group: sandbox }
     }
 
     fn sandbox_local_destination() -> SocketAddr {
-        SocketAddr::new(IpAddr::V4(crate::policy_dns::POLICY_LOCAL_ADDRESS), 80)
+        SocketAddr::new(IpAddr::V4(POLICY_LOCAL_ADDRESS), 80)
     }
 
     /// A sandbox-local context with no gateway, whose gateway has child
