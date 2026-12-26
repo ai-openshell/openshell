@@ -3772,3 +3772,118 @@ async fn watch_logs_addresses_the_sandbox_by_canonical_name() {
         );
     }
 }
+
+fn status_event(
+    name: &str,
+    phase: proto::SandboxPhase,
+    detailed: bool,
+) -> proto::SandboxStreamEvent {
+    let mut sandbox = sandbox_with_phase(name, phase);
+    if detailed {
+        let status = sandbox.status.as_mut().unwrap();
+        status.conditions = vec![proto::SandboxCondition {
+            r#type: "Ready".into(),
+            status: "False".into(),
+            reason: "ImagePullBackOff".into(),
+            message: "pull failed".into(),
+            transition_time: openshell_core::time::timestamp_from_millis(5_000).ok(),
+        }];
+        status.provisioning = Some(proto::SandboxProvisioning {
+            deadline: openshell_core::time::timestamp_from_millis(9_000).ok(),
+            timeout_time: openshell_core::time::timestamp_from_millis(8_000).ok(),
+            ..Default::default()
+        });
+    }
+    proto::SandboxStreamEvent {
+        payload: Some(proto::sandbox_stream_event::Payload::Sandbox(sandbox)),
+        cursor: String::new(),
+    }
+}
+
+#[tokio::test]
+async fn watch_sandbox_status_yields_conditions_and_provisioning() {
+    for workspace in ["default", "production"] {
+        let state = Arc::new(MockState {
+            phase_sequence: vec![proto::SandboxPhase::Ready],
+            watch_script: vec![WatchDial {
+                events: vec![
+                    status_event("watched", proto::SandboxPhase::Provisioning, false),
+                    log_event(1, "ignored"),
+                    status_event("watched", proto::SandboxPhase::Error, true),
+                ],
+                end: DialEnd::Clean,
+            }],
+            ..Default::default()
+        });
+        let endpoint = start_mock(state.clone()).await;
+        let client = connect(&endpoint).await;
+        let scoped = client.workspace(workspace);
+        let mut stream: std::pin::Pin<Box<dyn tokio_stream::Stream<Item = _>>> =
+            if workspace == "default" {
+                Box::pin(client.watch_sandbox_status("watched"))
+            } else {
+                Box::pin(scoped.watch_sandbox_status("watched"))
+            };
+
+        let first = stream.next().await.unwrap().unwrap();
+        assert_eq!(first.phase, SandboxPhase::Provisioning, "{workspace}");
+        assert!(first.conditions.is_empty(), "{workspace}");
+        assert!(first.provisioning.is_none(), "{workspace}");
+
+        let second = stream.next().await.unwrap().unwrap();
+        assert_eq!(second.phase, SandboxPhase::Error, "{workspace}");
+        let condition = &second.conditions[0];
+        assert_eq!(condition.reason, "ImagePullBackOff");
+        assert_eq!(condition.message, "pull failed");
+        assert_eq!(condition.transition_time_ms, Some(5_000));
+        let provisioning = second.provisioning.unwrap();
+        assert_eq!(provisioning.deadline_ms, Some(9_000));
+        assert!(provisioning.timed_out());
+        assert!(stream.next().await.is_none(), "{workspace}");
+
+        let reqs = state.last_watch_requests.lock().await;
+        assert!(reqs[0].follow_status, "{workspace}");
+        assert!(!reqs[0].follow_logs, "{workspace}");
+        assert_eq!(reqs[0].sandbox, "watched", "{workspace}");
+        assert_eq!(
+            selected_workspace(&reqs[0].workspace_scope),
+            Some(workspace)
+        );
+    }
+}
+
+#[tokio::test]
+async fn watch_sandbox_status_redials_after_unavailable() {
+    let state = Arc::new(MockState {
+        phase_sequence: vec![proto::SandboxPhase::Ready],
+        watch_script: vec![
+            WatchDial {
+                events: vec![status_event(
+                    "my-box",
+                    proto::SandboxPhase::Provisioning,
+                    false,
+                )],
+                end: DialEnd::Err(tonic::Code::Unavailable),
+            },
+            WatchDial {
+                events: vec![status_event("my-box", proto::SandboxPhase::Ready, false)],
+                end: DialEnd::Clean,
+            },
+        ],
+        ..Default::default()
+    });
+    let endpoint = start_mock(state.clone()).await;
+    let client = connect(&endpoint).await;
+
+    let stream = client.watch_sandbox_status("my-box");
+    tokio::pin!(stream);
+    assert_eq!(
+        stream.next().await.unwrap().unwrap().phase,
+        SandboxPhase::Provisioning
+    );
+    assert_eq!(
+        stream.next().await.unwrap().unwrap().phase,
+        SandboxPhase::Ready
+    );
+    assert!(stream.next().await.is_none());
+}
