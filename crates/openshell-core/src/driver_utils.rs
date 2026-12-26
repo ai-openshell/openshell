@@ -42,8 +42,35 @@ pub fn openshell_sandbox_label_selector() -> String {
 }
 
 // ---------------------------------------------------------------------------
-// Sandbox condition reason strings set by compute drivers.
+// Sandbox condition reason strings.
+//
+// The constants below are authored by compute drivers, except
+// [`CONDITION_POD_FAILED`] and [`POD_FAILED_MESSAGE`] (the upstream
+// agent-sandbox controller's verdict) and [`CONDITION_POD_EVICTION`] /
+// [`TERMINAL_KUBELET_POD_REASONS`] (kubelet `pod.status.reason` strings).
 // ---------------------------------------------------------------------------
+
+/// Ready-condition reason published by the upstream agent-sandbox controller
+/// when the workload Pod fails.
+pub const CONDITION_POD_FAILED: &str = "PodFailed";
+
+/// The controller's generic message for [`CONDITION_POD_FAILED`].
+///
+/// The Kubernetes driver replaces only this message with the failed Pod's own
+/// reason and message, so a controller that reports a specific message keeps
+/// it.
+pub const POD_FAILED_MESSAGE: &str = "Pod failed";
+
+/// Kubelet `pod.status.reason` for a Pod evicted under resource pressure.
+pub const CONDITION_POD_EVICTION: &str = "Evicted";
+
+/// Kubelet `pod.status.reason` strings that mark a Pod terminally failed.
+///
+/// They count even while the phase still reads `Running` (the eviction grace
+/// window, where the kubelet has stamped `status.reason` but not flipped the
+/// phase yet).
+pub const TERMINAL_KUBELET_POD_REASONS: &[&str] =
+    &[CONDITION_POD_EVICTION, "Preempted", "Shutdown"];
 
 /// Ready-condition reason when a container exits on its own.
 ///
