@@ -7646,6 +7646,20 @@ async fn handle_forward_proxy_inner(
                     .await?;
                     return Ok(());
                 }
+                if report
+                    .downcast_ref::<crate::l7::rest::RequestBodyCodingError>()
+                    .is_some()
+                {
+                    // The REST relay already answered and recorded the denial.
+                    if let Some(session) = middleware_session.take() {
+                        session
+                            .end(openshell_core::proto::MiddlewareSessionEndReason::Cancellation)
+                            .await;
+                    }
+                    let _ = upstream.shutdown().await;
+                    emit_activity_simple(activity_tx, true, "l7_policy");
+                    return Ok(());
+                }
                 Err(report)
             }
         }
