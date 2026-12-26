@@ -36,6 +36,7 @@ mod linux {
     };
     use crate::boundary_io::BoundaryRuntimeState;
     use crate::delegated::{AgentSignaler, spawn_workload};
+    use crate::linux::proc_status::{ambient_capabilities, status_decimal, status_hex};
     use crate::main_session::{MainOutput, MainSession};
     use crate::network_broker::NetworkBroker;
     use crate::process::ProcessStatus;
@@ -3984,13 +3985,13 @@ mod linux {
             let status = std::fs::read_to_string("/proc/self/status")
                 .map_err(|error| format!("read sandbox process status: {error}"))?;
             let capabilities = openshell_sandbox_backend::boundary_protocol::CapabilityEvidence {
-                inheritable: parse_status_hex(&status, "CapInh")?,
-                permitted: parse_status_hex(&status, "CapPrm")?,
-                effective: parse_status_hex(&status, "CapEff")?,
-                bounding: parse_status_hex(&status, "CapBnd")?,
-                ambient: parse_status_hex(&status, "CapAmb")?,
+                inheritable: status_hex(&status, "CapInh")?,
+                permitted: status_hex(&status, "CapPrm")?,
+                effective: status_hex(&status, "CapEff")?,
+                bounding: status_hex(&status, "CapBnd")?,
+                ambient: ambient_capabilities(&status)?,
             };
-            let no_new_privileges = parse_status_decimal(&status, "NoNewPrivs")? == 1;
+            let no_new_privileges = status_decimal(&status, "NoNewPrivs")? == 1;
             // SAFETY: PR_GET_DUMPABLE reads one scalar process property.
             let sandbox_dumpable = unsafe { libc::prctl(libc::PR_GET_DUMPABLE, 0, 0, 0, 0) } != 0;
             let (core_current, core_maximum) =
@@ -4313,33 +4314,6 @@ mod linux {
             }
             Ok(process.clone())
         }
-    }
-
-    fn parse_status_hex(status: &str, name: &str) -> Result<u64, String> {
-        let value = status
-            .lines()
-            .find_map(|line| {
-                line.strip_prefix(name)
-                    .and_then(|value| value.strip_prefix(':'))
-            })
-            .map(str::trim)
-            .ok_or_else(|| format!("sandbox process status omitted {name}"))?;
-        u64::from_str_radix(value, 16)
-            .map_err(|error| format!("parse sandbox process status {name}: {error}"))
-    }
-
-    fn parse_status_decimal(status: &str, name: &str) -> Result<u64, String> {
-        let value = status
-            .lines()
-            .find_map(|line| {
-                line.strip_prefix(name)
-                    .and_then(|value| value.strip_prefix(':'))
-            })
-            .map(str::trim)
-            .ok_or_else(|| format!("sandbox process status omitted {name}"))?;
-        value
-            .parse::<u64>()
-            .map_err(|error| format!("parse sandbox process status {name}: {error}"))
     }
 
     fn uname_values() -> Result<(String, String), String> {
