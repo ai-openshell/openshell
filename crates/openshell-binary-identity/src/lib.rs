@@ -20,6 +20,11 @@ use std::sync::{Arc, Mutex};
 #[cfg(target_os = "linux")]
 const EXECUTABLE_DIGEST_CACHE_CAPACITY: usize = 1_024;
 
+/// One slot per executable whose hash is in progress. Entries live only while
+/// a caller holds them, so the map is bounded by concurrent resolutions.
+#[cfg(target_os = "linux")]
+type HashSlots = Mutex<HashMap<ExecutableCacheKey, Arc<Mutex<Option<Sha256Digest>>>>>;
+
 /// Bounds the total cmdline bytes read from `/proc/<pid>/cmdline`. This is a
 /// diagnostic-read cap on the whole command line, not a per-argument limit:
 /// the kernel allows a single argument larger than this cap, so one
@@ -36,6 +41,8 @@ pub struct ProcfsIdentityResolver {
     ancestry_scope: AncestryScope,
     #[cfg(target_os = "linux")]
     cache: Arc<Mutex<HashMap<ExecutableCacheKey, Sha256Digest>>>,
+    #[cfg(target_os = "linux")]
+    hash_slots: Arc<HashSlots>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -59,6 +66,8 @@ impl ProcfsIdentityResolver {
             ancestry_scope: AncestryScope::PidNamespace,
             #[cfg(target_os = "linux")]
             cache: Arc::new(Mutex::new(HashMap::new())),
+            #[cfg(target_os = "linux")]
+            hash_slots: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -69,6 +78,8 @@ impl ProcfsIdentityResolver {
             ancestry_scope: AncestryScope::ProcessTree(ancestor_root),
             #[cfg(target_os = "linux")]
             cache: Arc::new(Mutex::new(HashMap::new())),
+            #[cfg(target_os = "linux")]
+            hash_slots: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -80,7 +91,7 @@ impl ProcfsIdentityResolver {
                 AncestryScope::PidNamespace => nested_pid_namespace_init(pid),
                 AncestryScope::ProcessTree(root) => Some(root),
             };
-            resolve_linux_process(pid, ancestor_root, &self.cache)
+            resolve_linux_process(pid, ancestor_root, &self.cache, &self.hash_slots)
         }
 
         #[cfg(not(target_os = "linux"))]
@@ -104,6 +115,7 @@ fn resolve_linux_process(
     pid: u32,
     ancestor_root: Option<u32>,
     cache: &Mutex<HashMap<ExecutableCacheKey, Sha256Digest>>,
+    hash_slots: &HashSlots,
 ) -> Result<BinaryIdentity, ResolveError> {
     let (snapshot, mut executable) = open_process_snapshot(pid)?;
     let mut ancestor_processes = collect_ancestor_processes(&snapshot, ancestor_root)?;
@@ -128,6 +140,7 @@ fn resolve_linux_process(
         &snapshot,
         &mut executable,
         cache,
+        hash_slots,
         &mut pending_cache_entries,
     )?;
     let mut ancestors = Vec::with_capacity(ancestor_processes.len());
@@ -136,6 +149,7 @@ fn resolve_linux_process(
             ancestor,
             executable,
             cache,
+            hash_slots,
             &mut pending_cache_entries,
         )?);
     }
@@ -249,6 +263,7 @@ fn resolve_open_executable(
     snapshot: &ProcessSnapshot,
     executable: &mut std::fs::File,
     cache: &Mutex<HashMap<ExecutableCacheKey, Sha256Digest>>,
+    hash_slots: &HashSlots,
     pending: &mut HashMap<ExecutableCacheKey, Sha256Digest>,
 ) -> Result<ExecutableIdentity, ResolveError> {
     let key = snapshot.executable_cache_key();
@@ -256,14 +271,60 @@ fn resolve_open_executable(
         .get(&key)
         .copied()
         .or_else(|| cached_executable_digest(cache, key));
-    let digest = known.map_or_else(|| hash_executable(snapshot.pid, executable), Ok)?;
-    if known.is_none() {
+    let digest = if let Some(digest) = known {
+        digest
+    } else {
+        let digest = hash_once(hash_slots, cache, key, || {
+            hash_executable(snapshot.pid, executable)
+        })?;
         pending.insert(key, digest);
-    }
+        digest
+    };
     Ok(ExecutableIdentity {
         path: snapshot.binary_path.clone(),
         digest: Some(digest),
     })
+}
+
+/// Hash the executable named by `key` at most once across concurrent callers,
+/// while other executables hash in parallel. Callers waiting on the same key
+/// reuse the first caller's digest.
+///
+/// A shared digest is unvalidated: every caller keeps it pending until its own
+/// process snapshots validate, which detects a file changed during the hash
+/// because the change also changes the metadata in `key`. A failed hash leaves
+/// the slot empty, so the next waiter hashes itself.
+#[cfg(target_os = "linux")]
+fn hash_once(
+    hash_slots: &HashSlots,
+    cache: &Mutex<HashMap<ExecutableCacheKey, Sha256Digest>>,
+    key: ExecutableCacheKey,
+    hash: impl FnOnce() -> Result<Sha256Digest, ResolveError>,
+) -> Result<Sha256Digest, ResolveError> {
+    let slot = Arc::clone(
+        hash_slots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry(key)
+            .or_default(),
+    );
+    let result = {
+        let mut shared = slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let known = shared.or_else(|| cached_executable_digest(cache, key));
+        known.map_or_else(|| hash().inspect(|digest| *shared = Some(*digest)), Ok)
+    };
+    // Slot references are only taken and released under the map lock, so the
+    // count is exact here: two means only the map and this caller remain.
+    let mut slots = hash_slots
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if Arc::strong_count(&slot) == 2 {
+        slots.remove(&key);
+    }
+    drop(slot);
+    result
 }
 
 #[cfg(target_os = "linux")]
@@ -742,20 +803,146 @@ mod tests {
         let pid = std::process::id();
         let (snapshot, mut executable) = open_process_snapshot(pid).unwrap();
         let cache = Mutex::new(HashMap::new());
+        let hash_slots = Mutex::new(HashMap::new());
         let mut pending = HashMap::new();
 
-        let hashed =
-            resolve_open_executable(&snapshot, &mut executable, &cache, &mut pending).unwrap();
+        let hashed = resolve_open_executable(
+            &snapshot,
+            &mut executable,
+            &cache,
+            &hash_slots,
+            &mut pending,
+        )
+        .unwrap();
         assert_eq!(pending.len(), 1);
 
         // A sentinel proves a pending digest is reused instead of rehashed.
         let sentinel: Sha256Digest = "ab".repeat(32).parse().unwrap();
         assert_ne!(hashed.digest, Some(sentinel));
         pending.insert(snapshot.executable_cache_key(), sentinel);
-        let reused =
-            resolve_open_executable(&snapshot, &mut executable, &cache, &mut pending).unwrap();
+        let reused = resolve_open_executable(
+            &snapshot,
+            &mut executable,
+            &cache,
+            &hash_slots,
+            &mut pending,
+        )
+        .unwrap();
         assert_eq!(reused.digest, Some(sentinel));
         assert!(cache.lock().unwrap().is_empty());
+        assert!(hash_slots.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn concurrent_callers_hash_one_executable_once() {
+        const CALLERS: usize = 8;
+        let digest: Sha256Digest = "ab".repeat(32).parse().unwrap();
+        let cache = Mutex::new(HashMap::new());
+        let hash_slots = Mutex::new(HashMap::new());
+        let hashes = std::sync::atomic::AtomicUsize::new(0);
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let release_rx = Mutex::new(release_rx);
+
+        std::thread::scope(|scope| {
+            let callers = (0..CALLERS)
+                .map(|_| {
+                    let started_tx = started_tx.clone();
+                    let (cache, hash_slots, hashes, release_rx) =
+                        (&cache, &hash_slots, &hashes, &release_rx);
+                    scope.spawn(move || {
+                        hash_once(hash_slots, cache, synthetic_cache_key(7), || {
+                            hashes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            started_tx.send(()).unwrap();
+                            let _ = release_rx.lock().unwrap().recv();
+                            Ok(digest)
+                        })
+                    })
+                })
+                .collect::<Vec<_>>();
+            // Hold the first hash until every caller has joined its slot.
+            started_rx.recv().unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while Arc::strong_count(&hash_slots.lock().unwrap()[&synthetic_cache_key(7)])
+                < CALLERS + 1
+            {
+                assert!(std::time::Instant::now() < deadline, "callers never joined");
+                std::thread::yield_now();
+            }
+            drop(release_tx);
+            for caller in callers {
+                assert_eq!(caller.join().unwrap().unwrap(), digest);
+            }
+        });
+
+        assert_eq!(hashes.load(std::sync::atomic::Ordering::SeqCst), 1);
+        // The unvalidated digest stays out of the shared cache.
+        assert!(cache.lock().unwrap().is_empty());
+        assert!(hash_slots.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn different_executables_hash_in_parallel() {
+        let digest: Sha256Digest = "ab".repeat(32).parse().unwrap();
+        let cache = Mutex::new(HashMap::new());
+        let hash_slots = Mutex::new(HashMap::new());
+        let (first_tx, first_rx) = std::sync::mpsc::channel();
+        let (second_tx, second_rx) = std::sync::mpsc::channel();
+        let timeout = std::time::Duration::from_secs(10);
+
+        // Each hash finishes only once the other has started, so serialized
+        // hashing would time out.
+        std::thread::scope(|scope| {
+            let (cache, hash_slots) = (&cache, &hash_slots);
+            let first = scope.spawn(move || {
+                hash_once(hash_slots, cache, synthetic_cache_key(1), || {
+                    first_tx.send(()).unwrap();
+                    second_rx.recv_timeout(timeout).unwrap();
+                    Ok(digest)
+                })
+            });
+            let second = scope.spawn(move || {
+                hash_once(hash_slots, cache, synthetic_cache_key(2), || {
+                    second_tx.send(()).unwrap();
+                    first_rx.recv_timeout(timeout).unwrap();
+                    Ok(digest)
+                })
+            });
+            assert_eq!(first.join().unwrap().unwrap(), digest);
+            assert_eq!(second.join().unwrap().unwrap(), digest);
+        });
+        assert!(hash_slots.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn failed_hash_is_retried_by_the_next_caller() {
+        let digest: Sha256Digest = "ab".repeat(32).parse().unwrap();
+        let cache = Mutex::new(HashMap::new());
+        let hash_slots = Mutex::new(HashMap::new());
+        let key = synthetic_cache_key(3);
+
+        let failed = hash_once(&hash_slots, &cache, key, || {
+            Err(ResolveError::Failed("read failed".to_string()))
+        });
+        assert!(matches!(failed, Err(ResolveError::Failed(message)) if message == "read failed"));
+        assert!(hash_slots.lock().unwrap().is_empty());
+
+        assert_eq!(
+            hash_once(&hash_slots, &cache, key, || Ok(digest)).unwrap(),
+            digest
+        );
+    }
+
+    #[test]
+    fn hash_once_reuses_a_digest_cached_while_waiting() {
+        let cached: Sha256Digest = "cd".repeat(32).parse().unwrap();
+        let cache = Mutex::new(HashMap::from([(synthetic_cache_key(4), cached)]));
+        let hash_slots = Mutex::new(HashMap::new());
+
+        let digest = hash_once(&hash_slots, &cache, synthetic_cache_key(4), || {
+            panic!("a cached executable must not be rehashed")
+        });
+        assert_eq!(digest.unwrap(), cached);
     }
 
     #[test]
