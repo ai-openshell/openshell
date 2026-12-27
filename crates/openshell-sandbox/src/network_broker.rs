@@ -76,20 +76,11 @@ fn acquire_pending_dns_slot(active: &Arc<AtomicUsize>) -> io::Result<PendingDnsS
         .map_err(|_| io::Error::from_raw_os_error(libc::EAGAIN))
 }
 
-/// Acquire one of the bounded external-connect slots.
+/// Acquire one of the bounded slots for connects awaiting a decision.
 ///
-/// Three bounds govern an external connect, in the order they apply. The
-/// resolution quota (see `acquire_resolution_slot`) bounds concurrent
-/// `openshell-network-open` workers, acquired by the broker thread before
-/// the spawn. The resolve lock bounds cold identity hashing to one at a
-/// time. These open slots bound opens queued awaiting supervisor
-/// decisions: external connects acquire the slot inside their worker only
-/// after the identity resolve, so a held slot is a queued open and
-/// slot-hold time is bounded by the decision timeout. Local connects
-/// acquire it before spawning their worker instead, because nothing slow
-/// runs between their acquire and the worker's bounded native connect.
-/// The orderings are deliberate; unifying them would add spawn churn to
-/// local connects without tightening either bound.
+/// External connects take it in their worker after the identity resolve;
+/// local connects take it before the spawn, since nothing slow runs before
+/// their native connect.
 fn acquire_pending_open_slot(active: &Arc<AtomicUsize>) -> io::Result<PendingOpenSlot> {
     active
         .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
@@ -99,17 +90,10 @@ fn acquire_pending_open_slot(active: &Arc<AtomicUsize>) -> io::Result<PendingOpe
         .map_err(|_| io::Error::from_raw_os_error(libc::EAGAIN))
 }
 
-/// Acquire one of the bounded resolve-phase open-worker permits.
+/// Acquire a permit for one external-connect worker, held for its lifetime.
 ///
-/// The broker thread acquires this before spawning an
-/// `openshell-network-open` worker, and the worker holds it for its whole
-/// lifetime (a refused spawn drops it inline). The open slot is acquired
-/// only after the resolve, so during a burst of cold connects
-/// `active_opens` stays near zero and the slot pre-check never fires;
-/// without this quota, the spawned worker count would be bounded only by
-/// the workload's concurrent connect syscalls. Capping concurrent workers
-/// at `OPEN_QUEUE_CAPACITY` restores the bound the broker thread had
-/// before the resolve moved into the worker.
+/// Open slots are taken only after the resolve, so this is what bounds the
+/// workers during a burst of cold connects.
 fn acquire_resolution_slot(active: &Arc<AtomicUsize>) -> io::Result<PendingOpenSlot> {
     active
         .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
@@ -122,16 +106,12 @@ fn acquire_resolution_slot(active: &Arc<AtomicUsize>) -> io::Result<PendingOpenS
 /// One external TCP open blocked in `connect(2)` until the supervisor decides.
 pub struct PendingTcpOpen {
     pub(crate) destination: SocketAddr,
-    /// Connect-time identity of the connecting thread: procfs ancestry plus a
-    /// cold SHA-256 of every executable, resolved by the network-open worker
-    /// before this open is queued. A resolution failure is a supervisor
-    /// decision input (`binary_pins.admit` passes it through), never an errno.
+    /// Identity of the connecting thread. A resolution failure is a decision
+    /// input for the supervisor, never an errno.
     pub(crate) identity: Result<BinaryIdentity, ResolveError>,
     pub(crate) socket: NetworkSocketMetadata,
-    /// Broker dispatch entry to queue put: worker-spawn scheduling plus the
-    /// identity resolve, including any cold hash. A cross-crate telemetry
-    /// contract (`sandbox_notification_to_queue`); its distribution includes
-    /// the spawn since the resolve moved off the broker thread.
+    /// Dispatch to queue put, including the worker spawn and identity resolve
+    /// (`sandbox_notification_to_queue`).
     pub(crate) notification_to_queue: Duration,
     pub(crate) queued_at: Instant,
     decision: std::sync::mpsc::SyncSender<TcpOpenDecision>,
@@ -256,12 +236,9 @@ struct NotificationQueues {
     protected_control_port: Option<u16>,
     protected_ports: Arc<[u16]>,
     identity_resolver: ProcfsIdentityResolver,
-    /// Serializes identity resolution across the `openshell-network-open`
-    /// workers; see the worker's pre-queue phase for why.
+    /// Serializes identity resolution across connect workers.
     resolve_lock: Arc<Mutex<()>>,
-    /// Bounds concurrent `openshell-network-open` workers; acquired by the
-    /// broker thread before the spawn and held for the worker's whole
-    /// lifetime. See `acquire_resolution_slot`.
+    /// Live connect workers; see `acquire_resolution_slot`.
     resolving_opens: Arc<AtomicUsize>,
     pending: mpsc::Sender<PendingTcpOpen>,
     dns_relay: DnsRelay,
@@ -281,6 +258,10 @@ pub struct NetworkBroker {
     descriptor_soft_limit: usize,
     dns_address: SocketAddr,
     healthy: Arc<AtomicBool>,
+    #[cfg(test)]
+    resolve_lock: Arc<Mutex<()>>,
+    #[cfg(test)]
+    resolving_opens: Arc<AtomicUsize>,
 }
 
 impl NetworkBroker {
@@ -339,15 +320,9 @@ impl NetworkBroker {
         )
     }
 
-    /// Test and perf-harness broker whose identity resolution is bounded by
-    /// `identity_root` (the calling process) rather than the PID namespace.
-    ///
-    /// The namespace walk climbs the whole host ancestry and fails where an
-    /// ancestor's `/proc/<pid>/exe` is unreadable (any nondumpable daemon
-    /// directly under init), which would skip the cold hash a test or the
-    /// perf harness's cold-connect load wants to force. A process-tree root
-    /// stops the walk inside the calling process. Production constructors
-    /// keep the namespace scope.
+    /// Broker whose identity walk stops at `identity_root` instead of the PID
+    /// namespace, so tests and the perf harness do not fail on unreadable
+    /// host ancestors before reaching the cold hash.
     #[cfg(any(test, feature = "perf-harness"))]
     pub(crate) fn start_with_identity_root(
         listener: NotificationListener,
@@ -390,8 +365,8 @@ impl NetworkBroker {
             protected_control_port,
             protected_ports: Arc::from(protected_ports),
             identity_resolver,
-            resolve_lock,
-            resolving_opens,
+            resolve_lock: Arc::clone(&resolve_lock),
+            resolving_opens: Arc::clone(&resolving_opens),
             pending: pending_tx,
             dns_relay,
             active_opens,
@@ -471,6 +446,10 @@ impl NetworkBroker {
             descriptor_soft_limit,
             dns_address,
             healthy,
+            #[cfg(test)]
+            resolve_lock,
+            #[cfg(test)]
+            resolving_opens,
         })
     }
 
@@ -1238,19 +1217,10 @@ fn connect_socket(
         return Err(io::Error::from_raw_os_error(libc::EACCES));
     }
 
-    // Fail fast without a spawn under sustained slot saturation; the worker
-    // re-checks authoritatively, so a slot taken in between is answered by
-    // the worker rather than lost.
+    // Fail fast without a spawn; the worker re-checks authoritatively.
     if active_opens.load(Ordering::Acquire) >= OPEN_QUEUE_CAPACITY {
         return Err(io::Error::from_raw_os_error(libc::EAGAIN));
     }
-    // Bound the resolve-phase workers before the spawn. The open slot is
-    // acquired only after the resolve, so during a burst of cold connects
-    // active_opens stays near zero and the check above never fires; without
-    // this quota, the worker count would be bounded only by the workload's
-    // concurrent connect syscalls. Acquired here and held for the worker's
-    // whole lifetime, it restores the concurrency bound the broker thread
-    // had when it ran the resolve inline.
     let resolution = acquire_resolution_slot(&resolving_opens)?;
     let (decision_tx, decision_rx) = std::sync::mpsc::sync_channel(1);
     let (relay_tx, relay_rx) = oneshot::channel();
@@ -1258,42 +1228,22 @@ fn connect_socket(
     std::thread::Builder::new()
         .name("openshell-network-open".to_string())
         .spawn(move || {
-            // The resolution quota is held for the worker's whole lifetime:
-            // a refused spawn drops it inline on the broker thread, and a
-            // panic or exit here releases it with the closure.
             let _resolution = resolution;
-            // Pre-queue phase, panic-contained and answered by the worker:
-            // no worker may exit without answering its notification, or the
-            // blocked syscall hangs forever. The containment stops at a
-            // successful queue put; a panic after it must not answer EIO
-            // while a queued open still expects a supervisor decision.
+            // Contained only up to a successful queue put: after it, a queued
+            // open still expects a supervisor decision, not EIO.
             let Some(slot) = respond_contained(&worker_listener, &notification, || {
-                // Serialize identity resolution across the open workers.
-                // Before the resolve moved here, the broker thread ran it
-                // serially, so a burst of connects from one uncached binary
-                // paid one cold hash followed by digest-cache hits; without
-                // this lock, up to OPEN_QUEUE_CAPACITY resolve-phase workers
-                // would hash the same binary concurrently, spending worse
-                // aggregate CPU and wall-clock under burst. The lock preserves
-                // that aggregate work while keeping the broker thread free;
-                // opens still never queue behind identity work, because a
-                // worker waiting on the lock has already left the broker
-                // thread. Per-key single-flight in openshell-binary-identity
-                // remains a follow-up.
+                // One resolve at a time, so a burst from one uncached binary
+                // hashes it once and then hits the digest cache.
                 let identity = {
                     let _serialized_resolve = lock(&resolve_lock);
+                    // A connect cancelled while waiting must not spend a hash.
+                    worker_listener.validate_id(notification.id)?;
                     identity_resolver.resolve(notification.tid)
                 };
-                // Acquire the open slot only after the resolve. The resolve
-                // lock bounds cold hashing to one at a time, so a slot taken
-                // first would be held while its worker waits on the
-                // serialized cold hashes of every distinct binary queued
-                // ahead of it: an unbounded slot-hold time that turns
-                // resolve time into EAGAIN saturation for further connects.
-                // Acquiring after the resolve keeps a held slot a queued
-                // open awaiting a supervisor decision, bounded by the
-                // decision timeout, as before the resolve moved here.
+                // Taken after the resolve, so a held slot is a queued open
+                // bounded by the decision timeout, not by queued hashing.
                 let slot = acquire_pending_open_slot(&active_opens)?;
+                worker_listener.validate_id(notification.id)?;
                 pending
                     .try_send(PendingTcpOpen {
                         destination,
@@ -2087,15 +2037,11 @@ fn raw_to_errno(raw: Option<i32>) -> i32 {
     raw.unwrap_or(libc::EACCES).max(1)
 }
 
-/// Run a worker's answerable phase and answer its notification, containing a
-/// panic.
+/// Run a worker phase, answering its notification on error or panic.
 ///
-/// Invariant: no worker may exit without answering its notification. A worker
-/// that exits silently leaves the workload's blocked syscall hanging forever,
-/// so the phase runs under `catch_unwind`: an `Err` is answered with its
-/// errno and a panic with `EIO`, mirroring the broker loop's containment.
-/// Returns the phase's value only when it succeeded; the caller must stop
-/// and return after `None`.
+/// A worker must not exit without answering a live notification, or the
+/// blocked syscall hangs. An `Err` is answered with its errno and a panic
+/// with `EIO`. Returns `None` when the caller must stop.
 fn respond_contained<T>(
     listener: &NotificationListener,
     notification: &Notification,
@@ -2103,6 +2049,8 @@ fn respond_contained<T>(
 ) -> Option<T> {
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(phase)) {
         Ok(Ok(value)) => Some(value),
+        // The syscall was cancelled; nothing waits for an answer.
+        Ok(Err(_)) if listener.validate_id(notification.id).is_err() => None,
         Ok(Err(error)) => {
             tracing::warn!(
                 tid = notification.tid,
@@ -3188,6 +3136,68 @@ mod tests {
             .expect("join open client")
             .expect_err("panicked phase must fail the mediated syscall");
         assert_eq!(error.raw_os_error(), Some(libc::EIO));
+    }
+
+    #[test]
+    fn connect_cancelled_while_waiting_to_resolve_is_dropped() {
+        extern "C" fn interrupt(_: libc::c_int) {}
+        let (launcher, listener) =
+            crate::linux::workload_launcher::start().expect("start workload launcher");
+        let broker = NetworkBroker::start_for_test(listener).unwrap();
+        // SAFETY: a no-op handler without SA_RESTART, so the signal
+        // interrupts the blocked connect(2) instead of restarting it.
+        unsafe {
+            let mut action: libc::sigaction = std::mem::zeroed();
+            action.sa_sigaction = interrupt as *const () as libc::sighandler_t;
+            assert_eq!(
+                libc::sigaction(libc::SIGUSR2, &raw const action, std::ptr::null_mut()),
+                0
+            );
+        }
+        let wait_for_workers = |count: usize| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while broker.resolving_opens.load(Ordering::Acquire) != count {
+                assert!(
+                    Instant::now() < deadline,
+                    "expected {count} connect workers"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+
+        let resolve = lock(&broker.resolve_lock);
+        let (tid_tx, tid_rx) = std::sync::mpsc::channel();
+        let client = std::thread::spawn(move || {
+            launcher
+                .execute(move || {
+                    // SAFETY: gettid has no arguments or side effects.
+                    let _ = tid_tx.send(unsafe { libc::syscall(libc::SYS_gettid) });
+                    let socket =
+                        socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None)?;
+                    socket.connect(&"203.0.113.7:443".parse::<SocketAddr>().unwrap().into())
+                })
+                .expect("launcher result")
+        });
+        let tid = libc::pid_t::try_from(tid_rx.recv().expect("client tid")).unwrap();
+        wait_for_workers(1);
+        // SAFETY: signals a live thread of this process.
+        unsafe { libc::syscall(libc::SYS_tgkill, libc::getpid(), tid, libc::SIGUSR2) };
+        let error = client
+            .join()
+            .expect("join client")
+            .expect_err("interrupted connect");
+        assert_eq!(error.raw_os_error(), Some(libc::EINTR));
+
+        drop(resolve);
+        wait_for_workers(0);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test runtime");
+        let queued = runtime.block_on(async {
+            tokio::time::timeout(Duration::from_millis(250), broker.accept()).await
+        });
+        assert!(queued.is_err(), "a cancelled connect must not be queued");
     }
 
     #[test]
