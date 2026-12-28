@@ -64,6 +64,8 @@ run = """
   helm dependency build deploy/helm/openshell
   helm unittest deploy/helm/openshell
   helm unittest deploy/helm/openshell-workspace
+  uv run --no-project --with pyyaml==6.0.3 python deploy/helm/test-no-new-server-keys.py
+  uv run --no-project --with pyyaml==6.0.3 python deploy/helm/test-component-values.py
   deploy/helm/test-split-ownership.sh
   deploy/helm/test-gateway-config-parser.sh
   deploy/helm/test-gateway-resource-coherence.sh

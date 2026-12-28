@@ -146,6 +146,19 @@ tests:
           path: data["gateway.toml"]
           pattern: 'service_hostname_format\s*='
 
+  - it: omits empty coalesced legacy serviceHostnameFormat
+    template: templates/gateway-config.yaml
+    set:
+      server.serviceHostnameFormat: ""
+      server.name: ""
+    asserts:
+      - notMatchRegex:
+          path: data["gateway.toml"]
+          pattern: 'service_hostname_format\s*='
+      - matchRegex:
+          path: data["gateway.toml"]
+          pattern: '(?m)^name\s*=\s*"openshell"$'
+
   - it: renders service_hostname_format from server.serviceHostnameFormat
     template: templates/gateway-config.yaml
     set:
@@ -289,7 +302,7 @@ tests:
       metrics.tls.requireClientCert: true
     asserts:
       - failedTemplate:
-          errorMessage: 'metrics.tls.clientCaSecretName must not reuse the gateway client TLS Secret (server.tls.clientTlsSecretName)'
+          errorMessage: 'metrics.tls.clientCaSecretName must not reuse the gateway client TLS Secret (gateway.tls.clientTlsSecretName)'
 
   - it: rejects a metrics client CA that reuses a custom gateway client TLS Secret
     template: templates/statefulset.yaml
@@ -301,7 +314,7 @@ tests:
       metrics.tls.requireClientCert: true
     asserts:
       - failedTemplate:
-          errorMessage: 'metrics.tls.clientCaSecretName must not reuse the gateway client TLS Secret (server.tls.clientTlsSecretName)'
+          errorMessage: 'metrics.tls.clientCaSecretName must not reuse the gateway client TLS Secret (gateway.tls.clientTlsSecretName)'
 
   - it: rejects metrics TLS when metrics are disabled
     template: templates/statefulset.yaml
@@ -622,6 +635,119 @@ tests:
           path: data["gateway.toml"]
           pattern: '\[openshell\.gateway\.otlp\]'
 
+  - it: omits coalesced OIDC defaults without an issuer
+    template: templates/gateway-config.yaml
+    set:
+      server.oidc.audience: openshell-cli
+      server.oidc.issuer: ""
+      server.oidc.dangerouslyAllowInsecureHttp: false
+      server.oidc.jwksTtl: 3600
+    asserts:
+      - notMatchRegex:
+          path: data["gateway.toml"]
+          pattern: '\[openshell\.gateway\.oidc\]'
+
+  - it: omits empty coalesced legacy OTLP endpoint
+    template: templates/gateway-config.yaml
+    set:
+      server.otlp.endpoint: ""
+      server.otlp.serviceName: ""
+    asserts:
+      - notMatchRegex:
+          path: data["gateway.toml"]
+          pattern: '\[openshell\.gateway\.otlp\]'
+
+  - it: omits inactive legacy OTLP aliases without an endpoint
+    template: templates/gateway-config.yaml
+    set:
+      server.otlp.endpoint: ""
+      server.otlp.serviceName: production-gateway
+    asserts:
+      - notMatchRegex:
+          path: data["gateway.toml"]
+          pattern: '\[openshell\.gateway\.otlp\]'
+
+  - it: omits inactive legacy Vault aliases when the driver is not enabled
+    template: templates/gateway-config.yaml
+    set:
+      server.credentialDrivers.vault.enabled: false
+      server.credentialDrivers.vault.mount: secret
+      server.credentialDrivers.vault.authMethod: kubernetes
+      server.credentialDrivers.vault.kvVersion: "2"
+    asserts:
+      - notMatchRegex:
+          path: data["gateway.toml"]
+          pattern: '\[openshell\.credential_drivers\.vault\]'
+
+  - it: preserves explicit canonical empty gateway name
+    template: templates/gateway-config.yaml
+    set:
+      gatewayConfig:
+        openshell.gateway:
+          name: ""
+    asserts:
+      - matchRegex:
+          path: data["gateway.toml"]
+          pattern: '(?m)^name\s*=\s*""$'
+
+  - it: preserves explicit canonical empty service_hostname_format
+    template: templates/gateway-config.yaml
+    set:
+      gatewayConfig:
+        openshell.gateway:
+          service_hostname_format: ""
+    asserts:
+      - matchRegex:
+          path: data["gateway.toml"]
+          pattern: '(?m)^service_hostname_format\s*=\s*""$'
+
+  - it: preserves explicit canonical OIDC without an issuer
+    template: templates/gateway-config.yaml
+    set:
+      gatewayConfig:
+        openshell.gateway.oidc:
+          audience: openshell-cli
+    asserts:
+      - matchRegex:
+          path: data["gateway.toml"]
+          pattern: '\[openshell\.gateway\.oidc\]'
+      - matchRegex:
+          path: data["gateway.toml"]
+          pattern: '(?m)^audience\s*=\s*"openshell-cli"$'
+
+  - it: preserves explicit canonical OTLP service_name and agent without endpoint
+    template: templates/gateway-config.yaml
+    set:
+      gatewayConfig:
+        openshell.gateway.otlp:
+          service_name: production-gateway
+          agent: otel-agent
+    asserts:
+      - matchRegex:
+          path: data["gateway.toml"]
+          pattern: '\[openshell\.gateway\.otlp\]'
+      - matchRegex:
+          path: data["gateway.toml"]
+          pattern: '(?m)^service_name\s*=\s*"production-gateway"$'
+      - matchRegex:
+          path: data["gateway.toml"]
+          pattern: '(?m)^agent\s*=\s*"otel-agent"$'
+
+  - it: preserves explicit canonical Vault config when the driver is not selected
+    template: templates/gateway-config.yaml
+    set:
+      gatewayConfig:
+        openshell.credential_drivers.vault:
+          address: https://vault.example:8200
+          mount: secret
+    asserts:
+      - matchRegex:
+          path: data["gateway.toml"]
+          pattern: '\[openshell\.credential_drivers\.vault\]'
+      - matchRegex:
+          path: data["gateway.toml"]
+          pattern: 'address\s*=\s*"https://vault\.example:8200"'
+
   - it: renders OIDC transport security settings
     template: templates/gateway-config.yaml
     set:
@@ -654,6 +780,30 @@ tests:
       - notMatchRegex:
           path: data["gateway.toml"]
           pattern: '(?m)^ca_bundle\s*='
+
+  - it: fills remaining OIDC defaults when only a legacy issuer is set
+    template: templates/gateway-config.yaml
+    set:
+      server.oidc.issuer: https://issuer.example.com
+    asserts:
+      - matchRegex:
+          path: data["gateway.toml"]
+          pattern: '(?m)^issuer\s*=\s*"https://issuer\.example\.com"$'
+      - matchRegex:
+          path: data["gateway.toml"]
+          pattern: '(?m)^audience\s*=\s*"openshell-cli"$'
+      - matchRegex:
+          path: data["gateway.toml"]
+          pattern: '(?m)^jwks_ttl_secs\s*=\s*3600$'
+      - matchRegex:
+          path: data["gateway.toml"]
+          pattern: '(?m)^dangerously_allow_insecure_http\s*=\s*false$'
+      - matchRegex:
+          path: data["gateway.toml"]
+          pattern: '(?m)^jwks_allowed_origins\s*=\s*\[\]$'
+      - notMatchRegex:
+          path: data["gateway.toml"]
+          pattern: '(?m)^roles_claim\s*='
 
   - it: treats a null OTLP map as disabled
     template: templates/gateway-config.yaml
@@ -784,7 +934,7 @@ tests:
           path: data["gateway.toml"]
           pattern: '(?ms)\[openshell\.gateway\.ocsf_log\].*?max_files\s*=\s*7.*?queue_capacity\s*=\s*10000.*?queue_max_bytes\s*=\s*16777216'
 
-  - it: passes the deprecated OCSF schema version through for the gateway to report
+  - it: omits the ignored OCSF schema version from gateway TOML
     template: templates/gateway-config.yaml
     set:
       server.ocsfLog.enabled: true
@@ -793,7 +943,10 @@ tests:
     asserts:
       - matchRegex:
           path: data["gateway.toml"]
-          pattern: '(?ms)\[openshell\.gateway\.ocsf_log\].*?schema_version\s*=\s*"1\.3"'
+          pattern: '\[openshell\.gateway\.ocsf_log\]'
+      - notMatchRegex:
+          path: data["gateway.toml"]
+          pattern: 'schema_version'
 
   - it: mounts extra gateway volumes for OCSF output in a Deployment
     template: templates/deployment.yaml
@@ -864,6 +1017,18 @@ tests:
           content:
             name: OTEL_TRACES_SAMPLER
             value: parentbased_traceidratio
+
+  - it: does not mount an OIDC CA without an issuer
+    template: templates/statefulset.yaml
+    set:
+      gateway:
+        oidc:
+          caConfigMapName: openshell-oidc-ca
+    asserts:
+      - notContains:
+          path: spec.template.spec.volumes
+          content:
+            name: oidc-ca
 
   - it: mounts the OIDC CA bundle when TLS is disabled
     template: templates/statefulset.yaml
@@ -1186,6 +1351,133 @@ tests:
           path: data["gateway.toml"]
           pattern: '(?ms)\[openshell\.gateway\.auth\].*?allow_unauthenticated_users\s*=\s*true'
 
+  - it: keeps the auth alias when gatewayConfig is omitted
+    template: templates/gateway-config.yaml
+    set:
+      server.auth.allowUnauthenticatedUsers: true
+    asserts:
+      - matchRegex:
+          path: data["gateway.toml"]
+          pattern: '(?ms)\[openshell\.gateway\.auth\].*?allow_unauthenticated_users\s*=\s*true'
+
+  - it: keeps the auth alias when gatewayConfig is null
+    template: templates/gateway-config.yaml
+    set:
+      server.auth.allowUnauthenticatedUsers: true
+      gatewayConfig: null
+    asserts:
+      - matchRegex:
+          path: data["gateway.toml"]
+          pattern: '(?ms)\[openshell\.gateway\.auth\].*?allow_unauthenticated_users\s*=\s*true'
+
+  - it: clears the auth alias when that gatewayConfig table is empty
+    template: templates/gateway-config.yaml
+    set:
+      server.auth.allowUnauthenticatedUsers: true
+      gatewayConfig:
+        openshell.gateway.auth: {}
+    asserts:
+      - notMatchRegex:
+          path: data["gateway.toml"]
+          pattern: '\[openshell\.gateway\.auth\]'
+
+  - it: does not fill an explicit empty OIDC table from the issuer alias
+    template: templates/gateway-config.yaml
+    set:
+      server.oidc.issuer: https://issuer.example.com
+      gatewayConfig:
+        openshell.gateway.oidc: {}
+    asserts:
+      - notMatchRegex:
+          path: data["gateway.toml"]
+          pattern: '\[openshell\.gateway\.oidc\]'
+
+  - it: does not fill an explicit empty OCSF table from the enablement alias
+    template: templates/gateway-config.yaml
+    set:
+      server.ocsfLog.enabled: true
+      server.ocsfLog.path: /tmp/gateway-ocsf.jsonl
+      gatewayConfig:
+        openshell.gateway.ocsf_log: {}
+    asserts:
+      - notMatchRegex:
+          path: data["gateway.toml"]
+          pattern: '\[openshell\.gateway\.ocsf_log\]'
+
+  - it: casts quoted legacy OCSF and gRPC rate-limit numbers
+    template: templates/gateway-config.yaml
+    set:
+      server.ocsfLog.enabled: true
+      server.ocsfLog.path: /tmp/gateway-ocsf.jsonl
+      server.ocsfLog.queueCapacity: "20000"
+      server.ocsfLog.queueMaxBytes: "33554432"
+      server.ocsfLog.maxFiles: "14"
+      server.grpcRateLimit.requests: "120"
+      server.grpcRateLimit.windowSeconds: "60"
+    asserts:
+      - matchRegex:
+          path: data["gateway.toml"]
+          pattern: '(?m)^queue_capacity\s*=\s*20000$'
+      - matchRegex:
+          path: data["gateway.toml"]
+          pattern: '(?m)^queue_max_bytes\s*=\s*33554432$'
+      - matchRegex:
+          path: data["gateway.toml"]
+          pattern: '(?m)^max_files\s*=\s*14$'
+      - matchRegex:
+          path: data["gateway.toml"]
+          pattern: '(?m)^grpc_rate_limit_requests\s*=\s*120$'
+      - matchRegex:
+          path: data["gateway.toml"]
+          pattern: '(?m)^grpc_rate_limit_window_seconds\s*=\s*60$'
+      - notMatchRegex:
+          path: data["gateway.toml"]
+          pattern: '(?m)^queue_capacity\s*=\s*"20000"$'
+      - notMatchRegex:
+          path: data["gateway.toml"]
+          pattern: '(?m)^grpc_rate_limit_requests\s*=\s*"120"$'
+
+  - it: leaves quoted canonical OCSF and gRPC rate-limit numbers as strings
+    template: templates/gateway-config.yaml
+    set:
+      gatewayConfig:
+        openshell.gateway:
+          grpc_rate_limit_requests: "120"
+          grpc_rate_limit_window_seconds: "60"
+        openshell.gateway.ocsf_log:
+          path: /tmp/gateway-ocsf.jsonl
+          rotation: daily
+          queue_capacity: "20000"
+          queue_max_bytes: "33554432"
+          max_files: "14"
+    asserts:
+      - matchRegex:
+          path: data["gateway.toml"]
+          pattern: '(?m)^queue_capacity\s*=\s*"20000"$'
+      - matchRegex:
+          path: data["gateway.toml"]
+          pattern: '(?m)^queue_max_bytes\s*=\s*"33554432"$'
+      - matchRegex:
+          path: data["gateway.toml"]
+          pattern: '(?m)^max_files\s*=\s*"14"$'
+      - matchRegex:
+          path: data["gateway.toml"]
+          pattern: '(?m)^grpc_rate_limit_requests\s*=\s*"120"$'
+      - matchRegex:
+          path: data["gateway.toml"]
+          pattern: '(?m)^grpc_rate_limit_window_seconds\s*=\s*"60"$'
+
+  - it: does not activate OIDC from a CA ConfigMap alone
+    template: templates/gateway-config.yaml
+    set:
+      gateway:
+        oidc:
+          caConfigMapName: openshell-oidc-ca
+    asserts:
+      - notMatchRegex:
+          path: data["gateway.toml"]
+          pattern: '\[openshell\.gateway\.oidc\]'
+
   - it: omits the gRPC rate limit by default
     template: templates/gateway-config.yaml
     asserts:
@@ -1434,7 +1726,7 @@ tests:
       server.tls.clientCaSecretName: null
     asserts:
       - failedTemplate:
-          errorMessage: "server.tls.clientCaSecretName cannot be null; omit the key to use the chart default (openshell-server-client-ca), or set to \"\" to disable client certificate verification for HTTPS-only mode"
+          errorMessage: "gateway.tls.clientCaSecretName cannot be null; omit the key to use the chart default (openshell-server-client-ca), or set to \"\" to disable client certificate verification for HTTPS-only mode"
 
   - it: configures gateway peer identity and projected peer token
     template: templates/statefulset.yaml
@@ -1572,7 +1864,7 @@ tests:
       replicaCount: 2
     asserts:
       - failedTemplate:
-          errorPattern: "replicaCount > 1 requires server.externalDbSecret"
+          errorPattern: "gateway.replicaCount > 1 requires gateway.externalDbSecret"
 
   - it: renders writable ephemeral XDG state for gateway trust artifacts
     template: templates/statefulset.yaml
@@ -1647,7 +1939,7 @@ tests:
       workload.kind: deployment
     asserts:
       - failedTemplate:
-          errorPattern: "workload.kind=deployment requires server.externalDbSecret"
+          errorPattern: "gateway.workload.kind=deployment requires gateway.externalDbSecret"
 
   - it: fails when multiple replicas use a StatefulSet without an override
     template: templates/statefulset.yaml
@@ -1656,7 +1948,7 @@ tests:
       server.externalDbSecret: my-pg-secret
     asserts:
       - failedTemplate:
-          errorPattern: "replicaCount > 1 with workload.kind=statefulset requires workload.allowMultiReplicaStatefulSet=true"
+          errorPattern: "gateway.replicaCount > 1 with gateway.workload.kind=statefulset requires gateway.workload.allowMultiReplicaStatefulSet=true"
 
   - it: allows a multi-replica StatefulSet with an external database and explicit override
     template: templates/statefulset.yaml

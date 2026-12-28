@@ -5,5 +5,5 @@
 # it, such as the shared supervisor. Reach the gateway through a port-forward
 # with the chart-generated client certificate; the server certificate names
 # 127.0.0.1.
-server:
+gateway:
   disableTls: false

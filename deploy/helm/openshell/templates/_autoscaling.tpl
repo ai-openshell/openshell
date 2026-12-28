@@ -7,7 +7,7 @@ A missing autoscaling map (for example `helm upgrade --reuse-values` from a
 release that predates these values) means disabled.
 */}}
 {{- define "openshell.autoscalingEnabled" -}}
-{{- $autoscaling := .Values.autoscaling | default dict -}}
+{{- $autoscaling := .Values.gateway.autoscaling | default dict -}}
 {{- if and (kindIs "map" $autoscaling) (get $autoscaling "enabled") -}}true{{- end -}}
 {{- end }}
 
@@ -17,9 +17,9 @@ HPA is enabled, otherwise replicaCount.
 */}}
 {{- define "openshell.maxReplicas" -}}
 {{- if eq (include "openshell.autoscalingEnabled" .) "true" -}}
-{{- int (get .Values.autoscaling "maxReplicas" | default 1) -}}
+{{- int (get .Values.gateway.autoscaling "maxReplicas" | default 1) -}}
 {{- else -}}
-{{- int (default 1 .Values.replicaCount) -}}
+{{- int (default 1 .Values.gateway.replicaCount) -}}
 {{- end -}}
 {{- end }}
 
@@ -29,9 +29,9 @@ is enabled, otherwise replicaCount.
 */}}
 {{- define "openshell.minReplicas" -}}
 {{- if eq (include "openshell.autoscalingEnabled" .) "true" -}}
-{{- int (get .Values.autoscaling "minReplicas" | default 1) -}}
+{{- int (get .Values.gateway.autoscaling "minReplicas" | default 1) -}}
 {{- else -}}
-{{- int (default 1 .Values.replicaCount) -}}
+{{- int (default 1 .Values.gateway.replicaCount) -}}
 {{- end -}}
 {{- end }}
 
@@ -39,14 +39,14 @@ is enabled, otherwise replicaCount.
 Name of the value that sets the fewest replicas, for error messages.
 */}}
 {{- define "openshell.minReplicasSource" -}}
-{{- ternary "autoscaling.minReplicas" "replicaCount" (eq (include "openshell.autoscalingEnabled" .) "true") -}}
+{{- ternary "gateway.autoscaling.minReplicas" "gateway.replicaCount" (eq (include "openshell.autoscalingEnabled" .) "true") -}}
 {{- end }}
 
 {{/*
 Name of the value that sets the largest replica count, for error messages.
 */}}
 {{- define "openshell.maxReplicasSource" -}}
-{{- ternary "autoscaling.maxReplicas" "replicaCount" (eq (include "openshell.autoscalingEnabled" .) "true") -}}
+{{- ternary "gateway.autoscaling.maxReplicas" "gateway.replicaCount" (eq (include "openshell.autoscalingEnabled" .) "true") -}}
 {{- end }}
 
 {{/* The provider is shared by validation, rendering, and pool bounds. */}}
@@ -62,12 +62,12 @@ Name of the value that sets the largest replica count, for error messages.
 
 {{/* Component data keeps gateway/supervisor choices out of the renderers. */}}
 {{- define "openshell.autoscalingComponents" -}}
-{{- $gateway := .Values.autoscaling | default dict -}}
+{{- $gateway := .Values.gateway.autoscaling | default dict -}}
 {{- $supervisor := get (.Values.supervisor | default dict) "autoscaling" | default dict -}}
 {{- toYaml (list
   (dict "component" "gateway" "name" (include "openshell.fullname" .)
-    "scope" "autoscaling" "resourceScope" "resources" "settings" $gateway
-    "resources" (.Values.resources | default dict) "containerName" "openshell-gateway"
+    "scope" "gateway.autoscaling" "resourceScope" "gateway.resources" "settings" $gateway
+    "resources" (.Values.gateway.resources | default dict) "containerName" "openshell-gateway"
     "enabled" (eq (include "openshell.autoscalingEnabled" .) "true")
     "provider" (include "openshell.autoscalingProvider" $gateway)
     "sharedSupervisor" false
@@ -138,7 +138,7 @@ Name of the value that sets the largest replica count, for error messages.
 {{- if eq $c.provider "keda" -}}
 {{- $usesKeda = true -}}
 {{- if ne $c.kind "Deployment" -}}
-{{- fail "KEDA autoscaling requires workload.kind = deployment" -}}
+{{- fail "KEDA autoscaling requires gateway.workload.kind = deployment" -}}
 {{- end -}}
 {{- if or $c.sharedSupervisor (include "openshell.capacityScalingEnabled" (dict "root" $root "settings" $a)) -}}
 {{- $target := include "openshell.wholeNumber" (get $a "targetCapacityUtilizationPercentage") -}}
@@ -149,7 +149,7 @@ Name of the value that sets the largest replica count, for error messages.
 {{- fail (printf "%s requires at least one CPU, memory, or capacity target" $c.scope) -}}
 {{- end -}}
 {{- if $a.metrics -}}
-{{- fail "autoscaling.metrics is supported only by the hpa provider" -}}
+{{- fail (printf "%s.metrics is supported only by the hpa provider" $c.scope) -}}
 {{- end -}}
 {{- else if not (or $a.targetCPUUtilizationPercentage $a.targetMemoryUtilizationPercentage $a.targetMemoryAverageValue $a.metrics) -}}
 {{- fail (printf "%s.enabled requires at least one metric target" $c.scope) -}}
@@ -158,7 +158,7 @@ Name of the value that sets the largest replica count, for error messages.
 {{- end -}}
 {{- if $usesKeda -}}
 {{- if not (include "openshell.metricsEnabled" .) -}}
-{{- fail "KEDA autoscaling requires metrics.enabled = true" -}}
+{{- fail "KEDA autoscaling requires gateway.metrics.enabled = true" -}}
 {{- end -}}
 {{- $keda := .Values.keda -}}
 {{- if not (regexMatch "^https?://[^[:space:]]+$" $keda.prometheus.serverAddress) -}}

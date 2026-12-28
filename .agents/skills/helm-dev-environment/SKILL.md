@@ -125,7 +125,7 @@ it into that Secret (the gateway Role may `get`/`patch` only that Secret), and
 renews it at half its lifetime; the supervisor mounts the Secret and presents
 the token on the private `openshell.supervisor.host.v1` assignment stream,
 which accepts nothing else. The topology requires gateway TLS and the signing
-key (`server.disableTls` is rejected; the gateway refuses to start without
+key (`gateway.disableTls` is rejected; the gateway refuses to start without
 `gateway_jwt`). New sandbox generations run as sandbox instances in that
 process. The chart starts `--mode=shared`, sets `--gateway-endpoint` to the
 gateway gRPC URL, mounts the token at `--token-file`, and binds `--address`
@@ -210,7 +210,7 @@ The shared supervisor is always a pool of `supervisor.replicas` members
 average per Pod, two to four members, one removal every two minutes after five
 minutes of stabilization). It requires the resource metrics API, usually
 Metrics Server. The HPA omits the Deployment's fixed replica count and ignores
-`supervisor.replicas`; top-level `autoscaling` still controls only the gateway.
+`supervisor.replicas`; top-level `autoscaling` still feeds `gateway.autoscaling`.
 Do not combine the HPA overlay with the manual 1→2→1 scaling E2E: that test
 expects Helm to own replicas. Changing HPA bounds or target must leave the
 gateway config and supervisor Pod template unchanged, as checked by
@@ -450,10 +450,10 @@ streams during gateway rollouts and scale events.
 
 ### TLS behaviour
 
-`ci/values-skaffold.yaml` sets `server.disableTls: true`, so Skaffold-based deploys run
-plaintext by default. Override `server.disableTls=false` to exercise TLS/mTLS.
+`ci/values-skaffold.yaml` sets `gateway.disableTls: true`, so Skaffold-based deploys run
+plaintext by default. Override `gateway.disableTls=false` to exercise TLS/mTLS.
 
-| Mode | `server.disableTls` | Gateway scheme |
+| Mode | `gateway.disableTls` | Gateway scheme |
 |------|---------------------|----------------|
 | Skaffold dev (default) | `true` | `http://` |
 | TLS enabled | `false` (or omitted) | `https://` |
@@ -567,7 +567,7 @@ Deployments during the test. Use `helm:k3s:forward` and the mTLS client setup in
 this skill to access the gateway.
 
 For gateway-only resource KEDA with shared supervisors, set
-`autoscaling.targetCapacityUtilizationPercentage: null` and
+`gateway.autoscaling.targetCapacityUtilizationPercentage: null` and
 `supervisor.autoscaling.enabled: false`. Dedicated supervisors automatically
 omit the capacity trigger. Node supervisor DaemonSets support gateway KEDA too.
 Dedicated and node supervisors receive no autoscaler;
@@ -701,6 +701,11 @@ above) instead of relying only on `OPENSHELL_GATEWAY_ENDPOINT`; some tests call
 
 Kubernetes E2E runs as testkit suites on the tmachine `ubuntu-k3s` installers;
 see `TESTING.md`.
+The `destructive/kubernetes-component-values-upgrade` suite on `ubuntu-k3s` /
+`k3s-component-values-upgrade` installs the immutable pre-component-values chart,
+upgrades the same release with `--reuse-values`, then `--reset-values -f` canonical
+values. It is a focused old-to-new upgrade check, not a second conformance lane.
+
 The `kubernetes-image-update` test in the `drivers/kubernetes/runtime` suite
 covers combined image, command, environment, and metadata updates with retained
 sandbox, SSH, and PVC identities, and checks the new argv and environment on the
@@ -735,14 +740,14 @@ alive and runs upload/download operations while gateway pods roll, so file sync
 exercises the same relay retry path as interactive sessions.
 
 If you run suites against a Skaffold cluster, make sure the chart has
-`server.hostGatewayIP` set so sandbox pods can resolve
+`gatewayConfig["openshell.drivers.kubernetes"].host_gateway_ip` set so sandbox pods can resolve
 `host.openshell.internal` back to the test host:
 
 ```bash
 HOST_GATEWAY_IP="${HOST_GATEWAY_IP:?set host gateway IP}"
 KUBECONFIG=kubeconfig helm upgrade openshell deploy/helm/openshell \
   --namespace openshell --reuse-values \
-  --set "server.hostGatewayIP=${HOST_GATEWAY_IP}" \
+  --set "gatewayConfig.openshell\.drivers\.kubernetes.host_gateway_ip=${HOST_GATEWAY_IP}" \
   --wait --timeout 5m
 ```
 
@@ -754,7 +759,7 @@ To preserve API client certificates, enable `grpcRoute` and set
 `grpcRoute.gateway.listener.protocol=TLS`, listener port 443, and explicit
 `grpcRoute.hostnames`. The chart creates a TLSRoute rather than a GRPCRoute;
 the selected controller must support TLS passthrough and TLSRoute. Keep
-`server.disableTls=false` and serve a certificate covering the API hostname.
+`gateway.disableTls=false` and serve a certificate covering the API hostname.
 Use `grpcRoute.gateway.create=true` for a chart-owned Gateway, or select an
 existing Gateway and its TLS listener with name, namespace, and sectionName.
 Do not combine passthrough with BackendTLSPolicy or header-based replica routing.
@@ -770,11 +775,11 @@ BackendTLSPolicy values to the Helm install:
 helm upgrade --install openshell deploy/helm/openshell \
   --set grpcRoute.enabled=true \
   --set grpcRoute.backendTLSPolicy.enabled=true \
-  --set server.tls.enableMtls=false \
+  --set gateway.tls.enableMtls=false \
   ...
 ```
 
-This requires `server.tls.enableMtls=false` because ingress proxies cannot
+This requires `gateway.tls.enableMtls=false` because ingress proxies cannot
 present client certificates to the backend. The certgen hook creates a backend
 CA ConfigMap from the server Secret's `ca.crt` key. With cert-manager, a
 separate post-install Job polls for the cert-manager-issued certificate (up to
@@ -786,7 +791,7 @@ Key Helm values:
 - `grpcRoute.backendTLSPolicy.enabled`: create the BackendTLSPolicy resource
 - `grpcRoute.backendTLSPolicy.caCertificateConfigMapName`: override ConfigMap name
 - `grpcRoute.backendTLSPolicy.hostname`: override backend validation hostname
-- `server.tls.enableMtls`: must be `false` for BackendTLSPolicy
+- `gateway.tls.enableMtls`: must be `false` for BackendTLSPolicy
 - `pkiInitJob.timeoutSeconds`: polling duration for cert-manager mode
 - `pkiInitJob.failOnTimeout`: fail install if cert-manager times out
 
@@ -851,7 +856,7 @@ certificate as the `ca.crt` key in the `openbao-ca` ConfigMap. The e2e fixture
 (`tests/tmachine/ansible/playbooks/k3s-openbao.yaml`) generates that CA and an
 `openbao-0` DNS alias its certificate covers.
 The Helm value
-`server.credentialDrivers.vault.caConfigMapName` mounts that key into the
+`gateway.credentialDrivers.vault.caConfigMapName` mounts that key into the
 gateway and renders the driver's `ca_bundle` setting. Non-loopback HTTP
 addresses fail gateway startup, and hostname verification requires the service
 DNS name in the server certificate SANs.
@@ -968,7 +973,7 @@ Kubernetes exec is used only for the latter, outside workload mediation.
 For shared-supervisor sidecar evaluation, use the `istio-shared-supervisor`
 Skaffold profile and [Istio sidecar example](../../../examples/istio-sidecar/README.md).
 The example namespace enables sidecar injection; common values exclude
-certificate hook Jobs. Set `service.appProtocol: tcp` so gateway,
+certificate hook Jobs. Set `gateway.service.appProtocol: tcp` so gateway,
 peer, and per-replica Services preserve native OpenShell TLS. Shared supervisors
 retain their existing host authentication and operator-managed Pod configuration.
 For node topology, change `supervisor_topology` to `node`; retain the existing

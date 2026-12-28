@@ -100,27 +100,27 @@ Top-level lists represent TOML arrays of tables and preserve their YAML order. *
 {{- define "openshell.gatewayConfigToml" -}}
 {{- $root := . -}}
 {{- $config := deepCopy (.Values.gatewayConfig | default dict) -}}
-{{- $legacyServer := .Values.server | default dict -}}
+{{- $openshellMeta := get $config "openshell" | default dict -}}
+{{- if not (kindIs "map" $openshellMeta) -}}{{- $openshellMeta = dict -}}{{- end -}}
+{{- if not (hasKey $openshellMeta "version") -}}{{- $_ := set $openshellMeta "version" 2 -}}{{- end -}}
+{{- $_ := set $config "openshell" $openshellMeta -}}
 {{- $gateway := get $config "openshell.gateway" | default dict -}}
-{{/* Keep the Kubernetes routing default when saved values omit it or use null.
-Keep this default in sync with gatewayConfig."openshell.gateway".enable_gateway_service_routing in values.yaml. */}}
+{{/* Keep the Kubernetes routing default when saved values omit it or use null. */}}
 {{- if or (not (hasKey $gateway "enable_gateway_service_routing")) (eq (get $gateway "enable_gateway_service_routing") nil) -}}
 {{- $_ := set $gateway "enable_gateway_service_routing" false -}}
 {{- end -}}
-{{- if not (hasKey $gateway "name") -}}{{- $_ := set $gateway "name" (get $legacyServer "name" | default (include "openshell.fullname" .)) -}}{{- end -}}
+{{- if not (hasKey $gateway "name") -}}{{- $_ := set $gateway "name" (include "openshell.fullname" .) -}}{{- end -}}
 {{/* The Service and probes own listener ports, so keep runtime listeners aligned. */}}
 {{- $listenHost := include "openshell.listenHost" .Values.gateway.listenAddress -}}
-{{- $_ := set $gateway "bind_address" (printf "%s:%v" $listenHost .Values.service.port) -}}
-{{- if .Values.service.healthPort -}}{{- $_ := set $gateway "health_bind_address" (printf "%s:%v" $listenHost .Values.service.healthPort) -}}{{- else -}}{{- $_ := unset $gateway "health_bind_address" -}}{{- end -}}
-{{- if include "openshell.metricsEnabled" . -}}{{- $_ := set $gateway "metrics_bind_address" (printf "%s:%v" $listenHost .Values.service.metricsPort) -}}{{- else -}}{{- $_ := unset $gateway "metrics_bind_address" -}}{{- end -}}
-{{- range $legacyKey, $runtimeKey := dict "logLevel" "log_level" "enableLoopbackServiceHttp" "enable_loopback_service_http" "enableWebsocketTunnel" "enable_websocket_tunnel" "policyValidationFailureMode" "policy_validation_failure_mode" -}}
-{{- if not (hasKey $gateway $runtimeKey) -}}{{- $_ := set $gateway $runtimeKey (get $legacyServer $legacyKey) -}}{{- end -}}
-{{- end -}}
-{{/* An empty hostname format means "unset"; only translate it when set. The
+{{- $_ := set $gateway "bind_address" (printf "%s:%v" $listenHost .Values.gateway.service.port) -}}
+{{- if .Values.gateway.service.healthPort -}}{{- $_ := set $gateway "health_bind_address" (printf "%s:%v" $listenHost .Values.gateway.service.healthPort) -}}{{- else -}}{{- $_ := unset $gateway "health_bind_address" -}}{{- end -}}
+{{- if include "openshell.metricsEnabled" . -}}{{- $_ := set $gateway "metrics_bind_address" (printf "%s:%v" $listenHost .Values.gateway.service.metricsPort) -}}{{- else -}}{{- $_ := unset $gateway "metrics_bind_address" -}}{{- end -}}
+{{- if not (hasKey $gateway "log_level") -}}{{- $_ := set $gateway "log_level" "info" -}}{{- end -}}
+{{- if not (hasKey $gateway "enable_loopback_service_http") -}}{{- $_ := set $gateway "enable_loopback_service_http" true -}}{{- end -}}
+{{- if not (hasKey $gateway "enable_websocket_tunnel") -}}{{- $_ := set $gateway "enable_websocket_tunnel" false -}}{{- end -}}
+{{- if not (hasKey $gateway "policy_validation_failure_mode") -}}{{- $_ := set $gateway "policy_validation_failure_mode" "fail_closed" -}}{{- end -}}
+{{/* An empty hostname format means "unset"; only copy it when gatewayConfig sets it. The
      discriminator is the gateway installation name, rendered above. */}}
-{{- if and (get $legacyServer "serviceHostnameFormat") (not (hasKey $gateway "service_hostname_format")) -}}
-{{- $_ := set $gateway "service_hostname_format" (get $legacyServer "serviceHostnameFormat") -}}
-{{- end -}}
 {{- if not (hasKey $gateway "compute_driver") -}}{{- $_ := set $gateway "compute_driver" "kubernetes" -}}{{- end -}}
 {{- $serverDnsNames := .Values.pkiInitJob.serverDnsNames | default list -}}
 {{- if .Values.certManager.enabled -}}{{- $serverDnsNames = .Values.certManager.serverDnsNames | default list -}}{{- end -}}
@@ -129,62 +129,32 @@ Keep this default in sync with gatewayConfig."openshell.gateway".enable_gateway_
 {{- end -}}
 {{- $_ := set $config "openshell.gateway" $gateway -}}
 {{- $gatewayJwt := get $config "openshell.gateway.gateway_jwt" | default dict -}}
-{{- $legacyJwt := get $legacyServer "sandboxJwt" | default dict -}}
 {{- range $key, $value := dict "signing_key_path" "/etc/openshell-jwt/signing.pem" "public_key_path" "/etc/openshell-jwt/public.pem" "kid_path" "/etc/openshell-jwt/kid" -}}
 {{- if not (hasKey $gatewayJwt $key) -}}{{- $_ := set $gatewayJwt $key $value -}}{{- end -}}
 {{- end -}}
-{{- if not (hasKey $gatewayJwt "gateway_id") -}}{{- $_ := set $gatewayJwt "gateway_id" (get $legacyJwt "gatewayId" | default (include "openshell.fullname" .)) -}}{{- end -}}
-{{- if not (hasKey $gatewayJwt "ttl_secs") -}}{{- $_ := set $gatewayJwt "ttl_secs" (get $legacyJwt "ttlSecs" | default 3600) -}}{{- end -}}
+{{- if not (hasKey $gatewayJwt "gateway_id") -}}{{- $_ := set $gatewayJwt "gateway_id" (include "openshell.fullname" .) -}}{{- end -}}
+{{- if not (hasKey $gatewayJwt "ttl_secs") -}}{{- $_ := set $gatewayJwt "ttl_secs" 3600 -}}{{- end -}}
 {{- $_ := set $config "openshell.gateway.gateway_jwt" $gatewayJwt -}}
 {{- $kubernetesCompat := include "openshell.effectiveKubernetesConfig" . | fromYaml -}}
 {{- $_ := set $config "openshell.drivers.kubernetes" $kubernetesCompat -}}
 {{/* Runtime children are merged above: do not extend a sealed inline table. */}}
 {{- $_ := unset $config "openshell.drivers.kubernetes.sandbox_runtime" -}}
 {{- $_ := unset $config "openshell.drivers.kubernetes.sandbox_runtime.app_listener" -}}
-{{- $legacyDrivers := get $legacyServer "drivers" | default dict -}}
-{{- $legacyKubernetes := get $legacyDrivers "kubernetes" | default dict -}}
 {{- if hasKey $kubernetesCompat "resource_admission" -}}
 {{- $_ := set $config "openshell.drivers.kubernetes.resource_admission" (deepCopy (get $kubernetesCompat "resource_admission")) -}}
-{{- else -}}
-{{- $legacyAdmission := get $legacyKubernetes "resourceAdmission" | default dict -}}
-{{- $admission := dict -}}
-{{- if hasKey $legacyAdmission "enabled" -}}{{- $_ := set $admission "enabled" (get $legacyAdmission "enabled") -}}{{- end -}}
-{{- if and (hasKey $legacyAdmission "requiredLabels") (ne (get $legacyAdmission "requiredLabels") nil) -}}{{- $_ := set $admission "required_labels" (deepCopy (get $legacyAdmission "requiredLabels")) -}}{{- end -}}
-{{- $_ := set $config "openshell.drivers.kubernetes.resource_admission" $admission -}}
 {{- end -}}
 {{- $_ := unset $kubernetesCompat "resource_admission" -}}
 {{- $_ := set $config "openshell.drivers.kubernetes" $kubernetesCompat -}}
 {{- if not (hasKey $config "openshell.drivers.kubernetes.managed_ssh_ingress") -}}
-{{- $_ := set $config "openshell.drivers.kubernetes.managed_ssh_ingress" (dict "enabled" .Values.networkPolicy.enabled "gateway_namespace" .Release.Namespace "gateway_pod_selector" (dict "app.kubernetes.io/name" (include "openshell.name" .) "app.kubernetes.io/instance" .Release.Name)) -}}
+{{- $_ := set $config "openshell.drivers.kubernetes.managed_ssh_ingress" (dict "enabled" .Values.sandbox.networkPolicy.enabled "gateway_namespace" .Release.Namespace "gateway_pod_selector" (dict "app.kubernetes.io/name" (include "openshell.name" .) "app.kubernetes.io/instance" .Release.Name)) -}}
 {{- end -}}
-{{- $legacyOidc := get $legacyServer "oidc" | default dict -}}
 {{- $oidcConfig := get $config "openshell.gateway.oidc" | default dict -}}
-{{- if or (hasKey $config "openshell.gateway.oidc") (get $legacyOidc "issuer") -}}
-{{- if get $legacyOidc "issuer" -}}
-{{- if not (hasKey $oidcConfig "issuer") -}}{{- $_ := set $oidcConfig "issuer" (get $legacyOidc "issuer") -}}{{- end -}}
-{{- if not (hasKey $oidcConfig "dangerously_allow_insecure_http") -}}{{- $_ := set $oidcConfig "dangerously_allow_insecure_http" (get $legacyOidc "dangerouslyAllowInsecureHttp") -}}{{- end -}}
-{{- if not (hasKey $oidcConfig "jwks_allowed_origins") -}}{{- $_ := set $oidcConfig "jwks_allowed_origins" (get $legacyOidc "jwksAllowedOrigins") -}}{{- end -}}
-{{- if not (hasKey $oidcConfig "audience") -}}{{- $_ := set $oidcConfig "audience" (get $legacyOidc "audience") -}}{{- end -}}
-{{- if not (hasKey $oidcConfig "jwks_ttl_secs") -}}{{- $_ := set $oidcConfig "jwks_ttl_secs" (get $legacyOidc "jwksTtl") -}}{{- end -}}
-{{- if and (get $legacyOidc "rolesClaim") (not (hasKey $oidcConfig "roles_claim")) -}}{{- $_ := set $oidcConfig "roles_claim" (get $legacyOidc "rolesClaim") -}}{{- end -}}
-{{- if and (get $legacyOidc "adminRole") (not (hasKey $oidcConfig "admin_role")) -}}{{- $_ := set $oidcConfig "admin_role" (get $legacyOidc "adminRole") -}}{{- end -}}
-{{- if and (get $legacyOidc "userRole") (not (hasKey $oidcConfig "user_role")) -}}{{- $_ := set $oidcConfig "user_role" (get $legacyOidc "userRole") -}}{{- end -}}
-{{- if and (get $legacyOidc "scopesClaim") (not (hasKey $oidcConfig "scopes_claim")) -}}{{- $_ := set $oidcConfig "scopes_claim" (get $legacyOidc "scopesClaim") -}}{{- end -}}
-{{- end -}}
-{{- if and (get $legacyOidc "caConfigMapName") (not (hasKey $oidcConfig "ca_bundle")) -}}{{- $_ := set $oidcConfig "ca_bundle" "/etc/openshell-tls/oidc-ca/ca.crt" -}}{{- end -}}
+{{- $oidcIssuer := "" -}}
+{{- if kindIs "map" $oidcConfig -}}{{- $oidcIssuer = dig "issuer" "" $oidcConfig -}}{{- end -}}
+{{- if and (hasKey $config "openshell.gateway.oidc") (ne (toString $oidcIssuer) "") -}}
+{{- if and (dig "oidc" "caConfigMapName" "" .Values.gateway) (not (hasKey $oidcConfig "ca_bundle")) -}}{{- $_ := set $oidcConfig "ca_bundle" "/etc/openshell-tls/oidc-ca/ca.crt" -}}{{- end -}}
 {{- $_ := set $config "openshell.gateway.oidc" $oidcConfig -}}
 {{- end -}}
-{{- $legacyOtlp := get $legacyServer "otlp" | default dict -}}
-{{- $otlpConfig := get $config "openshell.gateway.otlp" | default dict -}}
-{{- if or (hasKey $config "openshell.gateway.otlp") (get $legacyOtlp "endpoint") -}}
-{{- if get $legacyOtlp "endpoint" -}}
-{{- if not (hasKey $otlpConfig "endpoint") -}}{{- $_ := set $otlpConfig "endpoint" (get $legacyOtlp "endpoint") -}}{{- end -}}
-{{- if not (hasKey $otlpConfig "service_name") -}}{{- $_ := set $otlpConfig "service_name" (get $legacyOtlp "serviceName") -}}{{- end -}}
-{{- end -}}
-{{- $_ := set $config "openshell.gateway.otlp" $otlpConfig -}}
-{{- end -}}
-{{- $legacyAuth := get $legacyServer "auth" | default dict -}}
-{{- if and (get $legacyAuth "allowUnauthenticatedUsers") (not (hasKey $config "openshell.gateway.auth")) -}}{{- $_ := set $config "openshell.gateway.auth" (dict "allow_unauthenticated_users" true) -}}{{- end -}}
 {{- if (include "openshell.proxyEnabled" .) -}}
 {{- $mtls := get $config "openshell.gateway.mtls_auth" | default (get $gateway "mtls_auth" | default dict) -}}
 {{- if and (hasKey $mtls "discovery_enabled") (ne (get $mtls "discovery_enabled") true) -}}
@@ -197,29 +167,31 @@ Keep this default in sync with gatewayConfig."openshell.gateway".enable_gateway_
 {{- $_ := set $config "openshell.gateway.mtls_auth" $mtls -}}
 {{- end -}}
 {{- end -}}
-{{- $legacyOcsf := get $legacyServer "ocsfLog" | default dict -}}
 {{- $ocsfConfig := get $config "openshell.gateway.ocsf_log" | default dict -}}
-{{- if or (hasKey $config "openshell.gateway.ocsf_log") (get $legacyOcsf "enabled") -}}
-{{- if get $legacyOcsf "enabled" -}}
-{{- if not (hasKey $ocsfConfig "path") -}}{{- $path := get $legacyOcsf "path" -}}{{- if not $path -}}{{- fail "server.ocsfLog.path must be set when server.ocsfLog.enabled is true" -}}{{- end -}}{{- $_ := set $ocsfConfig "path" $path -}}{{- end -}}
-{{- if not (hasKey $ocsfConfig "rotation") -}}{{- $rotation := get $legacyOcsf "rotation" | default "daily" -}}{{- if not (has $rotation (list "daily" "never")) -}}{{- fail "server.ocsfLog.rotation must be daily or never" -}}{{- end -}}{{- $_ := set $ocsfConfig "rotation" $rotation -}}{{- end -}}
-{{- if not (hasKey $ocsfConfig "queue_capacity") -}}{{- $queueCapacity := 10000 -}}{{- if and (hasKey $legacyOcsf "queueCapacity") (ne (get $legacyOcsf "queueCapacity") nil) -}}{{- $queueCapacity = get $legacyOcsf "queueCapacity" -}}{{- end -}}{{- if lt (int $queueCapacity) 1 -}}{{- fail "server.ocsfLog.queueCapacity and queueMaxBytes must be positive" -}}{{- end -}}{{- $_ := set $ocsfConfig "queue_capacity" (int $queueCapacity) -}}{{- end -}}
-{{- if not (hasKey $ocsfConfig "queue_max_bytes") -}}{{- $queueMaxBytes := 16777216 -}}{{- if and (hasKey $legacyOcsf "queueMaxBytes") (ne (get $legacyOcsf "queueMaxBytes") nil) -}}{{- $queueMaxBytes = get $legacyOcsf "queueMaxBytes" -}}{{- end -}}{{- if lt (int $queueMaxBytes) 1 -}}{{- fail "server.ocsfLog.queueCapacity and queueMaxBytes must be positive" -}}{{- end -}}{{- $_ := set $ocsfConfig "queue_max_bytes" (int $queueMaxBytes) -}}{{- end -}}
-{{- if not (hasKey $ocsfConfig "schema_version") -}}{{- $schemaVersion := get $legacyOcsf "schemaVersion" | default "" -}}{{- if $schemaVersion -}}{{- $_ := set $ocsfConfig "schema_version" (toString $schemaVersion) -}}{{- end -}}{{- end -}}
-{{- if and (eq (get $ocsfConfig "rotation") "daily") (not (hasKey $ocsfConfig "max_files")) -}}{{- $maxFiles := 7 -}}{{- if and (hasKey $legacyOcsf "maxFiles") (ne (get $legacyOcsf "maxFiles") nil) -}}{{- $maxFiles = get $legacyOcsf "maxFiles" -}}{{- end -}}{{- if lt (int $maxFiles) 1 -}}{{- fail "server.ocsfLog.maxFiles must be positive when rotation is daily" -}}{{- end -}}{{- $_ := set $ocsfConfig "max_files" (int $maxFiles) -}}{{- end -}}
+{{- if hasKey $config "openshell.gateway.ocsf_log" -}}
+{{- if not (get $ocsfConfig "path") -}}{{- fail "server.ocsfLog.path must be set when server.ocsfLog.enabled is true" -}}{{- end -}}
+{{- if not (hasKey $ocsfConfig "rotation") -}}{{- $_ := set $ocsfConfig "rotation" "daily" -}}{{- end -}}
+{{- if not (has (get $ocsfConfig "rotation") (list "daily" "never")) -}}{{- fail "server.ocsfLog.rotation must be daily or never" -}}{{- end -}}
+{{- if not (hasKey $ocsfConfig "queue_capacity") -}}{{- $_ := set $ocsfConfig "queue_capacity" 10000 -}}{{- end -}}
+{{- if not (hasKey $ocsfConfig "queue_max_bytes") -}}{{- $_ := set $ocsfConfig "queue_max_bytes" 16777216 -}}{{- end -}}
+{{- if or (lt (int (get $ocsfConfig "queue_capacity")) 1) (lt (int (get $ocsfConfig "queue_max_bytes")) 1) -}}{{- fail "server.ocsfLog.queueCapacity and queueMaxBytes must be positive" -}}{{- end -}}
+{{- $_ := unset $ocsfConfig "schema_version" -}}
+{{- if eq (get $ocsfConfig "rotation") "daily" -}}
+{{- if not (hasKey $ocsfConfig "max_files") -}}{{- $_ := set $ocsfConfig "max_files" 7 -}}{{- end -}}
+{{- if lt (int (get $ocsfConfig "max_files")) 1 -}}{{- fail "server.ocsfLog.maxFiles must be positive when rotation is daily" -}}{{- end -}}
+{{- else -}}
+{{- $_ := unset $ocsfConfig "max_files" -}}
 {{- end -}}
 {{- $_ := set $config "openshell.gateway.ocsf_log" $ocsfConfig -}}
 {{- end -}}
-{{- $legacyRateLimit := get $legacyServer "grpcRateLimit" | default dict -}}
-{{- $rateRequests := int (get $legacyRateLimit "requests" | default 0) -}}
-{{- $rateWindow := int (get $legacyRateLimit "windowSeconds" | default 0) -}}
+{{- $rateRequests := int (get $gateway "grpc_rate_limit_requests" | default 0) -}}
+{{- $rateWindow := int (get $gateway "grpc_rate_limit_window_seconds" | default 0) -}}
 {{- if or (lt $rateRequests 0) (lt $rateWindow 0) -}}{{- fail "server.grpcRateLimit.requests and server.grpcRateLimit.windowSeconds must not be negative; they map to unsigned gateway settings" -}}{{- end -}}
 {{- if and (gt $rateRequests 0) (gt $rateWindow 0) -}}
 {{- if not (hasKey $gateway "grpc_rate_limit_requests") -}}{{- $_ := set $gateway "grpc_rate_limit_requests" $rateRequests -}}{{- end -}}
 {{- if not (hasKey $gateway "grpc_rate_limit_window_seconds") -}}{{- $_ := set $gateway "grpc_rate_limit_window_seconds" $rateWindow -}}{{- end -}}
 {{- else if or (gt $rateRequests 0) (gt $rateWindow 0) -}}{{- fail "server.grpcRateLimit requires both requests and windowSeconds to be positive to enable rate limiting, or both 0/unset to disable it" -}}{{- end -}}
 {{- $_ := set $config "openshell.gateway" $gateway -}}
-{{- $legacyCredentialDrivers := .Values.server.credentialDrivers | default dict -}}
 {{- $gatewayForCredentials := get $config "openshell.gateway" | default dict -}}
 {{- $rawConfiguredCredentialDrivers := get $gatewayForCredentials "credential_drivers" -}}
 {{- $hasConfiguredCredentialDrivers := and (hasKey $gatewayForCredentials "credential_drivers") (ne $rawConfiguredCredentialDrivers nil) -}}
@@ -230,18 +202,6 @@ Keep this default in sync with gatewayConfig."openshell.gateway".enable_gateway_
 {{- if gt (len $configuredCredentialDrivers) 1 -}}
 {{- fail "gatewayConfig.openshell.gateway.credential_drivers may select only one backend" -}}
 {{- end -}}
-{{- $legacyKubernetesSecrets := get $legacyCredentialDrivers "kubernetesSecrets" | default dict -}}
-{{- $legacyVault := get $legacyCredentialDrivers "vault" | default dict -}}
-{{- if and $legacyKubernetesSecrets.enabled $legacyVault.enabled -}}
-{{- fail "only one external server.credentialDrivers backend can be enabled at a time" -}}
-{{- end -}}
-{{- if and (not $hasConfiguredCredentialDrivers) (eq (len $configuredCredentialDrivers) 0) -}}
-{{- if $legacyKubernetesSecrets.enabled -}}
-{{- $_ := set $gatewayForCredentials "credential_drivers" (list "kubernetes-secrets") -}}
-{{- else if $legacyVault.enabled -}}
-{{- $_ := set $gatewayForCredentials "credential_drivers" (list "vault") -}}
-{{- end -}}
-{{- end -}}
 {{- $_ := set $config "openshell.gateway" $gatewayForCredentials -}}
 {{- $effectiveCredentialDrivers := get $gatewayForCredentials "credential_drivers" | default list -}}
 {{- if has "kubernetes-secrets" $effectiveCredentialDrivers -}}
@@ -251,14 +211,13 @@ Keep this default in sync with gatewayConfig."openshell.gateway".enable_gateway_
 {{- end -}}
 {{- $_ := set $config "openshell.credential_drivers.kubernetes-secrets" $kubernetesSecretsConfig -}}
 {{- end -}}
-{{- if and $legacyVault.enabled (has "vault" $effectiveCredentialDrivers) -}}
+{{- if has "vault" $effectiveCredentialDrivers -}}
 {{- $vaultConfig := get $config "openshell.credential_drivers.vault" | default dict -}}
-{{- range $legacyKey, $runtimeKey := dict "address" "address" "authMethod" "auth_method" "role" "role" -}}
-{{- if not (hasKey $vaultConfig $runtimeKey) -}}{{- $_ := set $vaultConfig $runtimeKey (get $legacyVault $legacyKey) -}}{{- end -}}
-{{- end -}}
-{{- range $legacyKey, $runtimeKey := dict "mount" "mount" "kvVersion" "kv_version" "kubernetesAuthMount" "kubernetes_auth_mount" "serviceAccountTokenPath" "service_account_token_path" "tokenPath" "token_path" "timeoutSecs" "timeout_secs" -}}
-{{- if and (get $legacyVault $legacyKey) (not (hasKey $vaultConfig $runtimeKey)) -}}{{- $_ := set $vaultConfig $runtimeKey (get $legacyVault $legacyKey) -}}{{- end -}}
-{{- end -}}
+{{- if not (hasKey $vaultConfig "auth_method") -}}{{- $_ := set $vaultConfig "auth_method" "kubernetes" -}}{{- end -}}
+{{- if not (hasKey $vaultConfig "mount") -}}{{- $_ := set $vaultConfig "mount" "secret" -}}{{- end -}}
+{{- if not (hasKey $vaultConfig "kv_version") -}}{{- $_ := set $vaultConfig "kv_version" "2" -}}{{- end -}}
+{{- if not (hasKey $vaultConfig "kubernetes_auth_mount") -}}{{- $_ := set $vaultConfig "kubernetes_auth_mount" "kubernetes" -}}{{- end -}}
+{{- if not (hasKey $vaultConfig "service_account_token_path") -}}{{- $_ := set $vaultConfig "service_account_token_path" "/var/run/secrets/kubernetes.io/serviceaccount/token" -}}{{- end -}}
 {{- $_ := set $config "openshell.credential_drivers.vault" $vaultConfig -}}
 {{- end -}}
 {{/* External credential drivers own their storage. Do not configure the
@@ -274,8 +233,8 @@ environment variable is intentionally not mounted in that mode. */}}
 {{/* Kubernetes packaging owns host aliases. Do not permit a second runtime
 source to make sandbox callback hostnames disagree with the pod spec. */}}
 {{- $kubernetes := get $config "openshell.drivers.kubernetes" | default dict -}}
-{{- if .Values.server.hostGatewayIP -}}
-{{- $_ := set $kubernetes "host_gateway_ip" .Values.server.hostGatewayIP -}}
+{{- if (get ((get (.Values.gatewayConfig | default dict) "openshell.drivers.kubernetes") | default dict) "host_gateway_ip") -}}
+{{- $_ := set $kubernetes "host_gateway_ip" (get ((get (.Values.gatewayConfig | default dict) "openshell.drivers.kubernetes") | default dict) "host_gateway_ip") -}}
 {{- else -}}
 {{- $_ := unset $kubernetes "host_gateway_ip" -}}
 {{- end -}}
@@ -283,10 +242,9 @@ source to make sandbox callback hostnames disagree with the pod spec. */}}
 
 {{/* A Vault CA is a Kubernetes resource reference, not a free-form runtime
 path. Derive its mounted path only from the chart-owned ConfigMap reference. */}}
-{{- $credentialDrivers := .Values.credentialDrivers | default dict -}}
+{{- $credentialDrivers := .Values.gateway.credentialDrivers | default dict -}}
 {{- $vaultResources := get $credentialDrivers "vault" | default dict -}}
-{{- $legacyVaultResources := get $legacyCredentialDrivers "vault" | default dict -}}
-{{- $vaultCaConfigMapName := get $vaultResources "caConfigMapName" | default (get $legacyVaultResources "caConfigMapName") -}}
+{{- $vaultCaConfigMapName := get $vaultResources "caConfigMapName" -}}
 {{- if hasKey $config "openshell.credential_drivers.vault" -}}
 {{- $vaultConfig := get $config "openshell.credential_drivers.vault" | default dict -}}
 {{- $_ := unset $vaultConfig "ca_bundle" -}}
@@ -299,15 +257,15 @@ path. Derive its mounted path only from the chart-owned ConfigMap reference. */}
 {{/* TLS resources, mounts, and their corresponding runtime fields have one
 owner: server.*. Override any gatewayConfig copies before serializing TOML. */}}
 {{- $gateway := get $config "openshell.gateway" | default dict -}}
-{{- $_ := set $gateway "disable_tls" .Values.server.disableTls -}}
+{{- $_ := set $gateway "disable_tls" .Values.gateway.disableTls -}}
 {{- $_ := set $config "openshell.gateway" $gateway -}}
-{{- if .Values.server.disableTls -}}
+{{- if .Values.gateway.disableTls -}}
 {{- $_ := unset $config "openshell.gateway.tls" -}}
 {{- $_ := unset $kubernetes "client_tls_secret_name" -}}
 {{- $_ := set $config "openshell.drivers.kubernetes" $kubernetes -}}
 {{- else -}}
-{{- if .Values.server.tls.clientTlsSecretName -}}
-{{- $_ := set $kubernetes "client_tls_secret_name" .Values.server.tls.clientTlsSecretName -}}
+{{- if .Values.gateway.tls.clientTlsSecretName -}}
+{{- $_ := set $kubernetes "client_tls_secret_name" .Values.gateway.tls.clientTlsSecretName -}}
 {{- else -}}
 {{- $_ := unset $kubernetes "client_tls_secret_name" -}}
 {{- end -}}
@@ -349,7 +307,7 @@ operator ConfigMap reference. */}}
 {{- end -}}
 {{/* Metrics TLS is opt-in and deliberately uses a separate configuration
 boundary from the gateway listener so its client CA can stay independent. */}}
-{{- $metrics := .Values.metrics | default dict -}}
+{{- $metrics := .Values.gateway.metrics | default dict -}}
 {{- $metricsTls := get $metrics "tls" | default dict -}}
 {{- if get $metricsTls "enabled" -}}
 {{- if not (include "openshell.metricsEnabled" .) -}}
@@ -361,9 +319,9 @@ boundary from the gateway listener so its client CA can stay independent. */}}
 {{- $gatewayClientCaSecretName := "" -}}
 {{- if eq (include "openshell.gatewayClientCaEnabled" .) "true" -}}
 {{- if or (and .Values.pkiInitJob.enabled (not .Values.certManager.enabled)) (and .Values.certManager.enabled .Values.certManager.clientCaFromServerTlsSecret) -}}
-{{- $gatewayClientCaSecretName = .Values.server.tls.certSecretName -}}
+{{- $gatewayClientCaSecretName = .Values.gateway.tls.certSecretName -}}
 {{- else -}}
-{{- $gatewayClientCaSecretName = .Values.server.tls.clientCaSecretName -}}
+{{- $gatewayClientCaSecretName = .Values.gateway.tls.clientCaSecretName -}}
 {{- end -}}
 {{- end -}}
 {{- if and (get $metricsTls "clientCaSecretName") (eq (get $metricsTls "clientCaSecretName") $gatewayClientCaSecretName) -}}
@@ -376,8 +334,8 @@ boundary from the gateway listener so its client CA can stay independent. */}}
 ca.crt into it), so trusting it as the metrics client CA would grant sandbox
 workloads scraping access even when its name differs from the client CA
 Secret. */}}
-{{- if and (get $metricsTls "clientCaSecretName") (eq (get $metricsTls "clientCaSecretName") .Values.server.tls.clientTlsSecretName) -}}
-{{- fail "metrics.tls.clientCaSecretName must not reuse the gateway client TLS Secret (server.tls.clientTlsSecretName)" -}}
+{{- if and (get $metricsTls "clientCaSecretName") (eq (get $metricsTls "clientCaSecretName") .Values.gateway.tls.clientTlsSecretName) -}}
+{{- fail "metrics.tls.clientCaSecretName must not reuse the gateway client TLS Secret (gateway.tls.clientTlsSecretName)" -}}
 {{- end -}}
 {{- $metricsTlsConfig := get $config "openshell.gateway.metrics_tls" | default dict -}}
 {{- $_ := set $metricsTlsConfig "cert_path" "/etc/openshell-metrics/server/tls.crt" -}}

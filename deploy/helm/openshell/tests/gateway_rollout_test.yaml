@@ -17,9 +17,9 @@ tests:
   - it: supplies rollout defaults when upgrading values without the rollout table
     template: templates/deployment.yaml
     set:
-      workload.kind: deployment
-      server.externalDbSecret: openshell-db
-      workload.rollout: null
+      gateway.workload.kind: deployment
+      gateway.externalDbSecret: openshell-db
+      gateway.workload.rollout: null
     asserts:
       - equal:
           path: spec.strategy.rollingUpdate.maxSurge
@@ -33,8 +33,8 @@ tests:
   - it: brings up a ready surge gateway before removing an old gateway by default
     template: templates/deployment.yaml
     set:
-      workload.kind: deployment
-      server.externalDbSecret: openshell-db
+      gateway.workload.kind: deployment
+      gateway.externalDbSecret: openshell-db
     asserts:
       - equal:
           path: spec.strategy
@@ -52,12 +52,12 @@ tests:
   - it: allows rollout overrides including percentages and zero readiness delay
     template: templates/deployment.yaml
     set:
-      workload.kind: deployment
-      server.externalDbSecret: openshell-db
-      workload.rollout.maxSurge: 25%
-      workload.rollout.maxUnavailable: 1
-      workload.rollout.minReadySeconds: 0
-      podLifecycle.terminationGracePeriodSeconds: 120
+      gateway.workload.kind: deployment
+      gateway.externalDbSecret: openshell-db
+      gateway.workload.rollout.maxSurge: 25%
+      gateway.workload.rollout.maxUnavailable: 1
+      gateway.workload.rollout.minReadySeconds: 0
+      gateway.podLifecycle.terminationGracePeriodSeconds: 120
     asserts:
       - equal:
           path: spec.strategy.rollingUpdate.maxSurge

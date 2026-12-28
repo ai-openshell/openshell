@@ -1971,6 +1971,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "kubernetes-component-values-upgrade"
+version = "0.0.0"
+dependencies = [
+ "kube-support",
+ "openshell-testkit",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "kubernetes-ha"
 version = "0.0.0"
 dependencies = [

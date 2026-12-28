@@ -2,6 +2,6 @@
 
 # Only callers with a client certificate (or, where configured, an OIDC
 # token) are users; the base values let anyone in. For k3s-tls.
-server:
-  auth:
-    allowUnauthenticatedUsers: false
+gatewayConfig:
+  openshell.gateway.auth:
+    allow_unauthenticated_users: false

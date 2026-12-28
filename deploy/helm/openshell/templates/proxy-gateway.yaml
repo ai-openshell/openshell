@@ -1,3 +1,4 @@
+{{- include "openshell.resolveValues" . -}}
 {{/* SPDX-License-Identifier: Apache-2.0 */}}
 {{- if and (include "openshell.proxyEnabled" .) .Values.proxy.gateway.enabled .Values.proxy.gateway.create }}
 {{- include "openshell.validateProxy" . }}

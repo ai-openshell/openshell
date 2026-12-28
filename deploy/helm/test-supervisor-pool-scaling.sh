@@ -140,11 +140,11 @@ refused "an HPA maximum of 5 for 1 gateway * 4 members" \
   --set supervisor.autoscaling.enabled=true --set supervisor.autoscaling.maxReplicas=5 \
   --set supervisor.pool.maxMembersPerGateway=4
 render two-gateways --set supervisor.replicas=4 --set supervisor.pool.maxMembersPerGateway=2 \
-  --set replicaCount=2 --set workload.kind=deployment --set server.externalDbSecret=scaling-pg
+  --set gateway.replicaCount=2 --set gateway.workload.kind=deployment --set gateway.externalDbSecret=scaling-pg
 [[ "$(supervisor_replicas two-gateways)" == "4" ]] || fail "two gateways do not serve 4 supervisors at 2 each"
 
 # The 10k profile renders 2 gateways and a 10..80 supervisor HPA.
-render scale-10k --values "${chart}/values-scale-10k.yaml" --set server.externalDbSecret=scaling-pg
+render scale-10k --values "${chart}/values-scale-10k.yaml" --set gateway.externalDbSecret=scaling-pg
 yq ea -e 'select(.kind == "Deployment" and .metadata.name == "scaling-openshell") | .spec.replicas == 2' \
   "${work_dir}/scale-10k.yaml" >/dev/null || fail "the scale profile does not run 2 gateways"
 yq ea -e 'select(.kind == "HorizontalPodAutoscaler" and .metadata.name == "scaling-openshell-supervisor")

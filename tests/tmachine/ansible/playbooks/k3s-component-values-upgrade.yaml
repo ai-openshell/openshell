@@ -1,0 +1,26 @@
+# SPDX-License-Identifier: Apache-2.0
+# Exclusive fixture: give tests the candidate chart for an offline upgrade.
+# The installer still deploys the immutable baseline package.
+---
+- name: Stage the component-values candidate chart
+  hosts: all
+  become: true
+  gather_facts: false
+  tasks:
+    - name: Wait for SSH
+      ansible.builtin.wait_for_connection:
+
+    - name: Publish the candidate chart path
+      ansible.builtin.include_tasks: test-env.yaml
+      vars:
+        test_env_name: component-values-upgrade
+        test_env_vars:
+          OPENSHELL_TEST_KUBE_CANDIDATE_CHART: /etc/openshell-test/openshell-candidate.tgz
+
+    - name: Copy the candidate chart
+      ansible.builtin.copy:
+        src: "{{ openshell_candidate_helm_chart }}"
+        dest: /etc/openshell-test/openshell-candidate.tgz
+        owner: tmachine
+        group: tmachine
+        mode: "0644"

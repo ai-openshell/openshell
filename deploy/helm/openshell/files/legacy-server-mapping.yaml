@@ -1,0 +1,119 @@
+# SPDX-License-Identifier: Apache-2.0
+#
+# Every former `server` leaf and its one canonical owner. The one-way
+# adapter copies deprecated inputs onto these paths; helpers read canonical
+# values only. Chart 0.2.0 rejects stored legacy keys.
+
+resource:
+  server.dataStorageSize: gateway.dataStorageSize
+  server.dataStorageClass: gateway.dataStorageClass
+  server.externalDbSecret: gateway.externalDbSecret
+  server.disableTls: gateway.disableTls
+  server.tls.certSecretName: gateway.tls.certSecretName
+  server.tls.enableMtls: gateway.tls.enableMtls
+  server.tls.clientCaSecretName: gateway.tls.clientCaSecretName
+  server.tls.clientTlsSecretName: gateway.tls.clientTlsSecretName
+  server.credentialStorage.existingSecret: gateway.credentialStorage.existingSecret
+  server.extraEnv: gateway.extraEnv
+  server.extraVolumes: gateway.extraVolumes
+  server.extraVolumeMounts: gateway.extraVolumeMounts
+  server.dbUrl: gateway.dbUrl
+  server.telemetryEnabled: gateway.telemetryEnabled
+  server.sandboxJwt.signingSecretName: gateway.sandboxJwt.signingSecretName
+  server.sandboxJwt.secretDefaultMode: gateway.sandboxJwt.secretDefaultMode
+  server.oidc.caConfigMapName: gateway.oidc.caConfigMapName
+  server.providerTokenGrants.spiffe.enabled: gateway.providerTokenGrants.spiffe.enabled
+  server.providerTokenGrants.spiffe.workloadApiSocketPath: gateway.providerTokenGrants.spiffe.workloadApiSocketPath
+  server.credentialDrivers.kubernetesSecrets.createNamespace: gateway.credentialDrivers.kubernetesSecrets.createNamespace
+  server.credentialDrivers.kubernetesSecrets.rbac.create: gateway.credentialDrivers.kubernetesSecrets.rbac.create
+  server.credentialDrivers.vault.caConfigMapName: gateway.credentialDrivers.vault.caConfigMapName
+  server.sandboxNamespace: sandbox.namespace
+  server.sandboxImagePullSecrets: sandbox.imagePullSecrets
+
+runtime:
+  server.name: 'gatewayConfig["openshell.gateway"].name'
+  server.logLevel: 'gatewayConfig["openshell.gateway"].log_level'
+  server.enableLoopbackServiceHttp: 'gatewayConfig["openshell.gateway"].enable_loopback_service_http'
+  server.serviceHostnameFormat: 'gatewayConfig["openshell.gateway"].service_hostname_format'
+  server.enableWebsocketTunnel: 'gatewayConfig["openshell.gateway"].enable_websocket_tunnel'
+  server.policyValidationFailureMode: 'gatewayConfig["openshell.gateway"].policy_validation_failure_mode'
+  server.otlp.endpoint: 'gatewayConfig["openshell.gateway.otlp"].endpoint'
+  server.otlp.serviceName: 'gatewayConfig["openshell.gateway.otlp"].service_name'
+  server.auth.allowUnauthenticatedUsers: 'gatewayConfig["openshell.gateway.auth"].allow_unauthenticated_users'
+  server.oidc.issuer: 'gatewayConfig["openshell.gateway.oidc"].issuer'
+  server.oidc.dangerouslyAllowInsecureHttp: 'gatewayConfig["openshell.gateway.oidc"].dangerously_allow_insecure_http'
+  server.oidc.jwksAllowedOrigins: 'gatewayConfig["openshell.gateway.oidc"].jwks_allowed_origins'
+  server.oidc.audience: 'gatewayConfig["openshell.gateway.oidc"].audience'
+  server.oidc.jwksTtl: 'gatewayConfig["openshell.gateway.oidc"].jwks_ttl_secs'
+  server.oidc.rolesClaim: 'gatewayConfig["openshell.gateway.oidc"].roles_claim'
+  server.oidc.adminRole: 'gatewayConfig["openshell.gateway.oidc"].admin_role'
+  server.oidc.userRole: 'gatewayConfig["openshell.gateway.oidc"].user_role'
+  server.oidc.scopesClaim: 'gatewayConfig["openshell.gateway.oidc"].scopes_claim'
+  server.ocsfLog.path: 'gatewayConfig["openshell.gateway.ocsf_log"].path'
+  server.ocsfLog.rotation: 'gatewayConfig["openshell.gateway.ocsf_log"].rotation'
+  server.ocsfLog.maxFiles: 'gatewayConfig["openshell.gateway.ocsf_log"].max_files'
+  server.ocsfLog.queueCapacity: 'gatewayConfig["openshell.gateway.ocsf_log"].queue_capacity'
+  server.ocsfLog.queueMaxBytes: 'gatewayConfig["openshell.gateway.ocsf_log"].queue_max_bytes'
+  server.grpcRateLimit.requests: 'gatewayConfig["openshell.gateway"].grpc_rate_limit_requests'
+  server.grpcRateLimit.windowSeconds: 'gatewayConfig["openshell.gateway"].grpc_rate_limit_window_seconds'
+  server.sandboxJwt.gatewayId: 'gatewayConfig["openshell.gateway.gateway_jwt"].gateway_id'
+  server.sandboxJwt.ttlSecs: 'gatewayConfig["openshell.gateway.gateway_jwt"].ttl_secs'
+  server.sandboxJwt.k8sSaTokenTtlSecs: 'gatewayConfig["openshell.drivers.kubernetes"].sa_token_ttl_secs'
+  server.workspaceDefaultStorageSize: 'gatewayConfig["openshell.drivers.kubernetes"].workspace_default_storage_size'
+  server.workspaceStorageClass: 'gatewayConfig["openshell.drivers.kubernetes"].workspace_storage_class'
+  server.defaultRuntimeClassName: 'gatewayConfig["openshell.drivers.kubernetes"].default_runtime_class_name'
+  server.sandboxUid: 'gatewayConfig["openshell.drivers.kubernetes"].sandbox_uid'
+  server.sandboxGid: 'gatewayConfig["openshell.drivers.kubernetes"].sandbox_gid'
+  server.grpcEndpoint: 'gatewayConfig["openshell.drivers.kubernetes"].grpc_endpoint'
+  server.hostGatewayIP: 'gatewayConfig["openshell.drivers.kubernetes"].host_gateway_ip'
+  server.enableUserNamespaces: 'gatewayConfig["openshell.drivers.kubernetes"].enable_user_namespaces'
+  server.drivers.kubernetes.allowDriverConfig: 'gatewayConfig["openshell.drivers.kubernetes"].allow_driver_config'
+  server.drivers.kubernetes.workspaceMode: 'gatewayConfig["openshell.drivers.kubernetes"].workspace_mode'
+  server.drivers.kubernetes.operatorNamespaceLabel: 'gatewayConfig["openshell.drivers.kubernetes"].operator_namespace_label'
+  server.drivers.kubernetes.operatorNamespaceFile: 'gatewayConfig["openshell.drivers.kubernetes"].operator_namespace_file'
+  server.drivers.kubernetes.resourceAdmission.enabled: 'gatewayConfig["openshell.drivers.kubernetes.resource_admission"].enabled'
+  server.drivers.kubernetes.resourceAdmission.requiredLabels: 'gatewayConfig["openshell.drivers.kubernetes.resource_admission"].required_labels'
+  server.credentialDrivers.kubernetesSecrets.namespace: 'gatewayConfig["openshell.credential_drivers.kubernetes-secrets"].namespace'
+  server.credentialDrivers.vault.address: 'gatewayConfig["openshell.credential_drivers.vault"].address'
+  server.credentialDrivers.vault.mount: 'gatewayConfig["openshell.credential_drivers.vault"].mount'
+  server.credentialDrivers.vault.kvVersion: 'gatewayConfig["openshell.credential_drivers.vault"].kv_version'
+  server.credentialDrivers.vault.authMethod: 'gatewayConfig["openshell.credential_drivers.vault"].auth_method'
+  server.credentialDrivers.vault.role: 'gatewayConfig["openshell.credential_drivers.vault"].role'
+  server.credentialDrivers.vault.kubernetesAuthMount: 'gatewayConfig["openshell.credential_drivers.vault"].kubernetes_auth_mount'
+  server.credentialDrivers.vault.serviceAccountTokenPath: 'gatewayConfig["openshell.credential_drivers.vault"].service_account_token_path'
+  server.credentialDrivers.vault.tokenPath: 'gatewayConfig["openshell.credential_drivers.vault"].token_path'
+  server.credentialDrivers.vault.timeoutSecs: 'gatewayConfig["openshell.credential_drivers.vault"].timeout_secs'
+
+selection:
+  server.ocsfLog.enabled: 'presence of gatewayConfig["openshell.gateway.ocsf_log"]'
+  server.credentialDrivers.kubernetesSecrets.enabled: 'gatewayConfig["openshell.gateway"].credential_drivers = [kubernetes-secrets]'
+  server.credentialDrivers.vault.enabled: 'gatewayConfig["openshell.gateway"].credential_drivers = [vault]'
+
+ignored:
+  server.ocsfLog.schemaVersion: 'ignored; the gateway emits native OCSF 1.8.0 and has no replacement'
+
+topLevel:
+  replicaCount: gateway.replicaCount
+  workload: gateway.workload
+  autoscaling: gateway.autoscaling
+  nodeSelector: gateway.nodeSelector
+  affinity: gateway.affinity
+  tolerations: gateway.tolerations
+  priorityClassName: gateway.priorityClassName
+  topologySpreadConstraints: gateway.topologySpreadConstraints
+  resources: gateway.resources
+  probes: gateway.probes
+  podLifecycle: gateway.podLifecycle
+  podAnnotations: gateway.podAnnotations
+  podLabels: gateway.podLabels
+  podSecurityContext: gateway.podSecurityContext
+  securityContext: gateway.securityContext
+  serviceAccount: gateway.serviceAccount
+  rbac: gateway.rbac
+  service: gateway.service
+  metrics: gateway.metrics
+  credentialDrivers: gateway.credentialDrivers
+  sandboxServiceAccount: sandbox.serviceAccount
+  sandboxRuntime: sandbox.runtime
+  networkPolicy: sandbox.networkPolicy
+  storageClass: gateway.storageClass

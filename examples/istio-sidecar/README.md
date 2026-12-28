@@ -40,7 +40,7 @@ The namespace label in `deployment.yaml` enables injection for gateway,
 supervisor, and workload Pods; per-Pod opt-in flags are unnecessary.
 Use your injector's namespace revision label instead if you use revisioned Istio.
 All topologies use `values.yaml`, which sets
-`service.appProtocol: tcp` on gateway, peer, and per-replica Services so Istio
+`gateway.service.appProtocol: tcp` on gateway, peer, and per-replica Services so Istio
 preserves native gateway TLS. Keep native OpenShell authentication and
 driver-owned NetworkPolicies enabled.
 

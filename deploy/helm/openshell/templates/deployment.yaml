@@ -1,6 +1,7 @@
+{{- include "openshell.resolveValues" . -}}
 {{- include "openshell.validateValues" . }}
 {{- if eq (include "openshell.workloadKind" .) "deployment" }}
-{{- $rollout := .Values.workload.rollout | default dict }}
+{{- $rollout := .Values.gateway.workload.rollout | default dict }}
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 apiVersion: apps/v1
@@ -17,7 +18,7 @@ spec:
       maxSurge: {{ dig "maxSurge" 1 $rollout }}
       maxUnavailable: {{ dig "maxUnavailable" 0 $rollout }}
   {{- if ne (include "openshell.autoscalingEnabled" .) "true" }}
-  replicas: {{ .Values.replicaCount }}
+  replicas: {{ .Values.gateway.replicaCount }}
   {{- end }}
   selector:
     matchLabels:

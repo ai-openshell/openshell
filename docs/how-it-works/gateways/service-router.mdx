@@ -118,7 +118,7 @@ installation that already uses cert-manager PKI, use its actual issuer name and
 fullname.
 
 The wildcard Secret is mounted on supervisors, so create it in the namespace
-where they run. Dedicated supervisors run in `server.sandboxNamespace`, which
+where they run. Dedicated supervisors run in `sandbox.namespace`, which
 defaults to the release namespace. If you set a different sandbox namespace,
 create the `openshell-apps` Certificate there. In managed or operator workspace
 mode, the driver copies the Secret from the sandbox namespace into each

@@ -1,3 +1,4 @@
+{{- include "openshell.resolveValues" . -}}
 {{- include "openshell.validateValues" . }}
 {{- $kubernetes := include "openshell.effectiveKubernetesConfig" . | fromYaml -}}
 {{- $imagePullSecrets := get $kubernetes "image_pull_secrets" | default list -}}
@@ -27,7 +28,7 @@
 {{- end }}
 {{- $endpoint := get $kubernetes "grpc_endpoint" }}
 {{- $endpointUrl := urlParse $endpoint }}
-{{- $gatewayTls := and (not .Values.server.disableTls) .Values.server.tls.clientTlsSecretName }}
+{{- $gatewayTls := and (not .Values.gateway.disableTls) .Values.gateway.tls.clientTlsSecretName }}
 {{- $extraEnvNames := list }}
 {{- range .Values.supervisor.extraEnv }}
 {{- if has .name (list "OPENSHELL_METRICS_PORT" "OPENSHELL_METRICS_BIND_ADDRESS") }}
@@ -81,15 +82,13 @@ spec:
       {{- include "openshell.supervisorSelectorLabels" . | nindent 6 }}
   template:
     metadata:
-      {{- with get $trusted "pod_annotations" }}
+      {{- $podAnnotations := mergeOverwrite (deepCopy (.Values.supervisor.podAnnotations | default dict)) (deepCopy (get $trusted "pod_annotations" | default dict)) }}
+      {{- with $podAnnotations }}
       annotations:
         {{- toYaml . | nindent 8 }}
       {{- end }}
       labels:
-        {{- with get $trusted "pod_labels" }}
-        {{- toYaml (omit . "app.kubernetes.io/name" "app.kubernetes.io/instance" "app.kubernetes.io/component") | nindent 8 }}
-        {{- end }}
-        {{- include "openshell.supervisorSelectorLabels" . | nindent 8 }}
+        {{- mergeOverwrite (deepCopy (.Values.supervisor.podLabels | default dict)) (deepCopy (get $trusted "pod_labels" | default dict)) (include "openshell.supervisorSelectorLabels" . | fromYaml) | toYaml | nindent 8 }}
     spec:
       {{- with get $trusted "host_aliases" }}
       hostAliases:
@@ -98,12 +97,18 @@ spec:
           hostnames: [{{ $host | quote }}]
         {{- end }}
       {{- end }}
-      serviceAccountName: {{ $name }}
+      serviceAccountName: {{ include "openshell.supervisorServiceAccountName" . }}
       automountServiceAccountToken: false
       enableServiceLinks: false
       # A stopping member announces that it is leaving, and the gateway moves
       # its instances to the remaining members before it exits.
-      terminationGracePeriodSeconds: 60
+      terminationGracePeriodSeconds: {{ .Values.supervisor.podLifecycle.terminationGracePeriodSeconds }}
+      {{- if ne .Values.supervisor.imagePullSecrets nil }}
+      {{- $imagePullSecrets = list }}
+      {{- range .Values.supervisor.imagePullSecrets }}
+      {{- $imagePullSecrets = append $imagePullSecrets .name }}
+      {{- end }}
+      {{- end }}
       {{- with ($imagePullSecrets | uniq) }}
       imagePullSecrets:
         {{- range . }}
@@ -118,16 +123,11 @@ spec:
       affinity:
         {{- toYaml . | nindent 8 }}
       {{- end }}
-      {{- with .Values.supervisor.nodeSelector }}
-      nodeSelector:
+      {{- range $key := list "nodeSelector" "tolerations" "topologySpreadConstraints" "priorityClassName" "schedulerName" }}
+      {{- with get $.Values.supervisor $key }}
+      {{ $key }}:
         {{- toYaml . | nindent 8 }}
       {{- end }}
-      {{- with .Values.supervisor.tolerations }}
-      tolerations:
-        {{- toYaml . | nindent 8 }}
-      {{- end }}
-      {{- with .Values.supervisor.priorityClassName }}
-      priorityClassName: {{ . }}
       {{- end }}
       containers:
         - name: supervisor
@@ -231,11 +231,10 @@ spec:
             - name: health
               containerPort: 5501
               protocol: TCP
+          {{- with .Values.supervisor.securityContext }}
           securityContext:
-            allowPrivilegeEscalation: false
-            readOnlyRootFilesystem: true
-            capabilities:
-              drop: [ALL]
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
           {{- with .Values.supervisor.resources }}
           resources:
             {{- toYaml . | nindent 12 }}
@@ -293,7 +292,7 @@ spec:
         {{- if $gatewayTls }}
         - name: gateway-ca
           secret:
-            secretName: {{ .Values.server.tls.clientTlsSecretName }}
+            secretName: {{ .Values.gateway.tls.clientTlsSecretName }}
             items:
               - key: ca.crt
                 path: ca.crt

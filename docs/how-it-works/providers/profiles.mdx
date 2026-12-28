@@ -789,7 +789,7 @@ network or trust configuration. These transport failures are separate from GitHu
 HTTP rejections of the app credentials, installation, or requested scope.
 
 On Kubernetes, the Helm chart sets the gateway's `SSL_CERT_FILE` when
-`server.oidc.caConfigMapName` is configured. That override applies to all native
+`gateway.oidc.caConfigMapName` is configured. That override applies to all native
 root loading in the gateway, including GitHub requests. Its bundle must contain
 the CA roots needed for both the OIDC issuer and outbound provider endpoints;
 a bundle containing only a private OIDC CA can prevent GitHub TLS validation.

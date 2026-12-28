@@ -105,11 +105,11 @@ tests:
   - it: permits capacity-only scaling without resource requests
     template: templates/autoscaling.yaml
     set:
-      autoscaling.targetCPUUtilizationPercentage: null
-      autoscaling.targetMemoryAverageValue: null
+      gateway.autoscaling.targetCPUUtilizationPercentage: null
+      gateway.autoscaling.targetMemoryAverageValue: null
       supervisor.autoscaling.targetCPUUtilizationPercentage: null
       supervisor.autoscaling.targetMemoryAverageValue: null
-      resources: null
+      gateway.resources: null
       supervisor.resources: null
     asserts:
       - lengthEqual:
@@ -124,7 +124,7 @@ tests:
   - it: supports independently configured capacity targets
     template: templates/autoscaling.yaml
     set:
-      autoscaling.targetCapacityUtilizationPercentage: 60
+      gateway.autoscaling.targetCapacityUtilizationPercentage: 60
       supervisor.autoscaling.targetCapacityUtilizationPercentage: 80
     asserts:
       - equal:
@@ -172,7 +172,7 @@ tests:
   - it: renders nothing when autoscaling is disabled
     template: templates/autoscaling.yaml
     set:
-      autoscaling.enabled: false
+      gateway.autoscaling.enabled: false
       supervisor.autoscaling.enabled: false
       supervisor.replicas: 2
     asserts:
@@ -184,7 +184,7 @@ tests:
       majorVersion: 1
       minorVersion: 33
     set:
-      autoscaling.provider: hpa
+      gateway.autoscaling.provider: hpa
       supervisor.autoscaling.provider: hpa
       supervisor.autoscaling.maxReplicas: 4
       keda.prometheus.serverAddress: ""

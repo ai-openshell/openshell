@@ -241,6 +241,7 @@ rec {
     name = "build-artifacts-helm";
     runtimeInputs = [
       pkgs.git
+      pkgs.gnutar
       pkgs.kubernetes-helm
     ];
     text = ''
@@ -250,6 +251,18 @@ rec {
       mkdir -p artifacts/helm
       helm package deploy/helm/openshell --destination artifacts/helm
       helm package deploy/helm/openshell-workspace --destination artifacts/helm
+
+      # Immutable pre-component-values chart for the exclusive upgrade fixture.
+      baseline_rev=50475eec59409e28ce0e0b297e176c930e7827d5
+      if ! git cat-file -e "$baseline_rev^{commit}"; then
+        git fetch --no-tags --depth 1 origin "$baseline_rev" \
+          || git fetch --no-tags --depth 1 https://github.com/ai-openshell/openshell.git "$baseline_rev"
+      fi
+      baseline_dir="$(mktemp -d)"
+      git archive "$baseline_rev" deploy/helm/openshell | tar -x -C "$baseline_dir"
+      helm package "$baseline_dir/deploy/helm/openshell" \
+        --version 0.0.0-baseline --app-version 0.0.0 --destination artifacts/helm
+      rm -rf "$baseline_dir"
     '';
   };
 

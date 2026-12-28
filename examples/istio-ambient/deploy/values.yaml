@@ -1,9 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Layer over the existing release values; uses published core image defaults.
-server:
+gateway:
   disableTls: false
-  auth:
-    allowUnauthenticatedUsers: false
   tls:
     enableMtls: true
   extraVolumes:
@@ -18,6 +16,8 @@ server:
       mountPath: /etc/istio-ambient-ca
       readOnly: true
 gatewayConfig:
+  openshell.gateway.auth:
+    allow_unauthenticated_users: false
   openshell.drivers.kubernetes:
     allowed_pod_annotations:
       - ambient.istio.io/dns-capture

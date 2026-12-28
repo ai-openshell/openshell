@@ -40,7 +40,7 @@ app.kubernetes.io/component: proxy
 {{- end -}}
 
 {{- define "openshell.proxyGatewayCaSecret" -}}
-{{- .Values.proxy.discovery.gatewayCaSecretName | default .Values.server.tls.certSecretName -}}
+{{- .Values.proxy.discovery.gatewayCaSecretName | default .Values.gateway.tls.certSecretName -}}
 {{- end -}}
 
 {{- define "openshell.proxyImage" -}}
@@ -111,7 +111,7 @@ matchLabels:
 {{- fail "proxy.enabled requires a DNS application base_url hostname" -}}
 {{- end -}}
 {{- $credential := include "openshell.proxyCredentialSecret" . -}}
-{{- if has $credential (list .Values.server.tls.certSecretName .Values.server.tls.clientTlsSecretName) -}}
+{{- if has $credential (list .Values.gateway.tls.certSecretName .Values.gateway.tls.clientTlsSecretName) -}}
 {{- fail "proxy must use a dedicated discovery identity, not the gateway server or shared client TLS Secret" -}}
 {{- end -}}
 {{- $discovery := .Values.proxy.discovery -}}

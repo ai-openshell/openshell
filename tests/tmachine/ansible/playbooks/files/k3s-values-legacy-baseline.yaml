@@ -1,0 +1,16 @@
+# SPDX-License-Identifier: Apache-2.0
+# Pre-component-values keys the 50475eec5 chart reads. Applied on the exclusive
+# upgrade installer so the baseline release stores legacy values.
+sandboxRuntime:
+  image:
+    tag: tmachine
+    pullPolicy: Never
+server:
+  disableTls: true
+  telemetryEnabled: false
+  auth:
+    allowUnauthenticatedUsers: true
+podAnnotations:
+  openshell.ai/component-values-upgrade: baseline
+pkiInitJob:
+  timeoutSeconds: 90

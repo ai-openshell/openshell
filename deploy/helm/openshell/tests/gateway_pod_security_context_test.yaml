@@ -182,6 +182,25 @@ tests:
             name: gateway-tmp
             emptyDir: {}
 
+
+  - it: preserves the default fsGroup when legacy podSecurityContext is empty
+    template: templates/statefulset.yaml
+    set:
+      podSecurityContext: {}
+    asserts:
+      - equal:
+          path: spec.template.spec.securityContext.fsGroup
+          value: 1000
+
+  - it: omits the pod securityContext block when canonical podSecurityContext is empty
+    template: templates/statefulset.yaml
+    set:
+      gateway:
+        podSecurityContext: {}
+    asserts:
+      - notExists:
+          path: spec.template.spec.securityContext
+
   - it: omits the pod securityContext block when podSecurityContext is null
     template: templates/statefulset.yaml
     set:
@@ -190,7 +209,7 @@ tests:
       - notExists:
           path: spec.template.spec.securityContext
 
-  - it: derives host aliases from server.hostGatewayIP and not gatewayConfig
+  - it: uses canonical runtime host aliases over the legacy server override
     template: templates/statefulset.yaml
     set:
       server.hostGatewayIP: 10.23.45.67
@@ -200,7 +219,7 @@ tests:
     asserts:
       - equal:
           path: spec.template.spec.hostAliases[0].ip
-          value: 10.23.45.67
+          value: 192.0.2.1
       - contains:
           path: spec.template.spec.hostAliases[0].hostnames
           content: host.openshell.internal

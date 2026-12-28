@@ -2,8 +2,8 @@
 
 # Helm values for the k3s-ha installer: three gateway replicas sharing the
 # PostgreSQL database the postgres fixture stages (k3s-postgres.yaml).
-replicaCount: 3
-workload:
-  kind: deployment
-server:
+gateway:
+  replicaCount: 3
+  workload:
+    kind: deployment
   externalDbSecret: openshell-e2e-postgres-credentials
