@@ -785,7 +785,6 @@ The compatibility bus retains up to 2,000 log lines and 50 platform events per s
 
 Upgrade gateways before supervisors and roll back in reverse order. New supervisors do not use the deprecated ingestion RPC. Follow the [Windows migration](https://github.com/ai-openshell/windows/issues/1) before retiring compatibility support.
 
-
 ## Sandbox logging metrics
 
 Gateway-origin sandbox logs and driver/platform events are forwarded to the owning

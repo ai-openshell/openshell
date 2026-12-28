@@ -364,7 +364,6 @@ the correct sandbox instance, validates HTTP Host against SNI, and fences old
 streams when a hostname changes. Readable aliases remain accepted during
 migration; an older gateway omitting the field retains readable routing.
 
-
 ## Sandbox logging metrics
 
 These metrics use the `openshell_supervisor_` prefix. `kind` is `log` or `event`; `operation` is `history`, `watch`, `provisioning_events`, or `invalid`; `code` is the gRPC status name.
