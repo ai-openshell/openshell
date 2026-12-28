@@ -568,6 +568,31 @@ mod tests {
         }
     }
 
+    #[test]
+    fn token_grant_flow_rejects_unknown_client_authentication_mechanism() {
+        use crate::proto::{
+            ProviderCredentialTokenGrantClientAuthentication, ProviderCredentialTokenGrantType,
+        };
+        let unknown = ProviderCredentialTokenGrantClientAuthentication {
+            mechanism: 99,
+            credential: None,
+        };
+        for (grant_type, source) in [
+            (ProviderCredentialTokenGrantType::ClientCredentials, ""),
+            (
+                ProviderCredentialTokenGrantType::TokenExchange,
+                SUBJECT_TOKEN_SOURCE_PROVIDER_CREDENTIAL,
+            ),
+            (
+                ProviderCredentialTokenGrantType::TokenExchange,
+                SUBJECT_TOKEN_SOURCE_JWT_SVID,
+            ),
+        ] {
+            assert!(TokenGrantFlow::resolve(grant_type, source, Some(&unknown)).is_err());
+            assert!(TokenGrantFlow::resolve(grant_type, source, None).is_ok());
+        }
+    }
+
     async fn capture_request<S: AsyncRead + Unpin>(stream: &mut S) -> CapturedRequest {
         let mut buf = Vec::new();
         let mut chunk = [0u8; 512];
