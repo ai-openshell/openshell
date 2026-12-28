@@ -261,12 +261,12 @@ mod tests {
     // JWT Bearer adds strategy 8 and profile fields 8 and 9. Public profiles
     // and durable refresh rows share the JwtBearerScopePlacement enum.
     const PUBLIC_RPC_SCHEMA_SHA256: &str =
-        "ae201842f0b0606e0b5fbb7e9cd3b292878e95204e04ec26f3149771fe4ce9dd";
+        "ecfc5f365b6e797c1d6577ba6eb1730672ea446302adcb9bacf9b37f6f9d3a7e";
     // The storage.v2 refresh root adds retired handles and the first mint's
     // provider revision. All fields from the prior root retain their wire tags.
     // Fields 119 and 120 pin the JWT audience and scope placement at configuration.
     const DURABLE_SCHEMA_SHA256: &str =
-        "ab5b9a0dead7294179d785f41fdb3e4cab0bc523c843f8f70d1b3cda8ca1f7ae";
+        "f7f2a706753315a07620912c75361e514a647633ce138e30e1248eef00360f19";
     const PUBLIC_DURABLE_OVERLAP_SHA256: &str =
         "e1d15124aea497f4e94b8ef84faf9d1219e6d57692c29b7d5b7946df3ef37b86";
     // Encoded with the schema that omitted stable_placeholder. Keep these
@@ -853,6 +853,7 @@ mod tests {
         assert_eq!(endpoint.protocol, "rest");
         assert!(!endpoint.forward_request_id);
         assert!(!endpoint.forward_trace_context);
+        assert!(!endpoint.allow_plaintext_credentials);
     }
 
     #[test]
