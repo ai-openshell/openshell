@@ -7,10 +7,13 @@ use url::Url;
 /// Profile keyword that selects the origin of the upstream being called.
 pub const UPSTREAM: &str = "upstream";
 
-/// Whether `value` is an absolute URI without a fragment or query.
+/// Whether `value` is an absolute URI without a fragment, query, whitespace, or
+/// control characters.
 #[must_use]
 pub fn is_absolute_uri(value: &str) -> bool {
-    Url::parse(value).is_ok_and(|url| url.fragment().is_none() && url.query().is_none())
+    // `Url::parse` strips whitespace and control characters.
+    !value.contains(|ch: char| ch.is_whitespace() || ch.is_control())
+        && Url::parse(value).is_ok_and(|url| url.fragment().is_none() && url.query().is_none())
 }
 
 /// Origin of an upstream reached with `scheme` on `host:port`.
@@ -40,6 +43,8 @@ pub fn is_origin_for_endpoint(origin: &str, host_pattern: &str, port: &str) -> b
     matches!(url.scheme(), "http" | "https")
         && url.origin().ascii_serialization() == origin
         && url.host_str().is_some_and(|host| {
+            // Endpoint hosts store IPv6 addresses without brackets.
+            let host = host.trim_matches(['[', ']']);
             crate::host_pattern::host_matches(host_pattern, host).unwrap_or(false)
         })
         && url.port_or_known_default() == port.parse().ok()
@@ -66,6 +71,15 @@ mod tests {
         assert!(!is_absolute_uri("https://mcp.example.com/mcp#frag"));
         assert!(!is_absolute_uri("https://mcp.example.com/mcp?x=1"));
         assert!(!is_absolute_uri("upstream"));
+        for value in [
+            " https://mcp.example.com",
+            "https://mcp.example.com\n",
+            "https://mcp.example.com/\tmcp",
+            "https://mcp.example.com/a b",
+            "https://mcp.example.com/\u{7f}",
+        ] {
+            assert!(!is_absolute_uri(value), "{value:?}");
+        }
     }
 
     #[test]
@@ -92,6 +106,16 @@ mod tests {
             "http://api.example.com:8080",
             "api.example.com",
             "8080"
+        ));
+        assert!(is_origin_for_endpoint(
+            "https://[2001:db8::1]:8443",
+            "2001:db8::1",
+            "8443"
+        ));
+        assert!(!is_origin_for_endpoint(
+            "https://[2001:db8::2]",
+            "2001:db8::1",
+            "443"
         ));
         for origin in [
             "https://api.example.com/",
