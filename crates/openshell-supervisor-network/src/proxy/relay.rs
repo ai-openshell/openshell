@@ -117,6 +117,7 @@ pub(super) fn http_context(
         agent_proposals,
         workspace,
         endpoint_observation_tx: signals.endpoint_observation,
+        verified_actor: decision.verified_actor.clone(),
     }
 }
 
@@ -481,6 +482,7 @@ mod tests {
 
     fn decision(policy_generation: u64) -> EgressDecision {
         EgressDecision {
+            verified_actor: None,
             intent: EgressIntent::connect("example.com".to_string(), 80),
             action: NetworkAction::Allow {
                 matched_policy: Some("test".to_string()),
@@ -516,6 +518,7 @@ mod tests {
             agent_proposals: openshell_core::proposals::AgentProposals::default(),
             workspace: String::new(),
             endpoint_observation_tx: None,
+            verified_actor: None,
         }
     }
 
@@ -882,6 +885,7 @@ network_policies:
     /// Authorize curl to example.com:80 the way the CONNECT adapter does.
     fn authorized_decision(engine: &OpaEngine) -> EgressDecision {
         let mut decision = EgressDecision {
+            verified_actor: None,
             intent: EgressIntent::connect("example.com".to_string(), 80),
             action: NetworkAction::Deny {
                 reason: String::new(),
@@ -922,6 +926,114 @@ network_policies:
             configs,
             l7_policy_generation: decision.policy_generation,
         }
+    }
+
+    #[tokio::test]
+    async fn inspected_connect_denial_reports_the_connection_executable_chain() {
+        use super::super::{
+            BinaryIdentityCache, ContractBinaryIdentity, ContractExecutableIdentity,
+            authorize_supplied_identity, build_connect_allow_ocsf_event,
+        };
+        use crate::l7::relay::correlation_dispatch_tests::capture_request_spans;
+        use crate::test_support::{executable_path, policy_with_native_executable_paths};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let policy = policy_with_native_executable_paths(CURL_EXAMPLE_REST_POLICY);
+        let engine = Arc::new(OpaEngine::from_strings(POLICY_REGO, &policy).unwrap());
+        let network = PolicyEngine::from(engine);
+        let identity = Ok(ContractBinaryIdentity {
+            executable: ContractExecutableIdentity {
+                path: executable_path("/usr/bin/curl"),
+                digest: Some("00".repeat(32).parse().unwrap()),
+            },
+            ancestors: vec![ContractExecutableIdentity {
+                path: executable_path("/usr/bin/parent -> helper"),
+                digest: Some("11".repeat(32).parse().unwrap()),
+            }],
+            cmdline_paths: vec![],
+            process: None,
+        });
+        let decision = authorize_supplied_identity(
+            &network,
+            &BinaryIdentityCache::new(),
+            EgressIntent::connect("example.com".to_string(), 80),
+            &identity,
+        );
+        let route = inspected_route(&decision);
+        let mut request = http_context(
+            &decision,
+            None,
+            None,
+            None,
+            openshell_core::proposals::AgentProposals::default(),
+            RelaySignals {
+                activity: None,
+                endpoint_observation: None,
+            },
+        );
+        request.request_default_port = Some(80);
+        let context = prepare_http_relay(Some(&route), &network, &decision, &request).unwrap();
+        let (mut workload, mut client) = tokio::io::duplex(4096);
+        let (mut upstream, _server) = tokio::io::duplex(4096);
+        let operation = async {
+            crate::telemetry::egress_emit!(build_connect_allow_ocsf_event(
+                "127.0.0.1:40000".parse().unwrap(),
+                "example.com",
+                80,
+                &decision.actor_process(),
+                "web",
+                decision.provenance(),
+                true,
+            ));
+            let relay = Box::pin(relay_http_stream(&mut client, &mut upstream, context));
+            let exchange = async {
+                workload
+                    .write_all(
+                        b"POST /blocked HTTP/1.1\r\n\
+                          Host: example.com\r\n\
+                          Content-Length: 0\r\n\
+                          Connection: close\r\n\r\n",
+                    )
+                    .await
+                    .unwrap();
+                let mut status = [0; 13];
+                workload.read_exact(&mut status).await.unwrap();
+                assert_eq!(&status, b"HTTP/1.1 403 ");
+                drop(workload);
+            };
+            let (relay, ()) = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+                tokio::join!(relay, exchange)
+            })
+            .await
+            .expect("inspected HTTP denial must finish");
+            relay.unwrap();
+        };
+        let capture = Box::pin(capture_request_spans(true, operation)).await;
+        let connect = capture
+            .events
+            .iter()
+            .find(|event| event["class_uid"] == 4001)
+            .unwrap();
+        let deny = capture
+            .events
+            .iter()
+            .find(|event| event["class_uid"] == 4002 && event["action"] == "Denied")
+            .unwrap();
+        assert!(
+            deny["message"]
+                .as_str()
+                .unwrap()
+                .starts_with("L7_REQUEST deny")
+        );
+        openshell_ocsf_validate::validate_event(connect).expect("CONNECT record matches OCSF");
+        openshell_ocsf_validate::validate_event(deny).expect("HTTP denial record matches OCSF");
+        let actor = &connect["actor"]["process"];
+        assert_eq!(actor["file"]["hashes"][0]["value"], "00".repeat(32));
+        assert_eq!(
+            actor["parent_process"]["file"]["hashes"][0]["value"],
+            "11".repeat(32)
+        );
+        assert_eq!(&deny["actor"]["process"], actor);
     }
 
     /// Run a raw relay for `decision` and report whether it closed after

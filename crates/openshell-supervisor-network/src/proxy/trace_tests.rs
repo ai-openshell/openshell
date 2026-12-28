@@ -101,6 +101,7 @@ async fn forward_denials_use_the_saved_connect_parent() {
             let intent = EgressIntent::connect("blocked.example".to_string(), 443);
             let connect = egress::connect_span(&intent);
             let decision = EgressDecision {
+                verified_actor: None,
                 intent,
                 action: NetworkAction::Allow {
                     matched_policy: None,

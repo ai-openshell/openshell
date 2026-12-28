@@ -562,13 +562,13 @@ fn collect_descendant_pids_with_depth(root_pid: u32) -> Vec<DescendantPid> {
     pids
 }
 
-/// Compute the SHA256 hash of a file, returned as a hex-encoded string.
+/// Compute the SHA-256 digest of a file.
 ///
 /// Used for binary integrity verification in the trust-on-first-use (TOFU)
 /// model: the proxy hashes a binary on first network request and caches the
 /// result. Subsequent requests from the same binary path must produce the
 /// same hash, or the request is denied.
-pub fn file_sha256(path: &Path) -> Result<String> {
+pub fn file_sha256(path: &Path) -> Result<openshell_isolation_interface::contract::Sha256Digest> {
     use miette::IntoDiagnostic as _;
     use std::io::Read;
 
@@ -596,7 +596,7 @@ pub fn file_sha256(path: &Path) -> Result<String> {
         total_read,
         path.display()
     );
-    Ok(hex::encode(hash))
+    Ok(openshell_isolation_interface::contract::Sha256Digest::from_bytes(hash))
 }
 
 #[cfg(test)]
@@ -670,7 +670,7 @@ mod tests {
         let hash = file_sha256(tmp.path()).unwrap();
         // SHA256 of "hello world"
         assert_eq!(
-            hash,
+            hash.to_string(),
             "b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9"
         );
     }

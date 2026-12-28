@@ -10,7 +10,7 @@
 
 use crate::procfs;
 use miette::Result;
-use openshell_isolation_interface::contract::BinaryIdentity;
+use openshell_isolation_interface::contract::{BinaryIdentity, Sha256Digest};
 use std::collections::HashMap;
 use std::fs::Metadata;
 #[cfg(unix)]
@@ -89,7 +89,7 @@ impl PartialEq for FileFingerprint {
 
 #[derive(Clone)]
 struct CachedBinary {
-    hash: String,
+    hash: Sha256Digest,
     fingerprint: Option<FileFingerprint>,
 }
 
@@ -129,7 +129,7 @@ impl BinaryIdentityCache {
     ///   Recomputes SHA256 only when fingerprint changes.
     ///   Returns `Ok(hash)` if it matches, `Err` if the hash changed (binary tampered).
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-    pub fn verify_or_cache(&self, path: &Path) -> Result<String> {
+    pub fn verify_or_cache(&self, path: &Path) -> Result<Sha256Digest> {
         self.verify_or_cache_with_paths(path, path, procfs::file_sha256)
     }
 
@@ -169,7 +169,7 @@ impl BinaryIdentityCache {
 
         for (path, digest) in &supplied {
             if let Some(existing) = hashes.get(path)
-                && existing.hash != digest.to_string()
+                && existing.hash != *digest
             {
                 return Err(SuppliedIdentityError::Unavailable(format!(
                     "Binary integrity violation: {} executable changed",
@@ -188,7 +188,7 @@ impl BinaryIdentityCache {
 
         for (path, digest) in supplied {
             hashes.entry(path).or_insert_with(|| CachedBinary {
-                hash: digest.to_string(),
+                hash: digest,
                 fingerprint: None,
             });
         }
@@ -196,7 +196,11 @@ impl BinaryIdentityCache {
     }
 
     #[cfg(target_os = "linux")]
-    pub fn verify_or_cache_process_exe(&self, display_path: &Path, pid: u32) -> Result<String> {
+    pub fn verify_or_cache_process_exe(
+        &self,
+        display_path: &Path,
+        pid: u32,
+    ) -> Result<Sha256Digest> {
         let proc_exe = PathBuf::from(format!("/proc/{pid}/exe"));
         self.verify_or_cache_with_paths(display_path, &proc_exe, procfs::file_sha256)
     }
@@ -206,9 +210,9 @@ impl BinaryIdentityCache {
         cache_path: &Path,
         access_path: &Path,
         mut hash_file: F,
-    ) -> Result<String>
+    ) -> Result<Sha256Digest>
     where
-        F: FnMut(&Path) -> Result<String>,
+        F: FnMut(&Path) -> Result<Sha256Digest>,
     {
         let start = std::time::Instant::now();
         let metadata = std::fs::metadata(access_path)
@@ -230,7 +234,7 @@ impl BinaryIdentityCache {
                 start.elapsed().as_millis(),
                 cache_path.display()
             );
-            return Ok(cached_binary.hash.clone());
+            return Ok(cached_binary.hash);
         }
 
         debug!(
@@ -264,7 +268,7 @@ impl BinaryIdentityCache {
         hashes.insert(
             cache_path.to_path_buf(),
             CachedBinary {
-                hash: current_hash.clone(),
+                hash: current_hash,
                 fingerprint: Some(fingerprint),
             },
         );
@@ -508,7 +512,7 @@ mod tests {
                 .verify_or_cache_with_paths(
                     &executable_path(&format!("/sandbox/pinned-{index}")),
                     executable.path(),
-                    |_| Ok("11".repeat(32)),
+                    |_| Ok(Sha256Digest::from_bytes([0x11; 32])),
                 )
                 .unwrap();
         }
@@ -517,7 +521,7 @@ mod tests {
             .verify_or_cache_with_paths(
                 &executable_path("/sandbox/overflow"),
                 executable.path(),
-                |_| Ok("11".repeat(32)),
+                |_| Ok(Sha256Digest::from_bytes([0x11; 32])),
             )
             .unwrap_err()
             .to_string();
@@ -537,7 +541,7 @@ mod tests {
         let same = BinaryIdentity {
             executable: ExecutableIdentity {
                 path: path.to_path_buf(),
-                digest: Some(legacy_digest.parse().unwrap()),
+                digest: Some(legacy_digest),
             },
             ancestors: Vec::new(),
             cmdline_paths: Vec::new(),
@@ -560,7 +564,7 @@ mod tests {
         let supplied = BinaryIdentity {
             executable: ExecutableIdentity {
                 path: path.clone(),
-                digest: Some(live_digest.parse().unwrap()),
+                digest: Some(live_digest),
             },
             ancestors: Vec::new(),
             cmdline_paths: Vec::new(),
@@ -592,7 +596,7 @@ mod tests {
 
         let cache = BinaryIdentityCache::new();
         let hash = cache.verify_or_cache(tmp.path()).unwrap();
-        assert!(!hash.is_empty());
+        assert_eq!(hash, procfs::file_sha256(tmp.path()).unwrap());
     }
 
     #[test]
@@ -718,7 +722,7 @@ mod tests {
             .verify_or_cache_with_paths(display_path, tmp.path(), procfs::file_sha256)
             .unwrap();
 
-        assert!(!hash.is_empty());
+        assert_eq!(hash, procfs::file_sha256(tmp.path()).unwrap());
         assert!(
             cache
                 .hashes

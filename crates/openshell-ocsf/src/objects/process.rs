@@ -31,6 +31,25 @@ pub struct Process {
     /// The account the process runs as.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub user: Option<User>,
+
+    /// Executable file, when its content fingerprint is known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<ProcessFile>,
+}
+
+/// Executable file attributes reported on a process.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProcessFile {
+    name: String,
+    type_id: u8,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    hashes: Vec<Fingerprint>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Fingerprint {
+    algorithm_id: u8,
+    value: String,
 }
 
 impl Process {
@@ -44,7 +63,22 @@ impl Process {
             parent_process: None,
             created_time: None,
             user: None,
+            file: None,
         }
+    }
+
+    /// Attach the SHA-256 fingerprint of the executable represented by this process.
+    #[must_use]
+    pub fn with_executable_sha256(mut self, name: String, value: String) -> Self {
+        self.file = Some(ProcessFile {
+            name,
+            type_id: 8, // OCSF Executable File
+            hashes: vec![Fingerprint {
+                algorithm_id: 3, // OCSF SHA-256
+                value,
+            }],
+        });
+        self
     }
 
     /// Set the command line.

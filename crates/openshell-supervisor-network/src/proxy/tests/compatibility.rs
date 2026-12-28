@@ -9,6 +9,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 fn allowed_decision(intent: EgressIntent) -> EgressDecision {
     EgressDecision {
+        verified_actor: None,
         intent,
         action: NetworkAction::Allow {
             matched_policy: Some("proxy_compatibility".to_string()),
