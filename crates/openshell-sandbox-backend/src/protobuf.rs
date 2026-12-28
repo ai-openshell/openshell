@@ -64,6 +64,7 @@ enumeration!(w::ProcessKindWire, p::ProcessKind, {Main, Exec});
 enumeration!(w::BoundaryErrorKind, p::BoundaryErrorKind, {Invalid, Denied, Unavailable, Terminated, Process, Unsupported});
 enumeration!(c::TcpOpenDenial, p::TcpOpenDenial, {PolicyDenied, IdentityUnavailable, InvalidDestination, ResourceExhausted, MediationUnavailable});
 enumeration!(c::DnsTransport, p::DnsTransport, {Udp, Tcp});
+enumeration!(w::KernelEventKindWire, p::KernelEventKind, {Exec, Exit, SealDenied, FilesystemDenied, Dropped, MonitorStopped});
 fn enum_value<E: TryFrom<i32>>(value: i32) -> Result<E, FrameError> {
     value.try_into().map_err(|_| invalid("unknown enum"))
 }
@@ -478,6 +479,45 @@ impl WireMessage for w::ProcessEventWire {
         })
     }
 }
+impl WireMessage for w::KernelEventWire {
+    type Proto = p::KernelEvent;
+    fn to_proto(&self) -> Result<Self::Proto, FrameError> {
+        Ok(p::KernelEvent {
+            sequence: self.sequence,
+            kind: self.kind.to_proto()? as i32,
+            reason: self.reason,
+            pid: self.pid,
+            tgid: self.tgid,
+            ppid: self.ppid,
+            uid: self.uid,
+            euid: self.euid,
+            egid: self.egid,
+            dev: self.dev,
+            ino: self.ino,
+            comm: self.comm.clone(),
+            dropped: self.dropped,
+            time: Some(timestamp(u64::try_from(self.time_ms).map_err(invalid)?)?),
+        })
+    }
+    fn from_proto(v: Self::Proto) -> Result<Self, FrameError> {
+        Ok(Self {
+            sequence: v.sequence,
+            kind: w::KernelEventKindWire::from_proto(enum_value(v.kind)?)?,
+            reason: v.reason,
+            pid: v.pid,
+            tgid: v.tgid,
+            ppid: v.ppid,
+            uid: v.uid,
+            euid: v.euid,
+            egid: v.egid,
+            dev: v.dev,
+            ino: v.ino,
+            comm: v.comm,
+            dropped: v.dropped,
+            time_ms: i64::try_from(millis(required(v.time)?)?).map_err(invalid)?,
+        })
+    }
+}
 fn timestamp(v: u64) -> Result<prost_types::Timestamp, FrameError> {
     let seconds = number(v / 1000)?;
     if seconds > 253_402_300_799 {
@@ -593,6 +633,15 @@ impl WireMessage for w::RequestEnvelope {
                 after_sequence: *after_sequence,
                 wait: *wait,
             }),
+            W::ReadKernelEvents {
+                after_sequence,
+                wait,
+                process_lifecycle,
+            } => P::ReadKernelEvents(p::ReadKernelEvents {
+                after_sequence: *after_sequence,
+                wait: *wait,
+                process_lifecycle: *process_lifecycle,
+            }),
         };
         Ok(p::RequestEnvelope {
             request_id: self.request_id.clone(),
@@ -664,6 +713,11 @@ impl WireMessage for w::RequestEnvelope {
             P::ReadProcessEvents(v) => W::ReadProcessEvents {
                 after_sequence: v.after_sequence,
                 wait: v.wait,
+            },
+            P::ReadKernelEvents(v) => W::ReadKernelEvents {
+                after_sequence: v.after_sequence,
+                wait: v.wait,
+                process_lifecycle: v.process_lifecycle,
             },
         };
         // The server derives a fingerprint from decoded typed fields. Clients
@@ -757,6 +811,18 @@ impl WireMessage for w::ResponseEnvelope {
                     .collect::<Result<_, _>>()?,
                 lost: *lost,
             }),
+            W::KernelEvents {
+                events,
+                lost,
+                monitor_present,
+            } => P::KernelEvents(p::KernelEvents {
+                events: events
+                    .iter()
+                    .map(WireMessage::to_proto)
+                    .collect::<Result<_, _>>()?,
+                lost: *lost,
+                monitor_present: *monitor_present,
+            }),
         };
         Ok(p::ResponseEnvelope {
             request_id: self.request_id.clone(),
@@ -827,6 +893,15 @@ impl WireMessage for w::ResponseEnvelope {
                     .map(w::ProcessEventWire::from_proto)
                     .collect::<Result<_, _>>()?,
                 lost: v.lost,
+            },
+            P::KernelEvents(v) => W::KernelEvents {
+                events: v
+                    .events
+                    .into_iter()
+                    .map(w::KernelEventWire::from_proto)
+                    .collect::<Result<_, _>>()?,
+                lost: v.lost,
+                monitor_present: v.monitor_present,
             },
         };
         Ok(Self {
@@ -1102,6 +1177,65 @@ mod tests {
             let decoded = w::RequestEnvelope::from_proto(envelope.to_proto().unwrap()).unwrap();
             assert_eq!(decoded.request, request);
         }
+    }
+
+    #[test]
+    fn kernel_events_round_trip() {
+        let event = |sequence, kind| w::KernelEventWire {
+            sequence,
+            kind,
+            reason: 7,
+            pid: 41,
+            tgid: 40,
+            ppid: 2,
+            uid: 0,
+            euid: 0,
+            egid: u32::MAX,
+            dev: (8 << 20) | 1,
+            ino: 1234,
+            comm: "bpftool".to_string(),
+            dropped: 0,
+            time_ms: 1_793_750_400_200,
+        };
+        let mut dropped = event(3, w::KernelEventKindWire::Dropped);
+        dropped.dropped = 17;
+        let response = w::ResponseEnvelope {
+            request_id: "r".to_string(),
+            response: w::Response::KernelEvents {
+                events: vec![
+                    event(1, w::KernelEventKindWire::SealDenied),
+                    event(2, w::KernelEventKindWire::FilesystemDenied),
+                    dropped,
+                    event(4, w::KernelEventKindWire::Exec),
+                    event(5, w::KernelEventKindWire::Exit),
+                    event(6, w::KernelEventKindWire::MonitorStopped),
+                ],
+                lost: 2,
+                monitor_present: true,
+            },
+        };
+        assert_eq!(
+            w::ResponseEnvelope::from_proto(response.to_proto().unwrap()).unwrap(),
+            response
+        );
+
+        let mut unspecified = event(1, w::KernelEventKindWire::Exec).to_proto().unwrap();
+        unspecified.kind = p::KernelEventKind::Unspecified as i32;
+        assert!(w::KernelEventWire::from_proto(unspecified).is_err());
+
+        let request = w::Request::ReadKernelEvents {
+            after_sequence: Some(3),
+            wait: true,
+            process_lifecycle: true,
+        };
+        let envelope = w::RequestEnvelope {
+            request_id: uuid::Uuid::new_v4().to_string(),
+            payload_digest: String::new(),
+            exec_admission_deadline_unix_ms: None,
+            request: request.clone(),
+        };
+        let decoded = w::RequestEnvelope::from_proto(envelope.to_proto().unwrap()).unwrap();
+        assert_eq!(decoded.request, request);
     }
 
     #[test]
