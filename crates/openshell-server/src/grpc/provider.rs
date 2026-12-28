@@ -4933,7 +4933,7 @@ async fn exchange_provider_subject_token_inner(
         .subject_token
         .as_ref()
         .ok_or_else(|| token_grant_configuration_status(tonic::Code::FailedPrecondition))?;
-    if subject_token.source != "provider_credential" {
+    if subject_token.source.trim() != oauth::SUBJECT_TOKEN_SOURCE_PROVIDER_CREDENTIAL {
         return Err(token_grant_configuration_status(
             tonic::Code::FailedPrecondition,
         ));
@@ -5033,6 +5033,13 @@ fn validate_intermediate_grant_configuration(
     subject_credential: &str,
 ) -> Result<(Option<std::time::Duration>, Option<i64>), Status> {
     oauth::parse_token_endpoint_url(&grant.token_endpoint).map_err(TokenGrantFailure::to_status)?;
+    // The intermediate exchange always sends a client assertion, so refuse a
+    // grant that configures anything else, including an unknown mechanism.
+    if oauth::resolve_client_assertion(grant.client_authentication.as_ref()) != Some(true) {
+        return Err(token_grant_configuration_status(
+            tonic::Code::FailedPrecondition,
+        ));
+    }
     let cache_ttl = grant
         .cache_ttl
         .as_ref()
@@ -6793,7 +6800,25 @@ pub(super) mod tests {
                 token_endpoint: format!("ftp://example.com/{SECRET}"),
                 ..valid.clone()
             };
+            let with_mechanism = |mechanism| ProviderCredentialTokenGrant {
+                client_authentication: Some(
+                    openshell_core::proto::ProviderCredentialTokenGrantClientAuthentication {
+                        mechanism,
+                        credential: None,
+                    },
+                ),
+                ..valid.clone()
+            };
+            let unknown_mechanism = with_mechanism(99);
+            let no_authentication = with_mechanism(
+                openshell_core::proto::ProviderCredentialTokenGrantClientAuthenticationMechanism::None as i32,
+            );
+            assert!(
+                validate_intermediate_grant_configuration(&valid, &provider, "subject").is_ok()
+            );
             for (grant, provider, code) in [
+                (&unknown_mechanism, &provider, Code::FailedPrecondition),
+                (&no_authentication, &provider, Code::FailedPrecondition),
                 (&negative_ttl, &provider, Code::InvalidArgument),
                 (&valid, &bad_expiry, Code::FailedPrecondition),
                 (&bad_endpoint, &provider, Code::FailedPrecondition),

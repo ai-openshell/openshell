@@ -1488,14 +1488,13 @@ fn serialize_client_authentication_mechanism<S>(
 where
     S: Serializer,
 {
-    let mechanism = ProviderCredentialTokenGrantClientAuthenticationMechanism::try_from(*mechanism)
-        .map_err(|_| {
-            serde::ser::Error::custom(format!(
-                "unsupported provider token grant client_authentication mechanism: {mechanism}"
-            ))
-        })?;
-    serializer
-        .serialize_str(provider_token_grant_client_authentication_mechanism_to_yaml(mechanism))
+    // Write an unknown value as a name that parsing rejects, so that one such
+    // profile neither blocks exporting the others nor can be imported again.
+    match ProviderCredentialTokenGrantClientAuthenticationMechanism::try_from(*mechanism) {
+        Ok(mechanism) => serializer
+            .serialize_str(provider_token_grant_client_authentication_mechanism_to_yaml(mechanism)),
+        Err(_) => serializer.serialize_str(&format!("unsupported_{mechanism}")),
+    }
 }
 
 /// Parse the YAML `client_authentication.mechanism` value. Unknown values
@@ -3748,7 +3747,11 @@ fn validate_token_grant_client_authentication(
                 ));
             }
         }
-        _ => {
+        Err(_) => {}
+        Ok(
+            ProviderCredentialTokenGrantClientAuthenticationMechanism::Unspecified
+            | ProviderCredentialTokenGrantClientAuthenticationMechanism::ClientAssertion,
+        ) => {
             if credential_source.is_some_and(|source| !source.is_empty() && source != "jwt_svid") {
                 diagnostics.push(error(
                     "credentials.token_grant.client_authentication.credential.source",
@@ -6101,7 +6104,9 @@ endpoints:
         let unknown_profile = ProviderTypeProfile::from_proto(&unknown);
         assert_ne!(unknown_profile.credentials, profile.credentials);
         assert_eq!(unknown_profile.to_proto().credentials, unknown.credentials);
-        assert!(profile_to_yaml(&unknown_profile).is_err());
+        let unknown_yaml = profile_to_yaml(&unknown_profile).expect("yaml");
+        assert!(unknown_yaml.contains("mechanism: unsupported_99"));
+        assert!(parse_profile_yaml(&unknown_yaml).is_err());
 
         let exported = profile_to_yaml(&from_proto).expect("yaml");
         assert!(exported.contains("mechanism: none"));
