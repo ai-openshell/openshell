@@ -37,6 +37,7 @@ pub const FALLBACK_HOSTNAME_LABEL: &str = "service-fallback-hostname";
 pub const FALLBACK_HOSTNAME_INDEX: &str = "objects_service_fallback_hostname_idx";
 const FALLBACK_CACHE_TTL: Duration = Duration::from_secs(5);
 const FALLBACK_CACHE_CAPACITY: usize = 4096;
+const FALLBACK_REFRESH_CONCURRENCY: usize = 4;
 const FALLBACK_LOOKUP_MIN_INTERVAL: Duration = Duration::from_millis(50);
 const FALLBACK_LOOKUP_TIMEOUT: Duration = Duration::from_millis(250);
 const ROUTING_RULE_NAME: &str = "sandbox_service_routing";
@@ -262,6 +263,22 @@ impl std::error::Error for CollisionError {}
 /// debounce, the worst case is one scan per window.
 pub const SERVICE_ROUTE_REBUILD_DEBOUNCE: Duration = Duration::from_secs(5);
 
+type FallbackLookupResult = Result<Option<ServiceRouteTarget>, ServiceRouteLookupUnavailable>;
+type PendingFallback = tokio::sync::watch::Receiver<Option<FallbackLookupResult>>;
+
+#[derive(Debug)]
+struct CachedFallback {
+    target: ServiceRouteTarget,
+    refresh_at: Instant,
+}
+
+#[derive(Debug, Default)]
+struct FallbackRoutes {
+    cached: HashMap<String, CachedFallback>,
+    cold_lookup: Option<(String, PendingFallback)>,
+    last_cold_lookup: Option<Instant>,
+}
+
 /// In-memory lookup table for opaque service-routing host labels.
 #[derive(Debug)]
 pub struct ServiceRouteIndex {
@@ -274,8 +291,8 @@ pub struct ServiceRouteIndex {
     last_rebuild: RwLock<Option<Instant>>,
     rebuild_debounce: Duration,
     mutations: tokio::sync::RwLock<()>,
-    fallback_cache: RwLock<HashMap<String, (ServiceRouteTarget, Instant)>>,
-    last_fallback_lookup: tokio::sync::Mutex<Option<Instant>>,
+    fallback_routes: Mutex<FallbackRoutes>,
+    fallback_refresh_slots: Arc<tokio::sync::Semaphore>,
 }
 
 impl ServiceRouteIndex {
@@ -287,8 +304,10 @@ impl ServiceRouteIndex {
             last_rebuild: RwLock::new(None),
             rebuild_debounce: SERVICE_ROUTE_REBUILD_DEBOUNCE,
             mutations: tokio::sync::RwLock::default(),
-            fallback_cache: RwLock::default(),
-            last_fallback_lookup: tokio::sync::Mutex::default(),
+            fallback_routes: Mutex::default(),
+            fallback_refresh_slots: Arc::new(tokio::sync::Semaphore::new(
+                FALLBACK_REFRESH_CONCURRENCY,
+            )),
         }
     }
 
@@ -350,7 +369,7 @@ impl ServiceRouteIndex {
         if entries.get(&label) == Some(&target) {
             entries.remove(&label);
         }
-        self.fallback_cache.write().unwrap().remove(&label);
+        self.fallback_routes.lock().unwrap().cached.remove(&label);
     }
 
     pub fn lookup(&self, label: &str) -> Option<ServiceRouteTarget> {
@@ -358,48 +377,113 @@ impl ServiceRouteIndex {
     }
 
     fn cached_fallback(&self, label: &str) -> Option<ServiceRouteTarget> {
-        let cache = self.fallback_cache.read().unwrap();
-        let (target, expires_at) = cache.get(label)?;
-        (*expires_at > Instant::now()).then(|| target.clone())
+        let routes = self.fallback_routes.lock().unwrap();
+        routes.cached.get(label).map(|route| route.target.clone())
     }
 
-    // A route is cached only after a durable write or a successful lookup.
-    // Hits leave the expiration fixed so peer deletions age out even under load.
+    /// Cache a route after observing it in durable storage.
     pub fn cache_fallback(&self, label: String, target: ServiceRouteTarget, observed_at: Instant) {
-        let mut cache = self.fallback_cache.write().unwrap();
+        let mut routes = self.fallback_routes.lock().unwrap();
+        let cache = &mut routes.cached;
         if cache.len() >= FALLBACK_CACHE_CAPACITY {
             let now = Instant::now();
-            cache.retain(|_, (_, expires_at)| *expires_at > now);
+            cache.retain(|_, route| route.refresh_at > now);
         }
         if cache.len() < FALLBACK_CACHE_CAPACITY || cache.contains_key(&label) {
-            cache.insert(label, (target, observed_at + FALLBACK_CACHE_TTL));
+            cache.insert(
+                label,
+                CachedFallback {
+                    target,
+                    refresh_at: observed_at + FALLBACK_CACHE_TTL,
+                },
+            );
         }
     }
 
     async fn lookup_fallback(
-        &self,
-        store: &Store,
+        self: &Arc<Self>,
+        store: &Arc<Store>,
         label: &str,
-    ) -> Result<Option<ServiceRouteTarget>, ServiceRouteLookupUnavailable> {
-        if let Some(target) = self.cached_fallback(label) {
-            return Ok(Some(target));
-        }
-        // Hostnames reach this path before authentication. Admit at most one
-        // lookup at a time, with no queue and a minimum gap between starts.
-        let mut last_lookup = self
-            .last_fallback_lookup
-            .try_lock()
-            .map_err(|_| ServiceRouteLookupUnavailable)?;
-        // The preceding lookup may have filled the cache just before we took
-        // the admission lock.
-        if let Some(target) = self.cached_fallback(label) {
-            return Ok(Some(target));
-        }
-        let now = Instant::now();
-        if last_lookup.is_some_and(|last| now.duration_since(last) < FALLBACK_LOOKUP_MIN_INTERVAL) {
-            return Err(ServiceRouteLookupUnavailable);
-        }
-        *last_lookup = Some(now);
+    ) -> FallbackLookupResult {
+        let mut pending = {
+            let mut routes = self.fallback_routes.lock().unwrap();
+            let now = Instant::now();
+            if let Some(route) = routes.cached.get_mut(label) {
+                if route.refresh_at <= now
+                    && let Ok(permit) = self.fallback_refresh_slots.clone().try_acquire_owned()
+                {
+                    // Serve the cached target while refreshing. The proxy still
+                    // loads the durable endpoint before forwarding the request.
+                    // Moving the deadline suppresses duplicate refreshes and
+                    // backs off after transient failures.
+                    route.refresh_at = now + FALLBACK_CACHE_TTL;
+                    let refresh_at = route.refresh_at;
+                    let index = self.clone();
+                    let store = store.clone();
+                    let label = label.to_string();
+                    tokio::spawn(async move {
+                        let _permit = permit;
+                        let result = index.query_fallback(&store, &label).await;
+                        let mut routes = index.fallback_routes.lock().unwrap();
+                        // A local delete or re-expose may have changed this
+                        // entry while the lookup was in flight.
+                        if let Some(route) = routes.cached.get_mut(&label)
+                            && route.refresh_at == refresh_at
+                        {
+                            match result {
+                                Ok(Some(target)) => route.target = target,
+                                Ok(None) => {
+                                    routes.cached.remove(&label);
+                                }
+                                Err(_) => {}
+                            }
+                        }
+                    });
+                }
+                return Ok(Some(route.target.clone()));
+            }
+
+            if let Some((active_label, pending)) = &routes.cold_lookup {
+                if active_label != label {
+                    return Err(ServiceRouteLookupUnavailable);
+                }
+                pending.clone()
+            } else {
+                // Cold labels reach this path before authentication. Admit
+                // one distinct label at a time and share its result with
+                // callers for that same label.
+                if routes
+                    .last_cold_lookup
+                    .is_some_and(|last| now.duration_since(last) < FALLBACK_LOOKUP_MIN_INTERVAL)
+                {
+                    return Err(ServiceRouteLookupUnavailable);
+                }
+                let (sender, pending) = tokio::sync::watch::channel(None);
+                routes.last_cold_lookup = Some(now);
+                routes.cold_lookup = Some((label.to_string(), pending.clone()));
+                let index = self.clone();
+                let store = store.clone();
+                let label = label.to_string();
+                tokio::spawn(async move {
+                    let result = index.query_fallback(&store, &label).await;
+                    if let Ok(Some(target)) = &result {
+                        index.cache_fallback(label, target.clone(), now);
+                    }
+                    index.fallback_routes.lock().unwrap().cold_lookup = None;
+                    sender.send_replace(Some(result));
+                });
+                pending
+            }
+        };
+        let result =
+            tokio::time::timeout(FALLBACK_LOOKUP_TIMEOUT, pending.wait_for(Option::is_some))
+                .await
+                .map_err(|_| ServiceRouteLookupUnavailable)?
+                .map_err(|_| ServiceRouteLookupUnavailable)?;
+        result.clone().expect("fallback lookup result is ready")
+    }
+
+    async fn query_fallback(&self, store: &Store, label: &str) -> FallbackLookupResult {
         let Ok(Ok(endpoint)) = tokio::time::timeout(
             FALLBACK_LOOKUP_TIMEOUT,
             store.find_service_endpoint_by_fallback_hostname(label),
@@ -417,11 +501,7 @@ impl ServiceRouteIndex {
             &endpoint.name,
         );
         // Verify the persisted label against this gateway's routing identity.
-        if self.route_label(&target).as_deref() != Some(label) {
-            return Ok(None);
-        }
-        self.cache_fallback(label.to_string(), target.clone(), now);
-        Ok(Some(target))
+        Ok((self.route_label(&target).as_deref() == Some(label)).then_some(target))
     }
 
     #[cfg(test)]
@@ -533,7 +613,7 @@ pub fn uses_indexed_fallback(store: &Store, format: ServiceHostnameFormat) -> bo
 }
 
 /// The indexed lookup was throttled, timed out, or encountered a database error.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct ServiceRouteLookupUnavailable;
 
 /// Resolve either a legacy readable service host or an opaque hashed host.
@@ -2521,8 +2601,10 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "requires a disposable PostgreSQL database in OPENSHELL_TEST_POSTGRES_URL"]
-    async fn postgres_caches_peer_fallback_route_and_expires_it_after_deletion() {
+    async fn postgres_coalesces_cold_routes_and_refreshes_cached_routes_under_load() {
+        use futures_util::future::join_all;
         use prost::Message as _;
+        use sqlx::Connection as _;
 
         let schema = crate::persistence::test_postgres::TestSchema::create("route_fallback").await;
         let writer = schema.connect_store().await;
@@ -2551,33 +2633,74 @@ mod tests {
             .unwrap();
 
         let index = &state.service_route_index;
-        assert_eq!(
-            resolve_service_host(&state, &host).await.unwrap(),
-            Some(target.clone())
-        );
+        let mut connection = sqlx::PgConnection::connect(schema.url()).await.unwrap();
+        let mut transaction = connection.begin().await.unwrap();
+        sqlx::query("LOCK TABLE objects IN ACCESS EXCLUSIVE MODE")
+            .execute(&mut *transaction)
+            .await
+            .unwrap();
+
+        // Hold the database read open so all twenty requests overlap on a
+        // cold hostname. They should share one admitted lookup.
+        let mut requests = std::pin::pin!(join_all(
+            (0..20).map(|_| resolve_service_host(&state, &host)),
+        ));
+        assert!(futures_util::poll!(requests.as_mut()).is_pending());
+        transaction.commit().await.unwrap();
+        for result in requests.await {
+            assert_eq!(result.unwrap(), Some(target.clone()));
+        }
         assert!(index.last_rebuild.read().unwrap().is_none());
 
-        // Force the miss budget to be exhausted. A cached route still resolves,
-        // while an unknown hostname receives a retryable error.
-        let lookup_guard = index.last_fallback_lookup.lock().await;
-        assert_eq!(
-            resolve_service_host(&state, &host).await.unwrap(),
-            Some(target.clone())
-        );
         let unknown_host = format!(
             "aaaaaaaaaaaaaaaa.{}",
             state.config.service_routing.base_domains[0]
         );
-        assert!(resolve_service_host(&state, &unknown_host).await.is_err());
-        drop(lookup_guard);
+        let another_unknown = format!(
+            "bbbbbbbbbbbbbbbb.{}",
+            state.config.service_routing.base_domains[0]
+        );
+        let mut transaction = connection.begin().await.unwrap();
+        sqlx::query("LOCK TABLE objects IN ACCESS EXCLUSIVE MODE")
+            .execute(&mut *transaction)
+            .await
+            .unwrap();
+        {
+            let mut routes = index.fallback_routes.lock().unwrap();
+            routes.last_cold_lookup = None;
+            routes.cached.get_mut(&label).unwrap().refresh_at = Instant::now();
+        }
+        let mut miss = std::pin::pin!(resolve_service_host(&state, &unknown_host));
+        assert!(futures_util::poll!(miss.as_mut()).is_pending());
+
+        // The cold lookup is still in flight. Concurrent requests to an
+        // expired but live route all succeed and start exactly one refresh.
+        for result in join_all((0..20).map(|_| resolve_service_host(&state, &host))).await {
+            assert_eq!(result.unwrap(), Some(target.clone()));
+        }
+        assert_eq!(
+            index.fallback_refresh_slots.available_permits(),
+            FALLBACK_REFRESH_CONCURRENCY - 1
+        );
+        assert!(
+            resolve_service_host(&state, &another_unknown)
+                .await
+                .is_err()
+        );
+        transaction.commit().await.unwrap();
+        assert!(miss.await.unwrap().is_none());
+        drop(
+            index
+                .fallback_refresh_slots
+                .acquire_many(u32::try_from(FALLBACK_REFRESH_CONCURRENCY).unwrap())
+                .await
+                .unwrap(),
+        );
 
         writer
             .delete(ServiceEndpoint::object_type(), endpoint.object_id())
             .await
             .unwrap();
-        // A stale cached hostname can still classify the request, but normal
-        // proxying checks the endpoint in durable storage before connecting.
-        assert_eq!(index.cached_fallback(&label), Some(target));
         assert_eq!(
             load_endpoint(&reader, workspace, &endpoint.sandbox, &endpoint.name)
                 .await
@@ -2586,16 +2709,29 @@ mod tests {
             StatusCode::NOT_FOUND
         );
         index
-            .fallback_cache
-            .write()
+            .fallback_routes
+            .lock()
             .unwrap()
+            .cached
             .get_mut(&label)
             .unwrap()
-            .1 = Instant::now();
-        *index.last_fallback_lookup.lock().await = None;
+            .refresh_at = Instant::now();
+        assert_eq!(
+            resolve_service_host(&state, &host).await.unwrap(),
+            Some(target)
+        );
+        drop(
+            index
+                .fallback_refresh_slots
+                .acquire_many(u32::try_from(FALLBACK_REFRESH_CONCURRENCY).unwrap())
+                .await
+                .unwrap(),
+        );
+        assert!(index.cached_fallback(&label).is_none());
+        index.fallback_routes.lock().unwrap().last_cold_lookup = None;
         assert!(resolve_service_host(&state, &host).await.unwrap().is_none());
 
-        drop(state);
+        connection.close().await.unwrap();
         writer.close().await;
         reader.close().await;
         schema.drop_schema().await;
