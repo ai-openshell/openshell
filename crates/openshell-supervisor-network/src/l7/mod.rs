@@ -727,6 +727,11 @@ mod tests {
                 r#""provider_credentialed":true,"protocol":"rest","enforcement":"unknown-mode","allow_plaintext_credentials":true"#,
                 false,
             ),
+            // The relay does not inspect an endpoint that its parser refuses.
+            (
+                r#""provider_credentialed":true,"protocol":"rest","websocket_credential_rewrite":true,"allow_plaintext_credentials":true"#,
+                false,
+            ),
             (r#""provider_credentialed":true,"protocol":"rest""#, false),
         ] {
             let config = serde_json::from_str::<EndpointConfig>(&format!(
