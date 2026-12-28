@@ -686,35 +686,66 @@ pub fn is_sandbox_service_request<B>(req: &Request<B>, config: &ServiceRoutingCo
     request_host(req).is_some_and(|host| parse_host(host, config).is_some())
 }
 
+/// Confirm an indexed fallback origin still has an endpoint before browser sign-in.
+/// Routing can serve an older mapping while a peer refresh is in progress.
+pub async fn verify_fallback_service_origin(
+    state: &ServerState,
+    host: &str,
+    target: &ServiceRouteTarget,
+) -> Result<(), tonic::Status> {
+    let config = &state.config.service_routing;
+    if !uses_indexed_fallback(&state.store, config.service_hostname_format)
+        || !service_host_label(host, config).is_some_and(is_hash_label)
+    {
+        return Ok(());
+    }
+    load_endpoint(
+        &state.store,
+        &target.workspace,
+        &target.sandbox,
+        target.service.as_deref().unwrap_or_default(),
+    )
+    .await
+    .map(|_| ())
+    .map_err(|error| {
+        if error.status == StatusCode::NOT_FOUND {
+            tonic::Status::invalid_argument("unknown service origin")
+        } else {
+            tonic::Status::unavailable("service route lookup temporarily unavailable")
+        }
+    })
+}
+
 pub async fn proxy_sandbox_service_request(
     state: Arc<ServerState>,
     mut req: Request<Body>,
     target: ServiceRouteTarget,
 ) -> impl IntoResponse {
-    let ServiceRouteTarget {
-        workspace,
-        sandbox: sandbox_name,
-        service,
-    } = target;
-    let service_name = service.unwrap_or_default();
-
     if state.config.service_routing.enable_gateway_service_auth {
         if req
             .uri()
             .path()
             .starts_with(crate::auth::service_session::PREFIX)
         {
-            return match crate::auth::service_session::handle(&state, &mut req, &workspace).await {
+            return match crate::auth::service_session::handle(&state, &mut req, &target).await {
                 Ok(response) => response,
                 Err(error) => crate::auth::service_session::request_error(&state, &req, &error),
             };
         }
         if let Err(error) =
-            crate::auth::service_session::authorize_request(&state, &mut req, &workspace).await
+            crate::auth::service_session::authorize_request(&state, &mut req, &target.workspace)
+                .await
         {
             return crate::auth::service_session::request_error(&state, &req, &error);
         }
     }
+
+    let ServiceRouteTarget {
+        workspace,
+        sandbox: sandbox_name,
+        service,
+    } = target;
+    let service_name = service.unwrap_or_default();
 
     match proxy_to_endpoint(state, req, &workspace, sandbox_name, service_name).await {
         Ok(response) => response.into_response(),
