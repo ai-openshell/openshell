@@ -240,6 +240,10 @@ impl Eq for TokenGrantProfile {}
 
 /// How the token endpoint authenticates the client. The mechanism and the
 /// credential it uses are chosen independently.
+///
+/// `mechanism` keeps the raw wire value so that a value this version does not
+/// know reaches the token grant and fails there, instead of being read as
+/// `client_assertion`.
 #[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct TokenGrantClientAuthenticationProfile {
@@ -248,7 +252,7 @@ pub struct TokenGrantClientAuthenticationProfile {
         deserialize_with = "deserialize_client_authentication_mechanism",
         serialize_with = "serialize_client_authentication_mechanism"
     )]
-    pub mechanism: ProviderCredentialTokenGrantClientAuthenticationMechanism,
+    pub mechanism: i32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credential: Option<TokenGrantClientCredentialProfile>,
 }
@@ -1368,30 +1372,26 @@ fn is_client_credentials_grant(value: &ProviderCredentialTokenGrantType) -> bool
     effective_token_grant_type(*value) == ProviderCredentialTokenGrantType::ClientCredentials
 }
 
-fn default_client_authentication_mechanism()
--> ProviderCredentialTokenGrantClientAuthenticationMechanism {
-    ProviderCredentialTokenGrantClientAuthenticationMechanism::Unspecified
+fn default_client_authentication_mechanism() -> i32 {
+    ProviderCredentialTokenGrantClientAuthenticationMechanism::Unspecified as i32
 }
 
 /// Mechanism and credential source with defaults applied, for comparison.
 fn effective_client_authentication(
     authentication: Option<&TokenGrantClientAuthenticationProfile>,
-) -> (
-    ProviderCredentialTokenGrantClientAuthenticationMechanism,
-    String,
-) {
+) -> (i32, String) {
     use ProviderCredentialTokenGrantClientAuthenticationMechanism as Mechanism;
     let Some(authentication) = authentication else {
-        return (Mechanism::ClientAssertion, "jwt_svid".to_string());
+        return (Mechanism::ClientAssertion as i32, "jwt_svid".to_string());
     };
     let source = authentication
         .credential
         .as_ref()
         .map_or("", |credential| credential.source.trim());
-    match authentication.mechanism {
-        Mechanism::None => (Mechanism::None, source.to_string()),
-        Mechanism::Unspecified | Mechanism::ClientAssertion => (
-            Mechanism::ClientAssertion,
+    match Mechanism::try_from(authentication.mechanism) {
+        Ok(Mechanism::None) | Err(_) => (authentication.mechanism, source.to_string()),
+        Ok(Mechanism::Unspecified | Mechanism::ClientAssertion) => (
+            Mechanism::ClientAssertion as i32,
             if source.is_empty() {
                 "jwt_svid"
             } else {
@@ -1466,30 +1466,36 @@ where
     serializer.serialize_str(provider_token_grant_type_to_yaml(*grant_type))
 }
 
-fn deserialize_client_authentication_mechanism<'de, D>(
-    deserializer: D,
-) -> Result<ProviderCredentialTokenGrantClientAuthenticationMechanism, D::Error>
+fn deserialize_client_authentication_mechanism<'de, D>(deserializer: D) -> Result<i32, D::Error>
 where
     D: Deserializer<'de>,
 {
     let raw = String::deserialize(deserializer)?;
-    provider_token_grant_client_authentication_mechanism_from_yaml(&raw).ok_or_else(|| {
-        de::Error::custom(format!(
-            "unsupported provider token grant client_authentication mechanism: {raw}"
-        ))
-    })
+    provider_token_grant_client_authentication_mechanism_from_yaml(&raw)
+        .map(|mechanism| mechanism as i32)
+        .ok_or_else(|| {
+            de::Error::custom(format!(
+                "unsupported provider token grant client_authentication mechanism: {raw}"
+            ))
+        })
 }
 
 #[allow(clippy::trivially_copy_pass_by_ref)]
 fn serialize_client_authentication_mechanism<S>(
-    mechanism: &ProviderCredentialTokenGrantClientAuthenticationMechanism,
+    mechanism: &i32,
     serializer: S,
 ) -> Result<S::Ok, S::Error>
 where
     S: Serializer,
 {
+    let mechanism = ProviderCredentialTokenGrantClientAuthenticationMechanism::try_from(*mechanism)
+        .map_err(|_| {
+            serde::ser::Error::custom(format!(
+                "unsupported provider token grant client_authentication mechanism: {mechanism}"
+            ))
+        })?;
     serializer
-        .serialize_str(provider_token_grant_client_authentication_mechanism_to_yaml(*mechanism))
+        .serialize_str(provider_token_grant_client_authentication_mechanism_to_yaml(mechanism))
 }
 
 /// Parse the YAML `client_authentication.mechanism` value. Unknown values
@@ -1749,16 +1755,13 @@ fn token_grant_to_proto(
     }
 }
 
-// An unknown wire mechanism falls back to unspecified; the supervisor and
-// gateway reject unknown values they receive directly.
+// An unknown wire mechanism is preserved: import and update reject it, and the
+// supervisor and gateway refuse the grant if a stored profile contains one.
 fn token_grant_client_authentication_from_proto(
     authentication: &ProviderCredentialTokenGrantClientAuthentication,
 ) -> TokenGrantClientAuthenticationProfile {
     TokenGrantClientAuthenticationProfile {
-        mechanism: ProviderCredentialTokenGrantClientAuthenticationMechanism::try_from(
-            authentication.mechanism,
-        )
-        .unwrap_or(ProviderCredentialTokenGrantClientAuthenticationMechanism::Unspecified),
+        mechanism: authentication.mechanism,
         credential: authentication.credential.as_ref().map(|credential| {
             TokenGrantClientCredentialProfile {
                 source: credential.source.clone(),
@@ -1771,7 +1774,7 @@ fn token_grant_client_authentication_to_proto(
     authentication: &TokenGrantClientAuthenticationProfile,
 ) -> ProviderCredentialTokenGrantClientAuthentication {
     ProviderCredentialTokenGrantClientAuthentication {
-        mechanism: authentication.mechanism as i32,
+        mechanism: authentication.mechanism,
         credential: authentication.credential.as_ref().map(|credential| {
             openshell_core::proto::ProviderCredentialTokenGrantClientCredential {
                 source: credential.source.clone(),
@@ -3719,8 +3722,13 @@ fn validate_token_grant_client_authentication(
         .as_ref()
         .map(|credential| credential.source.trim());
     let mut diagnostics = Vec::new();
-    match effective_client_authentication(Some(authentication)).0 {
-        ProviderCredentialTokenGrantClientAuthenticationMechanism::None => {
+    // An unknown stored mechanism is not reported here, because an error would
+    // fail every profile in the catalog. Import and update reject it, and the
+    // grant itself fails when used.
+    match ProviderCredentialTokenGrantClientAuthenticationMechanism::try_from(
+        authentication.mechanism,
+    ) {
+        Ok(ProviderCredentialTokenGrantClientAuthenticationMechanism::None) => {
             if !token_grant_subject_is_jwt_svid(token_grant) {
                 diagnostics.push(error(
                     "credentials.token_grant.client_authentication.mechanism",
@@ -6056,7 +6064,7 @@ endpoints:
         let authentication = token_grant.client_authentication.as_ref().unwrap();
         assert_eq!(
             authentication.mechanism,
-            ProviderCredentialTokenGrantClientAuthenticationMechanism::None
+            ProviderCredentialTokenGrantClientAuthenticationMechanism::None as i32
         );
         assert!(authentication.credential.is_none());
         let subject = token_grant.subject_token.as_ref().unwrap();
@@ -6078,6 +6086,22 @@ endpoints:
         );
         let from_proto = ProviderTypeProfile::from_proto(&proto);
         assert_eq!(from_proto.credentials, profile.credentials);
+
+        // An unknown wire value survives the round trip instead of becoming
+        // client_assertion.
+        let mut unknown = proto;
+        unknown.credentials[0]
+            .token_grant
+            .as_mut()
+            .unwrap()
+            .client_authentication
+            .as_mut()
+            .unwrap()
+            .mechanism = 99;
+        let unknown_profile = ProviderTypeProfile::from_proto(&unknown);
+        assert_ne!(unknown_profile.credentials, profile.credentials);
+        assert_eq!(unknown_profile.to_proto().credentials, unknown.credentials);
+        assert!(profile_to_yaml(&unknown_profile).is_err());
 
         let exported = profile_to_yaml(&from_proto).expect("yaml");
         assert!(exported.contains("mechanism: none"));

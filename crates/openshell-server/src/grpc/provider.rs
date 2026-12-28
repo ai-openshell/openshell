@@ -4190,6 +4190,27 @@ fn profiles_from_import_items(
                 });
             }
         }
+        for credential in &profile.credentials {
+            let mechanism = credential
+                .token_grant
+                .as_ref()
+                .and_then(|grant| grant.client_authentication.as_ref())
+                .map(|authentication| authentication.mechanism);
+            if let Some(mechanism) = mechanism
+                && openshell_core::proto::ProviderCredentialTokenGrantClientAuthenticationMechanism::try_from(mechanism).is_err()
+            {
+                diagnostics.push(ProfileValidationDiagnostic {
+                    source: source.clone(),
+                    profile_id: profile.id.clone(),
+                    field: "credentials.token_grant.client_authentication.mechanism".to_string(),
+                    message: format!(
+                        "unsupported client_authentication mechanism {mechanism} for credential '{}'",
+                        credential.name
+                    ),
+                    severity: "error".to_string(),
+                });
+            }
+        }
         profiles.push((source, ProviderTypeProfile::from_proto(profile)));
     }
     (profiles, diagnostics)
@@ -8723,6 +8744,92 @@ pub(super) mod tests {
             diagnostic.field == "credentials.refresh.refresh_before"
                 && diagnostic.message.contains("valid non-negative duration")
         }));
+    }
+
+    #[tokio::test]
+    async fn profile_writes_reject_unknown_client_authentication_mechanism() {
+        let state = test_server_state().await;
+        let workspace = || {
+            Some(openshell_core::proto::workspace_selector(
+                "default".to_string(),
+            ))
+        };
+        let has_diagnostic = |diagnostics: &[ProviderProfileDiagnostic]| {
+            diagnostics.iter().any(|diagnostic| {
+                diagnostic.field == "credentials.token_grant.client_authentication.mechanism"
+                    && diagnostic.message.contains("99")
+            })
+        };
+        let mut profile = custom_profile("unknown-mechanism");
+        let mut credential = token_grant_credential("access_token");
+        credential
+            .token_grant
+            .as_mut()
+            .unwrap()
+            .client_authentication = Some(
+            openshell_core::proto::ProviderCredentialTokenGrantClientAuthentication {
+                mechanism: 99,
+                credential: None,
+            },
+        );
+        profile.credentials = vec![credential];
+
+        let imported = handle_import_provider_profiles(
+            &state,
+            authed_request(ImportProviderProfilesRequest {
+                profiles: vec![ProviderProfileImportItem {
+                    profile: Some(profile.clone()),
+                    source: "unknown.proto".to_string(),
+                }],
+                workspace_scope: workspace(),
+                request_id: String::new(),
+            }),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        assert!(!imported.imported);
+        assert!(has_diagnostic(&imported.diagnostics));
+
+        state
+            .store
+            .put_message(&stored_provider_profile(custom_profile(
+                "unknown-mechanism",
+            )))
+            .await
+            .unwrap();
+        let before: StoredProviderProfile = state
+            .store
+            .get_message_by_name("default", "unknown-mechanism")
+            .await
+            .unwrap()
+            .unwrap();
+        profile.resource_version = before.metadata.as_ref().unwrap().resource_version;
+        let updated = handle_update_provider_profiles(
+            &state,
+            authed_request(UpdateProviderProfilesRequest {
+                request_id: String::new(),
+                profile: Some(ProviderProfileImportItem {
+                    profile: Some(profile),
+                    source: "unknown.proto".to_string(),
+                }),
+                expected_resource_version: 0,
+                id: "unknown-mechanism".to_string(),
+                workspace_scope: workspace(),
+            }),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        assert!(!updated.updated);
+        assert!(has_diagnostic(&updated.diagnostics));
+        let after: StoredProviderProfile = state
+            .store
+            .get_message_by_name("default", "unknown-mechanism")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(after, before);
     }
 
     #[tokio::test]

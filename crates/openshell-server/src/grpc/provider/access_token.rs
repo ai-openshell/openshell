@@ -280,7 +280,9 @@ async fn obtain(
         let subject = grant
             .subject_token
             .as_ref()
-            .filter(|subject| subject.source == oauth::SUBJECT_TOKEN_SOURCE_PROVIDER_CREDENTIAL)
+            .filter(|subject| {
+                subject.source.trim() == oauth::SUBJECT_TOKEN_SOURCE_PROVIDER_CREDENTIAL
+            })
             .ok_or_else(|| token_grant_configuration_status(tonic::Code::FailedPrecondition))?;
         Some(Subject {
             expires_at_ms: provider_credential_expiration_ms(
@@ -736,6 +738,162 @@ mod tests {
                 tonic::Code::Unauthenticated | tonic::Code::PermissionDenied
             ));
         }
+    }
+
+    #[derive(Debug)]
+    struct StaticIdentity;
+
+    #[async_trait::async_trait]
+    impl SandboxIdentityProvider for StaticIdentity {
+        async fn issue_assertion(
+            &self,
+            _gateway_id: &str,
+            _sandbox_id: &str,
+            _audience: &str,
+            _runtime_identity: &str,
+        ) -> Result<openshell_core::sandbox_identity::SandboxIdentityAssertion, TokenGrantFailure>
+        {
+            Ok(openshell_core::sandbox_identity::SandboxIdentityAssertion {
+                identity: "spiffe://openshell/sandbox/sandbox-a".into(),
+                token: "sandbox-svid".into(),
+                expires_at: crate::persistence::current_time_ms() / 1000 + 600,
+            })
+        }
+    }
+
+    /// Gateway state with one active sandbox, and that sandbox's bearer.
+    async fn state_with_signed_session() -> (Arc<ServerState>, String) {
+        use crate::auth::sandbox_jwt::SandboxSessionJwtAuthority;
+        use crate::auth::sandbox_session::PersistedSandboxIdentity;
+        use openshell_core::proto::SandboxPhase;
+        use openshell_core::proto::datamodel::v1::ObjectMeta;
+
+        let mut state = crate::grpc::test_support::test_server_state().await;
+        let key = openshell_bootstrap::jwt::generate_jwt_key().unwrap();
+        let authority = SandboxSessionJwtAuthority::from_pem(
+            key.signing_key_pem.as_bytes(),
+            key.public_key_pem.as_bytes(),
+            key.kid,
+            "test-gateway",
+            Some(Duration::from_hours(1)),
+        )
+        .unwrap();
+        let identity = PersistedSandboxIdentity::new().unwrap();
+        let bearer = authority
+            .mint_persisted_launch("sandbox-a", &identity)
+            .unwrap()
+            .supervisor
+            .gateway_token
+            .expose_secret()
+            .to_string();
+        Arc::get_mut(&mut state)
+            .unwrap()
+            .sandbox_session_jwt_authority = Some(Arc::new(authority));
+
+        let mut metadata = ObjectMeta {
+            id: "sandbox-a".into(),
+            name: "sandbox-a".into(),
+            workspace: "default".into(),
+            ..Default::default()
+        };
+        identity.write(&mut metadata.annotations);
+        let mut sandbox = Sandbox {
+            metadata: Some(metadata),
+            spec: Some(openshell_core::proto::SandboxSpec::default()),
+            ..Default::default()
+        };
+        sandbox.set_phase(SandboxPhase::Ready as i32);
+        state.store.put_message(&sandbox).await.unwrap();
+        (state, bearer)
+    }
+
+    /// Run a sandbox JWT-SVID subject exchange and return the one form posted.
+    async fn jwt_svid_subject_exchange_form(
+        mechanism: openshell_core::proto::ProviderCredentialTokenGrantClientAuthenticationMechanism,
+    ) -> HashMap<String, String> {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "access_token": "upstream-token",
+                    "issued_token_type": oauth::ACCESS_TOKEN_TYPE,
+                    "token_type": "Bearer",
+                    "expires_in": 300,
+                })),
+            )
+            .mount(&server)
+            .await;
+        let grant = ProviderCredentialTokenGrant {
+            grant_type: ProviderCredentialTokenGrantType::TokenExchange as i32,
+            token_endpoint: format!("{}/token", server.uri()),
+            audience: "api://default".into(),
+            subject_token: Some(
+                openshell_core::proto::ProviderCredentialTokenGrantSubjectToken {
+                    source: oauth::SUBJECT_TOKEN_SOURCE_JWT_SVID.into(),
+                    ..Default::default()
+                },
+            ),
+            client_authentication: Some(
+                openshell_core::proto::ProviderCredentialTokenGrantClientAuthentication {
+                    mechanism: mechanism as i32,
+                    credential: None,
+                },
+            ),
+            ..Default::default()
+        };
+        let flow = oauth::TokenGrantFlow::resolve(
+            ProviderCredentialTokenGrantType::TokenExchange,
+            oauth::SUBJECT_TOKEN_SOURCE_JWT_SVID,
+            grant.client_authentication.as_ref(),
+        )
+        .unwrap();
+        let (state, bearer) = state_with_signed_session().await;
+        let session = authorize(&state, &bearer).await.unwrap();
+        let (token, _) = acquire(
+            &state,
+            &bearer,
+            &session,
+            &StaticIdentity,
+            "test-gateway",
+            &grant,
+            flow,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(token.access_token, "upstream-token");
+
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 1, "there is no intermediate exchange");
+        url::form_urlencoded::parse(&requests[0].body)
+            .into_owned()
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn jwt_svid_subject_exchange_omits_client_assertion_for_mechanism_none() {
+        let form = jwt_svid_subject_exchange_form(
+            openshell_core::proto::ProviderCredentialTokenGrantClientAuthenticationMechanism::None,
+        )
+        .await;
+        assert_eq!(form["subject_token"], "sandbox-svid");
+        assert_eq!(form["subject_token_type"], oauth::JWT_TOKEN_TYPE);
+        assert_eq!(form["audience"], "api://default");
+        assert!(!form.contains_key("client_assertion"));
+        assert!(!form.contains_key("client_assertion_type"));
+    }
+
+    #[tokio::test]
+    async fn jwt_svid_subject_exchange_sends_client_assertion_when_configured() {
+        let form = jwt_svid_subject_exchange_form(
+            openshell_core::proto::ProviderCredentialTokenGrantClientAuthenticationMechanism::ClientAssertion,
+        )
+        .await;
+        assert_eq!(form["subject_token"], "sandbox-svid");
+        assert_eq!(form["client_assertion"], "sandbox-svid");
+        assert!(!form["client_assertion_type"].is_empty());
     }
 
     #[test]
