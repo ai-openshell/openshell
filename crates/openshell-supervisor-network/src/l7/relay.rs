@@ -2606,9 +2606,12 @@ where
                 assembly_budget,
                 resolver,
                 generation_guard: options.generation_guard,
+                // The live credentials hold real values. A route that must not
+                // deliver them keeps the value-less resolver above.
                 provider_credentials: if options.websocket.credential_rewrite {
                     options
                         .ctx
+                        .filter(|ctx| ctx.delivers_credentials())
                         .and_then(|ctx| ctx.provider_credentials.as_ref())
                 } else {
                     None
@@ -2680,9 +2683,10 @@ pub(crate) fn upgrade_options<'a>(
     query_params: &std::collections::HashMap<String, Vec<String>>,
     engine: Option<&'a TunnelPolicyEngine>,
 ) -> UpgradeRelayOptions<'a> {
-    let websocket_credential_rewrite = config.protocol == L7Protocol::Websocket
-        && config.websocket_credential_rewrite
-        && ctx.delivers_credentials();
+    // Keep the policy setting even when the transport withholds credentials:
+    // the relay must still find placeholders in order to refuse them.
+    let websocket_credential_rewrite =
+        config.protocol == L7Protocol::Websocket && config.websocket_credential_rewrite;
     let deny_uninspected_credentials =
         config.provider_credentialed && !config.allow_uninspected_credentials;
     let websocket_message_policy = if config.protocol == L7Protocol::Websocket {
@@ -2703,10 +2707,20 @@ pub(crate) fn upgrade_options<'a>(
             permessage_deflate: false,
         },
         assembly_budget: engine.map(TunnelPolicyEngine::websocket_assembly_budget),
-        secret_resolver: if websocket_credential_rewrite {
+        secret_resolver: if !websocket_credential_rewrite {
+            None
+        } else if ctx.delivers_credentials() {
             ctx.secret_resolver.clone()
         } else {
-            None
+            let scoped = ctx.provider_credentials.as_ref().map_or_else(
+                || ctx.secret_resolver.clone(),
+                |credentials| {
+                    credentials
+                        .resolver_for_endpoint_with_revision(&ctx.host, ctx.port, target)
+                        .0
+                },
+            );
+            ctx.l4_secret_resolver(scoped)
         },
         generation_guard: engine.map(TunnelPolicyEngine::generation_guard),
         engine,
@@ -13023,6 +13037,34 @@ network_policies:
     #[tokio::test]
     async fn plaintext_websocket_withholds_bound_credentials_after_upgrade() {
         assert_websocket_credential_transport(80, false).await;
+    }
+
+    #[test]
+    fn plaintext_websocket_refusal_keeps_the_endpoint_mismatch_reason() {
+        let config = crate::l7::parse_l7_config(
+            &serde_json::from_str(
+                r#"{"protocol":"websocket","host":"gateway.example.test","ports":[80],"websocket_credential_rewrite":true}"#,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let state = bound_relay_api_token("other.example.test", 443, "/ws");
+        let mut text = state.snapshot().child_env["API_TOKEN"].clone();
+        let ctx = L7EvalContext {
+            host: "gateway.example.test".into(),
+            port: 80,
+            request_default_port: Some(80),
+            provider_credentials: Some(state),
+            ..Default::default()
+        };
+        let query = std::collections::HashMap::new();
+        let options = upgrade_options(&config, &ctx, true, "/ws", &query, None);
+        let error = options
+            .secret_resolver
+            .expect("the relay needs a resolver to refuse placeholders")
+            .rewrite_websocket_text_placeholders(&mut text)
+            .expect_err("a credential bound to another endpoint must be refused");
+        assert!(error.is_endpoint_mismatch(), "{error}");
     }
 
     #[tokio::test]

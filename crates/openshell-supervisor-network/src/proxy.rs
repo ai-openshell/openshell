@@ -15448,8 +15448,8 @@ network_policies:
     }
 
     #[test]
-    fn forward_websocket_upgrade_keeps_inspection_without_plaintext_credential_rewrite() {
-        let (_, resolver) = SecretResolver::from_provider_env(
+    fn forward_websocket_upgrade_keeps_inspection_without_plaintext_credential_values() {
+        let (env, resolver) = SecretResolver::from_provider_env(
             [("DISCORD_BOT_TOKEN".to_string(), "discord-real".to_string())]
                 .into_iter()
                 .collect(),
@@ -15491,8 +15491,18 @@ network_policies:
             extensions,
             crate::l7::rest::WebSocketExtensionMode::PermessageDeflate
         );
-        assert!(!options.websocket.credential_rewrite);
-        assert!(options.secret_resolver.is_none());
+        // Rewriting stays on so that the relay refuses placeholders, but the
+        // resolver it gets holds no values.
+        assert!(options.websocket.credential_rewrite);
+        let mut text = env["DISCORD_BOT_TOKEN"].clone();
+        assert!(
+            options
+                .secret_resolver
+                .as_ref()
+                .unwrap()
+                .rewrite_websocket_text_placeholders(&mut text)
+                .is_err()
+        );
         assert!(options.generation_guard.is_some());
         assert!(options.engine.is_some());
         assert!(options.ctx.is_some());
