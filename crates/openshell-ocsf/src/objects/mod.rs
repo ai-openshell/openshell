@@ -5,7 +5,6 @@
 
 mod ai_model;
 mod api;
-mod attack;
 mod connection;
 mod container;
 mod device;
@@ -23,7 +22,6 @@ mod user;
 
 pub use ai_model::AiModel;
 pub use api::Api;
-pub use attack::{Attack, Tactic, Technique};
 pub use connection::ConnectionInfo;
 pub use container::{Container, Image};
 pub use device::{Device, OsInfo};

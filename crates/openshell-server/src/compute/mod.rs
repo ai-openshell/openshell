@@ -33,6 +33,7 @@ use crate::tracing_bus::TracingLogBus;
 use futures::{Stream, StreamExt};
 #[cfg(any(unix, windows))]
 use hyper_util::rt::TokioIo;
+use openshell_core::driver_utils::{CONDITION_POD_FAILED, POD_FAILED_MESSAGE};
 use openshell_core::extension_protocol::{
     ExtensionFamily, NegotiatedExtension, gateway_metadata, negotiate,
 };
@@ -7861,27 +7862,66 @@ fn apply_main_process_exit(sandbox: &mut Sandbox, instance_id: &str, exit_code: 
     // ContainerExited or PodFailed is only a provisional classification:
     // replace it with the canonical process result once its exit code is
     // known. Preserve all other infrastructure errors.
+    let pod_failure = pod_failure_detail(sandbox);
     if has_specific_infrastructure_error(sandbox) {
         let status = sandbox.status.get_or_insert_with(SandboxStatus::default);
         status.main_process_instance_id = instance_id.to_string();
         status.exit_code = Some(exit_code);
     } else {
-        record_main_process_exit(sandbox, instance_id, exit_code);
+        record_main_process_exit(sandbox, instance_id, exit_code, pod_failure.as_deref());
     }
-    record_main_process_termination(sandbox, exit_code);
+    record_main_process_termination(sandbox, exit_code, pod_failure.as_deref());
 }
 
-fn record_main_process_termination(sandbox: &mut Sandbox, exit_code: i32) {
+fn record_main_process_termination(
+    sandbox: &mut Sandbox,
+    exit_code: i32,
+    pod_failure: Option<&str>,
+) {
     record_last_termination(
         sandbox,
         MAIN_PROCESS_EXITED_REASON,
-        format!("Canonical main process exited with status {exit_code}"),
+        with_pod_failure_detail(
+            format!("Canonical main process exited with status {exit_code}"),
+            pod_failure,
+        ),
     );
+}
+
+/// The failed Pod's own reason and message, which the Kubernetes driver puts
+/// in a `PodFailed` Ready condition in place of the generic message. A
+/// main-process result keeps it, since the Pod may already be gone.
+fn pod_failure_detail(sandbox: &Sandbox) -> Option<String> {
+    sandbox
+        .status
+        .as_ref()?
+        .conditions
+        .iter()
+        .find(|condition| {
+            condition.r#type == "Ready"
+                && condition.status.eq_ignore_ascii_case("false")
+                && condition.reason == CONDITION_POD_FAILED
+                && !condition.message.is_empty()
+                && condition.message != POD_FAILED_MESSAGE
+        })
+        .map(|condition| condition.message.clone())
+}
+
+fn with_pod_failure_detail(message: String, pod_failure: Option<&str>) -> String {
+    match pod_failure {
+        Some(detail) => format!("{message} ({detail})"),
+        None => message,
+    }
 }
 
 /// Record a final main-process result: `Completed` for exit code 0,
 /// otherwise `Error`.
-fn record_main_process_exit(sandbox: &mut Sandbox, instance_id: &str, exit_code: i32) {
+fn record_main_process_exit(
+    sandbox: &mut Sandbox,
+    instance_id: &str,
+    exit_code: i32,
+    pod_failure: Option<&str>,
+) {
     let status = sandbox.status.get_or_insert_with(SandboxStatus::default);
     status.main_process_instance_id = instance_id.to_string();
     status.exit_code = Some(exit_code);
@@ -7889,13 +7929,19 @@ fn record_main_process_exit(sandbox: &mut Sandbox, instance_id: &str, exit_code:
         (
             SandboxPhase::Completed,
             "MainProcessCompleted",
-            "Canonical main process completed successfully".to_string(),
+            with_pod_failure_detail(
+                "Canonical main process completed successfully".to_string(),
+                pod_failure,
+            ),
         )
     } else {
         (
             SandboxPhase::Error,
             "MainProcessFailed",
-            format!("Canonical main process exited with status {exit_code}"),
+            with_pod_failure_detail(
+                format!("Canonical main process exited with status {exit_code}"),
+                pod_failure,
+            ),
         )
     };
     set_next_restart_at_ms(status, 0);
@@ -8100,6 +8146,7 @@ fn apply_main_process_restart(
     exited_at_ms: i64,
     now_ms: i64,
 ) {
+    let pod_failure = pod_failure_detail(sandbox);
     let status = sandbox.status.get_or_insert_with(SandboxStatus::default);
     let stable_run = main_process_started_at_ms(status) > 0
         && exited_at_ms.saturating_sub(main_process_started_at_ms(status))
@@ -8126,7 +8173,7 @@ fn apply_main_process_restart(
         },
     );
     sandbox.set_phase(SandboxPhase::Starting as i32);
-    record_main_process_termination(sandbox, exit_code);
+    record_main_process_termination(sandbox, exit_code, pod_failure.as_deref());
 }
 
 /// Connect to an unmanaged remote compute driver that is already listening on
@@ -8993,7 +9040,11 @@ fn apply_runtime_termination(
     termination: &DriverRuntimeTermination,
     now_ms: i64,
 ) {
-    let detail = runtime_termination_detail(termination);
+    let pod_failure = pod_failure_detail(sandbox);
+    let detail = with_pod_failure_detail(
+        runtime_termination_detail(termination),
+        pod_failure.as_deref(),
+    );
     let exit_code = termination.exit_code;
     let restart = sandbox
         .spec
@@ -9022,7 +9073,7 @@ fn apply_runtime_termination(
             restart_ready_condition_after(&detail, restart_count, restart_delay_ms(restart_count)),
         );
     } else {
-        record_main_process_exit(sandbox, &instance_id, exit_code);
+        record_main_process_exit(sandbox, &instance_id, exit_code, pod_failure.as_deref());
         if exit_code != 0 {
             upsert_ready_condition(
                 &mut sandbox.status,
@@ -10436,6 +10487,141 @@ mod tests {
             .await
             .unwrap()
             .unwrap()
+    }
+
+    const EVICTION_DETAIL: &str = "Evicted: The node was low on resource: memory.";
+
+    fn evicted_sandbox(policy: SandboxRestartPolicy) -> Sandbox {
+        let mut status =
+            make_driver_status(make_driver_condition(CONDITION_POD_FAILED, EVICTION_DETAIL));
+        status.runtime_termination = Some(eviction_termination());
+        let incoming = DriverSandbox {
+            id: "sb-1".to_string(),
+            name: "sandbox-a".to_string(),
+            status: Some(status),
+            ..Default::default()
+        };
+        let mut sandbox = running_sandbox(policy);
+        apply_driver_snapshot(&mut sandbox, &incoming, false, false);
+        sandbox
+    }
+
+    fn ready_message(sandbox: &Sandbox) -> (&str, &str) {
+        let ready = sandbox
+            .status
+            .as_ref()
+            .unwrap()
+            .conditions
+            .iter()
+            .find(|condition| condition.r#type == "Ready")
+            .unwrap();
+        (ready.reason.as_str(), ready.message.as_str())
+    }
+
+    #[test]
+    fn eviction_detail_survives_the_suspension_snapshot() {
+        let mut sandbox = evicted_sandbox(SandboxRestartPolicy::Never);
+        assert_eq!(sandbox.phase(), SandboxPhase::Error as i32);
+        assert_eq!(
+            ready_message(&sandbox),
+            (CONDITION_POD_FAILED, EVICTION_DETAIL)
+        );
+
+        apply_driver_snapshot(
+            &mut sandbox,
+            &suspended_driver_sandbox("sb-1", "sandbox-a"),
+            false,
+            false,
+        );
+        assert_eq!(sandbox.phase(), SandboxPhase::Error as i32);
+        assert_eq!(
+            ready_message(&sandbox),
+            (CONDITION_POD_FAILED, EVICTION_DETAIL)
+        );
+    }
+
+    #[test]
+    fn main_process_results_keep_the_eviction_detail() {
+        let mut sandbox = evicted_sandbox(SandboxRestartPolicy::Never);
+        apply_runtime_termination(&mut sandbox, &eviction_termination(), 0);
+        let expected = format!("Sandbox runtime was evicted (exit code 143) ({EVICTION_DETAIL})");
+        assert_eq!(sandbox.phase(), SandboxPhase::Error as i32);
+        assert_eq!(
+            ready_message(&sandbox),
+            ("MainProcessFailed", expected.as_str())
+        );
+        assert_eq!(last_termination(&sandbox).message, expected);
+
+        let mut sandbox = evicted_sandbox(SandboxRestartPolicy::OnFailure);
+        apply_runtime_termination(&mut sandbox, &eviction_termination(), 0);
+        assert_eq!(sandbox.phase(), SandboxPhase::Starting as i32);
+        assert_eq!(last_termination(&sandbox).message, expected);
+
+        let mut sandbox = evicted_sandbox(SandboxRestartPolicy::Never);
+        apply_main_process_exit(&mut sandbox, "instance-1", 143);
+        let expected = format!("Canonical main process exited with status 143 ({EVICTION_DETAIL})");
+        assert_eq!(
+            ready_message(&sandbox),
+            ("MainProcessFailed", expected.as_str())
+        );
+        assert_eq!(last_termination(&sandbox).message, expected);
+
+        let mut sandbox = pod_failed_sandbox(SandboxRestartPolicy::Never);
+        apply_main_process_exit(&mut sandbox, "instance-1", 143);
+        assert_eq!(
+            ready_message(&sandbox),
+            (
+                "MainProcessFailed",
+                "Canonical main process exited with status 143"
+            )
+        );
+    }
+
+    #[test]
+    fn clean_exit_results_keep_the_eviction_detail() {
+        let ready = format!("Canonical main process completed successfully ({EVICTION_DETAIL})");
+        let clean_eviction = DriverRuntimeTermination {
+            exit_code: 0,
+            ..eviction_termination()
+        };
+        let mut from_driver = evicted_sandbox(SandboxRestartPolicy::Never);
+        apply_runtime_termination(&mut from_driver, &clean_eviction, 0);
+        let mut from_supervisor = evicted_sandbox(SandboxRestartPolicy::Never);
+        apply_main_process_exit(&mut from_supervisor, "instance-1", 0);
+
+        for (mut sandbox, termination) in [
+            (
+                from_driver,
+                format!("Sandbox runtime was evicted (exit code 0) ({EVICTION_DETAIL})"),
+            ),
+            (
+                from_supervisor,
+                format!("Canonical main process exited with status 0 ({EVICTION_DETAIL})"),
+            ),
+        ] {
+            apply_driver_snapshot(
+                &mut sandbox,
+                &suspended_driver_sandbox("sb-1", "sandbox-a"),
+                false,
+                false,
+            );
+            assert_eq!(sandbox.phase(), SandboxPhase::Completed as i32);
+            assert_eq!(
+                ready_message(&sandbox),
+                ("MainProcessCompleted", ready.as_str())
+            );
+            assert_eq!(last_termination(&sandbox).message, termination);
+        }
+    }
+
+    fn eviction_termination() -> DriverRuntimeTermination {
+        DriverRuntimeTermination {
+            cause: DriverRuntimeTerminationCause::Evicted as i32,
+            exit_code: 143,
+            reason: "Evicted".to_string(),
+            finished_at: None,
+            generation: "test-sb-1".to_string(),
+        }
     }
 
     #[test]

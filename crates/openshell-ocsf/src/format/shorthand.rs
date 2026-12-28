@@ -448,17 +448,6 @@ impl OcsfEvent {
                         format!("{host}{port}")
                     })
                     .unwrap_or_default();
-                let auth_ctx = e
-                    .auth_type
-                    .as_ref()
-                    .map(|id| {
-                        let label = e
-                            .auth_type_custom_label
-                            .as_deref()
-                            .unwrap_or_else(|| id.label());
-                        format!(" [auth:{label}]")
-                    })
-                    .unwrap_or_default();
 
                 let detail = [
                     if action.is_empty() { "" } else { &action },
@@ -474,7 +463,7 @@ impl OcsfEvent {
                 } else {
                     format!(" {detail}")
                 };
-                format!("SSH:{activity} {sev}{detail}{auth_ctx}")
+                format!("SSH:{activity} {sev}{detail}")
             }
 
             Self::Authentication(e) => {
@@ -650,7 +639,8 @@ impl OcsfEvent {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::enums::{ActionId, AuthTypeId, ConfidenceId, DispositionId, LaunchTypeId, StateId};
+    use crate::enums::{ActionId, ConfidenceId, DispositionId, LaunchTypeId, StateId};
+    use crate::events::EventClass;
     use crate::events::base_event::BaseEventData;
     use crate::events::{
         ApplicationLifecycleEvent, BaseEvent, DetectionFindingEvent, DeviceConfigStateChangeEvent,
@@ -664,24 +654,13 @@ mod tests {
             product: Product::openshell_sandbox("0.1.0"),
             profiles: vec!["security_control".to_string()],
             uid: Some("sandbox-abc123".to_string()),
-            log_source: None,
             correlation_uid: None,
         }
     }
 
-    fn base(
-        class_uid: u32,
-        class_name: &str,
-        cat_uid: u8,
-        cat_name: &str,
-        act_id: u8,
-        act_name: &str,
-    ) -> BaseEventData {
+    fn base(class: EventClass, act_id: u8, act_name: &str) -> BaseEventData {
         let mut b = BaseEventData::new(
-            class_uid,
-            class_name,
-            cat_uid,
-            cat_name,
+            class,
             act_id,
             act_name,
             crate::enums::SeverityId::Informational,
@@ -726,7 +705,7 @@ mod tests {
     #[test]
     fn test_network_activity_shorthand_allow() {
         let event = OcsfEvent::NetworkActivity(NetworkActivityEvent {
-            base: base(4001, "Network Activity", 4, "Network Activity", 1, "Open"),
+            base: base(EventClass::NetworkActivity, 1, "Open"),
             src_endpoint: None,
             dst_endpoint: Some(Endpoint::from_domain("api.example.com", 443)),
             proxy_endpoint: None,
@@ -735,7 +714,6 @@ mod tests {
             connection_info: None,
             action: Some(ActionId::Allowed),
             disposition: Some(DispositionId::Allowed),
-            observation_point_id: None,
             is_src_dst_assignment_known: None,
         });
 
@@ -750,7 +728,7 @@ mod tests {
     fn test_network_activity_shorthand_bypass() {
         let event = OcsfEvent::NetworkActivity(NetworkActivityEvent {
             base: {
-                let mut b = base(4001, "Network Activity", 4, "Network Activity", 5, "Refuse");
+                let mut b = base(EventClass::NetworkActivity, 5, "Refuse");
                 b.severity = crate::enums::SeverityId::Medium;
                 b
             },
@@ -762,7 +740,6 @@ mod tests {
             connection_info: Some(ConnectionInfo::new("tcp")),
             action: Some(ActionId::Denied),
             disposition: Some(DispositionId::Blocked),
-            observation_point_id: Some(3),
             is_src_dst_assignment_known: Some(true),
         });
 
@@ -776,7 +753,7 @@ mod tests {
     #[test]
     fn test_http_activity_shorthand() {
         let event = OcsfEvent::HttpActivity(HttpActivityEvent {
-            base: base(4002, "HTTP Activity", 4, "Network Activity", 3, "Get"),
+            base: base(EventClass::HttpActivity, 3, "Get"),
             http_request: Some(HttpRequest::new(
                 "GET",
                 Url::new("https", "api.example.com", "/v1/data", 443),
@@ -801,7 +778,7 @@ mod tests {
 
     #[test]
     fn test_http_activity_shorthand_includes_unmapped_attributes() {
-        let mut base = base(4002, "HTTP Activity", 4, "Network Activity", 99, "Other");
+        let mut base = base(EventClass::HttpActivity, 99, "Other");
         base.add_unmapped("cached", serde_json::json!(true));
         base.add_unmapped("attempt", serde_json::json!(2));
         let event = OcsfEvent::HttpActivity(HttpActivityEvent {
@@ -830,7 +807,7 @@ mod tests {
 
     #[test]
     fn test_http_activity_shorthand_mcp_shows_tool_for_allow_and_deny() {
-        let mut event_base = base(4002, "HTTP Activity", 4, "Network Activity", 0, "Other");
+        let mut event_base = base(EventClass::HttpActivity, 0, "Other");
         event_base.set_message(
             "JSONRPC_L7_REQUEST decision=allow rule_methods=tools/call tools=move_head",
         );
@@ -855,7 +832,7 @@ mod tests {
         assert!(shorthand.contains("engine:l7-mcp"));
         assert!(shorthand.contains("tools=move_head"));
 
-        let mut denied_base = base(4002, "HTTP Activity", 4, "Network Activity", 0, "Other");
+        let mut denied_base = base(EventClass::HttpActivity, 0, "Other");
         denied_base.severity = crate::enums::SeverityId::Medium;
         denied_base.set_message(
             "JSONRPC_L7_REQUEST decision=deny rule_methods=tools/call tools=move_head",
@@ -884,7 +861,7 @@ mod tests {
 
     #[test]
     fn test_network_activity_shorthand_denied_shows_reason() {
-        let mut b = base(4001, "Network Activity", 4, "Network Activity", 1, "Open");
+        let mut b = base(EventClass::NetworkActivity, 1, "Open");
         b.severity = crate::enums::SeverityId::Medium;
         b.set_status_detail(
             "169.254.169.254 resolves to always-blocked address 169.254.169.254, connection rejected"
@@ -901,7 +878,6 @@ mod tests {
             connection_info: None,
             action: Some(ActionId::Denied),
             disposition: Some(DispositionId::Blocked),
-            observation_point_id: None,
             is_src_dst_assignment_known: None,
         });
 
@@ -919,7 +895,7 @@ mod tests {
     #[test]
     fn test_network_activity_shorthand_allowed_no_reason() {
         let event = OcsfEvent::NetworkActivity(NetworkActivityEvent {
-            base: base(4001, "Network Activity", 4, "Network Activity", 1, "Open"),
+            base: base(EventClass::NetworkActivity, 1, "Open"),
             src_endpoint: None,
             dst_endpoint: Some(Endpoint::from_domain("api.example.com", 443)),
             proxy_endpoint: None,
@@ -928,7 +904,6 @@ mod tests {
             connection_info: None,
             action: Some(ActionId::Allowed),
             disposition: Some(DispositionId::Allowed),
-            observation_point_id: None,
             is_src_dst_assignment_known: None,
         });
 
@@ -943,7 +918,7 @@ mod tests {
     fn test_network_activity_shorthand_shows_message_when_no_key_fields() {
         let event = OcsfEvent::NetworkActivity(NetworkActivityEvent {
             base: {
-                let mut b = base(4001, "Network Activity", 4, "Network Activity", 1, "Open");
+                let mut b = base(EventClass::NetworkActivity, 1, "Open");
                 b.set_message("relay open (channel_id=ch-42)");
                 b
             },
@@ -955,7 +930,6 @@ mod tests {
             connection_info: None,
             action: None,
             disposition: None,
-            observation_point_id: None,
             is_src_dst_assignment_known: None,
         });
 
@@ -968,7 +942,7 @@ mod tests {
 
     #[test]
     fn test_http_activity_shorthand_denied_shows_reason() {
-        let mut b = base(4002, "HTTP Activity", 4, "Network Activity", 99, "Other");
+        let mut b = base(EventClass::HttpActivity, 99, "Other");
         b.severity = crate::enums::SeverityId::Medium;
         b.set_status_detail("not in allowed_ips".to_string());
 
@@ -1001,7 +975,7 @@ mod tests {
     }
 
     fn denied_network_shorthand(status_detail: String) -> String {
-        let mut b = base(4001, "Network Activity", 4, "Network Activity", 1, "Open");
+        let mut b = base(EventClass::NetworkActivity, 1, "Open");
         b.severity = crate::enums::SeverityId::Medium;
         b.set_status_detail(status_detail);
 
@@ -1015,7 +989,6 @@ mod tests {
             connection_info: None,
             action: Some(ActionId::Denied),
             disposition: Some(DispositionId::Blocked),
-            observation_point_id: None,
             is_src_dst_assignment_known: None,
         });
         event.format_shorthand()
@@ -1093,7 +1066,7 @@ mod tests {
     #[test]
     fn test_http_activity_shorthand_non_default_port() {
         let event = OcsfEvent::HttpActivity(HttpActivityEvent {
-            base: base(4002, "HTTP Activity", 4, "Network Activity", 3, "Get"),
+            base: base(EventClass::HttpActivity, 3, "Get"),
             http_request: Some(HttpRequest::new(
                 "GET",
                 Url::new("http", "172.20.0.1", "/test", 9876),
@@ -1119,22 +1092,16 @@ mod tests {
     #[test]
     fn test_ssh_activity_shorthand() {
         let event = OcsfEvent::SshActivity(SshActivityEvent {
-            base: base(4007, "SSH Activity", 4, "Network Activity", 1, "Open"),
+            base: base(EventClass::SshActivity, 1, "Open"),
             src_endpoint: Some(Endpoint::from_ip_str("10.42.0.1", 48201)),
             dst_endpoint: None,
             actor: None,
-            auth_type: Some(AuthTypeId::Other),
-            auth_type_custom_label: Some("NSSH1".to_string()),
-            protocol_ver: None,
             action: Some(ActionId::Allowed),
             disposition: None,
         });
 
         let shorthand = event.format_shorthand();
-        assert_eq!(
-            shorthand,
-            "SSH:OPEN [INFO] ALLOWED 10.42.0.1:48201 [auth:NSSH1]"
-        );
+        assert_eq!(shorthand, "SSH:OPEN [INFO] ALLOWED 10.42.0.1:48201");
     }
 
     #[test]
@@ -1202,7 +1169,7 @@ mod tests {
     #[test]
     fn test_process_activity_shorthand_launch() {
         let event = OcsfEvent::ProcessActivity(ProcessActivityEvent {
-            base: base(1007, "Process Activity", 1, "System Activity", 1, "Launch"),
+            base: base(EventClass::ProcessActivity, 1, "Launch"),
             process: Process::new("python3", 42).with_cmd_line("python3 /app/main.py"),
             actor: None,
             launch_type: Some(LaunchTypeId::Spawn),
@@ -1221,14 +1188,7 @@ mod tests {
     #[test]
     fn test_process_activity_shorthand_terminate() {
         let event = OcsfEvent::ProcessActivity(ProcessActivityEvent {
-            base: base(
-                1007,
-                "Process Activity",
-                1,
-                "System Activity",
-                2,
-                "Terminate",
-            ),
+            base: base(EventClass::ProcessActivity, 2, "Terminate"),
             process: Process::new("python3", 42),
             actor: None,
             launch_type: None,
@@ -1245,17 +1205,15 @@ mod tests {
     fn test_detection_finding_shorthand() {
         let event = OcsfEvent::DetectionFinding(DetectionFindingEvent {
             base: {
-                let mut b = base(2004, "Detection Finding", 2, "Findings", 1, "Create");
+                let mut b = base(EventClass::DetectionFinding, 1, "Create");
                 b.severity = crate::enums::SeverityId::High;
                 b
             },
             finding_info: FindingInfo::new("nssh1-replay-abc", "NSSH1 Nonce Replay Attack"),
             evidences: None,
-            attacks: None,
             remediation: None,
             is_alert: Some(true),
             confidence: Some(ConfidenceId::High),
-            risk_level: None,
             action: None,
             disposition: Some(DispositionId::Blocked),
         });
@@ -1269,7 +1227,7 @@ mod tests {
 
     #[test]
     fn test_detection_finding_shorthand_uses_activity_and_safe_unmapped_attributes() {
-        let mut base = base(2004, "Detection Finding", 2, "Findings", 1, "Create");
+        let mut base = base(EventClass::DetectionFinding, 1, "Create");
         base.add_unmapped("count", serde_json::json!(1));
         base.add_unmapped("source", serde_json::json!("content_guard"));
         let event = OcsfEvent::DetectionFinding(DetectionFindingEvent {
@@ -1279,11 +1237,9 @@ mod tests {
                 "matched_content",
                 "must-not-appear",
             )])]),
-            attacks: None,
             remediation: None,
             is_alert: None,
             confidence: None,
-            risk_level: None,
             action: None,
             disposition: None,
         });
@@ -1298,7 +1254,7 @@ mod tests {
 
     #[test]
     fn detection_finding_shorthand_escapes_control_characters_and_delimiters() {
-        let mut base = base(2004, "Detection Finding", 2, "Findings", 1, "Create");
+        let mut base = base(EventClass::DetectionFinding, 1, "Create");
         base.add_unmapped(
             "source\nforged",
             serde_json::json!("guard]\nFINDING:FORGED"),
@@ -1310,11 +1266,9 @@ mod tests {
                 "matched \"value\"\nFINDING:FORGED",
             ),
             evidences: None,
-            attacks: None,
             remediation: None,
             is_alert: None,
             confidence: None,
-            risk_level: None,
             action: None,
             disposition: None,
         });
@@ -1329,14 +1283,7 @@ mod tests {
 
     #[test]
     fn test_lifecycle_shorthand() {
-        let mut b = base(
-            6002,
-            "Application Lifecycle",
-            6,
-            "Application Activity",
-            3,
-            "Start",
-        );
+        let mut b = base(EventClass::ApplicationLifecycle, 3, "Start");
         b.set_status(crate::enums::StatusId::Success);
         let event = OcsfEvent::ApplicationLifecycle(ApplicationLifecycleEvent {
             base: b,
@@ -1356,7 +1303,7 @@ mod tests {
 
     #[test]
     fn test_config_state_change_shorthand() {
-        let mut b = base(5019, "Device Config State Change", 5, "Discovery", 1, "Log");
+        let mut b = base(EventClass::DeviceConfigStateChange, 1, "Log");
         b.set_message("policy reloaded");
         b.add_unmapped("policy_version", serde_json::json!("v3"));
         b.add_unmapped("policy_hash", serde_json::json!("sha256:abc123def456"));
@@ -1366,7 +1313,6 @@ mod tests {
             state: Some(StateId::Enabled),
             state_custom_label: Some("LOADED".to_string()),
             security_level: None,
-            prev_security_level: None,
         });
 
         let shorthand = event.format_shorthand();
@@ -1381,7 +1327,7 @@ mod tests {
     /// (and the demo's grep) can rely on it.
     #[test]
     fn test_config_state_change_shorthand_includes_auto_approve_fields() {
-        let mut b = base(5019, "Device Config State Change", 5, "Discovery", 1, "Log");
+        let mut b = base(EventClass::DeviceConfigStateChange, 1, "Log");
         b.set_message("auto-approved: no new prover findings (source=agent_authored)");
         b.add_unmapped("auto", serde_json::json!("true"));
         b.add_unmapped("source", serde_json::json!("agent_authored"));
@@ -1395,7 +1341,6 @@ mod tests {
             state: Some(StateId::Other),
             state_custom_label: Some("APPROVED".to_string()),
             security_level: None,
-            prev_security_level: None,
         });
 
         let shorthand = event.format_shorthand();
@@ -1411,7 +1356,7 @@ mod tests {
     /// Reviewer-typed text must not be able to close the bracketed suffix.
     #[test]
     fn test_config_state_change_shorthand_includes_rejection_fields() {
-        let mut b = base(5019, "Device Config State Change", 5, "Discovery", 1, "Log");
+        let mut b = base(EventClass::DeviceConfigStateChange, 1, "Log");
         b.set_message("gateway rejected draft chunk chunk-1");
         b.add_unmapped("chunk_id", serde_json::json!("chunk-1"));
         b.add_unmapped("rejection_reason", serde_json::json!("too broad] [x"));
@@ -1422,7 +1367,6 @@ mod tests {
             state: Some(StateId::Other),
             state_custom_label: Some("REJECTED".to_string()),
             security_level: None,
-            prev_security_level: None,
         });
 
         assert_eq!(
@@ -1435,7 +1379,7 @@ mod tests {
 
     #[test]
     fn test_base_event_shorthand() {
-        let mut b = base(0, "Base Event", 0, "Uncategorized", 99, "Other");
+        let mut b = base(EventClass::Base, 99, "Other");
         b.set_message("Network namespace created");
         b.add_unmapped("ns", serde_json::json!("openshell-sandbox-abc123"));
 
@@ -1450,7 +1394,7 @@ mod tests {
 
     #[test]
     fn test_base_event_selects_unmapped_fields_in_key_order() {
-        let mut b = base(0, "Base Event", 0, "Uncategorized", 99, "Other");
+        let mut b = base(EventClass::Base, 99, "Other");
         b.set_message("Context");
         for (key, value) in [("z", 4), ("c", 3), ("a", 1), ("b", 2)] {
             b.add_unmapped(key, serde_json::json!(value));
