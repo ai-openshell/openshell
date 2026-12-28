@@ -913,6 +913,7 @@ impl russh::server::Handler for SshHandler {
                     env: vec![],
                     workdir: None,
                     pty: false,
+                    pty_size: None,
                 },
             )
             .await?;
@@ -1169,6 +1170,7 @@ impl SshHandler {
                 env: Vec::new(),
                 workdir: None,
                 pty: false,
+                pty_size: None,
             };
             // Like exec requests, start inline: a close is handled only after
             // the process is registered with this channel.
@@ -1332,6 +1334,7 @@ impl SshHandler {
                 env,
                 workdir: None,
                 pty: pty_requested,
+                pty_size: None,
             },
         )
         .await?;

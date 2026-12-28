@@ -925,6 +925,7 @@ mod tests {
                 env: vec![],
                 workdir: None,
                 pty: false,
+                pty_size: None,
             })
             .expect("resolve workload shell");
 
@@ -955,6 +956,7 @@ mod tests {
                 env: vec![],
                 workdir: None,
                 pty: true,
+                pty_size: None,
             })
             .expect("resolve interactive workload shell");
 
@@ -980,6 +982,7 @@ mod tests {
             env,
             workdir: None,
             pty: false,
+            pty_size: None,
         };
 
         let command = executor.command(&spec(Vec::new())).expect("resolve exec");
@@ -1046,6 +1049,7 @@ mod tests {
                 env: Vec::new(),
                 workdir: None,
                 pty: false,
+                pty_size: None,
             })
             .expect("resolve exec");
         for key in [
@@ -1075,6 +1079,7 @@ mod tests {
                 env: vec![],
                 workdir: None,
                 pty: false,
+                pty_size: None,
             })
             .await
             .expect("spawn exec");
@@ -1112,6 +1117,7 @@ mod tests {
             env: Vec::new(),
             workdir: None,
             pty: false,
+            pty_size: None,
         }
     }
 
@@ -1348,6 +1354,7 @@ mod tests {
                 env: vec![],
                 workdir: None,
                 pty: false,
+                pty_size: None,
             })
             .await;
         assert!(matches!(result, Err(BackendError::Terminated(_))));
@@ -1381,6 +1388,7 @@ mod tests {
                     env: vec![],
                     workdir: None,
                     pty: false,
+                    pty_size: None,
                 })
                 .await;
             if let Ok(session) = &result {
@@ -1407,6 +1415,7 @@ mod tests {
                 env: vec![],
                 workdir: None,
                 pty: false,
+                pty_size: None,
             })
             .await;
         assert!(matches!(result, Err(BackendError::Process(_))));
@@ -1428,6 +1437,7 @@ mod tests {
                     env: vec![],
                     workdir: None,
                     pty: false,
+                    pty_size: None,
                 })
                 .await
         });
@@ -1461,6 +1471,7 @@ mod tests {
                 env: vec![],
                 workdir: None,
                 pty: false,
+                pty_size: None,
             })
         })
         .await
@@ -1494,6 +1505,7 @@ mod tests {
                 env: vec![],
                 workdir: None,
                 pty: false,
+                pty_size: None,
             })
             .await
             .expect("spawn exec");
@@ -1535,6 +1547,7 @@ mod tests {
                 env: vec![],
                 workdir: None,
                 pty,
+                pty_size: None,
             };
             let (result_tx, result_rx) = std::sync::mpsc::channel();
             std::thread::spawn(move || {
@@ -1567,6 +1580,7 @@ mod tests {
                 env: vec![],
                 workdir: None,
                 pty: false,
+                pty_size: None,
             })
             .await
             .expect("spawn exec");
@@ -1600,6 +1614,7 @@ mod tests {
                 env: vec![],
                 workdir: None,
                 pty: true,
+                pty_size: None,
             })
             .await
             .expect("spawn pty exec");
@@ -1631,6 +1646,7 @@ mod tests {
                 env: vec![],
                 workdir: None,
                 pty: true,
+                pty_size: None,
             })
             .await
             .expect("spawn pty exec");
@@ -1673,6 +1689,7 @@ mod tests {
                 env: vec![],
                 workdir: None,
                 pty: false,
+                pty_size: None,
             })
             .await
             .expect("spawn exec");
@@ -1708,6 +1725,7 @@ mod tests {
                 env: vec![],
                 workdir: None,
                 pty: true,
+                pty_size: None,
             })
             .await
             .expect("spawn pty exec");
@@ -1851,6 +1869,7 @@ mod tests {
             env: vec![],
             workdir: Some(scratch.path().to_str().unwrap().into()),
             pty: true,
+            pty_size: None,
         };
 
         // Reserve exactly the two descriptors openpty needs; the master
