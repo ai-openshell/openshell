@@ -5,13 +5,14 @@ Browse [the modules](src/) or use `list` below for current tests and description
 
 ## Running it
 
-Start with a registered test gateway that uses your compute driver. Tests
-create and delete sandboxes. With the [prerequisites](#prerequisites) in
-place, run from a writable directory on the test host. The CLI's active
-gateway is the [default](#select-a-gateway). Use `export` to select another.
+Conformance follows the CLI's [gateway selection rules](https://docs.nvidia.com/openshell/latest/how-it-works/gateways/authentication#gateway-resolution).
+It uses the active gateway by default. Set `OPENSHELL_GATEWAY` to select a
+different registered gateway. `OPENSHELL_GATEWAY_ENDPOINT` takes precedence.
+
+Tests create and delete sandboxes. Check that `ready` names the intended
+test gateway before running the suite.
 
 ```shell
-export OPENSHELL_GATEWAY=my-gateway
 openshell-conformance ready
 openshell-conformance list
 openshell-conformance run --junit results.xml
@@ -19,7 +20,8 @@ openshell-conformance run --junit results.xml
 
 ### Prerequisites
 
-- Use a test gateway with plaintext or mTLS authentication. See
+- Use a registered gateway configured with your compute driver. Conformance
+  supports plaintext and mTLS. See
   [gateway registration](https://docs.nvidia.com/openshell/latest/how-it-works/gateways/overview#register-an-existing-gateway)
   and [authentication](https://docs.nvidia.com/openshell/latest/how-it-works/gateways/authentication).
 - On the Unix test host, put `openshell` and `openshell-conformance` from the
@@ -33,8 +35,7 @@ openshell-conformance run --junit results.xml
 
 #### Build from source
 
-If you need to build the binaries, follow the [build prerequisites](../../../CONTRIBUTING.md)
-and run these commands in Bash:
+After installing the [build prerequisites](../../../CONTRIBUTING.md), run in Bash:
 
 ```shell
 read -rp 'Gateway release tag or commit: ' revision
@@ -59,44 +60,32 @@ If the driver uses a separate image store, load `openshell/e2e-python:dev`
 there or push it to a registry the driver can pull from. For a registry,
 export `OPENSHELL_TEST_PYTHON_IMAGE` with the full image reference on the test host.
 
-### Select a gateway
-
-Use `openshell gateway list` to find the name to substitute for `my-gateway`.
-`OPENSHELL_GATEWAY_ENDPOINT` takes precedence over `OPENSHELL_GATEWAY`, so
-unset it when selecting by name. If both are unset, the CLI's active gateway
-is the default. Set `OPENSHELL_WORKSPACE` to test a workspace other than `default`.
-
 ### Understand the results
 
-If `ready` fails, check the endpoint, credentials and CLI
-before running tests. Direct `run` exits 0 on success, 1 for test failures
-and 2 for usage or execution errors. Inspect `results.xml` for failed and
-skipped tests. Check image pulls and host connectivity before attributing
-a failure to the driver. Rerun by name substring:
+- If `ready` fails, check the endpoint, credentials and CLI.
+- `run` exits 0 on success, 1 for test failures and 2 for usage or execution errors.
+- Check `results.xml` for failed and skipped tests. Rule out image pull and
+  connectivity problems before attributing failures to the driver.
+
+To rerun a test, pass part of its name:
 
 ```shell
 openshell-conformance run cli_create_exec_list_delete
 ```
 
-### Other ways to run
+### Run in parallel with nextest
 
-For parallel runs, [install cargo-nextest](https://nexte.st/docs/installation/)
-on `PATH`. The shortcut forwards arguments to `cargo-nextest nextest run`,
-streams its output and returns its exit status. Use an absolute path for
-`OPENSHELL_BIN` if overriding the CLI: nextest runs tests in a temporary workspace.
-
-On Unix, Ctrl-C cancels the foreground job. Ctrl-Z suspends it and `fg`
-resumes it. Automation should signal the job's process group to cancel it.
-Signaling only the wrapper PID can leave nextest running.
+[Install cargo-nextest](https://nexte.st/docs/installation/) on `PATH`.
+The shortcut forwards arguments to `cargo-nextest nextest run`, streams
+its output and returns its exit status.
 
 ```shell
 openshell-conformance nextest --test-threads 4
 openshell-conformance nextest -E 'test(cli_create_exec_list_delete)'
 ```
 
-To keep a JUnit report, set an absolute path in your nextest profile.
-Relative paths in the default store disappear with the temporary workspace.
-For example, from a writable results directory:
+Nextest runs in a temporary workspace. If you override `OPENSHELL_BIN`, use
+an absolute path. To keep a JUnit report, give it an absolute path too:
 
 ```shell
 cat > conformance-nextest.toml <<EOF
@@ -106,8 +95,13 @@ EOF
 openshell-conformance nextest --config-file "$PWD/conformance-nextest.toml" --test-threads 4
 ```
 
-For older programs with `nextest-metadata` but no shortcut, use the same
-config file and keep the binary in place while running nextest:
+Ctrl-C cancels the foreground job. In automation, signal the job's process
+group. Signaling only the wrapper PID can leave nextest running.
+
+### Other ways to run
+
+**Older binaries:** If the program has `nextest-metadata` but no `nextest`, use
+the config file above and keep the binary in place until nextest finishes:
 
 ```shell
 metadata=$(mktemp -d "$PWD/conformance.XXXXXXXX")
@@ -117,15 +111,15 @@ cargo-nextest nextest run --cargo-metadata "$metadata/cargo-metadata.json" \
   --config-file "$PWD/conformance-nextest.toml"
 ```
 
-Remove the metadata directory when finished. From a source checkout, Cargo
-can build and run the same suite:
+Remove the metadata directory when finished.
+
+**From a checkout:** Build and run the suite with Cargo:
 
 ```shell
 cargo nextest run --locked --manifest-path tests/suites/conformance/Cargo.toml
 ```
 
-Without a subcommand the binary accepts libtest arguments. Copy an exact
-name from the terse listing:
+**Libtest:** Without a subcommand, the binary accepts libtest arguments:
 
 ```shell
 openshell-conformance --list --format terse

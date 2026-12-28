@@ -5,7 +5,7 @@
 E2E tests run against a real OpenShell gateway. You can run them against your
 own deployment or use the same environments as CI.
 
-To test an existing gateway, including one with an external compute driver,
+To test your compute driver,
 follow the [conformance walkthrough](tests/suites/conformance/README.md#running-it).
 
 - [testkit](tests/testkit/README.md) wraps a normal Rust test with

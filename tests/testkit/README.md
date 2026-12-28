@@ -271,18 +271,9 @@ test target with `harness = false` therefore also runs under `cargo test`
 and nextest. In that mode tests run in one process, one at a time unless
 `--test-threads` says otherwise.
 
-To run a prebuilt program with nextest (no Cargo or checkout required), write
-metadata to a fresh directory on the machine where the program will run:
-
-```shell
-openshell-conformance nextest-metadata metadata
-cargo-nextest nextest run --cargo-metadata metadata/cargo-metadata.json \
-  --binaries-metadata metadata/binaries-metadata.json --test-threads 4
-```
-
-The metadata refers to the binary's absolute path. Regenerate it if the
-binary moves. Tests run from the metadata directory, so give paths such as
-`OPENSHELL_BIN` as absolute paths.
+See [running a prebuilt program with nextest](../suites/conformance/README.md#run-in-parallel-with-nextest)
+for parallel runs, persistent JUnit reports and raw metadata examples.
+Regenerate metadata if you move the binary.
 
 A test's name is its module path without the crate name, then its function
 name, as in nextest. Its family, which groups tests in the JUnit report, is
