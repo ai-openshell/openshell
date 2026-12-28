@@ -33,7 +33,7 @@ use tokio::sync::mpsc::UnboundedSender;
 use crate::identity::BinaryIdentityCache;
 use crate::l7::tls::{
     CertCache, ProxyTlsState, SandboxCa, build_upstream_client_config, read_system_ca_bundle,
-    write_ca_files,
+    write_ca_bundle_without_system_roots, write_ca_files,
 };
 use crate::l7::token_grant_injection::TokenGrantResolver;
 use crate::policy_local::{DenialLogSource, PolicyLocalContext};
@@ -459,6 +459,7 @@ pub async fn run_networking(
                     std::path::Path::new(openshell_core::container_paths::TLS_ROOT)
                 });
                 let mut system_ca_bundle = read_system_ca_bundle();
+                let system_roots_len = system_ca_bundle.len();
                 // A TLS-intercepting corporate proxy (issue #1792) re-signs
                 // tunneled server certificates with the corporate CA, so the
                 // operator-provided bundle must be trusted for upstream
@@ -489,7 +490,15 @@ pub async fn run_networking(
                 // (fail closed on an unreadable or certificate-free bundle).
                 append_additional_ca_bundle(&mut system_ca_bundle, additional_ca_bundle)
                     .map_err(|err| miette::miette!("{err}"))?;
-                match write_ca_files(&ca, tls_dir, &system_ca_bundle) {
+                match write_ca_files(&ca, tls_dir, &system_ca_bundle).and_then(|paths| {
+                    write_ca_bundle_without_system_roots(
+                        &ca,
+                        tls_dir,
+                        &system_ca_bundle[system_roots_len..],
+                        system_roots_len > 0,
+                    )
+                    .map(|_| paths)
+                }) {
                     Ok(paths) => {
                         // /etc/openshell-tls is subsumed by the /etc baseline
                         // path injected by enrich_*_baseline_paths(), so no
