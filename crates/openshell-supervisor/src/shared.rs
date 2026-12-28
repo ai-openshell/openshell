@@ -8,6 +8,10 @@
 /// the Pod's termination grace period.
 #[cfg(unix)]
 const POOL_LEAVE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(40);
+/// Descriptors one sandbox instance holds open in a shared supervisor, with
+/// headroom over the ~10 an idle instance was measured to use.
+#[cfg(unix)]
+const DESCRIPTORS_PER_SANDBOX: u64 = 16;
 
 use miette::Result;
 #[cfg(unix)]
@@ -101,7 +105,7 @@ from sandbox runtimes)",
         );
         tracing_subscriber::registry()
             .with(logging_layers)
-            .with(openshell_supervisor_process::log_push::LogPushLayer::thread_bound())
+            .with(openshell_supervisor_process::log_capture::LogLayer::thread_bound())
             .with(
                 openshell_ocsf::OcsfShorthandLayer::new(
                     openshell_supervisor::sandbox_instance_host::SandboxInstanceDenialWriter,
@@ -110,6 +114,16 @@ from sandbox runtimes)",
                 .with_filter(tracing_subscriber::filter::LevelFilter::INFO),
             )
             .init();
+        openshell_core::rlimit::raise_nofile_limit();
+        openshell_core::rlimit::warn_if_nofile_limit_below(
+            args.pool_max_instances as usize,
+            DESCRIPTORS_PER_SANDBOX,
+            &format!("max_instances_per_member={}", args.pool_max_instances),
+        );
+
+        if let Err(error) = openshell_supervisor_process::log_store::runtime::start_collection() {
+            tracing::warn!(%error, "Supervisor log collection unavailable; continuing supervision");
+        }
 
         // Install shutdown handlers before the health listener starts
         // answering probes.

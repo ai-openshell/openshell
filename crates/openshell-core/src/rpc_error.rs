@@ -24,6 +24,8 @@ pub const MUTATION_LOCK_TIMEOUT: &str = "MUTATION_LOCK_TIMEOUT";
 /// lift.
 pub const RATE_LIMITED: &str = "RATE_LIMITED";
 
+/// Reason reported when the sandbox is not ready to start the requested work.
+pub const SANDBOX_NOT_READY: &str = "SANDBOX_NOT_READY";
 /// Decode supported details without trusting inconsistent envelopes or delays.
 /// Unknown and malformed details remain available on the original status.
 pub fn decode_details(status: &Status) -> Option<ErrorDetails> {
