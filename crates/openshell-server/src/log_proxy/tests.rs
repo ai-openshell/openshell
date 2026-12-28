@@ -101,6 +101,77 @@ async fn startup_watch_and_resume_can_use_different_gateway_replicas() {
 }
 
 #[tokio::test]
+async fn startup_events_only_watch_ends_when_another_gateway_deletes_sandbox() {
+    for with_progress in [false, true] {
+        let deleting_gateway = test_server_state().await;
+        let mut watching_gateway = test_server_state().await;
+        seed(&deleting_gateway).await;
+        Arc::get_mut(&mut watching_gateway).unwrap().store = deleting_gateway.store.clone();
+        if with_progress {
+            deleting_gateway
+                .store
+                .journal_provisioning_event(
+                    "sb-a",
+                    &openshell_core::proto::PlatformEvent {
+                        reason: "Scheduled".into(),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+        }
+        let service = OpenShellService::new(watching_gateway);
+        let mut stream = service
+            .watch_sandbox(authed_request(WatchSandboxRequest {
+                sandbox: "demo".into(),
+                workspace_scope: history_request().workspace_scope,
+                follow_events: true,
+                follow_status: false,
+                event_tail: 50,
+                ..Default::default()
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(matches!(
+            stream.next().await.unwrap().unwrap().payload,
+            Some(Payload::Sandbox(_))
+        ));
+        if with_progress {
+            let progress = tokio::time::timeout(Duration::from_secs(3), stream.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            assert!(matches!(progress.payload, Some(Payload::Event(e)) if e.reason == "Scheduled"));
+        }
+        // An empty journal alone must not end a live sandbox's watch.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(600), stream.next())
+                .await
+                .is_err()
+        );
+        // Delete through the shared database without notifying the watching
+        // gateway's local status bus, as happens across gateway replicas.
+        assert!(
+            deleting_gateway
+                .store
+                .delete("sandbox", "sb-a")
+                .await
+                .unwrap()
+        );
+        let status = tokio::time::timeout(Duration::from_secs(3), stream.next())
+            .await
+            .expect("events-only watch must end after sandbox deletion")
+            .expect("terminal deletion error")
+            .unwrap_err();
+        assert_eq!(status.code(), tonic::Code::Cancelled);
+        assert_eq!(status.message(), "sandbox deleted");
+        assert!(stream.next().await.is_none());
+    }
+}
+
+#[tokio::test]
 async fn provisioning_events_arrive_before_a_supervisor_and_resume_through_disk_handoff() {
     let state = test_server_state().await;
     seed(&state).await;

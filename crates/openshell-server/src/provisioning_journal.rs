@@ -231,6 +231,20 @@ async fn serve_watch(
                 }
             }
             Err(error) if error.code() == tonic::Code::Unavailable => {
+                // Deletion cascades to the journal. An empty journal can also
+                // mean provisioning has not emitted an event yet, so confirm
+                // deletion before ending an events-only watch. Use the shared
+                // store so deletion on another gateway is observed as well.
+                if records.is_empty()
+                    && state
+                        .store
+                        .existing_ids("sandbox", &[id.to_string()])
+                        .await
+                        .map_err(db_error)?
+                        .is_empty()
+                {
+                    return Err(Status::cancelled("sandbox deleted"));
+                }
                 // Absence of a supervisor is normal during cold provisioning.
                 emit_journal(&records, &request, &mut cursor, writer).await?;
                 tokio::time::sleep(Duration::from_millis(500)).await;
