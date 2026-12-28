@@ -305,10 +305,10 @@ pub(crate) async fn prepare_inspected_request(
     if !scoped.delivers_credentials()
         && let Some(resolver) = &mut scoped.secret_resolver
     {
-        // Keep placeholder validation, including Basic auth, without exposing
-        // provider secrets. Uncredentialed routes retain their usual fast path.
-        static EMPTY: LazyLock<Arc<SecretResolver>> = LazyLock::new(Arc::default);
-        *resolver = Arc::clone(&EMPTY);
+        // Keep placeholder validation, including Basic auth and the endpoint
+        // and placement checks, without exposing provider secrets.
+        // Uncredentialed routes retain their usual fast path.
+        *resolver = Arc::new(resolver.without_values());
     }
     Ok((req, scoped, injected))
 }
@@ -6776,6 +6776,36 @@ network_policies:
                     );
                 }
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn inspected_plaintext_refusal_keeps_the_endpoint_mismatch_reason() {
+        for scheme_port in [80, 443] {
+            let (config, engine, mut ctx) = rest_relay_test_context();
+            let state = bound_relay_api_token("other.example.test", 443, "/v1/**");
+            let header = format!(
+                "Authorization: Bearer {}\r\n",
+                state.snapshot().child_env["API_TOKEN"]
+            );
+            ctx.provider_credentials = Some(state);
+            ctx.request_default_port = Some(scheme_port);
+            let (response, forwarded) = run_http_method_relay_case(
+                (config, engine, ctx),
+                true,
+                "GET",
+                "/v1/projects",
+                &header,
+                "",
+                "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )
+            .await;
+            assert!(forwarded.is_empty(), "request reached the origin");
+            assert!(
+                response.starts_with("HTTP/1.1 403")
+                    && response.contains("credential_endpoint_mismatch"),
+                "scheme port {scheme_port}: {response}"
+            );
         }
     }
 
