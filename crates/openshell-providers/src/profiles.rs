@@ -2169,12 +2169,48 @@ fn is_valid_profile_id(id: &str) -> bool {
         })
 }
 
+fn uninspected_credentials_diagnostic(
+    source: &str,
+    profile_id: &str,
+    index: usize,
+    endpoint: &EndpointProfile,
+    mode: &str,
+) -> ProfileValidationDiagnostic {
+    ProfileValidationDiagnostic::error(
+        source,
+        profile_id,
+        format!("endpoints[{index}].allow_uninspected_credentials"),
+        format!(
+            "credentialed endpoint '{}:{}' uses {mode}; configure L7 inspection or explicitly set allow_uninspected_credentials: true",
+            endpoint.host, endpoint.port
+        ),
+    )
+}
+
 #[must_use]
 pub fn validate_profile_set(
     profiles: &[(String, ProviderTypeProfile)],
 ) -> Vec<ProfileValidationDiagnostic> {
     let mut diagnostics = validate_catalog_profiles(profiles);
     for (source, profile) in profiles {
+        // Profiles stored before this requirement must still load, or one of
+        // them would invalidate the whole catalog. Sandbox admission and the
+        // supervisor enforce the same rule on the effective policy.
+        for (index, endpoint) in profile.endpoints.iter().enumerate() {
+            if profile.has_credentialed_endpoints()
+                && !endpoint.allow_uninspected_credentials
+                && endpoint.protocol.trim().eq_ignore_ascii_case("tcp")
+                && !endpoint.tls.trim().eq_ignore_ascii_case("skip")
+            {
+                diagnostics.push(uninspected_credentials_diagnostic(
+                    source,
+                    profile.id.trim(),
+                    index,
+                    endpoint,
+                    "protocol: tcp",
+                ));
+            }
+        }
         for credential in &profile.credentials {
             let refresh = credential
                 .refresh
@@ -3273,8 +3309,6 @@ pub fn validate_catalog_profiles(
 
             let uninspected_mode = if protocol.is_empty() {
                 Some("L4-only")
-            } else if protocol.eq_ignore_ascii_case("tcp") {
-                Some("protocol: tcp")
             } else if endpoint.tls.trim().eq_ignore_ascii_case("skip") {
                 Some("tls: skip")
             } else {
@@ -3284,14 +3318,8 @@ pub fn validate_catalog_profiles(
                 && !endpoint.allow_uninspected_credentials
                 && let Some(mode) = uninspected_mode
             {
-                diagnostics.push(ProfileValidationDiagnostic::error(
-                    source,
-                    profile_id,
-                    format!("endpoints[{index}].allow_uninspected_credentials"),
-                    format!(
-                        "credentialed endpoint '{}:{}' uses {mode}; configure L7 inspection or explicitly set allow_uninspected_credentials: true",
-                        endpoint.host, endpoint.port
-                    ),
+                diagnostics.push(uninspected_credentials_diagnostic(
+                    source, profile_id, index, endpoint, mode,
                 ));
             }
         }
@@ -6577,6 +6605,27 @@ endpoints:
         )
         .expect("profile should parse");
         assert!(validate_profile_set(&[("raw.yaml".to_string(), opted_in)]).is_empty());
+    }
+
+    #[test]
+    fn stored_native_tcp_profile_without_opt_in_does_not_invalidate_the_catalog() {
+        let profile = parse_profile_yaml(
+            r"
+id: raw
+display_name: Raw
+credentials:
+  - name: token
+    env_vars: [TOKEN]
+endpoints:
+  - host: raw.example.com
+    port: 5432
+    protocol: tcp
+",
+        )
+        .expect("profile should parse");
+        let profiles = [("stored".to_string(), profile)];
+        assert!(super::validate_catalog_profiles(&profiles).is_empty());
+        assert_eq!(validate_profile_set(&profiles).len(), 1);
     }
 
     #[test]
