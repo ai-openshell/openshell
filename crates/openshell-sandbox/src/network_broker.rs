@@ -2037,6 +2037,12 @@ fn raw_to_errno(raw: Option<i32>) -> i32 {
     raw.unwrap_or(libc::EACCES).max(1)
 }
 
+fn is_cancelled(listener: &NotificationListener, id: u64) -> bool {
+    listener
+        .validate_id(id)
+        .is_err_and(|error| error.raw_os_error() == Some(libc::ENOENT))
+}
+
 /// Run a worker phase, answering its notification on error or panic.
 ///
 /// A worker must not exit without answering a live notification, or the
@@ -2050,7 +2056,7 @@ fn respond_contained<T>(
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(phase)) {
         Ok(Ok(value)) => Some(value),
         // The syscall was cancelled; nothing waits for an answer.
-        Ok(Err(_)) if listener.validate_id(notification.id).is_err() => None,
+        Ok(Err(_)) if is_cancelled(listener, notification.id) => None,
         Ok(Err(error)) => {
             tracing::warn!(
                 tid = notification.tid,
