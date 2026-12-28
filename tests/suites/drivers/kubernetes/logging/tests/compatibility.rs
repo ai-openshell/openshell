@@ -6,7 +6,8 @@ use kubernetes_logging::{
     release_namespace, start_host, watch,
 };
 use openshell_core::proto::{
-    GetSandboxLogsRequest, SandboxLogLine, WatchSandboxRequest, workspace_selector,
+    GetSandboxLogsRequest, SandboxLogLine, WatchSandboxRequest, sandbox_stream_event::Payload,
+    workspace_selector,
 };
 use std::time::Duration;
 use testkit::{Context, Gateway};
@@ -235,7 +236,7 @@ async fn kubernetes_gateway_first_logs_with_supervisor_fallback(
     drop(upgrade);
     drop(hello_tx);
     history(&mut client, &sandbox, "compat-supervisor-only").await;
-    let expired = client
+    let expired = match client
         .watch_sandbox(WatchSandboxRequest {
             sandbox: sandbox.name().to_string(),
             workspace_scope: Some(workspace_selector(
@@ -246,7 +247,32 @@ async fn kubernetes_gateway_first_logs_with_supervisor_fallback(
             ..Default::default()
         })
         .await
-        .unwrap_err();
+    {
+        Err(status) => status,
+        Ok(response) => {
+            // Proxied reads can report a terminal cursor error after the
+            // response headers. Require the same rejection on either path.
+            let mut stream = response.into_inner();
+            timeout(Duration::from_secs(30), async {
+                loop {
+                    match stream.message().await {
+                        Err(status) => break status,
+                        Ok(Some(event)) => {
+                            if let Some(Payload::Log(line)) = event.payload {
+                                assert!(
+                                    !line.message.starts_with("compat-gateway-"),
+                                    "retired gateway history was replayed"
+                                );
+                            }
+                        }
+                        Ok(None) => panic!("old cursor watch ended without rejection"),
+                    }
+                }
+            })
+            .await
+            .expect("old cursor was not rejected")
+        }
+    };
     assert_eq!(expired.code(), tonic::Code::OutOfRange);
     let fresh = client
         .get_sandbox_logs(request())
