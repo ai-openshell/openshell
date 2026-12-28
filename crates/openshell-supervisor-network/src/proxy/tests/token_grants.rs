@@ -203,17 +203,18 @@ async fn plaintext_forward_inspection_injects_an_admitted_grant_when_policy_allo
 #[tokio::test]
 async fn forward_inspection_retains_installation_through_guarded_write() {
     let (config, engine, mut ctx, fixture) = forward_inspection_fixture();
+    ctx.allow_plaintext_credentials = true;
     let state = ctx.provider_credentials.as_ref().unwrap().clone();
     let info = crate::l7::L7RequestInfo {
-        action: "GET".into(),
+        action: "POST".into(),
         target: "/v1/projects".into(),
         query_params: TestHashMap::new(),
         graphql: None,
         jsonrpc: None,
     };
-    let raw = b"GET http://api.example.test:8080/v1/projects HTTP/1.1\r\nHost: api.example.test:8080\r\nContent-Length: 0\r\n\r\n".to_vec();
+    let raw = b"POST http://api.example.test:8080/v1/projects HTTP/1.1\r\nHost: api.example.test:8080\r\nContent-Length: 0\r\n\r\n".to_vec();
     let prepared = inject_token_grant_for_forward_request(
-        "GET",
+        "POST",
         "/v1/projects",
         "/v1/projects",
         raw,
@@ -228,8 +229,8 @@ async fn forward_inspection_retains_installation_through_guarded_write() {
         None,
     )
     .await
-    .expect("prepare the admitted request without selecting a grant");
-    fixture.assert_no_requests();
+    .expect("prepare authenticated request");
+    fixture.assert_one_request("api.example.test\t8080\t/v1/**\tprovider:access_token");
     let rewritten = rewrite_forward_request(
         &prepared,
         prepared.len(),
@@ -253,7 +254,7 @@ async fn forward_inspection_retains_installation_through_guarded_write() {
     let (mut client, _app) = tokio::io::duplex(1024);
     let (mut upstream, mut target) = tokio::io::duplex(1024);
     let relay = relay_rewritten_forward_request(
-        "GET",
+        "POST",
         "/v1/projects",
         rewritten,
         &mut client,

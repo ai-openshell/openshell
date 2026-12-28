@@ -19076,8 +19076,10 @@ network_policies:
                 .unwrap();
             Some(String::from_utf8(received).unwrap())
         });
+        // The handler hashes the whole test binary, which takes seconds on a
+        // loaded machine. The deadline only stops a hang.
         let (response, _) = tokio::time::timeout(
-            std::time::Duration::from_secs(5),
+            std::time::Duration::from_secs(30),
             Box::pin(drive_requests_through_handler(
                 &endpoint,
                 requests,
@@ -19165,7 +19167,7 @@ network_policies:
         ] {
             let (response, received) =
                 static_credential_through_proxy(endpoints, false, false).await;
-            let received = received.expect("origin must receive the request");
+            let received = received.unwrap_or_else(|| panic!("no upstream request: {response}"));
             assert!(
                 received.contains("Authorization: Bearer test-token\r\n"),
                 "{endpoints:?}: {received}"
@@ -19199,7 +19201,7 @@ network_policies:
         }
 
         let (response, received) = static_credential_through_proxy(&[&allowed], false, false).await;
-        let received = received.expect("origin must receive the request");
+        let received = received.unwrap_or_else(|| panic!("no upstream request: {response}"));
         assert!(
             received.contains("Authorization: Bearer test-token\r\n"),
             "{received}"

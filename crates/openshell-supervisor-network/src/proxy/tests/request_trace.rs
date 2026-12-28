@@ -21,6 +21,7 @@ enum Outcome {
     UnresolvedCredential,
     UnboundCredential,
     PlaintextCredential,
+    InjectedCredential,
     UpstreamClosed,
 }
 
@@ -345,13 +346,17 @@ async fn forward_case(ip: Ipv4Addr, outcome: Outcome, sampler: Option<Sampler>) 
         outcome,
         Outcome::UnresolvedCredential | Outcome::UnboundCredential | Outcome::PlaintextCredential
     );
-    let forward_receipt = matches!(outcome, Outcome::AllowedWithReceipt);
-    let forward_trace = matches!(outcome, Outcome::Allowed | Outcome::AllowedWithReceipt);
+    let credential_injected = matches!(outcome, Outcome::InjectedCredential);
+    let forward_receipt = credential_injected || matches!(outcome, Outcome::AllowedWithReceipt);
+    let forward_trace = forward_receipt || matches!(outcome, Outcome::Allowed);
     let tracing_enabled = sampler.is_some();
     let mut forwarded_headers = String::new();
     let (credential_env, secret_resolver) = if matches!(
         outcome,
-        Outcome::UnresolvedCredential | Outcome::PlaintextCredential | Outcome::AllowedWithReceipt
+        Outcome::UnresolvedCredential
+            | Outcome::PlaintextCredential
+            | Outcome::InjectedCredential
+            | Outcome::AllowedWithReceipt
     ) {
         let (env, resolver) = SecretResolver::from_provider_env(
             [("API_KEY".into(), "injected-test-value".into())]
@@ -389,6 +394,7 @@ network_policies:
         allowed_ips: ["{ip}/32"]
         protocol: rest
         enforcement: {mode}
+        allow_plaintext_credentials: {credential_injected}
         forward_request_id: {forward_receipt}
         forward_trace_context: {forward_trace}
         rules:
@@ -424,7 +430,10 @@ network_policies:
         "token=SENTINEL-QUERY"
     };
     let target = format!("http://{ip}:{port}{path}?{query}");
-    let credential_header = if matches!(outcome, Outcome::PlaintextCredential) {
+    let credential_header = if matches!(
+        outcome,
+        Outcome::PlaintextCredential | Outcome::InjectedCredential
+    ) {
         format!("Authorization: Bearer {}\r\n", credential_env["API_KEY"])
     } else if credential_failure {
         "Authorization: Bearer openshell:resolve:env:MISSING\r\n".to_string()
@@ -488,7 +497,10 @@ network_policies:
                     );
                     forwarded_headers = String::from_utf8(bytes).unwrap();
                     assert!(!forwarded_headers.contains("forged-receipt"));
-                    assert!(!forwarded_headers.contains("injected-test-value"));
+                    assert_eq!(
+                        forwarded_headers.contains("Authorization: Bearer injected-test-value\r\n"),
+                        credential_injected
+                    );
                     if !matches!(outcome, Outcome::UpstreamClosed) {
                         upstream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok").await.unwrap();
                     }
@@ -538,6 +550,7 @@ network_policies:
         | Outcome::UnresolvedCredential
         | Outcome::UnboundCredential
         | Outcome::PlaintextCredential
+        | Outcome::InjectedCredential
         | Outcome::UpstreamClosed => "allow",
     };
     assert!(
@@ -771,6 +784,24 @@ network_policies:
             assert!(span_attribute(preparation, "openshell.credential.mechanism").is_none());
             assert!(span_attribute(preparation, "openshell.credential.placement").is_none());
         }
+        if credential_injected {
+            let preparation = stages
+                .iter()
+                .find(|span| span.name == "openshell.credential.prepare")
+                .expect("credential preparation stage");
+            assert_eq!(preparation.status, opentelemetry::trace::Status::Ok);
+            for (name, value) in [
+                ("openshell.credential.preparation", "prepared"),
+                ("openshell.credential.mechanism", "static"),
+                ("openshell.credential.placement", "header"),
+            ] {
+                assert_eq!(
+                    span_attribute(preparation, name).unwrap().as_str(),
+                    value,
+                    "{name}"
+                );
+            }
+        }
         assert!(!format!("{spans:?}").contains("injected-test-value"));
         assert!(
             stages
@@ -795,6 +826,7 @@ async fn inspected_forward_traces_all_outcomes_without_sampling_or_export_depend
         Outcome::UnresolvedCredential,
         Outcome::UnboundCredential,
         Outcome::PlaintextCredential,
+        Outcome::InjectedCredential,
         Outcome::UpstreamClosed,
     ] {
         for sampler in [Some(Sampler::AlwaysOn), Some(Sampler::AlwaysOff), None] {
