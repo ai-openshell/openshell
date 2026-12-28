@@ -303,14 +303,12 @@ static sandbox-creation control: a policy update cannot add, remove, or change
 it. A compute driver enforces it only if it advertises the
 `openshell.policy.ui.v1` capability. If the selected driver does not, the
 gateway rejects any explicit UI section, including `{}`, before provisioning.
+Check the selected driver's capabilities before emitting `ui`. Omit the
+section for a driver that does not advertise base UI support.
+
 Use `window_access: session` only when the user wants access to windows outside
 the sandbox in its attached graphical session. Set `allow_graphical_ui: true`
 and verify the driver also advertises `openshell.policy.ui.window-access.session.v1`.
-No driver in this repository advertises that capability yet, so an explicit
-`ui` section is rejected today; check the selected driver's advertised
-capabilities before emitting one. Omit the section rather than emitting
-deny-only UI for a driver that does not advertise support; omission preserves
-that driver's existing behavior.
 
 ### Output Format
 
