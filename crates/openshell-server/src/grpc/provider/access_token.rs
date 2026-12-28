@@ -193,10 +193,10 @@ fn cache_key(
 fn digest_fields(fields: &[&[u8]]) -> Result<[u8; 32], openshell_crypto::CryptoError> {
     let mut digest = openshell_crypto::sha256_digest()?;
     for field in fields {
-        digest.update(&u64::try_from(field.len()).unwrap_or(u64::MAX).to_be_bytes())?;
-        digest.update(field)?;
+        digest.update(u64::try_from(field.len()).unwrap_or(u64::MAX).to_be_bytes());
+        digest.update(field);
     }
-    digest.finish()
+    Ok(digest.finalize())
 }
 
 /// The subject token of a token exchange grant, resolved for this request.

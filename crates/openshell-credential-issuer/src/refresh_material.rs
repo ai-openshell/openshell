@@ -14,12 +14,12 @@ pub fn refresh_material_storage_key(
 ) -> Result<String, Status> {
     let key = || {
         let mut digest = openshell_crypto::sha256_digest()?;
-        digest.update(KEY_DOMAIN)?;
-        digest.update(&[0])?;
-        digest.update(credential_key.as_bytes())?;
-        digest.update(&[0])?;
-        digest.update(material_key.as_bytes())?;
-        digest.finish()
+        digest.update(KEY_DOMAIN);
+        digest.update([0]);
+        digest.update(credential_key.as_bytes());
+        digest.update([0]);
+        digest.update(material_key.as_bytes());
+        Ok(digest.finalize())
     };
     let bytes = key().map_err(|_: openshell_crypto::CryptoError| {
         Status::internal("refresh material storage key derivation failed")

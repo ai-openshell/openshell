@@ -20,9 +20,11 @@ adapters. These adapters retain their protocol libraries' validation and encodin
 they do not expose AWS-LC types. A later native OpenSSL TLS integration may need
 an additional transport adapter; this interface does not claim to provide one.
 
-Digest creation, updates, and finalization return `Result` so backends can report
-provider and operation failures. Callers discard a digest after an update error;
-the one-shot SHA-256 helper propagates the first failure without fallback.
+Digest creation returns `Result` so a backend can report provider failures;
+updates and finalization are infallible because a SHA-256 context the backend
+itself created cannot fail mid-computation. Backend contract violations panic
+inside `openshell-crypto` instead of pushing `Result` handling onto every call
+site; the one-shot SHA-256 helper propagates only the construction failure.
 
 Callers use `aead`, `pki`, `tls`, and `jwt`, or an explicit `CryptoContext`.
 Certificate policy and JWT claim validation remain at their existing callers.

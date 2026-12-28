@@ -13,14 +13,13 @@ pub struct AwsLc;
 struct Sha256(digest::Context);
 
 impl Digest for Sha256 {
-    fn update(&mut self, bytes: &[u8]) -> Result<(), CryptoError> {
+    fn update(&mut self, bytes: &[u8]) {
         self.0.update(bytes);
-        Ok(())
     }
-    fn finish(self: Box<Self>) -> Result<[u8; 32], CryptoError> {
+    fn finalize(self: Box<Self>) -> [u8; 32] {
         let mut output = [0; 32];
         output.copy_from_slice(self.0.finish().as_ref());
-        Ok(output)
+        output
     }
 }
 

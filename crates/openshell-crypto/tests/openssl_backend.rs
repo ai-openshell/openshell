@@ -49,12 +49,9 @@ fn primitives_and_posture() {
         ]
     );
     let mut digest = openshell_crypto::sha256_digest().unwrap();
-    digest.update(b"a").unwrap();
-    digest.update(b"bc").unwrap();
-    assert_eq!(
-        digest.finish().unwrap(),
-        openshell_crypto::sha256(b"abc").unwrap()
-    );
+    digest.update(b"a");
+    digest.update(b"bc");
+    assert_eq!(digest.finalize(), openshell_crypto::sha256(b"abc").unwrap());
     assert_ne!(
         openshell_crypto::random_bytes::<32>().unwrap(),
         openshell_crypto::random_bytes::<32>().unwrap()

@@ -44,14 +44,13 @@ impl pki::SigningKey for Key {
 }
 struct TestDigest([u8; 32]);
 impl Digest for TestDigest {
-    fn update(&mut self, bytes: &[u8]) -> Result<(), CryptoError> {
+    fn update(&mut self, bytes: &[u8]) {
         for (index, byte) in bytes.iter().enumerate() {
             self.0[index % 32] ^= byte;
         }
-        Ok(())
     }
-    fn finish(self: Box<Self>) -> Result<[u8; 32], CryptoError> {
-        Ok(self.0)
+    fn finalize(self: Box<Self>) -> [u8; 32] {
+        self.0
     }
 }
 struct Backend;

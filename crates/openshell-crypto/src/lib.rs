@@ -70,12 +70,38 @@ pub struct Capabilities {
 
 /// Object-safe incremental SHA-256 computation.
 ///
-/// After an update fails, callers must discard the computation without finalizing it.
+/// `update` and `finalize` are infallible: once a backend hands out a context,
+/// feeding it SHA-256 data and extracting the digest cannot fail, so the
+/// implementations panic on a backend contract violation instead of pushing
+/// `Result` handling onto every call site. Users should hold the [`Sha256`]
+/// wrapper, which also accepts anything byte-like.
 pub trait Digest: Send {
     /// Append bytes without allocating a concatenated message.
-    fn update(&mut self, bytes: &[u8]) -> Result<(), CryptoError>;
+    fn update(&mut self, bytes: &[u8]);
     /// Consume the state and return the digest.
-    fn finish(self: Box<Self>) -> Result<[u8; 32], CryptoError>;
+    fn finalize(self: Box<Self>) -> [u8; 32];
+}
+
+/// Incremental SHA-256 computation over the selected backend.
+///
+/// Mirrors the ergonomics of the `RustCrypto` `Digest` trait it replaces:
+/// [`update`](Sha256::update) accepts anything byte-like (arrays, slices,
+/// `&str`, `Vec<u8>`) and chains, and [`finalize`](Sha256::finalize) is
+/// infallible. The backend stays behind a `Box<dyn Digest>`, which is why the
+/// generic `update` lives on this concrete type rather than on the trait.
+pub struct Sha256(pub(crate) Box<dyn Digest>);
+
+impl Sha256 {
+    /// Append anything byte-like and return the computation for chaining.
+    pub fn update(&mut self, bytes: impl AsRef<[u8]>) -> &mut Self {
+        self.0.update(bytes.as_ref());
+        self
+    }
+
+    /// Consume the state and return the digest.
+    pub fn finalize(self) -> [u8; 32] {
+        self.0.finalize()
+    }
 }
 
 /// Primitive contract. No concrete crypto-library types cross this boundary.
@@ -247,15 +273,15 @@ pub fn random_bytes<const N: usize>() -> Result<[u8; N], CryptoError> {
 }
 
 /// Create an incremental SHA-256 computation.
-pub fn sha256_digest() -> Result<Box<dyn Digest>, CryptoError> {
-    default_context().backend().sha256_digest()
+pub fn sha256_digest() -> Result<Sha256, CryptoError> {
+    Ok(Sha256(default_context().backend().sha256_digest()?))
 }
 
 /// Compute SHA-256 using the selected implementation.
 pub fn sha256(bytes: &[u8]) -> Result<[u8; 32], CryptoError> {
     let mut digest = sha256_digest()?;
-    digest.update(bytes)?;
-    digest.finish()
+    digest.update(bytes);
+    Ok(digest.finalize())
 }
 
 /// Authenticate bytes with HMAC-SHA256 through the selected backend.
@@ -321,9 +347,9 @@ mod tests {
         ];
         assert_eq!(sha256(b"abc").unwrap(), expected);
         let mut digest = sha256_digest().unwrap();
-        digest.update(b"a").unwrap();
-        digest.update(b"bc").unwrap();
-        assert_eq!(digest.finish().unwrap(), expected);
+        digest.update(b"a");
+        digest.update(b"bc");
+        assert_eq!(digest.finalize(), expected);
     }
 
     #[test]

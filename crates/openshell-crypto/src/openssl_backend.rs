@@ -33,16 +33,22 @@ pub struct OpenSsl;
 
 struct Sha256(Hasher);
 impl Digest for Sha256 {
-    fn update(&mut self, bytes: &[u8]) -> Result<(), CryptoError> {
-        self.0.update(bytes).map_err(|_| CryptoError::Operation)
-    }
-    fn finish(mut self: Box<Self>) -> Result<[u8; 32], CryptoError> {
+    fn update(&mut self, bytes: &[u8]) {
+        // EVP_DigestUpdate only fails on an internal OpenSSL error; a SHA-256
+        // context the backend itself created cannot hit that in practice.
         self.0
+            .update(bytes)
+            .expect("the OpenSSL backend failed a SHA-256 update");
+    }
+    fn finalize(mut self: Box<Self>) -> [u8; 32] {
+        let digest = self
+            .0
             .finish()
-            .map_err(|_| CryptoError::Operation)?
+            .expect("the OpenSSL backend failed a SHA-256 finalization");
+        digest
             .as_ref()
             .try_into()
-            .map_err(|_| CryptoError::Operation)
+            .expect("the OpenSSL backend returned a digest that is not 32 bytes")
     }
 }
 

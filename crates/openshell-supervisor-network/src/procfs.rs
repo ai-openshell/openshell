@@ -586,10 +586,10 @@ pub fn file_sha256(path: &Path) -> Result<String> {
             break;
         }
         total_read += n as u64;
-        hasher.update(&buf[..n]).into_diagnostic()?;
+        hasher.update(&buf[..n]);
     }
 
-    let hash = hasher.finish().into_diagnostic()?;
+    let hash = hasher.finalize();
     debug!(
         "        file_sha256: {}ms size={} path={}",
         start.elapsed().as_millis(),
