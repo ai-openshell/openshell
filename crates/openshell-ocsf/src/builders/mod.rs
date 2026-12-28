@@ -6,14 +6,13 @@
 //! Each event class has a builder that takes a `EventContext` reference
 //! and provides chainable methods for setting event fields.
 
-/// Generate the shared `severity`, `status`, and `message` setter methods that
-/// appear identically on every OCSF event builder in this crate.
+/// Generate the setters for [`CommonFields`] on a builder with a `common`
+/// field.
 ///
 /// # Usage
 /// ```ignore
-/// impl_builder_setters!(MyBuilder);            // severity + status + message
-/// impl_builder_setters!(MyBuilder, no_status); // severity + message only
-/// impl_builder_setters!(MyBuilder<State>);     // for a type-state builder
+/// impl_builder_setters!(MyBuilder);
+/// impl_builder_setters!(MyBuilder<State>); // for a type-state builder
 /// ```
 macro_rules! impl_builder_setters {
     ($builder:ident $(<$state:ident>)?) => {
@@ -21,35 +20,31 @@ macro_rules! impl_builder_setters {
             /// Set the event severity.
             #[must_use]
             pub fn severity(mut self, id: $crate::enums::SeverityId) -> Self {
-                self.severity = id;
+                self.common.severity = id;
                 self
             }
             /// Set the overall event status.
             #[must_use]
             pub fn status(mut self, id: $crate::enums::StatusId) -> Self {
-                self.status = Some(id);
+                self.common.status = Some(id);
+                self
+            }
+            /// Set the status detail.
+            #[must_use]
+            pub fn status_detail(mut self, detail: impl Into<String>) -> Self {
+                self.common.status_detail = Some(detail.into());
                 self
             }
             /// Set a human-readable event message.
             #[must_use]
             pub fn message(mut self, msg: impl Into<String>) -> Self {
-                self.message = Some(msg.into());
+                self.common.message = Some(msg.into());
                 self
             }
-        }
-    };
-    ($builder:ident $(<$state:ident>)?, no_status) => {
-        impl<'a $(, $state)?> $builder<'a $(, $state)?> {
-            /// Set the event severity.
+            /// Add an unmapped field.
             #[must_use]
-            pub fn severity(mut self, id: $crate::enums::SeverityId) -> Self {
-                self.severity = id;
-                self
-            }
-            /// Set a human-readable event message.
-            #[must_use]
-            pub fn message(mut self, msg: impl Into<String>) -> Self {
-                self.message = Some(msg.into());
+            pub fn unmapped(mut self, key: &str, value: impl Into<serde_json::Value>) -> Self {
+                self.common.unmapped.insert(key.to_string(), value.into());
                 self
             }
         }
@@ -119,10 +114,33 @@ use std::sync::{Arc, OnceLock};
 
 use crate::OCSF_VERSION;
 use crate::enums::StatusId;
+use crate::events::EventClass;
 use crate::events::base_event::BaseEventData;
 use crate::objects::{
     Container, Device, Endpoint, Image, KeyValue, Metadata, Process, Product, User,
 };
+
+/// Fields every builder sets on its base event.
+#[derive(Debug)]
+pub(crate) struct CommonFields {
+    pub(crate) severity: crate::enums::SeverityId,
+    pub(crate) status: Option<StatusId>,
+    pub(crate) status_detail: Option<String>,
+    pub(crate) message: Option<String>,
+    pub(crate) unmapped: serde_json::Map<String, serde_json::Value>,
+}
+
+impl Default for CommonFields {
+    fn default() -> Self {
+        Self {
+            severity: crate::enums::SeverityId::Informational,
+            status: None,
+            status_detail: None,
+            message: None,
+            unmapped: serde_json::Map::new(),
+        }
+    }
+}
 
 /// Which `OpenShell` component produced an event.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -240,7 +258,6 @@ impl EventContext {
             product,
             profiles,
             uid: Some(uuid::Uuid::new_v4().to_string()),
-            log_source: None,
             correlation_uid: None,
         }
     }
@@ -310,19 +327,23 @@ impl EventContext {
         }
     }
 
-    /// Apply the fields common to every builder's `build()` method onto `base`:
-    /// optional status, optional message, device info, and container info.
-    pub fn apply_common_fields(
+    /// Build the base event from a builder's class, activity, metadata and
+    /// common fields, adding the device and context identity.
+    pub(crate) fn base_event(
         &self,
-        base: &mut BaseEventData,
-        status: Option<StatusId>,
-        message: Option<String>,
-    ) {
-        if let Some(s) = status {
-            base.set_status(s);
-        }
-        if let Some(m) = message {
-            base.set_message(m);
+        class: EventClass,
+        activity_id: u8,
+        activity_name: &str,
+        metadata: Metadata,
+        common: CommonFields,
+    ) -> BaseEventData {
+        let mut base =
+            BaseEventData::new(class, activity_id, activity_name, common.severity, metadata);
+        base.status = common.status;
+        base.status_detail = common.status_detail;
+        base.message = common.message;
+        if !common.unmapped.is_empty() {
+            base.unmapped = Some(serde_json::Value::Object(common.unmapped));
         }
         base.set_device(self.device());
         // Only trusted context identity may route an event to a sandbox.
@@ -341,6 +362,7 @@ impl EventContext {
         {
             base.add_unmapped("container_image", self.container_image.clone());
         }
+        base
     }
 }
 
@@ -423,16 +445,9 @@ pub(crate) fn sample_events(ctx: &EventContext) -> Vec<(&'static str, crate::Ocs
                 .severity(SeverityId::High)
                 .is_alert(true)
                 .confidence(crate::ConfidenceId::High)
-                .risk_level(crate::RiskLevelId::High)
                 .finding_info(FindingInfo::new("finding-1", "Nonce replay"))
                 .evidence_pairs(&[("nonce", "0xdeadbeef"), ("peer", "10.0.0.5")])
                 .remediation("Rotate the sandbox SSH keys.")
-                .attack(crate::Attack::mitre(
-                    "T1550",
-                    "Use Alternate Authentication Material",
-                    "TA0008",
-                    "Lateral Movement",
-                ))
                 .message("Nonce replay detected")
                 .build(),
         ),

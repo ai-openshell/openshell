@@ -1071,6 +1071,8 @@ async fn run_from_args(
             driver: compute_driver_tracing,
             gateway: gateway_resource,
         });
+    #[cfg(unix)]
+    openshell_core::rlimit::raise_nofile_limit();
 
     if !prepared.config_sources.is_empty() {
         info!(
