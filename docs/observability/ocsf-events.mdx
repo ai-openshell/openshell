@@ -271,11 +271,9 @@ When `ocsf_json_enabled=true`, sandbox supervisors emit full OCSF JSON to stderr
 
 The example payload is abbreviated. Each actual `OCSF-JSON` line contains one complete compact JSON object. Configure your collector to match the `OCSF-JSON` token after the UTC timestamp and decode everything after the following space as JSON. Select these lines to avoid ingesting the shorthand copy of each event. The JSON preserves the original `metadata.uid`.
 
-Collect stderr through the supervisor's platform log interface:
+Collect stderr through the supervisor's platform log interface. For the Docker, Podman, and VM drivers, refer to [Logs for the desktop drivers](desktop://observability):
 
 ```shell
-docker logs --follow <supervisor-container>
-podman logs --follow <supervisor-container>
 kubectl -n <sandbox-namespace> logs <supervisor-pod> -c supervisor --follow
 ```
 

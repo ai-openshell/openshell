@@ -268,27 +268,17 @@ The supervisor writes shorthand and standard tracing to `openshell.YYYY-MM-DD.lo
 | Compute driver | Supervisor log location | Local storage lifetime |
 |---|---|---|
 | Kubernetes | `/var/log` in the separate supervisor pod's `supervisor` container | An `emptyDir` volume with no size limit, removed with the pod. The driver deletes the pod when it stops the sandbox. |
-| Docker / Podman | `/var/log` in the separate supervisor container | A tmpfs mount, 64 MiB on Docker, lost when the container stops. The Docker driver removes the supervisor container when the sandbox stops or is deleted or when the supervisor exits. |
-| VM | `/var/log` on the host running the supervisor, if writable | Host-managed storage. The driver also captures stderr in `supervisor.err.log` in the sandbox's driver state directory. |
+| Docker, Podman, VM | See [Logs for the desktop drivers](desktop://observability). | See [Logs for the desktop drivers](desktop://observability). |
 | Windows MXC | Gateway-local JSONL output | See [Windows MXC gateways](/observability/ocsf-events#windows-mxc-gateways). |
 
 Each file rotates daily in UTC and keeps the three most recent files, so retention is a file count rather than a number of days. Ship files before rotation or resource teardown, and configure your collector to handle daily rotation.
 
-Use platform tooling with access to the supervisor resources. For Podman, copy the current supervisor files to a local directory while the container is running:
-
-```shell
-mkdir -p ./supervisor-logs
-podman cp <supervisor-container>:/var/log/. ./supervisor-logs/
-```
-
-Docker's `docker cp` cannot copy the live contents of the supervisor's tmpfs log mount. Retrieving those files requires operator-managed access to the live mount on the Docker daemon host. The default supervisor image has no shell or `tar`, so shell-based `docker exec`, `kubectl exec`, and `kubectl cp` collection does not work with that image. Reading Kubernetes supervisor files requires operator-managed access to its log volume, such as cluster debugging tooling. OpenShell does not configure a file collector for you.
+Use platform tooling with access to the supervisor resources. The default supervisor image has no shell or `tar`, so shell-based `kubectl exec` and `kubectl cp` collection does not work with that image. Reading Kubernetes supervisor files requires operator-managed access to its log volume, such as cluster debugging tooling. For the Docker, Podman, and VM drivers, refer to [Logs for the desktop drivers](desktop://observability). OpenShell does not configure a file collector for you.
 
 For live console output, read the supervisor's stderr through the platform log interface:
 
 ```shell
 kubectl -n <sandbox-namespace> logs <supervisor-pod> -c supervisor --follow
-docker logs --follow <supervisor-container>
-podman logs --follow <supervisor-container>
 ```
 
 Shorthand and diagnostics on stderr follow the supervisor's diagnostic log filter. With `ocsf_json_enabled=true`, stderr also carries full OCSF records; refer to [Sandbox Supervisors](/observability/ocsf-events#sandbox-supervisors). A cluster or container log collector can ship this output for retention.
@@ -297,12 +287,10 @@ File output requires a writable log directory. If the supervisor cannot open it,
 
 ### Main Process Output
 
-The sandbox's main process writes its stdout and stderr to the sandbox container's stdout and stderr, alongside sandbox-runtime diagnostics. Read this output with the container tooling for the compute driver:
+The sandbox's main process writes its stdout and stderr to the sandbox container's stdout and stderr, alongside sandbox-runtime diagnostics. Read this output with the container tooling for the compute driver. For the Docker, Podman, and VM drivers, refer to [Logs for the desktop drivers](desktop://observability):
 
 ```shell
 kubectl -n <namespace> logs <sandbox-pod> -c agent
-docker logs <sandbox-container>
-podman logs <sandbox-container>
 ```
 
 The sandbox runtime also emits OCSF shorthand events, including process-launch and [Landlock filesystem events](#filesystem-events), into these container logs when its diagnostic log filter permits them. These runtime-originated events are not pushed to the gateway log stream or included in the supervisor's JSONL file. Collect workload container logs separately from supervisor logs to retain both sources.
