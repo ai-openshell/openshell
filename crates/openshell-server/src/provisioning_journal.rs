@@ -99,6 +99,24 @@ pub async fn watch(
     request: WatchSandboxRequest,
 ) -> Result<RelayStream, Status> {
     let cursor = Cursor::parse(&request.resume_after_cursor)?;
+    // Capture this before reading the journal or waiting for a session. A
+    // durable last-owner marker survives disconnects, gateway changes, and
+    // restarts; an absent live session alone does not mean first startup.
+    let startup_watch = if request.resume_after_cursor.is_empty() {
+        state
+            .store
+            .get_message::<openshell_core::proto::Sandbox>(id)
+            .await
+            .map_err(db_error)?
+            .and_then(|sandbox| sandbox.metadata)
+            .is_none_or(|metadata| {
+                !metadata
+                    .annotations
+                    .contains_key(crate::supervisor_owner::SUPERVISOR_INSTANCE_ANNOTATION)
+            })
+    } else {
+        false
+    };
     let records = state
         .store
         .provisioning_events(id)
@@ -112,7 +130,7 @@ pub async fn watch(
         let (mut closed, mut writer) = tokio::io::split(writer);
         tokio::select! {
             _ = closed.read_u8() => {},
-            result = serve_watch(&state, &sandbox_id, request, cursor, records, &mut writer) => {
+            result = serve_watch(&state, &sandbox_id, request, cursor, records, startup_watch, &mut writer) => {
                 if let Err(error) = result {
                     let _ = write_reply(&mut writer, SupervisorLogReply {
                         error_code: error.code() as i32,
@@ -132,6 +150,7 @@ async fn serve_watch(
     mut request: WatchSandboxRequest,
     mut cursor: Cursor,
     mut records: Vec<JournalEvent>,
+    startup_watch: bool,
     writer: &mut (impl tokio::io::AsyncWrite + Unpin),
 ) -> Result<(), Status> {
     let fresh = request.resume_after_cursor.is_empty();
@@ -201,7 +220,7 @@ async fn serve_watch(
                 }
             }
             Err(error) if error.code() == tonic::Code::Unavailable => {
-                resume_from_journal = true;
+                resume_from_journal |= startup_watch;
                 // Deletion cascades to the journal. An empty journal can also
                 // mean provisioning has not emitted an event yet, so confirm
                 // deletion before ending an events-only watch. Use the shared

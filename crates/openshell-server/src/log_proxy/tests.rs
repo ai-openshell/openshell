@@ -172,6 +172,165 @@ async fn startup_events_only_watch_ends_when_another_gateway_deletes_sandbox() {
 }
 
 #[tokio::test]
+async fn fresh_watch_preserves_tail_when_an_established_supervisor_reconnects() {
+    for connected_at_start in [true, false] {
+        assert_established_watch_tail(false, connected_at_start).await;
+    }
+}
+
+#[tokio::test]
+async fn fresh_watch_preserves_tail_after_trimmed_supervisor_history_reconnects() {
+    for connected_at_start in [true, false] {
+        assert_established_watch_tail(true, connected_at_start).await;
+    }
+}
+
+fn seed_established_history(root: &std::path::Path, trimmed: bool) {
+    use openshell_supervisor_process::log_store::{Limits, LocalLogStore};
+    let limits = if trimmed {
+        Limits {
+            max_record_bytes: 1024,
+            memory_bytes: 4096,
+            segment_bytes: 8192,
+            disk_bytes: 32768,
+            max_segments: 4,
+            ..Limits::default()
+        }
+    } else {
+        Limits::default()
+    };
+    let mut store = LocalLogStore::open(root, "sb-a", limits).unwrap();
+    if trimmed {
+        for _ in 0..100 {
+            store
+                .append_log(
+                    SandboxLogLine {
+                        sandbox_id: "sb-a".into(),
+                        message: "x".repeat(512),
+                        ..Default::default()
+                    },
+                    None,
+                )
+                .unwrap();
+        }
+        assert!(store.read_after(None, 1).unwrap().records[0].sequence > 1);
+    }
+    for index in 0..40 {
+        store
+            .append_log(
+                SandboxLogLine {
+                    sandbox_id: "sb-a".into(),
+                    message: format!("history-{index}"),
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+    }
+    for index in 0..10 {
+        store
+            .append_platform(openshell_core::proto::PlatformEvent {
+                reason: format!("event-{index}"),
+                ..Default::default()
+            })
+            .unwrap();
+    }
+    store.sync().unwrap();
+}
+
+async fn assert_established_watch_tail(trimmed: bool, connected_at_start: bool) {
+    use crate::supervisor_owner::{OWNER_TTL, SupervisorOwnerIndex};
+    let original_gateway = test_server_state().await;
+    let mut reading_gateway = test_server_state().await;
+    seed(&original_gateway).await;
+    Arc::get_mut(&mut reading_gateway).unwrap().store = original_gateway.store.clone();
+    let root = tempfile::tempdir().unwrap();
+    seed_established_history(root.path(), trimmed);
+    let mut owner = owner(&original_gateway, root.path());
+    // Use the production publication path so the durable last-owner marker
+    // remains even after the live routing record and session disappear.
+    let index = SupervisorOwnerIndex::new(original_gateway.store.clone(), OWNER_TTL);
+    let guard = index
+        .publish(
+            "sb-a",
+            "log-session",
+            "existing-instance",
+            1,
+            &original_gateway.replica_id,
+            "local://original",
+        )
+        .await
+        .unwrap();
+    index.release_if_current(&guard).await.unwrap();
+    owner.relay.abort();
+    original_gateway
+        .supervisor_sessions
+        .remove_if_current("sb-a", "log-session");
+    if connected_at_start {
+        owner.relay = owner_relay(&reading_gateway, owner.sink.runtime.clone().unwrap());
+    }
+    let mut stream = watch(
+        &reading_gateway,
+        "sb-a",
+        WatchSandboxRequest {
+            follow_logs: true,
+            follow_events: true,
+            log_tail_lines: 3,
+            event_tail: 2,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    if !connected_at_start {
+        assert!(
+            tokio::time::timeout(Duration::from_millis(600), read_reply(&mut stream))
+                .await
+                .is_err()
+        );
+        owner.relay = owner_relay(&reading_gateway, owner.sink.runtime.clone().unwrap());
+    }
+    let mut payloads = Vec::new();
+    for _ in 0..5 {
+        let event = tokio::time::timeout(Duration::from_secs(3), read_reply(&mut stream))
+            .await
+            .unwrap()
+            .unwrap()
+            .event
+            .unwrap();
+        payloads.push(match event.payload {
+            Some(Payload::Log(line)) => line.message,
+            Some(Payload::Event(event)) => event.reason,
+            other => panic!("unexpected fresh-watch payload: {other:?}"),
+        });
+    }
+    assert_eq!(
+        payloads,
+        [
+            "history-37",
+            "history-38",
+            "history-39",
+            "event-8",
+            "event-9"
+        ]
+    );
+    owner.sink.capture(SandboxLogLine {
+        sandbox_id: "sb-a".into(),
+        message: "live after reconnect".into(),
+        ..Default::default()
+    });
+    let next_event = tokio::time::timeout(Duration::from_secs(3), read_reply(&mut stream))
+        .await
+        .unwrap()
+        .unwrap()
+        .event
+        .unwrap();
+    assert!(
+        matches!(next_event.payload, Some(Payload::Log(line)) if line.message == "live after reconnect")
+    );
+}
+
+#[tokio::test]
 async fn startup_handoff_resume_ignores_event_tail() {
     for event_tail in [0, 1] {
         assert_startup_handoff_replays(event_tail, true).await;
