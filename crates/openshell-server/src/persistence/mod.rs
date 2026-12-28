@@ -12,6 +12,7 @@ mod mutation_admission;
 pub mod mutation_lock;
 pub mod object_view;
 mod postgres;
+pub mod provisioning_events;
 #[cfg(test)]
 mod refresh_lock_tests;
 mod sandbox_image;
@@ -1467,6 +1468,27 @@ impl Store {
             .await?
             .map(decode_record)
             .transpose()
+    }
+
+    /// Return a fallback route only when its stored hostname identifies one endpoint.
+    pub(crate) async fn find_service_endpoint_by_fallback_hostname(
+        &self,
+        hostname: &str,
+    ) -> PersistenceResult<Option<openshell_core::proto::ServiceEndpoint>> {
+        let Self::Postgres(store) = self else {
+            return Ok(None);
+        };
+        let records = metrics::observe(
+            self.backend_name(),
+            "find_service_endpoint_by_fallback_hostname",
+            "service_endpoint",
+            store.find_service_endpoints_by_fallback_hostname(hostname),
+        )
+        .await?;
+        if let Ok([record]) = <[_; 1]>::try_from(records) {
+            return decode_record(record).map(Some);
+        }
+        Ok(None)
     }
 
     /// Fetch and decode a protobuf message by workspace and name.
