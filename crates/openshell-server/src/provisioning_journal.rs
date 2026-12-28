@@ -11,54 +11,13 @@ use openshell_core::proto::{
     SandboxStreamEvent, SupervisorLogReply, SupervisorProvisioningEvents, WatchSandboxRequest,
     sandbox_stream_event::Payload, supervisor_log_request::Operation,
 };
-use openshell_core::supervisor_logs::{read_reply, write_reply};
+use openshell_core::supervisor_logs::{ProvisioningCursor as Cursor, read_reply, write_reply};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tonic::Status;
 
 use crate::ServerState;
 use crate::persistence::provisioning_events::{EVENT_ID_KEY, JournalEvent};
 use crate::supervisor_drain::RelayStream;
-
-#[derive(Default)]
-struct Cursor {
-    journal: i64,
-    supervisor: String,
-}
-
-impl Cursor {
-    fn parse(raw: &str) -> Result<Self, Status> {
-        if raw.len() > 256 {
-            return Err(Status::invalid_argument(
-                "invalid provisioning watch cursor",
-            ));
-        }
-        let Some(rest) = raw.strip_prefix("pj1:") else {
-            return Ok(Self {
-                journal: 0,
-                supervisor: raw.into(),
-            });
-        };
-        let (sequence, supervisor) = rest
-            .split_once(':')
-            .ok_or_else(|| Status::invalid_argument("invalid provisioning watch cursor"))?;
-        if sequence.len() != 20 || !sequence.bytes().all(|b| b.is_ascii_digit()) {
-            return Err(Status::invalid_argument(
-                "invalid provisioning watch cursor",
-            ));
-        }
-        let journal = sequence
-            .parse::<i64>()
-            .map_err(|_| Status::invalid_argument("invalid provisioning watch cursor"))?;
-        Ok(Self {
-            journal,
-            supervisor: supervisor.into(),
-        })
-    }
-
-    fn encode(&self) -> String {
-        format!("pj1:{:020}:{}", self.journal, self.supervisor)
-    }
-}
 
 fn db_error(_: crate::persistence::PersistenceError) -> Status {
     Status::unavailable("provisioning event journal unavailable")
@@ -184,6 +143,7 @@ async fn serve_watch(
     if skip > 0 {
         cursor.journal = records[skip - 1].sequence;
     }
+    let mut resume_from_journal = !fresh;
     loop {
         // Import before opening the supervisor snapshot. A racing late append
         // is also picked up by the independent handoff worker and appears live.
@@ -192,11 +152,21 @@ async fn serve_watch(
                 tokio::time::timeout(Duration::from_secs(12), handoff(state, id, &records)).await,
                 Ok(Ok(()))
             );
-        request.resume_after_cursor.clone_from(&cursor.supervisor);
+        // An established startup watch is a resume even before its first
+        // supervisor cursor. Preserve that position instead of applying a
+        // fresh supervisor tail, which can omit events around the handoff.
+        if resume_from_journal
+            && cursor.supervisor.is_empty()
+            && !state.supervisor_sessions.legacy_logs.contains(id)
+        {
+            request.resume_after_cursor = cursor.encode();
+        } else {
+            request.resume_after_cursor.clone_from(&cursor.supervisor);
+        }
         match crate::log_proxy::open(state, id, Operation::Watch(request.clone())).await {
             Ok(mut stream) => {
-                // A live modern supervisor supplies the selected event tail
-                // from disk, including imports. Do not add a second DB tail.
+                // A live modern supervisor supplies replay from disk,
+                // including imports. Do not add a second DB replay.
                 if !imported {
                     emit_journal(&records, &request, &mut cursor, writer).await?;
                 }
@@ -231,6 +201,7 @@ async fn serve_watch(
                 }
             }
             Err(error) if error.code() == tonic::Code::Unavailable => {
+                resume_from_journal = true;
                 // Deletion cascades to the journal. An empty journal can also
                 // mean provisioning has not emitted an event yet, so confirm
                 // deletion before ending an events-only watch. Use the shared

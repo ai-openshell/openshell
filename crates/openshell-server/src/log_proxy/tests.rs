@@ -172,6 +172,220 @@ async fn startup_events_only_watch_ends_when_another_gateway_deletes_sandbox() {
 }
 
 #[tokio::test]
+async fn startup_handoff_resume_ignores_event_tail() {
+    for event_tail in [0, 1] {
+        assert_startup_handoff_replays(event_tail, true).await;
+    }
+}
+
+#[tokio::test]
+async fn startup_handoff_live_watch_ignores_event_tail() {
+    for event_tail in [0, 1] {
+        assert_startup_handoff_replays(event_tail, false).await;
+    }
+}
+
+async fn assert_startup_handoff_replays(event_tail: u32, reconnect: bool) {
+    let state = test_server_state().await;
+    seed(&state).await;
+    let request = WatchSandboxRequest {
+        follow_events: true,
+        event_tail,
+        ..Default::default()
+    };
+    let mut stream = watch(&state, "sb-a", request.clone()).await.unwrap();
+    let publish = |reason: &str| openshell_core::proto::PlatformEvent {
+        reason: reason.into(),
+        ..Default::default()
+    };
+    state
+        .store
+        .journal_provisioning_event("sb-a", &publish("Scheduled"))
+        .await
+        .unwrap();
+    let first = tokio::time::timeout(Duration::from_secs(3), read_reply(&mut stream))
+        .await
+        .unwrap()
+        .unwrap()
+        .event
+        .unwrap();
+    assert!(matches!(first.payload, Some(Payload::Event(e)) if e.reason == "Scheduled"));
+    let continuing = if reconnect {
+        drop(stream);
+        None
+    } else {
+        Some(stream)
+    };
+    for reason in ["Pulling", "Pulled", "Created"] {
+        state
+            .store
+            .journal_provisioning_event("sb-a", &publish(reason))
+            .await
+            .unwrap();
+    }
+    let root = tempfile::tempdir().unwrap();
+    let owner = owner(&state, root.path());
+    let runtime = owner.sink.runtime.clone().unwrap();
+    // This live supervisor event is written before the journal imports. It
+    // must not be skipped when resolving the journal-only resume position.
+    assert!(runtime.forward_record(SandboxStreamEvent {
+        payload: Some(Payload::Event(publish("SupervisorReady"))),
+        ..Default::default()
+    }));
+    let mut stream = match continuing {
+        Some(stream) => stream,
+        None => watch(
+            &state,
+            "sb-a",
+            WatchSandboxRequest {
+                resume_after_cursor: first.cursor,
+                ..request
+            },
+        )
+        .await
+        .unwrap(),
+    };
+    for reason in ["SupervisorReady", "Pulling", "Pulled", "Created"] {
+        let event = tokio::time::timeout(Duration::from_secs(3), read_reply(&mut stream))
+            .await
+            .expect("handoff must replay every missed event")
+            .unwrap()
+            .event
+            .unwrap();
+        assert!(
+            matches!(event.payload, Some(Payload::Event(e)) if e.reason == reason),
+            "event_tail={event_tail}, reconnect={reconnect}, expected={reason}"
+        );
+    }
+    assert!(runtime.forward_record(SandboxStreamEvent {
+        payload: Some(Payload::Event(publish("AfterHandoff"))),
+        ..Default::default()
+    }));
+    let next = tokio::time::timeout(Duration::from_secs(3), read_reply(&mut stream))
+        .await
+        .unwrap()
+        .unwrap()
+        .event
+        .unwrap();
+    assert!(matches!(next.payload, Some(Payload::Event(e)) if e.reason == "AfterHandoff"));
+}
+
+#[tokio::test]
+async fn startup_handoff_without_a_journal_event_replays_native_events() {
+    for event_tail in [0, 1] {
+        let state = test_server_state().await;
+        seed(&state).await;
+        let mut stream = watch(
+            &state,
+            "sb-a",
+            WatchSandboxRequest {
+                follow_events: true,
+                event_tail,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        // Establish the waiting watch while no supervisor or events exist.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(600), read_reply(&mut stream))
+                .await
+                .is_err()
+        );
+        let root = tempfile::tempdir().unwrap();
+        let owner = owner(&state, root.path());
+        let runtime = owner.sink.runtime.clone().unwrap();
+        for reason in ["SupervisorReady", "Created"] {
+            assert!(runtime.forward_record(SandboxStreamEvent {
+                payload: Some(Payload::Event(openshell_core::proto::PlatformEvent {
+                    reason: reason.into(),
+                    ..Default::default()
+                })),
+                ..Default::default()
+            }));
+        }
+        for reason in ["SupervisorReady", "Created"] {
+            let event = tokio::time::timeout(Duration::from_secs(3), read_reply(&mut stream))
+                .await
+                .unwrap()
+                .unwrap()
+                .event
+                .unwrap();
+            assert!(matches!(event.payload, Some(Payload::Event(e)) if e.reason == reason));
+        }
+    }
+}
+
+#[tokio::test]
+async fn startup_handoff_rejects_a_journal_position_that_was_not_retained() {
+    let state = test_server_state().await;
+    seed(&state).await;
+    let mut stream = watch(
+        &state,
+        "sb-a",
+        WatchSandboxRequest {
+            follow_events: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    state
+        .store
+        .journal_provisioning_event(
+            "sb-a",
+            &openshell_core::proto::PlatformEvent {
+                reason: "Scheduled".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let cursor = tokio::time::timeout(Duration::from_secs(3), read_reply(&mut stream))
+        .await
+        .unwrap()
+        .unwrap()
+        .event
+        .unwrap()
+        .cursor;
+    drop(stream);
+    for index in 0..crate::persistence::provisioning_events::MAX_EVENTS {
+        state
+            .store
+            .journal_provisioning_event(
+                "sb-a",
+                &openshell_core::proto::PlatformEvent {
+                    reason: format!("progress-{index}"),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+    }
+    let root = tempfile::tempdir().unwrap();
+    let _owner = owner(&state, root.path());
+    for event_tail in [0, 1] {
+        let mut resumed = watch(
+            &state,
+            "sb-a",
+            WatchSandboxRequest {
+                follow_events: true,
+                event_tail,
+                resume_after_cursor: cursor.clone(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let error = tokio::time::timeout(Duration::from_secs(3), read_reply(&mut resumed))
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(error.code(), tonic::Code::OutOfRange);
+    }
+}
+
+#[tokio::test]
 async fn provisioning_events_arrive_before_a_supervisor_and_resume_through_disk_handoff() {
     let state = test_server_state().await;
     seed(&state).await;
