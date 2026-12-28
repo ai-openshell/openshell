@@ -237,7 +237,7 @@ mod tests {
         assert!(!is_valid_landlock_compatibility("BestEffort"));
     }
 
-    use crate::proto::{UiClipboardAccess, UiPolicy};
+    use crate::proto::{UiClipboardAccess, UiPolicy, UiWindowAccess};
 
     #[test]
     fn portable_runtime_does_not_activate_ui_allowances() {
@@ -247,6 +247,7 @@ mod tests {
                 allow_graphical_ui: true,
                 clipboard: UiClipboardAccess::All as i32,
                 allow_input_injection: true,
+                window_access: UiWindowAccess::Session as i32,
             }),
             ..Default::default()
         })

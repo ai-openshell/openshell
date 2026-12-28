@@ -257,6 +257,16 @@ pub struct UiPolicy {
     pub clipboard: UiClipboardAccess,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub allow_input_injection: bool,
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub window_access: UiWindowAccess,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UiWindowAccess {
+    #[default]
+    Sandbox,
+    Session,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -752,6 +762,13 @@ fn validate_policy(document: &PolicyDocument) -> Result<()> {
             document.version
         );
     }
+    if let Some(ui) = &document.ui
+        && ui.window_access == UiWindowAccess::Session
+        && !ui.allow_graphical_ui
+    {
+        miette::bail!("ui.window_access: session requires ui.allow_graphical_ui: true");
+    }
+
     for (key, rule) in &document.network_policies {
         let name = rule.effective_name(key);
         for endpoint in &rule.endpoints {
@@ -814,7 +831,12 @@ fn inspect_document(root: &serde_yml::Value) -> InspectionResult {
     inspect_named(
         root.get("ui"),
         "ui",
-        &["allow_graphical_ui", "clipboard", "allow_input_injection"],
+        &[
+            "allow_graphical_ui",
+            "clipboard",
+            "allow_input_injection",
+            "window_access",
+        ],
     )?;
 
     for (name, rule) in open_map(root.get("network_policies")) {

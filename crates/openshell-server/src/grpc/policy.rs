@@ -10651,7 +10651,8 @@ mod tests {
         let startup_ui = UiPolicy {
             allow_graphical_ui: true,
             clipboard: UiClipboardAccess::Read as i32,
-            allow_input_injection: false,
+            window_access: openshell_core::proto::UiWindowAccess::Session as i32,
+            ..Default::default()
         };
         let mut sandbox_policy = openshell_policy::restrictive_default_policy();
         sandbox_policy.ui = Some(startup_ui);
@@ -26532,7 +26533,7 @@ mod tests {
             UiPolicy {
                 allow_graphical_ui: true,
                 clipboard: UiClipboardAccess::Read as i32,
-                allow_input_injection: false,
+                ..Default::default()
             },
         ] {
             let mut policy = openshell_policy::restrictive_default_policy();
@@ -26592,7 +26593,7 @@ mod tests {
         let startup_ui = UiPolicy {
             allow_graphical_ui: true,
             clipboard: UiClipboardAccess::Read as i32,
-            allow_input_injection: false,
+            ..Default::default()
         };
         for (name, startup) in [
             ("repair-without-ui", None),
@@ -26618,6 +26619,7 @@ mod tests {
                     allow_graphical_ui: true,
                     clipboard: UiClipboardAccess::All as i32,
                     allow_input_injection: true,
+                    ..Default::default()
                 }),
             ];
             for ui in changed_ui {

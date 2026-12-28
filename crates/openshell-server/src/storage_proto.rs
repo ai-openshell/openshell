@@ -256,14 +256,16 @@ mod tests {
     // The unused legacy lease message and envelope field are deprecated.
     // Peer discovery notifications now carry an explicit workspace selector.
     // SandboxPolicy gains the optional startup `ui` field (tag 10); existing payloads decode unchanged.
+    // UiPolicy adds window_access at tag 4. Existing UI payloads keep their
+    // original bytes and decode with sandbox-scoped window access.
     const PUBLIC_RPC_SCHEMA_SHA256: &str =
-        "bb45e6ebdafade430d14985a69a6924e83a636bc4e32d9d4036eeef30506aed6";
+        "3a702a2a75d2c69844ce1a11aa12b7c46014e584526e6d749ad603d7d6dcf3bd";
     // The storage.v2 refresh root adds retired handles and the first mint's
     // provider revision. All fields from the prior root retain their wire tags.
     const DURABLE_SCHEMA_SHA256: &str =
-        "9daf906cc86bd6c0cb1bd7698915ff086ae0f2b9a26ef52034f11a02a0d1eca8";
+        "57d3be2ad8df7432a973ffbee46face940fd7519ff272c64ab3c2fb75df33221";
     const PUBLIC_DURABLE_OVERLAP_SHA256: &str =
-        "6d35842d011d7d8ce5ea15c99d7ce73f631b36f4aa722127ad6efe4733742f49";
+        "9a120029fec9b6e3aadb3abd49123f37b5beb3de61e62953f9f3b972c5a0f214";
     // Encoded with the schema that omitted stable_placeholder. Keep these
     // bytes fixed so the current encoder cannot hide a compatibility change.
     const LEGACY_STATIC_PROFILE: &str = "0a240a116c65676163792d70726f66696c652d6964120d6c65676163792d737461746963280712510a0d6c65676163792d73746174696312184c6567616379207374617469632063726564656e7469616c2a260a076170695f6b65791a1153594e5448455449435f4150495f4b455920012a06626561726572";
@@ -825,15 +827,29 @@ mod tests {
                 overlap_hash.as_str(),
             ),
             (
-                (375, 33),
-                (106, 24),
-                (90, 24),
+                (375, 34),
+                (106, 25),
+                (90, 25),
                 PUBLIC_RPC_SCHEMA_SHA256,
                 DURABLE_SCHEMA_SHA256,
                 PUBLIC_DURABLE_OVERLAP_SHA256
             ),
             "the public/durable schema inventory changed; review API and storage ownership, preserve prior-payload decoding, and update the reviewed fingerprints"
         );
+    }
+
+    #[test]
+    fn startup_ui_without_window_access_keeps_its_wire_encoding() {
+        use openshell_core::proto::{SandboxPolicy, UiWindowAccess};
+
+        // Policy v1 with graphical UI enabled and clipboard denied, before UiPolicy
+        // field 4 existed.
+        let payload = [0x08, 0x01, 0x52, 0x04, 0x08, 0x01, 0x10, 0x01];
+        let policy = SandboxPolicy::decode(payload.as_slice()).unwrap();
+        let ui = policy.ui.unwrap();
+        assert!(ui.allow_graphical_ui);
+        assert_eq!(ui.window_access, UiWindowAccess::Unspecified as i32);
+        assert_eq!(policy.encode_to_vec(), payload);
     }
 
     #[test]

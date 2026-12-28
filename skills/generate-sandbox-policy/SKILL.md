@@ -286,15 +286,16 @@ Use the most specific pattern that covers the intent. Prefer narrow globs over `
 
 ### UI Policy
 
-Emit `ui` only when the user explicitly requests a graphical surface,
-clipboard access, or synthetic input. Choose the narrowest capability and keep
-unrequested fields omitted so they remain deny by default:
+Emit `ui` only when the user explicitly requests a graphical surface, window
+access, clipboard access, or synthetic input. Choose the narrowest capability
+and omit unrequested fields so they retain their restrictive defaults:
 
 ```yaml
 ui:
   allow_graphical_ui: true
   clipboard: read # none | read | write | all
   allow_input_injection: false
+  window_access: sandbox
 ```
 
 Treat clipboard direction from the sandbox's perspective. Warn that UI is a
@@ -302,6 +303,9 @@ static sandbox-creation control: a policy update cannot add, remove, or change
 it. A compute driver enforces it only if it advertises the
 `openshell.policy.ui.v1` capability. If the selected driver does not, the
 gateway rejects any explicit UI section, including `{}`, before provisioning.
+Use `window_access: session` only when the user wants access to windows outside
+the sandbox in its attached graphical session. Set `allow_graphical_ui: true`
+and verify the driver also advertises `openshell.policy.ui.window-access.session.v1`.
 No driver in this repository advertises that capability yet, so an explicit
 `ui` section is rejected today; check the selected driver's advertised
 capabilities before emitting one. Omit the section rather than emitting

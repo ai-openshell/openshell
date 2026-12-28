@@ -10,7 +10,7 @@
 
 use openshell_core::proto::{
     CredentialHandle, ExecSandboxRequest, Provider, SandboxPolicy as ProtoSandboxPolicy,
-    SandboxRestartPolicy, SandboxSpec, SandboxTemplate, UiClipboardAccess, UiPolicy,
+    SandboxRestartPolicy, SandboxSpec, SandboxTemplate, UiPolicy,
 };
 use openshell_core::rpc_error::invalid_argument;
 use prost::Message;
@@ -1103,9 +1103,7 @@ pub(super) fn validate_startup_ui_unchanged(
 ) -> Result<(), Status> {
     let canonical = |ui: Option<UiPolicy>| {
         ui.map(|mut ui| {
-            if ui.clipboard == UiClipboardAccess::Unspecified as i32 {
-                ui.clipboard = UiClipboardAccess::None as i32;
-            }
+            openshell_policy::canonicalize_ui_policy(&mut ui);
             ui
         })
     };
@@ -2803,6 +2801,26 @@ mod tests {
         assert!(validate_startup_ui_unchanged(Some(deny), None).is_err());
         // A different value is refused.
         assert!(validate_startup_ui_unchanged(Some(deny), Some(read)).is_err());
+    }
+
+    #[test]
+    fn startup_ui_window_access_treats_explicit_sandbox_as_default_and_rejects_changes() {
+        use openshell_core::proto::UiWindowAccess;
+
+        let default_scope = UiPolicy {
+            allow_graphical_ui: true,
+            ..Default::default()
+        };
+        let sandbox_scope = UiPolicy {
+            window_access: UiWindowAccess::Sandbox as i32,
+            ..default_scope
+        };
+        let session_scope = UiPolicy {
+            window_access: UiWindowAccess::Session as i32,
+            ..default_scope
+        };
+        assert!(validate_startup_ui_unchanged(Some(default_scope), Some(sandbox_scope)).is_ok());
+        assert!(validate_startup_ui_unchanged(Some(default_scope), Some(session_scope)).is_err());
     }
 
     #[test]

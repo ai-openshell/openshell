@@ -17,10 +17,13 @@ pub const POLICY_CEDAR_V1: &str = "openshell.policy.cedar.v1";
 
 /// Portable `SandboxPolicy.ui` contract implemented by a compute driver.
 ///
-/// A driver that cannot enforce every field of an explicit `ui` section must
-/// not advertise it, so the gateway rejects the section before provisioning
-/// instead of silently ignoring a requested restriction.
+/// Drivers advertise this only if they enforce the base UI controls, including
+/// sandbox-scoped window access. An explicit UI policy requires this capability.
 pub const POLICY_UI_V1: &str = "openshell.policy.ui.v1";
+
+/// Additional UI policy capability for access to other windows in the attached
+/// graphical session. Drivers must also advertise [`POLICY_UI_V1`].
+pub const POLICY_UI_SESSION_WINDOW_ACCESS_V1: &str = "openshell.policy.ui.window-access.session.v1";
 
 /// Whether a peer advertises the required versioned capability.
 #[must_use]

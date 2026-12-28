@@ -54,7 +54,7 @@ use openshell_core::proto::compute::v1::{
 use openshell_core::proto::{
     PlatformEvent, Sandbox, SandboxCondition, SandboxPhase, SandboxPolicy as ProtoSandboxPolicy,
     SandboxRestartPolicy, SandboxSpec, SandboxStatus, SandboxTemplate, SandboxWorkloadTemplate,
-    ServiceEndpoint, SshSession,
+    ServiceEndpoint, SshSession, UiPolicy, UiWindowAccess,
 };
 use openshell_core::rpc_error::{is_mutation_lock_timeout, rebuild_with_message};
 use openshell_core::telemetry::TelemetryComputeDriver;
@@ -1968,6 +1968,7 @@ impl ComputeRuntime {
         await_main_process_attachment: bool,
     ) -> Result<(), Status> {
         self.require_ui_policy_support(sandbox)?;
+        self.require_ui_capabilities(runtime_inputs.effective_policy.as_ref().and_then(|p| p.ui))?;
         self.validate_caller_driver_config(
             sandbox
                 .spec
@@ -2134,6 +2135,7 @@ impl ComputeRuntime {
                 .is_some_and(|auth| !auth.is_empty()),
         )?;
         self.require_ui_policy_support(&sandbox)?;
+        self.require_ui_capabilities(runtime_inputs.effective_policy.as_ref().and_then(|p| p.ui))?;
         self.validate_caller_driver_config(
             sandbox
                 .spec
@@ -2611,19 +2613,48 @@ impl ComputeRuntime {
     /// The check has no side effects, so it runs before any staging, persistence
     /// or driver call. Omitting `ui` keeps each driver's existing behavior.
     fn require_ui_policy_support(&self, sandbox: &Sandbox) -> Result<(), Status> {
-        let has_explicit_ui = sandbox
-            .spec
-            .as_ref()
-            .and_then(|spec| spec.policy.as_ref())
-            .is_some_and(|policy| policy.ui.is_some());
-        if has_explicit_ui
-            && !supports_ui_policy(&self.driver_info.negotiated_extension.supported_capabilities)
-        {
+        self.require_ui_capabilities(
+            sandbox
+                .spec
+                .as_ref()
+                .and_then(|spec| spec.policy.as_ref())
+                .and_then(|policy| policy.ui),
+        )
+    }
+
+    fn require_ui_capabilities(&self, ui: Option<UiPolicy>) -> Result<(), Status> {
+        let Some(ui) = ui else {
+            return Ok(());
+        };
+        let capabilities = &self.driver_info.negotiated_extension.supported_capabilities;
+        if !supports_ui_policy(capabilities) {
             return Err(Status::failed_precondition(format!(
                 "compute driver '{}' does not support the complete UI policy contract; \
                  remove the explicit ui section or select a driver that supports it",
                 self.driver_info.name
             )));
+        }
+        let window_access = UiWindowAccess::try_from(ui.window_access).map_err(|_| {
+            Status::invalid_argument(format!(
+                "ui.window_access has unknown enum value {}",
+                ui.window_access
+            ))
+        })?;
+        if window_access == UiWindowAccess::Session {
+            if !ui.allow_graphical_ui {
+                return Err(Status::invalid_argument(
+                    "ui.window_access: session requires ui.allow_graphical_ui: true",
+                ));
+            }
+            if !openshell_core::extension_protocol::has_capability(
+                capabilities,
+                openshell_core::extension_protocol::POLICY_UI_SESSION_WINDOW_ACCESS_V1,
+            ) {
+                return Err(Status::failed_precondition(format!(
+                    "compute driver '{}' does not support ui.window_access: session",
+                    self.driver_info.name
+                )));
+            }
         }
         Ok(())
     }
@@ -13213,6 +13244,47 @@ mod tests {
         runtime
             .driver_start_request(&sandbox, Vec::new(), String::new())
             .expect("a driver that advertises the capability can start it");
+    }
+
+    #[tokio::test]
+    async fn session_window_access_requires_an_additional_capability_on_every_launch() {
+        use openshell_core::extension_protocol::{
+            POLICY_UI_SESSION_WINDOW_ACCESS_V1, POLICY_UI_V1,
+        };
+
+        let driver = Arc::new(TestDriver::default());
+        let mut runtime = test_runtime(driver.clone()).await;
+        runtime
+            .driver_info
+            .negotiated_extension
+            .supported_capabilities
+            .push(POLICY_UI_V1.into());
+        let mut sandbox = sandbox_with_explicit_ui("session-windows");
+        let policy = sandbox.spec.as_mut().unwrap().policy.as_mut().unwrap();
+        let ui = policy.ui.as_mut().unwrap();
+        ui.allow_graphical_ui = true;
+        ui.window_access = UiWindowAccess::Session as i32;
+
+        let error = runtime.validate_sandbox_create(&sandbox).await.unwrap_err();
+        assert_eq!(error.code(), Code::FailedPrecondition);
+        assert!(error.message().contains("ui.window_access: session"));
+        assert_eq!(driver.validate_create_calls.load(Ordering::Relaxed), 0);
+        let error = runtime
+            .driver_start_request(&sandbox, Vec::new(), String::new())
+            .unwrap_err();
+        assert_eq!(error.code(), Code::FailedPrecondition);
+
+        runtime
+            .driver_info
+            .negotiated_extension
+            .supported_capabilities
+            .push(POLICY_UI_SESSION_WINDOW_ACCESS_V1.into());
+        runtime.validate_sandbox_create(&sandbox).await.unwrap();
+        assert_eq!(driver.validate_create_calls.load(Ordering::Relaxed), 1);
+        let launch = runtime.driver_sandbox_for_launch(&sandbox).unwrap();
+        let forwarded_ui = launch.spec.unwrap().policy.unwrap().ui.unwrap();
+        assert_eq!(forwarded_ui.window_access, UiWindowAccess::Session as i32);
+        assert!(!forwarded_ui.allow_input_injection);
     }
 
     #[tokio::test]

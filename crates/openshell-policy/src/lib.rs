@@ -38,7 +38,7 @@ use openshell_core::mcp::{
 use openshell_core::proto::{
     FilesystemPolicy, GraphqlOperation, L7Allow, L7DenyRule, L7QueryMatcher, L7Rule,
     LandlockPolicy, McpOptions, NetworkBinary, NetworkEndpoint, NetworkPolicyRule, ProcessPolicy,
-    SandboxPolicy, UiClipboardAccess, UiPolicy,
+    SandboxPolicy, UiClipboardAccess, UiPolicy, UiWindowAccess,
 };
 use prost::Message;
 
@@ -75,6 +75,7 @@ use openshell_policy_schema::{
     NetworkPolicyRule as NetworkPolicyRuleDef, ParameterMatcher as ParamMatcherDef,
     PolicyDocument as PolicyFile, ProcessPolicy as ProcessDef, QueryMatcher as QueryMatcherDef,
     UiClipboardAccess as UiClipboardAccessDef, UiPolicy as UiDef,
+    UiWindowAccess as UiWindowAccessDef,
 };
 
 const fn ui_clipboard_to_proto(value: UiClipboardAccessDef) -> UiClipboardAccess {
@@ -652,6 +653,10 @@ fn to_proto(raw: PolicyFile) -> Result<SandboxPolicy> {
             allow_graphical_ui: ui.allow_graphical_ui,
             clipboard: ui_clipboard_to_proto(ui.clipboard) as i32,
             allow_input_injection: ui.allow_input_injection,
+            window_access: match ui.window_access {
+                UiWindowAccessDef::Sandbox => UiWindowAccess::Unspecified,
+                UiWindowAccessDef::Session => UiWindowAccess::Session,
+            } as i32,
         }),
         network_policies,
         network_middlewares,
@@ -880,6 +885,11 @@ fn from_proto(policy: &SandboxPolicy) -> Result<PolicyFile> {
         allow_graphical_ui: ui.allow_graphical_ui,
         clipboard: ui_clipboard_from_proto(ui.clipboard),
         allow_input_injection: ui.allow_input_injection,
+        window_access: if ui.window_access == UiWindowAccess::Session as i32 {
+            UiWindowAccessDef::Session
+        } else {
+            UiWindowAccessDef::Sandbox
+        },
     });
 
     let network_policies = policy
@@ -1221,6 +1231,9 @@ fn validate_proto_version_for_authored_serialization(policy: &SandboxPolicy) -> 
 }
 
 fn validate_policy_enum_values(policy: &SandboxPolicy) -> Result<()> {
+    if let Some(ui) = &policy.ui {
+        validate_ui_window_access(ui).map_err(|error| miette::miette!("{error}"))?;
+    }
     for (policy_name, rule) in &policy.network_policies {
         for (endpoint_index, endpoint) in rule.endpoints.iter().enumerate() {
             let errors =
@@ -1356,6 +1369,10 @@ pub enum PolicyViolation {
     InvalidProcessIdentity { field: &'static str, value: String },
     /// The protobuf carries a clipboard enum value unknown to this version.
     InvalidUiClipboardAccess { value: i32 },
+    /// The protobuf carries a window access scope unknown to this version.
+    InvalidUiWindowAccess { value: i32 },
+    /// Session window access requires graphical UI.
+    SessionWindowAccessRequiresGraphicalUi,
     /// A filesystem path contains `..` components.
     PathTraversal { path: String },
     /// A filesystem path is not absolute (does not start with `/`).
@@ -1477,6 +1494,15 @@ impl fmt::Display for PolicyViolation {
                 write!(
                     f,
                     "ui clipboard access has unknown enum value {value}; expected unspecified, none, read, write, or all"
+                )
+            }
+            Self::InvalidUiWindowAccess { value } => {
+                write!(f, "ui.window_access has unknown enum value {value}")
+            }
+            Self::SessionWindowAccessRequiresGraphicalUi => {
+                write!(
+                    f,
+                    "ui.window_access: session requires ui.allow_graphical_ui: true"
                 )
             }
             Self::PathTraversal { path } => {
@@ -1895,12 +1921,15 @@ fn validate_sandbox_policy_with_mcp_presence(
         });
     }
 
-    if let Some(ref ui) = policy.ui
-        && UiClipboardAccess::try_from(ui.clipboard).is_err()
-    {
-        violations.push(PolicyViolation::InvalidUiClipboardAccess {
-            value: ui.clipboard,
-        });
+    if let Some(ui) = &policy.ui {
+        if UiClipboardAccess::try_from(ui.clipboard).is_err() {
+            violations.push(PolicyViolation::InvalidUiClipboardAccess {
+                value: ui.clipboard,
+            });
+        }
+        if let Err(violation) = validate_ui_window_access(ui) {
+            violations.push(violation);
+        }
     }
 
     if let Some(ref fs) = policy.filesystem
@@ -2814,17 +2843,33 @@ pub fn validate_credential_bindings(
     }
 }
 
-/// Materialize protobuf UI defaults that have a distinct canonical enum value.
-///
-/// Proto3 clients commonly leave `clipboard` at `Unspecified(0)`. `OpenShell`
-/// defines that value as deny, so canonical policy state stores the equivalent
-/// explicit `None(1)`. This keeps protobuf, YAML, hashes, and static-field
-/// comparisons stable across a serialize/parse round trip.
-fn canonicalize_ui_defaults(policy: &mut SandboxPolicy) {
-    if let Some(ui) = policy.ui.as_mut()
-        && ui.clipboard == UiClipboardAccess::Unspecified as i32
-    {
+fn validate_ui_window_access(ui: &UiPolicy) -> std::result::Result<(), PolicyViolation> {
+    let access = UiWindowAccess::try_from(ui.window_access).map_err(|_| {
+        PolicyViolation::InvalidUiWindowAccess {
+            value: ui.window_access,
+        }
+    })?;
+    if access == UiWindowAccess::Session && !ui.allow_graphical_ui {
+        return Err(PolicyViolation::SessionWindowAccessRequiresGraphicalUi);
+    }
+    Ok(())
+}
+
+/// Normalize default UI permissions for hashing, serialization, and static
+/// policy comparisons. Keep sandbox window scope at zero on the wire so older
+/// UI policies retain their encoding and hashes.
+pub fn canonicalize_ui_policy(ui: &mut UiPolicy) {
+    if ui.clipboard == UiClipboardAccess::Unspecified as i32 {
         ui.clipboard = UiClipboardAccess::None as i32;
+    }
+    if ui.window_access == UiWindowAccess::Sandbox as i32 {
+        ui.window_access = UiWindowAccess::Unspecified as i32;
+    }
+}
+
+fn canonicalize_ui_defaults(policy: &mut SandboxPolicy) {
+    if let Some(ui) = policy.ui.as_mut() {
+        canonicalize_ui_policy(ui);
     }
 }
 
@@ -3801,6 +3846,53 @@ network_policies:
             violations,
             vec![PolicyViolation::InvalidUiClipboardAccess { value: 99 }]
         );
+    }
+
+    #[test]
+    fn ui_window_access_round_trips_with_an_unchanged_default() {
+        let omitted = parse_sandbox_policy("version: 1\nui: {allow_graphical_ui: true}\n").unwrap();
+        let sandbox = parse_sandbox_policy(
+            "version: 1\nui: {allow_graphical_ui: true, window_access: sandbox}\n",
+        )
+        .unwrap();
+        assert_eq!(sandbox, omitted);
+
+        let session = parse_sandbox_policy(
+            "version: 1\nui: {allow_graphical_ui: true, window_access: session}\n",
+        )
+        .unwrap();
+        let ui = session.ui.unwrap();
+        assert_eq!(ui.window_access, UiWindowAccess::Session as i32);
+        assert!(!ui.allow_input_injection);
+        assert_eq!(ui.clipboard, UiClipboardAccess::None as i32);
+        let yaml = serialize_sandbox_policy(&session).unwrap();
+        assert_eq!(parse_sandbox_policy(&yaml).unwrap(), session);
+    }
+
+    #[test]
+    fn ui_window_access_rejects_invalid_authored_and_wire_values() {
+        for value in ["desktop", "session"] {
+            let yaml = format!("version: 1\nui: {{window_access: {value}}}\n");
+            assert!(parse_sandbox_policy(&yaml).is_err());
+        }
+        for (value, expected) in [
+            (99, PolicyViolation::InvalidUiWindowAccess { value: 99 }),
+            (
+                UiWindowAccess::Session as i32,
+                PolicyViolation::SessionWindowAccessRequiresGraphicalUi,
+            ),
+        ] {
+            let policy = SandboxPolicy {
+                version: 1,
+                ui: Some(UiPolicy {
+                    window_access: value,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            assert_eq!(validate_sandbox_policy(&policy), Err(vec![expected]));
+            assert!(serialize_sandbox_policy(&policy).is_err());
+        }
     }
 
     /// Verify that `allowed_ips` survives the round-trip.

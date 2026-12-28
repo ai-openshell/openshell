@@ -30,7 +30,7 @@ network_middlewares: { ... }
 | `filesystem_policy` | object | No | Startup | Paths the workload can read and write. |
 | `landlock` | object | No | Startup | Landlock enforcement behavior. |
 | `process` | object | No | Startup | User and group that the workload runs as. |
-| `ui` | object | No | Startup | Graphical UI, directional clipboard access, and synthetic input. Honored only by compute drivers that advertise complete support. |
+| `ui` | object | No | Startup | Graphical UI, window access, directional clipboard access, and synthetic input. Requires support from the compute driver. |
 | `network_policies` | map | No | Live | Which binaries can reach which network endpoints. |
 | `network_middlewares` | map | No | Live | Middleware applied to allowed traffic. |
 
@@ -118,12 +118,19 @@ Omit the whole section when the workload does not need a UI surface.
 | `allow_graphical_ui` | bool | `false` | `true`, `false` | Allows the workload to display graphical windows. |
 | `clipboard` | string | `none` | `none`, `read`, `write`, `all` | Host clipboard direction from the sandbox's perspective. |
 | `allow_input_injection` | bool | `false` | `true`, `false` | Allows synthetic keyboard or pointer input. |
+| `window_access` | string | `sandbox` | `sandbox`, `session` | Limits window access to the sandbox or allows access to other application windows in the attached graphical session, subject to platform permissions. |
 
 A compute driver enforces this section only if it advertises the
-`openshell.policy.ui.v1` capability, which means it enforces every field. If the
+`openshell.policy.ui.v1` capability, which covers the base UI controls. If the
 selected driver does not advertise it, the gateway rejects a sandbox with an
 explicit `ui` section, including `ui: {}`, before provisioning. Omitting the
 section keeps each driver's existing behavior.
+
+`window_access: session` requires `allow_graphical_ui: true` and a driver that
+also advertises `openshell.policy.ui.window-access.session.v1`. The gateway
+rejects a session request without that capability before provisioning or
+relaunching the sandbox. Window access grants no clipboard access, synthetic
+input, or screen capture on its own.
 
 UI is a per-sandbox startup contract. A sandbox policy update cannot add,
 remove, or change it, and a gateway-global policy cannot set it. A global policy
@@ -135,6 +142,7 @@ ui:
   allow_graphical_ui: true
   clipboard: read
   allow_input_injection: false
+  window_access: sandbox
 ```
 
 ## Network Policies

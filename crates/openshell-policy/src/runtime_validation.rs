@@ -74,6 +74,10 @@ pub fn redacted_policy_violation_category(violation: &PolicyViolation) -> &'stat
         PolicyViolation::InvalidProcessIdentity { .. } => "invalid process identity",
         PolicyViolation::InvalidLandlockCompatibility { .. } => "invalid Landlock compatibility",
         PolicyViolation::InvalidUiClipboardAccess { .. } => "invalid UI clipboard access",
+        PolicyViolation::InvalidUiWindowAccess { .. } => "invalid UI window access",
+        PolicyViolation::SessionWindowAccessRequiresGraphicalUi => {
+            "session window access requires graphical UI"
+        }
         PolicyViolation::PathTraversal { .. }
         | PolicyViolation::RelativePath { .. }
         | PolicyViolation::OverlyBroadPath { .. }

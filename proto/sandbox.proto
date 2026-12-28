@@ -113,6 +113,17 @@ enum UiClipboardAccess {
   UI_CLIPBOARD_ACCESS_ALL = 4;
 }
 
+// Scope of access to graphical windows.
+enum UiWindowAccess {
+  // Unspecified has the same scope as sandbox.
+  UI_WINDOW_ACCESS_UNSPECIFIED = 0;
+  // Access is limited to windows inside the sandbox.
+  UI_WINDOW_ACCESS_SANDBOX = 1;
+  // Access may extend to other application windows in the attached graphical
+  // session, subject to platform permissions.
+  UI_WINDOW_ACCESS_SESSION = 2;
+}
+
 // Platform-neutral user-interface capabilities. Every omitted field in an
 // explicit policy defaults to deny. Compute platforms without complete support
 // reject the entire explicit policy before provisioning.
@@ -123,6 +134,9 @@ message UiPolicy {
   UiClipboardAccess clipboard = 2;
   // Allow the sandbox to synthesize keyboard or pointer input.
   bool allow_input_injection = 3;
+  // Scope of window access. Session requires graphical UI and a compute driver
+  // that advertises session window access. Omission defaults to sandbox scope.
+  UiWindowAccess window_access = 4;
 }
 
 // A named network access policy rule.
