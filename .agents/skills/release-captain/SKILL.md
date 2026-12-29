@@ -1,26 +1,28 @@
 ---
 name: release-captain
-description: Run the weekly OpenShell release captain checklist. Monday checks the pre-release train, triages failures and the compatibility review, and drafts the coordination post. Tuesday promotes the qualified pre-release after approval, verifies publication, follows the desktop pin bump, and starts the next train. Trigger keywords - release captain, weekly release, Tuesday release, cut the release, release checklist, pre-release status, release train, start next train, stable release.
+description: Run the weekly OpenShell release captain checklist. Monday checks the pre-release train, triages failures and the compatibility review, and drafts the coordination post. Tuesday promotes the qualified pre-release after approval, verifies publication, follows the desktop and SDK pin bumps through release, and starts the next train. Trigger keywords - release captain, weekly release, Tuesday release, cut the release, release checklist, pre-release status, release train, start next train, stable release.
 metadata:
   internal: true
 ---
 
 # Release Captain
 
-OpenShell publishes a stable release every Tuesday from a qualified pre-release ([RFC 0014](../../../rfc/0014-release-stability/README.md)). The release captain oversees the release processes: keeps the week's pre-release train moving, coordinates the last merges, cuts and verifies the release, follows the desktop pin bump, and starts the next train.
+OpenShell publishes a stable release every Tuesday from a qualified pre-release ([RFC 0014](../../../rfc/0014-release-stability/README.md)). The release captain oversees the release processes: keeps the week's pre-release train moving, coordinates the last merges, cuts and verifies the release, follows the desktop and SDK pin bumps through publication, and starts the next train.
 
 ## Captain's responsibilities
 
-The captain makes sure the release processes happen, including updating the OpenShell pin in `ai-openshell/desktop`. For a desktop bump, the captain approves the PR once required CI passes. If CI fails, the captain analyzes the failure and flags it to a desktop maintainer or contributor responsible for the affected code, with the PR, failed checks, and findings. The captain's failure-handling duty ends when that person acknowledges the problem and confirms they are investigating it; sending a notification alone is not a handoff. Record the owner and acknowledgement in the PR or coordination thread. The captain may choose to fix it, but is not required to do so.
+The captain makes sure the release processes happen, including updating the OpenShell pins in `ai-openshell/desktop`, `ai-openshell/sdk-go`, `ai-openshell/sdk-python`, and `ai-openshell/sdk-typescript`. For a bump requiring review, the captain approves the PR once required build and test CI passes, subject to Guardrails and that repository's merge policy. Verify each SDK's publication after its stable bump merges; a successful core release or bump workflow does not prove the SDK was published.
+
+If a bump or SDK release fails, the captain analyzes the failure and flags it to a maintainer or contributor responsible for the affected repository and code, with the PR, failed checks, and findings. The captain's failure-handling duty ends when that person acknowledges the problem and confirms they are investigating it; sending a notification alone is not a handoff. Record the owner and acknowledgement in the PR or coordination thread. The captain may choose to fix it, but is not required to do so.
 
 ## How to use this skill
 
 | When | Ask | What happens |
 |---|---|---|
-| The week before your turn | "I'm release captain next week. Is the train ready?" | Checks that the next version's `-pre.1` exists. If not, ask this week's captain to start the train (Tuesday step 7). Then check each weekday that Auto-Tag's pre-release ran and passed (`gh run list --workflow release-prerelease.yml --limit 3`), and address failures as they happen (Monday step 3) instead of on Monday. |
+| The week before your turn | "I'm release captain next week. Is the train ready?" | Checks that the next version's `-pre.1` exists. If not, ask this week's captain to start the train (Tuesday step 8). Then check each weekday that Auto-Tag's pre-release ran and passed (`gh run list --workflow release-prerelease.yml --limit 3`), and address failures as they happen (Monday step 3) instead of on Monday. |
 | Monday | "Run the release captain Monday checklist." | Monday steps 1–4. |
 | A pre-release failed | "`vX.Y.Z-pre.N` failed, help me fix it." | Monday step 3 and Recovery. |
-| Tuesday | "Cut the release." | Tuesday steps 1–7, including the desktop bump and ending with starting the next train. |
+| Tuesday | "Cut the release." | Tuesday steps 1–8, including desktop and SDK follow-up and ending with starting the next train. |
 
 ## Guardrails
 
@@ -72,7 +74,9 @@ git worktree remove --force "$wt"
    gh run view "$RUN" --log-failed
    ```
 
-   If the next version has no `-pre.1`, start the train (Tuesday step 7).
+   If the next version has no `-pre.1`, start the train (Tuesday step 8).
+
+   Check the SDKs' pre-release bump proposals and CI as described in Tuesday step 6, so SDK compatibility failures surface before stable publication. A pre-release pin does not publish an SDK release.
 
 2. **Triage the compatibility review** when enabled for the candidate's run. Both Codex review jobs are temporarily skipped pending fixes; skip this step while they are disabled. When enabled, the review is advisory, and a green job doesn't mean it found no breaks:
 
@@ -94,7 +98,7 @@ git worktree remove --force "$wt"
    gh workflow run release-auto-tag.yml --ref main
    ```
 
-   Tag a specific commit by hand (as in Tuesday step 7) only when the tip of `main` isn't the commit you want.
+   Tag a specific commit by hand (as in Tuesday step 8) only when the tip of `main` isn't the commit you want.
 
 4. **Draft the coordination post.** Start a thread in the OpenShell channel of the CNCF Slack. The release ships from `main` with no release branch, so the thread is for getting ready PRs reviewed and merged before the cutoff. List approved PRs:
 
@@ -174,7 +178,64 @@ git worktree remove --force "$wt"
 
    On failure, use desktop's `MAINTAINERS.md` or recent contributors to identify an owner, then follow [Captain's responsibilities](#captains-responsibilities). Record the bump as blocked.
 
-6. **Close the loop.** Draft a short reply to the coordination thread. Point to the release notes rather than repeating them:
+6. **Follow the SDK bumps and releases.** All three SDK repositories run `core-watch.yml` hourly at minute 17 UTC and accept an explicit `tag` input on manual dispatch. They propose branch `core/<tag>`, labeled `core-bump` plus `stable` or `prerelease`, update the pin, regenerate bindings, and refresh vendored core files. Read the current workflows and scripts before recovery: [Go automation](https://github.com/ai-openshell/sdk-go/tree/main/hack/automation), [Python automation](https://github.com/ai-openshell/sdk-python/tree/main/hack), and [TypeScript automation](https://github.com/ai-openshell/sdk-typescript/tree/main/hack).
+
+   | Repository | Core pin | Workflow after a stable pin merges to `main` | Publication |
+   |---|---|---|---|
+   | `ai-openshell/sdk-go` | `buf.gen.yaml`, `inputs[0].tag` | `release-tag.yml` | Matching `vX.Y.Z` tag and GitHub Release; requests the version from the Go module proxy |
+   | `ai-openshell/sdk-python` | `mise.toml`, `OPENSHELL_CORE_REF` | `release.yml` | Matching tag, wheel and sdist on PyPI as `openshell`, then GitHub Release with files and checksums |
+   | `ai-openshell/sdk-typescript` | `mise.toml`, `OPENSHELL_CORE_REF` | `release.yml` | Matching tag, `@ai-openshell/sdk` on npm, then GitHub Release with tarball and checksum |
+
+   For each repository, set `SDK_REPO` from the table and use the stable core `$VERSION` being released, rather than the latest available tag:
+
+   ```shell
+   SDK_REPO=ai-openshell/sdk-python
+   gh run list --repo "$SDK_REPO" --workflow core-watch.yml --limit 3
+   gh pr list --repo "$SDK_REPO" --head "core/$VERSION" --state all --json number,state,url,headRefOid,mergedAt
+   ```
+
+   If no proposal exists, inspect `core-watch` logs and the pin on `main`. After approval under Guardrails, dispatch the exact tag and watch that run:
+
+   ```shell
+   gh workflow run core-watch.yml --repo "$SDK_REPO" --ref main -f tag="$VERSION"
+   ```
+
+   An earlier closed proposal is deliberately skipped, not reopened, by these scripts. Go also skips an existing `core/<tag>` branch even without a PR. Resolve those cases with an SDK maintainer rather than repeatedly dispatching or deleting branches. If the pin has already advanced, record that and coordinate the intended version; do not regress the pin just to recreate an old bump.
+
+   Inspect each open proposal's pin, regenerated bindings, proto diff, vendored files, current head, and required checks:
+
+   ```shell
+   PR=<sdk-pr-number>
+   gh pr view "$PR" --repo "$SDK_REPO" --json url,state,headRefOid,reviewDecision,autoMergeRequest
+   gh pr diff "$PR" --repo "$SDK_REPO"
+   gh pr checks "$PR" --repo "$SDK_REPO" --required
+   ```
+
+   A green `core-watch` run only means proposal processing succeeded. Check the proposal's own build and E2E CI against its pin. Python and TypeScript's `OpenShell / Maintainer Approval` gate may await a review on the current head; distinguish it from failing build or test CI. After approval under Guardrails, approve and follow the repository's normal merge policy. Proto changes may need SDK implementation work before the bump is ready; arrange an acknowledged owner rather than merging incomplete bindings or wrappers to meet the core release date.
+
+   Go's optional merge job runs only when `CORE_AUTO_MERGE` is `on`. It accepts only stable proposals with no proto changes, exactly the expected pin edits, valid bump-App provenance, passing checks including E2E, and no `hold` label. Do not assume it is enabled or that every stable proposal qualifies. Python and TypeScript's watchers open proposals without this merge job.
+
+   After each stable bump merges, find its release run by the **SDK merge SHA**, not the core SHA. Set `SDK_WORKFLOW=release-tag.yml` for Go, or `release.yml` for Python and TypeScript:
+
+   ```shell
+   SDK_SHA=$(gh pr view "$PR" --repo "$SDK_REPO" --json mergeCommit --jq .mergeCommit.oid)
+   SDK_WORKFLOW=release.yml
+   gh run list --repo "$SDK_REPO" --workflow "$SDK_WORKFLOW" --commit "$SDK_SHA"
+   gh release view "$VERSION" --repo "$SDK_REPO" --json url,isDraft,isPrerelease,assets
+   gh api "repos/$SDK_REPO/commits/$VERSION" --jq .sha
+   ```
+
+   Verify the SDK tag points to the intended SDK commit, the release is published (not a draft or prerelease), and the expected assets are present. Go publishes no wheel or npm tarball. Confirm the exact package version is available from the relevant registry as well:
+
+   ```shell
+   curl --fail --silent --show-error "https://proxy.golang.org/github.com/ai-openshell/sdk-go/@v/$VERSION.info" | jq '{Version, Time}'
+   curl --fail --silent --show-error "https://pypi.org/pypi/openshell/${VERSION#v}/json" | jq '{version: .info.version, files: [.urls[].filename]}'
+   npm view "@ai-openshell/sdk@${VERSION#v}" version --registry=https://registry.npmjs.org
+   ```
+
+   Registry checks are language-specific; run each for its corresponding SDK. Core does not publish these packages. Pre-release pins create no SDK release, and pushing an SDK tag does not start Python or TypeScript publication. Follow Recovery if a stable merge did not produce a release, or if publication failed.
+
+7. **Close the loop.** Draft a short reply to the coordination thread. Point to the release notes rather than repeating them:
 
    ```text
    :white_check_mark: :ship: OpenShell vX.Y.Z is out: https://github.com/ai-openshell/openshell/releases/tag/vX.Y.Z
@@ -186,9 +247,9 @@ git worktree remove --force "$wt"
    Thanks everyone!
    ```
 
-   After approval, move the milestone's open items to the next milestone. Include the desktop bump PR and whether it merged, awaits approval or merge, or has a failure acknowledged by a named owner.
+   After approval, move the milestone's open items to the next milestone. Include the desktop and each SDK bump PR, whether they merged or await approval or merge, each SDK's published version, and any failure acknowledged by a named owner. Record lagging SDK releases explicitly.
 
-7. **Start the next train.** This is this week's captain's last duty. Until the next `-pre.1` exists, Auto-Tag skips. Agree with the maintainers on patch (the default) or minor ([version selection](../../../rfc/0014-release-stability/release-version-selection.md)). Seed it on a commit after `$VERSION` with a passing `Release Dev` run:
+8. **Start the next train.** This is this week's captain's last duty. Until the next `-pre.1` exists, Auto-Tag skips. Agree with the maintainers on patch (the default) or minor ([version selection](../../../rfc/0014-release-stability/release-version-selection.md)). Seed it on a commit after `$VERSION` with a passing `Release Dev` run:
 
    ```shell
    for sha in $(git rev-list --max-count=10 "$VERSION..origin/main"); do
@@ -216,6 +277,10 @@ git worktree remove --force "$wt"
 | Code defect or `Cargo Deny` advisory | Rerunning won't help. Fix it in a new `-pre.N` (Monday step 3). |
 | Desktop bump missing or skipped | Check the bump run logs for missing `test-inputs:<core-sha>` or update failures. Scheduled runs skip closed bumps and revisions not ahead of the current pin. After resolving the cause, retry using [Tuesday step 5](#tuesday-cut-the-release)'s explicit-tag dispatch. |
 | Desktop bump workflow or PR CI failed | Follow [Captain's responsibilities](#captains-responsibilities). |
+| SDK bump missing or skipped | Inspect that repository's `core-watch.yml` run, current pin, existing `core/<tag>` branch, and open or closed proposals. Use Tuesday step 6's explicit-tag dispatch only after resolving the cause and obtaining approval. |
+| SDK stable bump merged but release did not start | Confirm the stable pin at the intended SDK commit on `main` and inspect the push-triggered release run. After approval with the exact SDK SHA, dispatch `gh workflow run "$SDK_WORKFLOW" --repo "$SDK_REPO" --ref main -f sha="$SDK_SHA"`. Do not push or move tags by hand. |
+| SDK release partially published | Inspect registry state and all jobs first. After approval, rerun only the failed jobs with `gh run rerun <run-id> --repo "$SDK_REPO" --failed`; never repeat successful uploads. Python and TypeScript publish their GitHub Release last, so a missing published GitHub Release does not mean PyPI or npm is empty. If required artifacts expired or the publication state is unclear, arrange recovery with an SDK maintainer. SDK tags never move. |
+| SDK bump CI or release failed | Follow [Captain's responsibilities](#captains-responsibilities); record the lagging version, failure, and acknowledged owner. |
 | `Release` fails after selection | After approval, rerun only the failed jobs that haven't published. If the run's artifacts expired or its jobs were skipped, dispatch `Release` again with `-f tag=vX.Y.Z`; it publishes only what is missing. `sign-oci-artifacts` signs only what its own run built: if it fails on a kept image or chart, rerun the failed jobs of the run that published it, or release the next patch version. Never rerun all jobs (`gh run rerun <run-id>` without `--failed`) once anything is published: the rebuild cannot sign what is published. |
 
 ## Related
