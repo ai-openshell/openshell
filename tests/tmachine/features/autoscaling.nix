@@ -77,10 +77,16 @@ in
         "deployment/keda-operator-metrics-apiserver"
         "deployment/keda-admission-webhooks"
       ];
-      setup = pkgs.writeText "wait-external-metrics" ''
-        #!/bin/sh
-        exec kubectl wait --for=condition=Available apiservice/v1beta1.external.metrics.k8s.io --timeout=120s
-      '';
+      # API discovery can lag the deployments on either boot.
+      files = [
+        {
+          path = "etc/systemd/system/tmachine-k3s-keda.service.d/metrics.conf";
+          content = ''
+            [Service]
+            ExecStartPost=/usr/local/bin/kubectl wait --for=condition=Available apiservice/v1beta1.external.metrics.k8s.io --timeout=120s
+          '';
+        }
+      ];
     };
   }
   {

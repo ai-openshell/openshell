@@ -139,11 +139,7 @@ in
       ];
       setup = pkgs.writeText "register-spire-agents" ''
         #!/bin/sh
-        set -eu
-        kubectl apply -f /var/lib/openshell/k3s/entry.yaml
-        ${pkgs.lib.optionalString (
-          !nodeLocal
-        ) "kubectl -n spire wait --for=create service/spire-broker --timeout=60s"}
+        exec kubectl apply -f /var/lib/openshell/k3s/entry.yaml
       '';
     };
   }
@@ -153,5 +149,9 @@ in
   k3s = {
     namespace = "spire";
     manifests = [ ./broker.yaml ];
+    setup = pkgs.writeText "wait-spire-broker" ''
+      #!/bin/sh
+      exec kubectl -n spire wait --for=create service/spire-broker --timeout=60s
+    '';
   };
 }
