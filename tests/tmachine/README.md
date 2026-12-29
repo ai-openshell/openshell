@@ -46,7 +46,7 @@ Ansible `inputs` and `vars` must have distinct names; `ansible_port` is reserved
 
 ### 4. Readiness inside the guest
 
-After SSH comes up, tmachine runs `sudo systemctl start tmachine-ready.target` (bounded by `JobTimeoutSec=300`). The target is active only once every fixture the environment needs is usable; if it fails, tmachine prints the failed units and their journals.
+After SSH comes up, tmachine runs `sudo systemctl start tmachine-ready.target`. The guest allows five minutes by default and 30 minutes on k3s for startup, workload rollouts and fixture setup. The host waits up to 30 minutes and 30 seconds for this command. The target is active only once every fixture the environment needs is usable; if it fails, tmachine prints the failed units and their journals.
 
 | Fixture | How it reports ready |
 |---|---|

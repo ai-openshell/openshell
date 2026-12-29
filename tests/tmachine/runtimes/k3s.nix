@@ -46,6 +46,13 @@ let
       "var/lib/rancher/k3s/agent/images"
     ];
     files = [
+      {
+        # Allow 5m for k3s startup, 3m for node readiness, 11m for
+        # concurrent rollouts and 10m for setup, plus 1m of slack.
+        # Keep the host's GUEST_READY_TIMEOUT above this limit.
+        path = "etc/systemd/system/tmachine-ready.target.d/k3s.conf";
+        content = "[Unit]\nJobTimeoutSec=30min\n";
+      }
       # The gateway runs in a pod, so it reaches test servers on the node by
       # the name sandboxes use (provider-refresh). Pods reach the node at the
       # cni0 bridge address too, k3s's default IPv4 pod network

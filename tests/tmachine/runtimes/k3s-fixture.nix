@@ -90,7 +90,8 @@ let
   };
 
   readyUnit = "tmachine-k3s-${name}.service";
-  # Each workload gets its rollout timeout, plus time to appear.
+  # k3s starts the workloads together. Share one rollout budget so the
+  # fixture still has time for setup before tmachine-ready.target expires.
   rolloutTimeout = 600;
   appearSlack = 60;
   # A workload may not exist yet: k3s applies manifests after it starts.
@@ -111,7 +112,7 @@ let
       [Service]
       Type=oneshot
       RemainAfterExit=yes
-      TimeoutStartSec=${toString ((rolloutTimeout + appearSlack) * builtins.length ready + appearSlack)}
+      TimeoutStartSec=${toString (rolloutTimeout + appearSlack)}
       Environment=KUBECONFIG=/etc/rancher/k3s/k3s.yaml
       ${lib.concatMapStrings waitFor ready}
     '';
