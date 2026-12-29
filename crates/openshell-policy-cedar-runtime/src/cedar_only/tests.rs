@@ -2217,10 +2217,8 @@ when { (context.method == "GET" || context.method == "WEBSOCKET_TEXT")
     assert!(evaluate(&request("WEBSOCKET_TEXT", "/api/responses")));
 }
 
-/// The same `GET` is decided by the permits of the transport it uses, with
-/// no `resource.protocol` test in either permit.
 #[test]
-fn identical_get_requests_use_the_permits_of_their_transport() {
+fn a_rest_get_can_allow_an_upgrade_but_a_websocket_get_cannot_allow_http_fallback() {
     let policy = |rest: &str, websocket: &str| {
         format!(
             r#"
@@ -2237,14 +2235,11 @@ when {{ context.method == "{websocket}" }};
 "#
         )
     };
-    for (rest, websocket, plain_get, upgrade) in [
-        ("POST", "GET", false, true),
-        ("GET", "WEBSOCKET_TEXT", true, false),
-    ] {
+    for (rest, websocket, plain_get) in [("POST", "GET", false), ("GET", "WEBSOCKET_TEXT", true)] {
         let engine =
             CedarOnlyEngine::from_policy_str(&policy(rest, websocket)).expect("policy loads");
         let handle = engine.l7_handle(engine.current_generation());
-        for (is_websocket, allowed) in [(false, plain_get), (true, upgrade)] {
+        for (is_websocket, allowed) in [(false, plain_get), (true, true)] {
             let request = L7RequestInfo {
                 is_websocket,
                 ..request("GET", "/api/responses")

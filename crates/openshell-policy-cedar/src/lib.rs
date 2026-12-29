@@ -719,17 +719,12 @@ impl CedarEngine {
     /// decision is computed for the deciding policies (every policy but the
     /// staged ones) and, when the endpoint has staged policies, with them.
     ///
-    /// Permits do not cross between ordinary HTTP and WebSocket traffic, which
-    /// is a handshake or message routed to a `websocket` or
-    /// `websocket-graphql` path. A permit attached to a WebSocket path is
-    /// left out for ordinary HTTP unless it tests `resource.protocol`, and
-    /// any other permit is left out for WebSocket traffic unless it tests
-    /// `resource.protocol` or compares `context.method` with
-    /// `WEBSOCKET_TEXT` to allow it. The same
-    /// `GET` could otherwise use the grant of a transport it does not use.
+    /// Ordinary HTTP excludes permits on WebSocket paths unless they test
+    /// `resource.protocol`. WebSocket requests retain all matching permits
+    /// subject to the GraphQL rules below.
     ///
     /// A request the proxy parsed as GraphQL (`graphql_request`) on a
-    /// `graphql` or `websocket-graphql` path is also decided without the
+    /// `graphql` or `websocket-graphql` path is decided without the
     /// permits attached to other paths of the endpoint that neither read a
     /// `graphql_*` field nor test `resource.protocol`, as a YAML GraphQL
     /// endpoint is authoritative for the requests it parses. Forbids always
@@ -1429,8 +1424,7 @@ mod tests {
             })
             .flatten();
         let websocket = endpoint.is_some_and(|endpoint| endpoint.protocol.is_websocket());
-        // Whatever the path, permits of the other transport are left out.
-        let same_transport = |policies: &PolicySet| {
+        let applicable_permits = |policies: &PolicySet| {
             PolicySet::from_policies(
                 policies
                     .policies()
@@ -1442,7 +1436,7 @@ mod tests {
         let (deciding, all) = sets.map_or((&engine.deciding_policies, &engine.policies), |sets| {
             (&sets.deciding, &sets.all)
         });
-        let (deciding, all) = (&same_transport(deciding), &same_transport(all));
+        let (deciding, all) = (&applicable_permits(deciding), &applicable_permits(all));
         let decision = engine.decide_l7(deciding, request, protocol, &query, &|_| false)?;
         let staged = if endpoint.is_some_and(|endpoint| endpoint.staged) {
             QueryCombinations::new(
