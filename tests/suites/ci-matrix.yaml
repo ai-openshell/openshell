@@ -135,7 +135,7 @@ rows:
   - { suite: drivers/kubernetes/app-listener-disabled, environment: ubuntu-k3s-app-listener-tls,           installer: k3s-app-listener-disabled-shared }
   - { suite: drivers/kubernetes/app-listener,    environment: ubuntu-k3s-app-listener-tls,                 installer: k3s-app-listener-push }
   - { suite: drivers/kubernetes/app-listener,    environment: ubuntu-k3s-app-listener-tls,                 installer: k3s-app-listener-shared }
-  - { suite: features/child-sandboxes,           environment: ubuntu-k3s,                                  installer: k3s-child-sandboxes }
+  - { suite: features/child-sandboxes,           environment: ubuntu-k3s-gateway-ocsf,                     installer: k3s-child-sandboxes }
   - { suite: features/service-router-envoy,      environment: ubuntu-k3s-app-listener-tls,                 installer: k3s-service-router-envoy }
   - { suite: features/service-router-envoy,      environment: ubuntu-k3s-app-listener-tls,                 installer: k3s-service-router-envoy-dedicated }
   - { suite: drivers/kubernetes/credential-drivers, environment: ubuntu-k3s,                               installer: k3s-credentials-secrets }

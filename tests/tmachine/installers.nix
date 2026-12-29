@@ -308,9 +308,7 @@ in
   # directory on the node, where the child-sandboxes suite reads them.
   (k3sInstaller {
     name = "k3s-child-sandboxes";
-    fixtures = [ "gateway-ocsf" ];
     values = [ (chartValues "values-child-sandboxes.yaml") ];
-    testEnv.OPENSHELL_TEST_GATEWAY_OCSF_DIR = "/var/lib/openshell-test/ocsf";
   })
   (k3sInstaller {
     name = "k3s-credentials-secrets";
