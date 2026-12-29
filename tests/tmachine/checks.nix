@@ -386,6 +386,10 @@ in
       features.envoy
       features.app-listener-tls
     ];
+    assert composed "ubuntu-k3s-spire-additional-ca" [
+      features.spire
+      features.additional-ca
+    ];
     assert composed "ubuntu-k3s-spire-node-local" [
       features.spire-node-local
       features.postgres

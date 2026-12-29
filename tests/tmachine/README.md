@@ -256,6 +256,7 @@ Use the environment selected in `tests/suites/ci-matrix.yaml`. Each environment 
 | `ubuntu-k3s-corporate-proxy` | Node proxy, cluster DNS, credentials and CA | `k3s-corporate-proxy` |
 | `ubuntu-k3s-openbao` | OpenBao with persistent storage, static unseal and Kubernetes auth | `k3s-credentials-vault` |
 | `ubuntu-k3s-spire` | SPIRE server, agents, CSI driver and Broker Service | `k3s-spire`, `k3s-spire-dedicated` |
+| `ubuntu-k3s-spire-additional-ca` | SPIRE and the test CA for HTTPS token refresh at `host.openshell.internal` | `k3s-spire` for `features/provider-token-exchange` |
 | `ubuntu-k3s-spire-node-local` | SPIRE without the Broker Service, plus PostgreSQL | `k3s-spire-node-local` |
 | `ubuntu-k3s-autoscaling` | PostgreSQL, KEDA, Prometheus and scrape policy | `k3s-autoscaling` |
 

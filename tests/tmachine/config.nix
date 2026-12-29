@@ -183,6 +183,10 @@ let
               features.envoy
               features.app-listener-tls
             ];
+            spire-additional-ca = [
+              features.spire
+              features.additional-ca
+            ];
             spire-node-local = [
               features.spire-node-local
               features.postgres
