@@ -37,12 +37,12 @@ let
         cat ${manifest}
       } > "$out"
     '';
-  helmChart = pkgs.writeText "openshell-test-${name}-chart.yaml" (
+  chartSpec = pkgs.writeText "openshell-test-${name}-chart.yaml" (
     builtins.toJSON {
       apiVersion = "helm.cattle.io/v1";
       kind = "HelmChart";
       metadata = {
-        name = "openshell-test-${name}";
+        name = chart.releaseName or "openshell-test-${name}";
         namespace = "kube-system";
       };
       spec = {
@@ -53,6 +53,13 @@ let
       };
     }
   );
+  helmChart =
+    if chart ? valuesFile then
+      pkgs.runCommand "${name}-chart.yaml" { nativeBuildInputs = [ pkgs.yq-go ]; } ''
+        yq '.spec.valuesContent |= ((load("${chart.valuesFile}") * from_json) | to_yaml)' ${chartSpec} > "$out"
+      ''
+    else
+      chartSpec;
   workloadFiles =
     if chart != null then
       [
