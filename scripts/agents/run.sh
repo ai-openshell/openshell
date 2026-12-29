@@ -951,18 +951,6 @@ for ((provider_index = 0; provider_index < PROVIDER_COUNT; provider_index++)); d
     PROVIDER_ARGS+=(--provider "$provider_name")
 done
 
-# Print the non-secret plan and residency claims from the host Codex login, or
-# nothing when the login has no residency claim or cannot be read. OpenAI rejects
-# residency-restricted workspaces whose ID token does not carry these.
-codex_auth_claims() {
-    ruby -rjson - "$HOME/.codex/auth.json" <<'RUBY' 2>/dev/null || true
-payload = JSON.parse(File.read(ARGV[0])).fetch("tokens").fetch("access_token").split(".").fetch(1)
-auth = JSON.parse(payload.tr("-_", "+/").unpack1("m")).fetch("https://api.openai.com/auth")
-claims = auth.slice("chatgpt_plan_type", "chatgpt_data_residency", "chatgpt_compute_residency")
-print JSON.generate(claims) if claims.keys.any? { |key| key.end_with?("_residency") }
-RUBY
-}
-
 HARNESS_ENV_ARGS=(
     "OPENSHELL_AGENT_ID=$AGENT_ID"
     "OPENSHELL_AGENT_HARNESS=$HARNESS"
@@ -985,7 +973,7 @@ case "$HARNESS" in
             "CODEX_MODEL=${CODEX_MODEL:-$HARNESS_MODEL}"
             "CODEX_REASONING=${CODEX_REASONING:-$HARNESS_REASONING}"
         )
-        codex_claims="$(codex_auth_claims)"
+        codex_claims="$(ruby "$SCRIPT_DIR/runtime/harnesses/codex/host-claims.rb" "$HOME/.codex/auth.json")"
         if [[ -n "$codex_claims" ]]; then
             HARNESS_ENV_ARGS+=("CODEX_AUTH_CLAIMS=$codex_claims")
         fi
