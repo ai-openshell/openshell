@@ -19,6 +19,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Display;
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tokio::sync::watch;
@@ -26,6 +27,7 @@ use tokio::sync::watch;
 use crate::controller::{
     AssignmentError, ObservedInstance, SupervisorCredential, SupervisorHostController,
 };
+use crate::instance_warnings::{InstanceWarning, InstanceWarnings};
 use crate::registration::{
     PreparedRuntimeRegistration, RegistrationError, SandboxInstanceRegistration,
 };
@@ -475,6 +477,7 @@ pub enum InstanceSupervision {
 pub struct SharedSupervision {
     controller: SupervisorHostController,
     leadership: crate::warm_pool::ReconcilerLeadership,
+    warnings: Arc<InstanceWarnings>,
 }
 
 impl SharedSupervision {
@@ -892,6 +895,9 @@ impl SharedSupervision {
     /// Withdraw a generation's sandbox instance so its owner stops it. The
     /// gateway removes the instance's durable record right after.
     pub fn withdraw(&self, route: &str) {
+        self.warnings
+            .clear(InstanceWarning::LaunchMaterialRead, route);
+        self.warnings.clear(InstanceWarning::NoConnectedHost, route);
         self.controller.unassign(route);
     }
 
@@ -952,20 +958,38 @@ impl SharedSupervision {
                 return RecoveryOutcome::Kept;
             }
         };
+        let listed = candidates
+            .iter()
+            .map(|candidate| candidate.route.as_str())
+            .collect::<BTreeSet<_>>();
+        self.warnings
+            .retain(InstanceWarning::LaunchMaterialRead, |route| {
+                listed.contains(route)
+            });
         let mut outcome = RecoveryOutcome::Published(self.controller.revision());
         for candidate in candidates {
             if recorded.contains_key(&candidate.route) {
+                self.warnings
+                    .clear(InstanceWarning::LaunchMaterialRead, &candidate.route);
                 continue;
             }
             let assignment = match read(&candidate.record).await {
-                Ok(Some(material)) => recovered_assignment(candidate, &material),
-                Ok(None) => continue,
+                Ok(Some(material)) => {
+                    self.warnings
+                        .clear(InstanceWarning::LaunchMaterialRead, &candidate.route);
+                    recovered_assignment(candidate, &material)
+                }
+                Ok(None) => {
+                    self.warnings
+                        .clear(InstanceWarning::LaunchMaterialRead, &candidate.route);
+                    continue;
+                }
                 Err(error) => {
-                    tracing::warn!(
-                        sandbox_id = %candidate.sandbox_id,
-                        route = %candidate.route,
-                        %error,
-                        "could not read shared sandbox instance launch material"
+                    self.warnings.warn(
+                        InstanceWarning::LaunchMaterialRead,
+                        &candidate.route,
+                        &candidate.sandbox_id,
+                        &error,
                     );
                     outcome = RecoveryOutcome::Kept;
                     continue;
@@ -989,10 +1013,6 @@ impl SharedSupervision {
                 outcome = RecoveryOutcome::Kept;
             }
         }
-        let listed = candidates
-            .iter()
-            .map(|candidate| candidate.route.as_str())
-            .collect::<BTreeSet<_>>();
         let margin = i64::try_from(RECOVERY_PRUNE_MARGIN.as_millis()).unwrap_or(i64::MAX);
         for (route, published_at_ms) in &recorded {
             if !listed.contains(route.as_str())
@@ -1017,6 +1037,21 @@ impl SharedSupervision {
     /// owner has reconciled.
     #[must_use]
     pub fn supervision(&self, route: &str, sandbox_id: &str) -> InstanceSupervision {
+        let supervision = self.observed_supervision(route, sandbox_id);
+        if supervision == InstanceSupervision::Unknown {
+            self.warnings.warn(
+                InstanceWarning::NoConnectedHost,
+                route,
+                sandbox_id,
+                &"no reconciled host observation",
+            );
+        } else {
+            self.warnings.clear(InstanceWarning::NoConnectedHost, route);
+        }
+        supervision
+    }
+
+    fn observed_supervision(&self, route: &str, sandbox_id: &str) -> InstanceSupervision {
         match self.controller.observed(route) {
             ObservedInstance::Reported(status) => {
                 // Activation preserves the physical owner. A PREPARED report
@@ -1098,7 +1133,7 @@ mod tests {
         recovered: Mutex<Vec<String>>,
     }
 
-    impl InstancePlacement for std::sync::Arc<RecordedPool> {
+    impl InstancePlacement for Arc<RecordedPool> {
         fn retire_preparation(
             &self,
             _: PreparationRetirement,
@@ -1210,9 +1245,62 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn recovery_warnings_are_shared_across_clones_and_reset_after_success_or_removal() {
+        let capture = crate::instance_warnings::tests::Capture::default();
+        let dispatch = tracing::Dispatch::new(capture.clone());
+        let _guard = tracing::dispatcher::set_default(&dispatch);
+        let supervision = SharedSupervision::new();
+        let records = Arc::new(RecordedPool::default());
+        supervision
+            .controller()
+            .install_placement(Arc::new(records));
+        let route = "rt-unreadable-0123456789";
+        for _ in 0..3 {
+            let outcome = supervision
+                .clone()
+                .complete_recovery(
+                    supervision.begin_recovery(),
+                    vec![candidate(route, "sandbox-a")],
+                    |_| async { Err::<Option<Vec<u8>>, _>("forbidden") },
+                )
+                .await;
+            assert_eq!(outcome, RecoveryOutcome::Kept);
+        }
+        assert_eq!(capture.0.lock().unwrap().len(), 1);
+        supervision
+            .complete_recovery(
+                supervision.begin_recovery(),
+                vec![candidate(route, "sandbox-a")],
+                |_| async { Ok::<Option<Vec<u8>>, &str>(None) },
+            )
+            .await;
+        supervision
+            .complete_recovery(
+                supervision.begin_recovery(),
+                vec![candidate(route, "sandbox-a")],
+                |_| async { Err::<Option<Vec<u8>>, _>("forbidden") },
+            )
+            .await;
+        assert_eq!(capture.0.lock().unwrap().len(), 2);
+        supervision
+            .complete_recovery::<&str, &str, _>(supervision.begin_recovery(), vec![], |_| async {
+                Ok(None)
+            })
+            .await;
+        supervision
+            .complete_recovery(
+                supervision.begin_recovery(),
+                vec![candidate(route, "sandbox-a")],
+                |_| async { Err::<Option<Vec<u8>>, _>("forbidden") },
+            )
+            .await;
+        assert_eq!(capture.0.lock().unwrap().len(), 3);
+    }
+
+    #[tokio::test]
     async fn pool_recovery_reconciles_durable_records_with_the_drivers_listing() {
         let supervision = SharedSupervision::new();
-        let records = std::sync::Arc::new(RecordedPool::default());
+        let records = Arc::new(RecordedPool::default());
         // A recovery before the gateway installed its records changes nothing.
         let outcome = supervision
             .complete_recovery(
@@ -1224,7 +1312,7 @@ mod tests {
         assert_eq!(outcome, RecoveryOutcome::Kept);
         supervision
             .controller()
-            .install_placement(std::sync::Arc::new(records.clone()));
+            .install_placement(Arc::new(records.clone()));
 
         let old = unix_millis() - 2 * 60 * 1000;
         records.created_at_ms.lock().unwrap().extend([

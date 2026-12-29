@@ -70,6 +70,17 @@ Network, process, filesystem, configuration, and API activity events are [OCSF e
 
 The `OCSF` label at column 25 distinguishes structured events from standard `INFO` tracing at the same position. Both formats appear in the same file.
 
+### Repeated Shared-Supervisor Warnings
+
+The gateway logs an instance's launch-material read/load failure or missing host
+observation when it first occurs or its error changes. Unchanged repeats are
+suppressed. While failures continue, each gateway process emits a
+`shared supervisor instance warning summary` at most once a minute.
+`warning_state` identifies the condition; `tracked_instances` counts recently
+observed instances and `suppressed_warnings` counts omitted lines since the last
+summary. `untracked_occurrences` reports observations beyond the tracking limit.
+These are per-process observations, not cluster-wide totals.
+
 ## Read the Shorthand Format
 
 The shorthand format follows this pattern:

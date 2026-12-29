@@ -8031,13 +8031,7 @@ async fn shared_instance_control_availability(
         InstanceSupervision::Available => SandboxRuntimeControlAvailability::Available,
         InstanceSupervision::Degraded => SandboxRuntimeControlAvailability::Degraded,
         InstanceSupervision::Unavailable => SandboxRuntimeControlAvailability::Unavailable,
-        InstanceSupervision::Unknown => {
-            warn!(
-                sandbox_id,
-                "no shared supervisor host is connected; sandbox instance availability is unknown"
-            );
-            SandboxRuntimeControlAvailability::Unknown
-        }
+        InstanceSupervision::Unknown => SandboxRuntimeControlAvailability::Unknown,
     };
     let (fence, control) = tokio::join!(
         tokio::time::timeout(KUBE_API_TIMEOUT, policies.get_opt(&names.workload_policy)),
