@@ -297,7 +297,7 @@ Its Lean specification and proofs are in `ai-openshell/cedar-spec`.
   rejected, as YAML rejects a generic `WEBSOCKET_TEXT` rule on a WebSocket
   endpoint with GraphQL operation policy. Analysis evaluates the conditions
   in a four-valued logic over the method and the GraphQL fields.
-- Ordinary HTTP excludes permits on `websocket` and `websocket-graphql` paths unless they test `resource.protocol`. WebSocket requests retain the existing Cedar behavior. A matching permit on a broader REST path can allow an upgrade or a text message. The GraphQL rules below still apply. Forbids apply to both transports.
+- Each permit applies only to its resolved transport. The engine groups `websocket` and `websocket-graphql` together and all other HTTP protocols together. It excludes both matching permit IDs and evaluation errors from the other transport. Matching forbids apply to both transports.
 - For a request the relay parsed as GraphQL (`HttpRequestInput::graphql_request`,
   the Rego `is_object(request.graphql)`) on a `graphql` or
   `websocket-graphql` path, permits attached to other paths of the endpoint

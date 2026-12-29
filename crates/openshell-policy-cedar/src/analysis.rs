@@ -677,15 +677,11 @@ pub struct HttpPermit {
     pub(crate) graphql_aware: bool,
     /// Its `@protocol`, or else the one its path is inspected with.
     pub(crate) protocol: L7Protocol,
-    /// It tests `resource.protocol`, so its conditions choose the transport.
-    pub(crate) tests_protocol: bool,
 }
 
 impl HttpPermit {
-    /// A WebSocket handshake and ordinary HTTP can both use GET. Keep the
-    /// handshake permit out of HTTP fallback unless it tests the protocol.
     pub(crate) fn applies_to_transport(&self, websocket: bool) -> bool {
-        websocket || !self.protocol.is_websocket() || self.tests_protocol
+        self.protocol.is_websocket() == websocket
     }
 }
 
@@ -1073,7 +1069,6 @@ impl Collector {
                     // `finish` fills in the protocol another policy declares
                     // for the path.
                     protocol: protocol.unwrap_or_default(),
-                    tests_protocol,
                 },
             );
             if protocol.is_none() {

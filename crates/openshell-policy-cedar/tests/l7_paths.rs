@@ -781,7 +781,7 @@ fn websocket_graphql_messages_are_authoritative_but_the_upgrade_is_not() {
     let policy = format!(
         "{}{}",
         http_policy(
-            r#"@path("/**") @id("rest")"#,
+            r#"@path("/**") @protocol("websocket") @id("broad")"#,
             "permit",
             r#"["GET", "WEBSOCKET_TEXT"].contains(context.method) && resource.port == 443"#
         ),
@@ -795,7 +795,7 @@ fn websocket_graphql_messages_are_authoritative_but_the_upgrade_is_not() {
     // The upgrade is a GET the proxy does not parse as GraphQL.
     let upgrade = engine.evaluate_l7(&request("GET", "/ws", "/ws")).unwrap();
     assert!(
-        matches!(&upgrade.decision, Decision::Allow { matched_policies } if matched_policies == &["rest"]),
+        matches!(&upgrade.decision, Decision::Allow { matched_policies } if matched_policies == &["broad"]),
         "{upgrade:?}"
     );
     let message = |operation: &str| HttpRequestInput {
@@ -848,10 +848,9 @@ fn websocket(method: &str) -> HttpRequestInput {
 
 #[test]
 fn a_websocket_permit_does_not_allow_ordinary_http() {
-    // Naming `WEBSOCKET_TEXT` is how the permit allows its own messages. It
-    // does not opt the permit in to ordinary HTTP.
     for condition in [
         "true",
+        r#"["rest", "websocket"].contains(resource.protocol)"#,
         r#"context.method == "GET""#,
         r#"context.method == "GET" || context.method == "WEBSOCKET_TEXT""#,
         r#"["GET", "WEBSOCKET_TEXT"].contains(context.method)"#,
@@ -875,27 +874,56 @@ fn a_websocket_permit_does_not_allow_ordinary_http() {
 }
 
 #[test]
-fn a_broader_http_permit_still_allows_websocket_requests() {
-    let engine = engine(&rest_and_websocket(r#"context.path == "/ws""#, "false"));
-    for method in ["GET", "WEBSOCKET_TEXT"] {
-        assert_eq!(
-            allowed_by(&engine, &websocket(method)),
-            Some(vec!["rest".to_string()]),
-            "{method}"
+fn rest_conditions_cannot_grant_websocket_access() {
+    for condition in [
+        r#"context.path == "/ws""#,
+        r#"["rest", "websocket"].contains(resource.protocol)"#,
+        r#"!(context.method != "GET")"#,
+        r#"if context.method == "GET" then true else false"#,
+        r#"["GET"].contains(context.method)"#,
+        r#"context.method == "GET" || (context.method == "WEBSOCKET_TEXT" && context.path == "/other")"#,
+    ] {
+        let engine = engine(&rest_and_websocket(condition, "false"));
+        assert!(
+            engine.evaluate_l7(&plain_http("GET")).unwrap().is_allow(),
+            "{condition}"
         );
+        for method in ["GET", "WEBSOCKET_TEXT"] {
+            assert_eq!(
+                allowed_by(&engine, &websocket(method)),
+                None,
+                "{condition}: {method}"
+            );
+        }
     }
 }
 
 #[test]
-fn a_websocket_permit_can_explicitly_allow_ordinary_http() {
-    let engine = engine(&rest_and_websocket(
-        "false",
-        r#"["rest", "websocket"].contains(resource.protocol) && context.method == "GET""#,
-    ));
-    assert_eq!(
-        allowed_by(&engine, &plain_http("GET")),
-        Some(vec!["ws".to_string()])
-    );
+fn path_only_websocket_permit_allows_handshake_and_text() {
+    for rest in ["false", r#"context.method == "GET""#] {
+        let engine = engine(&rest_and_websocket(rest, r#"context.path == "/ws""#));
+        for method in ["GET", "WEBSOCKET_TEXT"] {
+            assert_eq!(allowed_by(&engine, &websocket(method)).unwrap(), ["ws"]);
+        }
+    }
+}
+
+#[test]
+fn only_errors_from_the_request_transport_fail_evaluation() {
+    let overflow = r#"resource.protocol != "" && resource.port * 9223372036854775807 > 0"#;
+    let http = plain_http("GET");
+    let upgrade = websocket("GET");
+    for (rest, ws, failed, allowed) in [
+        (overflow, "true", &http, &upgrade),
+        ("true", overflow, &upgrade, &http),
+    ] {
+        let engine = engine(&rest_and_websocket(rest, ws));
+        assert!(matches!(
+            engine.evaluate_l7(failed),
+            Err(CedarEngineError::Evaluation { .. })
+        ));
+        assert!(engine.evaluate_l7(allowed).unwrap().is_allow());
+    }
 }
 
 #[test]
@@ -978,7 +1006,7 @@ fn staged_websocket_permits_do_not_allow_ordinary_http() {
 }
 
 #[test]
-fn websocket_graphql_permits_do_not_allow_ordinary_http() {
+fn graphql_permits_only_allow_their_own_transport() {
     let operation = |method: &str, endpoint_path: &str| HttpRequestInput {
         graphql_operation_type: "query".to_string(),
         graphql_request: true,
@@ -999,11 +1027,9 @@ fn websocket_graphql_permits_do_not_allow_ordinary_http() {
             allowed_by(&engine, &operation("POST", "/**")).is_some(),
             http == query
         );
-        assert!(
-            engine
-                .evaluate_l7(&operation("WEBSOCKET_TEXT", "/graphql"))
-                .unwrap()
-                .is_allow()
+        assert_eq!(
+            allowed_by(&engine, &operation("WEBSOCKET_TEXT", "/graphql")).is_some(),
+            websocket == query
         );
     }
 }
