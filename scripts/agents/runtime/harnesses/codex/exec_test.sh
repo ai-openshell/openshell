@@ -21,16 +21,24 @@ if [[ "${1:-}" == "exec" && "${2:-}" == "--help" ]]; then
     exit 0
 fi
 
-access="$(jq -r '.tokens.access_token' "$HOME/.codex/auth.json")"
-account="$(jq -r '.tokens.account_id' "$HOME/.codex/auth.json")"
-[[ "$access" == "$EXPECTED_ACCESS_PLACEHOLDER" ]]
-[[ "$account" == "$EXPECTED_ACCOUNT_ID" ]]
-[[ "$account" != openshell:resolve:* ]]
-[[ "$(jq -r '.tokens.refresh_token' "$HOME/.codex/auth.json")" == "gateway-managed-refresh-token" ]]
-[[ "$(node -e 'console.log((require("fs").statSync(process.env.HOME + "/.codex/auth.json").mode & 0o777).toString(8))')" == 600 ]]
 [[ "$(cat)" == 'test prompt' ]]
-claims="$(node -e 'const a = require(process.env.HOME + "/.codex/auth.json"); const c = JSON.parse(Buffer.from(a.tokens.id_token.split(".")[1], "base64url")); console.log(JSON.stringify(c["https://api.openai.com/auth"] ?? null))')"
-[[ "$claims" == "${EXPECTED_CLAIMS:-null}" ]]
+node <<'NODE'
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = `${process.env.HOME}/.codex/auth.json`;
+assert.equal(fs.statSync(path).mode & 0o777, 0o600);
+
+const { tokens } = require(path);
+assert.equal(tokens.access_token, process.env.EXPECTED_ACCESS_PLACEHOLDER);
+assert.equal(tokens.account_id, process.env.EXPECTED_ACCOUNT_ID);
+assert.doesNotMatch(tokens.account_id, /^openshell:resolve:/);
+assert.equal(tokens.refresh_token, "gateway-managed-refresh-token");
+
+const payload = tokens.id_token.split(".")[1];
+const claims = JSON.parse(Buffer.from(payload, "base64url"));
+const expected = process.env.EXPECTED_CLAIMS ? JSON.parse(process.env.EXPECTED_CLAIMS) : undefined;
+assert.deepEqual(claims["https://api.openai.com/auth"], expected);
+NODE
 printf '%s\n' 'ok - Codex auth preserves token placeholders and uses a literal account ID'
 MOCK
 chmod +x "$TMP_DIR/codex"

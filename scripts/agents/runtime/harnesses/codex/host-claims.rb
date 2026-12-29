@@ -1,6 +1,5 @@
 # frozen_string_literal: true
 
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 # Prints the configured access token's plan and residency claims as JSON for the
