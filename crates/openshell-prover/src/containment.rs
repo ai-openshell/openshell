@@ -557,7 +557,12 @@ fn solve_network_mode(
         // leaving the cancellation flag unset even when the solve is interrupted.
         params.set_bool("ctrl_c", false);
     }
-    solver.set_params(&params);
+    if let Err(error) = solver.set_params(&params) {
+        return NetworkSolve::Incomplete(CheckResult::Inconclusive(ReasonEvidence {
+            code: ReasonCode::SolverUnknown,
+            reason: format!("failed to configure Z3 solver: {error}"),
+        }));
+    }
     let solve_result = solver_check(&solver, cancelled);
     if cancelled.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
         return NetworkSolve::Incomplete(cancelled_result());
@@ -1632,6 +1637,7 @@ fn validate_supported_endpoint_extensions(
         || endpoint.websocket_credential_rewrite
         || endpoint.request_body_credential_rewrite
         || endpoint.allow_uninspected_credentials
+        || endpoint.allow_plaintext_credentials
     {
         return unsupported_endpoint_extension(context);
     }
@@ -2604,13 +2610,13 @@ mod tests {
     }
 
     #[test]
-    fn paired_websocket_remains_unsupported_in_either_input() {
+    fn overlapping_websocket_remains_unsupported_in_either_input() {
         let rest = "version: 1
 network_policies:
   api:
     binaries: [{path: /usr/bin/curl}]
     endpoints:
-      - {host: api.example.com, port: 443, path: /x, protocol: rest, enforcement: enforce, access: read-only}
+      - {host: api.example.com, port: 443, path: /**, protocol: rest, enforcement: enforce, access: read-only}
 ";
         let both = parse(&format!(
             "{rest}      - {{host: api.example.com, port: 443, path: /x, protocol: websocket, enforcement: enforce, rules: [{{allow: {{method: GET, path: /x}}}}]}}"

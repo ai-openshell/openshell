@@ -74,9 +74,13 @@ when {{ {condition} }};
 /// A client text message on the WebSocket opened at `target`, as the relay
 /// evaluates it.
 fn ws_text(target: &str) -> L7RequestInfo {
+    rest("WEBSOCKET_TEXT", target)
+}
+
+fn ws_upgrade(target: &str) -> L7RequestInfo {
     L7RequestInfo {
-        websocket: true,
-        ..rest("WEBSOCKET_TEXT", target)
+        is_websocket: true,
+        ..rest("GET", target)
     }
 }
 
@@ -197,7 +201,7 @@ fn ported_l7_test_data_graphql_ws() {
             .asserting_yaml("deny"),
             same_probe(
                 "graphql_ws/upgrade",
-                request_in(ctx.clone(), rest("GET", "/graphql")),
+                request_in(ctx.clone(), ws_upgrade("/graphql")),
             )
             .asserting_yaml("allow"),
             same_probe(
@@ -1234,7 +1238,7 @@ fn ported_forward_websocket_text_frame_policy() {
             same_probe(NAME, request_in(ctx.clone(), ws_text("/ws"))).asserting_yaml("deny"),
             same_probe(
                 "WebSocket text deny rule/upgrade",
-                request_in(ctx.clone(), rest("GET", "/ws")),
+                request_in(ctx.clone(), ws_upgrade("/ws")),
             )
             .asserting_yaml("allow"),
         ],
@@ -1442,7 +1446,7 @@ network_policies:
                 .asserting_yaml("101/message-blocked"),
             same_probe(
                 "WebSocket without a message rule/upgrade",
-                request_in(ctx.clone(), rest("GET", "/ws")),
+                request_in(ctx.clone(), ws_upgrade("/ws")),
             )
             .asserting_yaml("allow"),
             same_probe(

@@ -4519,6 +4519,7 @@ mod tests {
                     token_id: "token".to_string(),
                     expires_at: i64::MAX,
                     node: None,
+                    pod_uid: None,
                 },
             });
             let supervisor_chain = || {
@@ -4927,7 +4928,6 @@ mod tests {
 
             for path in [
                 "/openshell.v1.OpenShell/ReportPolicyStatus",
-                "/openshell.v1.OpenShell/PushSandboxLogs",
                 "/openshell.v1.OpenShell/SubmitPolicyAnalysis",
                 "/openshell.v1.OpenShell/GetSandboxProviderEnvironment",
                 "/openshell.v1.OpenShell/ConnectSupervisor",

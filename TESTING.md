@@ -5,6 +5,9 @@
 E2E tests run against a real OpenShell gateway. You can run them against your
 own deployment or use the same environments as CI.
 
+To test your compute driver,
+follow the [conformance walkthrough](tests/suites/conformance/README.md#running-it).
+
 - [testkit](tests/testkit/README.md) wraps a normal Rust test with
   `#[testkit::test]`. It injects a `Context` connected to a gateway and provides
   helpers for common operations like creating sandboxes, running commands,
@@ -175,21 +178,11 @@ a target that does not match the host architecture. `windows:ci` is the x64-host
 aggregate, including ARM64 cross-check/build unless explicitly skipped; it
 does not establish native ARM64 test coverage.
 
-For runtime validation, provision a capable MXC host and build its native
-release binaries first. On x64, run:
-
-```powershell
-mise run --skip-tools windows:test:mxc-real:x64
-mise run --skip-tools windows:e2e:mxc
-```
-
-Use `windows:test:mxc-real:arm64` on ARM64. The real-runtime unit tests can
-report `SKIP` when the executor or backend is absent; E2E returns nonzero
-when required runtime coverage is missing. Report passed, failed, and
-skipped/ignored executions separately, including why any probe gated coverage.
-Passing E2E does not qualify the [known Windows enforcement gaps](WINDOWS.md#runtime-and-current-limits).
-See the [Windows test task definitions](https://github.com/ai-openshell/openshell/blob/windows/tasks/windows.toml)
-for boundary, loopback, network, and audit suites.
+Runtime validation against a real MXC host uses the tasks defined on the
+[`windows` branch](https://github.com/ai-openshell/openshell/blob/windows/tasks/windows.toml).
+Report passed, failed, and skipped/ignored executions separately, including why
+any probe gated coverage. Passing that validation does not qualify the
+[known Windows enforcement gaps](WINDOWS.md#runtime-and-current-limits).
 
 Use `mise run --skip-tools pre-commit` with the existing Rust/MSVC toolchain.
 Windows now checks tracked Cargo lockfiles through PowerShell rather than
@@ -205,6 +198,22 @@ Tests for the repository's Python scripts use the `*_test.py` suffix and live
 next to the script they test. `mise run test:python-scripts` runs the release,
 test-guest gateway config, and license header script tests; other script tests
 have their own `test:*` tasks in `tasks/test.toml`.
+
+## Logging tests
+
+Logging compatibility runs in `drivers/kubernetes/logging` with the `k3s` and
+`k3s-shared-supervisor` installers. The destructive
+`destructive/kubernetes-logging` suite checks history and cursor retention
+across gateway/supervisor restarts and mirror recovery after replacement.
+
+For an existing disposable Helm fixture, set `OPENSHELL_TEST_KUBECONFIG`,
+`OPENSHELL_TEST_KUBE_NAMESPACE`, `OPENSHELL_TEST_KUBE_RELEASE`, and
+`OPENSHELL_TEST_DISPOSABLE_GATEWAY=1`. Run
+`mise run e2e:kubernetes:logging-compatibility` or
+`mise run e2e:kubernetes:logging`. These tasks do not provision a fixture.
+Recovery requires shared supervisors and a gateway port-forward that reconnects
+after replacement. The helper locates containers across the selected k3d/kind
+nodes; other environments must supply `OPENSHELL_TEST_KILL_CONTAINER`.
 
 ## Testing exposed services
 

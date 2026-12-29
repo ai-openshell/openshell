@@ -118,7 +118,7 @@ Native Windows implementation and releases use the
 [`windows` branch](https://github.com/ai-openshell/openshell/tree/windows), independently
 of the `main` release train described in this document. Shared documentation on
 `main` must retain that branch placement. See [WINDOWS.md](WINDOWS.md) for the
-native MSVC build and MXC runtime requirements.
+native MSVC build and Windows driver requirements.
 
 The [Windows MSVC workflow on `windows`](https://github.com/ai-openshell/openshell/blob/windows/.github/workflows/windows-msvc.yml)
 runs native x64 and ARM64 lanes. Windows PR checks are opt-in: adding
@@ -128,8 +128,8 @@ Pushes to `windows` and manual runs on that branch seed the lint/test caches and
 release binary builds. Those jobs use `continue-on-error: true`, so inspect
 their individual results rather than treating a green workflow as qualification.
 The jobs do not upload or publish the binaries. Native Windows packages are
-not supplied through the `main` installer or release train. Real MXC runtime qualification requires a
-capable host and the [Windows runtime tests](https://github.com/ai-openshell/openshell/blob/windows/TESTING.md#native-windows-validation).
+not supplied through the `main` installer or release train. Qualifying the Windows driver on a real host requires a
+capable machine and the [Windows runtime tests](https://github.com/ai-openshell/openshell/blob/windows/TESTING.md#native-windows-validation).
 
 ### Advisory compatibility review
 
@@ -228,6 +228,11 @@ One opt-in label enables the long-running E2E suites:
 
 `Branch E2E Checks` builds each generic multi-architecture artifact set once and fans out enabled suites in parallel. Each lane depends only on the artifact categories it consumes, and reuses the prebuilt gateway, CLI and test binaries instead of compiling them in test jobs.
 The `OpenShell / E2E` required status is evaluated from the `Core E2E result` job inside that workflow.
+
+The Kubernetes resource naming testkit suite upgrades shared and managed Helm releases
+from a pinned pre-hash gateway to the PR images. It checks that sandboxes,
+workspace data, and service URLs survive, and that the upgraded gateway
+provisions new 63-character names.
 
 The continuity suites (`tests/suites/continuity`) check that state created before
 a disruption survives it. Each continuity suite in `tests/suites/ci-matrix.yaml`
@@ -509,8 +514,7 @@ Release rebuilds all stable artifacts with the stable version and publishes
 without rerunning qualification. These artifacts have different embedded versions
 from the qualified prerelease. Existing stable tags are never moved; a retry must
 resolve to the same qualified candidate. A retry rebuilds, then publishes only what
-is missing: it keeps published Quay version tags, Helm charts, GitHub Release assets,
-and npm versions.
+is missing: it keeps published Quay version tags, Helm charts, and GitHub Release assets.
 `sign-oci-artifacts` signs only the images and charts its own run built. If it fails, rerun the failed
 jobs of the run that published them within five days, while its image archives last, or release the next version.
 Do not rerun all jobs of a run that has published an image or chart: the rebuild can never sign what is published.
@@ -523,11 +527,10 @@ The qualified prerelease's commit-SHA image tags remain unchanged.
 Release is manually dispatched; pushing a stable tag does not trigger publication.
 Stable runs serialize across branches. A version older than the highest stable
 Git tag publishes versioned artifacts while preserving shared latest channels:
-Quay `latest`, GitHub's latest release, and npm `latest`.
+Quay `latest` and GitHub's latest release.
 Each publisher rechecks the current remote stable tags immediately before
 updating its shared channel, including when a past publishing job is rerun.
 This protection applies to runs created with these workflow definitions.
-Its npm package uses a `release-X.Y` dist-tag.
 Docs publish an immutable version and already prevent latest from moving
 backward. Release Auto-Tag continues on `main`; support branch prereleases can
 use tag pushes or manual Pre-release dispatch from that branch.
@@ -650,41 +653,6 @@ missing from the candidate fails the scan; a new fixture absent from the base
 has no baseline profile. Invalid Trivy reports fail closed. Image package and
 operating-system CVEs remain the responsibility of the standalone scan.
 
-### Frozen paths
-
-`Frozen Paths` (`.github/workflows/frozen-paths.yml`) fails a pull request that
-adds or modifies a file under the `desktop-drivers` paths in `.github/frozen-paths.toml`. Those
-paths are the desktop compute drivers (Docker, Podman, VM), their support
-files and the sources of the Docker and Podman driver suites
-(`tests/suites/drivers/{docker,podman}`, without their lockfiles, which core keeps
-aligned with the root lockfile), which are moving to `ai-openshell/desktop` with their git history
-([ai-openshell/openshell#5200](https://github.com/ai-openshell/openshell/issues/5200)).
-Changes landing here after the import would be lost, so driver work goes to
-`ai-openshell/desktop` instead.
-
-Deletions pass, and so does renaming a file out of a frozen path; renaming one
-in fails. The workflow runs on `pull_request_target`, loads
-`tasks/scripts/check_frozen_paths.py` and the path list from the default branch,
-and reads the changed files through the API, so a pull request cannot edit its
-own rules.
-
-`.github/frozen-paths.toml` is the one place that lists frozen paths, each freeze
-with its own failure message. Edit the file as moves are decided.
-
-To bypass the check for a porting or removal pull request, a maintainer applies
-the `tmp:migrate` label; the check re-runs and passes. Run it
-locally with `python3 tasks/scripts/check_frozen_paths.py --base origin/main`.
-
-The `merge_group` run does not inspect files; it passes because the check ran on
-the pull request. A pull request that passed before a path was added to a freeze
-therefore keeps that result, and updating its branch does not replace it. When a
-change to `.github/frozen-paths.toml` adds paths, keep each still-open pull
-request that touches them out of the merge queue until the new list is on
-`main`. Then trigger a fresh run on that pull request by applying and removing
-any label (the workflow runs on `labeled` and `unlabeled`), and confirm that the
-check fails on the frozen files, or passes only with `tmp:migrate`, before
-queueing it.
-
 ## Commit signing
 
 Org members and collaborators sign their commits cryptographically.
@@ -744,7 +712,6 @@ GitHub merge queue is required for `main`. Repository administrators must enable
 - `OpenShell / Branch Checks`
 - `OpenShell / Helm Lint`
 - `OpenShell / Trivy Changes`
-- `OpenShell / Frozen Paths`
 
 `Required CI Gates` publishes the stable statuses for `Branch Checks`, `Helm Lint`, and `Branch E2E Checks`.
 `Trivy Changes` runs directly on pull requests and merge groups and publishes
@@ -801,7 +768,8 @@ CI builds push SHA-tagged images to the private CI registry, `ghcr.io/<owner>/op
 | `.github/workflows/release-auto-tag.yml` | Weekdays at 14:00 Europe/Zurich, tags the next `-pre.N` on `main` when commits landed since the latest one, then dispatches Pre-release. It skips when the train has no `-pre.1` or its version is already stable, so push each train's `-pre.1` tag by hand. |
 | `.github/workflows/release-prerelease.yml` | Pre-release orchestrator, triggered by prerelease tag pushes or dispatched by Release Auto-Tag or manually. A tagless dispatch creates the next candidate on its branch; explicit tags select existing candidates. Builds, then publishes and qualifies in parallel. Qualification failure fails the run and sends the failure notification; published artifacts remain available. |
 | `.github/workflows/release-build.yml` | Shared version computation, binary and image builds, and package builds. Validates that the tag matches the caller's release kind. |
-| `.github/workflows/release-publish.yml` | Shared artifact assembly, OCI image tags and Helm chart publication, and package publication. Stable releases also publish release-labeled public schemas to Buf (`BUF_TOKEN` required) and GitHub Releases, and call the npm publisher. The Python SDK is released from [ai-openshell/sdk-python](https://github.com/ai-openshell/sdk-python), so no GitHub Release carries a wheel. |
+| `.github/workflows/publish-workloads.yml` | Publishes [test workloads](tests/workload/README.md) to GHCR by commit SHA on pushes to `main`. Updates `latest` after checking anonymous access for Linux amd64 and arm64. |
+| `.github/workflows/release-publish.yml` | Shared artifact assembly, OCI image tags and Helm chart publication, and package publication. Stable releases also publish release-labeled public schemas to Buf (`BUF_TOKEN` required) and GitHub Releases. SDK releases run in their own repositories; core publishes neither Python wheels nor TypeScript npm packages. Follow the [release captain checklist](.agents/skills/release-captain/SKILL.md#tuesday-cut-the-release) through SDK bump PRs and publication. |
 | `.github/workflows/release-notes.yml` | Generates notes for prerelease previews, notes-only previews, and stable releases. Stable releases reuse the promoted prerelease's preview when available. |
 | `.github/workflows/release-qualification.yml` | Reusable qualification suites and result aggregation. Runs security scans, conformance, continuity, feature integration, and protobuf compatibility. Both Codex review jobs are temporarily skipped pending fixes. |
 

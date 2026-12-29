@@ -14,11 +14,13 @@ const WORKLOAD_SPAN_ID: &str = "00f067aa0ba902b7";
 #[derive(Clone, Copy)]
 enum Outcome {
     Allowed,
+    AllowedWithReceipt,
     PolicyDenied,
     MalformedQueryPolicyDenied,
     AuditDenied,
     UnresolvedCredential,
     UnboundCredential,
+    PlaintextCredential,
     InjectedCredential,
     UpstreamClosed,
 }
@@ -342,15 +344,19 @@ async fn forward_case(ip: Ipv4Addr, outcome: Outcome, sampler: Option<Sampler>) 
     );
     let credential_failure = matches!(
         outcome,
-        Outcome::UnresolvedCredential | Outcome::UnboundCredential
+        Outcome::UnresolvedCredential | Outcome::UnboundCredential | Outcome::PlaintextCredential
     );
     let credential_injected = matches!(outcome, Outcome::InjectedCredential);
-    let forward_trace = matches!(outcome, Outcome::Allowed | Outcome::InjectedCredential);
+    let forward_receipt = credential_injected || matches!(outcome, Outcome::AllowedWithReceipt);
+    let forward_trace = forward_receipt || matches!(outcome, Outcome::Allowed);
     let tracing_enabled = sampler.is_some();
     let mut forwarded_headers = String::new();
     let (credential_env, secret_resolver) = if matches!(
         outcome,
-        Outcome::UnresolvedCredential | Outcome::InjectedCredential
+        Outcome::UnresolvedCredential
+            | Outcome::PlaintextCredential
+            | Outcome::InjectedCredential
+            | Outcome::AllowedWithReceipt
     ) {
         let (env, resolver) = SecretResolver::from_provider_env(
             [("API_KEY".into(), "injected-test-value".into())]
@@ -388,7 +394,8 @@ network_policies:
         allowed_ips: ["{ip}/32"]
         protocol: rest
         enforcement: {mode}
-        forward_request_id: {credential_injected}
+        allow_plaintext_credentials: {credential_injected}
+        forward_request_id: {forward_receipt}
         forward_trace_context: {forward_trace}
         rules:
           - allow: {{ method: GET, path: /allowed }}
@@ -423,10 +430,13 @@ network_policies:
         "token=SENTINEL-QUERY"
     };
     let target = format!("http://{ip}:{port}{path}?{query}");
-    let credential_header = if credential_failure {
-        "Authorization: Bearer openshell:resolve:env:MISSING\r\n".to_string()
-    } else if credential_injected {
+    let credential_header = if matches!(
+        outcome,
+        Outcome::PlaintextCredential | Outcome::InjectedCredential
+    ) {
         format!("Authorization: Bearer {}\r\n", credential_env["API_KEY"])
+    } else if credential_failure {
+        "Authorization: Bearer openshell:resolve:env:MISSING\r\n".to_string()
     } else {
         String::new()
     };
@@ -536,8 +546,10 @@ network_policies:
         Outcome::PolicyDenied | Outcome::MalformedQueryPolicyDenied => "deny",
         Outcome::AuditDenied => "audit",
         Outcome::Allowed
+        | Outcome::AllowedWithReceipt
         | Outcome::UnresolvedCredential
         | Outcome::UnboundCredential
+        | Outcome::PlaintextCredential
         | Outcome::InjectedCredential
         | Outcome::UpstreamClosed => "allow",
     };
@@ -607,7 +619,7 @@ network_policies:
         assert!(forwarded_headers.contains(WORKLOAD_TRACE_ID));
         assert!(forwarded_headers.contains("SENTINEL-VENDOR"));
     }
-    if credential_injected {
+    if forward_receipt {
         assert_eq!(response_request_id(forwarded_headers.as_bytes()), receipt);
     } else {
         assert!(
@@ -621,6 +633,8 @@ network_policies:
         assert!(response.contains("Connection: close\r\n"));
     }
     assert_request_record_sequence(&records, receipt);
+    assert!(!format!("{records:?}").contains("injected-test-value"));
+    assert!(!response.contains("injected-test-value"));
     assert!(!format!("{records:?}").contains("SENTINEL"));
     assert!(!format!("{records:?}").contains("forged-receipt"));
     assert!(!format!("{records:?}").contains("%ff"));
@@ -723,12 +737,7 @@ network_policies:
         );
         assert_eq!(
             matches!(root.status, opentelemetry::trace::Status::Error { .. }),
-            matches!(
-                outcome,
-                Outcome::UpstreamClosed
-                    | Outcome::UnresolvedCredential
-                    | Outcome::UnboundCredential
-            ),
+            upstream_failure || credential_failure,
             "a policy refusal is an outcome, not an operational tracing failure"
         );
         if credential_failure {
@@ -760,6 +769,21 @@ network_policies:
             );
             assert!(span_attribute(preparation, "openshell.credential.mechanism").is_none());
         }
+        if matches!(outcome, Outcome::AllowedWithReceipt) {
+            let preparation = stages
+                .iter()
+                .find(|span| span.name == "openshell.credential.prepare")
+                .expect("credential preparation stage");
+            assert_eq!(preparation.status, opentelemetry::trace::Status::Ok);
+            assert_eq!(
+                span_attribute(preparation, "openshell.credential.preparation")
+                    .unwrap()
+                    .as_str(),
+                "not_needed"
+            );
+            assert!(span_attribute(preparation, "openshell.credential.mechanism").is_none());
+            assert!(span_attribute(preparation, "openshell.credential.placement").is_none());
+        }
         if credential_injected {
             let preparation = stages
                 .iter()
@@ -777,8 +801,8 @@ network_policies:
                     "{name}"
                 );
             }
-            assert!(!format!("{spans:?}").contains("injected-test-value"));
         }
+        assert!(!format!("{spans:?}").contains("injected-test-value"));
         assert!(
             stages
                 .iter()
@@ -796,10 +820,12 @@ async fn inspected_forward_traces_all_outcomes_without_sampling_or_export_depend
         .expect("FORWARD trace qualification requires a non-loopback IPv4 address");
     for outcome in [
         Outcome::Allowed,
+        Outcome::AllowedWithReceipt,
         Outcome::PolicyDenied,
         Outcome::AuditDenied,
         Outcome::UnresolvedCredential,
         Outcome::UnboundCredential,
+        Outcome::PlaintextCredential,
         Outcome::InjectedCredential,
         Outcome::UpstreamClosed,
     ] {
@@ -882,18 +908,109 @@ async fn inspected_forward_websocket_frame_denial_stays_outside_http_scope() {
 }
 
 #[tokio::test]
-async fn paired_websocket_forward_proxy_inspects_frames() {
+async fn overlapping_websocket_forward_proxy_inspects_frames() {
     forward_websocket_trace_case(true, true).await;
     forward_websocket_trace_case(false, true).await;
 }
 
-async fn forward_websocket_trace_case(allow_frame: bool, paired: bool) {
+/// The forward proxy names a missing upgrade when only a WebSocket endpoint
+/// matches ordinary HTTP, and keeps the generic reason otherwise.
+#[tokio::test]
+async fn forward_http_without_a_route_says_whether_an_upgrade_was_missing() {
+    let ip = non_loopback_test_ipv4()
+        .expect("FORWARD trace qualification requires a non-loopback IPv4 address");
+    let listener = TcpListener::bind((ip, 0)).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let engine = Arc::new(
+        native_identity_engine(
+            include_str!("../../../data/sandbox-policy.rego"),
+            &format!(
+                r#"
+network_policies:
+  feed:
+    name: feed
+    endpoints:
+      - host: "{ip}"
+        port: {port}
+        allowed_ips: ["{ip}/32"]
+        path: /ws
+        protocol: websocket
+        access: full
+        enforcement: enforce
+    binaries:
+      - path: /usr/bin/python3
+"#
+            ),
+        )
+        .unwrap(),
+    );
+    for (path, detail) in [
+        (
+            "/ws",
+            "websocket endpoint requires a valid WebSocket upgrade request".to_string(),
+        ),
+        (
+            "/other",
+            format!("GET {ip}:{port}/other did not match an L7 endpoint path"),
+        ),
+    ] {
+        let (mut app, proxy) = tokio::io::duplex(8192);
+        let target = format!("http://{ip}:{port}{path}");
+        let request = format!("GET {target} HTTP/1.1\r\nHost: {ip}:{port}\r\n\r\n");
+        let identity = Ok(ContractBinaryIdentity {
+            executable: ContractExecutableIdentity {
+                path: executable_path("/usr/bin/python3"),
+                digest: Some("00".repeat(32).parse().unwrap()),
+            },
+            ancestors: Vec::new(),
+            cmdline_paths: Vec::new(),
+            process: None,
+        });
+        let mut proxy: ProxyClient = tokio::io::BufReader::new(Box::new(proxy));
+        Box::pin(handle_forward_proxy(
+            "GET",
+            &target,
+            request.as_bytes(),
+            request.len(),
+            &mut proxy,
+            Some(&identity),
+            Some((
+                "192.0.2.20:42123".parse().unwrap(),
+                "192.0.2.10:3128".parse().unwrap(),
+            )),
+            Arc::clone(&engine).into(),
+            Arc::new(BinaryIdentityCache::new()),
+            Arc::new(AtomicU32::new(0)),
+            None,
+            AgentProposals::default(),
+            Arc::new(None),
+            Arc::new(None),
+            None,
+            None,
+            None,
+            None,
+            None,
+        ))
+        .await
+        .unwrap();
+        drop(proxy);
+        let mut response = String::new();
+        app.read_to_string(&mut response).await.unwrap();
+        let (head, body) = response.split_once("\r\n\r\n").unwrap();
+        assert!(head.starts_with("HTTP/1.1 403 "), "{path}: {head}");
+        let body: serde_json::Value = serde_json::from_str(body).unwrap();
+        assert_eq!(body["error"], "policy_denied", "{path}");
+        assert_eq!(body["detail"], detail, "{path}");
+    }
+}
+
+async fn forward_websocket_trace_case(allow_frame: bool, fallback: bool) {
     let _lock = openshell_otel_test_support::tracing_test_lock().await;
     let ip = non_loopback_test_ipv4()
         .expect("FORWARD trace qualification requires a non-loopback IPv4 address");
     let listener = TcpListener::bind((ip, 0)).await.unwrap();
     let port = listener.local_addr().unwrap().port();
-    let rest = if paired {
+    let rest = if fallback {
         format!(
             r#"
       - host: "{ip}"
@@ -902,7 +1019,7 @@ async fn forward_websocket_trace_case(allow_frame: bool, paired: bool) {
         protocol: rest
         enforcement: enforce
         rules:
-          - allow: {{ method: POST, path: /ws }}"#
+          - allow: {{ method: "*", path: /ws }}"#
         )
     } else {
         String::new()
@@ -924,6 +1041,7 @@ network_policies:
       - host: "{ip}"
         port: {port}
         allowed_ips: ["{ip}/32"]
+        path: /ws
         protocol: websocket
         enforcement: enforce
         rules:

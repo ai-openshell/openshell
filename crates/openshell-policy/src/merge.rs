@@ -428,8 +428,7 @@ pub enum PolicyMergeError {
         /// Existing binary scope the operation must also declare to proceed.
         undeclared_binaries: Vec<String>,
     },
-    /// A widened field would land on a port the operation never named, because
-    /// the field merges into an endpoint carrying more ports than were declared.
+    /// The operation omitted a changed port or its plaintext credential opt-in.
     UndeclaredPortWouldChange {
         operation_index: usize,
         rule_name: String,
@@ -578,7 +577,7 @@ impl std::fmt::Display for PolicyMergeError {
                 ports,
             } => write!(
                 f,
-                "merge operation {operation_index} add-rule '{rule_name}' would change authorization for {host} on undeclared ports {ports:?}; declare every port of the endpoint it modifies"
+                "merge operation {operation_index} add-rule '{rule_name}' would change authorization for {host} on ports {ports:?} without declaring each affected port and any new plaintext credential opt-in"
             ),
             Self::ConflictingInspectionContracts {
                 host,
@@ -880,6 +879,10 @@ fn endpoint_attributes_cover(loaded: &NetworkEndpoint, proposed: &NetworkEndpoin
         && flag_covers(
             loaded.allow_uninspected_credentials,
             proposed.allow_uninspected_credentials,
+        )
+        && flag_covers(
+            loaded.allow_plaintext_credentials,
+            proposed.allow_plaintext_credentials,
         )
         // Fields the merge neither widens nor retains: it drops them entirely.
         // An unset proposal value asks for nothing and is satisfied by whatever
@@ -1675,6 +1678,7 @@ fn merge_endpoint(
     existing.websocket_credential_rewrite |= incoming.websocket_credential_rewrite;
     existing.request_body_credential_rewrite |= incoming.request_body_credential_rewrite;
     existing.allow_uninspected_credentials |= incoming.allow_uninspected_credentials;
+    existing.allow_plaintext_credentials |= incoming.allow_plaintext_credentials;
     // If either declaration came directly from a user or provider, keep the
     // endpoint explicit. Clearing advisor provenance changes exact-host SSRF
     // trust, so `ensure_authorization_inheritance_is_declared` only permits
@@ -1813,7 +1817,7 @@ fn ensure_authorization_inheritance_is_declared(
         let undeclared_changed_ports: Vec<Option<u32>> = changed_ports
             .iter()
             .copied()
-            .filter(|port| !operation_names_port(incoming_rule, endpoint, *port))
+            .filter(|port| !declares_port_change(existing_rule, incoming_rule, endpoint, *port))
             .collect();
         if !undeclared_changed_ports.is_empty() {
             return Err(PolicyMergeError::UndeclaredPortWouldChange {
@@ -1840,22 +1844,26 @@ fn ensure_authorization_inheritance_is_declared(
     Ok(())
 }
 
-/// True when the operation names `port` on an endpoint matching `merged`'s host
-/// and path.
-///
-/// This asks only whether the operation addressed the port, not whether it
-/// restated the endpoint's authorization. Pre-existing authorization on a port
-/// the operation names is not something the operation granted, but a widened
-/// field landing on a port the operation never named is.
-fn operation_names_port(
+/// A port can retain its own plaintext exception, but cannot inherit one
+/// from another port when overlapping endpoints are combined.
+fn declares_port_change(
+    existing_rule: &NetworkPolicyRule,
     incoming_rule: &NetworkPolicyRule,
     merged: &NetworkEndpoint,
     port: Option<u32>,
 ) -> bool {
-    incoming_rule.endpoints.iter().any(|declared| {
+    let matches_port = |declared: &NetworkEndpoint| {
         declared.host.eq_ignore_ascii_case(&merged.host)
             && declared.path == merged.path
             && port.is_none_or(|port| canonical_ports(declared).contains(&port))
+    };
+    let needs_opt_in = merged.allow_plaintext_credentials
+        && !existing_rule
+            .endpoints
+            .iter()
+            .any(|existing| existing.allow_plaintext_credentials && matches_port(existing));
+    incoming_rule.endpoints.iter().any(|declared| {
+        matches_port(declared) && (!needs_opt_in || declared.allow_plaintext_credentials)
     })
 }
 
@@ -2092,10 +2100,9 @@ fn find_matching_endpoint_mut<'a>(
     endpoints: &'a mut [NetworkEndpoint],
     target: &NetworkEndpoint,
 ) -> Option<&'a mut NetworkEndpoint> {
-    endpoints.iter_mut().find(|endpoint| {
-        endpoints_overlap(endpoint, target)
-            && !crate::ambiguity::is_rest_websocket_pair(endpoint, target)
-    })
+    endpoints
+        .iter_mut()
+        .find(|endpoint| endpoints_overlap(endpoint, target))
 }
 
 /// Resolve one endpoint without changing it, then require the caller to
@@ -5100,6 +5107,7 @@ mod tests {
             "websocket_credential_rewrite",
             "request_body_credential_rewrite",
             "allow_uninspected_credentials",
+            "allow_plaintext_credentials",
         ] {
             let mut base = base.clone();
             if flag.starts_with("forward_") {
@@ -5113,7 +5121,8 @@ mod tests {
                 "allow_encoded_slash" => widened.allow_encoded_slash = true,
                 "websocket_credential_rewrite" => widened.websocket_credential_rewrite = true,
                 "request_body_credential_rewrite" => widened.request_body_credential_rewrite = true,
-                _ => widened.allow_uninspected_credentials = true,
+                "allow_uninspected_credentials" => widened.allow_uninspected_credentials = true,
+                _ => widened.allow_plaintext_credentials = true,
             }
             let existing = rule_with_authorizations(
                 "realtime",
@@ -5151,6 +5160,35 @@ mod tests {
                 "{flag}: naming every binary must succeed"
             );
         }
+    }
+
+    #[test]
+    fn new_port_requires_its_own_plaintext_credentials_opt_in() {
+        let mut original = endpoint("api.example.com", 8080);
+        original.allow_plaintext_credentials = true;
+        let binaries = &["/usr/bin/curl"];
+        let existing = rule_with_authorizations("api", vec![original], binaries);
+        let merge = |opt_in| {
+            let mut incoming = endpoint("api.example.com", 8080);
+            incoming.ports.push(9090);
+            incoming.allow_plaintext_credentials = opt_in;
+            merge_policy(
+                policy_with_rule("api", existing.clone()),
+                &[PolicyMergeOp::AddRule {
+                    rule_name: "api".into(),
+                    rule: rule_with_authorizations("api", vec![incoming], binaries),
+                }],
+            )
+        };
+
+        assert!(matches!(
+            merge(false),
+            Err(PolicyMergeError::UndeclaredPortWouldChange { ports, .. }) if ports == [9090]
+        ));
+        let merged = merge(true).unwrap();
+        let endpoint = &merged.policy.network_policies["api"].endpoints[0];
+        assert_eq!(endpoint.ports, [8080, 9090]);
+        assert!(endpoint.allow_plaintext_credentials);
     }
 
     #[test]
@@ -6901,37 +6939,6 @@ mod tests {
     /// broad REST endpoint and a narrow GraphQL endpoint on one host and port
     /// are unambiguous. Rejecting them would refuse an update whose equivalent
     /// full policy the runtime supports.
-    #[test]
-    fn paired_websocket_and_rest_survive_merge() {
-        let rule = |protocol: &str| {
-            rule_with_authorizations(
-                "existing",
-                vec![NetworkEndpoint {
-                    path: "/x".to_string(),
-                    protocol: protocol.to_string(),
-                    rules: vec![rest_rule("GET", "/x")],
-                    ..endpoint("api.github.com", 443)
-                }],
-                &["/usr/bin/only"],
-            )
-        };
-        for (first, second) in [("rest", "websocket"), ("websocket", "rest")] {
-            let merged = merge_policy(
-                policy_with_rule("existing", rule(first)),
-                &[PolicyMergeOp::AddRule {
-                    rule_name: "existing".to_string(),
-                    rule: rule(second),
-                }],
-            )
-            .unwrap();
-            let endpoints = &merged.policy.network_policies["existing"].endpoints;
-            assert_eq!(endpoints.len(), 2);
-            for protocol in [first, second] {
-                assert!(endpoints.iter().any(|ep| ep.protocol == protocol));
-            }
-        }
-    }
-
     #[test]
     fn path_disambiguated_protocols_on_one_host_and_port_are_accepted() {
         let existing = rule_with_authorizations(

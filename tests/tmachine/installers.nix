@@ -8,11 +8,8 @@
   muslTarget,
 }:
 let
-  # Every installer loads the sandbox workload image tests run python3 in.
-  e2ePythonImage = "images/openshell-e2e-python-dev.tar";
   k3sInputs = {
     openshell_cli_binary = "binaries/${muslTarget}/openshell";
-    openshell_e2e_python_image = e2ePythonImage;
     openshell_gateway_image = "images/openshell-gateway-tmachine.tar";
     openshell_helm_chart = "helm/openshell-0.0.0.tgz";
     openshell_sandbox_image = "images/openshell-sandbox-tmachine.tar";
@@ -45,6 +42,7 @@ let
       inherit name;
       playbooks = map (fixture: "${ansible}/playbooks/k3s-${fixture}.yaml") fixtures ++ [
         "${ansible}/playbooks/openshell-k3s.yaml"
+        "${ansible}/playbooks/installer-env.yaml"
       ];
       inputs =
         k3sInputs
@@ -61,7 +59,7 @@ let
         // pkgs.lib.optionalAttrs (agentSandbox != null) {
           openshell_k3s_agent_sandbox = agentSandbox;
         }
-        // pkgs.lib.mapAttrs' (name: pkgs.lib.nameValuePair "openshell_k3s_test_env_${name}") testEnv;
+        // pkgs.lib.mapAttrs' (name: pkgs.lib.nameValuePair "openshell_test_env_${name}") testEnv;
     };
   sandboxNodeSelectorValues = "${ansible}/playbooks/files/k3s-values-sandbox-node-selector.yaml";
   serviceRouterInstaller =
@@ -128,12 +126,12 @@ let
     playbooks = [
       "${ansible}/playbooks/openshell.yaml"
       "${ansible}/playbooks/gateway.yaml"
+      "${ansible}/playbooks/installer-env.yaml"
     ];
     inputs = {
       openshell_cli_binary = "binaries/${muslTarget}/openshell";
       openshell_sandbox_binary = "binaries/${muslTarget}/openshell-sandbox";
       openshell_gateway_binary = "binaries/${gnuTarget}/openshell-gateway";
-      openshell_e2e_python_image = e2ePythonImage;
       openshell_supervisor_image = "images/openshell-supervisor-tmachine.tar";
       openshell_sandbox_image = "images/openshell-sandbox-tmachine.tar";
     };
@@ -151,6 +149,19 @@ in
     values = [
       "${ansible}/playbooks/files/k3s-values-ha.yaml"
       sandboxNodeSelectorValues
+    ];
+    tls = true;
+  })
+  (k3sInstaller {
+    name = "k3s-autoscaling";
+    fixtures = [
+      "postgres"
+      "autoscaling"
+    ];
+    values = [
+      (chartValues "values-keda.yaml")
+      (chartValues "values-keda-e2e.yaml")
+      "${ansible}/playbooks/files/k3s-values-config-push.yaml"
     ];
     tls = true;
   })
@@ -242,6 +253,13 @@ in
     tls = true;
   })
   (k3sInstaller {
+    name = "k3s-spire-dedicated";
+    fixtures = [ "spire" ];
+    values = [ (chartValues "values-dedicated-spiffe.yaml") ];
+    tls = true;
+    testEnv.OPENSHELL_TEST_SPIRE_DEDICATED = "true";
+  })
+  (k3sInstaller {
     name = "k3s-spire-node-local";
     fixtures = [
       "postgres"
@@ -263,6 +281,20 @@ in
     ];
     tls = true;
     testEnv.OPENSHELL_TEST_BASE_IMAGE = "openshell/e2e-python:dev";
+  })
+  (k3sInstaller {
+    name = "k3s-naming-upgrade-shared";
+    values = [ "${ansible}/playbooks/files/k3s-values-naming-upgrade.yaml" ];
+    testEnv.OPENSHELL_TEST_KUBE_NAMING_UPGRADE_MODE = "shared";
+  })
+  (k3sInstaller {
+    name = "k3s-naming-upgrade-managed";
+    fixtures = [ "regcred" ];
+    values = [
+      "${ansible}/playbooks/files/k3s-values-naming-upgrade.yaml"
+      (chartValues "values-workspace-managed.yaml")
+    ];
+    testEnv.OPENSHELL_TEST_KUBE_NAMING_UPGRADE_MODE = "managed";
   })
   (k3sInstaller {
     name = "k3s-workspace-managed";

@@ -254,7 +254,11 @@ Only needed for the **Moderate** and **Full** tiers. Translate API path paramete
 | All sub-paths under `/api/v1/` | `/api/v1/**` |
 
 In REST rule paths, `*` stops at `/`, while a whole-segment `**` crosses `/`.
-REST endpoints refuse HTTP upgrades in both enforce and audit modes. For WebSocket traffic, use a separate `protocol: websocket` endpoint with explicit upgrade and message rules. `websocket_credential_rewrite` requires that protocol. If the installed version supports both protocols on one path, give the REST and WebSocket entries the same host, ports, and path selector with compatible settings. A broader REST selector alone cannot authorize HTTP fallback on a narrower WebSocket path.
+REST endpoints refuse HTTP upgrades in both enforce and audit modes. For WebSocket traffic, use a separate `protocol: websocket` endpoint with explicit upgrade and message rules; `websocket_credential_rewrite` requires that protocol.
+
+For HTTP fallback on the same URL, use a broader REST endpoint path and a more specific WebSocket endpoint path. Ordinary HTTP skips WebSocket endpoints. Use enforce mode to require an HTTP allow. To keep a path WebSocket-only, narrow the broader REST allows. A REST GET or wildcard deny also blocks the handshake. Do not rely on a WebSocket endpoint to block HTTP allowed by a broader REST endpoint. Equally specific paths with different protocols remain invalid.
+
+In Cedar, ordinary HTTP excludes permits on WebSocket paths unless they test `resource.protocol`. Broader REST permits can still allow WebSocket upgrades and messages. To restrict a permit to REST, include `resource.protocol == "rest"` in its conditions. Forbids apply to both.
 For example, `/api/v1/**` covers descendants but not `/api/v1` itself; add an
 explicit rule for that path when needed. `?` matches one character except `/`,
 and bracket classes such as `[0-9]` are supported.
@@ -422,7 +426,8 @@ gateway checks.
 - [ ] Middleware entries with overlapping selectors use the same HTTP hook version for each HTTP operation they share
 - [ ] If inspection by an operator-run service is mandatory, the registration requires the binding (`http_request_pre_credentials`, `http_response_pre_return`, or `websocket_message_pre_credentials`), the service advertises it, and the attachment uses `on_error: fail_closed`
 - [ ] The user understands that V1 WebSocket middleware inspects client text messages only
-- [ ] Endpoints contributed by a credentialed provider are not L4-only or `tls: skip` unless `allow_uninspected_credentials: true` explicitly records the exception
+- [ ] Endpoints contributed by a credentialed provider are not L4-only, `protocol: tcp`, or `tls: skip` unless `allow_uninspected_credentials: true` explicitly records the exception
+- [ ] `allow_plaintext_credentials: true` appears only on an endpoint without `tls: skip` or a non-HTTP `protocol`, and only when the user accepts provider credentials in plaintext HTTP
 
 ### Schema Warnings (log-only, but should be fixed)
 
@@ -458,6 +463,7 @@ Evaluate the generated policy for overly broad access and **include warnings in 
 | **`on_error: fail_open`** | "This middleware can be bypassed when it is unavailable, rejects configuration, returns an invalid result, or exceeds its body limit. Use `fail_closed` unless availability is more important than this control." |
 | **Broad middleware host selector** | "This middleware attaches independently of the admitting network rule to every matching destination. For operator-run middleware, only bindings the service advertises and the registration allows can run. Narrow `endpoints.include` or add exclusions if the attachment is not required for every matching host." |
 | **`allow_uninspected_credentials: true`** | "This endpoint may carry provider credentials on traffic OpenShell cannot inspect or rewrite. Prefer an inspected protocol and credential rewrite; keep this exception only when raw traffic is required." |
+| **`allow_plaintext_credentials: true`** | "This endpoint sends provider credentials to the upstream over plaintext HTTP, where anyone on the network path can read them. Prefer an HTTPS upstream; keep this exception only for a plaintext service on a network you trust." |
 
 Format breadth warnings clearly in the output, e.g.:
 

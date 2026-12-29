@@ -8,8 +8,8 @@ use openshell_core::mcp::{
     canonicalize_mcp_versions, parse_mcp_versions,
 };
 use openshell_core::proto::{
-    GraphqlOperation, L7Allow, L7DenyRule, L7QueryMatcher, L7Rule, McpOptions, NetworkBinary,
-    NetworkEndpoint, NetworkPolicyRule, ProviderCredentialRefresh,
+    GraphqlOperation, JwtBearerScopePlacement, L7Allow, L7DenyRule, L7QueryMatcher, L7Rule,
+    McpOptions, NetworkBinary, NetworkEndpoint, NetworkPolicyRule, ProviderCredentialRefresh,
     ProviderCredentialRefreshMaterial, ProviderCredentialRefreshOutput,
     ProviderCredentialRefreshStrategy, ProviderCredentialTokenGrantSubjectToken,
     ProviderCredentialTokenGrantType, ProviderProfile, ProviderProfileCategory,
@@ -255,6 +255,10 @@ pub struct CredentialRefreshProfile {
     pub strategy: ProviderCredentialRefreshStrategy,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub token_url: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub audience: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope_placement: Option<JwtBearerScopePlacement>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub scopes: Vec<String>,
     #[serde(default, skip_serializing_if = "is_zero_i64")]
@@ -290,6 +294,8 @@ impl PartialEq for CredentialRefreshProfile {
     fn eq(&self, other: &Self) -> bool {
         self.strategy == other.strategy
             && self.token_url == other.token_url
+            && self.audience == other.audience
+            && self.scope_placement == other.scope_placement
             && self.scopes == other.scopes
             && self.refresh_before_seconds == other.refresh_before_seconds
             && self.max_lifetime_seconds == other.max_lifetime_seconds
@@ -350,6 +356,7 @@ pub struct EndpointProfile {
     pub websocket_credential_rewrite: bool,
     pub request_body_credential_rewrite: bool,
     pub allow_uninspected_credentials: bool,
+    pub allow_plaintext_credentials: bool,
     pub persisted_queries: String,
     pub graphql_persisted_queries: HashMap<String, GraphqlOperationProfile>,
     pub graphql_max_body_bytes: u32,
@@ -405,6 +412,8 @@ struct EndpointProfileSerde {
     request_body_credential_rewrite: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     allow_uninspected_credentials: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    allow_plaintext_credentials: bool,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     persisted_queries: String,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
@@ -1169,6 +1178,7 @@ pub fn is_gateway_mintable_strategy(strategy: ProviderCredentialRefreshStrategy)
         strategy,
         ProviderCredentialRefreshStrategy::Oauth2RefreshToken
             | ProviderCredentialRefreshStrategy::Oauth2ClientCredentials
+            | ProviderCredentialRefreshStrategy::Oauth2JwtBearer
             | ProviderCredentialRefreshStrategy::GoogleServiceAccountJwt
             | ProviderCredentialRefreshStrategy::AwsStsAssumeRole
             | ProviderCredentialRefreshStrategy::GithubAppInstallation
@@ -1418,6 +1428,7 @@ pub fn provider_refresh_strategy_from_yaml(raw: &str) -> Option<ProviderCredenti
         "oauth2_client_credentials" => {
             Some(ProviderCredentialRefreshStrategy::Oauth2ClientCredentials)
         }
+        "oauth2_jwt_bearer" => Some(ProviderCredentialRefreshStrategy::Oauth2JwtBearer),
         "google_service_account_jwt" => {
             Some(ProviderCredentialRefreshStrategy::GoogleServiceAccountJwt)
         }
@@ -1436,6 +1447,7 @@ pub fn provider_refresh_strategy_to_yaml(
         ProviderCredentialRefreshStrategy::External => "external",
         ProviderCredentialRefreshStrategy::Oauth2RefreshToken => "oauth2_refresh_token",
         ProviderCredentialRefreshStrategy::Oauth2ClientCredentials => "oauth2_client_credentials",
+        ProviderCredentialRefreshStrategy::Oauth2JwtBearer => "oauth2_jwt_bearer",
         ProviderCredentialRefreshStrategy::GoogleServiceAccountJwt => "google_service_account_jwt",
         ProviderCredentialRefreshStrategy::AwsStsAssumeRole => "aws_sts_assume_role",
         ProviderCredentialRefreshStrategy::GithubAppInstallation => "github_app_installation",
@@ -1468,6 +1480,8 @@ fn credential_refresh_from_proto(refresh: &ProviderCredentialRefresh) -> Credent
         strategy: ProviderCredentialRefreshStrategy::try_from(refresh.strategy)
             .unwrap_or(ProviderCredentialRefreshStrategy::Unspecified),
         token_url: refresh.token_url.clone(),
+        audience: refresh.audience.clone(),
+        scope_placement: (refresh.scope_placement != 0).then(|| refresh.scope_placement()),
         scopes: refresh.scopes.clone(),
         refresh_before_seconds: 0,
         refresh_before_wkt: ProfileDurationWkt::from_proto(refresh.refresh_before),
@@ -1511,6 +1525,8 @@ fn credential_refresh_to_proto(refresh: &CredentialRefreshProfile) -> ProviderCr
     ProviderCredentialRefresh {
         strategy: refresh.strategy as i32,
         token_url: refresh.token_url.clone(),
+        audience: refresh.audience.clone(),
+        scope_placement: refresh.scope_placement.unwrap_or_default() as i32,
         scopes: refresh.scopes.clone(),
         refresh_before: profile_duration_to_proto(
             refresh.refresh_before_wkt,
@@ -1681,6 +1697,7 @@ fn endpoint_to_proto(endpoint: &EndpointProfile) -> NetworkEndpoint {
         websocket_credential_rewrite: endpoint.websocket_credential_rewrite,
         request_body_credential_rewrite: endpoint.request_body_credential_rewrite,
         allow_uninspected_credentials: endpoint.allow_uninspected_credentials,
+        allow_plaintext_credentials: endpoint.allow_plaintext_credentials,
         provider_credentialed: false,
         token_grant_owner: String::new(),
         forward_request_id: false,
@@ -1740,6 +1757,7 @@ fn endpoint_from_proto(endpoint: &NetworkEndpoint) -> EndpointProfile {
         websocket_credential_rewrite: endpoint.websocket_credential_rewrite,
         request_body_credential_rewrite: endpoint.request_body_credential_rewrite,
         allow_uninspected_credentials: endpoint.allow_uninspected_credentials,
+        allow_plaintext_credentials: endpoint.allow_plaintext_credentials,
         persisted_queries: endpoint.persisted_queries.clone(),
         graphql_persisted_queries: endpoint
             .graphql_persisted_queries
@@ -2151,12 +2169,48 @@ fn is_valid_profile_id(id: &str) -> bool {
         })
 }
 
+fn uninspected_credentials_diagnostic(
+    source: &str,
+    profile_id: &str,
+    index: usize,
+    endpoint: &EndpointProfile,
+    mode: &str,
+) -> ProfileValidationDiagnostic {
+    ProfileValidationDiagnostic::error(
+        source,
+        profile_id,
+        format!("endpoints[{index}].allow_uninspected_credentials"),
+        format!(
+            "credentialed endpoint '{}:{}' uses {mode}; configure L7 inspection or explicitly set allow_uninspected_credentials: true",
+            endpoint.host, endpoint.port
+        ),
+    )
+}
+
 #[must_use]
 pub fn validate_profile_set(
     profiles: &[(String, ProviderTypeProfile)],
 ) -> Vec<ProfileValidationDiagnostic> {
     let mut diagnostics = validate_catalog_profiles(profiles);
     for (source, profile) in profiles {
+        // Profiles stored before this requirement must still load, or one of
+        // them would invalidate the whole catalog. Sandbox admission and the
+        // supervisor enforce the same rule on the effective policy.
+        for (index, endpoint) in profile.endpoints.iter().enumerate() {
+            if profile.has_credentialed_endpoints()
+                && !endpoint.allow_uninspected_credentials
+                && endpoint.protocol.trim().eq_ignore_ascii_case("tcp")
+                && !endpoint.tls.trim().eq_ignore_ascii_case("skip")
+            {
+                diagnostics.push(uninspected_credentials_diagnostic(
+                    source,
+                    profile.id.trim(),
+                    index,
+                    endpoint,
+                    "protocol: tcp",
+                ));
+            }
+        }
         for credential in &profile.credentials {
             let refresh = credential
                 .refresh
@@ -2477,6 +2531,41 @@ pub fn validate_catalog_profiles(
             }
 
             if let Some(refresh) = credential.refresh.as_ref() {
+                if refresh.strategy == ProviderCredentialRefreshStrategy::Oauth2JwtBearer {
+                    if let Err(reason) =
+                        openshell_core::token_endpoint::parse_token_endpoint(&refresh.token_url)
+                    {
+                        diagnostics.push(ProfileValidationDiagnostic::error(
+                            source,
+                            profile_id,
+                            "credentials.refresh.token_url",
+                            format!("token_url {reason}"),
+                        ));
+                    }
+                    if refresh.audience.trim().is_empty() {
+                        diagnostics.push(ProfileValidationDiagnostic::error(
+                            source,
+                            profile_id,
+                            "credentials.refresh.audience",
+                            "oauth2_jwt_bearer requires an audience",
+                        ));
+                    }
+                    if refresh.scope_placement == Some(JwtBearerScopePlacement::Unspecified) {
+                        diagnostics.push(ProfileValidationDiagnostic::error(
+                            source,
+                            profile_id,
+                            "credentials.refresh.scope_placement",
+                            "scope_placement must be form or jwt",
+                        ));
+                    }
+                } else if !refresh.audience.is_empty() || refresh.scope_placement.is_some() {
+                    diagnostics.push(ProfileValidationDiagnostic::error(
+                        source,
+                        profile_id,
+                        "credentials.refresh",
+                        "audience and scope_placement require oauth2_jwt_bearer",
+                    ));
+                }
                 if refresh.strategy == ProviderCredentialRefreshStrategy::GithubAppInstallation {
                     if credential.env_vars.is_empty() {
                         diagnostics.push(ProfileValidationDiagnostic::error(
@@ -3205,24 +3294,32 @@ pub fn validate_catalog_profiles(
                 }
             }
 
-            if profile.has_credentialed_endpoints()
-                && !endpoint.allow_uninspected_credentials
-                && (endpoint.protocol.trim().is_empty()
-                    || endpoint.tls.trim().eq_ignore_ascii_case("skip"))
+            let protocol = endpoint.protocol.trim();
+            if endpoint.allow_plaintext_credentials
+                && (endpoint.tls.trim().eq_ignore_ascii_case("skip")
+                    || !(protocol.is_empty() || openshell_policy::is_http_l7_protocol(protocol)))
             {
-                let mode = if endpoint.protocol.trim().is_empty() {
-                    "L4-only"
-                } else {
-                    "tls: skip"
-                };
                 diagnostics.push(ProfileValidationDiagnostic::error(
                     source,
                     profile_id,
-                    format!("endpoints[{index}].allow_uninspected_credentials"),
-                    format!(
-                        "credentialed endpoint '{}:{}' uses {mode}; configure L7 inspection or explicitly set allow_uninspected_credentials: true",
-                        endpoint.host, endpoint.port
-                    ),
+                    format!("endpoints[{index}].allow_plaintext_credentials"),
+                    openshell_policy::PLAINTEXT_CREDENTIALS_ENDPOINT_ERROR,
+                ));
+            }
+
+            let uninspected_mode = if protocol.is_empty() {
+                Some("L4-only")
+            } else if endpoint.tls.trim().eq_ignore_ascii_case("skip") {
+                Some("tls: skip")
+            } else {
+                None
+            };
+            if profile.has_credentialed_endpoints()
+                && !endpoint.allow_uninspected_credentials
+                && let Some(mode) = uninspected_mode
+            {
+                diagnostics.push(uninspected_credentials_diagnostic(
+                    source, profile_id, index, endpoint, mode,
                 ));
             }
         }
@@ -5374,6 +5471,46 @@ endpoints:
     }
 
     #[test]
+    fn jwt_bearer_profile_round_trips_and_rejects_incompatible_fields() {
+        let yaml = r"
+id: jwt-service
+display_name: JWT Service
+credentials:
+  - name: access_token
+    env_vars: [ACCESS_TOKEN]
+    refresh:
+      strategy: oauth2_jwt_bearer
+      token_url: https://auth.example.org/token
+      audience: urn:example:service
+      scope_placement: jwt
+      scopes: [read]
+";
+        let profile = parse_profile_yaml(yaml).unwrap();
+        let validate = |profile| validate_profile_set(&[("profile.yaml".into(), profile)]);
+        assert!(validate(profile.clone()).is_empty());
+        let proto = profile.to_proto();
+        let refresh = proto.credentials[0].refresh.as_ref().unwrap();
+        assert_eq!(refresh.audience, "urn:example:service");
+        assert_eq!(
+            refresh.scope_placement(),
+            super::JwtBearerScopePlacement::Jwt
+        );
+        let exported = profile_to_yaml(&ProviderTypeProfile::from_proto(&proto)).unwrap();
+        assert_eq!(parse_profile_yaml(&exported).unwrap(), profile);
+        for invalid in [
+            yaml.replace("urn:example:service", "''"),
+            yaml.replace("https://auth.example.org/token", "''"),
+            yaml.replace("oauth2_jwt_bearer", "oauth2_client_credentials"),
+        ] {
+            assert!(!validate(parse_profile_yaml(&invalid).unwrap()).is_empty());
+        }
+        assert!(
+            parse_profile_yaml(&yaml.replace("scope_placement: jwt", "scope_placement: both"))
+                .is_err()
+        );
+    }
+
+    #[test]
     fn profile_refresh_metadata_round_trips_through_proto_and_yaml() {
         let profile = parse_profile_yaml(
             r"
@@ -6430,8 +6567,9 @@ endpoints:
 
     #[test]
     fn credentialed_profile_requires_opt_in_for_l4_endpoint() {
-        let profile = parse_profile_yaml(
-            r"
+        for protocol in ["", "    protocol: tcp\n"] {
+            let profile = parse_profile_yaml(&format!(
+                r"
 id: raw
 display_name: Raw
 credentials:
@@ -6440,13 +6578,17 @@ credentials:
 endpoints:
   - host: raw.example.com
     port: 443
-",
-        )
-        .expect("profile should parse");
-        let diagnostics = validate_profile_set(&[("raw.yaml".to_string(), profile)]);
-        assert!(diagnostics.iter().any(|diagnostic| {
-            diagnostic.field == "endpoints[0].allow_uninspected_credentials"
-        }));
+{protocol}"
+            ))
+            .expect("profile should parse");
+            let diagnostics = validate_profile_set(&[("raw.yaml".to_string(), profile)]);
+            assert!(
+                diagnostics.iter().any(|diagnostic| {
+                    diagnostic.field == "endpoints[0].allow_uninspected_credentials"
+                }),
+                "{protocol:?}: {diagnostics:?}"
+            );
+        }
 
         let opted_in = parse_profile_yaml(
             r"
@@ -6463,6 +6605,69 @@ endpoints:
         )
         .expect("profile should parse");
         assert!(validate_profile_set(&[("raw.yaml".to_string(), opted_in)]).is_empty());
+    }
+
+    #[test]
+    fn stored_native_tcp_profile_without_opt_in_does_not_invalidate_the_catalog() {
+        let profile = parse_profile_yaml(
+            r"
+id: raw
+display_name: Raw
+credentials:
+  - name: token
+    env_vars: [TOKEN]
+endpoints:
+  - host: raw.example.com
+    port: 5432
+    protocol: tcp
+",
+        )
+        .expect("profile should parse");
+        let profiles = [("stored".to_string(), profile)];
+        assert!(super::validate_catalog_profiles(&profiles).is_empty());
+        assert_eq!(validate_profile_set(&profiles).len(), 1);
+    }
+
+    #[test]
+    fn plaintext_credentials_opt_in_is_limited_to_http_profile_endpoints() {
+        let profile = |settings: &str| {
+            parse_profile_yaml(&format!(
+                r"
+id: raw
+display_name: Raw
+credentials:
+  - name: token
+    env_vars: [TOKEN]
+endpoints:
+  - host: raw.example.com
+    port: 8080
+    allow_uninspected_credentials: true
+    allow_plaintext_credentials: true
+{settings}"
+            ))
+            .expect("profile should parse")
+        };
+
+        let l4 = profile("");
+        assert!(validate_profile_set(&[("raw.yaml".to_string(), l4.clone())]).is_empty());
+        assert!(l4.to_proto().endpoints[0].allow_plaintext_credentials);
+
+        let inspected = profile("    protocol: rest\n    access: full\n");
+        assert!(validate_profile_set(&[("raw.yaml".to_string(), inspected)]).is_empty());
+
+        for settings in [
+            "    protocol: tcp\n",
+            "    tls: skip\n",
+            "    protocol: rest\n    access: full\n    tls: skip\n",
+        ] {
+            let diagnostics = validate_profile_set(&[("raw.yaml".to_string(), profile(settings))]);
+            assert!(
+                diagnostics.iter().any(|diagnostic| {
+                    diagnostic.field == "endpoints[0].allow_plaintext_credentials"
+                }),
+                "{settings}: {diagnostics:?}"
+            );
+        }
     }
 
     #[test]

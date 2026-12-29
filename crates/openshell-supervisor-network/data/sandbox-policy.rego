@@ -238,8 +238,11 @@ _policy_allowed_l7_endpoints(policy) := [ep |
 # HTTP authorization uses the same parser selection as the relay. A sibling
 # endpoint can contribute an allow only when it uses the selected protocol;
 # all matching endpoints of that protocol retain additive allow semantics.
-# The native selector shares config parsing and path ranking with Rust.
-_selected_l7_request_protocol := openshell.selected_l7_protocol(_matching_endpoint_configs, object.get(input.request, "path", ""), object.get(input.request, "websocket", false))
+# The native selector shares config parsing and path ranking with Rust,
+# skipping WebSocket endpoints for ordinary HTTP requests.
+_selected_l7_request_protocol := openshell.selected_l7_protocol(_matching_endpoint_configs, object.get(input.request, "path", ""), _request_is_websocket)
+
+_request_is_websocket := object.get(input.request, "is_websocket", false)
 
 endpoint_uses_selected_request_protocol(endpoint) if {
 	object.get(input.request, "command", "") == ""
@@ -271,6 +274,17 @@ _admitted_l7_endpoints := {ep |
 	some name in request_allowing_policies
 	ep := _policy_allowed_l7_endpoints(data.network_policies[name])[_]
 }
+
+# Binary messages have no authored matcher. Restrict them only when every
+# endpoint granting this upgrade uses the read-only preset. Explicit GET
+# rules and other WebSocket presets retain their binary transport.
+websocket_upgrade_only_policies := request_allowing_policies if {
+	count(_admitted_l7_endpoints) > 0
+	every ep in _admitted_l7_endpoints {
+		ep.protocol == "websocket"
+		ep.access == "read-only"
+	}
+} else := []
 
 # Credentials require the admission of their own endpoint. A sibling endpoint's
 # allow can authorize forwarding, but cannot authorize this endpoint's grant.
@@ -333,13 +347,42 @@ request_denied_for_endpoint(request, endpoint) if {
 
 # --- L7 deny rule matching: REST method + path + query ---
 
+rest_method_path_matches(request, rule) if {
+	method_matches(request.method, rule.method)
+	path_matches(request.path, rule.path)
+}
+
+# The REST inspector asks this only for a query with a literal semicolon.
+# Include any matching sibling whose allow or deny can consult the query.
+default rest_query_rules_apply := false
+
+rest_query_rules_apply if {
+	some name in _matching_policy_names
+	some ep in data.network_policies[name].endpoints
+	endpoint_matches_l7_request(ep, input.network, input.request)
+	endpoint_checks_rest_query(ep)
+}
+
+endpoint_checks_rest_query(ep) if {
+	lower(ep.protocol) == "rest"
+	some rule in ep.rules
+	count(rule.allow.query) > 0
+	rest_method_path_matches(input.request, rule.allow)
+}
+
+endpoint_checks_rest_query(ep) if {
+	not jsonrpc_family_endpoint(ep)
+	some rule in ep.deny_rules
+	count(rule.query) > 0
+	rest_method_path_matches(input.request, rule)
+}
+
 request_matches_deny_rule(request, endpoint) if {
 	not jsonrpc_family_endpoint(endpoint)
 	some deny_rule
 	deny_rule := endpoint.deny_rules[_]
 	deny_rule.method
-	method_matches(request.method, deny_rule.method)
-	path_matches(request.path, deny_rule.path)
+	rest_method_path_matches(request, deny_rule)
 	deny_query_params_match(request, deny_rule)
 }
 
@@ -393,11 +436,22 @@ request_denied_for_endpoint(request, endpoint) if {
 # The same authority applies when a WebSocket endpoint opts into GraphQL
 # operation policy. Once the relay classifies a client text message as a
 # GraphQL-over-WebSocket operation, generic WEBSOCKET_TEXT rules must not bypass
-# operation_type / operation_name / fields policy.
+# operation_type / operation_name / fields policy. Ordinary HTTP skips the
+# endpoint, so its missing allows cannot deny an HTTP GraphQL request.
 request_denied_for_endpoint(request, endpoint) if {
 	endpoint.protocol == "websocket"
+	_request_is_websocket
 	is_object(request.graphql)
 	not graphql_request_allowed(request, endpoint)
+}
+
+# Authored operation denies still apply to ordinary HTTP. An endpoint that
+# cannot resolve a persisted query cannot rule out a match, so it denies.
+request_denied_for_endpoint(request, endpoint) if {
+	endpoint.protocol == "websocket"
+	some rule in endpoint.deny_rules
+	object.get(rule, "operation_type", "") != ""
+	graphql_request_has_unregistered_persisted_query(request, endpoint)
 }
 
 # Deny query matching: fail-closed semantics.
@@ -564,8 +618,7 @@ request_allowed_for_endpoint(request, endpoint) if {
 	some rule
 	rule := endpoint.rules[_]
 	rule.allow.method
-	method_matches(request.method, rule.allow.method)
-	path_matches(request.path, rule.allow.path)
+	rest_method_path_matches(request, rule.allow)
 	query_params_match(request, rule)
 }
 

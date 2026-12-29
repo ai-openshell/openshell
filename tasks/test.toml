@@ -86,7 +86,7 @@ hide = true
 
 ["test:maintainer-approval"]
 description = "Test the maintainer approval gate and change-alert tools"
-run = "uv run --no-project --with pytest --with pyyaml pytest -o \"python_files=*_test.py\" tasks/scripts/check_maintainer_approval_test.py tasks/scripts/alert_maintainer_change_test.py tasks/scripts/check_frozen_paths_test.py"
+run = "uv run --no-project --with pytest --with pyyaml pytest -o \"python_files=*_test.py\" tasks/scripts/check_maintainer_approval_test.py tasks/scripts/alert_maintainer_change_test.py"
 hide = true
 
 ["test:review-readiness"]
@@ -159,3 +159,11 @@ hide = true
 ["e2e:cedar"]
 description = "Run the focused Cedar suite against an already running development gateway and supervisor"
 run = "bash e2e/cedar/test.sh"
+
+["e2e:kubernetes:logging-compatibility"]
+description = "Run logging compatibility against an existing disposable Helm gateway using the testkit environment"
+run = "bash tasks/scripts/run-logging-tests.sh compatibility"
+
+["e2e:kubernetes:logging"]
+description = "Run logging recovery against an existing disposable shared-supervisor Helm gateway"
+run = "bash tasks/scripts/run-logging-tests.sh recovery"

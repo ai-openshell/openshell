@@ -33,6 +33,15 @@ in
   tmachine-layers =
     let
       lib = pkgs.lib;
+      workloads = import ../workload/images.nix { inherit lib; };
+      checkWorkload =
+        image: file:
+        let
+          source = builtins.readFile file;
+        in
+        lib.assertMsg (
+          lib.hasInfix ''"${image.override}"'' source && lib.hasInfix ''"${image.remote}"'' source
+        ) "${toString file} must use ${image.override} and ${image.remote}";
       private = layers.mkLayer {
         name = "private";
         dirs = [
@@ -161,6 +170,24 @@ in
               inherit rootless;
             }
           ).layers;
+      workloadEnv =
+        base: args:
+        library.mkEnvironment (
+          {
+            name = "workloads";
+            inherit base;
+          }
+          // args
+        );
+      mcp = workloadEnv bases.ubuntu-k3s { features = [ features.mcp-conformance ]; };
+      fixtureImages = split.k3s.images;
+      mixed = workloadEnv bases.ubuntu-k3s {
+        images = fixtureImages ++ [ (library.workload "e2e-mcp-conformance") ];
+      };
+      both = workloadEnv bases.fedora-podman-rootless {
+        images = [ (library.workload "e2e-mcp-conformance") ];
+        features = [ features.mcp-conformance ];
+      };
       k3sConsumer = library.mkEnvironment {
         name = "k3s-consumer";
         base = bases.ubuntu-k3s;
@@ -223,11 +250,34 @@ in
     ) "none" false;
     assert local.install.vars.mode == "local" && local.images == [ ];
     assert cluster.install == null && cluster.images == split.k3s.images;
+    assert checkWorkload workloads.e2e-python ../testkit/testkit/src/image.rs;
+    assert checkWorkload workloads.e2e-mcp-conformance
+      ../suites/features/mcp-conformance/tests/mcp_conformance.rs;
+    assert
+      consumer.images.inputs.openshell_workload_e2e_python == "images/openshell-e2e-python-dev.tar";
+    assert
+      consumer.images.vars.openshell_test_env_OPENSHELL_TEST_PYTHON_IMAGE == "openshell/e2e-python:dev";
+    assert mcp.images.inputs ? openshell_workload_e2e_python;
+    assert mcp.install.inputs ? mcp_conformance_runner;
+    assert
+      mixed.disk.drvPath == (workloadEnv bases.ubuntu-k3s { images = fixtureImages; }).disk.drvPath;
+    assert mixed.images == mcp.images;
+    assert
+      mcp.images.inputs.openshell_workload_e2e_mcp_conformance
+      == "images/openshell-e2e-mcp-conformance-dev.tar";
+    assert both.images.inputs ? openshell_workload_e2e_python;
+    assert both.images.inputs ? openshell_workload_e2e_mcp_conformance;
+    assert
+      both.images.vars.openshell_test_env_OPENSHELL_TEST_MCP_CONFORMANCE_IMAGE
+      == "openshell/e2e-mcp-conformance:dev";
+    assert !((workloadEnv bases.ubuntu { }) ? images);
+    assert (workloadEnv bases.ubuntu-k3s { features = [ split ]; }).images == consumer.images;
+    assert
+      !(builtins.tryEval (workloadEnv bases.ubuntu-k3s { images = [ (library.workload "unknown") ]; }))
+      .success;
     assert hooksAgree "inputs" "first";
     assert !(hooksAgree "inputs" "other");
     assert !(hooksAgree "vars" "other");
-    assert expect features.config-push "k3s" false;
-    assert expect features.middleware-http-hooks "k3s" false;
     assert expect split "none" false;
     assert expect (split // { files = [ ]; }) "docker" false;
     assert expect (split // { podman.fiels = [ ]; }) "docker" false;
@@ -252,11 +302,6 @@ in
     assert expect features.oidc "docker" true;
     assert expect features.oidc "podman" false;
     assert expect features.oidc "k3s" true;
-    assert expect features.podman-userns.auto "podman" true;
-    assert expect features.podman-userns.auto "docker" false;
-    assert expect features.cdi "none" false;
-    assert expect features.cdi "k3s" false;
-    assert expect features.driver-config "podman" true;
     assert expect {
       name = "my_driver";
       docker.driverSettings = { };
@@ -372,7 +417,8 @@ in
         };
         podman = {
           base = "fedora-podman-rootless";
-          features = [ "podman-userns.auto" ];
+          features = [ "otlp" ];
+          images = [ (library.workload "e2e-mcp-conformance") ];
         };
       };
       envs = consumer.legacyPackages.${system}.tmachine-envs;

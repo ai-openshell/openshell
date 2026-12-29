@@ -81,10 +81,10 @@ fn new_regorus_engine() -> Result<regorus::Engine> {
                     .filter_map(|config| crate::l7::parse_l7_config(&config))
                     .collect::<Vec<_>>();
                 let path = params[1].as_string()?;
-                let protocol = crate::l7::relay::select_l7_config_for_path(
+                let protocol = crate::l7::relay::select_l7_config_for_request(
                     &configs,
                     path,
-                    params[2] == regorus::Value::from(true),
+                    *params[2].as_bool()?,
                 )
                 .map(|config| match config.protocol {
                     crate::l7::L7Protocol::Rest => "rest",
@@ -254,6 +254,22 @@ impl RegoTunnelEvaluator {
         middleware_configs_from_rego(&configs, &input.host)?.select(&input.host)
     }
 
+    pub(crate) fn rest_query_rules_apply(
+        &self,
+        ctx: &openshell_policy_runtime_interface::L7PolicyContext,
+        request: &crate::l7::L7RequestInfo,
+    ) -> Result<bool> {
+        let input = regorus_input(
+            openshell_policy_runtime_interface::l7::l7_request_policy_input(ctx, request),
+        )?;
+        let mut engine = self.lock()?;
+        engine.set_input(input);
+        let applies = engine
+            .eval_rule("data.openshell.sandbox.rest_query_rules_apply".into())
+            .map_err(|error| miette::miette!("{error}"))?;
+        Ok(applies != regorus::Value::from(false))
+    }
+
     /// Evaluates one L7 request and the policies that decided it.
     ///
     /// # Errors
@@ -289,6 +305,33 @@ impl RegoTunnelEvaluator {
         };
         let policies = eval_policy_names(&mut engine, "request_denying_policies");
         Ok(crate::l7::L7Decision::deny(reason, policies))
+    }
+
+    pub(crate) fn websocket_upgrade_only_policies(
+        &self,
+        ctx: &openshell_policy_runtime_interface::L7PolicyContext,
+        upgrade: &crate::l7::L7RequestInfo,
+    ) -> Result<Vec<String>> {
+        let input = regorus_input(
+            openshell_policy_runtime_interface::l7::l7_request_policy_input(ctx, upgrade),
+        )?;
+        let mut engine = self.lock()?;
+        engine.set_input(input);
+        // A custom rules file may omit this preset-specific rule.
+        let result = engine
+            .eval_query(
+                "data.openshell.sandbox.websocket_upgrade_only_policies".into(),
+                false,
+            )
+            .map_err(|e| miette::miette!("{e}"))?;
+        result
+            .result
+            .first()
+            .and_then(|row| row.expressions.first())
+            .map_or_else(
+                || Ok(Vec::new()),
+                |result| from_rego(&result.value, "WebSocket upgrade policies"),
+            )
     }
 
     /// Returns the token-grant owners whose own endpoint admits one request.
@@ -1548,11 +1591,20 @@ fn map_rego_list<T>(
     }
 }
 
+// The guard treats an endpoint as inspected only if `parse_l7_config` accepts
+// it, so this list holds every field that can make that parser refuse one.
 const CREDENTIAL_GUARD_FIELDS: &[&str] = &[
     "protocol",
     "tls",
+    "enforcement",
+    "access",
+    "mcp_versions",
+    "credential_signing",
+    "signing_service",
+    "websocket_credential_rewrite",
     "provider_credentialed",
     "allow_uninspected_credentials",
+    "allow_plaintext_credentials",
 ];
 
 // Clone only the fields the typed result consumes. Regorus values share their
@@ -4994,6 +5046,7 @@ process:
             },
             "request": {
                 "method": "WEBSOCKET_TEXT",
+                "is_websocket": true,
                 "path": "/graphql",
                 "query_params": {},
                 "graphql": {
@@ -5675,6 +5728,80 @@ network_policies:
             }]),
         );
         assert!(!eval_l7(&engine, &input));
+    }
+
+    #[test]
+    fn skipped_websocket_endpoint_keeps_only_authored_graphql_denies() {
+        let engine = |websocket_rules: &str| {
+            let data = format!(
+                r"
+network_policies:
+  api:
+    name: api
+    endpoints:
+      - host: api.example.com
+        port: 443
+        path: /**
+        protocol: graphql
+        enforcement: enforce
+        persisted_queries: allow_registered
+        graphql_persisted_queries:
+          known: {{operation_type: query, fields: [viewer]}}
+        rules:
+          - allow: {{operation_type: '*'}}
+      - host: api.example.com
+        port: 443
+        path: /graphql
+        protocol: websocket
+        enforcement: enforce
+{websocket_rules}
+    binaries: [{{path: /usr/bin/curl}}]
+"
+            );
+            OpaEngine::from_strings(TEST_POLICY, &data).unwrap()
+        };
+        let query = serde_json::json!([{"operation_type": "query", "fields": ["viewer"]}]);
+        let mutation = serde_json::json!([{"operation_type": "mutation", "fields": ["mark"]}]);
+        let persisted = serde_json::json!([{
+            "operation_type": "", "fields": [], "persisted_query": true,
+            "persisted_query_hash": "known"
+        }]);
+        let http = |operations: &serde_json::Value| {
+            l7_graphql_input("api.example.com", operations.clone())
+        };
+        let message = |operations: &serde_json::Value| {
+            l7_websocket_graphql_input("api.example.com", operations.clone())
+        };
+
+        let text_only = engine(
+            "        rules:
+          - allow: {method: GET, path: /graphql}
+          - allow: {method: WEBSOCKET_TEXT, path: /graphql}",
+        );
+        for operations in [&query, &mutation, &persisted] {
+            assert!(eval_l7(&text_only, &http(operations)), "{operations}");
+            assert!(!eval_l7(&text_only, &message(operations)), "{operations}");
+        }
+        assert!(!eval_l7(
+            &text_only,
+            &l7_graphql_error_input("api.example.com", "malformed")
+        ));
+
+        let operation_deny = engine(
+            "        rules:
+          - allow: {method: GET, path: /graphql}
+          - allow: {operation_type: query}
+        deny_rules:
+          - {operation_type: mutation}",
+        );
+        assert!(eval_l7(&operation_deny, &http(&query)));
+        assert!(eval_l7(&operation_deny, &message(&query)));
+        assert!(!eval_l7(&operation_deny, &http(&mutation)));
+        assert!(!eval_l7(&operation_deny, &message(&mutation)));
+        assert!(
+            !eval_l7(&operation_deny, &http(&persisted)),
+            "the endpoint cannot tell whether its deny matches"
+        );
     }
 
     #[test]
@@ -8345,7 +8472,7 @@ network_policies:
             ..Default::default()
         };
         let request = |action: &str, target: &str| crate::l7::L7RequestInfo {
-            websocket: false,
+            is_websocket: false,
             action: action.into(),
             target: target.into(),
             query_params: std::collections::HashMap::default(),
@@ -8387,7 +8514,7 @@ network_policies:
             ..Default::default()
         };
         let request = crate::l7::L7RequestInfo {
-            websocket: false,
+            is_websocket: false,
             action: "GET".into(),
             target: "/repos/myorg/foo".into(),
             query_params: std::collections::HashMap::default(),
@@ -8448,7 +8575,7 @@ network_policies:
             ..Default::default()
         };
         let request = crate::l7::L7RequestInfo {
-            websocket: false,
+            is_websocket: false,
             action: "GET".into(),
             target: "/repos/myorg/foo".into(),
             query_params: std::collections::HashMap::default(),
@@ -9564,6 +9691,19 @@ process:
                 .map(crate::l7::parse_endpoint_credential_guard)
                 .any(|guard| guard.provider_credentialed)
         );
+    }
+
+    #[test]
+    fn proto_plaintext_credentials_opt_in_reaches_the_credential_guard() {
+        let endpoint = NetworkEndpoint {
+            host: "api.example.com".into(),
+            port: 8080,
+            allow_plaintext_credentials: true,
+            ..Default::default()
+        };
+        let config: EndpointConfig =
+            serde_json::from_value(endpoint_policy_value(&endpoint, "")).unwrap();
+        assert!(crate::l7::parse_endpoint_credential_guard(&config).allow_plaintext_credentials);
     }
 
     #[test]
@@ -12791,6 +12931,44 @@ network_policies:
             cmdline_paths: vec![],
         }
     }
+    #[test]
+    fn queried_credential_guard_recognizes_every_inspected_protocol() {
+        for (protocol, rule) in [
+            ("rest", "method: GET, path: '/**'"),
+            ("websocket", "method: GET, path: '/**'"),
+            ("graphql", "operation_type: query"),
+            ("json-rpc", "method: ping"),
+            ("mcp", "method: initialize"),
+        ] {
+            let engine = OpaEngine::from_strings(
+                TEST_POLICY,
+                &format!(
+                    r"
+network_policies:
+  api:
+    endpoints:
+      - host: api.example.com
+        port: 443
+        protocol: {protocol}
+        enforcement: enforce
+        provider_credentialed: true
+        allow_plaintext_credentials: true
+        rules: [{{ allow: {{ {rule} }} }}]
+    binaries: [{{ path: /usr/bin/test }}]
+"
+                ),
+            )
+            .unwrap();
+            let endpoints = engine
+                .query_endpoint_credential_guards(&wildcard_input("api.example.com"))
+                .unwrap();
+            assert_eq!(endpoints.len(), 1, "{protocol}");
+            let guard = crate::l7::parse_endpoint_credential_guard(&endpoints[0]);
+            assert!(!guard.blocks_connect(), "{protocol}: {guard:?}");
+            assert!(guard.allow_plaintext_credentials, "{protocol}: {guard:?}");
+        }
+    }
+
     #[test]
     fn dns_and_credential_results_project_only_consumed_endpoint_fields() {
         let engine = OpaEngine::from_strings(

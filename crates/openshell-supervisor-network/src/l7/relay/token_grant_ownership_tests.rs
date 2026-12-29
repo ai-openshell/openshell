@@ -166,6 +166,7 @@ struct Fixture {
     generation: u64,
     policy_data: String,
     configs: Vec<L7EndpointConfig>,
+    transport_default_port: u16,
     state: ProviderCredentialState,
     resolver: Arc<ScriptedResolver>,
     observation: Option<EndpointObservationSender>,
@@ -228,6 +229,7 @@ impl Fixture {
             generation,
             policy_data: data,
             configs,
+            transport_default_port: 443,
             state: ProviderCredentialState::from_environment(
                 1,
                 HashMap::new(),
@@ -286,7 +288,7 @@ impl Fixture {
         let ctx = L7EvalContext {
             host: HOST.into(),
             port: PORT,
-            request_default_port: Some(PORT),
+            request_default_port: Some(self.transport_default_port),
             policy_name: "fixture".into(),
             binary_path: "/usr/bin/curl".into(),
             provider_credentials: Some(self.state.clone()),
@@ -548,6 +550,188 @@ fn assert_authorization(request: &str, audience: &str) {
         !request.contains("stale-inert-value"),
         "stale header removed"
     );
+}
+
+#[tokio::test]
+async fn websocket_fallback_in_audit_forwards_without_denied_grant() {
+    let mut rest = route("rest", "/api/**");
+    rest.enforcement = "audit";
+    let mut ws = route("ws", "/api/x");
+    ws.protocol = "websocket";
+    let fixture = Fixture::new(
+        &[rest, ws],
+        &[("/api/**", "rest", "http"), ("/api/x", "ws", "socket")],
+        2,
+    );
+    let mut connection = fixture.connect();
+    let response = connection.exchange("POST", "/api/x", false).await;
+    let capture = connection.finish().await;
+    assert!(response.starts_with("HTTP/1.1 204"), "{response}");
+    assert_eq!(capture.requests.len(), 1);
+    assert_no_authorization(&capture);
+    fixture.resolver.assert_calls(&[]);
+}
+
+#[tokio::test]
+async fn websocket_upgrade_after_rest_get_switches_grant_on_keepalive() {
+    for enforcement in ["enforce", "audit"] {
+        let mut ws = route("ws", "/api/x");
+        ws.protocol = "websocket";
+        let mut rest = route("rest", "/api/**");
+        rest.enforcement = enforcement;
+        let fixture = Fixture::new(
+            &[rest, ws],
+            &[("/api/**", "rest", "http"), ("/api/x", "ws", "socket")],
+            2,
+        );
+        let mut connection = fixture.connect();
+        let response = connection.exchange("GET", "/api/x", false).await;
+        assert!(response.starts_with("HTTP/1.1 204"), "{response}");
+        let upgrade = format!(
+            "GET /api/x HTTP/1.1\r\nHost: {HOST}:{PORT}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+        );
+        connection.app.write_all(upgrade.as_bytes()).await.unwrap();
+        let response = connection.response().await;
+        assert!(response.starts_with("HTTP/1.1 204"), "{response}");
+        let capture = connection.finish().await;
+        assert_eq!(capture.requests.len(), 2);
+        assert_authorization(&capture.requests[0], "http");
+        assert_authorization(&capture.requests[1], "socket");
+
+        let mut connection = fixture.connect();
+        let malformed = upgrade.replace("Sec-WebSocket-Version: 13", "Sec-WebSocket-Version: 12");
+        connection
+            .app
+            .write_all(malformed.as_bytes())
+            .await
+            .unwrap();
+        let response = connection.response().await;
+        assert!(response.starts_with("HTTP/1.1 403"), "{response}");
+        assert_eq!(connection.finish().await.bytes_seen, 0);
+        fixture.resolver.assert_calls(&[
+            (&fixture.grant_key("/api/**", "rest"), "http"),
+            (&fixture.grant_key("/api/x", "ws"), "socket"),
+        ]);
+    }
+}
+
+#[tokio::test]
+async fn websocket_and_http_share_a_path_with_separate_credential_admission() {
+    for (websocket, rest_fallback, method, allowed) in [
+        (true, true, "GET", true),
+        (false, true, "POST", true),
+        (false, true, "GET", false),
+        (false, true, "WEBSOCKET_TEXT", false),
+        (false, false, "POST", false),
+    ] {
+        let mut ws = route("ws", "/api/responses");
+        ws.protocol = "websocket";
+        ws.method = "*";
+        let mut rest = route("rest", "/api/**");
+        rest.method = "POST";
+        let routes = if rest_fallback {
+            vec![rest, ws]
+        } else {
+            vec![ws]
+        };
+        let fixture = Fixture::new(
+            &routes,
+            &[("/api/**", "rest", "rest"), ("/api/responses", "ws", "ws")],
+            routes.len(),
+        );
+        let configs = fixture.configs.clone();
+        let engine = fixture
+            .engine
+            .clone_engine_for_tunnel(fixture.generation)
+            .unwrap();
+        let ctx = L7EvalContext {
+            host: HOST.into(),
+            port: PORT,
+            // Credentials are delivered only over upstream TLS.
+            request_default_port: Some(443),
+            binary_path: "/usr/bin/curl".into(),
+            provider_credentials: Some(fixture.state.clone()),
+            token_grant_resolver: Some(fixture.resolver.clone()),
+            ..Default::default()
+        };
+        let (mut app, mut client) = tokio::io::duplex(8192);
+        let (mut relay_upstream, mut upstream) = tokio::io::duplex(8192);
+        let relay = tokio::spawn(async move {
+            relay_with_route_selection(&configs, engine, &mut client, &mut relay_upstream, &ctx)
+                .await
+        });
+        let upgrade = if websocket {
+            "Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n"
+        } else {
+            ""
+        };
+        app.write_all(format!("{method} /api/responses HTTP/1.1\r\nHost: {HOST}:{PORT}\r\n{upgrade}Content-Length: 0\r\n\r\n").as_bytes()).await.unwrap();
+        if allowed {
+            let forwarded = String::from_utf8(read_header(&mut upstream).await).unwrap();
+            assert!(forwarded.starts_with(&format!("{method} /api/responses HTTP/1.1")));
+            assert_authorization(&forwarded, if websocket { "ws" } else { "rest" });
+            if websocket {
+                upstream.write_all(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n").await.unwrap();
+                assert!(
+                    String::from_utf8(read_header(&mut app).await)
+                        .unwrap()
+                        .starts_with("HTTP/1.1 101")
+                );
+                app.write_all(b"\x81\x85\x00\x00\x00\x00hello")
+                    .await
+                    .unwrap();
+                let frame = timeout(
+                    WAIT,
+                    crate::l7::websocket::read_frame_for_test(&mut upstream),
+                )
+                .await
+                .unwrap();
+                assert_eq!(frame[0], 0x81);
+                assert_eq!(frame[1], 0x85);
+                let payload: Vec<_> = frame[6..]
+                    .iter()
+                    .enumerate()
+                    .map(|(i, byte)| byte ^ frame[2 + i % 4])
+                    .collect();
+                assert_eq!(payload, b"hello");
+            } else {
+                upstream
+                    .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
+                    .await
+                    .unwrap();
+                assert!(
+                    String::from_utf8(read_header(&mut app).await)
+                        .unwrap()
+                        .starts_with("HTTP/1.1 204")
+                );
+            }
+            fixture.resolver.assert_calls(&[(
+                &fixture.grant_key(
+                    if websocket {
+                        "/api/responses"
+                    } else {
+                        "/api/**"
+                    },
+                    if websocket { "ws" } else { "rest" },
+                ),
+                if websocket { "ws" } else { "rest" },
+            )]);
+        } else {
+            assert!(
+                String::from_utf8(read_header(&mut app).await)
+                    .unwrap()
+                    .starts_with("HTTP/1.1 403")
+            );
+            assert!(
+                read_header(&mut upstream).await.is_empty(),
+                "denied requests never reach upstream"
+            );
+            fixture.resolver.assert_calls(&[]);
+        }
+        drop(app);
+        drop(upstream);
+        timeout(WAIT, relay).await.unwrap().unwrap().unwrap();
+    }
 }
 
 fn assert_no_authorization(capture: &Capture) {
@@ -826,85 +1010,6 @@ async fn missing_grant_owner_metadata_rejects_only_matching_requests() {
 }
 
 #[tokio::test]
-async fn paired_websocket_requires_explicit_rest_sibling_for_fallback() {
-    for paired in [false, true] {
-        let mut routes = vec![
-            Route {
-                method: "POST",
-                ..route("broad", "/api/**")
-            },
-            Route {
-                protocol: "websocket",
-                ..route("ws", "/api/responses")
-            },
-        ];
-        if paired {
-            routes.push(route("rest", "/api/responses"));
-        }
-        let fixture = Fixture::new(&routes, &[("/api/**", "broad", "provider")], routes.len());
-        let mut connection = fixture.connect();
-        let response = connection.exchange_body("/api/responses", b"{}").await;
-        let capture = connection.finish().await;
-        if paired {
-            assert!(response.starts_with("HTTP/1.1 204"), "{response}");
-            assert_authorization(&capture.requests[0], "provider");
-        } else {
-            assert!(response.starts_with("HTTP/1.1 403"), "{response}");
-            assert_eq!(capture.bytes_seen, 0);
-            fixture.resolver.assert_calls(&[]);
-        }
-    }
-}
-
-#[tokio::test]
-async fn paired_websocket_and_rest_select_only_the_admitting_grant() {
-    for reverse in [false, true] {
-        let mut fixture = Fixture::new(
-            &[
-                Route {
-                    method: "POST",
-                    ..route("http", "/x")
-                },
-                Route {
-                    protocol: "websocket",
-                    ..route("ws", "/x")
-                },
-            ],
-            &[("/x", "http", "aud-rest"), ("/x", "ws", "aud-ws")],
-            2,
-        );
-        if reverse {
-            fixture.configs.reverse();
-        }
-        for (method, extra, audience) in [
-            ("POST", "", Some("aud-rest")),
-            ("GET", "", None),
-            ("GET", "Connection: Upgrade\r\nUpgrade: websocket\r\n", None),
-            (
-                "GET",
-                "Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n",
-                Some("aud-ws"),
-            ),
-        ] {
-            let mut connection = fixture.connect();
-            let request =
-                format!("{method} /x HTTP/1.1\r\nHost: {HOST}\r\n{extra}Content-Length: 0\r\n\r\n");
-            connection.app.write_all(request.as_bytes()).await.unwrap();
-            let response = connection.response().await;
-            let capture = connection.finish().await;
-            if let Some(audience) = audience {
-                assert!(response.starts_with("HTTP/1.1 204"), "{response}");
-                assert_eq!(capture.requests.len(), 1);
-                assert_authorization(&capture.requests[0], audience);
-            } else {
-                assert!(response.starts_with("HTTP/1.1 403"), "{response}");
-                assert_eq!(capture.bytes_seen, 0);
-            }
-        }
-    }
-}
-
-#[tokio::test]
 async fn route_selected_grants_follow_a_b_a_on_one_connection() {
     let fixture = Fixture::new(
         &[route("a", "/a/**"), route("b", "/b/**")],
@@ -1016,6 +1121,29 @@ async fn equal_selector_does_not_authorize_another_binarys_grant() {
     assert_eq!(capture.requests.len(), 1);
     fixture.resolver.assert_calls(&[]);
     assert_no_authorization(&capture);
+}
+
+#[tokio::test]
+async fn plaintext_inspected_relay_refuses_a_selected_grant_before_mint_or_write() {
+    for routes in [
+        vec![route("a", "/a/**")],
+        vec![route("a", "/a/**"), route("b", "/b/**")],
+    ] {
+        let mut fixture = Fixture::new(&routes, &[("/a/private/**", "a", "aud-a")], routes.len());
+        fixture.transport_default_port = 80;
+        let mut connection = fixture.connect();
+        let public = connection.exchange("GET", "/a/public", false).await;
+        let private = connection.exchange("GET", "/a/private/item", false).await;
+        let capture = connection.finish().await;
+
+        assert!(public.starts_with("HTTP/1.1 204"), "{public}");
+        assert!(private.starts_with("HTTP/1.1 502"), "{private}");
+        fixture.resolver.assert_calls(&[]);
+        assert_eq!(capture.requests.len(), 1);
+        assert!(capture.requests[0].starts_with("GET /a/public HTTP/1.1\r\n"));
+        assert_no_authorization(&capture);
+        assert_eq!(capture.bytes_seen, capture.requests[0].len());
+    }
 }
 
 #[tokio::test]
@@ -1498,7 +1626,7 @@ fn body_protocol_context(
         .iter()
         .map(|config| crate::l7::parse_l7_config(config).expect("body endpoint config"))
         .collect::<Vec<_>>();
-    let config = select_l7_config_for_path(&configs, target, false)
+    let config = select_l7_config_for_request(&configs, target, false)
         .expect("selected body endpoint")
         .clone();
     let tunnel = engine
@@ -1507,7 +1635,7 @@ fn body_protocol_context(
     let ctx = L7EvalContext {
         host: HOST.into(),
         port: PORT,
-        request_default_port: Some(PORT),
+        request_default_port: Some(443),
         binary_path: "/usr/bin/curl".into(),
         policy_name: "body_api".into(),
         ..Default::default()
@@ -1559,7 +1687,7 @@ fn jsonrpc_batch_requires_one_owner_to_admit_every_member() {
         assert!(jsonrpc.is_batch && jsonrpc.error.is_none());
         assert_eq!(jsonrpc.calls.len(), 2);
         let info = L7RequestInfo {
-            websocket: false,
+            is_websocket: false,
             action: request.action.clone(),
             target: request.target.clone(),
             query_params: HashMap::new(),
@@ -1608,7 +1736,7 @@ async fn transformed_jsonrpc_body_selects_final_operation_owner() {
     let final_body = br#"{"jsonrpc":"2.0","id":1,"method":"readTransformed"}"#;
     let original = body_request("/api/rpc", original_body);
     let info = L7RequestInfo {
-        websocket: false,
+        is_websocket: false,
         action: original.action.clone(),
         target: original.target.clone(),
         query_params: HashMap::new(),
