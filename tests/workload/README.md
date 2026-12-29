@@ -15,8 +15,19 @@ specific build, append `:<full-commit-sha>` to the repository name.
 Set `OPENSHELL_TEST_PYTHON_IMAGE` or `OPENSHELL_TEST_MCP_CONFORMANCE_IMAGE`
 to a complete image reference to override the default. Offline tmachine
 installers use these overrides to select preloaded `openshell/<name>:dev`
-images built from the checkout. For MCP, use the sandbox image and
+images. For MCP, use the sandbox image and
 [host runner](../suites/features/mcp-conformance/README.md#running) from the same build.
+
+In GitHub Actions, `workload-images archive` first tries the immutable
+`inputs-<hash>` tag for each Docker context and its build arguments. The
+publisher keeps the first build for those inputs. If the pull fails (including
+on a new input hash), CI builds that image from the checkout. Local runs
+always build. Both paths save the same `:dev` archives and extract the MCP
+host runner from the selected image before the guest starts.
+
+To refresh Node, update the multi-platform digest in the MCP Dockerfile.
+Check that `mirror.gcr.io/library/node:22-bookworm-slim` serves the Docker
+Hub digest for both Linux amd64 and arm64.
 
 ## Add a suite image
 
