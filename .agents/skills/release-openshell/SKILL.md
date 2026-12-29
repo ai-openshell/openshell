@@ -53,5 +53,3 @@ After stable publication, follow the [desktop and SDK follow-up checklist](../re
 ## SDK releases
 
 The Go, Python, and TypeScript SDKs publish from [sdk-go](https://github.com/ai-openshell/sdk-go), [sdk-python](https://github.com/ai-openshell/sdk-python), and [sdk-typescript](https://github.com/ai-openshell/sdk-typescript). Their hourly `core-watch.yml` workflows propose core-tag update PRs; merging a stable pin to each SDK's `main` starts its release workflow. Pre-release pins do not publish SDK releases. Follow Tuesday step 6 of the release-captain checklist through PR review, merge, and registry verification; core publication alone does not complete SDK releases.
-
-Core no longer builds or publishes the Python SDK. Stable, prerelease, and rolling `dev` GitHub Releases carry no wheel, and nothing in core publishes to PyPI. `openshell` `0.1.7` is the last core-built wheel.

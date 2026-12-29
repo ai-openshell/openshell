@@ -178,62 +178,11 @@ git worktree remove --force "$wt"
 
    On failure, use desktop's `MAINTAINERS.md` or recent contributors to identify an owner, then follow [Captain's responsibilities](#captains-responsibilities). Record the bump as blocked.
 
-6. **Follow the SDK bumps and releases.** All three SDK repositories run `core-watch.yml` hourly at minute 17 UTC and accept an explicit `tag` input on manual dispatch. They propose branch `core/<tag>`, labeled `core-bump` plus `stable` or `prerelease`, update the pin, regenerate bindings, and refresh vendored core files. Read the current workflows and scripts before recovery: [Go automation](https://github.com/ai-openshell/sdk-go/tree/main/hack/automation), [Python automation](https://github.com/ai-openshell/sdk-python/tree/main/hack), and [TypeScript automation](https://github.com/ai-openshell/sdk-typescript/tree/main/hack).
+6. **Follow the SDK bumps and releases.** [sdk-go](https://github.com/ai-openshell/sdk-go), [sdk-python](https://github.com/ai-openshell/sdk-python), and [sdk-typescript](https://github.com/ai-openshell/sdk-typescript) run `core-watch.yml` hourly to open `core/<tag>` bump PRs. For each repository, find the PR for the exact core `$VERSION`, review its pin and generated changes, and check its own build and E2E CI. After approval under Guardrails, approve and follow that repository's merge policy. Go can automatically merge qualifying stable bumps with no proto changes when `CORE_AUTO_MERGE` is `on`; Python and TypeScript need review.
 
-   | Repository | Core pin | Workflow after a stable pin merges to `main` | Publication |
-   |---|---|---|---|
-   | `ai-openshell/sdk-go` | `buf.gen.yaml`, `inputs[0].tag` | `release-tag.yml` | Matching `vX.Y.Z` tag and GitHub Release; requests the version from the Go module proxy |
-   | `ai-openshell/sdk-python` | `mise.toml`, `OPENSHELL_CORE_REF` | `release.yml` | Matching tag, wheel and sdist on PyPI as `openshell`, then GitHub Release with files and checksums |
-   | `ai-openshell/sdk-typescript` | `mise.toml`, `OPENSHELL_CORE_REF` | `release.yml` | Matching tag, `@ai-openshell/sdk` on npm, then GitHub Release with tarball and checksum |
+   Merging a stable pin to SDK `main` starts `release-tag.yml` for Go or `release.yml` for Python and TypeScript. Follow the run for the SDK merge commit, then verify the matching tag, published GitHub Release, expected assets, and exact version on the Go module proxy, PyPI (`openshell`), or npm (`@ai-openshell/sdk`). Pre-release pins do not publish SDK releases. Hand failures to an acknowledged SDK owner as described in Captain's responsibilities.
 
-   For each repository, set `SDK_REPO` from the table and use the stable core `$VERSION` being released, rather than the latest available tag:
-
-   ```shell
-   SDK_REPO=ai-openshell/sdk-python
-   gh run list --repo "$SDK_REPO" --workflow core-watch.yml --limit 3
-   gh pr list --repo "$SDK_REPO" --head "core/$VERSION" --state all --json number,state,url,headRefOid,mergedAt
-   ```
-
-   If no proposal exists, inspect `core-watch` logs and the pin on `main`. After approval under Guardrails, dispatch the exact tag and watch that run:
-
-   ```shell
-   gh workflow run core-watch.yml --repo "$SDK_REPO" --ref main -f tag="$VERSION"
-   ```
-
-   An earlier closed proposal is deliberately skipped, not reopened, by these scripts. Go also skips an existing `core/<tag>` branch even without a PR. Resolve those cases with an SDK maintainer rather than repeatedly dispatching or deleting branches. If the pin has already advanced, record that and coordinate the intended version; do not regress the pin just to recreate an old bump.
-
-   Inspect each open proposal's pin, regenerated bindings, proto diff, vendored files, current head, and required checks:
-
-   ```shell
-   PR=<sdk-pr-number>
-   gh pr view "$PR" --repo "$SDK_REPO" --json url,state,headRefOid,reviewDecision,autoMergeRequest
-   gh pr diff "$PR" --repo "$SDK_REPO"
-   gh pr checks "$PR" --repo "$SDK_REPO" --required
-   ```
-
-   A green `core-watch` run only means proposal processing succeeded. Check the proposal's own build and E2E CI against its pin. Python and TypeScript's `OpenShell / Maintainer Approval` gate may await a review on the current head; distinguish it from failing build or test CI. After approval under Guardrails, approve and follow the repository's normal merge policy. Proto changes may need SDK implementation work before the bump is ready; arrange an acknowledged owner rather than merging incomplete bindings or wrappers to meet the core release date.
-
-   Go's optional merge job runs only when `CORE_AUTO_MERGE` is `on`. It accepts only stable proposals with no proto changes, exactly the expected pin edits, valid bump-App provenance, passing checks including E2E, and no `hold` label. Do not assume it is enabled or that every stable proposal qualifies. Python and TypeScript's watchers open proposals without this merge job.
-
-   After each stable bump merges, find its release run by the **SDK merge SHA**, not the core SHA. Set `SDK_WORKFLOW=release-tag.yml` for Go, or `release.yml` for Python and TypeScript:
-
-   ```shell
-   SDK_SHA=$(gh pr view "$PR" --repo "$SDK_REPO" --json mergeCommit --jq .mergeCommit.oid)
-   SDK_WORKFLOW=release.yml
-   gh run list --repo "$SDK_REPO" --workflow "$SDK_WORKFLOW" --commit "$SDK_SHA"
-   gh release view "$VERSION" --repo "$SDK_REPO" --json url,isDraft,isPrerelease,assets
-   gh api "repos/$SDK_REPO/commits/$VERSION" --jq .sha
-   ```
-
-   Verify the SDK tag points to the intended SDK commit, the release is published (not a draft or prerelease), and the expected assets are present. Go publishes no wheel or npm tarball. Confirm the exact package version is available from the relevant registry as well:
-
-   ```shell
-   curl --fail --silent --show-error "https://proxy.golang.org/github.com/ai-openshell/sdk-go/@v/$VERSION.info" | jq '{Version, Time}'
-   curl --fail --silent --show-error "https://pypi.org/pypi/openshell/${VERSION#v}/json" | jq '{version: .info.version, files: [.urls[].filename]}'
-   npm view "@ai-openshell/sdk@${VERSION#v}" version --registry=https://registry.npmjs.org
-   ```
-
-   Registry checks are language-specific; run each for its corresponding SDK. Core does not publish these packages. Pre-release pins create no SDK release, and pushing an SDK tag does not start Python or TypeScript publication. Follow Recovery if a stable merge did not produce a release, or if publication failed.
+   If a bump is missing, inspect `core-watch` logs and existing open or closed proposals first. After approval, request the exact tag with `gh workflow run core-watch.yml --repo "$SDK_REPO" --ref main -f tag="$VERSION"`. For this command and Recovery, set `SDK_REPO` to the SDK repository, `SDK_SHA` to its intended merged commit on `main`, and `SDK_WORKFLOW` to its release workflow above. See Recovery for skipped proposals or failed publication.
 
 7. **Close the loop.** Draft a short reply to the coordination thread. Point to the release notes rather than repeating them:
 
@@ -277,7 +226,7 @@ git worktree remove --force "$wt"
 | Code defect or `Cargo Deny` advisory | Rerunning won't help. Fix it in a new `-pre.N` (Monday step 3). |
 | Desktop bump missing or skipped | Check the bump run logs for missing `test-inputs:<core-sha>` or update failures. Scheduled runs skip closed bumps and revisions not ahead of the current pin. After resolving the cause, retry using [Tuesday step 5](#tuesday-cut-the-release)'s explicit-tag dispatch. |
 | Desktop bump workflow or PR CI failed | Follow [Captain's responsibilities](#captains-responsibilities). |
-| SDK bump missing or skipped | Inspect that repository's `core-watch.yml` run, current pin, existing `core/<tag>` branch, and open or closed proposals. Use Tuesday step 6's explicit-tag dispatch only after resolving the cause and obtaining approval. |
+| SDK bump missing or skipped | Inspect `core-watch.yml` logs, the current pin, and existing proposals. Closed proposals are deliberately skipped; Go also skips an existing `core/<tag>` branch without a PR. Resolve these cases with an SDK maintainer without regressing a newer pin, then use Tuesday step 6's explicit-tag dispatch after approval. |
 | SDK stable bump merged but release did not start | Confirm the stable pin at the intended SDK commit on `main` and inspect the push-triggered release run. After approval with the exact SDK SHA, dispatch `gh workflow run "$SDK_WORKFLOW" --repo "$SDK_REPO" --ref main -f sha="$SDK_SHA"`. Do not push or move tags by hand. |
 | SDK release partially published | Inspect registry state and all jobs first. After approval, rerun only the failed jobs with `gh run rerun <run-id> --repo "$SDK_REPO" --failed`; never repeat successful uploads. Python and TypeScript publish their GitHub Release last, so a missing published GitHub Release does not mean PyPI or npm is empty. If required artifacts expired or the publication state is unclear, arrange recovery with an SDK maintainer. SDK tags never move. |
 | SDK bump CI or release failed | Follow [Captain's responsibilities](#captains-responsibilities); record the lagging version, failure, and acknowledged owner. |
