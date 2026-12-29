@@ -14087,6 +14087,69 @@ network_policies:
     }
 
     #[tokio::test]
+    async fn websocket_messages_ignore_rest_rules_on_the_same_path() {
+        for allow_text in [false, true] {
+            let text_rule = if allow_text {
+                "- allow: {method: WEBSOCKET_TEXT, path: /x}"
+            } else {
+                ""
+            };
+            let data = format!(
+                r"
+network_policies:
+  api:
+    name: api
+    binaries: [{{path: /usr/bin/python3}}]
+    endpoints:
+      - host: api.example.test
+        port: 8000
+        path: /x
+        protocol: websocket
+        enforcement: enforce
+        rules:
+          - allow: {{method: GET, path: /x}}
+          {text_rule}
+      - host: api.example.test
+        port: 8000
+        path: /x
+        protocol: rest
+        enforcement: enforce
+        rules:
+          - allow: {{method: '*', path: /x}}
+"
+            );
+            let (configs, engine, ctx) =
+                two_endpoint_route_configs(&data, "api.example.test", "api");
+            let scenario = run_upgrade_scenario(
+                b"GET /x HTTP/1.1\r\nHost: api.example.test:8000\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+                b"hello",
+                move |mut client, mut upstream| tokio::spawn(async move {
+                    relay_with_route_selection(&configs, engine, &mut client, &mut upstream, &ctx).await
+                }),
+            ).await;
+            assert!(
+                scenario.response.starts_with("HTTP/1.1 101"),
+                "{}",
+                scenario.response
+            );
+            let bytes = scenario.upstream_seen;
+            let start = bytes.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+            let mut frames = &bytes[start..];
+            if allow_text {
+                assert_eq!(
+                    read_text_frame(&mut frames).await.unwrap(),
+                    (true, "hello".into())
+                );
+            } else {
+                assert!(
+                    frames.is_empty() || frames[0] & 0xf == 8,
+                    "only a close frame is allowed"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn route_selected_rest_websocket_upgrade_is_refused_beside_mcp() {
         // Both per-request protocols refuse upgrades on their selected path.
         let (configs, tunnel_engine, ctx) = jsonrpc_and_rest_route_configs("mcp", "enforce");

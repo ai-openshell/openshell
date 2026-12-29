@@ -76,22 +76,6 @@ pub fn path_specificity(pattern: &str) -> usize {
     pattern.chars().filter(|c| *c != '*').count()
 }
 
-/// Select the most specific matching endpoint, retaining the last match on ties.
-///
-/// Specificity counts non-asterisk characters in the endpoint's path selector.
-/// Callers filter candidates for protocol and connection eligibility first.
-#[must_use]
-pub fn select_most_specific<'a, T: 'a>(
-    endpoints: impl IntoIterator<Item = &'a T>,
-    path: &str,
-    selector: impl Fn(&T) -> &str,
-) -> Option<&'a T> {
-    endpoints
-        .into_iter()
-        .filter(|endpoint| matches(selector(endpoint), path))
-        .max_by_key(|endpoint| path_specificity(selector(endpoint)))
-}
-
 /// Why [`select_http_route`] selected no endpoint.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RouteMiss {
@@ -114,8 +98,12 @@ impl RouteMiss {
     }
 }
 
+/// Select the endpoint with the most specific matching path.
+///
 /// Ordinary HTTP skips WebSocket routes. Upgrades retain all inspectors so
-/// that a more specific HTTP route can still refuse the upgrade.
+/// that a more specific HTTP route can still refuse the upgrade. When a REST
+/// and a WebSocket route share one path, the WebSocket route takes the upgrade.
+/// Other ties retain the last match.
 ///
 /// # Errors
 ///
@@ -128,14 +116,20 @@ pub fn select_http_route<'a, T: 'a>(
     websocket_route: impl Fn(&T) -> bool,
 ) -> Result<&'a T, RouteMiss> {
     let mut skipped_match = false;
-    let eligible = endpoints.into_iter().filter(|endpoint| {
-        let eligible = is_websocket || !websocket_route(endpoint);
-        if !eligible && !skipped_match {
-            skipped_match = matches(selector(endpoint), path);
-        }
-        eligible
-    });
-    let selected = select_most_specific(eligible, path, &selector);
+    let selected = endpoints
+        .into_iter()
+        .filter(|endpoint| {
+            let eligible = is_websocket || !websocket_route(endpoint);
+            let matched = matches(selector(endpoint), path);
+            skipped_match |= matched && !eligible;
+            matched && eligible
+        })
+        .max_by_key(|endpoint| {
+            (
+                path_specificity(selector(endpoint)),
+                websocket_route(endpoint),
+            )
+        });
     selected.ok_or(if skipped_match {
         RouteMiss::WebSocketUpgradeRequired
     } else {
@@ -145,7 +139,7 @@ pub fn select_http_route<'a, T: 'a>(
 
 #[cfg(test)]
 mod tests {
-    use super::{EndpointPathPattern, RouteMiss, matches, select_http_route, select_most_specific};
+    use super::{EndpointPathPattern, RouteMiss, matches, select_http_route};
 
     #[test]
     fn a_route_miss_names_the_websocket_endpoints_it_skipped() {
@@ -190,6 +184,28 @@ mod tests {
     }
 
     #[test]
+    fn endpoints_sharing_a_path_are_selected_by_transport() {
+        let rest = ("rest", "/api/ws");
+        let websocket = ("websocket", "/api/ws");
+        for endpoints in [[rest, websocket], [websocket, rest]] {
+            for (is_websocket, expected) in [(true, "websocket"), (false, "rest")] {
+                let selected = select_http_route(
+                    &endpoints,
+                    "/api/ws",
+                    is_websocket,
+                    |endpoint| endpoint.1,
+                    |endpoint| endpoint.0 == "websocket",
+                );
+                assert_eq!(
+                    selected.map(|endpoint| endpoint.0),
+                    Ok(expected),
+                    "{endpoints:?} is_websocket={is_websocket}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn route_selection_preserves_specificity_and_ties() {
         let endpoints = [
             ("rest", ""),
@@ -204,10 +220,10 @@ mod tests {
             ("/services/tools/read", "mcp-last"),
             ("/unrelated/exact", "graphql"),
         ] {
-            let selected = select_most_specific(&endpoints, path, |endpoint| endpoint.1).unwrap();
-            assert_eq!(selected.0, protocol, "route {path}");
+            let selected =
+                select_http_route(&endpoints, path, false, |endpoint| endpoint.1, |_| false);
+            assert_eq!(selected.unwrap().0, protocol, "route {path}");
         }
-        assert!(select_most_specific(&endpoints[1..], "/public", |endpoint| endpoint.1).is_none());
     }
 
     #[test]

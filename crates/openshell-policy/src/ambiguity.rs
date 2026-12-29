@@ -57,7 +57,9 @@ struct EndpointRef<'a> {
 /// contributed by multiple compatible endpoints. Metadata used to establish
 /// or parse a connection must agree whenever equally specific endpoint host,
 /// port, and (for request-specific metadata) path selectors can match the
-/// same request. When a host-naming endpoint overlaps a hostless one, the
+/// same request. A REST and a WebSocket endpoint with identical selectors may
+/// differ in protocol, because the request's transport selects one of them.
+/// When a host-naming endpoint overlaps a hostless one, the
 /// host-naming endpoint owns its host's `allowed_ips` and supplies the
 /// remaining metadata, which must remain at least as restrictive.
 #[must_use]
@@ -393,14 +395,31 @@ fn endpoint_contributes_request_pipeline_metadata(endpoint: &NetworkEndpoint) ->
         || endpoint.credential_binding.is_some()
 }
 
+/// True for a REST and a WebSocket endpoint with the same host, ports, and path.
+///
+/// Ordinary HTTP uses the REST endpoint. WebSocket upgrades and messages use
+/// the WebSocket endpoint.
+pub fn is_rest_websocket_pair(left: &NetworkEndpoint, right: &NetworkEndpoint) -> bool {
+    let protocols = |rest: &NetworkEndpoint, websocket: &NetworkEndpoint| {
+        rest.protocol.eq_ignore_ascii_case("rest")
+            && websocket.protocol.eq_ignore_ascii_case("websocket")
+    };
+    (protocols(left, right) || protocols(right, left))
+        && left.host.eq_ignore_ascii_case(&right.host)
+        && left.path == right.path
+        && effective_ports(left) == effective_ports(right)
+}
+
 fn request_pipeline_conflicts(left: &NetworkEndpoint, right: &NetworkEndpoint) -> Vec<String> {
     let mut conflicts = Vec::new();
-    push_conflict(
-        &mut conflicts,
-        "protocol",
-        &normalized_request_protocol(&left.protocol),
-        &normalized_request_protocol(&right.protocol),
-    );
+    if !is_rest_websocket_pair(left, right) {
+        push_conflict(
+            &mut conflicts,
+            "protocol",
+            &normalized_request_protocol(&left.protocol),
+            &normalized_request_protocol(&right.protocol),
+        );
+    }
     push_conflict(
         &mut conflicts,
         "enforcement",
@@ -1094,6 +1113,78 @@ mod tests {
         right.protocol = "rest".to_string();
 
         assert!(find_endpoint_ambiguities(&policy_with(left, right)).is_empty());
+    }
+
+    #[test]
+    fn rest_and_websocket_may_share_only_an_identical_selector() {
+        let mut rest = endpoint("api.example.com", 443);
+        rest.path = "/v1".into();
+        rest.protocol = "rest".into();
+        let websocket = NetworkEndpoint {
+            protocol: "websocket".into(),
+            ..rest.clone()
+        };
+        let conflicts = |left: &NetworkEndpoint, right: &NetworkEndpoint| {
+            find_endpoint_ambiguities(&policy_with(left.clone(), right.clone()))
+                .into_iter()
+                .flat_map(|ambiguity| ambiguity.conflicts)
+                .collect::<Vec<_>>()
+        };
+        assert!(conflicts(&rest, &websocket).is_empty());
+        assert!(conflicts(&websocket, &rest).is_empty());
+
+        for (field, other) in [
+            (
+                "protocol",
+                NetworkEndpoint {
+                    path: "/v?".into(),
+                    ..websocket.clone()
+                },
+            ),
+            (
+                "protocol",
+                NetworkEndpoint {
+                    port: 0,
+                    ports: vec![443, 8443],
+                    ..websocket.clone()
+                },
+            ),
+            (
+                "protocol",
+                NetworkEndpoint {
+                    host: "*.example.com".into(),
+                    ..websocket.clone()
+                },
+            ),
+            (
+                "protocol",
+                NetworkEndpoint {
+                    protocol: "graphql".into(),
+                    ..websocket.clone()
+                },
+            ),
+            (
+                "enforcement",
+                NetworkEndpoint {
+                    enforcement: NetworkEnforcementMode::Enforce as i32,
+                    ..websocket.clone()
+                },
+            ),
+            (
+                "websocket_credential_rewrite",
+                NetworkEndpoint {
+                    websocket_credential_rewrite: true,
+                    ..websocket
+                },
+            ),
+        ] {
+            for found in [conflicts(&rest, &other), conflicts(&other, &rest)] {
+                assert!(
+                    found.len() == 1 && found[0].starts_with(field),
+                    "{field}: {found:?}"
+                );
+            }
+        }
     }
 
     #[test]
