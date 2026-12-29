@@ -12,7 +12,7 @@ release:
   namespace: app-a
 
 tests:
-  - it: requires no Secret reads for warm pool creation recovery or draining
+  - it: grants launch-material reads for shared-supervisor recovery by default
     template: templates/role.yaml
     asserts:
       - contains:
@@ -20,7 +20,15 @@ tests:
           content:
             apiGroups: [""]
             resources: ["secrets"]
-            verbs: ["create", "delete"]
+            verbs: ["create", "get", "delete"]
+      - notExists:
+          path: rules[?(@.resources[0] == "secrets")].verbs[?(@ == "list")]
+      - notExists:
+          path: rules[?(@.resources[0] == "secrets")].verbs[?(@ == "watch")]
+      - notExists:
+          path: rules[?(@.resources[0] == "secrets")].verbs[?(@ == "patch")]
+      - notExists:
+          path: rules[?(@.resources[0] == "secrets")].verbs[?(@ == "update")]
 
   - it: grants supervisor lifecycle and complete stopped-update pod inspection
     template: templates/role.yaml
@@ -58,12 +66,12 @@ tests:
             apiGroups: [""]
             resources: ["persistentvolumeclaims"]
             verbs: ["get"]
-      - notContains:
+      - contains:
           path: rules
           content:
             apiGroups: [""]
             resources: ["secrets"]
-            verbs: ["get"]
+            verbs: ["create", "get", "delete"]
       - notContains:
           path: rules
           content:
@@ -83,7 +91,7 @@ tests:
             resources: ["persistentvolumeclaims"]
             verbs: ["get"]
 
-  - it: grants Secret admission reads only when caller image-pull Secrets are enabled
+  - it: preserves recovery reads when caller image-pull Secrets are enabled
     template: templates/role.yaml
     set:
       gateway.allowDriverConfig: true
@@ -94,26 +102,20 @@ tests:
           content:
             apiGroups: [""]
             resources: ["secrets"]
-            verbs: ["get"]
-      - contains:
-          path: rules
-          content:
-            apiGroups: [""]
-            resources: ["secrets"]
-            verbs: ["create", "delete"]
+            verbs: ["create", "get", "delete"]
 
-  - it: withholds Secret admission reads when caller driver config is disabled
+  - it: preserves recovery reads when caller driver config is disabled
     template: templates/role.yaml
     set:
       gateway.allowDriverConfig: false
       gateway.allowDriverConfigImagePullSecrets: true
     asserts:
-      - notContains:
+      - contains:
           path: rules
           content:
             apiGroups: [""]
             resources: ["secrets"]
-            verbs: ["get"]
+            verbs: ["create", "get", "delete"]
 
   - it: grants generation Secret lifecycle and names no Secrets
     template: templates/role.yaml
@@ -123,7 +125,7 @@ tests:
           content:
             apiGroups: [""]
             resources: ["secrets"]
-            verbs: ["create", "delete"]
+            verbs: ["create", "get", "delete"]
       - notExists:
           path: rules[*].resourceNames
 

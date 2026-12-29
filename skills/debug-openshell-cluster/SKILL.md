@@ -149,17 +149,20 @@ automatically label control-plane resources or disable enforcement as a repair.
 Caller-selected image-pull Secrets (`driver_config.kubernetes.pod.image_pull_secrets`)
 are a separate, strictly opt-in path gated on
 `gatewayConfig."openshell.drivers.kubernetes".allow_driver_config_image_pull_secrets`
-(default false; `gateway.allowDriverConfigImagePullSecrets` in the
-`openshell-workspace` chart).
-Enabling it adds a `get secrets` rule to the sandbox-namespace Role so the driver
-can admit each selected Secret by metadata. Like PVCs, each caller-selected
-Secret must carry the workspace admission labels
+(default false).
+The driver still requires this opt-in and workspace admission labels
 (`openshell.ai/sandbox-attachable=true` and
 `openshell.ai/sandbox-attachable-workspace=<workspace>`); namespace membership
 alone does not grant approval. A selection returning `FailedPrecondition` with
 the flag off, or an unlabeled Secret, is expected enforcement, not a bug.
-Managed mode rejects any non-empty caller selection outright and never grants
-`get secrets` (the managed-mode ClusterRole stays `create`/`delete` only).
+Managed mode rejects any non-empty caller selection outright.
+The charts' namespace Roles grant `create`, `get`, and `delete` on Secrets
+independently of this opt-in because shared-supervisor recovery reads launch
+material by name. Keep gateway TLS, database, and provider Secrets outside sandbox
+namespaces. The workspace chart's `gateway.allowDriverConfigImagePullSecrets`
+value is retained for compatibility and no longer changes RBAC. Managed mode's
+ClusterRole remains `create`/`delete` only; recovery reads there require an
+operator-provided namespace Role and RoleBinding, not cluster-wide Secret access.
 
 For Kubernetes mount-path conflicts, move caller PVC mounts away from
 `/.openshell` and `/run` to a data path such as `/data` or below `/sandbox`.
@@ -1580,6 +1583,13 @@ done
 
 Any `no` result can strand recovery before workload Pod creation. Upgrade the
 OpenShell chart rather than treating missing workload Pods as Pod failures.
+
+A repeated `could not read shared sandbox instance launch material` error with
+`forbidden` means cold-instance recovery cannot read its generation Secret.
+Check the gateway ServiceAccount's `get secrets` permission in that sandbox
+namespace. The gateway and workspace charts grant it through their namespace
+Roles. In managed mode, provide a namespace-scoped Role and RoleBinding for
+recovery reads; the managed-mode ClusterRole deliberately omits Secret reads.
 
 #### Shared supervisor high availability
 

@@ -32,8 +32,11 @@ Keep `sandboxServiceAccount.name` aligned with the gateway chart's
 `gateway.allowDriverConfig=true` in every workspace release so caller-selected
 PVCs can be admitted.
 
-Warm pooling requires no additional workspace Secret-read permissions.
-Preparation and claim recovery use gateway persistence.
+The workspace Role grants `create`, `get`, and `delete` on Secrets.
+Shared-supervisor recovery reads generation launch Secrets by name when the
+pool record is missing. Kubernetes RBAC cannot limit this read to a name prefix,
+so keep gateway TLS, database, and provider Secrets outside workspace namespaces.
+Warm preparation and claim recovery use gateway persistence.
 
 {{ template "chart.valuesSection" . }}
 {{ template "helm-docs.versionFooter" . }}
