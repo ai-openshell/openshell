@@ -54,16 +54,17 @@ let
     inherit (packages) mkPackageLayer;
     # A pinned container image: { name, tag, digest, hash.{aarch64,x86_64} }.
     inherit (guestInputs) image;
+    inherit (library) workload;
     # Core's Ansible tree, for install hooks: "${ansible}/playbooks/...".
     inherit ansible;
   };
   tmachine = pkgs.callPackage ./. { };
   testRunnerUnwrapped = pkgs.callPackage ../runner { };
   library = import ./lib.nix {
+    distroImages = images;
     inherit
       pkgs
       qemu
-      images
       assemble
       tmachine
       testRunnerUnwrapped
@@ -82,6 +83,7 @@ let
       ;
   };
 
+  python = tmachineLib.workload "e2e-python";
   bases = {
     # The stock distro and the boot layers only, with no runtime or other
     # packages: for testing that installing OpenShell's packages pulls in
@@ -97,6 +99,7 @@ let
     ubuntu-docker-rootful = {
       machine = "ubuntu";
       runtime = "docker";
+      images = [ python ];
       rootless = false;
       layers = [
         layers.boot.ubuntu
@@ -111,11 +114,12 @@ let
         layers.baseK3s
       ];
       runtime = "k3s";
-      images = layers.k3sImages;
+      images = layers.k3sImages ++ [ python ];
     };
     fedora-podman-rootful = {
       machine = "fedora";
       runtime = "podman";
+      images = [ python ];
       rootless = false;
       layers = [
         layers.boot.fedora
@@ -126,6 +130,7 @@ let
     fedora-podman-rootless = {
       machine = "fedora";
       runtime = "podman";
+      images = [ python ];
       rootless = true;
       layers = [
         layers.boot.fedora
