@@ -1101,3 +1101,7 @@ Validate chart values that Helm would otherwise accept silently.
 {{- end -}}
 {{- toYaml $app -}}
 {{- end -}}
+
+{{- define "openshell.networkPolicyGuardRole" -}}
+{{- printf "%s-networkpolicy-guard" (include "openshell.clusterRoleName" .) -}}
+{{- end -}}

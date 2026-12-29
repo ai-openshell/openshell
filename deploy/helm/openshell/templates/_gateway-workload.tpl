@@ -97,6 +97,10 @@ spec:
         - name: OPENSHELL_PEER_ENDPOINT
           value: {{ printf "%s://$(OPENSHELL_POD_IP):%d" (ternary "http" "https" (default false .Values.server.disableTls)) (int .Values.service.port) | quote }}
         {{- end }}
+        {{- if eq (get $kubernetesRuntimeConfig "workspace_mode") "managed" }}
+        - name: OPENSHELL_NETWORK_POLICY_GUARD_ROLE
+          value: {{ include "openshell.networkPolicyGuardRole" . | quote }}
+        {{- end }}
         - name: OPENSHELL_SERVICE_ACCOUNT_NAME
           value: {{ include "openshell.serviceAccountName" . | quote }}
         - name: OPENSHELL_PEER_SERVICE_NAME

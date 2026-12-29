@@ -1,0 +1,16 @@
+# SPDX-License-Identifier: Apache-2.0
+
+{{- $config := include "openshell.effectiveKubernetesConfig" . | fromYaml -}}
+{{- if and (include "openshell.clusterRbacCreate" .) (eq (get $config "workspace_mode") "managed") }}
+# Bind only through a RoleBinding in each managed workspace.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ include "openshell.networkPolicyGuardRole" . }}
+  labels:
+    {{- include "openshell.labels" . | nindent 4 }}
+rules:
+  - apiGroups: ["networking.k8s.io"]
+    resources: ["networkpolicies"]
+    verbs: ["list", "watch", "update"]
+{{- end }}

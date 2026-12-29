@@ -1433,7 +1433,8 @@ Find the Sandbox resource by its workspace and sandbox labels. New shared-mode
 Sandbox resources and managed namespaces use hashed names. Managed namespaces
 also carry the workspace label. The driver checks the hashed and legacy names
 with named namespace reads and verifies the ownership labels. Managed namespace
-lifecycle needs namespace get, create, and delete permissions. Operator label
+lifecycle needs namespace get, create, and delete permissions. The guard also
+needs list to recover watches for existing workspaces. Operator label
 discovery also needs namespace list and watch permissions.
 
 ```bash
@@ -1519,6 +1520,22 @@ gateway and supervisor logs for bootstrap build failures, updates missing a
 configuration part, apply failures, or the two-minute bootstrap timeout. Do not
 add gateway credentials to the workload Pod; configuration delivery terminates
 in the separate supervisor.
+
+For a stopped sandbox with `NetworkPolicyDrift`, inspect the policy named by
+`openshell sandbox get <name>`. Look for `NetworkPolicyRepaired` and check for
+a competing controller if the gateway logs a repair budget warning. After
+repair, run `openshell sandbox start <name>`. Do not delete the shared workload
+policy to force a repair.
+
+Check the gateway ServiceAccount's namespaced permissions. In managed mode
+also check the guard RoleBinding and the release-specific ClusterRole it
+references. A forbidden watch leaves the 30-second checks active.
+
+```shell
+kubectl -n <sandbox-namespace> get rolebinding openshell-networkpolicy-guard -o yaml
+kubectl -n <sandbox-namespace> auth can-i watch networkpolicies --as=system:serviceaccount:<gateway-namespace>:<gateway-service-account>
+kubectl -n <sandbox-namespace> auth can-i update networkpolicies --as=system:serviceaccount:<gateway-namespace>:<gateway-service-account>
+```
 
 Inspect all driver-managed resources when a Kubernetes sandbox remains Starting
 or loses readiness:

@@ -11,6 +11,16 @@ release:
   namespace: my-namespace
 
 tests:
+  - it: allows namespaced policy repair without deletion
+    template: templates/role.yaml
+    asserts:
+      - contains:
+          path: rules
+          content:
+            apiGroups: ["networking.k8s.io"]
+            resources: ["networkpolicies"]
+            verbs: ["create", "get", "list", "watch", "update"]
+
   - it: requires no additional Secret reads for template pools by default
     template: templates/role.yaml
     set:

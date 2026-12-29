@@ -80,7 +80,7 @@ rules:
   {{- end }}
   - apiGroups: ["networking.k8s.io"]
     resources: ["networkpolicies"]
-    verbs: ["create", "get"]
+    verbs: ["create", "get", "list", "watch", "update"]
   {{- end }}
   {{- if $additionalCaEnabled }}
   # Immutable, content-addressed destination-CA generations are verified by

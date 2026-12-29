@@ -6217,6 +6217,15 @@ impl ComputeRuntime {
             }
             Some(watch_sandboxes_event::Payload::PlatformEvent(platform_event)) => {
                 if let Some(event) = platform_event.event {
+                    if let Some(events) = network_policy_audit(&platform_event.sandbox_id, &event) {
+                        for record in events {
+                            openshell_ocsf::ocsf_emit!(record);
+                        }
+                        // An idle managed namespace can have an SSH policy but no sandbox.
+                        if platform_event.sandbox_id.is_empty() {
+                            return Ok(());
+                        }
+                    }
                     let event = public_platform_event_from_driver(&event);
                     if !self
                         .supervisor_session_ready(&platform_event.sandbox_id)
@@ -9543,6 +9552,47 @@ fn public_condition_from_driver(condition: &DriverCondition) -> SandboxCondition
     }
 }
 
+/// Only guard writes produce gateway audit records. Kubernetes Events are
+/// operator-supplied text and may reuse any reason, including these two.
+fn network_policy_audit(
+    id: &str,
+    event: &DriverPlatformEvent,
+) -> Option<[openshell_ocsf::OcsfEvent; 2]> {
+    use openshell_ocsf::{
+        ConfigStateChangeBuilder, DetectionFindingBuilder, FindingInfo, SeverityId, StateId,
+        StatusId,
+    };
+
+    if event.source != "openshell-kubernetes" {
+        return None;
+    }
+    let (state, action) = match event.reason.as_str() {
+        "NetworkPolicyRepaired" => (StateId::Enabled, "restored policy"),
+        "NetworkPolicyDrift" => (StateId::Disabled, "suspended sandbox"),
+        _ => return None,
+    };
+    let policy = event.metadata.get("network_policy")?;
+    let namespace = event.metadata.get("namespace")?;
+    let ctx = crate::gateway_ocsf::context(id, "");
+    let message = format!("NetworkPolicy {namespace}/{policy} changed, {action}");
+    let change = ConfigStateChangeBuilder::new(&ctx)
+        .state(state, action)
+        .status(StatusId::Success)
+        .severity(SeverityId::Medium)
+        .message(message.clone())
+        .build();
+    let finding = DetectionFindingBuilder::new(&ctx)
+        .severity(SeverityId::High)
+        .finding_info(FindingInfo::new(
+            "sandbox-network-policy-drift",
+            "Sandbox NetworkPolicy changed",
+        ))
+        .evidence_pairs(&[("namespace", namespace), ("network_policy", policy)])
+        .message(message)
+        .build();
+    Some([change, finding])
+}
+
 fn public_platform_event_from_driver(event: &DriverPlatformEvent) -> PlatformEvent {
     PlatformEvent {
         provenance: openshell_core::proto::SandboxLogProvenance::Live as i32,
@@ -9878,6 +9928,7 @@ fn is_terminal_failure_reason(reason: &str) -> bool {
     let reason = reason.to_ascii_lowercase();
     let transient_reasons = [
         "reconcilererror",
+        "networkpolicydrift",
         "dependenciesnotready",
         "supervisornotconnected",
         "starting",
@@ -14998,6 +15049,36 @@ mod tests {
                 !is_terminal_failure_reason(reason),
                 "Expected transient (non-terminal) for reason={reason}, message={message}"
             );
+        }
+    }
+
+    #[test]
+    fn network_policy_drift_is_restartable_and_only_guard_writes_are_audited() {
+        let mut status = make_driver_status(make_driver_condition(
+            "NetworkPolicyDrift",
+            "policy changed",
+        ));
+        assert_ne!(derive_phase(Some(&status)), SandboxPhase::Error);
+        status.conditions.push(DriverCondition {
+            r#type: "Suspended".into(),
+            status: "True".into(),
+            ..Default::default()
+        });
+        assert_eq!(derive_phase(Some(&status)), SandboxPhase::Stopped);
+        for reason in ["NetworkPolicyDrift", "NetworkPolicyRepaired"] {
+            let mut event = DriverPlatformEvent {
+                source: "kubernetes".into(),
+                reason: reason.into(),
+                metadata: [
+                    ("namespace".into(), "ns".into()),
+                    ("network_policy".into(), "test-policy".into()),
+                ]
+                .into(),
+                ..Default::default()
+            };
+            assert!(network_policy_audit("id", &event).is_none());
+            event.source = "openshell-kubernetes".into();
+            assert!(network_policy_audit("id", &event).is_some());
         }
     }
 

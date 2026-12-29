@@ -123,6 +123,28 @@ them. The cluster CNI must enforce ingress and egress `NetworkPolicy` for every
 sandbox namespace. Kubernetes accepts policy objects without confirming
 enforcement, so operators must verify CNI support before running sandboxes.
 
+### NetworkPolicy recovery
+
+The driver watches its policies in each sandbox namespace. On a change it
+reads the current object by name. A relist and the 30-second check cover
+missed events, including objects that lost their labels. The driver renders
+`openshell-sandbox-workloads`, `openshell-sandbox-supervisors`, dedicated
+`os-control-<id>` or shared `os-shared-control-<id>` rules, and managed
+`openshell-sandbox-ssh` when enabled. It leaves other policies alone.
+
+The guard uses the current resource version for replacements and checks the
+Sandbox owner before recreating a missing control policy. It limits writes to
+five attempts per policy per minute. A changed rule suspends affected
+generations. The workload and control bindings also detect a changed UID or
+generation after repair. A successful repair or suspension produces a platform
+event and gateway OCSF records. A label repair alone preserves the generation.
+
+Roll out a render change in two adjacent releases. First accept both trusted
+specifications while continuing to write the old one. Switch writes in the
+next release and announce the one-time suspension in its release notes.
+Never use the diagnostic `openshell.ai/rendered-by` annotation to accept a
+policy. Keep the boundary port consistent across gateway replicas.
+
 ### Control connection direction
 
 Every new runtime generation uses `runtime-initiated` control. The Sandbox

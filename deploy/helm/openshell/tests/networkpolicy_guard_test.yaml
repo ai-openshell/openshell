@@ -1,0 +1,32 @@
+# SPDX-License-Identifier: Apache-2.0
+suite: Managed workspace network policy guard
+templates:
+  - templates/networkpolicy-guard-clusterrole.yaml
+release:
+  name: openshell
+  namespace: my-namespace
+tests:
+  - it: renders only the additional namespaced verbs in managed mode
+    set:
+      server.drivers.kubernetes.workspaceMode: managed
+    asserts:
+      - equal:
+          path: metadata.name
+          value: openshell-node-reader-my-namespace-networkpolicy-guard
+      - equal:
+          path: rules
+          value:
+            - apiGroups: ["networking.k8s.io"]
+              resources: ["networkpolicies"]
+              verbs: ["list", "watch", "update"]
+  - it: omits the guard role in shared mode
+    asserts:
+      - hasDocuments:
+          count: 0
+  - it: omits the guard role in operator mode
+    set:
+      server.drivers.kubernetes.workspaceMode: operator
+      server.drivers.kubernetes.operatorNamespaceFile: /etc/openshell/namespaces.json
+    asserts:
+      - hasDocuments:
+          count: 0

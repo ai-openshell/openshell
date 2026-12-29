@@ -15,13 +15,28 @@ tests:
           path: metadata.name
           value: openshell-node-reader-my-namespace
 
-  - it: scopes managed namespace permissions to named reads and lifecycle
+  - it: allows managed namespace discovery and lifecycle
     set:
       server.drivers.kubernetes.workspaceMode: managed
     asserts:
       - equal:
           path: rules[?(@.resources[0] == "namespaces")].verbs
-          value: ["get", "create", "delete"]
+          value: ["get", "list", "create", "delete"]
+      - contains:
+          path: rules
+          content:
+            apiGroups: ["rbac.authorization.k8s.io"]
+            resources: ["rolebindings"]
+            verbs: ["create", "get"]
+      - contains:
+          path: rules
+          content:
+            apiGroups: ["rbac.authorization.k8s.io"]
+            resources: ["clusterroles"]
+            resourceNames: ["openshell-node-reader-my-namespace-networkpolicy-guard"]
+            verbs: ["bind"]
+      - notExists:
+          path: rules[?(@.resources[0] == "networkpolicies")].verbs[?(@ == "list" || @ == "watch" || @ == "delete")]
 
   - it: permits namespace discovery for operator label allowlists
     set:
@@ -41,17 +56,10 @@ tests:
           path: rules[?(@.resources[0] == "namespaces")].verbs
           value: ["get"]
 
-  - it: restricts managed SSH policy mutation to its fixed name
+  - it: limits cluster-wide managed NetworkPolicy permissions to create and get
     set:
       server.drivers.kubernetes.workspaceMode: managed
     asserts:
-      - contains:
-          path: rules
-          content:
-            apiGroups: ["networking.k8s.io"]
-            resources: ["networkpolicies"]
-            resourceNames: ["openshell-sandbox-ssh"]
-            verbs: ["patch"]
       - contains:
           path: rules
           content:
@@ -61,7 +69,7 @@ tests:
       - notExists:
           path: rules[?(@.resources[0] == "networkpolicies")].verbs[?(@ == "update")]
       - notExists:
-          path: rules[?(@.resources[0] == "networkpolicies" && !@.resourceNames)].verbs[?(@ == "patch")]
+          path: rules[?(@.resources[0] == "networkpolicies")].verbs[?(@ == "patch")]
 
   - it: limits namespaced admission reads to PVCs
     set:
@@ -117,7 +125,7 @@ tests:
             resourceNames: ["openshell-sandbox-ssh"]
             verbs: ["patch"]
 
-  - it: gives schema-v2 managed SSH ingress precedence over the legacy alias
+  - it: requires no cluster-wide policy patch when managed SSH ingress is disabled
     set:
       server.drivers.kubernetes.workspaceMode: managed
       networkPolicy.enabled: true

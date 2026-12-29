@@ -448,7 +448,24 @@ supervisor Pod names for remaining Pods.
 | `""` | `pods` | create, delete, get, list, patch, watch |
 | `""` | `services` | create, get |
 | `""` | `secrets` | create, delete |
-| `networking.k8s.io` | `networkpolicies` | create, get |
+| `networking.k8s.io` | `networkpolicies` | create, get, list, watch, update |
+
+OpenShell restores its sandbox network policies after edits or deletions.
+Keep other controllers from managing these rules and restrict who can change
+them. A watch can shorten the time a rule is missing, but it cannot prevent a
+connection during that interval. If the watch is unavailable, OpenShell
+continues checking every 30 seconds.
+
+When a rule changes, affected sandboxes stop with the reason
+`NetworkPolicyDrift`. Run `openshell sandbox get <name>` to identify the policy.
+After repair, run `openshell sandbox start <name>` to resume. Restoring labels
+alone leaves running sandboxes in place.
+
+In managed mode, the gateway lists namespace metadata to rediscover its
+workspaces. It needs `create` and `get` on RoleBindings and `bind` on the
+release's NetworkPolicy guard ClusterRole. The gateway binds that role in
+each managed namespace. Keep `list`, `watch`, and `update` on NetworkPolicies
+scoped to sandbox namespaces. The gateway never needs to delete a policy.
 
 The ClusterRole grants node inspection and token validation:
 
@@ -494,6 +511,10 @@ helm template openshell \
   --show-only templates/clusterrole.yaml \
   --show-only templates/clusterrolebinding.yaml | kubectl apply -f -
 ```
+
+For managed mode, include `--show-only templates/networkpolicy-guard-clusterrole.yaml`
+in the same command. When transferring ownership of the cluster-scoped
+resources, also apply the keep annotation below to that ClusterRole.
 
 A namespace-admin then installs and upgrades the chart with cluster-scoped
 objects omitted. The release renders only namespaced objects and needs no

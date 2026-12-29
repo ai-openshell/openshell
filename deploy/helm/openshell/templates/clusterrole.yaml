@@ -6,12 +6,6 @@
 {{- $workspaceMode := get $kubernetesConfig "workspace_mode" | default "shared" }}
 {{- $supervisorNetwork := .Values.supervisor.network | default dict }}
 {{- $allowDriverConfig := get $kubernetesConfig "allow_driver_config" | default false -}}
-{{- $managedSshIngressEnabled := .Values.networkPolicy.enabled -}}
-{{- $gatewayConfig := .Values.gatewayConfig | default dict -}}
-{{- $managedSshIngress := get $gatewayConfig "openshell.drivers.kubernetes.managed_ssh_ingress" | default dict -}}
-{{- if hasKey $managedSshIngress "enabled" -}}
-{{- $managedSshIngressEnabled = get $managedSshIngress "enabled" -}}
-{{- end -}}
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
@@ -48,7 +42,7 @@ rules:
       - watch
   # Read namespace annotations for OpenShift SCC UID/GID range resolution.
   # Operator label discovery needs list and watch. Managed mode looks up
-  # namespaces by name and needs create and delete for namespace lifecycle.
+  # namespace metadata on startup to recover watches for idle workspaces.
   - apiGroups:
       - ""
     resources:
@@ -60,6 +54,7 @@ rules:
       - watch
       {{- end }}
       {{- if eq $workspaceMode "managed" }}
+      - list
       - create
       - delete
       {{- end }}
@@ -129,6 +124,13 @@ rules:
   - apiGroups: [""]
     resources: ["secrets"]
     verbs: ["create", "delete"]
+  - apiGroups: ["rbac.authorization.k8s.io"]
+    resources: ["rolebindings"]
+    verbs: ["create", "get"]
+  - apiGroups: ["rbac.authorization.k8s.io"]
+    resources: ["clusterroles"]
+    resourceNames: [{{ include "openshell.networkPolicyGuardRole" . | quote }}]
+    verbs: ["bind"]
   # ServiceAccount creation in managed namespaces.
   - apiGroups:
       - ""
@@ -137,17 +139,5 @@ rules:
     verbs:
       - create
       - get
-  {{- if $managedSshIngressEnabled }}
-  # Server-side apply needs patch only for the fixed SSH policy name.
-  # The shared rule above provides get/create for runtime policies.
-  - apiGroups:
-      - networking.k8s.io
-    resources:
-      - networkpolicies
-    resourceNames:
-      - openshell-sandbox-ssh
-    verbs:
-      - patch
-  {{- end }}
   {{- end }}
 {{- end }}
