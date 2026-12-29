@@ -29,6 +29,8 @@ account="$(jq -r '.tokens.account_id' "$HOME/.codex/auth.json")"
 [[ "$(jq -r '.tokens.refresh_token' "$HOME/.codex/auth.json")" == "gateway-managed-refresh-token" ]]
 [[ "$(node -e 'console.log((require("fs").statSync(process.env.HOME + "/.codex/auth.json").mode & 0o777).toString(8))')" == 600 ]]
 [[ "$(cat)" == 'test prompt' ]]
+claims="$(node -e 'const a = require(process.env.HOME + "/.codex/auth.json"); const c = JSON.parse(Buffer.from(a.tokens.id_token.split(".")[1], "base64url")); console.log(JSON.stringify(c["https://api.openai.com/auth"] ?? null))')"
+[[ "$claims" == "${EXPECTED_CLAIMS:-null}" ]]
 printf '%s\n' 'ok - Codex auth preserves token placeholders and uses a literal account ID'
 MOCK
 chmod +x "$TMP_DIR/codex"
@@ -46,6 +48,19 @@ for prompt_source in "$TMP_DIR/prompt.md" /dev/stdin; do
         bash "$SCRIPT_DIR/exec.sh" "$prompt_source" < "$TMP_DIR/prompt.md"
 done
 printf '%s\n' 'ok - Codex receives prompts from both a file and supervisor stdin'
+
+claims='{"chatgpt_plan_type":"enterprise","chatgpt_data_residency":"us"}'
+OPENSHELL_AGENT_HOME="$TMP_DIR/claims-home" \
+    CODEX_BIN="$TMP_DIR/codex" \
+    CODEX_AUTH_ACCESS_TOKEN="$ACCESS_PLACEHOLDER" \
+    CODEX_ACCOUNT_ID="$ACCOUNT_ID" \
+    CODEX_AUTH_CLAIMS="$claims" \
+    GITHUB_TOKEN="placeholder" \
+    EXPECTED_ACCESS_PLACEHOLDER="$ACCESS_PLACEHOLDER" \
+    EXPECTED_ACCOUNT_ID="$ACCOUNT_ID" \
+    EXPECTED_CLAIMS="$claims" \
+    bash "$SCRIPT_DIR/exec.sh" "$TMP_DIR/prompt.md"
+printf '%s\n' 'ok - Codex ID token carries the host plan and residency claims'
 
 # Fail before launching Codex when the routing identity is absent or opaque.
 for invalid_account_id in "" "$ACCOUNT_PLACEHOLDER"; do

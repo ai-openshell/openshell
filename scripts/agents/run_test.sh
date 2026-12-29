@@ -130,6 +130,24 @@ done
 grep -Fq "expected NAME=VALUE" "$tmp/launch.log"
 echo 'ok - runtime options use manifest defaults and reject undeclared names and values'
 
+# Residency-restricted Codex workspaces need the host plan and residency claims.
+mkdir -p "$tmp/home/.codex"
+codex_login() {
+    local payload
+    payload="$(printf '{"https://api.openai.com/auth":%s}' "$1" | base64 | tr -d '=\n' | tr '/+' '_-')"
+    printf '{"tokens":{"access_token":"header.%s.signature"}}' "$payload" > "$tmp/home/.codex/auth.json"
+}
+codex_login '{"chatgpt_plan_type":"enterprise","chatgpt_data_residency":"us","chatgpt_user_id":"private"}'
+HOME="$tmp/home" launch_fixture
+grep -Fxq 'CODEX_AUTH_CLAIMS={"chatgpt_plan_type":"enterprise","chatgpt_data_residency":"us"}' "$tmp/launch.args"
+codex_login '{"chatgpt_plan_type":"plus"}'
+HOME="$tmp/home" launch_fixture
+if grep -q '^CODEX_AUTH_CLAIMS=' "$tmp/launch.args"; then
+    echo 'forwarded claims for a login without residency' >&2
+    exit 1
+fi
+echo 'ok - only residency-restricted logins forward Codex plan and residency claims'
+
 # Option-selected providers. The default identity uses a static credential; the
 # app identity creates a runtime-credential provider and passes its private key
 # to the CLI through the environment, never on the command line.
