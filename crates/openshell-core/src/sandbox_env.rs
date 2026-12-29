@@ -32,6 +32,12 @@ pub const SSH_SOCKET_PATH: &str = "OPENSHELL_SSH_SOCKET_PATH";
 /// Log level for the sandbox supervisor (e.g. `"debug"`, `"info"`, `"warn"`).
 pub const LOG_LEVEL: &str = "OPENSHELL_LOG_LEVEL";
 
+/// Directory where the supervisor writes rotated logs and per-sandbox history.
+pub const LOG_DIR: &str = "OPENSHELL_LOG_DIR";
+
+/// Supervisor log directory when [`LOG_DIR`] is not set.
+pub const DEFAULT_LOG_DIR: &str = "/var/log";
+
 /// OTLP collector endpoint for supervisor trace export.
 pub const OTLP_ENDPOINT: &str = "OPENSHELL_OTLP_ENDPOINT";
 
@@ -189,6 +195,7 @@ pub const OTLP_PROTOCOL_FLAG: &str = "otlp-protocol";
 pub const OTLP_CA_FILE_FLAG: &str = "otlp-ca-file";
 pub const OTLP_CERT_FILE_FLAG: &str = "otlp-cert-file";
 pub const OTLP_KEY_FILE_FLAG: &str = "otlp-key-file";
+pub const OTLP_TLS_RELOAD_INTERVAL_SECONDS_FLAG: &str = "otlp-tls-reload-interval-seconds";
 pub const OTLP_OCSF_ENDPOINT_FLAG: &str = "otlp-ocsf-endpoint";
 pub const OTLP_OCSF_PROTOCOL_FLAG: &str = "otlp-ocsf-protocol";
 pub const OTLP_AGENT_ENDPOINT_FLAG: &str = "otlp-agent-endpoint";
@@ -217,6 +224,13 @@ pub struct SupervisorOtlpArgs {
     /// PEM private key for `--otlp-cert-file`.
     #[arg(long = OTLP_KEY_FILE_FLAG, env = "OPENSHELL_OTLP_KEY_FILE", requires = "cert_file")]
     pub key_file: Option<std::path::PathBuf>,
+
+    /// How often the TLS files above are read again. Absent reads them once.
+    #[arg(
+        long = OTLP_TLS_RELOAD_INTERVAL_SECONDS_FLAG,
+        env = "OPENSHELL_OTLP_TLS_RELOAD_INTERVAL_SECONDS"
+    )]
+    pub tls_reload_interval_seconds: Option<std::num::NonZeroU64>,
 
     /// OTLP collector endpoint for supervisor OCSF event export.
     #[arg(long = OTLP_OCSF_ENDPOINT_FLAG, env = OTLP_OCSF_ENDPOINT)]
@@ -261,6 +275,13 @@ impl SupervisorOtlpArgs {
         }
     }
 
+    /// How often the TLS files are read again, when they are.
+    #[must_use]
+    pub fn tls_reload_interval(&self) -> Option<std::time::Duration> {
+        self.tls_reload_interval_seconds
+            .map(|seconds| std::time::Duration::from_secs(seconds.get()))
+    }
+
     /// Logs a warning when the deprecated schema version flag is set.
     pub fn warn_deprecated(&self) {
         if self.ocsf_schema_version.is_some() {
@@ -273,8 +294,8 @@ impl SupervisorOtlpArgs {
 
 /// Versioned specification for the exact canonical main process.
 ///
-/// Most drivers use JSON directly. Transports that cannot preserve spaces in
-/// environment values may use the `base64url:`-prefixed representation.
+/// Most drivers use JSON directly. Transports that change environment values
+/// may use the `base64url:`-prefixed representation.
 pub const MAIN_PROCESS_SPEC: &str = "OPENSHELL_MAIN_PROCESS_SPEC";
 
 const MAIN_PROCESS_SPEC_BASE64URL_PREFIX: &str = "base64url:";
@@ -368,8 +389,18 @@ impl MainProcessConfig {
         spec: Option<&crate::proto::compute::v1::DriverSandboxSpec>,
     ) -> Result<String, serde_json::Error> {
         let json = Self::encode_driver_spec(spec)?;
-        let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(json);
-        Ok(format!("{MAIN_PROCESS_SPEC_BASE64URL_PREFIX}{payload}"))
+        Ok(Self::encode_transport_base64url(&json))
+    }
+
+    /// Preserve a serialized spec through transports that expand environment
+    /// values. Already encoded specs pass through unchanged.
+    #[must_use]
+    pub fn encode_transport_base64url(encoded: &str) -> String {
+        if encoded.starts_with(MAIN_PROCESS_SPEC_BASE64URL_PREFIX) {
+            return encoded.to_string();
+        }
+        let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(encoded);
+        format!("{MAIN_PROCESS_SPEC_BASE64URL_PREFIX}{payload}")
     }
 }
 
@@ -426,6 +457,13 @@ pub const PROXY_CA_CERT: &str = "OPENSHELL_PROXY_CA_CERT";
 /// Optional path to the private key for [`PROXY_CA_CERT`].
 /// Must be configured together with the certificate path.
 pub const PROXY_CA_KEY: &str = "OPENSHELL_PROXY_CA_KEY";
+
+/// Trusted upstream resolver for policy DNS, as `IP` or `IP:PORT`.
+///
+/// Set by the trusted launcher for hosts without `/etc/resolv.conf`, such as
+/// Windows. When present it takes precedence over `/etc/resolv.conf`, and an
+/// invalid value is an error rather than a silent fallback.
+pub const TRUSTED_DNS_SERVER: &str = "OPENSHELL_TRUSTED_DNS_SERVER";
 
 /// Whether the control-owned SSH Unix socket is shared across trusted UIDs.
 pub const SSH_SOCKET_SHARED: &str = "OPENSHELL_SSH_SOCKET_SHARED";
@@ -693,6 +731,40 @@ mod tests {
                 "{flag} needs its pair"
             );
         }
+    }
+
+    #[cfg(feature = "clap")]
+    #[test]
+    fn driver_flags_set_how_often_the_tls_files_are_read_again() {
+        use clap::Parser as _;
+
+        #[derive(clap::Parser)]
+        struct Driver {
+            #[command(flatten)]
+            otlp: SupervisorOtlpArgs,
+        }
+
+        let parse = |interval: &str| {
+            Driver::try_parse_from([
+                "driver",
+                "--otlp-ca-file",
+                "/etc/otlp/ca.pem",
+                "--otlp-tls-reload-interval-seconds",
+                interval,
+            ])
+        };
+        assert_eq!(
+            parse("3600").unwrap().otlp.tls_reload_interval(),
+            Some(std::time::Duration::from_hours(1))
+        );
+        assert!(parse("0").is_err(), "zero never reloads");
+        assert_eq!(
+            Driver::try_parse_from(["driver"])
+                .unwrap()
+                .otlp
+                .tls_reload_interval(),
+            None
+        );
     }
 
     #[test]

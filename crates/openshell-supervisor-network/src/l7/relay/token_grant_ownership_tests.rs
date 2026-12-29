@@ -166,6 +166,7 @@ struct Fixture {
     generation: u64,
     policy_data: String,
     configs: Vec<L7EndpointConfig>,
+    transport_default_port: u16,
     state: ProviderCredentialState,
     resolver: Arc<ScriptedResolver>,
     observation: Option<EndpointObservationSender>,
@@ -228,6 +229,7 @@ impl Fixture {
             generation,
             policy_data: data,
             configs,
+            transport_default_port: 443,
             state: ProviderCredentialState::from_environment(
                 1,
                 HashMap::new(),
@@ -286,7 +288,7 @@ impl Fixture {
         let ctx = L7EvalContext {
             host: HOST.into(),
             port: PORT,
-            request_default_port: Some(PORT),
+            request_default_port: Some(self.transport_default_port),
             policy_name: "fixture".into(),
             binary_path: "/usr/bin/curl".into(),
             provider_credentials: Some(self.state.clone()),
@@ -940,6 +942,29 @@ async fn equal_selector_does_not_authorize_another_binarys_grant() {
 }
 
 #[tokio::test]
+async fn plaintext_inspected_relay_refuses_a_selected_grant_before_mint_or_write() {
+    for routes in [
+        vec![route("a", "/a/**")],
+        vec![route("a", "/a/**"), route("b", "/b/**")],
+    ] {
+        let mut fixture = Fixture::new(&routes, &[("/a/private/**", "a", "aud-a")], routes.len());
+        fixture.transport_default_port = 80;
+        let mut connection = fixture.connect();
+        let public = connection.exchange("GET", "/a/public", false).await;
+        let private = connection.exchange("GET", "/a/private/item", false).await;
+        let capture = connection.finish().await;
+
+        assert!(public.starts_with("HTTP/1.1 204"), "{public}");
+        assert!(private.starts_with("HTTP/1.1 502"), "{private}");
+        fixture.resolver.assert_calls(&[]);
+        assert_eq!(capture.requests.len(), 1);
+        assert!(capture.requests[0].starts_with("GET /a/public HTTP/1.1\r\n"));
+        assert_no_authorization(&capture);
+        assert_eq!(capture.bytes_seen, capture.requests[0].len());
+    }
+}
+
+#[tokio::test]
 async fn enforced_denial_mints_nothing_and_forwards_no_bytes() {
     let fixture = Fixture::new(&[route("a", "/a/**")], &[("/a/**", "a", "aud-a")], 1);
     let mut connection = fixture.connect();
@@ -1077,7 +1102,7 @@ async fn token_grant_stage_describes_preparation_outcome() {
             .expect("credential preparation stage");
         for (name, value) in expected {
             assert_eq!(
-                span_attribute(stage, name).map(|value| value.as_str().into_owned()),
+                span_attribute(stage, name),
                 value.map(str::to_owned),
                 "{name} (fail={fail}, reject={reject})"
             );
@@ -1428,7 +1453,7 @@ fn body_protocol_context(
     let ctx = L7EvalContext {
         host: HOST.into(),
         port: PORT,
-        request_default_port: Some(PORT),
+        request_default_port: Some(443),
         binary_path: "/usr/bin/curl".into(),
         policy_name: "body_api".into(),
         ..Default::default()
@@ -1930,6 +1955,13 @@ impl openshell_core::middleware::InProcessMiddleware for DenyAfterOutputStage {
 
 #[tokio::test]
 async fn duplex_request_deny_after_upstream_start_returns_403_and_aborts_upstream() {
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new()
+        .set_buckets(&[0.001, 0.01, 0.1, 1.0])
+        .unwrap()
+        .build_recorder();
+    let _guard = ::metrics::set_default_local_recorder(&recorder);
+    metrics::describe_latency_histograms();
+
     let mut fixture = Fixture::new(
         &[Route {
             method: "POST",
@@ -1974,6 +2006,18 @@ async fn duplex_request_deny_after_upstream_start_returns_403_and_aborts_upstrea
     let capture = connection.finish().await;
 
     assert!(response.starts_with("HTTP/1.1 403"), "{response}");
+    let rendered = recorder.handle().render();
+    let inspection_counts: Vec<_> = rendered
+        .lines()
+        .filter(|line| {
+            line.starts_with("openshell_supervisor_request_inspection_duration_seconds_count{")
+        })
+        .collect();
+    assert_eq!(inspection_counts.len(), 1, "{rendered}");
+    assert!(
+        inspection_counts[0].contains("result=\"denied\"") && inspection_counts[0].ends_with(" 1"),
+        "{rendered}"
+    );
     assert!(
         !response.contains("HTTP/1.1 204"),
         "no upstream response is relayed: {response}"

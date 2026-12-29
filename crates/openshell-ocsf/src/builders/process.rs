@@ -3,9 +3,9 @@
 
 //! Builder for Process Activity [1007] events.
 
-use crate::builders::ContextRef;
-use crate::enums::{ActionId, ActivityId, DispositionId, LaunchTypeId, SeverityId, StatusId};
-use crate::events::base_event::BaseEventData;
+use crate::builders::{CommonFields, ContextRef};
+use crate::enums::{ActionId, ActivityId, DispositionId, LaunchTypeId};
+use crate::events::EventClass;
 use crate::events::{OcsfEvent, ProcessActivityEvent};
 use crate::objects::{Actor, Process};
 
@@ -13,15 +13,13 @@ use crate::objects::{Actor, Process};
 pub struct ProcessActivityBuilder<'a, ActorState = MissingActor> {
     ctx: ContextRef<'a>,
     activity: ActivityId,
-    severity: SeverityId,
-    status: Option<StatusId>,
+    common: CommonFields,
     action: Option<ActionId>,
     disposition: Option<DispositionId>,
     process: Option<Process>,
     actor: Option<Actor>,
     launch_type: Option<LaunchTypeId>,
     exit_code: Option<i32>,
-    message: Option<String>,
     time_ms: Option<i64>,
     uid: Option<String>,
     actor_state: std::marker::PhantomData<ActorState>,
@@ -48,15 +46,13 @@ impl<'a> ProcessActivityBuilder<'a, MissingActor> {
         Self {
             ctx: ctx.into(),
             activity: ActivityId::Unknown,
-            severity: SeverityId::Informational,
-            status: None,
+            common: CommonFields::default(),
             action: None,
             disposition: None,
             process: None,
             actor: None,
             launch_type: None,
             exit_code: None,
-            message: None,
             time_ms: None,
             uid: None,
             actor_state: std::marker::PhantomData,
@@ -69,15 +65,13 @@ impl<'a> ProcessActivityBuilder<'a, MissingActor> {
         ProcessActivityBuilder {
             ctx: self.ctx,
             activity: self.activity,
-            severity: self.severity,
-            status: self.status,
+            common: self.common,
             action: self.action,
             disposition: self.disposition,
             process: self.process,
             actor: Some(Actor::process(process)),
             launch_type: self.launch_type,
             exit_code: self.exit_code,
-            message: self.message,
             time_ms: self.time_ms,
             uid: self.uid,
             actor_state: std::marker::PhantomData,
@@ -86,11 +80,6 @@ impl<'a> ProcessActivityBuilder<'a, MissingActor> {
 }
 
 impl<ActorState> ProcessActivityBuilder<'_, ActorState> {
-    /// Set the action taken.
-    /// Set the disposition of the action.
-    /// Set the event severity.
-    /// Set the overall event status.
-    /// Set a human-readable event message.
     #[must_use]
     pub fn process(mut self, proc: Process) -> Self {
         self.process = Some(proc);
@@ -135,26 +124,25 @@ impl ProcessActivityBuilder<'_, HasActor> {
         if let Some(uid) = self.uid {
             metadata.uid = Some(uid);
         }
-        let mut base = BaseEventData::new(
-            1007,
-            "Process Activity",
-            1,
-            "System Activity",
+        let mut base = self.ctx.base_event(
+            EventClass::ProcessActivity,
             self.activity.as_u8(),
             &activity_name,
-            self.severity,
             metadata,
+            self.common,
         );
         if let Some(time_ms) = self.time_ms {
             base.set_time(time_ms);
         }
-        self.ctx
-            .apply_common_fields(&mut base, self.status, self.message);
 
+        let mut process = self.process.unwrap_or_else(|| Process::new("unknown", 0));
+        self.ctx.attribute_process(&mut process);
+        let mut actor = self.actor;
+        self.ctx.attribute_actor(&mut actor);
         OcsfEvent::ProcessActivity(ProcessActivityEvent {
             base,
-            process: self.process.unwrap_or_else(|| Process::new("unknown", 0)),
-            actor: self.actor,
+            process,
+            actor,
             launch_type: self.launch_type,
             exit_code: self.exit_code,
             action: self.action,
@@ -167,6 +155,7 @@ impl ProcessActivityBuilder<'_, HasActor> {
 mod tests {
     use super::*;
     use crate::builders::test_sandbox_context;
+    use crate::enums::SeverityId;
 
     #[test]
     fn test_process_activity_builder_launch() {

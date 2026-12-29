@@ -99,6 +99,11 @@ images must match the local manifest's agent ID and payload version and support
 the runtime task contract; legacy baked-task images fail startup. See
 `.agents/agents/gator/README.md` for examples and option compatibility.
 
+Each Gator works in one repository, set with `--option repo=OWNER/NAME`: any
+`ai-openshell/*` repository, defaulting to `ai-openshell/openshell`. It approves
+only where the repository requires `OpenShell / Maintainer Approval`; see
+`.agents/agents/gator/README.md`.
+
 ### Step 5: Verify Gateway Is Registered And Alive
 
 Use the target gateway from the operator request or current session context. Do not assume a gateway name. If the operator did not specify one, list registered gateways and ask before launching when the correct target is ambiguous.
@@ -146,10 +151,9 @@ pr_number="<digits-only>"
 [[ "$pr_number" =~ ^[0-9]+$ ]] || { echo "invalid PR number" >&2; exit 1; }
 ```
 
-Sandbox names must be DNS-1123 labels of at most **19 characters**, including
-any suffix. The gateway reserves room for workspace, sandbox, and service
-segments in one DNS label; this limit applies to every compute driver. Use
-short names and validate them before launching:
+The launcher accepts DNS-1123 labels of at most **19 characters**, including
+any suffix, for compatibility with older gateways. Use short names and
+validate them before launching.
 
 ```bash
 sandbox_name="gtr-pr-${pr_number}-watch"
@@ -244,9 +248,9 @@ refuses PRs changing `.github/`, which need manual inspection and approval.
 Do not reuse an old launch assignment's `/ok to test` authorization as permission
 to approve workflow runs. Request explicit workflow-approval authorization.
 
-When a new payload is published, replace still-active older watchers after checking
-their current state. Baked skills cannot update in place. Keep private-advisory
-watchers scoped to their private repository and review-only authorization.
+To adopt a newly published payload, restart the watcher when the operator
+requests it. Baked skills cannot update in place. Keep private-advisory watchers
+scoped to their private repository and review-only authorization.
 
 ### Run As The GitHub App
 
@@ -268,7 +272,8 @@ GATOR_GITHUB_APP_PRIVATE_KEY_FILE=/secure/path/gator-review-bot.pem \
 
 Selecting `--option github=app` enables guarded PR approval without extra
 instructions in the launch prompt. Gator submits a separate approving review
-on the current head of a maintainer-authored PR once review and CI are complete.
+on the current head of a maintainer-authored PR once code review is clear,
+independently of CI readiness.
 The required `OpenShell / Maintainer Approval` check decides whether it counts, including
 whether every commit has verified maintainer provenance. When that check,
 required CI, and any CODEOWNER reviews are satisfied, the PR author can merge
@@ -281,7 +286,7 @@ identity's findings as ordinary PR feedback.
 GitHub requires **Contents: Read and write** and **Pull requests: Read and write**
 for the App to resolve review threads. Approve the updated permissions on the
 installation before launching. Relaunch older watchers with the default
-`github-gator-app-v2` provider, or use a fresh `--github-provider NAME` if you
+provider name, or use a fresh `--github-provider NAME` if you
 use a custom name. Rotating an older provider keeps its original scopes.
 
 If App token minting fails, check that the installation grants every
@@ -332,8 +337,8 @@ CODEX_MODEL=gpt-5.6-sol \
 ```
 
 If the installed Codex CLI is too old for a model, create a temporary copy of `.agents/agents/gator/`, adjust only that temporary Dockerfile, and launch with that generated context. Keep the repo Dockerfile unchanged unless the version bump is the intended code change.
-The short `-exp` suffix below identifies an experimental watcher; keep its full
-name within 19 characters.
+The short `-exp` suffix below identifies an experimental watcher. Keep its full
+name within the launcher's 19-character limit.
 
 Example shape:
 
@@ -402,7 +407,7 @@ If `sandbox get` is not supported by the local CLI shape, use `openshell sandbox
 | `status=waiting` | Normal watch wait. | Leave sandbox running. |
 | `status=blocked` | Human/process blocker. | Read reason; decide whether a human action is needed. |
 | `status=transient_failure` | Retryable infrastructure/auth/transport issue. | Let supervisor retry unless repeated failures hit the configured cap. |
-| `status=terminal_failure` | Unrecoverable or stale immutable payload. | Inspect the reason; rebuild/relaunch for `stale_gator_payload`. |
+| `status=terminal_failure` | Unrecoverable runtime failure. | Inspect the reason before rebuilding or relaunching. |
 | `status=complete` | Target closed, merged, or one-shot complete. | Delete sandbox if no longer needed. |
 
 Prefer the state snapshot over scraping transient `/tmp` cycle output. Use the
@@ -414,6 +419,11 @@ For `review_thread_resolution_required`, GitHub will not let the current
 identity resolve a fixed or waived thread. A permitted user can resolve the
 thread in GitHub; Gator keeps watching without repeating the review on that head.
 
+For `test_dispatch_required`, Gator continues due code reviews while testing
+awaits human action. Code approval is independent of CI; GitHub enforces merge
+requirements. A watcher deferring new-head review solely for workflow
+approval needs an updated payload.
+
 ## Restarting A Gator
 
 Restart when the payload must change, the sandbox is wedged without a sentinel, the model/tooling version changed, or a transient failure repeats past the useful retry point.
@@ -421,9 +431,10 @@ Restart when the payload must change, the sandbox is wedged without a sentinel, 
 Increment `payload_version` in `.agents/agents/gator/agent.yaml` whenever a
 merged change alters the Gator prompt, gate skill, reviewer contract, write
 guard, ledger, thread resolver, or bundled validator. Existing immutable
-watchers cannot replace their own payload. New-version watchers detect later
-published versions and stop with `stale_gator_payload`; relaunch every
-still-active older watcher after the version bump is published.
+watchers cannot replace their own payload, but continue monitoring when newer
+versions are published. Relaunch a watcher when the operator wants it to adopt
+the newer payload; publication alone does not require a restart. Watchers
+launched before this behavior changed may still exit on version drift.
 
 Before deleting, check that the sandbox is truly stale or that the operator asked for a restart. If a bounded review cycle is actively running and still producing useful output, prefer leaving it alone.
 
@@ -480,7 +491,11 @@ Gator may recover by using supported `gh pr view` fields plus REST calls. If it 
 
 ### Same-SHA Duplicate Guard Blocks A Needed Comment
 
-The wrapper blocks duplicate same-head dispositions from the active GitHub identity. A relaunch with the same identity should not post again for the same SHA unless one of these applies:
+The wrapper blocks duplicate same-head code-review dispositions from the active
+GitHub identity. Material changes to outstanding actions use the gate's
+`Gator Status Update` snapshot format on the same SHA; unchanged snapshots stay
+silent. These updates neither rerun review nor reset budgets. For another
+code-review disposition on the same SHA, one of these must apply:
 
 - Maintainer explicitly requests a same-SHA public response.
 - The PR is merged or closed and needs terminal cleanup.

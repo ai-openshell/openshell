@@ -3,13 +3,6 @@
 Shared support for end-to-end test suites. Suites test a running OpenShell
 gateway through the Rust SDK and the installed `openshell` CLI.
 
-This is a separate Cargo workspace with its own lockfile:
-
-| Crate | Purpose |
-|---|---|
-| `testkit` | Finds and connects to the gateway, creates and cleans up sandboxes, runs the CLI, and runs test programs. Also builds `testkit-ready`. |
-| `testkit-macros` | The `#[testkit::test]` attribute. |
-
 ## Writing a test
 
 A test is an `async fn` that takes `&mut testkit::Context` and returns
@@ -71,7 +64,9 @@ fails. A killed test process skips cleanup, so names are unique to the run.
   long-running sandbox is `.command(["sleep", "infinity"])`.
   `cx.python_sandbox(suffix, policy)` builds one from
   `testkit::python_image()` with `policy`, for tests that run Python clients
-  in it. The returned
+  in it. `named(name)` overrides the generated name, and `keep()` leaves the
+  sandbox for a later test, such as a continuity `verify`, that adopts it.
+  The returned
   `Sandbox` can wait for ready or finished, stop, start, exec or
   `poll_exec` until the output matches, read its config and draft policy, set
   a setting, read `sandbox get` JSON with `get_json()`, read its policy
@@ -86,9 +81,10 @@ fails. A killed test process skips cleanup, so names are unique to the run.
   can make, such as one with `policy_yaml(...)` or `--no-keep`. `create()`
   detaches and returns the `Sandbox`, `create_ready()` also waits for Ready,
   and `run()` returns the attached CLI output.
-- Sandbox names are limited to `testkit::MAX_SANDBOX_NAME_LEN` (19)
-  characters, so a sandbox suffix can have at most 5. `cx.sandbox`,
-  `cx.cli_sandbox` and `cx.track` panic on a longer name.
+- Sandbox names are limited to `testkit::MAX_SANDBOX_NAME_LEN` (63)
+  characters. `cx.sandbox`, `cx.cli_sandbox`, and `cx.track` panic on a
+  longer name. When testing a gateway with the legacy 19-character limit,
+  keep sandbox suffixes to five characters.
 - `cx.track(name)` to register a sandbox created some other way, such as
   through the CLI, for cleanup. Call it before the
   create, so a create that fails after the gateway accepted it is still cleaned
@@ -102,8 +98,8 @@ fails. A killed test process skips cleanup, so names are unique to the run.
   `OPENSHELL_TEST_BASE_IMAGE`, or OpenShell's default sandbox image.
 - `testkit::python_image()` for sandboxes that run `python3`, curl, git, or
   openssl: `OPENSHELL_TEST_PYTHON_IMAGE`, or `openshell/e2e-python:dev`
-  (`e2e/workload/Dockerfile`). The tmachine installers load it into
-  every environment; `mise run e2e:python-image:build` builds it locally. An
+  (`tests/workload/Dockerfile`). The tmachine installers load it into
+  every environment; `tasks/scripts/e2e-build-workload.sh` builds it locally. An
   override image must run `python3` from one of `testkit::PYTHON_BINARIES`.
 - `cx.cli([...])` to run the installed CLI against the same gateway, with
   the same `success()`, `failure()` and `expect_stdout()` as exec output,
@@ -152,7 +148,8 @@ fails. A killed test process skips cleanup, so names are unique to the run.
   to set provider config. Build the profile with `testkit::Profile` and
   `testkit::Credential`, whose setters are named after the profile YAML
   fields; `policy::Endpoint` configures its endpoints. `profile.to_yaml()`
-  renders it for these calls.
+  renders it for these calls. `cx.provider_refresh(provider, key)` runs
+  `provider refresh configure`, `rotate` and `status` for one credential.
 - `testkit::YamlFile` for YAML a CLI command reads from a file.
 - `cx.service_get(service_url, headers)` to request an exposed sandbox
   service. It connects to the gateway's endpoint and sends the service URL's
@@ -214,27 +211,20 @@ plaintext and mTLS gateways. `OPENSHELL_WORKSPACE` selects the workspace
 (default `openshell` on PATH). The CLI always targets the same gateway and
 workspace as the SDK. Each test logs the gateway it used.
 
-Wait for the gateway, then run a suite. Run tests that share a gateway one at
-a time:
+Before running conformance, [prepare the Python workload image and test host](../suites/conformance/README.md#running-it).
+Then wait for the gateway and run the suite:
 
 ```shell
 export OPENSHELL_GATEWAY=<name>
 cargo run --manifest-path tests/testkit/Cargo.toml --bin testkit-ready -- 300
-cargo nextest run --manifest-path <suite>/Cargo.toml --test-threads 1
+cargo nextest run --manifest-path tests/suites/conformance/Cargo.toml
 ```
 
 `testkit-ready [TIMEOUT_SECS]` exits non-zero if the gateway is not healthy in
 time or the CLI does not report it connected.
 
-`e2e/with-docker-gateway.sh` and `e2e/with-podman-gateway.sh` start an
-ephemeral gateway and export `OPENSHELL_GATEWAY` and `OPENSHELL_BIN`, so a
-suite runs under them unchanged.
-
-`mise run e2e:testkit` does this for the suites in `tests/suites/conformance`.
-In a tmachine VM, the test runner (`tests/runner/`) does the same: it sets
-`OPENSHELL_GATEWAY` to the gateway the installer registered and
-`OPENSHELL_BIN` to the installed CLI, then runs the suites with nextest. See
-[TESTING.md](../../TESTING.md).
+The [runner](../runner/README.md) sets `OPENSHELL_GATEWAY` and `OPENSHELL_BIN`
+for the guest.
 
 ## Test programs
 
@@ -250,18 +240,15 @@ fn main() -> std::process::ExitCode {
 }
 ```
 
-The program must name each suite crate it runs, as `use conformance as _;` does
-above: Rust doesn't link a dependency that is never named, and its tests would
-be missing. A program that links no tests exits 2 with an error under every
-command. `openshell-conformance`, a binary in the conformance crate, is the
-program for the conformance suite; see
-[its README](../suites/conformance/README.md).
+Name each suite crate explicitly (`use conformance as _;`) so Rust links its
+tests. A program with no linked tests exits 2. See [openshell-conformance](../suites/conformance/README.md).
 
 | Command | What it does |
 |---|---|
 | `list [FILTER]...` | Prints each test's name and description. Ignored tests are included and marked. |
 | `ready [--timeout SECS]` | Waits for the gateway, like `testkit-ready` (default 60 seconds). Exits 2 if it is not ready in time. |
 | `run [FILTER]...` | Runs the tests one at a time, each in its own process. Unix only. |
+| `nextest [ARGS]...` | Runs the program with an installed `cargo-nextest` using temporary metadata. |
 | `nextest-metadata DIR` | Writes a stub manifest and JSON metadata describing the prebuilt executable. |
 
 A filter selects tests whose name contains it. `run` also takes:
@@ -272,38 +259,22 @@ A filter selects tests whose name contains it. `run` also takes:
   SIGKILL after `--grace SECS` (default 10).
 - `--junit PATH`: writes a JUnit report with one test suite per family.
 
-Each test runs in its own process group. When the test's process exits, `run`
-kills anything left in the group, such as CLI processes the test started.
-Interrupting `run` stops the current test the same way and runs no more
-tests; a second interrupt skips the grace period. If `run` itself is killed
-with SIGKILL, the current test's process group keeps running. In a container
-where `run` is PID 1, start it under an init, for example with
-`docker run --init`.
+`run` cleans up each test's process group on exit. An interrupt stops the run;
+a second skips the grace period. Killing `run` with SIGKILL leaves the group
+running. In containers, use an init process (`docker run --init`). Stopped tests
+can leave sandboxes behind; delete them manually or use a disposable gateway.
 
-`run` exits 0 when every test passed, 1 when a test failed, timed out, or
-crashed, and 2 when tests could not run: no tests matched, a test process
-could not start or run its test, or the run was interrupted.
-
-A test that is stopped does not clean up: sandboxes it created stay on the
-gateway. Run against a gateway you can throw away, or delete them by hand.
+Exit codes: 0 for success, 1 for failure, timeout or crash, 2 for no matches,
+startup errors or interruption.
 
 Without a subcommand, the program takes libtest's arguments instead. A
 test target with `harness = false` therefore also runs under `cargo test`
 and nextest. In that mode tests run in one process, one at a time unless
 `--test-threads` says otherwise.
 
-To run a prebuilt program with nextest (no Cargo or checkout required), write
-metadata to a fresh directory on the machine where the program will run:
-
-```shell
-openshell-conformance nextest-metadata metadata
-cargo-nextest nextest run --cargo-metadata metadata/cargo-metadata.json \
-  --binaries-metadata metadata/binaries-metadata.json --test-threads 4
-```
-
-The metadata refers to the binary's absolute path. Regenerate it if the
-binary moves. Tests run from the metadata directory, so give paths such as
-`OPENSHELL_BIN` as absolute paths.
+See [running a prebuilt program with nextest](../suites/conformance/README.md#run-in-parallel-with-nextest)
+for parallel runs, persistent JUnit reports and raw metadata examples.
+Regenerate metadata if you move the binary.
 
 A test's name is its module path without the crate name, then its function
 name, as in nextest. Its family, which groups tests in the JUnit report, is
@@ -313,15 +284,18 @@ the first directory under the last `suites` directory in the crate's path:
 
 ### Unsupported tests
 
-When a conformance, features or drivers test can't pass in one CI environment,
-keep it in the row and skip it there instead of using `#[ignore]` everywhere:
+Use `unsupported.yaml` only for environment-specific bugs, never for flakes.
+
+When a conformance, continuity, features, drivers or destructive test can't pass
+in one CI environment, keep it in the row and skip it there instead of using
+`#[ignore]` everywhere:
 
 1. File an issue for the bug.
 2. Add the test, issue URL and affected environments to the shared
    [`unsupported.yaml`](../suites/unsupported.yaml). Each environment is an
-   [E2E matrix row](../../.github/workflows/e2e-suites.yml)
-   (`<environment>/<installer>`, such as `ubuntu-k3s/k3s-ha`) or a host lane
-   (`docker`, `podman`, `kubernetes` or `vm`).
+   `<environment>/<installer>` pair from the
+   [E2E matrix](../suites/ci-matrix.yaml), such as `ubuntu-k3s/k3s-ha`, or a
+   host lane (`docker`, `podman`, `kubernetes` or `vm`).
 3. Delete the entry in the PR that fixes the bug.
 
 CI validates the entries and passes those for each row as
@@ -329,12 +303,12 @@ CI validates the entries and passes those for each row as
 entries separated by commas or whitespace:
 
 ```shell
-export OPENSHELL_TEST_UNSUPPORTED="cdi::read_only_file=https://github.com/ai-openshell/openshell/issues/1234"
+export OPENSHELL_TEST_UNSUPPORTED="resource_limits::declared_limits_are_enforced_by_the_sandbox_cgroup=https://github.com/ai-openshell/openshell/issues/1234"
 ```
 
-`<test>` is the crate name (`conformance` for conformance, the `[[test]]` target
-name for features and drivers, with `_` for `-`), then `::` and the name listed
-by nextest. Features and drivers integration targets need a unique `[[test]]`
+`<test>` is the crate name (`conformance` or `continuity`, the `[[test]]` target
+name for features, drivers and destructive, with `_` for `-`), then `::` and the
+name listed by nextest. Their integration targets need a unique `[[test]]`
 name, `harness = false`, and a `main` that returns `testkit::main()`.
 
 `cargo test` and nextest treat unsupported tests as ignored. Testkit's `list`

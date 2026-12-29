@@ -33,6 +33,7 @@ use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 pub const MAX_CONTROL_FRAME_BYTES: usize = 1024 * 1024;
+pub const MAX_LOG_MIRROR_BYTES: usize = 512 * 1024;
 /// Exec admission and recovery share one deadline; it never limits process runtime.
 pub const EXEC_REQUEST_RETRY_WINDOW: Duration = Duration::from_secs(30);
 pub const STREAM_STDIN: u8 = 0;
@@ -582,6 +583,10 @@ pub struct BoundaryConfig {
     /// Driver-resolved environment exposed only to workload processes.
     #[serde(default)]
     pub child_env: std::collections::HashMap<String, String>,
+    /// Administrator-owned destination ports denied to workload processes.
+    /// Empty is omitted so unchanged configurations remain readable by older runtimes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub protected_ports: Vec<u16>,
 }
 
 /// Default time a runtime keeps a workload frozen, after losing its
@@ -627,8 +632,26 @@ impl fmt::Debug for BoundaryConfig {
             .field("workload_identity", &self.workload_identity)
             .field("provisioning_evidence", &self.provisioning_evidence)
             .field("child_env_keys", &self.child_env.keys().collect::<Vec<_>>())
+            .field("protected_ports", &self.protected_ports)
             .finish()
     }
+}
+
+/// Validate administrator-owned destination-port reservations.
+///
+/// Port 53 remains available for the mandatory workload DNS relay.
+///
+/// # Errors
+/// Returns an error for zero, DNS, duplicate, or more than 64 ports.
+pub fn validate_protected_ports(ports: &[u16]) -> Result<(), String> {
+    if ports.len() > 64 || ports.iter().any(|port| matches!(port, 0 | 53)) {
+        return Err("expected at most 64 nonzero ports excluding DNS port 53".into());
+    }
+    let unique: std::collections::BTreeSet<_> = ports.iter().collect();
+    if unique.len() != ports.len() {
+        return Err("protected ports must be unique".into());
+    }
+    Ok(())
 }
 
 impl BoundaryConfig {
@@ -864,6 +887,10 @@ pub enum Request {
     /// plane.
     OpenMediation,
     AcceptNetwork,
+    ReadLogMirror,
+    WriteLogMirror {
+        data: Vec<u8>,
+    },
     ReadProcessEvents {
         /// `None` resumes after the last sequence a reader acknowledged.
         after_sequence: Option<u64>,
@@ -982,6 +1009,11 @@ impl fmt::Debug for Request {
                 .finish(),
             Self::OpenMediation => formatter.write_str("OpenMediation"),
             Self::AcceptNetwork => formatter.write_str("AcceptNetwork"),
+            Self::ReadLogMirror => formatter.write_str("ReadLogMirror"),
+            Self::WriteLogMirror { data } => formatter
+                .debug_struct("WriteLogMirror")
+                .field("bytes", &data.len())
+                .finish(),
             Self::ReadProcessEvents {
                 after_sequence,
                 wait,
@@ -1035,6 +1067,10 @@ pub enum Response {
     Signaled,
     Terminated,
     BoundaryTerminated,
+    LogMirror {
+        data: Vec<u8>,
+    },
+    LogMirrorWritten,
     ExecStarted {
         process_id: String,
         pty: bool,

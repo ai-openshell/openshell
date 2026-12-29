@@ -35,16 +35,18 @@ use crate::config_delivery::MAX_SUPERVISOR_CONFIG_MESSAGE_BYTES;
 use crate::config_delivery::session::{self as config_session, ConfigSessionState};
 use crate::gateway_metrics::{
     self, GaugeSlot, PeerRpc, RelayCapacity, RelayKind, RelayRejection, RelayRoute,
-    RoutedRequestTimer,
+    RoutedRequestTimer, ServiceDiscoveryReportFailure,
 };
 use crate::grpc::provider_readiness::ProviderReadinessEvidence;
 use crate::persistence::{ObjectId, ObjectWorkspace};
+use crate::supervisor_drain::{RelayStream, TrackedRelay};
 use crate::supervisor_owner::{
     OWNER_TTL, OwnerError, OwnerGuard, SupervisorOwnerIndex, can_supersede, term_order,
 };
 
 const HEARTBEAT_INTERVAL_SECS: u32 = 15;
 const OWNER_RENEW_TIMEOUT: Duration = Duration::from_secs(5);
+const INSTALLATION_ACCEPTANCE_TIMEOUT: Duration = Duration::from_secs(2);
 const RELAY_PENDING_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long a stopping replica waits for a redirected supervisor to publish its
 /// replacement session before marking the sandbox not ready.
@@ -204,6 +206,13 @@ struct CachedOwner {
 }
 
 impl PeerRouteCache {
+    #[cfg(test)]
+    pub(crate) fn seed_peer_auth_for_test(&self) {
+        *self.token.lock().unwrap() = Some(CachedPeerToken {
+            token: "test-peer-token".into(),
+            refresh_at: Instant::now() + Duration::from_mins(5),
+        });
+    }
     /// Cloning a `Channel` shares the existing connection, so concurrent relays
     /// to the same peer multiplex as HTTP/2 streams instead of dialing again.
     async fn channel(&self, endpoint: &str) -> Result<Channel, Status> {
@@ -291,7 +300,7 @@ impl PeerRouteCache {
         );
     }
 
-    fn evict_owner(&self, sandbox_id: &str) {
+    pub(crate) fn evict_owner(&self, sandbox_id: &str) {
         self.owners.lock().unwrap().entries.remove(sandbox_id);
     }
 }
@@ -300,8 +309,17 @@ impl PeerRouteCache {
 // Session registry
 // ---------------------------------------------------------------------------
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HandoffState {
+    Unsupported,
+    Available,
+    InProgress,
+}
+
 /// A live supervisor session handle.
 struct LiveSession {
+    handoff: HandoffState,
+    supports_log_retrieval: bool,
     #[allow(dead_code)]
     sandbox_id: String,
     /// Uniquely identifies this session instance. Used by cleanup to avoid
@@ -369,11 +387,14 @@ pub(crate) enum Registration {
 
 /// Holds a oneshot sender that will deliver the upgraded relay stream or a
 /// target-open failure reported by the supervisor.
-type RelayStreamSender = oneshot::Sender<Result<tokio::io::DuplexStream, Status>>;
+type RelayStreamSender = oneshot::Sender<Result<RelayStream, Status>>;
 
 /// Registry of active supervisor sessions and pending relay channels.
 #[derive(Default)]
 pub struct SupervisorSessionRegistry {
+    relay_activity: Arc<crate::supervisor_drain::RelayActivity>,
+    last_handoff: Mutex<Option<Instant>>,
+    pub(crate) legacy_logs: crate::legacy_logs::LegacyLogs,
     /// `sandbox_id` -> live session handle.
     sessions: Mutex<HashMap<String, LiveSession>>,
     /// `channel_id` -> oneshot sender for the reverse CONNECT stream.
@@ -386,6 +407,7 @@ pub struct SupervisorSessionRegistry {
 }
 
 struct PendingRelay {
+    activity: Arc<crate::supervisor_drain::RelayLease>,
     sender: RelayStreamSender,
     sandbox_id: String,
     relay_open: RelayOpen,
@@ -400,6 +422,7 @@ struct PendingRelay {
 pub struct ClaimedRelay {
     pub stream: tokio::io::DuplexStream,
     pub sandbox_id: String,
+    activity: Arc<crate::supervisor_drain::RelayLease>,
 }
 
 impl std::fmt::Debug for SupervisorSessionRegistry {
@@ -414,6 +437,65 @@ impl std::fmt::Debug for SupervisorSessionRegistry {
 }
 
 impl SupervisorSessionRegistry {
+    pub(crate) fn track_relay_stream(
+        &self,
+        sandbox_id: &str,
+        stream: tokio::io::DuplexStream,
+    ) -> RelayStream {
+        TrackedRelay::new(stream, self.relay_activity.track(sandbox_id))
+    }
+
+    pub(crate) async fn drain_relays(&self, timeout: Duration) -> bool {
+        self.relay_activity.drain(timeout).await
+    }
+
+    /// Reserve an idle group for handoff under the same lock as relay and
+    /// configuration admission. A shared host and all its sessions move together.
+    pub(crate) fn handoff_idle(
+        &self,
+        sandbox_ids: &[String],
+        redirect: SessionRedirect,
+        interval: Duration,
+    ) -> bool {
+        let mut last_handoff = self.last_handoff.lock().unwrap();
+        if last_handoff.is_some_and(|at| at.elapsed() < interval) {
+            return false;
+        }
+        let mut sessions = self.sessions.lock().unwrap();
+        if sandbox_ids.iter().any(|id| {
+            !self.relay_activity.idle(id)
+                || sessions.get(id).is_none_or(|session| {
+                    session.handoff != HandoffState::Available
+                        || session.tx.capacity() != session.tx.max_capacity()
+                        || session
+                            .config
+                            .as_ref()
+                            .is_some_and(|config| !config.is_idle())
+                })
+        }) {
+            return false;
+        }
+        // Reserve every queue before sending any redirect, so a full/closed
+        // queue cannot leave half the group fenced against new requests.
+        let permits = sandbox_ids
+            .iter()
+            .map(|id| sessions[id].tx.clone().try_reserve_owned())
+            .collect::<Result<Vec<_>, _>>();
+        let Ok(permits) = permits else { return false };
+        for (id, permit) in sandbox_ids.iter().zip(permits) {
+            let session = sessions.get_mut(id).unwrap();
+            session.handoff = HandoffState::InProgress;
+            permit.send(GatewayMessage {
+                payload: Some(gateway_message::Payload::SessionRedirect(redirect.clone())),
+            });
+            if let Some(shutdown) = session.shutdown.take() {
+                let _ = shutdown.send(());
+            }
+        }
+        *last_handoff = Some(Instant::now());
+        true
+    }
+
     pub fn new() -> Self {
         Self::default()
     }
@@ -432,6 +514,7 @@ impl SupervisorSessionRegistry {
 
     /// Prevent existing HTTP connections from creating new owner records.
     pub(crate) fn close_admission(&self) {
+        let _sessions = self.sessions.lock().unwrap();
         self.admission_closed.store(true, Ordering::Release);
     }
 
@@ -513,6 +596,8 @@ impl SupervisorSessionRegistry {
         sessions.insert(
             sandbox_id.clone(),
             LiveSession {
+                handoff: HandoffState::Unsupported,
+                supports_log_retrieval: false,
                 sandbox_id,
                 session_id,
                 auth_epoch,
@@ -612,6 +697,7 @@ impl SupervisorSessionRegistry {
                 .lock()
                 .unwrap()
                 .get(sandbox_id)
+                .filter(|session| session.handoff != HandoffState::InProgress)
                 .map(|session| (session.session_id.clone(), session.tx.clone()));
             if let Some(session) = session {
                 return Ok(session);
@@ -631,6 +717,37 @@ impl SupervisorSessionRegistry {
             .unwrap()
             .get(sandbox_id)
             .map(|s| s.tx.clone())
+    }
+
+    /// Best-effort delivery on the existing authenticated control stream.
+    /// Holding the registry lock through `try_send` prevents a concurrent replacement
+    /// from accepting a record into a superseded session's queue.
+    pub(crate) fn try_forward_record(
+        &self,
+        sandbox_id: &str,
+        record: openshell_core::proto::SandboxStreamEvent,
+    ) -> Result<(), Status> {
+        let sessions = self.sessions.lock().unwrap();
+        let session = sessions
+            .get(sandbox_id)
+            .filter(|session| session.shutdown.is_some())
+            .ok_or_else(|| Status::unavailable("sandbox has no live supervisor session"))?;
+        if !session.supports_log_retrieval {
+            return Err(Status::unimplemented("supervisor log storage unavailable"));
+        }
+        session
+            .tx
+            .try_send(GatewayMessage {
+                payload: Some(gateway_message::Payload::ForwardedRecord(record)),
+            })
+            .map_err(|error| match error {
+                mpsc::error::TrySendError::Full(_) => {
+                    Status::resource_exhausted("supervisor control queue full")
+                }
+                mpsc::error::TrySendError::Closed(_) => {
+                    Status::unavailable("supervisor control stream closed")
+                }
+            })
     }
 
     pub fn has_session(&self, sandbox_id: &str) -> bool {
@@ -664,9 +781,9 @@ impl SupervisorSessionRegistry {
         update: impl FnOnce(Option<&mut ConfigSessionState>) -> T,
     ) -> Option<T> {
         let mut sessions = self.sessions.lock().unwrap();
-        let session = sessions
-            .get_mut(sandbox_id)
-            .filter(|session| session.session_id == session_id)?;
+        let session = sessions.get_mut(sandbox_id).filter(|session| {
+            session.session_id == session_id && session.handoff != HandoffState::InProgress
+        })?;
         Some(update(session.config.as_mut()))
     }
 
@@ -891,13 +1008,7 @@ impl SupervisorSessionRegistry {
         &self,
         sandbox_id: &str,
         session_wait_timeout: Duration,
-    ) -> Result<
-        (
-            String,
-            oneshot::Receiver<Result<tokio::io::DuplexStream, Status>>,
-        ),
-        Status,
-    > {
+    ) -> Result<(String, oneshot::Receiver<Result<RelayStream, Status>>), Status> {
         self.open_relay_with_target(
             sandbox_id,
             relay_open::Target::Ssh(SshRelayTarget {}),
@@ -913,13 +1024,7 @@ impl SupervisorSessionRegistry {
         target: relay_open::Target,
         service_id: String,
         session_wait_timeout: Duration,
-    ) -> Result<
-        (
-            String,
-            oneshot::Receiver<Result<tokio::io::DuplexStream, Status>>,
-        ),
-        Status,
-    > {
+    ) -> Result<(String, oneshot::Receiver<Result<RelayStream, Status>>), Status> {
         let channel_id = Uuid::new_v4().to_string();
         let relay_open = RelayOpen {
             channel_id: channel_id.clone(),
@@ -935,13 +1040,7 @@ impl SupervisorSessionRegistry {
         sandbox_id: &str,
         relay_open: RelayOpen,
         session_wait_timeout: Duration,
-    ) -> Result<
-        (
-            String,
-            oneshot::Receiver<Result<tokio::io::DuplexStream, Status>>,
-        ),
-        Status,
-    > {
+    ) -> Result<(String, oneshot::Receiver<Result<RelayStream, Status>>), Status> {
         self.open_relay_with_message_until(
             sandbox_id,
             relay_open,
@@ -959,15 +1058,27 @@ impl SupervisorSessionRegistry {
         relay_open: RelayOpen,
         deadline: tokio::time::Instant,
         wait_for_missing_session: bool,
-    ) -> Result<
-        (
-            String,
-            oneshot::Receiver<Result<tokio::io::DuplexStream, Status>>,
-        ),
-        Status,
-    > {
+    ) -> Result<(String, oneshot::Receiver<Result<RelayStream, Status>>), Status> {
         if relay_open.channel_id.is_empty() {
             return Err(Status::invalid_argument("relay channel_id is required"));
+        }
+        if let Some(relay_open::Target::Logs(request)) = &relay_open.target
+            && let Some(stream) = self.legacy_logs.open(sandbox_id, request.clone())?
+        {
+            let (tx, rx) = oneshot::channel();
+            let _ = tx.send(Ok(self.track_relay_stream(sandbox_id, stream)));
+            return Ok((relay_open.channel_id, rx));
+        }
+        if let Some(relay_open::Target::Logs(request)) = &relay_open.target
+            && let Some(openshell_core::proto::supervisor_log_request::Operation::Watch(req)) =
+                &request.operation
+            && req.resume_after_cursor.starts_with("v1:")
+        {
+            crate::watch_cursor::WatchCursor::parse(&req.resume_after_cursor)
+                .map_err(|e| Status::invalid_argument(e.to_string()))?;
+            return Err(Status::out_of_range(
+                "legacy gateway history is unavailable; restart with an empty cursor",
+            ));
         }
         tokio::time::timeout_at(deadline, async {
             let channel_id = relay_open.channel_id.clone();
@@ -996,10 +1107,18 @@ impl SupervisorSessionRegistry {
                 }
                 let sent = {
                     let sessions = self.sessions.lock().unwrap();
+                    if self.admission_closed.load(Ordering::Acquire) {
+                        return Err(Status::unavailable("gateway is shutting down"));
+                    }
                     if sessions
                         .get(sandbox_id)
-                        .is_some_and(|session| session.session_id == session_id)
+                        .is_some_and(|session| session.session_id == session_id && session.handoff != HandoffState::InProgress)
                     {
+                        if matches!(relay_open.target, Some(relay_open::Target::Logs(_)))
+                            && !sessions.get(sandbox_id).is_some_and(|s| s.supports_log_retrieval)
+                        {
+                            return Err(Status::unimplemented("supervisor does not support supervisor-owned logging"));
+                        }
                         let mut pending = self.pending_relays.lock().unwrap();
                         if pending.len() >= MAX_PENDING_RELAYS {
                             gateway_metrics::record_relay_rejected(RelayRejection::ReplicaCapacity);
@@ -1020,6 +1139,7 @@ impl SupervisorSessionRegistry {
                         pending.insert(
                             channel_id.clone(),
                             PendingRelay {
+                                activity: self.relay_activity.track(sandbox_id),
                                 sender: relay_tx.take().unwrap(),
                                 sandbox_id: sandbox_id.to_string(),
                                 relay_open: relay_open.clone(),
@@ -1045,6 +1165,30 @@ impl SupervisorSessionRegistry {
         })
         .await
         .map_err(|_| Status::deadline_exceeded("supervisor relay setup timed out"))?
+    }
+
+    /// Only a fully accepted, still-current session can retire gateway history.
+    pub(crate) fn accept_log_owner(&self, sandbox_id: &str, session_id: &str) {
+        let sessions = self.sessions.lock().unwrap();
+        if let Some(session) = sessions
+            .get(sandbox_id)
+            .filter(|s| s.session_id == session_id)
+        {
+            self.legacy_logs
+                .set_supervisor_owned(sandbox_id, session.supports_log_retrieval);
+        }
+    }
+
+    pub(crate) fn set_log_retrieval(&self, sandbox_id: &str, session_id: &str, enabled: bool) {
+        if let Some(session) = self
+            .sessions
+            .lock()
+            .unwrap()
+            .get_mut(sandbox_id)
+            .filter(|s| s.session_id == session_id)
+        {
+            session.supports_log_retrieval = enabled;
+        }
     }
 
     pub fn fail_pending_relay(&self, channel_id: &str, error: String) -> bool {
@@ -1074,7 +1218,7 @@ impl SupervisorSessionRegistry {
         channel_id: &str,
         principal: Option<&Principal>,
     ) -> Result<ClaimedRelay, Status> {
-        let (sender, sandbox_id) = {
+        let (sender, sandbox_id, activity) = {
             let mut map = self.pending_relays.lock().unwrap();
             let pending = map
                 .get(channel_id)
@@ -1105,11 +1249,14 @@ impl SupervisorSessionRegistry {
             // The rest of the entry, including its gauge slot, drops at the end of this
             // statement while the lock is still held, so `relay_pending` never exceeds capacity.
             let PendingRelay {
-                sender, sandbox_id, ..
+                sender,
+                sandbox_id,
+                activity,
+                ..
             } = map
                 .remove(channel_id)
                 .expect("pending relay existed before removal");
-            (sender, sandbox_id)
+            (sender, sandbox_id, activity)
         };
 
         // Create a duplex stream pair: one end for the gateway bridge, one for
@@ -1117,13 +1264,17 @@ impl SupervisorSessionRegistry {
         let (gateway_stream, supervisor_stream) = tokio::io::duplex(64 * 1024);
 
         // Send the gateway-side stream to the waiter (exec handler or forward handler).
-        if sender.send(Ok(gateway_stream)).is_err() {
+        if sender
+            .send(Ok(TrackedRelay::new(gateway_stream, activity.clone())))
+            .is_err()
+        {
             return Err(Status::internal("relay requester dropped"));
         }
 
         Ok(ClaimedRelay {
             stream: supervisor_stream,
             sandbox_id,
+            activity,
         })
     }
 
@@ -1140,6 +1291,7 @@ impl SupervisorSessionRegistry {
 
     /// Clean up all state for a sandbox (session + pending relays).
     pub fn cleanup_sandbox(&self, sandbox_id: &str) {
+        self.legacy_logs.close(sandbox_id);
         self.remove(sandbox_id);
     }
 
@@ -1204,6 +1356,7 @@ pub fn spawn_relay_reaper(state: Arc<ServerState>, interval: Duration) {
 
 fn owner_error_to_status(err: OwnerError) -> Status {
     match err {
+        OwnerError::InvalidInstanceId => Status::invalid_argument(err.to_string()),
         OwnerError::AlreadyOwned => {
             Status::unavailable("supervisor session owned by another gateway replica")
         }
@@ -1286,6 +1439,9 @@ async fn handle_relay_stream_inner(
 
     // Claim the pending relay. Consumes the entry — it cannot be reused.
     let claimed = registry.claim_relay(&channel_id, principal.as_ref())?;
+    let inbound_activity = claimed.activity.clone();
+    let outbound_activity = claimed.activity.clone();
+    let response_activity = claimed.activity;
     let sandbox_id = claimed.sandbox_id;
     let supervisor_side = claimed.stream;
     info!(channel_id = %channel_id, sandbox_id = %sandbox_id, "relay stream: claimed pending relay, bridging");
@@ -1297,6 +1453,7 @@ async fn handle_relay_stream_inner(
     let sandbox_id_in = sandbox_id;
     let state_in = state.clone();
     tokio::spawn(async move {
+        let _activity = inbound_activity;
         loop {
             match inbound.message().await {
                 Ok(Some(frame)) => {
@@ -1347,6 +1504,7 @@ async fn handle_relay_stream_inner(
     let (out_tx, out_rx) = mpsc::channel::<Result<RelayFrame, Status>>(16);
     let channel_id_out = channel_id;
     tokio::spawn(async move {
+        let _activity = outbound_activity;
         let mut buf = vec![0u8; RELAY_STREAM_CHUNK_SIZE];
         loop {
             match tokio::io::AsyncReadExt::read(&mut read_half, &mut buf).await {
@@ -1369,7 +1527,7 @@ async fn handle_relay_stream_inner(
         }
     });
 
-    let stream = ReceiverStream::new(out_rx);
+    let stream = TrackedRelay::new(ReceiverStream::new(out_rx), response_activity);
     let stream: Pin<
         Box<dyn tokio_stream::Stream<Item = Result<RelayFrame, Status>> + Send + 'static>,
     > = Box::pin(stream);
@@ -1525,6 +1683,37 @@ pub(crate) async fn forward_config_notify_to_peer(
         .inspect_err(|_| state.peer_routes.evict_channel(endpoint))
 }
 
+pub(crate) async fn forward_record_to_peer(
+    state: &Arc<ServerState>,
+    endpoint: &str,
+    request: openshell_core::proto::PeerForwardSandboxRecordRequest,
+) -> Result<(), Status> {
+    let mut client = peer_rpc_client(state, endpoint).await?;
+    client
+        .peer_forward_sandbox_record(request)
+        .await
+        .map(|_| ())
+        .inspect_err(|_| state.peer_routes.evict_channel(endpoint))
+}
+
+/// Route best-effort log delivery using live sessions and the bounded owner cache.
+/// This must not be used to authorize sandbox mutations or readiness reports.
+pub(crate) async fn remote_log_owner(
+    state: &Arc<ServerState>,
+    sandbox_id: &str,
+) -> Result<Option<crate::supervisor_owner::OwnerRecord>, Status> {
+    if state.supervisor_sessions.has_session(sandbox_id) {
+        return Ok(None);
+    }
+    if let Some(owner) = state.peer_routes.cached_owner(sandbox_id) {
+        if owner_is_fresh(&owner) && owner.owner_replica_id != state.replica_id {
+            return Ok(Some(owner));
+        }
+        state.peer_routes.evict_owner(sandbox_id);
+    }
+    remote_supervisor_owner(state, sandbox_id).await
+}
+
 pub(crate) async fn remote_supervisor_owner(
     state: &Arc<ServerState>,
     sandbox_id: &str,
@@ -1619,20 +1808,20 @@ pub async fn open_routed_relay_with_target(
     target: relay_open::Target,
     service_id: String,
     session_wait_timeout: Duration,
-) -> Result<
-    (
-        String,
-        oneshot::Receiver<Result<tokio::io::DuplexStream, Status>>,
-    ),
-    Status,
-> {
+) -> Result<(String, oneshot::Receiver<Result<RelayStream, Status>>), Status> {
     let channel_id = Uuid::new_v4().to_string();
     let relay_open = RelayOpen {
         channel_id: channel_id.clone(),
         target: Some(target),
         service_id,
     };
-    open_routed_relay_with_message(state, sandbox_id, relay_open, session_wait_timeout).await
+    Box::pin(open_routed_relay_with_message(
+        state,
+        sandbox_id,
+        relay_open,
+        session_wait_timeout,
+    ))
+    .await
 }
 
 fn relay_kind(relay_open: &RelayOpen) -> RelayKind {
@@ -1640,6 +1829,7 @@ fn relay_kind(relay_open: &RelayOpen) -> RelayKind {
     match relay_open.target.as_ref() {
         Some(relay_open::Target::Ssh(_)) | None => RelayKind::Ssh,
         Some(relay_open::Target::Tcp(_)) => RelayKind::Tcp,
+        Some(relay_open::Target::Logs(_)) => RelayKind::Logs,
     }
 }
 
@@ -1654,8 +1844,8 @@ fn relay_kind(relay_open: &RelayOpen) -> RelayKind {
 /// drops the stream and the supervisor sees it close, as when a caller drops right after a claim.
 fn track_local_relay_claim(
     mut timer: RoutedRequestTimer,
-    mut claimed: oneshot::Receiver<Result<tokio::io::DuplexStream, Status>>,
-) -> oneshot::Receiver<Result<tokio::io::DuplexStream, Status>> {
+    mut claimed: oneshot::Receiver<Result<RelayStream, Status>>,
+) -> oneshot::Receiver<Result<RelayStream, Status>> {
     let claim_deadline = tokio::time::Instant::now() + RELAY_PENDING_TIMEOUT;
     let unclaimed = || Status::deadline_exceeded("relay was not claimed in time");
     let (mut forward_tx, forward_rx) = oneshot::channel();
@@ -1702,13 +1892,7 @@ pub async fn open_routed_relay_with_message(
     sandbox_id: &str,
     relay_open: RelayOpen,
     session_wait_timeout: Duration,
-) -> Result<
-    (
-        String,
-        oneshot::Receiver<Result<tokio::io::DuplexStream, Status>>,
-    ),
-    Status,
-> {
+) -> Result<(String, oneshot::Receiver<Result<RelayStream, Status>>), Status> {
     let deadline = tokio::time::Instant::now() + session_wait_timeout;
     tokio::time::timeout_at(deadline, async {
         let mut backoff = SESSION_WAIT_INITIAL_BACKOFF;
@@ -1775,6 +1959,8 @@ pub async fn open_routed_relay_with_message(
                 .await
                 {
                     Ok(relay) => return Ok(relay),
+                    Err(status) if matches!(relay_open.target, Some(relay_open::Target::Logs(_)))
+                        && matches!(status.code(), tonic::Code::OutOfRange | tonic::Code::InvalidArgument | tonic::Code::ResourceExhausted | tonic::Code::Unimplemented) => return Err(status),
                     Err(status) => {
                         warn!(
                             sandbox_id,
@@ -1953,13 +2139,7 @@ async fn open_peer_relay(
     owner_peer_endpoint: String,
     sandbox_id: &str,
     relay_open: RelayOpen,
-) -> Result<
-    (
-        String,
-        oneshot::Receiver<Result<tokio::io::DuplexStream, Status>>,
-    ),
-    Status,
-> {
+) -> Result<(String, oneshot::Receiver<Result<RelayStream, Status>>), Status> {
     let channel_id = relay_open.channel_id.clone();
     let (relay_tx, relay_rx) = oneshot::channel();
     let stream = connect_peer_relay(state, &owner_peer_endpoint, sandbox_id, relay_open).await?;
@@ -1977,7 +2157,12 @@ async fn connect_peer_relay(
     owner_peer_endpoint: &str,
     sandbox_id: &str,
     relay_open: RelayOpen,
-) -> Result<tokio::io::DuplexStream, Status> {
+) -> Result<RelayStream, Status> {
+    let activity = state.supervisor_sessions.relay_activity.track(sandbox_id);
+    if state.gateway_shutting_down.load(Ordering::Acquire) {
+        return Err(Status::unavailable("gateway is shutting down"));
+    }
+    let is_log_read = matches!(relay_open.target, Some(relay_open::Target::Logs(_)));
     let mut timer = RoutedRequestTimer::relay(relay_kind(&relay_open), RelayRoute::Peer);
     let token = state
         .peer_routes
@@ -2006,17 +2191,39 @@ async fn connect_peer_relay(
         .map_err(|_| Status::internal("failed to initialize peer relay stream"))
         .inspect_err(|s| timer.local_error(s))?;
 
-    let result = client.peer_relay(ReceiverStream::new(out_rx)).await;
+    let result = client
+        .peer_relay(TrackedRelay::new(
+            ReceiverStream::new(out_rx),
+            activity.clone(),
+        ))
+        .await;
     // Record the owner's code before the remap below hides it as `unavailable`.
     timer.finish(&result);
     let response = result.map_err(|err| {
+        if is_log_read
+            && matches!(
+                err.code(),
+                tonic::Code::OutOfRange
+                    | tonic::Code::InvalidArgument
+                    | tonic::Code::ResourceExhausted
+                    | tonic::Code::Unimplemented
+            )
+        {
+            return err;
+        }
         state.peer_routes.evict_channel(owner_peer_endpoint);
         Status::unavailable(format!("gateway peer relay RPC failed: {err}"))
     })?;
     let inbound = response.into_inner();
     let (gateway_stream, bridge_stream) = tokio::io::duplex(64 * 1024);
-    spawn_peer_bridge(bridge_stream, inbound, out_tx, sandbox_id.to_string());
-    Ok(gateway_stream)
+    spawn_peer_bridge(
+        bridge_stream,
+        inbound,
+        out_tx,
+        sandbox_id.to_string(),
+        activity.clone(),
+    );
+    Ok(TrackedRelay::new(gateway_stream, activity))
 }
 
 pub async fn handle_peer_relay(
@@ -2080,6 +2287,7 @@ pub async fn handle_peer_relay(
         Err(_) => return Err(Status::deadline_exceeded("relay open timed out")),
     };
 
+    let response_activity = supervisor_stream.lease();
     let (out_tx, out_rx) = mpsc::channel::<Result<PeerRelayFrame, Status>>(16);
     spawn_peer_owner_bridge(
         supervisor_stream,
@@ -2090,7 +2298,10 @@ pub async fn handle_peer_relay(
     );
     let stream: Pin<
         Box<dyn tokio_stream::Stream<Item = Result<PeerRelayFrame, Status>> + Send + 'static>,
-    > = Box::pin(ReceiverStream::new(out_rx));
+    > = Box::pin(TrackedRelay::new(
+        ReceiverStream::new(out_rx),
+        response_activity,
+    ));
     Ok(Response::new(stream))
 }
 
@@ -2099,10 +2310,13 @@ fn spawn_peer_bridge(
     mut inbound: tonic::Streaming<PeerRelayFrame>,
     out_tx: mpsc::Sender<PeerRelayFrame>,
     sandbox_id: String,
+    activity: Arc<crate::supervisor_drain::RelayLease>,
 ) {
     let (mut read_half, mut write_half) = tokio::io::split(bridge_stream);
     let sandbox_id_in = sandbox_id.clone();
+    let activity_in = activity.clone();
     tokio::spawn(async move {
+        let _activity = activity_in;
         loop {
             match inbound.message().await {
                 Ok(Some(frame)) => {
@@ -2131,6 +2345,7 @@ fn spawn_peer_bridge(
     });
 
     tokio::spawn(async move {
+        let _activity = activity;
         let mut buf = vec![0u8; RELAY_STREAM_CHUNK_SIZE];
         loop {
             match tokio::io::AsyncReadExt::read(&mut read_half, &mut buf).await {
@@ -2156,7 +2371,7 @@ fn spawn_peer_bridge(
 }
 
 fn spawn_peer_owner_bridge(
-    supervisor_stream: tokio::io::DuplexStream,
+    supervisor_stream: RelayStream,
     mut inbound: tonic::Streaming<PeerRelayFrame>,
     out_tx: mpsc::Sender<Result<PeerRelayFrame, Status>>,
     sandbox_id: String,
@@ -2239,6 +2454,8 @@ struct ConfigPushSetup {
 /// publication cannot strand the record; the lifetime guard moves into the
 /// session task or drops with early cleanup.
 struct SessionSetup {
+    workspace: String,
+    supports_log_retrieval: bool,
     advertises_services: bool,
     state: Arc<ServerState>,
     sandbox_id: String,
@@ -2258,6 +2475,8 @@ struct SessionSetup {
 
 async fn accept_supervisor_session(setup: SessionSetup) -> Result<(), Status> {
     let SessionSetup {
+        workspace,
+        supports_log_retrieval,
         advertises_services,
         state,
         sandbox_id,
@@ -2333,6 +2552,10 @@ async fn accept_supervisor_session(setup: SessionSetup) -> Result<(), Status> {
         )
         .await
         .map_err(owner_error_to_status)?;
+    if owner_guard.sandbox_fence_changed {
+        state.sandbox_watch_bus.notify(&sandbox_id);
+    }
+    crate::config_delivery::discovery_changed(&state, Some(&workspace));
     match state.supervisor_sessions.register_term(
         sandbox_id.clone(),
         session_id.clone(),
@@ -2360,6 +2583,9 @@ async fn accept_supervisor_session(setup: SessionSetup) -> Result<(), Status> {
             ));
         }
     }
+    state
+        .supervisor_sessions
+        .set_log_retrieval(&sandbox_id, &session_id, supports_log_retrieval);
     if let Some(bootstrap) = bootstrap_in_flight {
         state.supervisor_sessions.begin_config_bootstrap(
             &sandbox_id,
@@ -2473,6 +2699,10 @@ async fn accept_supervisor_session(setup: SessionSetup) -> Result<(), Status> {
         abandon_session_setup(&state, &owner_index, &owner_guard, "accept send").await;
         return Err(Status::internal("failed to send session accepted"));
     }
+    state
+        .supervisor_sessions
+        .accept_log_owner(&sandbox_id, &session_id);
+
     info!(
         sandbox_id = %sandbox_id,
         session_id = %session_id,
@@ -2517,6 +2747,20 @@ async fn accept_supervisor_session(setup: SessionSetup) -> Result<(), Status> {
         );
     }
 
+    if let Some(live) = state
+        .supervisor_sessions
+        .sessions
+        .lock()
+        .unwrap()
+        .get_mut(&sandbox_id)
+        .filter(|live| live.session_id == session_id)
+    {
+        live.handoff = if supports_session_redirect {
+            HandoffState::Available
+        } else {
+            HandoffState::Unsupported
+        };
+    }
     let session = AcceptedSession {
         state: Arc::clone(&state),
         sandbox_id: sandbox_id.clone(),
@@ -2538,7 +2782,15 @@ async fn accept_supervisor_session(setup: SessionSetup) -> Result<(), Status> {
         drop(inbound);
         // Every removal path ends this task, including supersede and disconnect.
         crate::config_delivery::unregister_session(&state, &sandbox_id, &session_id);
-        finish_supervisor_session(&state, &sandbox_id, &session_id, exit, &owner_guard).await;
+        finish_supervisor_session(
+            &state,
+            &workspace,
+            &sandbox_id,
+            &session_id,
+            exit,
+            &owner_guard,
+        )
+        .await;
     });
 
     Ok(())
@@ -2665,8 +2917,9 @@ pub async fn handle_connect_supervisor(
     > = Box::pin(tokio_stream::StreamExt::map(ReceiverStream::new(rx), Ok));
 
     let setup = SessionSetup {
-        advertises_services: state.config.supervisor_app_listener.enabled
-            && hello.supports_service_advertisements,
+        workspace: sandbox.object_workspace().to_string(),
+        supports_log_retrieval: hello.supports_log_retrieval,
+        advertises_services: hello.supports_service_advertisements,
         state: Arc::clone(state),
         sandbox_id,
         instance_id: hello.instance_id,
@@ -2689,6 +2942,24 @@ pub async fn handle_connect_supervisor(
     Ok(Response::new(stream))
 }
 
+async fn application_workspace(state: &ServerState, sandbox_id: &str) -> Option<String> {
+    if !state.config.supervisor_app_listener.enabled {
+        return None;
+    }
+    // Notifications are hints; the recovery scan covers a missed lookup. Read the
+    // small installation record instead of the sandbox's complete configuration.
+    state
+        .store
+        .get(
+            crate::grpc::service_advertisement::OBJECT_TYPE,
+            &format!("service-installation:{sandbox_id}"),
+        )
+        .await
+        .ok()
+        .flatten()
+        .map(|record| record.workspace)
+}
+
 pub async fn handle_report_main_process_exit(
     state: &Arc<ServerState>,
     request: Request<ReportMainProcessExitRequest>,
@@ -2704,11 +2975,15 @@ pub async fn handle_report_main_process_exit(
     if let Some(principal) = principal.as_ref() {
         crate::auth::guard::ensure_sandbox_principal_scope(principal, &report.sandbox_id)?;
     }
+    let workspace = application_workspace(state, &report.sandbox_id).await;
     state
         .compute
         .report_main_process_exit(&report.sandbox_id, &report.instance_id, report.exit_code)
         .await
         .map_err(Status::failed_precondition)?;
+    if let Some(workspace) = workspace {
+        crate::config_delivery::discovery_changed(state, Some(&workspace));
+    }
     Ok(Response::new(ReportMainProcessExitResponse {}))
 }
 
@@ -2727,6 +3002,7 @@ pub async fn handle_finalize_main_process_exit(
     if let Some(principal) = principal.as_ref() {
         crate::auth::guard::ensure_sandbox_principal_scope(principal, &report.sandbox_id)?;
     }
+    let workspace = application_workspace(state, &report.sandbox_id).await;
     state
         .compute
         .finalize_main_process_exit(&report.sandbox_id, &report.instance_id)
@@ -2743,6 +3019,9 @@ pub async fn handle_finalize_main_process_exit(
         .cleanup_finalized_ephemeral_sandbox(&report.sandbox_id, &report.instance_id)
         .await
         .map_err(Status::internal)?;
+    if let Some(workspace) = workspace {
+        crate::config_delivery::discovery_changed(state, Some(&workspace));
+    }
     if !session_finalized {
         return Err(Status::failed_precondition(
             "supervisor session is not connected",
@@ -2791,9 +3070,9 @@ async fn abandon_session_setup(
 /// Why a supervisor session loop ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SessionLoopExit {
-    /// This gateway is shutting down. `redirected` records whether a
-    /// `SessionRedirect` was queued for the supervisor.
-    GatewayShutdown { redirected: bool },
+    /// Planned transfer during shutdown or idle rebalancing. `redirected`
+    /// records whether a `SessionRedirect` was queued for the supervisor.
+    Handoff { redirected: bool },
     /// The session ended for any other reason.
     Other,
 }
@@ -2801,11 +3080,27 @@ enum SessionLoopExit {
 /// Remove an ended session, release its ownership, and update the sandbox.
 async fn finish_supervisor_session(
     state: &Arc<ServerState>,
+    workspace: &str,
     sandbox_id: &str,
     session_id: &str,
     exit: SessionLoopExit,
     owner_guard: &OwnerGuard,
 ) {
+    // EOF can race the handoff signal after the supervisor follows its new
+    // home. Preserve planned-handoff cleanup whichever select branch won.
+    let exit = if state
+        .supervisor_sessions
+        .sessions
+        .lock()
+        .unwrap()
+        .get(sandbox_id)
+        .is_some_and(|session| {
+            session.session_id == session_id && session.handoff == HandoffState::InProgress
+        }) {
+        SessionLoopExit::Handoff { redirected: true }
+    } else {
+        exit
+    };
     let terminal_finalized = state
         .supervisor_sessions
         .remove_if_current(sandbox_id, session_id);
@@ -2816,7 +3111,7 @@ async fn finish_supervisor_session(
     // owner and the sandbox stays Ready through the handoff. Without a
     // redirect the supervisor reconnects with backoff through the Service, so
     // waiting would only delay the demotion.
-    if exit == (SessionLoopExit::GatewayShutdown { redirected: true })
+    if exit == (SessionLoopExit::Handoff { redirected: true })
         && terminal_finalized == Some(false)
         && sandbox_may_be_ready(state, sandbox_id).await
         && wait_for_replacement_owner(
@@ -2836,6 +3131,7 @@ async fn finish_supervisor_session(
     if let Err(err) = owner_index.release_if_current(owner_guard).await {
         warn!(sandbox_id, session_id, error = %err, "supervisor session: failed to release owner record");
     }
+    crate::config_delivery::discovery_changed(state, Some(workspace));
     let Some(terminal_finalized) = terminal_finalized else {
         info!(
             sandbox_id,
@@ -2944,6 +3240,29 @@ pub(crate) struct AcceptedSession {
     pub(crate) advertises_services: bool,
 }
 
+async fn accept_service_advertisement(
+    sandbox_id: &str,
+    sequence: u64,
+    acceptance: impl Future<Output = Result<(), Status>>,
+) -> bool {
+    let failure = match tokio::time::timeout(INSTALLATION_ACCEPTANCE_TIMEOUT, acceptance).await {
+        Ok(Ok(())) => return true,
+        Ok(Err(error)) => {
+            debug!(sandbox_id, sequence, %error, "service installation report rejected");
+            ServiceDiscoveryReportFailure::Rejected
+        }
+        Err(_) => {
+            debug!(
+                sandbox_id,
+                sequence, "service installation acceptance timed out; supervisor will retry"
+            );
+            ServiceDiscoveryReportFailure::AcceptanceTimeout
+        }
+    };
+    gateway_metrics::record_service_discovery_report_failure(failure);
+    false
+}
+
 async fn run_session_loop(
     session: &AcceptedSession,
     inbound: &mut (impl tokio_stream::Stream<Item = Result<SupervisorMessage, Status>> + Unpin),
@@ -2966,20 +3285,39 @@ async fn run_session_loop(
     let bootstrap_timeout = tokio::time::sleep(Duration::from_mins(2));
     tokio::pin!(bootstrap_timeout);
     let mut bootstrap_complete = !session.pushes_config;
-    let mut app_timer = tokio::time::interval(crate::grpc::service_advertisement::REPORT_INTERVAL);
-    app_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut app_lease = crate::grpc::service_advertisement::LeaseWindow::default();
+    let mut rebalance_tick = tokio::time::interval(state.supervisor_session_config.interval());
+    let mut placement_ring = state.gateway_ring.read().unwrap().clone();
+    let mut placement_changed = tokio::time::Instant::now();
+    let mut last_installation: Option<openshell_core::proto::SupervisorServiceAdvertisement> = None;
 
     loop {
         tokio::select! {
+            _ = rebalance_tick.tick(), if state.supervisor_session_config.rebalance_enabled
+                && state.compute.supervisor_host().is_none() && *supports_session_redirect => {
+                let ring = state.gateway_ring.read().unwrap().clone();
+                if ring != placement_ring {
+                    placement_ring = ring;
+                    placement_changed = tokio::time::Instant::now();
+                } else if placement_changed.elapsed() >= state.supervisor_session_config.interval()
+                    && let Some(redirect) = preferred_peer_redirect(state, sandbox_id)
+                    && state.supervisor_sessions.handoff_idle(std::slice::from_ref(sandbox_id), redirect, state.supervisor_session_config.interval())
+                {
+                    return SessionLoopExit::Handoff { redirected: true };
+                }
+            }
             () = async { let _ = gateway_shutdown.wait_for(|shutdown| *shutdown).await; } => {
                 info!(sandbox_id = %sandbox_id, session_id = %session_id, "supervisor session: gateway shutting down");
                 let redirected = queue_shutdown_redirect(tx, *supports_session_redirect, || {
                     preferred_peer_redirect(state, sandbox_id)
                 });
-                return SessionLoopExit::GatewayShutdown { redirected };
+                return SessionLoopExit::Handoff { redirected };
             }
             _ = &mut shutdown_rx => {
+                if state.supervisor_sessions.sessions.lock().unwrap()
+                    .get(sandbox_id).is_some_and(|session| session.session_id == *session_id && session.handoff == HandoffState::InProgress)
+                {
+                    return SessionLoopExit::Handoff { redirected: true };
+                }
                 info!(sandbox_id = %sandbox_id, session_id = %session_id, "supervisor session: superseded or closed by the gateway, shutting down");
                 break;
             }
@@ -3004,9 +3342,27 @@ async fn run_session_loop(
                             bootstrap_complete = true;
                         }
                         if let Some(supervisor_message::Payload::ServiceAdvertisement(report)) = &msg.payload {
-                            if let Some(lease) = app_lease.claim(report.lease_sequence)
-                                && !matches!(tokio::time::timeout(Duration::from_secs(2), crate::grpc::service_advertisement::accept_lease(state, owner_guard, report, lease)).await, Ok(Ok(()))) {
-                                debug!(sandbox_id, "service installation report rejected or unavailable");
+                            if !session.advertises_services {
+                                continue;
+                            }
+                            let accepted = if last_installation.as_ref() == Some(report) {
+                                true
+                            } else {
+                                let accepted = accept_service_advertisement(
+                                    sandbox_id,
+                                    report.lease_sequence,
+                                    crate::grpc::service_advertisement::accept(state, owner_guard, report),
+                                ).await;
+                                if accepted {
+                                    last_installation = Some(report.clone());
+                                }
+                                accepted
+                            };
+                            if accepted {
+                                let ack = GatewayMessage { payload: Some(gateway_message::Payload::ServiceAdvertisementAck(
+                                    openshell_core::proto::ServiceAdvertisementAck { sequence: report.lease_sequence }
+                                )) };
+                                if tx.try_send(ack).is_err() { break; }
                             }
                             continue;
                         }
@@ -3039,14 +3395,6 @@ async fn run_session_loop(
                         break;
                     }
                 }
-            }
-            _ = app_timer.tick(), if session.advertises_services => {
-                let Ok(Ok(Some(authority))) = tokio::time::timeout(Duration::from_secs(2),
-                    crate::grpc::service_advertisement::prepare_lease(state, owner_guard)).await
-                    else { continue; };
-                let Some(lease) = app_lease.issue(authority) else { break; };
-                let message = GatewayMessage { payload: Some(gateway_message::Payload::ServiceRouteLease(lease)) };
-                if tx.try_send(message).is_err() { break; }
             }
             _ = heartbeat_timer.tick() => {
                 let hb = GatewayMessage {
@@ -3181,6 +3529,70 @@ async fn handle_supervisor_message(
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn shutdown_rejects_fresh_relays_but_preserves_pending_claims() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let registry = SupervisorSessionRegistry::new();
+        let (tx, _rx) = mpsc::channel(8);
+        registry.register("sandbox".into(), "session".into(), tx, make_shutdown());
+        let (channel, consumer) = registry
+            .open_relay("sandbox", Duration::from_secs(1))
+            .await
+            .unwrap();
+        registry.shutdown(Duration::from_secs(1)).await.unwrap();
+        assert_eq!(
+            registry
+                .open_relay("sandbox", Duration::from_secs(1))
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::Unavailable
+        );
+        let claimed = registry
+            .claim_relay(&channel, Some(&sandbox_principal("sandbox")))
+            .unwrap();
+        let mut producer = claimed.stream;
+        let mut consumer = consumer.await.unwrap().unwrap();
+        producer.write_all(b"final").await.unwrap();
+        producer.shutdown().await.unwrap();
+        drop(producer);
+        drop(claimed.activity);
+        assert!(!registry.drain_relays(Duration::from_millis(1)).await);
+        let mut data = Vec::new();
+        consumer.read_to_end(&mut data).await.unwrap();
+        assert_eq!(data, b"final");
+        drop(consumer);
+        assert!(registry.drain_relays(Duration::from_secs(1)).await);
+    }
+
+    #[tokio::test]
+    async fn idle_handoff_fences_new_relays_and_leaves_busy_sessions_alone() {
+        let registry = SupervisorSessionRegistry::new();
+        let (tx, mut rx) = mpsc::channel(8);
+        registry.register("sandbox".into(), "session".into(), tx, make_shutdown());
+        registry
+            .sessions
+            .lock()
+            .unwrap()
+            .get_mut("sandbox")
+            .unwrap()
+            .handoff = HandoffState::Available;
+        let ids = vec!["sandbox".to_string()];
+        let active = registry.relay_activity.track("sandbox");
+        assert!(!registry.handoff_idle(&ids, test_redirect(), Duration::ZERO));
+        drop(active);
+        assert!(registry.handoff_idle(&ids, test_redirect(), Duration::ZERO));
+        assert!(matches!(
+            rx.recv().await.unwrap().payload,
+            Some(gateway_message::Payload::SessionRedirect(_))
+        ));
+        let error = registry
+            .open_relay("sandbox", Duration::from_millis(1))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), tonic::Code::Unavailable);
+    }
+
     use super::*;
     use crate::auth::identity::{Identity, IdentityProvider};
     use crate::auth::principal::{SandboxIdentitySource, SandboxPrincipal, UserPrincipal};
@@ -3191,6 +3603,23 @@ mod tests {
     use http_body::Frame;
     use http_body_util::{BodyExt, Empty, StreamBody};
     use std::convert::Infallible;
+
+    #[tokio::test(start_paused = true)]
+    async fn service_advertisement_failures_are_counted_at_the_gateway() {
+        let metrics = MetricsCapture::install();
+        let rejection =
+            std::future::ready(Err(Status::failed_precondition("configuration replaced")));
+        assert!(!accept_service_advertisement("sandbox", 1, rejection).await);
+        assert!(!accept_service_advertisement("sandbox", 1, std::future::pending()).await);
+        assert!(accept_service_advertisement("sandbox", 1, std::future::ready(Ok(()))).await);
+
+        for reason in ["rejected", "acceptance_timeout"] {
+            let series = format!(
+                "openshell_server_service_discovery_report_failures_total{{reason=\"{reason}\"}}"
+            );
+            assert_eq!(metrics.value(&series), Some(1));
+        }
+    }
 
     async fn state_with_sandbox(sandbox_id: &str) -> Arc<ServerState> {
         let state = crate::grpc::test_support::test_server_state().await;
@@ -3234,6 +3663,45 @@ mod tests {
                 .supervisor_sessions
                 .is_current_session("sb-legacy", &accepted.session_id)
         );
+    }
+
+    #[tokio::test]
+    async fn negotiated_installation_reports_reach_a_disabled_listener() {
+        use openshell_core::proto::{SandboxServiceRoute, SupervisorServiceAdvertisement};
+
+        let state = state_with_sandbox("sb-app-disabled").await;
+        assert!(!state.config.supervisor_app_listener.enabled);
+        let mut harness = crate::grpc::test_support::connect_supervisor_stream(
+            &state,
+            "sb-app-disabled",
+            StreamFeatures::AdvertiseServices,
+        )
+        .await
+        .expect("supervisor can connect when the app listener is disabled");
+        assert!(matches!(
+            first_gateway_message(&mut harness).await.payload,
+            Some(gateway_message::Payload::SessionAccepted(_))
+        ));
+
+        for (lease_sequence, routes) in [(1, vec![SandboxServiceRoute::default()]), (2, vec![])] {
+            harness
+                .outbound
+                .send(SupervisorMessage {
+                    payload: Some(supervisor_message::Payload::ServiceAdvertisement(
+                        SupervisorServiceAdvertisement {
+                            lease_sequence,
+                            routes,
+                            ..Default::default()
+                        },
+                    )),
+                })
+                .await
+                .unwrap();
+        }
+        assert!(matches!(
+            first_gateway_message(&mut harness).await.payload,
+            Some(gateway_message::Payload::ServiceAdvertisementAck(ack)) if ack.sequence == 2
+        ));
     }
 
     #[tokio::test]
@@ -3400,7 +3868,7 @@ mod tests {
         )
         .await;
 
-        assert_eq!(exit, SessionLoopExit::GatewayShutdown { redirected: false });
+        assert_eq!(exit, SessionLoopExit::Handoff { redirected: false });
         assert!(rx.try_recv().is_err(), "no redirect should be queued");
     }
 
@@ -3414,9 +3882,10 @@ mod tests {
             SHUTDOWN_HANDOFF_GRACE / 5,
             finish_supervisor_session(
                 &state,
+                "default",
                 "sb-unredirected",
                 "session-unredirected",
-                SessionLoopExit::GatewayShutdown { redirected: false },
+                SessionLoopExit::Handoff { redirected: false },
                 &owner_guard,
             ),
         )
@@ -3439,9 +3908,10 @@ mod tests {
         let finish = tokio::spawn(async move {
             finish_supervisor_session(
                 &finish_state,
+                "default",
                 "sb-redirected",
                 "session-redirected",
-                SessionLoopExit::GatewayShutdown { redirected: true },
+                SessionLoopExit::Handoff { redirected: true },
                 &owner_guard,
             )
             .await;
@@ -3511,9 +3981,10 @@ mod tests {
             SHUTDOWN_HANDOFF_GRACE / 5,
             finish_supervisor_session(
                 &state,
+                "default",
                 "sb-not-ready",
                 "session-not-ready",
-                SessionLoopExit::GatewayShutdown { redirected: true },
+                SessionLoopExit::Handoff { redirected: true },
                 &owner_guard,
             ),
         )
@@ -3828,6 +4299,7 @@ mod tests {
         created_at: Instant,
     ) -> PendingRelay {
         PendingRelay {
+            activity: Arc::new(crate::supervisor_drain::RelayActivity::default()).track(sandbox_id),
             sender: relay_tx,
             sandbox_id: sandbox_id.to_string(),
             relay_open: RelayOpen {
@@ -4878,7 +5350,7 @@ mod tests {
     fn claim_relay_receiver_dropped_returns_internal() {
         let metrics = MetricsCapture::install();
         let registry = SupervisorSessionRegistry::new();
-        let (relay_tx, relay_rx) = oneshot::channel::<Result<tokio::io::DuplexStream, Status>>();
+        let (relay_tx, relay_rx) = oneshot::channel::<Result<RelayStream, Status>>();
         drop(relay_rx); // Gateway-side waiter has given up already.
         registry.pending_relays.lock().unwrap().insert(
             "ch-1".to_string(),
@@ -4899,7 +5371,7 @@ mod tests {
     #[tokio::test]
     async fn claim_relay_connects_both_ends() {
         let registry = SupervisorSessionRegistry::new();
-        let (relay_tx, relay_rx) = oneshot::channel::<Result<tokio::io::DuplexStream, Status>>();
+        let (relay_tx, relay_rx) = oneshot::channel::<Result<RelayStream, Status>>();
         registry.pending_relays.lock().unwrap().insert(
             "ch-io".to_string(),
             pending_relay("sbx-test", relay_tx, Instant::now()),
@@ -5026,6 +5498,32 @@ mod tests {
         assert_eq!(cached.owner_replica_id, "replica-a");
     }
 
+    #[tokio::test]
+    async fn log_routing_reuses_cached_remote_owners_but_not_expired_entries() {
+        let state = crate::grpc::test_support::test_server_state().await;
+        let owner = owner_record("remote-replica");
+        state.peer_routes.store_owner("sbx-a", &owner);
+        state.store.close_for_test().await;
+        assert_eq!(
+            remote_log_owner(&state, "sbx-a")
+                .await
+                .unwrap()
+                .unwrap()
+                .owner_replica_id,
+            "remote-replica"
+        );
+        state
+            .peer_routes
+            .owners
+            .lock()
+            .unwrap()
+            .entries
+            .get_mut("sbx-a")
+            .unwrap()
+            .expires_at = Instant::now().checked_sub(Duration::from_secs(1)).unwrap();
+        assert!(remote_log_owner(&state, "sbx-a").await.is_err());
+    }
+
     #[test]
     fn owner_cache_misses_for_unknown_sandbox() {
         let cache = PeerRouteCache::default();
@@ -5145,6 +5643,34 @@ mod tests {
             channel_id: channel_id.to_string(),
             target: Some(relay_open::Target::Ssh(SshRelayTarget {})),
             service_id: String::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn peer_log_reads_preserve_terminal_cursor_and_reader_errors() {
+        let state = crate::grpc::test_support::test_server_state().await;
+        seed_peer_token(&state);
+        for code in [
+            tonic::Code::OutOfRange,
+            tonic::Code::InvalidArgument,
+            tonic::Code::ResourceExhausted,
+            tonic::Code::Unimplemented,
+        ] {
+            let endpoint = spawn_fake_peer(FakePeerReply::Status(code)).await;
+            let open = RelayOpen {
+                channel_id: Uuid::new_v4().to_string(),
+                target: Some(relay_open::Target::Logs(
+                    openshell_core::proto::SupervisorLogRequest::default(),
+                )),
+                service_id: String::new(),
+            };
+            assert_eq!(
+                connect_peer_relay(&state, &endpoint, "sbx-a", open)
+                    .await
+                    .unwrap_err()
+                    .code(),
+                code
+            );
         }
     }
 
@@ -5431,7 +5957,7 @@ mod tests {
         ))
     }
 
-    type RelayClaim = Result<tokio::io::DuplexStream, Status>;
+    type RelayClaim = Result<RelayStream, Status>;
 
     fn tracked_local_relay() -> (oneshot::Sender<RelayClaim>, oneshot::Receiver<RelayClaim>) {
         let (claim_tx, claim_rx) = oneshot::channel();
@@ -5444,7 +5970,12 @@ mod tests {
         let metrics = MetricsCapture::install();
         let (claim_tx, forwarded) = tracked_local_relay();
         let (stream, _peer) = tokio::io::duplex(64);
-        claim_tx.send(Ok(stream)).unwrap();
+        claim_tx
+            .send(Ok(TrackedRelay::new(
+                stream,
+                Arc::new(crate::supervisor_drain::RelayActivity::default()).track("test"),
+            )))
+            .unwrap();
         forwarded.await.unwrap().unwrap();
         assert_eq!(local_relay_outcome(&metrics, "success", "ok"), Some(1));
         assert!(!metrics.render().contains("local_error"));
@@ -5888,6 +6419,174 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn installation_reports_are_acked_at_the_session_boundary_and_duplicates_skip_acceptance()
+    {
+        use crate::compute::MutationScope;
+        use crate::grpc::service_advertisement::{OBJECT_TYPE, test_support::installed_fixture};
+        use tokio_stream::wrappers::ReceiverStream;
+
+        let (state, mut owner, report) = installed_fixture().await;
+        let (tx, mut replies) = mpsc::channel(8);
+        let (input, messages) = mpsc::channel(8);
+        let (shutdown, shutdown_rx) = oneshot::channel();
+        state.supervisor_sessions.register_with_mode(
+            owner.sandbox_id.clone(),
+            owner.session_id.clone(),
+            tx.clone(),
+            make_shutdown(),
+            SessionMode::Poll,
+        );
+        let session = AcceptedSession {
+            state: Arc::clone(&state),
+            sandbox_id: owner.sandbox_id.clone(),
+            session_id: owner.session_id.clone(),
+            instance_id: owner.supervisor_instance_id.clone(),
+            tx,
+            supports_session_redirect: false,
+            pushes_config: false,
+            advertises_services: true,
+        };
+        let task = tokio::spawn(async move {
+            run_session_loop(
+                &session,
+                &mut ReceiverStream::new(messages),
+                shutdown_rx,
+                &mut owner,
+            )
+            .await
+        });
+        let message = |report| {
+            Ok(SupervisorMessage {
+                payload: Some(supervisor_message::Payload::ServiceAdvertisement(report)),
+            })
+        };
+        input.send(message(report.clone())).await.unwrap();
+        assert_installation_ack(&mut replies, report.lease_sequence).await;
+        let first = state
+            .store
+            .get(OBJECT_TYPE, "service-installation:sandbox")
+            .await
+            .unwrap()
+            .unwrap();
+
+        // Acceptance must take this guard. An ACK while it is held proves the
+        // session recognizes a retransmission without redoing admission work.
+        let guard = state
+            .compute
+            .mutation_guard(MutationScope::sandbox("default", "sandbox"))
+            .await
+            .unwrap();
+        input.send(message(report.clone())).await.unwrap();
+        assert_installation_ack(&mut replies, report.lease_sequence).await;
+        assert_eq!(
+            state
+                .store
+                .get(OBJECT_TYPE, &first.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .resource_version,
+            first.resource_version
+        );
+        drop(guard);
+
+        let mut next = report;
+        next.lease_sequence += 1;
+        next.routes.clear();
+        input.send(message(next.clone())).await.unwrap();
+        assert_installation_ack(&mut replies, next.lease_sequence).await;
+        let updated = state
+            .store
+            .get(OBJECT_TYPE, &first.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(updated.resource_version, first.resource_version + 1);
+        let installed: crate::grpc::service_advertisement::Installation =
+            serde_json::from_slice(&updated.payload).unwrap();
+        assert!(installed.routes.is_empty());
+        shutdown.send(()).unwrap();
+        task.await.unwrap();
+    }
+
+    async fn assert_installation_ack(replies: &mut mpsc::Receiver<GatewayMessage>, sequence: u64) {
+        let reply = tokio::time::timeout(Duration::from_secs(1), replies.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(reply.payload, Some(gateway_message::Payload::ServiceAdvertisementAck(ack)) if ack.sequence == sequence)
+        );
+    }
+
+    #[tokio::test]
+    async fn installation_reports_require_capability_and_only_accepted_reports_receive_an_ack() {
+        use crate::grpc::service_advertisement::{OBJECT_TYPE, test_support::installed_fixture};
+        let rejected =
+            "openshell_server_service_discovery_report_failures_total{reason=\"rejected\"}";
+        for (enabled, advertises_services) in [(false, false), (false, true), (true, true)] {
+            let (mut state, mut owner, mut report) = installed_fixture().await;
+            if !enabled {
+                Arc::get_mut(&mut state)
+                    .unwrap()
+                    .config
+                    .supervisor_app_listener
+                    .enabled = false;
+            }
+            if enabled {
+                report.service_domain = "wrong.example.com".into();
+            }
+            let (tx, mut replies) = mpsc::channel(8);
+            state.supervisor_sessions.register_with_mode(
+                owner.sandbox_id.clone(),
+                owner.session_id.clone(),
+                tx.clone(),
+                make_shutdown(),
+                SessionMode::Poll,
+            );
+            let session = AcceptedSession {
+                state: Arc::clone(&state),
+                sandbox_id: owner.sandbox_id.clone(),
+                session_id: owner.session_id.clone(),
+                instance_id: owner.supervisor_instance_id.clone(),
+                tx,
+                supports_session_redirect: false,
+                pushes_config: false,
+                advertises_services,
+            };
+            let mut withdrawal = report.clone();
+            withdrawal.lease_sequence += 1;
+            withdrawal.routes.clear();
+            let withdrawal_sequence = withdrawal.lease_sequence;
+            let mut reports = vec![report];
+            if !enabled {
+                reports.push(withdrawal);
+            }
+            let mut inbound = futures::stream::iter(reports.into_iter().map(|report| {
+                Ok(SupervisorMessage {
+                    payload: Some(supervisor_message::Payload::ServiceAdvertisement(report)),
+                })
+            }));
+            let (_shutdown, shutdown_rx) = oneshot::channel();
+            let metrics = MetricsCapture::install();
+            run_session_loop(&session, &mut inbound, shutdown_rx, &mut owner).await;
+            if !enabled && advertises_services {
+                assert_installation_ack(&mut replies, withdrawal_sequence).await;
+            }
+            assert!(replies.try_recv().is_err());
+            assert_eq!(metrics.value(rejected), advertises_services.then_some(1));
+            assert!(
+                state
+                    .store
+                    .get(OBJECT_TYPE, "service-installation:sandbox")
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn a_session_replaced_by_a_later_term_acts_on_none_of_its_messages() {
         use futures::StreamExt as _;
 
@@ -6054,7 +6753,15 @@ mod tests {
         .expect("the next renewal finds the record taken");
         assert_eq!(exit, SessionLoopExit::Other);
         drop(session);
-        finish_supervisor_session(&state, "sb-moved", "session-replaced", exit, &owner_guard).await;
+        finish_supervisor_session(
+            &state,
+            "default",
+            "sb-moved",
+            "session-replaced",
+            exit,
+            &owner_guard,
+        )
+        .await;
 
         assert!(!state.supervisor_sessions.has_session("sb-moved"));
         let owner = owners.read("sb-moved").await.unwrap().unwrap();

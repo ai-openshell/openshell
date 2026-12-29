@@ -234,6 +234,13 @@ Add `network_middlewares` only when the user asks to inspect, transform, redact,
 - Match the narrowest destination hosts possible with `endpoints.include`; use `exclude` when a broad selector has trusted exceptions.
 - Do not select fail-closed middleware for `tls: skip` endpoints because the supervisor cannot inspect that traffic.
 
+### Upstream request correlation
+
+When the user wants to correlate an inspected upstream with OpenShell events,
+set `forward_request_id: true` for OCSF correlation or `forward_trace_context: true`
+for distributed tracing on the requested endpoint. Leave both off by default.
+Check the published policy schema for support in the installed version.
+
 ### Mapping Paths to Glob Patterns (when building explicit rules)
 
 Only needed for the **Moderate** and **Full** tiers. Translate API path parameters to glob patterns:
@@ -360,6 +367,8 @@ Use `allowed_ips` to pin the addresses an endpoint may reach. When it is set, ev
 - **Host + allowlist**: `host` + `allowed_ips` — domain must resolve to an IP in the allowlist
 - **Hostless allowlist**: `allowed_ips` only (no `host`) — any domain on the port is allowed if it resolves to an IP in the allowlist
 
+When a host endpoint overlaps a hostless allowlist, the host endpoint uses its own `allowed_ips` (or hostname resolution if omitted) and must preserve the broader endpoint's TLS, inspection, and enforcement restrictions. More specific paths must also preserve overlapping broader restrictions. Overrides may specialize a broader `rest` endpoint to another HTTP-inspected protocol (`graphql`, `json-rpc`, `mcp`, `websocket`), must otherwise keep the same parser and protocol options, and must keep signing and credential rewrite settings equal when both endpoints inspect requests. Host precedence applies before path selection; an uncovered path on a hosted connection is denied. See [network rules](https://docs.nvidia.com/openshell/latest/how-it-works/policies/network-rules).
+
 The supervisor resolver is authoritative for hostname-only authorization. When a Linux explicit-proxy deployment exposes the workload process namespace to the supervisor, a sandbox `/etc/hosts` entry such as a Kubernetes `hostAliases` mapping is honored for an ordinary endpoint only if it sets `allowed_ips` to the exact IP or a narrow CIDR. OpenShell's driver-managed host-gateway aliases use a separate trusted IP pin.
 
 Loopback (`127.0.0.0/8`), link-local (`169.254.0.0/16`), unspecified, and cloud metadata addresses are **always blocked** as upstream destinations regardless of `allowed_ips`.
@@ -413,7 +422,8 @@ gateway checks.
 - [ ] Middleware entries with overlapping selectors use the same HTTP hook version for each HTTP operation they share
 - [ ] If inspection by an operator-run service is mandatory, the registration requires the binding (`http_request_pre_credentials`, `http_response_pre_return`, or `websocket_message_pre_credentials`), the service advertises it, and the attachment uses `on_error: fail_closed`
 - [ ] The user understands that V1 WebSocket middleware inspects client text messages only
-- [ ] Endpoints contributed by a credentialed provider are not L4-only or `tls: skip` unless `allow_uninspected_credentials: true` explicitly records the exception
+- [ ] Endpoints contributed by a credentialed provider are not L4-only, `protocol: tcp`, or `tls: skip` unless `allow_uninspected_credentials: true` explicitly records the exception
+- [ ] `allow_plaintext_credentials: true` appears only on an endpoint without `tls: skip` or a non-HTTP `protocol`, and only when the user accepts provider credentials in plaintext HTTP
 
 ### Schema Warnings (log-only, but should be fixed)
 
@@ -449,6 +459,7 @@ Evaluate the generated policy for overly broad access and **include warnings in 
 | **`on_error: fail_open`** | "This middleware can be bypassed when it is unavailable, rejects configuration, returns an invalid result, or exceeds its body limit. Use `fail_closed` unless availability is more important than this control." |
 | **Broad middleware host selector** | "This middleware attaches independently of the admitting network rule to every matching destination. For operator-run middleware, only bindings the service advertises and the registration allows can run. Narrow `endpoints.include` or add exclusions if the attachment is not required for every matching host." |
 | **`allow_uninspected_credentials: true`** | "This endpoint may carry provider credentials on traffic OpenShell cannot inspect or rewrite. Prefer an inspected protocol and credential rewrite; keep this exception only when raw traffic is required." |
+| **`allow_plaintext_credentials: true`** | "This endpoint sends provider credentials to the upstream over plaintext HTTP, where anyone on the network path can read them. Prefer an HTTPS upstream; keep this exception only for a plaintext service on a network you trust." |
 
 Format breadth warnings clearly in the output, e.g.:
 

@@ -38,6 +38,8 @@ def validate_option(name, spec, value):
     minimum = spec.get("min_integer")
     if "min_integer" in spec and type(minimum) is not int:
         raise ValueError(f"min_integer for option '{name}' must be an integer")
+    if "pattern" in spec and re.fullmatch(spec["pattern"], value):
+        return
     if value in values or (
         minimum is not None
         and re.fullmatch(r"(?:0|-?[1-9][0-9]*)", value)

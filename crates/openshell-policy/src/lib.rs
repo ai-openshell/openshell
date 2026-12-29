@@ -28,7 +28,10 @@ use std::path::Path;
 
 mod ambiguity;
 
-pub use ambiguity::{EndpointAmbiguity, find_endpoint_ambiguities};
+pub use ambiguity::{EndpointAmbiguity, find_endpoint_ambiguities, is_http_l7_protocol};
+
+/// Validation message shared by sandbox policies and provider profiles.
+pub const PLAINTEXT_CREDENTIALS_ENDPOINT_ERROR: &str = "allow_plaintext_credentials requires an endpoint that carries HTTP; remove tls: skip and any non-HTTP protocol";
 
 use hickory_proto::rr::Name;
 use miette::{IntoDiagnostic, Result, WrapErr};
@@ -480,11 +483,10 @@ fn yaml_mcp_method(
     method.to_string()
 }
 
-/// Converts an authored endpoint to its protobuf form.
-///
-/// The caller has validated the endpoint's `tls`, `enforcement`, and `access`
-/// values with [`validate_endpoint_modes`].
-fn endpoint_def_to_proto(e: NetworkEndpointDef) -> NetworkEndpoint {
+/// Convert an authored endpoint to runtime fields without whole-policy validation.
+/// Local OPA loaders use this for ambiguity checking after validating and
+/// normalizing their extended runtime data.
+pub fn network_endpoint_to_proto(e: NetworkEndpointDef) -> Result<NetworkEndpoint> {
     let protocol = e.protocol;
     let allow_rules = e.rules;
     let deny_rules = e.deny_rules;
@@ -497,17 +499,19 @@ fn endpoint_def_to_proto(e: NetworkEndpointDef) -> NetworkEndpoint {
     } else {
         vec![]
     };
-    NetworkEndpoint {
+    Ok(NetworkEndpoint {
         host: e.host,
         path: e.path,
         port: normalized_ports.first().copied().unwrap_or(0),
         ports: normalized_ports,
         protocol: protocol.clone(),
-        tls: network_tls_mode_from_str(&e.tls).expect("endpoint modes validated above") as i32,
+        tls: network_tls_mode_from_str(&e.tls)
+            .ok_or_else(|| miette::miette!("invalid endpoint tls"))? as i32,
         enforcement: network_enforcement_mode_from_str(&e.enforcement)
-            .expect("endpoint modes validated above") as i32,
-        access: network_access_preset_from_str(&e.access).expect("endpoint modes validated above")
+            .ok_or_else(|| miette::miette!("invalid endpoint enforcement"))?
             as i32,
+        access: network_access_preset_from_str(&e.access)
+            .ok_or_else(|| miette::miette!("invalid endpoint access"))? as i32,
         rules: allow_rules
             .into_iter()
             .map(|r| L7Rule {
@@ -522,7 +526,10 @@ fn endpoint_def_to_proto(e: NetworkEndpointDef) -> NetworkEndpoint {
         allow_encoded_slash: e.allow_encoded_slash,
         websocket_credential_rewrite: e.websocket_credential_rewrite,
         request_body_credential_rewrite: e.request_body_credential_rewrite,
+        forward_request_id: e.forward_request_id,
+        forward_trace_context: e.forward_trace_context,
         allow_uninspected_credentials: e.allow_uninspected_credentials,
+        allow_plaintext_credentials: e.allow_plaintext_credentials,
         // Provider credential provenance is derived by the
         // gateway and cannot be authored in policy YAML.
         provider_credentialed: false,
@@ -556,7 +563,7 @@ fn endpoint_def_to_proto(e: NetworkEndpointDef) -> NetworkEndpoint {
         }),
         json_rpc_max_body_bytes: json_rpc_max_body_bytes(&e.json_rpc, &e.mcp),
         mcp: mcp_options(&protocol, &e.mcp),
-    }
+    })
 }
 
 fn to_proto(raw: PolicyFile) -> Result<SandboxPolicy> {
@@ -597,17 +604,17 @@ fn to_proto(raw: PolicyFile) -> Result<SandboxPolicy> {
                 endpoints: rule
                     .endpoints
                     .into_iter()
-                    .map(endpoint_def_to_proto)
-                    .collect(),
+                    .map(network_endpoint_to_proto)
+                    .collect::<Result<Vec<_>>>()?,
                 binaries: rule
                     .binaries
                     .into_iter()
                     .map(|b| NetworkBinary { path: b.path })
                     .collect(),
             };
-            (key, proto_rule)
+            Ok((key, proto_rule))
         })
-        .collect();
+        .collect::<Result<HashMap<_, _>>>()?;
 
     Ok(SandboxPolicy {
         version: raw.version,
@@ -675,7 +682,7 @@ fn endpoint_setting_def_to_proto(
             allow_all_known_mcp_methods: config.allow_all_known_mcp_methods,
         }
     });
-    let mut endpoint = endpoint_def_to_proto(setting);
+    let mut endpoint = network_endpoint_to_proto(setting)?;
     endpoint.json_rpc_max_body_bytes = json_rpc_limit.max(mcp_limit);
     endpoint.mcp = mcp;
     Ok(endpoint)
@@ -783,7 +790,10 @@ fn endpoint_proto_to_def(e: &NetworkEndpoint) -> Result<NetworkEndpointDef> {
         allow_encoded_slash: e.allow_encoded_slash,
         websocket_credential_rewrite: e.websocket_credential_rewrite,
         request_body_credential_rewrite: e.request_body_credential_rewrite,
+        forward_request_id: e.forward_request_id,
+        forward_trace_context: e.forward_trace_context,
         allow_uninspected_credentials: e.allow_uninspected_credentials,
+        allow_plaintext_credentials: e.allow_plaintext_credentials,
         persisted_queries: e.persisted_queries.clone(),
         graphql_persisted_queries: e
             .graphql_persisted_queries
@@ -1271,6 +1281,7 @@ pub fn restrictive_default_policy() -> SandboxPolicy {
                 "/dev/urandom".into(),
                 "/etc".into(),
                 "/var/log".into(),
+                "/sys/fs/cgroup".into(),
             ],
             read_write: vec!["/tmp".into(), "/dev/null".into()],
         }),
@@ -1978,6 +1989,22 @@ fn validate_sandbox_policy_with_mcp_presence(
                     .unwrap_or(false),
             };
             let mut l7_errors = validate_l7_endpoint_semantics(&fields);
+            if !is_http_l7_protocol(&ep.protocol) {
+                for (field, enabled) in [
+                    ("forward_request_id", ep.forward_request_id),
+                    ("forward_trace_context", ep.forward_trace_context),
+                ] {
+                    if enabled {
+                        l7_errors.push(format!("{field} requires an inspected HTTP protocol"));
+                    }
+                }
+            }
+            if ep.allow_plaintext_credentials
+                && (network_tls_mode_to_str(ep.tls) == Some("skip")
+                    || !(ep.protocol.is_empty() || is_http_l7_protocol(&ep.protocol)))
+            {
+                l7_errors.push(PLAINTEXT_CREDENTIALS_ENDPOINT_ERROR.to_string());
+            }
             l7_errors.extend(validate_endpoint_mode_values(
                 ep.tls,
                 ep.enforcement,
@@ -2151,10 +2178,13 @@ fn endpoint_setting_rejected_fields(
         deny_rules,
         allowed_ips,
         advisor_proposed,
+        forward_request_id,
+        forward_trace_context,
         // Credential settings, which attached providers supply.
         websocket_credential_rewrite,
         request_body_credential_rewrite,
         allow_uninspected_credentials,
+        allow_plaintext_credentials,
         credential_signing,
         signing_service,
         signing_region,
@@ -2207,6 +2237,16 @@ fn endpoint_setting_rejected_fields(
             RejectedSettingField::Access,
         ),
         (
+            "forward_request_id",
+            *forward_request_id,
+            RejectedSettingField::Access,
+        ),
+        (
+            "forward_trace_context",
+            *forward_trace_context,
+            RejectedSettingField::Access,
+        ),
+        (
             "websocket_credential_rewrite",
             *websocket_credential_rewrite,
             RejectedSettingField::Credential,
@@ -2219,6 +2259,11 @@ fn endpoint_setting_rejected_fields(
         (
             "allow_uninspected_credentials",
             *allow_uninspected_credentials,
+            RejectedSettingField::Credential,
+        ),
+        (
+            "allow_plaintext_credentials",
+            *allow_plaintext_credentials,
             RejectedSettingField::Credential,
         ),
         (
@@ -3749,6 +3794,18 @@ network_policies:
         assert!(
             fs.read_only.iter().any(|p| p == "/usr"),
             "read_only should contain /usr"
+        );
+        assert!(
+            fs.read_only.iter().any(|p| p == "/sys/fs/cgroup"),
+            "read_only should contain /sys/fs/cgroup for container quota discovery"
+        );
+        assert!(
+            !fs.read_only.iter().any(|p| p == "/sys"),
+            "read_only must not expose the entire /sys tree"
+        );
+        assert!(
+            !fs.read_write.iter().any(|p| p == "/sys/fs/cgroup"),
+            "read_write must not contain /sys/fs/cgroup"
         );
         assert!(
             !fs.read_write.iter().any(|p| p == "/sandbox"),
@@ -6527,6 +6584,109 @@ network_policies:
     }
 
     #[test]
+    fn upstream_correlation_requires_inspection() {
+        for protocol in ["", "tcp"] {
+            for field in ["forward_request_id", "forward_trace_context"] {
+                let policy = parse_sandbox_policy(&format!(
+                    r#"
+version: 1
+network_policies:
+  api:
+    name: api
+    endpoints:
+      - host: example.com
+        port: 443
+        protocol: "{protocol}"
+        {field}: true
+"#
+                ))
+                .unwrap();
+                let errors = validate_sandbox_policy(&policy).unwrap_err();
+                assert!(
+                    errors.iter().any(|error| error.to_string().contains(field)),
+                    "{errors:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn plaintext_credentials_opt_in_is_limited_to_http_endpoints() {
+        let policy = |settings: &str| {
+            parse_sandbox_policy(&format!(
+                r"
+version: 1
+network_policies:
+  api:
+    name: api
+    endpoints:
+      - host: example.com
+        port: 8080
+        allow_plaintext_credentials: true
+{settings}"
+            ))
+            .unwrap()
+        };
+
+        let l4 = policy("");
+        assert!(validate_sandbox_policy(&l4).is_ok());
+        let rendered = serialize_sandbox_policy(&l4).unwrap();
+        assert!(rendered.contains("allow_plaintext_credentials: true"));
+        let reparsed = parse_sandbox_policy(&rendered).unwrap();
+        assert!(reparsed.network_policies["api"].endpoints[0].allow_plaintext_credentials);
+
+        for protocol in ["rest", "graphql", "json-rpc", "mcp", "websocket"] {
+            let inspected = policy(&format!("        protocol: {protocol}\n"));
+            let errors = validate_sandbox_policy(&inspected)
+                .err()
+                .unwrap_or_default();
+            assert!(
+                !errors
+                    .iter()
+                    .any(|error| error.to_string().contains("allow_plaintext_credentials")),
+                "{protocol}: {errors:?}"
+            );
+        }
+
+        for settings in [
+            "        protocol: tcp\n",
+            "        protocol: sql\n",
+            "        protocol: gopher\n",
+            "        tls: skip\n",
+            "        protocol: rest\n        access: full\n        tls: skip\n",
+        ] {
+            let errors = validate_sandbox_policy(&policy(settings)).unwrap_err();
+            assert!(
+                errors
+                    .iter()
+                    .any(|error| error.to_string().contains("allow_plaintext_credentials")),
+                "{settings}: {errors:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn round_trip_upstream_correlation() {
+        let yaml = r"
+version: 1
+network_policies:
+  api:
+    name: api
+    endpoints:
+      - host: example.com
+        port: 443
+        protocol: rest
+        access: full
+        forward_request_id: true
+        forward_trace_context: true
+";
+        let parsed = parse_sandbox_policy(yaml).unwrap();
+        let rendered = serialize_sandbox_policy(&parsed).unwrap();
+        assert!(rendered.contains("forward_request_id: true"));
+        assert!(rendered.contains("forward_trace_context: true"));
+    }
+
+    #[test]
     fn round_trip_preserves_request_body_credential_rewrite() {
         let yaml = r"
 version: 1
@@ -6598,6 +6758,7 @@ network_policies:
         assert!(!ep.websocket_credential_rewrite);
         assert!(!ep.request_body_credential_rewrite);
         assert!(!ep.allow_uninspected_credentials);
+        assert!(!ep.allow_plaintext_credentials);
         assert!(!ep.provider_credentialed);
     }
 

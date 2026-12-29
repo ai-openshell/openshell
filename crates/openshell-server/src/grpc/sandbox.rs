@@ -20,11 +20,11 @@ use crate::auth::workspace_authz::{
 use crate::compute::{MutationScope, SandboxDeletePreconditions};
 use crate::pagination::Pagination;
 use crate::persistence::{
-    ObjectLabels, ObjectListQuery, ObjectType, PersistenceResult, Store, WriteCondition,
-    generate_name,
+    AtomicWrite, ObjectLabels, ObjectListQuery, ObjectType, PersistenceResult, Store,
+    WriteCondition, generate_name,
 };
-use crate::tracing_bus::CursoredEvent;
-use crate::watch_cursor::WatchCursor;
+use crate::policy_store::PolicyStoreExt;
+#[cfg(test)]
 use futures::future;
 use openshell_core::forward::{DIRECT_SSH_HEADER, validate_ssh_sandbox_id};
 use openshell_core::net::set_tcp_nodelay_best_effort;
@@ -51,7 +51,9 @@ use openshell_core::proto::{
 use openshell_core::telemetry::{
     LifecycleOperation, LifecycleResource, SandboxTemplateSource, TelemetryOutcome,
 };
-use openshell_core::{GetResourceVersion, ObjectId, ObjectName, ObjectWorkspace};
+use openshell_core::{
+    GetResourceVersion, ObjectId, ObjectName, ObjectWorkspace, SetResourceVersion,
+};
 use prost::Message;
 use prost_types::{Struct, Value, value::Kind};
 use std::collections::{HashMap, HashSet};
@@ -73,10 +75,9 @@ use super::provider::{
     get_provider_record, is_valid_env_key, validate_provider_environment_keys_unique_with_catalog,
 };
 use super::validation::{
-    level_matches, require_gateway_cedar_support, source_matches, validate_and_canonicalize_policy,
-    validate_dns1123_label, validate_exec_request_fields,
-    validate_no_reserved_provider_policy_keys, validate_policy_safety,
-    validate_sandbox_governance_spec, validate_sandbox_spec,
+    require_gateway_cedar_support, validate_and_canonicalize_policy, validate_dns1123_label,
+    validate_exec_request_fields, validate_no_reserved_provider_policy_keys,
+    validate_policy_safety, validate_sandbox_governance_spec, validate_sandbox_spec,
 };
 use super::{MAX_PROVIDERS, MAX_ROUTABLE_NAME_LEN};
 use crate::persistence::current_time_ms;
@@ -90,32 +91,6 @@ const SANDBOX_CAS_RETRY_LIMIT: usize = 16;
 #[cfg(test)]
 #[path = "interactive_exec_tests.rs"]
 mod interactive_exec_tests;
-
-/// Terminal status for a resume cursor issued by a cursor space that is gone.
-///
-/// Retrying the same token fails identically, so the guidance has to be
-/// "restart without one" -- otherwise an SDK that reconnects on `OUT_OF_RANGE`
-/// spins. The token is not echoed back.
-const RESUME_SPACE_GONE: &str = "resume_after_cursor belongs to a cursor space that no longer \
-     exists; the gateway restarted or the sandbox's buffers were torn down. Restart the watch \
-     with an empty resume_after_cursor. Events published in the meantime are not recoverable.";
-
-/// Terminal status for a resume cursor ahead of everything its space issued.
-const RESUME_CURSOR_AHEAD: &str = "resume_after_cursor is ahead of every cursor this sandbox has \
-     issued. Restart the watch with an empty resume_after_cursor.";
-
-/// Whether `sandbox_id`'s cursor space is still the one that issued `epoch`.
-///
-/// A teardown retires the space and the next publish mints a replacement that
-/// renumbers from 1, so a surviving epoch is the only proof that a seq validated
-/// earlier still addresses the same numbering. Absent counts as changed: there
-/// is nothing left for the cursor to point into.
-fn cursor_space_is(state: &ServerState, sandbox_id: &str, epoch: uuid::Uuid) -> bool {
-    state
-        .tracing_log_bus
-        .cursor_space(sandbox_id)
-        .is_some_and(|space| space.epoch == epoch)
-}
 
 #[derive(Debug)]
 pub struct WatchSandboxStream {
@@ -281,10 +256,156 @@ pub(super) async fn resolve_and_authorize_sandbox_name(
     Ok(sandbox)
 }
 
+/// Resolve `name` for a sandbox caller (only through `/mcp`): one of its own
+/// children, in its own workspace. Everything else, the caller itself
+/// included, reads as missing.
+pub(super) async fn resolve_caller_child(
+    state: &ServerState,
+    caller: &crate::auth::principal::SandboxPrincipal,
+    name: &str,
+) -> Result<Sandbox, Status> {
+    let not_found = || Status::not_found(format!("sandbox '{name}' not found"));
+    let caller = state
+        .store
+        .get_message::<Sandbox>(&caller.sandbox_id)
+        .await
+        .map_err(|e| Status::internal(format!("fetch sandbox failed: {e}")))?
+        .ok_or_else(not_found)?;
+    let child = state
+        .store
+        .get_message_by_name::<Sandbox>(caller.object_workspace(), name)
+        .await
+        .map_err(|e| Status::internal(format!("fetch sandbox failed: {e}")))?
+        .ok_or_else(not_found)?;
+    if child
+        .parent
+        .as_ref()
+        .is_some_and(|parent| parent.id == caller.object_id())
+    {
+        Ok(child)
+    } else {
+        Err(not_found())
+    }
+}
+
+/// A sandbox caller's exec may set only the target, command, working
+/// directory, stdin and timeout.
+fn refuse_exec_fields_for_sandbox_caller(request: &ExecSandboxRequest) -> Result<(), Status> {
+    let set = [
+        ("workspace_scope", request.workspace_scope.is_some()),
+        ("environment", !request.environment.is_empty()),
+        ("tty", request.tty),
+        ("cols", request.cols != 0),
+        ("rows", request.rows != 0),
+        ("no_login_shell", request.no_login_shell),
+        ("request_id", !request.request_id.is_empty()),
+    ];
+    if let Some((field, _)) = set.iter().find(|(_, is_set)| *is_set) {
+        return Err(Status::invalid_argument(format!(
+            "field '{field}' is not allowed for sandbox callers"
+        )));
+    }
+    let allowed = ExecSandboxRequest {
+        sandbox: request.sandbox.clone(),
+        command: request.command.clone(),
+        workdir: request.workdir.clone(),
+        stdin: request.stdin.clone(),
+        execution_timeout: request.execution_timeout,
+        ..Default::default()
+    };
+    if *request == allowed {
+        Ok(())
+    } else {
+        Err(Status::invalid_argument(
+            "the request sets fields that are not allowed for sandbox callers",
+        ))
+    }
+}
+
 fn require_ready_sandbox(sandbox: &Sandbox) -> Result<(), Status> {
     match SandboxPhase::try_from(sandbox.phase()).ok() {
         Some(SandboxPhase::Ready) => Ok(()),
-        _ => Err(Status::failed_precondition("sandbox is not ready")),
+        // The CLI re-waits on this rejection, so attach the machine-readable
+        // reason clients match on instead of relying on the prose.
+        _ => Err(openshell_core::rpc_error::failed_precondition(
+            openshell_core::rpc_error::SANDBOX_NOT_READY,
+            "sandbox is not ready",
+        )),
+    }
+}
+
+/// How long exec waits for a sandbox in `Provisioning` or `Starting`, such as
+/// during a supervisor takeover, before rejecting it as not ready. Matches the
+/// CLI's default wait.
+const EXEC_READY_WAIT: std::time::Duration = std::time::Duration::from_secs(45);
+
+/// Exec's readiness gate. An admitted request (one with a `request_id`) holds
+/// one of the gateway-wide admission workers, so it keeps failing fast rather
+/// than starve every other mutation during a takeover.
+///
+/// `resolve` repeats the caller's lookup and access check after a wait, since
+/// access can be revoked while the exec is suspended.
+async fn ready_for_exec<F: Future<Output = Result<Sandbox, Status>>>(
+    state: &ServerState,
+    sandbox: Sandbox,
+    completion: Option<&super::mutation_replay::Completion>,
+    resolve: impl Fn() -> F,
+) -> Result<Sandbox, Status> {
+    if completion.is_some() || require_ready_sandbox(&sandbox).is_ok() {
+        return require_ready_sandbox(&sandbox).map(|()| sandbox);
+    }
+    let waited = wait_for_ready_sandbox(state, sandbox, EXEC_READY_WAIT).await?;
+    let current = resolve().await?;
+    if current.object_id() != waited.object_id() {
+        return Err(Status::not_found("sandbox not found"));
+    }
+    require_ready_sandbox(&current).map(|()| current)
+}
+
+/// Wait for the resolved sandbox to become `Ready` before exec opens a relay.
+///
+/// Only `Provisioning` and `Starting` wait; every other phase is decided at
+/// once. The wait follows the resolved sandbox ID, so a same-name replacement
+/// never receives the command. It sleeps on the sandbox watch bus, whose store
+/// poller also reports other replicas' writes, so a waiting exec costs one
+/// read per change of its sandbox and nothing while that sandbox is `Ready`.
+async fn wait_for_ready_sandbox(
+    state: &ServerState,
+    sandbox: Sandbox,
+    budget: std::time::Duration,
+) -> Result<Sandbox, Status> {
+    use tokio::sync::broadcast::error::RecvError;
+
+    let waitable = |sandbox: &Sandbox| {
+        openshell_core::exec_wait::exec_wait_is_waitable(
+            SandboxPhase::try_from(sandbox.phase()).unwrap_or(SandboxPhase::Unknown),
+        )
+    };
+    if !waitable(&sandbox) {
+        return require_ready_sandbox(&sandbox).map(|()| sandbox);
+    }
+    let sandbox_id = sandbox.object_id().to_string();
+    let deadline = tokio::time::Instant::now() + budget;
+    let mut changes = state.sandbox_watch_bus.subscribe(&sandbox_id);
+    let mut closed = false;
+    loop {
+        // Read after subscribing so a change made in between is not missed.
+        let current = state
+            .store
+            .get_message::<Sandbox>(&sandbox_id)
+            .await
+            .map_err(|e| Status::internal(format!("fetch sandbox failed: {e}")))?
+            .ok_or_else(|| Status::not_found("sandbox not found"))?;
+        if closed || !waitable(&current) {
+            return require_ready_sandbox(&current).map(|()| current);
+        }
+        match tokio::time::timeout_at(deadline, changes.recv()).await {
+            Err(_elapsed) => return require_ready_sandbox(&current).map(|()| current),
+            Ok(Ok(()) | Err(RecvError::Lagged(_))) => {}
+            // Deleting a sandbox closes its bus entry. Read once more to report
+            // it: subscribing again would recreate the entry for a deleted ID.
+            Ok(Err(RecvError::Closed)) => closed = true,
+        }
     }
 }
 
@@ -560,6 +681,908 @@ fn sandbox_create_telemetry_attrs(
     }
 }
 
+/// Check the parent named in a create request and return the link to store on
+/// the new child. Returns `None` when no parent is named, for a root sandbox.
+async fn resolve_create_parent(
+    state: &ServerState,
+    workspace: &str,
+    parent_name: &str,
+    spec: &mut SandboxSpec,
+) -> Result<Option<openshell_core::proto::SandboxParent>, Status> {
+    if parent_name.is_empty() {
+        return Ok(None);
+    }
+    ensure_child_sandboxes_enabled(state)?;
+    let parent = state
+        .store
+        .get_message_by_name::<Sandbox>(workspace, parent_name)
+        .await
+        .map_err(|e| Status::internal(format!("fetch parent sandbox failed: {e}")))?
+        .ok_or_else(|| Status::not_found(format!("parent sandbox '{parent_name}' not found")))?;
+    check_create_parent(&parent, spec).map(Some)
+}
+
+fn ensure_child_sandboxes_enabled(state: &ServerState) -> Result<(), Status> {
+    if state.config.enable_child_sandboxes {
+        Ok(())
+    } else {
+        Err(Status::failed_precondition(
+            "child sandboxes are disabled on this gateway",
+        ))
+    }
+}
+
+/// Check that `parent` can take a child with `spec`, and return the link to
+/// store on the child. A child that names no providers gets all of its
+/// parent's providers. Users and sandbox callers share these checks.
+fn check_create_parent(
+    parent: &Sandbox,
+    spec: &mut SandboxSpec,
+) -> Result<openshell_core::proto::SandboxParent, Status> {
+    let parent_name = parent.object_name();
+    if crate::compute::is_being_deleted(parent) {
+        return Err(Status::failed_precondition(format!(
+            "parent sandbox '{parent_name}' is being deleted"
+        )));
+    }
+    if parent.parent.is_some() {
+        return Err(Status::failed_precondition(
+            "only one level of child sandboxes is supported",
+        ));
+    }
+    // The gateway deletes an ephemeral sandbox when its command finishes, and
+    // it refuses to delete a parent that has children. A parent must be kept.
+    if crate::compute::is_ephemeral(parent) {
+        return Err(Status::failed_precondition(format!(
+            "sandbox '{parent_name}' is deleted when its command finishes, so it cannot have children; create the parent without --no-keep"
+        )));
+    }
+    if spec.policy.is_some() {
+        return Err(Status::invalid_argument(
+            "a child sandbox uses its parent's policy; omit the policy",
+        ));
+    }
+    let parent_providers = parent
+        .spec
+        .as_ref()
+        .map_or(&[][..], |parent_spec| parent_spec.providers.as_slice());
+    if let Some(provider) = spec
+        .providers
+        .iter()
+        .find(|provider| !parent_providers.contains(provider))
+    {
+        return Err(Status::failed_precondition(format!(
+            "provider '{provider}' is not attached to parent '{parent_name}'"
+        )));
+    }
+    if spec.providers.is_empty() {
+        spec.providers = parent_providers.to_vec();
+    }
+    Ok(openshell_core::proto::SandboxParent {
+        name: parent_name.to_string(),
+        id: parent.object_id().to_string(),
+    })
+}
+
+/// A sandbox caller (only through `/mcp`) creating a child of itself: read its
+/// own record and check the request. The child always goes in
+/// the caller's workspace with the caller as its parent.
+async fn sandbox_caller_create(
+    state: &ServerState,
+    caller: &crate::auth::principal::SandboxPrincipal,
+    request: &CreateSandboxRequest,
+) -> Result<Sandbox, Status> {
+    refuse_fields_for_sandbox_caller(request)?;
+    ensure_child_sandboxes_enabled(state)?;
+    let caller = state
+        .store
+        .get_message::<Sandbox>(&caller.sandbox_id)
+        .await
+        .map_err(|e| Status::internal(format!("fetch sandbox failed: {e}")))?
+        .ok_or_else(|| Status::not_found("sandbox not found"))?;
+    if caller.parent.is_some() {
+        return Err(Status::failed_precondition(
+            "a child sandbox cannot create child sandboxes",
+        ));
+    }
+    refuse_caller_with_driver_config(&caller)?;
+    Ok(caller)
+}
+
+/// A sandbox caller may set only `name`, `workload_template` and
+/// `spec.providers`; the gateway decides everything else.
+fn refuse_fields_for_sandbox_caller(request: &CreateSandboxRequest) -> Result<(), Status> {
+    let spec = request.spec.clone().unwrap_or_default();
+    let set = [
+        ("workspace_scope", request.workspace_scope.is_some()),
+        ("parent", !request.parent.is_empty()),
+        ("labels", !request.labels.is_empty()),
+        ("annotations", !request.annotations.is_empty()),
+        (
+            "await_main_process_attachment",
+            request.await_main_process_attachment,
+        ),
+        ("request_id", !request.request_id.is_empty()),
+        ("service_exposures", !request.service_exposures.is_empty()),
+        ("spec.log_level", !spec.log_level.is_empty()),
+        ("spec.environment", !spec.environment.is_empty()),
+        ("spec.template", spec.template.is_some()),
+        ("spec.policy", spec.policy.is_some()),
+        (
+            "spec.resource_requirements",
+            spec.resource_requirements.is_some(),
+        ),
+        ("spec.command", !spec.command.is_empty()),
+        ("spec.tty", spec.tty),
+        (
+            "spec.provider_attachment_epoch",
+            !spec.provider_attachment_epoch.is_empty(),
+        ),
+        ("spec.restart_policy", spec.restart_policy != 0),
+    ];
+    if let Some((field, _)) = set.iter().find(|(_, is_set)| *is_set) {
+        return Err(Status::invalid_argument(format!(
+            "field '{field}' is not allowed for sandbox callers"
+        )));
+    }
+    refuse_unlisted_fields_for_sandbox_caller(request)
+}
+
+/// Backstop for fields the named checks above do not list, such as ones added
+/// to the request later: anything beyond what a sandbox caller may send.
+fn refuse_unlisted_fields_for_sandbox_caller(request: &CreateSandboxRequest) -> Result<(), Status> {
+    let allowed = CreateSandboxRequest {
+        name: request.name.clone(),
+        workload_template: request.workload_template.clone(),
+        spec: request.spec.as_ref().map(|spec| SandboxSpec {
+            providers: spec.providers.clone(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    if *request == allowed {
+        Ok(())
+    } else {
+        Err(Status::invalid_argument(
+            "the request sets fields that are not allowed for sandbox callers",
+        ))
+    }
+}
+
+/// The spec a sandbox caller's child gets without a template: the caller's
+/// image, CPU and memory, isolation settings, and the named providers.
+/// Nothing else is copied, so no GPU or other device.
+fn spec_copied_from_caller(caller: &Sandbox, providers: Vec<String>) -> SandboxSpec {
+    let template = caller.spec.as_ref().and_then(|spec| spec.template.as_ref());
+    let mut child = SandboxTemplate {
+        image: template.map(|t| t.image.clone()).unwrap_or_default(),
+        resources: template.and_then(|t| cpu_and_memory_only(t.resources.as_ref())),
+        ..Default::default()
+    };
+    copy_isolation_from_caller(caller, &mut child);
+    SandboxSpec {
+        template: Some(child),
+        providers,
+        ..Default::default()
+    }
+}
+
+/// A child is never less isolated than its root or its template: the root's
+/// runtime class wins when it has one, and user namespaces stay on when
+/// either asks for them.
+fn copy_isolation_from_caller(caller: &Sandbox, child: &mut SandboxTemplate) {
+    let root = caller.spec.as_ref().and_then(|spec| spec.template.as_ref());
+    if let Some(root) = root.filter(|root| !root.runtime_class_name.is_empty()) {
+        child
+            .runtime_class_name
+            .clone_from(&root.runtime_class_name);
+    }
+    if root.and_then(|root| root.user_namespaces) == Some(true) {
+        child.user_namespaces = Some(true);
+    }
+}
+
+/// Driver configuration can set isolation, devices and mounts that cannot be
+/// copied safely, so a root that has any cannot create children over MCP.
+fn refuse_caller_with_driver_config(caller: &Sandbox) -> Result<(), Status> {
+    let has_driver_config = caller
+        .spec
+        .as_ref()
+        .and_then(|spec| spec.template.as_ref())
+        .is_some_and(|template| template.driver_config.is_some());
+    if has_driver_config {
+        return Err(Status::failed_precondition(
+            "this sandbox has driver configuration, which children cannot copy",
+        ));
+    }
+    Ok(())
+}
+
+/// Keep only `cpu` and `memory` under `limits` and `requests`; drop GPUs and
+/// any other extended resource.
+fn cpu_and_memory_only(resources: Option<&Struct>) -> Option<Struct> {
+    let fields: std::collections::BTreeMap<_, _> = resources?
+        .fields
+        .iter()
+        .filter(|(section, _)| matches!(section.as_str(), "limits" | "requests"))
+        .filter_map(|(section, value)| {
+            let Some(Kind::StructValue(quantities)) = value.kind.as_ref() else {
+                return None;
+            };
+            let kept: std::collections::BTreeMap<_, _> = quantities
+                .fields
+                .iter()
+                .filter(|(name, _)| matches!(name.as_str(), "cpu" | "memory"))
+                .map(|(name, quantity)| (name.clone(), quantity.clone()))
+                .collect();
+            (!kept.is_empty()).then(|| {
+                let value = Value {
+                    kind: Some(Kind::StructValue(Struct { fields: kept })),
+                };
+                (section.clone(), value)
+            })
+        })
+        .collect();
+    (!fields.is_empty()).then_some(Struct { fields })
+}
+
+/// Agents may create children only from templates an administrator marked
+/// for them, and never from one with driver configuration.
+fn check_agent_usable_template(template: &SandboxWorkloadTemplate) -> Result<(), Status> {
+    let labelled = template
+        .metadata
+        .as_ref()
+        .and_then(|metadata| metadata.labels.get(AGENT_USABLE_TEMPLATE_LABEL))
+        .is_some_and(|value| value == "true");
+    let has_driver_config = template
+        .spec
+        .as_ref()
+        .is_some_and(|spec| spec.driver_config.is_some());
+    if labelled && !has_driver_config {
+        Ok(())
+    } else {
+        Err(template_not_available(template.object_name()))
+    }
+}
+
+const AGENT_USABLE_TEMPLATE_LABEL: &str = "openshell.ai/agent-usable";
+
+fn template_not_available(name: &str) -> Status {
+    Status::failed_precondition(format!("template '{name}' is not available to agents"))
+}
+
+/// Under the child-create lock, re-read the parent and check that it can take
+/// one more child and still has the child's providers. Every existing child
+/// counts, whatever its state.
+async fn check_parent_has_room(
+    state: &ServerState,
+    workspace: &str,
+    parent: &openshell_core::proto::SandboxParent,
+    providers: &[String],
+) -> Result<(), Status> {
+    let current = state
+        .store
+        .get_message::<Sandbox>(&parent.id)
+        .await
+        .map_err(|e| Status::internal(format!("fetch parent sandbox failed: {e}")))?;
+    // Deleted since the request resolved its name: not found, as a name
+    // that never existed.
+    let Some(live) = current.as_ref() else {
+        return Err(Status::not_found(format!(
+            "parent sandbox '{}' not found",
+            parent.name
+        )));
+    };
+    if live.parent.is_some() || crate::compute::is_being_deleted(live) {
+        return Err(Status::failed_precondition(format!(
+            "parent sandbox '{}' is no longer available",
+            parent.name
+        )));
+    }
+    let parent_providers = current
+        .as_ref()
+        .and_then(|current| current.spec.as_ref())
+        .map_or(&[][..], |parent_spec| parent_spec.providers.as_slice());
+    if let Some(provider) = providers
+        .iter()
+        .find(|provider| !parent_providers.contains(provider))
+    {
+        return Err(Status::failed_precondition(format!(
+            "provider '{provider}' is not attached to parent '{}'",
+            parent.name
+        )));
+    }
+    // A child keeps its slot until its delete finishes: until then its
+    // compute resources may still run, and a stuck delete must not let a
+    // looping agent exceed the limit.
+    let limit = state.config.max_concurrent_children;
+    let children = crate::compute::count_children(&state.store, workspace, &parent.id).await?;
+    if children.total() >= limit as usize {
+        let leaving = match children.being_deleted {
+            0 => String::new(),
+            n => format!(", {n} of them still being deleted; try again shortly"),
+        };
+        return Err(Status::resource_exhausted(format!(
+            "sandbox '{}' has reached its limit of {limit} children{leaving}",
+            parent.name
+        )));
+    }
+    Ok(())
+}
+
+/// A root's policy revision as copied into a child: the policy, cleaned
+/// exactly as a create cleans it, and its hash.
+struct ParentPolicyCopy {
+    policy: openshell_core::proto::SandboxPolicy,
+    hash: String,
+}
+
+impl ParentPolicyCopy {
+    /// Create and sync both copy through here, so a child's first revision
+    /// and its later copies of the same root revision are identical.
+    fn of(record: &crate::persistence::PolicyRecord) -> Result<Self, Status> {
+        let (mut policy, _) = super::policy::canonical_policy_record_identity(record)?;
+        super::policy::clear_provider_credentialed_markers(&mut policy);
+        validate_no_reserved_provider_policy_keys(&policy)?;
+        let policy = validate_and_canonicalize_policy(policy)?;
+        let hash = openshell_core::policy_identity::deterministic_policy_hash(&policy);
+        Ok(Self { policy, hash })
+    }
+}
+
+/// The copy of a root's latest policy revision, or none when it has no
+/// policy yet. Children follow the latest revision whether or not the root
+/// has loaded it: each sandbox handles its own load result.
+async fn parent_policy_copy(
+    state: &ServerState,
+    parent_id: &str,
+) -> Result<Option<ParentPolicyCopy>, Status> {
+    state
+        .store
+        .get_latest_policy(parent_id)
+        .await
+        .map_err(|e| Status::internal(format!("fetch parent policy failed: {e}")))?
+        .map(|record| ParentPolicyCopy::of(&record))
+        .transpose()
+}
+
+/// Under the child-create lock, copy the root's latest policy revision.
+///
+/// A root started under a global policy has no revision, because its startup
+/// upload is refused. Its child gets none either: both run the global policy,
+/// and the sync copies the root's policy once it has one.
+async fn copy_parent_policy(
+    state: &ServerState,
+    parent: &openshell_core::proto::SandboxParent,
+) -> Result<Option<ParentPolicyCopy>, Status> {
+    if let Some(copy) = parent_policy_copy(state, &parent.id).await? {
+        return Ok(Some(copy));
+    }
+    if super::policy::global_policy_is_set(state.store.as_ref()).await? {
+        return Ok(None);
+    }
+    Err(Status::failed_precondition(format!(
+        "parent sandbox '{}' has no policy of its own; set one with `openshell policy set`, or try again once it has started",
+        parent.name
+    )))
+}
+
+/// Bring each live child of a root up to it: detach providers the root no
+/// longer has, and copy the root's latest policy revision into a child whose
+/// policy differs. Safe to run again: the startup and periodic scans rerun
+/// it. One child's failure does not hold the change back from the others.
+pub(super) async fn sync_children(state: &Arc<ServerState>, parent_id: &str) -> Result<(), Status> {
+    if !state.config.enable_child_sandboxes {
+        return Ok(());
+    }
+    let Some(parent) = state
+        .store
+        .get_message::<Sandbox>(parent_id)
+        .await
+        .map_err(|e| Status::internal(format!("fetch parent sandbox failed: {e}")))?
+    else {
+        return Ok(());
+    };
+    if parent.parent.is_some() {
+        return Ok(());
+    }
+    // A child created after this list copies the root's latest revision
+    // itself, under the root's lock.
+    let workspace = parent.object_workspace().to_string();
+    let children: Vec<String> = state
+        .store
+        .collect_messages::<Sandbox>(ObjectListQuery::Workspace(&workspace))
+        .await
+        .map_err(|e| Status::internal(format!("list sandboxes failed: {e}")))?
+        .iter()
+        .filter(|sandbox| {
+            sandbox
+                .parent
+                .as_ref()
+                .is_some_and(|parent| parent.id == parent_id)
+        })
+        .map(|sandbox| sandbox.object_id().to_string())
+        .collect();
+
+    let mut failed = 0_usize;
+    for child_id in children {
+        match Box::pin(sync_child(state, &workspace, parent_id, &child_id)).await {
+            Ok(true) => {
+                state.sandbox_watch_bus.notify(&child_id);
+                crate::config_delivery::publish_sandbox(state, &child_id);
+            }
+            Ok(false) => {}
+            Err(error) => {
+                warn!(parent_id, child_id, error = %error, "failed to sync child sandbox");
+                failed += 1;
+            }
+        }
+    }
+    if failed > 0 {
+        return Err(Status::unavailable(format!(
+            "{failed} child sandboxes of '{}' were not synced",
+            parent.object_name()
+        )));
+    }
+    Ok(())
+}
+
+/// Bring every root's children up to it: at gateway start, for changes made
+/// while it was down, and periodically, for copies a failed or cancelled
+/// request or another replica left undone.
+pub async fn sync_all_children(state: &Arc<ServerState>) -> Result<(), Status> {
+    // The scan reads every sandbox in every workspace; with the feature off
+    // there are no children to find.
+    if !state.config.enable_child_sandboxes {
+        return Ok(());
+    }
+    let parent_ids: std::collections::BTreeSet<String> = state
+        .store
+        .collect_messages::<Sandbox>(ObjectListQuery::AllWorkspaces)
+        .await
+        .map_err(|e| Status::internal(format!("list sandboxes failed: {e}")))?
+        .into_iter()
+        .filter_map(|sandbox| sandbox.parent.map(|parent| parent.id))
+        .collect();
+    let mut failed = 0_usize;
+    for parent_id in parent_ids {
+        if let Err(error) = sync_children(state, &parent_id).await {
+            warn!(parent_id, error = %error, "failed to sync child sandboxes");
+            failed += 1;
+        }
+    }
+    if failed > 0 {
+        return Err(Status::unavailable(format!(
+            "the children of {failed} parent sandboxes were not all synced"
+        )));
+    }
+    Ok(())
+}
+
+/// One provider detach from a parent and its children, read but not written.
+struct ProviderDetachPlan {
+    writes: Vec<AtomicWrite>,
+    /// The parent as it will be stored, its mutation id, and whether it
+    /// named the provider.
+    parent: (Sandbox, String, bool),
+    /// Each child that will change, as it will be stored, with its mutation
+    /// id. `writes` holds the parent's write first, then these in order.
+    children: Vec<(Sandbox, String)>,
+}
+
+/// Read the parent and `children` and plan one write that detaches
+/// `provider` from all of them.
+///
+/// Every write is conditional on the version read here. So a child is left
+/// out because of the state this plan saw, and a change to any of the records
+/// before the write, such as a delete that starts on a child, fails the whole
+/// group and changes nothing.
+async fn plan_provider_detach(
+    state: &ServerState,
+    parent_id: &str,
+    expected_resource_version: u64,
+    children: &[String],
+    provider: &str,
+) -> Result<ProviderDetachPlan, Status> {
+    let read = |id: &str| {
+        let id = id.to_string();
+        async move {
+            state
+                .store
+                .get_message::<Sandbox>(&id)
+                .await
+                .map_err(|e| super::persistence_error_to_status(e, "fetch sandbox"))
+        }
+    };
+    let update = |sandbox: &Sandbox, version: u64| AtomicWrite::Update {
+        object_type: Sandbox::object_type().to_string(),
+        id: sandbox.object_id().to_string(),
+        payload: sandbox.encode_to_vec(),
+        expected_version: version,
+    };
+
+    let current = read(parent_id)
+        .await?
+        .ok_or_else(|| Status::not_found("sandbox not found"))?;
+    let parent_version = current.get_resource_version();
+    if expected_resource_version != 0 && expected_resource_version != parent_version {
+        return Err(super::persistence_error_to_status(
+            crate::persistence::PersistenceError::Conflict {
+                current_resource_version: Some(parent_version),
+            },
+            "detach sandbox provider",
+        ));
+    }
+    let mut parent = current;
+    let parent_mutation = uuid::Uuid::new_v4().to_string();
+    let detached = remove_provider(&mut parent, provider, &parent_mutation);
+    let mut writes = vec![update(&parent, parent_version)];
+
+    let mut changed = Vec::new();
+    for child_id in children {
+        // A child that is gone, being deleted, or no longer this parent's
+        // needs no change, and a record under its delete is not rewritten.
+        let Some(mut child) = read(child_id).await? else {
+            continue;
+        };
+        let is_live_child = child
+            .parent
+            .as_ref()
+            .is_some_and(|link| link.id == parent_id)
+            && !crate::compute::is_being_deleted(&child);
+        if !is_live_child {
+            continue;
+        }
+        let version = child.get_resource_version();
+        let mutation = uuid::Uuid::new_v4().to_string();
+        if remove_provider(&mut child, provider, &mutation) {
+            writes.push(update(&child, version));
+            changed.push((child, mutation));
+        }
+    }
+    Ok(ProviderDetachPlan {
+        writes,
+        parent: (parent, parent_mutation, detached),
+        children: changed,
+    })
+}
+
+/// Write a planned detach: the parent and its children change together or
+/// not at all. Returns the plan with the stored resource versions.
+async fn commit_provider_detach(
+    state: &ServerState,
+    mut plan: ProviderDetachPlan,
+) -> PersistenceResult<ProviderDetachPlan> {
+    let results = state.store.write_atomically(&plan.writes).await?;
+    let mut versions = results
+        .into_iter()
+        .map(|result| result.map_or(0, |written| written.resource_version));
+    plan.parent
+        .0
+        .set_resource_version(versions.next().unwrap_or_default());
+    for ((child, _), version) in plan.children.iter_mut().zip(versions) {
+        child.set_resource_version(version);
+    }
+    Ok(plan)
+}
+
+/// Detach `provider` from a parent and from `children`, which the caller
+/// found under the workspace lock, in one write.
+async fn detach_from_parent_and_children(
+    state: &Arc<ServerState>,
+    parent_id: &str,
+    expected_resource_version: u64,
+    children: &[String],
+    provider: &str,
+) -> Result<
+    (
+        Sandbox,
+        bool,
+        openshell_core::proto::ProviderMutationReceipt,
+    ),
+    Status,
+> {
+    let mut attempt = 0;
+    let plan = loop {
+        attempt += 1;
+        let plan = plan_provider_detach(
+            state,
+            parent_id,
+            expected_resource_version,
+            children,
+            provider,
+        )
+        .await?;
+        match commit_provider_detach(state, plan).await {
+            Ok(plan) => break plan,
+            // A record changed since it was read: a status write, or a delete
+            // that started on a child. Nothing was written. Read again: a
+            // request whose version is now stale is refused, and a child that
+            // is now being deleted is left out.
+            Err(crate::persistence::PersistenceError::Conflict { .. })
+                if attempt < SANDBOX_CAS_RETRY_LIMIT => {}
+            Err(error) => {
+                return Err(super::persistence_error_to_status(
+                    error,
+                    "detach sandbox provider",
+                ));
+            }
+        }
+    };
+
+    // Deliveries and readiness records follow the committed write.
+    for (child, mutation) in &plan.children {
+        if let Err(error) = after_provider_detach(state, child, provider, mutation, true).await {
+            warn!(
+                parent_id,
+                child_id = child.object_id(),
+                error = %error,
+                "failed to record a child sandbox's provider detach"
+            );
+        }
+        info!(
+            parent_id,
+            child_id = child.object_id(),
+            provider_name = provider,
+            "detached a provider its parent is losing from child sandbox"
+        );
+    }
+    let (parent, mutation, detached) = plan.parent;
+    let receipt = after_provider_detach(state, &parent, provider, &mutation, detached).await?;
+    Ok((parent, detached, receipt))
+}
+
+/// Remove `provider` from a sandbox's record, as a detach does: a change
+/// starts a new attachment epoch, which makes its supervisor drop the
+/// credential. Returns whether the sandbox named the provider.
+fn remove_provider(sandbox: &mut Sandbox, provider: &str, mutation_id: &str) -> bool {
+    let Some(ref mut spec) = sandbox.spec else {
+        // Spec should always exist post-creation.
+        return false;
+    };
+    if spec.provider_attachment_epoch.is_empty() {
+        spec.provider_attachment_epoch = mutation_id.to_string();
+    }
+    let before_len = spec.providers.len();
+    spec.providers.retain(|name| name != provider);
+    if spec.providers.len() == before_len {
+        return false;
+    }
+    spec.provider_attachment_epoch = mutation_id.to_string();
+    // Only dedupe after making a change
+    dedupe_provider_names(&mut spec.providers);
+    crate::compute::provisioning_deadline::attachments_changed(sandbox, current_time_ms());
+    true
+}
+
+/// What follows a stored detach: push the change to the sandbox and record
+/// the readiness receipt.
+async fn after_provider_detach(
+    state: &Arc<ServerState>,
+    sandbox: &Sandbox,
+    provider: &str,
+    mutation_id: &str,
+    detached: bool,
+) -> Result<openshell_core::proto::ProviderMutationReceipt, Status> {
+    if detached {
+        crate::config_delivery::publish_sandbox(state, sandbox.object_id());
+        state.sandbox_watch_bus.notify(sandbox.object_id());
+    }
+    super::provider_readiness::record_provider_mutation(
+        state,
+        sandbox,
+        provider,
+        ProviderMutationKind::Detach,
+        None,
+        mutation_id,
+    )
+    .await
+}
+
+/// The ids of `parent_id`'s children whose records name `provider`, found by
+/// scanning the workspace. A child that is being deleted is left alone.
+async fn children_with_provider(
+    state: &ServerState,
+    workspace: &str,
+    parent_id: &str,
+    provider: &str,
+) -> Result<Vec<String>, Status> {
+    Ok(state
+        .store
+        .collect_messages::<Sandbox>(ObjectListQuery::Workspace(workspace))
+        .await
+        .map_err(|e| Status::internal(format!("list sandboxes failed: {e}")))?
+        .iter()
+        .filter(|sandbox| {
+            sandbox
+                .parent
+                .as_ref()
+                .is_some_and(|parent| parent.id == parent_id)
+                && !crate::compute::is_being_deleted(sandbox)
+                && sandbox
+                    .spec
+                    .as_ref()
+                    .is_some_and(|spec| spec.providers.iter().any(|name| name == provider))
+        })
+        .map(|sandbox| sandbox.object_id().to_string())
+        .collect())
+}
+
+/// Before a child's configuration is built, keep only the providers its
+/// parent still has, in the child's order. A child whose parent record is
+/// gone keeps none. A root passes unchanged.
+pub(super) async fn keep_parent_providers(
+    state: &ServerState,
+    child: &mut Sandbox,
+) -> Result<(), Status> {
+    let Some(parent_ref) = child.parent.as_ref() else {
+        return Ok(());
+    };
+    let parent_providers = state
+        .store
+        .get_message::<Sandbox>(&parent_ref.id)
+        .await
+        .map_err(|e| Status::internal(format!("fetch parent sandbox failed: {e}")))?
+        .and_then(|parent| parent.spec)
+        .map(|spec| spec.providers)
+        .unwrap_or_default();
+    if let Some(spec) = child.spec.as_mut() {
+        spec.providers
+            .retain(|name| parent_providers.contains(name));
+    }
+    Ok(())
+}
+
+/// Whether `provider` is attached to `sandbox` as delivery sees it: for a
+/// child, attached to the child and still to its parent.
+pub(super) async fn provider_attached_for_delivery(
+    state: &ServerState,
+    sandbox: &Sandbox,
+    provider: &str,
+) -> Result<bool, Status> {
+    let attached = |sandbox: &Sandbox| {
+        sandbox
+            .spec
+            .as_ref()
+            .is_some_and(|spec| spec.providers.iter().any(|name| name == provider))
+    };
+    if !attached(sandbox) {
+        return Ok(false);
+    }
+    let Some(parent) = sandbox.parent.as_ref() else {
+        return Ok(true);
+    };
+    Ok(state
+        .store
+        .get_message::<Sandbox>(&parent.id)
+        .await
+        .map_err(|e| Status::internal(format!("fetch parent sandbox failed: {e}")))?
+        .is_some_and(|parent| attached(&parent)))
+}
+
+/// Bring one child up to its parent under the child-sandbox lock set, which
+/// includes the parent: the root's latest revision and providers read here
+/// are current, and a root commit waits for this copy or lands before it.
+/// Returns whether the child changed.
+async fn sync_child(
+    state: &Arc<ServerState>,
+    workspace: &str,
+    parent_id: &str,
+    child_id: &str,
+) -> Result<bool, Status> {
+    let _guard = state
+        .compute
+        .mutation_guard(MutationScope::ChildSandbox {
+            workspace,
+            sandbox_id: child_id,
+            parent_id,
+        })
+        .await
+        .map_err(|e| super::persistence_error_to_status(e, "acquire sandbox mutation lock"))?;
+    let Some(child) = state
+        .store
+        .get_message::<Sandbox>(child_id)
+        .await
+        .map_err(|e| Status::internal(format!("fetch child sandbox failed: {e}")))?
+    else {
+        return Ok(false);
+    };
+    if crate::compute::is_being_deleted(&child) {
+        return Ok(false);
+    }
+    let Some(parent) = state
+        .store
+        .get_message::<Sandbox>(parent_id)
+        .await
+        .map_err(|e| Status::internal(format!("fetch parent sandbox failed: {e}")))?
+    else {
+        return Ok(false);
+    };
+
+    // Losing a provider is a revocation: detach it before the policy copy,
+    // which can fail.
+    let parent_providers = parent.spec.map(|spec| spec.providers).unwrap_or_default();
+    let lost: Vec<String> = child
+        .spec
+        .as_ref()
+        .map(|spec| spec.providers.as_slice())
+        .unwrap_or_default()
+        .iter()
+        .filter(|name| !parent_providers.contains(name))
+        .cloned()
+        .collect();
+    for provider in &lost {
+        detach_provider_locked(state, child_id, 0, provider).await?;
+        info!(
+            parent_id,
+            child_id, provider, "detached a provider its parent lost from child sandbox"
+        );
+    }
+
+    let Some(copy) = parent_policy_copy(state, parent_id).await? else {
+        return Ok(!lost.is_empty());
+    };
+    let latest = state
+        .store
+        .get_latest_policy(child_id)
+        .await
+        .map_err(|e| Status::internal(format!("fetch child policy failed: {e}")))?;
+    if latest.as_ref().is_some_and(|record| {
+        super::policy::canonical_policy_record_matches_for_deduplication(record, &copy.hash)
+    }) {
+        return Ok(!lost.is_empty());
+    }
+    let write = crate::policy_store::AtomicPolicyRevisionWrite {
+        id: uuid::Uuid::new_v4().to_string(),
+        sandbox_id: child_id.to_string(),
+        workspace: workspace.to_string(),
+        version: latest.as_ref().map_or(1, |record| record.version + 1),
+        policy_payload: copy.policy.encode_to_vec(),
+        policy_hash: copy.hash,
+        provenance: HashMap::new(),
+        expected_resource_version: 0,
+        annotations: HashMap::new(),
+        backfill_policy: None,
+    };
+    state
+        .store
+        .put_policy_revision_atomic(&write)
+        .await
+        .map_err(|e| super::persistence_error_to_status(e, "write child policy"))?;
+    info!(
+        parent_id,
+        child_id,
+        version = write.version,
+        "copied parent policy into child sandbox"
+    );
+    Ok(true)
+}
+
+/// Under the parent's lock, check that a provider being attached to a child is
+/// attached to its parent.
+async fn check_parent_has_provider(
+    state: &ServerState,
+    parent: &openshell_core::proto::SandboxParent,
+    provider: &str,
+) -> Result<(), Status> {
+    let current = state
+        .store
+        .get_message::<Sandbox>(&parent.id)
+        .await
+        .map_err(|e| Status::internal(format!("fetch parent sandbox failed: {e}")))?;
+    let attached = current
+        .as_ref()
+        .and_then(|current| current.spec.as_ref())
+        .is_some_and(|spec| spec.providers.iter().any(|name| name == provider));
+    if !attached {
+        return Err(Status::failed_precondition(format!(
+            "provider '{provider}' is not attached to parent '{}'",
+            parent.name
+        )));
+    }
+    Ok(())
+}
+
 async fn handle_create_sandbox_inner(
     state: &Arc<ServerState>,
     request: Request<CreateSandboxRequest>,
@@ -571,23 +1594,45 @@ async fn handle_create_sandbox_inner(
 
     validate_create_sandbox_request_pre_io(&request, &workload_template_name)?;
 
-    let authz = authorize_workspace(
-        &state.store,
-        &state.admin_role,
-        &principal,
-        crate::auth::workspace_authz::selected_workspace_name(request.workspace_scope.as_ref())?,
-        MinWorkspaceRole::User,
-    )
-    .await?;
-    let workspace = super::workspace::resolve_workspace(state.store.as_ref(), &authz.workspace)
+    // `authorize_workspace` admits a sandbox caller to any workspace, so a
+    // sandbox caller's workspace comes from its own record instead.
+    let caller = match &principal {
+        crate::auth::principal::Principal::Sandbox(caller) => {
+            Some(sandbox_caller_create(state, caller, &request).await?)
+        }
+        _ => None,
+    };
+    let workspace = match &caller {
+        Some(caller) => caller.object_workspace().to_string(),
+        None => {
+            authorize_workspace(
+                &state.store,
+                &state.admin_role,
+                &principal,
+                crate::auth::workspace_authz::selected_workspace_name(
+                    request.workspace_scope.as_ref(),
+                )?,
+                MinWorkspaceRole::User,
+            )
+            .await?
+            .workspace
+        }
+    };
+    let workspace = super::workspace::resolve_workspace(state.store.as_ref(), &workspace)
         .await?
         .ensure_active()?;
 
     let (mut spec, created_from_workload_template, workload_template_id) =
         if workload_template_name.is_empty() {
-            let spec = request
-                .spec
-                .ok_or_else(|| Status::invalid_argument("spec is required"))?;
+            let spec = match &caller {
+                Some(caller) => spec_copied_from_caller(
+                    caller,
+                    request.spec.map(|spec| spec.providers).unwrap_or_default(),
+                ),
+                None => request
+                    .spec
+                    .ok_or_else(|| Status::invalid_argument("spec is required"))?,
+            };
             (spec, None, None)
         } else {
             let governance_spec = request.spec.unwrap_or_default();
@@ -595,13 +1640,24 @@ async fn handle_create_sandbox_inner(
                 .store
                 .get_message_by_name::<SandboxWorkloadTemplate>(&workspace, &workload_template_name)
                 .await
-                .map_err(|e| Status::internal(format!("fetch sandbox template failed: {e}")))?
-                .ok_or_else(|| Status::not_found("sandbox template not found"))?;
+                .map_err(|e| Status::internal(format!("fetch sandbox template failed: {e}")))?;
+            let template = match (template, &caller) {
+                (Some(template), Some(_)) => {
+                    check_agent_usable_template(&template)?;
+                    template
+                }
+                (Some(template), None) => template,
+                (None, Some(_)) => return Err(template_not_available(&workload_template_name)),
+                (None, None) => return Err(Status::not_found("sandbox template not found")),
+            };
             let provenance = SandboxWorkloadTemplateProvenance {
                 name: template.object_name().to_string(),
                 resource_version: template.get_resource_version().to_string(),
             };
             let mut resolved = sandbox_spec_from_stored_workload_template(&template)?;
+            if let Some(caller) = &caller {
+                copy_isolation_from_caller(caller, resolved.template.get_or_insert_default());
+            }
             resolved.policy = governance_spec.policy;
             resolved.providers = governance_spec.providers;
             resolved.command = governance_spec.command;
@@ -630,6 +1686,11 @@ async fn handle_create_sandbox_inner(
         spec.tty = true;
     }
 
+    let parent = match &caller {
+        Some(caller) => Some(check_create_parent(caller, &mut spec)?),
+        None => resolve_create_parent(state, &workspace, &request.parent, &mut spec).await?,
+    };
+
     // Validate field sizes before any create-side effects.
     validate_sandbox_spec(&request.name, &spec)?;
 
@@ -649,11 +1710,23 @@ async fn handle_create_sandbox_inner(
     } else {
         request.name.clone()
     };
-    let (sandbox_lifecycle_guard, mutation_guard) = state
-        .compute
-        .sandbox_create_guards(&workspace, &id)
-        .await
+    let guards = match &parent {
+        Some(parent) => {
+            state
+                .compute
+                .child_sandbox_create_guards(&workspace, &id, &parent.id)
+                .await
+        }
+        None => state.compute.sandbox_create_guards(&workspace, &id).await,
+    };
+    let (sandbox_lifecycle_guard, mutation_guard) = guards
         .map_err(|err| super::persistence_error_to_status(err, "acquire sandbox mutation lock"))?;
+    if let Some(parent) = &parent {
+        check_parent_has_room(state, &workspace, parent, &spec.providers).await?;
+        spec.policy = copy_parent_policy(state, parent)
+            .await?
+            .map(|copy| copy.policy);
+    }
 
     // Validate provider names exist (fail fast).
     for name in &spec.providers {
@@ -731,6 +1804,7 @@ async fn handle_create_sandbox_inner(
         spec: Some(spec),
         status: None,
         created_from_workload_template,
+        parent,
     };
     super::validation::validate_object_metadata(sandbox.metadata.as_ref(), "sandbox")?;
     if let Some(template_id) = workload_template_id {
@@ -1139,34 +2213,93 @@ pub(super) async fn handle_list_sandboxes(
 ) -> Result<Response<ListSandboxesResponse>, Status> {
     let principal = super::extract_principal(&request)?;
     let request = request.into_inner();
-    let scope = authorize_list_workspace_selector(
-        &state.store,
-        &state.admin_role,
-        &principal,
-        request.workspace_scope.as_ref(),
-        MinWorkspaceRole::User,
-    )
-    .await?;
-    if !request.label_selector.is_empty() {
-        crate::grpc::validation::validate_label_selector(&request.label_selector)?;
-    }
-    let workspace = if matches!(scope, AuthorizedWorkspaceScope::AllWorkspaces) {
-        None
+    let (workspace, parent) = if let crate::auth::principal::Principal::Sandbox(caller) = &principal
+    {
+        ensure_child_sandboxes_enabled(state)?;
+        if !request.label_selector.is_empty() {
+            crate::grpc::validation::validate_label_selector(&request.label_selector)?;
+        }
+        // A sandbox caller (only through `/mcp`) lists its own children, in
+        // its own workspace, whatever scope or parent the request names.
+        let caller = state
+            .store
+            .get_message::<Sandbox>(&caller.sandbox_id)
+            .await
+            .map_err(|e| Status::internal(format!("fetch sandbox failed: {e}")))?
+            .ok_or_else(|| Status::not_found("sandbox not found"))?;
+        (
+            Some(caller.object_workspace().to_string()),
+            Some(openshell_core::proto::SandboxParent {
+                name: caller.object_name().to_string(),
+                id: caller.object_id().to_string(),
+            }),
+        )
     } else {
-        let AuthorizedWorkspaceScope::Workspace(authz) = scope else {
-            unreachable!("all-workspaces scope handled above")
+        let scope = authorize_list_workspace_selector(
+            &state.store,
+            &state.admin_role,
+            &principal,
+            request.workspace_scope.as_ref(),
+            MinWorkspaceRole::User,
+        )
+        .await?;
+        // Authorization comes first, as without child sandboxes, so a
+        // caller with no access learns nothing from the checks below.
+        if !request.label_selector.is_empty() {
+            crate::grpc::validation::validate_label_selector(&request.label_selector)?;
+        }
+        if !request.parent.is_empty() {
+            ensure_child_sandboxes_enabled(state)?;
+        }
+        let workspace = if matches!(scope, AuthorizedWorkspaceScope::AllWorkspaces) {
+            None
+        } else {
+            let AuthorizedWorkspaceScope::Workspace(authz) = scope else {
+                unreachable!("all-workspaces scope handled above")
+            };
+            let workspace =
+                super::workspace::resolve_workspace(state.store.as_ref(), &authz.workspace)
+                    .await?
+                    .name;
+            Some(workspace)
         };
-        let workspace = super::workspace::resolve_workspace(state.store.as_ref(), &authz.workspace)
-            .await?
-            .name;
-        Some(workspace)
+        // Names are unique only within a workspace, so the parent is resolved
+        // there, once, and filtered on by id.
+        let parent = if request.parent.is_empty() {
+            None
+        } else {
+            let Some(workspace) = workspace.as_deref() else {
+                return Err(Status::invalid_argument(
+                    "a parent filter needs a single workspace",
+                ));
+            };
+            let parent = state
+                .store
+                .get_message_by_name::<Sandbox>(workspace, &request.parent)
+                .await
+                .map_err(|e| Status::internal(format!("fetch parent sandbox failed: {e}")))?
+                .ok_or_else(|| {
+                    Status::not_found(format!("parent sandbox '{}' not found", request.parent))
+                })?;
+            Some(openshell_core::proto::SandboxParent {
+                name: parent.object_name().to_string(),
+                id: parent.object_id().to_string(),
+            })
+        };
+        (workspace, parent)
     };
     let scope_fingerprint = workspace.as_deref().unwrap_or("*");
+    // The parent's id, not its name, so a token stops working if the parent
+    // is deleted and a new sandbox takes its name.
+    let mut fingerprint = vec![scope_fingerprint, request.label_selector.as_str()];
+    if let Some(parent) = &parent {
+        fingerprint.push(&parent.id);
+    }
     let pagination = Pagination::new(
         request.page_size,
         &request.page_token,
         "ListSandboxes",
-        &[scope_fingerprint, &request.label_selector],
+        &fingerprint,
     )?;
     let after = pagination.object_cursor()?;
     let query = match (workspace.as_deref(), request.label_selector.as_str()) {
@@ -1178,6 +2311,17 @@ pub(super) async fn handle_list_sandboxes(
             label_selector: selector,
         },
     };
+    if let Some(parent) = parent {
+        let (sandboxes, next_cursor) =
+            list_children_page(state, query, after, pagination.page_size(), &parent.id).await?;
+        return Ok(Response::new(ListSandboxesResponse {
+            sandboxes,
+            next_page_token: pagination.next_object_token(next_cursor.as_ref()),
+            // Tells the client the filter was applied: a gateway that
+            // predates child sandboxes ignores it and sets nothing here.
+            parent: Some(parent),
+        }));
+    }
     let page = state
         .store
         .list_message_page::<Sandbox>(query, after.as_ref(), pagination.page_size())
@@ -1187,7 +2331,50 @@ pub(super) async fn handle_list_sandboxes(
     Ok(Response::new(ListSandboxesResponse {
         sandboxes: page.messages,
         next_page_token,
+        parent: None,
     }))
+}
+
+/// Fill one response page with a parent's children, reading as many store
+/// pages as needed. When the response fills partway through a store page,
+/// the next cursor is the last record read, so the next page starts right
+/// after it instead of skipping the rest of that store page.
+async fn list_children_page(
+    state: &ServerState,
+    query: ObjectListQuery<'_>,
+    mut after: Option<crate::persistence::ObjectCursor>,
+    page_size: u32,
+    parent_id: &str,
+) -> Result<(Vec<Sandbox>, Option<crate::persistence::ObjectCursor>), Status> {
+    let limit = page_size as usize;
+    let mut children = Vec::new();
+    loop {
+        let page = state
+            .store
+            .list_object_page(Sandbox::object_type(), query, after.as_ref(), page_size)
+            .await
+            .map_err(|e| Status::internal(format!("list sandboxes failed: {e}")))?;
+        let read = page.records.len();
+        for (index, record) in page.records.into_iter().enumerate() {
+            let cursor = crate::persistence::ObjectCursor::from(&record);
+            let sandbox: Sandbox = crate::persistence::decode_record(record)
+                .map_err(|e| Status::internal(format!("list sandboxes failed: {e}")))?;
+            if sandbox
+                .parent
+                .as_ref()
+                .is_some_and(|parent| parent.id == parent_id)
+            {
+                children.push(sandbox);
+            }
+            if children.len() == limit && index + 1 < read {
+                return Ok((children, Some(cursor)));
+            }
+        }
+        match page.next_cursor {
+            Some(cursor) if children.len() < limit => after = Some(cursor),
+            next_cursor => return Ok((children, next_cursor)),
+        }
+    }
 }
 
 pub(super) async fn handle_create_sandbox_template(
@@ -1322,6 +2509,9 @@ pub(super) async fn handle_list_sandbox_templates(
 ) -> Result<Response<ListSandboxTemplatesResponse>, Status> {
     let principal = super::extract_principal(&request)?;
     let request = request.into_inner();
+    if let crate::auth::principal::Principal::Sandbox(caller) = &principal {
+        return list_agent_templates(state, &caller.sandbox_id).await;
+    }
     let scope = authorize_list_workspace_selector(
         &state.store,
         &state.admin_role,
@@ -1370,6 +2560,57 @@ pub(super) async fn handle_list_sandbox_templates(
     Ok(Response::new(ListSandboxTemplatesResponse {
         templates: page.messages,
         next_page_token,
+    }))
+}
+
+/// Most templates a sandbox caller is shown; MCP puts every name into the
+/// `create_sandbox` tool, so the list stays short.
+const MAX_AGENT_TEMPLATES: u32 = 50;
+
+/// A sandbox caller (only through `/mcp`) sees the templates it may create
+/// children from, in its own workspace, whatever scope or selector the request
+/// names, and without their environment.
+async fn list_agent_templates(
+    state: &ServerState,
+    caller_id: &str,
+) -> Result<Response<ListSandboxTemplatesResponse>, Status> {
+    let caller = state
+        .store
+        .get_message::<Sandbox>(caller_id)
+        .await
+        .map_err(|e| Status::internal(format!("fetch sandbox failed: {e}")))?
+        .ok_or_else(|| Status::not_found("sandbox not found"))?;
+    let selector = format!("{AGENT_USABLE_TEMPLATE_LABEL}=true");
+    let page = state
+        .store
+        .list_message_page::<SandboxWorkloadTemplate>(
+            ObjectListQuery::WorkspaceSelector {
+                workspace: caller.object_workspace(),
+                label_selector: &selector,
+            },
+            None,
+            MAX_AGENT_TEMPLATES,
+        )
+        .await
+        .map_err(|e| Status::internal(format!("list sandbox templates failed: {e}")))?;
+    let templates = page
+        .messages
+        .into_iter()
+        .filter(|template| check_agent_usable_template(template).is_ok())
+        .map(|mut template| {
+            if let Some(workload) = template
+                .spec
+                .as_mut()
+                .and_then(|spec| spec.workload.as_mut())
+            {
+                workload.environment.clear();
+            }
+            template
+        })
+        .collect();
+    Ok(Response::new(ListSandboxTemplatesResponse {
+        templates,
+        next_page_token: String::new(),
     }))
 }
 
@@ -1561,14 +2802,23 @@ pub(super) async fn handle_attach_sandbox_provider(
     if let Some(probe) = attach_wait_probe {
         probe.notify_one();
     }
-    let _mutation_guard = state
-        .compute
-        .mutation_guard(MutationScope::sandbox(
-            sandbox.object_workspace(),
-            sandbox.object_id(),
-        ))
-        .await
-        .map_err(|err| super::persistence_error_to_status(err, "acquire sandbox mutation lock"))?;
+    // A child also locks its parent, so the parent's providers cannot change
+    // before the attach is saved.
+    let scope = sandbox.parent.as_ref().map_or_else(
+        || MutationScope::sandbox(sandbox.object_workspace(), sandbox.object_id()),
+        |parent| MutationScope::ChildSandbox {
+            workspace: sandbox.object_workspace(),
+            sandbox_id: sandbox.object_id(),
+            parent_id: &parent.id,
+        },
+    );
+    let _mutation_guard =
+        state.compute.mutation_guard(scope).await.map_err(|err| {
+            super::persistence_error_to_status(err, "acquire sandbox mutation lock")
+        })?;
+    if let Some(parent) = &sandbox.parent {
+        check_parent_has_provider(state, parent, &request.provider).await?;
+    }
     let provider_record = get_provider_record(state.store.as_ref(), &workspace, &request.provider)
         .await
         .map_err(|err| {
@@ -1744,7 +2994,7 @@ pub(super) async fn handle_detach_sandbox_provider(
         )));
     }
 
-    let _mutation_guard = state
+    let mut mutation_guard = state
         .compute
         .mutation_guard(MutationScope::sandbox(
             sandbox.object_workspace(),
@@ -1759,6 +3009,44 @@ pub(super) async fn handle_detach_sandbox_provider(
         .ok_or_else(|| Status::internal("sandbox metadata is missing"))?
         .id
         .clone();
+
+    // A parent's children lose what it loses, in the same locked step, so the
+    // revocation holds even if the parent gets the provider back later. Giving
+    // a child a provider takes its parent's lock, held here, so no child can
+    // gain it meanwhile.
+    //
+    // With child sandboxes off this does no child work, by design: a child
+    // left from when the setting was on keeps the name in its record, is
+    // served the provider only while its parent has it, and drops it at its
+    // next periodic configuration check.
+    let has_children = state.config.enable_child_sandboxes && sandbox.parent.is_none();
+    let mut holders = if has_children {
+        children_with_provider(state, &workspace, &sandbox_id, &request.provider).await?
+    } else {
+        Vec::new()
+    };
+    if !holders.is_empty() {
+        // Changing the children needs more than the parent's lock. The
+        // workspace lock excludes every guarded sandbox mutation in the
+        // workspace (create, provider attach and detach, policy and settings
+        // writes), so the parent's and the children's provider lists change
+        // as one. Lifecycle paths such as delete take only a local lock; the
+        // write below is conditional on each record's version for them.
+        drop(mutation_guard);
+        let workspace_key = if workspace.is_empty() {
+            super::workspace::DEFAULT_WORKSPACE_NAME
+        } else {
+            workspace.as_str()
+        };
+        mutation_guard = state
+            .compute
+            .mutation_guard(MutationScope::Workspace(workspace_key))
+            .await
+            .map_err(|err| {
+                super::persistence_error_to_status(err, "acquire workspace mutation lock")
+            })?;
+        holders = children_with_provider(state, &workspace, &sandbox_id, &request.provider).await?;
+    }
 
     // Pre-check: fail fast if sandbox spec is missing (invariant violation)
     let spec = sandbox
@@ -1778,57 +3066,29 @@ pub(super) async fn handle_detach_sandbox_provider(
     )
     .await?;
 
-    let provider_name = request.provider.clone();
-    let detached = Arc::new(AtomicBool::new(false));
-    let detached_clone = detached.clone();
-    let mutation_id = uuid::Uuid::new_v4().to_string();
-
-    let sandbox = update_sandbox_cas(
-        state,
-        &sandbox_id,
-        request.expected_resource_version,
-        |sandbox| {
-            detached_clone.store(false, Ordering::Relaxed);
-            let Some(ref mut spec) = sandbox.spec else {
-                // Spec should always exist post-creation; if missing, fail CAS to surface error
-                return;
-            };
-
-            if spec.provider_attachment_epoch.is_empty() {
-                spec.provider_attachment_epoch.clone_from(&mutation_id);
-            }
-
-            let before_len = spec.providers.len();
-            spec.providers.retain(|name| name != &provider_name);
-            if spec.providers.len() != before_len {
-                spec.provider_attachment_epoch.clone_from(&mutation_id);
-                detached_clone.store(true, Ordering::Relaxed);
-                // Only dedupe after making a change
-                dedupe_provider_names(&mut spec.providers);
-                crate::compute::provisioning_deadline::attachments_changed(
-                    sandbox,
-                    current_time_ms(),
-                );
-            }
-        },
-    )
-    .await
-    .map_err(|e| super::persistence_error_to_status(e, "detach sandbox provider"))?;
-
-    let detached = detached.load(Ordering::Relaxed);
-    if detached {
-        crate::config_delivery::publish_sandbox(state, &sandbox_id);
-        state.sandbox_watch_bus.notify(&sandbox_id);
-    }
-    let receipt = super::provider_readiness::record_provider_mutation(
-        state,
-        &sandbox,
-        &request.provider,
-        ProviderMutationKind::Detach,
-        None,
-        &mutation_id,
-    )
-    .await?;
+    // A detach that reaches no child reads and writes what it did without
+    // child sandboxes. Otherwise the parent and its children change in one
+    // write, so a refused or failed detach leaves every attachment as it was.
+    let (sandbox, detached, receipt) = if holders.is_empty() {
+        detach_provider_locked(
+            state,
+            &sandbox_id,
+            request.expected_resource_version,
+            &request.provider,
+        )
+        .await?
+    } else {
+        // Boxed: this path would otherwise make every detach's future large.
+        Box::pin(detach_from_parent_and_children(
+            state,
+            &sandbox_id,
+            request.expected_resource_version,
+            &holders,
+            &request.provider,
+        ))
+        .await?
+    };
+    drop(mutation_guard);
 
     info!(
         sandbox_name = %sandbox_name,
@@ -1844,11 +3104,55 @@ pub(super) async fn handle_detach_sandbox_provider(
     }))
 }
 
+/// Detach `provider` from a sandbox: bump its attachment epoch so its
+/// supervisor drops the credential, push the change, and record the
+/// readiness receipt. The caller holds the sandbox's mutation lock.
+async fn detach_provider_locked(
+    state: &Arc<ServerState>,
+    sandbox_id: &str,
+    expected_resource_version: u64,
+    provider: &str,
+) -> Result<
+    (
+        Sandbox,
+        bool,
+        openshell_core::proto::ProviderMutationReceipt,
+    ),
+    Status,
+> {
+    let detached = Arc::new(AtomicBool::new(false));
+    let detached_clone = detached.clone();
+    let mutation_id = uuid::Uuid::new_v4().to_string();
+
+    let sandbox = update_sandbox_cas(state, sandbox_id, expected_resource_version, |sandbox| {
+        detached_clone.store(
+            remove_provider(sandbox, provider, &mutation_id),
+            Ordering::Relaxed,
+        );
+    })
+    .await
+    .map_err(|e| super::persistence_error_to_status(e, "detach sandbox provider"))?;
+
+    let detached = detached.load(Ordering::Relaxed);
+    let receipt = after_provider_detach(state, &sandbox, provider, &mutation_id, detached).await?;
+    Ok((sandbox, detached, receipt))
+}
+
 pub(super) async fn handle_delete_sandbox(
     state: &Arc<ServerState>,
     request: Request<DeleteSandboxRequest>,
 ) -> Result<Response<DeleteSandboxResponse>, Status> {
+    let workspace = crate::auth::workspace_authz::selected_workspace_name(
+        request.get_ref().workspace_scope.as_ref(),
+    )
+    .ok()
+    .map(str::to_string);
     let result = handle_delete_sandbox_inner(state, request).await;
+    if result.is_ok()
+        && let Some(workspace) = workspace
+    {
+        crate::config_delivery::discovery_changed(state, Some(&workspace));
+    }
     let outcome = match &result {
         Ok(_) => TelemetryOutcome::Success,
         _ => TelemetryOutcome::Failure,
@@ -1867,6 +3171,9 @@ async fn handle_delete_sandbox_inner(
 ) -> Result<Response<DeleteSandboxResponse>, Status> {
     let principal = super::extract_principal(&request)?;
     let req = request.into_inner();
+    if let crate::auth::principal::Principal::Sandbox(caller) = &principal {
+        return delete_caller_child(state, caller, &req).await;
+    }
     let name = req.name;
     if name.is_empty() {
         return Err(Status::invalid_argument("sandbox is required"));
@@ -1905,6 +3212,7 @@ async fn handle_delete_sandbox_inner(
     if !result.sandbox_id.is_empty() {
         state.telemetry.end_sandbox_session(&result.sandbox_id);
     }
+    super::mutation_audit::record_deleted_sandbox_labels(&result.labels);
     info!(sandbox_name = %name, "DeleteSandbox request completed successfully");
     Ok(Response::new(DeleteSandboxResponse {
         outcome: result.outcome.into(),
@@ -1912,11 +3220,103 @@ async fn handle_delete_sandbox_inner(
     }))
 }
 
+/// A sandbox caller (only through `/mcp`) deleting one of its own children.
+/// The delete is bound to the id that was checked, so a name reused in the
+/// meantime is never deleted in its place.
+async fn delete_caller_child(
+    state: &Arc<ServerState>,
+    caller: &crate::auth::principal::SandboxPrincipal,
+    request: &DeleteSandboxRequest,
+) -> Result<Response<DeleteSandboxResponse>, Status> {
+    let set = [
+        ("workspace_scope", request.workspace_scope.is_some()),
+        ("allow_missing", request.allow_missing),
+        ("request_id", !request.request_id.is_empty()),
+    ];
+    if let Some((field, _)) = set.iter().find(|(_, is_set)| *is_set) {
+        return Err(Status::invalid_argument(format!(
+            "field '{field}' is not allowed for sandbox callers"
+        )));
+    }
+    if *request
+        != (DeleteSandboxRequest {
+            name: request.name.clone(),
+            ..Default::default()
+        })
+    {
+        return Err(Status::invalid_argument(
+            "the request sets fields that are not allowed for sandbox callers",
+        ));
+    }
+    let child = resolve_caller_child(state, caller, &request.name).await?;
+    let preconditions = SandboxDeletePreconditions {
+        expected_sandbox_id: Some(child.object_id().to_string()),
+        ..Default::default()
+    };
+    let result = match state
+        .compute
+        .delete_sandbox_allow_missing_with_preconditions(
+            child.object_workspace(),
+            child.object_name(),
+            false,
+            preconditions,
+        )
+        .await
+    {
+        Ok(result) => result,
+        // The checked child is gone when its name no longer resolves to it;
+        // any other conflict is reported as it is.
+        Err(status) if status.code() == tonic::Code::Aborted => {
+            return Err(aborted_child_delete(
+                state,
+                caller,
+                &request.name,
+                child.object_id(),
+                status,
+            )
+            .await);
+        }
+        Err(status) => return Err(status),
+    };
+    state.telemetry.end_sandbox_session(&result.sandbox_id);
+    info!(sandbox_name = %request.name, "DeleteSandbox request completed successfully");
+    Ok(Response::new(DeleteSandboxResponse {
+        outcome: result.outcome.into(),
+        sandbox_id: result.sandbox_id,
+    }))
+}
+
+/// An aborted delete means the checked child is gone when its name no longer
+/// resolves to it (a name reused in the meantime); any other conflict is
+/// reported as it is.
+async fn aborted_child_delete(
+    state: &ServerState,
+    caller: &crate::auth::principal::SandboxPrincipal,
+    name: &str,
+    checked_id: &str,
+    status: Status,
+) -> Status {
+    match resolve_caller_child(state, caller, name).await {
+        Ok(current) if current.object_id() == checked_id => status,
+        _ => Status::not_found(format!("sandbox '{name}' not found")),
+    }
+}
+
 pub(super) async fn handle_stop_sandbox(
     state: &Arc<ServerState>,
     request: Request<StopSandboxRequest>,
 ) -> Result<Response<SandboxResponse>, Status> {
+    let workspace = crate::auth::workspace_authz::selected_workspace_name(
+        request.get_ref().workspace_scope.as_ref(),
+    )
+    .ok()
+    .map(str::to_string);
     let result = handle_stop_sandbox_inner(state, request).await;
+    if result.is_ok()
+        && let Some(workspace) = workspace
+    {
+        crate::config_delivery::discovery_changed(state, Some(&workspace));
+    }
     openshell_core::telemetry::emit_lifecycle(
         LifecycleResource::Sandbox,
         LifecycleOperation::Stop,
@@ -1959,7 +3359,17 @@ pub(super) async fn handle_start_sandbox(
     state: &Arc<ServerState>,
     request: Request<StartSandboxRequest>,
 ) -> Result<Response<SandboxResponse>, Status> {
+    let workspace = crate::auth::workspace_authz::selected_workspace_name(
+        request.get_ref().workspace_scope.as_ref(),
+    )
+    .ok()
+    .map(str::to_string);
     let result = handle_start_sandbox_inner(state, request).await;
+    if result.is_ok()
+        && let Some(workspace) = workspace
+    {
+        crate::config_delivery::discovery_changed(state, Some(&workspace));
+    }
     openshell_core::telemetry::emit_lifecycle(
         LifecycleResource::Sandbox,
         LifecycleOperation::Start,
@@ -2019,7 +3429,17 @@ pub(super) async fn handle_suspend_sandbox(
     state: &Arc<ServerState>,
     request: Request<SuspendSandboxRequest>,
 ) -> Result<Response<SandboxResponse>, Status> {
+    let workspace = crate::auth::workspace_authz::selected_workspace_name(
+        request.get_ref().workspace_scope.as_ref(),
+    )
+    .ok()
+    .map(str::to_string);
     let result = handle_suspend_sandbox_inner(state, request).await;
+    if result.is_ok()
+        && let Some(workspace) = workspace
+    {
+        crate::config_delivery::discovery_changed(state, Some(&workspace));
+    }
     openshell_core::telemetry::emit_lifecycle(
         LifecycleResource::Sandbox,
         LifecycleOperation::Suspend,
@@ -2062,7 +3482,17 @@ pub(super) async fn handle_resume_sandbox(
     state: &Arc<ServerState>,
     request: Request<ResumeSandboxRequest>,
 ) -> Result<Response<SandboxResponse>, Status> {
+    let workspace = crate::auth::workspace_authz::selected_workspace_name(
+        request.get_ref().workspace_scope.as_ref(),
+    )
+    .ok()
+    .map(str::to_string);
     let result = handle_resume_sandbox_inner(state, request).await;
+    if result.is_ok()
+        && let Some(workspace) = workspace
+    {
+        crate::config_delivery::discovery_changed(state, Some(&workspace));
+    }
     openshell_core::telemetry::emit_lifecycle(
         LifecycleResource::Sandbox,
         LifecycleOperation::Resume,
@@ -2222,560 +3652,166 @@ pub(super) async fn handle_watch_sandbox(
         state,
         &principal,
         &req.sandbox,
-        crate::auth::workspace_authz::selected_workspace_name(req.workspace_scope.as_ref())?,
+        crate::auth::workspace_authz::selected_workspace_name(
+            req.workspace_scope.clone().as_ref(),
+        )?,
         MinWorkspaceRole::User,
     )
     .await?;
-    let sandbox_id = sandbox.object_id().to_string();
-
-    let follow_status = req.follow_status;
-    let follow_logs = req.follow_logs;
-    let follow_events = req.follow_events;
-    let log_tail = if req.log_tail_lines == 0 {
-        200
-    } else {
-        req.log_tail_lines
-    };
-    let stop_on_terminal = req.stop_on_terminal;
-    if let Some(since_time) = req.since_time.as_ref() {
-        openshell_core::time::validate_timestamp(since_time)
-            .map_err(|error| Status::invalid_argument(error.to_string()))?;
+    if let Some(time) = &req.since_time {
+        openshell_core::time::validate_timestamp(time)
+            .map_err(|e| Status::invalid_argument(e.to_string()))?;
     }
-    let log_since_time = req.since_time;
-    let log_sources = req.log_sources;
-    let log_min_level = req.log_min_level;
-    let event_tail = req.event_tail;
-
-    // Decode the resume cursor before spawning the producer. A token this
-    // server could not have issued is pure input validation, in the same class
-    // as the `id is required` check above, so it fails the RPC rather than
-    // arriving as the first item of an otherwise-established stream.
-    let resume_after = if req.resume_after_cursor.is_empty() {
-        None
+    let sandbox_id = sandbox.object_id().to_owned();
+    let wants_logs = req.follow_logs || req.follow_events;
+    // A pure log request reports a missing owner at RPC setup. Provisioning
+    // watches continue status observation while their supervisor is attaching.
+    let initial_logs = if wants_logs && !req.follow_status {
+        Some(crate::log_proxy::watch(state, &sandbox_id, req.clone()).await?)
     } else {
-        Some(
-            WatchCursor::parse(&req.resume_after_cursor)
-                .map_err(|e| Status::invalid_argument(e.to_string()))?,
-        )
+        None
     };
-
-    let (tx, rx) = mpsc::channel::<Result<SandboxStreamEvent, Status>>(256);
+    let mut status_rx = state.sandbox_watch_bus.subscribe(&sandbox_id);
+    let (tx, rx) = mpsc::channel(16);
     let state = state.clone();
-
-    // Spawn producer task. `tokio::spawn` detaches from the current span, so
-    // carry it across to keep the producer's store reads in the request trace.
-    let request_span = tracing::Span::current();
-    let producer = tokio::spawn(tracing::Instrument::instrument(
-        async move {
-            // Validate that the sandbox exists BEFORE subscribing to any buses.
-            match state.store.get_message::<Sandbox>(&sandbox_id).await {
-                Ok(Some(_)) => {}
-                Ok(None) => {
-                    let _ = tx.send(Err(Status::not_found("sandbox not found"))).await;
-                    return;
-                }
-                Err(e) => {
-                    let _ = tx
-                        .send(Err(Status::internal(format!("fetch sandbox failed: {e}"))))
-                        .await;
-                    return;
-                }
+    let producer = tokio::spawn(async move {
+        let logs = async {
+            if !wants_logs {
+                return std::future::pending::<Result<(), Status>>().await;
             }
-
-            // Subscribe to all buses BEFORE reading the snapshot.
-            let mut status_rx = if follow_status {
-                Some(state.sandbox_watch_bus.subscribe(&sandbox_id))
-            } else {
-                None
-            };
-            let mut log_rx = if follow_logs {
-                Some(state.tracing_log_bus.subscribe(&sandbox_id))
-            } else {
-                None
-            };
-            let mut platform_rx = if follow_events {
-                Some(
-                    state
-                        .tracing_log_bus
-                        .platform_event_bus
-                        .subscribe(&sandbox_id),
-                )
-            } else {
-                None
-            };
-
-            // Re-read the snapshot now that we have subscriptions active.
-            match state.store.get_message::<Sandbox>(&sandbox_id).await {
-                Ok(Some(sandbox)) => {
-                    state.sandbox_index.update_from_sandbox(&sandbox);
-                    let _ = tx
-                        .send(Ok(SandboxStreamEvent {
-                            payload: Some(
-                                openshell_core::proto::sandbox_stream_event::Payload::Sandbox(
-                                    sandbox.clone(),
-                                ),
-                            ),
-                            // Status snapshots are re-read, not resumed by cursor.
-                            cursor: String::new(),
-                        }))
-                        .await;
-
-                    if stop_on_terminal {
-                        let phase = SandboxPhase::try_from(sandbox.phase())
-                            .unwrap_or(SandboxPhase::Unknown);
-                        if is_watch_terminal(phase) {
-                            return;
-                        }
-                    }
-                }
-                Ok(None) => {
-                    let _ = tx.send(Err(Status::not_found("sandbox not found"))).await;
-                    return;
-                }
-                Err(e) => {
-                    let _ = tx
-                        .send(Err(Status::internal(format!("fetch sandbox failed: {e}"))))
-                        .await;
-                    return;
-                }
-            }
-
-            // Highest seq the tail/replay phase already handled, tracked per
-            // source. The broadcast receivers were subscribed before replay ran,
-            // so an event published during initialization can sit in both the
-            // replay buffer and a live receiver; the live loop suppresses events
-            // at or below its source's mark so each is delivered exactly once.
-            //
-            // The two marks must stay separate. Both buses number from one
-            // shared cursor space, but they are read at different instants and
-            // bounded independently (`log_tail_lines` vs `event_tail`, which has
-            // no default and so replays nothing unless the client asks). A
-            // single shared mark therefore lets the deeper source censor the
-            // shallower one: with the default `event_tail` of 0 the mark rises
-            // to the newest buffered log while no platform event was replayed at
-            // all, and every platform event published in the initialization
-            // window is dropped as a duplicate of something never sent. Keyed by
-            // source, an event is suppressed only if its own source's replay
-            // actually covered it.
-            //
-            // No unit test pins this. The only reachable window is between the
-            // subscribe above and the log tail read below -- an event published
-            // earlier is replayed rather than live, and one published later
-            // outranks the mark -- and the producer crosses that window with no
-            // await a test can wedge open. Reproducing it needs a seam in the
-            // producer, which is not worth adding to production code.
-            let resume_seq = resume_after.map_or(0, |resume| resume.seq);
-            let mut log_cutoff: u64 = resume_seq;
-            let mut platform_cutoff: u64 = resume_seq;
-
-            if let Some(resume) = resume_after {
-                // Resume: replay events strictly after the client's cursor from both
-                // resumable buses. Either bus reporting a trimmed range is an
-                // unrecoverable gap -> terminate with a documented status.
-                use openshell_core::proto::sandbox_stream_event::Payload;
-
-                // A cursor is only a position inside the space that issued it.
-                // A gateway restart, a bus teardown, or a reconnect landing on
-                // another replica starts a new space numbered from 1 with no
-                // record of the cursors the old one handed out. The buses then
-                // look merely empty, so `tail_after` reports no gap -- treating
-                // that as "caught up" would pin the cutoff to a stale number
-                // and silently swallow every live event beneath it. Comparing
-                // epochs answers "did this cursor come from *this* space?",
-                // which no numeric bound can.
-                match state.tracing_log_bus.cursor_space(&sandbox_id) {
-                    None => {
-                        let _ = tx.send(Err(Status::out_of_range(RESUME_SPACE_GONE))).await;
-                        return;
-                    }
-                    Some(space) if space.epoch != resume.epoch => {
-                        let _ = tx.send(Err(Status::out_of_range(RESUME_SPACE_GONE))).await;
-                        return;
-                    }
-                    // Right space, but ahead of anything it issued: only a
-                    // fabricated token gets here. Reject rather than accept a
-                    // cutoff no event can ever exceed.
-                    Some(space) if resume.seq > space.highest_seq => {
-                        let _ = tx
-                            .send(Err(Status::out_of_range(RESUME_CURSOR_AHEAD)))
-                            .await;
-                        return;
-                    }
-                    Some(_) => {}
-                }
-
-                let log_replay = if follow_logs {
-                    Some(state.tracing_log_bus.tail_after(&sandbox_id, resume.seq))
-                } else {
-                    None
-                };
-
-                let platform_replay = if follow_events {
-                    Some(
-                        state
-                            .tracing_log_bus
-                            .platform_event_bus
-                            .tail_after(&sandbox_id, resume.seq),
-                    )
-                } else {
-                    None
-                };
-
-                // Re-check the epoch now that both tails are in hand. The check
-                // above and each `tail_after` take their locks independently, so
-                // a teardown plus a republish can retire the validated space and
-                // install a replacement in between. The reads would then have
-                // applied the old space's seq to the new space's buffers, and
-                // `tail_after` -- which only knows numbers -- would report no gap
-                // while skipping every replacement event at or below it. The
-                // second look is cheap and runs before anything is emitted, so a
-                // space that moved under us ends the stream instead of serving a
-                // truncated replay.
-                //
-                // Ordering is unchanged: this takes only the allocator lock and
-                // releases it, never held across a bus lock.
-                if !cursor_space_is(&state, &sandbox_id, resume.epoch) {
-                    let _ = tx.send(Err(Status::out_of_range(RESUME_SPACE_GONE))).await;
-                    return;
-                }
-
-                // Gap check FIRST (borrows), before the merge moves the vecs.
-                for replay in [&log_replay, &platform_replay] {
-                    if let Some(Err(gap)) = replay {
-                        let _ = tx.send(Err(Status::out_of_range(format!(
-                                "resume cursor {} is no longer available; earliest resumable cursor is {}",
-                                gap.requested_after, gap.oldest_available
-                            ))))
-                            .await;
-                        return;
-                    }
-                }
-
-                // Merge both buses by shared seq, then emit ascending. Each
-                // source's mark comes from its own replay -- `tail_after`
-                // returns ascending, so its last entry is that source's high
-                // water. Marking every event the phase examined, not only the
-                // ones that survived the filters, keeps a filtered event's live
-                // duplicate suppressed: the live loop does not re-apply
-                // `log_since_time` and would otherwise let it through.
-                let mut merged: Vec<CursoredEvent> = Vec::new();
-                if let Some(Ok(v)) = log_replay {
-                    if let Some(last) = v.last() {
-                        log_cutoff = log_cutoff.max(last.seq);
-                    }
-                    merged.extend(v);
-                }
-                if let Some(Ok(v)) = platform_replay {
-                    if let Some(last) = v.last() {
-                        platform_cutoff = platform_cutoff.max(last.seq);
-                    }
-                    merged.extend(v);
-                }
-
-                merged.sort_by_key(|c| c.seq);
-
-                for cursored in merged {
-                    if let Some(Payload::Log(ref log)) = cursored.event.payload {
-                        if let Some(since_time) = log_since_time.as_ref() {
-                            let Some(event_time) = log.event_time.as_ref() else {
-                                continue;
-                            };
-                            let Ok(ordering) =
-                                openshell_core::time::compare_timestamps(event_time, since_time)
-                            else {
-                                continue;
-                            };
-                            if ordering == std::cmp::Ordering::Less {
-                                continue;
-                            }
-                        }
-                        if !log_sources.is_empty() && !source_matches(&log.source, &log_sources) {
-                            continue;
-                        }
-                        if !level_matches(&log.level, &log_min_level) {
-                            continue;
-                        }
-                    }
-                    if tx.send(Ok(cursored.event)).await.is_err() {
-                        return;
-                    }
-                }
-            } else {
-                // Initial tail, best-effort. Both buses draw from one shared
-                // cursor space, so draining each in its own pass would order the
-                // tail by source and only incidentally by cursor: every buffered
-                // log would precede every buffered platform event regardless of
-                // which was published first. Collect both windows, sort by the
-                // shared seq, and emit one ascending run -- the same shape the
-                // resume path above uses, and the order a client comparing
-                // cursors expects.
-                //
-                // The two windows are truncated independently (log_tail vs
-                // event_tail), so this merges whatever each bus retained; it
-                // does not align their depths.
-                let mut tail: Vec<CursoredEvent> = Vec::new();
-                if follow_logs {
-                    let logs = state.tracing_log_bus.tail(&sandbox_id, log_tail as usize);
-                    if let Some(last) = logs.last() {
-                        log_cutoff = log_cutoff.max(last.seq);
-                    }
-                    tail.extend(logs);
-                }
-                if follow_events {
-                    let events = state
-                        .tracing_log_bus
-                        .platform_event_bus
-                        .tail(&sandbox_id, event_tail as usize);
-                    if let Some(last) = events.last() {
-                        platform_cutoff = platform_cutoff.max(last.seq);
-                    }
-                    tail.extend(events);
-                }
-
-                tail.sort_by_key(|cursored| cursored.seq);
-
-                for cursored in tail {
-                    // Log filters; platform events carry no log fields and pass.
-                    if let Some(openshell_core::proto::sandbox_stream_event::Payload::Log(
-                        ref log,
-                    )) = cursored.event.payload
-                    {
-                        if let Some(since_time) = log_since_time.as_ref() {
-                            let Some(event_time) = log.event_time.as_ref() else {
-                                continue;
-                            };
-                            let Ok(ordering) =
-                                openshell_core::time::compare_timestamps(event_time, since_time)
-                            else {
-                                continue;
-                            };
-                            if ordering == std::cmp::Ordering::Less {
-                                continue;
-                            }
-                        }
-                        if !log_sources.is_empty() && !source_matches(&log.source, &log_sources) {
-                            continue;
-                        }
-                        if !level_matches(&log.level, &log_min_level) {
-                            continue;
-                        }
-                    }
-                    if tx.send(Ok(cursored.event)).await.is_err() {
-                        return;
-                    }
-                }
-            }
-
-            // Events drained above the publication watermark. They are held
-            // back rather than emitted so the client's highest delivered cursor
-            // is never above an event still queued on the other source.
-            let mut deferred: Vec<Arc<CursoredEvent>> = Vec::new();
-
+            let mut initial = initial_logs;
+            let mut read_request = req.clone();
+            let mut warned = false;
+            let mut retry_delay = std::time::Duration::from_millis(500);
             loop {
-                // Events withheld by the previous round are already in hand, so
-                // this round must not block on a new publication: the watermark
-                // that covers them has already advanced past them, and waiting
-                // for unrelated traffic would stall their delivery indefinitely.
-                let first = if deferred.is_empty() {
-                    Some(tokio::select! {
-                    () = tx.closed() => {
-                        return;
+                let result = async {
+                    let mut stream = match initial.take() {
+                        Some(stream) => stream,
+                        None => {
+                            crate::log_proxy::watch(&state, &sandbox_id, read_request.clone())
+                                .await?
+                        }
+                    };
+                    loop {
+                        let frame =
+                            openshell_core::supervisor_logs::read_reply(&mut stream).await?;
+                        if let Some(event) = frame.event {
+                            // Cursor encodings can change at journal handoff.
+                            // Resume from the last delivered token opaquely,
+                            // rather than comparing different cursor spaces.
+                            if !event.cursor.is_empty() {
+                                read_request.resume_after_cursor.clone_from(&event.cursor);
+                            }
+                            tx.send(Ok(event))
+                                .await
+                                .map_err(|_| Status::cancelled("reader disconnected"))?;
+                            warned = false;
+                            retry_delay = std::time::Duration::from_millis(500);
+                        }
+                        if frame.end {
+                            return Ok::<_, Status>(());
+                        }
                     }
-                    res = async {
-                        match status_rx.as_mut() {
-                            Some(rx) => rx.recv().await,
-                            None => future::pending().await,
+                }
+                .await;
+                if !req.follow_status {
+                    return result;
+                }
+                let retry = result.as_ref().is_err_and(|error| {
+                    matches!(
+                        error.code(),
+                        tonic::Code::Unavailable
+                            | tonic::Code::DeadlineExceeded
+                            | tonic::Code::Aborted
+                            | tonic::Code::ResourceExhausted
+                    )
+                });
+                if !warned || !retry {
+                    let message = match result {
+                        Err(error) => format!(
+                            "Supervisor logs unavailable ({}); status observation continues{}",
+                            error.code(),
+                            if retry { "; retrying logs" } else { "" },
+                        ),
+                        Ok(()) => {
+                            "Supervisor log stream ended; status observation continues".into()
                         }
-                    } => {
-                        match res {
-                            Ok(()) => {
-                                match state.store.get_message::<Sandbox>(&sandbox_id).await {
-                                    Ok(Some(sandbox)) => {
-                                        state.sandbox_index.update_from_sandbox(&sandbox);
-                                        if tx.send(Ok(SandboxStreamEvent { payload: Some(openshell_core::proto::sandbox_stream_event::Payload::Sandbox(sandbox.clone())), cursor: String::new() })).await.is_err() {
-                                            return;
-                                        }
-                                        if stop_on_terminal {
-                                            let phase = SandboxPhase::try_from(sandbox.phase()).unwrap_or(SandboxPhase::Unknown);
-                                            if is_watch_terminal(phase) {
-                                                return;
-                                            }
-                                        }
-                                    }
-                                    Ok(None) => {
-                                        return;
-                                    }
-                                    Err(e) => {
-                                        let _ = tx.send(Err(Status::internal(format!("fetch sandbox failed: {e}")))).await;
-                                        return;
-                                    }
-                                }
-                            }
-                            Err(broadcast::error::RecvError::Lagged(n)) => {
-                                // Lag is recoverable: surface a warning and keep streaming.
-                                if tx.send(Ok(crate::sandbox_watch::lag_warning_event(n))).await.is_err() {
-                                    return;
-                                }
-                            }
-                            Err(broadcast::error::RecvError::Closed) => {
-                                let _ = tx.send(Err(Status::cancelled("stream closed"))).await;
-                                return;
-                            }
-                        }
-                        // Status snapshots carry cursor 0 and are outside the
-                        // resumable cursor space, so they never join a batch.
-                        continue;
-                    }
-                    // Both resumable sources feed one cursor space, so neither
-                    // can be emitted on its own: `select!` picks an arbitrary
-                    // ready branch, which would emit a higher cursor ahead of a
-                    // lower one waiting on the other source. Take whichever woke
-                    // us as the start of a batch and merge below.
-                    res = async {
-                        match log_rx.as_mut() {
-                            Some(rx) => rx.recv().await,
-                            None => future::pending().await,
-                        }
-                    } => res,
-                    res = async {
-                        match platform_rx.as_mut() {
-                            Some(rx) => rx.recv().await,
-                            None => future::pending().await,
-                        }
-                    } => res,
-                    })
+                    };
+                    tx.send(Ok(SandboxStreamEvent {
+                        payload: Some(
+                            openshell_core::proto::sandbox_stream_event::Payload::Warning(
+                                openshell_core::proto::SandboxStreamWarning { message },
+                            ),
+                        ),
+                        cursor: String::new(),
+                    }))
+                    .await
+                    .map_err(|_| Status::cancelled("reader disconnected"))?;
+                    warned = true;
+                }
+                if retry {
+                    tokio::time::sleep(retry_delay).await;
+                    retry_delay = (retry_delay * 2).min(std::time::Duration::from_secs(5));
                 } else {
-                    None
-                };
-
-                let mut batch = std::mem::take(&mut deferred);
-                match first {
-                    None => {}
-                    Some(Ok(evt)) => batch.push(evt),
-                    Some(Err(broadcast::error::RecvError::Lagged(n))) => {
-                        // Lag is recoverable: surface a warning and keep streaming.
+                    // Terminal log errors (including a resume gap) disable only
+                    // that branch; provisioning still reports its final status.
+                    return std::future::pending::<Result<(), Status>>().await;
+                }
+            }
+        };
+        tokio::pin!(logs);
+        // Subscription precedes this re-read, preserving snapshot/live status.
+        loop {
+            {
+                match state.store.get_message::<Sandbox>(&sandbox_id).await {
+                    Ok(Some(sandbox)) => {
+                        let terminal = req.stop_on_terminal
+                            && is_watch_terminal(
+                                SandboxPhase::try_from(sandbox.phase())
+                                    .unwrap_or(SandboxPhase::Unknown),
+                            );
                         if tx
-                            .send(Ok(crate::sandbox_watch::lag_warning_event(n)))
+                            .send(Ok(SandboxStreamEvent {
+                                payload: Some(
+                                    openshell_core::proto::sandbox_stream_event::Payload::Sandbox(
+                                        sandbox,
+                                    ),
+                                ),
+                                cursor: String::new(),
+                            }))
                             .await
                             .is_err()
                         {
                             return;
                         }
-                        // Carry any withheld events into the next round rather
-                        // than dropping them with this batch.
-                        deferred = batch;
-                        continue;
+                        if terminal {
+                            return;
+                        }
                     }
-                    Some(Err(broadcast::error::RecvError::Closed)) => {
-                        let _ = tx.send(Err(Status::cancelled("stream closed"))).await;
+                    Ok(None) => {
+                        let _ = tx.send(Err(Status::not_found("sandbox not found"))).await;
                         return;
                     }
-                }
-
-                // Read the publication watermark before draining. Publishers
-                // assign a sequence and push it onto their broadcast channel
-                // under one allocator lock, so every event at or below the
-                // sequence observed here has already reached its channel and
-                // the drain below is guaranteed to see it. Reading after the
-                // drain would admit a publish into the gap and defeat this.
-                //
-                // `None` means the cursor space is gone (teardown). Nothing
-                // further can be published into it, so nothing is withheld.
-                let watermark = state
-                    .tracing_log_bus
-                    .cursor_space(&sandbox_id)
-                    .map_or(u64::MAX, |space| space.highest_seq);
-
-                // Drain what is already queued on both sources. Sorting the
-                // batch restores cursor order across the two sources without
-                // waiting on either one.
-                let mut lagged = 0u64;
-                let mut closed = false;
-                for rx in [log_rx.as_mut(), platform_rx.as_mut()]
-                    .into_iter()
-                    .flatten()
-                {
-                    loop {
-                        match rx.try_recv() {
-                            Ok(evt) => batch.push(evt),
-                            Err(broadcast::error::TryRecvError::Empty) => break,
-                            // Keep draining: the receiver is usable after a skip.
-                            Err(broadcast::error::TryRecvError::Lagged(n)) => lagged += n,
-                            Err(broadcast::error::TryRecvError::Closed) => {
-                                closed = true;
-                                break;
-                            }
-                        }
-                    }
-                }
-
-                batch.sort_by_key(|cursored| cursored.seq);
-
-                // Withhold anything above the watermark. Such an event was
-                // published after the drain started, so a lower-cursor event
-                // from the other source may still be queued behind it. Emitting
-                // it now would let the client checkpoint above an event it has
-                // not seen, and resume past it after a disconnect. The next
-                // round re-reads the watermark, which by then covers these.
-                let held_from = batch.partition_point(|cursored| cursored.seq <= watermark);
-                deferred = batch.split_off(held_from);
-
-                // Announce the gap before any event from this batch. A warning
-                // carries no cursor and is never replayed, so emitting it after
-                // the events lets a disconnect at the wrong moment strand the
-                // client past the gap: it would resume from a cursor above the
-                // skipped events having never learned they were dropped.
-                if lagged > 0
-                    && tx
-                        .send(Ok(crate::sandbox_watch::lag_warning_event(lagged)))
-                        .await
-                        .is_err()
-                {
-                    return;
-                }
-
-                for cursored in batch {
-                    // Skip events the tail/replay phase already handled, judged
-                    // against the mark for this event's own source. Bus events
-                    // always carry seq >= 1, so no sentinel is needed here:
-                    // non-resumable events never reach this batch.
-                    let is_log = matches!(
-                        cursored.event.payload,
-                        Some(openshell_core::proto::sandbox_stream_event::Payload::Log(_))
-                    );
-                    let cutoff = if is_log { log_cutoff } else { platform_cutoff };
-                    if cursored.seq <= cutoff {
-                        continue;
-                    }
-                    if let Some(openshell_core::proto::sandbox_stream_event::Payload::Log(
-                        ref log,
-                    )) = cursored.event.payload
-                    {
-                        if !log_sources.is_empty() && !source_matches(&log.source, &log_sources) {
-                            continue;
-                        }
-                        if !level_matches(&log.level, &log_min_level) {
-                            continue;
-                        }
-                    }
-                    if tx
-                        .send(Ok(Arc::unwrap_or_clone(cursored).event))
-                        .await
-                        .is_err()
-                    {
+                    Err(_) => {
+                        let _ = tx
+                            .send(Err(Status::internal("sandbox status unavailable")))
+                            .await;
                         return;
                     }
-                }
-
-                if closed {
-                    let _ = tx.send(Err(Status::cancelled("stream closed"))).await;
-                    return;
                 }
             }
-        },
-        request_span,
-    ));
-
+            tokio::select! {
+                () = tx.closed() => return,
+                result = &mut logs => { if let Err(error) = result { let _ = tx.send(Err(error)).await; } return; }
+                status = status_rx.recv(), if req.follow_status => {
+                    match status {
+                        Ok(()) | Err(broadcast::error::RecvError::Lagged(_)) => {},
+                        Err(broadcast::error::RecvError::Closed) => return,
+                    }
+                }
+            }
+        }
+    });
     Ok(Response::new(WatchSandboxStream::new(rx, producer)))
 }
 
@@ -2818,20 +3854,35 @@ pub(super) async fn handle_exec_sandbox(
     let req = request.into_inner();
     validate_exec_start(&req)?;
 
-    let sandbox = resolve_and_authorize_sandbox_name(
-        state,
-        &principal,
-        &req.sandbox,
-        crate::auth::workspace_authz::selected_workspace_name(req.workspace_scope.as_ref())?,
-        MinWorkspaceRole::User,
-    )
-    .await?;
+    // Only `/mcp` lets a sandbox caller reach this method, and it may act on
+    // its own children only, never on itself.
+    if matches!(principal, crate::auth::principal::Principal::Sandbox(_)) {
+        refuse_exec_fields_for_sandbox_caller(&req)?;
+    }
+    let (by, target) = (&principal, &req);
+    let resolve = move || async move {
+        if let crate::auth::principal::Principal::Sandbox(caller) = by {
+            resolve_caller_child(state, caller, &target.sandbox).await
+        } else {
+            resolve_and_authorize_sandbox_name(
+                state,
+                by,
+                &target.sandbox,
+                crate::auth::workspace_authz::selected_workspace_name(
+                    target.workspace_scope.as_ref(),
+                )?,
+                MinWorkspaceRole::User,
+            )
+            .await
+        }
+    };
+    let sandbox = resolve().await?;
 
     if let Some(completion) = &completion {
         completion.ensure_target(sandbox.object_id())?;
     }
 
-    require_ready_sandbox(&sandbox)?;
+    let sandbox = ready_for_exec(state, sandbox, completion.as_ref(), resolve).await?;
 
     // Open a relay channel through the supervisor session. Use a 15s
     // session-wait timeout, enough to cover a transient supervisor reconnect
@@ -2901,12 +3952,12 @@ pub(super) async fn handle_exec_sandbox(
 /// Returns `Some(stream)` on success. On any failure the error is sent on `tx`
 /// and `None` is returned; the caller should then `return` immediately.
 async fn await_relay_stream<T: Send + 'static>(
-    relay_rx: oneshot::Receiver<Result<tokio::io::DuplexStream, Status>>,
+    relay_rx: oneshot::Receiver<Result<crate::supervisor_drain::RelayStream, Status>>,
     tx: &mpsc::Sender<Result<T, Status>>,
     sandbox_id: &str,
     channel_id: &str,
     context: &str,
-) -> Option<tokio::io::DuplexStream> {
+) -> Option<crate::supervisor_drain::RelayStream> {
     match tokio::time::timeout(std::time::Duration::from_secs(10), relay_rx).await {
         Ok(Ok(Ok(stream))) => Some(stream),
         Ok(Ok(Err(status))) => {
@@ -3454,20 +4505,24 @@ pub(super) async fn handle_exec_sandbox_interactive_start(
     let req = super::mutation_replay::streaming::start(request.get_ref())?;
     validate_exec_start(req)?;
 
-    let sandbox = resolve_and_authorize_sandbox_name(
-        state,
-        &principal,
-        &req.sandbox,
-        crate::auth::workspace_authz::selected_workspace_name(req.workspace_scope.as_ref())?,
-        MinWorkspaceRole::User,
-    )
-    .await?;
+    let by = &principal;
+    let resolve = move || async move {
+        resolve_and_authorize_sandbox_name(
+            state,
+            by,
+            &req.sandbox,
+            crate::auth::workspace_authz::selected_workspace_name(req.workspace_scope.as_ref())?,
+            MinWorkspaceRole::User,
+        )
+        .await
+    };
+    let sandbox = resolve().await?;
 
     if let Some(completion) = &completion {
         completion.ensure_target(sandbox.object_id())?;
     }
 
-    require_ready_sandbox(&sandbox)?;
+    let sandbox = ready_for_exec(state, sandbox, completion.as_ref(), resolve).await?;
 
     let (channel_id, relay_rx) = crate::supervisor_session::open_routed_relay_with_target(
         state,
@@ -3879,7 +4934,7 @@ async fn stream_exec_over_relay(
     tx: mpsc::Sender<Result<ExecSandboxEvent, Status>>,
     sandbox_id: &str,
     channel_id: &str,
-    relay_stream: tokio::io::DuplexStream,
+    relay_stream: crate::supervisor_drain::RelayStream,
     command: &str,
     stdin_payload: Vec<u8>,
     execution_timeout: Option<std::time::Duration>,
@@ -3919,13 +4974,7 @@ async fn stream_exec_over_relay(
 
     let exec_result = wait_for_exec_terminal(exec, execution_timeout, completion).await;
     if matches!(exec_result, Ok(None)) {
-        let _ = tx
-            .send(Ok(ExecSandboxEvent {
-                payload: Some(openshell_core::proto::exec_sandbox_event::Payload::Exit(
-                    ExecSandboxExit { exit_code: 124 },
-                )),
-            }))
-            .await;
+        let _ = tx.send(Ok(exec_exit_event(None))).await;
         finish_interactive_exec_proxy(proxy_task).await;
         return Ok(());
     }
@@ -3941,13 +4990,7 @@ async fn stream_exec_over_relay(
 
     finish_interactive_exec_proxy(proxy_task).await;
 
-    let _ = tx
-        .send(Ok(ExecSandboxEvent {
-            payload: Some(openshell_core::proto::exec_sandbox_event::Payload::Exit(
-                ExecSandboxExit { exit_code },
-            )),
-        }))
-        .await;
+    let _ = tx.send(Ok(exec_exit_event(Some(exit_code)))).await;
 
     Ok(())
 }
@@ -3957,7 +5000,7 @@ async fn stream_interactive_exec_over_relay(
     tx: mpsc::Sender<Result<ExecSandboxEvent, Status>>,
     sandbox_id: &str,
     channel_id: &str,
-    relay_stream: tokio::io::DuplexStream,
+    relay_stream: crate::supervisor_drain::RelayStream,
     command: &str,
     input_stream: tonic::Streaming<ExecSandboxInput>,
     request_tty: bool,
@@ -3997,13 +5040,7 @@ async fn stream_interactive_exec_over_relay(
 
     let exec_result = wait_for_exec_terminal(exec, execution_timeout, completion).await;
     if matches!(exec_result, Ok(None)) {
-        let _ = tx
-            .send(Ok(ExecSandboxEvent {
-                payload: Some(openshell_core::proto::exec_sandbox_event::Payload::Exit(
-                    ExecSandboxExit { exit_code: 124 },
-                )),
-            }))
-            .await;
+        let _ = tx.send(Ok(exec_exit_event(None))).await;
         finish_interactive_exec_proxy(proxy_task).await;
         return Ok(());
     }
@@ -4019,15 +5056,27 @@ async fn stream_interactive_exec_over_relay(
 
     finish_interactive_exec_proxy(proxy_task).await;
 
-    let _ = tx
-        .send(Ok(ExecSandboxEvent {
-            payload: Some(openshell_core::proto::exec_sandbox_event::Payload::Exit(
-                ExecSandboxExit { exit_code },
-            )),
-        }))
-        .await;
+    let _ = tx.send(Ok(exec_exit_event(Some(exit_code)))).await;
 
     Ok(())
+}
+
+/// Exit status the gateway reports when `execution_timeout` ends an exec.
+const EXEC_TIMEOUT_EXIT_CODE: i32 = 124;
+
+/// The last event of an exec: the command's own exit status, or `None` when
+/// the gateway's timeout ended the exec first. A timeout keeps status 124 for
+/// existing clients and sets `timed_out`, so a command that exits 124 itself
+/// is not read as one.
+fn exec_exit_event(command_exit_code: Option<i32>) -> ExecSandboxEvent {
+    ExecSandboxEvent {
+        payload: Some(openshell_core::proto::exec_sandbox_event::Payload::Exit(
+            ExecSandboxExit {
+                exit_code: command_exit_code.unwrap_or(EXEC_TIMEOUT_EXIT_CODE),
+                timed_out: command_exit_code.is_none(),
+            },
+        )),
+    }
 }
 
 /// `Ok(Some(code))` requires a real SSH `ExitStatus`, including nonzero codes.
@@ -4279,7 +5328,7 @@ async fn run_interactive_exec_with_russh(
 /// The supervisor bridges the relay to its Unix-socket SSH daemon; filesystem
 /// permissions on that socket are the only access-control boundary.
 async fn start_single_use_ssh_proxy_over_relay(
-    mut relay_stream: tokio::io::DuplexStream,
+    mut relay_stream: crate::supervisor_drain::RelayStream,
 ) -> Result<(u16, tokio::task::JoinHandle<()>), Box<dyn std::error::Error + Send + Sync>> {
     let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
     let port = listener.local_addr()?.port();
@@ -4493,6 +5542,163 @@ mod tests {
         assert!(exec_loop_result(Some(0), false).is_err());
         assert!(exec_loop_result(None, true).is_err());
     }
+    #[test]
+    fn only_the_gateways_timeout_is_marked_timed_out() {
+        use openshell_core::proto::exec_sandbox_event::Payload;
+
+        let exit = |command_exit_code| match exec_exit_event(command_exit_code).payload {
+            Some(Payload::Exit(exit)) => (exit.exit_code, exit.timed_out),
+            other => panic!("not an exit event: {other:?}"),
+        };
+        // Existing clients still read a timeout as status 124.
+        assert_eq!(exit(None), (124, true));
+        assert_eq!(exit(Some(124)), (124, false));
+        assert_eq!(exit(Some(0)), (0, false));
+    }
+
+    #[test]
+    fn exec_readiness_rejection_carries_the_structured_reason() {
+        let mut ready = Sandbox::default();
+        ready.set_phase(SandboxPhase::Ready as i32);
+        require_ready_sandbox(&ready).expect("a Ready sandbox is executable");
+
+        let mut provisioning = Sandbox::default();
+        provisioning.set_phase(SandboxPhase::Provisioning as i32);
+        let status = require_ready_sandbox(&provisioning).expect_err("Provisioning is not Ready");
+        assert_eq!(status.code(), tonic::Code::FailedPrecondition);
+        assert_eq!(status.message(), "sandbox is not ready");
+        let details =
+            openshell_core::rpc_error::decode_details(&status).expect("structured error details");
+        let info = details.error_info().expect("error reason");
+        assert_eq!(info.reason, openshell_core::rpc_error::SANDBOX_NOT_READY);
+        assert_eq!(info.domain, openshell_core::rpc_error::ERROR_DOMAIN);
+    }
+
+    async fn put_sandbox_in_phase(state: &ServerState, name: &str, phase: SandboxPhase) -> Sandbox {
+        let mut sandbox = test_sandbox(name, Vec::new());
+        sandbox.set_phase(phase as i32);
+        state.store.put_message(&sandbox).await.unwrap();
+        sandbox
+    }
+
+    fn assert_not_ready(status: &Status) {
+        let details = openshell_core::rpc_error::decode_details(status).expect("details");
+        let info = details.error_info().expect("error reason");
+        assert_eq!(info.reason, openshell_core::rpc_error::SANDBOX_NOT_READY);
+    }
+
+    #[tokio::test]
+    async fn exec_wait_decides_non_waitable_phases_at_once() {
+        let state = test_server_state().await;
+        let ready = put_sandbox_in_phase(&state, "ready", SandboxPhase::Ready).await;
+        let stopped = put_sandbox_in_phase(&state, "stopped", SandboxPhase::Stopped).await;
+        let long = std::time::Duration::from_mins(1);
+
+        let started = std::time::Instant::now();
+        wait_for_ready_sandbox(&state, ready, long)
+            .await
+            .expect("Ready passes");
+        let status = wait_for_ready_sandbox(&state, stopped, long)
+            .await
+            .expect_err("Stopped never waits");
+        assert_not_ready(&status);
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    }
+
+    #[tokio::test]
+    async fn exec_wait_proceeds_once_the_takeover_reports_ready() {
+        let state = test_server_state().await;
+        let provisioning =
+            put_sandbox_in_phase(&state, "takeover", SandboxPhase::Provisioning).await;
+        let waiter = {
+            let state = Arc::clone(&state);
+            tokio::spawn(async move {
+                wait_for_ready_sandbox(&state, provisioning, std::time::Duration::from_secs(30))
+                    .await
+            })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(!waiter.is_finished(), "Provisioning waits");
+
+        let ready = put_sandbox_in_phase(&state, "takeover", SandboxPhase::Ready).await;
+        state.sandbox_watch_bus.notify(ready.object_id());
+        let sandbox = tokio::time::timeout(std::time::Duration::from_secs(5), waiter)
+            .await
+            .expect("the change wakes the wait")
+            .unwrap()
+            .expect("Ready passes");
+        assert_eq!(sandbox.object_id(), ready.object_id());
+        assert_eq!(sandbox.phase(), SandboxPhase::Ready as i32);
+    }
+
+    #[tokio::test]
+    async fn exec_wait_rejects_when_the_budget_runs_out() {
+        let state = test_server_state().await;
+        let provisioning = put_sandbox_in_phase(&state, "stuck", SandboxPhase::Starting).await;
+        let status =
+            wait_for_ready_sandbox(&state, provisioning, std::time::Duration::from_millis(50))
+                .await
+                .expect_err("a sandbox that never leaves Starting is rejected");
+        assert_not_ready(&status);
+    }
+
+    #[tokio::test]
+    async fn exec_wait_rechecks_access_only_after_waiting() {
+        let state = test_server_state().await;
+        let rechecks = std::sync::atomic::AtomicUsize::new(0);
+        let revoked = || async {
+            rechecks.fetch_add(1, Ordering::SeqCst);
+            Err(Status::not_found("sandbox not found"))
+        };
+
+        let ready = put_sandbox_in_phase(&state, "ready", SandboxPhase::Ready).await;
+        ready_for_exec(&state, ready, None, revoked)
+            .await
+            .expect("a Ready sandbox needs no recheck");
+        assert_eq!(rechecks.load(Ordering::SeqCst), 0);
+
+        let starting = put_sandbox_in_phase(&state, "revoked", SandboxPhase::Starting).await;
+        let promote = async {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            let ready = put_sandbox_in_phase(&state, "revoked", SandboxPhase::Ready).await;
+            state.sandbox_watch_bus.notify(ready.object_id());
+        };
+        let (result, ()) = tokio::join!(ready_for_exec(&state, starting, None, revoked), promote);
+        let status = result.expect_err("access revoked during the wait is enforced");
+        assert_eq!(status.code(), tonic::Code::NotFound);
+        assert_eq!(rechecks.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn exec_wait_never_switches_to_a_same_name_replacement() {
+        let state = test_server_state().await;
+        let original = put_sandbox_in_phase(&state, "reused", SandboxPhase::Provisioning).await;
+        let waiter = {
+            let state = Arc::clone(&state);
+            let original = original.clone();
+            tokio::spawn(async move {
+                wait_for_ready_sandbox(&state, original, std::time::Duration::from_secs(30)).await
+            })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+        state
+            .store
+            .delete(Sandbox::object_type(), original.object_id())
+            .await
+            .unwrap();
+        let mut replacement = test_sandbox("reused", Vec::new());
+        replacement.metadata.as_mut().unwrap().id = "sandbox-reused-replacement".to_string();
+        state.store.put_message(&replacement).await.unwrap();
+        state.sandbox_watch_bus.remove(original.object_id());
+
+        let status = tokio::time::timeout(std::time::Duration::from_secs(5), waiter)
+            .await
+            .expect("the deletion wakes the wait")
+            .unwrap()
+            .expect_err("the Ready replacement is not the resolved sandbox");
+        assert_eq!(status.code(), tonic::Code::NotFound);
+    }
     use crate::grpc::test_support::{
         authed_request, test_server_state, test_server_state_with_compute_driver,
         test_server_state_with_driver,
@@ -4534,7 +5740,7 @@ mod tests {
             state.store.clone(),
             crate::sandbox_index::SandboxIndex::new(),
             crate::sandbox_watch::SandboxWatchBus::new(),
-            crate::tracing_bus::TracingLogBus::new(),
+            crate::record_forwarder::SandboxRecordForwarder::new(),
             Arc::new(crate::supervisor_session::SupervisorSessionRegistry::new()),
         )
         .await
@@ -4667,7 +5873,7 @@ mod tests {
             state.store.clone(),
             crate::sandbox_index::SandboxIndex::new(),
             crate::sandbox_watch::SandboxWatchBus::new(),
-            crate::tracing_bus::TracingLogBus::new(),
+            crate::record_forwarder::SandboxRecordForwarder::new(),
             Arc::new(crate::supervisor_session::SupervisorSessionRegistry::new()),
         )
         .await
@@ -5471,7 +6677,7 @@ mod tests {
         };
         match validate_tcp_forward_init(&init).expect("ssh target should pass") {
             relay_open::Target::Ssh(_) => {}
-            other @ relay_open::Target::Tcp(_) => panic!("expected SSH target, got {other:?}"),
+            other => panic!("expected SSH target, got {other:?}"),
         }
     }
 
@@ -5730,1040 +6936,6 @@ mod tests {
             traced.spans_named("disconnected_watch_request").len(),
             1,
             "watch producer should release the request span after client disconnect"
-        );
-    }
-
-    #[tokio::test]
-    async fn logs_only_watch_ends_when_sweeper_frees_sandbox_deleted_elsewhere() {
-        use tokio_stream::StreamExt as _;
-
-        let state = test_server_state().await;
-        let sandbox = test_sandbox("swept", Vec::new());
-        state.store.put_message(&sandbox).await.unwrap();
-        let id = sandbox.object_id().to_string();
-
-        let response = handle_watch_sandbox(
-            &state,
-            authed_request(WatchSandboxRequest {
-                sandbox: sandbox.object_name().to_string(),
-                workspace_scope: Some(openshell_core::proto::workspace_selector("default")),
-                follow_logs: true,
-                ..Default::default()
-            }),
-        )
-        .await
-        .unwrap();
-        let mut stream = response.into_inner();
-
-        // A delivered log line proves the watch has subscribed.
-        seed_log_lines(&state, &id, 1);
-        loop {
-            let event = stream.next().await.unwrap().unwrap();
-            if !event.cursor.is_empty() {
-                break;
-            }
-        }
-
-        // Another replica deletes the record; this one never runs delete cleanup.
-        state
-            .store
-            .delete(Sandbox::object_type(), &id)
-            .await
-            .unwrap();
-        let mut suspects = HashSet::new();
-        for expected in [0, 1] {
-            let closed = crate::bus_sweeper::sweep_once(
-                &state.store,
-                &state.tracing_log_bus,
-                std::time::Duration::ZERO,
-                &mut suspects,
-            )
-            .await
-            .unwrap();
-            assert_eq!(closed, expected);
-        }
-
-        let ended = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            while let Some(item) = stream.next().await {
-                if item.is_err() {
-                    break;
-                }
-            }
-        })
-        .await;
-        assert!(
-            ended.is_ok(),
-            "logs-only watch should end once its buffers are freed"
-        );
-    }
-
-    /// Seed `n` log lines onto the log bus; cursors run 1..=n.
-    fn seed_log_lines(state: &ServerState, sandbox_id: &str, n: usize) {
-        for i in 0..n {
-            state
-                .tracing_log_bus
-                .publish_external(openshell_core::proto::SandboxLogLine {
-                    sandbox_id: sandbox_id.to_string(),
-                    event_time: openshell_core::time::timestamp_from_millis(i as i64).ok(),
-                    level: "INFO".to_string(),
-                    target: "test".to_string(),
-                    message: format!("line {i}"),
-                    source: "gateway".to_string(),
-                    ..Default::default()
-                });
-        }
-    }
-
-    fn seed_platform_event(state: &ServerState, sandbox_id: &str, reason: &str) {
-        state.tracing_log_bus.platform_event_bus.publish(
-            sandbox_id,
-            SandboxStreamEvent {
-                payload: Some(openshell_core::proto::sandbox_stream_event::Payload::Event(
-                    openshell_core::proto::PlatformEvent {
-                        event_time: openshell_core::time::timestamp_from_millis(0).ok(),
-                        source: "test".to_string(),
-                        r#type: "Normal".to_string(),
-                        reason: reason.to_string(),
-                        message: reason.to_string(),
-                        metadata: HashMap::new(),
-                    },
-                )),
-                cursor: String::new(),
-            },
-        );
-    }
-
-    /// Build the token a client would hold for `seq` in this sandbox's *current*
-    /// cursor space. Capture it before any teardown to model a real reconnect.
-    fn cursor_token(state: &ServerState, sandbox_id: &str, seq: u64) -> String {
-        let space = state
-            .tracing_log_bus
-            .cursor_space(sandbox_id)
-            .expect("cursor space exists; publish before taking a token");
-        WatchCursor::new(space.epoch, seq).encode()
-    }
-
-    /// A well-formed token from an epoch this server never issued.
-    fn foreign_cursor(seq: u64) -> String {
-        WatchCursor::new(uuid::Uuid::new_v4(), seq).encode()
-    }
-
-    /// Sequence number carried by a delivered event. Panics on non-resumable
-    /// events, so a test that expects a log line cannot silently pass on a
-    /// snapshot.
-    fn seq_of(evt: &SandboxStreamEvent) -> u64 {
-        WatchCursor::parse(&evt.cursor)
-            .expect("resumable event must carry a valid cursor")
-            .seq
-    }
-
-    #[tokio::test]
-    async fn resume_replays_only_events_after_cursor() {
-        use tokio_stream::StreamExt as _;
-
-        let state = test_server_state().await;
-        let sandbox = test_sandbox("resumed", Vec::new());
-        state.store.put_message(&sandbox).await.unwrap();
-        let id = sandbox.object_id().to_string();
-
-        // Cursors 1,2,3.
-        seed_log_lines(&state, &id, 3);
-
-        let response = handle_watch_sandbox(
-            &state,
-            authed_request(WatchSandboxRequest {
-                sandbox: sandbox.object_name().to_string(),
-                workspace_scope: Some(openshell_core::proto::workspace_selector("default")),
-                follow_logs: true,
-                resume_after_cursor: cursor_token(&state, &id, 1),
-                ..Default::default()
-            }),
-        )
-        .await
-        .unwrap();
-
-        let mut stream = response.into_inner();
-        // Snapshot first (status re-read, no cursor).
-        let snap = stream.next().await.unwrap().unwrap();
-        assert!(
-            snap.cursor.is_empty(),
-            "first event should be the status snapshot"
-        );
-
-        // Then only seqs 2 and 3; seq 1 already seen by the client.
-        let a = stream.next().await.unwrap().unwrap();
-        let b = stream.next().await.unwrap().unwrap();
-        assert_eq!(seq_of(&a), 2);
-        assert_eq!(seq_of(&b), 3);
-    }
-
-    #[tokio::test]
-    async fn resume_merges_log_and_platform_events_in_cursor_order() {
-        use tokio_stream::StreamExt as _;
-
-        let state = test_server_state().await;
-        let sandbox = test_sandbox("merged", Vec::new());
-        state.store.put_message(&sandbox).await.unwrap();
-        let id = sandbox.object_id().to_string();
-
-        // Interleave across the shared allocator: log=1, platform=2, log=3, platform=4.
-        seed_log_lines(&state, &id, 1); // cursor 1
-        seed_platform_event(&state, &id, "e2"); // cursor 2
-        state
-            .tracing_log_bus
-            .publish_external(openshell_core::proto::SandboxLogLine {
-                sandbox_id: id.clone(),
-                event_time: openshell_core::time::timestamp_from_millis(3).ok(),
-                level: "INFO".to_string(),
-                target: "test".to_string(),
-                message: "line 3".to_string(),
-                source: "gateway".to_string(),
-                ..Default::default()
-            }); // cursor 3
-        seed_platform_event(&state, &id, "e4"); // cursor 4
-
-        let response = handle_watch_sandbox(
-            &state,
-            authed_request(WatchSandboxRequest {
-                sandbox: sandbox.object_name().to_string(),
-                workspace_scope: Some(openshell_core::proto::workspace_selector("default")),
-                follow_logs: true,
-                follow_events: true,
-                resume_after_cursor: cursor_token(&state, &id, 1),
-                ..Default::default()
-            }),
-        )
-        .await
-        .unwrap();
-
-        let mut stream = response.into_inner();
-        let snap = stream.next().await.unwrap().unwrap();
-        assert!(snap.cursor.is_empty());
-
-        // Merged from both buses, ascending by shared seq: 2,3,4.
-        let mut got = Vec::new();
-        for _ in 0..3 {
-            got.push(seq_of(&stream.next().await.unwrap().unwrap()));
-        }
-        assert_eq!(got, vec![2, 3, 4]);
-    }
-
-    /// The initial tail is the resume path's twin: it draws from the same two
-    /// buses over the same shared cursor space, so it owes the client the same
-    /// ascending order.
-    ///
-    /// Before the merge, each bus was drained in its own pass and the tail came
-    /// out grouped by source -- logs 1,3 then platform 2,4 -- so a client
-    /// tracking the highest cursor saw it go backwards mid-tail.
-    #[tokio::test]
-    async fn initial_tail_merges_log_and_platform_events_in_cursor_order() {
-        use tokio_stream::StreamExt as _;
-
-        let state = test_server_state().await;
-        let sandbox = test_sandbox("tailmerged", Vec::new());
-        state.store.put_message(&sandbox).await.unwrap();
-        let id = sandbox.object_id().to_string();
-
-        // Interleave across the shared allocator: log=1, platform=2, log=3, platform=4.
-        seed_log_lines(&state, &id, 1); // cursor 1
-        seed_platform_event(&state, &id, "e2"); // cursor 2
-        state
-            .tracing_log_bus
-            .publish_external(openshell_core::proto::SandboxLogLine {
-                sandbox_id: id.clone(),
-                event_time: openshell_core::time::timestamp_from_millis(3).ok(),
-                level: "INFO".to_string(),
-                target: "test".to_string(),
-                message: "line 3".to_string(),
-                source: "gateway".to_string(),
-                ..Default::default()
-            }); // cursor 3
-        seed_platform_event(&state, &id, "e4"); // cursor 4
-
-        let response = handle_watch_sandbox(
-            &state,
-            authed_request(WatchSandboxRequest {
-                sandbox: sandbox.object_name().to_string(),
-                workspace_scope: Some(openshell_core::proto::workspace_selector("default")),
-                follow_logs: true,
-                follow_events: true,
-                // event_tail has no default; 0 would replay no platform events.
-                event_tail: 10,
-                ..Default::default()
-            }),
-        )
-        .await
-        .unwrap();
-
-        let mut stream = response.into_inner();
-        let snap = stream.next().await.unwrap().unwrap();
-        assert!(snap.cursor.is_empty());
-
-        let mut got = Vec::new();
-        for _ in 0..4 {
-            got.push(seq_of(&stream.next().await.unwrap().unwrap()));
-        }
-        assert_eq!(got, vec![1, 2, 3, 4]);
-    }
-
-    #[tokio::test]
-    async fn live_delivery_orders_events_across_sources_by_cursor() {
-        use tokio_stream::StreamExt as _;
-
-        let state = test_server_state().await;
-        let sandbox = test_sandbox("liveorder", Vec::new());
-        state.store.put_message(&sandbox).await.unwrap();
-        let id = sandbox.object_id().to_string();
-
-        let response = handle_watch_sandbox(
-            &state,
-            authed_request(WatchSandboxRequest {
-                sandbox: sandbox.object_name().to_string(),
-                workspace_scope: Some(openshell_core::proto::workspace_selector("default")),
-                follow_logs: true,
-                follow_events: true,
-                ..Default::default()
-            }),
-        )
-        .await
-        .unwrap();
-
-        let mut stream = response.into_inner();
-        // The snapshot itself only proves both subscriptions are live -- the
-        // replay reads come after it. But on this current-thread runtime the
-        // producer cannot yield between the two, so by the time the test task
-        // is scheduled again the producer has run through to the live loop.
-        let snap = stream.next().await.unwrap().unwrap();
-        assert!(snap.cursor.is_empty());
-
-        // Publish without awaiting in between. On the current-thread runtime
-        // the producer cannot interleave, so both channels hold ready events
-        // when it next polls -- the state where `select!` picks arbitrarily and
-        // would otherwise emit a log cursor ahead of a lower platform cursor.
-        for i in 0..5 {
-            seed_log_lines(&state, &id, 1); // odd cursors
-            seed_platform_event(&state, &id, &format!("e{i}")); // even cursors
-        }
-
-        let mut got = Vec::new();
-        for _ in 0..10 {
-            got.push(seq_of(&stream.next().await.unwrap().unwrap()));
-        }
-        assert_eq!(got, (1..=10).collect::<Vec<u64>>());
-    }
-
-    /// A reconnect resumes from the highest cursor the client saw, so live
-    /// delivery may never emit a cursor while a lower one is still undelivered.
-    /// The producer drains the log receiver before the platform one: a log line
-    /// published after that first drain but before the platform drain finishes
-    /// misses the batch, and its seq is below platform cursors the same batch
-    /// carries. Emitting them strands the log line -- a disconnect there resumes
-    /// above it, and no replay ever returns it. The publication watermark holds
-    /// back anything the drain cannot prove it saw in full.
-    ///
-    /// Reaching that interleaving takes a wide drain: the producer is first
-    /// parked on a full stream channel so a platform backlog accumulates, then
-    /// both sources are hammered from other worker threads while it walks that
-    /// backlog. Serialized against the test task the window does not exist --
-    /// the drain holds no await a single-threaded test could wedge open.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn live_delivery_never_emits_a_cursor_above_an_undrained_event() {
-        use tokio_stream::StreamExt as _;
-
-        /// Enough to overrun the 256-slot stream channel and park the producer.
-        const PARK: usize = 400;
-        /// Platform events queued while it is parked. The next drain walks all
-        /// of them, and that walk is the window the hammers below publish into.
-        /// Kept under the 1024-slot broadcast capacity so nothing is dropped.
-        const BACKLOG: usize = 600;
-        const HAMMER: usize = 300;
-        /// Hitting the window is a race, so repeat it. One round reproduced the
-        /// unfixed behavior in two runs of three; four caught it in ten of ten.
-        const ROUNDS: u64 = 4;
-        /// The single line published to confirm the producer finished
-        /// initialization before the rounds below start publishing.
-        const HANDSHAKE: u64 = 1;
-        const PER_ROUND: u64 = (PARK + BACKLOG + HAMMER * 2) as u64;
-        const TOTAL: u64 = PER_ROUND * ROUNDS + HANDSHAKE;
-
-        let state = test_server_state().await;
-        let sandbox = test_sandbox("watermark", Vec::new());
-        state.store.put_message(&sandbox).await.unwrap();
-        let id = sandbox.object_id().to_string();
-
-        let response = handle_watch_sandbox(
-            &state,
-            authed_request(WatchSandboxRequest {
-                sandbox: sandbox.object_name().to_string(),
-                workspace_scope: Some(openshell_core::proto::workspace_selector("default")),
-                follow_logs: true,
-                follow_events: true,
-                ..Default::default()
-            }),
-        )
-        .await
-        .unwrap();
-        let mut stream = response.into_inner();
-        // The snapshot only proves both subscriptions are live; the producer
-        // sends it before reading either replay window. Publishing the rest of
-        // this test against that state is unsound: the log tail is capped at
-        // 200 by default, so a burst landing before the read is truncated, the
-        // rest is suppressed as already replayed, and the test stalls.
-        //
-        // One line is the handshake. Receiving it with a cursor -- replayed or
-        // live, either way -- proves the producer is past both tail reads, and
-        // one line cannot overflow any tail. Everything below is published into
-        // a producer known to be in the live loop.
-        let snap = stream.next().await.unwrap().unwrap();
-        assert!(snap.cursor.is_empty());
-        seed_log_lines(&state, &id, 1);
-        let handshake = stream.next().await.unwrap().unwrap();
-        assert_eq!(
-            seq_of(&handshake),
-            HANDSHAKE,
-            "handshake line should be seq 1"
-        );
-
-        let mut highest = HANDSHAKE;
-        let mut seen = HANDSHAKE;
-        let mut last_cursor = handshake.cursor;
-
-        for round in 0..ROUNDS {
-            // Nothing reads during this round's setup, so the producer fills
-            // the stream channel and blocks part-way through this batch.
-            seed_log_lines(&state, &id, PARK);
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-
-            for i in 0..BACKLOG {
-                seed_platform_event(&state, &id, &format!("b{round}-{i}"));
-            }
-
-            let log_hammer = {
-                let state = Arc::clone(&state);
-                let id = id.clone();
-                tokio::spawn(async move {
-                    for _ in 0..HAMMER {
-                        seed_log_lines(&state, &id, 1);
-                    }
-                })
-            };
-            let platform_hammer = {
-                let state = Arc::clone(&state);
-                let id = id.clone();
-                tokio::spawn(async move {
-                    for i in 0..HAMMER {
-                        seed_platform_event(&state, &id, &format!("h{round}-{i}"));
-                    }
-                })
-            };
-
-            while seen < PER_ROUND * (round + 1) + HANDSHAKE {
-                let evt = tokio::time::timeout(std::time::Duration::from_secs(30), stream.next())
-                    .await
-                    .unwrap_or_else(|_| {
-                        panic!(
-                            "live delivery stalled after {seen}/{TOTAL} events, highest {highest}"
-                        )
-                    })
-                    .unwrap()
-                    .unwrap();
-                let seq = seq_of(&evt);
-                // Ascending delivery is what makes a highest-cursor resume safe.
-                // Without the watermark this trips: a log line published during
-                // the platform walk follows platform cursors emitted above it.
-                assert!(seq > highest, "cursor {seq} emitted after {highest}");
-                highest = seq;
-                last_cursor = evt.cursor;
-                seen += 1;
-            }
-
-            log_hammer.await.unwrap();
-            platform_hammer.await.unwrap();
-        }
-
-        // Every seq in the space belongs to one of the two buses, so `TOTAL`
-        // ascending events ending at `TOTAL` means none was skipped.
-        assert_eq!(highest, TOTAL, "live delivery skipped a cursor");
-
-        // Reconnecting from that cursor is consistent with what was delivered:
-        // the replay resumes at the next event rather than past one.
-        seed_log_lines(&state, &id, 1);
-        seed_platform_event(&state, &id, "after-resume");
-        drop(stream);
-
-        let response = handle_watch_sandbox(
-            &state,
-            authed_request(WatchSandboxRequest {
-                sandbox: sandbox.object_name().to_string(),
-                workspace_scope: Some(openshell_core::proto::workspace_selector("default")),
-                follow_logs: true,
-                follow_events: true,
-                resume_after_cursor: last_cursor,
-                ..Default::default()
-            }),
-        )
-        .await
-        .unwrap();
-        let mut stream = response.into_inner();
-        let snap = stream.next().await.unwrap().unwrap();
-        assert!(snap.cursor.is_empty());
-
-        let a = stream.next().await.unwrap().unwrap();
-        let b = stream.next().await.unwrap().unwrap();
-        assert_eq!(seq_of(&a), TOTAL + 1);
-        assert_eq!(seq_of(&b), TOTAL + 2);
-    }
-
-    /// A lag warning carries no cursor, so it is never replayed on resume. Sent
-    /// after the surviving events of its own batch, a disconnect in between
-    /// leaves the client checkpointed past the dropped range having never been
-    /// told anything was dropped. The warning must lead the batch.
-    ///
-    /// Which branch `select!` takes is arbitrary, so the run is repeated: the
-    /// assertion holds on both paths, but only the platform-first path reaches
-    /// the drain's lag counter, which is where the ordering used to be wrong.
-    /// Eight attempts caught the unfixed ordering in three runs of five; forty
-    /// caught it in six of six.
-    #[tokio::test]
-    async fn lag_warning_precedes_the_events_of_its_batch() {
-        use openshell_core::proto::sandbox_stream_event::Payload;
-        use tokio_stream::StreamExt as _;
-
-        /// `select!` polls the log receiver before the platform one in three of
-        /// its four rotations, and only the platform-first path reaches the
-        /// drain's lag counter. Repeat enough that missing it is negligible.
-        const ATTEMPTS: usize = 40;
-
-        let state = test_server_state().await;
-
-        for attempt in 0..ATTEMPTS {
-            let sandbox = test_sandbox(&format!("lagorder{attempt}"), Vec::new());
-            state.store.put_message(&sandbox).await.unwrap();
-            let id = sandbox.object_id().to_string();
-
-            let response = handle_watch_sandbox(
-                &state,
-                authed_request(WatchSandboxRequest {
-                    sandbox: sandbox.object_name().to_string(),
-                    workspace_scope: Some(openshell_core::proto::workspace_selector("default")),
-                    follow_logs: true,
-                    follow_events: true,
-                    ..Default::default()
-                }),
-            )
-            .await
-            .unwrap();
-            let mut stream = response.into_inner();
-            let snap = stream.next().await.unwrap().unwrap();
-            assert!(snap.cursor.is_empty());
-
-            // One platform event plus a log burst past the 1024-slot broadcast
-            // capacity, published without an await in between so the producer
-            // sees both on a single wake-up: a deliverable event and a drop.
-            seed_platform_event(&state, &id, "e1");
-            seed_log_lines(&state, &id, 1100);
-
-            let first = stream.next().await.unwrap().unwrap();
-            assert!(
-                matches!(first.payload, Some(Payload::Warning(_))),
-                "the lag warning must arrive before any event of the lagged batch, got {:?}",
-                first.payload
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn resume_at_latest_cursor_suppresses_duplicates() {
-        use tokio_stream::StreamExt as _;
-
-        let state = test_server_state().await;
-        let sandbox = test_sandbox("nodup", Vec::new());
-        state.store.put_message(&sandbox).await.unwrap();
-        let id = sandbox.object_id().to_string();
-
-        // Cursors 1,2,3; client already saw through 3.
-        seed_log_lines(&state, &id, 3);
-
-        let response = handle_watch_sandbox(
-            &state,
-            authed_request(WatchSandboxRequest {
-                sandbox: sandbox.object_name().to_string(),
-                workspace_scope: Some(openshell_core::proto::workspace_selector("default")),
-                follow_logs: true,
-                resume_after_cursor: cursor_token(&state, &id, 3),
-                ..Default::default()
-            }),
-        )
-        .await
-        .unwrap();
-
-        let mut stream = response.into_inner();
-        let snap = stream.next().await.unwrap().unwrap();
-        assert!(snap.cursor.is_empty());
-
-        // No resumable events remain; the live loop yields nothing promptly.
-        let next = tokio::time::timeout(std::time::Duration::from_millis(200), stream.next()).await;
-        assert!(
-            next.is_err(),
-            "expected no further events after resume at latest cursor, got {next:?}"
-        );
-    }
-
-    #[tokio::test]
-    async fn resume_from_trimmed_cursor_terminates_out_of_range() {
-        use tokio_stream::StreamExt as _;
-
-        let state = test_server_state().await;
-        let sandbox = test_sandbox("gap", Vec::new());
-        state.store.put_message(&sandbox).await.unwrap();
-        let id = sandbox.object_id().to_string();
-
-        // Exceed the 2000-line tail so the earliest cursors are trimmed.
-        seed_log_lines(&state, &id, 2005);
-
-        let response = handle_watch_sandbox(
-            &state,
-            authed_request(WatchSandboxRequest {
-                sandbox: sandbox.object_name().to_string(),
-                workspace_scope: Some(openshell_core::proto::workspace_selector("default")),
-                follow_logs: true,
-                // Seq 2 was trimmed; this is an unrecoverable gap.
-                resume_after_cursor: cursor_token(&state, &id, 2),
-                ..Default::default()
-            }),
-        )
-        .await
-        .unwrap();
-
-        let mut stream = response.into_inner();
-        // Snapshot still arrives first (fresh state), then the terminal gap status.
-        let snap = stream.next().await.unwrap().unwrap();
-        assert!(snap.cursor.is_empty());
-
-        let err = stream
-            .next()
-            .await
-            .unwrap()
-            .expect_err("trimmed cursor must terminate the stream");
-        assert_eq!(err.code(), tonic::Code::OutOfRange, "{err:?}");
-        assert!(
-            err.message().contains('2'),
-            "gap status should report the requested cursor: {}",
-            err.message()
-        );
-
-        // Stream ends after the terminal status.
-        assert!(stream.next().await.is_none());
-    }
-
-    /// The guard behind the producer's post-replay epoch re-check.
-    ///
-    /// Validation and the two `tail_after` reads take their locks separately, so
-    /// a teardown plus a republish can swap the space in between and leave the
-    /// reads applying an old seq to a replacement's buffers -- `tail_after` only
-    /// compares numbers, so it reports no gap while skipping every replacement
-    /// event at or below that seq. The producer re-checks the epoch once both
-    /// tails are in hand and before emitting anything; this pins what that check
-    /// must answer.
-    ///
-    /// The interleaving itself is not reachable from a test: the producer runs
-    /// validation, both reads, and the re-check with no await in between, so
-    /// there is nothing to suspend it on.
-    #[tokio::test]
-    async fn cursor_space_is_rejects_a_replacement_space() {
-        let state = test_server_state().await;
-        let sandbox = test_sandbox("respace", Vec::new());
-        state.store.put_message(&sandbox).await.unwrap();
-        let id = sandbox.object_id().to_string();
-
-        seed_log_lines(&state, &id, 1);
-        let original = state.tracing_log_bus.cursor_space(&id).unwrap().epoch;
-        assert!(cursor_space_is(&state, &id, original));
-
-        // Teardown alone leaves no space to point into.
-        state.tracing_log_bus.remove(&id);
-        assert!(state.tracing_log_bus.cursor_space(&id).is_none());
-        assert!(!cursor_space_is(&state, &id, original));
-
-        // The republish installs a replacement renumbered from 1. Its seqs
-        // overlap the retired space's, so only the epoch separates them.
-        seed_log_lines(&state, &id, 1);
-        let replacement = state.tracing_log_bus.cursor_space(&id).unwrap();
-        assert_ne!(replacement.epoch, original);
-        assert_eq!(replacement.highest_seq, 1);
-        assert!(!cursor_space_is(&state, &id, original));
-        assert!(cursor_space_is(&state, &id, replacement.epoch));
-    }
-
-    #[tokio::test]
-    async fn resume_from_reset_cursor_space_terminates_out_of_range() {
-        use tokio_stream::StreamExt as _;
-
-        let state = test_server_state().await;
-        let sandbox = test_sandbox("reset", Vec::new());
-        state.store.put_message(&sandbox).await.unwrap();
-        let id = sandbox.object_id().to_string();
-
-        // The reported repro. Before cursors carried an epoch, a bare number
-        // was all the server had: 2 <= 3 passed the old "is this plausible?"
-        // bound, the tail replayed only seq 3, and the new space's seqs 1 and 2
-        // -- real, unseen events -- were silently swallowed as duplicates.
-        seed_log_lines(&state, &id, 2);
-        let retired_cursor = cursor_token(&state, &id, 2);
-
-        // Teardown retires the space; the next publish starts over at seq 1,
-        // indistinguishable by number from the client's view of a restart.
-        state.tracing_log_bus.remove(&id);
-        seed_log_lines(&state, &id, 3);
-
-        let response = handle_watch_sandbox(
-            &state,
-            authed_request(WatchSandboxRequest {
-                sandbox: sandbox.object_name().to_string(),
-                workspace_scope: Some(openshell_core::proto::workspace_selector("default")),
-                follow_logs: true,
-                resume_after_cursor: retired_cursor,
-                ..Default::default()
-            }),
-        )
-        .await
-        .unwrap();
-
-        let mut stream = response.into_inner();
-        let snap = stream.next().await.unwrap().unwrap();
-        assert!(snap.cursor.is_empty());
-
-        let item = stream
-            .next()
-            .await
-            .unwrap()
-            .expect_err("a cursor from a retired space must terminate the stream");
-        assert_eq!(item.code(), tonic::Code::OutOfRange, "{item:?}");
-        assert!(
-            item.message().contains("empty resume_after_cursor"),
-            "status must tell the client to restart without a cursor, not retry: {}",
-            item.message()
-        );
-
-        // Nothing from the new space may be delivered before the error: a
-        // partial stream would read as "here is everything after your cursor".
-        assert!(stream.next().await.is_none());
-    }
-
-    #[tokio::test]
-    async fn resume_from_reset_cursor_space_rejected_when_new_space_is_shorter() {
-        use tokio_stream::StreamExt as _;
-
-        let state = test_server_state().await;
-        let sandbox = test_sandbox("reset-short", Vec::new());
-        state.store.put_message(&sandbox).await.unwrap();
-        let id = sandbox.object_id().to_string();
-
-        // The shape the old numeric bound did catch (5 > 2), kept so it keeps
-        // passing -- but now it fails for the reason that generalizes.
-        seed_log_lines(&state, &id, 5);
-        let retired_cursor = cursor_token(&state, &id, 5);
-        state.tracing_log_bus.remove(&id);
-        seed_log_lines(&state, &id, 2);
-
-        let response = handle_watch_sandbox(
-            &state,
-            authed_request(WatchSandboxRequest {
-                sandbox: sandbox.object_name().to_string(),
-                workspace_scope: Some(openshell_core::proto::workspace_selector("default")),
-                follow_logs: true,
-                resume_after_cursor: retired_cursor,
-                ..Default::default()
-            }),
-        )
-        .await
-        .unwrap();
-
-        let mut stream = response.into_inner();
-        assert!(stream.next().await.unwrap().unwrap().cursor.is_empty());
-        let err = stream.next().await.unwrap().expect_err("out of range");
-        assert_eq!(err.code(), tonic::Code::OutOfRange, "{err:?}");
-        assert!(stream.next().await.is_none());
-    }
-
-    #[tokio::test]
-    async fn resume_from_reset_cursor_space_rejected_when_seq_is_within_new_range() {
-        use tokio_stream::StreamExt as _;
-
-        let state = test_server_state().await;
-        let sandbox = test_sandbox("reset-within", Vec::new());
-        state.store.put_message(&sandbox).await.unwrap();
-        let id = sandbox.object_id().to_string();
-
-        // Seq 1 sits comfortably inside the new space's 1..=3, so every numeric
-        // bound accepts it. Only the epoch distinguishes the two spaces. This is
-        // the assertion the pre-fix design structurally could not make.
-        seed_log_lines(&state, &id, 3);
-        let retired_cursor = cursor_token(&state, &id, 1);
-        state.tracing_log_bus.remove(&id);
-        seed_log_lines(&state, &id, 3);
-
-        let response = handle_watch_sandbox(
-            &state,
-            authed_request(WatchSandboxRequest {
-                sandbox: sandbox.object_name().to_string(),
-                workspace_scope: Some(openshell_core::proto::workspace_selector("default")),
-                follow_logs: true,
-                resume_after_cursor: retired_cursor,
-                ..Default::default()
-            }),
-        )
-        .await
-        .unwrap();
-
-        let mut stream = response.into_inner();
-        assert!(stream.next().await.unwrap().unwrap().cursor.is_empty());
-        let err = stream.next().await.unwrap().expect_err("out of range");
-        assert_eq!(err.code(), tonic::Code::OutOfRange, "{err:?}");
-        assert!(stream.next().await.is_none());
-    }
-
-    #[tokio::test]
-    async fn resume_after_remove_without_republish_terminates_out_of_range() {
-        use tokio_stream::StreamExt as _;
-
-        let state = test_server_state().await;
-        let sandbox = test_sandbox("reset-empty", Vec::new());
-        state.store.put_message(&sandbox).await.unwrap();
-        let id = sandbox.object_id().to_string();
-
-        // No space at all: nothing has been published since teardown. The buses
-        // look merely empty, so `tail_after` reports no gap -- "caught up" would
-        // be the wrong reading, because the client's events are gone.
-        seed_log_lines(&state, &id, 3);
-        let retired_cursor = cursor_token(&state, &id, 3);
-        state.tracing_log_bus.remove(&id);
-
-        let response = handle_watch_sandbox(
-            &state,
-            authed_request(WatchSandboxRequest {
-                sandbox: sandbox.object_name().to_string(),
-                workspace_scope: Some(openshell_core::proto::workspace_selector("default")),
-                follow_logs: true,
-                resume_after_cursor: retired_cursor,
-                ..Default::default()
-            }),
-        )
-        .await
-        .unwrap();
-
-        let mut stream = response.into_inner();
-        assert!(stream.next().await.unwrap().unwrap().cursor.is_empty());
-        let err = stream.next().await.unwrap().expect_err("out of range");
-        assert_eq!(err.code(), tonic::Code::OutOfRange, "{err:?}");
-        assert!(stream.next().await.is_none());
-    }
-
-    #[tokio::test]
-    async fn resume_with_cursor_from_another_sandbox_terminates_out_of_range() {
-        use tokio_stream::StreamExt as _;
-
-        let state = test_server_state().await;
-        let a = test_sandbox("epoch-a", Vec::new());
-        let b = test_sandbox("epoch-b", Vec::new());
-        state.store.put_message(&a).await.unwrap();
-        state.store.put_message(&b).await.unwrap();
-        let a_id = a.object_id().to_string();
-        let b_id = b.object_id().to_string();
-
-        // Epochs are per sandbox, not per process. A token valid for A must not
-        // address B's space, even though both are on seq 1..=3 right now.
-        seed_log_lines(&state, &a_id, 3);
-        seed_log_lines(&state, &b_id, 3);
-        let a_cursor = cursor_token(&state, &a_id, 1);
-
-        let response = handle_watch_sandbox(
-            &state,
-            authed_request(WatchSandboxRequest {
-                sandbox: b.object_name().to_string(),
-                workspace_scope: Some(openshell_core::proto::workspace_selector("default")),
-                follow_logs: true,
-                resume_after_cursor: a_cursor,
-                ..Default::default()
-            }),
-        )
-        .await
-        .unwrap();
-
-        let mut stream = response.into_inner();
-        assert!(stream.next().await.unwrap().unwrap().cursor.is_empty());
-        let err = stream.next().await.unwrap().expect_err("out of range");
-        assert_eq!(err.code(), tonic::Code::OutOfRange, "{err:?}");
-        assert!(stream.next().await.is_none());
-    }
-
-    #[tokio::test]
-    async fn resume_with_cursor_ahead_of_the_space_terminates_out_of_range() {
-        use tokio_stream::StreamExt as _;
-
-        let state = test_server_state().await;
-        let sandbox = test_sandbox("ahead", Vec::new());
-        state.store.put_message(&sandbox).await.unwrap();
-        let id = sandbox.object_id().to_string();
-
-        seed_log_lines(&state, &id, 2);
-        // Right epoch, but a seq this space has never issued: only a fabricated
-        // token gets here. Accepting it would pin the cutoff above every future
-        // event and stall the stream silently.
-        let ahead = cursor_token(&state, &id, 99);
-
-        let response = handle_watch_sandbox(
-            &state,
-            authed_request(WatchSandboxRequest {
-                sandbox: sandbox.object_name().to_string(),
-                workspace_scope: Some(openshell_core::proto::workspace_selector("default")),
-                follow_logs: true,
-                resume_after_cursor: ahead,
-                ..Default::default()
-            }),
-        )
-        .await
-        .unwrap();
-
-        let mut stream = response.into_inner();
-        assert!(stream.next().await.unwrap().unwrap().cursor.is_empty());
-        let err = stream.next().await.unwrap().expect_err("out of range");
-        assert_eq!(err.code(), tonic::Code::OutOfRange, "{err:?}");
-        assert!(stream.next().await.is_none());
-    }
-
-    #[tokio::test]
-    async fn resume_with_malformed_cursor_rejects_invalid_argument() {
-        let state = test_server_state().await;
-        let sandbox = test_sandbox("malformed", Vec::new());
-        state.store.put_message(&sandbox).await.unwrap();
-        let id = sandbox.object_id().to_string();
-
-        seed_log_lines(&state, &id, 3);
-
-        // Input validation, so it fails the RPC before any stream exists rather
-        // than arriving as the first item of an apparently-healthy stream.
-        for raw in ["5", "v1:not-a-uuid:0", &foreign_cursor(1)[..40]] {
-            let err = handle_watch_sandbox(
-                &state,
-                authed_request(WatchSandboxRequest {
-                    sandbox: sandbox.object_name().to_string(),
-                    workspace_scope: Some(openshell_core::proto::workspace_selector("default")),
-                    follow_logs: true,
-                    resume_after_cursor: raw.to_string(),
-                    ..Default::default()
-                }),
-            )
-            .await
-            .expect_err("malformed cursor must fail the call");
-            assert_eq!(err.code(), tonic::Code::InvalidArgument, "{raw:?}: {err:?}");
-            assert!(
-                !err.message().contains(raw),
-                "status must not echo the client token: {}",
-                err.message()
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn resume_with_foreign_epoch_terminates_out_of_range() {
-        use tokio_stream::StreamExt as _;
-
-        let state = test_server_state().await;
-        let sandbox = test_sandbox("foreign", Vec::new());
-        state.store.put_message(&sandbox).await.unwrap();
-        let id = sandbox.object_id().to_string();
-
-        seed_log_lines(&state, &id, 3);
-
-        // Well-formed, so it clears input validation, but from an epoch this
-        // gateway never minted -- the shape a reconnect to another replica
-        // takes.
-        let response = handle_watch_sandbox(
-            &state,
-            authed_request(WatchSandboxRequest {
-                sandbox: sandbox.object_name().to_string(),
-                workspace_scope: Some(openshell_core::proto::workspace_selector("default")),
-                follow_logs: true,
-                resume_after_cursor: foreign_cursor(1),
-                ..Default::default()
-            }),
-        )
-        .await
-        .unwrap();
-
-        let mut stream = response.into_inner();
-        assert!(stream.next().await.unwrap().unwrap().cursor.is_empty());
-        let err = stream.next().await.unwrap().expect_err("out of range");
-        assert_eq!(err.code(), tonic::Code::OutOfRange, "{err:?}");
-        assert!(stream.next().await.is_none());
-    }
-
-    #[tokio::test]
-    async fn watch_delivers_each_event_once_during_init_race() {
-        use tokio_stream::StreamExt as _;
-
-        let state = test_server_state().await;
-        let sandbox = test_sandbox("race", Vec::new());
-        state.store.put_message(&sandbox).await.unwrap();
-        let id = sandbox.object_id().to_string();
-
-        // Seed events that land in the tail before the watch subscribes.
-        seed_log_lines(&state, &id, 5);
-
-        let response = handle_watch_sandbox(
-            &state,
-            authed_request(WatchSandboxRequest {
-                sandbox: sandbox.object_name().to_string(),
-                workspace_scope: Some(openshell_core::proto::workspace_selector("default")),
-                follow_logs: true,
-                ..Default::default()
-            }),
-        )
-        .await
-        .unwrap();
-
-        // Publish more concurrently with producer initialization. Some of these
-        // can land after the broadcast subscription but before the tail read,
-        // putting them in both replay and the live receiver.
-        for i in 5..15 {
-            state
-                .tracing_log_bus
-                .publish_external(openshell_core::proto::SandboxLogLine {
-                    sandbox_id: id.clone(),
-                    event_time: openshell_core::time::timestamp_from_millis(i64::from(i)).ok(),
-                    level: "INFO".to_string(),
-                    target: "test".to_string(),
-                    message: format!("line {i}"),
-                    source: "gateway".to_string(),
-                    ..Default::default()
-                });
-        }
-
-        let mut stream = response.into_inner();
-        let mut cursors = Vec::new();
-        while let Ok(Some(item)) =
-            tokio::time::timeout(std::time::Duration::from_millis(200), stream.next()).await
-        {
-            let evt = item.unwrap();
-            if !evt.cursor.is_empty() {
-                cursors.push(seq_of(&evt));
-            }
-        }
-
-        // Every delivered cursor is unique (no double delivery) and monotonically
-        // increasing (replay ordered, then live in cursor order for one source).
-        let mut sorted = cursors.clone();
-        sorted.sort_unstable();
-        sorted.dedup();
-        assert_eq!(
-            sorted.len(),
-            cursors.len(),
-            "duplicate cursors delivered: {cursors:?}"
-        );
-        assert_eq!(
-            cursors, sorted,
-            "cursors not delivered in order: {cursors:?}"
         );
     }
 
@@ -7563,6 +7735,7 @@ mod tests {
         let err = handle_create_sandbox(
             &state,
             authed_request(CreateSandboxRequest {
+                parent: String::new(),
                 request_id: String::new(),
                 name: "collision".to_string(),
                 spec: Some(SandboxSpec {
@@ -7641,6 +7814,7 @@ mod tests {
         let response = handle_create_sandbox(
             &state,
             authed_request(CreateSandboxRequest {
+                parent: String::new(),
                 request_id: String::new(),
                 name: "user-catalog".to_string(),
                 spec: Some(SandboxSpec::default()),
@@ -7664,6 +7838,3678 @@ mod tests {
         );
     }
 
+    async fn child_sandboxes_state() -> Arc<ServerState> {
+        child_sandboxes_state_with_limit(10).await
+    }
+
+    async fn child_sandboxes_state_with_limit(limit: u32) -> Arc<ServerState> {
+        let mut state = test_server_state().await;
+        let inner = Arc::get_mut(&mut state).unwrap();
+        inner.config.enable_child_sandboxes = true;
+        inner.config.max_concurrent_children = limit;
+        inner.compute = inner.compute.clone().with_child_sandboxes(true);
+        state
+    }
+
+    async fn put_parent_record(
+        state: &ServerState,
+        name: &str,
+        providers: &[&str],
+        parent: Option<openshell_core::proto::SandboxParent>,
+        deleting: bool,
+    ) -> String {
+        let id = uuid::Uuid::new_v4().to_string();
+        let mut sandbox = Sandbox {
+            metadata: Some(ObjectMeta {
+                id: id.clone(),
+                name: name.to_string(),
+                workspace: "default".to_string(),
+                ..Default::default()
+            }),
+            spec: Some(SandboxSpec {
+                providers: providers.iter().map(ToString::to_string).collect(),
+                ..Default::default()
+            }),
+            parent,
+            ..Default::default()
+        };
+        if deleting {
+            sandbox.set_phase(SandboxPhase::Deleting as i32);
+        }
+        state.store.put_message(&sandbox).await.unwrap();
+        put_policy_revision_with_status(
+            state,
+            &id,
+            1,
+            &openshell_policy::restrictive_default_policy(),
+            "loaded",
+        )
+        .await;
+        id
+    }
+
+    async fn put_policy_revision_with_status(
+        state: &ServerState,
+        sandbox_id: &str,
+        version: i64,
+        policy: &openshell_core::proto::SandboxPolicy,
+        status: &str,
+    ) {
+        state
+            .store
+            .put_policy_revision(
+                &uuid::Uuid::new_v4().to_string(),
+                sandbox_id,
+                "default",
+                version,
+                &policy.encode_to_vec(),
+                &openshell_core::policy_identity::deterministic_policy_hash(policy),
+            )
+            .await
+            .unwrap();
+        state
+            .store
+            .update_policy_status(
+                sandbox_id,
+                version,
+                status,
+                None,
+                (status == "loaded").then(current_time_ms),
+            )
+            .await
+            .unwrap();
+        // As the report handler does: a load moves the sandbox's current
+        // policy version forward.
+        if status == "loaded"
+            && let Some(mut sandbox) = state
+                .store
+                .get_message::<Sandbox>(sandbox_id)
+                .await
+                .unwrap()
+            && i64::from(sandbox.current_policy_version()) < version
+        {
+            sandbox.set_current_policy_version(u32::try_from(version).unwrap());
+            state.store.put_message(&sandbox).await.unwrap();
+        }
+    }
+
+    fn lead_policy(advisor_proposed: bool) -> openshell_core::proto::SandboxPolicy {
+        let mut policy = openshell_policy::restrictive_default_policy();
+        policy.network_policies.insert(
+            "api".to_string(),
+            openshell_core::proto::NetworkPolicyRule {
+                name: "api".to_string(),
+                endpoints: vec![openshell_core::proto::NetworkEndpoint {
+                    host: "api.example.com".to_string(),
+                    port: 443,
+                    advisor_proposed,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        );
+        policy
+    }
+
+    async fn latest_policy(
+        state: &ServerState,
+        sandbox_id: &str,
+    ) -> crate::persistence::PolicyRecord {
+        state
+            .store
+            .get_latest_policy(sandbox_id)
+            .await
+            .unwrap()
+            .expect("policy revision")
+    }
+
+    async fn create_child(state: &Arc<ServerState>, name: &str, parent: &str) -> Sandbox {
+        handle_create_sandbox(
+            state,
+            authed_request(child_request(name, parent, SandboxSpec::default())),
+        )
+        .await
+        .expect("child sandbox is created")
+        .into_inner()
+        .sandbox
+        .expect("created sandbox")
+    }
+
+    fn child_request(name: &str, parent: &str, spec: SandboxSpec) -> CreateSandboxRequest {
+        CreateSandboxRequest {
+            parent: parent.to_string(),
+            name: name.to_string(),
+            spec: Some(spec),
+            workspace_scope: Some(openshell_core::proto::workspace_selector(
+                "default".to_string(),
+            )),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn create_child_sandbox_records_its_parent() {
+        let state = child_sandboxes_state().await;
+        let lead_id = put_parent_record(&state, "lead", &[], None, false).await;
+
+        let child = handle_create_sandbox(
+            &state,
+            authed_request(child_request("worker1", "lead", SandboxSpec::default())),
+        )
+        .await
+        .expect("a child of a root sandbox is created")
+        .into_inner()
+        .sandbox
+        .expect("created sandbox");
+
+        assert_eq!(
+            child.parent,
+            Some(openshell_core::proto::SandboxParent {
+                name: "lead".to_string(),
+                id: lead_id,
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn child_without_providers_copies_the_parent_providers() {
+        let state = child_sandboxes_state().await;
+        put_parent_record(&state, "lead", &["a", "b"], None, false).await;
+
+        let mut spec = SandboxSpec::default();
+        resolve_create_parent(&state, "default", "lead", &mut spec)
+            .await
+            .expect("parent resolves");
+        assert_eq!(spec.providers, vec!["a".to_string(), "b".to_string()]);
+
+        let mut spec = SandboxSpec {
+            providers: vec!["a".to_string()],
+            ..Default::default()
+        };
+        resolve_create_parent(&state, "default", "lead", &mut spec)
+            .await
+            .expect("parent resolves");
+        assert_eq!(spec.providers, vec!["a".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn child_provider_detached_before_the_lock_is_refused() {
+        let state = child_sandboxes_state().await;
+        let lead_id = put_parent_record(&state, "lead", &["a"], None, false).await;
+        let parent = openshell_core::proto::SandboxParent {
+            name: "lead".to_string(),
+            id: lead_id,
+        };
+
+        // The child resolved its providers when the lead still had "b".
+        let err = check_parent_has_room(
+            &state,
+            "default",
+            &parent,
+            &["a".to_string(), "b".to_string()],
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::FailedPrecondition);
+        assert!(
+            err.message()
+                .contains("provider 'b' is not attached to parent 'lead'"),
+            "{}",
+            err.message()
+        );
+        check_parent_has_room(&state, "default", &parent, &["a".to_string()])
+            .await
+            .expect("providers the lead still has are accepted");
+    }
+
+    #[tokio::test]
+    async fn child_of_a_root_whose_policy_is_still_pending_copies_it() {
+        let state = child_sandboxes_state().await;
+        let lead = handle_create_sandbox(
+            &state,
+            authed_request(child_request(
+                "lead",
+                "",
+                SandboxSpec {
+                    policy: Some(lead_policy(false)),
+                    ..Default::default()
+                },
+            )),
+        )
+        .await
+        .expect("root sandbox is created")
+        .into_inner()
+        .sandbox
+        .expect("created sandbox");
+        let lead_record = latest_policy(&state, lead.object_id()).await;
+        assert_ne!(lead_record.status, "loaded");
+
+        let child = create_child(&state, "worker1", "lead").await;
+
+        let child_record = latest_policy(&state, child.object_id()).await;
+        assert_eq!(child_record.version, 1);
+        assert_eq!(
+            super::super::policy::canonical_policy_record_identity(&child_record).unwrap(),
+            super::super::policy::canonical_policy_record_identity(&lead_record).unwrap(),
+        );
+    }
+
+    #[tokio::test]
+    async fn child_copies_the_root_latest_revision_even_if_it_failed_or_is_pending() {
+        let state = child_sandboxes_state().await;
+        let lead_id = put_parent_record(&state, "lead", &[], None, false).await;
+        put_policy_revision_with_status(&state, &lead_id, 2, &lead_policy(false), "failed").await;
+
+        let failed_copy = create_child(&state, "worker1", "lead").await;
+        assert!(holds_parent_latest(&state, failed_copy.object_id(), &lead_id).await);
+
+        put_policy_revision_with_status(&state, &lead_id, 3, &lead_policy(true), "pending").await;
+        let pending_copy = create_child(&state, "worker2", "lead").await;
+        assert!(holds_parent_latest(&state, pending_copy.object_id(), &lead_id).await);
+    }
+
+    #[tokio::test]
+    async fn child_of_a_root_with_no_policy_revision_is_refused() {
+        let state = child_sandboxes_state().await;
+        state
+            .store
+            .put_message(&Sandbox {
+                metadata: Some(ObjectMeta {
+                    id: uuid::Uuid::new_v4().to_string(),
+                    name: "lead".to_string(),
+                    workspace: "default".to_string(),
+                    ..Default::default()
+                }),
+                spec: Some(SandboxSpec::default()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        let err = handle_create_sandbox(
+            &state,
+            authed_request(child_request("worker1", "lead", SandboxSpec::default())),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::FailedPrecondition);
+        assert!(
+            err.message()
+                .contains("parent sandbox 'lead' has no policy of its own"),
+            "{}",
+            err.message()
+        );
+    }
+
+    #[tokio::test]
+    async fn child_of_a_root_started_under_a_global_policy_gets_its_policy_later() {
+        let state = child_sandboxes_state().await;
+        let lead_id = uuid::Uuid::new_v4().to_string();
+        state
+            .store
+            .put_message(&Sandbox {
+                metadata: Some(ObjectMeta {
+                    id: lead_id.clone(),
+                    name: "lead".to_string(),
+                    workspace: "default".to_string(),
+                    ..Default::default()
+                }),
+                spec: Some(SandboxSpec::default()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let global = super::super::StoredSettings {
+            revision: 1,
+            settings: std::iter::once((
+                super::super::policy::POLICY_SETTING_KEY.to_string(),
+                super::super::StoredSettingValue::Bytes(hex::encode(
+                    openshell_policy::restrictive_default_policy().encode_to_vec(),
+                )),
+            ))
+            .collect(),
+            ..Default::default()
+        };
+        super::super::policy::save_global_settings(state.store.as_ref(), &global)
+            .await
+            .unwrap();
+
+        let worker = create_child(&state, "worker1", "lead").await;
+        let worker_id = worker.object_id().to_string();
+        assert!(worker.spec.unwrap().policy.is_none());
+        assert!(
+            state
+                .store
+                .get_latest_policy(&worker_id)
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        put_policy_revision_with_status(&state, &lead_id, 1, &lead_policy(false), "loaded").await;
+        sync_children(&state, &lead_id).await.unwrap();
+        assert!(holds_parent_latest(&state, &worker_id, &lead_id).await);
+    }
+
+    #[tokio::test]
+    async fn child_keeps_advisor_markers_from_an_approved_proposal() {
+        let state = child_sandboxes_state().await;
+        let lead_id = put_parent_record(&state, "lead", &[], None, false).await;
+        // An approved proposal leaves its endpoints marked as advisor-proposed.
+        put_policy_revision_with_status(&state, &lead_id, 2, &lead_policy(true), "loaded").await;
+
+        let child = create_child(&state, "worker1", "lead").await;
+
+        let child_record = latest_policy(&state, child.object_id()).await;
+        let (child_policy, _) =
+            super::super::policy::canonical_policy_record_identity(&child_record).unwrap();
+        assert!(child_policy.network_policies["api"].endpoints[0].advisor_proposed);
+    }
+
+    fn delete_request(name: &str) -> DeleteSandboxRequest {
+        DeleteSandboxRequest {
+            request_id: String::new(),
+            allow_missing: false,
+            name: name.to_string(),
+            workspace_scope: Some(openshell_core::proto::workspace_selector(
+                "default".to_string(),
+            )),
+        }
+    }
+
+    #[tokio::test]
+    async fn deleting_a_parent_with_live_children_is_refused() {
+        let state = child_sandboxes_state().await;
+        let lead_id = put_parent_record(&state, "lead", &[], None, false).await;
+        let link = openshell_core::proto::SandboxParent {
+            name: "lead".to_string(),
+            id: lead_id.clone(),
+        };
+        put_parent_record(&state, "worker1", &[], Some(link.clone()), false).await;
+        put_parent_record(&state, "worker2", &[], Some(link), false).await;
+
+        let err = handle_delete_sandbox_inner(&state, authed_request(delete_request("lead")))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::FailedPrecondition);
+        assert!(
+            err.message()
+                .contains("sandbox 'lead' has 2 child sandboxes; delete them first"),
+            "{}",
+            err.message()
+        );
+        let lead = state
+            .store
+            .get_message::<Sandbox>(&lead_id)
+            .await
+            .unwrap()
+            .expect("the refused parent still exists");
+        assert!(
+            !crate::compute::is_being_deleted(&lead),
+            "a refused delete must not mark the parent as deleting"
+        );
+    }
+
+    /// A root and a child record on a gateway with child sandboxes off, as
+    /// left behind after the flag is turned off.
+    async fn lead_and_worker_with_children_off() -> (Arc<ServerState>, String, String) {
+        let state = test_server_state().await;
+        assert!(!state.config.enable_child_sandboxes);
+        let lead_id = put_parent_record(&state, "lead", &[], None, false).await;
+        let link = openshell_core::proto::SandboxParent {
+            name: "lead".to_string(),
+            id: lead_id.clone(),
+        };
+        let worker_id = put_parent_record(&state, "worker1", &[], Some(link), false).await;
+        (state, lead_id, worker_id)
+    }
+
+    #[tokio::test]
+    async fn with_child_sandboxes_off_a_root_delete_skips_the_child_count() {
+        let (state, _, _) = lead_and_worker_with_children_off().await;
+
+        handle_delete_sandbox_inner(&state, authed_request(delete_request("lead")))
+            .await
+            .expect("the delete does not count children");
+    }
+
+    #[tokio::test]
+    async fn with_child_sandboxes_off_no_sync_copies_the_root_policy() {
+        let (state, lead_id, worker_id) = lead_and_worker_with_children_off().await;
+        put_policy_revision_with_status(&state, &lead_id, 2, &lead_policy(false), "loaded").await;
+
+        sync_children(&state, &lead_id).await.unwrap();
+        sync_all_children(&state).await.unwrap();
+
+        assert_eq!(latest_policy(&state, &worker_id).await.version, 1);
+        assert!(!holds_parent_latest(&state, &worker_id, &lead_id).await);
+    }
+
+    #[tokio::test]
+    async fn a_child_still_being_deleted_blocks_the_parent() {
+        let state = child_sandboxes_state().await;
+        let lead_id = put_parent_record(&state, "lead", &[], None, false).await;
+        let worker_id = put_parent_record(
+            &state,
+            "worker1",
+            &[],
+            Some(openshell_core::proto::SandboxParent {
+                name: "lead".to_string(),
+                id: lead_id,
+            }),
+            true,
+        )
+        .await;
+
+        let err = handle_delete_sandbox_inner(&state, authed_request(delete_request("lead")))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::FailedPrecondition);
+        assert!(
+            err.message().contains(
+                "sandbox 'lead' has 1 child sandbox still being deleted; \
+                 try again once they are gone"
+            ),
+            "{}",
+            err.message()
+        );
+
+        state.store.delete("sandbox", &worker_id).await.unwrap();
+        handle_delete_sandbox_inner(&state, authed_request(delete_request("lead")))
+            .await
+            .expect("once the child is gone, the parent can be deleted");
+    }
+
+    /// A root `lead` with one child `worker1`. Returns the child's id.
+    async fn put_lead_and_worker(state: &ServerState) -> String {
+        let lead_id = put_parent_record(state, "lead", &[], None, false).await;
+        let link = openshell_core::proto::SandboxParent {
+            name: "lead".to_string(),
+            id: lead_id,
+        };
+        put_parent_record(state, "worker1", &[], Some(link), false).await
+    }
+
+    fn default_scope() -> openshell_core::proto::WorkspaceSelector {
+        openshell_core::proto::workspace_selector("default".to_string())
+    }
+
+    /// A root `lead` with provider `work-github` and a child `worker1` created
+    /// through the API, so the child has the provider and a current copy of
+    /// the lead's v1. Returns both ids.
+    async fn lead_and_child_sharing_a_provider(state: &Arc<ServerState>) -> (String, String) {
+        state
+            .store
+            .put_message(&test_provider_with_credential_key(
+                "work-github",
+                "github",
+                "GITHUB_TOKEN",
+            ))
+            .await
+            .unwrap();
+        let lead_id = put_parent_record(state, "lead", &["work-github"], None, false).await;
+        let worker = create_child(state, "worker1", "lead").await;
+        assert_eq!(worker.spec.as_ref().unwrap().providers, vec!["work-github"]);
+        (lead_id, worker.object_id().to_string())
+    }
+
+    async fn sandbox_spec(state: &ServerState, sandbox_id: &str) -> SandboxSpec {
+        state
+            .store
+            .get_message::<Sandbox>(sandbox_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .spec
+            .unwrap()
+    }
+
+    async fn detach_from_lead(state: &Arc<ServerState>, provider: &str) {
+        let response = handle_detach_sandbox_provider(
+            state,
+            authed_request(DetachSandboxProviderRequest {
+                request_id: String::new(),
+                sandbox: "lead".to_string(),
+                workspace_scope: Some(default_scope()),
+                provider: provider.to_string(),
+                expected_resource_version: 0,
+            }),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        assert!(response.detached);
+    }
+
+    /// A root `lead` with a child `worker1` sharing provider `work-github`,
+    /// whose `lead` record is then removed, as a downgraded gateway can leave
+    /// it. Returns both ids.
+    async fn orphaned_child(state: &Arc<ServerState>) -> (String, String) {
+        let (lead_id, worker_id) = lead_and_child_sharing_a_provider(state).await;
+        state
+            .store
+            .delete(Sandbox::object_type(), &lead_id)
+            .await
+            .unwrap();
+        (lead_id, worker_id)
+    }
+
+    #[tokio::test]
+    async fn an_orphaned_child_is_served_configuration_without_providers() {
+        let state = child_sandboxes_state().await;
+        let (_, worker_id) = orphaned_child(&state).await;
+        let worker = sandbox_record(&state, &worker_id).await;
+
+        let inputs = super::super::policy::load_sandbox_config_inputs(&state, worker.clone())
+            .await
+            .unwrap();
+        assert!(inputs.sandbox().spec.as_ref().unwrap().providers.is_empty());
+        assert!(delivered_variables(&state, &worker).await.is_empty());
+        let config = child_config(&state, &worker_id).await;
+        assert!(
+            config.configuration_admitted,
+            "{}",
+            config.configuration_error
+        );
+    }
+
+    #[tokio::test]
+    async fn the_scan_leaves_an_orphaned_child_running() {
+        let state = child_sandboxes_state().await;
+        let (_, worker_id) = orphaned_child(&state).await;
+        let mut running = sandbox_record(&state, &worker_id).await;
+        running.set_phase(SandboxPhase::Ready as i32);
+        state.store.put_message(&running).await.unwrap();
+        let before = latest_policy(&state, &worker_id).await;
+
+        sync_all_children(&state).await.unwrap();
+
+        let worker = sandbox_record(&state, &worker_id).await;
+        assert_eq!(
+            SandboxPhase::try_from(worker.phase()).unwrap(),
+            SandboxPhase::Ready
+        );
+        assert_eq!(
+            latest_policy(&state, &worker_id).await.version,
+            before.version
+        );
+    }
+
+    #[tokio::test]
+    async fn a_new_root_under_the_old_name_does_not_adopt_an_orphan() {
+        let state = child_sandboxes_state().await;
+        let (_, worker_id) = orphaned_child(&state).await;
+        let before = latest_policy(&state, &worker_id).await;
+        let new_lead_id = put_parent_record(&state, "lead", &[], None, false).await;
+        put_policy_revision_with_status(&state, &new_lead_id, 2, &lead_policy(false), "loaded")
+            .await;
+
+        sync_children(&state, &new_lead_id).await.unwrap();
+        sync_all_children(&state).await.unwrap();
+
+        let after = latest_policy(&state, &worker_id).await;
+        assert_eq!(after.version, before.version, "nothing is copied");
+    }
+
+    fn list_children_request(
+        parent: &str,
+        page_size: i32,
+        page_token: String,
+    ) -> ListSandboxesRequest {
+        ListSandboxesRequest {
+            page_size,
+            page_token,
+            label_selector: String::new(),
+            parent: parent.to_string(),
+            workspace_scope: Some(openshell_core::proto::workspace_selector("default")),
+        }
+    }
+
+    fn listed_names(response: &ListSandboxesResponse) -> Vec<&str> {
+        response
+            .sandboxes
+            .iter()
+            .map(ObjectName::object_name)
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_parent_filter_pages_through_only_that_parents_children() {
+        let state = child_sandboxes_state().await;
+        // Store order is creation time, then name: a-lead, b, c, d, e-other.
+        let lead_id = put_parent_record(&state, "a-lead", &[], None, false).await;
+        let link = openshell_core::proto::SandboxParent {
+            name: "a-lead".to_string(),
+            id: lead_id,
+        };
+        for name in ["b-child", "c-child", "d-child"] {
+            put_parent_record(&state, name, &[], Some(link.clone()), false).await;
+        }
+        put_parent_record(&state, "e-other", &[], None, false).await;
+
+        // Store pages of two are [a-lead, b-child] [c-child, d-child]
+        // [e-other], so the first response fills on c-child, partway through
+        // the second store page; d-child must still come next.
+        let first = handle_list_sandboxes(
+            &state,
+            authed_request(list_children_request("a-lead", 2, String::new())),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        assert_eq!(listed_names(&first), ["b-child", "c-child"]);
+        assert!(!first.next_page_token.is_empty());
+
+        let second = handle_list_sandboxes(
+            &state,
+            authed_request(list_children_request("a-lead", 2, first.next_page_token)),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        assert_eq!(listed_names(&second), ["d-child"]);
+        assert!(second.next_page_token.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_parent_filter_does_not_list_an_old_roots_orphans() {
+        let state = child_sandboxes_state().await;
+        orphaned_child(&state).await;
+        put_parent_record(&state, "lead", &[], None, false).await;
+
+        let listed = handle_list_sandboxes(
+            &state,
+            authed_request(list_children_request("lead", 100, String::new())),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        assert!(listed.sandboxes.is_empty());
+    }
+
+    /// A list by parent names the parent it listed, so a client can tell it
+    /// from the unfiltered list a gateway without child sandboxes returns.
+    #[tokio::test]
+    async fn a_list_by_parent_names_the_parent_it_listed() {
+        let state = child_sandboxes_state().await;
+        let lead_id = put_parent_record(&state, "lead", &[], None, false).await;
+
+        // Also for a parent with no children: an empty page still says so.
+        let by_parent = handle_list_sandboxes(
+            &state,
+            authed_request(list_children_request("lead", 100, String::new())),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        assert!(by_parent.sandboxes.is_empty());
+        let parent = by_parent.parent.expect("the reply names the parent");
+        assert_eq!((parent.name.as_str(), parent.id), ("lead", lead_id));
+
+        let plain = handle_list_sandboxes(
+            &state,
+            authed_request(list_children_request("", 100, String::new())),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        assert!(plain.parent.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_sandbox_caller_lists_only_its_own_children_whatever_it_asks_for() {
+        let state = child_sandboxes_state().await;
+        let lead_id = put_parent_record(&state, "lead", &[], None, false).await;
+        let other_id = put_parent_record(&state, "other", &[], None, false).await;
+        for (name, parent, id) in [
+            ("w1", "lead", &lead_id),
+            ("w2", "lead", &lead_id),
+            ("x1", "other", &other_id),
+        ] {
+            let link = openshell_core::proto::SandboxParent {
+                name: parent.to_string(),
+                id: id.clone(),
+            };
+            put_parent_record(&state, name, &[], Some(link), false).await;
+        }
+
+        // Another root's name and every workspace are both ignored.
+        let mut request = list_children_request("other", 100, String::new());
+        request.workspace_scope = Some(openshell_core::proto::all_workspaces_selector());
+        let listed = handle_list_sandboxes(&state, sandbox_request(&lead_id, request))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(listed_names(&listed), ["w1", "w2"]);
+    }
+
+    /// Call an MCP tool as the sandbox `caller_id`, through the real gRPC
+    /// stack and handlers, and return the tool result.
+    async fn call_mcp_tool(
+        state: &Arc<ServerState>,
+        caller_id: &str,
+        tool: &str,
+        arguments: serde_json::Value,
+    ) -> serde_json::Value {
+        call_mcp_as(
+            state,
+            sandbox_caller(caller_id),
+            None,
+            None,
+            tool,
+            arguments,
+        )
+        .await
+    }
+
+    fn sandbox_caller(sandbox_id: &str) -> crate::auth::principal::Principal {
+        use crate::auth::principal::{Principal, SandboxIdentitySource, SandboxPrincipal};
+
+        Principal::Sandbox(SandboxPrincipal {
+            sandbox_id: sandbox_id.to_string(),
+            source: SandboxIdentitySource::BootstrapJwt {
+                issuer: "openshell-gateway:test".to_string(),
+                auth_epoch: None,
+            },
+            trust_domain: Some("openshell".to_string()),
+        })
+    }
+
+    /// Call one MCP tool as `caller` through the real router and handlers,
+    /// with an RBAC policy and a bridge workspace header when given.
+    async fn call_mcp_as(
+        state: &Arc<ServerState>,
+        caller: crate::auth::principal::Principal,
+        authz_policy: Option<AuthzPolicy>,
+        workspace: Option<&str>,
+        tool: &str,
+        arguments: serde_json::Value,
+    ) -> serde_json::Value {
+        let body = serde_json::json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": tool, "arguments": arguments},
+        });
+        post_mcp_as(state, caller, authz_policy, workspace, body).await["result"].clone()
+    }
+
+    /// Post one JSON-RPC message to `/mcp` as `caller` through the real
+    /// router and handlers, and return the whole reply.
+    async fn post_mcp_as(
+        state: &Arc<ServerState>,
+        caller: crate::auth::principal::Principal,
+        authz_policy: Option<AuthzPolicy>,
+        workspace: Option<&str>,
+        body: serde_json::Value,
+    ) -> serde_json::Value {
+        use crate::auth::authenticator::test_support::MockAuthenticator;
+        use crate::auth::authenticator::{Authentication, AuthenticatorChain};
+        use tower::ServiceExt;
+
+        let chain = AuthenticatorChain::new(vec![Arc::new(MockAuthenticator::returning(Ok(
+            Authentication::Accepted(caller),
+        )))]);
+        let stack = crate::multiplex::AuthGrpcRouter::new(
+            openshell_core::proto::open_shell_server::OpenShellServer::new(
+                crate::OpenShellService::new(state.clone()),
+            ),
+            Some(chain),
+            authz_policy,
+        );
+        let connection = crate::mcp::McpConnection::new(stack.caller_authenticator(), stack)
+            .with_short_create_wait();
+        let mut request = http::Request::post("/mcp")
+            .header("content-type", "application/json")
+            .header("authorization", "Bearer caller-token");
+        // A user names its workspace, as `openshell mcp serve` always does.
+        request = request.header("x-openshell-workspace", workspace.unwrap_or("default"));
+        let response = crate::mcp::router()
+            .layer(axum::Extension(connection))
+            .oneshot(
+                request
+                    .body(axum::body::Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), http::StatusCode::OK);
+        let reply: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        reply
+    }
+
+    #[tokio::test]
+    async fn mcp_list_reaches_the_handler_through_the_grpc_stack() {
+        let state = child_sandboxes_state().await;
+        let lead_id = put_parent_record(&state, "lead", &[], None, false).await;
+        let link = openshell_core::proto::SandboxParent {
+            name: "lead".to_string(),
+            id: lead_id.clone(),
+        };
+        put_parent_record(&state, "w1", &[], Some(link), false).await;
+
+        let result = call_mcp_tool(&state, &lead_id, "list", serde_json::json!({})).await;
+        assert_eq!(result["isError"], false, "{result}");
+        let names: Vec<_> = result["structuredContent"]["sandboxes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|child| child["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, ["w1"]);
+    }
+
+    async fn put_member(state: &ServerState, subject: &str) {
+        state
+            .store
+            .put_message(&openshell_core::proto::WorkspaceMember {
+                metadata: Some(ObjectMeta {
+                    id: uuid::Uuid::new_v4().to_string(),
+                    name: subject.to_string(),
+                    workspace: "default".to_string(),
+                    ..Default::default()
+                }),
+                principal_subject: subject.to_string(),
+                role: openshell_core::proto::WorkspaceRole::User.into(),
+            })
+            .await
+            .unwrap();
+    }
+
+    fn sandbox_child_request(name: &str) -> CreateSandboxRequest {
+        CreateSandboxRequest {
+            name: name.to_string(),
+            spec: Some(SandboxSpec::default()),
+            ..Default::default()
+        }
+    }
+
+    fn quantities(pairs: &[(&str, &str)]) -> Value {
+        let fields = pairs
+            .iter()
+            .map(|(name, quantity)| {
+                let value = Value {
+                    kind: Some(Kind::StringValue((*quantity).to_string())),
+                };
+                ((*name).to_string(), value)
+            })
+            .collect();
+        Value {
+            kind: Some(Kind::StructValue(Struct { fields })),
+        }
+    }
+
+    fn resources(sections: &[(&str, Value)]) -> Struct {
+        Struct {
+            fields: sections
+                .iter()
+                .map(|(section, value)| ((*section).to_string(), value.clone()))
+                .collect(),
+        }
+    }
+
+    /// Give the root a template, as `sandbox create --from` would.
+    async fn set_root_template(state: &Arc<ServerState>, id: &str, template: SandboxTemplate) {
+        let mut root = state
+            .store
+            .get_message::<Sandbox>(id)
+            .await
+            .unwrap()
+            .unwrap();
+        root.spec.as_mut().unwrap().template = Some(template);
+        state.store.put_message(&root).await.unwrap();
+    }
+
+    fn isolated_template() -> SandboxTemplate {
+        SandboxTemplate {
+            image: "registry.example.com/lead:1".to_string(),
+            runtime_class_name: "gvisor".to_string(),
+            user_namespaces: Some(true),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_sandbox_caller_child_copies_image_cpu_memory_and_isolation_only() {
+        let state = child_sandboxes_state().await;
+        let lead_id = put_parent_record(&state, "lead", &[], None, false).await;
+        let mut lead = state
+            .store
+            .get_message::<Sandbox>(&lead_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let lead_resources = resources(&[
+            (
+                "limits",
+                quantities(&[("cpu", "2"), ("memory", "4Gi"), ("nvidia.com/gpu", "1")]),
+            ),
+            (
+                "requests",
+                quantities(&[("cpu", "1"), ("example.com/fpga", "1")]),
+            ),
+            ("claims", quantities(&[("gpu", "a100")])),
+        ]);
+        let spec = lead.spec.as_mut().unwrap();
+        spec.template = Some(SandboxTemplate {
+            resources: Some(lead_resources),
+            labels: HashMap::from([("team".to_string(), "a".to_string())]),
+            agent_socket: "/run/agent.sock".to_string(),
+            ..isolated_template()
+        });
+        spec.resource_requirements = Some(ResourceRequirements {
+            gpu: Some(GpuResourceRequirements { count: Some(1) }),
+        });
+        spec.environment = HashMap::from([("SECRET_MODE".to_string(), "on".to_string())]);
+        lead.metadata.as_mut().unwrap().labels =
+            HashMap::from([("team".to_string(), "a".to_string())]);
+        state.store.put_message(&lead).await.unwrap();
+
+        let child = handle_create_sandbox(
+            &state,
+            sandbox_request(&lead_id, sandbox_child_request("worker")),
+        )
+        .await
+        .unwrap()
+        .into_inner()
+        .sandbox
+        .unwrap();
+
+        assert_eq!(child.parent.as_ref().unwrap().id, lead_id);
+        assert_eq!(child.object_workspace(), "default");
+        let spec = child.spec.as_ref().unwrap();
+        let template = spec.template.as_ref().unwrap();
+        assert_eq!(template.image, "registry.example.com/lead:1");
+        assert_eq!(
+            template.resources,
+            Some(resources(&[
+                ("limits", quantities(&[("cpu", "2"), ("memory", "4Gi")])),
+                ("requests", quantities(&[("cpu", "1")])),
+            ])),
+            "only CPU and memory are copied"
+        );
+        assert_eq!(template.runtime_class_name, "gvisor");
+        assert_eq!(template.user_namespaces, Some(true));
+        assert!(template.labels.is_empty());
+        assert!(template.agent_socket.is_empty());
+        assert!(spec.resource_requirements.is_none(), "no GPU is copied");
+        assert!(spec.environment.is_empty());
+        assert!(child.metadata.as_ref().unwrap().labels.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_sandbox_caller_may_set_only_name_template_and_providers() {
+        let state = child_sandboxes_state().await;
+        let lead_id = put_parent_record(&state, "lead", &[], None, false).await;
+        let with_spec = |spec: SandboxSpec| CreateSandboxRequest {
+            spec: Some(spec),
+            ..sandbox_child_request("worker")
+        };
+        for (request, field) in [
+            (
+                CreateSandboxRequest {
+                    workspace_scope: Some(openshell_core::proto::workspace_selector(
+                        "other".to_string(),
+                    )),
+                    ..sandbox_child_request("worker")
+                },
+                "workspace_scope",
+            ),
+            (
+                CreateSandboxRequest {
+                    parent: "lead".to_string(),
+                    ..sandbox_child_request("worker")
+                },
+                "parent",
+            ),
+            (
+                CreateSandboxRequest {
+                    labels: HashMap::from([("a".to_string(), "b".to_string())]),
+                    ..sandbox_child_request("worker")
+                },
+                "labels",
+            ),
+            (
+                with_spec(SandboxSpec {
+                    template: Some(SandboxTemplate {
+                        image: "evil".to_string(),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+                "spec.template",
+            ),
+            (
+                with_spec(SandboxSpec {
+                    environment: HashMap::from([("A".to_string(), "b".to_string())]),
+                    ..Default::default()
+                }),
+                "spec.environment",
+            ),
+            (
+                with_spec(SandboxSpec {
+                    command: vec!["sh".to_string()],
+                    ..Default::default()
+                }),
+                "spec.command",
+            ),
+            (
+                with_spec(SandboxSpec {
+                    policy: Some(openshell_policy::restrictive_default_policy()),
+                    ..Default::default()
+                }),
+                "spec.policy",
+            ),
+        ] {
+            let err = handle_create_sandbox(&state, sandbox_request(&lead_id, request))
+                .await
+                .unwrap_err();
+            assert_eq!(err.code(), tonic::Code::InvalidArgument, "{field}");
+            assert_eq!(
+                err.message(),
+                format!("field '{field}' is not allowed for sandbox callers")
+            );
+        }
+    }
+
+    #[test]
+    fn the_backstop_refuses_fields_the_named_checks_miss() {
+        // Checked on its own, as for a field added to the request later.
+        let allowed = CreateSandboxRequest {
+            spec: Some(SandboxSpec {
+                providers: vec!["github".to_string()],
+                ..Default::default()
+            }),
+            workload_template: "agents".to_string(),
+            ..sandbox_child_request("worker")
+        };
+        refuse_unlisted_fields_for_sandbox_caller(&allowed).unwrap();
+        for request in [
+            CreateSandboxRequest {
+                request_id: "r1".to_string(),
+                ..allowed.clone()
+            },
+            CreateSandboxRequest {
+                spec: Some(SandboxSpec {
+                    resource_requirements: Some(ResourceRequirements {
+                        gpu: Some(GpuResourceRequirements { count: Some(1) }),
+                    }),
+                    ..Default::default()
+                }),
+                ..allowed
+            },
+        ] {
+            let err = refuse_unlisted_fields_for_sandbox_caller(&request).unwrap_err();
+            assert_eq!(err.code(), tonic::Code::InvalidArgument);
+            assert_eq!(
+                err.message(),
+                "the request sets fields that are not allowed for sandbox callers"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_sandbox_caller_uses_only_templates_made_available_to_agents() {
+        let state = child_sandboxes_state().await;
+        let lead_id = put_parent_record(&state, "lead", &[], None, false).await;
+        let put_template = |name: &str, labelled: bool, driver_config: bool| {
+            let mut template = test_workload_template(name);
+            let metadata = template.metadata.as_mut().unwrap();
+            metadata.id = uuid::Uuid::new_v4().to_string();
+            metadata.workspace = "default".to_string();
+            if labelled {
+                metadata
+                    .labels
+                    .insert(AGENT_USABLE_TEMPLATE_LABEL.to_string(), "true".to_string());
+            }
+            if driver_config {
+                template.spec.as_mut().unwrap().driver_config = Some(Struct::default());
+            }
+            let state = state.clone();
+            async move { state.store.put_message(&template).await.unwrap() }
+        };
+        put_template("agents", true, false).await;
+        put_template("unlabelled", false, false).await;
+        put_template("driver", true, true).await;
+        let from_template = |name: &str, template: &str| CreateSandboxRequest {
+            workload_template: template.to_string(),
+            ..sandbox_child_request(name)
+        };
+
+        let child = handle_create_sandbox(
+            &state,
+            sandbox_request(&lead_id, from_template("w1", "agents")),
+        )
+        .await
+        .unwrap()
+        .into_inner()
+        .sandbox
+        .unwrap();
+        let template = child.spec.as_ref().unwrap().template.as_ref().unwrap();
+        assert_eq!(template.image, "registry.example.com/agent:latest");
+
+        // A template child still runs with the root's isolation settings.
+        set_root_template(&state, &lead_id, isolated_template()).await;
+        let child = handle_create_sandbox(
+            &state,
+            sandbox_request(&lead_id, from_template("w3", "agents")),
+        )
+        .await
+        .unwrap()
+        .into_inner()
+        .sandbox
+        .unwrap();
+        let template = child.spec.as_ref().unwrap().template.as_ref().unwrap();
+        assert_eq!(template.image, "registry.example.com/agent:latest");
+        assert_eq!(template.runtime_class_name, "gvisor");
+        assert_eq!(template.user_namespaces, Some(true));
+
+        for name in ["unlabelled", "driver", "missing"] {
+            let err =
+                handle_create_sandbox(&state, sandbox_request(&lead_id, from_template("w2", name)))
+                    .await
+                    .unwrap_err();
+            assert_eq!(err.code(), tonic::Code::FailedPrecondition, "{name}");
+            assert_eq!(
+                err.message(),
+                format!("template '{name}' is not available to agents")
+            );
+        }
+    }
+
+    /// Store a template in `workspace`, labelled for agents when `labelled`,
+    /// with driver configuration when `driver_config`.
+    async fn put_agent_template(
+        state: &Arc<ServerState>,
+        workspace: &str,
+        name: &str,
+        labelled: bool,
+        driver_config: bool,
+    ) {
+        let mut template = test_workload_template(name);
+        let metadata = template.metadata.as_mut().unwrap();
+        metadata.id = uuid::Uuid::new_v4().to_string();
+        metadata.workspace = workspace.to_string();
+        if labelled {
+            metadata
+                .labels
+                .insert(AGENT_USABLE_TEMPLATE_LABEL.to_string(), "true".to_string());
+        }
+        if driver_config {
+            template.spec.as_mut().unwrap().driver_config = Some(Struct::default());
+        }
+        state.store.put_message(&template).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_sandbox_caller_lists_only_templates_made_available_to_agents() {
+        let state = child_sandboxes_state().await;
+        let lead_id = put_parent_record(&state, "lead", &[], None, false).await;
+        put_agent_template(&state, "default", "agents", true, false).await;
+        put_agent_template(&state, "default", "unlabelled", false, false).await;
+        put_agent_template(&state, "default", "driver", true, true).await;
+        put_agent_template(&state, "other", "elsewhere", true, false).await;
+
+        // Whatever scope or selector the request names.
+        let request = ListSandboxTemplatesRequest {
+            workspace_scope: Some(openshell_core::proto::all_workspaces_selector()),
+            label_selector: "team=runtime".to_string(),
+            ..Default::default()
+        };
+        let listed = handle_list_sandbox_templates(&state, sandbox_request(&lead_id, request))
+            .await
+            .unwrap()
+            .into_inner();
+        let names: Vec<&str> = listed
+            .templates
+            .iter()
+            .map(ObjectName::object_name)
+            .collect();
+        assert_eq!(names, ["agents"]);
+        let workload = listed.templates[0]
+            .spec
+            .as_ref()
+            .unwrap()
+            .workload
+            .as_ref()
+            .unwrap();
+        assert_eq!(workload.image, "registry.example.com/agent:latest");
+        assert!(workload.environment.is_empty(), "environment is withheld");
+    }
+
+    #[tokio::test]
+    async fn a_sandbox_caller_lists_at_most_fifty_agent_templates() {
+        let state = child_sandboxes_state().await;
+        let lead_id = put_parent_record(&state, "lead", &[], None, false).await;
+        for index in 0..=MAX_AGENT_TEMPLATES {
+            put_agent_template(
+                &state,
+                "default",
+                &format!("agents-{index:02}"),
+                true,
+                false,
+            )
+            .await;
+        }
+
+        let listed = handle_list_sandbox_templates(
+            &state,
+            sandbox_request(&lead_id, ListSandboxTemplatesRequest::default()),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+
+        assert_eq!(listed.templates.len(), 50);
+        assert!(listed.next_page_token.is_empty(), "there is no second page");
+    }
+
+    #[tokio::test]
+    async fn mcp_tools_list_offers_a_sandbox_its_agent_templates() {
+        let state = child_sandboxes_state().await;
+        let lead_id = put_parent_record(&state, "lead", &[], None, false).await;
+        put_agent_template(&state, "default", "agents", true, false).await;
+        put_agent_template(&state, "default", "unlabelled", false, false).await;
+
+        let reply = post_mcp_as(
+            &state,
+            sandbox_caller(&lead_id),
+            None,
+            None,
+            serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}),
+        )
+        .await;
+        let create = reply["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|tool| tool["name"] == "create_sandbox")
+            .unwrap();
+        let template = &create["inputSchema"]["properties"]["template"];
+        assert_eq!(template["enum"], serde_json::json!(["agents"]), "{create}");
+        let description = create["description"].as_str().unwrap();
+        assert!(
+            description.contains("agents (image registry.example.com/agent:latest)"),
+            "{description}"
+        );
+        assert!(!description.contains("unlabelled"), "{description}");
+    }
+
+    #[test]
+    fn a_child_keeps_isolation_its_template_asked_for() {
+        let plain_root = Sandbox {
+            spec: Some(SandboxSpec {
+                template: Some(SandboxTemplate::default()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let mut child = isolated_template();
+        copy_isolation_from_caller(&plain_root, &mut child);
+        assert_eq!(child.runtime_class_name, "gvisor");
+        assert_eq!(child.user_namespaces, Some(true));
+
+        let kata_root = Sandbox {
+            spec: Some(SandboxSpec {
+                template: Some(SandboxTemplate {
+                    runtime_class_name: "kata".to_string(),
+                    user_namespaces: Some(false),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let mut child = isolated_template();
+        copy_isolation_from_caller(&kata_root, &mut child);
+        assert_eq!(child.runtime_class_name, "kata", "the root's class wins");
+        assert_eq!(child.user_namespaces, Some(true), "never turned off");
+    }
+
+    #[tokio::test]
+    async fn a_root_with_driver_config_cannot_create_children_over_mcp() {
+        let state = child_sandboxes_state().await;
+        let lead_id = put_parent_record(&state, "lead", &[], None, false).await;
+        set_root_template(
+            &state,
+            &lead_id,
+            SandboxTemplate {
+                driver_config: Some(Struct::default()),
+                ..isolated_template()
+            },
+        )
+        .await;
+
+        let err = handle_create_sandbox(
+            &state,
+            sandbox_request(&lead_id, sandbox_child_request("worker")),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::FailedPrecondition);
+        assert_eq!(
+            err.message(),
+            "this sandbox has driver configuration, which children cannot copy"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_sandbox_caller_child_may_not_take_a_provider_its_parent_lacks() {
+        let state = child_sandboxes_state().await;
+        let lead_id = put_parent_record(&state, "lead", &["github"], None, false).await;
+        let request = CreateSandboxRequest {
+            spec: Some(SandboxSpec {
+                providers: vec!["gitlab".to_string()],
+                ..Default::default()
+            }),
+            ..sandbox_child_request("worker")
+        };
+        let err = handle_create_sandbox(&state, sandbox_request(&lead_id, request))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::FailedPrecondition);
+        assert_eq!(
+            err.message(),
+            "provider 'gitlab' is not attached to parent 'lead'"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_child_sandbox_cannot_create_children() {
+        let state = child_sandboxes_state().await;
+        let lead_id = put_parent_record(&state, "lead", &[], None, false).await;
+        let link = openshell_core::proto::SandboxParent {
+            name: "lead".to_string(),
+            id: lead_id,
+        };
+        let child_id = put_parent_record(&state, "child", &[], Some(link), false).await;
+        let err = handle_create_sandbox(
+            &state,
+            sandbox_request(&child_id, sandbox_child_request("grandchild")),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::FailedPrecondition);
+        assert_eq!(
+            err.message(),
+            "a child sandbox cannot create child sandboxes"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_sandbox_caller_execs_only_in_its_own_children() {
+        let state = child_sandboxes_state().await;
+        let lead_id = put_parent_record(&state, "lead", &[], None, false).await;
+        let other_id = put_parent_record(&state, "other", &[], None, false).await;
+        for (name, parent, id) in [("mine", "lead", &lead_id), ("theirs", "other", &other_id)] {
+            let link = openshell_core::proto::SandboxParent {
+                name: parent.to_string(),
+                id: id.clone(),
+            };
+            put_parent_record(&state, name, &[], Some(link), false).await;
+        }
+        let exec = |name: &str| ExecSandboxRequest {
+            sandbox: name.to_string(),
+            command: vec!["ls".to_string()],
+            ..Default::default()
+        };
+
+        for name in ["theirs", "other", "lead", "missing"] {
+            let err = handle_exec_sandbox(&state, sandbox_request(&lead_id, exec(name)))
+                .await
+                .unwrap_err();
+            assert_eq!(err.code(), tonic::Code::NotFound, "{name}");
+            assert_eq!(err.message(), format!("sandbox '{name}' not found"));
+        }
+
+        // Its own child is found; this one is not ready yet.
+        let err = handle_exec_sandbox(&state, sandbox_request(&lead_id, exec("mine")))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::FailedPrecondition);
+        assert_eq!(err.message(), "sandbox is not ready");
+
+        for (request, field) in [
+            (
+                ExecSandboxRequest {
+                    environment: HashMap::from([("A".to_string(), "b".to_string())]),
+                    ..exec("mine")
+                },
+                "environment",
+            ),
+            (
+                ExecSandboxRequest {
+                    tty: true,
+                    ..exec("mine")
+                },
+                "tty",
+            ),
+            (
+                ExecSandboxRequest {
+                    cols: 80,
+                    ..exec("mine")
+                },
+                "cols",
+            ),
+            (
+                ExecSandboxRequest {
+                    rows: 24,
+                    ..exec("mine")
+                },
+                "rows",
+            ),
+        ] {
+            let err = handle_exec_sandbox(&state, sandbox_request(&lead_id, request))
+                .await
+                .unwrap_err();
+            assert_eq!(err.code(), tonic::Code::InvalidArgument, "{field}");
+            assert_eq!(
+                err.message(),
+                format!("field '{field}' is not allowed for sandbox callers")
+            );
+        }
+    }
+
+    fn sandbox_principal_for(sandbox_id: &str) -> crate::auth::principal::SandboxPrincipal {
+        let request = sandbox_request(sandbox_id, ());
+        match request
+            .extensions()
+            .get::<crate::auth::principal::Principal>()
+        {
+            Some(crate::auth::principal::Principal::Sandbox(principal)) => principal.clone(),
+            _ => unreachable!("sandbox_request sets a sandbox principal"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_sandbox_caller_deletes_only_its_own_children() {
+        let state = child_sandboxes_state().await;
+        let lead_id = put_parent_record(&state, "lead", &[], None, false).await;
+        let other_id = put_parent_record(&state, "other", &[], None, false).await;
+        for (name, parent, id) in [("mine", "lead", &lead_id), ("theirs", "other", &other_id)] {
+            let link = openshell_core::proto::SandboxParent {
+                name: parent.to_string(),
+                id: id.clone(),
+            };
+            put_parent_record(&state, name, &[], Some(link), false).await;
+        }
+        let delete = |name: &str| DeleteSandboxRequest {
+            name: name.to_string(),
+            ..Default::default()
+        };
+
+        for name in ["theirs", "other", "lead", "missing"] {
+            let err = handle_delete_sandbox(&state, sandbox_request(&lead_id, delete(name)))
+                .await
+                .unwrap_err();
+            assert_eq!(err.code(), tonic::Code::NotFound, "{name}");
+            assert_eq!(err.message(), format!("sandbox '{name}' not found"));
+        }
+        for (request, field) in [
+            (
+                DeleteSandboxRequest {
+                    allow_missing: true,
+                    ..delete("mine")
+                },
+                "allow_missing",
+            ),
+            (
+                DeleteSandboxRequest {
+                    workspace_scope: Some(openshell_core::proto::workspace_selector(
+                        "default".to_string(),
+                    )),
+                    ..delete("mine")
+                },
+                "workspace_scope",
+            ),
+        ] {
+            let err = handle_delete_sandbox(&state, sandbox_request(&lead_id, request))
+                .await
+                .unwrap_err();
+            assert_eq!(err.code(), tonic::Code::InvalidArgument, "{field}");
+            assert_eq!(
+                err.message(),
+                format!("field '{field}' is not allowed for sandbox callers")
+            );
+        }
+
+        handle_delete_sandbox(&state, sandbox_request(&lead_id, delete("mine")))
+            .await
+            .expect("its own child is deleted");
+        // Deleting a root with children is refused for users; "other" still
+        // has its child, so the sandbox caller's delete reached only "mine".
+        assert!(
+            state
+                .store
+                .get_message_by_name::<Sandbox>("default", "theirs")
+                .await
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_reused_name_is_not_deleted_in_place_of_the_checked_child() {
+        let state = child_sandboxes_state().await;
+        let lead_id = put_parent_record(&state, "lead", &[], None, false).await;
+        let link = openshell_core::proto::SandboxParent {
+            name: "lead".to_string(),
+            id: lead_id.clone(),
+        };
+        let checked_id = put_parent_record(&state, "w", &[], Some(link), false).await;
+        let caller = sandbox_principal_for(&lead_id);
+
+        // While the checked child still holds the name, a conflict is
+        // reported as it is.
+        let conflict = Status::aborted("some other conflict");
+        let status =
+            aborted_child_delete(&state, &caller, "w", &checked_id, conflict.clone()).await;
+        assert_eq!(status.code(), tonic::Code::Aborted);
+
+        // The name now belongs to another root: the delete bound to the
+        // checked id is refused and the new sandbox survives.
+        state
+            .store
+            .delete(Sandbox::object_type(), &checked_id)
+            .await
+            .unwrap();
+        let reused_id = put_parent_record(&state, "w", &[], None, false).await;
+        let err = state
+            .compute
+            .delete_sandbox_allow_missing_with_preconditions(
+                "default",
+                "w",
+                false,
+                SandboxDeletePreconditions {
+                    expected_sandbox_id: Some(checked_id.clone()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Aborted);
+        assert!(
+            state
+                .store
+                .get_message::<Sandbox>(&reused_id)
+                .await
+                .unwrap()
+                .is_some()
+        );
+
+        // ...and the agent is told its child is gone.
+        let status = aborted_child_delete(&state, &caller, "w", &checked_id, err).await;
+        assert_eq!(status.code(), tonic::Code::NotFound);
+        assert_eq!(status.message(), "sandbox 'w' not found");
+    }
+
+    #[tokio::test]
+    async fn a_sandbox_caller_reads_only_its_own_childs_own_lines() {
+        use openshell_core::proto::{GetSandboxLogsRequest, SandboxLogLine};
+        let state = child_sandboxes_state().await;
+        let lead_id = put_parent_record(&state, "lead", &[], None, false).await;
+        let other_id = put_parent_record(&state, "other", &[], None, false).await;
+        let mut child_id = String::new();
+        for (name, parent, id) in [("mine", "lead", &lead_id), ("theirs", "other", &other_id)] {
+            let link = openshell_core::proto::SandboxParent {
+                name: parent.to_string(),
+                id: id.clone(),
+            };
+            let id = put_parent_record(&state, name, &[], Some(link), false).await;
+            if name == "mine" {
+                child_id = id;
+            }
+        }
+        let logs = |name: &str, lines: u32| GetSandboxLogsRequest {
+            sandbox: name.to_string(),
+            lines,
+            ..Default::default()
+        };
+
+        for name in ["theirs", "other", "lead", "missing"] {
+            let err = crate::grpc::policy::handle_get_sandbox_logs(
+                &state,
+                sandbox_request(&lead_id, logs(name, 10)),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err.code(), tonic::Code::NotFound, "{name}");
+        }
+        for (request, field) in [
+            (
+                GetSandboxLogsRequest {
+                    sources: vec!["gateway".to_string()],
+                    ..logs("mine", 10)
+                },
+                "sources",
+            ),
+            (
+                GetSandboxLogsRequest {
+                    min_level: "ERROR".to_string(),
+                    ..logs("mine", 10)
+                },
+                "min_level",
+            ),
+        ] {
+            let err = crate::grpc::policy::handle_get_sandbox_logs(
+                &state,
+                sandbox_request(&lead_id, request),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err.code(), tonic::Code::InvalidArgument, "{field}");
+            assert_eq!(
+                err.message(),
+                format!("field '{field}' is not allowed for sandbox callers")
+            );
+        }
+
+        // The child is not ready; its newest sandbox lines still come back,
+        // counted after the gateway lines between them are dropped.
+        for i in 0..6 {
+            for source in ["sandbox", "gateway"] {
+                state
+                    .supervisor_sessions
+                    .legacy_logs
+                    .append(
+                        &child_id,
+                        SandboxStreamEvent {
+                            payload: Some(
+                                openshell_core::proto::sandbox_stream_event::Payload::Log(
+                                    SandboxLogLine {
+                                        sandbox_id: child_id.clone(),
+                                        level: "INFO".to_string(),
+                                        message: format!("{source} {i}"),
+                                        source: source.to_string(),
+                                        ..Default::default()
+                                    },
+                                ),
+                            ),
+                            ..Default::default()
+                        },
+                        true,
+                    )
+                    .unwrap();
+            }
+        }
+        let reply = crate::grpc::policy::handle_get_sandbox_logs(
+            &state,
+            sandbox_request(&lead_id, logs("mine", 4)),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        let messages: Vec<_> = reply.logs.iter().map(|log| log.message.as_str()).collect();
+        assert_eq!(
+            messages,
+            ["sandbox 2", "sandbox 3", "sandbox 4", "sandbox 5"]
+        );
+    }
+
+    #[tokio::test]
+    async fn mcp_create_retry_returns_the_child_even_at_the_limit() {
+        let state = child_sandboxes_state_with_limit(1).await;
+        let lead_id = put_parent_record(&state, "lead", &[], None, false).await;
+
+        // The child never becomes ready here, so the short wait times out,
+        // and that is not an error.
+        let first = call_mcp_tool(
+            &state,
+            &lead_id,
+            "create_sandbox",
+            serde_json::json!({"name": "w1"}),
+        )
+        .await;
+        assert_eq!(first["isError"], false, "{first}");
+        let reply = &first["structuredContent"];
+        assert_eq!(reply["name"], "w1");
+        assert_eq!(reply["already_existed"], false);
+        assert_eq!(reply["timed_out"], true);
+
+        let retry = call_mcp_tool(
+            &state,
+            &lead_id,
+            "create_sandbox",
+            serde_json::json!({"name": "w1"}),
+        )
+        .await;
+        assert_eq!(retry["isError"], false, "{retry}");
+        assert_eq!(retry["structuredContent"]["already_existed"], true);
+    }
+
+    #[tokio::test]
+    async fn mcp_create_refuses_a_name_that_is_not_the_callers_child() {
+        let state = child_sandboxes_state().await;
+        let lead_id = put_parent_record(&state, "lead", &[], None, false).await;
+        put_parent_record(&state, "other-root", &[], None, false).await;
+
+        let result = call_mcp_tool(
+            &state,
+            &lead_id,
+            "create_sandbox",
+            serde_json::json!({"name": "other-root"}),
+        )
+        .await;
+        assert_eq!(result["isError"], true, "{result}");
+        assert_eq!(result["structuredContent"]["error"], "already_exists");
+        assert_eq!(
+            result["structuredContent"]["message"],
+            "a sandbox named 'other-root' already exists in this workspace"
+        );
+    }
+
+    #[tokio::test]
+    async fn mcp_create_does_not_reuse_a_sandbox_under_a_different_parent() {
+        let state = member_checked_state().await;
+        let lead_id = put_parent_record(&state, "lead", &[], None, false).await;
+        put_parent_record(&state, "solo", &[], None, false).await;
+        let link = openshell_core::proto::SandboxParent {
+            name: "lead".to_string(),
+            id: lead_id,
+        };
+        put_parent_record(&state, "w1", &[], Some(link), false).await;
+        put_member(&state, "alice").await;
+        let create = |arguments| {
+            call_mcp_as(
+                &state,
+                mcp_user("alice", &["openshell-user"]),
+                None,
+                None,
+                "create_sandbox",
+                arguments,
+            )
+        };
+
+        // A root of that name is not the child that was asked for.
+        let as_child = create(serde_json::json!({"name": "solo", "parent": "lead"})).await;
+        assert_eq!(as_child["isError"], true, "{as_child}");
+        assert_eq!(as_child["structuredContent"]["error"], "already_exists");
+        assert_eq!(
+            as_child["structuredContent"]["message"],
+            "a sandbox named 'solo' already exists with no parent"
+        );
+
+        // A child of that name is not the root that was asked for.
+        let as_root = create(serde_json::json!({"name": "w1"})).await;
+        assert_eq!(as_root["isError"], true, "{as_root}");
+        assert_eq!(
+            as_root["structuredContent"]["message"],
+            "a sandbox named 'w1' already exists as a child of 'lead'"
+        );
+
+        // The same parent is the sandbox that was asked for.
+        let same = create(serde_json::json!({"name": "w1", "parent": "lead"})).await;
+        assert_eq!(same["isError"], false, "{same}");
+        assert_eq!(same["structuredContent"]["already_existed"], true);
+    }
+
+    #[tokio::test]
+    async fn mcp_create_does_not_reuse_a_child_of_a_deleted_parent_with_the_same_name() {
+        let state = member_checked_state().await;
+        let old_lead_id = put_parent_record(&state, "lead", &[], None, false).await;
+        let link = openshell_core::proto::SandboxParent {
+            name: "lead".to_string(),
+            id: old_lead_id.clone(),
+        };
+        put_parent_record(&state, "w1", &[], Some(link), false).await;
+        state
+            .store
+            .delete(Sandbox::object_type(), &old_lead_id)
+            .await
+            .unwrap();
+        put_parent_record(&state, "lead", &[], None, false).await;
+        put_member(&state, "alice").await;
+
+        let result = call_mcp_as(
+            &state,
+            mcp_user("alice", &["openshell-user"]),
+            None,
+            None,
+            "create_sandbox",
+            serde_json::json!({"name": "w1", "parent": "lead"}),
+        )
+        .await;
+
+        assert_eq!(result["isError"], true, "{result}");
+        assert_eq!(result["structuredContent"]["error"], "already_exists");
+        assert_eq!(
+            result["structuredContent"]["message"],
+            "a sandbox named 'w1' already exists as a child of a deleted sandbox that was named 'lead'"
+        );
+    }
+
+    #[tokio::test]
+    async fn mcp_create_waits_for_the_sandbox_it_accepted_not_for_its_name() {
+        let state = child_sandboxes_state().await;
+        let lead_id = put_parent_record(&state, "lead", &[], None, false).await;
+        let link = openshell_core::proto::SandboxParent {
+            name: "lead".to_string(),
+            id: lead_id.clone(),
+        };
+        let first_id = put_parent_record(&state, "w1", &[], Some(link.clone()), false).await;
+        // While the call waits for the first `w1`, that sandbox is deleted
+        // and another one takes its name.
+        let rename = async {
+            tokio::time::sleep(std::time::Duration::from_millis(8)).await;
+            state
+                .store
+                .delete(Sandbox::object_type(), &first_id)
+                .await
+                .unwrap();
+            put_parent_record(&state, "w1", &[], Some(link), false).await;
+        };
+
+        let (result, ()) = tokio::join!(
+            call_mcp_tool(
+                &state,
+                &lead_id,
+                "create_sandbox",
+                serde_json::json!({"name": "w1"}),
+            ),
+            rename
+        );
+
+        assert_eq!(result["isError"], true, "{result}");
+        assert_eq!(result["structuredContent"]["error"], "not_found");
+        assert_eq!(
+            result["structuredContent"]["message"],
+            "sandbox 'w1' was deleted while this call waited for it"
+        );
+    }
+
+    #[tokio::test]
+    async fn mcp_create_says_when_the_name_is_still_being_deleted() {
+        let state = child_sandboxes_state().await;
+        let lead_id = put_parent_record(&state, "lead", &[], None, false).await;
+        let link = openshell_core::proto::SandboxParent {
+            name: "lead".to_string(),
+            id: lead_id.clone(),
+        };
+        let child_id = put_parent_record(&state, "w1", &[], Some(link), false).await;
+        let mut child = state
+            .store
+            .get_message::<Sandbox>(&child_id)
+            .await
+            .unwrap()
+            .unwrap();
+        child.set_phase(SandboxPhase::Deleting as i32);
+        state.store.put_message(&child).await.unwrap();
+
+        let result = call_mcp_tool(
+            &state,
+            &lead_id,
+            "create_sandbox",
+            serde_json::json!({"name": "w1"}),
+        )
+        .await;
+        assert_eq!(result["isError"], true, "{result}");
+        assert_eq!(result["structuredContent"]["retryable"], true, "{result}");
+        assert_eq!(
+            result["structuredContent"]["message"],
+            "sandbox 'w1' is still being deleted; call create_sandbox again once it is gone"
+        );
+    }
+
+    #[tokio::test]
+    async fn mcp_create_does_not_wait_for_a_stopped_child() {
+        let state = child_sandboxes_state().await;
+        let lead_id = put_parent_record(&state, "lead", &[], None, false).await;
+        let link = openshell_core::proto::SandboxParent {
+            name: "lead".to_string(),
+            id: lead_id.clone(),
+        };
+        let child_id = put_parent_record(&state, "w1", &[], Some(link), false).await;
+        let mut child = state
+            .store
+            .get_message::<Sandbox>(&child_id)
+            .await
+            .unwrap()
+            .unwrap();
+        child.set_phase(SandboxPhase::Stopped as i32);
+        state.store.put_message(&child).await.unwrap();
+
+        let result = call_mcp_tool(
+            &state,
+            &lead_id,
+            "create_sandbox",
+            serde_json::json!({"name": "w1"}),
+        )
+        .await;
+        assert_eq!(result["isError"], false, "{result}");
+        let reply = &result["structuredContent"];
+        assert_eq!(reply["ready"], false, "{result}");
+        assert!(reply.get("timed_out").is_none(), "{result}");
+        assert_eq!(
+            reply["message"],
+            "sandbox 'w1' is stopped; it will not become ready on its own"
+        );
+    }
+
+    #[tokio::test]
+    async fn mcp_create_refuses_an_empty_providers_list_for_a_child() {
+        let state = child_sandboxes_state().await;
+        let lead_id = put_parent_record(&state, "lead", &["github"], None, false).await;
+
+        let result = call_mcp_tool(
+            &state,
+            &lead_id,
+            "create_sandbox",
+            serde_json::json!({"name": "w1", "providers": []}),
+        )
+        .await;
+        assert_eq!(result["isError"], true, "{result}");
+        assert_eq!(result["structuredContent"]["error"], "invalid_argument");
+        assert!(
+            state
+                .store
+                .get_message_by_name::<Sandbox>("default", "w1")
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn the_gateway_routes_mcp_only_with_child_sandboxes_on() {
+        use tower::ServiceExt;
+
+        for (state, routed) in [
+            (test_server_state().await, false),
+            (child_sandboxes_state().await, true),
+        ] {
+            let response = crate::http::http_router(state)
+                .oneshot(
+                    http::Request::post("/mcp")
+                        .header("content-type", "application/json")
+                        .body(axum::body::Body::from("{}"))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                response.status() != http::StatusCode::NOT_FOUND,
+                routed,
+                "{}",
+                response.status()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn mcp_create_refuses_an_empty_providers_list_from_a_user_naming_a_parent() {
+        let state = member_checked_state().await;
+        put_parent_record(&state, "lead", &["github"], None, false).await;
+        put_member(&state, "alice").await;
+        let create = |arguments| {
+            call_mcp_as(
+                &state,
+                mcp_user("alice", &["openshell-user"]),
+                None,
+                None,
+                "create_sandbox",
+                arguments,
+            )
+        };
+
+        let child =
+            create(serde_json::json!({"name": "w1", "parent": "lead", "providers": []})).await;
+        assert_eq!(child["isError"], true, "{child}");
+        assert_eq!(child["structuredContent"]["error"], "invalid_argument");
+
+        // Without a parent an empty list means no providers, as in the CLI.
+        let root =
+            create(serde_json::json!({"name": "r1", "image": "alpine:3", "providers": []})).await;
+        assert_eq!(root["isError"], false, "{root}");
+    }
+
+    #[tokio::test]
+    async fn mcp_create_reports_a_failed_child() {
+        let state = child_sandboxes_state().await;
+        let lead_id = put_parent_record(&state, "lead", &[], None, false).await;
+        let link = openshell_core::proto::SandboxParent {
+            name: "lead".to_string(),
+            id: lead_id.clone(),
+        };
+        let child_id = put_parent_record(&state, "w1", &[], Some(link), false).await;
+        let mut child = state
+            .store
+            .get_message::<Sandbox>(&child_id)
+            .await
+            .unwrap()
+            .unwrap();
+        child.set_phase(SandboxPhase::Error as i32);
+        child.status.get_or_insert_with(Default::default).conditions =
+            vec![openshell_core::proto::SandboxCondition {
+                r#type: "Ready".to_string(),
+                status: "False".to_string(),
+                message: "image pull failed".to_string(),
+                ..Default::default()
+            }];
+        state.store.put_message(&child).await.unwrap();
+
+        let result = call_mcp_tool(
+            &state,
+            &lead_id,
+            "create_sandbox",
+            serde_json::json!({"name": "w1"}),
+        )
+        .await;
+        assert_eq!(result["isError"], true, "{result}");
+        assert_eq!(
+            result["structuredContent"]["message"],
+            "sandbox 'w1' failed: image pull failed"
+        );
+    }
+
+    fn mcp_user(subject: &str, roles: &[&str]) -> crate::auth::principal::Principal {
+        crate::auth::principal::Principal::User(crate::auth::principal::UserPrincipal {
+            identity: crate::auth::identity::Identity {
+                subject: subject.to_string(),
+                display_name: None,
+                roles: roles.iter().map(ToString::to_string).collect(),
+                scopes: Vec::new(),
+                provider: IdentityProvider::Oidc,
+            },
+        })
+    }
+
+    /// A child-sandbox state whose users are checked against workspace
+    /// membership (an empty admin role would make every user an admin).
+    async fn member_checked_state() -> Arc<ServerState> {
+        let mut state = child_sandboxes_state().await;
+        Arc::get_mut(&mut state).unwrap().admin_role = "openshell-admin".to_string();
+        state
+    }
+
+    fn mcp_names(result: &serde_json::Value) -> Vec<String> {
+        result["structuredContent"]["sandboxes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|sandbox| sandbox["name"].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn mcp_users_act_only_in_workspaces_they_belong_to() {
+        let state = member_checked_state().await;
+        let lead_id = put_parent_record(&state, "lead", &[], None, false).await;
+        // Supply the legacy read source this authorization-only fixture owns;
+        // a sandbox without any log owner correctly returns UNAVAILABLE.
+        state
+            .supervisor_sessions
+            .legacy_logs
+            .append(
+                &lead_id,
+                SandboxStreamEvent {
+                    payload: Some(openshell_core::proto::sandbox_stream_event::Payload::Log(
+                        openshell_core::proto::SandboxLogLine {
+                            sandbox_id: lead_id.clone(),
+                            source: "sandbox".to_string(),
+                            level: "INFO".to_string(),
+                            message: "authorized workspace log".to_string(),
+                            ..Default::default()
+                        },
+                    )),
+                    ..Default::default()
+                },
+                true,
+            )
+            .unwrap();
+        let far_id = put_parent_record(&state, "far", &[], None, false).await;
+        let mut far = state
+            .store
+            .get_message::<Sandbox>(&far_id)
+            .await
+            .unwrap()
+            .unwrap();
+        far.metadata.as_mut().unwrap().workspace = "team".to_string();
+        state.store.delete("sandbox", &far_id).await.unwrap();
+        state.store.put_message(&far).await.unwrap();
+        put_member(&state, "alice").await;
+        let alice = || mcp_user("alice", &["openshell-user"]);
+
+        let list = call_mcp_as(&state, alice(), None, None, "list", serde_json::json!({})).await;
+        assert_eq!(list["isError"], false, "{list}");
+        assert_eq!(mcp_names(&list), vec!["lead".to_string()]);
+        let logs = call_mcp_as(
+            &state,
+            alice(),
+            None,
+            None,
+            "logs",
+            serde_json::json!({"name": "lead"}),
+        )
+        .await;
+        assert_eq!(logs["isError"], false, "{logs}");
+        assert_eq!(
+            logs["structuredContent"]["lines"][0]["message"],
+            "authorized workspace log"
+        );
+
+        // Another workspace, and a sandbox there, read as missing.
+        let logs = call_mcp_as(
+            &state,
+            alice(),
+            None,
+            Some("team"),
+            "logs",
+            serde_json::json!({"name": "far"}),
+        )
+        .await;
+        assert_eq!(logs["structuredContent"]["error"], "not_found", "{logs}");
+        let list = call_mcp_as(
+            &state,
+            alice(),
+            None,
+            Some("team"),
+            "list",
+            serde_json::json!({}),
+        )
+        .await;
+        assert_eq!(list["isError"], true, "{list}");
+        // So does a sandbox in a workspace the user is not a member of.
+        let bob = mcp_user("bob", &["openshell-user"]);
+        let logs = call_mcp_as(
+            &state,
+            bob,
+            None,
+            None,
+            "logs",
+            serde_json::json!({"name": "lead"}),
+        )
+        .await;
+        assert_eq!(logs["structuredContent"]["error"], "not_found", "{logs}");
+    }
+
+    #[tokio::test]
+    async fn mcp_users_need_the_role_for_each_method() {
+        let state = member_checked_state().await;
+        put_parent_record(&state, "lead", &[], None, false).await;
+        put_member(&state, "carol").await;
+        let policy = || AuthzPolicy {
+            admin_role: "openshell-admin".to_string(),
+            user_role: "openshell-user".to_string(),
+            scopes_enabled: false,
+        };
+
+        let refused = call_mcp_as(
+            &state,
+            mcp_user("carol", &[]),
+            Some(policy()),
+            None,
+            "list",
+            serde_json::json!({}),
+        )
+        .await;
+        assert_eq!(
+            refused["structuredContent"]["error"], "permission_denied",
+            "{refused}"
+        );
+        let allowed = call_mcp_as(
+            &state,
+            mcp_user("carol", &["openshell-user"]),
+            Some(policy()),
+            None,
+            "list",
+            serde_json::json!({}),
+        )
+        .await;
+        assert_eq!(allowed["isError"], false, "{allowed}");
+    }
+
+    #[tokio::test]
+    async fn mcp_users_create_roots_and_children_but_no_grandchildren() {
+        let state = member_checked_state().await;
+        put_parent_record(&state, "lead", &[], None, false).await;
+        put_member(&state, "alice").await;
+        let create = |arguments| {
+            call_mcp_as(
+                &state,
+                mcp_user("alice", &["openshell-user"]),
+                None,
+                None,
+                "create_sandbox",
+                arguments,
+            )
+        };
+
+        let root = create(serde_json::json!({"name": "r1", "image": "alpine:3"})).await;
+        assert_eq!(root["isError"], false, "{root}");
+        let r1 = state
+            .store
+            .get_message_by_name::<Sandbox>("default", "r1")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(r1.parent.is_none());
+        assert_eq!(
+            r1.spec.as_ref().unwrap().template.as_ref().unwrap().image,
+            "alpine:3"
+        );
+
+        let child = create(serde_json::json!({"name": "c1", "parent": "lead"})).await;
+        assert_eq!(child["isError"], false, "{child}");
+        assert_eq!(child["structuredContent"]["parent"], "lead");
+
+        let grandchild = create(serde_json::json!({"name": "g1", "parent": "c1"})).await;
+        assert_eq!(grandchild["isError"], true, "{grandchild}");
+    }
+
+    #[tokio::test]
+    async fn an_mcp_sandbox_caller_ignores_a_workspace_header() {
+        let state = child_sandboxes_state().await;
+        let lead_id = put_parent_record(&state, "lead", &[], None, false).await;
+        let link = openshell_core::proto::SandboxParent {
+            name: "lead".to_string(),
+            id: lead_id.clone(),
+        };
+        put_parent_record(&state, "w1", &[], Some(link), false).await;
+        let caller =
+            crate::auth::principal::Principal::Sandbox(crate::auth::principal::SandboxPrincipal {
+                sandbox_id: lead_id,
+                source: crate::auth::principal::SandboxIdentitySource::BootstrapJwt {
+                    issuer: "openshell-gateway:test".to_string(),
+                    auth_epoch: None,
+                },
+                trust_domain: Some("openshell".to_string()),
+            });
+
+        let list = call_mcp_as(
+            &state,
+            caller,
+            None,
+            Some("team"),
+            "list",
+            serde_json::json!({}),
+        )
+        .await;
+        assert_eq!(list["isError"], false, "{list}");
+        assert_eq!(mcp_names(&list), vec!["w1".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn a_parent_filter_needs_one_workspace_and_an_existing_parent() {
+        let state = child_sandboxes_state().await;
+        put_parent_record(&state, "lead", &[], None, false).await;
+
+        let mut all_workspaces = list_children_request("lead", 100, String::new());
+        all_workspaces.workspace_scope = Some(openshell_core::proto::all_workspaces_selector());
+        let err = handle_list_sandboxes(&state, authed_request(all_workspaces))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::InvalidArgument);
+        assert!(
+            err.message()
+                .contains("a parent filter needs a single workspace")
+        );
+
+        let err = handle_list_sandboxes(
+            &state,
+            authed_request(list_children_request("missing", 100, String::new())),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::NotFound);
+    }
+
+    #[tokio::test]
+    async fn a_page_token_is_tied_to_the_parent_it_was_listed_for() {
+        let state = child_sandboxes_state().await;
+        let lead_id = put_parent_record(&state, "lead", &[], None, false).await;
+        let link = openshell_core::proto::SandboxParent {
+            name: "lead".to_string(),
+            id: lead_id.clone(),
+        };
+        for name in ["worker1", "worker2"] {
+            put_parent_record(&state, name, &[], Some(link.clone()), false).await;
+        }
+        let list = |parent: &str, token: String| {
+            handle_list_sandboxes(
+                &state,
+                authed_request(list_children_request(parent, 1, token)),
+            )
+        };
+
+        let unfiltered = list("", String::new()).await.unwrap().into_inner();
+        let err = list("lead", unfiltered.next_page_token).await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::InvalidArgument);
+
+        let filtered = list("lead", String::new()).await.unwrap().into_inner();
+        let err = list("", filtered.next_page_token.clone())
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::InvalidArgument);
+
+        // A new root under the same name is a different parent.
+        state
+            .store
+            .delete(Sandbox::object_type(), &lead_id)
+            .await
+            .unwrap();
+        put_parent_record(&state, "lead", &[], None, false).await;
+        let err = list("lead", filtered.next_page_token).await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::InvalidArgument);
+    }
+
+    #[tokio::test]
+    async fn detaching_a_provider_from_a_parent_detaches_it_from_its_children() {
+        let state = child_sandboxes_state().await;
+        let (_, worker_id) = lead_and_child_sharing_a_provider(&state).await;
+        let before = sandbox_spec(&state, &worker_id).await;
+
+        detach_from_lead(&state, "work-github").await;
+
+        // The child lost the provider in the same step, not in a later sync.
+        // The parent's policy did not change, so the child's copy is current
+        // and only the provider is removed, as a detach removes it.
+        let after = sandbox_spec(&state, &worker_id).await;
+        assert!(after.providers.is_empty());
+        assert_ne!(
+            after.provider_attachment_epoch, before.provider_attachment_epoch,
+            "the supervisor must see a new attachment epoch to drop the credential"
+        );
+        assert_eq!(latest_policy(&state, &worker_id).await.version, 1);
+    }
+
+    #[tokio::test]
+    async fn a_provider_a_parent_gets_back_does_not_return_to_its_children() {
+        let state = child_sandboxes_state().await;
+        let (_, worker_id) = lead_and_child_sharing_a_provider(&state).await;
+
+        detach_from_lead(&state, "work-github").await;
+        handle_attach_sandbox_provider(&state, attach_request("lead", "work-github"))
+            .await
+            .unwrap();
+
+        // The parent has the provider again; the child's grant stays revoked.
+        let worker = sandbox_record(&state, &worker_id).await;
+        assert!(worker.spec.as_ref().unwrap().providers.is_empty());
+        assert!(delivered_variables(&state, &worker).await.is_empty());
+        sync_all_children(&state).await.unwrap();
+        assert!(sandbox_spec(&state, &worker_id).await.providers.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_detach_from_a_parent_leaves_a_child_that_is_being_deleted_alone() {
+        let state = child_sandboxes_state().await;
+        let (_, worker_id) = lead_and_child_sharing_a_provider(&state).await;
+        let mut worker = sandbox_record(&state, &worker_id).await;
+        worker.set_phase(SandboxPhase::Deleting as i32);
+        state.store.put_message(&worker).await.unwrap();
+        let before = sandbox_record(&state, &worker_id).await;
+
+        detach_from_lead(&state, "work-github").await;
+
+        // Its record is not rewritten under its delete.
+        let after = sandbox_record(&state, &worker_id).await;
+        assert_eq!(after.get_resource_version(), before.get_resource_version());
+        assert_eq!(after.spec.as_ref().unwrap().providers, vec!["work-github"]);
+        // And it is served nothing its parent lost.
+        assert!(delivered_variables(&state, &after).await.is_empty());
+    }
+
+    /// The parent and every child that names the provider change in one
+    /// write. A child that does not name it is not written.
+    #[tokio::test]
+    async fn a_detach_from_a_parent_changes_the_parent_and_its_children_together() {
+        let state = child_sandboxes_state().await;
+        let (lead_id, worker_id) = lead_and_child_sharing_a_provider(&state).await;
+        let second_id = create_child(&state, "worker2", "lead")
+            .await
+            .object_id()
+            .to_string();
+        let link = openshell_core::proto::SandboxParent {
+            name: "lead".to_string(),
+            id: lead_id.clone(),
+        };
+        let without_id = put_parent_record(&state, "worker3", &[], Some(link), false).await;
+        let untouched = sandbox_record(&state, &without_id)
+            .await
+            .get_resource_version();
+
+        detach_from_lead(&state, "work-github").await;
+
+        for id in [&lead_id, &worker_id, &second_id] {
+            assert!(sandbox_spec(&state, id).await.providers.is_empty());
+        }
+        assert_eq!(
+            sandbox_record(&state, &without_id)
+                .await
+                .get_resource_version(),
+            untouched
+        );
+    }
+
+    /// A child's delete that starts after the detach read the child, and
+    /// before it writes, fails the whole write: no attachment changes, and the
+    /// child's record keeps the version its delete left, which the delete's
+    /// recovery checks. The detach then leaves that child out.
+    #[tokio::test]
+    async fn a_delete_that_starts_during_a_detach_keeps_its_record_and_fails_the_write() {
+        let state = child_sandboxes_state().await;
+        let (lead_id, worker_id) = lead_and_child_sharing_a_provider(&state).await;
+        let lead_version = sandbox_record(&state, &lead_id)
+            .await
+            .get_resource_version();
+
+        let plan = plan_provider_detach(
+            &state,
+            &lead_id,
+            0,
+            std::slice::from_ref(&worker_id),
+            "work-github",
+        )
+        .await
+        .unwrap();
+        // As a delete does: a version-checked write of the `Deleting` phase.
+        let planned_version = sandbox_record(&state, &worker_id)
+            .await
+            .get_resource_version();
+        let deleting = state
+            .store
+            .update_message_cas::<Sandbox, _>(&worker_id, planned_version, |sandbox| {
+                sandbox.set_phase(SandboxPhase::Deleting as i32);
+            })
+            .await
+            .unwrap();
+        assert_ne!(deleting.get_resource_version(), planned_version);
+
+        let refused = commit_provider_detach(&state, plan).await;
+        assert!(
+            matches!(
+                refused,
+                Err(crate::persistence::PersistenceError::Conflict { .. })
+            ),
+            "the write must fail as a whole"
+        );
+        let lead = sandbox_record(&state, &lead_id).await;
+        assert_eq!(lead.get_resource_version(), lead_version);
+        assert_eq!(lead.spec.as_ref().unwrap().providers, vec!["work-github"]);
+        let after = sandbox_record(&state, &worker_id).await;
+        assert_eq!(
+            after.get_resource_version(),
+            deleting.get_resource_version()
+        );
+        assert_eq!(after.spec.as_ref().unwrap().providers, vec!["work-github"]);
+
+        // Read again, the detach leaves the child that is being deleted out.
+        detach_from_lead(&state, "work-github").await;
+        assert!(sandbox_spec(&state, &lead_id).await.providers.is_empty());
+        let after = sandbox_record(&state, &worker_id).await;
+        assert_eq!(
+            after.get_resource_version(),
+            deleting.get_resource_version()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_stale_detach_from_a_parent_changes_no_child() {
+        let state = child_sandboxes_state().await;
+        let (lead_id, worker_id) = lead_and_child_sharing_a_provider(&state).await;
+        let current = sandbox_record(&state, &lead_id)
+            .await
+            .get_resource_version();
+
+        let err = handle_detach_sandbox_provider(
+            &state,
+            authed_request(DetachSandboxProviderRequest {
+                request_id: String::new(),
+                sandbox: "lead".to_string(),
+                workspace_scope: Some(default_scope()),
+                provider: "work-github".to_string(),
+                expected_resource_version: current + 1,
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Aborted, "{err}");
+        assert_eq!(
+            sandbox_spec(&state, &worker_id).await.providers,
+            vec!["work-github"]
+        );
+        assert_eq!(
+            sandbox_spec(&state, &lead_id).await.providers,
+            vec!["work-github"]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_detach_touches_no_child_with_child_sandboxes_off() {
+        let on = child_sandboxes_state().await;
+        let (_, worker_id) = lead_and_child_sharing_a_provider(&on).await;
+        // The same records on a gateway that has the setting off.
+        let mut off = test_server_state().await;
+        Arc::get_mut(&mut off).unwrap().store = on.store.clone();
+
+        detach_from_lead(&off, "work-github").await;
+
+        // The record keeps the name, and delivery still serves the child
+        // only what its parent has.
+        let worker = sandbox_record(&off, &worker_id).await;
+        assert_eq!(worker.spec.as_ref().unwrap().providers, vec!["work-github"]);
+        assert!(delivered_variables(&off, &worker).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_scan_detaches_a_provider_a_child_missed_losing() {
+        let state = child_sandboxes_state().await;
+        let (lead_id, worker_id) = lead_and_child_sharing_a_provider(&state).await;
+        lead_loses_providers_without_a_sync(&state, &lead_id).await;
+
+        sync_all_children(&state).await.unwrap();
+
+        assert!(sandbox_spec(&state, &worker_id).await.providers.is_empty());
+    }
+
+    /// Poll until `reached` holds, for at most five seconds.
+    async fn eventually<F, Fut>(mut reached: F)
+    where
+        F: FnMut() -> Fut,
+        Fut: Future<Output = bool>,
+    {
+        for _ in 0..500 {
+            if reached().await {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("not reached within 5 seconds");
+    }
+
+    async fn sandbox_record(state: &ServerState, sandbox_id: &str) -> Sandbox {
+        state
+            .store
+            .get_message::<Sandbox>(sandbox_id)
+            .await
+            .unwrap()
+            .unwrap()
+    }
+
+    async fn delivered_variables(state: &Arc<ServerState>, sandbox: &Sandbox) -> Vec<String> {
+        super::super::policy::build_provider_environment_snapshot(state, sandbox, true, true)
+            .await
+            .expect("provider environment")
+            .values
+            .into_iter()
+            .map(|value| value.name)
+            .collect()
+    }
+
+    /// Take a provider from the lead's record without any sync, as when the
+    /// sync after a detach is lost.
+    async fn lead_loses_providers_without_a_sync(state: &ServerState, lead_id: &str) {
+        let mut lead = sandbox_record(state, lead_id).await;
+        lead.spec.as_mut().unwrap().providers.clear();
+        state.store.put_message(&lead).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_child_loses_a_provider_its_parent_lost_at_its_next_build() {
+        let state = child_sandboxes_state().await;
+        let (lead_id, worker_id) = lead_and_child_sharing_a_provider(&state).await;
+        let worker = sandbox_record(&state, &worker_id).await;
+        assert!(
+            delivered_variables(&state, &worker)
+                .await
+                .contains(&"GITHUB_TOKEN".to_string())
+        );
+
+        lead_loses_providers_without_a_sync(&state, &lead_id).await;
+
+        // No sync ran: the child's record still names the provider, but its
+        // very next build serves none of it.
+        assert_eq!(
+            sandbox_spec(&state, &worker_id).await.providers,
+            vec!["work-github"]
+        );
+        assert!(delivered_variables(&state, &worker).await.is_empty());
+        let inputs = super::super::policy::load_sandbox_config_inputs(&state, worker.clone())
+            .await
+            .unwrap();
+        assert!(inputs.sandbox().spec.as_ref().unwrap().providers.is_empty());
+        let config = child_config(&state, &worker_id).await;
+        assert!(config.configuration_admitted);
+        assert!(
+            !provider_attached_for_delivery(&state, &worker, "work-github")
+                .await
+                .unwrap(),
+            "readiness reports the provider as not attached"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_detach_from_a_parent_rebuilds_a_push_mode_child_at_once() {
+        use openshell_core::proto::{SupervisorMessage, gateway_message, supervisor_message};
+
+        let mut state = child_sandboxes_state().await;
+        Arc::get_mut(&mut state)
+            .unwrap()
+            .config
+            .config_delivery_mode = openshell_core::config::ConfigDeliveryMode::Push;
+        let (_, worker_id) = lead_and_child_sharing_a_provider(&state).await;
+        let mut harness = crate::grpc::test_support::connect_supervisor_stream(
+            &state,
+            &worker_id,
+            crate::grpc::test_support::StreamFeatures::Apply,
+        )
+        .await
+        .unwrap();
+        let accepted = harness.inbound.message().await.unwrap().unwrap();
+        let Some(gateway_message::Payload::SessionAccepted(accepted)) = accepted.payload else {
+            panic!("expected SessionAccepted");
+        };
+        let bootstrap = accepted.bootstrap.expect("push bootstrap");
+        assert!(
+            bootstrap
+                .provider_environment
+                .as_ref()
+                .unwrap()
+                .values
+                .iter()
+                .any(|value| value.name == "GITHUB_TOKEN")
+        );
+        harness
+            .outbound
+            .send(SupervisorMessage {
+                payload: Some(supervisor_message::Payload::ConfigUpdateResult(
+                    crate::config_delivery::session::applied_result(&bootstrap),
+                )),
+            })
+            .await
+            .unwrap();
+        // The acknowledgement is recorded under the child's lock; live
+        // updates start once it is.
+        eventually(|| async {
+            !state
+                .supervisor_sessions
+                .config_update_in_flight(&worker_id, &accepted.session_id)
+        })
+        .await;
+        detach_from_lead(&state, "work-github").await;
+
+        // Acknowledge each update, as a supervisor does, until one without
+        // the credential arrives. Well under the 30 s re-check, so only the
+        // detach's own notification can explain it.
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let message = harness.inbound.message().await.unwrap().unwrap();
+                let Some(gateway_message::Payload::ConfigUpdate(update)) = message.payload else {
+                    continue;
+                };
+                harness
+                    .outbound
+                    .send(SupervisorMessage {
+                        payload: Some(supervisor_message::Payload::ConfigUpdateResult(
+                            crate::config_delivery::session::applied_result(&update),
+                        )),
+                    })
+                    .await
+                    .unwrap();
+                if update
+                    .provider_environment
+                    .unwrap()
+                    .values
+                    .iter()
+                    .all(|value| value.name != "GITHUB_TOKEN")
+                {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("the child is rebuilt at once, not at its 30 s re-check");
+        assert!(sandbox_spec(&state, &worker_id).await.providers.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_connecting_childs_first_configuration_lacks_a_provider_its_parent_lost() {
+        let state = child_sandboxes_state().await;
+        let (lead_id, worker_id) = lead_and_child_sharing_a_provider(&state).await;
+        // The record read when the child connected, before any sync.
+        let read_at_connect = sandbox_record(&state, &worker_id).await;
+        lead_loses_providers_without_a_sync(&state, &lead_id).await;
+
+        let bootstrap = crate::config_delivery::session::build_session_bootstrap(
+            &state,
+            &read_at_connect,
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+
+        assert!(bootstrap.config.sandbox_config.configuration_admitted);
+        assert!(
+            bootstrap
+                .config
+                .provider_environment
+                .values
+                .iter()
+                .all(|value| value.name != "GITHUB_TOKEN")
+        );
+    }
+
+    /// Replace the lead's policy through `UpdateConfig`, as a user does.
+    /// Returns the version written.
+    async fn update_lead_policy(
+        state: &Arc<ServerState>,
+        policy: openshell_core::proto::SandboxPolicy,
+    ) -> u32 {
+        super::super::policy::handle_update_config(
+            state,
+            authed_request(openshell_core::proto::UpdateConfigRequest {
+                sandbox: "lead".to_string(),
+                workspace_scope: Some(default_scope()),
+                policy: Some(policy),
+                ..Default::default()
+            }),
+        )
+        .await
+        .expect("the lead's policy is updated")
+        .into_inner()
+        .version
+    }
+
+    #[tokio::test]
+    async fn a_root_policy_update_reaches_its_child_before_the_call_returns() {
+        let state = child_sandboxes_state().await;
+        let (lead_id, worker_id) = lead_with_copied_child(&state).await;
+
+        update_lead_policy(&state, lead_policy(false)).await;
+
+        assert!(holds_parent_latest(&state, &worker_id, &lead_id).await);
+        let (child_policy, _) = super::super::policy::canonical_policy_record_identity(
+            &latest_policy(&state, &worker_id).await,
+        )
+        .unwrap();
+        assert!(child_policy.network_policies.contains_key("api"));
+    }
+
+    #[tokio::test]
+    async fn a_root_failing_to_load_its_policy_does_not_block_its_child() {
+        let state = child_sandboxes_state().await;
+        let (lead_id, worker_id) = lead_and_child_sharing_a_provider(&state).await;
+        let version = update_lead_policy(&state, lead_policy(false)).await;
+
+        super::super::policy::record_policy_apply_result(
+            &state,
+            &lead_id,
+            version,
+            false,
+            Some("invalid"),
+            "test",
+        )
+        .await
+        .unwrap();
+
+        let worker = sandbox_record(&state, &worker_id).await;
+        super::super::policy::load_sandbox_config_inputs(&state, worker.clone())
+            .await
+            .expect("the child's configuration builds");
+        let config = child_config(&state, &worker_id).await;
+        assert!(
+            config.configuration_admitted,
+            "{}",
+            config.configuration_error
+        );
+        assert!(config.policy.unwrap().network_policies.contains_key("api"));
+        assert!(holds_parent_latest(&state, &worker_id, &lead_id).await);
+        assert!(
+            delivered_variables(&state, &worker)
+                .await
+                .contains(&"GITHUB_TOKEN".to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn a_child_behind_its_root_is_served_and_the_scan_catches_it_up() {
+        let state = child_sandboxes_state().await;
+        let (lead_id, worker_id) = lead_with_copied_child(&state).await;
+        // Written straight to the store, so no handler copies it.
+        put_policy_revision_with_status(&state, &lead_id, 2, &lead_policy(false), "loaded").await;
+        // A nested wait on the lead's lock would time out and fail the scan.
+        state
+            .compute
+            .set_mutation_lock_timeout_for_tests(std::time::Duration::from_millis(50));
+
+        let config = child_config(&state, &worker_id).await;
+        assert!(
+            config.configuration_admitted,
+            "{}",
+            config.configuration_error
+        );
+        assert!(!config.policy.unwrap().network_policies.contains_key("api"));
+
+        sync_all_children(&state).await.unwrap();
+
+        let config = child_config(&state, &worker_id).await;
+        assert!(
+            config.configuration_admitted,
+            "{}",
+            config.configuration_error
+        );
+        assert!(config.policy.unwrap().network_policies.contains_key("api"));
+    }
+
+    #[tokio::test]
+    async fn a_root_policy_that_cannot_be_copied_leaves_children_on_their_last_copy() {
+        let state = child_sandboxes_state().await;
+        let (lead_id, worker_id) = lead_with_copied_child(&state).await;
+        let mut uncopyable = lead_policy(false);
+        let rule = uncopyable.network_policies.remove("api").unwrap();
+        uncopyable
+            .network_policies
+            .insert("_provider_github".to_string(), rule);
+        put_policy_revision_with_status(&state, &lead_id, 2, &uncopyable, "loaded").await;
+
+        sync_children(&state, &lead_id).await.unwrap_err();
+
+        assert_eq!(latest_policy(&state, &worker_id).await.version, 1);
+        let config = child_config(&state, &worker_id).await;
+        assert!(
+            config.configuration_admitted,
+            "{}",
+            config.configuration_error
+        );
+    }
+
+    #[tokio::test]
+    async fn setting_a_child_policy_is_refused_but_settings_are_allowed() {
+        let state = child_sandboxes_state().await;
+        put_lead_and_worker(&state).await;
+
+        let err = super::super::policy::handle_update_config(
+            &state,
+            authed_request(openshell_core::proto::UpdateConfigRequest {
+                sandbox: "worker1".to_string(),
+                workspace_scope: Some(default_scope()),
+                policy: Some(openshell_policy::restrictive_default_policy()),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::FailedPrecondition);
+        assert!(
+            err.message()
+                .contains("child sandboxes use their parent's policy"),
+            "{}",
+            err.message()
+        );
+
+        super::super::policy::handle_update_config(
+            &state,
+            authed_request(openshell_core::proto::UpdateConfigRequest {
+                sandbox: "worker1".to_string(),
+                workspace_scope: Some(default_scope()),
+                setting_key: openshell_core::settings::PROPOSAL_APPROVAL_MODE_KEY.to_string(),
+                setting_value: Some(openshell_core::proto::SettingValue {
+                    value: Some(openshell_core::proto::setting_value::Value::StringValue(
+                        "manual".to_string(),
+                    )),
+                }),
+                ..Default::default()
+            }),
+        )
+        .await
+        .expect("a child's settings can still be changed");
+    }
+
+    /// A sandbox's own supervisor writing back its policy with one extra
+    /// read-only path, as startup path enrichment does.
+    fn supervisor_write_back(
+        sandbox_id: &str,
+        name: &str,
+    ) -> Request<openshell_core::proto::UpdateConfigRequest> {
+        let mut policy = openshell_policy::restrictive_default_policy();
+        policy
+            .filesystem
+            .get_or_insert_with(Default::default)
+            .read_only
+            .push("/app".to_string());
+        sandbox_request(
+            sandbox_id,
+            openshell_core::proto::UpdateConfigRequest {
+                sandbox: name.to_string(),
+                workspace_scope: Some(default_scope()),
+                policy: Some(policy),
+                ..Default::default()
+            },
+        )
+    }
+
+    /// A request made by a sandbox's own supervisor.
+    fn sandbox_request<T>(sandbox_id: &str, inner: T) -> Request<T> {
+        use crate::auth::principal::{Principal, SandboxIdentitySource, SandboxPrincipal};
+        let mut request = Request::new(inner);
+        request
+            .extensions_mut()
+            .insert(Principal::Sandbox(SandboxPrincipal {
+                sandbox_id: sandbox_id.to_string(),
+                source: SandboxIdentitySource::BootstrapJwt {
+                    issuer: "openshell-gateway:test".to_string(),
+                    auth_epoch: None,
+                },
+                trust_domain: Some("openshell".to_string()),
+            }));
+        request
+    }
+
+    #[tokio::test]
+    async fn a_child_supervisor_write_back_is_accepted_and_dropped() {
+        let state = child_sandboxes_state().await;
+        let worker_id = put_lead_and_worker(&state).await;
+        let before = latest_policy(&state, &worker_id).await;
+
+        let response = super::super::policy::handle_update_config(
+            &state,
+            supervisor_write_back(&worker_id, "worker1"),
+        )
+        .await
+        .expect("the child's supervisor is answered OK")
+        .into_inner();
+
+        let after = latest_policy(&state, &worker_id).await;
+        assert_eq!(after.version, before.version, "no revision is written");
+        assert_eq!(after.policy_payload, before.policy_payload);
+        assert_eq!(i64::from(response.version), before.version);
+        assert_eq!(response.policy_hash, before.policy_hash);
+    }
+
+    #[tokio::test]
+    async fn a_root_supervisor_write_back_is_still_stored() {
+        let state = child_sandboxes_state().await;
+        let lead_id = put_parent_record(&state, "lead", &[], None, false).await;
+        let before = latest_policy(&state, &lead_id).await;
+
+        super::super::policy::handle_update_config(&state, supervisor_write_back(&lead_id, "lead"))
+            .await
+            .expect("a root's supervisor write-back is stored");
+
+        assert_eq!(
+            latest_policy(&state, &lead_id).await.version,
+            before.version + 1
+        );
+    }
+
+    /// A root `lead` with a child `worker1` created through the API, so the
+    /// child's v1 is a copy of the lead's v1. Returns both ids.
+    async fn lead_with_copied_child(state: &Arc<ServerState>) -> (String, String) {
+        let lead_id = put_parent_record(state, "lead", &[], None, false).await;
+        let worker = create_child(state, "worker1", "lead").await;
+        (lead_id, worker.object_id().to_string())
+    }
+
+    /// Whether a child's latest revision is a copy of its parent's latest.
+    async fn holds_parent_latest(state: &ServerState, child_id: &str, parent_id: &str) -> bool {
+        let parent = ParentPolicyCopy::of(&latest_policy(state, parent_id).await).unwrap();
+        let (_, child_hash) = super::super::policy::canonical_policy_record_identity(
+            &latest_policy(state, child_id).await,
+        )
+        .unwrap();
+        child_hash == parent.hash
+    }
+
+    #[tokio::test]
+    async fn sync_children_copies_the_root_latest_policy_once() {
+        let state = child_sandboxes_state().await;
+        let (lead_id, worker_id) = lead_with_copied_child(&state).await;
+        put_policy_revision_with_status(&state, &lead_id, 2, &lead_policy(false), "pending").await;
+
+        sync_children(&state, &lead_id).await.unwrap();
+        sync_children(&state, &lead_id).await.unwrap();
+
+        assert_eq!(
+            latest_policy(&state, &worker_id).await.version,
+            2,
+            "two syncs write one revision"
+        );
+        assert!(holds_parent_latest(&state, &worker_id, &lead_id).await);
+    }
+
+    /// A Cedar policy that permits one network endpoint.
+    #[cfg(feature = "experimental")]
+    fn cedar_policy_permitting(endpoint: &str) -> openshell_core::proto::SandboxPolicy {
+        openshell_core::proto::SandboxPolicy {
+            version: 1,
+            cedar_policy: Some(openshell_core::proto::CedarPolicy {
+                source: format!(
+                    "permit(principal, action == Sandbox::Action::\"NetworkConnect\", resource == Sandbox::NetworkEndpoint::\"{endpoint}\");"
+                ),
+            }),
+            ..Default::default()
+        }
+    }
+
+    /// The Cedar source a sandbox is served, when its supervisor does or does
+    /// not support Cedar.
+    #[cfg(feature = "experimental")]
+    async fn served_cedar_source(
+        state: &Arc<ServerState>,
+        sandbox_id: &str,
+        name: &str,
+        supervisor_supports_cedar: bool,
+    ) -> Result<String, Status> {
+        super::super::policy::handle_get_sandbox_config(
+            state,
+            sandbox_request(
+                sandbox_id,
+                openshell_core::proto::GetSandboxConfigRequest {
+                    name: name.to_string(),
+                    workspace_scope: Some(default_scope()),
+                    supported_capabilities: openshell_core::extension_protocol::capabilities_if(
+                        openshell_core::extension_protocol::POLICY_CEDAR_V1,
+                        supervisor_supports_cedar,
+                    ),
+                },
+            ),
+        )
+        .await
+        .map(|config| {
+            config
+                .into_inner()
+                .policy
+                .map(|policy| policy.cedar_source().to_string())
+                .unwrap_or_default()
+        })
+    }
+
+    #[cfg(feature = "experimental")]
+    #[tokio::test]
+    async fn a_child_copies_and_follows_its_parents_cedar_policy() {
+        let state = child_sandboxes_state().await;
+        // A parent whose only policy is Cedar: a sandbox keeps one format.
+        let lead_id = uuid::Uuid::new_v4().to_string();
+        let lead = Sandbox {
+            metadata: Some(ObjectMeta {
+                id: lead_id.clone(),
+                name: "lead".to_string(),
+                workspace: "default".to_string(),
+                ..Default::default()
+            }),
+            spec: Some(SandboxSpec::default()),
+            ..Default::default()
+        };
+        state.store.put_message(&lead).await.unwrap();
+        let first = cedar_policy_permitting("api.github.com:443");
+        put_policy_revision_with_status(&state, &lead_id, 1, &first, "loaded").await;
+
+        let worker_id = create_child(&state, "worker1", "lead")
+            .await
+            .object_id()
+            .to_string();
+
+        // The child's first revision is its parent's Cedar policy, and it is
+        // served as Cedar under the rule every sandbox has: only to a
+        // supervisor that supports Cedar.
+        assert!(holds_parent_latest(&state, &worker_id, &lead_id).await);
+        let served = served_cedar_source(&state, &worker_id, "worker1", true)
+            .await
+            .unwrap();
+        assert!(served.contains("api.github.com:443"), "{served}");
+        let refused = served_cedar_source(&state, &worker_id, "worker1", false)
+            .await
+            .unwrap_err();
+        assert_eq!(refused.code(), tonic::Code::Unimplemented);
+
+        // The parent's next Cedar revision reaches the child the same way.
+        let second = cedar_policy_permitting("pypi.org:443");
+        put_policy_revision_with_status(&state, &lead_id, 2, &second, "pending").await;
+        sync_children(&state, &lead_id).await.unwrap();
+
+        assert!(holds_parent_latest(&state, &worker_id, &lead_id).await);
+        let served = served_cedar_source(&state, &worker_id, "worker1", true)
+            .await
+            .unwrap();
+        assert!(served.contains("pypi.org:443"), "{served}");
+        assert!(!served.contains("api.github.com:443"), "{served}");
+    }
+
+    #[tokio::test]
+    async fn the_scan_catches_up_the_children_of_every_root() {
+        let state = child_sandboxes_state().await;
+        let mut pairs = Vec::new();
+        for (lead, worker) in [("lead", "worker1"), ("lead2", "worker2")] {
+            let lead_id = put_parent_record(&state, lead, &[], None, false).await;
+            let worker_id = create_child(&state, worker, lead)
+                .await
+                .object_id()
+                .to_string();
+            put_policy_revision_with_status(&state, &lead_id, 2, &lead_policy(false), "loaded")
+                .await;
+            pairs.push((lead_id, worker_id));
+        }
+
+        sync_all_children(&state).await.unwrap();
+
+        for (lead_id, worker_id) in pairs {
+            assert!(holds_parent_latest(&state, &worker_id, &lead_id).await);
+        }
+    }
+
+    #[tokio::test]
+    async fn one_child_failing_to_sync_does_not_hold_back_its_siblings() {
+        let state = child_sandboxes_state().await;
+        let lead_id = put_parent_record(&state, "lead", &[], None, false).await;
+        let stuck_id = create_child(&state, "worker1", "lead")
+            .await
+            .object_id()
+            .to_string();
+        let free_id = create_child(&state, "worker2", "lead")
+            .await
+            .object_id()
+            .to_string();
+        put_policy_revision_with_status(&state, &lead_id, 2, &lead_policy(false), "loaded").await;
+        state
+            .compute
+            .set_mutation_lock_timeout_for_tests(std::time::Duration::from_millis(50));
+        // Another task holds the stuck child's lock until the sync is done.
+        let (held_tx, held_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel::<()>();
+        let holder = {
+            let state = Arc::clone(&state);
+            let stuck_id = stuck_id.clone();
+            tokio::spawn(async move {
+                let _guard = state
+                    .compute
+                    .mutation_guard(MutationScope::sandbox("default", &stuck_id))
+                    .await
+                    .unwrap();
+                held_tx.send(()).unwrap();
+                let _ = release_rx.await;
+            })
+        };
+        held_rx.await.unwrap();
+
+        let err = sync_children(&state, &lead_id).await.unwrap_err();
+        release_tx.send(()).unwrap();
+        holder.await.unwrap();
+        assert!(
+            err.message().contains("1 child sandbox"),
+            "{}",
+            err.message()
+        );
+
+        assert_eq!(latest_policy(&state, &stuck_id).await.version, 1);
+        assert!(holds_parent_latest(&state, &free_id, &lead_id).await);
+    }
+
+    #[tokio::test]
+    async fn a_synced_copy_matches_a_copy_made_at_create() {
+        let state = child_sandboxes_state().await;
+        let lead_id = put_parent_record(&state, "lead", &[], None, false).await;
+        // A marker the gateway stamps at delivery; a copy must clear it.
+        let mut policy = lead_policy(false);
+        policy.network_policies.get_mut("api").unwrap().endpoints[0].provider_credentialed = true;
+        put_policy_revision_with_status(&state, &lead_id, 2, &policy, "loaded").await;
+        let created_id = create_child(&state, "worker1", "lead")
+            .await
+            .object_id()
+            .to_string();
+        // A child whose history was not copied from this parent.
+        let link = openshell_core::proto::SandboxParent {
+            name: "lead".to_string(),
+            id: lead_id.clone(),
+        };
+        let synced_id = put_parent_record(&state, "worker2", &[], Some(link), false).await;
+
+        sync_children(&state, &lead_id).await.unwrap();
+
+        let created = latest_policy(&state, &created_id).await;
+        let synced = latest_policy(&state, &synced_id).await;
+        assert_eq!(created.version, 1, "the sync leaves the current copy alone");
+        assert_eq!(synced.version, 2);
+        assert_eq!(synced.policy_hash, created.policy_hash);
+        assert_eq!(synced.policy_payload, created.policy_payload);
+    }
+
+    /// A parent policy the child cannot load: it binds a credential from a
+    /// provider the child does not have.
+    fn unloadable_on_child() -> openshell_core::proto::SandboxPolicy {
+        let mut policy = lead_policy(false);
+        let endpoint = &mut policy.network_policies.get_mut("api").unwrap().endpoints[0];
+        endpoint.protocol = "rest".to_string();
+        endpoint.access = openshell_core::proto::NetworkAccessPreset::Full as i32;
+        endpoint.credential_binding = Some(openshell_core::proto::NetworkCredentialBinding {
+            provider: "work-cloud".to_string(),
+        });
+        policy
+    }
+
+    /// The configuration a child's own supervisor receives.
+    async fn child_config(
+        state: &Arc<ServerState>,
+        child_id: &str,
+    ) -> openshell_core::proto::GetSandboxConfigResponse {
+        super::super::policy::handle_get_sandbox_config(
+            state,
+            sandbox_request(
+                child_id,
+                openshell_core::proto::GetSandboxConfigRequest {
+                    name: "worker1".to_string(),
+                    workspace_scope: Some(default_scope()),
+                    supported_capabilities: Vec::new(),
+                },
+            ),
+        )
+        .await
+        .expect("the child receives a configuration, not an error")
+        .into_inner()
+    }
+
+    /// A child copies its root's latest revision whatever its status, so a
+    /// revision must keep its policy when it is superseded or fails.
+    #[tokio::test]
+    async fn a_superseded_or_failed_revision_keeps_its_policy() {
+        let state = child_sandboxes_state().await;
+        let lead_id = put_parent_record(&state, "lead", &[], None, false).await;
+        put_policy_revision_with_status(&state, &lead_id, 2, &lead_policy(false), "failed").await;
+        state
+            .store
+            .supersede_older_policies(&lead_id, 3)
+            .await
+            .unwrap();
+
+        for (version, status) in [(1, "superseded"), (2, "failed")] {
+            let record = state
+                .store
+                .get_policy_by_version(&lead_id, version)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(record.status, status);
+            assert!(
+                ParentPolicyCopy::of(&record).is_ok(),
+                "v{version} still decodes"
+            );
+        }
+        let failed = state
+            .store
+            .get_policy_by_version(&lead_id, 2)
+            .await
+            .unwrap()
+            .unwrap();
+        let (policy, _) = super::super::policy::canonical_policy_record_identity(&failed).unwrap();
+        assert!(policy.network_policies.contains_key("api"));
+    }
+
+    #[tokio::test]
+    async fn children_fail_closed_even_when_the_gateway_retains_the_last_valid_policy() {
+        let mut state = child_sandboxes_state().await;
+        Arc::get_mut(&mut state)
+            .unwrap()
+            .config
+            .policy_validation_failure_mode =
+            openshell_core::PolicyValidationFailureMode::RetainLastValid;
+        let (lead_id, worker_id) = lead_with_copied_child(&state).await;
+        put_policy_revision_with_status(&state, &lead_id, 2, &unloadable_on_child(), "loaded")
+            .await;
+        sync_children(&state, &lead_id).await.unwrap();
+
+        let config = child_config(&state, &worker_id).await;
+        assert!(!config.configuration_admitted);
+        assert!(
+            config
+                .configuration_error
+                .contains("repair credential bindings"),
+            "{}",
+            config.configuration_error
+        );
+        assert_eq!(config.policy_validation_failure_mode, "fail_closed");
+
+        let lead_config = super::super::policy::handle_get_sandbox_config(
+            &state,
+            sandbox_request(
+                &lead_id,
+                openshell_core::proto::GetSandboxConfigRequest {
+                    name: "lead".to_string(),
+                    workspace_scope: Some(default_scope()),
+                    supported_capabilities: Vec::new(),
+                },
+            ),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        assert_eq!(
+            lead_config.policy_validation_failure_mode,
+            "retain_last_valid"
+        );
+    }
+
+    #[tokio::test]
+    async fn child_proposals_are_rejected_and_not_stored() {
+        let state = child_sandboxes_state().await;
+        let worker_id = put_lead_and_worker(&state).await;
+
+        let response = super::super::policy::handle_submit_policy_analysis(
+            &state,
+            authed_request(openshell_core::proto::SubmitPolicyAnalysisRequest {
+                workspace_scope: Some(default_scope()),
+                name: "worker1".to_string(),
+                analysis_mode: "agent_authored".to_string(),
+                proposed_chunks: vec![openshell_core::proto::PolicyChunk {
+                    rule_name: "api".to_string(),
+                    proposed_rule: lead_policy(false).network_policies.remove("api"),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+        )
+        .await
+        .expect("the submission itself succeeds")
+        .into_inner();
+
+        assert_eq!(response.accepted_chunks, 0);
+        assert_eq!(response.rejected_chunks, 1);
+        assert!(
+            response.rejection_reasons[0].contains("child sandboxes use their parent's policy"),
+            "{:?}",
+            response.rejection_reasons
+        );
+        let stored = state
+            .store
+            .list_draft_chunks(&worker_id, None)
+            .await
+            .unwrap();
+        assert!(stored.is_empty(), "a child's proposal must not be stored");
+    }
+
+    #[tokio::test]
+    async fn approving_a_proposal_on_a_child_is_refused() {
+        let state = child_sandboxes_state().await;
+        put_lead_and_worker(&state).await;
+
+        let err = super::super::policy::handle_approve_draft_chunk(
+            &state,
+            authed_request(openshell_core::proto::ApproveDraftChunkRequest {
+                sandbox: "worker1".to_string(),
+                workspace_scope: Some(default_scope()),
+                chunk_id: "chunk-1".to_string(),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::FailedPrecondition);
+        assert!(
+            err.message()
+                .contains("child sandboxes use their parent's policy"),
+            "{}",
+            err.message()
+        );
+    }
+
+    #[tokio::test]
+    async fn attaching_a_provider_the_parent_lacks_to_a_child_is_refused() {
+        let state = child_sandboxes_state().await;
+        put_lead_and_worker(&state).await;
+
+        let err = handle_attach_sandbox_provider(
+            &state,
+            authed_request(AttachSandboxProviderRequest {
+                request_id: String::new(),
+                sandbox: "worker1".to_string(),
+                workspace_scope: Some(default_scope()),
+                provider: "work-github".to_string(),
+                expected_resource_version: 0,
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::FailedPrecondition);
+        assert!(
+            err.message()
+                .contains("provider 'work-github' is not attached to parent 'lead'"),
+            "{}",
+            err.message()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_child_being_deleted_keeps_its_slot_until_its_record_is_gone() {
+        let state = child_sandboxes_state_with_limit(2).await;
+        let lead_id = put_parent_record(&state, "lead", &[], None, false).await;
+        let link = openshell_core::proto::SandboxParent {
+            name: "lead".to_string(),
+            id: lead_id,
+        };
+        put_parent_record(&state, "worker1", &[], Some(link.clone()), false).await;
+        let leaving = put_parent_record(&state, "worker2", &[], Some(link), true).await;
+        let create = || {
+            handle_create_sandbox(
+                &state,
+                authed_request(child_request("worker3", "lead", SandboxSpec::default())),
+            )
+        };
+
+        let err = create().await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::ResourceExhausted);
+        assert_eq!(
+            err.message(),
+            "sandbox 'lead' has reached its limit of 2 children, \
+             1 of them still being deleted; try again shortly"
+        );
+
+        // The driver finished removing it, so its record is gone.
+        state
+            .store
+            .delete(Sandbox::object_type(), &leaving)
+            .await
+            .unwrap();
+        create()
+            .await
+            .expect("the slot is free once the delete finishes");
+    }
+
+    #[tokio::test]
+    async fn create_child_sandbox_stops_at_the_limit() {
+        let state = child_sandboxes_state_with_limit(2).await;
+        put_parent_record(&state, "lead", &[], None, false).await;
+        put_parent_record(&state, "other-lead", &[], None, false).await;
+
+        for name in ["worker1", "worker2"] {
+            handle_create_sandbox(
+                &state,
+                authed_request(child_request(name, "lead", SandboxSpec::default())),
+            )
+            .await
+            .expect("a child under the limit is created");
+        }
+        let err = handle_create_sandbox(
+            &state,
+            authed_request(child_request("worker3", "lead", SandboxSpec::default())),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::ResourceExhausted);
+        assert!(
+            err.message()
+                .contains("sandbox 'lead' has reached its limit of 2 children"),
+            "{}",
+            err.message()
+        );
+
+        // Each parent has its own limit.
+        handle_create_sandbox(
+            &state,
+            authed_request(child_request(
+                "worker4",
+                "other-lead",
+                SandboxSpec::default(),
+            )),
+        )
+        .await
+        .expect("another parent's children do not count");
+    }
+
+    #[tokio::test]
+    async fn create_child_sandbox_with_zero_limit_is_refused() {
+        let state = child_sandboxes_state_with_limit(0).await;
+        put_parent_record(&state, "lead", &[], None, false).await;
+
+        let err = handle_create_sandbox(
+            &state,
+            authed_request(child_request("worker1", "lead", SandboxSpec::default())),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::ResourceExhausted);
+    }
+
+    #[tokio::test]
+    async fn concurrent_child_creates_never_exceed_the_limit() {
+        let state = child_sandboxes_state_with_limit(3).await;
+        put_parent_record(&state, "lead", &[], None, false).await;
+
+        let creates = (0..8).map(|index| {
+            let state = state.clone();
+            tokio::spawn(async move {
+                handle_create_sandbox(
+                    &state,
+                    authed_request(child_request(
+                        &format!("worker{index}"),
+                        "lead",
+                        SandboxSpec::default(),
+                    )),
+                )
+                .await
+            })
+        });
+        let successes = future::join_all(creates)
+            .await
+            .into_iter()
+            .filter_map(|joined| joined.expect("create task").ok())
+            .count();
+        assert_eq!(successes, 3);
+    }
+
+    #[tokio::test]
+    async fn create_child_sandbox_is_refused_when_disabled() {
+        let state = test_server_state().await;
+        put_parent_record(&state, "lead", &[], None, false).await;
+
+        let err = handle_create_sandbox(
+            &state,
+            authed_request(child_request("worker1", "lead", SandboxSpec::default())),
+        )
+        .await
+        .unwrap_err();
+
+        assert_eq!(err.code(), tonic::Code::FailedPrecondition);
+        assert!(err.message().contains("child sandboxes are disabled"));
+    }
+
+    #[tokio::test]
+    async fn listing_children_is_refused_when_disabled() {
+        let state = test_server_state().await;
+        put_parent_record(&state, "lead", &[], None, false).await;
+
+        let err = handle_list_sandboxes(
+            &state,
+            authed_request(list_children_request("lead", 100, String::new())),
+        )
+        .await
+        .unwrap_err();
+
+        assert_eq!(err.code(), tonic::Code::FailedPrecondition);
+        assert!(err.message().contains("child sandboxes are disabled"));
+    }
+
+    #[tokio::test]
+    async fn create_child_sandbox_refuses_an_invalid_parent_or_request() {
+        let state = child_sandboxes_state().await;
+        let lead_id = put_parent_record(&state, "lead", &["work-github"], None, false).await;
+        put_parent_record(
+            &state,
+            "worker1",
+            &[],
+            Some(openshell_core::proto::SandboxParent {
+                name: "lead".to_string(),
+                id: lead_id,
+            }),
+            false,
+        )
+        .await;
+        put_parent_record(&state, "leaving", &[], None, true).await;
+        // Created with --no-keep: the gateway deletes it when its command ends.
+        let once_id = put_parent_record(&state, "once", &[], None, false).await;
+        let mut once = state
+            .store
+            .get_message::<Sandbox>(&once_id)
+            .await
+            .unwrap()
+            .unwrap();
+        once.metadata.as_mut().unwrap().annotations.insert(
+            "openshell.nvidia.com/retention".to_string(),
+            "ephemeral".to_string(),
+        );
+        state.store.put_message(&once).await.unwrap();
+
+        let cases = [
+            // The same code `ListSandboxes{parent}` returns for a missing parent.
+            (
+                "missing",
+                SandboxSpec::default(),
+                tonic::Code::NotFound,
+                "parent sandbox 'missing' not found",
+            ),
+            (
+                "once",
+                SandboxSpec::default(),
+                tonic::Code::FailedPrecondition,
+                "it cannot have children",
+            ),
+            (
+                "leaving",
+                SandboxSpec::default(),
+                tonic::Code::FailedPrecondition,
+                "parent sandbox 'leaving' is being deleted",
+            ),
+            (
+                "worker1",
+                SandboxSpec::default(),
+                tonic::Code::FailedPrecondition,
+                "only one level of child sandboxes is supported",
+            ),
+            (
+                "lead",
+                SandboxSpec {
+                    policy: Some(openshell_core::proto::SandboxPolicy::default()),
+                    ..Default::default()
+                },
+                tonic::Code::InvalidArgument,
+                "a child sandbox uses its parent's policy",
+            ),
+            (
+                "lead",
+                SandboxSpec {
+                    providers: vec!["work-slack".to_string()],
+                    ..Default::default()
+                },
+                tonic::Code::FailedPrecondition,
+                "provider 'work-slack' is not attached to parent 'lead'",
+            ),
+        ];
+        for (parent, spec, code, message) in cases {
+            let err = handle_create_sandbox(
+                &state,
+                authed_request(child_request("nested", parent, spec)),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err.code(), code, "{parent}: {}", err.message());
+            assert!(
+                err.message().contains(message),
+                "{parent}: {}",
+                err.message()
+            );
+        }
+    }
+
     #[tokio::test]
     async fn create_sandbox_rejects_a_provider_whose_profile_is_absent() {
         let state = test_server_state().await;
@@ -7676,6 +11522,7 @@ mod tests {
         let err = handle_create_sandbox(
             &state,
             authed_request(CreateSandboxRequest {
+                parent: String::new(),
                 request_id: String::new(),
                 name: "orphan-sandbox".to_string(),
                 spec: Some(SandboxSpec {
@@ -7758,6 +11605,7 @@ mod tests {
         let err = handle_create_sandbox(
             &state,
             authed_request(CreateSandboxRequest {
+                parent: String::new(),
                 request_id: String::new(),
                 name: "reserved-policy-key".to_string(),
                 spec: Some(SandboxSpec {
@@ -8158,6 +12006,7 @@ mod tests {
         let response = handle_create_sandbox(
             &state,
             authed_request(CreateSandboxRequest {
+                parent: String::new(),
                 request_id: String::new(),
                 name: "annotated".to_string(),
                 spec: Some(SandboxSpec::default()),
@@ -8218,6 +12067,7 @@ mod tests {
         let err = handle_create_sandbox(
             &state,
             authed_request(CreateSandboxRequest {
+                parent: String::new(),
                 request_id: String::new(),
                 name: "reserved".to_string(),
                 spec: Some(SandboxSpec::default()),
@@ -8543,6 +12393,7 @@ mod tests {
         let response = handle_create_sandbox(
             &state,
             authed_request(CreateSandboxRequest {
+                parent: String::new(),
                 request_id: String::new(),
                 name: "partial-id".to_string(),
                 spec: Some(SandboxSpec {
@@ -8614,6 +12465,7 @@ mod tests {
         let response = handle_create_sandbox(
             &state,
             authed_request(CreateSandboxRequest {
+                parent: String::new(),
                 request_id: String::new(),
                 name: "kube-partial-id".to_string(),
                 spec: Some(SandboxSpec {
@@ -8710,6 +12562,7 @@ mod tests {
         let err = handle_create_sandbox(
             &state,
             authed_request(CreateSandboxRequest {
+                parent: String::new(),
                 request_id: String::new(),
                 name: "bad-label".to_string(),
                 spec: Some(SandboxSpec::default()),
@@ -8751,6 +12604,7 @@ mod tests {
             handle_create_sandbox(
                 &task_state,
                 authed_request(CreateSandboxRequest {
+                    parent: String::new(),
                     request_id: String::new(),
                     name: "guarded-create".to_string(),
                     spec: Some(SandboxSpec {
@@ -9408,6 +13262,7 @@ mod tests {
         let created = handle_create_sandbox(
             &state,
             authed_request(CreateSandboxRequest {
+                parent: String::new(),
                 request_id: String::new(),
                 name: "from-template".to_string(),
                 spec: Some(SandboxSpec {
@@ -9503,6 +13358,7 @@ mod tests {
         let created = handle_create_sandbox(
             &state,
             authed_request(CreateSandboxRequest {
+                parent: String::new(),
                 request_id: String::new(),
                 name: "from-template".to_string(),
                 spec: Some(SandboxSpec::default()),
@@ -9557,6 +13413,7 @@ mod tests {
         let created = handle_create_sandbox(
             &state,
             authed_request(CreateSandboxRequest {
+                parent: String::new(),
                 request_id: String::new(),
                 name: "from-template".to_string(),
                 spec: Some(SandboxSpec::default()),
@@ -9598,6 +13455,7 @@ mod tests {
         let err = handle_create_sandbox(
             &state,
             authed_request(CreateSandboxRequest {
+                parent: String::new(),
                 request_id: String::new(),
                 name: "from-corrupt".to_string(),
                 spec: Some(SandboxSpec::default()),
@@ -9637,6 +13495,7 @@ mod tests {
         let err = handle_create_sandbox(
             &state,
             authed_request(CreateSandboxRequest {
+                parent: String::new(),
                 request_id: String::new(),
                 name: "bad-template-create".to_string(),
                 spec: Some(SandboxSpec {
@@ -9667,6 +13526,7 @@ mod tests {
         let err = handle_create_sandbox(
             &state,
             authed_request(CreateSandboxRequest {
+                parent: String::new(),
                 request_id: String::new(),
                 name: "bad-template-create".to_string(),
                 spec: Some(SandboxSpec::default()),
@@ -9694,6 +13554,7 @@ mod tests {
         let err = handle_create_sandbox(
             &state,
             authed_request(CreateSandboxRequest {
+                parent: String::new(),
                 request_id: String::new(),
                 name: "bad-template-create".to_string(),
                 spec: Some(SandboxSpec {
@@ -9724,6 +13585,7 @@ mod tests {
         let err = handle_create_sandbox(
             &state,
             authed_request(CreateSandboxRequest {
+                parent: String::new(),
                 request_id: String::new(),
                 name: "bad-direct-create".to_string(),
                 spec: Some(SandboxSpec {
@@ -10717,6 +14579,7 @@ mod tests {
                 page_size: 100,
                 page_token: String::new(),
                 label_selector: String::new(),
+                parent: String::new(),
                 workspace_scope: Some(openshell_core::proto::workspace_selector(
                     "default".to_string(),
                 )),
@@ -10735,6 +14598,7 @@ mod tests {
                 page_size: 100,
                 page_token: String::new(),
                 label_selector: String::new(),
+                parent: String::new(),
                 workspace_scope: Some(openshell_core::proto::workspace_selector(
                     "beta".to_string(),
                 )),
@@ -10760,6 +14624,7 @@ mod tests {
                 page_size: 100,
                 page_token: String::new(),
                 label_selector: String::new(),
+                parent: String::new(),
                 workspace_scope: Some(openshell_core::proto::workspace_selector(
                     "default".to_string(),
                 )),
@@ -10805,6 +14670,7 @@ mod tests {
                 page_size: 100,
                 page_token: String::new(),
                 label_selector: String::new(),
+                parent: String::new(),
                 workspace_scope: Some(openshell_core::proto::all_workspaces_selector()),
             }),
         )
@@ -10818,6 +14684,7 @@ mod tests {
                 page_size: 1,
                 page_token: String::new(),
                 label_selector: String::new(),
+                parent: String::new(),
                 workspace_scope: Some(openshell_core::proto::all_workspaces_selector()),
             }),
         )
@@ -10832,6 +14699,7 @@ mod tests {
                 page_size: 100,
                 page_token: first_page.next_page_token,
                 label_selector: String::new(),
+                parent: String::new(),
                 workspace_scope: Some(openshell_core::proto::all_workspaces_selector()),
             }),
         )

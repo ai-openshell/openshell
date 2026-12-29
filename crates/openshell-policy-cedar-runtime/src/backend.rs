@@ -63,6 +63,11 @@ impl PolicyBackend for CedarOnlyEngine {
         self.middleware()
             .generation_guard(self.middleware().current_generation())
     }
+    fn decision_generation(&self, _guard: &PolicyGenerationGuard) -> u64 {
+        // The configuration guard pins the middleware generation; Cedar
+        // decisions report Cedar's own generation.
+        PolicyBackend::current_generation(self)
+    }
     fn binary_identity_required(&self) -> bool {
         true
     }
@@ -82,7 +87,7 @@ impl PolicyBackend for CedarOnlyEngine {
         self.fail_closed_reason()
     }
     fn endpoint_credential_guards(&self, input: &NetworkInput) -> Result<Vec<EndpointConfig>> {
-        self.credential_guards(&input.host, input.port)
+        self.credential_guards_for_input(input)
     }
     fn middleware_generation(&self) -> u64 {
         self.middleware().current_generation()
@@ -96,8 +101,10 @@ impl PolicyBackend for CedarOnlyEngine {
     fn middleware_runner(&self) -> Result<ChainRunner> {
         self.middleware().runner()
     }
-    fn replace_middleware_registry(&self, registry: MiddlewareRegistry) -> Result<()> {
-        self.middleware().replace_registry(registry)
+    fn replace_middleware_registry(&self, registry: MiddlewareRegistry) -> Result<u64> {
+        // A registry swap advances the middleware generation, not Cedar's.
+        self.middleware().replace_registry(registry)?;
+        Ok(PolicyBackend::current_generation(self))
     }
     fn passthrough_snapshot(&self) -> Result<Option<ActiveMiddleware>> {
         self.middleware().snapshot().map(Some)
@@ -159,6 +166,13 @@ impl RequestPolicy for CedarRequestPolicy {
         request: &L7RequestInfo,
     ) -> Result<L7Decision> {
         self.l7.evaluate_request(ctx, request)
+    }
+    fn rest_query_rules_apply(
+        &self,
+        _ctx: &L7PolicyContext,
+        _request: &L7RequestInfo,
+    ) -> Result<bool> {
+        self.l7.reads_http_query()
     }
     fn admitted_token_grant_owners(
         &self,

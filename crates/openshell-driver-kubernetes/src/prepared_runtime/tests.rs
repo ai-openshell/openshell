@@ -31,6 +31,7 @@ fn bootstrap() -> PreparedRuntimeBootstrap {
         pod_uid: "pod-uid-1".into(),
         secret_name: "warm-bootstrap-1".into(),
         session_id: SandboxSessionId::new(),
+        member: None,
     }
 }
 
@@ -80,6 +81,7 @@ fn spec(
         )
         .unwrap(),
         child_env: HashMap::new(),
+        protected_ports: Vec::new(),
     }
 }
 
@@ -156,7 +158,7 @@ impl InstancePlacement for Placement {
     fn recorded(&self) -> PlacementFuture<BTreeMap<String, i64>> {
         panic!("recovery")
     }
-    fn record_recovered(&self, _: SandboxInstanceAssignment) -> PlacementFuture {
+    fn record_recovered(&self, _: SandboxInstanceAssignment, _: Option<String>) -> PlacementFuture {
         panic!("recovery")
     }
 }

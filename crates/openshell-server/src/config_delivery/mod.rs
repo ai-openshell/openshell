@@ -158,6 +158,7 @@ enum PeerNotifyTarget {
     Sandbox(String),
     /// Scope notification for every peer gateway.
     Peers(FanoutScope),
+    Discovery(Option<String>),
 }
 
 impl ConfigDelivery {
@@ -229,6 +230,21 @@ pub fn publish_sandbox(state: &Arc<ServerState>, sandbox_id: &str) {
     // session that is still connecting.
     if !state.config_delivery.publish_sandbox(sandbox_id) && !state.store.is_single_replica() {
         notify_peer(state, PeerNotifyTarget::Sandbox(sandbox_id.to_string()));
+    }
+}
+
+/// Invalidate local discovery views and coalesce authenticated notifications to
+/// every peer, including peers that own no configuration-push sessions.
+pub fn discovery_changed(state: &Arc<ServerState>, workspace: Option<&str>) {
+    if !state.config.supervisor_app_listener.enabled {
+        return;
+    }
+    state.discovery.invalidate(workspace);
+    if !state.store.is_single_replica() {
+        notify_peer(
+            state,
+            PeerNotifyTarget::Discovery(workspace.map(str::to_string)),
+        );
     }
 }
 
@@ -606,7 +622,23 @@ async fn run_peer_notifies(state: Arc<ServerState>, target: PeerNotifyTarget) {
                     state.config_delivery.publish_sandbox(sandbox_id);
                 }
             }
-            PeerNotifyTarget::Peers(scope) => notify_peers(&state, scope).await,
+            PeerNotifyTarget::Peers(scope) => notify_peers(&state, peer_scope(scope)).await,
+            PeerNotifyTarget::Discovery(workspace) => {
+                // A short coalescing window bounds fanout during bulk reports.
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                notify_peers(
+                    &state,
+                    peer_notify_config_update_request::Scope::Discovery(
+                        openshell_core::proto::WorkspaceSelector {
+                            selection: Some(workspace.as_ref().map_or_else(
+                                || openshell_core::proto::workspace_selector::Selection::AllWorkspaces(openshell_core::proto::AllWorkspaces::default()),
+                                |workspace| openshell_core::proto::workspace_selector::Selection::Workspace(workspace.clone()),
+                            )),
+                        },
+                    ),
+                )
+                .await;
+            }
         }
     }
 }
@@ -681,7 +713,7 @@ fn peer_endpoints(members: Vec<GatewayMember>, local_replica_id: &str) -> Vec<St
         .collect()
 }
 
-async fn notify_peers(state: &Arc<ServerState>, scope: &FanoutScope) {
+async fn notify_peers(state: &Arc<ServerState>, scope: peer_notify_config_update_request::Scope) {
     let members = GatewayMemberIndex::new(Arc::clone(&state.store), MEMBER_TTL);
     let endpoints = match members.live_members().await {
         Ok(members) => peer_endpoints(members, &state.replica_id),
@@ -690,7 +722,6 @@ async fn notify_peers(state: &Arc<ServerState>, scope: &FanoutScope) {
             return;
         }
     };
-    let scope = peer_scope(scope);
     futures::stream::iter(endpoints)
         .for_each_concurrent(PEER_FANOUT_CONCURRENCY, |endpoint| {
             let request = PeerNotifyConfigUpdateRequest {
@@ -768,6 +799,25 @@ pub fn handle_peer_notify_config_update(
         Some(Principal::Peer(_))
     ) {
         return Err(Status::permission_denied("gateway peer principal required"));
+    }
+    if let Some(peer_notify_config_update_request::Scope::Discovery(selector)) =
+        &request.get_ref().scope
+    {
+        use openshell_core::proto::workspace_selector::Selection;
+        let workspace = match selector.selection.as_ref() {
+            Some(Selection::Workspace(workspace)) if !workspace.is_empty() => {
+                Some(workspace.as_str())
+            }
+            Some(Selection::AllWorkspaces(_)) => None,
+            _ => {
+                return Err(Status::invalid_argument(
+                    "discovery workspace scope is required",
+                ));
+            }
+        };
+        // Peer notifications never fan out again. Discovery works in poll mode.
+        state.discovery.invalidate(workspace);
+        return Ok(Response::new(PeerNotifyConfigUpdateResponse::default()));
     }
     if !push_enabled(state) {
         return Err(Status::failed_precondition(
@@ -1495,6 +1545,121 @@ mod tests {
         assert!(!rejected.configuration_admitted);
         assert!(rejected.policy.is_none());
         assert!(!rejected.configuration_error.is_empty());
+    }
+
+    /// Store `version` of a policy for `sandbox_id` as loaded.
+    async fn put_loaded_policy(state: &ServerState, sandbox_id: &str, version: i64, host: &str) {
+        use crate::policy_store::PolicyStoreExt as _;
+        use prost::Message as _;
+
+        let mut policy = openshell_policy::restrictive_default_policy();
+        policy.network_policies.insert(
+            "api".to_string(),
+            openshell_core::proto::NetworkPolicyRule {
+                name: "api".to_string(),
+                endpoints: vec![openshell_core::proto::NetworkEndpoint {
+                    host: host.to_string(),
+                    port: 443,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        );
+        state
+            .store
+            .put_policy_revision(
+                &uuid::Uuid::new_v4().to_string(),
+                sandbox_id,
+                "default",
+                version,
+                &policy.encode_to_vec(),
+                &crate::grpc::policy::deterministic_policy_hash(&policy),
+            )
+            .await
+            .unwrap();
+        state
+            .store
+            .update_policy_status(sandbox_id, version, "loaded", None, Some(1))
+            .await
+            .unwrap();
+        let mut sandbox = state
+            .store
+            .get_message::<Sandbox>(sandbox_id)
+            .await
+            .unwrap()
+            .unwrap();
+        sandbox.set_current_policy_version(u32::try_from(version).unwrap());
+        state.store.put_message(&sandbox).await.unwrap();
+    }
+
+    /// Receive the next configuration update and acknowledge it, as a
+    /// supervisor does before it is sent another.
+    async fn next_applied_config(
+        harness: &mut SupervisorStreamHarness,
+        what: &str,
+    ) -> SandboxConfigSnapshot {
+        let message = next_update(harness, Duration::from_secs(5))
+            .await
+            .unwrap_or_else(|| panic!("{what}"));
+        let Some(gateway_message::Payload::ConfigUpdate(update)) = message.payload else {
+            panic!("expected a configuration update: {what}");
+        };
+        harness
+            .outbound
+            .send(openshell_core::proto::SupervisorMessage {
+                payload: Some(
+                    openshell_core::proto::supervisor_message::Payload::ConfigUpdateResult(
+                        session::applied_result(&update),
+                    ),
+                ),
+            })
+            .await
+            .unwrap();
+        update.sandbox_config.expect("sandbox configuration")
+    }
+
+    #[tokio::test]
+    async fn a_child_sync_pushes_the_new_copy_to_a_connected_child() {
+        let mut state = push_state().await;
+        let inner = Arc::get_mut(&mut state).unwrap();
+        inner.config.enable_child_sandboxes = true;
+        inner.compute = inner.compute.clone().with_child_sandboxes(true);
+        put_sandbox(&state, "lead", &[]).await;
+        put_loaded_policy(&state, "lead", 1, "v1.example.com").await;
+        let worker = Sandbox {
+            metadata: Some(ObjectMeta {
+                id: "worker".into(),
+                name: "worker".into(),
+                workspace: "default".into(),
+                ..Default::default()
+            }),
+            spec: Some(SandboxSpec::default()),
+            parent: Some(openshell_core::proto::SandboxParent {
+                name: "lead".into(),
+                id: "lead".into(),
+            }),
+            ..Default::default()
+        };
+        state.store.put_message(&worker).await.unwrap();
+        let (mut harness, _) = accepted_session(&state, "worker").await;
+        let allows = |config: SandboxConfigSnapshot, host: &str| {
+            config.configuration_admitted
+                && config
+                    .policy
+                    .expect("policy")
+                    .network_policies
+                    .values()
+                    .any(|rule| rule.endpoints.iter().any(|e| e.host == host))
+        };
+
+        crate::grpc::sync_all_children(&state).await.unwrap();
+        let first = next_applied_config(&mut harness, "update after the first copy").await;
+        assert!(allows(first, "v1.example.com"));
+
+        put_loaded_policy(&state, "lead", 2, "v2.example.com").await;
+        crate::grpc::sync_all_children(&state).await.unwrap();
+        let second = next_applied_config(&mut harness, "update after the second copy").await;
+        assert!(allows(second, "v2.example.com"));
     }
 
     #[tokio::test]

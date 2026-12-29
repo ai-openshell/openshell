@@ -55,6 +55,8 @@ const POD_UID_EXTRA: &str = "authentication.kubernetes.io/pod-uid";
 pub struct ResolvedGatewayPeerIdentity {
     pub pod_name: String,
     pub pod_uid: String,
+    /// `spec.nodeName` of the live Pod; `None` while it is unscheduled.
+    pub node_name: Option<String>,
 }
 
 #[async_trait]
@@ -279,9 +281,15 @@ impl GatewayPeerIdentityResolver for LiveGatewayPeerResolver {
             "validated gateway peer ServiceAccount token via TokenReview"
         );
 
+        let node_name = pod
+            .spec
+            .as_ref()
+            .and_then(|spec| spec.node_name.clone())
+            .filter(|node| !node.is_empty());
         Ok(Some(ResolvedGatewayPeerIdentity {
             pod_name: identity.pod_name,
             pod_uid: identity.pod_uid,
+            node_name,
         }))
     }
 }
@@ -812,6 +820,7 @@ mod tests {
             ResolvedGatewayPeerIdentity {
                 pod_name: "openshell-0".to_string(),
                 pod_uid: "uid-a".to_string(),
+                node_name: None,
             },
         ))));
         let auth = PeerServiceAccountAuthenticator::new(resolver);
@@ -836,6 +845,7 @@ mod tests {
             ResolvedGatewayPeerIdentity {
                 pod_name: "openshell-0".to_string(),
                 pod_uid: "uid-a".to_string(),
+                node_name: None,
             },
         ))));
         let auth = PeerServiceAccountAuthenticator::new(resolver.clone());
@@ -847,6 +857,7 @@ mod tests {
             "/openshell.v1.OpenShell/PeerReportEndpointStatus",
             "/openshell.v1.OpenShell/PeerGetSandboxProviderStatus",
             "/openshell.v1.OpenShell/PeerNotifyConfigUpdate",
+            "/openshell.v1.OpenShell/PeerForwardSandboxRecord",
         ] {
             assert!(matches!(
                 auth.authenticate(&headers, path).await.unwrap(),
@@ -860,13 +871,14 @@ mod tests {
                 .principal()
                 .is_none()
         );
-        assert_eq!(resolver.seen_tokens.lock().unwrap().len(), 5);
+        assert_eq!(resolver.seen_tokens.lock().unwrap().len(), 6);
     }
 
     fn identity() -> ResolvedGatewayPeerIdentity {
         ResolvedGatewayPeerIdentity {
             pod_name: "openshell-0".to_string(),
             pod_uid: "uid-a".to_string(),
+            node_name: None,
         }
     }
 

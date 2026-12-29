@@ -28,6 +28,7 @@ pub mod endpoint_failure;
 pub mod endpoint_path;
 pub mod endpoint_status;
 pub mod error;
+pub mod exec_wait;
 pub mod extension_protocol;
 #[cfg(unix)]
 pub mod external_driver_socket;
@@ -43,6 +44,7 @@ pub mod local_api_socket;
 pub mod mcp;
 pub mod metadata;
 pub mod middleware;
+pub mod naming;
 pub mod net;
 pub mod network_trust;
 #[cfg(feature = "oauth")]
@@ -59,9 +61,12 @@ pub mod proto_struct;
 pub mod provider_credentials;
 pub mod replica_routing;
 pub mod resource_admission;
+#[cfg(unix)]
+pub mod rlimit;
 pub mod rpc_error;
 pub mod sandbox_env;
 pub mod sandbox_generation;
+pub mod sandbox_identity;
 pub mod sandbox_session;
 pub mod sandbox_update;
 pub mod secrets;
@@ -69,6 +74,7 @@ pub mod settings;
 pub mod shell;
 pub mod ssh_handoff;
 pub mod ssh_host_key;
+pub mod supervisor_logs;
 pub mod telemetry;
 pub mod time;
 pub mod token_endpoint;

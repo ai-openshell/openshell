@@ -33,6 +33,7 @@ Recognized gateway reasons include the following.
 | `PROFILE_SOURCE_UNAVAILABLE` | `UNAVAILABLE` | Retry a profile snapshot read after at least the supplied delay. |
 | `DATABASE_UNAVAILABLE` | `UNAVAILABLE` | The gateway could not get a database connection within 5 seconds. Retry after at least the supplied delay. |
 | `MUTATION_LOCK_TIMEOUT` | `UNAVAILABLE` | The request waited more than 10 seconds for a concurrent mutation to release a sandbox, workspace, or gateway-wide lock. Retry after at least the supplied delay. The Rust SDK's retrying sandbox-create methods and the CLI retry this reason automatically; see [Sandbox create retry](#sandbox-create-retry). A request that carried a `request_id` leaves its admission unresolved, like any other error, so a retry with that ID returns `REQUEST_OUTCOME_UNCERTAIN`. Observe resource state and reconcile effects before you start a new request with a new ID. |
+| `RATE_LIMITED` | `RESOURCE_EXHAUSTED` | The gateway's gRPC rate limit is used up. All callers of a gateway share it. Retry later with backoff. Other `RESOURCE_EXHAUSTED` errors, such as a limit on how many resources may exist, do not carry this reason. |
 | `REQUEST_ID_PAYLOAD_MISMATCH` | `FAILED_PRECONDITION` | Keep the original payload for that request ID. Inspect the original operation before submitting a different one. |
 | `REQUEST_OUTCOME_UNCERTAIN` | `FAILED_PRECONDITION` | An attempt is admitted but has no confirmed replayable success. Observe resource state and reconcile effects. Do not switch to a new ID to bypass the admission. |
 | `REQUEST_REPLAY_UNAVAILABLE` | `FAILED_PRECONDITION` | The original scope, resource, interceptor transformation, or fingerprint key is no longer replayable. Reconcile effects; the gateway does not execute the request again. Missing private-key material can also reject admission before work starts. |
@@ -265,10 +266,12 @@ before relying on IDs; older protobuf servers can silently ignore unknown fields
 ### Sandbox image update recovery
 
 `SandboxUpdates.UpdateSandbox` conditionally updates image, command, environment overrides, labels, and annotations for stopped
-Kubernetes sandboxes. It defaults to disabled and returns `FAILED_PRECONDITION`
-until the operator [activates a compatible deployment](/kubernetes/high-availability#activate-sandbox-updates).
-After activation, unsupported workload changes return `UNIMPLEMENTED`; metadata-only
-updates do not require driver support. For a new update, supply a named
+Kubernetes sandboxes. For new compute updates on PostgreSQL, the
+[gateway membership check](/kubernetes/high-availability#sandbox-update-upgrades-and-rollbacks)
+returns `FAILED_PRECONDITION` for incompatible or invalid membership records
+or a truncated listing, and `UNAVAILABLE` if it cannot read membership.
+Unsupported workload changes return `UNIMPLEMENTED`; metadata-only updates do
+not require driver support. For a new update, supply a named
 `workspace_scope`, sandbox `name`, at least one selected update field, and a required nonzero
 `expected_resource_version` read from `sandbox.metadata.resource_version`.
 A stale version returns `ABORTED`; read fresh state before constructing another

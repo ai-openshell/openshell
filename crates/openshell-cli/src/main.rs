@@ -187,6 +187,21 @@ fn apply_auth(tls: &mut TlsOptions, gateway_name: &str) -> Result<()> {
     Ok(())
 }
 
+/// Apply stored authentication for a `secret` command. Operator-only commands
+/// authenticate with the gateway's mTLS client certificate alone: the gateway
+/// rejects an operator certificate combined with a bearer token, so they never
+/// load the profile's OIDC or edge credentials, and need no login.
+fn apply_secret_auth(
+    tls: &mut TlsOptions,
+    gateway_name: &str,
+    command: &SecretCommands,
+) -> Result<()> {
+    if matches!(command, SecretCommands::UpdateEndpoints { .. }) {
+        return Ok(());
+    }
+    apply_auth(tls, gateway_name)
+}
+
 /// Apply stored authentication and return a user-facing preparation failure,
 /// if the CLI already knows the credentials cannot be used.
 fn apply_auth_with_status(tls: &mut TlsOptions, gateway_name: &str) -> Option<String> {
@@ -254,6 +269,80 @@ fn apply_auth_with_status(tls: &mut TlsOptions, gateway_name: &str) -> Option<St
         }
         _ => None,
     }
+}
+
+/// The bridge's gateway client, refreshing an OIDC login for as long as the
+/// bridge runs, or why there is none.
+async fn mcp_client(
+    gateway: &Option<String>,
+    gateway_endpoint: &Option<String>,
+    allow_endpoint_override: bool,
+    tls: TlsOptions,
+) -> std::result::Result<openshell_sdk::OpenShellClient, String> {
+    let ctx = resolve_gateway(gateway, gateway_endpoint, allow_endpoint_override)
+        .map_err(|error| error.to_string())?;
+    let mut tls = tls.with_gateway_name(&ctx.name);
+    if let Some(error) = apply_auth_with_status(&mut tls, &ctx.name) {
+        return Err(error);
+    }
+    let refresher = get_gateway_metadata(&ctx.name)
+        .filter(|meta| meta.auth_mode.as_deref() == Some("oidc"))
+        .map(|meta| {
+            let refresher: std::sync::Arc<dyn openshell_sdk::Refresh> =
+                std::sync::Arc::new(openshell_cli::mcp_bridge::StoredOidcRefresher {
+                    gateway_name: ctx.name.clone(),
+                    audience: meta.oidc_audience,
+                    scopes: meta.oidc_scopes,
+                    insecure: tls.gateway_insecure,
+                    in_use: std::sync::Mutex::new(tls.oidc_token.clone()),
+                });
+            refresher
+        });
+    // When the stored login is the one in use, its expiry is known, so the
+    // client can refresh it before the gateway refuses it.
+    let expires_at = openshell_bootstrap::oidc_token::load_oidc_token(&ctx.name)
+        .filter(|stored| tls.oidc_token.as_deref() == Some(stored.access_token.as_str()))
+        .and_then(|stored| stored.expires_at);
+    openshell_cli::tls::sdk_client(&ctx.endpoint, &tls, refresher, expires_at)
+        .await
+        .map_err(|error| format!("cannot reach the gateway: {error}"))
+}
+
+/// Run the MCP bridge. Missing or unusable credentials do not stop it: each
+/// call then answers with what to run, so the MCP client shows the reason,
+/// and nothing ever starts an interactive login. The client is built on the
+/// first call that can build it, so a login made after the bridge started
+/// takes effect without restarting it.
+async fn mcp_serve(
+    gateway: &Option<String>,
+    gateway_endpoint: &Option<String>,
+    allow_endpoint_override: bool,
+    tls: TlsOptions,
+    workspace: String,
+) -> Result<()> {
+    let (gateway, gateway_endpoint) = (gateway.clone(), gateway_endpoint.clone());
+    let client = std::sync::Arc::new(openshell_cli::mcp_bridge::LazyClient::new(move || {
+        let (gateway, gateway_endpoint, tls) =
+            (gateway.clone(), gateway_endpoint.clone(), tls.clone());
+        async move { mcp_client(&gateway, &gateway_endpoint, allow_endpoint_override, tls).await }
+    }));
+    // Try once at start so a missing login shows on stderr straight away.
+    if let Err(error) = client.get().await {
+        eprintln!("openshell mcp serve: {error}");
+    }
+    let workspace = std::sync::Arc::new(workspace);
+    let send = move |body: Vec<u8>| {
+        let client = std::sync::Arc::clone(&client);
+        let workspace = std::sync::Arc::clone(&workspace);
+        async move { openshell_cli::mcp_bridge::send_with(client.get().await, &body, &workspace).await }
+    };
+    openshell_cli::mcp_bridge::serve(
+        tokio::io::BufReader::new(tokio::io::stdin()),
+        tokio::io::stdout(),
+        send,
+    )
+    .await
+    .map_err(|error| miette::miette!("MCP stdio failed: {error}"))
 }
 
 /// Resolve a sandbox name, falling back to the last-used sandbox for the
@@ -662,6 +751,13 @@ enum Commands {
         output: OutputFormat,
     },
 
+    /// Serve the gateway's sandbox tools to a local MCP client (experimental).
+    #[command(help_template = SUBCOMMAND_HELP_TEMPLATE)]
+    Mcp {
+        #[command(subcommand)]
+        command: Option<McpCommands>,
+    },
+
     /// Show the identity validated by the gateway.
     #[command(help_template = LEAF_HELP_TEMPLATE, next_help_heading = "FLAGS")]
     Whoami {
@@ -842,6 +938,7 @@ impl From<CliServiceBackendHttpVersion> for ServiceBackendHttpVersion {
 enum CliProviderRefreshStrategy {
     Oauth2RefreshToken,
     Oauth2ClientCredentials,
+    Oauth2JwtBearer,
     GoogleServiceAccountJwt,
     AwsStsAssumeRole,
     GithubAppInstallation,
@@ -852,6 +949,7 @@ impl CliProviderRefreshStrategy {
         match self {
             Self::Oauth2RefreshToken => "oauth2_refresh_token",
             Self::Oauth2ClientCredentials => "oauth2_client_credentials",
+            Self::Oauth2JwtBearer => "oauth2_jwt_bearer",
             Self::GoogleServiceAccountJwt => "google_service_account_jwt",
             Self::AwsStsAssumeRole => "aws_sts_assume_role",
             Self::GithubAppInstallation => "github_app_installation",
@@ -899,6 +997,33 @@ impl From<CliEditor> for openshell_cli::ssh::Editor {
     }
 }
 
+#[derive(Clone)]
+struct ProviderCredentialArg;
+
+impl clap::builder::TypedValueParser for ProviderCredentialArg {
+    type Value = String;
+
+    fn parse_ref(
+        &self,
+        cmd: &clap::Command,
+        arg: Option<&clap::Arg>,
+        value: &std::ffi::OsStr,
+    ) -> std::result::Result<String, clap::Error> {
+        let value = clap::builder::StringValueParser::new().parse_ref(cmd, arg, value)?;
+        if value
+            .split_once('=')
+            .is_some_and(|(_, literal)| !literal.is_empty())
+        {
+            // Clap's default value-validation diagnostic includes the entire argument.
+            return Err(clap::Error::raw(
+                clap::error::ErrorKind::ValueValidation,
+                "pass only the name with --credential KEY. For environment lookup, export KEY before running the command",
+            ));
+        }
+        Ok(value)
+    }
+}
+
 #[derive(Subcommand, Debug)]
 enum ProviderCommands {
     /// Create a provider config.
@@ -920,10 +1045,13 @@ enum ProviderCommands {
         #[arg(long, conflicts_with_all = ["credentials", "from_gcloud_adc", "runtime_credentials", "from_oidc_token"])]
         from_existing: bool,
 
-        /// Provider credential pair (`KEY=VALUE`) or env lookup key (`KEY`).
+        /// Read the named provider credential from the local environment.
+        ///
+        /// With `--from-oidc-token`, KEY selects the destination for the gateway token.
         #[arg(
             long = "credential",
-            value_name = "KEY[=VALUE]",
+            value_name = "KEY",
+            value_parser = ProviderCredentialArg,
             conflicts_with_all = ["from_existing", "from_gcloud_adc", "runtime_credentials"]
         )]
         credentials: Vec<String>,
@@ -1023,10 +1151,13 @@ enum ProviderCommands {
         #[arg(long, conflicts_with = "from_existing")]
         from_oidc_token: bool,
 
-        /// Provider credential pair (`KEY=VALUE`) or env lookup key (`KEY`).
+        /// Read the named provider credential from the local environment. Use KEY= to remove it.
+        ///
+        /// With `--from-oidc-token`, KEY selects the destination for the gateway token.
         #[arg(
             long = "credential",
-            value_name = "KEY[=VALUE]",
+            value_name = "KEY",
+            value_parser = ProviderCredentialArg,
             conflicts_with = "from_existing"
         )]
         credentials: Vec<String>,
@@ -1054,6 +1185,10 @@ enum ProviderCommands {
 
 #[derive(Subcommand, Debug)]
 enum ProviderRefreshCommands {
+    /// Populate a provider credential by signing in through a browser.
+    #[command(help_template = LEAF_HELP_TEMPLATE, next_help_heading = "FLAGS")]
+    Authorize(run::ProviderRefreshAuthorizeArgs),
+
     /// Show provider credential refresh status.
     #[command(help_template = LEAF_HELP_TEMPLATE, next_help_heading = "FLAGS")]
     Status {
@@ -1497,6 +1632,18 @@ enum GatewayCommands {
 // -----------------------------------------------------------------------
 
 #[derive(Subcommand, Debug)]
+enum McpCommands {
+    /// Run a local MCP server over stdio for an MCP client.
+    ///
+    /// Add it to the client's configuration as the command
+    /// `openshell mcp serve`. Each tool call goes to the active gateway with
+    /// this CLI's login, acting in `--workspace`. The gateway serves the tools
+    /// only when `experimental_enable_child_sandboxes` is on.
+    #[command(help_template = LEAF_HELP_TEMPLATE, next_help_heading = "FLAGS")]
+    Serve,
+}
+
+#[derive(Subcommand, Debug)]
 enum DoctorCommands {
     /// Validate system prerequisites for running a gateway.
     ///
@@ -1526,6 +1673,12 @@ enum SandboxCommands {
         /// Create the sandbox from a named sandbox template.
         #[arg(long, conflicts_with_all = ["from", "gpu", "cpu", "memory", "driver_config_json", "envs", "env_from"])]
         template: Option<String>,
+
+        /// Experimental: create the sandbox as a child of this sandbox.
+        /// The child uses the parent's policy, and `--provider` picks from
+        /// the parent's providers (all of them when omitted).
+        #[arg(long, value_parser = clap::builder::NonEmptyStringValueParser::new(), add = ArgValueCompleter::new(completers::complete_sandbox_names))]
+        parent: Option<String>,
 
         /// Sandbox source: a rootfs tar archive (`.tar`, `.tar.gz`, or `.tgz`)
         /// or a container image reference (e.g., `myregistry.com/img:tag`).
@@ -1769,6 +1922,10 @@ enum SandboxCommands {
         #[arg(long)]
         selector: Option<String>,
 
+        /// Experimental: list only the child sandboxes of this sandbox.
+        #[arg(long, conflicts_with = "all_workspaces", value_parser = clap::builder::NonEmptyStringValueParser::new(), add = ArgValueCompleter::new(completers::complete_sandbox_names))]
+        parent: Option<String>,
+
         /// Output format.
         #[arg(short = 'o', long = "output", value_enum, default_value_t = OutputFormat::Table, conflicts_with_all = ["ids", "names"])]
         output: OutputFormat,
@@ -1875,6 +2032,14 @@ enum SandboxCommands {
         /// before the requested command.
         #[arg(long)]
         no_login_shell: bool,
+
+        /// Seconds to wait for the sandbox to become Ready before running the
+        /// command (default: 45, or `OPENSHELL_EXEC_WAIT_TIMEOUT`). Only a
+        /// sandbox in Provisioning or Starting waits, such as during a
+        /// supervisor takeover; every other phase fails immediately. `0`
+        /// disables the wait.
+        #[arg(long, value_name = "SECONDS")]
+        exec_wait_timeout: Option<u32>,
 
         /// Set a non-secret environment variable for the command.
         /// Do not use this option for API keys, tokens, or other secrets; attach
@@ -2292,7 +2457,8 @@ enum PolicyCommands {
 
         /// Add or merge an endpoint: host:port[:access[:protocol[:enforcement[:options]]]].
         /// Options include allowed-ip=..., allow-encoded-slash, credential
-        /// rewrite flags, and allow-uninspected-credentials.
+        /// rewrite flags, allow-uninspected-credentials, and
+        /// allow-plaintext-credentials.
         #[arg(long = "add-endpoint")]
         add_endpoints: Vec<String>,
 
@@ -2608,7 +2774,7 @@ enum WorkspaceCommands {
     /// Create a workspace.
     #[command(help_template = LEAF_HELP_TEMPLATE, next_help_heading = "FLAGS")]
     Create {
-        /// Workspace name (DNS-1123 label: lowercase alphanumeric and hyphens, max 19 chars).
+        /// Workspace name (DNS-1123 label, up to 63 characters).
         #[arg(long)]
         name: String,
 
@@ -2683,8 +2849,9 @@ enum SecretCommands {
         #[arg(long = "value-file", value_name = "PATH")]
         value_file: Option<PathBuf>,
 
-        /// Token endpoint provider refresh may send the value to. Repeatable;
-        /// cannot be changed after creation. Omit for a reveal-only secret.
+        /// Token endpoint provider refresh may send the value to. Repeatable.
+        /// Omit for a reveal-only secret. Change later with
+        /// `secret update-endpoints`.
         #[arg(long = "allowed-endpoint", value_name = "URL")]
         allowed_endpoints: Vec<String>,
 
@@ -2723,6 +2890,33 @@ enum SecretCommands {
         /// Replace all labels (KEY=VALUE). Repeatable.
         #[arg(long = "label", value_name = "KEY=VALUE")]
         labels: Option<Vec<String>>,
+
+        /// Output format.
+        #[arg(short = 'o', long = "output", value_enum, default_value_t = OutputFormat::Table)]
+        output: OutputFormat,
+    },
+
+    /// Change the token endpoints a workspace secret may be sent to.
+    ///
+    /// Requires a gateway with `enable_secret_endpoint_updates` and an
+    /// operator mTLS certificate. The value is never read or re-sent.
+    #[command(help_template = LEAF_HELP_TEMPLATE, next_help_heading = "FLAGS")]
+    UpdateEndpoints {
+        /// Secret name.
+        name: String,
+
+        /// Token endpoint to allow. Repeatable.
+        #[arg(long = "add", value_name = "URL", conflicts_with = "clear")]
+        add: Vec<String>,
+
+        /// Allowed endpoint to remove, exactly as `secret get` shows it.
+        /// Repeatable.
+        #[arg(long = "remove", value_name = "URL", conflicts_with = "clear")]
+        remove: Vec<String>,
+
+        /// Remove every endpoint, making the secret reveal-only.
+        #[arg(long)]
+        clear: bool,
 
         /// Output format.
         #[arg(short = 'o', long = "output", value_enum, default_value_t = OutputFormat::Table)]
@@ -2887,9 +3081,17 @@ async fn run_async() -> Result<()> {
 
     // The fmt formatter defaults to ANSI on with no terminal detection, and it
     // writes to stdout, so without this `openshell -v ... | ...` pipes escapes
-    // to the caller.
+    // to the caller. The MCP bridge's stdout carries MCP messages only, so it
+    // logs to stderr.
+    let mcp = matches!(cli.command, Some(Commands::Mcp { .. }));
+    let writer = if mcp {
+        tracing_subscriber::fmt::writer::BoxMakeWriter::new(std::io::stderr)
+    } else {
+        tracing_subscriber::fmt::writer::BoxMakeWriter::new(std::io::stdout)
+    };
     tracing_subscriber::fmt()
-        .with_ansi(color::stdout_enabled())
+        .with_ansi(!mcp && color::stdout_enabled())
+        .with_writer(writer)
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(log_level)),
@@ -3040,6 +3242,29 @@ async fn run_async() -> Result<()> {
                     "openshell gateway add <endpoint>".dimmed()
                 );
             }
+        }
+
+        // -----------------------------------------------------------
+        // MCP bridge
+        // -----------------------------------------------------------
+        Some(Commands::Mcp {
+            command: Some(McpCommands::Serve),
+        }) => {
+            mcp_serve(
+                &cli.gateway,
+                &cli.gateway_endpoint,
+                explicit_gateway == explicit_endpoint,
+                tls,
+                cli.workspace,
+            )
+            .await?;
+        }
+        Some(Commands::Mcp { command: None }) => {
+            Cli::command()
+                .find_subcommand_mut("mcp")
+                .expect("mcp subcommand exists")
+                .print_help()
+                .expect("Failed to print help");
         }
 
         // -----------------------------------------------------------
@@ -3627,6 +3852,7 @@ async fn run_async() -> Result<()> {
                 SandboxCommands::Create {
                     name,
                     template,
+                    parent,
                     from,
                     upload,
                     no_git_ignore,
@@ -3729,6 +3955,7 @@ async fn run_async() -> Result<()> {
                         run::SandboxCreateConfig {
                             name: name.as_deref(),
                             template: template.as_deref(),
+                            parent: parent.as_deref(),
                             from: from.as_deref(),
                             uploads: &upload_specs,
                             keep,
@@ -3839,6 +4066,7 @@ async fn run_async() -> Result<()> {
                             ids,
                             names,
                             selector,
+                            parent,
                             output,
                             all_workspaces,
                         } => {
@@ -3849,6 +4077,7 @@ async fn run_async() -> Result<()> {
                                 ids,
                                 names,
                                 selector.as_deref(),
+                                parent.as_deref(),
                                 output.as_str(),
                                 &cli.workspace,
                                 all_workspaces,
@@ -3915,6 +4144,7 @@ async fn run_async() -> Result<()> {
                             envs,
                             command,
                             no_login_shell,
+                            exec_wait_timeout,
                         } => {
                             let name =
                                 resolve_sandbox_name(name.or(sandbox), &ctx.name, &cli.workspace)?;
@@ -3933,6 +4163,7 @@ async fn run_async() -> Result<()> {
                                 &command,
                                 workdir.as_deref(),
                                 timeout,
+                                exec_wait_timeout,
                                 tty_override,
                                 &env_map,
                                 no_login_shell,
@@ -4225,6 +4456,10 @@ async fn run_async() -> Result<()> {
                     .await?;
                 }
                 ProviderCommands::Refresh(command) => match command {
+                    ProviderRefreshCommands::Authorize(args) => {
+                        run::provider_refresh_authorize(endpoint, &args, &cli.workspace, &tls)
+                            .await?;
+                    }
                     ProviderRefreshCommands::Status {
                         name,
                         credential_key,
@@ -4491,7 +4726,7 @@ async fn run_async() -> Result<()> {
             let ctx = current_gateway()?;
             let endpoint = &ctx.endpoint;
             let mut tls = tls.with_gateway_name(&ctx.name);
-            apply_auth(&mut tls, &ctx.name)?;
+            apply_secret_auth(&mut tls, &ctx.name, &command)?;
             match command {
                 SecretCommands::Create {
                     name,
@@ -4538,6 +4773,27 @@ async fn run_async() -> Result<()> {
                             },
                             description: description.as_deref(),
                             labels: labels.as_deref(),
+                        },
+                        output.as_str(),
+                        &cli.workspace,
+                        &tls,
+                    )
+                    .await?;
+                }
+                SecretCommands::UpdateEndpoints {
+                    name,
+                    add,
+                    remove,
+                    clear,
+                    output,
+                } => {
+                    run::secret_update_endpoints(
+                        endpoint,
+                        run::SecretEndpointsInput {
+                            name: &name,
+                            add: &add,
+                            remove: &remove,
+                            clear,
                         },
                         output.as_str(),
                         &cli.workspace,
@@ -5485,6 +5741,56 @@ mod tests {
     }
 
     #[test]
+    fn operator_secret_commands_never_send_profile_bearer_credentials() {
+        let tmp = tempfile::tempdir().unwrap();
+        with_tmp_xdg(tmp.path(), || {
+            let mut metadata = edge_metadata("oidc-gateway", "https://gw.example.com");
+            metadata.auth_mode = Some("oidc".to_string());
+            store_gateway_metadata("oidc-gateway", &metadata).unwrap();
+            let update_endpoints = SecretCommands::UpdateEndpoints {
+                name: "app-key".to_string(),
+                add: vec!["https://api.example.com/token".to_string()],
+                remove: Vec::new(),
+                clear: false,
+                output: OutputFormat::Table,
+            };
+            let get = SecretCommands::Get {
+                name: "app-key".to_string(),
+                output: OutputFormat::Table,
+            };
+
+            // Without a cached token, the operator command needs no login.
+            let mut tls = TlsOptions::default();
+            apply_secret_auth(&mut tls, "oidc-gateway", &update_endpoints)
+                .expect("operator commands do not require OIDC login");
+            assert!(!tls.is_bearer_auth());
+
+            // With a cached token, the operator command still sends only its
+            // certificate; the gateway rejects a certificate plus a bearer.
+            openshell_bootstrap::oidc_token::store_oidc_token(
+                "oidc-gateway",
+                &openshell_bootstrap::oidc_token::OidcTokenBundle {
+                    access_token: "cached-token".to_string(),
+                    refresh_token: None,
+                    expires_at: None,
+                    issuer: "https://issuer.example.com".to_string(),
+                    client_id: "openshell-cli".to_string(),
+                    client_credentials: false,
+                },
+            )
+            .unwrap();
+            let mut tls = TlsOptions::default();
+            apply_secret_auth(&mut tls, "oidc-gateway", &update_endpoints).unwrap();
+            assert!(!tls.is_bearer_auth());
+
+            // Other secret commands keep using the profile's credentials.
+            let mut tls = TlsOptions::default();
+            apply_secret_auth(&mut tls, "oidc-gateway", &get).unwrap();
+            assert_eq!(tls.oidc_token.as_deref(), Some("cached-token"));
+        });
+    }
+
+    #[test]
     fn ssh_proxy_rejects_tokens_in_arguments() {
         assert!(
             Cli::try_parse_from([
@@ -6152,6 +6458,31 @@ mod tests {
     }
 
     #[test]
+    fn provider_credential_arguments_reject_inline_values_without_echoing_them() {
+        for args in [
+            vec![
+                "openshell",
+                "provider",
+                "create",
+                "--name",
+                "fixture",
+                "--type",
+                "openai",
+            ],
+            vec!["openshell", "provider", "update", "fixture"],
+        ] {
+            let err = Cli::try_parse_from(
+                args.into_iter()
+                    .chain(["--credential", "API_KEY=fixture=value"]),
+            )
+            .expect_err("inline credential should fail");
+            assert_eq!(err.kind(), clap::error::ErrorKind::ValueValidation);
+            assert!(err.to_string().contains("--credential KEY"));
+            assert!(!err.to_string().contains("fixture=value"));
+        }
+    }
+
+    #[test]
     fn provider_create_accepts_custom_profile_type_ids() {
         let cli = Cli::try_parse_from([
             "openshell",
@@ -6162,7 +6493,7 @@ mod tests {
             "--type",
             "github-readonly",
             "--credential",
-            "GITHUB_TOKEN=token",
+            "GITHUB_TOKEN",
         ])
         .expect("provider create should parse custom profile ids");
 
@@ -6178,7 +6509,7 @@ mod tests {
             }) => {
                 assert_eq!(name, "work-github");
                 assert_eq!(provider_type, "github-readonly");
-                assert_eq!(credentials, vec!["GITHUB_TOKEN=token"]);
+                assert_eq!(credentials, vec!["GITHUB_TOKEN"]);
             }
             other => panic!("expected provider create command, got: {other:?}"),
         }
@@ -6189,7 +6520,7 @@ mod tests {
         for source in [
             vec![],
             vec!["--from-existing"],
-            vec!["--credential", "GITHUB_TOKEN=token"],
+            vec!["--credential", "GITHUB_TOKEN"],
             vec!["--from-gcloud-adc"],
             vec!["--from-oidc-token"],
             vec!["--runtime-credentials"],
@@ -6351,7 +6682,7 @@ mod tests {
             "google-vertex-ai",
             "--from-gcloud-adc",
             "--credential",
-            "GOOGLE_VERTEX_AI_TOKEN=token",
+            "GOOGLE_VERTEX_AI_TOKEN",
         ])
         .expect_err("clap should reject conflicting credential sources");
 
@@ -6491,6 +6822,26 @@ mod tests {
     }
 
     #[test]
+    fn provider_update_preserves_empty_value_for_credential_removal() {
+        let cli = Cli::try_parse_from([
+            "openshell",
+            "provider",
+            "update",
+            "fixture",
+            "--credential",
+            "API_KEY=",
+        ])
+        .expect("provider update should accept credential removal");
+
+        assert!(matches!(
+            cli.command,
+            Some(Commands::Provider {
+                command: Some(ProviderCommands::Update { credentials, .. })
+            }) if credentials == ["API_KEY="]
+        ));
+    }
+
+    #[test]
     fn provider_update_accepts_credential_expiry() {
         let cli = Cli::try_parse_from([
             "openshell",
@@ -6498,7 +6849,7 @@ mod tests {
             "update",
             "my-graph",
             "--credential",
-            "MS_GRAPH_ACCESS_TOKEN=abc",
+            "MS_GRAPH_ACCESS_TOKEN",
             "--credential-expires-at",
             "MS_GRAPH_ACCESS_TOKEN=1767225600000",
         ])
@@ -6870,6 +7221,41 @@ mod tests {
         );
     }
 
+    fn exec_wait_flags(args: &[&str]) -> Option<u32> {
+        let cli = Cli::try_parse_from(
+            ["openshell", "sandbox", "exec", "test-sandbox"]
+                .into_iter()
+                .chain(args.iter().copied())
+                .chain(["--", "true"]),
+        )
+        .unwrap();
+        match cli.command {
+            Some(Commands::Sandbox {
+                command:
+                    Some(SandboxCommands::Exec {
+                        exec_wait_timeout, ..
+                    }),
+                ..
+            }) => exec_wait_timeout,
+            other => panic!("expected SandboxCommands::Exec, got: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn sandbox_exec_wait_flags_parse() {
+        assert_eq!(exec_wait_flags(&["--exec-wait-timeout", "5"]), Some(5));
+        assert_eq!(
+            exec_wait_flags(&["--exec-wait-timeout", "0"]),
+            Some(0),
+            "a zero budget must parse: it disables the wait"
+        );
+        assert_eq!(
+            exec_wait_flags(&[]),
+            None,
+            "no flag leaves it unset so the 45s default applies"
+        );
+    }
+
     #[test]
     fn sandbox_create_restart_policy_rejects_unknown_value() {
         assert!(
@@ -7130,6 +7516,70 @@ mod tests {
                 ..
             }) => {
                 assert_eq!(template.as_deref(), Some("gpu-kata"));
+                assert_eq!(providers, vec!["github".to_string()]);
+            }
+            other => panic!("expected SandboxCommands::Create, got: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn sandbox_list_parent_flag_parses_and_needs_one_workspace() {
+        let cli = Cli::try_parse_from(["openshell", "sandbox", "list", "--parent", "lead"])
+            .expect("sandbox list parent flag should parse");
+        assert!(matches!(
+            cli.command,
+            Some(Commands::Sandbox {
+                command: Some(SandboxCommands::List { parent: Some(ref parent), .. }),
+            }) if parent == "lead"
+        ));
+
+        let err = Cli::try_parse_from([
+            "openshell",
+            "sandbox",
+            "list",
+            "--parent",
+            "lead",
+            "--all-workspaces",
+        ])
+        .expect_err("--parent needs a single workspace");
+        assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
+    }
+
+    #[test]
+    fn an_empty_parent_is_refused_when_the_command_is_parsed() {
+        for command in ["list", "create"] {
+            let err = Cli::try_parse_from(["openshell", "sandbox", command, "--parent", ""])
+                .expect_err("an empty --parent names no sandbox");
+            assert_eq!(
+                err.kind(),
+                clap::error::ErrorKind::InvalidValue,
+                "{command}"
+            );
+        }
+    }
+
+    #[test]
+    fn sandbox_create_parent_flag_parses() {
+        let cli = Cli::try_parse_from([
+            "openshell",
+            "sandbox",
+            "create",
+            "--parent",
+            "lead",
+            "--provider",
+            "github",
+        ])
+        .expect("sandbox create parent flag should parse");
+
+        match cli.command {
+            Some(Commands::Sandbox {
+                command:
+                    Some(SandboxCommands::Create {
+                        parent, providers, ..
+                    }),
+                ..
+            }) => {
+                assert_eq!(parent.as_deref(), Some("lead"));
                 assert_eq!(providers, vec!["github".to_string()]);
             }
             other => panic!("expected SandboxCommands::Create, got: {other:?}"),

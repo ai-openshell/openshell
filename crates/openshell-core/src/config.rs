@@ -376,6 +376,10 @@ pub struct Config {
     /// Whether supervisors poll for configuration or receive it over their session.
     pub config_delivery_mode: ConfigDeliveryMode,
 
+    /// Stable membership interval before autoscaling permits scale-in, in seconds.
+    /// Applies to gateway and shared supervisor membership; zero skips the timed wait.
+    pub membership_settle_secs: u32,
+
     /// TLS configuration.  When `None`, the server listens on plaintext HTTP.
     pub tls: Option<TlsConfig>,
 
@@ -388,11 +392,6 @@ pub struct Config {
     /// Allow the WebSocket tunnel used by authenticated edge proxies.
     /// Disabled for local gateways by default.
     pub enable_websocket_tunnel: bool,
-
-    /// Operator activation after all gateways and outstanding legacy driver
-    /// operations have been drained onto the configuration-update-compatible protocol.
-    /// Disabled by default; not a license to run mixed-version writers.
-    pub enable_sandbox_updates: bool,
 
     /// Workspace secret activation and reveal settings.
     pub workspace_secrets: WorkspaceSecretsConfig,
@@ -491,6 +490,15 @@ pub struct Config {
     /// [`MUTATION_REPLAY_WINDOW_SECONDS_RANGE`].
     pub mutation_replay_window_seconds: u32,
 
+    /// Allow child sandboxes under a parent sandbox. Disabled by default.
+    /// While off the gateway serves no `/mcp`, creates no children and does
+    /// not sync or count the children it already has.
+    pub enable_child_sandboxes: bool,
+
+    /// Maximum number of children one parent may have at once. Must be
+    /// between 0 and 1000, inclusive; 0 allows none.
+    pub max_concurrent_children: u32,
+
     /// Maximum gRPC requests allowed per rate-limit window.
     ///
     /// When paired with [`Self::grpc_rate_limit_window_secs`], positive values
@@ -535,10 +543,10 @@ pub struct ServiceRoutingConfig {
     /// Format used for newly generated service hostnames.
     ///
     /// `Readable` (the default) generates
-    /// `<workspace>--<sandbox>[--<service>]` hostnames. `Hashed` generates a
+    /// `<workspace>--<sandbox>[--<service>]` hostnames when the label fits. `Hashed` always generates a
     /// stable, one-label opaque hash derived from the gateway installation
     /// name plus the workspace, sandbox, and service — see
-    /// [`Config::service_routing_discriminator`].
+    /// [`Config::service_hostname`].
     pub service_hostname_format: ServiceHostnameFormat,
 }
 
@@ -546,7 +554,7 @@ pub struct ServiceRoutingConfig {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ServiceHostnameFormat {
-    /// Readable `<workspace>--<sandbox>[--<service>]` hostnames.
+    /// Readable hostnames with hashed fallback when the label exceeds 63 bytes.
     #[default]
     Readable,
     /// Opaque one-label hashed hostnames, discriminated by the gateway
@@ -684,7 +692,7 @@ pub struct MetricsTlsConfig {
     pub require_client_auth: bool,
 }
 
-/// Workspace secret settings. Both default to off.
+/// Workspace secret settings. All default to off.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkspaceSecretsConfig {
     /// Operator activation for creating workspace secrets and referencing them
@@ -694,6 +702,10 @@ pub struct WorkspaceSecretsConfig {
     /// Allow `RevealSecret` to return values to mTLS operators. Enable only
     /// for a control-plane service that needs it.
     pub reveal_enabled: bool,
+    /// Allow `SetSecretRefreshUse` to change a secret's allowed token
+    /// endpoints for mTLS operators. Approving an endpoint can disclose the
+    /// value to it, so treat this like reveal.
+    pub endpoint_updates_enabled: bool,
 }
 
 /// OIDC (`OpenID` Connect) configuration for JWT-based authentication.
@@ -757,8 +769,8 @@ pub struct OidcConfig {
     pub scopes_claim: String,
 }
 
-/// `[openshell.gateway.audit]`: optional details gateway mutation records
-/// capture. Secrets are never captured.
+/// `[openshell.gateway.audit]`: optional details OCSF records capture.
+/// Secrets are never captured.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GatewayAuditConfig {
@@ -771,12 +783,24 @@ pub struct GatewayAuditConfig {
     /// input are never recorded.
     #[serde(default)]
     pub capture_exec_command: bool,
+    /// Keys of the sandbox labels recorded as tags of the sandbox, at most
+    /// [`MAX_CAPTURED_SANDBOX_LABELS`].
+    #[serde(default)]
+    pub capture_sandbox_labels: Vec<String>,
 }
 
-/// mTLS user authentication for gateway users.
+/// Most label keys `capture_sandbox_labels` may name, which bounds the tags
+/// of each sandbox an event records.
+pub const MAX_CAPTURED_SANDBOX_LABELS: usize = 16;
+
+/// mTLS authentication for gateway users, operators, and discovery readers.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MtlsAuthConfig {
+    /// Enable read-only, gateway-wide discovery for verified certificates with OU=discovery.
+    /// Independent of user and operator authentication; defaults off.
+    #[serde(default)]
+    pub discovery_enabled: bool,
     /// Enable gateway-wide operators authenticated by verified certificates with OU=operator.
     /// Independent of ordinary mTLS user authentication; defaults off.
     #[serde(default)]
@@ -792,9 +816,6 @@ pub struct MtlsAuthConfig {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GatewayAuthConfig {
-    /// Operator-managed JSON discovery certificate grant file, reloaded on requests/watches.
-    #[serde(default)]
-    pub discovery_grants_file: Option<PathBuf>,
     /// Concurrent discovery-watch admission limits, per gateway process.
     #[serde(default)]
     pub discovery: DiscoveryLimits,
@@ -810,6 +831,8 @@ pub struct GatewayAuthConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct DiscoveryLimits {
+    /// Maximum accounted object-index bytes per cached workspace.
+    pub max_workspace_cache_bytes: usize,
     pub max_watches: usize,
     pub max_watches_per_principal: usize,
 }
@@ -817,6 +840,7 @@ pub struct DiscoveryLimits {
 impl Default for DiscoveryLimits {
     fn default() -> Self {
         Self {
+            max_workspace_cache_bytes: 64 * 1024 * 1024,
             max_watches: 128,
             max_watches_per_principal: 64,
         }
@@ -1375,11 +1399,11 @@ impl Config {
             log_level: default_log_level(),
             policy_validation_failure_mode: PolicyValidationFailureMode::default(),
             config_delivery_mode: ConfigDeliveryMode::default(),
+            membership_settle_secs: 30,
             tls,
             oidc: None,
             auth: GatewayAuthConfig::default(),
             enable_websocket_tunnel: false,
-            enable_sandbox_updates: false,
             workspace_secrets: WorkspaceSecretsConfig::default(),
             gateway_interceptors: Vec::new(),
             provider_profile_sources: vec![GatewayProviderProfileSourceConfig::User],
@@ -1402,6 +1426,8 @@ impl Config {
             provisioning_repair_window_seconds: 300,
             mutation_admission_limit_per_caller: DEFAULT_MUTATION_ADMISSION_LIMIT_PER_CALLER,
             mutation_replay_window_seconds: DEFAULT_MUTATION_REPLAY_WINDOW_SECONDS,
+            enable_child_sandboxes: false,
+            max_concurrent_children: 100,
             grpc_rate_limit_requests: None,
             grpc_rate_limit_window_secs: None,
             service_routing: ServiceRoutingConfig::default(),
@@ -1491,7 +1517,8 @@ impl Config {
         self
     }
 
-    /// Register a Unix domain socket endpoint for a named remote driver.
+    /// Register the endpoint of a named remote driver: a Unix domain socket path, or on
+    /// Windows a local named pipe path such as `\\.\pipe\name`.
     #[must_use]
     pub fn with_compute_driver_endpoint(
         mut self,
@@ -1597,30 +1624,20 @@ impl Config {
     ///
     /// [`ServiceHostnameFormat::Hashed`] derives its discriminator from the
     /// gateway installation name ([`Config::name`]); see
-    /// [`Self::service_routing_discriminator`].
+    /// [`Self::service_hostname`].
     #[must_use]
     pub fn with_service_hostname_format(mut self, format: ServiceHostnameFormat) -> Self {
         self.service_routing.service_hostname_format = format;
         self
     }
 
-    /// The discriminator hashed into exposed-service hostnames when
-    /// [`ServiceHostnameFormat::Hashed`] is selected: the gateway
-    /// installation name.
-    ///
-    /// Returns `None` while readable hostnames are in use, in which case no
-    /// hashed service hosts exist. The name is an operator- or
-    /// platform-assigned value; it must be unique among all gateways sharing
-    /// the service base domain, an operational contract enforced by the
-    /// deploying platform rather than the gateway itself. Renaming the
-    /// installation changes every minted hostname.
-    ///
-    /// Unrelated to [`GatewayJwtConfig::gateway_id`], which carries security
-    /// and Kubernetes-ownership semantics.
+    /// Hostname policy for both ingress paths. Hashes use the installation name.
     #[must_use]
-    pub fn service_routing_discriminator(&self) -> Option<&str> {
-        (self.service_routing.service_hostname_format == ServiceHostnameFormat::Hashed)
-            .then_some(self.name.as_str())
+    pub fn service_hostname(&self) -> crate::app_listener::ServiceHostname<'_> {
+        crate::app_listener::ServiceHostname {
+            gateway_name: &self.name,
+            format: self.service_routing.service_hostname_format,
+        }
     }
 
     /// Enable gateway-mediated application routing independently of app listeners.
@@ -2293,7 +2310,10 @@ mod tests {
             cfg.service_routing.service_hostname_format,
             ServiceHostnameFormat::Readable
         );
-        assert_eq!(cfg.service_routing_discriminator(), None);
+        assert_eq!(
+            cfg.service_hostname().hash_label("default", "demo", "web"),
+            None
+        );
         cfg.service_routing
             .validate("any name")
             .expect("readable is valid");
@@ -2304,7 +2324,7 @@ mod tests {
         let cfg = Config::new(None)
             .with_name("gateway-west")
             .with_service_hostname_format(ServiceHostnameFormat::Hashed);
-        assert_eq!(cfg.service_routing_discriminator(), Some("gateway-west"));
+        assert_eq!(cfg.service_hostname().gateway_name, "gateway-west");
         cfg.service_routing
             .validate("gateway-west")
             .expect("DNS-label installation name is valid");

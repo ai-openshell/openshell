@@ -8,6 +8,7 @@
 //! TLS and auth code paths are skipped — those are exercised by the CLI's
 //! `mtls_integration` and OIDC tests.
 
+use openshell_core::create_retry::MAX_CLEANUP_WAIT_DELAY;
 use openshell_core::proto;
 use openshell_core::proto::open_shell_server::{OpenShell, OpenShellServer};
 use openshell_core::proto::sandbox_updates_server::{SandboxUpdates, SandboxUpdatesServer};
@@ -147,6 +148,7 @@ fn sandbox_with_phase_ws(
             resource_version: "7".to_string(),
         });
     proto::Sandbox {
+        parent: None,
         metadata: Some(proto::datamodel::v1::ObjectMeta {
             id: format!("id-{name}"),
             name: name.to_string(),
@@ -194,6 +196,7 @@ fn log_event(seq: u64, msg: &str) -> proto::SandboxStreamEvent {
                 message: msg.into(),
                 source: "sandbox".into(),
                 fields: HashMap::new(),
+                provenance: 0,
             },
         )),
         cursor: test_cursor(seq),
@@ -266,10 +269,25 @@ fn workload_template_proto(name: &str, workspace: &str) -> proto::SandboxWorkloa
 
 #[tonic::async_trait]
 impl OpenShell for TestOpenShell {
+    #[allow(deprecated)]
+    async fn push_sandbox_logs(
+        &self,
+        _request: tonic::Request<tonic::Streaming<proto::PushSandboxLogsRequest>>,
+    ) -> Result<Response<proto::PushSandboxLogsResponse>, Status> {
+        Err(Status::unimplemented("unused compatibility ingestion"))
+    }
+
     async fn get_sandbox_provider_access_token(
         &self,
         _request: tonic::Request<proto::GetSandboxProviderAccessTokenRequest>,
     ) -> Result<Response<proto::GetSandboxProviderAccessTokenResponse>, Status> {
+        Err(Status::unimplemented("not used by this test server"))
+    }
+
+    async fn peer_forward_sandbox_record(
+        &self,
+        _request: tonic::Request<proto::PeerForwardSandboxRecordRequest>,
+    ) -> Result<Response<proto::PeerForwardSandboxRecordResponse>, Status> {
         Err(Status::unimplemented("not used by this test server"))
     }
 
@@ -644,6 +662,7 @@ impl OpenShell for TestOpenShell {
             return Ok(Response::new(proto::ListSandboxesResponse {
                 sandboxes,
                 next_page_token,
+                parent: None,
             }));
         }
         Ok(Response::new(proto::ListSandboxesResponse {
@@ -652,6 +671,7 @@ impl OpenShell for TestOpenShell {
                 sandbox_with_phase("beta", proto::SandboxPhase::Provisioning),
             ],
             next_page_token: String::new(),
+            parent: None,
         }))
     }
 
@@ -779,7 +799,10 @@ impl OpenShell for TestOpenShell {
             let _ = tx
                 .send(Ok(proto::ExecSandboxEvent {
                     payload: Some(proto::exec_sandbox_event::Payload::Exit(
-                        proto::ExecSandboxExit { exit_code: 7 },
+                        proto::ExecSandboxExit {
+                            exit_code: 7,
+                            ..Default::default()
+                        },
                     )),
                 }))
                 .await;
@@ -966,6 +989,13 @@ impl OpenShell for TestOpenShell {
         Err(Status::unimplemented("unused"))
     }
 
+    async fn set_secret_refresh_use(
+        &self,
+        _: tonic::Request<proto::SetSecretRefreshUseRequest>,
+    ) -> Result<Response<proto::SecretResponse>, Status> {
+        Err(Status::unimplemented("unused"))
+    }
+
     async fn inline_provider_refresh_secrets(
         &self,
         _: tonic::Request<proto::InlineProviderRefreshSecretsRequest>,
@@ -1062,13 +1092,6 @@ impl OpenShell for TestOpenShell {
         &self,
         _: tonic::Request<proto::GetSandboxLogsRequest>,
     ) -> Result<Response<proto::GetSandboxLogsResponse>, Status> {
-        Err(Status::unimplemented("unused"))
-    }
-
-    async fn push_sandbox_logs(
-        &self,
-        _: tonic::Request<tonic::Streaming<proto::PushSandboxLogsRequest>>,
-    ) -> Result<Response<proto::PushSandboxLogsResponse>, Status> {
         Err(Status::unimplemented("unused"))
     }
 
@@ -1379,6 +1402,71 @@ async fn health_returns_curated_snapshot() {
     let h = client.health().await.unwrap();
     assert_eq!(h.status, SdkServiceStatus::Healthy);
     assert_eq!(h.version, "test-1.2.3");
+}
+
+#[tokio::test]
+async fn edge_channel_reconnects_after_websocket_disconnect() {
+    use futures::SinkExt;
+    use openshell_sdk::raw::{GrpcClient, HealthRequest};
+    use openshell_sdk::transport::build_edge_channel;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio_tungstenite::tungstenite::Message;
+
+    async fn relay_one_connection(edge: &TcpListener, gateway: &str) {
+        let (socket, _) = edge.accept().await.unwrap();
+        openshell_core::net::set_tcp_nodelay_best_effort(&socket);
+        let mut ws = tokio_tungstenite::accept_async(socket).await.unwrap();
+        let mut grpc = openshell_core::net::connect_tcp_nodelay_best_effort(
+            gateway.strip_prefix("http://").unwrap(),
+        )
+        .await
+        .unwrap();
+        let mut buf = [0; 8192];
+        loop {
+            tokio::select! {
+                frame = ws.next() => match frame.unwrap().unwrap() {
+                    Message::Binary(data) => grpc.write_all(&data).await.unwrap(),
+                    Message::Close(_) => return,
+                    _ => {}
+                },
+                read = grpc.read(&mut buf) => {
+                    let n = read.unwrap();
+                    assert_ne!(n, 0);
+                    ws.send(Message::binary(buf[..n].to_vec())).await.unwrap();
+                }
+            }
+        }
+    }
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let gateway = start_mock(Arc::new(MockState::default())).await;
+        let edge = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", edge.local_addr().unwrap());
+        let mut client = tokio::select! {
+            () = relay_one_connection(&edge, &gateway) => panic!("first tunnel closed early"),
+            client = async {
+                let channel = build_edge_channel(&endpoint, "fixture").await.unwrap();
+                let mut client = GrpcClient::new(channel);
+                client.health(HealthRequest {}).await.unwrap();
+                client
+            } => client,
+        };
+        // Dropping the first relay closes its WebSocket. A call racing EOF can fail once.
+        tokio::select! {
+            () = relay_one_connection(&edge, &gateway) => panic!("second tunnel closed early"),
+            result = async {
+                match client.health(HealthRequest {}).await {
+                    Ok(response) => response,
+                    Err(error) => {
+                        assert!(std::error::Error::source(&error).is_some(), "{error}");
+                        client.health(HealthRequest {}).await.unwrap()
+                    }
+                }
+            } => assert_eq!(result.into_inner().status, proto::ServiceStatus::Healthy as i32),
+        }
+    })
+    .await
+    .expect("edge channel did not reconnect");
 }
 
 #[tokio::test]
@@ -1999,14 +2087,15 @@ async fn create_sandbox_with_retry_treats_an_empty_holder_response_as_not_found(
 #[tokio::test]
 async fn create_sandbox_with_retry_annotates_an_exhausted_cleanup_wait() {
     // The first attempt loses the lock and retries; the retry then finds the
-    // name held by a deleting sandbox. A one-second poll delay cannot fit in
-    // the remaining budget, so the loop stops and the error names the attempt
-    // count and the lock timeout that started the retries: never a bare name
-    // conflict.
+    // name held by a deleting sandbox. The cleanup wait is at least the full
+    // budget, so it cannot fit in what remains however fast the runner is, and
+    // the loop stops. The error names the attempt count and the lock timeout
+    // that started the retries: never a bare name conflict.
+    let budget = MAX_CLEANUP_WAIT_DELAY;
     let state = Arc::new(MockState {
         create_errors: vec![
             lock_timeout_status(Duration::from_millis(1)),
-            already_exists_status(Some(Duration::from_secs(1))),
+            already_exists_status(Some(budget)),
         ],
         phase_sequence: vec![proto::SandboxPhase::Deleting],
         ..Default::default()
@@ -2015,12 +2104,7 @@ async fn create_sandbox_with_retry_annotates_an_exhausted_cleanup_wait() {
     let client = connect(&endpoint).await;
 
     let err = client
-        .create_sandbox_with_retry(
-            named_sandbox("my-box"),
-            CreateRetryOptions {
-                budget: Duration::from_millis(100),
-            },
-        )
+        .create_sandbox_with_retry(named_sandbox("my-box"), CreateRetryOptions { budget })
         .await
         .unwrap_err();
     assert_eq!(err.code(), "already_exists");
@@ -3486,6 +3570,61 @@ async fn watch_logs_resumes_after_reconnect() {
     assert_eq!(reqs[0].resume_after_cursor, "");
     // Resumed from the highest delivered cursor, forwarded verbatim.
     assert_eq!(reqs[1].resume_after_cursor, test_cursor(2));
+}
+
+#[tokio::test]
+async fn watch_logs_resumes_from_wrapped_cursor_after_reconnect() {
+    let raw = "sl1:11111111-1111-4111-8111-111111111111:00000000000000000001";
+    let wrapped = |seq| {
+        format!("pj1:00000000000000000000:sl1:11111111-1111-4111-8111-111111111111:{seq:020}")
+    };
+    let mut latest = log_event(3, "latest");
+    latest.cursor = wrapped(3);
+    let mut earlier = log_event(2, "earlier");
+    earlier.cursor = wrapped(2);
+    let state = Arc::new(MockState {
+        phase_sequence: vec![proto::SandboxPhase::Ready],
+        watch_script: vec![
+            WatchDial {
+                events: vec![warning_event("no resumable payload yet")],
+                end: DialEnd::Err(tonic::Code::Unavailable),
+            },
+            WatchDial {
+                events: vec![latest, earlier],
+                end: DialEnd::Err(tonic::Code::Unavailable),
+            },
+            WatchDial {
+                events: vec![],
+                end: DialEnd::Clean,
+            },
+        ],
+        ..Default::default()
+    });
+    let endpoint = start_mock(state.clone()).await;
+    let client = connect(&endpoint).await;
+    let opts = WatchOptions {
+        follow_events: true,
+        resume_after_cursor: raw.into(),
+        ..watch_opts()
+    };
+    let stream = client.watch_logs("my-box", opts);
+    tokio::pin!(stream);
+    assert!(matches!(
+        stream.next().await.unwrap().unwrap(),
+        WatchEvent::Warning { .. }
+    ));
+    for seq in [3, 2] {
+        assert!(matches!(
+            stream.next().await.unwrap().unwrap(),
+            WatchEvent::Log { cursor, .. } if cursor == wrapped(seq)
+        ));
+    }
+    assert!(stream.next().await.is_none());
+    let reqs = state.last_watch_requests.lock().await;
+    assert_eq!(reqs.len(), 3);
+    assert_eq!(reqs[0].resume_after_cursor, raw);
+    assert_eq!(reqs[1].resume_after_cursor, raw);
+    assert_eq!(reqs[2].resume_after_cursor, wrapped(3));
 }
 
 #[tokio::test]

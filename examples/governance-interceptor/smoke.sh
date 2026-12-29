@@ -53,8 +53,7 @@ if [[ "$RUN_TEST_SUITE" -eq 1 ]]; then
 else
   RUN_ID="governance-interactive-$$-$RANDOM"
 fi
-# Sandbox names are capped at 19 characters. Use a short prefix with
-# the PID for uniqueness; the full RUN_ID is kept for log directory naming.
+# Use a short sandbox name for older gateways. Keep the full RUN_ID for logs.
 SANDBOX_NAME="gs-$$-$RANDOM"
 
 mkdir -p "$LOG_DIR" "$PROFILE_DIR"
@@ -469,10 +468,10 @@ EOF
   expect_failure "denies provider profile delete" "${CLI[@]}" profile delete slack
   expect_failure "denies disallowed provider profile import" "${CLI[@]}" profile import -f "$TMPDIR/disallowed-profile.yaml"
 
-  run_step "allows github provider create" "${CLI[@]}" provider create --name github --type github --credential GITHUB_TOKEN=dummy
-  run_step "allows slack provider create" "${CLI[@]}" provider create --name slack --type slack --credential SLACK_BOT_TOKEN=dummy
+  GITHUB_TOKEN=dummy run_step "allows github provider create" "${CLI[@]}" provider create --name github --type github --credential GITHUB_TOKEN
+  SLACK_BOT_TOKEN=dummy run_step "allows slack provider create" "${CLI[@]}" provider create --name slack --type slack --credential SLACK_BOT_TOKEN
 
-  expect_failure "denies disallowed provider create" "${CLI[@]}" provider create --name bitbucket --type bitbucket --credential BITBUCKET_TOKEN=dummy
+  BITBUCKET_TOKEN=dummy expect_failure "denies disallowed provider create" "${CLI[@]}" provider create --name bitbucket --type bitbucket --credential BITBUCKET_TOKEN
   expect_failure "denies automatic proposal approval" "${CLI[@]}" settings set --global --key proposal_approval_mode --value auto --yes
 
   run_step "creates sandbox with selected github provider" "${CLI[@]}" sandbox create --name "$SANDBOX_NAME" --provider github --no-auto-providers --keep --no-tty -- /bin/sh -lc true

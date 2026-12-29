@@ -123,10 +123,6 @@ fn image_only_request_requires_target_image_and_conditional_version() {
 
 async fn state() -> (Arc<ServerState>, Arc<FakeComputeDriver>, Sandbox) {
     let mut state = test_server_state().await;
-    Arc::get_mut(&mut state)
-        .unwrap()
-        .config
-        .enable_sandbox_updates = true;
     let driver = Arc::new(
         FakeComputeDriver::new().with_capabilities(GetCapabilitiesResponse {
             driver_name: "image-test".into(),
@@ -147,13 +143,12 @@ async fn state() -> (Arc<ServerState>, Arc<FakeComputeDriver>, Sandbox) {
         state.store.clone(),
         crate::sandbox_index::SandboxIndex::new(),
         crate::sandbox_watch::SandboxWatchBus::new(),
-        crate::tracing_bus::TracingLogBus::new(),
+        crate::record_forwarder::SandboxRecordForwarder::new(),
         Arc::new(crate::supervisor_session::SupervisorSessionRegistry::new()),
     )
     .await
     .unwrap()
-    .with_image_update_driver(Some(driver.clone()))
-    .with_sandbox_updates(true);
+    .with_image_update_driver(Some(driver.clone()));
     Arc::get_mut(&mut state).unwrap().compute = compute;
     let mut sandbox = Sandbox {
         metadata: Some(ObjectMeta {

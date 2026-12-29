@@ -19,6 +19,32 @@ links:
 
 # RFC 0017 - Sandbox service exposure
 
+## Revision history
+
+### 2026-12-14: discovery mTLS follows the operator certificate pattern
+
+`openshell.gateway.mtls_auth.discovery_enabled` is an explicit opt-in, defaulting
+to false. A trusted client-authentication certificate with `OU=discovery` may
+read discovery snapshots and watches across all workspaces. Workspace selectors
+filter queries. The identity is restricted to discovery RPCs, including when
+user or operator authentication is also enabled.
+
+Certificate issuance and renewal follow the existing operator certificate pattern,
+using cert-manager or another external issuer. Consumers adopt replacement files
+and reconnect; discovery watches enforce certificate expiry.
+
+### 2026-12-07: installation reports replace serving leases
+
+[PR #6183](https://github.com/ai-openshell/openshell/pull/6183) revises the discovery and serving contract below:
+
+- Supervisors report their complete installed service routes and retry each report until the gateway acknowledges durable acceptance. Application serving does not depend on periodic lease renewal or control-plane liveness.
+- Supervisors remove routes when they observe service withdrawal, sandbox stop/detach, rejected configuration, or replacement of the sandbox's owning attachment. A control-plane disconnection alone does not remove installed routes.
+- Discovery joins declared services with acknowledged installations and their current supervisor attachment. `expires_at` is a consumer refresh hint, not permission to serve; consumers choose whether to retain cached routes during discovery outages.
+- Revocation that a disconnected supervisor has not observed can be delayed. Review experiments observed withdrawn routes served for roughly 50 seconds with a connected peer and 100 seconds with the pool isolated; a deleted dedicated supervisor endpoint remained discoverable for roughly 50 seconds. These measurements are not upper bounds or revocation guarantees. Availability through a control-plane outage is the deliberate tradeoff; there is no short serving TTL.
+- Application ingress, service discovery, and supervisor installation reports are **Experimental**. This deliberately breaks the earlier serving-lease protocol and persisted installation representation. Upgrade gateways and supervisors together and upgrade discovery consumers to this contract. Mixed-version operation and rollback to the lease implementation are unsupported; no compatibility shim is provided. JWT validity, session authentication, and authorization rules are unchanged.
+
+This revision supersedes the lease-expiry serving behavior and related open questions in the original proposal. Change notifications refresh materialized discovery views; a slower durable synchronization pass recovers missed notifications. Consumer refresh hints do not require repeated database synchronization.
+
 ## Summary
 
 Add a dedicated application listener to supervisors. The listener resolves service hostnames and forwards HTTP and WebSocket traffic to the correct sandbox under its policy, independently of the supervisor's gateway control connection.
@@ -123,11 +149,11 @@ openshell service expose sandbox-c 8080 web
 
 The gateway sends declarations to the owning supervisor. The supervisor installs permitted routes under each sandbox's policy and advertises them back. The gateway validates ownership and publishes accepted routes. An advertisement cannot broaden a declaration, and an advertised route does not prove the application is healthy.
 
-Add authenticated, read-only discovery with a snapshot and a watch for changes. Each route contains its hostname, sandbox and service IDs, supervisor identity and app address, revision, runtime generation, and expiry. Addresses come from trusted operator/driver configuration. Discovery access is scoped to the router's workspaces and includes no workload secrets.
+Add authenticated, read-only discovery with a snapshot and a watch for changes. Each route contains its hostname, sandbox and service IDs, supervisor identity and app address, revision, runtime generation, and expiry. Addresses come from trusted operator/driver configuration. Workspace user access retains membership checks. Dedicated discovery mTLS identities can read routes across the installation, as described in the 2026-12-14 revision, and receive no workload secrets.
 
 Routers cache routes rather than querying the gateway for each connection. Revisions and generations distinguish updates and sandbox replacements. Deletion, rejected configuration, or loss of ownership withdraws a route. Supervisors reject stale routes even if a proxy still has them cached; new owners advertise only after accepting the route.
 
-During discovery outages, the proposed default permits unexpired routes and rejects new connections after expiry. Revocation or sandbox teardown closes affected connections. Lease and draining rules remain open questions. Failures do not automatically fall back through the gateway.
+The original proposal used expiry as serving permission. The 2026-12-07 revision above supersedes that behavior: installed routes survive control-plane outages, and discovery expiry is a consumer refresh hint. Failures do not automatically fall back through the gateway.
 
 ### SNI routing and policy
 
@@ -160,7 +186,7 @@ A passthrough proxy cannot inspect HTTP credentials. An edge that terminates TLS
 
 ### Deployment and compatibility
 
-Enable the app-listener path explicitly. When gateway service authentication is enabled, gateway-mediated service clients require configured gateway credentials and workspace access, and TLS gateway URLs retain HTTPS on loopback to support client certificates. CLI/SDK URLs must use the application ingress domain and public port independently of the gateway endpoint. Status should distinguish configured, advertised, and unavailable routes. Domain migrations require coordinated DNS, TLS, and client changes.
+Application ingress, service discovery, and installation reporting are Experimental; see the revision history for the coordinated-upgrade requirement. Enable the app-listener path explicitly. When gateway service authentication is enabled, gateway-mediated service clients require configured gateway credentials and workspace access, and TLS gateway URLs retain HTTPS on loopback to support client certificates. CLI/SDK URLs must use the application ingress domain and public port independently of the gateway endpoint. Status should distinguish configured, advertised, and unavailable routes. Domain migrations require coordinated DNS, TLS, and client changes.
 
 ## Implementation plan
 
@@ -197,7 +223,7 @@ Start with one sandbox per supervisor while preserving routing boundaries needed
 
 - Should TLS terminate at supervisors or the proxy? How are certificates provisioned and rotated?
 - Does `service expose` grant ingress permission, or must policy also allow it? Which policy and middleware checks apply?
-- How are discovery credentials scoped, and how does a shared supervisor authenticate ownership of each sandbox?
-- What route expiry, outage grace, revocation acknowledgement, and connection-draining rules should apply?
+- How does a shared supervisor authenticate ownership of each sandbox?
+- What revocation acknowledgement and connection-draining guarantees should apply beyond the lease-free outage behavior recorded in the revision history?
 - Which driver and ingress integration ship first? What backend authentication is required?
 - What per-sandbox limits and control-plane latency targets demonstrate adequate resource isolation?

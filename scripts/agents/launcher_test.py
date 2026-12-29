@@ -13,6 +13,13 @@ import launcher
 
 
 class LauncherTests(unittest.TestCase):
+    def test_repository_option_matches_the_entire_pattern(self):
+        spec = {"pattern": "ai-openshell/[a-z0-9-]+"}
+        launcher.validate_option("repo", spec, "ai-openshell/sdk-go")
+        for value in ("other/sdk-go", "ai-openshell/sdk-go/extra"):
+            with self.assertRaises(ValueError):
+                launcher.validate_option("repo", spec, value)
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)

@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::*;
-use crate::test_support::request_tracing::{RequestTracing, span_attribute};
+use crate::test_support::request_tracing::{request_tracing, span_attribute};
 use crate::test_support::response_request_id;
 use opentelemetry_sdk::trace::Sampler;
 use tracing::instrument::WithSubscriber as _;
@@ -14,11 +14,13 @@ const WORKLOAD_SPAN_ID: &str = "00f067aa0ba902b7";
 #[derive(Clone, Copy)]
 enum Outcome {
     Allowed,
+    AllowedWithReceipt,
     PolicyDenied,
     MalformedQueryPolicyDenied,
     AuditDenied,
     UnresolvedCredential,
     UnboundCredential,
+    PlaintextCredential,
     InjectedCredential,
     UpstreamClosed,
 }
@@ -120,7 +122,7 @@ network_policies:
         CertCache::new(ca),
         client_config.clone(),
     ));
-    let capture = RequestTracing::new(Some(Sampler::AlwaysOn));
+    let capture = request_tracing(Some(Sampler::AlwaysOn));
     // Production accept/connection tasks are spawned independently; the
     // isolated process gives them the same subscriber without test wrappers.
     tracing::subscriber::set_global_default(
@@ -342,12 +344,19 @@ async fn forward_case(ip: Ipv4Addr, outcome: Outcome, sampler: Option<Sampler>) 
     );
     let credential_failure = matches!(
         outcome,
-        Outcome::UnresolvedCredential | Outcome::UnboundCredential
+        Outcome::UnresolvedCredential | Outcome::UnboundCredential | Outcome::PlaintextCredential
     );
     let credential_injected = matches!(outcome, Outcome::InjectedCredential);
+    let forward_receipt = credential_injected || matches!(outcome, Outcome::AllowedWithReceipt);
+    let forward_trace = forward_receipt || matches!(outcome, Outcome::Allowed);
+    let tracing_enabled = sampler.is_some();
+    let mut forwarded_headers = String::new();
     let (credential_env, secret_resolver) = if matches!(
         outcome,
-        Outcome::UnresolvedCredential | Outcome::InjectedCredential
+        Outcome::UnresolvedCredential
+            | Outcome::PlaintextCredential
+            | Outcome::InjectedCredential
+            | Outcome::AllowedWithReceipt
     ) {
         let (env, resolver) = SecretResolver::from_provider_env(
             [("API_KEY".into(), "injected-test-value".into())]
@@ -385,6 +394,9 @@ network_policies:
         allowed_ips: ["{ip}/32"]
         protocol: rest
         enforcement: {mode}
+        allow_plaintext_credentials: {credential_injected}
+        forward_request_id: {forward_receipt}
+        forward_trace_context: {forward_trace}
         rules:
           - allow: {{ method: GET, path: /allowed }}
     binaries:
@@ -394,6 +406,8 @@ network_policies:
         )
         .unwrap(),
     );
+    // Move past the initial generation so a zero default cannot pass.
+    let policy_generation = engine.publish_credential_change().unwrap().to_string();
     let identity = Ok(ContractBinaryIdentity {
         executable: ContractExecutableIdentity {
             path: executable_path("/usr/bin/python3"),
@@ -404,7 +418,7 @@ network_policies:
         process: None,
     });
     let expect_export = matches!(sampler, Some(Sampler::AlwaysOn));
-    let capture = RequestTracing::new(sampler);
+    let capture = request_tracing(sampler);
     let subscriber = capture
         .subscriber()
         .with(openshell_otel::supervisor_span_filter("info"));
@@ -416,10 +430,13 @@ network_policies:
         "token=SENTINEL-QUERY"
     };
     let target = format!("http://{ip}:{port}{path}?{query}");
-    let credential_header = if credential_failure {
-        "Authorization: Bearer openshell:resolve:env:MISSING\r\n".to_string()
-    } else if credential_injected {
+    let credential_header = if matches!(
+        outcome,
+        Outcome::PlaintextCredential | Outcome::InjectedCredential
+    ) {
         format!("Authorization: Bearer {}\r\n", credential_env["API_KEY"])
+    } else if credential_failure {
+        "Authorization: Bearer openshell:resolve:env:MISSING\r\n".to_string()
     } else {
         String::new()
     };
@@ -478,10 +495,10 @@ network_policies:
                         String::from_utf8_lossy(&bytes)
                             .starts_with(&format!("GET {path}?token=SENTINEL-QUERY HTTP/1.1\r\n"))
                     );
-                    assert!(!String::from_utf8_lossy(&bytes).contains("forged-receipt"));
+                    forwarded_headers = String::from_utf8(bytes).unwrap();
+                    assert!(!forwarded_headers.contains("forged-receipt"));
                     assert_eq!(
-                        String::from_utf8_lossy(&bytes)
-                            .contains("Authorization: Bearer injected-test-value\r\n"),
+                        forwarded_headers.contains("Authorization: Bearer injected-test-value\r\n"),
                         credential_injected
                     );
                     if !matches!(outcome, Outcome::UpstreamClosed) {
@@ -529,8 +546,10 @@ network_policies:
         Outcome::PolicyDenied | Outcome::MalformedQueryPolicyDenied => "deny",
         Outcome::AuditDenied => "audit",
         Outcome::Allowed
+        | Outcome::AllowedWithReceipt
         | Outcome::UnresolvedCredential
         | Outcome::UnboundCredential
+        | Outcome::PlaintextCredential
         | Outcome::InjectedCredential
         | Outcome::UpstreamClosed => "allow",
     };
@@ -541,6 +560,7 @@ network_policies:
             .starts_with(&format!("FORWARD_L7 {decision} GET "))
     );
     assert_eq!(record["firewall_rule"]["type"], "l7");
+    assert_eq!(record["firewall_rule"]["version"], policy_generation);
     assert!(record.get("status_id").is_none());
     assert!(record.get("status_detail").is_none());
     for (index, control) in records.iter().enumerate() {
@@ -569,11 +589,52 @@ network_policies:
     }
     let receipt = record["metadata"]["correlation_uid"].as_str().unwrap();
     assert!(uuid::Uuid::parse_str(receipt).is_ok());
+    if forward_trace {
+        assert!(!forwarded_headers.contains("SENTINEL-VENDOR"));
+        assert!(!forwarded_headers.contains(WORKLOAD_TRACE_ID));
+        let parents = forwarded_headers
+            .lines()
+            .filter_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("traceparent")
+                    .then(|| value.trim())
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(parents.len(), usize::from(tracing_enabled));
+        if expect_export {
+            let root = spans
+                .iter()
+                .find(|span| span.name == "openshell.http.request")
+                .unwrap();
+            assert_eq!(
+                parents[0],
+                format!(
+                    "00-{}-{}-01",
+                    root.span_context.trace_id(),
+                    root.span_context.span_id()
+                )
+            );
+        }
+    } else if !forwarded_headers.is_empty() {
+        assert!(forwarded_headers.contains(WORKLOAD_TRACE_ID));
+        assert!(forwarded_headers.contains("SENTINEL-VENDOR"));
+    }
+    if forward_receipt {
+        assert_eq!(response_request_id(forwarded_headers.as_bytes()), receipt);
+    } else {
+        assert!(
+            !forwarded_headers
+                .to_ascii_lowercase()
+                .contains("x-openshell-request-id:")
+        );
+    }
     if upstream_failure {
         assert_eq!(records[1]["unmapped"]["request_id"], receipt);
         assert!(response.contains("Connection: close\r\n"));
     }
     assert_request_record_sequence(&records, receipt);
+    assert!(!format!("{records:?}").contains("injected-test-value"));
+    assert!(!response.contains("injected-test-value"));
     assert!(!format!("{records:?}").contains("SENTINEL"));
     assert!(!format!("{records:?}").contains("forged-receipt"));
     assert!(!format!("{records:?}").contains("%ff"));
@@ -676,12 +737,7 @@ network_policies:
         );
         assert_eq!(
             matches!(root.status, opentelemetry::trace::Status::Error { .. }),
-            matches!(
-                outcome,
-                Outcome::UpstreamClosed
-                    | Outcome::UnresolvedCredential
-                    | Outcome::UnboundCredential
-            ),
+            upstream_failure || credential_failure,
             "a policy refusal is an outcome, not an operational tracing failure"
         );
         if credential_failure {
@@ -713,6 +769,21 @@ network_policies:
             );
             assert!(span_attribute(preparation, "openshell.credential.mechanism").is_none());
         }
+        if matches!(outcome, Outcome::AllowedWithReceipt) {
+            let preparation = stages
+                .iter()
+                .find(|span| span.name == "openshell.credential.prepare")
+                .expect("credential preparation stage");
+            assert_eq!(preparation.status, opentelemetry::trace::Status::Ok);
+            assert_eq!(
+                span_attribute(preparation, "openshell.credential.preparation")
+                    .unwrap()
+                    .as_str(),
+                "not_needed"
+            );
+            assert!(span_attribute(preparation, "openshell.credential.mechanism").is_none());
+            assert!(span_attribute(preparation, "openshell.credential.placement").is_none());
+        }
         if credential_injected {
             let preparation = stages
                 .iter()
@@ -730,8 +801,8 @@ network_policies:
                     "{name}"
                 );
             }
-            assert!(!format!("{spans:?}").contains("injected-test-value"));
         }
+        assert!(!format!("{spans:?}").contains("injected-test-value"));
         assert!(
             stages
                 .iter()
@@ -749,10 +820,12 @@ async fn inspected_forward_traces_all_outcomes_without_sampling_or_export_depend
         .expect("FORWARD trace qualification requires a non-loopback IPv4 address");
     for outcome in [
         Outcome::Allowed,
+        Outcome::AllowedWithReceipt,
         Outcome::PolicyDenied,
         Outcome::AuditDenied,
         Outcome::UnresolvedCredential,
         Outcome::UnboundCredential,
+        Outcome::PlaintextCredential,
         Outcome::InjectedCredential,
         Outcome::UpstreamClosed,
     ] {
@@ -869,7 +942,9 @@ network_policies:
         )
         .unwrap(),
     );
-    let capture = RequestTracing::new(Some(Sampler::AlwaysOn));
+    // Move past the initial generation so a zero default cannot pass.
+    let policy_generation = engine.publish_credential_change().unwrap().to_string();
+    let capture = request_tracing(Some(Sampler::AlwaysOn));
     let subscriber = capture
         .subscriber()
         .with(openshell_otel::supervisor_span_filter("info"));
@@ -1066,6 +1141,7 @@ network_policies:
                 })
         );
         assert_eq!(records[3]["firewall_rule"]["type"], "l7-websocket");
+        assert_eq!(records[3]["firewall_rule"]["version"], policy_generation);
         assert_eq!(records[3]["action_id"], if allow_frame { 1 } else { 2 });
         for record in &records[3..] {
             assert!(record["metadata"].get("correlation_uid").is_none());

@@ -15,10 +15,11 @@ pub mod secret;
 pub use sandbox::sandbox_spec_from_stored_workload_template;
 pub mod supervisor_host;
 pub use sandbox::mint_persisted_authentication;
+pub use sandbox::sync_all_children;
 mod service;
 pub mod service_advertisement;
 pub mod service_discovery;
-mod validation;
+pub mod validation;
 pub mod workspace;
 
 use openshell_core::extension_protocol::{ExtensionFamily, NegotiatedExtension};
@@ -59,26 +60,26 @@ use openshell_core::proto::{
     ListWorkspaceMembersRequest, ListWorkspaceMembersResponse, ListWorkspacesRequest,
     ListWorkspacesResponse, MemoryResourceCapabilities, NegotiatedExtensionInfo,
     PeerNotifyConfigUpdateRequest, PeerNotifyConfigUpdateResponse, PeerRelayFrame,
-    ProviderProfileResponse, ProviderResponse, PushSandboxLogsRequest, PushSandboxLogsResponse,
-    RefreshSandboxTokenRequest, RefreshSandboxTokenResponse, RejectDraftChunkRequest,
-    RejectDraftChunkResponse, RelayFrame, RemoveWorkspaceMemberRequest,
-    RemoveWorkspaceMemberResponse, ReportEndpointStatusRequest, ReportEndpointStatusResponse,
-    ReportMainProcessExitRequest, ReportMainProcessExitResponse, ReportPolicyStatusRequest,
-    ReportPolicyStatusResponse, ReportProviderReadinessRequest, ReportProviderReadinessResponse,
-    ResourceCapabilities, ResumeSandboxRequest, RevokeSshSessionRequest, RevokeSshSessionResponse,
-    RotateProviderCredentialRequest, RotateProviderCredentialResponse, SandboxResponse,
-    SandboxTemplateResponse, ServiceEndpointResponse, ServiceStatus, StartSandboxRequest,
-    StopSandboxRequest, SubmitPolicyAnalysisRequest, SubmitPolicyAnalysisResponse,
-    SupervisorMessage, SuspendSandboxRequest, TcpForwardFrame, UndoDraftChunkRequest,
-    UndoDraftChunkResponse, UpdateConfigRequest, UpdateConfigResponse,
-    UpdateProviderProfilesRequest, UpdateProviderProfilesResponse, UpdateProviderRequest,
-    WatchSandboxRequest, open_shell_server::OpenShell,
+    ProviderProfileResponse, ProviderResponse, RefreshSandboxTokenRequest,
+    RefreshSandboxTokenResponse, RejectDraftChunkRequest, RejectDraftChunkResponse, RelayFrame,
+    RemoveWorkspaceMemberRequest, RemoveWorkspaceMemberResponse, ReportEndpointStatusRequest,
+    ReportEndpointStatusResponse, ReportMainProcessExitRequest, ReportMainProcessExitResponse,
+    ReportPolicyStatusRequest, ReportPolicyStatusResponse, ReportProviderReadinessRequest,
+    ReportProviderReadinessResponse, ResourceCapabilities, ResumeSandboxRequest,
+    RevokeSshSessionRequest, RevokeSshSessionResponse, RotateProviderCredentialRequest,
+    RotateProviderCredentialResponse, SandboxResponse, SandboxTemplateResponse,
+    ServiceEndpointResponse, ServiceStatus, StartSandboxRequest, StopSandboxRequest,
+    SubmitPolicyAnalysisRequest, SubmitPolicyAnalysisResponse, SupervisorMessage,
+    SuspendSandboxRequest, TcpForwardFrame, UndoDraftChunkRequest, UndoDraftChunkResponse,
+    UpdateConfigRequest, UpdateConfigResponse, UpdateProviderProfilesRequest,
+    UpdateProviderProfilesResponse, UpdateProviderRequest, WatchSandboxRequest,
+    open_shell_server::OpenShell,
 };
 use openshell_core::proto::{
     CreateSecretRequest, DeleteSecretRequest, DeleteSecretResponse, GetSecretRequest,
     InlineProviderRefreshSecretsRequest, InlineProviderRefreshSecretsResponse, ListSecretsRequest,
     ListSecretsResponse, RevealSecretRequest, RevealSecretResponse, SecretResponse,
-    UpdateSecretRequest,
+    SetSecretRefreshUseRequest, UpdateSecretRequest,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -161,10 +162,8 @@ pub fn extract_principal<T>(
 
 /// Maximum length for a sandbox or provider name (Kubernetes name limit).
 const MAX_NAME_LEN: usize = 253;
-/// Maximum length for DNS-routable names (workspace, sandbox, service).
-/// Three segments plus two `--` delimiters must fit a 63-char DNS label:
-/// 19 + 2 + 19 + 2 + 19 = 61.
-const MAX_ROUTABLE_NAME_LEN: usize = 19;
+/// Maximum length of an individual workspace, sandbox or service DNS label.
+const MAX_ROUTABLE_NAME_LEN: usize = 63;
 /// Maximum number of providers that can be attached to a sandbox.
 const MAX_PROVIDERS: usize = 32;
 /// Maximum length for the `log_level` field.
@@ -174,7 +173,7 @@ const MAX_ENVIRONMENT_ENTRIES: usize = 128;
 /// Maximum length for an environment map key (bytes).
 const MAX_MAP_KEY_LEN: usize = 256;
 /// Maximum length for an environment map value (bytes).
-const MAX_MAP_VALUE_LEN: usize = 8192;
+pub const MAX_MAP_VALUE_LEN: usize = 8192;
 /// Maximum length for template string fields.
 const MAX_TEMPLATE_STRING_LEN: usize = 1024;
 /// Maximum number of entries in template map fields.
@@ -251,6 +250,7 @@ impl OpenShellService {
     #[must_use]
     #[allow(clippy::missing_const_for_fn)]
     pub fn new(state: Arc<ServerState>) -> Self {
+        state.record_forwarder.start(&state);
         Self { state }
     }
 }
@@ -980,6 +980,20 @@ impl OpenShell for OpenShellService {
         mutation_audit::audited(targets, secret::handle_reveal_secret(&self.state, request)).await
     }
 
+    async fn set_secret_refresh_use(
+        &self,
+        request: Request<SetSecretRefreshUseRequest>,
+    ) -> Result<Response<SecretResponse>, Status> {
+        let targets = {
+            let request = request.get_ref();
+            mutation_audit::scoped(
+                request.workspace_scope.as_ref(),
+                [mutation_audit::requested("secret", &request.name)],
+            )
+        };
+        mutation_audit::audited(targets, mutation_replay::run(&self.state, request)).await
+    }
+
     // --- Config / Policy ---
 
     async fn get_sandbox_config(
@@ -1074,18 +1088,23 @@ impl OpenShell for OpenShellService {
 
     // --- Sandbox logs ---
 
+    #[allow(deprecated)]
+    async fn push_sandbox_logs(
+        &self,
+        request: Request<tonic::Streaming<openshell_core::proto::PushSandboxLogsRequest>>,
+    ) -> Result<Response<openshell_core::proto::PushSandboxLogsResponse>, Status> {
+        let principal = extract_principal(&request)?;
+        crate::legacy_logs::ingest(&self.state, principal, request.into_inner()).await?;
+        Ok(Response::new(
+            openshell_core::proto::PushSandboxLogsResponse {},
+        ))
+    }
+
     async fn get_sandbox_logs(
         &self,
         request: Request<GetSandboxLogsRequest>,
     ) -> Result<Response<GetSandboxLogsResponse>, Status> {
         policy::handle_get_sandbox_logs(&self.state, request).await
-    }
-
-    async fn push_sandbox_logs(
-        &self,
-        request: Request<tonic::Streaming<PushSandboxLogsRequest>>,
-    ) -> Result<Response<PushSandboxLogsResponse>, Status> {
-        policy::handle_push_sandbox_logs(&self.state, request).await
     }
 
     // --- Draft policy recommendations ---
@@ -1382,6 +1401,13 @@ impl OpenShell for OpenShellService {
         provider_readiness::handle_peer_get_sandbox_provider_status(&self.state, request).await
     }
 
+    async fn peer_forward_sandbox_record(
+        &self,
+        request: Request<openshell_core::proto::PeerForwardSandboxRecordRequest>,
+    ) -> Result<Response<openshell_core::proto::PeerForwardSandboxRecordResponse>, Status> {
+        crate::record_forwarder::handle_peer_record(&self.state, request)
+    }
+
     async fn peer_notify_config_update(
         &self,
         request: Request<PeerNotifyConfigUpdateRequest>,
@@ -1447,10 +1473,10 @@ pub mod test_support {
         NoopTestDriver, new_test_runtime, new_test_runtime_for_driver, new_test_runtime_with_driver,
     };
     use crate::persistence::Store;
+    use crate::record_forwarder::SandboxRecordForwarder;
     use crate::sandbox_index::SandboxIndex;
     use crate::sandbox_watch::SandboxWatchBus;
     use crate::supervisor_session::SupervisorSessionRegistry;
-    use crate::tracing_bus::TracingLogBus;
     use openshell_core::Config;
     use openshell_core::proto::open_shell_client::OpenShellClient;
     use openshell_core::proto::open_shell_server::OpenShellServer;
@@ -1483,7 +1509,7 @@ pub mod test_support {
             .config_delivery_mode = openshell_core::config::ConfigDeliveryMode::Push;
     }
 
-    /// Configuration stream features advertised by a test supervisor hello.
+    /// Session features advertised by a test supervisor hello.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum StreamFeatures {
         /// Predates streamed configuration and keeps polling.
@@ -1492,6 +1518,8 @@ pub mod test_support {
         Apply,
         /// Applies streamed configuration but cannot enforce Cedar policies.
         ApplyWithoutCedar,
+        /// Sends service installation reports while polling for configuration.
+        AdvertiseServices,
     }
 
     /// Serve `state` on loopback and open a supervisor stream whose hello
@@ -1552,7 +1580,8 @@ pub mod test_support {
         outbound
             .send(SupervisorMessage {
                 payload: Some(supervisor_message::Payload::Hello(SupervisorHello {
-                    supports_service_advertisements: false,
+                    supports_log_retrieval: false,
+                    supports_service_advertisements: features == StreamFeatures::AdvertiseServices,
                     sandbox_id: sandbox_id.into(),
                     instance_id: "instance".into(),
                     supports_config_push: matches!(
@@ -1602,6 +1631,24 @@ pub mod test_support {
                 provider: IdentityProvider::Oidc,
             },
         }));
+        req
+    }
+
+    /// Wrap a proto message in a `Request` from a verified mTLS operator.
+    pub fn operator_request<T>(inner: T) -> Request<T> {
+        let mut req = Request::new(inner);
+        req.extensions_mut().insert(Principal::Operator(
+            crate::auth::principal::OperatorPrincipal {
+                identity: Identity {
+                    subject: "operator".to_string(),
+                    display_name: None,
+                    roles: vec!["operator".to_string()],
+                    scopes: vec![],
+                    provider: IdentityProvider::Mtls,
+                },
+                certificate_sha256: "00".to_string(),
+            },
+        ));
         req
     }
 
@@ -1679,7 +1726,7 @@ pub mod test_support {
             compute,
             SandboxIndex::new(),
             SandboxWatchBus::new(),
-            TracingLogBus::new(),
+            SandboxRecordForwarder::new(),
             Arc::new(SupervisorSessionRegistry::new()),
             None,
         )))
@@ -1711,7 +1758,7 @@ pub mod test_support {
             compute,
             SandboxIndex::new(),
             SandboxWatchBus::new(),
-            TracingLogBus::new(),
+            SandboxRecordForwarder::new(),
             Arc::new(SupervisorSessionRegistry::new()),
             None,
         )))
@@ -1739,7 +1786,7 @@ pub mod test_support {
             compute,
             SandboxIndex::new(),
             SandboxWatchBus::new(),
-            TracingLogBus::new(),
+            SandboxRecordForwarder::new(),
             Arc::new(SupervisorSessionRegistry::new()),
             None,
         )))

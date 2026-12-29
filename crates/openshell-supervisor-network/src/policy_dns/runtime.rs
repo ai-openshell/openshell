@@ -51,6 +51,7 @@ pub(crate) struct PolicyDnsRuntimeConfig {
     pools: SyntheticPools,
     ipv6_egress: bool,
     trusted_resolver: Option<SocketAddr>,
+    mcp_door: crate::gateway_mcp_door::DoorSwitch,
 }
 
 impl PolicyDnsRuntimeConfig {
@@ -86,6 +87,7 @@ impl PolicyDnsRuntimeConfig {
             pools,
             ipv6_egress: false,
             trusted_resolver: None,
+            mcp_door: crate::gateway_mcp_door::DoorSwitch::default(),
         })
     }
 
@@ -97,7 +99,14 @@ impl PolicyDnsRuntimeConfig {
         self
     }
 
-    /// Use `server` instead of the first `/etc/resolv.conf` nameserver.
+    /// Answer `openshell.local` while the sandbox's door `switch` is on.
+    #[must_use]
+    pub(crate) fn with_mcp_door(mut self, switch: crate::gateway_mcp_door::DoorSwitch) -> Self {
+        self.mcp_door = switch;
+        self
+    }
+
+    /// Use `server` instead of the resolver chosen by [`trusted_resolver`].
     #[cfg(test)]
     pub(crate) fn with_trusted_resolver(mut self, server: SocketAddr) -> Self {
         self.trusted_resolver = Some(server);
@@ -105,8 +114,7 @@ impl PolicyDnsRuntimeConfig {
     }
 
     fn upstream(&self) -> Result<SocketAddr> {
-        self.trusted_resolver
-            .map_or_else(trusted_resolver_from_resolv_conf, Ok)
+        self.trusted_resolver.map_or_else(trusted_resolver, Ok)
     }
 }
 
@@ -131,12 +139,15 @@ impl PolicyDnsRuntime {
             StoreConfig::new(config.pools, MAX_MAPPINGS)
                 .map_err(|error| miette::miette!(error.to_string()))?,
         ));
-        let service = Arc::new(PolicyDnsService::new(
-            policy,
-            SocketTrustedResolver::new(upstream),
-            store.clone(),
-            trusted_host_gateway,
-        ));
+        let service = Arc::new(
+            PolicyDnsService::new(
+                policy,
+                SocketTrustedResolver::new(upstream),
+                store.clone(),
+                trusted_host_gateway,
+            )
+            .with_mcp_door(config.mcp_door),
+        );
         let dns_service = service.clone();
         let task = tokio::spawn(async move {
             if engine_ready.wait_for(|ready| *ready).await.is_err() {
@@ -229,12 +240,15 @@ impl PolicyDnsRuntime {
             StoreConfig::new(config.pools, MAX_MAPPINGS)
                 .map_err(|error| miette::miette!(error.to_string()))?,
         ));
-        let service = Arc::new(PolicyDnsService::new(
-            policy,
-            SocketTrustedResolver::new(upstream),
-            store.clone(),
-            trusted_host_gateway,
-        ));
+        let service = Arc::new(
+            PolicyDnsService::new(
+                policy,
+                SocketTrustedResolver::new(upstream),
+                store.clone(),
+                trusted_host_gateway,
+            )
+            .with_mcp_door(config.mcp_door),
+        );
         let address = udp.local_addr().into_diagnostic()?;
 
         let udp_service = service.clone();
@@ -341,10 +355,91 @@ impl Drop for PolicyDnsRuntime {
     }
 }
 
+/// The resolver policy DNS queries upstream. An explicit launcher setting wins;
+/// otherwise the first usable literal `/etc/resolv.conf` nameserver is used.
+/// Unscoped IPv6 link-local entries (`fe80::/10` without a `%scope`) are skipped,
+/// because a socket cannot reach them, and the next entry is used. If the file
+/// holds only such entries, supervisor startup fails with a configuration error.
+pub(crate) fn trusted_resolver() -> Result<SocketAddr> {
+    resolve_trusted_resolver(
+        std::env::var_os(openshell_core::sandbox_env::TRUSTED_DNS_SERVER),
+        trusted_resolver_from_resolv_conf,
+    )
+}
+
+/// An explicit setting never falls back: a malformed value is an error. That
+/// includes a variable that is set but empty, so a launcher that exports an empty
+/// `OPENSHELL_TRUSTED_DNS_SERVER` stops the supervisor instead of silently using a
+/// different resolver; unset the variable to get the `/etc/resolv.conf` behaviour.
+fn resolve_trusted_resolver(
+    explicit: Option<std::ffi::OsString>,
+    fallback: impl FnOnce() -> Result<SocketAddr>,
+) -> Result<SocketAddr> {
+    let Some(value) = explicit else {
+        return fallback();
+    };
+    let value = value.into_string().map_err(|_| {
+        miette::miette!(
+            "{} is not valid UTF-8",
+            openshell_core::sandbox_env::TRUSTED_DNS_SERVER
+        )
+    })?;
+    parse_trusted_resolver(&value)
+}
+
+fn parse_trusted_resolver(value: &str) -> Result<SocketAddr> {
+    let value = value.trim();
+    let address = value
+        .parse::<SocketAddr>()
+        .or_else(|_| value.parse::<IpAddr>().map(|ip| SocketAddr::new(ip, 53)))
+        .map_err(|_| {
+            miette::miette!(
+                "{} must be an IP address or IP:port, got {value:?}",
+                openshell_core::sandbox_env::TRUSTED_DNS_SERVER
+            )
+        })?;
+    // An IPv4 address written in IPv6 form (`::ffff:10.0.0.1`) is the IPv4 address it
+    // stands for. Judge it, and return it, in that form: the resolver socket is made for
+    // the returned address's family, and a mapped address would need a dual-stack socket.
+    let address = match address.ip().to_canonical() {
+        ip @ IpAddr::V4(_) => SocketAddr::new(ip, address.port()),
+        IpAddr::V6(_) => address,
+    };
+    // A link-local IPv6 address only names a host relative to one network interface. With
+    // scope id 0 it is ambiguous on a host with several interfaces, so policy DNS could
+    // query a different resolver than the operator meant. Require an explicit scope.
+    if is_unscoped_link_local(address) {
+        return Err(miette::miette!(
+            "{} is an IPv6 link-local address and needs an interface scope such as [fe80::1%5]:53, got {value:?}",
+            openshell_core::sandbox_env::TRUSTED_DNS_SERVER
+        ));
+    }
+    let ip = address.ip();
+    let broadcast = matches!(ip, IpAddr::V4(v4) if v4.is_broadcast());
+    if ip.is_unspecified() || ip.is_multicast() || broadcast || address.port() == 0 {
+        return Err(miette::miette!(
+            "{} must name a usable resolver address (not unspecified, multicast or broadcast, and a non-zero port), got {value:?}",
+            openshell_core::sandbox_env::TRUSTED_DNS_SERVER
+        ));
+    }
+    Ok(address)
+}
+
+/// An IPv6 link-local address with scope id 0 does not say which interface it is on.
+fn is_unscoped_link_local(address: SocketAddr) -> bool {
+    matches!(address, SocketAddr::V6(v6) if v6.ip().is_unicast_link_local() && v6.scope_id() == 0)
+}
+
 pub(crate) fn trusted_resolver_from_resolv_conf() -> Result<SocketAddr> {
     let contents = std::fs::read_to_string("/etc/resolv.conf")
         .into_diagnostic()
         .wrap_err("failed to read trusted supervisor resolver configuration")?;
+    resolver_from_resolv_conf_contents(&contents)
+}
+
+fn resolver_from_resolv_conf_contents(contents: &str) -> Result<SocketAddr> {
+    // The first unscoped link-local nameserver that was skipped, kept so the error can name it.
+    let mut skipped_link_local = None;
     for line in contents.lines() {
         let line = line.split('#').next().unwrap_or_default();
         let mut fields = line.split_whitespace();
@@ -355,8 +450,26 @@ pub(crate) fn trusted_resolver_from_resolv_conf() -> Result<SocketAddr> {
             continue;
         };
         if let Ok(ip) = value.parse::<IpAddr>() {
-            return Ok(SocketAddr::new(ip, 53));
+            let address = SocketAddr::new(ip, 53);
+            // Same rule as the explicit setting: skip an unscoped link-local nameserver
+            // and keep looking, so a later usable nameserver still wins.
+            if is_unscoped_link_local(address) {
+                skipped_link_local.get_or_insert(ip);
+                continue;
+            }
+            return Ok(address);
         }
+    }
+    if let Some(ip) = skipped_link_local {
+        // The file does have a literal nameserver; it was rejected for the missing scope, so
+        // saying that none is configured would send the operator looking for the wrong problem.
+        return Err(miette::miette!(
+            "the nameserver {ip} in supervisor /etc/resolv.conf is an IPv6 link-local address \
+             and needs an interface scope, and no other usable nameserver is listed. Add a \
+             nameserver with an IPv4 or global IPv6 address to /etc/resolv.conf, or set {} to \
+             the scoped address, for example [{ip}%5]:53 (5 is an interface index)",
+            openshell_core::sandbox_env::TRUSTED_DNS_SERVER
+        ));
     }
     Err(miette::miette!(
         "no literal nameserver is configured in supervisor /etc/resolv.conf"
@@ -366,6 +479,224 @@ pub(crate) fn trusted_resolver_from_resolv_conf() -> Result<SocketAddr> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explicit_resolver_accepts_an_ip_or_an_ip_and_port() {
+        for (value, expected) in [
+            ("10.0.0.1", "10.0.0.1:53"),
+            (" 10.0.0.1 ", "10.0.0.1:53"),
+            ("10.0.0.1:5353", "10.0.0.1:5353"),
+            ("::1", "[::1]:53"),
+            ("[::1]:5353", "[::1]:5353"),
+            ("127.0.0.1", "127.0.0.1:53"),
+        ] {
+            assert_eq!(
+                parse_trusted_resolver(value).unwrap().to_string(),
+                expected,
+                "input {value:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn explicit_resolver_rejects_names_unspecified_addresses_and_port_zero() {
+        for value in [
+            "",
+            "example.com",
+            "example.com:53",
+            "0.0.0.0",
+            "::",
+            "[::]:53",
+            "::ffff:0.0.0.0",
+            "10.0.0.1:0",
+            "10.0.0.1:99999",
+            "10.0.0.1 10.0.0.2",
+            // Addresses that can never be a DNS server.
+            "224.0.0.1",
+            "ff02::1",
+            "[ff02::1]:53",
+            "255.255.255.255",
+            // A bracketed address needs its port, and a bare scoped address is not an IP.
+            "[::1]",
+            "fe80::1%5",
+        ] {
+            assert!(
+                parse_trusted_resolver(value).is_err(),
+                "input {value:?} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn an_ipv4_address_in_ipv6_form_is_used_as_the_ipv4_address() {
+        // The resolver socket is bound for the address family of the returned address,
+        // and a mapped address would need a dual-stack socket (Windows sockets are
+        // IPv6-only by default), so the IPv4 form is what is returned.
+        for (value, expected) in [
+            ("::ffff:10.0.0.1", "10.0.0.1:53"),
+            ("[::ffff:10.0.0.1]:5353", "10.0.0.1:5353"),
+            // Not mapped, so unchanged.
+            ("::1", "[::1]:53"),
+            ("[2001:db8::1]:53", "[2001:db8::1]:53"),
+        ] {
+            assert_eq!(
+                parse_trusted_resolver(value).unwrap().to_string(),
+                expected,
+                "input {value:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_link_local_resolver_is_accepted_only_with_its_scope_and_port() {
+        // The standard library accepts a scope id inside the bracketed form only.
+        let scoped = parse_trusted_resolver("[fe80::1%5]:53").unwrap();
+        assert_eq!(scoped.port(), 53);
+        assert!(scoped.ip().is_ipv6());
+        assert!(parse_trusted_resolver("fe80::1%5").is_err());
+        // The scope is kept, not dropped or rewritten.
+        match scoped {
+            SocketAddr::V6(v6) => assert_eq!(v6.scope_id(), 5),
+            SocketAddr::V4(_) => panic!("expected an IPv6 address"),
+        }
+    }
+
+    #[test]
+    fn a_link_local_resolver_without_a_scope_is_rejected() {
+        for value in [
+            "fe80::1",
+            "[fe80::1]:53",
+            "[fe80::1]:5353",
+            "[fe80::1%0]:53",
+            "febf::1",
+        ] {
+            let error = parse_trusted_resolver(value).unwrap_err().to_string();
+            assert!(
+                error.contains("interface scope"),
+                "input {value:?}: {error}"
+            );
+        }
+        // Controls: a scoped link-local, a global IPv6 and a unique-local address stay accepted.
+        for (value, expected) in [
+            ("[fe80::1%5]:53", "[fe80::1%5]:53"),
+            ("[2001:db8::1]:53", "[2001:db8::1]:53"),
+            ("fd00::1", "[fd00::1]:53"),
+            ("::1", "[::1]:53"),
+        ] {
+            let parsed = parse_trusted_resolver(value)
+                .unwrap_or_else(|error| panic!("input {value:?}: {error}"));
+            assert_eq!(parsed.to_string(), expected, "input {value:?}");
+        }
+    }
+
+    #[test]
+    fn resolv_conf_skips_an_unscoped_link_local_nameserver_and_keeps_the_next() {
+        let contents = "nameserver fe80::1\nnameserver 10.0.0.2\n";
+        assert_eq!(
+            resolver_from_resolv_conf_contents(contents)
+                .unwrap()
+                .to_string(),
+            "10.0.0.2:53"
+        );
+        // A global IPv6 nameserver listed first is still used.
+        assert_eq!(
+            resolver_from_resolv_conf_contents("nameserver 2001:db8::1\n")
+                .unwrap()
+                .to_string(),
+            "[2001:db8::1]:53"
+        );
+    }
+
+    #[test]
+    fn resolv_conf_with_only_an_unscoped_link_local_nameserver_is_an_error() {
+        let message = resolver_from_resolv_conf_contents("nameserver fe80::1\n")
+            .unwrap_err()
+            .to_string();
+
+        // The error names the rejected nameserver and the missing scope, and says what to do,
+        // instead of claiming that no nameserver is configured.
+        assert!(message.contains("fe80::1"), "{message}");
+        assert!(message.contains("interface scope"), "{message}");
+        assert!(
+            message.contains(openshell_core::sandbox_env::TRUSTED_DNS_SERVER),
+            "{message}"
+        );
+        assert!(message.contains("[fe80::1%5]:53"), "{message}");
+        assert!(!message.contains("no literal nameserver"), "{message}");
+    }
+
+    #[test]
+    fn resolv_conf_without_any_nameserver_still_reports_that_none_is_configured() {
+        // Control: the scope message is only for a rejected link-local nameserver.
+        for contents in [
+            "",
+            "# no nameservers\nsearch example.test\n",
+            "nameserver ns.test\n",
+        ] {
+            let message = resolver_from_resolv_conf_contents(contents)
+                .unwrap_err()
+                .to_string();
+            assert!(message.contains("no literal nameserver"), "{message}");
+            assert!(!message.contains("interface scope"), "{message}");
+        }
+    }
+
+    #[test]
+    fn explicit_resolver_trims_tabs_and_newlines() {
+        assert_eq!(
+            parse_trusted_resolver("\t10.0.0.1\n").unwrap().to_string(),
+            "10.0.0.1:53"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_resolver_that_is_not_utf8_fails_closed_without_falling_back() {
+        use std::os::unix::ffi::OsStringExt;
+        let error =
+            resolve_trusted_resolver(Some(std::ffi::OsString::from_vec(vec![0xff, 0xfe])), || {
+                panic!("a malformed explicit resolver must not fall back to resolv.conf")
+            })
+            .unwrap_err();
+        assert!(error.to_string().contains("UTF-8"), "{error}");
+    }
+
+    #[test]
+    fn an_empty_explicit_resolver_fails_closed_without_falling_back() {
+        resolve_trusted_resolver(Some("".into()), || {
+            panic!("an empty explicit resolver must not fall back to resolv.conf")
+        })
+        .unwrap_err();
+    }
+
+    #[test]
+    fn an_explicit_resolver_overrides_resolv_conf() {
+        let resolved = resolve_trusted_resolver(Some("10.1.2.3".into()), || {
+            panic!("resolv.conf must not be read when a resolver is set")
+        })
+        .unwrap();
+        assert_eq!(resolved.to_string(), "10.1.2.3:53");
+    }
+
+    #[test]
+    fn without_an_explicit_resolver_resolv_conf_is_used() {
+        let resolved =
+            resolve_trusted_resolver(None, || Ok("192.0.2.9:53".parse().unwrap())).unwrap();
+        assert_eq!(resolved.to_string(), "192.0.2.9:53");
+    }
+
+    #[test]
+    fn an_invalid_explicit_resolver_fails_closed_without_falling_back() {
+        let error = resolve_trusted_resolver(Some("not-an-address".into()), || {
+            panic!("an invalid explicit resolver must not fall back to resolv.conf")
+        })
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains(openshell_core::sandbox_env::TRUSTED_DNS_SERVER)
+        );
+    }
 
     #[tokio::test]
     async fn mediated_dns_accept_retries_errors_with_backoff() {

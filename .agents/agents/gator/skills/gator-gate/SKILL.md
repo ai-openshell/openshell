@@ -15,7 +15,14 @@ Load this skill from `.agents/agents/gator/skills/gator-gate/SKILL.md`, or its [
 
 ## Prerequisites
 
-- The `gh` CLI must be able to call GitHub APIs (`gh api repos/ai-openshell/openshell --jq .full_name`)
+- Set `REPO` to the assigned repository (`OWNER/NAME`) before running any command below, and use it everywhere, including `review-feedback-ledger` and review submission:
+
+  ```bash
+  REPO="$OPENSHELL_AGENT_OPTION_REPO"   # or the private advisory fork the operator scoped this run to
+  ```
+
+  Never fall back to the public repository during a private advisory run.
+- The `gh` CLI must be able to call GitHub APIs (`gh api "repos/$REPO" --jq .full_name`)
 - You must be in the OpenShell repository root
 - GitHub write permissions are required to apply labels, comment, close issues/PRs, or approve workflow runs
 
@@ -29,16 +36,16 @@ The sandbox prompt names Gator's GitHub identity:
   that login.
 - `app`: Gator acts as the `gator-review-bot` GitHub App installation and posts
   as `gator-review-bot[bot]`. Installation tokens cannot call `gh api user`;
-  do not use it. The token covers only `ai-openshell/openshell`, so private
+  do not use it. The token covers only the target repository, so private
   advisory forks need a `user` launch.
 
 Use REST-backed `gh api` for GitHub write actions inside gator sandboxes. Do not rely on `gh issue edit`, `gh pr edit`, or other high-level write commands when a REST path is available, because some of them use GraphQL mutations and gator policy allows GraphQL reads only. Do not fall back to `curl` for credentialed GitHub writes unless the active provider policy explicitly allows the `curl` binary for the same scoped endpoint. Preferred write shapes:
 
 ```bash
 jq -Rs '{body:.}' comment.md > /tmp/comment.json
-gh api --method POST repos/ai-openshell/openshell/issues/<number>/comments --input /tmp/comment.json --jq .html_url
-gh api --method POST repos/ai-openshell/openshell/issues/<number>/labels -f labels[]="gator:<state>"
-gh api --method DELETE repos/ai-openshell/openshell/issues/<number>/labels/gator%3Ablocked --silent || true
+gh api --method POST repos/$REPO/issues/<number>/comments --input /tmp/comment.json --jq .html_url
+gh api --method POST repos/$REPO/issues/<number>/labels -f labels[]="gator:<state>"
+gh api --method DELETE repos/$REPO/issues/<number>/labels/gator%3Ablocked --silent || true
 ```
 
 If a required GitHub REST read or write fails with `EOF`, `Empty reply from server`, or a sandbox `NET:FAIL` after the current policy shows the endpoint was allowed, treat it as a transient transport or provider failure. Do not convert the PR or issue to `gator:blocked`, do not report it as a rate-limit/auth failure, and do not keep probing optional endpoints such as `/rate_limit`. In supervised watch mode, finish with `OPENSHELL_AGENT_RESULT {"status":"transient_failure","next_poll_seconds":120,"reason":"github_transport_eof","notes":"GitHub transport failed after policy allowed the request. The supervisor should retry without changing the PR state."}` so the supervisor retries soon.
@@ -70,7 +77,7 @@ Use these checks where needed:
 
 ```bash
 gh api user --jq '.login'
-gh api repos/ai-openshell/openshell/collaborators/<user>/permission --jq '{permission,role_name}'
+gh api repos/$REPO/collaborators/<user>/permission --jq '{permission,role_name}'
 gh api orgs/ai-openshell/teams/maintainers/members --jq '.[].login'
 ```
 
@@ -86,13 +93,16 @@ All comments posted by this skill must begin with this marker:
 > **gator-agent**
 ```
 
-Use one canonical gator disposition per issue or PR head SHA for baseline review and status summaries. A disposition may be one issue comment or one submitted GitHub review. A submitted review, including its summary body and every inline comment in its `comments` array, counts as one disposition for the head SHA; do not count its inline comments separately. A rate-limited TTL state nudge is not a disposition: it may be posted on an unchanged SHA to request the already-known next human action, but never to restate findings, report CI, or re-review.
+Use one canonical gator disposition per issue or PR head SHA for baseline review. A disposition may be one issue comment or one submitted GitHub review. A submitted review, including its summary body and every inline comment in its `comments` array, counts as one disposition for the head SHA; do not count its inline comments separately. Material status updates and rate-limited TTL state nudges are not review dispositions and may be posted on an unchanged SHA under the rules below.
 
 For a PR review with any actionable line-specific finding that can be anchored to the current diff, use one batched GitHub review rather than an issue comment or standalone inline-comment requests. Begin the review summary and every inline comment body with the gator marker. Include the head SHA in the review summary so the wrapper can enforce the one-disposition rule. Do not post line comments individually through `POST /pulls/<pr>/comments`; a partially submitted set is not an acceptable baseline disposition.
 
-Edit a canonical issue comment only for housekeeping updates that do not respond to new human activity. GitHub reviews and their inline comments are immutable after submission; correct them only through a new-head review or an explicit same-SHA maintainer override.
+Edit a canonical issue comment only for housekeeping updates that do not respond to new human activity. Preserve submitted review history; acknowledge changed finding dispositions in a status update, not a repeat review.
 
-When gator is continuing a conversation after a human comment, review, or requested change, post a new marked disposition only if the PR head SHA changed or no marked gator disposition exists for the current head SHA. If a marked gator comment or PR review already exists for the current head SHA, do not post another public disposition; record the state in the supervised result sentinel and wait for a new commit, maintainer override, merge, or closure. The sole exception is a state-specific TTL nudge that is due under the watch rules.
+After a human comment, review, or requested change, keep one code-review
+disposition per head. Reconcile the response and publish a material status
+update when the outstanding actions change, even on the same head. If nothing
+changed, keep the cycle silent except for a due state-specific TTL nudge.
 
 ## Human Comment Disposition
 
@@ -106,9 +116,13 @@ Incorporate third-party feedback only when the PR author or a maintainer explici
 
 When you incorporate trusted author or maintainer feedback, acknowledge the person plainly and specifically. Name the actor, briefly paraphrase their point, and explain what you checked or how it changed the disposition. Keep the tone direct, helpful, and conversational rather than bureaucratic. Good examples: "Thanks @alice, I checked the clippy concern you raised and adjusted the remaining request accordingly" or "@bob's note about the failing E2E run is now resolved by the latest run." Do not thank, mention, or summarize ignored third-party commentary unless a trusted actor explicitly acknowledged it.
 
-The one-disposition-per-head rule applies to the active GitHub identity. If that identity already posted a marked disposition for the current head, post a same-head response only when a maintainer explicitly requests it.
+The one-review-disposition-per-head rule applies to the active GitHub identity.
+Material status updates do not require a maintainer override.
 
-When a trusted human response claims that requested changes were made, re-check the latest head and publicly disposition the response in a new marked comment only when no marked gator comment/review exists for that head SHA:
+When a trusted human response claims that requested changes were made, re-check
+the latest head. Use the code-review disposition if that head has not yet been
+reviewed; otherwise use a material status update when the outstanding actions
+change:
 
 - If the response resolves the feedback, say it is resolved and move to the next state.
 - If the response does not resolve the feedback, explicitly acknowledge the response and list what remains unresolved.
@@ -133,7 +147,7 @@ state, viewer resolution permission, resolver, stable finding IDs, and
 review-head context:
 
 ```bash
-review-feedback-ledger ai-openshell openshell <pr-number> \
+review-feedback-ledger "${REPO%/*}" "${REPO#*/}" <pr-number> \
   > /tmp/gator-review-feedback-ledger.json
 jq -e '
   .schema_version == 5 and
@@ -183,6 +197,16 @@ Treat the ledger as required reviewer input, not optional background:
   review omits it.
 - Preserve a verified maintainer's reply as the rationale. An explicit rejection such as "invalid", "intentional", "fine as implemented", or "won't fix" is a waiver, not an unanswered request.
 - An unresolved thread with an explicit verified-maintainer waiver is also waived. A non-maintainer author's disagreement remains context for review but does not override a maintainer-required change.
+- Check `actor_permissions[reply.author]` in the ledger before treating a reply
+  as author-only disagreement. `write`, `maintain`, and `admin` verify
+  maintainer authority even when the commenter is the PR author. Missing or
+  null permission is unknown, not verified; use the authority checks above.
+  `author_association` alone does not verify waiver authority.
+- Interpret the reply in context: accepting the finding's behavior as
+  intentional is a waiver; saying a fix is intentional, quoting someone else,
+  or disputing a different case is not. Record the accepting reply's URL and
+  verified authority as the waiver rationale. Do not require the maintainer to
+  say "waive", close the thread, or obtain another maintainer's agreement.
 - Preserve each `GATOR-<origin-sha-prefix>-<ordinal>` finding ID across later
   reviews. Use the ledger's `gator-inline-<comment-id>` fallback for legacy
   inline findings that predate explicit IDs.
@@ -200,10 +224,10 @@ Treat the ledger as required reviewer input, not optional background:
 After checking the new diff and trusted replies, partition every open ledger
 finding into still-open, fixed by the current head, or explicitly waived by a
 verified maintainer. Treat a finding as fixed only when its `fix_checks`
-verdict is `fixed`; `not_fixed`, `regressed`, and `unclear` keep it open, and a
-`regressed` fix is also a new finding. Before posting the current-head
-disposition or advancing out of review, resolve each fixed or waived inline
-Gator thread by stable finding ID:
+verdict is `fixed`; absent a verified waiver, `not_fixed`, `regressed`, and
+`unclear` keep it open, and a `regressed` fix is also a new finding. Before
+posting the current-head disposition or advancing out of review, resolve each
+fixed or waived inline Gator thread by stable finding ID:
 
 ```bash
 resolve-gator-review-threads \
@@ -271,9 +295,9 @@ When changing state, remove all existing `gator:*` labels first, then add the ne
 
 ```bash
 for label in gator%3Afollow-up-needed gator%3Ablocked gator%3Avalidated gator%3Ain-review gator%3Awatch-pipeline gator%3Aapproval-needed gator%3Amerge-ready; do
-  gh api --method DELETE repos/ai-openshell/openshell/issues/<number>/labels/$label --silent || true
+  gh api --method DELETE repos/$REPO/issues/<number>/labels/$label --silent || true
 done
-gh api --method POST repos/ai-openshell/openshell/issues/<number>/labels -f labels[]="gator:<state>"
+gh api --method POST repos/$REPO/issues/<number>/labels -f labels[]="gator:<state>"
 ```
 
 Pull requests are also GitHub issues for label operations, so the REST issue label endpoints are valid for PR labels.
@@ -319,7 +343,7 @@ for label in \
   gator:watch-pipeline \
   gator:approval-needed \
   gator:merge-ready; do
-  gh pr list --repo ai-openshell/openshell --author "$author" --state closed \
+  gh pr list --repo "$REPO" --author "$author" --state closed \
     --search "label:$label" \
     --json number,title,state,mergedAt,closedAt,labels,url,updatedAt
 done | jq -s 'add | unique_by(.number)'
@@ -347,6 +371,7 @@ gator:follow-up-needed
 
 gator:blocked
   -> previous intended state blocker resolved
+  -> gator:in-review         new review work exists despite a CI dispatch blocker
   -> stay blocked            blocker still present
   -> nudge responsible party blocker unchanged after 48 business hours
 
@@ -356,13 +381,13 @@ gator:validated
   -> re-evaluate             new substantive comments or labels change scope
 
 gator:in-review
-  -> gator:watch-pipeline    review feedback resolved
+  -> approval handoff        code review clear, independently of CI readiness
   -> nudge PR author         review feedback unanswered after 48 business hours
   -> gator:follow-up-needed  author action needed
   -> gator:blocked           draft, DCO, merge conflict, or authority blocker
 
 gator:watch-pipeline
-  -> gator:approval-needed   required CI is green and an approval requirement is unmet
+  -> gator:approval-needed   code review clear and an approval requirement is unmet
   -> gator:merge-ready       required CI and approval requirements are satisfied
   -> gator:in-review         new review feedback or code changes need attention
   -> gator:follow-up-needed  author action needed for failures
@@ -371,7 +396,7 @@ gator:watch-pipeline
 gator:approval-needed
   -> gator:merge-ready       maintainer approval arrives and checks remain green
   -> nudge maintainers       no approval after 48 business hours
-  -> gator:watch-pipeline    checks are no longer green
+  -> gator:watch-pipeline    code approval present, CI still pending
   -> gator:in-review         maintainer requests changes or author updates PR
 
 gator:merge-ready
@@ -470,10 +495,10 @@ Use 48 business hours as the default inactivity threshold for states that are wa
 State-specific monitoring:
 
 - `gator:follow-up-needed`: wait for submitter or maintainer clarification. If no substantive response arrives after 48 business hours, close as not planned or close the PR with a TTL-expired comment.
-- `gator:blocked`: re-check the blocker. If resolved, remove `gator:blocked` and continue to the previous intended state, even on the same head SHA. A public-comment guard must not prevent label or internal-state reconciliation. If still blocked after 48 business hours, nudge the responsible party.
+- `gator:blocked`: re-check the blocker and the review ledger. A CI dispatch or approval blocker does not prevent initial or follow-up code review: process new commits and trusted feedback through the normal review rules, using `gator:in-review` while review work remains. If review is complete but testing needs human action, return to `gator:blocked` with `test_dispatch_required`. If the blocker resolves, continue to the previous intended state, even on the same head SHA. A public-comment guard must not prevent label or internal-state reconciliation. If still blocked after 48 business hours, nudge the responsible party.
 - `gator:validated`: for an issue-only item with no associated PR, stop; the issue is ready for work. If an associated PR exists or appears during a later invocation, validate the PR and move it to `gator:in-review`. If new information changes the scope, re-run validation.
-- `gator:in-review`: watch for author commits, trusted author responses, trusted maintainer comments, and unresolved gator findings. Ignore unacknowledged third-party comments. If feedback is addressed, move to E2E/test-label decision and then `gator:watch-pipeline`. If feedback is unanswered after 48 business hours, nudge the PR author. Continue watching after either action.
-- `gator:watch-pipeline`: watch checks until green, failed, or blocked. Move to `gator:approval-needed` when required checks are green, no review feedback remains, and maintainer approval is missing. Move directly to `gator:merge-ready` when required checks are green, no review feedback remains, and maintainer approval is present. Continue watching after either state transition because maintainer feedback can arrive later.
+- `gator:in-review`: watch for author commits, trusted author responses, trusted maintainer comments, and unresolved gator findings. Ignore unacknowledged third-party comments. Once code review is clear, perform the approval handoff in Step 11 without waiting for CI, then monitor tests. If feedback is unanswered after 48 business hours, nudge the PR author. Continue watching after either action.
+- `gator:watch-pipeline`: monitor checks and report failures or missing test execution accurately. Perform any outstanding code-approval handoff without waiting for CI. Move to `gator:merge-ready` only when GitHub reports merge requirements satisfied and no review feedback remains. Continue watching for new commits and feedback.
 - `gator:approval-needed`: watch for maintainer approval, merge, closure, new commits, author responses, or maintainer requested changes. If maintainer approval arrives while checks remain green and no review feedback remains, move to `gator:merge-ready`. If no approval arrives after 48 business hours, nudge maintainers and CODEOWNERS. If humans request changes, move back to `gator:in-review` and continue watching author follow-up.
 - `gator:merge-ready`: watch for merge, closure, new commits, failed checks, or maintainer requested changes. If no merge or close decision occurs after 48 business hours, nudge maintainers and CODEOWNERS. If checks are no longer green, move back to `gator:watch-pipeline`. If humans request changes or the author updates the PR, move back to `gator:in-review`.
 
@@ -495,7 +520,13 @@ Move to `gator:blocked` when any of these apply:
 - PR is draft and not ready for review
 - DCO is missing or failing
 - PR has merge conflicts or `mergeStateStatus` indicates dirty/blocked for conflict reasons
-- An outside contributor's required workflows or selected test suites await approval and the current user lacks maintainer authority or operator authorization
+
+CI readiness is separate from code-review eligibility. Missing, pending, failed,
+or approval-blocked required workflows do not defer initial or follow-up review.
+Inspect new commits and trusted feedback even when tests cannot start. This
+permits code inspection, not unauthorized execution of PR code or workflows.
+Keep draft, DCO, merge-conflict, issue-acceptance, review-budget, and same-head
+review rules unchanged.
 
 For blocked open PRs, post a concise gator comment that lists the blocker and the exact next human action. On later invocations, re-check the blocker and nudge the responsible party after 48 business hours if it remains unresolved.
 
@@ -506,10 +537,10 @@ For newer issues and PRs, check for duplicates before deciding validity. Duplica
 Search for existing issues and PRs using the title, subsystem labels, changed files, key error strings, and important feature terms:
 
 ```bash
-gh search issues --repo ai-openshell/openshell "<keywords>" --state open --json number,title,state,url,labels,updatedAt
-gh search issues --repo ai-openshell/openshell "<keywords>" --state closed --json number,title,state,url,labels,updatedAt
-gh search prs --repo ai-openshell/openshell "<keywords>" --state open --json number,title,state,url,labels,updatedAt
-gh search prs --repo ai-openshell/openshell "<keywords>" --state closed --json number,title,state,url,labels,updatedAt
+gh search issues --repo "$REPO" "<keywords>" --state open --json number,title,state,url,labels,updatedAt
+gh search issues --repo "$REPO" "<keywords>" --state closed --json number,title,state,url,labels,updatedAt
+gh search prs --repo "$REPO" "<keywords>" --state open --json number,title,state,url,labels,updatedAt
+gh search prs --repo "$REPO" "<keywords>" --state closed --json number,title,state,url,labels,updatedAt
 ```
 
 Treat items as duplicate candidates when they share the same user-visible problem, requested capability, affected subsystem, or implementation approach. Do not rely on title similarity alone.
@@ -711,6 +742,16 @@ Keep reviews proportional, scope-bound, and convergent:
 
 ### Convergence and scope-growth checkpoint
 
+Reconcile verified-maintainer replies before evaluating this checkpoint,
+including replies on an already-reviewed head. A waiver is a maintainer's
+decision to accept the behavior, not proof that the code was fixed; it takes
+precedence over a technical `not_fixed` verdict for the accepted case. Resolve
+the Gator thread and remove the waived obligation from convergence blockers
+without another reviewer run or duplicate review disposition. Publish the
+changed outstanding actions as a status update. Do not request
+another decision for a narrower example of the same accepted behavior unless
+a later diff materially invalidates the waiver rationale; identify that change.
+
 After three finding-bearing rounds, the autonomous Warning budget is
 exhausted. Set `review_scope.mode` to `critical_only` and stop posting new
 Warnings. Still review the latest author-only delta for newly introduced
@@ -741,8 +782,8 @@ exists, and there are no held Warnings or new Criticals, set
 `maintainer_decision_required` to false and continue to the E2E/test-label
 decision. Move to
 `gator:watch-pipeline` only after the required workflows are confirmed queued,
-running, or complete. Do not move to `gator:approval-needed` until required CI
-is green; evaluate the maintainer approval check at the handoff.
+running, or complete. Perform the code-approval handoff independently of CI;
+GitHub enforces merge requirements.
 
 A newly introduced Critical does not require a convergence decision. Post the
 Critical with its complete evidence contract and keep the PR in
@@ -785,28 +826,96 @@ state-specific TTL nudge is separately rate-limited and is not a disposition.
 A process-only `## Blocked` report with
 `Review mode: initial; reviewer deferred for process blockers` and no findings
 does not consume the code-review slot. Preserve that report in the ledger, but
-once every process blocker clears, run the first code review on the same head
+once review-blocking process gates clear, run the first code review on the same head
 and post its `PR Review Status`. This exception does not permit repeated blocker
 reports, CI updates, or another review after a real code-review disposition.
+Pending test dispatch or workflow approval need not clear for this first review.
 
 The `gh` write wrapper independently re-reads the current head, issue comments,
 and reviews immediately before a marked POST. It fails closed when any lookup
 fails and requires review dispositions to carry the exact head SHA and current
 Gator payload version. Do not bypass guard exits 21 or 22. Return a transient
-`gator_write_guard_failed` result and investigate stale payload or GitHub
+`gator_write_guard_failed` result and investigate mismatched request metadata or GitHub
 transport state instead.
 
 If the active identity already posted a marked code-review disposition for the current head:
 
 - Do not run the reviewer sub-agent again for that SHA.
-- Do not post another marked issue comment, `PR Review Status`, `Re-check After ... Update`, CI update, duplicate findings summary, or PR review for that SHA.
-- Reuse the latest gator disposition for that SHA internally to decide whether the PR is still waiting on author action, ready for pipeline watch, or blocked.
-- For any same-SHA status update, including CI completion, failed checks, human replies, label changes, or maintainer/reviewer comments, do not post a public status comment. Record the next state only in the supervised result sentinel.
+- Do not post another code-review disposition, duplicate findings summary,
+  `PR Review Status`, `Re-check After ... Update`, or PR review for that SHA.
+  Use the separate status-update format for changed outstanding actions.
+- Reconcile new trusted replies and waivers against the latest gator disposition
+  for that SHA before deciding internally whether author action or a maintainer
+  decision is still needed. Do not keep a stale convergence blocker merely
+  because that head already has a review.
+- Post a material status update when the outstanding actions or next state
+  change, including after human replies, waivers, fixes, or CI changes that
+  change what Gator is waiting on. Otherwise record the unchanged state only
+  in the supervised result sentinel.
 - Do post a state-specific TTL nudge when it is due under the watch rules, even on the same SHA. Use only the nudge templates below, name the responsible actor and outstanding action, and respect the 48-business-hour limit for the same state and actor. A nudge neither authorizes another reviewer run nor consumes, replaces, or alters the existing disposition.
 
+### Material status updates
+
+Keep the latest public status aligned with the current outstanding actions.
+After reconciliation, compare with the latest status update for this head,
+or the baseline review when no update exists. Post a new issue comment when
+the next state or outstanding action set changes: blockers added or removed,
+waivers accepted, required human actions changed, or review/CI gates cleared.
+Do not edit away the history or wait for a new commit. On restart, correct a
+stale public status even if the prior sandbox already reconciled it internally.
+
+Use this format, with a single-line JSON snapshot for duplicate detection:
+
+```markdown
+> **gator-agent**
+
+## Gator Status Update
+
+Thanks @maintainer. Your acceptance resolves `GATOR-12345678-01`.
+
+Remaining items:
+- @maintainer: accept the upgrade compatibility gap or authorize another Warning round.
+
+Action required: Decide whether to accept the upgrade behavior or authorize review.
+
+<!-- gator-status: {"state":"gator:blocked","waiting_on":[{"id":"upgrade-compatibility","action":"accept-or-authorize-review"}]} -->
+
+<details>
+<summary>Gator metadata</summary>
+
+- Head SHA: `<current-head-sha>`
+- Gator payload: `<payload-version>`
+- Next state: `gator:blocked`
+- Blocked reason: `review_convergence_decision_required`
+- Maintainer decision required: yes
+
+</details>
+```
+
+The snapshot contains only `state` and `waiting_on`. Each outstanding action
+has a stable `id` (the original finding ID when applicable, otherwise a short
+process key) and an `action` token such as `fix-or-waive` or `approve-workflow`.
+Keep IDs and action tokens unchanged when the requested work is unchanged.
+Do not include timestamps, cycle numbers, payload versions, or prose in the
+snapshot. Array order is irrelevant. Use an empty array when nothing remains.
+The visible remaining items must describe the complete current action set;
+acknowledge what cleared without restating old findings as new findings.
+
+Post through `gh api --method POST repos/<owner>/<repo>/issues/<pr>/comments`.
+The wrapper orders submitted reviews and issue comments together and compares
+against the active identity's latest same-head public review or status.
+A newer review without a snapshot permits the first material update after it,
+even if that update matches a status from before the review. Pending reviews
+and TTL nudges do not reset the comparison. A → B → A remains valid.
+It rejects unchanged snapshots, stale head/payload metadata, malformed
+snapshots, and attempts to submit a status update as a PR review. Exit 20 for
+an unchanged snapshot means stay silent and continue watching, not a blocker.
+Never rerun the reviewer, reset budgets, or invent new findings just to produce
+a status update. Status updates are excluded from code-review rounds.
+
 The deferred-process exception above also permits the first review after a
-same-head process report. Recheck draft status, mergeability, DCO, issue
-acceptance, and required workflow approval before proceeding. Mark process
+same-head process report. Recheck draft status, mergeability, DCO, and issue
+acceptance before proceeding; track workflow approval separately. Mark process
 reports with the review-mode field only when no code review ran and no findings
 are being carried. Do not reinterpret an actual review as a process-only report.
 
@@ -959,7 +1068,7 @@ Build the batch as one REST request. Verify every requested line appears in the 
 
 ```bash
 gh api --method POST \
-  repos/ai-openshell/openshell/pulls/<pr-number>/reviews \
+  repos/$REPO/pulls/<pr-number>/reviews \
   --input review.json
 ```
 
@@ -983,11 +1092,11 @@ other dispositions without duplicating them. Resolve the Gator-owned inline
 threads for obligations whose `fix_checks` verdict is `fixed` or that a
 verified maintainer explicitly waived before posting the new-head disposition
 or advancing the label. If the
-author replied without pushing a new commit, do not re-review, repost findings,
-or post a same-SHA disposition; inspect the response internally and wait for a
-new commit or maintainer override. If CI changes state without a new commit, do
-not post a same-SHA CI update. A due TTL author nudge remains allowed when the
-unresolved feedback still requires an author action.
+author replied without pushing a new commit, do not re-review or repost
+findings. Reconcile the reply and publish a status update if the outstanding
+actions changed. Apply the same rule to CI: do not report every job transition,
+only changes to what Gator is waiting on. A due TTL author nudge remains allowed
+when unresolved feedback still requires an author action.
 
 If review feedback is waiting on the PR author for more than 48 business hours, post a single author nudge. Use the latest of these timestamps as the TTL start:
 
@@ -1014,13 +1123,11 @@ Use `test:e2e` for changes that affect:
 - Docker, Podman, VM, or Kubernetes driver behavior
 - Release packaging that needs a runtime smoke test
 
-Use `test:e2e` for Helm, Agent Sandbox CRDs, Kubernetes scheduling, namespace, workspace mode, or controller behavior; it runs the Kubernetes, managed-workspace, and operator-workspace suites.
-
-Add `test:e2e-kubernetes` for gateway high availability or Kubernetes Secrets and Vault credential driver storage. It runs only the HA and credential-driver suites, so apply it alongside `test:e2e` when other Kubernetes coverage is also needed.
+Use `test:e2e` for Helm, Agent Sandbox CRDs, Kubernetes scheduling, namespace, workspace mode, controller, gateway high availability, or credential driver behavior; it runs the Kubernetes driver and destructive suites.
 
 Apply `test:windows` whenever a PR affects Windows support. This includes Windows or MSVC CI and `mise` tasks, Windows lock-file platform entries, the MXC driver, and `cfg(windows)` implementations or tests in otherwise cross-platform crates. Apply it alongside any applicable E2E label; it is not a substitute for runtime coverage.
 
-Applying `test:e2e`, `test:e2e-kubernetes`, `test:e2e:continuity`, or `test:windows` starts the matching workflow. For a PR from an outside contributor, each run waits until a maintainer approves it in the Actions tab. If runs are awaiting approval and you lack maintainer authority, or the operator did not authorize approving them, move to `gator:blocked` with reason `test_dispatch_required` and state that a maintainer must approve the pending runs.
+Applying `test:e2e` or `test:windows` starts the matching workflow. For a PR from an outside contributor, each run waits until a maintainer approves it in the Actions tab. If approval is required but unauthorized or refused by the guarded helper, record `test_dispatch_required` and the exact human action. Continue any due code review before returning a blocked result. Do not defer reviewing new commits until workflow approval clears.
 
 `/ok to test` comments and copy-pr mirror checks are obsolete. With explicit
 operator authorization, approve a pending run using:
@@ -1055,7 +1162,7 @@ gh run list --branch <head-branch>
 
 Discover required checks from the repository's rules using `--required`; do not
 infer requiredness from the complete check rollup or a workflow's name. Also
-require execution of suites selected by applicable `test:*` labels. Typical
+report execution of suites selected by applicable `test:*` labels. Typical
 required gates are:
 
 - `OpenShell / Branch Checks`
@@ -1064,8 +1171,15 @@ required gates are:
 - `OpenShell / E2E` when `test:e2e` is applied
 - Both x64 and ARM64 `Windows MSVC / PR lint and test` checks when `test:windows` is applied
 
-Only required checks and selected test suites gate progression. Non-required
-checks, including advisory compatibility review, never block review, label
+Gator approval means code review is clear; GitHub enforces CI merge requirements.
+Do not gate code review or the Step 11 approval handoff on CI status, selected
+suite results, or workflow approval. Continue reviewing new commits while CI is
+pending or blocked, preserving the review budget. Report CI separately and
+never describe skipped suites as passing test coverage or a code approval as
+proof the PR can merge. Do not reconstruct workflow-run or rerun history to
+decide whether to approve code.
+
+Non-required checks, including advisory compatibility review, never block review, label
 transitions, or handoff, whether pending, failed, or awaiting approval. They may
 inform review findings, but their check status is not itself a blocker. If
 requiredness cannot be determined, report the lookup failure rather than treating
@@ -1073,8 +1187,7 @@ every check as required.
 
 Evaluate `OpenShell / Maintainer Approval` separately at the approval handoff.
 It needs a review to pass, so a missing, pending, or failing result does not block
-test dispatch, CI monitoring, or submitting an App approval. All other
-required checks and selected suites must pass before moving to the handoff.
+test dispatch, CI monitoring, or submitting an App approval.
 
 If required CI checks are pending, wait and re-check. If they fail:
 
@@ -1084,7 +1197,9 @@ If required CI checks are pending, wait and re-check. If they fail:
 - If maintainer action is required, move to `gator:blocked`
 - If explicitly authorized to push fixes, make the minimal fix and continue watching
 
-Once CI is green and no review feedback remains, check the approval gate.
+Once code review is clear, perform the Step 11 approval handoff independently
+of CI. To report merge readiness, check GitHub's current-head merge state,
+approval gate, and CODEOWNER requirements.
 Prefer the current-head `OpenShell / Maintainer Approval` result; if it is
 unavailable, recognize only verified human maintainer approval. A bot review
 or GitHub's aggregate `reviewDecision: APPROVED` alone is not proof that the
@@ -1105,13 +1220,18 @@ When applying `gator:approval-needed`, post a concise handoff comment:
 As the App, replace the handoff comment with an approving review if the PR
 author is linked in `MAINTAINERS.md` on the repository's default branch. First
 confirm the PR is open and ready, has a current-head code-review disposition,
-has no unresolved feedback or requested changes, and has passed the checks
-in Step 10. The `gh` wrapper reads the base branch rules, verifies a clean
-App-authored disposition for the exact head and resolved feedback, and checks
-required CI. On an unchanged head, Gator can reuse the original review if
+has no unresolved feedback or requested changes. The `gh` wrapper verifies
+that the base branch requires the GitHub Actions Maintainer Approval gate,
+and checks a clean App-authored disposition for the exact head and resolved
+feedback. It does not evaluate CI or test-suite results. On an unchanged head,
+Gator can reuse the original review if
 every listed blocker and carried finding has a matching thread resolved by a
 maintainer listed in `MAINTAINERS.md`. If any clearance is unverifiable, App
 approval remains blocked.
+If the exact-head review was clean but recorded `gator:blocked` solely for
+`test_dispatch_required`, reuse it without waiting for CI.
+Record no blocking or carried findings and `Maintainer decision required: no`
+in such a review; do not classify unresolved findings as a CI-only blocker.
 If the required `OpenShell / Maintainer Approval` rule is missing,
 report it in the result sentinel and wait for human approval. A missing check
 run is expected before a review triggers it.
@@ -1122,10 +1242,18 @@ Use the exact reviewed head SHA for the approval:
 
 ```bash
 jq -n --arg head "<reviewed-head-sha>" \
-  '{event:"APPROVE", commit_id:$head, body:"> **gator-agent**\n\n## Gator Approval\n\nGator review is complete and required CI has passed."}' \
+  '{event:"APPROVE", commit_id:$head, body:"> **gator-agent**\n\n## Gator Approval\n\nCode review is clear. GitHub enforces CI and merge requirements."}' \
   > approval.json
-gh api --method POST repos/ai-openshell/openshell/pulls/<number>/reviews --input approval.json
+gh api --method POST repos/$REPO/pulls/<number>/reviews --input approval.json
 ```
+
+The App approval uses a submitted exact-head code-review disposition and
+verified clearance of its code obligations. A public status update cannot
+erase summary-only findings or substitute for a pending review. Conversely,
+CI-only waiting actions in a later status do not revoke clean code clearance.
+An original `gator:in-review` or `gator:follow-up-needed` disposition can clear
+on the same head when it lists tracked obligations, a listed maintainer has
+resolved every one, and no separate maintainer decision remains.
 
 The App approval is separate from the code-review disposition. If the App
 already submitted a decisive review for that commit, reuse its disposition;
@@ -1134,11 +1262,12 @@ The required maintainer check decides whether an App approval counts.
 
 For other PRs and for the `user` identity, wait for human approval. If the
 current head already has a Gator review disposition, update the label and
-record the handoff in the result sentinel rather than posting another comment.
+publish a status update when the handoff changes the outstanding actions.
 
 When resuming an item already in `gator:approval-needed`, recheck the head,
-feedback, and CI. If eligible and approval has not been submitted, submit it
-as above. Wait for the approval gate and any required CODEOWNER reviews before
+feedback, and CI. If code review is clear and approval has not been submitted,
+submit it as above without waiting for CI. Wait for GitHub's merge requirements,
+including CI, the approval gate, and any required CODEOWNER reviews, before
 moving to `gator:merge-ready`. If a human approval is still needed, check
 whether it has been waiting for more than 48 business hours since the latest of:
 

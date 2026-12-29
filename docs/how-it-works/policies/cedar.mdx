@@ -104,7 +104,9 @@ Landlock applies a flat allow-list of path subtrees when the sandbox starts, so 
 
 `resource ==` is rejected because Landlock grants the whole subtree under a directory. Paths must be absolute, must not contain `..`, and `/` cannot be granted write access. A Landlock read-write grant includes read, so a policy that lists `WriteFile` must also list `ReadFile`; a policy that lists `WriteFile` alone is rejected.
 
-As for a YAML policy with network rules, the supervisor adds its baseline runtime paths when a policy can permit `NetworkConnect`. A policy with no `NetworkConnect` permit and no filesystem permits applies no Landlock ruleset, like a YAML policy with no network rules and no filesystem paths. On a running sandbox, a policy update can add filesystem paths but cannot remove them, because Landlock cannot revoke access from a running process.
+The supervisor adds baseline filesystem paths when a Cedar policy can permit `NetworkConnect`, just as it does for a YAML policy with network rules. On Linux, launch fails if no usable filesystem paths remain after OpenShell adds any runtime paths.
+
+On a running sandbox, a policy update can add filesystem paths but cannot remove them, because Landlock cannot revoke access from a running process.
 
 ## Network Rules
 
@@ -300,6 +302,8 @@ A YAML GraphQL endpoint is authoritative for the requests it parses, so a broade
 
 ### Query Parameters
 
+If a deciding policy or token grant rule reads query parameters, use `&` between parameters and `%3B` for a literal semicolon on all inspected REST routes in that policy.
+
 `context.query` holds the request's decoded query parameters as tags, one per key. Check that a key is present with `hasTag` before reading its value with `getTag`. YAML query globs treat `.` as a delimiter, so write the same globs with `like("pattern", ".")`:
 
 ```cedar
@@ -424,6 +428,8 @@ Logs name policies by their `@id` annotation. A policy without one is named by C
 Providers attached to a Cedar sandbox supply credentials but never grant access. The Cedar policy alone decides which endpoints a process can reach and which addresses they may resolve to. A provider endpoint's `allowed_ips` can only narrow the addresses its connections reach (see [Destination Addresses](#destination-addresses)), and a provider endpoint without a host supplies no credentials. Attaching a provider makes its credentials available on connections that Cedar already allows to the provider's endpoints, with the provider's credential settings, such as request signing and body rewriting.
 
 A provider endpoint that carries credentials must be inspected per request, so write an `HttpRequest` policy for it. OpenShell refuses connections to a credentialed endpoint that Cedar does not inspect, unless the provider allows uninspected credentials.
+
+For [plaintext credential delivery](/how-it-works/providers/profiles#dynamic-token-grants), the calling binary or an ancestor must match the binary list of each provider profile that supplies credentials for the host and port. If a list is empty or OpenShell cannot confirm a match, credentials require upstream TLS. This check does not change which connections Cedar permits.
 
 A provider's token grant applies to a request only when Cedar allows the request and the provider's own endpoint also allows it under the provider's rules, as in a YAML sandbox. OpenShell compiles the provider rules to Cedar and evaluates them with the same request, and any provider's deny rule withholds every token. Provider rules can only withhold a token; they never allow a request that Cedar denies. A request denied on an audit path gets no token.
 

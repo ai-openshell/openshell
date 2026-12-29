@@ -105,6 +105,7 @@ fn activation(prepared: &PreparedRuntimeRegistration) -> SandboxInstanceRegistra
             certificate_pem: tls.certificate_chain_pem,
             private_key_pem: openshell_supervisor_control::SecretPem::new(tls.private_key_pem),
         },
+        additional_ca_bundle: None,
         trace_context: None,
     }
 }
@@ -193,6 +194,8 @@ async fn leaving_waits_for_prepared_reservations_to_be_released() {
 #[tokio::test]
 async fn activation_retains_the_prepared_route_and_rejects_changed_coordinates() {
     let root = tempfile::tempdir().unwrap();
+    openshell_supervisor_process::log_store::runtime::set_directory(root.path().join("logs"))
+        .unwrap();
     let host = host(root.path());
     let prepared = prepared("rt-prepared-0123456789");
     host.reconcile(&snapshot(vec![prepared.to_assignment().unwrap()]))

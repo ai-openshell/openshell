@@ -4,36 +4,36 @@
 //! Bounded, full-replacement workspace views of accepted app installations.
 
 #[cfg(test)]
+mod attachment_authority_tests;
+#[cfg(test)]
 mod freshness_tests;
+mod index;
 
 use std::sync::Arc;
 use std::time::Duration;
 
+use openshell_core::ObjectName;
 use openshell_core::proto::{
     DiscoveredServiceRoute, GetServiceRouteSnapshotRequest, GetServiceRouteSnapshotResponse,
     Sandbox, ServiceRouteEndpoint, ServiceRouteSnapshot, WatchServiceRoutesRequest,
     WatchServiceRoutesResponse,
 };
-use openshell_core::{ObjectName, ObjectWorkspace};
 use prost::Message as _;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Request, Response, Status};
 
-use super::policy::DiscoveryConfigInputs;
-use super::service_advertisement::{Installation, OBJECT_TYPE, current_sandbox, validated_routes};
+use super::service_advertisement::{Installation, OBJECT_TYPE};
 use crate::ServerState;
 use crate::auth::principal::Principal;
 use crate::auth::workspace_authz::{
     MinWorkspaceRole, authorize_workspace, require_platform_admin, selected_workspace_name,
 };
-use crate::persistence::{ObjectCursor, ObjectRecord, current_time_ms};
+use crate::persistence::{ObjectCursor, current_time_ms};
 
-const MAX_RECORDS: usize = 1000;
-const MAX_ROUTES: usize = 4096;
 const MAX_BYTES: usize = 4 * 1024 * 1024;
 const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(10);
 const WATCH_LIFETIME: Duration = Duration::from_mins(1);
-const REFRESH_INTERVAL: Duration = Duration::from_secs(1);
+const WATCH_AUTH_INTERVAL: Duration = Duration::from_secs(1);
 const SEND_TIMEOUT: Duration = Duration::from_secs(5);
 pub type RouteWatchStream = ReceiverStream<Result<WatchServiceRoutesResponse, Status>>;
 
@@ -44,29 +44,31 @@ const MAX_COLLECTIONS: usize = 4;
 const MAX_CACHED_WORKSPACES: usize = 16;
 const UNARY_PER_PRINCIPAL: usize = 4;
 const WATCHES_PER_WORKSPACE: usize = 16;
-type CachedView = Option<(tokio::time::Instant, Result<ServiceRouteSnapshot, Status>)>;
-type CacheSlot = Arc<tokio::sync::Mutex<CachedView>>;
+type CacheSlot = Arc<index::Slot>;
 
 #[derive(Debug)]
 pub struct DiscoveryState {
+    max_workspace_cache_bytes: usize,
     max_watches_per_principal: usize,
     unary: Arc<tokio::sync::Semaphore>,
     collections: Arc<tokio::sync::Semaphore>,
     shares: std::sync::Mutex<
         std::collections::HashMap<String, std::sync::Weak<tokio::sync::Semaphore>>,
     >,
-    cache: tokio::sync::Mutex<std::collections::HashMap<String, (tokio::time::Instant, CacheSlot)>>,
+    cache: std::sync::Mutex<std::collections::HashMap<String, (tokio::time::Instant, CacheSlot)>>,
 }
 
 impl Default for DiscoveryState {
     fn default() -> Self {
         Self {
+            max_workspace_cache_bytes: openshell_core::config::DiscoveryLimits::default()
+                .max_workspace_cache_bytes,
             max_watches_per_principal: openshell_core::config::DiscoveryLimits::default()
                 .max_watches_per_principal,
             unary: Arc::new(tokio::sync::Semaphore::new(MAX_UNARY)),
             collections: Arc::new(tokio::sync::Semaphore::new(MAX_COLLECTIONS)),
             shares: std::sync::Mutex::default(),
-            cache: tokio::sync::Mutex::default(),
+            cache: std::sync::Mutex::default(),
         }
     }
 }
@@ -86,6 +88,22 @@ fn principal_key(principal: &Principal) -> Result<String, Status> {
 }
 
 impl DiscoveryState {
+    pub(crate) fn invalidate(&self, workspace: Option<&str>) {
+        let cache = self
+            .cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(workspace) = workspace {
+            if let Some((_, slot)) = cache.get(workspace) {
+                slot.invalidate();
+            }
+        } else {
+            for (_, slot) in cache.values() {
+                slot.invalidate();
+            }
+        }
+    }
+
     pub fn new(limits: &openshell_core::config::DiscoveryLimits) -> Result<Self, &'static str> {
         if [limits.max_watches, limits.max_watches_per_principal]
             .iter()
@@ -93,7 +111,11 @@ impl DiscoveryState {
         {
             return Err("discovery watch limits must be positive and fit semaphore capacity");
         }
+        if limits.max_workspace_cache_bytes == 0 {
+            return Err("discovery workspace cache budget must be positive");
+        }
         Ok(Self {
+            max_workspace_cache_bytes: limits.max_workspace_cache_bytes,
             max_watches_per_principal: limits.max_watches_per_principal,
             ..Self::default()
         })
@@ -179,8 +201,11 @@ impl DiscoveryState {
         Ok(permits)
     }
 
-    async fn slot(&self, workspace: &str) -> Result<CacheSlot, Status> {
-        let mut cache = self.cache.lock().await;
+    fn slot(&self, workspace: &str) -> Result<CacheSlot, Status> {
+        let mut cache = self
+            .cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let now = tokio::time::Instant::now();
         if let Some((used, slot)) = cache.get_mut(workspace) {
             *used = now;
@@ -198,46 +223,23 @@ impl DiscoveryState {
                 return Err(Status::resource_exhausted("discovery cache busy"));
             }
         }
-        let slot = Arc::new(tokio::sync::Mutex::new(None));
+        let slot = Arc::new(index::Slot::new());
         cache.insert(workspace.to_string(), (now, slot.clone()));
         Ok(slot)
     }
 }
 
 async fn cached_snapshot(
-    state: &ServerState,
+    state: &Arc<ServerState>,
     workspace: &str,
 ) -> Result<ServiceRouteSnapshot, Status> {
-    tokio::time::timeout(SNAPSHOT_TIMEOUT, async {
-        let slot = state.discovery.slot(workspace).await?;
-        let mut cached = slot.lock().await;
-        if let Some((collected, result)) = cached.as_ref()
-            && collected.elapsed() < REFRESH_INTERVAL
-        {
-            // A cached route must never outlive the independently enforced lease.
-            let snapshot = result.clone()?;
-            return if snapshot.routes.iter().all(route_is_live) {
-                Ok(snapshot)
-            } else {
-                finish_snapshot(snapshot.routes)
-            };
-        }
-        let _permit = state
-            .discovery
-            .collections
-            .clone()
-            .acquire_owned()
-            .await
-            .map_err(|_| Status::unavailable("discovery collections closed"))?;
-        let result = snapshot(state, workspace).await;
-        *cached = Some((tokio::time::Instant::now(), result.clone()));
-        result
-    })
-    .await
-    .map_err(|_| Status::unavailable("service discovery collection timed out"))?
+    state
+        .discovery
+        .slot(workspace)?
+        .read(state, workspace)
+        .await
 }
 
-/// Captured only by discovery streams; credentials are never logged or persisted.
 #[derive(Clone)]
 pub struct BearerRecheck {
     pub(crate) chain: crate::auth::authenticator::AuthenticatorChain,
@@ -328,35 +330,10 @@ async fn authorize_selection(
     selection: &Selection,
 ) -> Result<(), Status> {
     if let Principal::Discovery(reader) = principal {
-        use crate::auth::audit::{AuthzDenial, deny};
-        let grant = crate::auth::discovery::grant(
-            state.config.auth.discovery_grants_file.as_deref(),
-            reader,
-        )
-        .await
-        .map_err(|status| crate::auth::discovery::audit_failure(principal, status))?;
-        return match selection {
-            Selection::All if !grant.all_workspaces => Err(deny(
-                principal,
-                AuthzDenial::DiscoveryGrantRequired,
-                "all-workspaces discovery grant required",
-            )),
-            Selection::Named(names) if !grant.all_workspaces => names
-                .iter()
-                .find(|name| !grant.workspaces.contains(name))
-                .map_or_else(
-                    || Ok(()),
-                    |workspace| {
-                        Err(deny(
-                            principal,
-                            AuthzDenial::DiscoveryWorkspaceNotGranted { workspace },
-                            "workspace not granted for discovery",
-                        ))
-                    },
-                ),
-            _ => Ok(()),
-        };
+        return crate::auth::discovery::authorize(state.config.mtls_auth.discovery_enabled, reader)
+            .map_err(|status| crate::auth::discovery::audit_failure(principal, status));
     }
+
     match selection {
         Selection::All => {
             if let Principal::User(user) = principal {
@@ -438,11 +415,13 @@ async fn selection_workspaces(
 }
 
 async fn selected_snapshot(
-    state: &ServerState,
+    state: &Arc<ServerState>,
     principal: &Principal,
     selection: &Selection,
     admitted_workspaces: &[String],
 ) -> Result<ServiceRouteSnapshot, Status> {
+    use futures::{StreamExt as _, TryStreamExt as _};
+
     tokio::time::timeout(SNAPSHOT_TIMEOUT, async {
         authorize_selection(state, principal, selection).await?;
         let before = selection_workspaces(state, selection).await?;
@@ -454,10 +433,12 @@ async fn selected_snapshot(
         let names = before.clone();
         let mut result = ServiceRouteSnapshot::default();
         let mut bytes = 0usize;
-        for name in names {
-            let part = cached_snapshot(state, &name).await?;
+        let mut parts = futures::stream::iter(names)
+            .map(|name| async move { cached_snapshot(state, &name).await })
+            .buffered(MAX_COLLECTIONS);
+        while let Some(part) = parts.try_next().await? {
             bytes = bytes.saturating_add(part.encoded_len());
-            if bytes > MAX_BYTES - 128 || result.routes.len() + part.routes.len() > MAX_ROUTES {
+            if bytes > MAX_BYTES - 128 {
                 return Err(Status::resource_exhausted(
                     "combined discovery limit exceeded",
                 ));
@@ -469,7 +450,7 @@ async fn selected_snapshot(
                 "workspace set changed during discovery; retry",
             ));
         }
-        // Recheck grants/membership after collection, before publishing a view.
+        // Recheck authentication/membership after collection, before publishing a view.
         authorize_selection(state, principal, selection).await?;
         finish_snapshot(result.routes)
     })
@@ -495,7 +476,7 @@ struct PreparedSnapshot {
 /// Caller/global capacity must be held before doing any authorization or
 /// workspace I/O. One deadline covers preparation through final reauthorization.
 async fn prepare_snapshot(
-    state: &ServerState,
+    state: &Arc<ServerState>,
     principal: &mut Principal,
     selection: &Selection,
     recheck: Option<&BearerRecheck>,
@@ -575,7 +556,7 @@ pub async fn watch(
         let _caller_permits = caller_permits;
         let mut shares = Some(shares);
         let run = async {
-            let mut interval = tokio::time::interval(REFRESH_INTERVAL);
+            let mut interval = tokio::time::interval(WATCH_AUTH_INTERVAL);
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             interval.tick().await;
             loop {
@@ -632,184 +613,71 @@ pub async fn watch(
     Ok(Response::new(ReceiverStream::new(rx)))
 }
 
-async fn records(state: &ServerState, workspace: &str) -> Result<Vec<ObjectRecord>, Status> {
-    let mut records = Vec::new();
-    let mut cursor: Option<ObjectCursor> = None;
-    let mut bytes = 0usize;
-    loop {
-        let page = state
-            .store
-            .list_after(OBJECT_TYPE, workspace, cursor.as_ref(), 128)
-            .await
-            .map_err(|_| Status::unavailable("service installation storage unavailable"))?;
-        for record in &page {
-            bytes = bytes.saturating_add(record.payload.len());
-            if bytes > MAX_BYTES || records.len() + page.len() > MAX_RECORDS {
-                return Err(Status::resource_exhausted(
-                    "service discovery collection limit exceeded",
-                ));
-            }
-        }
-        let full = page.len() == 128;
-        cursor = page.last().map(ObjectCursor::from);
-        records.extend(page);
-        if !full {
-            break;
-        }
-    }
-    Ok(records)
+/// Test-only synchronization; public RPCs read the maintained frame.
+#[cfg(test)]
+async fn snapshot(state: &ServerState, workspace: &str) -> Result<ServiceRouteSnapshot, Status> {
+    let slot = state.discovery.slot(workspace)?;
+    let result = slot.index.lock().await.refresh(state, workspace).await;
+    slot.publish(slot.generation(), result.clone());
+    result
 }
 
-pub async fn snapshot(
+fn materialize_routes(
     state: &ServerState,
     workspace: &str,
-) -> Result<ServiceRouteSnapshot, Status> {
-    tokio::time::timeout(SNAPSHOT_TIMEOUT, collect(state, workspace))
-        .await
-        .map_err(|_| Status::unavailable("service discovery collection timed out"))?
-}
-
-async fn collect(state: &ServerState, workspace: &str) -> Result<ServiceRouteSnapshot, Status> {
-    let before = records(state, workspace).await?;
-    if before.is_empty() {
-        return finish_snapshot(Vec::new());
-    }
-    let inputs = DiscoveryConfigInputs::load(state, workspace).await?;
-    let validated = validate_installations(state, workspace, &inputs, before).await?;
-    publish_installations(state, workspace, &inputs, validated).await
-}
-
-struct ValidatedInstallation {
-    id: String,
-    installation: Installation,
-    sandbox: Sandbox,
-    routes: Vec<openshell_core::proto::SandboxServiceRoute>,
-}
-
-async fn validate_installations(
-    state: &ServerState,
-    workspace: &str,
-    inputs: &DiscoveryConfigInputs,
-    before: Vec<ObjectRecord>,
-) -> Result<Vec<ValidatedInstallation>, Status> {
-    let mut validated = Vec::new();
-    for object in before {
-        let installation: Installation = serde_json::from_slice(&object.payload)
-            .map_err(|_| Status::internal("invalid service installation record"))?;
-        let Some((sandbox, routes)) = validated_routes(state, &installation, Some(inputs)).await?
-        else {
-            continue;
+    installation: &Installation,
+    sandbox: &Sandbox,
+    installed_routes: Vec<openshell_core::proto::SandboxServiceRoute>,
+) -> Result<Vec<DiscoveredServiceRoute>, Status> {
+    let mut routes = Vec::new();
+    for route in installed_routes {
+        let bytes = route.encode_to_vec();
+        let hostname = if route.application_hostname.is_empty() {
+            // Legacy reports can only be current against legacy configuration.
+            state
+                .config
+                .supervisor_app_listener
+                .service_hostname(
+                    workspace,
+                    sandbox.object_name(),
+                    &route.name,
+                    state.config.service_hostname(),
+                )
+                .ok_or_else(|| {
+                    Status::failed_precondition("application listener hostname unavailable")
+                })?
+        } else {
+            route.application_hostname.clone()
         };
-        if sandbox.object_workspace() != workspace {
-            return Err(Status::internal("installation workspace mismatch"));
+        let label = hostname
+            .strip_suffix(&format!(".{}", installation.service_domain))
+            .ok_or_else(|| Status::internal("installed hostname domain mismatch"))?;
+        if !openshell_core::app_listener::valid_dns_label(label) {
+            return Err(Status::failed_precondition(
+                "service hostname exceeds DNS label limit",
+            ));
         }
-        validated.push(ValidatedInstallation {
-            id: object.id,
-            installation,
-            sandbox,
-            routes,
+        let version = installation_version(installation, &bytes)?;
+        routes.push(DiscoveredServiceRoute {
+            workspace: workspace.to_string(),
+            sandbox: sandbox.object_name().to_string(),
+            name: route.name,
+            hostname,
+            endpoint: Some(ServiceRouteEndpoint {
+                host: installation.host.clone(),
+                port: installation.port,
+            }),
+            installation_version: version,
+            declaration_revision: route.resource_version,
+            expires_at: Some(
+                openshell_core::time::timestamp_from_millis(
+                    (current_time_ms() / 5000) * 5000 + 30_000,
+                )
+                .map_err(|_| Status::internal("invalid discovery freshness deadline"))?,
+            ),
         });
     }
-    Ok(validated)
-}
-
-async fn publish_installations(
-    state: &ServerState,
-    workspace: &str,
-    inputs: &DiscoveryConfigInputs,
-    validated: Vec<ValidatedInstallation>,
-) -> Result<ServiceRouteSnapshot, Status> {
-    // Refresh receipts after expensive validation. Lease resource-version churn
-    // is expected: compare serving identity, not a transaction-wide row version.
-    let mut latest: std::collections::HashMap<_, _> = records(state, workspace)
-        .await?
-        .into_iter()
-        .map(|r| (r.id.clone(), r))
-        .collect();
-    let mut routes = Vec::new();
-    for previous in validated {
-        let Some(record) = latest.remove(&previous.id) else {
-            continue;
-        };
-        let installation: Installation = serde_json::from_slice(&record.payload)
-            .map_err(|_| Status::internal("invalid service installation record"))?;
-        if !previous.installation.same_identity(&installation)
-            || installation.sequence < previous.installation.sequence
-            || (installation.sequence == previous.installation.sequence
-                && installation.expires_at_ms != previous.installation.expires_at_ms)
-        {
-            continue;
-        }
-        let Some(sandbox) = current_sandbox(state, &installation).await? else {
-            continue;
-        };
-        let installed_routes = if installation.sequence != previous.installation.sequence
-            || sandbox.metadata != previous.sandbox.metadata
-        {
-            // A renewed lease is reused only after checking its configuration
-            // and live authority too. Never manufacture a new expiry at read time.
-            let Some((_, routes)) = validated_routes(state, &installation, Some(inputs)).await?
-            else {
-                continue;
-            };
-            routes
-        } else {
-            previous.routes
-        };
-        for (bytes, route) in installation.routes.iter().zip(installed_routes) {
-            let hostname = if route.application_hostname.is_empty() {
-                // Legacy reports can only be current against legacy configuration.
-                state
-                    .config
-                    .supervisor_app_listener
-                    .service_hostname(
-                        workspace,
-                        sandbox.object_name(),
-                        &route.name,
-                        state.config.service_routing_discriminator(),
-                    )
-                    .ok_or_else(|| {
-                        Status::failed_precondition("application listener hostname unavailable")
-                    })?
-            } else {
-                route.application_hostname.clone()
-            };
-            let label = hostname
-                .strip_suffix(&format!(".{}", installation.service_domain))
-                .ok_or_else(|| Status::internal("installed hostname domain mismatch"))?;
-            if !openshell_core::app_listener::valid_dns_label(label) {
-                return Err(Status::failed_precondition(
-                    "service hostname exceeds DNS label limit",
-                ));
-            }
-            let version = installation_version(&installation, bytes)?;
-            routes.push(DiscoveredServiceRoute {
-                workspace: workspace.to_string(),
-                sandbox: sandbox.object_name().to_string(),
-                name: route.name,
-                hostname,
-                endpoint: Some(ServiceRouteEndpoint {
-                    host: installation.host.clone(),
-                    port: installation.port,
-                }),
-                installation_version: version,
-                declaration_revision: route.resource_version,
-                expires_at: Some(
-                    openshell_core::time::timestamp_from_millis(installation.expires_at_ms)
-                        .map_err(|_| Status::internal("invalid installation expiry"))?,
-                ),
-            });
-            if routes.len() > MAX_ROUTES {
-                return Err(Status::resource_exhausted(
-                    "too many discovered service routes",
-                ));
-            }
-        }
-    }
-    // Shared catalog, global settings and bulk declarations are collection-local.
-    // Changes invalidate the view; normal serving-lease renewal does not.
-    inputs.ensure_current(state).await?;
-    finish_snapshot(routes)
+    Ok(routes)
 }
 
 fn route_is_live(route: &DiscoveredServiceRoute) -> bool {
@@ -823,11 +691,6 @@ fn route_is_live(route: &DiscoveredServiceRoute) -> bool {
 fn finish_snapshot(
     mut routes: Vec<DiscoveredServiceRoute>,
 ) -> Result<ServiceRouteSnapshot, Status> {
-    if routes.len() > MAX_ROUTES {
-        return Err(Status::resource_exhausted(
-            "too many discovered service routes",
-        ));
-    }
     routes.retain(route_is_live);
     routes.sort_by(|a, b| {
         (&a.workspace, &a.sandbox, &a.name).cmp(&(&b.workspace, &b.sandbox, &b.name))
@@ -851,15 +714,12 @@ fn finish_snapshot(
 
 fn installation_version(installation: &Installation, bytes: &[u8]) -> Result<String, Status> {
     let identity = serde_json::to_vec(&(
-        "openshell-installation-v1",
-        &installation.session_id,
+        "openshell-attachment-v2",
+        &installation.sandbox_id,
         &installation.supervisor_instance_id,
-        installation.connection_epoch,
+        &installation.runtime_identity,
         installation.ownership_epoch,
         &installation.pool_route,
-        &installation.runtime_identity,
-        &installation.configuration_instance_id,
-        installation.config_revision,
         &installation.service_domain,
         &installation.host,
         installation.port,
@@ -879,7 +739,7 @@ mod tests {
     use tokio_stream::StreamExt as _;
 
     #[test]
-    fn watch_admission_supports_a_full_finite_grant_and_configured_budgets() {
+    fn watch_admission_supports_multiple_subscriptions_and_configured_budgets() {
         use openshell_core::config::DiscoveryLimits;
         let principal = Principal::Discovery(crate::auth::principal::DiscoveryPrincipal {
             certificate_sha256: "a".repeat(64),
@@ -905,7 +765,7 @@ mod tests {
     }
 
     #[test]
-    fn discovery_watch_limits_reject_invalid_capacity() {
+    fn discovery_limits_reject_invalid_capacity() {
         use openshell_core::config::{DiscoveryLimits, GatewayAuthConfig};
         let auth: GatewayAuthConfig = serde_json::from_value(serde_json::json!({
             "discovery": {"max_watches_per_principal": 7}
@@ -917,6 +777,13 @@ mod tests {
                 .unwrap()
                 .caller_limit(true),
             7
+        );
+        assert!(
+            DiscoveryState::new(&DiscoveryLimits {
+                max_workspace_cache_bytes: 0,
+                ..Default::default()
+            })
+            .is_err()
         );
         for invalid in [0, tokio::sync::Semaphore::MAX_PERMITS + 1] {
             assert!(
@@ -946,9 +813,7 @@ mod tests {
     async fn disabled_listener_rejects_discovery_without_allocating_a_watch() {
         let (mut state, owner, report) = installed_fixture().await;
         // Persist a route first: disabling must reject discovery even with stored evidence.
-        accept(&state, &owner, &report, current_time_ms() + 10_000)
-            .await
-            .unwrap();
+        accept(&state, &owner, &report).await.unwrap();
         Arc::get_mut(&mut state)
             .unwrap()
             .config
@@ -987,9 +852,7 @@ mod tests {
             config.service_routing.enabled = false;
             config.supervisor_app_listener.base_url =
                 Some("https://services.example.com:10443".into());
-            accept(&state, &owner, &report, current_time_ms() + 10_000)
-                .await
-                .unwrap();
+            accept(&state, &owner, &report).await.unwrap();
             let discovered = snapshot(&state, "default").await.unwrap();
             assert_eq!(discovered.routes.len(), 1);
             assert_eq!(
@@ -1027,9 +890,7 @@ mod tests {
             .config
             .supervisor_app_listener
             .base_url = Some("https://services.example.com:10443".into());
-        accept(&state, &owner, &report, current_time_ms() + 10_000)
-            .await
-            .unwrap();
+        accept(&state, &owner, &report).await.unwrap();
         let first = snapshot(&state, "default").await.unwrap();
         let hostname = &first.routes[0].hostname;
         let label = crate::service_routing::service_route_hash_label(
@@ -1061,10 +922,7 @@ mod tests {
         Arc::get_mut(&mut state).unwrap().config.name = "gateway-b".into();
         assert!(snapshot(&state, "default").await.unwrap().routes.is_empty());
         assert_eq!(
-            accept(&state, &owner, &report, current_time_ms() + 10_000)
-                .await
-                .unwrap_err()
-                .code(),
+            accept(&state, &owner, &report).await.unwrap_err().code(),
             tonic::Code::FailedPrecondition
         );
         let sandbox = state
@@ -1082,9 +940,7 @@ mod tests {
             lease_sequence: report.lease_sequence + 1,
             ..report
         };
-        accept(&state, &owner, &replacement, current_time_ms() + 10_000)
-            .await
-            .unwrap();
+        accept(&state, &owner, &replacement).await.unwrap();
         let second = snapshot(&state, "default").await.unwrap();
         assert_ne!(first.routes[0].hostname, second.routes[0].hostname);
         assert_ne!(
@@ -1094,11 +950,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn snapshot_is_shared_between_gateway_states_and_rejects_expired_or_replaced_owners() {
+    async fn snapshot_is_shared_across_replicas_and_transport_reconnects_but_fences_replacement() {
         let (state, owner, report) = installed_fixture().await;
-        accept(&state, &owner, &report, current_time_ms() + 10_000)
-            .await
-            .unwrap();
+        accept(&state, &owner, &report).await.unwrap();
         let snapshot_a = get_snapshot(&state, authed_request(request()))
             .await
             .unwrap()
@@ -1130,7 +984,7 @@ mod tests {
             compute,
             crate::sandbox_index::SandboxIndex::new(),
             crate::sandbox_watch::SandboxWatchBus::new(),
-            crate::tracing_bus::TracingLogBus::new(),
+            crate::record_forwarder::SandboxRecordForwarder::new(),
             Arc::new(crate::supervisor_session::SupervisorSessionRegistry::new()),
             None,
         );
@@ -1143,21 +997,41 @@ mod tests {
             .into_inner()
             .snapshot
             .unwrap();
-        assert_eq!(snapshot_a, snapshot_b);
-        crate::supervisor_owner::SupervisorOwnerIndex::new(
+        assert_eq!(
+            snapshot_a.routes[0].installation_version,
+            snapshot_b.routes[0].installation_version
+        );
+        let owners = crate::supervisor_owner::SupervisorOwnerIndex::new(
             state.store.clone(),
             crate::supervisor_owner::OWNER_TTL,
-        )
-        .publish(
-            "sandbox",
-            "replacement",
-            "instance",
-            2,
-            "other-replica",
-            "local://other",
-        )
-        .await
-        .unwrap();
+        );
+        let reconnected = owners
+            .publish_term(
+                "sandbox",
+                "replacement",
+                "instance",
+                2,
+                owner.auth_epoch,
+                "other-replica",
+                "local://other",
+            )
+            .await
+            .unwrap();
+        assert_eq!(snapshot(&state, "default").await.unwrap().routes.len(), 1);
+        assert_eq!(snapshot(&replica, "default").await.unwrap().routes.len(), 1);
+        owners.release_if_current(&reconnected).await.unwrap();
+        owners
+            .publish_term(
+                "sandbox",
+                "new-process-session",
+                "new-process",
+                3,
+                owner.auth_epoch,
+                "other-replica",
+                "local://other",
+            )
+            .await
+            .unwrap();
         assert!(snapshot(&state, "default").await.unwrap().routes.is_empty());
         assert!(
             snapshot(&replica, "default")
@@ -1169,11 +1043,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn watch_reports_lease_only_renewal_then_withdrawal_and_releases_its_slot() {
+    async fn watch_reports_changed_installations_and_withdrawal_and_releases_its_slot() {
         let (state, owner, mut report) = installed_fixture().await;
-        accept(&state, &owner, &report, current_time_ms() + 10_000)
-            .await
-            .unwrap();
+        accept(&state, &owner, &report).await.unwrap();
         let mut stream = watch(
             &state,
             authed_request(WatchServiceRoutesRequest {
@@ -1188,36 +1060,64 @@ mod tests {
             state.discovery_watches.available_permits(),
             state.config.auth.discovery.max_watches - 1
         );
+        state
+            .store
+            .update_message_cas::<openshell_core::proto::ServiceEndpoint, _>(
+                "endpoint",
+                0,
+                |endpoint| {
+                    endpoint.target_port += 1;
+                },
+            )
+            .await
+            .unwrap();
+        let sandbox = state
+            .store
+            .get_message::<Sandbox>("sandbox")
+            .await
+            .unwrap()
+            .unwrap();
+        report.routes = super::super::service::configured_app_routes(&state, &sandbox)
+            .await
+            .unwrap();
         report.lease_sequence = 2;
-        accept(&state, &owner, &report, current_time_ms() + 14_000)
-            .await
-            .unwrap();
-        let renewed = tokio::time::timeout(Duration::from_secs(3), stream.next())
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap()
-            .snapshot
-            .unwrap();
-        assert_ne!(first.revision, renewed.revision);
-        assert_eq!(
-            first.routes[0].installation_version,
-            renewed.routes[0].installation_version
-        );
-        assert_ne!(first.routes[0].expires_at, renewed.routes[0].expires_at);
+        report.config_revision += 1;
+        accept(&state, &owner, &report).await.unwrap();
+        let changed = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let snapshot = stream.next().await.unwrap().unwrap().snapshot.unwrap();
+                if snapshot.routes.len() == 1
+                    && snapshot.routes[0].installation_version
+                        != first.routes[0].installation_version
+                {
+                    break snapshot;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert!(changed.routes[0].declaration_revision > first.routes[0].declaration_revision);
         report.lease_sequence = 3;
         report.routes.clear();
-        accept(&state, &owner, &report, current_time_ms() + 14_000)
-            .await
-            .unwrap();
-        let withdrawn = tokio::time::timeout(Duration::from_secs(3), stream.next())
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap()
-            .snapshot
-            .unwrap();
-        assert!(withdrawn.routes.is_empty());
+        accept(&state, &owner, &report).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if stream
+                    .next()
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .snapshot
+                    .unwrap()
+                    .routes
+                    .is_empty()
+                {
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
         drop(stream);
         tokio::time::timeout(Duration::from_secs(2), async {
             while state.discovery_watches.available_permits()
@@ -1390,7 +1290,7 @@ mod tests {
         tokio::time::pause();
         tokio::time::advance(WATCH_LIFETIME).await;
         assert!(
-            tokio::time::timeout(WATCH_LIFETIME + REFRESH_INTERVAL, stream.next())
+            tokio::time::timeout(WATCH_LIFETIME + WATCH_AUTH_INTERVAL, stream.next())
                 .await
                 .unwrap()
                 .is_none()
@@ -1471,20 +1371,19 @@ mod tests {
     }
 
     #[test]
-    fn route_and_wire_size_limits_reject_partial_views() {
+    fn snapshots_allow_large_route_counts_within_the_wire_size_bound() {
+        let routes = 6000;
         assert_eq!(
-            finish_snapshot(vec![discovered(); MAX_ROUTES])
+            finish_snapshot(vec![discovered(); routes])
                 .unwrap()
                 .routes
                 .len(),
-            MAX_ROUTES
+            routes
         );
-        assert_eq!(
-            finish_snapshot(vec![discovered(); MAX_ROUTES + 1])
-                .unwrap_err()
-                .code(),
-            tonic::Code::ResourceExhausted
-        );
+    }
+
+    #[test]
+    fn wire_size_limit_rejects_partial_views() {
         let mut route = discovered();
         route.hostname = "a".repeat(MAX_BYTES);
         assert_eq!(
@@ -1494,11 +1393,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn identity_fingerprint_changes_for_every_identity_input_but_not_renewal() {
+    async fn identity_fingerprint_tracks_attachments_not_transport_or_observation_changes() {
         let (state, owner, report) = installed_fixture().await;
-        accept(&state, &owner, &report, current_time_ms() + 10_000)
-            .await
-            .unwrap();
+        accept(&state, &owner, &report).await.unwrap();
         let object = state
             .store
             .get(OBJECT_TYPE, "service-installation:sandbox")
@@ -1509,14 +1406,11 @@ mod tests {
         let bytes = &installation.routes[0];
         let original = installation_version(&installation, bytes).unwrap();
         let mutations: &[fn(&mut Installation)] = &[
-            |i| i.session_id.push('x'),
+            |i| i.sandbox_id.push('x'),
             |i| i.supervisor_instance_id.push('x'),
-            |i| i.connection_epoch += 1,
             |i| i.ownership_epoch += 1,
             |i| i.pool_route.push('x'),
             |i| i.runtime_identity.push('x'),
-            |i| i.configuration_instance_id.push('x'),
-            |i| i.config_revision += 1,
             |i| i.service_domain.push('x'),
             |i| i.host.push('x'),
             |i| i.port += 1,
@@ -1538,16 +1432,18 @@ mod tests {
         );
         let mut renewed = installation.clone();
         renewed.sequence += 1;
-        renewed.expires_at_ms += 1000;
+        renewed.installed_at_ms += 1000;
+        renewed.session_id.push('x');
+        renewed.connection_epoch += 1;
+        renewed.configuration_instance_id.push('x');
+        renewed.config_revision += 1;
         assert_eq!(installation_version(&renewed, bytes).unwrap(), original);
     }
 
     #[tokio::test]
-    async fn snapshot_cache_shares_collection_and_refreshes_after_a_tick() {
+    async fn snapshot_cache_shares_collection_and_refreshes_after_invalidation() {
         let (state, owner, report) = installed_fixture().await;
-        accept(&state, &owner, &report, current_time_ms() + 10_000)
-            .await
-            .unwrap();
+        accept(&state, &owner, &report).await.unwrap();
         let first = cached_snapshot(&state, "default").await.unwrap();
         assert_eq!(first.routes.len(), 1);
         let busy = state
@@ -1569,7 +1465,7 @@ mod tests {
             .delete(OBJECT_TYPE, "service-installation:sandbox")
             .await
             .unwrap();
-        tokio::time::sleep(REFRESH_INTERVAL).await;
+        state.discovery.invalidate(None);
         assert!(
             cached_snapshot(&state, "default")
                 .await
@@ -1582,9 +1478,7 @@ mod tests {
     #[tokio::test]
     async fn collection_waits_for_a_slot_and_resumes_when_one_is_released() {
         let (state, owner, report) = installed_fixture().await;
-        accept(&state, &owner, &report, current_time_ms() + 10_000)
-            .await
-            .unwrap();
+        accept(&state, &owner, &report).await.unwrap();
         let mut busy = state
             .discovery
             .collections
@@ -1628,37 +1522,20 @@ mod tests {
         let start = tokio::time::Instant::now();
         let error = cached_snapshot(&state, "default").await.unwrap_err();
         assert_eq!(error.code(), tonic::Code::Unavailable);
-        assert_eq!(error.message(), "service discovery collection timed out");
+        assert_eq!(error.message(), "service discovery index not ready");
         assert!(start.elapsed() >= SNAPSHOT_TIMEOUT);
         assert!(start.elapsed() < SNAPSHOT_TIMEOUT + Duration::from_secs(1));
         drop(busy);
-        assert_eq!(
-            state.discovery.collections.available_permits(),
-            MAX_COLLECTIONS
-        );
-    }
-
-    #[tokio::test]
-    async fn expired_cached_routes_are_never_returned() {
-        let (state, _, _) = installed_fixture().await;
-        let slot = state.discovery.slot("default").await.unwrap();
-        let mut route = discovered();
-        route.expires_at =
-            Some(openshell_core::time::timestamp_from_millis(current_time_ms() - 1).unwrap());
-        *slot.lock().await = Some((
-            tokio::time::Instant::now(),
-            Ok(ServiceRouteSnapshot {
-                routes: vec![route],
-                revision: "old".into(),
-            }),
-        ));
-        assert!(
-            cached_snapshot(&state, "default")
-                .await
-                .unwrap()
-                .routes
-                .is_empty()
-        );
+        tokio::time::resume();
+        // The background index survives a reader's deadline and releases its
+        // collection permit when hydration finishes.
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while state.discovery.collections.available_permits() != MAX_COLLECTIONS {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
     }
 
     #[test]
@@ -1708,9 +1585,7 @@ mod tests {
     async fn collection_survives_concurrent_lease_renewals() {
         use crate::persistence::WriteCondition;
         let (state, owner, report) = installed_fixture().await;
-        accept(&state, &owner, &report, current_time_ms() + 60_000)
-            .await
-            .unwrap();
+        accept(&state, &owner, &report).await.unwrap();
         let record = state
             .store
             .get(OBJECT_TYPE, "service-installation:sandbox")
@@ -1766,6 +1641,13 @@ mod tests {
                 tokio::select! { _=stopped.changed()=>break, ()=tokio::time::sleep(Duration::from_millis(1))=>{} }
             }
         });
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while writes.load(std::sync::atomic::Ordering::Relaxed) <= 50 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
         for _ in 0..3 {
             assert_eq!(snapshot(&state, "default").await.unwrap().routes.len(), 51);
         }
@@ -1849,10 +1731,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn record_count_limit_is_enforced_before_decoding() {
-        let (state, _, _) = installed_fixture().await;
-        for n in 0..=MAX_RECORDS {
+    async fn installation_count_is_bounded_by_payload_size_not_a_fixed_count() {
+        let (state, owner, report) = installed_fixture().await;
+        accept(&state, &owner, &report).await.unwrap();
+        let record = state
+            .store
+            .get(OBJECT_TYPE, "service-installation:sandbox")
+            .await
+            .unwrap()
+            .unwrap();
+        let mut installation: Installation = serde_json::from_slice(&record.payload).unwrap();
+        for n in 0..1500 {
             let id = format!("record-{n}");
+            // Retained records without a current sandbox are not published.
+            installation.sandbox_id = id.clone();
+            let payload = serde_json::to_vec(&installation).unwrap();
             state
                 .store
                 .put_if(
@@ -1860,17 +1753,16 @@ mod tests {
                     &id,
                     &id,
                     "default",
-                    b"{}",
+                    &payload,
                     None,
                     crate::persistence::WriteCondition::MustCreate,
                 )
                 .await
                 .unwrap();
         }
-        assert_eq!(
-            snapshot(&state, "default").await.unwrap_err().code(),
-            tonic::Code::ResourceExhausted
-        );
+        let routes = snapshot(&state, "default").await.unwrap().routes;
+        assert_eq!(routes.len(), 1);
+        assert_eq!(routes[0].name, report.routes[0].name);
     }
 
     #[tokio::test]
@@ -1880,9 +1772,7 @@ mod tests {
             service_discovery_server::ServiceDiscoveryServer,
         };
         let (state, owner, report) = installed_fixture().await;
-        accept(&state, &owner, &report, current_time_ms() + 10_000)
-            .await
-            .unwrap();
+        accept(&state, &owner, &report).await.unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let service = ServiceDiscoveryServer::with_interceptor(
@@ -1919,6 +1809,21 @@ mod tests {
             response.routes[0].hostname,
             "default--demo--web.services.example.com"
         );
+        let stable_routes = |snapshot: &ServiceRouteSnapshot| {
+            assert_eq!(snapshot.routes.len(), 1);
+            assert!(snapshot.routes.iter().all(route_is_live));
+            assert_eq!(
+                *snapshot,
+                finish_snapshot(snapshot.routes.clone()).unwrap(),
+                "each response must carry the revision of its own fresh routes"
+            );
+            let mut routes = snapshot.routes.clone();
+            for route in &mut routes {
+                route.expires_at = None;
+            }
+            routes
+        };
+        let expected_routes = stable_routes(&response);
         let mut stream = client
             .watch_service_routes(WatchServiceRoutesRequest {
                 workspace_scope: request().workspace_scope,
@@ -1926,10 +1831,23 @@ mod tests {
             .await
             .unwrap()
             .into_inner();
-        assert_eq!(
-            stream.message().await.unwrap().unwrap().snapshot.unwrap(),
-            response
-        );
+        // Freshness can advance between the unary and watch requests, changing
+        // both expires_at and the revision without changing the installed route.
+        let initial = stream.message().await.unwrap().unwrap().snapshot.unwrap();
+        assert_eq!(stable_routes(&initial), expected_routes);
+
+        // Exercise a renewal on every run, rather than depending on whether the
+        // two requests happened to straddle a five-second freshness boundary.
+        let renewed = tokio::time::timeout(Duration::from_secs(15), stream.message())
+            .await
+            .expect("watch must publish renewed freshness")
+            .unwrap()
+            .unwrap()
+            .snapshot
+            .unwrap();
+        assert_eq!(stable_routes(&renewed), expected_routes);
+        assert_ne!(renewed.routes[0].expires_at, initial.routes[0].expires_at);
+        assert_ne!(renewed.revision, initial.revision);
         drop(stream);
         drop(client);
         stop.send(()).unwrap();
@@ -1987,39 +1905,24 @@ mod tests {
             .unwrap_err();
         assert_eq!(error.code(), tonic::Code::PermissionDenied);
     }
-    async fn reader_fixture(all: bool) -> (Arc<ServerState>, Principal, tempfile::TempDir) {
+    async fn reader_fixture() -> (Arc<ServerState>, Principal) {
         let (mut state, owner, report) = installed_fixture().await;
-        accept(&state, &owner, &report, current_time_ms() + 10_000)
-            .await
-            .unwrap();
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("grants.json");
-        let fingerprint = "a".repeat(64);
-        let grant = if all {
-            serde_json::json!({"certificate_sha256":fingerprint,"all_workspaces":true})
-        } else {
-            serde_json::json!({"certificate_sha256":fingerprint,"workspaces":["default","team-b"]})
-        };
-        std::fs::write(
-            &path,
-            serde_json::to_vec(&serde_json::json!({"readers":[grant]})).unwrap(),
-        )
-        .unwrap();
+        accept(&state, &owner, &report).await.unwrap();
         Arc::get_mut(&mut state)
             .unwrap()
             .config
-            .auth
-            .discovery_grants_file = Some(path);
+            .mtls_auth
+            .discovery_enabled = true;
         let principal = Principal::Discovery(crate::auth::principal::DiscoveryPrincipal {
-            certificate_sha256: fingerprint,
+            certificate_sha256: "a".repeat(64),
             expires_at_ms: current_time_ms() + 60_000,
         });
-        (state, principal, dir)
+        (state, principal)
     }
 
     #[tokio::test]
     async fn tenant_snapshot_saturation_does_not_consume_platform_admission() {
-        let (state, principal, _dir) = reader_fixture(true).await;
+        let (state, principal) = reader_fixture().await;
         let names = vec!["default".into()];
         let _tenant_permits = (0..8)
             .map(|_| state.discovery.admit_workspaces(&names, false).unwrap())
@@ -2049,19 +1952,10 @@ mod tests {
     #[tokio::test]
     async fn tenant_and_platform_watches_do_not_take_each_others_workspace_permits() {
         for platform in [false, true] {
-            let (state, principal, dir) = reader_fixture(true).await;
+            let (state, principal) = reader_fixture().await;
             let fingerprints = (0..WATCHES_PER_WORKSPACE)
                 .map(|n| format!("{n:064x}"))
                 .collect::<Vec<_>>();
-            let mut readers = fingerprints.iter().map(|fingerprint| serde_json::json!({"certificate_sha256":fingerprint,"all_workspaces":true})).collect::<Vec<_>>();
-            readers.push(
-                serde_json::json!({"certificate_sha256":"a".repeat(64),"all_workspaces":true}),
-            );
-            std::fs::write(
-                dir.path().join("grants.json"),
-                serde_json::to_vec(&serde_json::json!({"readers":readers})).unwrap(),
-            )
-            .unwrap();
             let mut streams = Vec::new();
             for fingerprint in fingerprints {
                 let caller = Principal::Discovery(crate::auth::principal::DiscoveryPrincipal {
@@ -2111,10 +2005,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn denied_discovery_scope_emits_a_workspace_authorization_event() {
-        let (state, principal, _dir) = reader_fixture(false).await;
+    async fn disabled_discovery_auth_emits_an_authorization_event() {
+        let (mut state, principal) = reader_fixture().await;
+        Arc::get_mut(&mut state)
+            .unwrap()
+            .config
+            .mtls_auth
+            .discovery_enabled = false;
         let path = "/openshell.v1.ServiceDiscovery/GetServiceRouteSnapshot";
-        let scope = Selection::Named(vec!["ungranted".into()]);
+        let scope = Selection::All;
         let (result, events) = crate::auth::audit::test_support::audited(
             path,
             authorize_selection(&state, &principal, &scope),
@@ -2125,7 +2024,7 @@ mod tests {
         crate::auth::audit::test_support::assert_denial(
             &events[0],
             path,
-            "discovery_workspace_not_granted",
+            "discovery_authentication_disabled",
         );
     }
 
@@ -2140,7 +2039,7 @@ mod tests {
         for is_watch in [false, true] {
             for global in [false, true] {
                 for all in [false, true] {
-                    let (state, principal, _dir) = reader_fixture(true).await;
+                    let (state, principal) = reader_fixture().await;
                     let blockers = if global {
                         vec![vec![if is_watch {
                             state
@@ -2164,7 +2063,7 @@ mod tests {
                             .collect()
                     };
                     // Any workspace lookup would fail with a storage error instead
-                    // of the expected admission error, even for a granted reader.
+                    // of the expected admission error, even for a valid reader.
                     state.store.close().await;
                     let body = GetServiceRouteSnapshotRequest {
                         workspace_scope: Some(if all {
@@ -2291,7 +2190,7 @@ mod tests {
 
     #[tokio::test]
     async fn machine_selection_does_not_grant_workspace_or_application_permissions() {
-        let (state, principal, _dir) = reader_fixture(false).await;
+        let (state, principal) = reader_fixture().await;
         assert!(
             get_snapshot(&state, reader_request(request(), &principal))
                 .await
@@ -2308,14 +2207,13 @@ mod tests {
             .await
             .is_err()
         );
-        for scope in [Selection::All, Selection::Named(vec!["not-granted".into()])] {
-            assert_eq!(
-                authorize_selection(&state, &principal, &scope)
-                    .await
-                    .unwrap_err()
-                    .code(),
-                tonic::Code::PermissionDenied
-            );
+        for scope in [
+            Selection::All,
+            Selection::Named(vec!["other-workspace".into()]),
+        ] {
+            authorize_selection(&state, &principal, &scope)
+                .await
+                .unwrap();
         }
         for workspace in ["default", "team-b"] {
             let selected = GetServiceRouteSnapshotRequest {
@@ -2330,67 +2228,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn finite_grant_supports_independent_workspace_watches_and_revocation() {
-        let (state, principal, dir) = reader_fixture(false).await;
-        let mut streams = Vec::new();
-        for workspace in ["default", "team-b"] {
-            let mut stream = watch(
-                &state,
-                reader_request(
-                    WatchServiceRoutesRequest {
-                        workspace_scope: Some(openshell_core::proto::workspace_selector(workspace)),
-                    },
-                    &principal,
-                ),
-            )
-            .await
-            .unwrap()
-            .into_inner();
-            assert!(stream.next().await.unwrap().is_ok());
-            streams.push(stream);
-        }
-        std::fs::write(
-            dir.path().join("grants.json"),
-            serde_json::to_vec(&serde_json::json!({
-                "readers": [{"certificate_sha256": "a".repeat(64), "workspaces": ["team-b"]}]
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-        assert_eq!(
-            tokio::time::timeout(Duration::from_secs(3), streams[0].next())
-                .await
-                .unwrap()
-                .unwrap()
-                .unwrap_err()
-                .code(),
-            tonic::Code::PermissionDenied
-        );
-        match tokio::time::timeout(Duration::from_millis(1500), streams[1].next()).await {
-            Ok(Some(Ok(_))) | Err(_) => {}
-            other => panic!("the still-granted workspace watch terminated: {other:?}"),
-        }
-    }
-
-    #[tokio::test]
-    async fn machine_watch_rechecks_grants_and_certificate_expiry() {
-        let (state, principal, dir) = reader_fixture(true).await;
-        let body = WatchServiceRoutesRequest {
-            workspace_scope: Some(openshell_core::proto::all_workspaces_selector()),
-        };
-        let mut stream = watch(&state, reader_request(body, &principal))
-            .await
-            .unwrap()
-            .into_inner();
-        assert!(stream.next().await.unwrap().is_ok());
-        std::fs::write(dir.path().join("grants.json"), r#"{"readers":[]}"#).unwrap();
-        let error = tokio::time::timeout(Duration::from_secs(3), stream.next())
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap_err();
-        assert_eq!(error.code(), tonic::Code::PermissionDenied);
-        assert!(stream.next().await.is_none());
+    async fn machine_watch_rechecks_certificate_expiry() {
+        let (state, _) = reader_fixture().await;
         let expired = Principal::Discovery(crate::auth::principal::DiscoveryPrincipal {
             certificate_sha256: "a".repeat(64),
             expires_at_ms: 0,
@@ -2402,7 +2241,6 @@ mod tests {
                 .code(),
             tonic::Code::Unauthenticated
         );
-        std::fs::write(dir.path().join("grants.json"), serde_json::to_vec(&serde_json::json!({"readers":[{"certificate_sha256":"a".repeat(64),"all_workspaces":true}]})).unwrap()).unwrap();
         let expiring = Principal::Discovery(crate::auth::principal::DiscoveryPrincipal {
             certificate_sha256: "a".repeat(64),
             expires_at_ms: current_time_ms() + 2000,
@@ -2415,18 +2253,23 @@ mod tests {
             .unwrap()
             .into_inner();
         assert!(watch.next().await.unwrap().is_ok());
-        let error = tokio::time::timeout(Duration::from_secs(5), watch.next())
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap_err();
+        let error = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match watch.next().await.unwrap() {
+                    Ok(_) => {} // Freshness hints can precede certificate expiry.
+                    Err(error) => break error,
+                }
+            }
+        })
+        .await
+        .unwrap();
         assert_eq!(error.code(), tonic::Code::Unauthenticated);
     }
 
     #[tokio::test]
     async fn all_workspace_views_follow_creation_and_deletion_with_bounded_output() {
         use openshell_core::proto::{ObjectMeta, Workspace};
-        let (state, principal, _dir) = reader_fixture(true).await;
+        let (state, principal) = reader_fixture().await;
         assert_eq!(
             selection_workspaces(&state, &Selection::All).await.unwrap(),
             vec!["default"]
@@ -2451,7 +2294,7 @@ mod tests {
             selection_workspaces(&state, &Selection::All).await.unwrap(),
             vec!["default"]
         );
-        for n in 0..crate::auth::discovery::MAX_WORKSPACES {
+        for n in 0..64 {
             let name = format!("w-{n}");
             state
                 .store
@@ -2488,7 +2331,7 @@ mod tests {
     #[tokio::test]
     async fn finite_and_platform_snapshots_combine_actual_routes_and_withdraw_deleted_workspaces() {
         use openshell_core::proto::{ObjectMeta, ServiceEndpoint, Workspace};
-        let (state, principal, _dir) = reader_fixture(true).await;
+        let (state, principal) = reader_fixture().await;
         state
             .store
             .put_message(&Workspace {
@@ -2510,7 +2353,12 @@ mod tests {
         let meta = sandbox.metadata.as_mut().unwrap();
         meta.id = "sandbox-b".into();
         meta.workspace = "team-b".into();
+        meta.annotations
+            .remove(crate::supervisor_owner::SUPERVISOR_INSTANCE_ANNOTATION);
+        let identity = crate::auth::sandbox_session::PersistedSandboxIdentity::new().unwrap();
+        identity.write(&mut meta.annotations);
         state.store.put_message(&sandbox).await.unwrap();
+        crate::grpc::service_advertisement::test_support::shared_assignment(&state, &sandbox).await;
         let mut endpoint = state
             .store
             .get_message::<ServiceEndpoint>("endpoint")
@@ -2526,11 +2374,12 @@ mod tests {
             state.store.clone(),
             crate::supervisor_owner::OWNER_TTL,
         )
-        .publish(
+        .publish_term(
             "sandbox-b",
             "session-b",
             "instance-b",
             1,
+            Some(identity.auth_epoch),
             "replica",
             "local://replica",
         )
@@ -2549,7 +2398,6 @@ mod tests {
                 config_revision: config.config_revision,
                 routes: config.service_routes,
             },
-            current_time_ms() + 10_000,
         )
         .await
         .unwrap();
@@ -2597,7 +2445,7 @@ mod tests {
     #[tokio::test]
     async fn all_workspace_watch_ignores_new_tenant_permit_saturation() {
         use openshell_core::proto::{ObjectMeta, Workspace};
-        let (state, principal, dir) = reader_fixture(true).await;
+        let (state, principal) = reader_fixture().await;
         let mut stream = watch(
             &state,
             reader_request(
@@ -2610,7 +2458,17 @@ mod tests {
         .await
         .unwrap()
         .into_inner();
-        assert!(stream.next().await.unwrap().is_ok());
+        let mut expected = stream
+            .next()
+            .await
+            .unwrap()
+            .unwrap()
+            .snapshot
+            .unwrap()
+            .routes;
+        for route in &mut expected {
+            route.expires_at = None;
+        }
         let blockers = (0..WATCHES_PER_WORKSPACE)
             .map(|n| {
                 state
@@ -2631,20 +2489,21 @@ mod tests {
             })
             .await
             .unwrap();
-        // An empty new workspace leaves the route revision unchanged. The
-        // platform watch must survive the refresh despite the tenant quota.
-        assert!(
-            tokio::time::timeout(Duration::from_millis(1500), stream.next())
-                .await
-                .is_err()
-        );
-        std::fs::write(dir.path().join("grants.json"), r#"{"readers":[]}"#).unwrap();
-        let error = tokio::time::timeout(Duration::from_secs(3), stream.next())
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap_err();
-        assert_eq!(error.code(), tonic::Code::PermissionDenied);
+        // Freshness deadlines can advance during this window. The platform
+        // watch must retain its routes without consuming the new tenant's quota.
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(1500);
+        while let Ok(next) = tokio::time::timeout_at(deadline, stream.next()).await {
+            let mut routes = next
+                .expect("platform watch remains open")
+                .expect("tenant saturation must not reject a platform watch")
+                .snapshot
+                .unwrap()
+                .routes;
+            for route in &mut routes {
+                route.expires_at = None;
+            }
+            assert_eq!(routes, expected);
+        }
         drop(stream);
         drop(blockers);
         assert!(

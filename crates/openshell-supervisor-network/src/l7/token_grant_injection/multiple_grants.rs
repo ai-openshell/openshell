@@ -44,6 +44,7 @@ fn fixture(
     let ctx = L7EvalContext {
         host: "api.example.com".into(),
         port: 443,
+        request_default_port: Some(443),
         provider_credentials: Some(fixture.provider_credentials()),
         token_grant_resolver: Some(fixture.resolver()),
         ..Default::default()
@@ -321,6 +322,7 @@ async fn admitted_owners_select_grants_independently_per_header() {
             .token_grant_owners = vec!["identity-owner".into()];
         let state = fixture.provider_credentials();
         ctx.provider_credentials = Some(state.clone());
+        ctx.request_default_port = Some(443);
         let owners = admitted
             .iter()
             .map(|owner| (*owner).to_string())

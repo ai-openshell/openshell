@@ -3,6 +3,29 @@
 Shared types, constants, configuration, and helpers used across OpenShell
 crates.
 
+## Gateway credential renewal
+
+Authenticated transports built from one `GatewayCredentials` share a per-sandbox
+renewal lock. An RPC holds a read guard from bearer selection through response
+headers, so renewal cannot invalidate its token during authentication. Established
+streaming bodies hold no guard. Periodic and extension-credential refresh hold the
+exclusive guard through replacement-token validation and installation. Refresh
+attempts have a 10-second deadline and immediately replay one ambiguous failure
+with the same request, reserving time inside the gateway's 30-second replay
+window. Kubernetes bootstrap responses have a 30-second deadline; waiting for a
+rotation guard has a 60-second deadline. Revocation clears the bearer and wakes
+queued requests and pending RPC establishment immediately; renewal cannot
+restore a revoked slot.
+
+A cancelled or timed-out refresh may already have rotated the gateway token.
+The next refresh replays its original extension selection before requesting a
+changed selection. Both refresh paths share this pending request, so a periodic
+renewal cannot change the shape of an interrupted extension refresh. Pending
+replays are processed before the normal periodic renewal delay. Sandbox
+logging uses supervisor-owned reads and one-way control-stream forwarding; it
+does not keep a client-streaming log upload open while holding an authentication
+guard.
+
 ## Isolation registrations
 
 `isolation_registration` owns the operator registry's backend names, byte-stream
@@ -104,3 +127,13 @@ Use `openshell_core::proto_struct` when crossing between `serde_json` values and
 `prost_types::{Struct, Value}`. Both conversion directions live in this module;
 JSON-to-protobuf conversion is fallible so callers cannot silently replace an
 unrepresentable number.
+
+## Sandbox Identity
+
+`sandbox_identity::SandboxIdentityProvider` is the gateway's interface for
+obtaining a `SandboxIdentityAssertion`: a signed assertion of a sandbox's stable
+identity, verified for one audience. The gateway passes its persisted driver
+runtime identity as the workload reference. The implementation decides the
+assertion's format and how it is verified. The interface reports the sanitized
+`TokenGrantFailure`, and `SandboxIdentityAssertion` omits the token from `Debug`
+output. `openshell-spire` implements the interface.

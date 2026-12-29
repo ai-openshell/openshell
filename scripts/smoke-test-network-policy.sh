@@ -112,7 +112,7 @@ fi
 echo "  Token is set"
 
 if ! openshell status >/dev/null 2>&1; then
-    echo -e "${RED}Error: No healthy gateway. Run: mise run gateway:docker${RESET}"
+    echo -e "${RED}Error: No healthy gateway. Start one or register it with: openshell gateway add <endpoint>${RESET}"
     exit 1
 fi
 echo "  Gateway is healthy"
@@ -293,10 +293,10 @@ header "Phase 0: Provider Setup"
 
 openshell provider delete "$PROVIDER_NAME" >/dev/null 2>&1 || true
 
-if openshell provider create \
+if GITHUB_TOKEN="$TOKEN" openshell provider create \
     --name "$PROVIDER_NAME" \
     --type github \
-    --credential "GITHUB_TOKEN=$TOKEN" >/dev/null 2>&1; then
+    --credential GITHUB_TOKEN >/dev/null 2>&1; then
     pass "Provider '$PROVIDER_NAME' created"
 else
     fail "Provider creation failed" ""

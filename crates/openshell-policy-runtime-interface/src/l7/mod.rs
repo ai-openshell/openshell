@@ -3,9 +3,7 @@
 
 //! Parsed request metadata and policy configuration, independent of transport.
 
-use crate::policy_types::{
-    AccessSetting, EndpointConfig, EndpointProtocol, EnforcementSetting, TlsSetting,
-};
+use crate::policy_types::{AccessSetting, EndpointConfig, EnforcementSetting, TlsSetting};
 use openshell_core::mcp::McpProtocolVersion;
 pub use openshell_core::policy_l7::L7Protocol;
 use openshell_core::policy_l7::{
@@ -57,6 +55,16 @@ pub enum EnforcementMode {
     Enforce,
 }
 
+/// Controls which correlation data the supervisor sends upstream.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct UpstreamPropagation {
+    /// Send the supervisor's request ID in `X-OpenShell-Request-ID`.
+    pub request_id: bool,
+    /// Replace `traceparent` and `tracestate` with the supervisor request span's
+    /// W3C trace context. Omit both headers if the span has no valid context.
+    pub trace_context: bool,
+}
+
 /// L7 configuration for an endpoint, extracted from policy data.
 #[allow(
     clippy::struct_excessive_bools,
@@ -64,6 +72,7 @@ pub enum EnforcementMode {
 )]
 #[derive(Debug, Clone)]
 pub struct L7EndpointConfig {
+    pub propagation: UpstreamPropagation,
     pub protocol: L7Protocol,
     /// Opaque endpoint identity derived from the matched policy endpoint.
     ///
@@ -270,6 +279,10 @@ pub fn parse_l7_config(config: &EndpointConfig) -> Option<L7EndpointConfig> {
     }
 
     Some(L7EndpointConfig {
+        propagation: UpstreamPropagation {
+            request_id: config.forward_request_id,
+            trace_context: config.forward_trace_context,
+        },
         protocol,
         endpoint_id: config.endpoint_id.clone(),
         policy_hash: config.policy_hash.clone(),
@@ -321,10 +334,18 @@ pub fn parse_tls_mode(config: &EndpointConfig) -> TlsMode {
     }
 }
 
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "Credential guard mirrors independent endpoint policy toggles."
+)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct EndpointCredentialGuard {
     pub provider_credentialed: bool,
     pub allow_uninspected_credentials: bool,
+    /// The endpoint opts in to sending provider credentials upstream over
+    /// plaintext HTTP, and either inspects HTTP or admits credentials on
+    /// uninspected traffic.
+    pub allow_plaintext_credentials: bool,
     pub has_l7_protocol: bool,
     pub tls: TlsMode,
 }
@@ -340,13 +361,17 @@ impl EndpointCredentialGuard {
 }
 
 pub fn parse_endpoint_credential_guard(config: &EndpointConfig) -> EndpointCredentialGuard {
-    EndpointCredentialGuard {
+    let mut guard = EndpointCredentialGuard {
         provider_credentialed: config.provider_credentialed,
         allow_uninspected_credentials: config.allow_uninspected_credentials,
-        // Any declared protocol counts, including explicit TCP.
-        has_l7_protocol: config.protocol != EndpointProtocol::None,
+        allow_plaintext_credentials: config.allow_plaintext_credentials,
+        // Only a protocol the relay inspects counts. Native TCP is declared
+        // but uninspected.
+        has_l7_protocol: parse_l7_config(config).is_some(),
         tls: parse_tls_mode(config),
-    }
+    };
+    guard.allow_plaintext_credentials &= !guard.blocks_connect();
+    guard
 }
 
 pub fn parse_canonical_mcp_versions(labels: &[String]) -> Option<Vec<McpProtocolVersion>> {

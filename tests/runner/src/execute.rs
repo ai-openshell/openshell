@@ -18,8 +18,8 @@ use std::process::{ExitCode, ExitStatus, Output};
 use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
-use tmachine::Session;
 use tmachine::config::Config;
+use tmachine::{EnvironmentDisk, Session};
 
 use crate::bundle::{Bundle, Kind, PROFILE, PROGRAM_BINARY, READY_BINARY};
 use crate::disruption::Disruption;
@@ -117,9 +117,11 @@ impl fmt::Display for Status {
 
 /// One run: a bundle in one tmachine environment.
 pub struct Run<'a> {
-    /// The tmachine environment, e.g. `ubuntu-docker-rootful`.
+    /// The tmachine environment, e.g. `ubuntu-k3s`.
     pub environment: &'a str,
-    /// The tmachine installer, e.g. `deb`.
+    /// Its boot files; resolved by name when absent.
+    pub environment_dir: Option<&'a Path>,
+    /// The tmachine installer, e.g. `k3s`.
     pub installer: &'a str,
     /// The gateway name the installer registers with the CLI.
     pub gateway: &'a str,
@@ -149,7 +151,8 @@ pub async fn run(config: &Config, run: &Run<'_>) -> Status {
         return Status::Error(format!("{error:#}"));
     }
     eprintln!("==> {label}: provisioning");
-    let session = match provision(config, run.environment, run.installer).await {
+    let session = match provision(config, run.environment, run.environment_dir, run.installer).await
+    {
         Ok(session) => session,
         Err(error) => return Status::Error(format!("provision environment: {error:#}")),
     };
@@ -183,38 +186,18 @@ pub async fn run(config: &Config, run: &Run<'_>) -> Status {
     status
 }
 
-/// Boot a tmachine environment by name, with OpenShell installed by the named
-/// installer.
-async fn provision(config: &Config, environment: &str, installer: &str) -> Result<Session> {
-    let names = |names: &mut dyn Iterator<Item = &String>| {
-        names.map(String::as_str).collect::<Vec<_>>().join(", ")
-    };
-    let environment = config
-        .environments
-        .iter()
-        .find(|candidate| candidate.name == environment)
-        .with_context(|| {
-            format!(
-                "tmachine environment {environment:?} is not defined; choose one of: {}",
-                names(&mut config.environments.iter().map(|e| &e.name))
-            )
-        })?;
-    let machine = config
-        .machines
-        .iter()
-        .find(|candidate| candidate.name == environment.machine)
-        .with_context(|| format!("tmachine machine {:?} is not defined", environment.machine))?;
-    let installer = config
-        .installers
-        .iter()
-        .find(|candidate| candidate.name == installer)
-        .with_context(|| {
-            format!(
-                "tmachine installer {installer:?} is not defined; choose one of: {}",
-                names(&mut config.installers.iter().map(|i| &i.name))
-            )
-        })?;
-    Session::up(machine, environment, installer).await
+/// Boot a tmachine environment by name from its boot files, with OpenShell
+/// installed by the named installer.
+async fn provision(
+    config: &Config,
+    environment: &str,
+    environment_dir: Option<&Path>,
+    installer: &str,
+) -> Result<Session> {
+    let environment = config.environment(environment)?;
+    let installer = config.installer(installer)?;
+    let env_disk = EnvironmentDisk::resolve(&environment.name, environment_dir).await?;
+    Session::up(&env_disk, environment, installer).await
 }
 
 /// Create the results directory, and remove an earlier run's results so they
@@ -405,53 +388,30 @@ async fn run_selected(
         .test_threads
         .map_or(1, std::num::NonZeroUsize::get)
         .to_string();
-    let metadata = format!("{guest}/metadata");
-    let cargo_metadata = format!("{metadata}/cargo-metadata.json");
-    let binaries_metadata = format!("{metadata}/binaries-metadata.json");
     let export = test_env::export_script(test_env::ENV_DIR);
     let mut args: Vec<&str> = vec!["--config-file", GUEST_CONFIG, "--profile", PROFILE];
     let env_args = std::iter::once("env").chain(env.iter().map(String::as_str));
     let mut tests: Vec<_> = env_args.clone().collect();
-    tests.extend([
-        "cargo-nextest",
-        "nextest",
-        "run",
-        "--test-threads",
-        &test_threads,
-        "--no-tests",
-        "fail",
-    ]);
     match kind {
-        Kind::Nextest => {
-            args.extend([
-                "--archive-file",
-                &archive,
-                "--workspace-remap",
-                guest,
-                "--extract-to",
-                &extract,
-                "--extract-overwrite",
-            ]);
-            for filter in filters {
-                args.extend(["-E", filter]);
-            }
-            if run.test_threads.is_none_or(|count| count.get() == 1) {
-                tests.push("--no-capture");
-            }
+        Kind::Nextest => tests.extend(["cargo-nextest", "nextest", "run"]),
+        Kind::Program => tests.extend([program.as_str(), "nextest"]),
+    }
+    tests.extend(["--test-threads", &test_threads, "--no-tests", "fail"]);
+    if kind == Kind::Nextest {
+        args.extend([
+            "--archive-file",
+            &archive,
+            "--workspace-remap",
+            guest,
+            "--extract-to",
+            &extract,
+            "--extract-overwrite",
+        ]);
+        for filter in filters {
+            args.extend(["-E", filter]);
         }
-        Kind::Program => {
-            checked(
-                "write nextest metadata",
-                session
-                    .exec(&[&program, "nextest-metadata", &metadata])
-                    .await?,
-            )?;
-            args.extend([
-                "--cargo-metadata",
-                &cargo_metadata,
-                "--binaries-metadata",
-                &binaries_metadata,
-            ]);
+        if run.test_threads.is_none_or(|count| count.get() == 1) {
+            tests.push("--no-capture");
         }
     }
     tests.extend(&args);
@@ -555,8 +515,31 @@ const WAIT_K3S_CONTROLLER: &str = include_str!("wait-k3s-controller.sh");
 /// The script retries for up to ten minutes; this catches one that stalls.
 const WAIT_K3S_CONTROLLER_TIMEOUT: Duration = Duration::from_mins(12);
 
-/// Where the guest keeps the script's output until it is copied out.
-const COLLECT_K3S_OUTPUT: &str = "/var/tmp/openshell-k3s-diagnostics.txt";
+/// A collection the script makes: its mode argument, a label for errors,
+/// where the guest keeps its output until it is copied out, and the local
+/// file name.
+struct K3sCollection {
+    mode: &'static str,
+    label: &'static str,
+    guest_output: &'static str,
+    local_name: &'static str,
+}
+
+/// The general report. It runs concurrently with [`K3S_GATEWAY_LOGS`], each
+/// with its own deadline, so a slow report cannot cut off the gateway logs.
+const K3S_REPORT: K3sCollection = K3sCollection {
+    mode: "report",
+    label: "the k3s diagnostics",
+    guest_output: "/var/tmp/openshell-k3s-diagnostics.txt",
+    local_name: "k3s.txt",
+};
+/// The gateway Pods' logs.
+const K3S_GATEWAY_LOGS: K3sCollection = K3sCollection {
+    mode: "gateway-logs",
+    label: "the k3s gateway logs",
+    guest_output: "/var/tmp/openshell-k3s-gateway.log",
+    local_name: "k3s-gateway.log",
+};
 /// How long the guest lets the script run before stopping it. The script
 /// bounds each command itself; this bounds the whole run, so a stalled API
 /// server leaves partial output instead of nothing.
@@ -565,8 +548,9 @@ const COLLECT_K3S_GUEST_LIMIT: Duration = Duration::from_mins(4);
 const COLLECT_K3S_SLACK: Duration = Duration::from_secs(60);
 
 /// Write the OpenShell gateway's journal to `dir/gateway.log`, and on a k3s
-/// guest the k3s diagnostics to `dir/k3s.txt`. Each is collected even if the
-/// other fails; a k3s failure is reported, and a journal failure returned.
+/// guest the k3s diagnostics to `dir/k3s.txt` and the gateway Pods' logs to
+/// `dir/k3s-gateway.log`. Each is collected even if the other fails; a k3s
+/// failure is reported, and a journal failure returned.
 async fn collect_diagnostics(session: &Session, dir: &Path) -> Result<()> {
     std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
     let journal = collect_gateway_journal(session, dir).await;
@@ -597,33 +581,51 @@ async fn collect_gateway_journal(session: &Session, dir: &Path) -> Result<()> {
     std::fs::write(&log, contents).with_context(|| format!("write {}", log.display()))
 }
 
-/// Write the k3s diagnostics to `dir/k3s.txt` when the guest runs k3s. The
-/// script writes to a file in the guest, which is copied out even when the
-/// script ran out of time.
+/// Write the k3s diagnostics to `dir/k3s.txt` and the gateway Pods' logs to
+/// `dir/k3s-gateway.log` when the guest runs k3s. A failure to collect the
+/// gateway logs is reported, and one to collect the diagnostics returned.
 async fn collect_k3s_diagnostics(session: &Session, dir: &Path) -> Result<()> {
     let probe = session.exec(&["test", "-x", K3S_BINARY]).await?;
     if !probe.status.success() {
         return Ok(());
     }
+    let (report, gateway) = tokio::join!(
+        run_k3s_collection(session, &K3S_REPORT, dir),
+        run_k3s_collection(session, &K3S_GATEWAY_LOGS, dir),
+    );
+    if let Err(error) = gateway {
+        eprintln!("==> collecting the k3s gateway logs failed: {error:#}");
+    }
+    report
+}
+
+/// Run one collection as root on the guest and copy its output into `dir`.
+/// The output is copied out even when the script ran out of time.
+async fn run_k3s_collection(
+    session: &Session,
+    collection: &K3sCollection,
+    dir: &Path,
+) -> Result<()> {
     let guest_limit = COLLECT_K3S_GUEST_LIMIT.as_secs().to_string();
     let run = session
         .exec_timeout(
             &[
                 "sh",
                 "-c",
-                r#"timeout "$1" sudo -n bash -c "$2" >"$0" 2>&1"#,
-                COLLECT_K3S_OUTPUT,
+                r#"timeout "$1" sudo -n bash -c "$2" collect-k3s "$3" >"$0" 2>&1"#,
+                collection.guest_output,
                 &guest_limit,
                 COLLECT_K3S,
+                collection.mode,
             ],
             COLLECT_K3S_GUEST_LIMIT + COLLECT_K3S_SLACK,
         )
         .await;
     if let Err(error) = &run {
-        eprintln!("==> running the k3s diagnostics failed: {error:#}");
+        eprintln!("==> running {} failed: {error:#}", collection.label);
     }
     session
-        .copy_out(COLLECT_K3S_OUTPUT, &dir.join("k3s.txt"))
+        .copy_out(collection.guest_output, &dir.join(collection.local_name))
         .await
 }
 

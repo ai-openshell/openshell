@@ -579,7 +579,8 @@ pub async fn run_networking(
             source,
             host_gateway_ip,
             crate::policy_dns::PolicyDnsRuntimeConfig::for_epoch(0)?
-                .with_ipv6_egress(ipv6_egress.enabled),
+                .with_ipv6_egress(ipv6_egress.enabled)
+                .with_mcp_door(policy_local_ctx.mcp_door_switch().clone()),
             engine_ready_rx.clone(),
         )?)
     } else {
@@ -663,7 +664,10 @@ pub async fn run_networking(
             runtime.dns_udp,
             runtime.dns_tcp,
             trusted_gateway,
-            runtime.config.with_ipv6_egress(ipv6_egress.enabled),
+            runtime
+                .config
+                .with_ipv6_egress(ipv6_egress.enabled)
+                .with_mcp_door(policy_local_ctx.mcp_door_switch().clone()),
             policy_dns_engine_ready_rx,
         )?;
         let transparent = crate::proxy::TransparentTcpHandle::start(
@@ -807,7 +811,7 @@ mod transparent_runtime_tests {
 /// Register configured NAT64 prefixes and discover the network's prefix
 /// through the trusted resolver, then report the prefixes in effect.
 async fn configure_nat64(configured: Vec<Nat64Prefix>) {
-    let setup = match crate::policy_dns::trusted_resolver_from_resolv_conf() {
+    let setup = match crate::policy_dns::trusted_resolver() {
         Ok(server) => {
             crate::policy_dns::Nat64Setup::apply(
                 configured,

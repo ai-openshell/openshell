@@ -8,7 +8,7 @@
 //! gateway coordinates. The [`SharedSupervision`](crate::SharedSupervision)
 //! coordinator publishes launches and withdrawals here on behalf of a compute
 //! driver; the gateway's gRPC server hands each member stream authenticated
-//! by a supervisor token to [`SupervisorHostController::attach`], which sends
+//! by a supervisor token to [`SupervisorHostController::attach_with_app_endpoint`], which sends
 //! complete snapshots and records what the member reports. The gateway also
 //! mints that token and publishes each renewal here for the driver to deliver.
 //!
@@ -30,7 +30,7 @@
 //! at once.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -41,9 +41,10 @@ use tonic::{Status, Streaming};
 
 use crate::pool_limits::PoolLimits;
 use crate::proto::{
-    AssignmentSnapshot, HostAccepted, HostGatewayHeartbeat, HostGatewayMessage, HostHello,
-    HostMessage, HostRedirect, HostStatus, PoolMember, RouteOwner, SandboxInstanceAssignment,
-    SandboxInstanceStatus, SandboxInstanceTakeover, host_gateway_message, host_message,
+    AssignmentSnapshot, HostAccepted, HostCredentialRefresh, HostGatewayHeartbeat,
+    HostGatewayMessage, HostHello, HostMessage, HostRedirect, HostStatus, PoolMember, RouteOwner,
+    SandboxInstanceAssignment, SandboxInstanceStatus, SandboxInstanceTakeover,
+    host_gateway_message, host_message,
 };
 
 /// Recovery deadline a supervisor pool offers each sandbox runtime unless the
@@ -63,6 +64,10 @@ pub const POOL_HEARTBEAT_INTERVAL: Duration = crate::pool_timing::HEARTBEAT_INTE
 const POOL_SILENCE_TIMEOUT: Duration = crate::pool_timing::GATEWAY_SILENCE_TIMEOUT;
 /// Bound on the host sending its hello.
 const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
+// Leave room for authentication and delivery within the host's reconnect budget.
+const APP_ENDPOINT_CACHE_TIMEOUT: Duration = Duration::from_millis(250);
+const APP_ENDPOINT_REGISTRATION_TIMEOUT: Duration = Duration::from_secs(5);
+const APP_ENDPOINT_RETRY_INTERVAL: Duration = Duration::from_secs(2);
 /// Bound on queueing one gateway-to-host message. A member's served stream
 /// keeps its membership record alive, so a member that stops reading is
 /// dropped as soon as one that stops writing.
@@ -80,10 +85,32 @@ pub struct HostIdentity {
     pub subject: String,
     /// `jti` of the supervisor token.
     pub token_id: String,
-    /// `exp` of the supervisor token (Unix seconds). The gateway ends the
-    /// stream when it passes; the host reconnects with a renewed token.
+    /// The earlier `exp` of the supervisor token and the identity token
+    /// (Unix seconds). The gateway ends the stream when it passes unless the
+    /// host refreshed its credentials on the stream; otherwise the host
+    /// reconnects with renewed tokens.
     pub expires_at: i64,
+    /// Node the host's identity token proves its Pod runs on.
+    pub node: Option<String>,
+    /// UID of the Pod the host's identity token proves.
+    pub pod_uid: Option<String>,
 }
+
+/// Metadata header carrying a host's pod-bound projected `ServiceAccount`
+/// token beside its host token.
+pub const HOST_IDENTITY_TOKEN_HEADER: &str = "x-openshell-host-identity-token";
+
+/// Audience of a supervisor's identity token.
+pub const SUPERVISOR_IDENTITY_TOKEN_AUDIENCE: &str = "openshell-supervisor";
+
+/// The identity re-presented credentials prove, once verified.
+pub type VerifiedHostIdentity =
+    std::pin::Pin<Box<dyn Future<Output = Result<HostIdentity, Status>> + Send>>;
+
+/// Verifies credentials a host re-presents on its open stream with the
+/// checks of an attach.
+pub type HostCredentialVerifier =
+    Arc<dyn Fn(HostCredentialRefresh) -> VerifiedHostIdentity + Send + Sync>;
 
 /// The current supervisor token, as the gateway mints and renews it.
 ///
@@ -128,6 +155,9 @@ pub struct InstanceOwner {
     /// Absent for the launch term, whose credentials the launch material
     /// carries. Minted by this gateway only for members it serves.
     pub takeover: Option<SandboxInstanceTakeover>,
+    /// The node a node-pinned instance runs on. Only a session whose
+    /// identity token proved that node is sent the instance.
+    pub pinned_node: Option<String>,
 }
 
 impl InstanceOwner {
@@ -159,6 +189,8 @@ pub struct MemberView {
     pub runtime_address: String,
     /// The member announced it is leaving the pool.
     pub leaving: bool,
+    /// The node the member's identity token proved.
+    pub node: Option<String>,
 }
 
 /// The gateway's durable view of a supervisor pool, replaced as a whole by
@@ -220,11 +252,21 @@ pub struct ConnectedMember {
     pub member_id: String,
     pub process_id: String,
     pub runtime_address: String,
+    pub app_endpoint: Option<AppListenerEndpoint>,
+    pub app_listener_port: u32,
     /// The member reported that it is leaving.
     pub leaving: bool,
     /// When this stream was accepted (Unix milliseconds); a newer stream of a
     /// member supersedes an older one on another gateway replica.
     pub connected_at_ms: i64,
+    /// The node the stream's identity token proved its Pod runs on.
+    pub node: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct AppListenerEndpoint {
+    pub host: String,
+    pub port: u32,
 }
 
 struct Assigned {
@@ -302,6 +344,8 @@ struct HostSession {
     instance_id: String,
     connection_epoch: u64,
     member: PoolMember,
+    app_endpoint: Option<AppListenerEndpoint>,
+    app_listener_port: u32,
     superseded: watch::Sender<bool>,
     /// Highest snapshot revision sent on this stream; acks beyond it are
     /// impossible and rejected.
@@ -359,6 +403,22 @@ struct Inner {
     limits: Mutex<PoolLimits>,
     /// Live gateway replicas serving the pool, which scale its capacity.
     gateway_replicas: AtomicUsize,
+    /// Set by [`SupervisorHostController::require_host_identity`].
+    supervisor_account: Mutex<Option<HostAccount>>,
+    /// Set by [`SupervisorHostController::bind_members_to_nodes`].
+    members_bound_to_nodes: AtomicBool,
+    /// Set by [`SupervisorHostController::set_credential_verifier`].
+    credential_verifier: Mutex<Option<HostCredentialVerifier>>,
+}
+
+/// The Kubernetes `ServiceAccount` whose pod-bound tokens prove that a
+/// holder of a host token is one of the host's Pods.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HostAccount {
+    pub namespace: String,
+    pub service_account: String,
+    /// Refuse a host token that arrives without an identity token.
+    pub identity_required: bool,
 }
 
 /// Gateway-owned desired assignments and observed status of the shared
@@ -412,6 +472,9 @@ impl SupervisorHostController {
                 peer_endpoint: Mutex::new(String::new()),
                 limits: Mutex::new(PoolLimits::default()),
                 gateway_replicas: AtomicUsize::new(1),
+                supervisor_account: Mutex::new(None),
+                members_bound_to_nodes: AtomicBool::new(false),
+                credential_verifier: Mutex::new(None),
             }),
         }
     }
@@ -443,10 +506,44 @@ impl SupervisorHostController {
             .max_pool_instances(self.inner.gateway_replicas.load(Ordering::Relaxed))
     }
 
+    /// Verify host identity tokens as issued for `account`. Call it before
+    /// any host attaches.
+    pub fn require_host_identity(&self, account: HostAccount) {
+        *lock(&self.inner.supervisor_account) = Some(account);
+    }
+
+    /// The account supervisor identity tokens must be issued for, when set.
+    #[must_use]
+    pub fn host_account(&self) -> Option<HostAccount> {
+        lock(&self.inner.supervisor_account).clone()
+    }
+
+    /// Accept only supervisors whose pool member ID is the node their
+    /// identity token proves, and keep unpinned instances off them. Call it
+    /// before any host attaches.
+    pub fn bind_members_to_nodes(&self) {
+        self.inner
+            .members_bound_to_nodes
+            .store(true, Ordering::Relaxed);
+    }
+
+    /// Whether [`Self::bind_members_to_nodes`] was called.
+    #[must_use]
+    pub fn members_bound_to_nodes(&self) -> bool {
+        self.inner.members_bound_to_nodes.load(Ordering::Relaxed)
+    }
+
     /// Tell attaching hosts to dial their sandbox sessions to `peer_endpoint`.
     /// Call it before any host attaches.
     pub fn set_peer_endpoint(&self, peer_endpoint: String) {
         *lock(&self.inner.peer_endpoint) = peer_endpoint;
+    }
+
+    /// Let hosts refresh their credentials on an open stream, verified by
+    /// `verifier`, instead of reconnecting when they expire. Call it before
+    /// any host attaches.
+    pub fn set_credential_verifier(&self, verifier: HostCredentialVerifier) {
+        *lock(&self.inner.credential_verifier) = Some(verifier);
     }
 
     /// Offer every instance's runtime `recovery_timeout_secs` instead of
@@ -785,6 +882,28 @@ impl SupervisorHostController {
         pool.loaded.then(|| pool.view.clone())
     }
 
+    /// Sandbox sessions that must be idle to hand off this member's gateway.
+    /// Missing assignment material means reconciliation has not loaded the
+    /// complete member yet. Prepared routes have no sandbox control session.
+    #[must_use]
+    pub fn member_sandboxes(&self, member_id: &str) -> Option<Vec<String>> {
+        let pool = lock(&self.inner.pool);
+        if !pool.loaded {
+            return None;
+        }
+        let mut sandbox_ids = Vec::new();
+        for (route, owner) in &pool.view.owners {
+            if owner.member_id != member_id {
+                continue;
+            }
+            let assignment = pool.view.assignments.get(route)?;
+            if !assignment.prepared {
+                sandbox_ids.push(assignment.sandbox_id.clone());
+            }
+        }
+        Some(sandbox_ids)
+    }
+
     /// Pool members whose streams this gateway serves, for its durable
     /// membership records.
     #[must_use]
@@ -796,8 +915,11 @@ impl SupervisorHostController {
                 member_id: session.member.member_id.clone(),
                 process_id: session.instance_id.clone(),
                 runtime_address: session.member.runtime_address.clone(),
+                app_endpoint: session.app_endpoint.clone(),
+                app_listener_port: session.app_listener_port,
                 leaving: session.status.as_ref().is_some_and(|status| status.leaving),
                 connected_at_ms: session.connected_at_ms,
+                node: session.identity.node.clone(),
             })
             .collect()
     }
@@ -899,11 +1021,32 @@ impl SupervisorHostController {
     /// gateway-to-host stream. `home` sees every member and whether its host
     /// accepts a redirect; a host that does is redirected, without a session,
     /// to the peer endpoint `home` names.
-    pub async fn attach(
+    pub async fn attach_with_app_endpoint<
+        C: Future<Output = Result<Option<AppListenerEndpoint>, Status>>,
+        F: Future<Output = Result<Option<AppListenerEndpoint>, Status>> + Send + 'static,
+    >(
         &self,
         identity: HostIdentity,
-        mut inbound: Streaming<HostMessage>,
+        inbound: Streaming<HostMessage>,
         home: impl FnOnce(&str, bool) -> Option<String>,
+        cached: impl FnOnce(HostHello) -> C,
+        register: impl FnMut(HostHello) -> F + Send + 'static,
+    ) -> Result<(String, ReceiverStream<Result<HostGatewayMessage, Status>>), Status> {
+        self.attach_stream_with_app_endpoint(identity, inbound, home, cached, register)
+            .await
+    }
+
+    async fn attach_stream_with_app_endpoint<
+        S: tokio_stream::Stream<Item = Result<HostMessage, Status>> + Unpin + Send + 'static,
+        C: Future<Output = Result<Option<AppListenerEndpoint>, Status>>,
+        F: Future<Output = Result<Option<AppListenerEndpoint>, Status>> + Send + 'static,
+    >(
+        &self,
+        identity: HostIdentity,
+        mut inbound: S,
+        home: impl FnOnce(&str, bool) -> Option<String>,
+        cached: impl FnOnce(HostHello) -> C,
+        register: impl FnMut(HostHello) -> F + Send + 'static,
     ) -> Result<(String, ReceiverStream<Result<HostGatewayMessage, Status>>), Status> {
         let hello = match tokio::time::timeout(HELLO_TIMEOUT, inbound.next()).await {
             Ok(Some(Ok(HostMessage {
@@ -935,6 +1078,9 @@ impl SupervisorHostController {
             return Err(Status::failed_precondition(MISSING_MEMBER));
         };
         validate_member(member).map_err(Status::invalid_argument)?;
+        if self.members_bound_to_nodes() {
+            validate_node(identity.node.as_deref(), &member.member_id)?;
+        }
         let member_id = member.member_id.clone();
         let (tx, rx) = mpsc::channel(OUTBOUND_QUEUE);
         let home = home(&member_id, hello.accepts_redirect);
@@ -947,8 +1093,25 @@ impl SupervisorHostController {
         }
         let heartbeat = POOL_HEARTBEAT_INTERVAL;
         let expires_at = identity.expires_at;
-        let (session_id, superseded) = self.begin_session(identity, &hello)?;
+        // Reuse durable registration before membership refresh can overwrite it.
+        // Neither cache availability nor driver resolution gates host capacity.
+        let app_endpoint =
+            match tokio::time::timeout(APP_ENDPOINT_CACHE_TIMEOUT, cached(hello.clone())).await {
+                Ok(Ok(endpoint)) => endpoint,
+                Ok(Err(status)) if status.code() == tonic::Code::FailedPrecondition => {
+                    return Err(status);
+                }
+                _ => None,
+            };
+        if credential_remaining(expires_at).is_zero() {
+            return Err(Status::unauthenticated(
+                "supervisor token expired before attachment",
+            ));
+        }
+        let (session_id, superseded) =
+            self.begin_registered_session(identity, &hello, app_endpoint)?;
         let peer_endpoint = lock(&self.inner.peer_endpoint).clone();
+        let credential_refresh = lock(&self.inner.credential_verifier).is_some();
         tx.send(Ok(HostGatewayMessage {
             payload: Some(host_gateway_message::Payload::Accepted(HostAccepted {
                 session_id: session_id.to_string(),
@@ -958,28 +1121,135 @@ impl SupervisorHostController {
                 }),
                 peer_endpoint,
                 route_lookups: true,
+                credential_refresh,
             })),
         }))
         .await
         .map_err(|_| Status::unavailable("supervisor host stream closed"))?;
         let controller = self.clone();
         tokio::spawn(async move {
-            controller
-                .run_session(session_id, expires_at, inbound, tx, superseded)
-                .await;
+            let session = controller.run_session(session_id, expires_at, inbound, tx, superseded);
+            tokio::pin!(session);
+            tokio::select! {
+                () = &mut session => {},
+                () = controller.register_app_endpoint(session_id, hello, register) => session.await,
+            }
             controller.end_session(session_id);
         });
         Ok((member_id, ReceiverStream::new(rx)))
+    }
+
+    async fn register_app_endpoint<
+        F: Future<Output = Result<Option<AppListenerEndpoint>, Status>>,
+    >(
+        &self,
+        session_id: u64,
+        hello: HostHello,
+        mut register: impl FnMut(HostHello) -> F,
+    ) {
+        loop {
+            let pending = lock(&self.inner.observed)
+                .sessions
+                .get(&session_id)
+                .is_some_and(|session| session.app_endpoint.is_none());
+            if !pending {
+                return;
+            }
+            match tokio::time::timeout(APP_ENDPOINT_REGISTRATION_TIMEOUT, register(hello.clone()))
+                .await
+            {
+                Ok(Ok(Some(endpoint))) => {
+                    self.set_app_endpoint(session_id, endpoint);
+                    return;
+                }
+                // No listener configured: no registration work is needed.
+                Ok(Ok(None)) => return,
+                Ok(Err(error)) => tracing::warn!(
+                    session_id,
+                    %error,
+                    "supervisor listener registration pending; host capacity remains available"
+                ),
+                Err(_) => tracing::warn!(
+                    session_id,
+                    "supervisor listener registration timed out; host capacity remains available"
+                ),
+            }
+            tokio::time::sleep(APP_ENDPOINT_RETRY_INTERVAL).await;
+        }
+    }
+
+    fn set_app_endpoint(&self, session_id: u64, endpoint: AppListenerEndpoint) -> bool {
+        let mut observed = lock(&self.inner.observed);
+        let Some(session) = observed.sessions.get_mut(&session_id) else {
+            return false;
+        };
+        if credential_remaining(session.identity.expires_at).is_zero() {
+            return false;
+        }
+        session.app_endpoint = Some(endpoint);
+        drop(observed);
+        self.membership_changed();
+        true
+    }
+
+    /// Replace session `id`'s identity with the one its refreshed credentials
+    /// proved, returning their expiry. They must arrive before the session's
+    /// `deadline`, prove the same supervisor in the same Pod on the same
+    /// node, and must not have expired.
+    fn refresh_identity(
+        &self,
+        id: u64,
+        identity: HostIdentity,
+        deadline: tokio::time::Instant,
+    ) -> Result<i64, Status> {
+        let mut observed = lock(&self.inner.observed);
+        let session = observed
+            .sessions
+            .get_mut(&id)
+            .ok_or_else(|| Status::aborted("supervisor host session was superseded"))?;
+        if identity.subject != session.identity.subject
+            || identity.node != session.identity.node
+            || identity.pod_uid != session.identity.pod_uid
+        {
+            return Err(Status::permission_denied(
+                "refreshed supervisor credentials prove another supervisor, Pod, or node",
+            ));
+        }
+        if credential_remaining(identity.expires_at).is_zero() {
+            return Err(Status::unauthenticated(
+                "refreshed supervisor credentials have expired",
+            ));
+        }
+        // Checked under the lock, so waiting for it can't carry a refresh
+        // past the deadline.
+        if deadline <= tokio::time::Instant::now() {
+            return Err(Status::unauthenticated(
+                "supervisor credentials expired before their refresh was verified",
+            ));
+        }
+        let expires_at = identity.expires_at;
+        session.identity = identity;
+        Ok(expires_at)
     }
 
     /// Start a session for `hello`, superseding the same member's session. A
     /// hello that names no member is refused. A hello from the current host
     /// process with a connection epoch that is not newer is a delayed or
     /// replayed connection and is refused.
+    #[cfg(test)]
     fn begin_session(
         &self,
         identity: HostIdentity,
         hello: &HostHello,
+    ) -> Result<(u64, watch::Receiver<bool>), Status> {
+        self.begin_registered_session(identity, hello, None)
+    }
+
+    fn begin_registered_session(
+        &self,
+        identity: HostIdentity,
+        hello: &HostHello,
+        app_endpoint: Option<AppListenerEndpoint>,
     ) -> Result<(u64, watch::Receiver<bool>), Status> {
         let member = hello
             .member
@@ -997,11 +1267,17 @@ impl SupervisorHostController {
             .iter()
             .filter_map(|id| observed.sessions.get(id))
             .find(|session| session.instance_id == hello.instance_id)
-            && hello.connection_epoch <= current.connection_epoch
         {
-            return Err(Status::failed_precondition(
-                "supervisor host connection epoch is not newer than the current session",
-            ));
+            if current.member.runtime_address != member.runtime_address {
+                return Err(Status::failed_precondition(
+                    "supervisor process changed runtime address",
+                ));
+            }
+            if hello.connection_epoch <= current.connection_epoch {
+                return Err(Status::failed_precondition(
+                    "supervisor host connection epoch is not newer than the current session",
+                ));
+            }
         }
         observed.next_session += 1;
         let id = observed.next_session;
@@ -1034,6 +1310,8 @@ impl SupervisorHostController {
                 instance_id: hello.instance_id.clone(),
                 connection_epoch: hello.connection_epoch,
                 member,
+                app_endpoint,
+                app_listener_port: hello.app_listener_port,
                 superseded,
                 sent_revision: 0,
                 status: None,
@@ -1174,8 +1452,15 @@ impl SupervisorHostController {
         let session = observed.sessions.get_mut(&id)?;
         let member_id = session.member_id().to_string();
         let instance_id = session.instance_id.clone();
-        let owned_by_session =
-            |owner: &InstanceOwner| owner.member_id == member_id && owner.process_id == instance_id;
+        let proven_node = session.identity.node.clone();
+        let owned_by_session = |owner: &InstanceOwner| {
+            owner.member_id == member_id
+                && owner.process_id == instance_id
+                && owner
+                    .pinned_node
+                    .as_ref()
+                    .is_none_or(|node| proven_node.as_ref() == Some(node))
+        };
         let mut assigned_terms = BTreeMap::new();
         let instances = desired
             .assignments
@@ -1273,15 +1558,18 @@ impl SupervisorHostController {
         &self,
         session_id: u64,
         expires_at: i64,
-        mut inbound: Streaming<HostMessage>,
+        mut inbound: impl tokio_stream::Stream<Item = Result<HostMessage, Status>> + Unpin,
         tx: mpsc::Sender<Result<HostGatewayMessage, Status>>,
         mut superseded: watch::Receiver<bool>,
     ) {
-        // A bearer is verified once per stream, so the stream lives no longer
-        // than the token did. Hosted instances are unaffected; the host
-        // reconnects with the renewed token it has been delivered.
+        // The stream lives no longer than the credentials last verified on
+        // it: those of the attach, or of a refresh on the stream. A host that
+        // does not refresh reconnects with the renewed tokens it has been
+        // delivered; hosted instances are unaffected either way.
         let credential_expiry = tokio::time::sleep(credential_remaining(expires_at));
         tokio::pin!(credential_expiry);
+        let verifier = lock(&self.inner.credential_verifier).clone();
+        let mut refreshing: Option<VerifiedHostIdentity> = None;
         let (heartbeat_interval, silence_timeout, send_timeout) =
             (POOL_HEARTBEAT_INTERVAL, POOL_SILENCE_TIMEOUT, SEND_TIMEOUT);
         let mut revision = self.inner.revision.subscribe();
@@ -1337,6 +1625,7 @@ impl SupervisorHostController {
                 processed_revision = current;
             }
             tokio::select! {
+                () = tx.closed() => return,
                 changed = revision.changed() => {
                     if changed.is_err() {
                         return;
@@ -1358,6 +1647,12 @@ impl SupervisorHostController {
                         if !send(host_gateway_message::Payload::RouteOwner(owner)).await {
                             return;
                         }
+                    }
+                    // Verified off the loop, so heartbeats keep flowing; a
+                    // newer refresh replaces one still being verified.
+                    Some(Ok(HostMessage { payload: Some(host_message::Payload::CredentialRefresh(refresh)) })) if verifier.is_some() => {
+                        last_heard = tokio::time::Instant::now();
+                        refreshing = verifier.as_ref().map(|verify| verify(refresh));
                     }
                     Some(Ok(_)) => {
                         let _ = tx
@@ -1386,8 +1681,25 @@ impl SupervisorHostController {
                     }
                 }
                 _ = superseded.changed() => return,
+                outcome = async { refreshing.as_mut().expect("polled only while refreshing").await }, if refreshing.is_some() => {
+                    refreshing = None;
+                    let deadline = credential_expiry.deadline();
+                    match outcome.and_then(|identity| self.refresh_identity(session_id, identity, deadline)) {
+                        Ok(expires_at) => {
+                            credential_expiry
+                                .as_mut()
+                                .reset(tokio::time::Instant::now() + credential_remaining(expires_at));
+                            tracing::info!(session = session_id, expires_at, "supervisor credentials refreshed on the stream");
+                        }
+                        Err(status) => {
+                            tracing::warn!(session = session_id, %status, "supervisor credential refresh failed; closing the stream");
+                            let _ = tx.send_timeout(Err(status), send_timeout).await;
+                            return;
+                        }
+                    }
+                }
                 () = &mut credential_expiry => {
-                    tracing::info!(session = session_id, "supervisor token expired; closing the stream for reconnection");
+                    tracing::info!(session = session_id, "supervisor credential expired; closing the stream for reconnection");
                     return;
                 }
             }
@@ -1407,6 +1719,18 @@ pub fn redirect(peer_endpoint: String) -> HostGatewayMessage {
         payload: Some(host_gateway_message::Payload::Redirect(HostRedirect {
             peer_endpoint,
         })),
+    }
+}
+
+/// A node supervisor's member ID is its node name, so the node its token
+/// proves must be that member.
+fn validate_node(node: Option<&str>, member_id: &str) -> Result<(), Status> {
+    if node == Some(member_id) {
+        Ok(())
+    } else {
+        Err(Status::permission_denied(
+            "the shared supervisor's pool member id is not the node its identity token proves",
+        ))
     }
 }
 
@@ -1510,6 +1834,607 @@ mod tests {
         );
     }
 
+    mod credential_refresh {
+        use super::*;
+
+        fn expiring_soon() -> HostIdentity {
+            HostIdentity {
+                expires_at: unix_millis() / 1000 + 2,
+                ..identity()
+            }
+        }
+
+        fn verifier(
+            verify: impl Fn(HostCredentialRefresh) -> Result<HostIdentity, Status>
+            + Send
+            + Sync
+            + 'static,
+        ) -> HostCredentialVerifier {
+            Arc::new(move |refresh| {
+                let verified = verify(refresh);
+                Box::pin(async move { verified })
+            })
+        }
+
+        fn refresh() -> HostMessage {
+            HostMessage {
+                payload: Some(host_message::Payload::CredentialRefresh(
+                    HostCredentialRefresh {
+                        supervisor_token: "renewed".to_string(),
+                        identity_token: "rotated".to_string(),
+                    },
+                )),
+            }
+        }
+
+        fn heartbeat() -> HostMessage {
+            HostMessage {
+                payload: Some(host_message::Payload::Heartbeat(
+                    crate::proto::HostHeartbeat::default(),
+                )),
+            }
+        }
+
+        async fn attach(
+            controller: &SupervisorHostController,
+            identity: HostIdentity,
+        ) -> (
+            mpsc::Sender<Result<HostMessage, Status>>,
+            ReceiverStream<Result<HostGatewayMessage, Status>>,
+            HostAccepted,
+        ) {
+            let (tx, rx) = mpsc::channel(8);
+            tx.send(Ok(HostMessage {
+                payload: Some(host_message::Payload::Hello(member_hello(
+                    "host", "process", 1,
+                ))),
+            }))
+            .await
+            .unwrap();
+            let (_, mut outbound) = controller
+                .attach_stream_with_app_endpoint(
+                    identity,
+                    ReceiverStream::new(rx),
+                    |_, _| None,
+                    |_| async { Ok(None) },
+                    |_| async { Ok(None) },
+                )
+                .await
+                .unwrap();
+            let Some(host_gateway_message::Payload::Accepted(accepted)) =
+                outbound.next().await.unwrap().unwrap().payload
+            else {
+                panic!("the host must be accepted first");
+            };
+            (tx, outbound, accepted)
+        }
+
+        /// Heartbeat for `period`; whether the session is still attached.
+        async fn connected_after(
+            controller: &SupervisorHostController,
+            tx: &mpsc::Sender<Result<HostMessage, Status>>,
+            period: Duration,
+        ) -> bool {
+            let until = tokio::time::Instant::now() + period;
+            while tokio::time::Instant::now() < until {
+                if tx.send(Ok(heartbeat())).await.is_err() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+            controller.host_connected()
+        }
+
+        /// The status that ends the stream, past gateway heartbeats.
+        async fn ending_status(
+            outbound: &mut ReceiverStream<Result<HostGatewayMessage, Status>>,
+        ) -> Status {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    match outbound.next().await {
+                        Some(Ok(_)) => {}
+                        Some(Err(status)) => break status,
+                        None => panic!("the stream ended without a status"),
+                    }
+                }
+            })
+            .await
+            .expect("the stream ends")
+        }
+
+        #[tokio::test]
+        async fn a_verified_refresh_keeps_the_session_past_its_first_expiry() {
+            let controller = SupervisorHostController::new();
+            controller.set_credential_verifier(verifier(|refresh| {
+                assert_eq!(refresh.supervisor_token, "renewed");
+                assert_eq!(refresh.identity_token, "rotated");
+                Ok(HostIdentity {
+                    token_id: "renewed".to_string(),
+                    expires_at: unix_millis() / 1000 + 3600,
+                    ..identity()
+                })
+            }));
+            let (tx, _outbound, accepted) = attach(&controller, expiring_soon()).await;
+            assert!(accepted.credential_refresh);
+            tx.send(Ok(refresh())).await.unwrap();
+            assert!(connected_after(&controller, &tx, Duration::from_secs(4)).await);
+        }
+
+        #[tokio::test]
+        async fn a_refresh_that_fails_verification_or_moves_node_ends_the_session() {
+            let failing = verifier(|_| Err(Status::unauthenticated("supervisor identity revoked")));
+            let moved = verifier(|_| {
+                Ok(HostIdentity {
+                    node: Some("another-node".to_string()),
+                    ..identity()
+                })
+            });
+            let replaced = verifier(|_| {
+                Ok(HostIdentity {
+                    pod_uid: Some("another-pod".to_string()),
+                    ..identity()
+                })
+            });
+            for (verify, code) in [
+                (failing, tonic::Code::Unauthenticated),
+                (moved, tonic::Code::PermissionDenied),
+                (replaced, tonic::Code::PermissionDenied),
+            ] {
+                let controller = SupervisorHostController::new();
+                controller.set_credential_verifier(verify);
+                let (tx, mut outbound, _) = attach(&controller, identity()).await;
+                tx.send(Ok(refresh())).await.unwrap();
+                assert_eq!(ending_status(&mut outbound).await.code(), code);
+                assert!(!connected_after(&controller, &tx, Duration::from_millis(500)).await);
+            }
+        }
+
+        /// A refresh verified before the session's deadline extends it; one
+        /// verified at the deadline leaves the session's identity alone.
+        #[tokio::test]
+        async fn a_refresh_verified_at_the_deadline_is_refused() {
+            let controller = SupervisorHostController::new();
+            let (id, _) = controller
+                .begin_session(identity(), &member_hello("host", "process", 1))
+                .unwrap();
+            let renewed = |token_id: &str| HostIdentity {
+                token_id: token_id.to_string(),
+                expires_at: unix_millis() / 1000 + 3600,
+                ..identity()
+            };
+            let now = tokio::time::Instant::now();
+            assert!(
+                controller
+                    .refresh_identity(id, renewed("early"), now + Duration::from_mins(1))
+                    .is_ok()
+            );
+            let late = controller
+                .refresh_identity(id, renewed("late"), now)
+                .unwrap_err();
+            assert_eq!(late.code(), tonic::Code::Unauthenticated);
+            let observed = lock(&controller.inner.observed);
+            assert_eq!(observed.sessions[&id].identity.token_id, "early");
+        }
+
+        /// A refresh that reaches the deadline while waiting for the session
+        /// lock is refused and leaves the session's identity alone.
+        #[tokio::test]
+        async fn a_refresh_delayed_past_the_deadline_by_the_lock_is_refused() {
+            let controller = SupervisorHostController::new();
+            let (id, _) = controller
+                .begin_session(identity(), &member_hello("host", "process", 1))
+                .unwrap();
+            let renewed = HostIdentity {
+                token_id: "late".to_string(),
+                expires_at: unix_millis() / 1000 + 3600,
+                ..identity()
+            };
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(50);
+            let held = lock(&controller.inner.observed);
+            std::thread::scope(|scope| {
+                let refresh = scope.spawn(|| controller.refresh_identity(id, renewed, deadline));
+                std::thread::sleep(Duration::from_millis(100));
+                drop(held);
+                let refused = refresh.join().unwrap().unwrap_err();
+                assert_eq!(refused.code(), tonic::Code::Unauthenticated);
+            });
+            let observed = lock(&controller.inner.observed);
+            assert_eq!(observed.sessions[&id].identity.token_id, "token");
+        }
+
+        /// A host that never refreshes, as one that predates refreshes, is
+        /// still disconnected when its credentials expire, and a gateway that
+        /// verifies no refreshes ends a stream that sends one.
+        #[tokio::test]
+        async fn without_a_refresh_the_session_ends_when_its_credentials_expire() {
+            let controller = SupervisorHostController::new();
+            controller.set_credential_verifier(verifier(|_| Ok(identity())));
+            let (tx, _outbound, _) = attach(&controller, expiring_soon()).await;
+            assert!(!connected_after(&controller, &tx, Duration::from_secs(4)).await);
+
+            let controller = SupervisorHostController::new();
+            let (tx, mut outbound, accepted) = attach(&controller, identity()).await;
+            assert!(!accepted.credential_refresh);
+            tx.send(Ok(refresh())).await.unwrap();
+            assert_eq!(
+                ending_status(&mut outbound).await.code(),
+                tonic::Code::InvalidArgument
+            );
+        }
+    }
+
+    mod app_registration {
+        use super::*;
+        use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+        fn endpoint() -> AppListenerEndpoint {
+            AppListenerEndpoint {
+                host: "10.0.0.7".into(),
+                port: 9443,
+            }
+        }
+
+        async fn until(condition: impl Fn() -> bool + Send + Sync) {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while !condition() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("host state converges");
+        }
+
+        async fn attach<
+            F: Future<Output = Result<Option<AppListenerEndpoint>, Status>> + Send + 'static,
+        >(
+            controller: &SupervisorHostController,
+            identity: HostIdentity,
+            register: impl FnMut(HostHello) -> F + Send + 'static,
+        ) -> (
+            mpsc::Sender<Result<HostMessage, Status>>,
+            ReceiverStream<Result<HostGatewayMessage, Status>>,
+        ) {
+            let (tx, rx) = mpsc::channel(8);
+            tx.send(Ok(HostMessage {
+                payload: Some(host_message::Payload::Hello(member_hello(
+                    "host", "process", 1,
+                ))),
+            }))
+            .await
+            .unwrap();
+            let (_, mut outbound) = tokio::time::timeout(
+                Duration::from_millis(500),
+                controller.attach_stream_with_app_endpoint(
+                    identity,
+                    ReceiverStream::new(rx),
+                    |_, _| None,
+                    |_| async { Ok(None) },
+                    register,
+                ),
+            )
+            .await
+            .expect("registration must not delay host acceptance")
+            .unwrap();
+            assert!(matches!(
+                outbound.next().await.unwrap().unwrap().payload,
+                Some(host_gateway_message::Payload::Accepted(_))
+            ));
+            (tx, outbound)
+        }
+
+        #[tokio::test]
+        async fn failures_keep_assignments_available_and_retry_without_reconnecting() {
+            let controller = SupervisorHostController::new();
+            controller.update_pool(
+                loaded_view(
+                    vec![member_view("host", "process")],
+                    [("rt-a", owner("host", "process", 1))],
+                ),
+                tokio::time::Instant::now(),
+            );
+            let ready = Arc::new(AtomicBool::new(false));
+            let attempts = Arc::new(AtomicUsize::new(0));
+            let (tx, mut outbound) = attach(&controller, identity(), {
+                let ready = ready.clone();
+                let attempts = attempts.clone();
+                move |_| {
+                    let ready = ready.clone();
+                    let attempts = attempts.clone();
+                    async move {
+                        attempts.fetch_add(1, Ordering::SeqCst);
+                        if ready.load(Ordering::SeqCst) {
+                            Ok(Some(endpoint()))
+                        } else {
+                            Err(Status::unavailable("driver unavailable"))
+                        }
+                    }
+                }
+            })
+            .await;
+            let snapshot = tokio::time::timeout(Duration::from_secs(1), async {
+                loop {
+                    if let Some(host_gateway_message::Payload::Assignments(snapshot)) =
+                        outbound.next().await.unwrap().unwrap().payload
+                    {
+                        break snapshot;
+                    }
+                }
+            })
+            .await
+            .unwrap();
+            assert_eq!(routes(&snapshot), ["rt-a"]);
+            tx.send(Ok(HostMessage {
+                payload: Some(host_message::Payload::Status(status(
+                    snapshot.revision,
+                    &["rt-a"],
+                ))),
+            }))
+            .await
+            .unwrap();
+            until(|| matches!(controller.observed("rt-a"), ObservedInstance::Reported(report) if report.ready)).await;
+            assert!(controller.connected_members()[0].app_endpoint.is_none());
+            until(|| attempts.load(Ordering::SeqCst) > 0).await;
+            let mut changes = controller.membership_changes();
+            ready.store(true, Ordering::SeqCst);
+            until(|| controller.connected_members()[0].app_endpoint == Some(endpoint())).await;
+            assert!(changes.has_changed().unwrap());
+            changes.borrow_and_update();
+            assert!(attempts.load(Ordering::SeqCst) >= 2);
+            drop(outbound);
+            until(|| !controller.host_connected()).await;
+        }
+
+        #[tokio::test]
+        async fn stalled_resolution_retries_without_closing_the_host() {
+            let controller = SupervisorHostController::new();
+            let attempts = Arc::new(AtomicUsize::new(0));
+            let (tx, outbound) = attach(&controller, identity(), {
+                let attempts = attempts.clone();
+                move |_| {
+                    attempts.fetch_add(1, Ordering::SeqCst);
+                    std::future::pending()
+                }
+            })
+            .await;
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while attempts.load(Ordering::SeqCst) < 2 {
+                    tx.send(Ok(HostMessage {
+                        payload: Some(host_message::Payload::Heartbeat(
+                            crate::proto::HostHeartbeat::default(),
+                        )),
+                    }))
+                    .await
+                    .unwrap();
+                    tokio::time::sleep(POOL_HEARTBEAT_INTERVAL).await;
+                }
+            })
+            .await
+            .unwrap();
+            assert!(controller.host_connected());
+            assert!(controller.connected_members()[0].app_endpoint.is_none());
+            drop(outbound);
+            until(|| !controller.host_connected()).await;
+        }
+
+        struct Dropped(Arc<AtomicBool>);
+        impl Drop for Dropped {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        #[tokio::test]
+        async fn ending_or_expiring_a_session_cancels_pending_registration() {
+            for expiry in [false, true] {
+                let controller = SupervisorHostController::new();
+                let started = Arc::new(AtomicBool::new(false));
+                let dropped = Arc::new(AtomicBool::new(false));
+                let mut credentials = identity();
+                if expiry {
+                    credentials.expires_at = unix_millis() / 1000 + 2;
+                }
+                let (_tx, outbound) = attach(&controller, credentials, {
+                    let started = started.clone();
+                    let dropped = dropped.clone();
+                    move |_| {
+                        let started = started.clone();
+                        let dropped = dropped.clone();
+                        async move {
+                            let _guard = Dropped(dropped);
+                            started.store(true, Ordering::SeqCst);
+                            std::future::pending().await
+                        }
+                    }
+                })
+                .await;
+                until(|| started.load(Ordering::SeqCst)).await;
+                if expiry {
+                    until(|| !controller.host_connected()).await;
+                    drop(outbound);
+                } else {
+                    drop(outbound);
+                    until(|| !controller.host_connected()).await;
+                }
+                until(|| dropped.load(Ordering::SeqCst)).await;
+            }
+        }
+
+        #[test]
+        fn late_results_cannot_modify_replacement_or_expired_sessions() {
+            for (process, epoch) in [("replacement", 1), ("process", 2)] {
+                let controller = SupervisorHostController::new();
+                let (old, _) = controller
+                    .begin_session(identity(), &member_hello("host", "process", 1))
+                    .unwrap();
+                let (current, _) = controller
+                    .begin_session(identity(), &member_hello("host", process, epoch))
+                    .unwrap();
+                assert!(!controller.set_app_endpoint(old, endpoint()));
+                assert!(controller.connected_members()[0].app_endpoint.is_none());
+                assert!(controller.set_app_endpoint(current, endpoint()));
+                controller.end_session(current);
+                assert!(!controller.set_app_endpoint(current, endpoint()));
+            }
+            let controller = SupervisorHostController::new();
+            let mut expired = identity();
+            expired.expires_at = 0;
+            let (id, _) = controller
+                .begin_session(expired, &member_hello("host", "process", 1))
+                .unwrap();
+            assert!(!controller.set_app_endpoint(id, endpoint()));
+        }
+
+        #[tokio::test]
+        async fn cached_or_disabled_listeners_finish_without_retrying() {
+            for cached in [None, Some(endpoint())] {
+                let controller = SupervisorHostController::new();
+                let hello = member_hello("host", "process", 1);
+                let expected_calls = usize::from(cached.is_none());
+                let (id, _) = controller
+                    .begin_registered_session(identity(), &hello, cached)
+                    .unwrap();
+                let mut calls = 0;
+                controller
+                    .register_app_endpoint(id, hello, |_| {
+                        calls += 1;
+                        std::future::ready(Ok(None))
+                    })
+                    .await;
+                assert_eq!(calls, expected_calls);
+                assert!(controller.host_connected());
+            }
+        }
+
+        #[tokio::test]
+        async fn address_conflicts_never_supersede_a_live_session_even_after_cache_timeout() {
+            for cache_timeout in [false, true] {
+                let controller = SupervisorHostController::new();
+                let (_original_tx, original) =
+                    attach(&controller, identity(), |_| async { Ok(Some(endpoint())) }).await;
+                until(|| controller.connected_members()[0].app_endpoint.is_some()).await;
+                let before = controller.connected_members();
+                let (tx, rx) = mpsc::channel(8);
+                let mut hello = member_hello("host", "process", 2);
+                hello.member.as_mut().unwrap().runtime_address = "10.99.0.2:5500".into();
+                tx.send(Ok(HostMessage {
+                    payload: Some(host_message::Payload::Hello(hello)),
+                }))
+                .await
+                .unwrap();
+                let result = controller
+                    .attach_stream_with_app_endpoint(
+                        identity(),
+                        ReceiverStream::new(rx),
+                        |_, _| None,
+                        move |_| async move {
+                            if cache_timeout {
+                                std::future::pending().await
+                            } else {
+                                Err(Status::failed_precondition(
+                                    "supervisor process changed runtime address",
+                                ))
+                            }
+                        },
+                        |_| async { panic!("a rejected reconnect must not resolve a listener") },
+                    )
+                    .await;
+                assert_eq!(result.unwrap_err().code(), tonic::Code::FailedPrecondition);
+                assert_eq!(controller.connected_members(), before);
+                drop(original);
+                until(|| !controller.host_connected()).await;
+            }
+        }
+
+        #[tokio::test]
+        async fn durable_address_conflict_rejects_attach_on_a_new_replica() {
+            let controller = SupervisorHostController::new();
+            let (tx, rx) = mpsc::channel(8);
+            tx.send(Ok(HostMessage {
+                payload: Some(host_message::Payload::Hello(member_hello(
+                    "host", "process", 2,
+                ))),
+            }))
+            .await
+            .unwrap();
+            let result = controller
+                .attach_stream_with_app_endpoint(
+                    identity(),
+                    ReceiverStream::new(rx),
+                    |_, _| None,
+                    |_| async {
+                        Err(Status::failed_precondition(
+                            "supervisor process changed runtime address",
+                        ))
+                    },
+                    |_| async { panic!("a conflicting reconnect must not resolve a listener") },
+                )
+                .await;
+            assert_eq!(result.unwrap_err().code(), tonic::Code::FailedPrecondition);
+            assert!(!controller.host_connected());
+        }
+
+        #[tokio::test]
+        async fn unavailable_cache_does_not_block_host_admission() {
+            let controller = SupervisorHostController::new();
+            let (tx, rx) = mpsc::channel(8);
+            tx.send(Ok(HostMessage {
+                payload: Some(host_message::Payload::Hello(member_hello(
+                    "host", "process", 1,
+                ))),
+            }))
+            .await
+            .unwrap();
+            let (_, mut outbound) = tokio::time::timeout(
+                crate::pool_timing::HOST_ATTEMPT_TIMEOUT,
+                controller.attach_stream_with_app_endpoint(
+                    identity(),
+                    ReceiverStream::new(rx),
+                    |_, _| None,
+                    |_| std::future::pending::<Result<Option<AppListenerEndpoint>, Status>>(),
+                    |_| async { Ok(None) },
+                ),
+            )
+            .await
+            .expect("cache timeout stays inside the host reconnect budget")
+            .unwrap();
+            assert!(matches!(
+                outbound.next().await.unwrap().unwrap().payload,
+                Some(host_gateway_message::Payload::Accepted(_))
+            ));
+            assert!(controller.connected_members()[0].app_endpoint.is_none());
+            drop(outbound);
+            until(|| !controller.host_connected()).await;
+        }
+    }
+
+    #[test]
+    fn listener_registration_belongs_to_the_accepted_host_process() {
+        let controller = SupervisorHostController::new();
+        let endpoint = AppListenerEndpoint {
+            host: "10.0.0.7".into(),
+            port: 9443,
+        };
+        let (previous, _) = controller
+            .begin_registered_session(
+                identity(),
+                &member_hello("host", "process-a", 1),
+                Some(endpoint.clone()),
+            )
+            .unwrap();
+        assert_eq!(
+            controller.connected_members()[0].app_endpoint,
+            Some(endpoint)
+        );
+        controller
+            .begin_registered_session(identity(), &member_hello("host", "process-b", 1), None)
+            .unwrap();
+        controller.end_session(previous);
+        let members = controller.connected_members();
+        assert_eq!(members.len(), 1);
+        assert_eq!(members[0].process_id, "process-b");
+        assert!(members[0].app_endpoint.is_none());
+    }
+
     #[test]
     fn sessions_fence_stale_streams_epochs_and_acks() {
         let controller = SupervisorHostController::new();
@@ -1590,6 +2515,7 @@ mod tests {
                 runtime_address: format!("10.0.0.{}:5500", member.len()),
             }),
             accepts_redirect: false,
+            app_listener_port: 0,
         }
     }
 
@@ -1605,6 +2531,7 @@ mod tests {
                 grant: format!("grant-{auth_epoch}"),
                 ..SandboxInstanceTakeover::default()
             }),
+            pinned_node: None,
         }
     }
 
@@ -1614,6 +2541,7 @@ mod tests {
             process_id: process.to_string(),
             runtime_address: format!("10.0.0.{}:5500", member.len()),
             leaving: false,
+            node: None,
         }
     }
 
@@ -1622,6 +2550,8 @@ mod tests {
             subject: "openshell-supervisor:test".to_string(),
             token_id: "token".to_string(),
             expires_at: i64::MAX,
+            node: None,
+            pod_uid: None,
         }
     }
 
@@ -1686,6 +2616,40 @@ mod tests {
         changes.mark_unchanged();
         controller.end_session(second);
         assert!(changes.has_changed().unwrap(), "the member's stream ended");
+    }
+
+    #[tokio::test]
+    async fn node_pinned_instances_reach_only_a_session_proven_on_their_node() {
+        let pinned = || InstanceOwner {
+            pinned_node: Some("node-a".to_string()),
+            ..owner("node-a", "p1", 1)
+        };
+        let view = || {
+            loaded_view(
+                vec![member_view("node-a", "p1")],
+                [
+                    ("rt-pinned", pinned()),
+                    ("rt-free", owner("node-a", "p1", 1)),
+                ],
+            )
+        };
+        for (node, expected) in [
+            (None, vec!["rt-free"]),
+            (Some("node-b"), vec!["rt-free"]),
+            (Some("node-a"), vec!["rt-free", "rt-pinned"]),
+        ] {
+            let controller = SupervisorHostController::new();
+            let session_identity = HostIdentity {
+                node: node.map(str::to_string),
+                ..identity()
+            };
+            let (session, _) = controller
+                .begin_session(session_identity, &member_hello("node-a", "p1", 1))
+                .unwrap();
+            controller.update_pool(view(), tokio::time::Instant::now());
+            let snapshot = controller.snapshot(session).unwrap();
+            assert_eq!(routes(&snapshot), expected, "proven node {node:?}");
+        }
     }
 
     #[tokio::test]
@@ -2253,6 +3217,7 @@ mod tests {
                     connection_epoch: 1,
                     member: None,
                     accepts_redirect: false,
+                    app_listener_port: 0,
                 },
             )
             .unwrap_err();

@@ -468,6 +468,7 @@ impl ConfigRuntime {
                         result.config_revision,
                         generation.clone(),
                     );
+                    let active_generation = ctx.engine.decision_generation(&generation);
                     self.policy_generation = Some(generation);
                     let policy = result
                         .policy
@@ -485,6 +486,7 @@ impl ConfigRuntime {
                                 .status(StatusId::Success)
                                 .state(StateId::Enabled, "loaded")
                                 .unmapped("policy_hash", serde_json::json!(&result.policy_hash))
+                                .unmapped("active_generation", serde_json::json!(active_generation))
                                 .unmapped("global_version", serde_json::json!(result.global_policy_version))
                                 .message(format!(
                                     "Policy reloaded successfully (global) [policy_hash:{} global_version:{}]",
@@ -499,6 +501,10 @@ impl ConfigRuntime {
                                     .status(StatusId::Success)
                                     .state(StateId::Enabled, "loaded")
                                     .unmapped("policy_hash", serde_json::json!(&result.policy_hash))
+                                    .unmapped(
+                                        "active_generation",
+                                        serde_json::json!(active_generation)
+                                    )
                                     .message(format!(
                                         "Policy reloaded successfully [policy_hash:{}]",
                                         result.policy_hash
@@ -520,6 +526,7 @@ impl ConfigRuntime {
                                 .status(StatusId::Success)
                                 .state(StateId::Enabled, "loaded")
                                 .unmapped("policy_hash", serde_json::json!(&result.policy_hash))
+                                .unmapped("active_generation", serde_json::json!(active_generation))
                                 .message(format!(
                                     "Policy reloaded successfully and fail-closed quarantine cleared [policy_hash:{}]",
                                     result.policy_hash
@@ -539,6 +546,7 @@ impl ConfigRuntime {
                                 "supervisor_middleware_service_count",
                                 serde_json::json!(result.supervisor_middleware_services.len())
                             )
+                            .unmapped("active_generation", serde_json::json!(active_generation))
                             .message(format!(
                                 "Supervisor policy runtime reloaded atomically [service_count:{}]",
                                 result.supervisor_middleware_services.len()
@@ -905,11 +913,12 @@ impl ConfigRuntime {
         snapshot: openshell_core::grpc_client::SettingsPollResult,
         provider_environment: openshell_core::proto::ProviderEnvironmentSnapshot,
     ) -> DeliveredResult {
+        apply_child_sandboxes_enabled(ctx, &snapshot, "delivered configuration");
         let requested_revision = sandbox_config_revision(&snapshot);
         let desired_environment = EnvironmentIdentity::from_settings(&snapshot);
         let provider = if !snapshot.configuration_admitted {
             if let Some(routes) = &ctx.app_routes {
-                routes.suspend();
+                routes.reject_configuration(&snapshot);
             }
             if !self.reloads_gateway_policy {
                 return DeliveredResult {
@@ -1177,11 +1186,30 @@ impl ConfigRuntime {
 }
 
 pub async fn run_policy_poll_loop(ctx: PolicyPollLoopContext) -> Result<()> {
-    let client = openshell_core::grpc_client::CachedOpenShellClient::connect_with_credentials(
-        &ctx.gateway,
-        ctx.extension_credentials.clone(),
-    )
-    .await?;
+    let mut backoff = Duration::from_secs(1);
+    let client = loop {
+        match crate::grpc_attempt(
+            "Configuration gateway connection",
+            openshell_core::grpc_client::CachedOpenShellClient::connect_with_credentials(
+                &ctx.gateway,
+                ctx.extension_credentials.clone(),
+            ),
+        )
+        .await
+        {
+            Ok(client) => break client,
+            Err(error) if crate::is_retryable_error(&error) => {
+                warn!(
+                    %error,
+                    retry_in_secs = backoff.as_secs(),
+                    "Configuration gateway connection failed; retrying"
+                );
+                tokio::time::sleep(backoff).await;
+                backoff = (backoff * 2).min(Duration::from_secs(4));
+            }
+            Err(error) => return Err(error),
+        }
+    };
     run_policy_poll_loop_with_client(ctx, client).await
 }
 
@@ -1257,10 +1285,6 @@ async fn run_policy_poll_loop_with_client<C: PolicyGatewayClient>(
     client: C,
 ) -> Result<()> {
     let mut config_apply_rx = ctx.config_apply_rx.take();
-    let _app_configuration = ctx
-        .app_routes
-        .clone()
-        .map(crate::app_listener::Routes::configuration_guard);
     let (status_sender, status_receiver) = tokio::sync::mpsc::unbounded_channel();
     tokio::spawn(run_policy_status_reporter(
         client.clone(),
@@ -1300,6 +1324,7 @@ async fn run_policy_poll_loop_with_client<C: PolicyGatewayClient>(
     match client.poll_settings(&ctx.sandbox).await {
         Ok(result) => {
             let _ = ctx.workspace_tx.send(client.workspace());
+            apply_child_sandboxes_enabled(&ctx, &result, "initial settings poll");
             match (
                 initial_poll_disposition(&ctx.loaded_policy_origin, &result),
                 initial_generation.as_ref(),
@@ -1352,7 +1377,10 @@ async fn run_policy_poll_loop_with_client<C: PolicyGatewayClient>(
                     runtime.settings = result.settings;
                     enqueue_policy_status(
                         &status_sender,
-                        PolicyStatusUpdate::initial_loaded(&candidate),
+                        PolicyStatusUpdate::initial_loaded(
+                            &candidate,
+                            ctx.engine.decision_generation(generation),
+                        ),
                     );
                     debug!(
                         config_revision = runtime.config_revision,
@@ -1395,13 +1423,7 @@ async fn run_policy_poll_loop_with_client<C: PolicyGatewayClient>(
         }
     }
 
-    // Accepted configurations must renew app routes before their freshness
-    // lease expires, including when a gateway uses polling instead of push.
-    let interval = if ctx.app_routes.is_some() {
-        Duration::from_secs(ctx.interval_secs).min(Duration::from_secs(5))
-    } else {
-        Duration::from_secs(ctx.interval_secs)
-    };
+    let interval = Duration::from_secs(ctx.interval_secs);
     loop {
         if let Some(updates) = config_push_updates.as_ref() {
             config_push_enabled = *updates.borrow();
@@ -1410,14 +1432,6 @@ async fn run_policy_poll_loop_with_client<C: PolicyGatewayClient>(
             // The session's bootstrap supersedes a polled result that was
             // not reconciled yet.
             pending_result = None;
-            // A quiet push stream still has authenticated session freshness.
-            // Renew only installed, unexpired routes. Poll mode renews by
-            // successfully applying a complete configuration instead.
-            if ctx.supervisor_session_id.borrow().is_some()
-                && let Some(routes) = &ctx.app_routes
-            {
-                routes.renew();
-            }
             let delay = next_poll_delay(&ctx.extension_credentials, interval);
             tokio::select! {
                 changed = async {
@@ -1462,6 +1476,7 @@ async fn run_policy_poll_loop_with_client<C: PolicyGatewayClient>(
             match client.poll_settings(&ctx.sandbox).await {
                 Ok(result) => {
                     let _ = ctx.workspace_tx.send(client.workspace());
+                    apply_child_sandboxes_enabled(&ctx, &result, "settings poll");
                     result
                 }
                 Err(e) => {
@@ -1493,7 +1508,9 @@ async fn run_policy_poll_loop_with_client<C: PolicyGatewayClient>(
             }
         };
         if let Some(routes) = &ctx.app_routes {
-            if matches!(reconciled.outcome, ReconcileOutcome::Rejected(_)) {
+            if !result.configuration_admitted {
+                routes.reject_configuration(&result);
+            } else if matches!(reconciled.outcome, ReconcileOutcome::Rejected(_)) {
                 routes.suspend();
             } else {
                 routes.install(&result);
@@ -1591,6 +1608,73 @@ fn extract_string_setting(
             setting_value::Value::StringValue(value) => Some(value.clone()),
             _ => None,
         })
+}
+
+/// Follow the gateway's child sandbox setting on every configuration it
+/// sends, whether or not that configuration is then applied: the setting is
+/// the gateway's own, not part of the sandbox's policy or settings.
+fn apply_child_sandboxes_enabled(
+    ctx: &PolicyPollLoopContext,
+    result: &openshell_core::grpc_client::SettingsPollResult,
+    source: &'static str,
+) {
+    let Some(policy_local_ctx) = ctx.policy_local_ctx.as_ref() else {
+        return;
+    };
+    set_mcp_door(
+        policy_local_ctx,
+        result.child_sandboxes_enabled,
+        source,
+        Some(result.config_revision),
+    );
+}
+
+/// Open or close the `openshell.local/mcp` door. While it is open the
+/// supervisor answers that address before network policy applies, so every
+/// change, the first one at startup included, is an OCSF configuration change.
+pub fn set_mcp_door(
+    policy_local_ctx: &openshell_supervisor_network::policy_local::PolicyLocalContext,
+    enabled: bool,
+    source: &'static str,
+    config_revision: Option<u64>,
+) {
+    if let Some(event) = mcp_door_change(policy_local_ctx, enabled, source, config_revision) {
+        ocsf_emit!(event);
+    }
+}
+
+/// Set the door and return the event to record, or `None` when it already
+/// was as `enabled` says.
+fn mcp_door_change(
+    policy_local_ctx: &openshell_supervisor_network::policy_local::PolicyLocalContext,
+    enabled: bool,
+    source: &'static str,
+    config_revision: Option<u64>,
+) -> Option<openshell_ocsf::OcsfEvent> {
+    if policy_local_ctx.set_child_sandboxes_enabled(enabled) == enabled {
+        return None;
+    }
+    let (state, label) = if enabled {
+        (StateId::Enabled, "enabled")
+    } else {
+        (StateId::Disabled, "disabled")
+    };
+    let mut event = ConfigStateChangeBuilder::new(ocsf_ctx())
+        .severity(SeverityId::Informational)
+        .status(StatusId::Success)
+        .state(state, label)
+        .unmapped("setting", serde_json::json!("child_sandboxes_enabled"))
+        .unmapped("source", serde_json::json!(source));
+    if let Some(config_revision) = config_revision {
+        event = event.unmapped("config_revision", serde_json::json!(config_revision));
+    }
+    Some(
+        event
+            .message(format!(
+                "openshell.local/mcp door {label}: the gateway's child sandboxes setting [source:{source}]"
+            ))
+            .build(),
+    )
 }
 
 pub fn agent_proposals_enabled_from_settings(
@@ -3476,6 +3560,99 @@ mod tests {
         assert_eq!(runtime.settings, initial.settings);
     }
 
+    /// Whether the door is served is the gateway's own setting, not part of
+    /// the sandbox's policy, so a rejected configuration still carries it.
+    #[tokio::test]
+    async fn rejected_stream_snapshot_still_follows_the_gateways_child_sandbox_setting() {
+        use openshell_core::proto::{ConfigApplyOutcome, PolicySource};
+        use openshell_supervisor_network::policy_local::PolicyLocalContext;
+
+        let initial = settings_poll_result(Some(proto_policy_fixture()), 1, PolicySource::Sandbox);
+        let mut rejected = initial.clone();
+        rejected.version = 2;
+        rejected.config_revision = 200;
+        rejected.settings_revision = 2;
+        rejected.configuration_admitted = false;
+        rejected.configuration_error = "invalid policy".to_string();
+        rejected.policy_validation_failure_mode = PolicyValidationFailureMode::RetainLastValid;
+        rejected.child_sandboxes_enabled = true;
+
+        let engine =
+            Arc::new(OpaEngine::from_proto(&proto_policy_fixture()).expect("build OPA engine"));
+        let mut ctx = policy_poll_test_context(
+            engine,
+            LoadedPolicyOrigin::Gateway {
+                revision: Some(LoadedPolicyRevision::from_snapshot(&initial)),
+                has_last_valid_policy: true,
+            },
+            default_middleware_connector(),
+        );
+        let (_workspace_tx, workspace_rx) = tokio::sync::watch::channel(String::new());
+        let door = Arc::new(PolicyLocalContext::new(
+            None,
+            None,
+            None,
+            AgentProposals::default(),
+            workspace_rx,
+        ));
+        ctx.policy_local_ctx = Some(door.clone());
+        let (client, _polls, _reports) = scripted_policy_gateway();
+        let mut runtime = started_runtime(&ctx, &initial);
+        assert!(
+            !door.child_sandboxes_enabled(),
+            "off until the gateway says so"
+        );
+
+        let result = apply_with_provider(&mut runtime, &ctx, &client, &rejected).await;
+        assert_eq!(
+            result.outcome,
+            ConfigApplyOutcome::FailedRetainedLastKnownGood
+        );
+        assert!(door.child_sandboxes_enabled());
+
+        let mut turned_off = rejected.clone();
+        turned_off.config_revision = 201;
+        turned_off.child_sandboxes_enabled = false;
+        apply_with_provider(&mut runtime, &ctx, &client, &turned_off).await;
+        assert!(!door.child_sandboxes_enabled());
+    }
+
+    #[test]
+    fn opening_and_closing_the_door_are_ocsf_configuration_changes() {
+        use openshell_supervisor_network::policy_local::PolicyLocalContext;
+
+        let (_workspace_tx, workspace_rx) = tokio::sync::watch::channel(String::new());
+        let door =
+            PolicyLocalContext::new(None, None, None, AgentProposals::default(), workspace_rx);
+
+        // A sandbox that starts with the setting off records nothing; one
+        // that starts with it on records the door opening.
+        assert!(mcp_door_change(&door, false, "startup configuration", Some(7)).is_none());
+        let opened = mcp_door_change(&door, true, "startup configuration", Some(7));
+        assert!(door.child_sandboxes_enabled());
+        assert!(mcp_door_change(&door, true, "settings poll", Some(8)).is_none());
+        let closed = mcp_door_change(&door, false, "settings poll", None);
+        assert!(!door.child_sandboxes_enabled());
+
+        for (event, state, source, revision) in [
+            (opened, StateId::Enabled, "startup configuration", Some(7)),
+            (closed, StateId::Disabled, "settings poll", None),
+        ] {
+            let event = event.expect("a change is recorded").to_json().unwrap();
+            assert_eq!(event["class_uid"], 5019);
+            assert_eq!(event["state_id"], state as u8);
+            assert_eq!(event["severity_id"], SeverityId::Informational as u8);
+            assert_eq!(event["unmapped"]["setting"], "child_sandboxes_enabled");
+            assert_eq!(event["unmapped"]["source"], source);
+            assert_eq!(
+                event["unmapped"].get("config_revision"),
+                revision
+                    .map(|revision| serde_json::json!(revision))
+                    .as_ref()
+            );
+        }
+    }
+
     /// One update carrying `snapshot` and the provider environment it names.
     fn config_update(
         update_id: &str,
@@ -3541,6 +3718,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn configuration_startup_recovers_when_gateway_becomes_available() {
+        let initial = settings_poll_result(
+            Some(proto_policy_fixture()),
+            1,
+            openshell_core::proto::PolicySource::Sandbox,
+        );
+        let (mut ctx, config_apply_tx, _push_tx) = push_session_poll_loop(&initial);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        drop(listener);
+        ctx.gateway = ctx.gateway.with_url(format!("http://{address}"));
+        let task = tokio::spawn(run_policy_poll_loop(ctx));
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!task.is_finished(), "a refused connection must be retried");
+        assert!(!config_apply_tx.is_closed());
+
+        let listener = tokio::net::TcpListener::bind(address).await.unwrap();
+        let server = tokio::spawn(async move {
+            tonic::transport::Server::builder()
+                .add_routes(tonic::service::Routes::default())
+                .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener))
+                .await
+                .unwrap();
+        });
+        // This transport-only gateway rejects polls. A complete pushed
+        // configuration must still apply after the connection recovers.
+        let applied = deliver_update(
+            &config_apply_tx,
+            config_update("after-startup-retry", &initial),
+        )
+        .await;
+        assert_eq!(applied.outcome, i32::from(ConfigApplyOutcome::Applied));
+        assert!(!task.is_finished());
+
+        task.abort();
+        let _ = task.await;
+        assert!(config_apply_tx.is_closed());
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn push_session_stops_polling_after_startup() {
         let initial = settings_poll_result(
             Some(proto_policy_fixture()),
@@ -3564,7 +3783,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn app_listener_caps_polling_interval_without_changing_disabled_behavior() {
+    async fn app_listener_preserves_configured_polling_interval() {
         for listener_enabled in [false, true] {
             let initial = settings_poll_result(
                 Some(proto_policy_fixture()),
@@ -3589,7 +3808,7 @@ mod tests {
                 for _ in 0..8 {
                     tokio::task::yield_now().await;
                 }
-                let expected = 1 + if listener_enabled { step } else { step / 12 };
+                let expected = 1 + step / 12;
                 assert_eq!(
                     poll_calls.load(Ordering::SeqCst),
                     expected,

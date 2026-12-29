@@ -12,6 +12,7 @@ pub(crate) mod correlation;
 pub(crate) mod credential_preparation;
 pub mod graphql;
 pub(crate) mod http;
+mod json_keys;
 pub mod jsonrpc;
 pub(crate) mod mcp;
 pub(crate) mod middleware;
@@ -33,9 +34,9 @@ use openshell_core::endpoint_status::{
 use openshell_core::mcp::McpProtocolVersion;
 pub use openshell_policy_runtime_interface::l7::{
     CredentialSigning, EndpointCredentialGuard, EnforcementMode, L7Decision, L7EndpointConfig,
-    L7Protocol, L7RequestInfo, TlsMode, access_preset_rules, additional_l7_fields,
-    check_glob_syntax, endpoint_has_graphql_policy, endpoint_path_matches, expand_access_presets,
-    glob_uses_wildcard, graphql_rule_json, has_graphql_persisted_query_mode,
+    L7Protocol, L7RequestInfo, TlsMode, UpstreamPropagation, access_preset_rules,
+    additional_l7_fields, check_glob_syntax, endpoint_has_graphql_policy, endpoint_path_matches,
+    expand_access_presets, glob_uses_wildcard, graphql_rule_json, has_graphql_persisted_query_mode,
     json_endpoint_has_graphql_policy, json_rule_has_graphql_fields,
     json_rule_has_non_empty_path_or_query, json_rule_has_transport_fields, jsonrpc_policy_input,
     jsonrpc_rule_json, l7_request_policy_input, matcher_uses_glob_wildcard,
@@ -54,14 +55,23 @@ use std::sync::{Arc, Mutex};
 use crate::policy_types::EndpointConfig;
 use crate::policy_types::PolicyGenerationGuard;
 
-/// Records the policies that decided a request.
+/// Firewall rule naming the policy that decided a request, or `-` when none or
+/// several did. Add the generation with
+/// [`openshell_ocsf::FirewallRule::with_policy_generation`] for a policy
+/// decision; a rejection made before policy evaluation omits it.
+pub(crate) fn request_rule(decision: &L7Decision, rule_type: &str) -> openshell_ocsf::FirewallRule {
+    openshell_ocsf::FirewallRule::new(decision.rule_name(), rule_type)
+}
+
+/// Records the policies that decided a request. `rule` comes from
+/// [`request_rule`].
 pub(crate) fn with_request_decision<'a, C>(
     builder: openshell_ocsf::HttpActivityBuilder<'a, C>,
     decision: &L7Decision,
-    engine_type: &str,
+    rule: openshell_ocsf::FirewallRule,
 ) -> openshell_ocsf::HttpActivityBuilder<'a, C> {
     builder
-        .firewall_rule(decision.rule_name(), engine_type)
+        .firewall_rule_value(rule)
         .unmapped("matched_policies", decision.matched_policies.clone())
 }
 
@@ -662,11 +672,78 @@ mod tests {
         let guard = parse_endpoint_credential_guard(&guarded);
         assert!(guard.blocks_connect());
 
+        // Native TCP is a declared protocol that the relay does not inspect.
+        let native_tcp = serde_json::from_str::<EndpointConfig>(
+            r#"{"host":"api.example.com","ports":[443],"provider_credentialed":true,"protocol":"tcp"}"#,
+        )
+        .unwrap();
+        assert!(parse_endpoint_credential_guard(&native_tcp).blocks_connect());
+        let inspected = serde_json::from_str::<EndpointConfig>(
+            r#"{"host":"api.example.com","ports":[443],"provider_credentialed":true,"protocol":"rest"}"#,
+        )
+        .unwrap();
+        assert!(!parse_endpoint_credential_guard(&inspected).blocks_connect());
+
         let opted_in = serde_json::from_str::<EndpointConfig>(
             r#"{"host":"api.example.com","ports":[443],"provider_credentialed":true,"allow_uninspected_credentials":true}"#,
         )
         .unwrap();
-        assert!(!parse_endpoint_credential_guard(&opted_in).blocks_connect());
+        let opted_in = parse_endpoint_credential_guard(&opted_in);
+        assert!(!opted_in.blocks_connect());
+        assert!(!opted_in.allow_plaintext_credentials);
+
+        let plaintext = serde_json::from_str::<EndpointConfig>(
+            r#"{"host":"api.example.com","ports":[8080],"allow_plaintext_credentials":true}"#,
+        )
+        .unwrap();
+        assert!(parse_endpoint_credential_guard(&plaintext).allow_plaintext_credentials);
+    }
+
+    #[test]
+    fn plaintext_opt_in_counts_only_where_the_endpoint_admits_credentials() {
+        for (settings, expected) in [
+            (r#""allow_plaintext_credentials":true"#, true),
+            (
+                r#""provider_credentialed":true,"allow_plaintext_credentials":true"#,
+                false,
+            ),
+            (
+                r#""provider_credentialed":true,"allow_uninspected_credentials":true,"allow_plaintext_credentials":true"#,
+                true,
+            ),
+            (
+                r#""provider_credentialed":true,"protocol":"rest","allow_plaintext_credentials":true"#,
+                true,
+            ),
+            (
+                r#""provider_credentialed":true,"protocol":"rest","tls":"skip","allow_plaintext_credentials":true"#,
+                false,
+            ),
+            (
+                r#""provider_credentialed":true,"protocol":"tcp","allow_plaintext_credentials":true"#,
+                false,
+            ),
+            (
+                r#""provider_credentialed":true,"protocol":"rest","enforcement":"unknown-mode","allow_plaintext_credentials":true"#,
+                false,
+            ),
+            // The relay does not inspect an endpoint that its parser refuses.
+            (
+                r#""provider_credentialed":true,"protocol":"rest","websocket_credential_rewrite":true,"allow_plaintext_credentials":true"#,
+                false,
+            ),
+            (r#""provider_credentialed":true,"protocol":"rest""#, false),
+        ] {
+            let config = serde_json::from_str::<EndpointConfig>(&format!(
+                r#"{{"host":"api.example.com","ports":[8080],{settings}}}"#
+            ))
+            .unwrap();
+            assert_eq!(
+                parse_endpoint_credential_guard(&config).allow_plaintext_credentials,
+                expected,
+                "{settings}"
+            );
+        }
     }
 
     #[test]

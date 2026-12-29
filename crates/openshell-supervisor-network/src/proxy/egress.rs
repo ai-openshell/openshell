@@ -14,7 +14,7 @@
 use super::destination::DestinationValidationPlan;
 use crate::policy_types::NetworkAction;
 use openshell_isolation_interface::contract::ProcessInstance;
-use openshell_ocsf::Process;
+use openshell_ocsf::{FirewallRule, Process};
 use std::path::PathBuf;
 
 #[derive(Debug, Clone)]
@@ -183,7 +183,31 @@ pub(super) struct EgressDecision {
     pub(super) cmdline_paths: Vec<PathBuf>,
 }
 
+/// The engine and policy generation behind a decision, recorded on its OCSF
+/// events as `firewall_rule.type` and `firewall_rule.version`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct DecisionProvenance {
+    pub(super) engine: &'static str,
+    pub(super) generation: u64,
+}
+
+impl DecisionProvenance {
+    pub(super) const fn new(engine: &'static str, generation: u64) -> Self {
+        Self { engine, generation }
+    }
+
+    /// The firewall rule naming `policy`, decided under this provenance.
+    pub(super) fn rule(self, policy: &str) -> FirewallRule {
+        FirewallRule::new(policy, self.engine).with_policy_generation(self.generation)
+    }
+}
+
 impl EgressDecision {
+    /// The engine and generation that made this decision.
+    pub(super) fn provenance(&self) -> DecisionProvenance {
+        DecisionProvenance::new(self.engine, self.policy_generation)
+    }
+
     /// The policy input this decision was evaluated with.
     ///
     /// Every adapter builds its OPA input from the intent destination and the
@@ -383,14 +407,7 @@ mod tests {
 
     #[test]
     fn authorization_is_a_child_of_the_connect_span() {
-        use tracing_subscriber::layer::SubscriberExt as _;
-
-        let exporter = opentelemetry_sdk::trace::InMemorySpanExporterBuilder::new().build();
-        let provider = opentelemetry_sdk::trace::SdkTracerProvider::builder()
-            .with_simple_exporter(exporter.clone())
-            .build();
-        let subscriber =
-            tracing_subscriber::registry().with(openshell_otel::layer(&provider, "egress-test"));
+        let capture = openshell_otel_test_support::TracingCapture::default();
 
         let authorize = |intent: EgressIntent, action: NetworkAction| {
             let connect = connect_span(&intent);
@@ -400,7 +417,7 @@ mod tests {
             resolve_span(&connect).in_scope(|| {});
             dial_span(&connect).in_scope(|| {});
         };
-        tracing::subscriber::with_default(subscriber, || {
+        tracing::subscriber::with_default(capture.subscriber(), || {
             authorize(
                 EgressIntent::connect("api.example.com".to_string(), 443),
                 NetworkAction::Allow {
@@ -415,7 +432,7 @@ mod tests {
             );
         });
 
-        let spans = exporter.get_finished_spans().unwrap();
+        let spans = capture.spans();
         let attributes = |span: &opentelemetry_sdk::trace::SpanData| {
             span.attributes
                 .iter()

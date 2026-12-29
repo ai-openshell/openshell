@@ -61,7 +61,7 @@ telemetry = ["dep:reqwest", "dep:jiff", "reqwest?/blocking"]
 oauth = ["dep:reqwest"]
 ## Strict Ed25519 JWT issuance and verification for authenticated sandbox sessions.
 jwt = ["dep:jsonwebtoken", "dep:zeroize"]
-## Conversions to `openshell-otel` types.
+## OpenTelemetry support through `openshell-otel`.
 otel = ["dep:openshell-otel"]
 ## Command-line flags shared by compute drivers.
 clap = ["dep:clap"]
@@ -73,6 +73,7 @@ tonic-prost-build = { workspace = true }
 protoc-bin-vendored = { workspace = true }
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 h2 = "0.4"
 rcgen = { workspace = true }
 tempfile = "3"
