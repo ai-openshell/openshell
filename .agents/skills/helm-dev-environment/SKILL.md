@@ -177,7 +177,16 @@ nix run .#openshell-test-runner -- run --matrix tests/suites/ci-matrix.yaml \
   --environment ubuntu-k3s-spire --installer k3s-spire
 ```
 
-Run the same `drivers/kubernetes/spire` suite with `--installer k3s-spire-dedicated`
+`features/provider-token-exchange` uses SPIRE and an additional CA for HTTPS
+refresh. It verifies independent grants, route recovery and subject refresh.
+
+```shell
+nix run .#openshell-test-runner -- run --matrix tests/suites/ci-matrix.yaml \
+  --suite features/provider-token-exchange \
+  --environment ubuntu-k3s-spire-additional-ca --installer k3s-spire
+```
+
+Run `drivers/kubernetes/spire` with `--installer k3s-spire-dedicated`
 to check dedicated supervisors with `provider_spiffe_identity_source: gateway`
 (`ci/values-dedicated-spiffe.yaml`). Both installers exercise client credentials
 and token exchange.
