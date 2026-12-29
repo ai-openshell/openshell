@@ -140,7 +140,7 @@ rec {
               args = pkgs.lib.mapAttrsToList (k: v: "--build-arg=${k}=${v}") (image.buildArgs or { });
             in
             ''
-              published=${image.remote}:${inputTag image}
+              published=${image.remotePrefix}-${inputTag image}
               if [[ "$1" == archive && "''${GITHUB_ACTIONS:-}" == true ]] &&
                  docker pull --platform linux/${dockerArch} "$published"; then
                 docker tag "$published" ${image.local}
@@ -157,13 +157,13 @@ rec {
           ;;
         push)
           ${forEachImage (image: ''
-            docker tag ${image.local} "${image.remote}:$2-${dockerArch}"
-            docker push "${image.remote}:$2-${dockerArch}"
+            docker tag ${image.local} "${image.remotePrefix}-$2-${dockerArch}"
+            docker push "${image.remotePrefix}-$2-${dockerArch}"
           '')}
           ;;
         merge)
           bash ${../workload/merge.sh} "$2" ${
-            pkgs.lib.concatMapStringsSep " " (image: "${image.remote}:${inputTag image}") imagesByName
+            pkgs.lib.concatMapStringsSep " " (image: "${image.remotePrefix}-${inputTag image}") imagesByName
           }
           ;;
         runner)

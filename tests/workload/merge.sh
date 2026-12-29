@@ -18,12 +18,12 @@ publish_once() {
   fi
 }
 
-# Publish every index even if a new package is still private.
+# Publish every index even if the shared package is still private.
 sha=$1
 shift
 failed=0
 for input in "$@"; do
-  commit="${input%:*}:$sha"
+  commit="${input%-inputs-*}-$sha"
   publish_once "$commit" "$commit-amd64" "$commit-arm64"
   publish_once "$input" "$commit"
   for ref in "$commit" "$input"; do
@@ -42,7 +42,8 @@ if [[ ${GITHUB_REF:-} == refs/heads/main ]]; then
   head=$(git ls-remote --exit-code origin refs/heads/main | cut -f1)
   if [[ "$head" == "$GITHUB_SHA" ]]; then
     for input in "$@"; do
-      docker buildx imagetools create -t "${input%:*}:latest" "${input%:*}:$sha"
+      prefix=${input%-inputs-*}
+      docker buildx imagetools create -t "$prefix-latest" "$prefix-$sha"
     done
   fi
 fi
