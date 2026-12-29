@@ -973,7 +973,7 @@ case "$HARNESS" in
             "CODEX_MODEL=${CODEX_MODEL:-$HARNESS_MODEL}"
             "CODEX_REASONING=${CODEX_REASONING:-$HARNESS_REASONING}"
         )
-        codex_claims="$(ruby "$SCRIPT_DIR/runtime/harnesses/codex/host-claims.rb" "$HOME/.codex/auth.json")"
+        codex_claims="$(ruby "$SCRIPT_DIR/runtime/harnesses/codex/host-claims.rb")"
         if [[ -n "$codex_claims" ]]; then
             HARNESS_ENV_ARGS+=("CODEX_AUTH_CLAIMS=$codex_claims")
         fi
