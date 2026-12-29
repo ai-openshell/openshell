@@ -44,6 +44,7 @@ pub mod local_api_socket;
 pub mod mcp;
 pub mod metadata;
 pub mod middleware;
+pub mod naming;
 pub mod net;
 pub mod network_trust;
 #[cfg(feature = "oauth")]
@@ -73,6 +74,7 @@ pub mod settings;
 pub mod shell;
 pub mod ssh_handoff;
 pub mod ssh_host_key;
+pub mod supervisor_logs;
 pub mod telemetry;
 pub mod time;
 pub mod token_endpoint;
