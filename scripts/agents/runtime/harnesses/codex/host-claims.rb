@@ -22,5 +22,7 @@ rescue JSON::ParserError
   {}
 end
 
+# scripts/agents/run.sh exports CODEX_AUTH_ACCESS_TOKEN from the agent manifest.
+# .agents/agents/gator/agent.yaml selects tokens.access_token from ~/.codex/auth.json.
 claims = auth_claims(ENV["CODEX_AUTH_ACCESS_TOKEN"]).slice(*FORWARDED)
 print JSON.generate(claims) if RESIDENCY.any? { |name| claims.key?(name) }
