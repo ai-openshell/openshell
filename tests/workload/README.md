@@ -26,8 +26,8 @@ always build. Both paths save the same `:dev` archives and extract the MCP
 host runner from the selected image before the guest starts.
 
 To refresh Node, update the multi-platform digest in the MCP Dockerfile.
-Check that `mirror.gcr.io/library/node:22-bookworm-slim` serves the Docker
-Hub digest for both Linux amd64 and arm64.
+Check that `docker.io/library/node:22-bookworm-slim` includes both Linux
+amd64 and arm64 with `docker buildx imagetools inspect`.
 
 ## Add a suite image
 

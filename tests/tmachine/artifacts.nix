@@ -162,10 +162,8 @@ rec {
           '')}
           ;;
         merge)
-          bash ${../workload/merge.sh} ${
-            pkgs.lib.concatMapStringsSep " " (
-              image: ''"${image.remote}:$2" ${image.remote}:${inputTag image}''
-            ) imagesByName
+          bash ${../workload/merge.sh} "$2" ${
+            pkgs.lib.concatMapStringsSep " " (image: "${image.remote}:${inputTag image}") imagesByName
           }
           ;;
         runner)

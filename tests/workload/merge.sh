@@ -19,13 +19,14 @@ publish_once() {
 }
 
 # Publish every index even if a new package is still private.
-refs=()
+sha=$1
+shift
 failed=0
-while (( $# )); do
-  refs+=("$1")
-  publish_once "$1" "$1-amd64" "$1-arm64"
-  publish_once "$2" "$1"
-  for ref in "$1" "$2"; do
+for input in "$@"; do
+  commit="${input%:*}:$sha"
+  publish_once "$commit" "$commit-amd64" "$commit-arm64"
+  publish_once "$input" "$commit"
+  for ref in "$commit" "$input"; do
     if ! docker --config "$empty_config" buildx imagetools inspect --raw "$ref" |
       jq -e '[.manifests[].platform | select(.os == "linux").architecture] |
         contains(["amd64", "arm64"])'; then
@@ -33,7 +34,6 @@ while (( $# )); do
       failed=1
     fi
   done
-  shift 2
 done
 (( failed == 0 )) || exit 1
 
@@ -41,8 +41,8 @@ done
 if [[ ${GITHUB_REF:-} == refs/heads/main ]]; then
   head=$(git ls-remote --exit-code origin refs/heads/main | cut -f1)
   if [[ "$head" == "$GITHUB_SHA" ]]; then
-    for ref in "${refs[@]}"; do
-      docker buildx imagetools create -t "${ref%:*}:latest" "$ref"
+    for input in "$@"; do
+      docker buildx imagetools create -t "${input%:*}:latest" "${input%:*}:$sha"
     done
   fi
 fi
