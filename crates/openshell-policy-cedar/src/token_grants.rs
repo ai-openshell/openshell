@@ -882,8 +882,8 @@ impl Compiler {
                 );
             }
             if mcp {
-                // An MCP endpoint admits client response frames and its GET
-                // receive stream.
+                // An MCP endpoint admits client response frames, its GET
+                // receive stream, and the DELETE that ends a session.
                 self.emit(
                     &ctx,
                     binaries,
@@ -902,6 +902,21 @@ impl Compiler {
                         Cond::all([
                             Cond::expr(r#"context.method == "GET""#),
                             Cond::expr("context.jsonrpc_receive_stream"),
+                            Cond::expr(r#"context.jsonrpc_method == """#),
+                            Cond::expr("!context.jsonrpc_response"),
+                        ])
+                    },
+                );
+                self.emit(
+                    &ctx,
+                    binaries,
+                    Some(slot),
+                    RuleLocation::Endpoint,
+                    "mcp_session_termination",
+                    |_| {
+                        Cond::all([
+                            Cond::expr(r#"context.method == "DELETE""#),
+                            Cond::expr("context.mcp_session_termination"),
                             Cond::expr(r#"context.jsonrpc_method == """#),
                             Cond::expr("!context.jsonrpc_response"),
                         ])
@@ -1741,6 +1756,12 @@ mod tests {
             ..rest("GET", "/mcp")
         };
         assert_eq!(owners(&rules, &[stream]), ["o"]);
+        let termination = HttpRequestInput {
+            mcp_session_termination: true,
+            ..rest("DELETE", "/mcp")
+        };
+        assert_eq!(owners(&rules, &[termination]), ["o"]);
+        assert!(owners(&rules, &[rest("DELETE", "/mcp")]).is_empty());
 
         mcp.mcp_allow_all_known_methods = true;
         let rules = compile(&[policy("p", vec![mcp])]);

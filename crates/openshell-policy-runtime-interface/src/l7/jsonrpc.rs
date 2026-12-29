@@ -8,15 +8,20 @@ use std::fmt;
 pub const DEFAULT_MAX_BODY_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct JsonRpcRequestInfo {
-    /// Calls found in the request body. Responses and receive-stream GETs have
-    /// no calls but are still represented so policy can allow relay behavior.
+    /// Calls found in the request body. Responses, receive-stream GETs, and
+    /// session-termination DELETEs have no calls but are still represented so
+    /// policy can allow relay behavior.
     pub calls: Vec<JsonRpcCallInfo>,
     pub is_batch: bool,
     pub receive_stream: bool,
+    /// An MCP DELETE with no body that names the session it ends.
+    pub mcp_session_termination: bool,
     pub has_response: bool,
     /// Exact MCP revision used for semantic inspection. Bootstrap initialize,
-    /// receive-stream requests, and generic JSON-RPC leave this unset.
+    /// receive-stream and session-termination requests, and generic JSON-RPC
+    /// leave this unset.
     pub mcp_revision: Option<McpProtocolVersion>,
     /// Body fields mirrored into HTTP headers by sessionless MCP requests.
     /// Populated only after the request passes its selected inspection profile.
@@ -172,6 +177,7 @@ impl JsonRpcRequestInfo {
             calls: Vec::new(),
             is_batch,
             receive_stream: false,
+            mcp_session_termination: false,
             has_response: false,
             mcp_revision: None,
             mcp_http_metadata: None,
@@ -186,6 +192,22 @@ impl JsonRpcRequestInfo {
             calls: Vec::new(),
             is_batch: false,
             receive_stream: true,
+            mcp_session_termination: false,
+            has_response: false,
+            mcp_revision: None,
+            mcp_http_metadata: None,
+            error: None,
+        }
+    }
+
+    /// An MCP client ends its Streamable HTTP session with an empty DELETE. It
+    /// carries no message to inspect, so policy decides on the request itself.
+    pub fn session_termination() -> Self {
+        Self {
+            calls: Vec::new(),
+            is_batch: false,
+            receive_stream: false,
+            mcp_session_termination: true,
             has_response: false,
             mcp_revision: None,
             mcp_http_metadata: None,

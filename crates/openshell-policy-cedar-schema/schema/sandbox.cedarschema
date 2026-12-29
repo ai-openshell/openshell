@@ -104,6 +104,7 @@ namespace Sandbox {
   //   jsonrpc_method          the call's method, "" when there is no call
   //   jsonrpc_receive_stream  an MCP GET that opens the server-to-client stream
   //   jsonrpc_response        the body carries client-to-server response frames
+  //   mcp_session_termination an MCP DELETE, with no body, that ends a session
   //   mcp_tool                tools/call params.name, "" otherwise
   //   mcp_method_class        "available" (core method of the selected MCP
   //                           revision), "extension", or "" for non-MCP
@@ -134,6 +135,7 @@ namespace Sandbox {
         jsonrpc_method:         String,
         jsonrpc_receive_stream: Bool,
         jsonrpc_response:       Bool,
+        mcp_session_termination: Bool,
         mcp_tool:               String,
         mcp_method_class:       String,
         graphql_operation_type: String,

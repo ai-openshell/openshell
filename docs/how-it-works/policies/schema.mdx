@@ -526,6 +526,12 @@ rejects `initialize`.
 For a client that requires an unsupported revision, omit `protocol` and `mcp` to
 allow its traffic without MCP inspection.
 
+#### End an MCP Session
+
+Under the 2025 revisions, a client ends its session by sending an HTTP `DELETE` with the `MCP-Session-Id` header. A YAML MCP endpoint allows this request by default, without an allow rule, when the endpoint, binary, and revision match. MCP `rules` and `deny_rules` match JSON-RPC methods, so they do not affect it. In a Cedar policy, [permit it explicitly](/how-it-works/policies/cedar#mcp).
+
+The request must have no body and exactly one non-empty `MCP-Session-Id` header. Otherwise, OpenShell returns `400` with the error `invalid_mcp_request` and a detail that names session termination, even on an endpoint that uses `enforcement: audit`. The `2026-07-28` revision has no sessions, so an endpoint that accepts it returns `405` for its `DELETE` requests.
+
 #### Understand MCP Rejections
 
 Use the response's error code and detail to distinguish a protocol problem from a policy denial:

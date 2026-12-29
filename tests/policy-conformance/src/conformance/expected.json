@@ -166,6 +166,17 @@
     "2: relay.rs::route_selected_mcp_receive_stream_without_upgrade_is_still_forwarded / relay": "204/forwarded",
     "3: MCP and REST routes/no endpoint path matches / relay": "403/blocked"
   },
+  "MCP session termination": {
+    "0: empty DELETE / relay": "204/forwarded/no-marker",
+    "1: DELETE with a body / relay": "400/blocked/marker",
+    "2: sessionless DELETE / relay": "403/blocked/no-marker"
+  },
+  "MCP session termination without a Cedar permit": {
+    "0: empty DELETE / relay": {
+      "cedar": "403/blocked/marker",
+      "yaml": "204/forwarded/no-marker"
+    }
+  },
   "MCP revision without settings": {
     "0: 2026-07-28 request without mcp.versions settings / relay": {
       "cedar": "403/blocked",

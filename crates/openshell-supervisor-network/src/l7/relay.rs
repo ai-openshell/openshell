@@ -419,8 +419,8 @@ where
                     config.mcp_strict_tool_names,
                 ),
             )?;
-            // A bodyless receive stream has nothing for the JSON-RPC parser to
-            // classify, but later middleware re-evaluation must still retain
+            // A bodyless receive stream or session termination has nothing for
+            // the JSON-RPC parser to classify, but later middleware re-evaluation must still retain
             // the exact transport-selected revision.
             info.mcp_revision = Some(version);
 
@@ -4502,6 +4502,7 @@ fn evaluate_jsonrpc_l7_request_for_log_inner(
                 calls: denied_calls,
                 is_batch: true,
                 receive_stream: false,
+                mcp_session_termination: false,
                 has_response: false,
                 mcp_revision: jsonrpc.mcp_revision,
                 mcp_http_metadata: None,
@@ -4530,6 +4531,7 @@ fn jsonrpc_request_for_call(
             calls: vec![call.clone()],
             is_batch: false,
             receive_stream: false,
+            mcp_session_termination: false,
             has_response: false,
             mcp_revision: request.jsonrpc.as_ref().and_then(|info| info.mcp_revision),
             mcp_http_metadata: None,
@@ -4581,8 +4583,15 @@ fn reevaluate_transformed_body(
                 // profile and body/header mirrors after any header mutations.
                 inspection_options = inspection_options.with_mcp_revision(revision);
             }
-            let info =
-                crate::l7::jsonrpc::parse_jsonrpc_body_with_options(body, inspection_options);
+            let ends_session = request_info
+                .jsonrpc
+                .as_ref()
+                .is_some_and(|info| info.mcp_session_termination);
+            let info = if ends_session {
+                crate::l7::mcp::inspect_transformed_session_termination(body)
+            } else {
+                crate::l7::jsonrpc::parse_jsonrpc_body_with_options(body, inspection_options)
+            };
             let mut transformed_info = request_info.clone();
             transformed_info.jsonrpc = Some(info);
             (jsonrpc_engine_type(config.protocol), transformed_info)
@@ -15479,13 +15488,165 @@ network_policies:
                         "{method}: rejected request reached upstream"
                     );
                     if method == "DELETE" {
-                        // Legacy cleanup is unsupported: an empty DELETE is
-                        // rejected as an invalid MCP body, not as sessionless 405.
+                        // This DELETE names no session, so it does not qualify
+                        // for the session-termination exception.
                         assert!(response.contains("invalid_mcp_request"), "{response}");
+                        assert!(response.contains("MCP session termination"), "{response}");
                     }
                 }
             }
         }
+    }
+
+    #[tokio::test]
+    async fn mcp_session_termination_delete_reaches_server_only_without_a_body() {
+        const TOOL_BODY: &str = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"read_status","arguments":{}}}"#;
+        const SESSION: &str = "MCP-Session-Id: session-1\r\n";
+        const LEGACY: &str = r#"["2025-03-26", "2025-06-18", "2025-11-25", "2026-07-28"]"#;
+        let named_denial = "MCP session termination";
+        let cases = [
+            ("2025-03-26", LEGACY, SESSION, "", "200 OK", ""),
+            ("2025-06-18", LEGACY, SESSION, "", "200 OK", ""),
+            ("2025-11-25", LEGACY, SESSION, "", "200 OK", ""),
+            // A missing version header selects 2025-03-26.
+            ("", LEGACY, SESSION, "", "200 OK", ""),
+            (
+                "2025-11-25",
+                LEGACY,
+                SESSION,
+                TOOL_BODY,
+                "400 Bad Request",
+                named_denial,
+            ),
+            (
+                "2025-11-25",
+                LEGACY,
+                "",
+                "",
+                "400 Bad Request",
+                named_denial,
+            ),
+            (
+                "2025-11-25",
+                LEGACY,
+                "MCP-Session-Id: one\r\nMCP-Session-Id: two\r\n",
+                "",
+                "400 Bad Request",
+                named_denial,
+            ),
+            (
+                "2025-06-18",
+                r#"["2025-11-25"]"#,
+                SESSION,
+                "",
+                "403 Forbidden",
+                "mcp_protocol_version_not_allowed",
+            ),
+            (
+                "2026-07-28",
+                LEGACY,
+                SESSION,
+                "",
+                "405 Method Not Allowed",
+                "mcp_http_method_not_allowed",
+            ),
+        ];
+        for route_selected in [false, true] {
+            // Audit mode must not weaken the body, header, or revision checks.
+            for enforcement in ["enforce", "audit"] {
+                for (version, versions, session, body, status, needle) in cases {
+                    let data = format!(
+                        r"
+network_policies:
+  mcp_api:
+    name: mcp_api
+    endpoints:
+      - host: mcp.example.test
+        port: 8000
+        path: /mcp
+        protocol: mcp
+        enforcement: {enforcement}
+        mcp:
+          versions: {versions}
+        rules:
+          - allow:
+              method: tools/call
+              tool: read_status
+    binaries:
+      - {{ path: /usr/bin/python3 }}
+"
+                    );
+                    let headers = if version.is_empty() {
+                        session.to_string()
+                    } else {
+                        format!("{session}MCP-Protocol-Version: {version}\r\n")
+                    };
+                    let (response, forwarded) = run_http_method_relay_case(
+                        mcp_relay_context_from_data(&data),
+                        route_selected,
+                        "DELETE",
+                        "/mcp",
+                        &headers,
+                        body,
+                        "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .await;
+                    let case = format!(
+                        "version={version}, session={session:?}, body={body}, {enforcement}, route_selected={route_selected}: {response}"
+                    );
+                    assert!(
+                        response.starts_with(&format!("HTTP/1.1 {status}")),
+                        "{case}"
+                    );
+                    assert!(response.contains(needle), "{case}");
+                    assert!(!response.contains("invalid JSON"), "{case}");
+                    let forwarded = String::from_utf8(forwarded).unwrap();
+                    if status == "200 OK" {
+                        assert!(forwarded.starts_with("DELETE /mcp HTTP/1.1\r\n"), "{case}");
+                        assert!(forwarded.contains(SESSION), "{case}");
+                        assert!(forwarded.ends_with("\r\n\r\n"), "{case}");
+                    } else {
+                        assert!(forwarded.is_empty(), "{case}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn middleware_cannot_add_a_body_to_an_mcp_session_termination() {
+        let (config, engine, ctx) = mcp_relay_context_from_data(
+            r"
+network_policies:
+  mcp_api:
+    name: mcp_api
+    endpoints:
+      - host: mcp.example.test
+        port: 8000
+        path: /mcp
+        protocol: mcp
+        enforcement: audit
+        mcp:
+          allow_all_known_mcp_methods: true
+    binaries:
+      - { path: /usr/bin/python3 }
+",
+        );
+        let info = L7RequestInfo {
+            is_websocket: false,
+            action: "DELETE".into(),
+            target: "/mcp".into(),
+            query_params: std::collections::HashMap::new(),
+            graphql: None,
+            jsonrpc: Some(crate::l7::jsonrpc::JsonRpcRequestInfo::session_termination()),
+        };
+        let validate = transformed_body_validator(&config, &engine, &ctx, &info, None);
+
+        assert_eq!(validate(b"").unwrap(), None);
+        let reason = validate(br#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#)
+            .unwrap()
+            .expect("an added body is refused even in audit mode");
+        assert!(reason.contains("MCP session termination"), "{reason}");
     }
 
     /// Replaces a tool call and its sessionless name mirror in one real stage.

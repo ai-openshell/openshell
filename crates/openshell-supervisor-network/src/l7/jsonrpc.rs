@@ -127,6 +127,11 @@ pub(crate) async fn inspect_jsonrpc_request<C: AsyncRead + Unpin>(
     if jsonrpc_receive_stream_request(request) {
         return Ok(JsonRpcRequestInfo::receive_stream());
     }
+    if inspection_options.mode == JsonRpcInspectionMode::Mcp
+        && let Some(info) = crate::l7::mcp::inspect_session_termination(request)
+    {
+        return Ok(info);
+    }
     inspection(Timer::pause);
     let body = crate::l7::http::read_body_for_inspection(client, request, max_body_bytes).await;
     inspection(Timer::resume);
@@ -146,6 +151,11 @@ pub(crate) fn inspect_buffered_jsonrpc_http_request(
 ) -> Result<JsonRpcRequestInfo> {
     if jsonrpc_receive_stream_request(request) {
         return Ok(JsonRpcRequestInfo::receive_stream());
+    }
+    if inspection_options.mode == JsonRpcInspectionMode::Mcp
+        && let Some(info) = crate::l7::mcp::inspect_session_termination(request)
+    {
+        return Ok(info);
     }
 
     let header_end = request
@@ -271,6 +281,7 @@ pub fn parse_jsonrpc_body_with_options(
             calls,
             is_batch: true,
             receive_stream: false,
+            mcp_session_termination: false,
             has_response,
             mcp_revision: None,
             mcp_http_metadata: None,
@@ -283,6 +294,7 @@ pub fn parse_jsonrpc_body_with_options(
             calls: vec![call],
             is_batch: false,
             receive_stream: false,
+            mcp_session_termination: false,
             has_response: false,
             mcp_revision: None,
             mcp_http_metadata: None,
@@ -292,6 +304,7 @@ pub fn parse_jsonrpc_body_with_options(
             calls: Vec::new(),
             is_batch: false,
             receive_stream: false,
+            mcp_session_termination: false,
             has_response: true,
             mcp_revision: None,
             mcp_http_metadata: None,
@@ -741,6 +754,7 @@ fn parse_mcp_payload(
         calls,
         is_batch: inspection.payload().is_batch(),
         receive_stream: false,
+        mcp_session_termination: false,
         has_response: payload_has_response(inspection.payload()),
         mcp_revision: Some(revision),
         mcp_http_metadata,
@@ -906,6 +920,7 @@ fn parse_mcp_initialize(payload: JsonRpcPayload) -> JsonRpcRequestInfo {
         }],
         is_batch: false,
         receive_stream: false,
+        mcp_session_termination: false,
         has_response: false,
         mcp_revision: None,
         mcp_http_metadata: None,

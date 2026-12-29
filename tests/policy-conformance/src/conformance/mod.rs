@@ -385,6 +385,7 @@ fn jsonrpc_info(calls: Vec<JsonRpcCallInfo>) -> JsonRpcRequestInfo {
         calls,
         is_batch: false,
         receive_stream: false,
+        mcp_session_termination: false,
         has_response: false,
         mcp_revision: None,
         mcp_http_metadata: None,

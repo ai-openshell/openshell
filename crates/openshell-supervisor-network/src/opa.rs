@@ -6630,6 +6630,75 @@ network_policies:
     }
 
     #[test]
+    fn l7_mcp_session_termination_is_allowed_only_on_matching_mcp_endpoint() {
+        let data = r#"
+network_policies:
+  mcp_session:
+    name: mcp_session
+    endpoints:
+      - host: mcp.session.test
+        port: 8000
+        path: /mcp
+        protocol: mcp
+        enforcement: enforce
+        rules:
+          - allow:
+              method: initialize
+      - host: mcp.session.test
+        port: 8000
+        path: /rpc
+        protocol: json-rpc
+        enforcement: enforce
+        rules:
+          - allow:
+              method: "*"
+    binaries:
+      - { path: /usr/bin/curl }
+"#;
+        let engine = OpaEngine::from_strings(TEST_POLICY, data).expect("engine from yaml");
+        let input = |method: &str, path: &str, terminates: bool| {
+            serde_json::json!({
+                "network": { "host": "mcp.session.test", "port": 8000 },
+                "exec": {
+                    "path": "/usr/bin/curl",
+                    "ancestors": [],
+                    "cmdline_paths": []
+                },
+                "request": {
+                    "method": method,
+                    "path": path,
+                    "query_params": {},
+                    "jsonrpc": {
+                        "method": null,
+                        "params": {},
+                        "receive_stream": false,
+                        "mcp_session_termination": terminates,
+                        "error": null
+                    }
+                }
+            })
+        };
+        assert!(eval_l7(&engine, &input("DELETE", "/mcp", true)));
+        assert!(!eval_l7(&engine, &input("DELETE", "/mcp", false)));
+        assert!(!eval_l7(&engine, &input("GET", "/mcp", true)));
+
+        for path in ["/other", "/rpc"] {
+            let denied = input("DELETE", path, true);
+            assert!(!eval_l7(&engine, &denied), "{path}");
+            let mut eng = engine.engine.lock().unwrap();
+            eng.set_input_json(&denied.to_string()).unwrap();
+            let reason = eng
+                .eval_rule("data.openshell.sandbox.request_deny_reason".into())
+                .unwrap();
+            assert_eq!(
+                reason,
+                regorus::Value::from("MCP session termination is not permitted by policy"),
+                "{path}"
+            );
+        }
+    }
+
+    #[test]
     fn l7_jsonrpc_response_post_is_denied_for_matching_endpoint() {
         let data = r#"
 network_policies:

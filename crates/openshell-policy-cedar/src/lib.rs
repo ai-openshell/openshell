@@ -201,6 +201,7 @@ impl L7Evaluation {
 /// Cedar action declares in its schema. Fields that do not apply to a
 /// request's protocol keep their default (`""`, `false`, or empty).
 #[derive(Debug, Clone, Default)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct HttpRequestInput {
     /// Sandbox process user identity (`Sandbox::User` entity id), same as
     /// the connection's `NetworkConnect` request. Identity doesn't change
@@ -235,6 +236,8 @@ pub struct HttpRequestInput {
     pub jsonrpc_receive_stream: bool,
     /// The body carries client-to-server JSON-RPC response frames.
     pub jsonrpc_response: bool,
+    /// An MCP DELETE that ends the client's session.
+    pub mcp_session_termination: bool,
     /// MCP `tools/call` tool name; empty string when not applicable.
     pub mcp_tool: String,
     /// MCP method classification (`"available"` or `"extension"`); empty
@@ -1004,6 +1007,10 @@ impl Evaluator {
             (
                 context_fields::JSONRPC_RESPONSE,
                 RestrictedExpression::new_bool(request.jsonrpc_response),
+            ),
+            (
+                context_fields::MCP_SESSION_TERMINATION,
+                RestrictedExpression::new_bool(request.mcp_session_termination),
             ),
             (context_fields::MCP_TOOL, string(&request.mcp_tool)),
             (

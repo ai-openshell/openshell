@@ -593,10 +593,25 @@ request_deny_reason := reason if {
 }
 
 request_deny_reason := reason if {
+	mcp_session_termination_present(input.request)
+	mcp_session_termination_refused
+	reason := "MCP session termination is not permitted by policy"
+}
+
+mcp_session_termination_refused if {
+	deny_request
+}
+
+mcp_session_termination_refused if {
+	not allow_request
+}
+
+request_deny_reason := reason if {
 	input.request
 	deny_request
 	not graphql_request_has_operations(input.request)
 	not jsonrpc_response_frame_present(input.request)
+	not mcp_session_termination_present(input.request)
 	not mcp_policy_request
 	reason := sprintf("%s %s blocked by deny rule", [input.request.method, input.request.path])
 }
@@ -607,6 +622,7 @@ request_deny_reason := reason if {
 	not allow_request
 	not graphql_request_has_operations(input.request)
 	not jsonrpc_response_frame_present(input.request)
+	not mcp_session_termination_present(input.request)
 	not mcp_policy_request
 	reason := sprintf("%s %s not permitted by policy", [input.request.method, input.request.path])
 }
@@ -710,6 +726,25 @@ request_allowed_for_endpoint(request, endpoint) if {
 	jsonrpc_no_parse_error(jsonrpc)
 	object.get(jsonrpc, "method", null) == null
 	not object.get(jsonrpc, "has_response", false)
+}
+
+# An MCP client ends its session with a bodyless DELETE that names the session.
+# Request inspection sets the flag only for that shape. Like the receive stream,
+# it carries no client message to inspect.
+request_allowed_for_endpoint(request, endpoint) if {
+	endpoint.protocol == "mcp"
+	request.method == "DELETE"
+	mcp_session_termination_present(request)
+	jsonrpc := object.get(request, "jsonrpc", null)
+	jsonrpc_no_parse_error(jsonrpc)
+	object.get(jsonrpc, "method", null) == null
+	not object.get(jsonrpc, "has_response", false)
+}
+
+mcp_session_termination_present(request) if {
+	jsonrpc := object.get(request, "jsonrpc", null)
+	is_object(jsonrpc)
+	object.get(jsonrpc, "mcp_session_termination", false)
 }
 
 # --- L7 rule matching: GraphQL operation ---

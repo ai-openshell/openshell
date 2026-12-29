@@ -7,12 +7,16 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use openshell_core::mcp::McpProtocolVersion;
 
-use crate::l7::jsonrpc::JsonRpcRequestInfo;
-use crate::l7::provider::L7Request;
+use crate::l7::jsonrpc::{JsonRpcInspectionError, JsonRpcRequestInfo};
+use crate::l7::provider::{BodyLength, L7Request};
 
 const MCP_PROTOCOL_VERSION_HEADER: &str = "mcp-protocol-version";
 const MCP_METHOD_HEADER: &str = "mcp-method";
 const MCP_NAME_HEADER: &str = "mcp-name";
+const MCP_SESSION_ID_HEADER: &str = "mcp-session-id";
+
+const SESSION_TERMINATION_BODY: &str = "MCP session termination (DELETE) must not carry a body";
+const SESSION_TERMINATION_SESSION_ID: &str = "MCP session termination (DELETE) requires one non-empty end-to-end MCP-Session-Id header; send exactly one value, without duplicates or Connection nomination";
 
 /// Protocol revision selected for one MCP HTTP request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -159,6 +163,47 @@ pub(super) fn select_request_protocol_version(
     Ok(McpRequestProtocolVersion::Selected(version))
 }
 
+/// Classify an MCP `DELETE`, the Streamable HTTP request that ends a session.
+///
+/// Returns `None` for other methods. The caller must not read a declared body:
+/// a `DELETE` has no inspectable message, so any body is refused. Revision
+/// selection separately refuses `DELETE` for the sessionless revision.
+pub(super) fn inspect_session_termination(request: &L7Request) -> Option<JsonRpcRequestInfo> {
+    if request.action != "DELETE" {
+        return None;
+    }
+    let bodyless = matches!(
+        request.body_length,
+        BodyLength::None | BodyLength::ContentLength(0)
+    ) && request
+        .raw_header
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .is_some_and(|end| end + 4 == request.raw_header.len());
+    if !bodyless {
+        return Some(rejected_session_termination(SESSION_TERMINATION_BODY));
+    }
+    Some(
+        match request_header_value(&request.raw_header, MCP_SESSION_ID_HEADER) {
+            Ok(Some(_)) => JsonRpcRequestInfo::session_termination(),
+            Ok(None) | Err(_) => rejected_session_termination(SESSION_TERMINATION_SESSION_ID),
+        },
+    )
+}
+
+/// Reject a body that middleware added to a session-termination `DELETE`.
+pub(super) fn inspect_transformed_session_termination(body: &[u8]) -> JsonRpcRequestInfo {
+    if body.is_empty() {
+        JsonRpcRequestInfo::session_termination()
+    } else {
+        rejected_session_termination(SESSION_TERMINATION_BODY)
+    }
+}
+
+fn rejected_session_termination(detail: &str) -> JsonRpcRequestInfo {
+    JsonRpcRequestInfo::rejected(false, JsonRpcInspectionError::invalid_message(detail))
+}
+
 /// Match the sessionless revision's mandatory HTTP mirrors to the inspected body.
 ///
 /// Only validated request bodies carry this metadata. Extension notifications
@@ -278,7 +323,6 @@ fn request_header_value<'a>(
 mod tests {
     use super::*;
     use crate::l7::jsonrpc::{JsonRpcInspectionMode, McpHttpRequestMetadata, parse_jsonrpc_body};
-    use crate::l7::provider::BodyLength;
     use std::fmt::Write as _;
 
     fn request(method: &str, headers: &str) -> L7Request {
@@ -301,6 +345,7 @@ mod tests {
             calls: Vec::new(),
             is_batch: false,
             receive_stream: false,
+            mcp_session_termination: false,
             has_response: false,
             mcp_revision: Some(McpProtocolVersion::V2026_07_28),
             mcp_http_metadata: Some(McpHttpRequestMetadata {
@@ -309,6 +354,44 @@ mod tests {
             }),
             error: None,
         }
+    }
+
+    #[test]
+    fn session_termination_requires_one_session_id_and_no_body() {
+        const SESSION: &str = "MCP-Session-Id: session-1\r\n";
+        let inspect = |headers: &str, body_length| {
+            let mut request = request("DELETE", headers);
+            request.body_length = body_length;
+            inspect_session_termination(&request).expect("DELETE is classified")
+        };
+
+        for body_length in [BodyLength::None, BodyLength::ContentLength(0)] {
+            let info = inspect(SESSION, body_length);
+            assert!(info.mcp_session_termination);
+            assert!(info.error.is_none());
+        }
+        for body_length in [BodyLength::Chunked, BodyLength::ContentLength(1)] {
+            let info = inspect(SESSION, body_length);
+            assert!(!info.mcp_session_termination);
+            assert_eq!(info.error.unwrap().detail(), SESSION_TERMINATION_BODY);
+        }
+        for headers in [
+            "",
+            "MCP-Session-Id:  \r\n",
+            "MCP-Session-Id: one\r\nmcp-session-id: two\r\n",
+            "MCP-Session-Id: one\r\nConnection: mcp-session-id\r\n",
+        ] {
+            let info = inspect(headers, BodyLength::None);
+            assert!(!info.mcp_session_termination, "{headers:?}");
+            assert_eq!(info.error.unwrap().detail(), SESSION_TERMINATION_SESSION_ID);
+        }
+
+        let mut unframed = request("DELETE", SESSION);
+        unframed.raw_header.extend_from_slice(b"{}\r\n\r\n");
+        let info = inspect_session_termination(&unframed).unwrap();
+        assert_eq!(info.error.unwrap().detail(), SESSION_TERMINATION_BODY);
+
+        assert!(inspect_session_termination(&request("POST", SESSION)).is_none());
     }
 
     #[test]
