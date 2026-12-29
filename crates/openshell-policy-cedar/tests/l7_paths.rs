@@ -934,6 +934,10 @@ fn an_http_permit_opts_in_to_websocket_traffic_only_by_allowing_its_method() {
             && ["WEBSOCKET_TEXT"].contains(context.query.getTag("format"))"#,
         r#"context.method != "WEBSOCKET_TEXT" || context.path == "/ws""#,
         r#"!(context.method == "WEBSOCKET_TEXT" && context.path == "/other")"#,
+        r#"if context.method == "WEBSOCKET_TEXT" && context.path == "/other" then false else true"#,
+        r#"!(if context.method == "WEBSOCKET_TEXT" && context.path == "/other" then true else false)"#,
+        r#"if false then context.method == "WEBSOCKET_TEXT" else true"#,
+        r#"(false && context.method == "WEBSOCKET_TEXT") || context.path == "/ws""#,
         r#"!(["WEBSOCKET_TEXT"].contains(context.method) && context.path == "/other")"#,
     ] {
         let engine = engine(&rest_and_websocket(condition, ws));

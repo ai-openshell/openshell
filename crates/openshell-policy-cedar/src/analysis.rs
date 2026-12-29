@@ -1069,8 +1069,9 @@ impl Collector {
         if policy.effect() == Effect::Permit {
             let reads_graphql =
                 reads_context_attr(conditions, |attr| attr.starts_with(GRAPHQL_FIELD_PREFIX));
+            let message = analyze_conditions(json, WEBSOCKET_TEXT_METHOD);
             if let Some(declared) = declared
-                && permits_method_without_graphql(json, WEBSOCKET_TEXT_METHOD)
+                && message.truth.satisfiable_without_graphql()
             {
                 declared.generic_permits.push(policy_id.to_string());
             }
@@ -1085,7 +1086,7 @@ impl Collector {
                     // for the path.
                     protocol: protocol.unwrap_or_default(),
                     tests_protocol,
-                    allows_websocket_text: allows_method_by_name(json, WEBSOCKET_TEXT_METHOD),
+                    allows_websocket_text: message.selects_true,
                 },
             );
             if protocol.is_none() {
@@ -1786,6 +1787,8 @@ impl MessageTruth {
         }
     }
 
+    // Keep a path that needs no GraphQL fields. Negation preserves both
+    // Maybe and Graphql, so De Morgan's law would lose this distinction.
     fn or(self, other: Self) -> Self {
         match (self, other) {
             (Self::True, _) | (_, Self::True) => Self::True,
@@ -1802,17 +1805,70 @@ impl MessageTruth {
     }
 }
 
-/// Returns whether the policy's conditions can hold for a request with
-/// `method` through no condition on a `graphql_*` field.
-///
-/// Evaluates the `when` and `unless` bodies in [`MessageTruth`]: a test of
-/// `context.method` against literals is decided for `method`, a test that
-/// reads a `graphql_*` field is [`MessageTruth::Graphql`], and any other
-/// test may hold. So a permit whose conditions are `GET || WEBSOCKET_TEXT ||
-/// (WEBSOCKET_TEXT && graphql...)` can, while one with `GET ||
-/// (WEBSOCKET_TEXT && graphql...)` cannot.
-fn permits_method_without_graphql(json: &Value, method: &str) -> bool {
-    conditions_truth(json, method).satisfiable_without_graphql()
+/// For a fixed method, track which outcomes a direct comparison naming
+/// that method can help produce. An exclusion can select false, which
+/// matters under negation and in an `unless` clause.
+#[derive(Clone, Copy)]
+struct MessageAnalysis {
+    truth: MessageTruth,
+    selects_true: bool,
+    selects_false: bool,
+}
+
+impl MessageAnalysis {
+    fn plain(truth: MessageTruth) -> Self {
+        Self {
+            truth,
+            selects_true: false,
+            selects_false: false,
+        }
+    }
+
+    fn method_match() -> Self {
+        Self {
+            truth: MessageTruth::True,
+            selects_true: true,
+            selects_false: false,
+        }
+    }
+
+    fn not(self) -> Self {
+        Self {
+            truth: self.truth.not(),
+            selects_true: self.selects_false,
+            selects_false: self.selects_true,
+        }
+    }
+
+    fn and(self, other: Self) -> Self {
+        let truth = self.truth.and(other.truth);
+        Self {
+            truth,
+            selects_true: truth != MessageTruth::False && (self.selects_true || other.selects_true),
+            selects_false: self.selects_false || other.selects_false,
+        }
+    }
+
+    fn or(self, other: Self) -> Self {
+        let truth = self.truth.or(other.truth);
+        Self {
+            truth,
+            selects_true: self.selects_true || other.selects_true,
+            selects_false: truth != MessageTruth::True
+                && (self.selects_false || other.selects_false),
+        }
+    }
+
+    fn choose(self, then: Self, otherwise: Self) -> Self {
+        // For either outcome, the selected branch must be able to
+        // produce it. Reuse the condition summary for both branches.
+        let positive = self.and(then).or(self.not().and(otherwise));
+        let negative = self.and(then.not()).or(self.not().and(otherwise.not()));
+        Self {
+            selects_false: negative.selects_true,
+            ..positive
+        }
+    }
 }
 
 /// The body of each `when` and `unless` clause of a policy, with whether the
@@ -1830,74 +1886,14 @@ fn condition_bodies(json: &Value) -> impl Iterator<Item = (&Value, bool)> {
         })
 }
 
-/// Evaluates the policy's `when` and `unless` conditions in [`MessageTruth`]
-/// for a request with `method`.
-fn conditions_truth(json: &Value, method: &str) -> MessageTruth {
-    condition_bodies(json).fold(MessageTruth::True, |truth, (body, required)| {
-        let body = message_truth(body, method);
-        truth.and(if required { body } else { body.not() })
-    })
-}
-
-/// Returns whether the policy's conditions can hold for `method` and compare
-/// `context.method` with it in order to allow it.
-///
-/// The same string compared with anything else, such as a query value the
-/// request supplies, says nothing about the method. Neither does a comparison
-/// that leaves the method out, such as `context.method != "..."`.
-fn allows_method_by_name(json: &Value, method: &str) -> bool {
-    conditions_truth(json, method) != MessageTruth::False
-        && condition_bodies(json).any(|(body, required)| selects_method(body, method, required))
-}
-
-/// Returns whether some comparison of `context.method` with the literal
-/// `method` within `expr` helps `expr` to be `outcome`.
-///
-/// Follows only the operators that combine conditions, so a comparison used
-/// in any other way does not count.
-fn selects_method(expr: &Value, method: &str, outcome: bool) -> bool {
-    let Some((name, value)) = expr.as_object().and_then(|fields| fields.iter().next()) else {
-        return false;
-    };
-    let operand = |field: &str, outcome: bool| {
-        value
-            .get(field)
-            .is_some_and(|operand| selects_method(operand, method, outcome))
-    };
-    let is_literal = |node: &Value| string_literal(node) == Some(method);
-    match name.as_str() {
-        "&&" | "||" => operand("left", outcome) || operand("right", outcome),
-        "!" => operand("arg", !outcome),
-        // Either branch can produce the outcome, so the condition may select
-        // the method by holding or by not holding.
-        "if-then-else" => {
-            operand("if", true)
-                || operand("if", false)
-                || operand("then", outcome)
-                || operand("else", outcome)
-        }
-        "==" | "!=" => {
-            let compares =
-                value
-                    .get("left")
-                    .zip(value.get("right"))
-                    .is_some_and(|(left, right)| {
-                        (is_method(left) && is_literal(right))
-                            || (is_literal(left) && is_method(right))
-                    });
-            compares && outcome == (name == "==")
-        }
-        "contains" => {
-            outcome
-                && value.get("right").is_some_and(is_method)
-                && value
-                    .get("left")
-                    .and_then(|left| left.get("Set"))
-                    .and_then(Value::as_array)
-                    .is_some_and(|elements| elements.iter().any(is_literal))
-        }
-        _ => false,
-    }
+fn analyze_conditions(json: &Value, method: &str) -> MessageAnalysis {
+    condition_bodies(json).fold(
+        MessageAnalysis::plain(MessageTruth::True),
+        |result, (body, required)| {
+            let body = analyze_message(body, method);
+            result.and(if required { body } else { body.not() })
+        },
+    )
 }
 
 /// Returns whether `node` reads `context.method`.
@@ -1912,81 +1908,85 @@ fn string_literal(node: &Value) -> Option<&str> {
     node.get("Value").and_then(Value::as_str)
 }
 
-/// Evaluates `expr` in [`MessageTruth`] for a request with `method`.
-fn message_truth(expr: &Value, method: &str) -> MessageTruth {
-    let Some(fields) = expr.as_object() else {
-        return MessageTruth::Maybe;
+fn method_literal<'a>(left: &Value, right: &'a Value) -> Option<&'a str> {
+    is_method(left).then(|| string_literal(right)).flatten()
+}
+
+#[cfg(test)]
+thread_local! {
+    static MESSAGE_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn analyze_message(expr: &Value, method: &str) -> MessageAnalysis {
+    use MessageAnalysis as Analysis;
+    use MessageTruth::{False, Graphql, Maybe, True};
+
+    #[cfg(test)]
+    MESSAGE_VISITS.with(|count| count.set(count.get() + 1));
+
+    let Some((name, value)) = expr.as_object().and_then(|fields| fields.iter().next()) else {
+        return Analysis::plain(Maybe);
     };
-    let Some((name, value)) = fields.iter().next() else {
-        return MessageTruth::Maybe;
-    };
-    let operands = |node: &Value| {
-        node.get("left")
-            .zip(node.get("right"))
-            .map(|(left, right)| (message_truth(left, method), message_truth(right, method)))
-    };
+    let operand = |key: &str| analyze_message(&value[key], method);
     match name.as_str() {
-        "Value" => match value {
-            Value::Bool(true) => MessageTruth::True,
-            Value::Bool(false) => MessageTruth::False,
-            _ => MessageTruth::Maybe,
-        },
-        "&&" => operands(value).map_or(MessageTruth::Maybe, |(left, right)| left.and(right)),
-        "||" => operands(value).map_or(MessageTruth::Maybe, |(left, right)| left.or(right)),
-        "!" => message_truth(value.get("arg").unwrap_or(&Value::Null), method).not(),
-        "if-then-else" => {
-            let condition = message_truth(value.get("if").unwrap_or(&Value::Null), method);
-            let then = message_truth(value.get("then").unwrap_or(&Value::Null), method);
-            let otherwise = message_truth(value.get("else").unwrap_or(&Value::Null), method);
-            condition.and(then).or(condition.not().and(otherwise))
-        }
-        "==" | "!=" => {
-            let (Some(left), Some(right)) = (value.get("left"), value.get("right")) else {
-                return MessageTruth::Maybe;
-            };
-            let compared = if is_method(left) {
-                string_literal(right)
-            } else if is_method(right) {
-                string_literal(left)
+        "Value" if value == true => Analysis::plain(True),
+        "Value" if value == false => Analysis::plain(False),
+        "&&" => operand("left").and(operand("right")),
+        "||" => operand("left").or(operand("right")),
+        "!" => operand("arg").not(),
+        "if-then-else" => operand("if").choose(operand("then"), operand("else")),
+        "==" | "!="
+            if let Some(literal) = method_literal(&value["left"], &value["right"])
+                .or_else(|| method_literal(&value["right"], &value["left"])) =>
+        {
+            let equal = if literal == method {
+                Analysis::method_match()
             } else {
-                None
+                Analysis::plain(False)
             };
-            let truth = match compared {
-                Some(compared) if compared == method => MessageTruth::True,
-                Some(_) => MessageTruth::False,
-                None if reads_context_attr(expr, |attr| attr.starts_with(GRAPHQL_FIELD_PREFIX)) => {
-                    MessageTruth::Graphql
-                }
-                None => MessageTruth::Maybe,
-            };
-            if name == "!=" { truth.not() } else { truth }
+            if name == "!=" { equal.not() } else { equal }
         }
         "contains"
-            if value.get("right").is_some_and(is_method)
-                && let Some(elements) = value
-                    .get("left")
-                    .and_then(|left| left.get("Set"))
-                    .and_then(Value::as_array) =>
+            if is_method(&value["right"])
+                && let Some(elements) = value["left"]["Set"].as_array() =>
         {
             if elements
                 .iter()
                 .any(|element| string_literal(element) == Some(method))
             {
-                MessageTruth::True
+                Analysis::method_match()
             } else if elements
                 .iter()
                 .all(|element| string_literal(element).is_some())
             {
-                MessageTruth::False
+                Analysis::plain(False)
             } else {
-                MessageTruth::Maybe
+                Analysis::plain(Maybe)
             }
         }
         _ if reads_context_attr(expr, |attr| attr.starts_with(GRAPHQL_FIELD_PREFIX)) => {
-            MessageTruth::Graphql
+            Analysis::plain(Graphql)
         }
-        _ => MessageTruth::Maybe,
+        _ => Analysis::plain(Maybe),
     }
+}
+
+#[test]
+fn nested_conditionals_visit_each_expression_once() {
+    let mut expr = serde_json::json!({"==": {
+        "left": {".": {"left": {"Var": "context"}, "attr": "path"}},
+        "right": {"Value": "/ws"}
+    }});
+    let depth = 16;
+    for _ in 0..depth {
+        expr = serde_json::json!({"if-then-else": {
+            "if": expr, "then": {"Value": true}, "else": {"Value": false}
+        }});
+    }
+    MESSAGE_VISITS.set(0);
+    let analysis = analyze_message(&expr, WEBSOCKET_TEXT_METHOD);
+    assert!(!analysis.selects_true && !analysis.selects_false);
+    assert_eq!(MESSAGE_VISITS.get(), 1 + 3 * depth);
 }
 
 /// The attribute an `attr` or `has` node reads from `context`, if it reads
