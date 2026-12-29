@@ -121,16 +121,29 @@ rec {
       root=$(git rev-parse --show-toplevel)
       cd "$root"
 
-      docker build \
-        --platform linux/${dockerArch} \
+      # Base images come from public registries, which rate limit anonymous
+      # pulls from shared runner addresses. Retry a failed build twice.
+      build_image() {
+        tag=$1
+        shift
+        for attempt in 1 2 3; do
+          if docker build --platform linux/${dockerArch} --tag "$tag" "$@"; then
+            return 0
+          fi
+          if [ "$attempt" -eq 3 ]; then
+            return 1
+          fi
+          echo "::warning::docker build of $tag failed (attempt $attempt); retrying in $((attempt * 30))s."
+          sleep $((attempt * 30))
+        done
+      }
+
+      build_image openshell/e2e-python:dev \
         --file tests/workload/Dockerfile \
         --build-arg "PYTHON_VERSION=$(cat .python-version)" \
-        --tag openshell/e2e-python:dev \
         tests/workload
 
-      docker build \
-        --platform linux/${dockerArch} \
-        --tag openshell/e2e-mcp-conformance:dev \
+      build_image openshell/e2e-mcp-conformance:dev \
         tests/suites/features/mcp-conformance/image
 
       mkdir -p artifacts/images
