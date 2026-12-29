@@ -1012,10 +1012,11 @@ run_agent_sandbox
 # value applies. Skip such keys, and warn only when the global value differs.
 # If the global settings can't be read, try every key as before.
 global_setting() {
-    ruby -rjson -e '
-        value = (JSON.parse(ARGV[0]).dig("settings", ARGV[1]) rescue nil)
+    # The response can exceed the limit on process arguments, so use stdin.
+    printf '%s' "$GLOBAL_SETTINGS_JSON" | ruby -rjson -e '
+        value = JSON.parse(STDIN.read).dig("settings", ARGV[0])
         print value unless value.nil? || value == "<unset>"
-    ' "$GLOBAL_SETTINGS_JSON" "$1"
+    ' "$1" 2>/dev/null
 }
 if ((SETTING_COUNT > 0)); then
     log "Configuring sandbox settings."
@@ -1024,7 +1025,7 @@ fi
 for ((setting_index = 0; setting_index < SETTING_COUNT; setting_index++)); do
     key_var="SETTING_${setting_index}_KEY"
     value_var="SETTING_${setting_index}_VALUE"
-    global_value="$(global_setting "${!key_var}")"
+    global_value="$(global_setting "${!key_var}")" || global_value=""
     if [[ -n "$global_value" ]]; then
         if [[ "$global_value" != "${!value_var}" ]]; then
             log "warning: gateway '$GATEWAY' sets '${!key_var}' globally to '$global_value', not '${!value_var}'; the global value applies to sandbox '$SANDBOX_NAME'."
