@@ -497,6 +497,13 @@ the associated persistence errors: a stopped supervisor's owner record may
 remain until its lease expires and temporarily block reconnection. Successful
 compute stop alone does not confirm that session cleanup finished.
 
+After a failed release or gateway crash, expired `supervisor_session_owner`
+records for deleted sandboxes are collected in batches of up to 256 every 30
+seconds. Check for `removed orphaned supervisor session owners` or
+`orphaned supervisor session owner cleanup failed; retrying`. Fresh claims and
+owners of existing sandboxes remain; healthy sessions are not expired by this
+cleanup.
+
 For a sandbox with `--restart-policy on-failure` or `always`, inspect
 `openshell sandbox get <name>` for the policy, exit code, restart count, and
 next restart time. `Last termination` keeps the latest result, such as an

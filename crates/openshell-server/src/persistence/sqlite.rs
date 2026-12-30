@@ -649,6 +649,59 @@ WHERE "object_type" = ?1 AND "id" = ?2 AND "resource_version" = ?3
         Ok(results)
     }
 
+    pub(super) async fn orphaned_supervisor_owners(
+        &self,
+        after: Option<&str>,
+        cutoff: i64,
+        limit: u32,
+    ) -> PersistenceResult<Vec<ObjectRecord>> {
+        let rows = sqlx::query(
+            r"
+SELECT owner.object_type, owner.id, owner.name, owner.workspace, owner.payload,
+       owner.created_at_ms, owner.updated_at_ms, owner.labels, owner.resource_version
+FROM objects AS owner
+WHERE owner.object_type = 'supervisor_session_owner'
+  AND owner.id > ?1 AND owner.updated_at_ms <= ?2
+  AND NOT EXISTS (SELECT 1 FROM objects AS sandbox
+                  WHERE sandbox.object_type = 'sandbox' AND sandbox.id = owner.name)
+ORDER BY owner.id LIMIT ?3
+",
+        )
+        .bind(after.unwrap_or(""))
+        .bind(cutoff)
+        .bind(i64::from(limit))
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|error| map_db_error(&error))?;
+        Ok(rows.into_iter().map(row_to_object_record).collect())
+    }
+
+    pub(super) async fn delete_orphaned_supervisor_owner(
+        &self,
+        record: &ObjectRecord,
+        cutoff: i64,
+    ) -> PersistenceResult<bool> {
+        let result = sqlx::query(
+            r"
+DELETE FROM objects AS owner
+WHERE owner.object_type = 'supervisor_session_owner'
+  AND owner.id = ?1 AND owner.name = ?2 AND owner.resource_version = ?3
+  AND owner.payload = ?4 AND owner.updated_at_ms <= ?5
+  AND NOT EXISTS (SELECT 1 FROM objects AS sandbox
+                  WHERE sandbox.object_type = 'sandbox' AND sandbox.id = owner.name)
+",
+        )
+        .bind(&record.id)
+        .bind(&record.name)
+        .bind(i64::try_from(record.resource_version).unwrap_or(i64::MAX))
+        .bind(record.payload.as_slice())
+        .bind(cutoff)
+        .execute(&self.pool)
+        .await
+        .map_err(|error| map_db_error(&error))?;
+        Ok(result.rows_affected() > 0)
+    }
+
     pub async fn delete_if(
         &self,
         object_type: &str,

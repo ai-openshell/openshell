@@ -561,6 +561,14 @@ checks the sandbox version in that same transaction and leaves it unchanged.
 The persisted identity fences the previous process's installation after the
 session ends, even if replacement setup fails.
 
+A shutdown-aware cleanup worker runs on every gateway, including single-replica
+stores. Every 30 seconds it selects up to 256 expired session-owner records whose
+sandbox no longer exists. Each delete rechecks sandbox absence, expiry, the
+observed version, and payload in one statement. This preserves a renewed or
+replacement owner, including delete/recreate at version one. A failed batch
+retries without advancing its cursor; completed scans wrap so older orphan
+records remain eligible. Fresh claims and owners of existing sandboxes remain.
+
 Cleanup retains installation evidence during reversible stop, suspend, and delete
 transitions. Those routes remain unpublished until rollback restores the attachment;
 a completed transition makes the evidence eligible for collection. A fence write

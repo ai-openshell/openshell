@@ -743,6 +743,32 @@ impl Store {
         )
     }
 
+    /// One bounded page of expired session owners without a sandbox record.
+    pub(crate) async fn orphaned_supervisor_owners(
+        &self,
+        after: Option<&str>,
+        cutoff: i64,
+        limit: u32,
+    ) -> PersistenceResult<Vec<ObjectRecord>> {
+        store_dispatch_traced!(
+            self.orphaned_supervisor_owners(after, cutoff, limit),
+            "supervisor_session_owner"
+        )
+    }
+
+    /// Remove only the observed owner while its sandbox is still absent.
+    /// Payload equality also fences delete/recreate at resource version one.
+    pub(crate) async fn delete_orphaned_supervisor_owner(
+        &self,
+        record: &ObjectRecord,
+        cutoff: i64,
+    ) -> PersistenceResult<bool> {
+        store_dispatch_traced!(
+            self.delete_orphaned_supervisor_owner(record, cutoff),
+            "supervisor_session_owner"
+        )
+    }
+
     /// Apply conditional writes to several objects all together or not at
     /// all, in one transaction on one connection. A create whose object or
     /// name exists fails the group with `UniqueViolation`. A version check,

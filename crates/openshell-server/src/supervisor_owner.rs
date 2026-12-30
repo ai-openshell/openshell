@@ -25,6 +25,39 @@ pub const OWNER_TTL: Duration = Duration::from_secs(45);
 
 const PUBLISH_ATTEMPTS: u32 = 3;
 
+const ORPHAN_CLEANUP_BATCH: u32 = 256;
+const ORPHAN_CLEANUP_INTERVAL: Duration = Duration::from_secs(30);
+
+/// Recover cleanup missed by a failed release or a gateway restart, including
+/// single-replica deployments. Fresh claims are left to their serving session.
+pub fn spawn_orphan_cleanup(
+    store: Arc<Store>,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let index = SupervisorOwnerIndex::new(store, OWNER_TTL);
+        let mut cursor = None;
+        let mut interval = tokio::time::interval(ORPHAN_CLEANUP_INTERVAL);
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                _ = shutdown.changed() => return,
+                _ = interval.tick() => {}
+            }
+            let cutoff =
+                now_ms().saturating_sub(i64::try_from(OWNER_TTL.as_millis()).unwrap_or(i64::MAX));
+            tokio::select! {
+                _ = shutdown.changed() => return,
+                result = index.sweep_orphans(&mut cursor, cutoff) => match result {
+                    Ok(removed) if removed > 0 => tracing::info!(removed, "removed orphaned supervisor session owners"),
+                    Ok(_) => {},
+                    Err(error) => tracing::warn!(%error, "orphaned supervisor session owner cleanup failed; retrying"),
+                }
+            }
+        }
+    })
+}
+
 fn owner_object_id(sandbox_id: &str) -> String {
     format!("supervisor-owner:{sandbox_id}")
 }
@@ -310,6 +343,35 @@ impl SupervisorOwnerIndex {
             Err(OwnerError::Store(PersistenceError::Conflict { .. })) => Err(OwnerError::Conflict),
             Err(err) => Err(err),
         }
+    }
+
+    async fn sweep_orphans(
+        &self,
+        cursor: &mut Option<String>,
+        cutoff: i64,
+    ) -> Result<u64, PersistenceError> {
+        let records = self
+            .store
+            .orphaned_supervisor_owners(cursor.as_deref(), cutoff, ORPHAN_CLEANUP_BATCH)
+            .await?;
+        let next = (records.len() == ORPHAN_CLEANUP_BATCH as usize)
+            .then(|| records.last().expect("full cleanup page").id.clone());
+        let mut removed = 0;
+        for record in &records {
+            if let Err(error) = decode_owner_record(record) {
+                tracing::warn!(owner_id = %record.id, %error, "invalid supervisor session owner retained during cleanup");
+                continue;
+            }
+            removed += u64::from(
+                self.store
+                    .delete_orphaned_supervisor_owner(record, cutoff)
+                    .await?,
+            );
+        }
+        // A failed batch resumes from the same cursor; successful deletes
+        // disappear from the next query. Empty/short pages wrap the scan.
+        *cursor = next;
+        Ok(removed)
     }
 
     pub async fn release_if_current(&self, guard: &OwnerGuard) -> Result<(), OwnerError> {
@@ -1009,6 +1071,194 @@ mod tests {
             let _ = release.await.unwrap();
             assert!(publish.is_ok(), "iteration {i}: {:?}", publish.err());
         }
+    }
+
+    async fn exercise_orphan_cleanup(store: Store) {
+        let index = SupervisorOwnerIndex::new(Arc::new(store), OWNER_TTL);
+        seed_sandbox(&index).await;
+        index
+            .publish("sbx", "live-session", "instance", 1, "gw", "http://gw")
+            .await
+            .unwrap();
+        let mut orphan = index
+            .publish("orphan", "old-session", "instance", 1, "gw", "http://gw")
+            .await
+            .unwrap();
+        let mut cursor = None;
+        assert_eq!(
+            index.sweep_orphans(&mut cursor, 0).await.unwrap(),
+            0,
+            "fresh orphan claims must survive"
+        );
+        let listed = index
+            .store
+            .orphaned_supervisor_owners(None, i64::MAX, ORPHAN_CLEANUP_BATCH)
+            .await
+            .unwrap();
+        assert_eq!(
+            listed.len(),
+            1,
+            "owners with a sandbox must not be selected"
+        );
+        let snapshot = listed[0].clone();
+        index.renew(&mut orphan).await.unwrap();
+        assert!(
+            !index
+                .store
+                .delete_orphaned_supervisor_owner(&snapshot, i64::MAX)
+                .await
+                .unwrap(),
+            "renewal must fence stale cleanup"
+        );
+        let renewed = index
+            .store
+            .get(OWNER_OBJECT_TYPE, &owner_object_id("orphan"))
+            .await
+            .unwrap()
+            .unwrap();
+        index
+            .store
+            .delete(OWNER_OBJECT_TYPE, &renewed.id)
+            .await
+            .unwrap();
+        index
+            .publish(
+                "orphan",
+                "replacement-session",
+                "instance",
+                2,
+                "gw",
+                "http://gw",
+            )
+            .await
+            .unwrap();
+        assert!(
+            !index
+                .store
+                .delete_orphaned_supervisor_owner(&snapshot, i64::MAX)
+                .await
+                .unwrap(),
+            "replacement must survive even when the row version resets"
+        );
+        let snapshot = index
+            .store
+            .get(OWNER_OBJECT_TYPE, &owner_object_id("orphan"))
+            .await
+            .unwrap()
+            .unwrap();
+        index
+            .store
+            .put_message(&Sandbox {
+                metadata: Some(openshell_core::proto::datamodel::v1::ObjectMeta {
+                    id: "orphan".into(),
+                    name: "restored".into(),
+                    workspace: "default".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(
+            !index
+                .store
+                .delete_orphaned_supervisor_owner(&snapshot, i64::MAX)
+                .await
+                .unwrap(),
+            "a restored sandbox must fence cleanup"
+        );
+        index.store.delete("sandbox", "orphan").await.unwrap();
+        assert_eq!(index.sweep_orphans(&mut cursor, i64::MAX).await.unwrap(), 1);
+        assert!(index.read("orphan").await.unwrap().is_none());
+        assert!(index.read("sbx").await.unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn orphaned_supervisor_owner_cleanup_is_guarded() {
+        exercise_orphan_cleanup(crate::persistence::test_store().await).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a disposable PostgreSQL database in OPENSHELL_TEST_POSTGRES_URL"]
+    async fn postgres_orphaned_supervisor_owner_cleanup_is_guarded() {
+        let schema = crate::persistence::test_postgres::TestSchema::create("orphan_owner").await;
+        exercise_orphan_cleanup(schema.connect_store().await).await;
+        schema.drop_schema().await;
+    }
+
+    #[tokio::test]
+    async fn orphan_cleanup_recovers_after_restart_and_stops_with_shutdown() {
+        let index = test_index(OWNER_TTL).await;
+        index
+            .publish(
+                "old-orphan",
+                "old-session",
+                "instance",
+                1,
+                "gw",
+                "http://gw",
+            )
+            .await
+            .unwrap();
+        index.store.execute_for_test("UPDATE objects SET updated_at_ms = 0 WHERE object_type = 'supervisor_session_owner'").await;
+        index
+            .publish(
+                "fresh-claim",
+                "new-session",
+                "instance",
+                1,
+                "gw",
+                "http://gw",
+            )
+            .await
+            .unwrap();
+        let (shutdown, receiver) = tokio::sync::watch::channel(false);
+        let worker = spawn_orphan_cleanup(index.store.clone(), receiver);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while index.read("old-orphan").await.unwrap().is_some() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("startup cleanup must remove the prior gateway's expired orphan");
+        assert!(index.read("fresh-claim").await.unwrap().is_some());
+        shutdown.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(1), worker)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn orphaned_supervisor_owner_cleanup_pages_and_wraps() {
+        let index = test_index(OWNER_TTL).await;
+        for number in 0..ORPHAN_CLEANUP_BATCH + 3 {
+            let id = format!("orphan-{number:04}");
+            index
+                .publish(&id, "session", "instance", 1, "gw", "http://gw")
+                .await
+                .unwrap();
+        }
+        let mut cursor = None;
+        assert_eq!(
+            index.sweep_orphans(&mut cursor, i64::MAX).await.unwrap(),
+            u64::from(ORPHAN_CLEANUP_BATCH)
+        );
+        assert!(cursor.is_some());
+        assert_eq!(index.sweep_orphans(&mut cursor, i64::MAX).await.unwrap(), 3);
+        assert!(cursor.is_none());
+        index
+            .publish(
+                "orphan-0000",
+                "new-session",
+                "instance",
+                2,
+                "gw",
+                "http://gw",
+            )
+            .await
+            .unwrap();
+        assert_eq!(index.sweep_orphans(&mut cursor, i64::MAX).await.unwrap(), 1);
     }
 
     #[tokio::test]
