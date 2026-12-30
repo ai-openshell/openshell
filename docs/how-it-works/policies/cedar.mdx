@@ -384,7 +384,9 @@ On a `@protocol("websocket")` endpoint, the upgrade is a `GET` request, and each
 
 Only permits on `websocket` and `websocket-graphql` routes can authorize a WebSocket upgrade or client text message. Permits on all other routes apply only to ordinary HTTP. A permit without `@protocol` inherits the protocol declared for the same host selector, port and path. If no policy declares one, it defaults to REST. Testing `resource.protocol` cannot change a permit's transport. Matching forbids apply to both transports.
 
-A WebSocket permit must match the handshake's `GET` request to open the connection. A text-only permit cannot open it, even if a broader REST permit allows `GET`. On a plain WebSocket route, a condition such as `context.path == "/api/responses"` allows both the handshake and text because it leaves the method unrestricted.
+In enforce mode, OpenShell blocks the handshake unless a WebSocket permit matches its `GET` request. A text-only permit cannot authorize the handshake, even if a broader REST permit allows `GET`. In [audit mode](#audit-mode), OpenShell logs a denied handshake and forwards it to the server.
+
+On a plain WebSocket route, a condition such as `context.path == "/api/responses"` allows both the handshake and text because it leaves the method unrestricted.
 
 `@protocol("websocket-graphql")` is a WebSocket endpoint whose client messages carry GraphQL operations, as a YAML WebSocket endpoint with GraphQL operation rules. Each operation message is evaluated with `method` `WEBSOCKET_TEXT`, the upgrade path, and the GraphQL fields. Control messages such as `connection_init` and `ping` pass without evaluation, and a message that is not a valid GraphQL-over-WebSocket client message is denied:
 
