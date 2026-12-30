@@ -1,9 +1,17 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-name: Factory issue signals
+name: Factory label signals
 
 on:
+  # Base-branch code only. Never check out PR code or consume PR artifacts.
+  pull_request_target:
+    types: [labeled]
+  workflow_call:
+    inputs:
+      accepted:
+        type: boolean
+        required: true
   issues:
     types: [labeled]
 
@@ -15,9 +23,10 @@ jobs:
     if: >-
       github.repository == 'ai-openshell/openshell' &&
       github.event.repository.fork == false &&
-      github.event.issue.state == 'open' &&
-      (github.event.label.name == 'state:triage-needed' ||
-       github.event.label.name == 'state:accepted') &&
+      ((github.event_name == 'issues' && github.event.issue.state == 'open' &&
+        (github.event.label.name == 'state:triage-needed' || github.event.label.name == 'state:accepted')) ||
+       (github.event_name == 'pull_request_target' && github.event.pull_request.state == 'open' &&
+        (inputs.accepted || github.event.label.name == 'state:accepted'))) &&
       vars.FACTORY_PROVIDER != '' && vars.FACTORY_TOPIC != ''
     runs-on: ubuntu-latest
     timeout-minutes: 2
@@ -29,6 +38,7 @@ jobs:
       - name: Publish a queue wake using short-lived credentials
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
         env:
+          ACCEPTED: ${{ inputs.accepted }}
           PROVIDER: ${{ vars.FACTORY_PROVIDER }}
           TOPIC: ${{ vars.FACTORY_TOPIC }}
         with:
@@ -38,7 +48,8 @@ jobs:
                 !/^projects\/[\w-]+\/topics\/[\w-]+$/.test(TOPIC)) {
               throw new Error('Invalid factory provider or topic');
             }
-            const label = context.payload.label.name;
+            const label = process.env.ACCEPTED === 'true' ? 'state:accepted' : context.payload.label.name;
+            if (context.eventName === 'pull_request_target' && label !== 'state:accepted') return;
             if (!['state:triage-needed', 'state:accepted'].includes(label)) return;
 
             const audience = '//iam.googleapis.com/' + PROVIDER;
