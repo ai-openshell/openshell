@@ -40,8 +40,9 @@ in
           source = builtins.readFile file;
         in
         lib.assertMsg (
-          lib.hasInfix ''"${image.override}"'' source && lib.hasInfix ''"${image.remote}"'' source
-        ) "${toString file} must use ${image.override} and ${image.remote}";
+          lib.hasInfix ''"${image.override}"'' source
+          && lib.hasInfix ''"${image.remotePrefix}-latest"'' source
+        ) "${toString file} must use ${image.override} and ${image.remotePrefix}-latest";
       private = layers.mkLayer {
         name = "private";
         dirs = [
@@ -114,6 +115,7 @@ in
       };
       local = layers.applyFeature split targets.docker;
       cluster = layers.applyFeature split targets.k3s;
+      postgres = layers.applyFeature features.postgres targets.k3s;
       # The library alone, as another repository uses it.
       consumer = library.mkEnvironment {
         name = "consumer";
@@ -351,6 +353,10 @@ in
         "k3s-airgap-images/${(builtins.head features.otlp.k3s.airgapImages).name}.zst"
       ]
     ) "tmachine-layers: otlp's image isn't staged for k3s";
+    assert lib.assertMsg (builtins.all (base: !(builtins.elem (lib.head postgres.images) base.images)) [
+      bases.ubuntu-k3s
+      bases.ubuntu-k3s-autoscaling
+    ]) "tmachine-layers: only the postgres feature should stage its image";
     # Two features setting the same chart value fail instead of one silently
     # winning: keycloak and additional-ca each set the gateway's trust.
     assert lib.assertMsg (
