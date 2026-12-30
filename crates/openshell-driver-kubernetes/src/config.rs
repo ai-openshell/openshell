@@ -1041,19 +1041,28 @@ impl KubernetesComputeConfig {
                     );
                 }
                 let external_discovery = node.service_name.is_some();
-                let admission = openshell_core::resource_admission::DriverAdmissionConfig {
-                    allow_driver_config: self.allow_driver_config,
-                    resource_admission: self.resource_admission.clone(),
-                };
-                node.to_scheduler_config(
-                    self.default_image.clone(),
-                    admission,
-                    self.host_gateway_ip.parse().ok(),
-                )
-                .validate(external_discovery)?;
+                self.sandboxd_scheduler_config(node)
+                    .validate(external_discovery)?;
                 Ok(())
             }
         }
+    }
+
+    /// Scheduler configuration for `node` with the driver-wide default image,
+    /// admission policy, and host gateway address.
+    pub(crate) fn sandboxd_scheduler_config(
+        &self,
+        node: &KubernetesSandboxdConfig,
+    ) -> openshell_sandboxd_scheduler::config::NodeSchedulerConfig {
+        let admission = openshell_core::resource_admission::DriverAdmissionConfig {
+            allow_driver_config: self.allow_driver_config,
+            resource_admission: self.resource_admission.clone(),
+        };
+        node.to_scheduler_config(
+            self.default_image.clone(),
+            admission,
+            self.host_gateway_ip.parse().ok(),
+        )
     }
 
     pub fn validate_allowed_pod_annotations(&self) -> Result<(), String> {
@@ -2952,5 +2961,18 @@ mod tests {
         // warm_pool with scheduler=sandboxd is rejected.
         cfg.warm_pool.enabled = true;
         assert!(cfg.validate_configuration().is_err());
+    }
+
+    #[test]
+    fn sandboxd_scheduler_config_carries_the_host_gateway_ip() {
+        let node = sample_node_config();
+        let mut cfg = KubernetesComputeConfig::default();
+        assert_eq!(cfg.sandboxd_scheduler_config(&node).host_gateway_ip, None);
+
+        cfg.host_gateway_ip = "10.0.0.1".into();
+        assert_eq!(
+            cfg.sandboxd_scheduler_config(&node).host_gateway_ip,
+            Some("10.0.0.1".parse().unwrap())
+        );
     }
 }

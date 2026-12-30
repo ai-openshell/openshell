@@ -87,15 +87,7 @@ pub async fn build_sandboxd_scheduler_service(
     }
     shared.spawn_token_secret_writer(client, shutdown_rx.clone());
 
-    let admission = openshell_core::resource_admission::DriverAdmissionConfig {
-        allow_driver_config: config.allow_driver_config,
-        resource_admission: config.resource_admission.clone(),
-    };
-    let scheduler_cfg = node_cfg.to_scheduler_config(
-        config.default_image.clone(),
-        admission,
-        config.host_gateway_ip.parse().ok(),
-    );
+    let scheduler_cfg = config.sandboxd_scheduler_config(&node_cfg);
 
     let tls = ReloadingTls::from_files(
         &node_cfg.tls.certificate,

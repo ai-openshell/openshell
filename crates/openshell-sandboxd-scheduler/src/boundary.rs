@@ -224,6 +224,25 @@ mod tests {
     }
 
     #[test]
+    fn supervisor_descriptor_carries_the_host_gateway_ip() {
+        let unset = sample_spec(sample_fence(&"a".repeat(64)))
+            .provision()
+            .unwrap();
+        assert_eq!(unset.runtime_descriptor.host_gateway_ip, None);
+
+        let host_gateway_ip: IpAddr = "10.0.0.1".parse().unwrap();
+        let mut spec = sample_spec(sample_fence(&"a".repeat(64)));
+        spec.host_gateway_ip = Some(host_gateway_ip);
+        let configured = spec.provision().unwrap();
+        assert_eq!(
+            configured.runtime_descriptor.host_gateway_ip,
+            Some(host_gateway_ip)
+        );
+        openshell_sandbox_backend::validate_runtime_coordinates(&configured.runtime_descriptor)
+            .unwrap();
+    }
+
+    #[test]
     fn guest_paths_match_sandbox_backend() {
         assert_eq!(
             openshell_sandboxd_common::boot::GUEST_SUPERVISOR_CA_ROOT,
