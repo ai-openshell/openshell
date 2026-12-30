@@ -746,6 +746,17 @@ fn admission_error(error: tonic::Status) -> KubernetesDriverError {
         _ => KubernetesDriverError::Message(error.message().into()),
     }
 }
+
+// START may be resolving an earlier accepted operation. A failed read during
+// readmission cannot settle that operation as rejected.
+fn start_admission_error(error: tonic::Status) -> KubernetesDriverError {
+    match error.code() {
+        tonic::Code::Unavailable | tonic::Code::DeadlineExceeded | tonic::Code::Aborted => {
+            KubernetesDriverError::OutcomeUnknown(error.message().into())
+        }
+        _ => admission_error(error),
+    }
+}
 const SANDBOX_RUNTIME_RECONCILE_INTERVAL: Duration = Duration::from_secs(30);
 fn random_sandbox_runtime_token() -> Result<String, KubernetesDriverError> {
     use std::fmt::Write as _;
@@ -5001,7 +5012,7 @@ impl KubernetesComputeDriver {
         let mut object = select_expected_sandbox_runtime(objects, &expected_runtime_identity)?;
         self.admit_stored_resources(&object)
             .await
-            .map_err(admission_error)?;
+            .map_err(start_admission_error)?;
         // A retry of the same transition can arrive after reconciliation has
         // removed its bootstrap marker. Adopt the verified live generation;
         // fresh authentication alone must never restart that replacement.
@@ -5072,7 +5083,7 @@ impl KubernetesComputeDriver {
             object = select_expected_sandbox_runtime(refreshed, &expected_runtime_identity)?;
             self.admit_stored_resources(&object)
                 .await
-                .map_err(admission_error)?;
+                .map_err(start_admission_error)?;
         }
         let namespace = object
             .metadata

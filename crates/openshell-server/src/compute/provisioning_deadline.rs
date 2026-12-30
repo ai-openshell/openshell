@@ -740,6 +740,13 @@ impl super::ComputeRuntime {
         if record.timeout_time.is_none() || record.cleanup_completed_time.is_some() {
             return Ok(());
         }
+        // An abandoned START must first resolve its original generation.
+        // Stopping its Ready replacement here would make the idempotent retry
+        // recreate compute just to stop it again. Recovery keeps Error/expiry
+        // intact and settles START before re-entering this cleanup path.
+        if super::provisioning_operation::start_pending(expired) {
+            return Ok(());
+        }
         // A stop can observe NotFound before an in-flight create materializes
         // compute. Even if that create finishes before the final read below,
         // only a later stop issued after settlement can complete cleanup.

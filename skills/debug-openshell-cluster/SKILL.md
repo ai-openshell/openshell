@@ -1443,7 +1443,9 @@ bootstrap marker is cleared. If recovery reports `cannot verify the running
 start generation`, compare the recorded workload and supervisor UIDs with the
 live Pods and inspect their readiness and control dependencies. Recovery leaves
 that running replacement intact and its START pending when these checks fail or
-cannot complete, then retries the same generation on a later sweep.
+cannot complete, then retries the same generation on a later sweep. Transient
+PVC or Secret admission metadata reads also retain pending START; inspect API
+availability and gateway permissions before treating these as attachment denials.
 
 Find the Sandbox resource by its workspace and sandbox labels. New shared-mode
 Sandbox resources and managed namespaces use hashed names. Managed namespaces

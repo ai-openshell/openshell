@@ -12,6 +12,219 @@ fn peer(runtime: &ComputeRuntime, driver: SharedComputeDriver) -> ComputeRuntime
 }
 
 #[tokio::test]
+async fn expired_start_handoff_resolves_the_same_operation_then_completes_cleanup() {
+    for kind in [DriverOperationKind::Start, DriverOperationKind::Restart] {
+        for rejected in [false, true] {
+            let driver = ControlledDriver::new();
+            driver.block_start();
+            let mut runtime = test_runtime(driver.clone()).await;
+            enable_runtime_identity_binding(&mut runtime);
+            let peer_driver = ControlledDriver::new();
+            peer_driver.set_runtime_identity("replacement-runtime");
+            let other = peer(&runtime, peer_driver.clone());
+            let now = openshell_core::time::now_ms();
+            let mut sandbox = sandbox_record(
+                "sb-expired-handoff",
+                "expired-handoff",
+                SandboxPhase::Starting,
+            );
+            set_compute_runtime_binding(&mut sandbox, "predecessor-runtime");
+            sandbox.status.as_mut().unwrap().provisioning =
+                Some(provisioning_deadline::new_record(now, 5_000));
+            provisioning_operation::claim_record(&mut sandbox, kind);
+            if kind == DriverOperationKind::Restart {
+                provisioning_operation::mark_restart_start(&mut sandbox);
+            }
+            runtime.store.put_message(&sandbox).await.unwrap();
+            let guard = runtime.lifecycle_guard(sandbox.object_id()).await.unwrap();
+            let owned = sandbox.clone();
+            let departing = runtime.clone();
+            let monitor = tokio::spawn(async move {
+                let operation = departing.driver.call_owned(
+                    openshell_otel::rpc::START_SANDBOX,
+                    Some(owned.object_id()),
+                    |driver| async move {
+                        driver
+                            .start_sandbox(Request::new(StartSandboxRequest::default()))
+                            .await
+                    },
+                );
+                departing
+                    .await_claimed_provisioning_operation(&owned, operation)
+                    .await
+            });
+            tokio::time::timeout(Duration::from_secs(3), driver.start_started.notified())
+                .await
+                .unwrap();
+            let expired = runtime
+                .claim_provisioning_timeout(&sandbox, now + 5_001)
+                .await
+                .unwrap()
+                .unwrap();
+            runtime.prepare_lifecycle_shutdown().await;
+            assert!(monitor.await.unwrap().is_err());
+            drop(guard);
+            wait_lifecycle_released(&runtime, sandbox.object_id()).await;
+            let cleanup = other.lifecycle_guard(sandbox.object_id()).await.unwrap();
+            other
+                .reclaim_provisioning_timeout(&expired, &cleanup)
+                .await
+                .unwrap();
+            assert_eq!(
+                peer_driver.stop_calls(),
+                0,
+                "resolve START before stopping its replacement"
+            );
+            drop(cleanup);
+            wait_lifecycle_released(&other, sandbox.object_id()).await;
+            // A failed recovery read after expiry must still preserve intent.
+            *peer_driver.start_error.lock().unwrap() = Some(
+                openshell_core::ComputeDriverError::OutcomeUnknown(
+                    "temporary admission metadata lookup failure".into(),
+                )
+                .into(),
+            );
+            other.recover_lifecycle_transitions(false).await.unwrap();
+            wait_lifecycle_released(&other, sandbox.object_id()).await;
+            let pending = wait_driver_pending(&other, sandbox.object_id(), true).await;
+            assert_eq!(pending.phase(), SandboxPhase::Error as i32);
+            assert!(provisioning_operation::same_operation(&sandbox, &pending));
+            assert_eq!(
+                peer_driver.stop_calls(),
+                0,
+                "unknown START must not be declared reclaimed"
+            );
+            *peer_driver.start_error.lock().unwrap() =
+                rejected.then(|| Status::failed_precondition("resource attachment denied"));
+            other.recover_lifecycle_transitions(false).await.unwrap();
+            wait_lifecycle_released(&other, sandbox.object_id()).await;
+            let settled = wait_driver_pending(&other, sandbox.object_id(), false).await;
+            let record = settled
+                .status
+                .as_ref()
+                .unwrap()
+                .provisioning
+                .as_ref()
+                .unwrap();
+            assert_eq!(settled.phase(), SandboxPhase::Error as i32);
+            assert!(provisioning_deadline::timed_out(&settled));
+            assert_eq!(
+                record.timeout_time,
+                expired
+                    .status
+                    .as_ref()
+                    .unwrap()
+                    .provisioning
+                    .as_ref()
+                    .unwrap()
+                    .timeout_time
+            );
+            assert!(record.cleanup_completed_time.is_some());
+            assert!(provisioning_operation::same_operation(&sandbox, &settled));
+            assert_eq!(peer_driver.start_calls(), 2);
+            assert!(
+                peer_driver
+                    .start_generations()
+                    .iter()
+                    .all(|generation| generation
+                        == sandbox_runtime_generation(&sandbox).unwrap().as_str())
+            );
+            assert_eq!(
+                peer_driver.stop_calls(),
+                1,
+                "STOP is cleanup after START resolves, never a replacement restart"
+            );
+            assert_eq!(
+                sandbox_compute_runtime_identity(&settled),
+                if rejected {
+                    "predecessor-runtime"
+                } else {
+                    "replacement-runtime"
+                }
+            );
+            other
+                .delete_sandbox("default", "expired-handoff")
+                .await
+                .unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+async fn expired_start_recovery_releases_its_execution_lease_and_retries() {
+    let driver = ControlledDriver::new();
+    driver.block_start();
+    let runtime = test_runtime(driver.clone()).await;
+    let now = openshell_core::time::now_ms();
+    let mut sandbox = sandbox_record("sb-expired-stall", "expired-stall", SandboxPhase::Starting);
+    sandbox.status.as_mut().unwrap().provisioning =
+        Some(provisioning_deadline::new_record(now, 5_000));
+    provisioning_operation::claim_record(&mut sandbox, DriverOperationKind::Start);
+    runtime.store.put_message(&sandbox).await.unwrap();
+    runtime
+        .claim_provisioning_timeout(&sandbox, now + 5_001)
+        .await
+        .unwrap()
+        .unwrap();
+    runtime
+        .recover_lifecycle_transitions_with_budgets(
+            false,
+            Duration::from_millis(30),
+            Duration::from_millis(150),
+        )
+        .await
+        .unwrap();
+    wait_lifecycle_released(&runtime, sandbox.object_id()).await;
+    let pending = wait_driver_pending(&runtime, sandbox.object_id(), true).await;
+    assert!(provisioning_deadline::timed_out(&pending));
+    assert_eq!(driver.start_calls(), 1);
+    assert_eq!(driver.stop_calls(), 0);
+    driver.release_start();
+    runtime.recover_lifecycle_transitions(false).await.unwrap();
+    let settled = wait_driver_pending(&runtime, sandbox.object_id(), false).await;
+    assert!(
+        settled
+            .status
+            .as_ref()
+            .unwrap()
+            .provisioning
+            .as_ref()
+            .unwrap()
+            .cleanup_completed_time
+            .is_some()
+    );
+    assert!(provisioning_operation::same_operation(&sandbox, &settled));
+    assert_eq!(driver.start_calls(), 2);
+    assert_eq!(driver.stop_calls(), 1);
+}
+
+#[tokio::test]
+async fn expiry_does_not_redispatch_a_pending_create_as_start() {
+    let driver = ControlledDriver::new();
+    let runtime = test_runtime(driver.clone()).await;
+    let now = openshell_core::time::now_ms();
+    let mut sandbox = sandbox_record(
+        "sb-expired-create",
+        "expired-create",
+        SandboxPhase::Provisioning,
+    );
+    sandbox.status.as_mut().unwrap().provisioning =
+        Some(provisioning_deadline::new_record(now, 5_000));
+    provisioning_operation::claim_record(&mut sandbox, DriverOperationKind::Create);
+    runtime.store.put_message(&sandbox).await.unwrap();
+    runtime
+        .claim_provisioning_timeout(&sandbox, now + 5_001)
+        .await
+        .unwrap()
+        .unwrap();
+    runtime.recover_lifecycle_transitions(false).await.unwrap();
+    let retained = wait_driver_pending(&runtime, sandbox.object_id(), true).await;
+    assert!(provisioning_deadline::timed_out(&retained));
+    assert_eq!(driver.start_calls(), 0);
+    assert_eq!(driver.stop_calls(), 0);
+}
+
+#[tokio::test]
 async fn recovered_start_binds_runtime_before_settlement_even_if_monitor_is_aborted() {
     let driver = ControlledDriver::new();
     driver.block_start();

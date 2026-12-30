@@ -5388,9 +5388,7 @@ impl ComputeRuntime {
                 .await
                 .map_err(|error| error.to_string())?;
             if candidate.as_ref().is_none_or(|sandbox| {
-                !((provisioning_operation::kind(sandbox) == Some(DriverOperationKind::Start)
-                    && provisioning_deadline::driver_operation_pending(sandbox))
-                    || provisioning_operation::restart_start_pending(sandbox)
+                !(provisioning_operation::start_pending(sandbox)
                     || matches!(
                         SandboxPhase::try_from(sandbox.phase()),
                         Ok(SandboxPhase::Starting
@@ -5499,13 +5497,12 @@ impl ComputeRuntime {
             }
         };
         let phase = SandboxPhase::try_from(sandbox.phase()).unwrap_or(SandboxPhase::Unknown);
-        let resuming_start = matches!(
+        let resuming_start = (matches!(
             phase,
             SandboxPhase::Starting | SandboxPhase::Provisioning | SandboxPhase::Ready
-        ) && ((provisioning_operation::kind(&sandbox)
-            == Some(DriverOperationKind::Start)
-            && provisioning_deadline::driver_operation_pending(&sandbox))
-            || provisioning_operation::restart_start_pending(&sandbox));
+        ) || (phase == SandboxPhase::Error
+            && provisioning_deadline::timed_out(&sandbox)))
+            && provisioning_operation::start_pending(&sandbox);
         if !resuming_start
             && self
                 .pending_driver_operation_blocks_cleanup(&sandbox)
@@ -5544,9 +5541,12 @@ impl ComputeRuntime {
                 )
                 .await;
             }
-            SandboxPhase::Starting | SandboxPhase::Provisioning | SandboxPhase::Ready => {
-                if (phase != SandboxPhase::Starting && !resuming_start)
-                    || provisioning_deadline::timed_out(&sandbox)
+            SandboxPhase::Starting
+            | SandboxPhase::Provisioning
+            | SandboxPhase::Ready
+            | SandboxPhase::Error => {
+                if (phase != SandboxPhase::Starting || provisioning_deadline::timed_out(&sandbox))
+                    && !resuming_start
                 {
                     return Ok(());
                 }
@@ -5646,6 +5646,11 @@ impl ComputeRuntime {
                             return Ok(());
                         }
                         let mut settled = *settled;
+                        if provisioning_deadline::timed_out(&settled) {
+                            return self
+                                .reclaim_provisioning_timeout(&settled, lifecycle_guard)
+                                .await;
+                        }
                         if self.supports_sandbox_authentication() {
                             let identity = response.into_inner().runtime_identity;
                             if identity.is_empty() {
@@ -5678,16 +5683,21 @@ impl ComputeRuntime {
                     }
                     Err(err) => {
                         warn!(sandbox_id = %sandbox.object_id(), error = %err, "Failed to recover sandbox start");
-                        if let ProvisioningOperationError::Driver { settled, .. } = err
-                            && in_flight_resume_intent(&settled).is_some()
-                        {
-                            let _ = Box::pin(self.recover_failed_lifecycle(
-                                lifecycle_guard,
-                                &settled,
-                                &sandbox,
-                                false,
-                            ))
-                            .await;
+                        if let ProvisioningOperationError::Driver { settled, .. } = err {
+                            if provisioning_deadline::timed_out(&settled) {
+                                return self
+                                    .reclaim_provisioning_timeout(&settled, lifecycle_guard)
+                                    .await;
+                            }
+                            if in_flight_resume_intent(&settled).is_some() {
+                                let _ = Box::pin(self.recover_failed_lifecycle(
+                                    lifecycle_guard,
+                                    &settled,
+                                    &sandbox,
+                                    false,
+                                ))
+                                .await;
+                            }
                         }
                     }
                 }

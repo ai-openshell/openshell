@@ -152,7 +152,9 @@ readiness, and control dependencies before returning its existing runtime
 identity. Failed or uncertain verification rejects adoption without suspending
 or recreating that Ready workload. Inconclusive verification reports an unknown
 operation outcome so the gateway retains pending START and retries the same
-generation. A later start transition uses a new generation and retains the
+generation. This includes transient admission metadata lookups, such as a PVC
+read returning HTTP 503; definitive attachment denials remain terminal.
+A later start transition uses a new generation and retains the
 normal replacement behavior.
 
 For `runtime-initiated`:

@@ -872,9 +872,12 @@ replay that stage with the same operation and runtime generation, including
 after readiness, without stopping the replacement. Inconclusive adoption keeps
 its pending operation for another sweep. A verified runtime binding and START
 settlement are written together, so a cleared interlock cannot expose the
-predecessor binding. A sweep waits up to 10 seconds per transition, then lets
-its claimed worker continue in the background
-within a separate five-minute execution budget, extended when needed to honor
+predecessor binding. Expired attempts retain their timed-out Error state while
+recovery resolves the original pending START. Cleanup waits for that settlement
+before stopping the replacement; pending CREATEs remain protected.
+A sweep waits up to 10 seconds per transition, then lets its claimed worker
+continue in the background within a separate five-minute execution budget,
+extended when needed to honor
 a persisted START deadline. Ownership loss still cancels driver work;
 execution timeout retains the transition for retry. Later sweeps
 skip its live claim. Local startup queues contended candidates behind the other

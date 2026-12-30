@@ -78,6 +78,12 @@ pub(super) enum DriverOperationKind {
 
 const RESTART_START_OPERATION: &str = "internal.openshell.ai/restart-start-operation";
 
+pub(super) fn start_pending(sandbox: &Sandbox) -> bool {
+    (kind(sandbox) == Some(DriverOperationKind::Start)
+        && provisioning_deadline::driver_operation_pending(sandbox))
+        || restart_start_pending(sandbox)
+}
+
 pub(super) fn restart_start_pending(sandbox: &Sandbox) -> bool {
     kind(sandbox) == Some(DriverOperationKind::Restart)
         && provisioning_deadline::driver_operation_pending(sandbox)

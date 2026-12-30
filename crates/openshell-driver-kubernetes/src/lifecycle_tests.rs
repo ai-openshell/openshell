@@ -116,6 +116,9 @@ mod lifecycle_reconciliation {
                 "read-error",
                 "lookup-read-error",
                 "fence-read-error",
+                "pvc-read-error",
+                "pvc-denied",
+                "pvc-replaced",
                 "shared-disconnected",
                 "deleting",
             ] {
@@ -152,6 +155,17 @@ mod lifecycle_reconciliation {
                         serde_json::json!("rt-0123456789abcdef0123456789abcdef"),
                     );
                 }
+                if case.starts_with("pvc-") {
+                    annotations.insert(
+                        crate::resource_admission::IDENTITIES.into(),
+                        serde_json::json!({"PersistentVolumeClaim/openshell/data":"pvc-uid"})
+                            .to_string()
+                            .into(),
+                    );
+                    object["spec"]["podTemplate"]["spec"]["volumes"].as_array_mut().unwrap().push(
+                        serde_json::json!({"name":"data", "persistentVolumeClaim":{"claimName":"data"}}),
+                    );
+                }
                 let fail_read = Arc::new(std::sync::atomic::AtomicBool::new(true));
                 let fail_once = fail_read.clone();
                 object["status"] = serde_json::json!({"conditions": [{"type": "Ready", "status": "True", "observedGeneration": 2}]});
@@ -177,6 +191,24 @@ mod lifecycle_reconciliation {
                                 code = http::StatusCode::INTERNAL_SERVER_ERROR;
                             }
                             serde_json::json!({"apiVersion": format!("{SANDBOX_GROUP}/{version}"), "kind": "SandboxList", "items": [object.clone()]})
+                        } else if path.ends_with("/persistentvolumeclaims/data") {
+                            assert!(
+                                request.headers()["accept"]
+                                    .to_str()
+                                    .unwrap()
+                                    .contains("PartialObjectMetadata")
+                            );
+                            if case == "pvc-read-error"
+                                && fail_once.swap(false, std::sync::atomic::Ordering::SeqCst)
+                            {
+                                code = http::StatusCode::SERVICE_UNAVAILABLE;
+                                serde_json::json!({"apiVersion":"v1", "kind":"Status", "status":"Failure", "code":503, "reason":"ServiceUnavailable", "message":"temporary metadata lookup failure"})
+                            } else {
+                                serde_json::json!({"apiVersion":"meta.k8s.io/v1", "kind":"PartialObjectMetadata", "metadata":{
+                                    "name":"data", "namespace":"openshell", "uid":if case=="pvc-replaced" {"other-pvc"} else {"pvc-uid"},
+                                    "labels":{"openshell.ai/sandbox-attachable":"true", "openshell.ai/sandbox-attachable-workspace":if case=="pvc-denied" {"other-workspace"} else {"team-a"}}
+                                }})
+                            }
                         } else if path.ends_with("/pods/sandbox-cr") {
                             if case == "read-error"
                                 && fail_once.swap(false, std::sync::atomic::Ordering::SeqCst)
@@ -202,7 +234,7 @@ mod lifecycle_reconciliation {
                     },
                 );
                 let mut driver = test_driver(Client::new(service, "openshell"));
-                driver.config.resource_admission.enabled = false;
+                driver.config.resource_admission.enabled = case.starts_with("pvc-");
                 driver.sandbox_api_version.set(version).unwrap();
                 let authentication =
                     serde_json::to_vec(&scheduled_generation(&driver).launch_authentication)
@@ -222,11 +254,15 @@ mod lifecycle_reconciliation {
                     );
                 } else {
                     let error = result.expect_err("unverified generation must not be adopted");
+                    if matches!(case, "pvc-denied" | "pvc-replaced") {
+                        assert!(matches!(&error, KubernetesDriverError::Precondition(_)));
+                    }
                     if matches!(
                         case,
                         "read-error"
                             | "lookup-read-error"
                             | "fence-read-error"
+                            | "pvc-read-error"
                             | "shared-disconnected"
                     ) {
                         let status: tonic::Status =
@@ -244,7 +280,7 @@ mod lifecycle_reconciliation {
                     }
                     if matches!(
                         case,
-                        "read-error" | "lookup-read-error" | "fence-read-error"
+                        "read-error" | "lookup-read-error" | "fence-read-error" | "pvc-read-error"
                     ) {
                         assert!(!fail_read.load(std::sync::atomic::Ordering::SeqCst));
                         assert_eq!(
