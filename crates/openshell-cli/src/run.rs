@@ -5390,6 +5390,7 @@ pub async fn sandbox_stop(
         println!("{} Sandbox {name} already finished", "✓".green().bold());
         return Ok(());
     }
+    report_lifecycle_in_progress(&sandbox);
     wait_for_lifecycle_phase(&mut client, sandbox, SandboxPhase::Stopped).await?;
     println!("{} Stopped sandbox {name}", "✓".green().bold());
     Ok(())
@@ -5416,6 +5417,7 @@ pub async fn sandbox_start(
         .into_inner()
         .sandbox
         .ok_or_else(|| miette!("gateway returned no sandbox after start"))?;
+    report_lifecycle_in_progress(&sandbox);
     wait_for_lifecycle_phase(&mut client, sandbox, SandboxPhase::Ready).await?;
     println!("{} Started sandbox {name}", "✓".green().bold());
     Ok(())
@@ -5441,6 +5443,7 @@ pub async fn sandbox_suspend(
         .into_inner()
         .sandbox
         .ok_or_else(|| miette!("gateway returned no sandbox after suspend"))?;
+    report_lifecycle_in_progress(&sandbox);
     wait_for_lifecycle_phase(&mut client, sandbox, SandboxPhase::Suspended).await?;
     if let Ok(stopped) = stop_forwards_for_sandbox(workspace, name) {
         for port in stopped {
@@ -5476,9 +5479,23 @@ pub async fn sandbox_resume(
         .into_inner()
         .sandbox
         .ok_or_else(|| miette!("gateway returned no sandbox after resume"))?;
+    report_lifecycle_in_progress(&sandbox);
     wait_for_lifecycle_phase(&mut client, sandbox, SandboxPhase::Ready).await?;
     println!("{} Resumed sandbox {name}", "✓".green().bold());
     Ok(())
+}
+
+fn report_lifecycle_in_progress(sandbox: &Sandbox) {
+    let operation = match SandboxPhase::try_from(sandbox.phase()) {
+        Ok(SandboxPhase::Starting) => "starting",
+        Ok(SandboxPhase::Stopping) => "stopping",
+        Ok(SandboxPhase::Suspending) => "suspending",
+        _ => return,
+    };
+    eprintln!(
+        "Sandbox {} is already {operation}; waiting for completion",
+        sandbox.object_name()
+    );
 }
 
 /// Whether `phase` means a lifecycle wait for `target` can no longer succeed

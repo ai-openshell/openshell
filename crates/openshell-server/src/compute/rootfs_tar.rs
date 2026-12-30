@@ -36,6 +36,12 @@ const STAGING_DIR_PREFIX: &str = "req-";
 const PENDING_DRIVER_MARKER: &str = ".driver-request-pending";
 const MAX_STAGED_FILE_NAME_LEN: usize = 128;
 
+#[cfg(test)]
+type DispatchPause = (
+    std::sync::Arc<tokio::sync::Notify>,
+    std::sync::Arc<tokio::sync::Semaphore>,
+);
+
 /// `driver_config.<driver>` key the CLI sets to redeem a staging slot.
 pub const STAGING_TOKEN_FIELD: &str = "rootfs_tar_staging_token";
 /// `driver_config.<driver>` key the gateway substitutes for the driver. Callers
@@ -77,6 +83,9 @@ struct StagingEntry {
 pub struct StagedRootfsTar {
     path: PathBuf,
     dir: Option<PathBuf>,
+    dispatch: Option<std::sync::Arc<super::provisioning_operation::DispatchEvidence>>,
+    #[cfg(test)]
+    dispatch_pause: Option<DispatchPause>,
 }
 
 impl StagedRootfsTar {
@@ -86,12 +95,18 @@ impl StagedRootfsTar {
 
     /// Hand the directory to the driver, which removes it after staging.
     pub fn disarm(&mut self) {
+        self.dispatch = super::provisioning_operation::DispatchEvidence::current();
         self.dir = None;
     }
 
     /// Protect this input from the orphan sweep before dispatch. The armed
     /// guard still removes it if dispatch is rejected before the driver runs.
     pub async fn prepare_dispatch(&self) -> Result<(), Status> {
+        #[cfg(test)]
+        if let Some((entered, release)) = self.dispatch_pause.as_ref() {
+            entered.notify_one();
+            release.acquire().await.unwrap().forget();
+        }
         let directory = self
             .dir
             .as_ref()
@@ -121,6 +136,14 @@ impl StagedRootfsTar {
 
 impl Drop for StagedRootfsTar {
     fn drop(&mut self) {
+        if self.dir.is_none()
+            && self
+                .dispatch
+                .as_ref()
+                .is_some_and(|dispatch| !dispatch.may_have_been_submitted())
+        {
+            self.dir = self.path.parent().map(Path::to_path_buf);
+        }
         let Some(dir) = self.dir.take() else {
             return;
         };
@@ -155,6 +178,8 @@ pub struct RootfsTarStagingRegistry {
     max_bytes: u64,
     entries: Mutex<HashMap<String, StagingEntry>>,
     ttl: Duration,
+    #[cfg(test)]
+    dispatch_pause: Mutex<Option<DispatchPause>>,
 }
 
 impl RootfsTarStagingRegistry {
@@ -168,7 +193,19 @@ impl RootfsTarStagingRegistry {
             max_bytes,
             entries: Mutex::new(HashMap::new()),
             ttl,
+            #[cfg(test)]
+            dispatch_pause: Mutex::new(None),
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn pause_dispatch(&self) -> std::sync::Arc<tokio::sync::Notify> {
+        let entered = std::sync::Arc::new(tokio::sync::Notify::new());
+        *self.dispatch_pause.lock().unwrap() = Some((
+            entered.clone(),
+            std::sync::Arc::new(tokio::sync::Semaphore::new(0)),
+        ));
+        entered
     }
 
     /// Registry for a driver that does not accept rootfs tar sources.
@@ -292,6 +329,9 @@ impl RootfsTarStagingRegistry {
         Ok(StagedRootfsTar {
             path: entry.file,
             dir: Some(entry.dir),
+            dispatch: None,
+            #[cfg(test)]
+            dispatch_pause: self.dispatch_pause.lock().unwrap().clone(),
         })
     }
 

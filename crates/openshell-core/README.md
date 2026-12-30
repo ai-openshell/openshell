@@ -137,3 +137,12 @@ runtime identity as the workload reference. The implementation decides the
 assertion's format and how it is verified. The interface reports the sanitized
 `TokenGrantFailure`, and `SandboxIdentityAssertion` omits the token from `Debug`
 output. `openshell-spire` implements the interface.
+
+## Compute operation outcomes
+
+A compute driver reports `ComputeDriverError::OutcomeUnknown` when it cannot
+resolve an operation that may already have committed. Its gRPC status preserves
+the `openshell-compute-outcome-unknown` metadata marker. The gateway keeps the
+matching provisioning operation pending so recovery can retry its original
+identity and generation. Ordinary definitive driver errors still settle the
+operation. Do not use this outcome to retry a non-idempotent CREATE.

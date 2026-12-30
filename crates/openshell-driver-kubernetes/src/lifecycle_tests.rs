@@ -105,6 +105,203 @@ mod sandbox_deletion {
 mod lifecycle_reconciliation {
     use super::*;
 
+    #[tokio::test]
+    async fn completed_start_retry_adopts_only_the_verified_ready_generation() {
+        for version in [SANDBOX_VERSION_V1ALPHA1, SANDBOX_VERSION_V1BETA1] {
+            for case in [
+                "valid",
+                "workload-replaced",
+                "supervisor-replaced",
+                "resource-replaced",
+                "read-error",
+                "lookup-read-error",
+                "fence-read-error",
+                "pvc-read-error",
+                "pvc-denied",
+                "pvc-replaced",
+                "shared-disconnected",
+                "deleting",
+            ] {
+                let mut object = restarted_snapshot(version);
+                object["metadata"]["generation"] = serde_json::json!(2);
+                if case == "deleting" {
+                    object["metadata"]["deletionTimestamp"] =
+                        serde_json::json!("2026-12-30T12:00:00Z");
+                }
+                let annotations = object["metadata"]["annotations"].as_object_mut().unwrap();
+                for key in [
+                    ANNOTATION_SANDBOX_RUNTIME_BOOTSTRAPPING,
+                    ANNOTATION_SANDBOX_RUNTIME_BOOTSTRAP_OPERATION,
+                    ANNOTATION_SANDBOX_RUNTIME_BOOTSTRAP_PHASE,
+                    ANNOTATION_SANDBOX_RUNTIME_BOOTSTRAP_STARTED_AT,
+                ] {
+                    annotations.remove(key);
+                }
+                annotations.insert(
+                    ANNOTATION_SANDBOX_RUNTIME_GENERATION.into(),
+                    serde_json::json!("generation-1"),
+                );
+                annotations.insert(
+                    ANNOTATION_SANDBOX_RUNTIME_WORKLOAD_UID.into(),
+                    serde_json::json!("workload-uid"),
+                );
+                if case == "shared-disconnected" {
+                    annotations.insert(
+                        ANNOTATION_SUPERVISOR_TOPOLOGY.into(),
+                        serde_json::json!("gateway"),
+                    );
+                    annotations.insert(
+                        ANNOTATION_SUPERVISOR_SESSION.into(),
+                        serde_json::json!("rt-0123456789abcdef0123456789abcdef"),
+                    );
+                }
+                if case.starts_with("pvc-") {
+                    annotations.insert(
+                        crate::resource_admission::IDENTITIES.into(),
+                        serde_json::json!({"PersistentVolumeClaim/openshell/data":"pvc-uid"})
+                            .to_string()
+                            .into(),
+                    );
+                    object["spec"]["podTemplate"]["spec"]["volumes"].as_array_mut().unwrap().push(
+                        serde_json::json!({"name":"data", "persistentVolumeClaim":{"claimName":"data"}}),
+                    );
+                }
+                let fail_read = Arc::new(std::sync::atomic::AtomicBool::new(true));
+                let fail_once = fail_read.clone();
+                object["status"] = serde_json::json!({"conditions": [{"type": "Ready", "status": "True", "observedGeneration": 2}]});
+                let recorded = Arc::new(std::sync::Mutex::new(Vec::new()));
+                let requests = recorded.clone();
+                let service = tower::service_fn(
+                    move |request: http::Request<kube::client::Body>| {
+                        assert_eq!(
+                            request.method(),
+                            http::Method::GET,
+                            "same-generation recovery must not suspend or replace resources"
+                        );
+                        requests
+                            .lock()
+                            .unwrap()
+                            .push(request.uri().path().to_string());
+                        let path = request.uri().path();
+                        let mut code = http::StatusCode::OK;
+                        let body = if path.ends_with("/sandboxes") {
+                            if case == "lookup-read-error"
+                                && fail_once.swap(false, std::sync::atomic::Ordering::SeqCst)
+                            {
+                                code = http::StatusCode::INTERNAL_SERVER_ERROR;
+                            }
+                            serde_json::json!({"apiVersion": format!("{SANDBOX_GROUP}/{version}"), "kind": "SandboxList", "items": [object.clone()]})
+                        } else if path.ends_with("/persistentvolumeclaims/data") {
+                            assert!(
+                                request.headers()["accept"]
+                                    .to_str()
+                                    .unwrap()
+                                    .contains("PartialObjectMetadata")
+                            );
+                            if case == "pvc-read-error"
+                                && fail_once.swap(false, std::sync::atomic::Ordering::SeqCst)
+                            {
+                                code = http::StatusCode::SERVICE_UNAVAILABLE;
+                                serde_json::json!({"apiVersion":"v1", "kind":"Status", "status":"Failure", "code":503, "reason":"ServiceUnavailable", "message":"temporary metadata lookup failure"})
+                            } else {
+                                serde_json::json!({"apiVersion":"meta.k8s.io/v1", "kind":"PartialObjectMetadata", "metadata":{
+                                    "name":"data", "namespace":"openshell", "uid":if case=="pvc-replaced" {"other-pvc"} else {"pvc-uid"},
+                                    "labels":{"openshell.ai/sandbox-attachable":"true", "openshell.ai/sandbox-attachable-workspace":if case=="pvc-denied" {"other-workspace"} else {"team-a"}}
+                                }})
+                            }
+                        } else if path.ends_with("/pods/sandbox-cr") {
+                            if case == "read-error"
+                                && fail_once.swap(false, std::sync::atomic::Ordering::SeqCst)
+                            {
+                                code = http::StatusCode::INTERNAL_SERVER_ERROR;
+                            }
+                            serde_json::json!({"apiVersion":"v1", "kind":"Pod", "metadata":{"name":"sandbox-cr", "uid":if case == "workload-replaced" {"replacement"} else {"workload-uid"}}, "status":{"phase":"Running", "conditions":[{"type":"Ready","status":"True"}]}})
+                        } else if path.ends_with("/pods/os-supervisor-sandbox-1") {
+                            serde_json::json!({"apiVersion":"v1", "kind":"Pod", "metadata":{"name":"os-supervisor-sandbox-1", "uid":if case == "supervisor-replaced" {"replacement"} else {"new-supervisor-uid"}}, "status":{"phase":"Running", "conditions":[{"type":"Ready","status":"True"}]}})
+                        } else if path.contains("/services/") {
+                            serde_json::json!({"apiVersion":"v1", "kind":"Service", "metadata":{"name":"boundary"}})
+                        } else if path.contains("/networkpolicies/") {
+                            if case == "fence-read-error"
+                                && fail_once.swap(false, std::sync::atomic::Ordering::SeqCst)
+                            {
+                                code = http::StatusCode::INTERNAL_SERVER_ERROR;
+                            }
+                            serde_json::json!({"apiVersion":"networking.k8s.io/v1", "kind":"NetworkPolicy", "metadata":{"name":"fence"}})
+                        } else {
+                            panic!("unexpected adoption request {path}");
+                        };
+                        async move { Ok::<_, std::convert::Infallible>(kube_test_response(code, body)) }
+                    },
+                );
+                let mut driver = test_driver(Client::new(service, "openshell"));
+                driver.config.resource_admission.enabled = case.starts_with("pvc-");
+                driver.sandbox_api_version.set(version).unwrap();
+                let authentication =
+                    serde_json::to_vec(&scheduled_generation(&driver).launch_authentication)
+                        .unwrap();
+                let expected = if case == "resource-replaced" {
+                    "kubernetes://openshell/other-cr/old-supervisor-uid"
+                } else {
+                    "kubernetes://openshell/cr-uid/old-supervisor-uid"
+                };
+                let result = driver
+                    .start_sandbox("sandbox-1", "generation-1", &authentication, expected)
+                    .await;
+                if case == "valid" {
+                    assert_eq!(
+                        result.unwrap(),
+                        "kubernetes://openshell/cr-uid/new-supervisor-uid"
+                    );
+                } else {
+                    let error = result.expect_err("unverified generation must not be adopted");
+                    if matches!(case, "pvc-denied" | "pvc-replaced") {
+                        assert!(matches!(&error, KubernetesDriverError::Precondition(_)));
+                    }
+                    if matches!(
+                        case,
+                        "read-error"
+                            | "lookup-read-error"
+                            | "fence-read-error"
+                            | "pvc-read-error"
+                            | "shared-disconnected"
+                    ) {
+                        let status: tonic::Status =
+                            openshell_core::ComputeDriverError::from(error).into();
+                        assert!(openshell_core::ComputeDriverError::outcome_is_unknown(
+                            &status
+                        ));
+                        // Metadata is the contract across a launched-driver RPC.
+                        let mut headers = http::HeaderMap::new();
+                        status.add_header(&mut headers).unwrap();
+                        let transported = tonic::Status::from_header_map(&headers).unwrap();
+                        assert!(openshell_core::ComputeDriverError::outcome_is_unknown(
+                            &transported
+                        ));
+                    }
+                    if matches!(
+                        case,
+                        "read-error" | "lookup-read-error" | "fence-read-error" | "pvc-read-error"
+                    ) {
+                        assert!(!fail_read.load(std::sync::atomic::Ordering::SeqCst));
+                        assert_eq!(
+                            driver
+                                .start_sandbox(
+                                    "sandbox-1",
+                                    "generation-1",
+                                    &authentication,
+                                    expected
+                                )
+                                .await
+                                .unwrap(),
+                            "kubernetes://openshell/cr-uid/new-supervisor-uid"
+                        );
+                    }
+                }
+                assert!(!recorded.lock().unwrap().is_empty());
+            }
+        }
+    }
+
     // Availability reads run concurrently. Match pending responses by path
     // rather than assuming tokio::join! polls its branches in a fixed order.
     fn read_only_driver(steps: Vec<KubeTestStep>) -> ScriptedDriver {
@@ -523,20 +720,15 @@ mod lifecycle_reconciliation {
                 driver.reconcile_sandbox_runtime_resources().await;
                 assert_eq!(mutations(&requests), vec![], "{version} {operation}");
 
-                // The same claim gone stale makes the same reads and then
-                // writes, so the fresh claim reached the Preparing arm rather
-                // than stopping on an unmodeled request.
+                // An older timestamp does not prove that another gateway
+                // stopped working. It must make the same reads and no writes.
                 let (driver, stale_requests) = other_replica_driver(
                     version,
                     vec![claimed_snapshot(version, operation, stale_claim_started_at_ms())],
                 );
                 driver.reconcile_sandbox_runtime_resources().await;
-                let mut stale_requests = stale_requests.lock().unwrap().clone();
-                let stale_write = stale_requests.pop();
-                assert!(
-                    stale_write.is_some_and(|(method, _)| method != http::Method::GET),
-                    "{version} {operation}"
-                );
+                assert!(mutations(&stale_requests).is_empty(), "{version} {operation}");
+                let stale_requests = stale_requests.lock().unwrap().clone();
                 assert_eq!(
                     *requests.lock().unwrap(),
                     stale_requests,
@@ -569,29 +761,19 @@ mod lifecycle_reconciliation {
         }
     }
 
-    // The same claim, abandoned past the grace period, is reaped: a stale
-    // restart is suspended and a stale create is deleted.
+    // An explicitly recorded create failure can be reclaimed after its display
+    // hold. Restart faults are still handled by namespace-fence enforcement.
     #[tokio::test]
-    async fn reconciliation_reaps_a_stale_bootstrap() {
+    async fn reconciliation_reaps_a_recorded_create_failure() {
         let started_at_ms = stale_claim_started_at_ms();
         for version in [SANDBOX_VERSION_V1ALPHA1, SANDBOX_VERSION_V1BETA1] {
-            let sandbox =
-                format!("/apis/agents.x-k8s.io/{version}/namespaces/openshell/sandboxes/sandbox-cr");
-            for (operation, method) in [
-                ("create", http::Method::DELETE),
-                ("restart", http::Method::PATCH),
-            ] {
-                let (driver, requests) = other_replica_driver(
-                    version,
-                    vec![claimed_snapshot(version, operation, started_at_ms)],
-                );
-                driver.reconcile_sandbox_runtime_resources().await;
-                assert_eq!(
-                    mutations(&requests),
-                    vec![(method, sandbox.clone())],
-                    "{version} {operation}"
-                );
-            }
+            let sandbox = format!("/apis/agents.x-k8s.io/{version}/namespaces/openshell/sandboxes/sandbox-cr");
+            let mut failed = claimed_snapshot(version, "create", started_at_ms);
+            failed["metadata"]["annotations"][ANNOTATION_SANDBOX_RUNTIME_LAUNCH_FAILURE] = serde_json::json!("launch failed");
+            failed["metadata"]["annotations"][ANNOTATION_SANDBOX_RUNTIME_LAUNCH_FAILED_AT] = serde_json::json!(started_at_ms.to_string());
+            let (driver, requests) = other_replica_driver(version, vec![failed]);
+            driver.reconcile_sandbox_runtime_resources().await;
+            assert_eq!(mutations(&requests), vec![(http::Method::DELETE, sandbox)], "{version}");
         }
     }
 

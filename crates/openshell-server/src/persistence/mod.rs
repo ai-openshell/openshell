@@ -779,6 +779,29 @@ impl Store {
         )
     }
 
+    /// Replace a payload, or delete it with `None`, only while both version
+    /// and payload still match. Payload identity fences delete/recreate at
+    /// resource version one, which version-only CAS cannot distinguish.
+    pub(crate) async fn compare_exchange_payload(
+        &self,
+        object_type: &str,
+        id: &str,
+        expected_version: u64,
+        expected_payload: &[u8],
+        replacement: Option<&[u8]>,
+    ) -> PersistenceResult<u64> {
+        store_dispatch_traced!(
+            self.compare_exchange_payload(
+                object_type,
+                id,
+                expected_version,
+                expected_payload,
+                replacement
+            ),
+            object_type
+        )
+    }
+
     /// Apply conditional writes to several objects all together or not at
     /// all, in one transaction on one connection. A create whose object or
     /// name exists fails the group with `UniqueViolation`. A version check,

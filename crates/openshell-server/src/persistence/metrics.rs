@@ -60,6 +60,7 @@ fn object_label(object_type: &str) -> &'static str {
         "supervisor_service_installation" => "supervisor_service_installation",
         "service_endpoint" => "service_endpoint",
         "reconciler_lease" => "reconciler_lease",
+        "sandbox_lifecycle_claim" => "sandbox_lifecycle_claim",
         "warm_pool_journal" => "warm_pool_journal",
         "mutation_admission_v1" => "mutation_admission_v1",
         "mutation_admission_count_v1" => "mutation_admission_count_v1",

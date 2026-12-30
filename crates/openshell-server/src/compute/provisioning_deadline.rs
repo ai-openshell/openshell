@@ -588,7 +588,11 @@ impl super::ComputeRuntime {
                                 .is_none_or(|t| t <= now_ms)
                     })
             {
-                let Some(gate) = self.lifecycle_gates.try_lock_for(&record.id) else {
+                let Some(gate) = self
+                    .try_lifecycle_guard(&record.id)
+                    .await
+                    .map_err(|error| error.to_string())?
+                else {
                     continue;
                 };
                 let runtime = self.clone();
@@ -698,7 +702,10 @@ impl super::ComputeRuntime {
         use openshell_core::proto::compute::v1::StopSandboxRequest;
         use openshell_core::{ObjectId, ObjectName};
         let current = {
-            let _sandbox_guard = self.lock_sandbox_for_lifecycle(lifecycle_guard).await;
+            let _sandbox_guard = self
+                .lock_sandbox_for_lifecycle(lifecycle_guard)
+                .await
+                .map_err(|error| error.to_string())?;
             self.store
                 .get_message::<Sandbox>(expired.object_id())
                 .await
@@ -733,6 +740,13 @@ impl super::ComputeRuntime {
         if record.timeout_time.is_none() || record.cleanup_completed_time.is_some() {
             return Ok(());
         }
+        // An abandoned START must first resolve its original generation.
+        // Stopping its Ready replacement here would make the idempotent retry
+        // recreate compute just to stop it again. Recovery keeps Error/expiry
+        // intact and settles START before re-entering this cleanup path.
+        if super::provisioning_operation::start_pending(expired) {
+            return Ok(());
+        }
         // A stop can observe NotFound before an in-flight create materializes
         // compute. Even if that create finishes before the final read below,
         // only a later stop issued after settlement can complete cleanup.
@@ -751,7 +765,10 @@ impl super::ComputeRuntime {
         // Cross-replica cleanup claim. A replacement leader waits longer than
         // the bounded driver call before retrying an interrupted reclamation.
         {
-            let _sandbox_guard = self.lock_sandbox_for_lifecycle(lifecycle_guard).await;
+            let _sandbox_guard = self
+                .lock_sandbox_for_lifecycle(lifecycle_guard)
+                .await
+                .map_err(|error| error.to_string())?;
             self.store
                 .update_message_cas::<Sandbox, _>(
                     expired.object_id(),
@@ -793,7 +810,10 @@ impl super::ComputeRuntime {
         let reclaimed = !pending_before_stop
             && (matches!(&result, Ok(Ok(_)))
                 || matches!(&result, Ok(Err(error)) if error.code() == tonic::Code::NotFound));
-        let _sandbox_guard = self.lock_sandbox_for_lifecycle(lifecycle_guard).await;
+        let _sandbox_guard = self
+            .lock_sandbox_for_lifecycle(lifecycle_guard)
+            .await
+            .map_err(|error| error.to_string())?;
         let Some(current) = self
             .store
             .get_message::<Sandbox>(&sandbox_id)

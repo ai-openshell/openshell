@@ -848,3 +848,51 @@ sum(rate(openshell_log_forward_records_total{outcome!="sent"}[5m]))
 ### Deprecated gateway history
 
 Only `PushSandboxLogs` ingestion creates compatibility buffers. `openshell_gateway_legacy_log_sandboxes` counts retained sandbox histories and `openshell_gateway_legacy_log_buffer_bytes` reports their encoded record bytes, excluding container and broadcast overhead. `openshell_gateway_legacy_log_records_total{kind}` counts retained log/event appends, and `openshell_gateway_legacy_log_reads_total{operation}` counts history/watch reads. `openshell_gateway_legacy_log_push_streams_total` counts opened ingestion streams. `openshell_gateway_legacy_log_dropped_total{reason}` counts oversize records and batch truncation; `openshell_gateway_legacy_log_evictions_total{reason}` counts whole histories evicted for `capacity` or retired on `upgrade`. These counters have no sandbox labels. Gateway buffers are memory-only; supervisor logging metrics describe the separate supervisor-owned path.
+
+## Sandbox lifecycle ownership
+
+Each sandbox lifecycle operation holds a renewable CAS lease in the shared
+objects table, alongside its process-local gate. Claims use a 30-second TTL
+and renew every 10 seconds without holding a database connection across driver
+I/O. Requests, startup recovery, automatic restarts, configuration updates, and
+cleanup acquire the same keyed claim. Duplicate requests observe the active
+transition; conflicting requests report its sandbox state. A clean-start retry
+after failed resume compensation waits for the STOP lease to release and then
+rechecks the record before dispatch.
+
+Deletion during provisioning waits for the active CREATE lease before taking
+ownership; it does not require readiness. Admission remains bounded, and an
+unresolved driver operation still blocks destructive cleanup after lease loss.
+An interrupted CREATE clears its exact pending operation only when local
+dispatch evidence proves it was never submitted, including cancellation during
+the remote adapter's admission handshake. Its unused staged archive is then
+reclaimed. A CREATE with an unknown submission outcome retains the interlock
+and archive protection. A START that falls back to CREATE records that stage
+before dispatch. Recovery keeps its exact pending operation protected while
+CREATE remains unresolved, including after timeout and ownership handoff.
+
+Automatic restarts record replacement START intent before dispatch so peers
+replay that stage with the same operation and runtime generation, including
+after readiness, without stopping the replacement. Inconclusive adoption keeps
+its pending operation for another sweep. A verified runtime binding and START
+settlement are written together, so a cleared interlock cannot expose the
+predecessor binding. Expired attempts retain their timed-out Error state while
+recovery resolves the original pending START. Cleanup waits for that settlement
+before stopping the replacement; pending CREATEs remain protected.
+A sweep waits up to 10 seconds per transition, then lets its claimed worker
+continue in the background within a separate five-minute execution budget,
+extended when needed to honor
+a persisted START deadline. Ownership loss still cancels driver work;
+execution timeout retains the transition for retry. Later sweeps
+skip its live claim. Local startup queues contended candidates behind the other
+sandboxes and rechecks persisted running intent on each retry.
+
+Gateway shutdown closes admission, interrupts local driver calls, and releases
+remote-compute claims before draining connections. Recovery periodically retries
+abandoned transitions, retaining start identity and intent. A crash leaves its
+claim until TTL expiry. Local compute drivers retain their stop-on-shutdown
+behavior. Lease loss never counts as a known driver response: unresolved creates
+retain their pending-operation interlock, including uploaded archive ownership.
+An already-submitted remote call may still complete after ownership changes;
+leases coordinate dispatch but do not provide driver-side fencing. All gateway
+replicas must support claims before this coordination is effective.

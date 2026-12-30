@@ -457,7 +457,10 @@ impl ComputeRuntime {
         workspace: &str,
         sandbox_id: &str,
     ) -> PersistenceResult<(SandboxLifecycleGuard, MutationGuard)> {
-        let lifecycle_guard = self.lifecycle_gates.lock_for(sandbox_id).await;
+        let lifecycle_guard = self
+            .lifecycle_guard(sandbox_id)
+            .await
+            .map_err(|error| PersistenceError::Unavailable(error.message().to_string()))?;
         let mutation_guard = self
             .mutation_guard(MutationScope::sandbox(workspace, sandbox_id))
             .await?;
@@ -472,7 +475,10 @@ impl ComputeRuntime {
         sandbox_id: &str,
         parent_id: &str,
     ) -> PersistenceResult<(SandboxLifecycleGuard, MutationGuard)> {
-        let lifecycle_guard = self.lifecycle_gates.lock_for(sandbox_id).await;
+        let lifecycle_guard = self
+            .lifecycle_guard(sandbox_id)
+            .await
+            .map_err(|error| PersistenceError::Unavailable(error.message().to_string()))?;
         let mutation_guard = self
             .mutation_guard(MutationScope::ChildSandbox {
                 workspace,
@@ -489,8 +495,11 @@ impl ComputeRuntime {
     pub(super) async fn lock_sandbox_for_lifecycle(
         &self,
         lifecycle_guard: &SandboxLifecycleGuard,
-    ) -> LocalMutationGuard {
-        self.lock_sandbox_local(&lifecycle_guard.sandbox_id).await
+    ) -> Result<LocalMutationGuard, tonic::Status> {
+        lifecycle_guard.ensure_owned()?;
+        let guard = self.lock_sandbox_local(&lifecycle_guard.sandbox_id).await;
+        lifecycle_guard.ensure_owned()?;
+        Ok(guard)
     }
 
     /// Lock for a sandbox delete, for code that holds its lifecycle gate.
@@ -509,9 +518,15 @@ impl ComputeRuntime {
         &self,
         lifecycle_guard: &SandboxLifecycleGuard,
     ) -> PersistenceResult<SandboxDeleteGuard> {
+        lifecycle_guard
+            .ensure_owned()
+            .map_err(|error| PersistenceError::Unavailable(error.message().to_string()))?;
         if !self.child_sandboxes_enabled {
             return Ok(SandboxDeleteGuard::Local {
-                _guard: self.lock_sandbox_for_lifecycle(lifecycle_guard).await,
+                _guard: self
+                    .lock_sandbox_for_lifecycle(lifecycle_guard)
+                    .await
+                    .map_err(|error| PersistenceError::Unavailable(error.message().to_string()))?,
             });
         }
         let sandbox_id = &lifecycle_guard.sandbox_id;
@@ -524,10 +539,16 @@ impl ComputeRuntime {
                         sandbox_id,
                     ))
                     .await?;
+                lifecycle_guard
+                    .ensure_owned()
+                    .map_err(|error| PersistenceError::Unavailable(error.message().to_string()))?;
                 Ok(SandboxDeleteGuard::Root { _guard: guard })
             }
             _ => Ok(SandboxDeleteGuard::Local {
-                _guard: self.lock_sandbox_for_lifecycle(lifecycle_guard).await,
+                _guard: self
+                    .lock_sandbox_for_lifecycle(lifecycle_guard)
+                    .await
+                    .map_err(|error| PersistenceError::Unavailable(error.message().to_string()))?,
             }),
         }
     }
@@ -1336,7 +1357,7 @@ mod tests {
                                 .lifecycle_gates
                                 .lock_for(&names.sandboxes[sandbox])
                                 .await;
-                            let _guard = runtime.lock_sandbox_for_lifecycle(&gate).await;
+                            let _guard = runtime.lock_sandbox_for_lifecycle(&gate).await.unwrap();
                             occupy(&local, &fleet, op, hold).await;
                         }
                     }
@@ -1497,7 +1518,7 @@ mod tests {
                         .unwrap(),
                 );
                 drop(guard);
-                drop(runtime.lock_sandbox_for_lifecycle(&gate).await);
+                drop(runtime.lock_sandbox_for_lifecycle(&gate).await.unwrap());
             }
         });
         allowed.await.expect("ordered acquisitions");

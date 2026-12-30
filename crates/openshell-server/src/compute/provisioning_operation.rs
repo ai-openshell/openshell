@@ -8,6 +8,10 @@
 //! complete, retrying, or deleting the only record of an unresolved request.
 
 use std::future::Future;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 use std::time::Duration;
 
 use openshell_core::{ObjectId, proto::Sandbox};
@@ -19,6 +23,130 @@ use super::{
     sandbox_resource_version, sandbox_runtime_generation,
 };
 use crate::persistence::PersistenceError;
+
+/// CREATE submission is recorded at the concrete driver call, after local
+/// archive preparation. The remote adapter refines this while awaiting its
+/// read-only admission handshake, before it can send CREATE.
+#[derive(Debug, Default)]
+pub(super) struct DispatchEvidence {
+    submitted: AtomicBool,
+    fallback_create: AtomicBool,
+    remote_preflight: AtomicBool,
+    remote_submitted: AtomicBool,
+}
+
+tokio::task_local! {
+    static DISPATCH: Arc<DispatchEvidence>;
+    pub(super) static RECOVERY_DEADLINE: tokio::time::Instant;
+}
+
+impl DispatchEvidence {
+    pub(super) fn current() -> Option<Arc<Self>> {
+        DISPATCH.try_with(Arc::clone).ok()
+    }
+
+    pub(super) fn may_have_been_submitted(&self) -> bool {
+        self.submitted.load(Ordering::Acquire)
+            && (!self.remote_preflight.load(Ordering::Acquire)
+                || self.remote_submitted.load(Ordering::Acquire))
+    }
+
+    pub(super) fn fallback_create() {
+        let _ =
+            DISPATCH.try_with(|evidence| evidence.fallback_create.store(true, Ordering::Release));
+    }
+
+    pub(super) fn submitted() {
+        let _ = DISPATCH.try_with(|evidence| evidence.submitted.store(true, Ordering::Release));
+    }
+
+    pub(super) fn remote_preflight() {
+        let _ =
+            DISPATCH.try_with(|evidence| evidence.remote_preflight.store(true, Ordering::Release));
+    }
+
+    pub(super) fn remote_submitted() {
+        let _ =
+            DISPATCH.try_with(|evidence| evidence.remote_submitted.store(true, Ordering::Release));
+    }
+}
+
+/// Internal dispatch intent is part of the opaque operation ID. This lets a
+/// successor resume an idempotent START without redispatching an unresolved
+/// CREATE (which can own an uploaded archive) or a compensating STOP.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum DriverOperationKind {
+    Create,
+    Start,
+    Stop,
+    Restart,
+}
+
+const START_CREATE_OPERATION: &str = "internal.openshell.ai/start-create-operation";
+
+const RESTART_START_OPERATION: &str = "internal.openshell.ai/restart-start-operation";
+
+pub(super) fn start_pending(sandbox: &Sandbox) -> bool {
+    (kind(sandbox) == Some(DriverOperationKind::Start)
+        && provisioning_deadline::driver_operation_pending(sandbox)
+        && !start_create_pending(sandbox))
+        || restart_start_pending(sandbox)
+}
+
+pub(super) fn start_create_pending(sandbox: &Sandbox) -> bool {
+    kind(sandbox) == Some(DriverOperationKind::Start)
+        && provisioning_deadline::driver_operation_pending(sandbox)
+        && sandbox.metadata.as_ref().is_some_and(|metadata| {
+            metadata
+                .annotations
+                .get(START_CREATE_OPERATION)
+                .map(String::as_str)
+                == operation_id(sandbox)
+        })
+}
+
+pub(super) fn restart_start_pending(sandbox: &Sandbox) -> bool {
+    kind(sandbox) == Some(DriverOperationKind::Restart)
+        && provisioning_deadline::driver_operation_pending(sandbox)
+        && sandbox.metadata.as_ref().is_some_and(|metadata| {
+            metadata
+                .annotations
+                .get(RESTART_START_OPERATION)
+                .map(String::as_str)
+                == operation_id(sandbox)
+        })
+}
+
+pub(super) fn mark_restart_start(sandbox: &mut Sandbox) {
+    if let Some(id) = operation_id(sandbox).map(str::to_owned) {
+        sandbox
+            .metadata
+            .get_or_insert_default()
+            .annotations
+            .insert(RESTART_START_OPERATION.into(), id);
+    }
+}
+
+impl DriverOperationKind {
+    fn prefix(self) -> &'static str {
+        match self {
+            Self::Create => "create",
+            Self::Start => "start",
+            Self::Stop => "stop",
+            Self::Restart => "restart",
+        }
+    }
+}
+
+pub(super) fn kind(sandbox: &Sandbox) -> Option<DriverOperationKind> {
+    match operation_id(sandbox)?.split_once(':')?.0 {
+        "create" => Some(DriverOperationKind::Create),
+        "start" => Some(DriverOperationKind::Start),
+        "stop" => Some(DriverOperationKind::Stop),
+        "restart" => Some(DriverOperationKind::Restart),
+        _ => None,
+    }
+}
 
 /// An attempt may contain several recovery operations on the same generation.
 /// Keep the last operation ID after settlement so a delayed callback cannot
@@ -63,14 +191,18 @@ fn same_launch(current: &Sandbox, starting: &Sandbox) -> bool {
 
 /// Called only inside a CAS that has checked the prior operation is settled.
 /// Legacy rows without an attempt retain their existing lifecycle contract.
-pub(super) fn claim_record(sandbox: &mut Sandbox) {
+pub(super) fn claim_record(sandbox: &mut Sandbox, kind: DriverOperationKind) {
+    if let Some(metadata) = sandbox.metadata.as_mut() {
+        metadata.annotations.remove(RESTART_START_OPERATION);
+        metadata.annotations.remove(START_CREATE_OPERATION);
+    }
     if let Some(record) = sandbox
         .status
         .as_mut()
         .and_then(|status| status.provisioning.as_mut())
     {
         record.driver_operation_pending = true;
-        record.driver_operation_id = uuid::Uuid::new_v4().to_string();
+        record.driver_operation_id = format!("{}:{}", kind.prefix(), uuid::Uuid::new_v4());
     }
 }
 
@@ -130,8 +262,18 @@ impl ComputeRuntime {
         starting: &Sandbox,
         operation: impl Future<Output = Result<T, Status>> + Send + 'static,
     ) -> Result<(T, Box<Sandbox>), ProvisioningOperationError> {
+        self.await_provisioning_operation_kind(starting, DriverOperationKind::Start, operation)
+            .await
+    }
+
+    pub(super) async fn await_provisioning_operation_kind<T: Send + 'static>(
+        &self,
+        starting: &Sandbox,
+        kind: DriverOperationKind,
+        operation: impl Future<Output = Result<T, Status>> + Send + 'static,
+    ) -> Result<(T, Box<Sandbox>), ProvisioningOperationError> {
         let claimed = self
-            .claim_provisioning_operation(starting)
+            .claim_provisioning_operation(starting, kind)
             .await
             .map_err(ProvisioningOperationError::Monitor)?;
         self.await_claimed_provisioning_operation(&claimed, operation)
@@ -145,16 +287,86 @@ impl ComputeRuntime {
         starting: &Sandbox,
         operation: impl Future<Output = Result<T, Status>> + Send + 'static,
     ) -> Result<(T, Box<Sandbox>), ProvisioningOperationError> {
+        self.await_claimed_provisioning_operation_with_runtime_identity(starting, operation, |_| {
+            Ok(None)
+        })
+        .await
+    }
+
+    /// Persist a recovered runtime binding in the same CAS that settles START.
+    pub(super) async fn await_claimed_provisioning_operation_with_runtime_identity<
+        T: Send + 'static,
+    >(
+        &self,
+        starting: &Sandbox,
+        operation: impl Future<Output = Result<T, Status>> + Send + 'static,
+        runtime_identity: impl FnOnce(&T) -> Result<Option<String>, Status> + Send + 'static,
+    ) -> Result<(T, Box<Sandbox>), ProvisioningOperationError> {
         let tracked = sandbox_provisioning_attempt_id(starting).is_some();
         let runtime = self.clone();
         let owned_attempt = starting.clone();
+        let ownership = self.driver.claim_for(starting.object_id());
+        // Spawned tasks do not inherit task locals. Retain the recovery
+        // deadline even if its monitor returns before the driver does.
+        let recovery_deadline = RECOVERY_DEADLINE.try_with(|deadline| *deadline).ok();
         // Dropping a JoinHandle detaches its task. Do not abort it on a monitor
         // error or deadline: the remote side may still commit the request.
         let worker = async move {
-            let result = operation.await;
+            // Keep one lease for the entire submitted operation, including
+            // multi-call restart/compensation and durable response settlement.
+            let evidence = Arc::new(DispatchEvidence::default());
+            let owner = ownership.as_ref();
+            let call = DISPATCH.scope(evidence.clone(), async move {
+                if let Some(claim) = owner {
+                    claim.run(operation).await
+                } else {
+                    operation.await
+                }
+            });
+            let result = if let Some(deadline) = recovery_deadline {
+                if let Ok(result) = tokio::time::timeout_at(deadline, call).await {
+                    result
+                } else {
+                    if let Some(claim) = ownership.as_ref() {
+                        claim.stop();
+                    }
+                    return Err(ProvisioningOperationError::Unsettled(
+                        Status::deadline_exceeded(
+                            "recovered driver operation exceeded its execution deadline; outcome remains unknown",
+                        ),
+                    ));
+                }
+            } else {
+                call.await
+            };
+            if let Err(status) = &result
+                && super::lifecycle_claim::is_ownership_lost(status)
+            {
+                if (kind(&owned_attempt) == Some(DriverOperationKind::Create)
+                    || evidence.fallback_create.load(Ordering::Acquire))
+                    && !evidence.may_have_been_submitted()
+                {
+                    runtime
+                        .settle_provisioning_operation(&owned_attempt, None)
+                        .await
+                        .map_err(ProvisioningOperationError::Monitor)?;
+                }
+                return Err(ProvisioningOperationError::Unsettled(status.clone()));
+            }
+            if let Err(status) = &result
+                && openshell_core::ComputeDriverError::outcome_is_unknown(status)
+            {
+                return Err(ProvisioningOperationError::Unsettled(status.clone()));
+            }
+            let binding = match &result {
+                Ok(response) => {
+                    runtime_identity(response).map_err(ProvisioningOperationError::Unsettled)?
+                }
+                Err(_) => None,
+            };
             let settled = if tracked {
                 let settled = runtime
-                    .settle_provisioning_operation(&owned_attempt)
+                    .settle_provisioning_operation(&owned_attempt, binding.as_deref())
                     .await
                     .map_err(ProvisioningOperationError::Monitor)?;
                 // Settlement records a known response even if another writer
@@ -211,7 +423,68 @@ impl ComputeRuntime {
         }
     }
 
-    async fn claim_provisioning_operation(&self, starting: &Sandbox) -> Result<Sandbox, Status> {
+    /// Arm a non-replayable CREATE stage without changing the START operation
+    /// or its generation. Peers must not infer CREATE completion from absence.
+    pub(super) async fn mark_start_create_operation(&self, owned: &Sandbox) -> Result<(), Status> {
+        DispatchEvidence::fallback_create();
+        for _ in 0..super::START_PHASE_CAS_RETRY_LIMIT {
+            let current = self
+                .store
+                .get_message::<Sandbox>(owned.object_id())
+                .await
+                .map_err(|error| Status::internal(error.to_string()))?
+                .ok_or_else(|| Status::aborted("sandbox removed before fallback CREATE"))?;
+            if !same_operation(&current, owned)
+                || !same_launch(&current, owned)
+                || kind(&current) != Some(DriverOperationKind::Start)
+                || !provisioning_deadline::driver_operation_pending(&current)
+            {
+                return Err(Status::aborted(
+                    "START operation changed before fallback CREATE",
+                ));
+            }
+            if provisioning_deadline::timed_out(&current) {
+                return Err(Status::deadline_exceeded(
+                    "provisioning expired before fallback CREATE",
+                ));
+            }
+            let id = operation_id(&current)
+                .expect("START operation checked")
+                .to_string();
+            match self
+                .store
+                .update_message_cas::<Sandbox, _>(
+                    owned.object_id(),
+                    sandbox_resource_version(&current),
+                    |sandbox| {
+                        sandbox
+                            .metadata
+                            .get_or_insert_default()
+                            .annotations
+                            .insert(START_CREATE_OPERATION.into(), id.clone());
+                    },
+                )
+                .await
+            {
+                Ok(updated) => {
+                    self.sandbox_index.update_from_sandbox(&updated);
+                    self.sandbox_watch_bus.notify(owned.object_id());
+                    return Ok(());
+                }
+                Err(PersistenceError::Conflict { .. }) => {}
+                Err(error) => return Err(Status::internal(error.to_string())),
+            }
+        }
+        Err(Status::aborted(
+            "sandbox kept changing before fallback CREATE",
+        ))
+    }
+
+    pub(super) async fn claim_provisioning_operation(
+        &self,
+        starting: &Sandbox,
+        kind: DriverOperationKind,
+    ) -> Result<Sandbox, Status> {
         let Some(attempt_id) = sandbox_provisioning_attempt_id(starting) else {
             // Legacy rows without an attempt do not gain a synthetic deadline.
             return Ok(starting.clone());
@@ -253,7 +526,7 @@ impl ComputeRuntime {
                 .update_message_cas::<Sandbox, _>(
                     starting.object_id(),
                     sandbox_resource_version(&current),
-                    claim_record,
+                    |sandbox| claim_record(sandbox, kind),
                 )
                 .await
             {
@@ -271,12 +544,18 @@ impl ComputeRuntime {
         ))
     }
 
-    async fn settle_provisioning_operation(&self, starting: &Sandbox) -> Result<Sandbox, Status> {
+    async fn settle_provisioning_operation(
+        &self,
+        starting: &Sandbox,
+        runtime_identity: Option<&str>,
+    ) -> Result<Sandbox, Status> {
         // Keep the observed response in this task across transient persistence
         // failures. A process crash still leaves the durable claim intact;
         // neither lease expiry nor backend absence can safely clear it.
         loop {
-            let result = self.try_settle_provisioning_operation(starting).await;
+            let result = self
+                .try_settle_provisioning_operation(starting, runtime_identity)
+                .await;
             match result {
                 Ok(settled) => return Ok(settled),
                 Err(error) if error.code() == tonic::Code::Aborted => return Err(error),
@@ -292,6 +571,7 @@ impl ComputeRuntime {
     async fn try_settle_provisioning_operation(
         &self,
         starting: &Sandbox,
+        runtime_identity: Option<&str>,
     ) -> Result<Sandbox, Status> {
         let current = self
             .store
@@ -302,6 +582,11 @@ impl ComputeRuntime {
         if !same_operation(&current, starting) {
             return Err(Status::aborted(
                 "provisioning attempt changed before driver settlement",
+            ));
+        }
+        if runtime_identity.is_some() && !same_launch(&current, starting) {
+            return Err(Status::aborted(
+                "runtime generation changed before binding settlement",
             ));
         }
         if !provisioning_deadline::driver_operation_pending(&current) {
@@ -315,6 +600,17 @@ impl ComputeRuntime {
                 starting.object_id(),
                 sandbox_resource_version(&current),
                 |sandbox| {
+                    if let Some(identity) = runtime_identity {
+                        let metadata = sandbox.metadata.get_or_insert_default();
+                        metadata.annotations.insert(
+                            super::COMPUTE_DRIVER_ANNOTATION.into(),
+                            self.configured_driver_name().into(),
+                        );
+                        metadata.annotations.insert(
+                            super::COMPUTE_RUNTIME_IDENTITY_ANNOTATION.into(),
+                            identity.into(),
+                        );
+                    }
                     if let Some(record) = sandbox
                         .status
                         .as_mut()

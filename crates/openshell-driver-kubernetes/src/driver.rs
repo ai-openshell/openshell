@@ -527,6 +527,8 @@ pub enum KubernetesDriverError {
     #[error("{0}")]
     Precondition(String),
     #[error("{0}")]
+    OutcomeUnknown(String),
+    #[error("{0}")]
     Message(String),
 }
 
@@ -719,6 +721,7 @@ impl From<KubernetesDriverError> for openshell_core::ComputeDriverError {
             KubernetesDriverError::StalePreparation => Self::Precondition(err.to_string()),
             KubernetesDriverError::InvalidArgument(m) => Self::InvalidArgument(m),
             KubernetesDriverError::Precondition(m) => Self::Precondition(m),
+            KubernetesDriverError::OutcomeUnknown(m) => Self::OutcomeUnknown(m),
             KubernetesDriverError::Message(m) => Self::Message(m),
         }
     }
@@ -741,6 +744,17 @@ fn admission_error(error: tonic::Status) -> KubernetesDriverError {
             KubernetesDriverError::Precondition(error.message().into())
         }
         _ => KubernetesDriverError::Message(error.message().into()),
+    }
+}
+
+// START may be resolving an earlier accepted operation. A failed read during
+// readmission cannot settle that operation as rejected.
+fn start_admission_error(error: tonic::Status) -> KubernetesDriverError {
+    match error.code() {
+        tonic::Code::Unavailable | tonic::Code::DeadlineExceeded | tonic::Code::Aborted => {
+            KubernetesDriverError::OutcomeUnknown(error.message().into())
+        }
+        _ => admission_error(error),
     }
 }
 const SANDBOX_RUNTIME_RECONCILE_INTERVAL: Duration = Duration::from_secs(30);
@@ -4908,6 +4922,66 @@ impl KubernetesComputeDriver {
         span_status.finish(result)
     }
 
+    async fn adopt_ready_runtime_generation(
+        &self,
+        sandbox_id: &str,
+        object: &DynamicObject,
+    ) -> Result<String, KubernetesDriverError> {
+        if object.metadata.deletion_timestamp.is_some() {
+            return Err(KubernetesDriverError::OutcomeUnknown(
+                "cannot adopt a deleting sandbox generation".into(),
+            ));
+        }
+        let namespace = object.metadata.namespace.as_deref().ok_or_else(|| {
+            KubernetesDriverError::Precondition("sandbox has no namespace".into())
+        })?;
+        let name = object
+            .metadata
+            .name
+            .as_deref()
+            .ok_or_else(|| KubernetesDriverError::Precondition("sandbox has no name".into()))?;
+        let (control, (workload, pod), supervisor) = tokio::join!(
+            generation_control_availability(
+                &self.client,
+                self.shared_supervisor.as_ref(),
+                namespace,
+                sandbox_id,
+                object
+            ),
+            sandbox_runtime_workload_pod(&self.client, namespace, name, object),
+            sandbox_runtime_supervisor_generation_matches(
+                &self.client,
+                namespace,
+                sandbox_id,
+                object
+            ),
+        );
+        if control != SandboxRuntimeControlAvailability::Available
+            || workload != SandboxRuntimeControlAvailability::Available
+            || supervisor != SandboxRuntimeControlAvailability::Available
+            || !pod.as_ref().is_some_and(|pod| {
+                sandbox_runtime_control_availability_from_pod(pod)
+                    == SandboxRuntimeControlAvailability::Available
+            })
+        {
+            return Err(KubernetesDriverError::OutcomeUnknown(
+                "cannot verify the running start generation; refusing to replace it during recovery".into(),
+            ));
+        }
+        let uid = object
+            .metadata
+            .uid
+            .as_deref()
+            .ok_or_else(|| KubernetesDriverError::Precondition("sandbox has no UID".into()))?;
+        let supervisor = match supervisor_placement(object)? {
+            SupervisorPlacement::Dedicated => {
+                required_sandbox_annotation(object, ANNOTATION_SANDBOX_RUNTIME_SUPERVISOR_UID)?
+            }
+            SupervisorPlacement::Shared { route } => route,
+        };
+        Ok(kubernetes_runtime_identity(namespace, uid, &supervisor))
+    }
+
     #[allow(clippy::similar_names)]
     async fn start_sandbox_runtime_generation(
         &self,
@@ -4927,18 +5001,28 @@ impl KubernetesComputeDriver {
         let lookup_api = self
             .supported_sandbox_api_for_lookup(self.client.clone())
             .await
-            .map_err(KubernetesDriverError::Message)?;
+            .map_err(KubernetesDriverError::OutcomeUnknown)?;
         let selector = self.sandbox_lookup_selector(sandbox_id);
         let objects = lookup_api
             .api
             .list(&ListParams::default().labels(&selector))
             .await
-            .map_err(KubernetesDriverError::from_kube)?
+            .map_err(|error| KubernetesDriverError::OutcomeUnknown(error.to_string()))?
             .items;
         let mut object = select_expected_sandbox_runtime(objects, &expected_runtime_identity)?;
         self.admit_stored_resources(&object)
             .await
-            .map_err(admission_error)?;
+            .map_err(start_admission_error)?;
+        // A retry of the same transition can arrive after reconciliation has
+        // removed its bootstrap marker. Adopt the verified live generation;
+        // fresh authentication alone must never restart that replacement.
+        if sandbox_runtime_generation(&object) == Some(generation.as_str())
+            && !sandbox_runtime_bootstrap_in_progress(&object)
+            && sandbox_runtime_should_run(&object)
+            && sandbox_runtime_runtime_is_ready(&object)
+        {
+            return Box::pin(self.adopt_ready_runtime_generation(sandbox_id, &object)).await;
+        }
         if sandbox_runtime_bootstrap_in_progress(&object) {
             let phase = sandbox_runtime_bootstrap_phase(&object);
             if phase != Some(SandboxRuntimeBootstrapPhase::Suspending)
@@ -4999,7 +5083,7 @@ impl KubernetesComputeDriver {
             object = select_expected_sandbox_runtime(refreshed, &expected_runtime_identity)?;
             self.admit_stored_resources(&object)
                 .await
-                .map_err(admission_error)?;
+                .map_err(start_admission_error)?;
         }
         let namespace = object
             .metadata
@@ -5166,12 +5250,11 @@ impl KubernetesComputeDriver {
         sandbox_secret["secretName"] = serde_json::json!(names.sandbox_secret);
         let image_pull_secrets = self.restart_image_pull_secrets(&object, &names)?;
         let restart = async {
-            // Only the lease holder reconciles, and its lifecycle gate does
-            // not cover requests served by other replicas. Mark the Sandbox
-            // Preparing before creating the supervisor Pod so reconciliation
-            // that refreshed the stopped Sandbox cannot delete the new Pod.
-            // TODO(#6108): this retry reclaims the Sandbox even if another
-            // replica moved it to Suspending or Releasing after the read.
+            // Gateway database claims serialize lifecycle dispatch across
+            // replicas. The driver's elected repair loop still needs the
+            // Preparing marker before Pod creation so a stopped snapshot
+            // cannot delete the new companion. Calls submitted before lease
+            // loss remain subject to the driver's idempotent retry contract.
             patch_dynamic_object_with_resource_version_retry(&sandbox_api.api, cr_name, |version| {
                 sandbox_runtime_restart_begin_patch(version, generation.as_str())
             })
@@ -5742,9 +5825,9 @@ impl KubernetesComputeDriver {
                     // The lifecycle request that set Preparing owns the
                     // bootstrap until it has bound and released the
                     // generation. It may run on another replica, outside this
-                    // replica's lifecycle gate, so reconciliation only reaps
-                    // it once the grace period runs out. The namespace fence
-                    // does not depend on that claim, so it is still enforced.
+                    // replica's local gate. The gateway coordinates recovery
+                    // through its database claim; this loop only reaps recorded
+                    // failures. The namespace fence is still enforced.
                     if self
                         .reconcile_sandbox_runtime_fence(
                             &lookup_api,
@@ -5755,7 +5838,7 @@ impl KubernetesComputeDriver {
                         )
                         .await
                     {
-                        self.reap_stale_sandbox_runtime_bootstrap(&lookup_api, &object)
+                        self.reap_failed_sandbox_runtime_bootstrap(&lookup_api, &object)
                             .await;
                     }
                     continue;
@@ -5864,7 +5947,7 @@ impl KubernetesComputeDriver {
                     self.complete_sandbox_runtime_bootstrap(&lookup_api, &object)
                         .await;
                 } else {
-                    self.reap_stale_sandbox_runtime_bootstrap(&lookup_api, &object)
+                    self.reap_failed_sandbox_runtime_bootstrap(&lookup_api, &object)
                         .await;
                 }
                 continue;
@@ -6307,58 +6390,19 @@ impl KubernetesComputeDriver {
         }
     }
 
-    async fn reap_stale_sandbox_runtime_bootstrap(
+    async fn reap_failed_sandbox_runtime_bootstrap(
         &self,
         lookup_api: &AgentSandboxApi,
         object: &DynamicObject,
     ) {
-        let now = SystemTime::now();
-        let failed = sandbox_runtime_launch_failure(object).is_some();
-        if failed && sandbox_runtime_launch_failure_is_held(object, now) {
-            return;
-        }
-        let grace = Duration::from_secs(self.config.runtime_bootstrap_grace_seconds);
-        if !failed && !sandbox_runtime_bootstrap_is_stale(object, now, grace) {
-            return;
-        }
-        // A create launched after scheduling reports why it failed before its
-        // deletion, which waits out the hold so the gateway can show it.
-        if !failed
-            && sandbox_runtime_bootstrap_operation(object) == Some("create")
-            && self.config.supervisor_topology == Some(SupervisorTopology::Node)
-            && let Some(name) = object.metadata.name.as_deref()
+        // Elapsed time alone cannot distinguish an abandoned bootstrap from
+        // one still owned by another gateway. The gateway's durable lifecycle
+        // claim and provisioning deadline govern recovery. Only an explicitly
+        // recorded launch failure permits this repair loop to reclaim compute.
+        if sandbox_runtime_launch_failure(object).is_none()
+            || sandbox_runtime_launch_failure_is_held(object, SystemTime::now())
         {
-            let namespace = object
-                .metadata
-                .namespace
-                .as_deref()
-                .unwrap_or(&self.config.namespace);
-            let api = Self::agent_sandbox_api(
-                self.client.clone(),
-                &lookup_api.resource.version,
-                namespace,
-            );
-            let patch = sandbox_runtime_launch_failure_patch(
-                object
-                    .metadata
-                    .resource_version
-                    .as_deref()
-                    .unwrap_or_default(),
-                &format!("the sandbox did not launch within {}s", grace.as_secs()),
-            );
-            match tokio::time::timeout(
-                KUBE_API_TIMEOUT,
-                api.api
-                    .patch(name, &PatchParams::default(), &Patch::Merge(&patch)),
-            )
-            .await
-            {
-                Ok(Ok(_)) => return,
-                Ok(Err(KubeError::Api(error))) if error.code == 404 || error.code == 409 => {
-                    return;
-                }
-                Ok(Err(_)) | Err(_) => {}
-            }
+            return;
         }
         self.roll_back_sandbox_runtime_bootstrap(lookup_api, object)
             .await;
@@ -12505,7 +12549,7 @@ mod tests {
         let hold_ms = i64::try_from(SANDBOX_RUNTIME_LAUNCH_FAILURE_HOLD.as_millis()).unwrap();
         let object = failed_scheduled_sandbox(openshell_core::time::now_ms() - hold_ms - 1);
         driver
-            .reap_stale_sandbox_runtime_bootstrap(&scheduled_sandbox_api(&driver), &object)
+            .reap_failed_sandbox_runtime_bootstrap(&scheduled_sandbox_api(&driver), &object)
             .await;
         assert!(steps.lock().unwrap().is_empty());
         assert_eq!(
@@ -12519,7 +12563,7 @@ mod tests {
         let (driver, steps, bodies) = scripted_driver(managed_config(&[]), Vec::new());
         let object = failed_scheduled_sandbox(openshell_core::time::now_ms());
         driver
-            .reap_stale_sandbox_runtime_bootstrap(&scheduled_sandbox_api(&driver), &object)
+            .reap_failed_sandbox_runtime_bootstrap(&scheduled_sandbox_api(&driver), &object)
             .await;
         assert!(steps.lock().unwrap().is_empty());
         assert!(bodies.lock().unwrap().is_empty());
@@ -12597,31 +12641,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reaper_reports_a_stale_node_create_before_deleting_it() {
-        let mut config = managed_config(&[]);
-        config.supervisor_topology = Some(SupervisorTopology::Node);
-        let (driver, steps, bodies) = scripted_driver(
-            config,
-            vec![(
-                http::Method::PATCH,
-                SCHEDULED_SANDBOX_PATH,
-                scheduled_sandbox_json(SandboxRuntimeBootstrapPhase::Preparing, 0),
-            )],
-        );
-        driver
-            .reap_stale_sandbox_runtime_bootstrap(
-                &scheduled_sandbox_api(&driver),
-                &scheduled_sandbox(SandboxRuntimeBootstrapPhase::Preparing, 0),
-            )
-            .await;
-        assert!(steps.lock().unwrap().is_empty());
-        let bodies = bodies.lock().unwrap();
-        assert_eq!(bodies.len(), 1);
-        assert_eq!(bodies[0]["metadata"]["resourceVersion"], "7");
-        assert!(
-            bodies[0]["metadata"]["annotations"][ANNOTATION_SANDBOX_RUNTIME_LAUNCH_FAILURE]
-                .is_string()
-        );
+    async fn reaper_preserves_a_stale_bootstrap_without_an_observed_failure() {
+        for topology in [None, Some(SupervisorTopology::Node)] {
+            let mut config = managed_config(&[]);
+            config.supervisor_topology = topology;
+            let (driver, steps, bodies) = scripted_driver(config, Vec::new());
+            driver
+                .reap_failed_sandbox_runtime_bootstrap(
+                    &scheduled_sandbox_api(&driver),
+                    &scheduled_sandbox(SandboxRuntimeBootstrapPhase::Preparing, 0),
+                )
+                .await;
+            assert!(steps.lock().unwrap().is_empty());
+            assert!(bodies.lock().unwrap().is_empty());
+        }
     }
 
     #[tokio::test]

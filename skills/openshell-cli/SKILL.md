@@ -617,6 +617,12 @@ it disappears before assuming completion. An already-absent sandbox succeeds;
 missing workspaces and authorization failures remain errors. Do not blindly
 retry by name if another process might have recreated that name.
 
+You can delete during provisioning; the gateway briefly waits for an active
+create call to settle without requiring readiness. Retry if the call remains
+in flight or its result is unknown. Repeated lifecycle commands observe the
+existing transition across replicas; conflicting commands report its state.
+See the published [sandbox lifecycle and deletion guidance](https://docs.nvidia.com/openshell/latest/how-it-works/sandboxes/overview#delete-sandboxes).
+
 ### Stop and start sandboxes
 
 Use stop to halt compute while retaining the sandbox and its persistent

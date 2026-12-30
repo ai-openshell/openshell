@@ -326,6 +326,15 @@ and monitor readiness externally: the shell-free image's native probe supports
 only Unix sockets. The dedicated readiness socket closes when the
 supervisor session becomes unready, so a stale socket file is not sufficient.
 
+Repeated lifecycle commands observe the sandbox's existing operation. If a
+conflicting command reports that the sandbox is starting, stopping, suspending,
+or deleting, wait for that transition. Gateway replicas coordinate lifecycle
+work through renewable database leases: graceful shutdown releases them and
+unexpected loss expires them after 30 seconds without renewal. All replicas
+must support leases; mixed-version rolling upgrades do not provide this
+protection. An old Kubernetes bootstrap alone is not evidence of failure; check
+its recorded launch failure and gateway provisioning status before intervening.
+
 A `ConfigurationInvalid` readiness condition means startup admission rejected
 the image/effective policy or provider configuration. The supervisor remains
 alive while the workload stays unstarted. Inspect `openshell sandbox get` and
@@ -1434,6 +1443,15 @@ per sandbox within one driver instance. A busy sandbox is checked again on the
 next reconciliation pass. If restart still loses its supervisor, compare the
 Sandbox and Pod UIDs and identify which gateway or external driver process
 performed cleanup; the local mutation gate does not coordinate separate processes.
+
+A same-generation START retry adopts a verified Ready replacement after its
+bootstrap marker is cleared. If recovery reports `cannot verify the running
+start generation`, compare the recorded workload and supervisor UIDs with the
+live Pods and inspect their readiness and control dependencies. Recovery leaves
+that running replacement intact and its START pending when these checks fail or
+cannot complete, then retries the same generation on a later sweep. Transient
+PVC or Secret admission metadata reads also retain pending START; inspect API
+availability and gateway permissions before treating these as attachment denials.
 
 Find the Sandbox resource by its workspace and sandbox labels. New shared-mode
 Sandbox resources and managed namespaces use hashed names. Managed namespaces

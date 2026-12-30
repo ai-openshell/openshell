@@ -122,9 +122,22 @@ pub enum ComputeDriverError {
     /// A precondition for the operation was not met.
     #[error("{0}")]
     Precondition(String),
+    /// The operation may already have committed; retain its durable intent
+    /// and retry the same idempotent operation to resolve its outcome.
+    #[error("{0}")]
+    OutcomeUnknown(String),
     /// Generic error message.
     #[error("{0}")]
     Message(String),
+}
+
+impl ComputeDriverError {
+    /// Whether a transported driver status requires preserving recovery intent.
+    pub fn outcome_is_unknown(status: &tonic::Status) -> bool {
+        status
+            .metadata()
+            .contains_key("openshell-compute-outcome-unknown")
+    }
 }
 
 impl From<ComputeDriverError> for tonic::Status {
@@ -134,6 +147,14 @@ impl From<ComputeDriverError> for tonic::Status {
             ComputeDriverError::NotFound => Self::not_found("sandbox not found"),
             ComputeDriverError::InvalidArgument(m) => Self::invalid_argument(m),
             ComputeDriverError::Precondition(m) => Self::failed_precondition(m),
+            ComputeDriverError::OutcomeUnknown(m) => {
+                let mut status = Self::unavailable(m);
+                status.metadata_mut().insert(
+                    "openshell-compute-outcome-unknown",
+                    "true".parse().expect("static metadata"),
+                );
+                status
+            }
             ComputeDriverError::Message(m) => Self::internal(m),
         }
     }
