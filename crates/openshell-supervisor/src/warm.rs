@@ -280,6 +280,23 @@ mod tests {
     #[tokio::test]
     async fn dedicated_wait_keeps_the_authenticated_connection_until_claim() {
         dedicated_wait(false, "127.0.0.1:0").await;
+    }
+
+    #[tokio::test]
+    async fn dedicated_wait_keeps_the_authenticated_connection_over_ipv6() {
+        match std::net::TcpListener::bind("[::1]:0") {
+            Ok(_) => {}
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::AddrNotAvailable | std::io::ErrorKind::Unsupported
+                ) || matches!(error.raw_os_error(), Some(code) if code == nix::libc::EAFNOSUPPORT || code == nix::libc::EPROTONOSUPPORT) =>
+            {
+                eprintln!("skipping IPv6 dedicated wait: IPv6 loopback is unavailable: {error}");
+                return;
+            }
+            Err(error) => panic!("probe IPv6 loopback: {error}"),
+        }
         dedicated_wait(false, "[::1]:0").await;
     }
 
