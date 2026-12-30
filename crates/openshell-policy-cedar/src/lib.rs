@@ -793,14 +793,14 @@ impl CedarEngine {
             })
             .flatten();
         let excluded = |id: &PolicyId| {
-            let permit = self.analysis.http_permits.get(id);
-            // A permit for DELETE or a whole path predates session termination
-            // or was written for other requests, so it does not grant it.
-            (request.mcp_session_termination
-                && !permit.is_some_and(|permit| permit.session_termination_aware))
-                || permit.is_some_and(|permit| !permit.applies_to_transport(websocket))
-                || graphql
-                    .is_some_and(|exclusion| exclusion.excludes(&self.analysis.http_permits, id))
+            // Only permits are indexed, so a forbid is never excluded.
+            self.analysis.http_permits.get(id).is_some_and(|permit| {
+                !permit.applies_to_transport(websocket)
+                    // A permit for DELETE or a whole path may have been written
+                    // for other requests, so it does not grant this one.
+                    || (request.mcp_session_termination && !permit.session_termination_aware)
+            }) || graphql
+                .is_some_and(|exclusion| exclusion.excludes(&self.analysis.http_permits, id))
         };
         let decision = self.decide_l7(
             &self.deciding_policies,

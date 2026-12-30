@@ -6,7 +6,9 @@
 //! `tests/fixtures/policies.cedar` — the authoritative Cedar-sourced-sandbox
 //! path, where L7 policies are authored directly (no compilation step).
 
-use openshell_policy_cedar::{CedarEngine, HttpRequestInput};
+use openshell_policy_cedar::{
+    CedarEngine, CedarEngineError, Decision, HttpRequestInput, L7Evaluation,
+};
 
 const POLICIES: &str = include_str!("fixtures/policies.cedar");
 
@@ -79,7 +81,7 @@ fn allows_a_dns_resolved_host_with_a_trailing_dot() {
     assert!(allowed);
 }
 
-fn ends_session(policies: &str) -> bool {
+fn end_session(policies: &str) -> Result<L7Evaluation, CedarEngineError> {
     let request = HttpRequestInput {
         host: "mcp.example.com".to_string(),
         mcp_session_termination: true,
@@ -88,6 +90,10 @@ fn ends_session(policies: &str) -> bool {
     CedarEngine::from_policy_str(policies)
         .expect("policy set must parse")
         .evaluate_l7(&request)
+}
+
+fn ends_session(policies: &str) -> bool {
+    end_session(policies)
         .expect("request must be representable in the schema")
         .is_allow()
 }
@@ -141,4 +147,34 @@ when {{
     };
     assert!(!ends_session(&glob(r#"context.method == "DELETE""#)));
     assert!(ends_session(&glob("context.mcp_session_termination")));
+}
+
+#[test]
+fn a_forbid_that_fails_to_evaluate_fails_mcp_session_termination() {
+    let explicit = mcp_policy("permit", "context.mcp_session_termination");
+    // Integer overflow passes validation but errors at request time.
+    let failing = mcp_policy("forbid", "resource.port * 9223372036854775807 > 0");
+    assert!(ends_session(&explicit));
+    assert!(matches!(
+        end_session(&(explicit + &failing)),
+        Err(CedarEngineError::Evaluation { .. })
+    ));
+}
+
+#[test]
+fn a_denied_mcp_session_termination_names_the_forbid() {
+    let forbid = format!(
+        "@id(\"no_delete\"){}",
+        mcp_policy("forbid", r#"context.method == "DELETE""#)
+    );
+    for permit in ["context.mcp_session_termination", "true"] {
+        let policies = mcp_policy("permit", permit) + &forbid;
+        assert_eq!(
+            end_session(&policies).unwrap().decision,
+            Decision::Deny {
+                matched_policies: vec!["no_delete".to_string()]
+            },
+            "{permit}"
+        );
+    }
 }
