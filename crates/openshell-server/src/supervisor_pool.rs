@@ -1229,7 +1229,11 @@ impl SupervisorPool {
     /// abandoned and the next round starts over. A record a newer stream of
     /// the member wrote is left alone.
     async fn refresh_members(&self) {
-        let members = self.served_members();
+        let mut members = self.served_members();
+        if !self.record_refusals_of_leaving(&members).await {
+            // The next round tries again.
+            members.retain(|member| !member.leaving);
+        }
         let writes = members.iter().map(|member| async move {
             match tokio::time::timeout(RECORD_WRITE_BOUND, self.write_member(member)).await {
                 Ok(Ok(())) => {}
@@ -1242,6 +1246,29 @@ impl SupervisorPool {
             }
         });
         futures::future::join_all(writes).await;
+    }
+
+    /// Record what leaving members refused to start, and return whether that
+    /// is done. Once a member's record says that it leaves, any replica can
+    /// take its instances over, and must then see which launches it refused.
+    async fn record_refusals_of_leaving(&self, members: &[ConnectedMember]) -> bool {
+        let leaving = |id: &str| members.iter().any(|m| m.leaving && m.member_id == id);
+        let refused = self
+            .served_reports()
+            .into_iter()
+            .any(|report| report.status.network_policy_refusal != 0 && leaving(&report.member_id));
+        if !refused {
+            return true;
+        }
+        let record = async {
+            let rows = self.report_rows().await?;
+            let owners = self.owners().await?;
+            Ok::<_, PersistenceError>(self.record_reports(&owners, &rows).await)
+        };
+        matches!(
+            tokio::time::timeout(RECORD_WRITE_BOUND, record).await,
+            Ok(Ok(true))
+        )
     }
 
     async fn write_member(&self, member: &ConnectedMember) -> Result<(), PersistenceError> {
@@ -2991,7 +3018,13 @@ impl SupervisorPool {
     /// rewritten whenever it differs from the report, conditioned on the row
     /// as listed, so a row another writer replaced or removed is repaired by
     /// the next pass; a row a newer stream of the same term wrote is kept.
-    async fn record_reports(&self, owners: &BTreeMap<String, OwnerRecord>, rows: &ReportRows) {
+    /// Returns whether no row was left for the next pass.
+    async fn record_reports(
+        &self,
+        owners: &BTreeMap<String, OwnerRecord>,
+        rows: &ReportRows,
+    ) -> bool {
+        let mut complete = true;
         let reports = self.served_reports();
         #[cfg(test)]
         {
@@ -3051,17 +3084,19 @@ impl SupervisorPool {
                 )
                 .await
             {
+                Ok(_) => {}
                 // Another writer changed the row since it was listed; the
                 // next pass compares against what it wrote.
-                Ok(_)
-                | Err(
+                Err(
                     PersistenceError::Conflict { .. } | PersistenceError::UniqueViolation { .. },
-                ) => {}
+                ) => complete = false,
                 Err(error) => {
+                    complete = false;
                     warn!(route, %error, "could not record a supervisor pool instance report");
                 }
             }
         }
+        complete
     }
 
     /// Remove listed report rows of terms older than their route's owner, or
@@ -6484,12 +6519,14 @@ mod tests {
             let sandbox = fixture.owner(&route).await.unwrap().sandbox_id;
             let mut report = member_report(("m1", "p1", 1), &route, &sandbox, failed, 1);
             report.status.network_policy_refusal = refusal.into();
+            // The supervisor leaves before a pass recorded its report, and
+            // another one has room.
             let served = fixture.replica("gw-a");
             served.serve_reports(vec![report]);
-            served.reconcile_once().await.unwrap();
-
-            // The supervisor leaves, and another one has room.
-            fixture.member("m1", "p1", true).await;
+            let mut leaving = stream("m1", "p1", now_ms());
+            leaving.leaving = true;
+            served.serve(vec![leaving]);
+            served.refresh_members().await;
             fixture.member("m2", "p2", false).await;
             let pool = fixture.replica("gw-b");
             pool.reconcile_once().await.unwrap();
@@ -6504,6 +6541,48 @@ mod tests {
             let shown = view.reports[&route].network_policy_refusal();
             assert_eq!(shown, refusal);
         }
+    }
+
+    #[tokio::test]
+    async fn a_member_is_shown_as_leaving_only_once_its_refusal_is_recorded() {
+        use openshell_supervisor_control::proto::{NetworkPolicyRefusal, SandboxInstancePhase};
+        let fixture = Fixture::new().await;
+        fixture.member("m1", "p1", false).await;
+        let route = fixture.fill("m1", "p1", 1).await.remove(0);
+        let sandbox = fixture.owner(&route).await.unwrap().sandbox_id;
+        let report = |phase: SandboxInstancePhase| {
+            let state = (phase as i32, false);
+            member_report(("m1", "p1", 1), &route, &sandbox, state, 1)
+        };
+        let pool = fixture.replica("gw-a");
+        pool.serve_reports(vec![report(SandboxInstancePhase::Starting)]);
+        pool.reconcile_once().await.unwrap();
+        let mut refused = report(SandboxInstancePhase::Failed);
+        refused.status.network_policy_refusal = NetworkPolicyRefusal::NotEnforced.into();
+        pool.serve_reports(vec![refused]);
+        let mut leaving = stream("m1", "p1", now_ms());
+        leaving.leaving = true;
+        pool.serve(vec![leaving]);
+
+        // Another write of the report's row comes in between.
+        let (paused, resume) = pool.pause_next_report_recording();
+        let refreshing = pool.clone();
+        let refresh = tokio::spawn(async move { refreshing.refresh_members().await });
+        tokio::time::timeout(Duration::from_secs(5), paused)
+            .await
+            .expect("the refusal is recorded first")
+            .unwrap();
+        let mut row = fixture.report_rows(&route).await.remove(&1).unwrap();
+        row.exit_code = 1;
+        fixture.write_report(row).await;
+        resume.send(()).unwrap();
+        refresh.await.unwrap();
+        assert!(!pool.live_members().await.unwrap()[0].leaving);
+
+        pool.refresh_members().await;
+        assert!(pool.live_members().await.unwrap()[0].leaving);
+        let row = fixture.report_rows(&route).await.remove(&1).unwrap();
+        assert_ne!(row.network_policy_refusal, 0);
     }
 
     #[tokio::test]
