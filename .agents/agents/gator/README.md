@@ -38,10 +38,13 @@ the launcher builds into that engine. It refuses a `CONTAINER_ENGINE` that
 names the other one, because the driver would not find the image.
 
 The launcher cannot ask the gateway which engine endpoint it reads, so it
-builds locally only when its own endpoint is the driver's default: the Docker
-socket must resolve to `/var/run/docker.sock`, and `DOCKER_HOST` and
-`CONTAINER_HOST` must be unset. Otherwise it stops before provider setup. The
-gateway must also run with default endpoints, which the launcher cannot check.
+builds locally only when its own endpoint is the driver's default. For Docker,
+the active context's socket and `/var/run/docker.sock` must both resolve and
+match, and `DOCKER_HOST` must be unset. For Podman, `CONTAINER_HOST` and
+`CONTAINER_CONNECTION` must be unset, and a remote Podman service must use the
+default Podman machine connection, the only remote connection the driver
+follows. Otherwise the launcher stops before provider setup. The gateway must
+also run with default endpoints, which the launcher cannot check.
 When either side is redirected or the gateway host cannot share a local engine
 with the builder, use `--image` with a digest-pinned registry reference, or
 `--publish-image`. Neither needs a local engine to match. The VM guest must

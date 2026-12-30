@@ -8,7 +8,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
 tmp="$(mktemp -d)"
 touch "$tmp/docker.sock" "$tmp/other.sock"
-export TEST_DRIVER_SOCKET="$tmp/docker.sock" VM_DRIVER_DOCKER_SOCKET="$tmp/docker.sock"
+export TEST_DRIVER_SOCKET="$tmp/docker.sock"
 trap 'rm -rf "$tmp"' EXIT
 mkdir -p "$tmp/bin"
 export CALLS="$tmp/calls"
@@ -39,8 +39,10 @@ case "$1" in
     --version) echo 'Docker test stub' ;;
     info)
         if [[ "$(basename "$0")" == docker ]]; then exit "${TEST_DOCKER_INFO:-0}"; fi
+        if [[ "${2:-}" == --format ]]; then printf '%s\n' "${TEST_PODMAN_REMOTE:-false}"; fi
         exit "${TEST_PODMAN_INFO:-0}"
         ;;
+    system) printf '%s\n' "${TEST_PODMAN_CONNECTIONS:-[]}" ;;
     context) printf '%s\n' "${TEST_DOCKER_CONTEXT_HOST:-unix://$TEST_DRIVER_SOCKET}" ;;
     push)
         if [[ "${2:-}" == --digestfile && "${TEST_SKIP_DIGEST:-0}" != 1 ]]; then
@@ -50,6 +52,16 @@ case "$1" in
         ;;
     image) printf '["%s@sha256:%s"]\n' "${TEST_INSPECT_REPOSITORY:-registry.test/team/gator}" "$TEST_DIGEST" ;;
 esac
+SH
+# The VM driver's Docker default is /var/run/docker.sock; stand in for it.
+cat > "$tmp/bin/realpath" <<'SH'
+#!/usr/bin/env bash
+PATH="${PATH#"$(dirname "$0"):"}"
+if [[ "${1:-}" == /var/run/docker.sock ]]; then
+    [[ -z "${TEST_DRIVER_SOCKET_MISSING:-}" ]] || exit 1
+    exec realpath "$TEST_DRIVER_SOCKET"
+fi
+exec realpath "$@"
 SH
 chmod +x "$tmp/bin/"*
 ln -s docker "$tmp/bin/podman"
@@ -153,7 +165,7 @@ TEST_DRIVER=vm TEST_DOCKER_INFO=1 TEST_PODMAN_INFO=1 expect_failure run_transpor
 grep -Fq 'running Docker or Podman' "$tmp/error"
 echo 'ok - VM delivery refuses an engine whose store the driver does not read'
 TEST_DRIVER=vm TEST_DOCKER_CONTEXT_HOST=unix://$tmp/other.sock expect_failure run_transport
-grep -Fq "not the VM driver's default socket" "$tmp/error"
+grep -Fq "does not resolve to the VM driver's default socket" "$tmp/error"
 TEST_DRIVER=vm TEST_DOCKER_CONTEXT_HOST=tcp://10.0.0.5:2375 expect_failure run_transport
 DOCKER_HOST=unix://$tmp/other.sock TEST_DRIVER=vm expect_failure run_transport
 grep -Fq 'DOCKER_HOST redirects' "$tmp/error"
@@ -161,6 +173,27 @@ DOCKER_HOST=unix://$tmp/other.sock TEST_DRIVER=vm TEST_ENGINE=docker expect_fail
 CONTAINER_HOST=unix://$tmp/other.sock TEST_DRIVER=vm TEST_ENGINE=podman TEST_DOCKER_INFO=1 expect_failure run_transport
 grep -Fq 'CONTAINER_HOST redirects' "$tmp/error"
 echo 'ok - VM delivery refuses a redirected launcher endpoint'
+# A Docker context whose socket cannot be resolved must not match an unresolvable driver socket.
+TEST_DRIVER=vm TEST_DRIVER_SOCKET_MISSING=1 TEST_DOCKER_CONTEXT_HOST=unix://$tmp/missing.sock expect_failure run_transport
+TEST_DRIVER=vm TEST_DRIVER_SOCKET_MISSING=1 expect_failure run_transport
+grep -Fq "does not resolve to the VM driver's default socket" "$tmp/error"
+# A launcher-only override cannot redefine the driver's default socket.
+VM_DRIVER_DOCKER_SOCKET=$tmp/other.sock TEST_DRIVER=vm TEST_DOCKER_CONTEXT_HOST=unix://$tmp/other.sock expect_failure run_transport
+echo 'ok - VM delivery requires both Docker sockets to resolve to the driver default'
+# Podman: a named connection, an explicit default, or a non-machine saved default is refused.
+CONTAINER_CONNECTION=work TEST_DRIVER=vm TEST_ENGINE=podman TEST_DOCKER_INFO=1 expect_failure run_transport
+grep -Fq 'CONTAINER_CONNECTION selects' "$tmp/error"
+TEST_DRIVER=vm TEST_ENGINE=podman TEST_DOCKER_INFO=1 TEST_PODMAN_REMOTE=true \
+    TEST_PODMAN_CONNECTIONS='[{"Name":"build","Default":true,"IsMachine":false}]' expect_failure run_transport
+grep -Fq 'not a Podman machine' "$tmp/error"
+TEST_DRIVER=vm TEST_ENGINE=podman TEST_DOCKER_INFO=1 TEST_PODMAN_REMOTE=true \
+    TEST_PODMAN_CONNECTIONS='[{"Name":"build","Default":false,"IsMachine":true}]' expect_failure run_transport
+TEST_DRIVER=vm TEST_ENGINE=podman TEST_DOCKER_INFO=1 TEST_PODMAN_REMOTE=unknown expect_failure run_transport
+grep -Fq 'cannot determine' "$tmp/error"
+TEST_DRIVER=vm TEST_ENGINE=podman TEST_DOCKER_INFO=1 TEST_PODMAN_REMOTE=true \
+    TEST_PODMAN_CONNECTIONS='[{"Name":"podman-machine-default","Default":true,"IsMachine":true}]' run_transport > "$tmp/out"
+grep -Fxq 'openshell/agent-gator:test' "$tmp/out"
+echo 'ok - VM delivery refuses a Podman endpoint the driver does not follow'
 DOCKER_HOST=unix://$tmp/other.sock TEST_DRIVER=vm TEST_PUBLISH=registry.test/team/gator:tooling run_transport > "$tmp/out"
 echo 'ok - VM registry delivery ignores a redirected endpoint'
 TEST_DRIVER=vm TEST_ENGINE=podman TEST_PUBLISH=registry.test/team/gator:tooling run_transport > "$tmp/out"
