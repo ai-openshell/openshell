@@ -704,9 +704,8 @@ impl KubernetesComputeDriver {
                     .map_err(KubernetesDriverError::Message)?;
                 return Err(invalid("claimed supervisor Pod was lost or replaced"));
             };
-            // An older gateway can have reserved a spare that it prepared
-            // without the check. Once activated, such a claim can only be
-            // completed.
+            // This spare may have been prepared by an older gateway, or while
+            // the check was off. Once activated, its claim can only be completed.
             if self.config.verify_network_policy
                 && !checks_workload_egress(&pod)
                 && self
@@ -715,7 +714,7 @@ impl KubernetesComputeDriver {
                     .await
                     .map_err(KubernetesDriverError::Message)?
             {
-                return Err(invalid("claimed supervisor Pod predates the egress check"));
+                return Err(invalid("claimed supervisor Pod does not check egress"));
             }
             if let Some(claim) = pod
                 .metadata

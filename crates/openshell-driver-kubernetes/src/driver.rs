@@ -8351,7 +8351,6 @@ struct SupervisorRefusal {
 
 /// What is known of a generation's check that the cluster enforces the
 /// workload's `NetworkPolicy`.
-#[derive(Default)]
 struct EnforcementCheck {
     refusal: Option<SupervisorRefusal>,
     /// The workload starts without the check.
@@ -8367,6 +8366,15 @@ async fn sandbox_runtime_supervisor_generation(
     sandbox_id: &str,
     sandbox: &DynamicObject,
 ) -> (SandboxRuntimeControlAvailability, EnforcementCheck) {
+    // Recorded at launch, so the answer survives a Pod that cannot be read.
+    let recorded = EnforcementCheck {
+        refusal: None,
+        skipped: sandbox
+            .metadata
+            .annotations
+            .as_ref()
+            .is_some_and(|all| all.contains_key(ANNOTATION_EGRESS_CHECK_SKIPPED)),
+    };
     match supervisor_placement(sandbox) {
         Ok(SupervisorPlacement::Dedicated) => {}
         // The sandbox instance's sandbox is checked with its availability.
@@ -8379,19 +8387,12 @@ async fn sandbox_runtime_supervisor_generation(
                 });
             let check = EnforcementCheck {
                 refusal,
-                skipped: sandbox
-                    .metadata
-                    .annotations
-                    .as_ref()
-                    .is_some_and(|all| all.contains_key(ANNOTATION_EGRESS_CHECK_SKIPPED)),
+                ..recorded
             };
             return (SandboxRuntimeControlAvailability::Available, check);
         }
         Err(_) => {
-            return (
-                SandboxRuntimeControlAvailability::Unavailable,
-                EnforcementCheck::default(),
-            );
+            return (SandboxRuntimeControlAvailability::Unavailable, recorded);
         }
     }
     let Some(expected_uid) = sandbox
@@ -8400,10 +8401,7 @@ async fn sandbox_runtime_supervisor_generation(
         .as_ref()
         .and_then(|annotations| annotations.get(ANNOTATION_SANDBOX_RUNTIME_SUPERVISOR_UID))
     else {
-        return (
-            SandboxRuntimeControlAvailability::Unavailable,
-            EnforcementCheck::default(),
-        );
+        return (SandboxRuntimeControlAvailability::Unavailable, recorded);
     };
     let names = SandboxRuntimeNames::new(&warm_pool::physical_resource_id(sandbox, sandbox_id));
     let pods = Api::<Pod>::namespaced(client.clone(), namespace);
@@ -8415,29 +8413,20 @@ async fn sandbox_runtime_supervisor_generation(
                     cause,
                     auth_epoch: None,
                 }),
-                skipped: !checks_workload_egress(&pod),
+                skipped: recorded.skipped || !checks_workload_egress(&pod),
             },
         ),
-        Ok(Ok(_)) => (
-            SandboxRuntimeControlAvailability::Unavailable,
-            EnforcementCheck::default(),
-        ),
+        Ok(Ok(_)) => (SandboxRuntimeControlAvailability::Unavailable, recorded),
         Ok(Err(error)) => {
             warn!(pod = names.supervisor_pod, %error, "could not verify sandbox-runtime supervisor generation");
-            (
-                SandboxRuntimeControlAvailability::Unknown,
-                EnforcementCheck::default(),
-            )
+            (SandboxRuntimeControlAvailability::Unknown, recorded)
         }
         Err(_) => {
             warn!(
                 pod = names.supervisor_pod,
                 "timed out checking sandbox-runtime supervisor generation"
             );
-            (
-                SandboxRuntimeControlAvailability::Unknown,
-                EnforcementCheck::default(),
-            )
+            (SandboxRuntimeControlAvailability::Unknown, recorded)
         }
     }
 }
@@ -14654,13 +14643,24 @@ mod tests {
     #[tokio::test]
     async fn snapshot_says_when_nothing_checks_the_network_policy() {
         let not_checked = Some(("False", "NotChecked"));
-        for (shared, checks, expected) in [
-            (true, false, not_checked),
-            (true, true, None),
-            (false, false, not_checked),
-            (false, true, None),
+        for (shared, checks, recorded, readable, expected) in [
+            (true, false, true, true, not_checked),
+            (true, true, false, true, None),
+            // An older gateway records nothing.
+            (false, false, false, true, not_checked),
+            (false, true, false, true, None),
+            (false, false, true, false, not_checked),
         ] {
             let supervisor = || {
+                if !readable {
+                    return kube_test_response(
+                        http::StatusCode::FORBIDDEN,
+                        serde_json::json!({
+                            "apiVersion": "v1", "kind": "Status", "status": "Failure",
+                            "reason": "Forbidden", "code": 403
+                        }),
+                    );
+                }
                 let mut pod = healthy_supervisor_pod_json();
                 if checks {
                     pod["spec"]["containers"] = serde_json::json!([{"name": "supervisor", "command": [EGRESS_PROBE_ARGUMENT]}]);
@@ -14681,10 +14681,10 @@ mod tests {
                         "rt-running-route-0001".to_string(),
                     ),
                 ]);
-                if !checks {
-                    let annotations = object.metadata.annotations.get_or_insert_default();
-                    annotations.insert(ANNOTATION_EGRESS_CHECK_SKIPPED.into(), "true".into());
-                }
+            }
+            if recorded {
+                let annotations = object.metadata.annotations.get_or_insert_default();
+                annotations.insert(ANNOTATION_EGRESS_CHECK_SKIPPED.into(), "true".into());
             }
             let (_name, snapshot) = sandbox_from_object_with_sandbox_runtime_readiness(
                 &driver.client,

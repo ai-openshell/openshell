@@ -678,9 +678,10 @@ a result.
 After the fix, create the sandbox again, or stop and start an existing one.
 
 `verify_network_policy = false` in `[openshell.drivers.kubernetes]` turns the
-check off. Sandboxes then start without enforcement and report the condition
-`NetworkPolicyVerified=False`. Agents can bypass OpenShell network policy on such
-a cluster, so don't set it as a fix without the operator's agreement.
+check off. Sandboxes then start without proof of enforcement and report the
+condition `NetworkPolicyVerified=False`. If the CNI doesn't enforce policies,
+agents can bypass OpenShell network policy, so don't set it as a fix without the
+operator's agreement.
 
 If Kubernetes rejects `app.kubernetes.io/version` on a resource or certgen hook,
 inspect the rendered label and chart app version. Charts normalize SemVer build
