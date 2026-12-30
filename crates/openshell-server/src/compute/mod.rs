@@ -15,6 +15,7 @@ mod windows_pipe;
 pub use mutation_guard::MutationScope;
 use mutation_guard::{LocalMutationGuard, LocalMutationLocks, MutationGuard, SandboxDeleteGuard};
 
+use crate::auth::sandbox_session::launch_refused;
 use crate::grpc::policy::SANDBOX_SETTINGS_OBJECT_TYPE;
 use crate::otel_tracing::TraceContextInterceptor;
 use crate::persistence::{
@@ -6328,11 +6329,19 @@ impl ComputeRuntime {
             });
 
         let startup_failure = driver_snapshot_reports_startup_failure(incoming);
+        // A refusal can come from a supervisor that another one replaced. It
+        // is void once that one has started the workload of this generation.
+        let void_refusal = driver_snapshot_reports_refusal(incoming)
+            && existing_sandbox
+                .as_ref()
+                .and_then(|sandbox| sandbox.status.as_ref())
+                .is_some_and(|status| status.main_process_started_time.is_some());
         if startup_failure
-            && !matches!(
-                existing_phase,
-                SandboxPhase::Starting | SandboxPhase::Provisioning | SandboxPhase::Ready
-            )
+            && (void_refusal
+                || !matches!(
+                    existing_phase,
+                    SandboxPhase::Starting | SandboxPhase::Provisioning | SandboxPhase::Ready
+                ))
         {
             return Ok(());
         }
@@ -6782,7 +6791,11 @@ impl ComputeRuntime {
                     !status.main_process_instance_id.is_empty()
                         && Some(status.main_process_instance_id.as_str()) != instance_id
                 });
+            // A supervisor connects once it runs the workload, so a refusal
+            // that is stored by then came from one that it replaced.
+            let replaces_refusal = connected && runtime_ready && launch_refused(&current);
             if !recovering_from_container_restart
+                && !replaces_refusal
                 && matches!(
                     current_phase,
                     SandboxPhase::Deleting
@@ -9340,13 +9353,23 @@ pub fn apply_configuration_readiness(sandbox: &mut Sandbox) {
 /// started. Such a verdict carries no agent termination, so it needs a live
 /// check before it can describe the current generation.
 fn driver_snapshot_reports_startup_failure(incoming: &DriverSandbox) -> bool {
-    incoming.status.as_ref().is_some_and(|status| {
-        status.conditions.iter().any(|condition| {
-            let refused = NetworkPolicyRefusal::from_reason(&condition.reason).is_some();
-            (condition.reason == "WorkspaceInitFailed" || refused)
-                && condition.status.eq_ignore_ascii_case("false")
-        })
+    driver_snapshot_reports_refusal(incoming)
+        || driver_snapshot_reports(incoming, |reason| reason == "WorkspaceInitFailed")
+}
+
+/// Whether the driver reports that a supervisor refused to start the workload.
+fn driver_snapshot_reports_refusal(incoming: &DriverSandbox) -> bool {
+    driver_snapshot_reports(incoming, |reason| {
+        NetworkPolicyRefusal::from_reason(reason).is_some()
     })
+}
+
+/// Whether a condition with such a reason is false.
+fn driver_snapshot_reports(incoming: &DriverSandbox, reason: impl Fn(&str) -> bool) -> bool {
+    let conditions = incoming.status.iter().flat_map(|status| &status.conditions);
+    conditions
+        .filter(|condition| condition.status.eq_ignore_ascii_case("false"))
+        .any(|condition| reason(&condition.reason))
 }
 
 /// Whether `incoming` may describe a previous runtime generation, and must be
@@ -16945,6 +16968,39 @@ mod tests {
                 .unwrap()
                 .unwrap();
             assert_eq!(stored.phase(), expected as i32, "{phase:?} {reason}");
+        }
+    }
+
+    /// A replaced supervisor can refuse the launch, or its refusal can arrive,
+    /// after another one took over. The one that runs the workload wins.
+    #[tokio::test]
+    async fn a_running_workload_wins_over_the_refusal_of_a_replaced_supervisor() {
+        for (reason, arrives_first, expected) in [
+            ("NetworkPolicyNotEnforced", true, SandboxPhase::Ready),
+            ("NetworkPolicyUnverified", false, SandboxPhase::Ready),
+            ("WorkspaceInitFailed", true, SandboxPhase::Error),
+        ] {
+            let driver = ControlledDriver::new();
+            let mut failed = ready_driver_sandbox("sb-1", "sandbox-a");
+            failed.status = Some(make_driver_status(make_driver_condition(reason, "late")));
+            driver.set_get_outcome(ControlledGetOutcome::Sandbox(Box::new(failed.clone())));
+            let runtime = test_runtime(driver).await;
+            let sandbox = sandbox_record("sb-1", "sandbox-a", SandboxPhase::Provisioning);
+            runtime.store.put_message(&sandbox).await.unwrap();
+            let stored_phase = async || {
+                let stored = runtime.store.get_message::<Sandbox>("sb-1").await;
+                SandboxPhase::try_from(stored.unwrap().unwrap().phase()).unwrap()
+            };
+            if arrives_first {
+                runtime.apply_sandbox_update(failed.clone()).await.unwrap();
+                assert_eq!(stored_phase().await, SandboxPhase::Error, "{reason}");
+            }
+            runtime
+                .supervisor_session_connected("sb-1", "replacement")
+                .await
+                .unwrap();
+            runtime.apply_sandbox_update(failed).await.unwrap();
+            assert_eq!(stored_phase().await, expected, "{reason}");
         }
     }
 
