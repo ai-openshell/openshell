@@ -71,6 +71,7 @@ pub struct NodeManager {
     sandbox_locks: StdMutex<HashMap<String, Arc<Mutex<()>>>>,
     boots: Semaphore,
     status: watch::Sender<proto::NodeStatus>,
+    health: watch::Sender<crate::health::Snapshot>,
     /// Test hook: holds a boot between spawning the runtime and recording it.
     #[cfg(test)]
     after_spawn: StdMutex<Option<Arc<Semaphore>>>,
@@ -316,6 +317,7 @@ impl NodeManager {
             sandbox_locks: StdMutex::new(HashMap::new()),
             boots,
             status: watch::Sender::new(proto::NodeStatus::default()),
+            health: watch::Sender::new(crate::health::Snapshot::default()),
             #[cfg(test)]
             after_spawn: StdMutex::new(None),
             #[cfg(test)]
@@ -446,7 +448,14 @@ impl NodeManager {
 
     fn publish_locked(&self, state: &mut NodeState) {
         state.revision += 1;
-        self.status.send_replace(self.snapshot(state));
+        let snapshot = self.snapshot(state);
+        self.health
+            .send_replace(crate::health::Snapshot::from(&snapshot));
+        self.status.send_replace(snapshot);
+    }
+
+    pub fn health_status(&self) -> watch::Receiver<crate::health::Snapshot> {
+        self.health.subscribe()
     }
 
     pub fn subscribe(&self) -> watch::Receiver<proto::NodeStatus> {

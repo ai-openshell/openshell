@@ -11,6 +11,7 @@
 //! work goes through [`openshell_sandboxd_backend_interface::NodeBackend`].
 
 pub mod config;
+pub mod health;
 pub mod state;
 
 #[cfg(target_os = "linux")]
@@ -34,7 +35,78 @@ pub mod server;
 
 /// Assemble and run `openshell-sandboxd` from `config` until the process exits.
 #[cfg(target_os = "linux")]
-pub async fn serve(mut config: config::NodeConfig) -> anyhow::Result<()> {
+pub async fn serve(config: config::NodeConfig) -> anyhow::Result<()> {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use axum::serve::ListenerExt as _;
+
+    config.validate()?;
+    let health = Arc::new(health::Health::default());
+    // Install signal handlers before starting initialization/recovery.
+    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    let listener = match config.health_listen {
+        Some(address) => Some(tokio::net::TcpListener::bind(address).await?),
+        None => None,
+    };
+    let http = async {
+        if let Some(listener) = listener {
+            tracing::info!(address = %listener.local_addr()?, "sandboxd health and metrics listener ready");
+            let listener = listener.tap_io(|stream| {
+                openshell_core::net::set_tcp_nodelay_best_effort(stream);
+            });
+            axum::serve(listener, health::router(health.clone())).await
+        } else {
+            std::future::pending::<std::io::Result<()>>().await
+        }
+    };
+    let (shutdown, shutdown_rx) = tokio::sync::watch::channel(false);
+    // Initialization includes synchronous host work. Run it on another runtime
+    // worker so the HTTP listener remains responsive during recovery. JoinSet
+    // aborts the control task if the HTTP listener fails or this future is dropped.
+    let mut tasks = tokio::task::JoinSet::new();
+    tasks.spawn(serve_control(config, health.clone(), shutdown_rx));
+    let control = async {
+        tasks
+            .join_next()
+            .await
+            .ok_or_else(|| anyhow::anyhow!("node control task missing"))?
+            .map_err(anyhow::Error::from)?
+    };
+    tokio::pin!(control);
+    let run = async {
+        tokio::select! {
+            result = &mut control => result,
+            signal = async {
+                tokio::select! {
+                    result = tokio::signal::ctrl_c() => result,
+                    _ = terminate.recv() => Ok(()),
+                }
+            } => {
+                health.stop();
+                signal?;
+                shutdown.send_replace(true);
+                // Bound shutdown within the chart's 30-second termination grace.
+                tokio::time::timeout(Duration::from_secs(25), &mut control)
+                    .await
+                    .map_err(|_| anyhow::anyhow!("node control graceful shutdown timed out"))?
+            }
+        }
+    };
+    let result = tokio::select! {
+        result = run => result,
+        result = http => Err(anyhow::anyhow!("health and metrics listener stopped: {result:?}")),
+    };
+    health.stop();
+    result
+}
+
+#[cfg(target_os = "linux")]
+async fn serve_control(
+    mut config: config::NodeConfig,
+    health: std::sync::Arc<health::Health>,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+) -> anyhow::Result<()> {
     use std::sync::Arc;
 
     use openshell_sandboxd_backend_interface::WorkloadKind;
@@ -135,21 +207,44 @@ pub async fn serve(mut config: config::NodeConfig) -> anyhow::Result<()> {
             failures.join(", ")
         );
     }
-    tokio::spawn(manager.clone().run_maintenance());
+    health.attach(manager.health_status());
     let listener = tokio::net::TcpListener::bind(listen).await?;
     tracing::info!(%listen, "openshell-sandboxd serving the authenticated control API");
-    tonic::transport::Server::builder()
+    let maintenance = manager.clone().run_maintenance();
+    let control = tonic::transport::Server::builder()
         .add_service(
             openshell_sandboxd_proto::node_service_server::NodeServiceServer::new(
-                server::Service::new(manager),
+                server::Service::new(manager.clone()),
             ),
         )
-        .serve_with_incoming(openshell_sandboxd_proto::transport::incoming(
-            listener,
-            move || tls.current(),
-            client_name,
-        ))
-        .await?;
+        .serve_with_incoming_shutdown(
+            openshell_sandboxd_proto::transport::incoming(
+                listener,
+                move || tls.current(),
+                client_name,
+            ),
+            async move {
+                while !*shutdown.borrow_and_update() {
+                    if shutdown.changed().await.is_err() {
+                        break;
+                    }
+                }
+            },
+        );
+    tokio::pin!(control);
+    // A bound socket alone is insufficient: initialize the gRPC serving future
+    // before publishing serving=true. Readiness also requires fresh observations.
+    let control = std::future::poll_fn(|cx| {
+        use std::future::Future as _;
+        let result = control.as_mut().poll(cx);
+        health.set_serving(result.is_pending());
+        result
+    });
+    tokio::select! {
+        result = control => result?,
+        () = maintenance => anyhow::bail!("node maintenance stopped"),
+    }
+    health.set_serving(false);
     Ok(())
 }
 

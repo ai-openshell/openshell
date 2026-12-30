@@ -55,9 +55,12 @@ spec:
           ports:
             - name: control
               containerPort: {{ .Values.nodeControl.port }}
+            - name: health
+              containerPort: {{ include "openshell-sandboxd.healthPort" . }}
           readinessProbe:
-            tcpSocket:
-              port: {{ .Values.nodeControl.port }}
+            httpGet:
+              path: /readyz
+              port: health
           securityContext:
             # KVM, TAP devices, nftables, and jailer chroot/mknod/cgroups.
             privileged: true

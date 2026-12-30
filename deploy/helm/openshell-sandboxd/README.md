@@ -10,6 +10,59 @@ together with the `openshell-sandboxd` DaemonSet, headless discovery Service, an
 `EndpointSlice` RBAC so the gateway runs `scheduler = "sandboxd"` directly
 against host node daemons.
 
+## Health and metrics
+
+The node daemon serves `/healthz` (liveness), `/readyz` (logical readiness), and
+Prometheus `/metrics` on `node.health.port` (default `7701`). The DaemonSet uses
+HTTP `/readyz` instead of opening unauthenticated TCP probes on the mTLS control
+port. Keep the chart and node image from the same version when upgrading.
+
+Readiness requires completed initialization/recovery and startup fence checks,
+a serving control API, a fresh node-manager observation, and a daemon that is not
+shutting down. Nodes at full capacity or draining remain ready for control of
+existing instances; the scheduler excludes draining nodes from new placements.
+The HTTP listener stays live during initialization and graceful shutdown;
+readiness failure does not itself trigger a liveness restart.
+
+The chart creates a separate headless `<fullname>-metrics` Service with
+`publishNotReadyAddresses: true` and a named `metrics` port targeting the Pod's
+`health` port. Discover scrape targets through this Service's EndpointSlices so
+startup and unready daemons remain observable. The node-control discovery
+Service keeps its existing readiness filtering. Do not filter metrics targets by
+Pod readiness or use the node-control Service for scrape discovery.
+
+For example, for release `openshell` in namespace `openshell`, add this
+Prometheus scrape job (the Prometheus account needs Kubernetes discovery access):
+
+```yaml
+scrape_configs:
+  - job_name: openshell-sandboxd
+    metrics_path: /metrics
+    kubernetes_sd_configs:
+      - role: endpointslice
+        namespaces:
+          names: [openshell]
+    relabel_configs:
+      - source_labels: [__meta_kubernetes_service_name]
+        regex: openshell-sandboxd-metrics
+        action: keep
+      - source_labels: [__meta_kubernetes_endpointslice_port_name]
+        regex: metrics
+        action: keep
+      - source_labels: [__meta_kubernetes_pod_node_name]
+        target_label: node
+```
+
+`/metrics` returns HTTP 200 independently of `/readyz`, including while draining
+and during graceful shutdown while the listener remains running. `ready` and
+`draining` report sampled state; a brief transition can occur between scrapes.
+Use Prometheus `up` for discovered targets that cannot be scraped and missing
+series detection for targets removed when their Pod disappears.
+
+This listener uses unauthenticated HTTP on the host network: restrict node
+firewall access to kubelet probes and monitoring. Pod NetworkPolicy alone may not
+protect host-network listeners. It serves no node-control operations.
+
 See [`crates/openshell-sandboxd/README.md`](../../../crates/openshell-sandboxd/README.md)
 for prerequisites, node-control mTLS setup, guest kernel build instructions,
 and local `kind` deployment commands (`mise run sandboxd:dev:*`).
@@ -38,6 +91,7 @@ and local `kind` deployment commands (`mise run sandboxd:dev:*`).
 | node.guest.initPath | string | `"/opt/openshell-sandboxd/guest/openshell-sandboxd-vm-init"` | Path inside the node container to the static `openshell-sandboxd-vm-init` binary. |
 | node.guest.kernelPath | string | `"/opt/openshell-sandboxd/guest/vmlinux"` | Path inside the node container to the uncompressed guest kernel. |
 | node.guest.sandboxPath | string | `"/opt/openshell-sandboxd/guest/openshell-sandbox"` | Path inside the node container to the static `openshell-sandbox` binary. |
+| node.health.port | int | `7701` | Dedicated unauthenticated HTTP port for /healthz, /readyz, and /metrics. Uses the host network; restrict access to kubelet probes and monitoring. |
 | node.hostKernelPath | string | `""` | Optional host path mounted at `/opt/openshell-sandboxd/guest/vmlinux` for the guest kernel image when not baked into the node image. |
 | node.hostStatePath | string | `"/var/lib/openshell-sandboxd"` | Host path where `openshell-sandboxd` stores state, image cache, writable disks, and jailer chroots. |
 | node.image.digest | string | `""` | `openshell-sandboxd` DaemonSet image digest. Overrides `tag` when set. |

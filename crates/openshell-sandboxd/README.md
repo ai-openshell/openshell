@@ -13,6 +13,56 @@ for workloads like RL rollouts or agent swarms.
 
 ![OpenShell Sandboxd architecture overview](docs/openshell-sandboxd-overview.svg)
 
+## Health and metrics
+
+Set the optional top-level `health_listen` socket address in the daemon's TOML
+configuration to enable a dedicated HTTP listener, separate from `listen`
+(the mTLS node-control address):
+
+```toml
+health_listen = "127.0.0.1:7701"
+```
+
+Standalone configurations that omit it keep the listener disabled. Helm sets
+it to `0.0.0.0:<node.health.port>` (default `7701`) and probes `/readyz`.
+The listener serves:
+
+| Path | Behavior |
+|---|---|
+| `/healthz` | HTTP 200 while the HTTP service is responsive, including startup, draining, and graceful shutdown. |
+| `/readyz` | HTTP 200 only after initialization, inventory recovery, and required startup fence checks, while the control API is serving, the daemon is not shutting down, and manager observations are less than 15 seconds old. Otherwise HTTP 503. |
+| `/metrics` | Prometheus gauges for readiness, draining, instances/slot capacity, active boots/image preparations, and allocatable/committed CPU, memory, and writable disk. |
+
+The manager normally publishes observations at least every five seconds. Probe
+and scrape handlers read a fixed-size observation without host checks or
+per-instance enumeration. Full placement capacity and draining alone do not change
+readiness. A draining node must remain discoverable for control of existing
+instances; the scheduler's existing draining flag excludes new placements.
+`/healthz` reports process responsiveness, not capacity or readiness;
+the chart does not add a liveness restart policy.
+
+Metrics use the `openshell_sandboxd_` prefix. Resource gauges are `vcpus`,
+`cpu_cores`, `memory_bytes`, and `disk_bytes`, with only two `state` label
+values: `allocatable` and `committed`. The other gauges are `ready`, `draining`,
+`instances` (including unbound reservations), `max_instances`, `active_boots`,
+and `active_image_preparations`. No sandbox, image, or node identifiers are
+exported; monitoring should attach target labels. `cpu_cores` converts configured
+CPU millicores to cores (for example, `2500` millicores becomes `2.5` cores).
+These are capacity and reservation gauges. CPU time/utilization counters such
+as node-exporter's `node_cpu_seconds_total` remain the host exporter's concern.
+
+The chart's separate headless `<fullname>-metrics` Service publishes unready
+addresses for monitoring; use its named `metrics` port and avoid readiness-based
+scrape filters. See the [chart scrape example](../../deploy/helm/openshell-sandboxd/README.md#health-and-metrics).
+`/metrics` remains HTTP 200 while `/readyz` fails and while draining. These gauges
+report sampled state, not a guaranteed record of every drain/shutdown transition.
+Use Prometheus `up` and missing-series detection after a process or Pod disappears.
+
+This listener is unauthenticated. Bind loopback for standalone use or restrict
+access to kubelets and monitoring through node firewall rules. Helm uses host
+networking, so Pod NetworkPolicy alone may not restrict access. The listener
+exposes no node-control operations and needs no gateway client credentials.
+
 ## Development
 
 Requires a Linux host with `/dev/kvm`, `/dev/net/tun`, Docker, and `kind`

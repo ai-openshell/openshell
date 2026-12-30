@@ -16,6 +16,7 @@ data:
   sandboxd.toml: |
     # node_name defaults to $NODE_NAME (the Pod's spec.nodeName).
     listen = "0.0.0.0:{{ .Values.nodeControl.port }}"
+    health_listen = "0.0.0.0:{{ include "openshell-sandboxd.healthPort" . }}"
     state_dir = "{{ $state }}/state"
     backend = {{ .Values.node.backend | quote }}
 

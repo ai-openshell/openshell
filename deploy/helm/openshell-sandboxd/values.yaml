@@ -33,6 +33,9 @@ supervisor:
   memberEndpoints: []
 
 node:
+  health:
+    # -- Dedicated unauthenticated HTTP port for /healthz, /readyz, and /metrics. Uses the host network; restrict access to kubelet probes and monitoring.
+    port: 7701
   image:
     # -- `openshell-sandboxd` DaemonSet image registry. Empty uses `openshell.global.image.registry`.
     registry: ""

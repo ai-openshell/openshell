@@ -95,6 +95,22 @@ Use gateway metadata, deployment values, or the user's setup notes to identify t
 
 Before debugging the compute platform, inspect gateway logs for failures in dependencies initialized before the listener becomes ready.
 
+For sandboxd-backed Kubernetes deployments, inspect the node Pod's HTTP
+`/readyz` on the sandboxd chart's `node.health.port` (default `7701`). This is a
+separate listener from mTLS node control (`7700`); routine probes should not
+connect to the control port. `/healthz` reports responsiveness and `/metrics`
+serves sandboxd Prometheus gauges on the same health port. Unready means startup
+or recovery is incomplete, control service is unavailable, the daemon is
+shutting down, or manager observations are stale. Full capacity and draining
+alone are not readiness failures: draining nodes must remain discoverable for
+control of existing instances; the scheduler blocks new placements. Scrape via
+the separate headless `<fullname>-metrics` Service, which publishes unready
+addresses on its `metrics` port. Avoid readiness-based monitoring filters and
+node-control Service discovery for metrics. The CPU allocation gauge is
+`openshell_sandboxd_cpu_cores`; host CPU-time counters come from node-exporter.
+Restrict access at the node firewall because sandboxd uses host networking and
+the health listener is unauthenticated.
+
 The gateway container uses a Distroless Debian runtime. For OS-library
 vulnerability findings, check the deployed image digest and package version;
 deploy a rebuilt gateway image with the patched base. Updating the gateway

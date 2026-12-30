@@ -20,6 +20,10 @@ pub struct NodeConfig {
     pub node_name: String,
     /// Address the authenticated control API listens on.
     pub listen: SocketAddr,
+    /// Optional dedicated HTTP health and Prometheus listener. Unauthenticated;
+    /// standalone deployments should bind loopback or restrict network access.
+    #[serde(default)]
+    pub health_listen: Option<SocketAddr>,
     pub tls: TlsConfig,
     /// Durable node-local state: inventory, disks, image cache, instance files.
     pub state_dir: PathBuf,
@@ -226,6 +230,12 @@ impl NodeConfig {
             !self.node_name.is_empty(),
             "node_name or $NODE_NAME is required"
         );
+        if let Some(health) = self.health_listen {
+            anyhow::ensure!(
+                health.port() == 0 || health.port() != self.listen.port(),
+                "health_listen must use a different port from listen"
+            );
+        }
         openshell_sandboxd_common::network::GuestPool::parse(&self.network.guest_pool)?;
         anyhow::ensure!(
             !self.network.allowed_supervisor_endpoints.is_empty(),
@@ -290,6 +300,16 @@ max_instances = 4
         let config: NodeConfig = toml::from_str(text)?;
         config.validate()?;
         Ok(config)
+    }
+
+    #[test]
+    fn health_listener_is_opt_in_and_separate_from_control() {
+        let base = format!("{BASE}{FIRECRACKER_TABLE}");
+        assert!(parse(&base).unwrap().health_listen.is_none());
+        let explicit = parse(&format!("health_listen = \"127.0.0.1:7701\"\n{base}")).unwrap();
+        assert_eq!(explicit.health_listen.unwrap().port(), 7701);
+        let conflict = parse(&format!("health_listen = \"127.0.0.1:7700\"\n{base}")).unwrap_err();
+        assert!(conflict.to_string().contains("different port"));
     }
 
     #[test]

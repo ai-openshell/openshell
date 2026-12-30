@@ -22,13 +22,17 @@ firecracker = ["dep:openshell-sandboxd-backend-firecracker"]
 
 [dependencies]
 anyhow = { workspace = true }
+axum = { workspace = true }
 clap = { workspace = true }
 flate2 = "1"
 futures = { workspace = true }
 hex = "0.4"
 libc = "0.2"
+metrics = { workspace = true }
+metrics-exporter-prometheus = { workspace = true }
 nix = { workspace = true }
 oci-client = "0.16"
+openshell-core = { path = "../openshell-core" }
 openshell-crypto = { workspace = true }
 openshell-sandboxd-backend-firecracker = { path = "../openshell-sandboxd-backend-firecracker", optional = true }
 openshell-sandboxd-backend-interface = { path = "../openshell-sandboxd-backend-interface" }
@@ -49,6 +53,7 @@ uuid = { workspace = true }
 zstd = "0.14"
 
 [dev-dependencies]
+tower = { workspace = true, features = ["util"] }
 tempfile = "3"
 
 [lints]
