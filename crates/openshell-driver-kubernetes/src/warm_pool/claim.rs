@@ -358,7 +358,7 @@ impl KubernetesComputeDriver {
             .map_err(KubernetesDriverError::from_kube)?;
         validate_pod(&pod, object, record)?;
         let (_, control) = self
-            .claim_policies(record, &resource.namespace, descriptor)
+            .claim_policies(api, record, resource, descriptor)
             .await?;
         if self.shared_supervisor.is_none() {
             let uid = claims
@@ -388,11 +388,12 @@ impl KubernetesComputeDriver {
 
     async fn reserved_claim_policies(
         &self,
+        api: &AgentSandboxApi,
         record: &Record,
-        namespace: &str,
+        resource: &WarmRuntimeResource,
         descriptor: &SandboxRuntimeDescriptor,
     ) -> Result<(NetworkPolicy, NetworkPolicy), KubernetesDriverError> {
-        let result = self.claim_policies(record, namespace, descriptor).await;
+        let result = self.claim_policies(api, record, resource, descriptor).await;
         if matches!(
             result,
             Err(KubernetesDriverError::StalePreparation | KubernetesDriverError::NotFound)
@@ -405,42 +406,48 @@ impl KubernetesComputeDriver {
         result
     }
 
-    /// A changed policy could make open egress look blocked. A missing one could
-    /// not: the supervisor then gets no answer from the allowed port. A spare
-    /// that was prepared without the check has no policy of its own.
+    /// Restore or validate the policies behind a spare's egress check. A spare
+    /// that was prepared without the check needs none, so its claim can still be
+    /// cancelled or completed.
     async fn claim_probe_policies(
         &self,
+        api: &AgentSandboxApi,
         record: &Record,
-        namespace: &str,
+        resource: &WarmRuntimeResource,
     ) -> Result<(), KubernetesDriverError> {
         let names = record.names();
-        let policies = Api::<NetworkPolicy>::namespaced(self.client.clone(), namespace);
-        let owner = OwnerReference::default();
-        let [ingress, egress] =
-            egress_probe_policies(namespace, &names, &record.physical_id(), owner);
-        create_or_validate_sandbox_runtime_fence(&policies, &ingress).await?;
-        let stored = policies
-            .get_opt(&names.egress_probe_policy)
+        let supervisor = Api::<Pod>::namespaced(self.client.clone(), &resource.namespace)
+            .get_opt(&names.supervisor_pod)
             .await
             .map_err(KubernetesDriverError::from_kube)?;
-        stored.map_or(Ok(()), |stored| {
-            validate_sandbox_runtime_fence(&stored, &egress)
-        })
+        if !supervisor.as_ref().is_some_and(checks_workload_egress) {
+            return Ok(());
+        }
+        let owner = sandbox_runtime_sandbox_owner_reference(
+            &resource.name,
+            &resource.uid,
+            &api.resource.api_version,
+            false,
+        );
+        self.ensure_egress_probe_policies(&resource.namespace, &names, &record.physical_id(), owner)
+            .await
     }
 
     async fn claim_policies(
         &self,
+        api: &AgentSandboxApi,
         record: &Record,
-        namespace: &str,
+        resource: &WarmRuntimeResource,
         descriptor: &SandboxRuntimeDescriptor,
     ) -> Result<(NetworkPolicy, NetworkPolicy), KubernetesDriverError> {
+        let namespace = resource.namespace.as_str();
         let names = record.names();
         let policies = Api::<NetworkPolicy>::namespaced(self.client.clone(), namespace);
         let [expected_workload, expected_supervisor] =
             self.sandbox_runtime_fences(namespace, &names);
         let control_name = record.control_policy_name(self.shared_supervisor.is_none());
         if self.shared_supervisor.is_none() && self.config.verify_network_policy {
-            Box::pin(self.claim_probe_policies(record, namespace)).await?;
+            Box::pin(self.claim_probe_policies(api, record, resource)).await?;
         }
         let (workload, supervisor, control) = Box::pin(async {
             tokio::try_join!(
@@ -837,8 +844,9 @@ impl KubernetesComputeDriver {
         let intent_name = record.route();
         let (fence, control) = self
             .reserved_claim_policies(
+                api,
                 record,
-                &resource.namespace,
+                &resource,
                 &intent.registration.runtime_descriptor,
             )
             .await?;
@@ -1017,8 +1025,9 @@ impl KubernetesComputeDriver {
             .await
             .map_err(admission_error)?;
         self.reserved_claim_policies(
+            api,
             &record,
-            &resource.namespace,
+            &resource,
             &intent.registration.runtime_descriptor,
         )
         .await?;

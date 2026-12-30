@@ -3398,15 +3398,38 @@ async fn dedicated_warm_claim_persists_credentials_without_projecting_or_replaci
     );
 }
 
+/// A claim restores a missing policy before it activates, both when it is new
+/// and when a gateway resumes it. It never activates with a changed one.
 #[tokio::test]
 async fn dedicated_warm_claim_needs_the_egress_probe_policies() {
-    for (probe, changed) in [(0, false), (0, true), (1, false), (1, true)] {
+    let cases = [0, 1].into_iter().flat_map(|probe| {
+        [false, true]
+            .into_iter()
+            .flat_map(move |changed| [false, true].map(|resumed| (probe, changed, resumed)))
+    });
+    for case in cases {
+        let (probe, changed, resumed) = case;
         let state = Arc::new(Mutex::new(State::default()));
         let mut driver = dedicated_fixture(state.clone());
         driver.config.sandbox_runtime.boundary_port = 5502;
         let request = request();
         let prepared = driver.prepare_warm_runtime(&request).await.unwrap();
         let (api, object, record) = claim_object(&driver, &prepared.resource).await;
+        let sandbox = claiming_sandbox(&request, "logical-dedicated");
+        if resumed {
+            state.lock().unwrap().lose_activation_response = true;
+            driver
+                .claim_warm_object(
+                    &sandbox,
+                    &api,
+                    &object,
+                    &record,
+                    prepared.registration.clone(),
+                )
+                .await
+                .unwrap_err();
+            state.lock().unwrap().activated.clear();
+        }
         let policies = egress_probe_policies(
             "openshell",
             &record.names(),
@@ -3416,20 +3439,34 @@ async fn dedicated_warm_claim_needs_the_egress_probe_policies() {
         let name = policies[probe].metadata.name.as_deref().unwrap();
         let path =
             format!("/apis/networking.k8s.io/v1/namespaces/openshell/networkpolicies/{name}");
+        let original = state.lock().unwrap().objects[&path].clone();
         if changed {
             let mut state = state.lock().unwrap();
             state.objects.get_mut(&path).unwrap()["spec"]["policyTypes"] = json!([]);
         } else {
             state.lock().unwrap().objects.remove(&path).unwrap();
         }
-        let sandbox = claiming_sandbox(&request, "logical-dedicated");
-        let claimed = driver
-            .claim_warm_object(&sandbox, &api, &object, &record, prepared.registration)
-            .await;
-        assert_eq!(claimed.is_err(), changed, "policy {probe}: {claimed:?}");
+        let claimed = if resumed {
+            let (_, pending, _) = claim_object(&driver, &prepared.resource).await;
+            driver.finish_warm_claim(&api, &pending).await
+        } else {
+            driver
+                .claim_warm_object(&sandbox, &api, &object, &record, prepared.registration)
+                .await
+                .map(|claimed| assert!(claimed))
+        };
+        assert_eq!(claimed.is_err(), changed, "{case:?}: {claimed:?}");
         let state = state.lock().unwrap();
-        assert_eq!(state.activated.is_empty(), changed);
-        assert_eq!(state.objects.contains_key(&path), changed || probe == 0);
+        assert_eq!(state.activated.is_empty(), changed, "{case:?}");
+        if !changed {
+            let restored = &state.objects[&path];
+            assert_eq!(restored["spec"], original["spec"], "{case:?}");
+            let owners = &restored["metadata"]["ownerReferences"];
+            assert_eq!(owners, &original["metadata"]["ownerReferences"]);
+            if probe == 1 {
+                assert_eq!(owners[0]["uid"], prepared.resource.uid);
+            }
+        }
     }
 }
 
@@ -3530,6 +3567,7 @@ async fn a_claim_without_the_egress_check_completes_only_once_activated() {
         assert_eq!(claim_pending(&claimed), !activated);
         let state = state.lock().unwrap();
         assert_eq!(state.retired.contains_key(&route), !activated);
+        assert!(!state.objects.keys().any(|path| path.contains("probe")));
     }
 }
 
