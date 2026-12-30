@@ -65,14 +65,16 @@ async fn delete_during_provisioning_waits_for_create_on_either_replica() {
             1,
             "delete must not require readiness"
         );
-        assert!(
-            runtime
-                .store
-                .get_message::<Sandbox>("sb-create-delete")
-                .await
-                .unwrap()
-                .is_none()
-        );
+        // The driver's acknowledgement precedes its asynchronous Deleted
+        // watch. Retain the tombstone until that cleanup is confirmed.
+        let deleting = runtime
+            .store
+            .get_message::<Sandbox>("sb-create-delete")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(deleting.phase(), SandboxPhase::Deleting as i32);
+        assert!(!provisioning_deadline::driver_operation_pending(&deleting));
     }
 }
 
