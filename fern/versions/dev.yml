@@ -29,6 +29,8 @@ navigation:
       path: ../pages-dev/how-it-works/gateways/configuration.mdx
     - page: Service Router
       path: ../pages-dev/how-it-works/gateways/service-router.mdx
+    - page: Service Discovery
+      path: ../pages-dev/how-it-works/gateways/service-discovery.mdx
     - page: Container Deployment
       path: ../pages-dev/how-it-works/gateways/container-deployment.mdx
   - page: Workspaces
