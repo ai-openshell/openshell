@@ -295,8 +295,14 @@ impl ComputeRuntime {
                 .map_err(|_| Status::unavailable("cannot read sandbox lifecycle status"))?
                 .ok_or_else(|| Status::not_found("sandbox not found"))?;
             let phase = SandboxPhase::try_from(current.phase()).unwrap_or(SandboxPhase::Unknown);
+            // A failed rollback STOP can leave Starting after the resume
+            // reference was consumed. It is repairable by a clean start,
+            // not evidence that the preceding START is still progressing.
+            let start_compensation = phase == SandboxPhase::Starting
+                && super::provisioning_operation::kind(&current)
+                    == Some(super::provisioning_operation::DriverOperationKind::Stop);
             let matching = match (verb, phase) {
-                ("start" | "resume", SandboxPhase::Starting) => {
+                ("start" | "resume", SandboxPhase::Starting) if !start_compensation => {
                     let active = in_flight_resume_intent(&current).map_or(
                         StartIntent::Start,
                         |restart_if_restore_fails| StartIntent::Resume {
@@ -319,7 +325,9 @@ impl ComputeRuntime {
             // acquire the lease and re-read under the mutation guard. Never
             // revoke a live CREATE: it could recreate compute after deletion.
             let deleting_provisioning = verb == "delete" && phase == SandboxPhase::Provisioning;
+            let retrying_compensated_start = verb == "start" && start_compensation;
             if !deleting_provisioning
+                && !retrying_compensated_start
                 && matches!(
                     phase,
                     SandboxPhase::Provisioning

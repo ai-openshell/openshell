@@ -30,6 +30,7 @@ use crate::persistence::PersistenceError;
 #[derive(Debug, Default)]
 pub(super) struct DispatchEvidence {
     submitted: AtomicBool,
+    fallback_create: AtomicBool,
     remote_preflight: AtomicBool,
     remote_submitted: AtomicBool,
 }
@@ -48,6 +49,11 @@ impl DispatchEvidence {
         self.submitted.load(Ordering::Acquire)
             && (!self.remote_preflight.load(Ordering::Acquire)
                 || self.remote_submitted.load(Ordering::Acquire))
+    }
+
+    pub(super) fn fallback_create() {
+        let _ =
+            DISPATCH.try_with(|evidence| evidence.fallback_create.store(true, Ordering::Release));
     }
 
     pub(super) fn submitted() {
@@ -76,12 +82,27 @@ pub(super) enum DriverOperationKind {
     Restart,
 }
 
+const START_CREATE_OPERATION: &str = "internal.openshell.ai/start-create-operation";
+
 const RESTART_START_OPERATION: &str = "internal.openshell.ai/restart-start-operation";
 
 pub(super) fn start_pending(sandbox: &Sandbox) -> bool {
     (kind(sandbox) == Some(DriverOperationKind::Start)
-        && provisioning_deadline::driver_operation_pending(sandbox))
+        && provisioning_deadline::driver_operation_pending(sandbox)
+        && !start_create_pending(sandbox))
         || restart_start_pending(sandbox)
+}
+
+pub(super) fn start_create_pending(sandbox: &Sandbox) -> bool {
+    kind(sandbox) == Some(DriverOperationKind::Start)
+        && provisioning_deadline::driver_operation_pending(sandbox)
+        && sandbox.metadata.as_ref().is_some_and(|metadata| {
+            metadata
+                .annotations
+                .get(START_CREATE_OPERATION)
+                .map(String::as_str)
+                == operation_id(sandbox)
+        })
 }
 
 pub(super) fn restart_start_pending(sandbox: &Sandbox) -> bool {
@@ -173,6 +194,7 @@ fn same_launch(current: &Sandbox, starting: &Sandbox) -> bool {
 pub(super) fn claim_record(sandbox: &mut Sandbox, kind: DriverOperationKind) {
     if let Some(metadata) = sandbox.metadata.as_mut() {
         metadata.annotations.remove(RESTART_START_OPERATION);
+        metadata.annotations.remove(START_CREATE_OPERATION);
     }
     if let Some(record) = sandbox
         .status
@@ -320,7 +342,8 @@ impl ComputeRuntime {
             if let Err(status) = &result
                 && super::lifecycle_claim::is_ownership_lost(status)
             {
-                if kind(&owned_attempt) == Some(DriverOperationKind::Create)
+                if (kind(&owned_attempt) == Some(DriverOperationKind::Create)
+                    || evidence.fallback_create.load(Ordering::Acquire))
                     && !evidence.may_have_been_submitted()
                 {
                     runtime
@@ -400,7 +423,64 @@ impl ComputeRuntime {
         }
     }
 
-    async fn claim_provisioning_operation(
+    /// Arm a non-replayable CREATE stage without changing the START operation
+    /// or its generation. Peers must not infer CREATE completion from absence.
+    pub(super) async fn mark_start_create_operation(&self, owned: &Sandbox) -> Result<(), Status> {
+        DispatchEvidence::fallback_create();
+        for _ in 0..super::START_PHASE_CAS_RETRY_LIMIT {
+            let current = self
+                .store
+                .get_message::<Sandbox>(owned.object_id())
+                .await
+                .map_err(|error| Status::internal(error.to_string()))?
+                .ok_or_else(|| Status::aborted("sandbox removed before fallback CREATE"))?;
+            if !same_operation(&current, owned)
+                || !same_launch(&current, owned)
+                || kind(&current) != Some(DriverOperationKind::Start)
+                || !provisioning_deadline::driver_operation_pending(&current)
+            {
+                return Err(Status::aborted(
+                    "START operation changed before fallback CREATE",
+                ));
+            }
+            if provisioning_deadline::timed_out(&current) {
+                return Err(Status::deadline_exceeded(
+                    "provisioning expired before fallback CREATE",
+                ));
+            }
+            let id = operation_id(&current)
+                .expect("START operation checked")
+                .to_string();
+            match self
+                .store
+                .update_message_cas::<Sandbox, _>(
+                    owned.object_id(),
+                    sandbox_resource_version(&current),
+                    |sandbox| {
+                        sandbox
+                            .metadata
+                            .get_or_insert_default()
+                            .annotations
+                            .insert(START_CREATE_OPERATION.into(), id.clone());
+                    },
+                )
+                .await
+            {
+                Ok(updated) => {
+                    self.sandbox_index.update_from_sandbox(&updated);
+                    self.sandbox_watch_bus.notify(owned.object_id());
+                    return Ok(());
+                }
+                Err(PersistenceError::Conflict { .. }) => {}
+                Err(error) => return Err(Status::internal(error.to_string())),
+            }
+        }
+        Err(Status::aborted(
+            "sandbox kept changing before fallback CREATE",
+        ))
+    }
+
+    pub(super) async fn claim_provisioning_operation(
         &self,
         starting: &Sandbox,
         kind: DriverOperationKind,

@@ -856,7 +856,9 @@ objects table, alongside its process-local gate. Claims use a 30-second TTL
 and renew every 10 seconds without holding a database connection across driver
 I/O. Requests, startup recovery, automatic restarts, configuration updates, and
 cleanup acquire the same keyed claim. Duplicate requests observe the active
-transition; conflicting requests report its sandbox state.
+transition; conflicting requests report its sandbox state. A clean-start retry
+after failed resume compensation waits for the STOP lease to release and then
+rechecks the record before dispatch.
 
 Deletion during provisioning waits for the active CREATE lease before taking
 ownership; it does not require readiness. Admission remains bounded, and an
@@ -865,7 +867,9 @@ An interrupted CREATE clears its exact pending operation only when local
 dispatch evidence proves it was never submitted, including cancellation during
 the remote adapter's admission handshake. Its unused staged archive is then
 reclaimed. A CREATE with an unknown submission outcome retains the interlock
-and archive protection.
+and archive protection. A START that falls back to CREATE records that stage
+before dispatch. Recovery keeps its exact pending operation protected while
+CREATE remains unresolved, including after timeout and ownership handoff.
 
 Automatic restarts record replacement START intent before dispatch so peers
 replay that stage with the same operation and runtime generation, including

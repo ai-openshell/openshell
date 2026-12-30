@@ -3292,37 +3292,50 @@ impl ComputeRuntime {
             self.driver_start_request(&starting, launch_authentication, expected_runtime_identity)?;
         let driver = self.driver.clone();
         let operation_id = sandbox_id.clone();
-        let result = Box::pin(self.await_provisioning_operation(&starting, async move {
-            let response = driver
-                .call_owned(
-                    openshell_otel::rpc::START_SANDBOX,
-                    Some(&operation_id),
-                    move |driver| async move { driver.start_sandbox(Request::new(request)).await },
-                )
-                .await;
-            match (response, recreate) {
-                (Err(error), Some(driver_sandbox)) if error.code() == Code::NotFound => {
+        let claimed = self
+            .claim_provisioning_operation(&starting, DriverOperationKind::Start)
+            .await?;
+        let fallback_runtime = self.clone();
+        let fallback_owned = claimed.clone();
+        let result = Box::pin(
+            self.await_claimed_provisioning_operation(&claimed, async move {
+                let response =
                     driver
                         .call_owned(
-                            openshell_otel::rpc::CREATE_SANDBOX,
+                            openshell_otel::rpc::START_SANDBOX,
                             Some(&operation_id),
                             move |driver| async move {
-                                use openshell_core::proto::compute::v1::StartSandboxResponse;
-                                let response = driver
-                                    .create_sandbox(Request::new(CreateSandboxRequest {
-                                        sandbox: Some(driver_sandbox),
-                                    }))
-                                    .await?;
-                                Ok(tonic::Response::new(StartSandboxResponse {
-                                    runtime_identity: response.into_inner().runtime_identity,
-                                }))
+                                driver.start_sandbox(Request::new(request)).await
                             },
                         )
-                        .await
+                        .await;
+                match (response, recreate) {
+                    (Err(error), Some(driver_sandbox)) if error.code() == Code::NotFound => {
+                        fallback_runtime
+                            .mark_start_create_operation(&fallback_owned)
+                            .await?;
+                        driver
+                            .call_owned(
+                                openshell_otel::rpc::CREATE_SANDBOX,
+                                Some(&operation_id),
+                                move |driver| async move {
+                                    use openshell_core::proto::compute::v1::StartSandboxResponse;
+                                    let response = driver
+                                        .create_sandbox(Request::new(CreateSandboxRequest {
+                                            sandbox: Some(driver_sandbox),
+                                        }))
+                                        .await?;
+                                    Ok(tonic::Response::new(StartSandboxResponse {
+                                        runtime_identity: response.into_inner().runtime_identity,
+                                    }))
+                                },
+                            )
+                            .await
+                    }
+                    (response, _) => response,
                 }
-                (response, _) => response,
-            }
-        }))
+            }),
+        )
         .await;
 
         match result {

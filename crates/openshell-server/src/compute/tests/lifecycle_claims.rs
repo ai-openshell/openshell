@@ -12,6 +12,180 @@ fn peer(runtime: &ComputeRuntime, driver: SharedComputeDriver) -> ComputeRuntime
 }
 
 #[tokio::test]
+async fn fallback_create_keeps_its_operation_pending_through_expiry_and_handoff() {
+    for handoff in [false, true] {
+        let driver = ControlledDriver::new();
+        driver.set_start_outcome(ControlledLifecycleOutcome::NotFound);
+        driver.block_create();
+        let runtime = test_runtime(driver.clone()).await;
+        let peer_driver = ControlledDriver::new();
+        peer_driver.set_start_outcome(ControlledLifecycleOutcome::NotFound);
+        peer_driver.set_stop_outcome(ControlledLifecycleOutcome::NotFound);
+        let other = peer(&runtime, peer_driver.clone());
+        let now = openshell_core::time::now_ms();
+        let mut sandbox = sandbox_record(
+            "sb-fallback-create",
+            "fallback-create",
+            SandboxPhase::Starting,
+        );
+        sandbox.status.as_mut().unwrap().provisioning =
+            Some(provisioning_deadline::new_record(now, 5_000));
+        runtime.store.put_message(&sandbox).await.unwrap();
+        let mut previous = runtime
+            .claim_provisioning_timeout(&sandbox, now + 5_001)
+            .await
+            .unwrap()
+            .unwrap();
+        previous
+            .status
+            .as_mut()
+            .unwrap()
+            .provisioning
+            .as_mut()
+            .unwrap()
+            .cleanup_completed_time =
+            Some(openshell_core::time::timestamp_from_millis(now).unwrap());
+        runtime.store.put_message(&previous).await.unwrap();
+        let starting = runtime.clone();
+        let start =
+            tokio::spawn(async move { starting.start_sandbox("default", "fallback-create").await });
+        tokio::time::timeout(Duration::from_secs(3), driver.create_started.notified())
+            .await
+            .unwrap();
+        let owned = wait_driver_pending(&runtime, sandbox.object_id(), true).await;
+        assert!(provisioning_operation::start_create_pending(&owned));
+        assert!(!provisioning_operation::start_pending(&owned));
+        let deadline = provisioning_deadline::ProvisioningDeadline::from_record(
+            owned
+                .status
+                .as_ref()
+                .unwrap()
+                .provisioning
+                .as_ref()
+                .unwrap(),
+        )
+        .unwrap()
+        .deadline_at_ms()
+        .unwrap();
+        let expired = runtime
+            .claim_provisioning_timeout(&owned, deadline + 1)
+            .await
+            .unwrap()
+            .unwrap();
+        if handoff {
+            runtime.prepare_lifecycle_shutdown().await;
+        }
+        assert!(
+            tokio::time::timeout(Duration::from_secs(3), start)
+                .await
+                .unwrap()
+                .unwrap()
+                .is_err()
+        );
+        if !handoff {
+            // A known late response can still settle after its monitor exits.
+            driver.release_create();
+            wait_driver_pending(&runtime, sandbox.object_id(), false).await;
+        }
+        wait_lifecycle_released(&runtime, sandbox.object_id()).await;
+        other.recover_lifecycle_transitions(false).await.unwrap();
+        let guard = other.lifecycle_guard(sandbox.object_id()).await.unwrap();
+        other
+            .reclaim_provisioning_timeout(&expired, &guard)
+            .await
+            .unwrap();
+        let retained = other
+            .store
+            .get_message::<Sandbox>(sandbox.object_id())
+            .await
+            .unwrap()
+            .unwrap();
+        let record = retained
+            .status
+            .as_ref()
+            .unwrap()
+            .provisioning
+            .as_ref()
+            .unwrap();
+        assert!(provisioning_operation::same_operation(&owned, &retained));
+        assert_eq!(
+            sandbox_runtime_generation(&owned),
+            sandbox_runtime_generation(&retained)
+        );
+        assert_eq!(record.driver_operation_pending, handoff);
+        assert_eq!(record.cleanup_completed_time.is_none(), handoff);
+        assert_eq!(
+            peer_driver.start_calls(),
+            0,
+            "START must not settle a fallback CREATE from absence"
+        );
+        assert_eq!(peer_driver.create_calls.load(Ordering::SeqCst), 0);
+        if handoff {
+            drop(guard);
+            assert_eq!(
+                other
+                    .delete_sandbox("default", "fallback-create")
+                    .await
+                    .unwrap_err()
+                    .code(),
+                Code::FailedPrecondition
+            );
+            assert_eq!(
+                other
+                    .start_sandbox("default", "fallback-create")
+                    .await
+                    .unwrap_err()
+                    .code(),
+                Code::FailedPrecondition
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn clean_start_waits_for_compensation_lease_instead_of_reporting_already_starting() {
+    let driver = ControlledDriver::new();
+    let runtime = test_runtime(driver.clone()).await;
+    let other = peer(&runtime, driver.clone());
+    let mut sandbox = sandbox_record(
+        "sb-compensation-release",
+        "compensation-release",
+        SandboxPhase::Starting,
+    );
+    sandbox.status.as_mut().unwrap().provisioning = Some(provisioning_deadline::new_record(
+        openshell_core::time::now_ms(),
+        300_000,
+    ));
+    provisioning_operation::claim_record(&mut sandbox, DriverOperationKind::Stop);
+    sandbox
+        .status
+        .as_mut()
+        .unwrap()
+        .provisioning
+        .as_mut()
+        .unwrap()
+        .driver_operation_pending = false;
+    runtime.store.put_message(&sandbox).await.unwrap();
+    let compensation = runtime.lifecycle_guard(sandbox.object_id()).await.unwrap();
+    let mut retry =
+        tokio::spawn(async move { other.start_sandbox("default", "compensation-release").await });
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), &mut retry)
+            .await
+            .is_err(),
+        "a settled rollback STOP is not an active START"
+    );
+    assert_eq!(driver.start_calls(), 0);
+    drop(compensation);
+    tokio::time::timeout(Duration::from_secs(3), retry)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(driver.start_resume_requests(), vec![(false, false)]);
+}
+
+#[tokio::test]
 async fn expired_start_handoff_resolves_the_same_operation_then_completes_cleanup() {
     for kind in [DriverOperationKind::Start, DriverOperationKind::Restart] {
         for rejected in [false, true] {
