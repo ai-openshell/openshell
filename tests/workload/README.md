@@ -13,6 +13,12 @@ The [workload publisher](../../.github/workflows/publish-workloads.yml) updates
 `<name>-latest` from `main` after checking both Linux amd64 and arm64. To pin
 a build, replace `latest` with the full 40-character commit SHA.
 
+On standalone Kubernetes, including tmachine's `none` installer, set
+`image_pull_policy = "always"` under `[openshell.drivers.kubernetes]` for
+both rolling tags. Kubernetes otherwise defaults these tags to `IfNotPresent`
+and can reuse an older image on the node. Keep the preloaded image policy
+for offline installers.
+
 Set `OPENSHELL_TEST_PYTHON_IMAGE` or `OPENSHELL_TEST_MCP_CONFORMANCE_IMAGE`
 to a complete image reference to override the default. Offline tmachine
 installers use these overrides to select preloaded `openshell/<name>:dev`
