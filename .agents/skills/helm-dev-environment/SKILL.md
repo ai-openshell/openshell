@@ -67,6 +67,15 @@ remain between 1 and 65535 even when disabled. Legacy `metricsPort: 0` or
 valid port in the same upgrade. `metrics.tls.enabled=true` requires
 `metrics.enabled=true`. This setting does not disable OpenTelemetry export.
 
+### Sandboxd health
+
+The separate `deploy/helm/openshell-sandboxd` chart uses HTTP `/readyz` on
+`node.health.port` (default `7701`); it no longer probes the mTLS control port.
+The same listener serves `/healthz` and Prometheus `/metrics`. Match the node
+image to the chart version. With host networking, restrict this unauthenticated
+listener through node firewall rules. For Linux KVM-backed development, use
+`mise run sandboxd:dev:up`, `sandboxd:dev:deploy`, and `sandboxd:dev:smoke`.
+
 ### Shared supervisor plumbing
 
 Set `gatewayConfig.openshell.drivers.kubernetes.supervisor_topology`

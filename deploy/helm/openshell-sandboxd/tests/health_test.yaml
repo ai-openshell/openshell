@@ -1,0 +1,71 @@
+# SPDX-License-Identifier: Apache-2.0
+
+suite: sandboxd health endpoints
+templates:
+  - templates/sandboxd-configmap.yaml
+  - templates/sandboxd-daemonset.yaml
+tests:
+  - it: probes logical readiness on the dedicated health listener
+    asserts:
+      - template: templates/sandboxd-configmap.yaml
+        matchRegex:
+          path: data["sandboxd.toml"]
+          pattern: 'health_listen = "0.0.0.0:7701"'
+      - template: templates/sandboxd-daemonset.yaml
+        documentIndex: 0
+        equal:
+          path: spec.template.spec.containers[0].ports[1]
+          value:
+            name: health
+            containerPort: 7701
+      - template: templates/sandboxd-daemonset.yaml
+        documentIndex: 0
+        equal:
+          path: spec.template.spec.containers[0].readinessProbe
+          value:
+            httpGet:
+              path: /readyz
+              port: health
+
+  - it: configures the health listener independently from node control
+    set:
+      node.health.port: 17701
+    asserts:
+      - template: templates/sandboxd-configmap.yaml
+        matchRegex:
+          path: data["sandboxd.toml"]
+          pattern: 'health_listen = "0.0.0.0:17701"'
+      - template: templates/sandboxd-daemonset.yaml
+        documentIndex: 0
+        equal:
+          path: spec.template.spec.containers[0].ports[1].containerPort
+          value: 17701
+      - template: templates/sandboxd-daemonset.yaml
+        documentIndex: 0
+        equal:
+          path: spec.template.spec.containers[0].ports[0].containerPort
+          value: 7700
+
+  - it: rejects a health port shared with node control
+    set:
+      node.health.port: 7700
+    asserts:
+      - template: templates/sandboxd-daemonset.yaml
+        failedTemplate:
+          errorMessage: "node.health.port must differ from nodeControl.port"
+
+  - it: rejects a disabled health listener in the chart
+    set:
+      node.health.port: 0
+    asserts:
+      - template: templates/sandboxd-daemonset.yaml
+        failedTemplate:
+          errorMessage: "node.health.port must be an integer from 1 to 65535"
+
+  - it: rejects an out-of-range health port
+    set:
+      node.health.port: 65536
+    asserts:
+      - template: templates/sandboxd-daemonset.yaml
+        failedTemplate:
+          errorMessage: "node.health.port must be an integer from 1 to 65535"

@@ -43,3 +43,15 @@ helm.sh/chart: {{ printf "%s-%s" .Chart.Name .Chart.Version | replace "+" "_" }}
 {{- end -}}
 {{- end -}}
 {{- end -}}
+
+{{/* Keep the host-network health listener separate from node control. */}}
+{{- define "openshell-sandboxd.healthPort" -}}
+{{- $port := .Values.node.health.port | toString -}}
+{{- if or (not (regexMatch "^[1-9][0-9]*$" $port)) (gt (int64 $port) 65535) -}}
+{{- fail "node.health.port must be an integer from 1 to 65535" -}}
+{{- end -}}
+{{- if eq (int64 $port) (int64 .Values.nodeControl.port) -}}
+{{- fail "node.health.port must differ from nodeControl.port" -}}
+{{- end -}}
+{{- $port -}}
+{{- end -}}

@@ -153,6 +153,7 @@ pub fn test_config(state_dir: &std::path::Path) -> NodeConfig {
     NodeConfig {
         node_name: "node-a".into(),
         listen: "127.0.0.1:0".parse().unwrap(),
+        health_listen: None,
         tls: TlsConfig {
             certificate: "/unused".into(),
             private_key: "/unused".into(),
@@ -1453,4 +1454,52 @@ async fn the_fence_watcher_skips_stopping_instances_and_never_reinstalls_their_b
     assert_eq!(drifted.phase, InstancePhaseRecord::Failed);
     assert!(!drifted.fence_intact);
     assert!(fixture.network.bindings.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn manager_publications_drive_http_readiness_and_draining_metrics() {
+    use axum::body::{Body, to_bytes};
+    use axum::http::{Request, StatusCode};
+    use tower::ServiceExt as _;
+
+    let directory = tempfile::tempdir().unwrap();
+    let manager = manager(directory.path(), Arc::new(RecordingNetwork::default())).await;
+    let health = Arc::new(crate::health::Health::default());
+    health.attach(manager.health_status());
+    health.set_serving(true);
+    let app = crate::health::router(health);
+    for (draining, expected) in [
+        (false, StatusCode::OK),
+        (true, StatusCode::OK),
+        (false, StatusCode::OK),
+    ] {
+        manager.set_draining(draining).await;
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/readyz")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), expected);
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/metrics")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let body = to_bytes(response.into_body(), 65536).await.unwrap();
+        let body = String::from_utf8(body.to_vec()).unwrap();
+        assert!(body.contains(&format!(
+            "openshell_sandboxd_draining {}",
+            u8::from(draining)
+        )));
+    }
 }

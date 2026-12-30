@@ -10,6 +10,25 @@ together with the `openshell-sandboxd` DaemonSet, headless discovery Service, an
 `EndpointSlice` RBAC so the gateway runs `scheduler = "sandboxd"` directly
 against host node daemons.
 
+## Health and metrics
+
+The node daemon serves `/healthz` (liveness), `/readyz` (logical readiness), and
+Prometheus `/metrics` on `node.health.port` (default `7701`). The DaemonSet uses
+HTTP `/readyz` instead of opening unauthenticated TCP probes on the mTLS control
+port. Keep the chart and node image from the same version when upgrading.
+
+Readiness requires completed initialization/recovery and startup fence checks,
+a serving control API, a fresh node-manager observation, and a daemon that is not
+shutting down. Nodes at full capacity or draining remain ready for control of
+existing instances; the scheduler excludes draining nodes from new placements.
+The HTTP listener stays live during initialization and graceful shutdown;
+readiness failure does not itself trigger a liveness restart.
+
+Scrape each node Pod's named `health` port at `/metrics`. This listener uses
+unauthenticated HTTP on the host network: restrict node firewall access to
+kubelet probes and monitoring. Pod NetworkPolicy alone may not protect
+host-network listeners. It serves no node-control operations.
+
 See [`crates/openshell-sandboxd/README.md`](../../../crates/openshell-sandboxd/README.md)
 for prerequisites, node-control mTLS setup, guest kernel build instructions,
 and local `kind` deployment commands (`mise run sandboxd:dev:*`).
@@ -38,6 +57,7 @@ and local `kind` deployment commands (`mise run sandboxd:dev:*`).
 | node.guest.initPath | string | `"/opt/openshell-sandboxd/guest/openshell-sandboxd-vm-init"` | Path inside the node container to the static `openshell-sandboxd-vm-init` binary. |
 | node.guest.kernelPath | string | `"/opt/openshell-sandboxd/guest/vmlinux"` | Path inside the node container to the uncompressed guest kernel. |
 | node.guest.sandboxPath | string | `"/opt/openshell-sandboxd/guest/openshell-sandbox"` | Path inside the node container to the static `openshell-sandbox` binary. |
+| node.health.port | int | `7701` | Dedicated unauthenticated HTTP port for /healthz, /readyz, and /metrics. Uses the host network; restrict access to kubelet probes and monitoring. |
 | node.hostKernelPath | string | `""` | Optional host path mounted at `/opt/openshell-sandboxd/guest/vmlinux` for the guest kernel image when not baked into the node image. |
 | node.hostStatePath | string | `"/var/lib/openshell-sandboxd"` | Host path where `openshell-sandboxd` stores state, image cache, writable disks, and jailer chroots. |
 | node.image.digest | string | `""` | `openshell-sandboxd` DaemonSet image digest. Overrides `tag` when set. |
