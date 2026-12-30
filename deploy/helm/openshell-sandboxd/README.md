@@ -68,6 +68,7 @@ and local `kind` deployment commands (`mise run sandboxd:dev:*`).
 | openshell.gatewayConfig."openshell.drivers.kubernetes".sandboxd.tls.server_name | string | `"openshell-sandboxd"` |  |
 | openshell.gatewayConfig."openshell.drivers.kubernetes".scheduler | string | `"sandboxd"` |  |
 | openshell.gatewayConfig."openshell.drivers.kubernetes".supervisor_topology | string | `"gateway"` |  |
+| openshell.networkPolicy.enabled | bool | `false` |  |
 | openshell.server.extraVolumeMounts[0].mountPath | string | `"/etc/openshell/sandboxd-client-tls"` |  |
 | openshell.server.extraVolumeMounts[0].name | string | `"sandboxd-control-client-tls"` |  |
 | openshell.server.extraVolumeMounts[0].readOnly | bool | `true` |  |
@@ -77,6 +78,7 @@ and local `kind` deployment commands (`mise run sandboxd:dev:*`).
 | openshell.supervisor.replicas | int | `2` |  |
 | openshell.supervisor.service.clusterIP | string | `"10.96.239.10"` |  |
 | supervisor.clusterIP | string | `"10.96.239.10"` | Fixed IPv4 ClusterIP assigned to the shared supervisor Service and allowlisted in every node's nftables guest fence. Must be within the cluster's service CIDR. |
+| supervisor.memberEndpoints | list | `[]` | Pool members' advertised runtime addresses (`IP:port`), allowlisted after the ClusterIP. A runtime that reaches a non-owner member through the ClusterIP is redirected to the owner's advertised address; without it in the fence, the runtime retries until kube-proxy picks the owner. List the same addresses after the ClusterIP in `openshell.gatewayConfig."openshell.drivers.kubernetes".sandboxd.supervisor_endpoints`. |
 | supervisor.runtimePort | int | `5500` | Routed Sandbox Protocol listener port on the shared supervisor Service. |
 
 ----------------------------------------------

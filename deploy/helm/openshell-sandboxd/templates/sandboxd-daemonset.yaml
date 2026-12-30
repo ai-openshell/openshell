@@ -24,7 +24,7 @@ spec:
         {{- include "openshell-sandboxd.labels" . | nindent 8 }}
         app.kubernetes.io/component: node
       annotations:
-        checksum/config: {{ .Values.node | toJson | sha256sum }}
+        checksum/config: {{ include (print $.Template.BasePath "/sandboxd-configmap.yaml") . | sha256sum }}
     spec:
       automountServiceAccountToken: false
       # Host network: TAP devices and the nftables fence live in the node's

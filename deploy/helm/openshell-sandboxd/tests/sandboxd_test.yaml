@@ -73,3 +73,17 @@ tests:
         matchRegex:
           path: data["gateway.toml"]
           pattern: 'service_name = "openshell-sandboxd"'
+
+  - it: allowlists supervisor pool members after the ClusterIP in the guest fence
+    release:
+      name: openshell
+      namespace: openshell
+    set:
+      supervisor.memberEndpoints:
+        - "10.0.1.5:5500"
+        - "10.0.2.7:5500"
+    asserts:
+      - template: templates/sandboxd-configmap.yaml
+        matchRegex:
+          path: data["sandboxd.toml"]
+          pattern: 'allowed_supervisor_endpoints = \["10\.96\.239\.10:5500","10\.0\.1\.5:5500","10\.0\.2\.7:5500"\]'

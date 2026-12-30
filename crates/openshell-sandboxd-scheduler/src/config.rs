@@ -2,7 +2,7 @@
 
 //! Configuration for `openshell-sandboxd-scheduler`.
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
@@ -29,6 +29,10 @@ pub struct NodeSchedulerConfig {
     /// Operator resource-admission policy.
     #[serde(default)]
     pub admission: openshell_core::resource_admission::DriverAdmissionConfig,
+    /// Address the shared supervisor resolves `host.openshell.internal` to
+    /// for guests. Unset leaves the alias unresolvable.
+    #[serde(default)]
+    pub host_gateway_ip: Option<IpAddr>,
 }
 
 fn default_log_level() -> String {

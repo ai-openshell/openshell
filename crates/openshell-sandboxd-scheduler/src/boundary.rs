@@ -10,7 +10,7 @@
 //! expected NIC MAC address from sysfs.
 
 use std::collections::{BTreeMap, HashMap};
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 
 use openshell_isolation_interface::contract::{
@@ -52,6 +52,7 @@ pub struct NodeBoundarySpec {
     pub supervisor_tls: SandboxTlsClientConfig,
     pub workload_identity: ResolvedWorkloadIdentity,
     pub child_env: HashMap<String, String>,
+    pub host_gateway_ip: Option<IpAddr>,
 }
 
 /// Symmetrically provisioned halves of one authenticated boundary.
@@ -118,7 +119,7 @@ impl NodeBoundarySpec {
                     route: self.route,
                 },
                 tls: self.supervisor_tls,
-                host_gateway_ip: None,
+                host_gateway_ip: self.host_gateway_ip,
                 resource_claims,
                 provisioning_evidence,
             },
@@ -180,6 +181,7 @@ mod tests {
             )
             .unwrap(),
             child_env: HashMap::new(),
+            host_gateway_ip: None,
         }
     }
 
@@ -219,6 +221,25 @@ mod tests {
             &vec!["10.96.0.10:7443".parse::<SocketAddr>().unwrap()]
         );
         openshell_sandbox_backend::validate_runtime_coordinates(descriptor).unwrap();
+    }
+
+    #[test]
+    fn supervisor_descriptor_carries_the_host_gateway_ip() {
+        let unset = sample_spec(sample_fence(&"a".repeat(64)))
+            .provision()
+            .unwrap();
+        assert_eq!(unset.runtime_descriptor.host_gateway_ip, None);
+
+        let host_gateway_ip: IpAddr = "10.0.0.1".parse().unwrap();
+        let mut spec = sample_spec(sample_fence(&"a".repeat(64)));
+        spec.host_gateway_ip = Some(host_gateway_ip);
+        let configured = spec.provision().unwrap();
+        assert_eq!(
+            configured.runtime_descriptor.host_gateway_ip,
+            Some(host_gateway_ip)
+        );
+        openshell_sandbox_backend::validate_runtime_coordinates(&configured.runtime_descriptor)
+            .unwrap();
     }
 
     #[test]
