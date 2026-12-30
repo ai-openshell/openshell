@@ -478,10 +478,7 @@ mod tests {
                 .await
                 .unwrap_err();
             assert!(is_ownership_lost(&result));
-            assert_eq!(
-                polled.load(Ordering::SeqCst),
-                !expire_before_dispatch
-            );
+            assert_eq!(polled.load(Ordering::SeqCst), !expire_before_dispatch);
             claim.wait_released().await;
         }
     }

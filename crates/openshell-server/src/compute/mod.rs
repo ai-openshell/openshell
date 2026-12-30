@@ -5314,6 +5314,13 @@ impl ComputeRuntime {
     }
 
     async fn recover_lifecycle_transitions(&self, include_settled: bool) -> Result<(), String> {
+        Box::pin(self.recover_lifecycle_transitions_inner(include_settled)).await
+    }
+
+    async fn recover_lifecycle_transitions_inner(
+        &self,
+        include_settled: bool,
+    ) -> Result<(), String> {
         let sandbox_ids = self
             .list_persisted_sandbox_ids("lifecycle recovery")
             .await?;
