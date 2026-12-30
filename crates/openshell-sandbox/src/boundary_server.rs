@@ -3061,10 +3061,8 @@ mod linux {
                     .require_attached(principal)
                     .map(|()| true)
                     .map_err(|error| error.to_string()),
-                // These read state and may block, some for the process lifetime.
-                Request::Wait { .. }
-                | Request::ReadProcessEvents { .. }
-                | Request::ObserveEgress { .. } => self
+                // Waiting reads status and may block for the process lifetime.
+                Request::Wait { .. } | Request::ReadProcessEvents { .. } => self
                     .connections
                     .require_active(principal)
                     .map(|()| true)
@@ -3205,6 +3203,10 @@ mod linux {
                 .connections
                 .confirm(principal)
                 .map_err(connection_auth_error)?;
+            if takeover.is_some() {
+                // The promotion waited for the previous owner's observations.
+                self.egress_observed.store(false, Ordering::Release);
+            }
             #[cfg(test)]
             {
                 let hook = lock(&self.promotion_hook).take();
@@ -3904,9 +3906,6 @@ mod linux {
                 }
             };
             drop(state);
-            if takeover {
-                self.egress_observed.store(false, Ordering::Release);
-            }
             if accepted {
                 Response::Attached {
                     snapshot: self.session_snapshot(),
@@ -6106,58 +6105,63 @@ mod linux {
             (Arc::new(runtime), token)
         }
 
-        #[tokio::test(flavor = "multi_thread")]
-        async fn a_workload_that_asks_for_the_egress_check_waits_for_its_supervisor_to_observe() {
+        fn ask_for_the_egress_check(runtime: &mut Arc<BoundaryRuntime>) {
             use openshell_sandbox_backend::egress_probe::{
                 EGRESS_CHECK_CLAIM, EGRESS_CHECK_REQUIRED,
             };
+            let runtime = Arc::get_mut(runtime).expect("runtime not shared yet");
+            runtime.config.resource_claims.insert(
+                EGRESS_CHECK_CLAIM.to_string(),
+                EGRESS_CHECK_REQUIRED.to_string(),
+            );
+        }
+
+        fn observe_egress() -> Request {
+            Request::ObserveEgress {
+                supervisor_ip: [127, 69, 17, 40].into(),
+            }
+        }
+
+        /// Whether a start is refused because the owner observed no egress. The
+        /// command is invalid, so that nothing starts when it is not.
+        fn start_waits_for_the_egress_check(runtime: &BoundaryRuntime) -> bool {
+            let start = Request::StartAgent {
+                sandbox_id: runtime.config.boundary_id.clone(),
+                spec: AgentSpecWire {
+                    program: String::new(),
+                    args: vec!["invalid".to_string()],
+                    workdir: None,
+                    timeout_secs: 0,
+                    interactive: false,
+                    otlp_relay_active: false,
+                },
+                ca_cert: None,
+                ca_bundle: None,
+                provider_env_revision: 0,
+                provider_env: std::collections::HashMap::new(),
+                provider_files: std::collections::HashMap::new(),
+            };
+            let response = runtime.dispatch(RequestEnvelope::new(start).unwrap());
+            let Response::Error { kind, message } = response else {
+                panic!("nothing can start here: {response:?}");
+            };
+            kind == BoundaryErrorKind::Denied && message.contains("checks workload egress")
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_workload_that_asks_for_the_egress_check_waits_for_its_supervisor_to_observe() {
             for asks in [false, true] {
                 let (mut runtime, _token) = availability_test_runtime();
                 if asks {
-                    let config = &mut Arc::get_mut(&mut runtime).unwrap().config;
-                    config.resource_claims.insert(
-                        EGRESS_CHECK_CLAIM.to_string(),
-                        EGRESS_CHECK_REQUIRED.to_string(),
-                    );
+                    ask_for_the_egress_check(&mut runtime);
                 }
-                let runtime = &runtime;
-                let send = |request| {
-                    tokio::task::block_in_place(|| {
-                        runtime.dispatch(RequestEnvelope::new(request).unwrap())
-                    })
-                };
-                // Without the refusal, the start fails later: nothing is attached.
-                let refused = || {
-                    let response = send(Request::StartAgent {
-                        sandbox_id: "availability".to_string(),
-                        spec: AgentSpecWire {
-                            program: "/bin/true".to_string(),
-                            args: Vec::new(),
-                            workdir: None,
-                            timeout_secs: 0,
-                            interactive: false,
-                            otlp_relay_active: false,
-                        },
-                        ca_cert: None,
-                        ca_bundle: None,
-                        provider_env_revision: 0,
-                        provider_env: std::collections::HashMap::new(),
-                        provider_files: std::collections::HashMap::new(),
-                    });
-                    let Response::Error { kind, message } = response else {
-                        panic!("nothing can start here: {response:?}");
-                    };
-                    kind == BoundaryErrorKind::Denied && message.contains("checks workload egress")
-                };
-                assert_eq!(refused(), asks);
-                let observed = send(Request::ObserveEgress {
-                    supervisor_ip: [127, 69, 17, 40].into(),
+                tokio::task::block_in_place(|| {
+                    assert_eq!(start_waits_for_the_egress_check(&runtime), asks);
+                    let observed =
+                        runtime.dispatch(RequestEnvelope::new(observe_egress()).unwrap());
+                    assert!(matches!(observed, Response::EgressObserved { .. }));
+                    assert!(!start_waits_for_the_egress_check(&runtime));
                 });
-                assert!(matches!(observed, Response::EgressObserved { .. }));
-                assert!(!refused());
-                // The supervisor that takes over has observed nothing itself.
-                runtime.attach(takeover_test_policy(), true);
-                assert_eq!(refused(), asks);
             }
         }
 
@@ -9981,6 +9985,89 @@ mod linux {
                     && process.status.is_none()
             }));
             assert_eq!(boundary.terminate(&process_id), Response::Terminated);
+        }
+
+        /// An observation counts only for the owner that asked for it. One that
+        /// still runs when a replacement confirms delays the promotion, and the
+        /// replacement starts nothing until it observes the egress itself.
+        #[test]
+        fn a_takeover_discards_the_previous_owners_egress_observation() {
+            const SANDBOX: &str = "sandbox-egress";
+            const GENERATION: &str = "generation-egress";
+            let gateway = TestGateway::new();
+            let process_runtime = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .expect("test process runtime");
+            let _entered = process_runtime.enter();
+            let mut boundary =
+                takeover_test_runtime(&gateway, SANDBOX, GENERATION, &process_runtime);
+            ask_for_the_egress_check(&mut boundary);
+            let principal = |epoch| {
+                boundary
+                    .authenticate_request(
+                        SandboxConnectionId::new(),
+                        bearer_request((), &gateway.token(SANDBOX, GENERATION, epoch)).metadata(),
+                    )
+                    .expect("principal")
+            };
+            let attach = |instance, takeover| Request::Attach {
+                supervisor_instance_id: instance,
+                policy: Box::new(takeover_test_policy()),
+                supervisor_takeover: takeover,
+                supervisor_recovery_timeout_secs: None,
+            };
+
+            let old = principal(1);
+            let owner = test_supervisor_instance_id();
+            assert!(matches!(
+                serve_request(&boundary, &old, attach(owner, None)),
+                Response::Attached { .. }
+            ));
+            assert!(matches!(
+                serve_request(&boundary, &old, Request::Confirm),
+                Response::Confirmed { .. }
+            ));
+            let candidate = principal(2);
+            let replacement = test_supervisor_instance_id();
+            let grant = gateway.grant(SANDBOX, GENERATION, 2, replacement);
+            assert!(matches!(
+                serve_request(&boundary, &candidate, attach(replacement, Some(grant))),
+                Response::Attached { .. }
+            ));
+
+            let observing = boundary
+                .authorize_request(&old, &observe_egress())
+                .expect("the owner in force observes");
+            let (promoted_tx, promoted) = std::sync::mpsc::channel();
+            let promoting = (boundary.clone(), candidate.clone());
+            let promotion = std::thread::spawn(move || {
+                let (boundary, candidate) = promoting;
+                promoted_tx
+                    .send(serve_request(&boundary, &candidate, Request::Confirm))
+                    .expect("report promotion");
+            });
+            assert!(
+                promoted.recv_timeout(Duration::from_millis(300)).is_err(),
+                "promotion must wait for the observation"
+            );
+            let observed = boundary.dispatch(RequestEnvelope::new(observe_egress()).unwrap());
+            assert!(matches!(observed, Response::EgressObserved { .. }));
+            assert!(!start_waits_for_the_egress_check(&boundary));
+            drop(observing);
+            let confirmed = promoted
+                .recv_timeout(Duration::from_secs(10))
+                .expect("promotion completes after the observation");
+            assert!(matches!(confirmed, Response::Confirmed { .. }));
+            promotion.join().expect("promotion thread");
+
+            assert!(boundary.authorize_request(&old, &observe_egress()).is_err());
+            assert!(start_waits_for_the_egress_check(&boundary));
+            assert!(matches!(
+                serve_request(&boundary, &candidate, observe_egress()),
+                Response::EgressObserved { .. }
+            ));
+            assert!(!start_waits_for_the_egress_check(&boundary));
         }
 
         /// Input the replaced owner's attachment was still waiting to queue

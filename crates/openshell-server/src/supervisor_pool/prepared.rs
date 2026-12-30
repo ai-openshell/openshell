@@ -494,7 +494,18 @@ impl SupervisorPool {
     ) -> Result<WarmClaimIntent, String> {
         self.record_warm_claim_attempt(workspace, intent, TRANSITION_ATTEMPTS)
             .await
-            .and_then(|intent| intent.ok_or_else(|| "warm launch material is too large".into()))
+            .and_then(|intent| intent.ok_or_else(|| "the warm preparation cannot serve it".into()))
+    }
+
+    /// Whether the member that holds `route` is known to make the egress check.
+    async fn owner_checks_egress(&self, route: &str) -> Result<bool, String> {
+        let Reconciled::Changed(owner) = self.reload(route).await.map_err(|e| e.to_string())?
+        else {
+            return Ok(false);
+        };
+        let mut members = self.live_members().await.map_err(|e| e.to_string())?;
+        members.retain(|member| member.checks_workload_egress);
+        Ok(owner_alive(&owner.payload, &members))
     }
 
     /// Write the ciphertext once. Only the journal and its eventual owner
@@ -596,6 +607,11 @@ impl SupervisorPool {
         }
         if !record.payload.prepared {
             return Err("runtime is already assigned".into());
+        }
+        if !self.dedicated && !self.owner_checks_egress(route).await? {
+            // The claim would tie this launch to a spare that activation
+            // refuses, although another one or a cold start could serve it.
+            return Ok(None);
         }
         let assignment = self
             .runtime_assignment(workspace, route)

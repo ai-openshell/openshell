@@ -362,6 +362,10 @@ impl KubernetesComputeDriver {
             self.verify_warm_supervisor(api, record, resource, uid)
                 .await?;
         } else {
+            if !claims.contains_key(EGRESS_CHECK_CLAIM) {
+                // An older gateway prepared this spare without the check.
+                return Err(KubernetesDriverError::StalePreparation);
+            }
             let (_, target) = self.shared_supervisor_target().await?;
             let expected = shared_control_policy(
                 &resource.namespace,
@@ -404,10 +408,6 @@ impl KubernetesComputeDriver {
     ) -> Result<(NetworkPolicy, NetworkPolicy), KubernetesDriverError> {
         if self.shared_supervisor.is_none() {
             Box::pin(self.ensure_egress_probe_policies(namespace)).await?;
-        } else if !descriptor.resource_claims.contains_key(EGRESS_CHECK_CLAIM) {
-            // An older gateway prepared this spare. Its supervisor would start
-            // the workload without the check.
-            return Err(KubernetesDriverError::StalePreparation);
         }
         let names = record.names();
         let policies = Api::<NetworkPolicy>::namespaced(self.client.clone(), namespace);
@@ -1015,6 +1015,18 @@ impl KubernetesComputeDriver {
         }
         self.verify_sandbox_runtime_control_path(object, &logical_id, &resource.namespace, true)
             .await?;
+        // An older gateway can have reserved a spare that it prepared without
+        // the check. Once activated, such a claim can only be completed.
+        if self.shared_supervisor.is_some()
+            && !intent.registration.asks_for_egress_check()
+            && self
+                .warm_supervision()?
+                .cancel_warm_claim(&record.workspace, &record.route())
+                .await
+                .map_err(KubernetesDriverError::Message)?
+        {
+            return Err(KubernetesDriverError::StalePreparation);
+        }
         let supervision = self.warm_supervision()?;
         if self.shared_supervisor.is_none() {
             self.publish_dedicated_claim_identity(object, &record, &intent.registration)

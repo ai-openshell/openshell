@@ -122,11 +122,24 @@ async fn setup() -> (Fixture, Arc<SupervisorPool>, PreparationRequest) {
 }
 
 #[tokio::test]
-async fn a_spare_on_a_member_that_predates_the_egress_check_is_not_activated() {
+async fn a_spare_on_a_member_that_predates_the_egress_check_is_not_used() {
     let (fixture, pool, prepared) = setup().await;
     fixture.member_that("m1", "p1", false, false).await;
-    // It is not offered, so a create can use another spare or start cold.
     assert!(!inventory(&pool, &prepared).await.owner.unwrap().available);
+    // Nothing ties the launch to the spare, so it can still start cold.
+    let intent = claim_intent(&prepared, "sandbox-a");
+    assert!(matches!(
+        pool.reserve_warm_claim("default", intent.clone())
+            .await
+            .unwrap(),
+        openshell_supervisor_control::WarmClaimReservation::Unavailable
+    ));
+    assert!(
+        pool.choose_cold_launch(claim_lookup(&intent))
+            .await
+            .unwrap()
+            .is_none()
+    );
     let error = pool
         .activate_runtime(activation(&prepared, "sandbox-a"))
         .await

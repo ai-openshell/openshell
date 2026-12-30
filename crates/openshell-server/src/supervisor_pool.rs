@@ -3190,12 +3190,15 @@ impl SupervisorPool {
             .await?
             .and_then(|sandbox| sandbox.status)
             .is_some_and(|status| status.main_process_started_time.is_some());
+        if runs {
+            return Ok(members.into());
+        }
         // Launch material that cannot be read is no reason to skip the check.
         let asks = self.load_material(instance).await.map_or(true, |material| {
             SandboxInstanceRegistration::from_launch_material(&material)
                 .map_or(true, |registration| registration.asks_for_egress_check())
         });
-        if runs || !asks {
+        if !asks {
             return Ok(members.into());
         }
         let checking = members
