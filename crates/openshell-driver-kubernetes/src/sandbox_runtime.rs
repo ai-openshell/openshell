@@ -76,8 +76,6 @@ const ADDITIONAL_CA_KEY: &str = "ca.crt";
 pub const NAMESPACE_WORKLOAD_POLICY_NAME: &str = "openshell-sandbox-workloads";
 pub const NAMESPACE_SUPERVISOR_EGRESS_POLICY_NAME: &str = "openshell-sandbox-supervisors";
 pub const NAMESPACE_EGRESS_PROBE_POLICY_NAME: &str = "openshell-sandbox-egress-probe";
-pub const NAMESPACE_EGRESS_PROBE_WORKLOAD_POLICY_NAME: &str =
-    "openshell-sandbox-egress-probe-workloads";
 /// Supervisor ports that the egress check opens for a moment at each launch.
 pub const EGRESS_PROBE_PORTS: [u16; 2] = [
     openshell_sandbox_backend::egress_probe::ALLOWED_PORT,
@@ -142,6 +140,8 @@ pub struct SandboxRuntimeNames {
     pub control_policy: String,
     /// Per-sandbox egress allowance to the gateway's shared supervisor.
     pub shared_control_policy: String,
+    /// Per-sandbox egress allowance used only by the egress check.
+    pub egress_probe_policy: String,
     pub supervisor_pod: String,
     pub workload_policy: String,
     pub supervisor_policy: String,
@@ -159,6 +159,7 @@ impl SandboxRuntimeNames {
             supervisor_service: format!("os-supervisor-{suffix}"),
             control_policy: format!("os-control-{suffix}"),
             shared_control_policy: format!("os-shared-control-{suffix}"),
+            egress_probe_policy: format!("os-egress-probe-{suffix}"),
             supervisor_pod: format!("os-supervisor-{suffix}"),
             workload_policy: NAMESPACE_WORKLOAD_POLICY_NAME.to_string(),
             supervisor_policy: NAMESPACE_SUPERVISOR_EGRESS_POLICY_NAME.to_string(),
@@ -313,27 +314,35 @@ pub fn control_policy(
     policy
 }
 
-/// [`crate::isolation::egress_probe_policies`] under this driver's names.
+/// The policies behind this sandbox's egress check: one for all supervisors in
+/// the namespace, and one owned by the Sandbox resource.
 #[must_use]
-pub fn egress_probe_policies(namespace: &str) -> [NetworkPolicy; 2] {
-    crate::isolation::egress_probe_policies(
+pub fn egress_probe_policies(
+    namespace: &str,
+    names: &SandboxRuntimeNames,
+    sandbox_id: &str,
+    owner: OwnerReference,
+) -> [NetworkPolicy; 2] {
+    const COMPONENT: &str = "sandbox-egress-probe";
+    let mut ingress = crate::isolation::egress_probe_ingress_policy(
         namespace,
         NAMESPACE_EGRESS_PROBE_POLICY_NAME,
-        NAMESPACE_EGRESS_PROBE_WORKLOAD_POLICY_NAME,
-    )
-    .map(|mut policy| {
-        policy.metadata.labels = Some(BTreeMap::from([
-            (
-                openshell_core::driver_utils::LABEL_MANAGED_BY.to_string(),
-                openshell_core::driver_utils::LABEL_MANAGED_BY_VALUE.to_string(),
-            ),
-            (
-                "openshell.ai/component".to_string(),
-                "sandbox-egress-probe".to_string(),
-            ),
-        ]));
-        policy
-    })
+    );
+    ingress.metadata.labels = Some(BTreeMap::from([
+        (
+            openshell_core::driver_utils::LABEL_MANAGED_BY.to_string(),
+            openshell_core::driver_utils::LABEL_MANAGED_BY_VALUE.to_string(),
+        ),
+        ("openshell.ai/component".to_string(), COMPONENT.to_string()),
+    ]));
+    let mut egress = crate::isolation::egress_probe_egress_policy(
+        namespace,
+        &names.egress_probe_policy,
+        &pair_label_value(sandbox_id),
+    );
+    egress.metadata.owner_references = Some(vec![owner]);
+    egress.metadata.labels = Some(common_labels(sandbox_id, COMPONENT));
+    [ingress, egress]
 }
 
 /// Egress allowance from this sandbox's workload Pod to the shared supervisor.
@@ -367,6 +376,29 @@ pub fn with_runtime_class(mut pod: Pod, class: &str) -> Pod {
     if let Some(spec) = pod.spec.as_mut().filter(|_| !class.is_empty()) {
         spec.runtime_class_name = Some(class.to_string());
     }
+    pod
+}
+
+/// Make a dedicated supervisor Pod check workload egress before it starts the
+/// workload.
+#[must_use]
+pub fn with_egress_check(mut pod: Pod) -> Pod {
+    let labels = pod.metadata.labels.get_or_insert_default();
+    labels.insert(EGRESS_PROBE_LABEL.to_string(), "true".to_string());
+    let supervisor = &mut pod.spec.as_mut().expect("supervisor spec").containers[0];
+    supervisor.env.get_or_insert_default().push(EnvVar {
+        name: "OPENSHELL_EGRESS_PROBE_IP".to_string(),
+        value_from: Some(EnvVarSource {
+            field_ref: Some(ObjectFieldSelector {
+                api_version: Some("v1".to_string()),
+                field_path: "status.podIP".to_string(),
+            }),
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    let command = supervisor.command.get_or_insert_default();
+    command.push(EGRESS_PROBE_ARGUMENT.to_string());
     pod
 }
 
@@ -449,17 +481,6 @@ pub fn supervisor_pod(
             openshell_core::sandbox_env::NETWORK_RUNTIME_CAPABILITIES,
             "",
         ),
-        EnvVar {
-            name: "OPENSHELL_EGRESS_PROBE_IP".to_string(),
-            value_from: Some(EnvVarSource {
-                field_ref: Some(ObjectFieldSelector {
-                    api_version: Some("v1".to_string()),
-                    field_path: "status.podIP".to_string(),
-                }),
-                ..Default::default()
-            }),
-            ..Default::default()
-        },
     ];
     environment.extend(
         tracing_environment
@@ -542,7 +563,6 @@ pub fn supervisor_pod(
         CONTROL_HEALTH_SOCKET_PATH.to_string(),
         "--health-port".to_string(),
         CONTROL_HEALTH_PORT.to_string(),
-        EGRESS_PROBE_ARGUMENT.to_string(),
     ];
     if let Some(url) = https_proxy {
         command.extend(["--upstream-proxy".to_string(), url.to_string()]);
@@ -900,7 +920,6 @@ fn common_labels(sandbox_id: &str, component: &str) -> BTreeMap<String, String> 
 fn control_labels(sandbox_id: &str, gateway_id: &str) -> BTreeMap<String, String> {
     let mut labels = common_labels(sandbox_id, "supervisor");
     labels.extend(pair_labels(sandbox_id, "supervisor"));
-    labels.insert(EGRESS_PROBE_LABEL.to_string(), "true".to_string());
     labels.insert(
         "openshell.ai/gateway-id".to_string(),
         gateway_id.to_string(),
@@ -1259,6 +1278,7 @@ mod tests {
             None,
         )
         .expect("render supervisor Pod");
+        let pod = with_egress_check(pod);
         let container = pod.spec.expect("Pod spec").containers.remove(0);
         // Kubernetes fills the argument in from the variable.
         assert!(

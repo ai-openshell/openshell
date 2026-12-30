@@ -651,6 +651,10 @@ pub struct KubernetesComputeConfig {
     /// bootstrap may remain stranded before the driver reclaims it, in seconds. Slow
     /// VM-backed runtimes (CoCo/peer-pods) need longer than the default.
     pub runtime_bootstrap_grace_seconds: u64,
+    /// Whether a dedicated supervisor must see the cluster enforce the
+    /// workload's `NetworkPolicy` before it starts an agent. When off, a
+    /// sandbox starts without that proof.
+    pub verify_network_policy: bool,
     /// Supervisor attach/policy-discover request timeout, in seconds.
     /// When set, the driver copies the value into the supervisor pod
     /// environment (`OPENSHELL_ATTACH_REQUEST_TIMEOUT_SECONDS`) so slow VM-backed
@@ -859,6 +863,7 @@ impl Default for KubernetesComputeConfig {
             supervisor_image_pull_policy: None,
             sandbox_runtime: KubernetesSandboxRuntimeConfig::default(),
             runtime_bootstrap_grace_seconds: 300,
+            verify_network_policy: true,
             sandbox_attach_request_timeout_seconds: None,
             https_proxy: None,
             no_proxy: None,
@@ -1041,6 +1046,7 @@ impl KubernetesComputeConfig {
                     ("supervisor.metrics", runtime.supervisor_metrics_port),
                 ] {
                     if let Some(port) = port
+                        && self.verify_network_policy
                         && crate::sandbox_runtime::EGRESS_PROBE_PORTS.contains(&port)
                     {
                         return Err(format!(
@@ -1806,6 +1812,10 @@ mod tests {
                     "{error}"
                 );
             }
+            let mut unchecked: KubernetesComputeConfig =
+                toml::from_str("verify_network_policy = false").unwrap();
+            set(&mut unchecked.sandbox_runtime, 5505);
+            assert_eq!(unchecked.validate_supervisor_topology(), Ok(()));
             let mut config = KubernetesComputeConfig::default();
             set(&mut config.sandbox_runtime, 9191);
             assert_eq!(config.validate_supervisor_topology(), Ok(()));

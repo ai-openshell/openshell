@@ -698,7 +698,7 @@ impl KubernetesComputeDriver {
                 pod.metadata.uid.as_deref() == Some(uid)
                     && pod.metadata.deletion_timestamp.is_none()
                     // An older gateway may have prepared this spare.
-                    && checks_workload_egress(pod)
+                    && (!self.config.verify_network_policy || checks_workload_egress(pod))
             }) else {
                 self.warm_supervision()?
                     .cancel_warm_claim(&record.workspace, &registration.route)

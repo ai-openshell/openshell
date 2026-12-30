@@ -406,25 +406,38 @@ impl KubernetesComputeDriver {
         namespace: &str,
         descriptor: &SandboxRuntimeDescriptor,
     ) -> Result<(NetworkPolicy, NetworkPolicy), KubernetesDriverError> {
-        if self.shared_supervisor.is_none() {
-            Box::pin(self.ensure_egress_probe_policies(namespace)).await?;
-        }
         let names = record.names();
+
         let policies = Api::<NetworkPolicy>::namespaced(self.client.clone(), namespace);
         let [expected_workload, expected_supervisor] =
             self.sandbox_runtime_fences(namespace, &names);
         let control_name = record.control_policy_name(self.shared_supervisor.is_none());
-        let (workload, supervisor, control) = Box::pin(async {
+        let probes = if self.shared_supervisor.is_none() && self.config.verify_network_policy {
+            let owner = OwnerReference::default();
+            egress_probe_policies(namespace, &names, &record.physical_id(), owner).to_vec()
+        } else {
+            Vec::new()
+        };
+        let stored_probes = futures::future::try_join_all(
+            probes
+                .iter()
+                .map(|probe| policies.get(probe.metadata.name.as_deref().unwrap_or_default())),
+        );
+        let (workload, supervisor, control, stored_probes) = Box::pin(async {
             tokio::try_join!(
                 policies.get(&names.workload_policy),
                 policies.get(&names.supervisor_policy),
-                policies.get(&control_name)
+                policies.get(&control_name),
+                stored_probes
             )
         })
         .await
         .map_err(KubernetesDriverError::from_kube)?;
         validate_sandbox_runtime_fence(&workload, &expected_workload)?;
         validate_sandbox_runtime_fence(&supervisor, &expected_supervisor)?;
+        for (stored, expected) in stored_probes.iter().zip(&probes) {
+            validate_sandbox_runtime_fence(stored, expected)?;
+        }
         verify_claim_policy(descriptor, &workload, "egress")?;
         verify_claim_policy(descriptor, &control, "control")?;
         Ok((workload, control))

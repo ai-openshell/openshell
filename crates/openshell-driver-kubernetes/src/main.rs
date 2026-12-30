@@ -42,6 +42,11 @@ struct Args {
     #[arg(long, env = "OPENSHELL_RUNTIME_BOOTSTRAP_GRACE_SECONDS", default_value = "300",
         value_parser = clap::value_parser!(u64).range(1..=86_400))]
     runtime_bootstrap_grace_seconds: u64,
+    /// Whether each sandbox must prove, before its agent starts, that the
+    /// cluster enforces `NetworkPolicy`.
+    #[arg(long, env = "OPENSHELL_VERIFY_NETWORK_POLICY", default_value_t = true,
+        action = clap::ArgAction::Set)]
+    verify_network_policy: bool,
     /// Initial attachment budget passed to dedicated supervisor Pods.
     #[arg(long, env = "OPENSHELL_ATTACH_REQUEST_TIMEOUT_SECONDS",
         value_parser = clap::value_parser!(u64).range(1..=86_400))]
@@ -320,6 +325,7 @@ async fn main() -> Result<()> {
                 supervisor_metrics_port: None,
             },
             runtime_bootstrap_grace_seconds: args.runtime_bootstrap_grace_seconds,
+            verify_network_policy: args.verify_network_policy,
             sandbox_attach_request_timeout_seconds: args.sandbox_attach_request_timeout_seconds,
             https_proxy: args.https_proxy,
             no_proxy: args.no_proxy,
@@ -425,6 +431,16 @@ mod tests {
         let defaults = Args::try_parse_from(["openshell-driver-kubernetes"]).unwrap();
         assert_eq!(defaults.runtime_bootstrap_grace_seconds, 300);
         assert!(defaults.sandbox_attach_request_timeout_seconds.is_none());
+        assert!(defaults.verify_network_policy);
+        let unchecked = [
+            "openshell-driver-kubernetes",
+            "--verify-network-policy=false",
+        ];
+        assert!(
+            !Args::try_parse_from(unchecked)
+                .unwrap()
+                .verify_network_policy
+        );
         for flag in [
             "--runtime-bootstrap-grace-seconds",
             "--sandbox-attach-request-timeout-seconds",
