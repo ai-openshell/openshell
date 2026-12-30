@@ -1641,7 +1641,7 @@ mod tests {
         assert_eq!(env_map["OPENSHELL_SUPERVISOR_WORKSPACE"], Some("team-a"));
         assert_eq!(
             env_map["OPENSHELL_SUPERVISOR_POOL_MEMBER_ID"],
-            Some("$(OPENSHELL_SUPERVISOR_WORKSPACE)/$(OPENSHELL_POD_NAME)")
+            Some("$$(OPENSHELL_SUPERVISOR_WORKSPACE)/$$(OPENSHELL_POD_NAME)")
         );
         assert_eq!(
             env_map["OPENSHELL_SUPERVISOR_POOL_MAX_INSTANCES"],
@@ -1932,7 +1932,7 @@ mod tests {
     async fn workspace_ssh_ingress_does_not_isolate_supervisors_after_policy_disable() {
         use kube::core::{Selector, SelectorExt as _};
 
-        let ns = "openshell-gw1-team-a";
+        let ns = openshell_core::naming::managed_workspace_namespace("gw1", "team-a");
         let policies = format!("/apis/networking.k8s.io/v1/namespaces/{ns}/networkpolicies");
         let ssh = format!("{policies}/openshell-sandbox-ssh");
         let runtime = format!("{policies}/openshell-supervisor");
@@ -2150,7 +2150,7 @@ mod tests {
 
     #[tokio::test]
     async fn ensure_and_delete_namespace_manage_workspace_supervisor_lifecycle() {
-        let ns = "openshell-gw1-team-a";
+        let ns = openshell_core::naming::managed_workspace_namespace("gw1", "team-a");
         let store = MockKubeStore::default();
         store.insert(
             "/api/v1/namespaces/openshell",
@@ -2164,14 +2164,14 @@ mod tests {
 
         assert_eq!(driver.ensure_namespace("team-a").await.unwrap(), ns);
         assert!(shared.workspace_token_fresh("team-a"));
-        assert!(shared.is_workspace_reconciled("team-a", ns));
+        assert!(shared.is_workspace_reconciled("team-a", &ns));
         assert!(store.objects.lock().unwrap().contains_key(&format!(
             "/apis/apps/v1/namespaces/{ns}/deployments/openshell-supervisor"
         )));
 
         driver.delete_namespace("team-a").await.unwrap();
         assert!(!shared.workspace_token_fresh("team-a"));
-        assert!(!shared.is_workspace_reconciled("team-a", ns));
+        assert!(!shared.is_workspace_reconciled("team-a", &ns));
         assert_eq!(
             store.deleted.lock().unwrap().as_slice(),
             &[format!("/api/v1/namespaces/{ns}")]
