@@ -36,6 +36,8 @@ struct State {
     fail_read: Option<(String, u16)>,
     /// Merge this change into a resource once it was read this often.
     change_after_reads: Option<(String, u8, Value)>,
+    /// Fail one read of this resource, after this many others.
+    fail_one_read: Option<(String, u8)>,
     replace_pod_on_prepare: bool,
     mutate_pod_on_prepare: bool,
     other_gate: bool,
@@ -640,6 +642,13 @@ fn fixture(state: Arc<Mutex<State>>) -> KubernetesComputeDriver {
                         && &path == failed_path
                     {
                         return Ok::<_, std::convert::Infallible>(error(*code));
+                    }
+                    if let Some((failed, reads)) = state.fail_one_read.take_if(|(p, _)| *p == path)
+                    {
+                        let Some(reads) = reads.checked_sub(1) else {
+                            return Ok(error(503));
+                        };
+                        state.fail_one_read = Some((failed, reads));
                     }
                     if path == SANDBOXES
                         || path == SANDBOXES.replace("/openshell/", "/replacement/")
@@ -3296,14 +3305,19 @@ async fn dedicated_warm_claim_refuses_a_spare_that_predates_the_egress_check() {
 
 /// A claim with a rejected configuration ends its bootstrap while it waits for
 /// the repair. If the supervisor then refuses the repaired launch, whenever a
-/// reconciliation notices it, the sandbox shows why for as long as any create
-/// that fails, and is removed.
+/// reconciliation notices it and whichever read fails, the sandbox shows why
+/// for as long as any create that fails, and is removed.
 #[tokio::test]
 async fn a_launch_refused_after_a_configuration_repair_is_cleaned_up_like_a_failed_create() {
     use openshell_core::driver_utils::NetworkPolicyRefusal;
-    let refusals = NetworkPolicyRefusal::ALL.into_iter();
-    for (refusal, reads) in refusals.flat_map(|refusal| (1..=4).map(move |reads| (refusal, reads)))
-    {
+    let mut cases = Vec::new();
+    for refusal in NetworkPolicyRefusal::ALL {
+        for ends_after in 1..=4 {
+            cases.extend((0..=5).map(|fails_after| (refusal, ends_after, fails_after)));
+        }
+    }
+    for case in cases {
+        let (refusal, ends_after, fails_after) = case;
         let state = Arc::new(Mutex::new(State::default()));
         let driver = dedicated_fixture(state.clone());
         let request = request();
@@ -3337,14 +3351,16 @@ async fn a_launch_refused_after_a_configuration_repair_is_cleaned_up_like_a_fail
         {
             let mut state = state.lock().unwrap();
             state.objects.get_mut(&supervisor).unwrap()["status"] = running;
-            state.change_after_reads = Some((supervisor, reads, ended));
+            state.change_after_reads = Some((supervisor.clone(), ends_after, ended));
+            state.fail_one_read = Some((supervisor, fails_after));
         }
 
-        for _ in 0..3 {
+        for _ in 0..4 {
             driver.reconcile_sandbox_runtime_resources().await;
         }
+        state.lock().unwrap().fail_one_read = None;
         let (_, refused, _) = claim_object(&driver, &prepared.resource).await;
-        assert!(sandbox_runtime_should_run(&refused), "{refusal:?} {reads}");
+        assert!(sandbox_runtime_should_run(&refused), "{case:?}");
         assert_eq!(
             sandbox_runtime_bootstrap_operation(&refused),
             Some("create")

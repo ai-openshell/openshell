@@ -5978,13 +5978,17 @@ impl KubernetesComputeDriver {
                 // launch after it. Back in its bootstrap, the sandbox keeps the
                 // reason and is then removed like any create that fails. Read
                 // after the availability, this cannot miss the refusal.
-                let (_, refusal) = sandbox_runtime_supervisor_generation(
+                let (supervisor, refusal) = sandbox_runtime_supervisor_generation(
                     &self.client,
                     namespace,
                     &sandbox_id,
                     &object,
                 )
                 .await;
+                if supervisor == SandboxRuntimeControlAvailability::Unknown {
+                    // The Pod could not be read. The next pass tries again.
+                    continue;
+                }
                 if refusal.is_some() && warm_pool::runs_claimed_generation(&object) {
                     self.patch_sandbox_runtime_bootstrap(
                         &lookup_api,
