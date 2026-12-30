@@ -78,3 +78,67 @@ fn allows_a_dns_resolved_host_with_a_trailing_dot() {
         .is_allow();
     assert!(allowed);
 }
+
+fn ends_session(policies: &str) -> bool {
+    let request = HttpRequestInput {
+        host: "mcp.example.com".to_string(),
+        mcp_session_termination: true,
+        ..request("DELETE", "/mcp")
+    };
+    CedarEngine::from_policy_str(policies)
+        .expect("policy set must parse")
+        .evaluate_l7(&request)
+        .expect("request must be representable in the schema")
+        .is_allow()
+}
+
+fn mcp_policy(effect: &str, condition: &str) -> String {
+    format!(
+        r#"
+@protocol("mcp")
+{effect} (principal, action == Sandbox::Action::"HttpRequest",
+    resource == Sandbox::NetworkEndpoint::"mcp.example.com:443")
+when {{ {condition} }};
+"#
+    )
+}
+
+#[test]
+fn only_a_permit_that_reads_session_termination_ends_an_mcp_session() {
+    for broad in [
+        r#"context.method == "DELETE""#,
+        r#"context.path == "/mcp""#,
+        "true",
+    ] {
+        let broad = mcp_policy("permit", broad);
+        assert!(!ends_session(&broad), "{broad}");
+        for explicit in [
+            "context.mcp_session_termination",
+            r#"context.method == "DELETE" && context.mcp_session_termination"#,
+        ] {
+            let policies = broad.clone() + &mcp_policy("permit", explicit);
+            assert!(ends_session(&policies), "{policies}");
+            // A forbid needs no special condition to apply.
+            let forbidden = policies + &mcp_policy("forbid", r#"context.method == "DELETE""#);
+            assert!(!ends_session(&forbidden), "{forbidden}");
+        }
+    }
+}
+
+#[test]
+fn a_host_glob_permit_does_not_end_an_mcp_session() {
+    let glob = |condition: &str| {
+        format!(
+            r#"
+@protocol("mcp")
+permit (principal, action == Sandbox::Action::"HttpRequest",
+    resource is Sandbox::NetworkEndpoint)
+when {{
+    resource.host like("*.example.com", ".") && resource.port == 443 && {condition}
+}};
+"#
+        )
+    };
+    assert!(!ends_session(&glob(r#"context.method == "DELETE""#)));
+    assert!(ends_session(&glob("context.mcp_session_termination")));
+}

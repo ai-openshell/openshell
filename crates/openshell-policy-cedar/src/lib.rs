@@ -236,7 +236,8 @@ pub struct HttpRequestInput {
     pub jsonrpc_receive_stream: bool,
     /// The body carries client-to-server JSON-RPC response frames.
     pub jsonrpc_response: bool,
-    /// An MCP DELETE that ends the client's session.
+    /// An MCP DELETE that ends the client's session. Only a permit that reads
+    /// this field can allow it; every forbid still applies.
     pub mcp_session_termination: bool,
     /// MCP `tools/call` tool name; empty string when not applicable.
     pub mcp_tool: String,
@@ -792,10 +793,12 @@ impl CedarEngine {
             })
             .flatten();
         let excluded = |id: &PolicyId| {
-            self.analysis
-                .http_permits
-                .get(id)
-                .is_some_and(|permit| !permit.applies_to_transport(websocket))
+            let permit = self.analysis.http_permits.get(id);
+            // A permit for DELETE or a whole path predates session termination
+            // or was written for other requests, so it does not grant it.
+            (request.mcp_session_termination
+                && !permit.is_some_and(|permit| permit.session_termination_aware))
+                || permit.is_some_and(|permit| !permit.applies_to_transport(websocket))
                 || graphql
                     .is_some_and(|exclusion| exclusion.excludes(&self.analysis.http_permits, id))
         };

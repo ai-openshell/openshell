@@ -675,6 +675,9 @@ pub struct HttpPermit {
     /// It reads a `graphql_*` context field or tests `resource.protocol`,
     /// so it means to apply to requests parsed as GraphQL.
     pub(crate) graphql_aware: bool,
+    /// It reads `context.mcp_session_termination`, so it means to decide
+    /// whether a client can end its MCP session.
+    pub(crate) session_termination_aware: bool,
     /// Its `@protocol`, or else the one its path is inspected with.
     pub(crate) protocol: L7Protocol,
     /// It tests `resource.protocol`, so its conditions choose the transport.
@@ -1070,6 +1073,9 @@ impl Collector {
                     endpoint: key,
                     path,
                     graphql_aware: reads_graphql || tests_protocol,
+                    session_termination_aware: reads_context_attr(conditions, |attr| {
+                        attr == context_fields::MCP_SESSION_TERMINATION
+                    }),
                     // `finish` fills in the protocol another policy declares
                     // for the path.
                     protocol: protocol.unwrap_or_default(),

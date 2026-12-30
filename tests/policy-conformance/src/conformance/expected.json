@@ -171,6 +171,12 @@
     "1: DELETE with a body / relay": "400/blocked/marker",
     "2: sessionless DELETE / relay": "403/blocked/no-marker"
   },
+  "MCP session termination with a host-wide Cedar DELETE permit": {
+    "0: empty DELETE / relay": {
+      "cedar": "403/blocked/marker",
+      "yaml": "204/forwarded/no-marker"
+    }
+  },
   "MCP session termination without a Cedar permit": {
     "0: empty DELETE / relay": {
       "cedar": "403/blocked/marker",

@@ -1669,17 +1669,36 @@ fn mcp_session_termination_is_forwarded_only_without_a_body() {
             same_probe("sessionless DELETE", end_session("2026-07-28", "")),
         ],
     });
-    assert_parity(&Scenario {
-        name: "MCP session termination without a Cedar permit",
-        host: "mcp.example.test",
-        yaml: &yaml,
-        cedar: &without_permit,
-        cases: vec![diverges_probe(
-            "empty DELETE",
-            end_session("2025-11-25", ""),
-            "YAML MCP endpoints admit session termination implicitly",
-        )],
-    });
+    let host_wide_delete = without_permit.clone()
+        + &http(
+            "mcp.example.test",
+            8000,
+            r#"@path("/mcp")"#,
+            "permit",
+            r#"context.method == "DELETE""#,
+        );
+    for (name, cedar) in [
+        (
+            "MCP session termination without a Cedar permit",
+            without_permit,
+        ),
+        (
+            "MCP session termination with a host-wide Cedar DELETE permit",
+            host_wide_delete,
+        ),
+    ] {
+        assert_parity(&Scenario {
+            name,
+            host: "mcp.example.test",
+            yaml: &yaml,
+            cedar: &cedar,
+            cases: vec![diverges_probe(
+                "empty DELETE",
+                end_session("2025-11-25", ""),
+                "YAML MCP endpoints admit session termination implicitly",
+            )],
+        });
+    }
 }
 
 /// `graphql_and_rest_route_configs(enforcement)`: a GraphQL endpoint at
