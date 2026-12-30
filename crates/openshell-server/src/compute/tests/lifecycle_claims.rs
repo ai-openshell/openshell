@@ -12,6 +12,103 @@ fn peer(runtime: &ComputeRuntime, driver: SharedComputeDriver) -> ComputeRuntime
 }
 
 #[tokio::test]
+async fn delete_during_provisioning_waits_for_create_on_either_replica() {
+    for use_peer in [false, true] {
+        let driver = ControlledDriver::new();
+        driver.block_create();
+        let runtime = test_runtime(driver.clone()).await;
+        let deleting = if use_peer {
+            peer(&runtime, driver.clone())
+        } else {
+            runtime.clone()
+        };
+        let mut sandbox = sandbox_record(
+            "sb-create-delete",
+            "create-delete",
+            SandboxPhase::Provisioning,
+        );
+        sandbox.status.as_mut().unwrap().provisioning =
+            Some(provisioning_deadline::new_preparation_record(
+                openshell_core::time::now_ms(),
+                1800,
+                300_000,
+            ));
+        let creating = runtime.clone();
+        let create =
+            tokio::spawn(async move { creating.create_sandbox(sandbox, None, false).await });
+        tokio::time::timeout(Duration::from_secs(3), driver.create_started.notified())
+            .await
+            .unwrap();
+        let mut delete =
+            tokio::spawn(async move { deleting.delete_sandbox("default", "create-delete").await });
+        assert!(
+            tokio::time::timeout(Duration::from_millis(150), &mut delete)
+                .await
+                .is_err(),
+            "delete must wait for the active CREATE instead of rejecting provisioning"
+        );
+        assert_eq!(
+            driver.delete_calls(),
+            0,
+            "CREATE and DELETE must never overlap"
+        );
+        driver.release_create();
+        let created = create.await.unwrap().unwrap();
+        assert_eq!(created.phase(), SandboxPhase::Provisioning as i32);
+        tokio::time::timeout(Duration::from_secs(3), delete)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            driver.delete_calls(),
+            1,
+            "delete must not require readiness"
+        );
+        assert!(
+            runtime
+                .store
+                .get_message::<Sandbox>("sb-create-delete")
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+}
+
+#[tokio::test]
+async fn delete_during_provisioning_retains_an_unresolved_create_without_a_lease() {
+    let driver = ControlledDriver::new();
+    let runtime = test_runtime(driver.clone()).await;
+    let other = peer(&runtime, driver.clone());
+    let mut sandbox = sandbox_record("sb-unresolved", "unresolved", SandboxPhase::Provisioning);
+    sandbox.status.as_mut().unwrap().provisioning =
+        Some(provisioning_deadline::new_preparation_record(
+            openshell_core::time::now_ms(),
+            1800,
+            300_000,
+        ));
+    provisioning_operation::claim_record(&mut sandbox, DriverOperationKind::Create);
+    runtime.store.put_message(&sandbox).await.unwrap();
+    let error = other
+        .delete_sandbox("default", "unresolved")
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), Code::FailedPrecondition);
+    assert!(error.message().contains("pending"));
+    assert_eq!(driver.delete_calls(), 0);
+    let retained = runtime
+        .store
+        .get_message::<Sandbox>("sb-unresolved")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(retained.phase(), SandboxPhase::Provisioning as i32);
+    assert!(provisioning_deadline::driver_operation_pending(&retained));
+    assert!(provisioning_operation::same_operation(&sandbox, &retained));
+}
+
+#[tokio::test]
 async fn duplicate_start_joins_on_either_replica_and_recovery_skips_the_owner() {
     let driver = ControlledDriver::new();
     driver.block_start();

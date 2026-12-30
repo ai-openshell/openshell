@@ -314,14 +314,21 @@ impl ComputeRuntime {
             if matching {
                 return Ok(LifecycleAdmission::Existing(Box::new(current)));
             }
-            if matches!(
-                phase,
-                SandboxPhase::Provisioning
-                    | SandboxPhase::Starting
-                    | SandboxPhase::Stopping
-                    | SandboxPhase::Suspending
-                    | SandboxPhase::Deleting
-            ) {
+            // Delete may follow CREATE before the sandbox becomes ready. Wait
+            // for its owner to finish dispatch and settle the result, then
+            // acquire the lease and re-read under the mutation guard. Never
+            // revoke a live CREATE: it could recreate compute after deletion.
+            let deleting_provisioning = verb == "delete" && phase == SandboxPhase::Provisioning;
+            if !deleting_provisioning
+                && matches!(
+                    phase,
+                    SandboxPhase::Provisioning
+                        | SandboxPhase::Starting
+                        | SandboxPhase::Stopping
+                        | SandboxPhase::Suspending
+                        | SandboxPhase::Deleting
+                )
+            {
                 return Err(Status::failed_precondition(format!(
                     "sandbox is {}; wait for it to complete before {} it",
                     phase

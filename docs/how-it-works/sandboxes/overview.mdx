@@ -1224,6 +1224,11 @@ replays without applying another update.
 
 Deleting a sandbox stops all processes, releases resources, and purges injected credentials.
 
+You can delete a sandbox while it is provisioning. The gateway waits briefly
+for an active create call to settle before deleting; the sandbox does not need
+to reach `Ready`. If creation is still in flight or its outcome is unknown,
+retry deletion after it settles.
+
 The command can return while cleanup is pending. `deletion accepted` means the
 gateway started deletion; inspect the sandbox until it disappears if your next
 step requires completion. An already-absent sandbox is a successful no-op, but

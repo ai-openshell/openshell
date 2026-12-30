@@ -858,6 +858,10 @@ I/O. Requests, startup recovery, automatic restarts, configuration updates, and
 cleanup acquire the same keyed claim. Duplicate requests observe the active
 transition; conflicting requests report its sandbox state.
 
+Deletion during provisioning waits for the active CREATE lease before taking
+ownership; it does not require readiness. Admission remains bounded, and an
+unresolved driver operation still blocks destructive cleanup after lease loss.
+
 Gateway shutdown closes admission, interrupts local driver calls, and releases
 remote-compute claims before draining connections. Recovery periodically retries
 abandoned transitions, retaining start identity and intent. A crash leaves its
