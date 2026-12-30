@@ -348,6 +348,14 @@ def format_report(report: dict) -> str:
     ]
     for key in ("add", "remove", "preserve"):
         lines.append(f"{key.title()}: {', '.join(report.get(key, [])) or 'none'}")
+    if request := report.get("request_human_review"):
+        lines.extend(
+            [
+                f"Reason: {request['reason']}",
+                f"Evidence: {', '.join(request['evidence'])}",
+                f"Recommendation: {request['recommendation']}",
+            ]
+        )
     ambiguity = report.get("ambiguity")
     if ambiguity:
         chosen, other = ambiguity["chosen"], ambiguity["alternative"]

@@ -534,15 +534,16 @@ cleanup_payload() {
 }
 temporary_providers=()
 temporary_profiles=()
-foreground_active=0
+foreground_started=0
+terminal_file="$PAYLOAD_PARENT/terminal"
 cleanup_launch() {
     local status=$? provider profile failed=0
-    if [[ "$foreground_active" == 1 ]]; then
-        # A timeout or interruption only killed the client. Stop the worker first.
+    if [[ "$foreground_started" == 1 && ! -f "$terminal_file" ]]; then
+        # Without a terminal report the sandbox may still be running.
         openshell_cmd sandbox delete "$SANDBOX_NAME" || log "verify sandbox $SANDBOX_NAME was removed"
     fi
     for provider in ${temporary_providers[@]+"${temporary_providers[@]}"}; do
-        if [[ "$KEEP_SANDBOX" == 1 && "$foreground_active" == 2 ]]; then
+        if [[ "$KEEP_SANDBOX" == 1 && -f "$terminal_file" ]]; then
             openshell_cmd sandbox provider detach "$SANDBOX_NAME" "$provider" || failed=1
         fi
         openshell_cmd provider delete "$provider" >/dev/null || { log "could not delete provider $provider"; failed=1; }
@@ -815,11 +816,8 @@ SANDBOX_CREATE_CMD+=(
 
 run_agent_sandbox() {
     if [[ "$RUNTIME_LIFECYCLE" == foreground ]]; then
-        local rc=0
-        foreground_active=1
-        launcher_data wait-foreground "${SANDBOX_CREATE_CMD[@]}" || rc=$?
-        if [[ "$rc" == 0 || "$rc" == 2 ]]; then foreground_active=2; fi
-        return "$rc"
+        foreground_started=1
+        launcher_data wait-foreground "$terminal_file" "${SANDBOX_CREATE_CMD[@]}"
     else
         "${SANDBOX_CREATE_CMD[@]}"
     fi

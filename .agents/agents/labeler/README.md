@@ -112,8 +112,10 @@ A timeout preserves partial output and requests sandbox deletion before cleanup.
 Check labels and confirm cleanup before retrying a failed or interrupted job.
 A hard kill can bypass cleanup. Detach any remaining providers, then remove
 the per-run providers and profiles identified in the launch log.
-Sandbox runs retain artifacts under `/sandbox/labeler-run-*`; use `--keep` to
-retain the completed sandbox, artifacts and supervisor state without providers.
+With `--keep`, a confirmed terminal report preserves the sandbox, supervisor
+state and `/sandbox/labeler-run-*` artifacts even after a partial write or error.
+The launcher detaches and removes the providers. Without a confirmed report,
+it requests sandbox deletion before credential cleanup even with `--keep`.
 
 Fresh eligibility, material, labels and label events are checked before writes.
 Additions are verified before removals, and final facts independently verify the

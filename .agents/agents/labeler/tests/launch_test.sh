@@ -22,6 +22,13 @@ case "$*" in
             done
             [[ -f "$BARRIER/api" && -f "$BARRIER/oauth" ]]
         fi
+        case "${OUTCOME:-preview}" in
+            partial|error)
+                printf '{"status":"%s"}\n' "$OUTCOME"
+                printf 'OPENSHELL_AGENT_RESULT {"status":"terminal_failure","reason":"%s"}\n' "$OUTCOME"
+                exit 1 ;;
+            timeout) exit 124 ;;
+        esac
         sleep 0.1
         echo '{"status":"preview","commands":["gh api graphql"]}'
         echo 'OPENSHELL_AGENT_RESULT {"status":"complete","reason":"preview"}'
@@ -114,11 +121,24 @@ for profile in github-labeler claude-labeler; do
     if grep -Fq "provider create --name $profile-" "$TEST_CALLS"; then exit 1; fi
     if [[ "$profile" == claude-labeler ]]; then grep -Fq 'provider delete github-labeler-' "$TEST_CALLS"; fi
 done
-: > "$TEST_CALLS"
-bash "$ROOT_DIR/.agents/agents/labeler/run.sh" 5406 --keep --image "$image" -- --trusted-actor maintainer > "$tmp/output" 2>&1
-for profile in github-labeler claude-labeler; do
-    name=$(awk -v profile="$profile" '$0 ~ ("^" profile "-") {print}' "$TEST_LAUNCH")
-    awk -v name="$name" '/sandbox provider detach/ && $NF==name {detached=1} /provider delete/ && $NF==name {ok=detached} END{exit !ok}' "$TEST_CALLS"
+for outcome in preview partial error timeout; do
+    : > "$TEST_CALLS"
+    rc=0
+    OUTCOME="$outcome" bash "$ROOT_DIR/.agents/agents/labeler/run.sh" 5406 --keep --image "$image" -- --trusted-actor maintainer > "$tmp/output" 2>&1 || rc=$?
+    if [[ "$outcome" == preview ]]; then [[ "$rc" == 0 ]]; else [[ "$rc" == 1 ]]; fi
+    for profile in github-labeler claude-labeler; do
+        name=$(awk -v profile="$profile" '$0 ~ ("^" profile "-") {print}' "$TEST_LAUNCH")
+        awk -v name="$name" -v outcome="$outcome" '
+            /sandbox delete/ {deleted=NR}
+            /sandbox provider detach/ && $NF==name {detached=NR}
+            /provider delete/ && $NF==name {provider=NR}
+            /profile delete/ && $NF==name {profile=NR}
+            END {
+                if (outcome=="timeout") first=deleted
+                else if (!deleted) first=detached
+                exit !(first && first < provider && provider < profile)
+            }' "$TEST_CALLS" || { cat "$TEST_CALLS"; exit 1; }
+    done
 done
 
 # Exercise the workflow guard before gateway setup for both dispatch modes.

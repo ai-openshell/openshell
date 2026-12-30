@@ -20,7 +20,7 @@ authorized fresh plan. To apply a confirmed preview, use the helper with
 
 Use the [commands and result contract](references/result-contract.md) to prepare evidence, preview labels and apply changes.
 
-Report unchanged, skipped, held or error outcomes. The helper enforces [accepted-work eligibility](../../../../../CONTRIBUTING.md#accepted-work) and lifecycle restrictions.
+Request human review when classification requires a human decision. Report review requests, unchanged, skipped, held or error outcomes. The helper enforces [accepted-work eligibility](../../../../../CONTRIBUTING.md#accepted-work) and lifecycle restrictions.
 
 Unmarked stale closures require human disposition; see the shared [`is_stale_closed`](../../../../../tasks/scripts/stale_closure.py) predicate for validation.
 

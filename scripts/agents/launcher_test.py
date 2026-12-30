@@ -15,14 +15,55 @@ import launcher
 
 
 class LauncherTests(unittest.TestCase):
+    def test_gateway_secret_only_reaches_registration_and_login(self):
+        action = (
+            Path(__file__).resolve().parents[2]
+            / ".github/actions/setup-labeler-gateway/action.yml"
+        )
+        inputs = {
+            "version": "v1",
+            "checksum": "a" * 64,
+            "client-id": "service",
+            "client-secret": "fixture",
+            "issuer": "https://issuer.example",
+        }
+        values = {"${{ inputs." + key + " }}": value for key, value in inputs.items()}
+        stubs = """
+            set -eo pipefail
+            mktemp() { echo /fixture; }
+            uv() { echo '1 checksum'; }
+            gh() { [[ -z ${OPENSHELL_OIDC_CLIENT_SECRET+x} ]]; }
+            sha256sum() { read -r line && gh; }
+            tar() { gh; }
+            sudo() { gh; }
+            openshell() {
+                [[ "$1" == gateway && "${OPENSHELL_OIDC_CLIENT_SECRET:-}" == fixture ]] || exit 1
+                echo "$2"
+            }
+        """
+        calls = []
+        for step in launcher.yaml_load(action)["runs"]["steps"]:
+            if "run" not in step:
+                continue
+            env = {k: values[v] for k, v in step.get("env", {}).items()}
+            output = subprocess.check_output(
+                ["/bin/bash", "-c", stubs + step["run"]],
+                env={**env, "PATH": "/nonexistent"},
+                text=True,
+            )
+            calls.extend(output.splitlines())
+        self.assertEqual(calls, ["add", "login"])
+
     def test_timeout_preserves_partial_output(self):
+        terminal = Path(self.enterContext(tempfile.TemporaryDirectory())) / "terminal"
         timeout = subprocess.TimeoutExpired("sandbox", 600, output=b"partial")
         with (
             patch.object(launcher.subprocess, "run", side_effect=timeout),
             patch("sys.stdout") as out,
         ):
-            self.assertEqual(launcher.wait_foreground(["sandbox"]), 124)
+            self.assertEqual(launcher.wait_foreground(["sandbox"], terminal), 124)
             out.buffer.write.assert_called_once_with(b"partial")
+            self.assertFalse(terminal.exists())
 
     def test_labeler_terminal_status(self):
         for reason, status, code in (
@@ -34,6 +75,9 @@ class LauncherTests(unittest.TestCase):
                 sys.executable,
                 launcher.__file__,
                 "wait-foreground",
+                str(
+                    Path(self.enterContext(tempfile.TemporaryDirectory())) / "terminal"
+                ),
                 "printf",
                 "%s\n",
                 json.dumps({"status": reason}),

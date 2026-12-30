@@ -347,7 +347,7 @@ def main(argv=None, *, api=None):
         if report["status"]
         in {"ready", "preview", "applied", "no-op", "unchanged", "skipped"}
         else "blocked"
-        if report["status"] in {"held", "prerequisite", "stale"}
+        if report["status"] in {"held", "prerequisite", "stale", "review_requested"}
         else "terminal_failure"
     )
     print(
@@ -361,7 +361,7 @@ def main(argv=None, *, api=None):
         0
         if status in {"ready", "preview", "applied", "no-op", "unchanged", "skipped"}
         else 2
-        if status in {"held", "prerequisite", "stale"}
+        if status in {"held", "prerequisite", "stale", "review_requested"}
         else 1
     )
 

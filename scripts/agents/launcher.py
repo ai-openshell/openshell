@@ -288,7 +288,7 @@ def repository_digest(repository):
     raise ValueError("push did not produce a matching repository digest")
 
 
-def wait_foreground(command):
+def wait_foreground(command, terminal_file):
     """Keep credentials alive through the foreground command and require a report."""
     try:
         completed = subprocess.run(
@@ -312,8 +312,12 @@ def wait_foreground(command):
         result = json.loads(lines[i][len(marker) :])
         report = json.loads(lines[i - 1])
         reason = report["status"]
-        if result.get("reason") != reason:
+        if not isinstance(reason, str) or not reason or result.get("reason") != reason:
             break
+        if result.get("status") not in {"complete", "blocked", "terminal_failure"}:
+            break
+        # A failed run can still have a complete report worth retaining.
+        terminal_file.touch()
         if result["status"] == "blocked":
             return 2
         if result["status"] == "complete" and reason in {
@@ -331,7 +335,7 @@ def wait_foreground(command):
 def main():
     command, *args = sys.argv[1:]
     if command == "wait-foreground":
-        sys.exit(wait_foreground(args))
+        sys.exit(wait_foreground(args[1:], Path(args[0])))
     if command == "config":
         manifest_config(*args)
     elif command == "profile-file":
