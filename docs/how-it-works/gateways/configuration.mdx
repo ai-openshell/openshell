@@ -40,6 +40,11 @@ These settings follow the gateway's normal environment-over-file precedence:
 process environment > [openshell.drivers.<selected>] TOML > compiled release default
 ```
 
+Published Helm charts set `sandbox_runtime_image` and `supervisor_image` in
+`[openshell.drivers.kubernetes]` from the chart's `appVersion`. Override them
+through `gatewayConfig`, the component image values, or the environment
+variables above when you need different artifacts.
+
 `openshell-gateway config preflight` and gateway startup use the same effective
 references. Environment values are handled exactly like the corresponding TOML
 fields and passed to the selected container runtime; this feature does not add
