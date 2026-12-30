@@ -149,6 +149,13 @@ impl NetworkPolicyRefusal {
     }
 
     #[must_use]
+    pub fn from_reason(reason: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|refusal| refusal.reason() == reason)
+    }
+
+    #[must_use]
     pub fn from_exit_status(status: i32) -> Option<Self> {
         Self::ALL
             .into_iter()

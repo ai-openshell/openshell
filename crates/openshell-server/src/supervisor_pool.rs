@@ -80,7 +80,7 @@ mod warm_pool;
 
 use crate::auth::sandbox_jwt::SandboxSessionJwtAuthority;
 use crate::auth::sandbox_session::{
-    PersistedSandboxIdentity, TakeoverIdentity, advance_identity_for_takeover,
+    PersistedSandboxIdentity, TakeoverIdentity, advance_identity_for_takeover, launch_refused,
 };
 use crate::credentials::CredentialRuntime;
 use crate::gateway_ring::GatewayRing;
@@ -877,14 +877,6 @@ fn reports_of_owners(
         .collect()
 }
 
-/// Whether `owner` refused to start the workload. That ends the launch: its
-/// sandbox already reports why, and only a new start is checked again. The
-/// report therefore stays in force when the owner leaves.
-fn launch_refused(owner: &OwnerPayload, rows: &ReportRows) -> bool {
-    rows.get(&report_object_id(&owner.route, owner.auth_epoch))
-        .is_some_and(|(report, _)| report.network_policy_refusal != 0)
-}
-
 fn decode_assignment(record: &ObjectRecord) -> Option<AssignmentRecord> {
     let payload = serde_json::from_slice::<AssignmentPayload>(&record.payload).ok()?;
     (record.id == assignment_object_id(&payload.route, &payload.writer)
@@ -1229,11 +1221,7 @@ impl SupervisorPool {
     /// abandoned and the next round starts over. A record a newer stream of
     /// the member wrote is left alone.
     async fn refresh_members(&self) {
-        let mut members = self.served_members();
-        if !self.record_refusals_of_leaving(&members).await {
-            // The next round tries again.
-            members.retain(|member| !member.leaving);
-        }
+        let members = self.served_members();
         let writes = members.iter().map(|member| async move {
             match tokio::time::timeout(RECORD_WRITE_BOUND, self.write_member(member)).await {
                 Ok(Ok(())) => {}
@@ -1246,29 +1234,6 @@ impl SupervisorPool {
             }
         });
         futures::future::join_all(writes).await;
-    }
-
-    /// Record what leaving members refused to start, and return whether that
-    /// is done. Once a member's record says that it leaves, any replica can
-    /// take its instances over, and must then see which launches it refused.
-    async fn record_refusals_of_leaving(&self, members: &[ConnectedMember]) -> bool {
-        let leaving = |id: &str| members.iter().any(|m| m.leaving && m.member_id == id);
-        let refused = self
-            .served_reports()
-            .into_iter()
-            .any(|report| report.status.network_policy_refusal != 0 && leaving(&report.member_id));
-        if !refused {
-            return true;
-        }
-        let record = async {
-            let rows = self.report_rows().await?;
-            let owners = self.owners().await?;
-            Ok::<_, PersistenceError>(self.record_reports(&owners, &rows).await)
-        };
-        matches!(
-            tokio::time::timeout(RECORD_WRITE_BOUND, record).await,
-            Ok(Ok(true))
-        )
     }
 
     async fn write_member(&self, member: &ConnectedMember) -> Result<(), PersistenceError> {
@@ -2757,10 +2722,7 @@ impl SupervisorPool {
                 Some(record) if record.payload.phase == OwnerPhase::Granting => {
                     self.complete_takeover(record.clone()).await
                 }
-                Some(record)
-                    if !owner_alive(&record.payload, &members)
-                        && !launch_refused(&record.payload, &report_rows) =>
-                {
+                Some(record) if !owner_alive(&record.payload, &members) => {
                     let failure = self.owner_failure(&record.payload).await;
                     if !matches!(failure, Ok(None)) {
                         unconfirmed.insert(route.clone());
@@ -2786,9 +2748,8 @@ impl SupervisorPool {
                         Err(error) => Err(error),
                     }
                 }
-                // A live owner keeps its instance, as does one that refused
-                // the launch; nothing is placed or taken over during the
-                // startup grace.
+                // A live owner keeps its instance; nothing is placed or
+                // taken over during the startup grace.
                 _ => Ok(Reconciled::Unchanged),
             };
             match outcome {
@@ -3018,13 +2979,7 @@ impl SupervisorPool {
     /// rewritten whenever it differs from the report, conditioned on the row
     /// as listed, so a row another writer replaced or removed is repaired by
     /// the next pass; a row a newer stream of the same term wrote is kept.
-    /// Returns whether no row was left for the next pass.
-    async fn record_reports(
-        &self,
-        owners: &BTreeMap<String, OwnerRecord>,
-        rows: &ReportRows,
-    ) -> bool {
-        let mut complete = true;
+    async fn record_reports(&self, owners: &BTreeMap<String, OwnerRecord>, rows: &ReportRows) {
         let reports = self.served_reports();
         #[cfg(test)]
         {
@@ -3084,19 +3039,17 @@ impl SupervisorPool {
                 )
                 .await
             {
-                Ok(_) => {}
                 // Another writer changed the row since it was listed; the
                 // next pass compares against what it wrote.
-                Err(
+                Ok(_)
+                | Err(
                     PersistenceError::Conflict { .. } | PersistenceError::UniqueViolation { .. },
-                ) => complete = false,
+                ) => {}
                 Err(error) => {
-                    complete = false;
                     warn!(route, %error, "could not record a supervisor pool instance report");
                 }
             }
         }
-        complete
     }
 
     /// Remove listed report rows of terms older than their route's owner, or
@@ -3218,7 +3171,8 @@ impl SupervisorPool {
         }
     }
 
-    /// The members that an instance without a live owner may go to.
+    /// The members that an instance without a live owner may go to: none if
+    /// its supervisor refused the launch.
     ///
     /// Until its workload runs, an instance whose launch data asks for the
     /// egress check needs a member that makes it. A running workload does not:
@@ -3228,13 +3182,17 @@ impl SupervisorPool {
         instance: &AssignmentPayload,
         members: &'a [LiveMember],
     ) -> Result<std::borrow::Cow<'a, [LiveMember]>, PersistenceError> {
+        let sandbox = self
+            .store
+            .get_message::<Sandbox>(&instance.sandbox_id)
+            .await?;
+        if sandbox.as_ref().is_some_and(launch_refused) {
+            return Ok(Vec::new().into());
+        }
         if members.iter().all(|member| member.checks_workload_egress) {
             return Ok(members.into());
         }
-        let runs = self
-            .store
-            .get_message::<Sandbox>(&instance.sandbox_id)
-            .await?
+        let runs = sandbox
             .and_then(|sandbox| sandbox.status)
             .is_some_and(|status| status.main_process_started_time.is_some());
         if runs {
@@ -4757,6 +4715,66 @@ mod tests {
             fixture.identity("sandbox-restarted").await.auth_epoch.get(),
             1
         );
+    }
+
+    /// The sandbox keeps reporting a refusal, so no other supervisor may start
+    /// it later, not even one that a replica already chose when it was stored.
+    #[tokio::test]
+    async fn a_launch_that_its_supervisor_refused_is_not_taken_over() {
+        for (reason, chosen, taken_over) in [
+            ("NetworkPolicyNotEnforced", false, false),
+            ("NetworkPolicyUnverified", true, false),
+            ("WorkspaceInitFailed", false, true),
+            ("WorkspaceInitFailed", true, true),
+        ] {
+            let case = format!("{reason}, successor chosen: {chosen}");
+            let fixture = Fixture::new().await;
+            fixture.member("m1", "p1", false).await;
+            let route = fixture.fill("m1", "p1", 1).await.remove(0);
+            let owner = fixture.owner(&route).await.unwrap();
+            fixture.member("m1", "p1", true).await;
+            fixture.member("m2", "p2", false).await;
+            let pool = fixture.replica("gw-a");
+            if chosen {
+                let intent = OwnerPayload {
+                    member_id: "m2".to_string(),
+                    process_id: "p2".to_string(),
+                    auth_epoch: owner.auth_epoch + 1,
+                    supervisor_instance_id: Some(Uuid::new_v4().to_string()),
+                    gateway_token_id: Some(Uuid::new_v4().to_string()),
+                    phase: OwnerPhase::Granting,
+                    ..owner.clone()
+                };
+                let current = pool.reload_owner(&route).await;
+                pool.transition(&route, Some(&current), Some(&intent))
+                    .await
+                    .unwrap();
+            }
+            let mut sandbox = fixture
+                .store
+                .get_message::<Sandbox>(&owner.sandbox_id)
+                .await
+                .unwrap()
+                .unwrap();
+            let status = sandbox.status.as_mut().unwrap();
+            status.phase = SandboxPhase::Error as i32;
+            status.conditions = vec![openshell_core::proto::SandboxCondition {
+                r#type: "Ready".to_string(),
+                status: "False".to_string(),
+                reason: reason.to_string(),
+                ..Default::default()
+            }];
+            fixture.store.put_message(&sandbox).await.unwrap();
+
+            for _ in 0..3 {
+                pool.reconcile_once().await.unwrap();
+            }
+            let term = fixture.identity(&owner.sandbox_id).await.auth_epoch.get();
+            assert_eq!(term > owner.auth_epoch, taken_over, "{case}");
+            if !chosen && !taken_over {
+                assert_eq!(fixture.owner(&route).await, Some(owner), "{case}");
+            }
+        }
     }
 
     #[tokio::test]
@@ -6502,87 +6520,6 @@ mod tests {
             .reports
             .get(route)
             .map(|status| (status.phase, status.ready))
-    }
-
-    #[tokio::test]
-    async fn a_launch_that_its_supervisor_refused_is_not_taken_over() {
-        use openshell_supervisor_control::proto::{NetworkPolicyRefusal, SandboxInstancePhase};
-        let failed = (SandboxInstancePhase::Failed as i32, false);
-        for refusal in [
-            NetworkPolicyRefusal::Unspecified,
-            NetworkPolicyRefusal::NotEnforced,
-            NetworkPolicyRefusal::Unverified,
-        ] {
-            let fixture = Fixture::new().await;
-            fixture.member("m1", "p1", false).await;
-            let route = fixture.fill("m1", "p1", 1).await.remove(0);
-            let sandbox = fixture.owner(&route).await.unwrap().sandbox_id;
-            let mut report = member_report(("m1", "p1", 1), &route, &sandbox, failed, 1);
-            report.status.network_policy_refusal = refusal.into();
-            // The supervisor leaves before a pass recorded its report, and
-            // another one has room.
-            let served = fixture.replica("gw-a");
-            served.serve_reports(vec![report]);
-            let mut leaving = stream("m1", "p1", now_ms());
-            leaving.leaving = true;
-            served.serve(vec![leaving]);
-            served.refresh_members().await;
-            fixture.member("m2", "p2", false).await;
-            let pool = fixture.replica("gw-b");
-            pool.reconcile_once().await.unwrap();
-            let owner = fixture.owner(&route).await.unwrap().member_id;
-            if refusal == NetworkPolicyRefusal::Unspecified {
-                assert_eq!(owner, "m2");
-                continue;
-            }
-            assert_eq!(owner, "m1", "{refusal:?}");
-            // Its report still says why the launch failed.
-            let view = pool.controller.pool_view().unwrap();
-            let shown = view.reports[&route].network_policy_refusal();
-            assert_eq!(shown, refusal);
-        }
-    }
-
-    #[tokio::test]
-    async fn a_member_is_shown_as_leaving_only_once_its_refusal_is_recorded() {
-        use openshell_supervisor_control::proto::{NetworkPolicyRefusal, SandboxInstancePhase};
-        let fixture = Fixture::new().await;
-        fixture.member("m1", "p1", false).await;
-        let route = fixture.fill("m1", "p1", 1).await.remove(0);
-        let sandbox = fixture.owner(&route).await.unwrap().sandbox_id;
-        let report = |phase: SandboxInstancePhase| {
-            let state = (phase as i32, false);
-            member_report(("m1", "p1", 1), &route, &sandbox, state, 1)
-        };
-        let pool = fixture.replica("gw-a");
-        pool.serve_reports(vec![report(SandboxInstancePhase::Starting)]);
-        pool.reconcile_once().await.unwrap();
-        let mut refused = report(SandboxInstancePhase::Failed);
-        refused.status.network_policy_refusal = NetworkPolicyRefusal::NotEnforced.into();
-        pool.serve_reports(vec![refused]);
-        let mut leaving = stream("m1", "p1", now_ms());
-        leaving.leaving = true;
-        pool.serve(vec![leaving]);
-
-        // Another write of the report's row comes in between.
-        let (paused, resume) = pool.pause_next_report_recording();
-        let refreshing = pool.clone();
-        let refresh = tokio::spawn(async move { refreshing.refresh_members().await });
-        tokio::time::timeout(Duration::from_secs(5), paused)
-            .await
-            .expect("the refusal is recorded first")
-            .unwrap();
-        let mut row = fixture.report_rows(&route).await.remove(&1).unwrap();
-        row.exit_code = 1;
-        fixture.write_report(row).await;
-        resume.send(()).unwrap();
-        refresh.await.unwrap();
-        assert!(!pool.live_members().await.unwrap()[0].leaving);
-
-        pool.refresh_members().await;
-        assert!(pool.live_members().await.unwrap()[0].leaving);
-        let row = fixture.report_rows(&route).await.remove(&1).unwrap();
-        assert_ne!(row.network_policy_refusal, 0);
     }
 
     #[tokio::test]

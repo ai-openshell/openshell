@@ -33,7 +33,9 @@ use crate::supervisor_session::SupervisorSessionRegistry;
 use futures::{Stream, StreamExt};
 #[cfg(any(unix, windows))]
 use hyper_util::rt::TokioIo;
-use openshell_core::driver_utils::{CONDITION_POD_FAILED, POD_FAILED_MESSAGE};
+use openshell_core::driver_utils::{
+    CONDITION_POD_FAILED, NetworkPolicyRefusal, POD_FAILED_MESSAGE,
+};
 use openshell_core::extension_protocol::{
     ExtensionFamily, NegotiatedExtension, gateway_metadata, negotiate,
 };
@@ -9340,9 +9342,7 @@ pub fn apply_configuration_readiness(sandbox: &mut Sandbox) {
 fn driver_snapshot_reports_startup_failure(incoming: &DriverSandbox) -> bool {
     incoming.status.as_ref().is_some_and(|status| {
         status.conditions.iter().any(|condition| {
-            let refused = openshell_core::driver_utils::NetworkPolicyRefusal::ALL
-                .iter()
-                .any(|refusal| refusal.reason() == condition.reason);
+            let refused = NetworkPolicyRefusal::from_reason(&condition.reason).is_some();
             (condition.reason == "WorkspaceInitFailed" || refused)
                 && condition.status.eq_ignore_ascii_case("false")
         })
