@@ -149,37 +149,34 @@ fn resolve_linux_process(
     cache: &Mutex<HashMap<ExecutableCacheKey, Sha256Digest>>,
     hash_slots: &HashSlots,
 ) -> Result<BinaryIdentity, ResolveError> {
+    // The whole chain is captured before any hash, so a process that execs
+    // during a slow hash fails validation instead of being captured after it.
+    let snapshot = capture_process_snapshot(pid)?;
+    let ancestor_processes = collect_ancestor_processes(&snapshot, ancestor_root)?;
+
     // Digests computed during this call. They reach the shared cache only after
     // every snapshot validates, but later processes in the chain reuse them.
     let mut pending_cache_entries = HashMap::new();
     // Kept until the digests are published, so overlapping resolves of the
     // same executable reuse a hash instead of repeating it.
     let mut slot_holds = Vec::new();
-    // Each executable is hashed and closed before the next opens, so a resolve
-    // holds one executable descriptor however deep its ancestry is.
-    let (snapshot, mut executable) = open_process_snapshot(pid)?;
-    let executable_identity = resolve_open_executable(
+    let executable_identity = resolve_executable(
         &snapshot,
-        &mut executable,
         cache,
         hash_slots,
         &mut slot_holds,
         &mut pending_cache_entries,
     )?;
-    drop(executable);
-    let mut ancestors = Vec::new();
-    let ancestor_processes =
-        collect_ancestor_processes(&snapshot, ancestor_root, |ancestor, executable| {
-            ancestors.push(resolve_open_executable(
-                ancestor,
-                executable,
-                cache,
-                hash_slots,
-                &mut slot_holds,
-                &mut pending_cache_entries,
-            )?);
-            Ok(())
-        })?;
+    let mut ancestors = Vec::with_capacity(ancestor_processes.len());
+    for ancestor in &ancestor_processes {
+        ancestors.push(resolve_executable(
+            ancestor,
+            cache,
+            hash_slots,
+            &mut slot_holds,
+            &mut pending_cache_entries,
+        )?);
+    }
 
     let mut excluded_paths = ancestor_processes
         .iter()
@@ -300,9 +297,8 @@ fn clock_ticks_per_second() -> u64 {
 }
 
 #[cfg(target_os = "linux")]
-fn resolve_open_executable<'a>(
+fn resolve_executable<'a>(
     snapshot: &ProcessSnapshot,
-    executable: &mut std::fs::File,
     cache: &Mutex<HashMap<ExecutableCacheKey, Sha256Digest>>,
     hash_slots: &'a HashSlots,
     slot_holds: &mut Vec<SlotHold<'a>>,
@@ -317,7 +313,7 @@ fn resolve_open_executable<'a>(
         digest
     } else {
         let digest = hash_once(hash_slots, slot_holds, cache, key, || {
-            hash_executable(snapshot.pid, executable)
+            hash_executable(snapshot.pid, &mut reopen_executable(snapshot)?)
         })?;
         pending.insert(key, digest);
         digest
@@ -395,6 +391,23 @@ struct ExecutableCacheKey {
 }
 
 #[cfg(target_os = "linux")]
+impl ExecutableCacheKey {
+    fn of(metadata: &std::fs::Metadata) -> Self {
+        use std::os::unix::fs::MetadataExt as _;
+
+        Self {
+            device: metadata.dev(),
+            inode: metadata.ino(),
+            size: metadata.size(),
+            mtime: metadata.mtime(),
+            mtime_nsec: metadata.mtime_nsec(),
+            ctime: metadata.ctime(),
+            ctime_nsec: metadata.ctime_nsec(),
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
 impl ProcessSnapshot {
     fn executable_cache_key(&self) -> ExecutableCacheKey {
         ExecutableCacheKey {
@@ -441,15 +454,12 @@ fn cache_executable_digest(
 }
 
 #[cfg(target_os = "linux")]
-fn open_process_snapshot(pid: u32) -> Result<(ProcessSnapshot, std::fs::File), ResolveError> {
+fn capture_process_snapshot(pid: u32) -> Result<ProcessSnapshot, ResolveError> {
     use std::os::unix::fs::MetadataExt as _;
 
     let path = format!("/proc/{pid}/exe");
     let binary_path = executable_path(pid)?;
-    let executable = std::fs::File::open(&path)
-        .map_err(|error| ResolveError::Failed(format!("open {path}: {error}")))?;
-    let metadata = executable
-        .metadata()
+    let metadata = std::fs::metadata(&path)
         .map_err(|error| ResolveError::Failed(format!("stat {path}: {error}")))?;
     let (parent_pid, start_time) = process_stat(pid)?;
     let snapshot = ProcessSnapshot {
@@ -468,7 +478,26 @@ fn open_process_snapshot(pid: u32) -> Result<(ProcessSnapshot, std::fs::File), R
         cmdline: read_process_cmdline(pid)?,
     };
     validate_process_snapshot(pid, &snapshot)?;
-    Ok((snapshot, executable))
+    Ok(snapshot)
+}
+
+/// Open `snapshot`'s executable for hashing, failing if the process now runs
+/// a different executable than the one captured.
+#[cfg(target_os = "linux")]
+fn reopen_executable(snapshot: &ProcessSnapshot) -> Result<std::fs::File, ResolveError> {
+    let pid = snapshot.pid;
+    let path = format!("/proc/{pid}/exe");
+    let executable = std::fs::File::open(&path)
+        .map_err(|error| ResolveError::Failed(format!("open {path}: {error}")))?;
+    let metadata = executable
+        .metadata()
+        .map_err(|error| ResolveError::Failed(format!("stat {path}: {error}")))?;
+    if ExecutableCacheKey::of(&metadata) != snapshot.executable_cache_key() {
+        return Err(ResolveError::Failed(format!(
+            "process {pid} changed while its executable identity was collected"
+        )));
+    }
+    Ok(executable)
 }
 
 #[cfg(target_os = "linux")]
@@ -619,12 +648,9 @@ fn hash_executable(pid: u32, executable: &mut std::fs::File) -> Result<Sha256Dig
 }
 
 #[cfg(target_os = "linux")]
-/// Walks `process`'s ancestry, handing each ancestor's open executable to
-/// `visit` and closing it before opening the next.
 fn collect_ancestor_processes(
     process: &ProcessSnapshot,
     ancestor_root: Option<u32>,
-    mut visit: impl FnMut(&ProcessSnapshot, &mut std::fs::File) -> Result<(), ResolveError>,
 ) -> Result<Vec<ProcessSnapshot>, ResolveError> {
     const MAX_DEPTH: usize = 64;
 
@@ -646,9 +672,7 @@ fn collect_ancestor_processes(
             break;
         }
 
-        let (snapshot, mut executable) = open_process_snapshot(parent)?;
-        visit(&snapshot, &mut executable)?;
-        drop(executable);
+        let snapshot = capture_process_snapshot(parent)?;
         let next_parent = snapshot.parent_pid;
         ancestors.push(snapshot);
         if ancestor_root == Some(parent) || parent == 1 {
@@ -841,40 +865,58 @@ mod tests {
     }
 
     #[test]
-    fn ancestry_walk_holds_one_executable_at_a_time() {
-        let root = std::os::unix::process::parent_id();
-        let child = spawn_identity_helper(&[]).expect("spawn child");
-        let (snapshot, _) = open_process_snapshot(child.0.id()).unwrap();
+    fn process_that_execs_after_capture_is_not_hashed() {
+        let mut process = std::process::Command::new("sh")
+            .args(["-c", "read _; exec sleep 1000"])
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn sh");
+        let mut stdin = process.stdin.take().expect("sh stdin");
+        let process = ChildGuard(process);
+        let pid = process.0.id();
+        let snapshot = capture_process_snapshot(pid).unwrap();
 
-        let mut visited: Vec<std::path::PathBuf> = Vec::new();
-        let ancestors = collect_ancestor_processes(&snapshot, Some(root), |ancestor, _| {
-            let earlier_open = std::fs::read_dir("/proc/self/fd")
-                .unwrap()
-                .filter_map(|entry| std::fs::read_link(entry.ok()?.path()).ok())
-                .filter(|target| *target != ancestor.binary_path && visited.contains(target))
-                .count();
-            assert_eq!(earlier_open, 0, "an earlier ancestor's executable is open");
-            visited.push(ancestor.binary_path.clone());
-            Ok(())
-        })
-        .unwrap();
+        // Stands in for an ancestor that execs while an earlier process in
+        // its chain is still hashing.
+        std::io::Write::write_all(&mut stdin, b"\n").unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while std::fs::read_link(format!("/proc/{pid}/exe")).ok().as_ref()
+            == Some(&snapshot.binary_path)
+        {
+            assert!(std::time::Instant::now() < deadline, "sh did not exec");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
 
-        assert_eq!(ancestors.len(), 2, "this test process and its parent");
-        assert_ne!(visited[0], visited[1]);
+        let cache = Mutex::new(HashMap::new());
+        let hash_slots = Mutex::new(HashMap::new());
+        let mut slot_holds = Vec::new();
+        let mut pending = HashMap::new();
+        let error = resolve_executable(
+            &snapshot,
+            &cache,
+            &hash_slots,
+            &mut slot_holds,
+            &mut pending,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&error, ResolveError::Failed(message) if message.contains("changed")),
+            "{error:?}"
+        );
+        assert!(pending.is_empty());
     }
 
     #[test]
     fn executable_is_hashed_once_per_resolution() {
         let pid = std::process::id();
-        let (snapshot, mut executable) = open_process_snapshot(pid).unwrap();
+        let snapshot = capture_process_snapshot(pid).unwrap();
         let cache = Mutex::new(HashMap::new());
         let hash_slots = Mutex::new(HashMap::new());
         let mut slot_holds = Vec::new();
         let mut pending = HashMap::new();
 
-        let hashed = resolve_open_executable(
+        let hashed = resolve_executable(
             &snapshot,
-            &mut executable,
             &cache,
             &hash_slots,
             &mut slot_holds,
@@ -887,9 +929,8 @@ mod tests {
         let sentinel: Sha256Digest = "ab".repeat(32).parse().unwrap();
         assert_ne!(hashed.digest, Some(sentinel));
         pending.insert(snapshot.executable_cache_key(), sentinel);
-        let reused = resolve_open_executable(
+        let reused = resolve_executable(
             &snapshot,
-            &mut executable,
             &cache,
             &hash_slots,
             &mut slot_holds,
