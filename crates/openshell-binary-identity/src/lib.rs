@@ -149,28 +149,15 @@ fn resolve_linux_process(
     cache: &Mutex<HashMap<ExecutableCacheKey, Sha256Digest>>,
     hash_slots: &HashSlots,
 ) -> Result<BinaryIdentity, ResolveError> {
-    let (snapshot, mut executable) = open_process_snapshot(pid)?;
-    let mut ancestor_processes = collect_ancestor_processes(&snapshot, ancestor_root)?;
-
-    let mut excluded_paths = ancestor_processes
-        .iter()
-        .map(|(snapshot, _)| snapshot.binary_path.clone())
-        .collect::<Vec<_>>();
-    excluded_paths.push(snapshot.binary_path.clone());
-    let cmdline_paths = collect_cmdline_paths(
-        &snapshot.cmdline,
-        ancestor_processes
-            .iter()
-            .map(|(snapshot, _)| snapshot.cmdline.as_slice()),
-        &excluded_paths,
-    );
-
     // Digests computed during this call. They reach the shared cache only after
     // every snapshot validates, but later processes in the chain reuse them.
     let mut pending_cache_entries = HashMap::new();
     // Kept until the digests are published, so overlapping resolves of the
     // same executable reuse a hash instead of repeating it.
     let mut slot_holds = Vec::new();
+    // Each executable is hashed and closed before the next opens, so a resolve
+    // holds one executable descriptor however deep its ancestry is.
+    let (snapshot, mut executable) = open_process_snapshot(pid)?;
     let executable_identity = resolve_open_executable(
         &snapshot,
         &mut executable,
@@ -179,20 +166,36 @@ fn resolve_linux_process(
         &mut slot_holds,
         &mut pending_cache_entries,
     )?;
-    let mut ancestors = Vec::with_capacity(ancestor_processes.len());
-    for (ancestor, executable) in &mut ancestor_processes {
-        ancestors.push(resolve_open_executable(
-            ancestor,
-            executable,
-            cache,
-            hash_slots,
-            &mut slot_holds,
-            &mut pending_cache_entries,
-        )?);
-    }
+    drop(executable);
+    let mut ancestors = Vec::new();
+    let ancestor_processes =
+        collect_ancestor_processes(&snapshot, ancestor_root, |ancestor, executable| {
+            ancestors.push(resolve_open_executable(
+                ancestor,
+                executable,
+                cache,
+                hash_slots,
+                &mut slot_holds,
+                &mut pending_cache_entries,
+            )?);
+            Ok(())
+        })?;
+
+    let mut excluded_paths = ancestor_processes
+        .iter()
+        .map(|snapshot| snapshot.binary_path.clone())
+        .collect::<Vec<_>>();
+    excluded_paths.push(snapshot.binary_path.clone());
+    let cmdline_paths = collect_cmdline_paths(
+        &snapshot.cmdline,
+        ancestor_processes
+            .iter()
+            .map(|snapshot| snapshot.cmdline.as_slice()),
+        &excluded_paths,
+    );
 
     validate_process_snapshot(pid, &snapshot)?;
-    for (ancestor, _) in &ancestor_processes {
+    for ancestor in &ancestor_processes {
         validate_process_snapshot(ancestor.pid, ancestor)?;
     }
     for (key, digest) in pending_cache_entries {
@@ -616,10 +619,13 @@ fn hash_executable(pid: u32, executable: &mut std::fs::File) -> Result<Sha256Dig
 }
 
 #[cfg(target_os = "linux")]
+/// Walks `process`'s ancestry, handing each ancestor's open executable to
+/// `visit` and closing it before opening the next.
 fn collect_ancestor_processes(
     process: &ProcessSnapshot,
     ancestor_root: Option<u32>,
-) -> Result<Vec<(ProcessSnapshot, std::fs::File)>, ResolveError> {
+    mut visit: impl FnMut(&ProcessSnapshot, &mut std::fs::File) -> Result<(), ResolveError>,
+) -> Result<Vec<ProcessSnapshot>, ResolveError> {
     const MAX_DEPTH: usize = 64;
 
     // A thread of the root process has the root's ancestry.
@@ -627,10 +633,10 @@ fn collect_ancestor_processes(
         return Ok(Vec::new());
     }
 
-    let mut ancestors: Vec<(ProcessSnapshot, std::fs::File)> = Vec::new();
+    let mut ancestors: Vec<ProcessSnapshot> = Vec::new();
     let mut parent = process.parent_pid;
     for _ in 0..MAX_DEPTH {
-        if parent == 0 || ancestors.iter().any(|(current, _)| current.pid == parent) {
+        if parent == 0 || ancestors.iter().any(|current| current.pid == parent) {
             break;
         }
 
@@ -640,9 +646,11 @@ fn collect_ancestor_processes(
             break;
         }
 
-        let (snapshot, executable) = open_process_snapshot(parent)?;
+        let (snapshot, mut executable) = open_process_snapshot(parent)?;
+        visit(&snapshot, &mut executable)?;
+        drop(executable);
         let next_parent = snapshot.parent_pid;
-        ancestors.push((snapshot, executable));
+        ancestors.push(snapshot);
         if ancestor_root == Some(parent) || parent == 1 {
             break;
         }
@@ -830,6 +838,29 @@ mod tests {
         let parent = identity.ancestors.last().expect("process-tree root");
         assert_eq!(parent.path, std::env::current_exe().unwrap());
         assert!(parent.digest.is_some());
+    }
+
+    #[test]
+    fn ancestry_walk_holds_one_executable_at_a_time() {
+        let root = std::os::unix::process::parent_id();
+        let child = spawn_identity_helper(&[]).expect("spawn child");
+        let (snapshot, _) = open_process_snapshot(child.0.id()).unwrap();
+
+        let mut visited: Vec<std::path::PathBuf> = Vec::new();
+        let ancestors = collect_ancestor_processes(&snapshot, Some(root), |ancestor, _| {
+            let earlier_open = std::fs::read_dir("/proc/self/fd")
+                .unwrap()
+                .filter_map(|entry| std::fs::read_link(entry.ok()?.path()).ok())
+                .filter(|target| *target != ancestor.binary_path && visited.contains(target))
+                .count();
+            assert_eq!(earlier_open, 0, "an earlier ancestor's executable is open");
+            visited.push(ancestor.binary_path.clone());
+            Ok(())
+        })
+        .unwrap();
+
+        assert_eq!(ancestors.len(), 2, "this test process and its parent");
+        assert_ne!(visited[0], visited[1]);
     }
 
     #[test]

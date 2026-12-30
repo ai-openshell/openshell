@@ -35,9 +35,9 @@ use tokio::sync::{mpsc, oneshot};
 const SOCKET_CAPACITY: usize = 4_096;
 const SOCKET_FD_HEADROOM: usize = 64;
 const OPEN_QUEUE_CAPACITY: usize = 256;
-/// Concurrent identity resolves. Each pins a descriptor per process in the
-/// connecting chain and may hash, so many at once would consume the
-/// descriptor headroom kept for sockets and execs.
+/// Concurrent identity resolves. Each holds at most one executable plus one
+/// procfs descriptor at a time and may hash, so the cap keeps identity work
+/// well inside the descriptor headroom kept for sockets and execs.
 const RESOLVE_CONCURRENCY: usize = 8;
 const DNS_QUEUE_CAPACITY: usize = 256;
 const DNS_WORKER_CAPACITY: usize = 256;
