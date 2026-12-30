@@ -48,7 +48,7 @@ def worker(sdk, config, providers):
             "/home/linuxbrew/.linuxbrew",
         ]
     )
-    fs.read_write.extend(["/sandbox", "/tmp", "/dev/null"])
+    fs.read_write.extend(["/tmp", "/dev/null"])
     spec.policy.process.run_as_user = spec.policy.process.run_as_group = "sandbox"
     name = sdk.create(workspace=workspace, spec=spec).name
     try:
@@ -146,11 +146,11 @@ def contributor(item, profile):
 
 def technical_prompt(repo):
     # triage-helper's first stage is fulfilled by its submitter script.
-    skill = (SKILLS / "triage-issue/SKILL.md").read_text()
-    _, start, rest = skill.partition("<!-- assessment:start -->")
-    assessment, end, _ = rest.partition("<!-- assessment:end -->")
-    if not start or not end or not assessment.strip():
-        raise ValueError("Review changes to triage-issue before running")
+    assessment = (
+        (SKILLS / "triage-issue/references/assessment-criteria.md").read_text().strip()
+    )
+    if not assessment:
+        raise ValueError("Missing triage assessment criteria")
     return f"""You are the technical assessor for /triage-helper in dry-run mode for {repo}.
 Use the following triage-issue criteria with the supplied evidence.
 {assessment}

@@ -59,7 +59,7 @@ present. Include all test dependencies. The assessment sends issue content,
 the latest 20 comments (older omissions flagged), label definitions, related search results, selected source
 and test evidence through OpenRouter to Azure with fallback disabled.
 Use only material approved for that route. The tool-free model receives the
-assessment criteria from [triage-issue](../../skills/triage-issue/SKILL.md).
+[assessment criteria](../../skills/triage-issue/references/assessment-criteria.md) shared with the triage-issue skill.
 Maintainers decide disposition.
 
 Use a separate deployment and delivery destination per organization.
