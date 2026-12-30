@@ -149,7 +149,10 @@ automatically label control-plane resources or disable enforcement as a repair.
 If a dedicated supervisor cannot connect, check
 `gatewayConfig."openshell.drivers.kubernetes".create_supervisor_allow_all_egress_policy`
 (default true). When false, inspect workspace egress rules for DNS, gateway,
-workload boundary and upstream access. A leftover `openshell-sandbox-supervisors`
+upstreams, telemetry and configured external middleware gRPC endpoints.
+For `RuntimeInitiated` sandboxes, `os-control-<id>` already restricts egress
+for both Pods. Older `SupervisorInitiated` supervisors also need access to
+the workload boundary port. A leftover `openshell-sandbox-supervisors`
 allow-all rule can still override the intended restriction. Verify ownership
 before following the migration in the Kubernetes setup guide.
 

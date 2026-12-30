@@ -3102,6 +3102,81 @@ fn dedicated_validation_accepts_a_previous_reconcilers_literal_trace_context() {
 }
 
 #[tokio::test]
+async fn runtime_fence_creates_only_the_workload_policy_when_supervisor_egress_is_unmanaged() {
+    let state = Arc::new(Mutex::new(State::default()));
+    let mut driver = dedicated_fixture(state.clone());
+    driver.config.create_supervisor_allow_all_egress_policy = false;
+    let names = SandboxRuntimeNames::new("test");
+    driver
+        .create_sandbox_runtime_fence("openshell", &names)
+        .await
+        .unwrap();
+    let state = state.lock().unwrap();
+    let policies: Vec<_> = state
+        .objects
+        .values()
+        .filter(|object| object["kind"] == "NetworkPolicy")
+        .map(|object| object["metadata"]["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(policies, [names.workload_policy.as_str()]);
+}
+
+#[tokio::test]
+async fn dedicated_warm_claim_without_managed_supervisor_egress_checks_both_required_policies() {
+    for changed in [None, Some("workload"), Some("control")] {
+        let state = Arc::new(Mutex::new(State::default()));
+        let mut driver = dedicated_fixture(state.clone());
+        driver.config.create_supervisor_allow_all_egress_policy = false;
+        let request = request();
+        let prepared = driver.prepare_warm_runtime(&request).await.unwrap();
+        let (api, object, record) = claim_object(&driver, &prepared.resource).await;
+        let names = record.names();
+        {
+            let mut state = state.lock().unwrap();
+            assert!(
+                !state
+                    .objects
+                    .values()
+                    .any(|o| o["metadata"]["name"] == names.supervisor_policy)
+            );
+            if let Some(kind) = changed {
+                let name = if kind == "workload" {
+                    &names.workload_policy
+                } else {
+                    &names.control_policy
+                };
+                let policy = state
+                    .objects
+                    .values_mut()
+                    .find(|o| o["kind"] == "NetworkPolicy" && o["metadata"]["name"] == *name)
+                    .unwrap();
+                policy["metadata"]["resourceVersion"] = json!("updated");
+            }
+            state.events.clear();
+        }
+        let sandbox = claiming_sandbox(&request, "logical-dedicated");
+        let result = driver
+            .claim_warm_object(&sandbox, &api, &object, &record, prepared.registration)
+            .await;
+        if changed.is_some() {
+            assert!(
+                matches!(result, Err(KubernetesDriverError::StalePreparation)),
+                "{result:?}"
+            );
+        } else {
+            assert!(result.unwrap());
+        }
+        let state = state.lock().unwrap();
+        assert!(
+            !state
+                .events
+                .iter()
+                .any(|event| event.ends_with(&format!("/{}", names.supervisor_policy)))
+        );
+    }
+}
+
+#[tokio::test]
 async fn dedicated_warm_claim_persists_credentials_without_projecting_or_replacing_pods() {
     let state = Arc::new(Mutex::new(State::default()));
     let mut driver = dedicated_fixture(state.clone());

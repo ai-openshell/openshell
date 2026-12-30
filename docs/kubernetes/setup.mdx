@@ -218,11 +218,18 @@ in the gateway namespace have a separate Helm-managed policy.
 
 1. In each workspace namespace, install a separately named NetworkPolicy with
    `policyTypes: [Egress]` selecting `openshell.ai/boundary-role: supervisor`.
-   Allow DNS (UDP and TCP 53), the gateway (TCP 8080 by default), the workload
-   boundary when the supervisor initiates the connection (TCP 5500 by default),
-   and the upstreams or proxy your applications need. Include any configured
-   telemetry endpoints. Check the actual ports and destinations in your release.
-   Without an egress policy selecting these Pods, Kubernetes allows egress by default.
+   Allow DNS (UDP and TCP 53), the gateway (TCP 8080 by default), and the upstreams
+   or proxy your applications need. Include telemetry endpoints and any external
+   gRPC endpoints configured under `[[openshell.supervisor.middleware]]`.
+   For older `SupervisorInitiated` sandboxes, also allow the workload boundary
+   port (TCP 5500 by default). Check the ports and destinations in your release.
+
+   Install this policy before removing the generated rule. For `RuntimeInitiated`
+   sandboxes, `os-control-<id>` selects both the workload and its dedicated
+   supervisor. It allows egress only to the paired supervisor on the control
+   port. Removing the allow-all rule without another policy permitting DNS and
+   gateway access can disconnect the supervisor. For older sandboxes with no
+   egress policy selecting the supervisor, Kubernetes allows egress by default.
 2. Upgrade the gateway with the setting above. Wait for all replicas to roll out
    so an old driver cannot recreate the policy. The driver leaves existing policies
    untouched.

@@ -14198,6 +14198,7 @@ mod tests {
         let (_name, snapshot) = sandbox_from_object_with_sandbox_runtime_readiness(
             &driver.client,
             None,
+            driver.config.create_supervisor_allow_all_egress_policy,
             "openshell",
             eviction_snapshot_cr(),
         )
@@ -14240,6 +14241,7 @@ mod tests {
         let (_name, snapshot) = sandbox_from_object_with_sandbox_runtime_readiness(
             &driver.client,
             None,
+            driver.config.create_supervisor_allow_all_egress_policy,
             "openshell",
             eviction_snapshot_cr(),
         )
@@ -14267,6 +14269,7 @@ mod tests {
         let (_name, snapshot) = sandbox_from_object_with_sandbox_runtime_readiness(
             &driver.client,
             None,
+            driver.config.create_supervisor_allow_all_egress_policy,
             "openshell",
             eviction_snapshot_cr(),
         )
@@ -14298,6 +14301,7 @@ mod tests {
         let (_name, snapshot) = sandbox_from_object_with_sandbox_runtime_readiness(
             &driver.client,
             None,
+            driver.config.create_supervisor_allow_all_egress_policy,
             "openshell",
             eviction_snapshot_cr_with_conditions(conditions),
         )
@@ -14324,6 +14328,7 @@ mod tests {
         let (_name, snapshot) = sandbox_from_object_with_sandbox_runtime_readiness(
             &driver.client,
             None,
+            driver.config.create_supervisor_allow_all_egress_policy,
             "openshell",
             eviction_snapshot_cr_with_conditions(serde_json::json!([])),
         )
@@ -14351,6 +14356,7 @@ mod tests {
         let (_name, snapshot) = sandbox_from_object_with_sandbox_runtime_readiness(
             &driver.client,
             None,
+            driver.config.create_supervisor_allow_all_egress_policy,
             "openshell",
             launch_failed_eviction_snapshot_cr(),
         )
@@ -14388,6 +14394,7 @@ mod tests {
         let (_name, snapshot) = sandbox_from_object_with_sandbox_runtime_readiness(
             &driver.client,
             None,
+            driver.config.create_supervisor_allow_all_egress_policy,
             "openshell",
             stop_in_progress_eviction_snapshot_cr(),
         )
