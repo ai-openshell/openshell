@@ -192,7 +192,7 @@ The `init` service already writes the server, client, and CA certificates to `/v
    docker compose -f deploy/docker/docker-compose.yml up -d
    ```
 
-Then copy the client bundle to `~/.config/openshell/gateways/local/mtls/`, where the CLI loads it (refer to [Gateway Authentication](/how-it-works/gateways/authentication#mtls)). The files are owned by root, so copy them with `sudo` and hand them to your user. If you registered the plaintext gateway as `local`, run `openshell gateway remove local` first.
+Then copy the client bundle to `~/.config/openshell/gateways/local/mtls/`, where the CLI loads it (refer to [Gateway Authentication](/how-it-works/gateways/authentication#mtls)). The files are owned by root, so copy them with `sudo` and hand them to your user. If the CLI already has a gateway named `local`, remove it first with `openshell gateway remove local`.
 
 ```shell
 mtls=~/.config/openshell/gateways/local/mtls
@@ -201,8 +201,10 @@ sudo cp /var/lib/openshell/tls/ca.crt \
   /var/lib/openshell/tls/client/tls.crt \
   /var/lib/openshell/tls/client/tls.key "$mtls"/
 sudo chown "$USER" "$mtls"/*
-openshell gateway add https://127.0.0.1:8080 --local --name local
+openshell gateway add https://127.0.0.1:8080 --local --name local --preserve-mtls-bundle
 ```
+
+`--preserve-mtls-bundle` keeps the copied container bundle: without it, `gateway add --local` refreshes the CLI bundle from the package-managed TLS directory when one exists on this machine, which would replace the container gateway's client certificate with the package's.
 
 ## Using Podman
 

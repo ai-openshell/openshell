@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 #[path = "../../../tests/support/environment.rs"]
 mod environment;
-pub use environment::Environment;
+pub use environment::{Environment, fixture_dir};
 
 /// Return a free port for a test that must name its port before binding it.
 ///

@@ -13,7 +13,7 @@ use std::path::PathBuf;
 /// Files are written atomically: temp dir -> validate -> rename over target.
 /// Directories are created with `0o700` and `tls.key` is set to `0o600`.
 pub fn store_pki_bundle(name: &str, bundle: &PkiBundle) -> Result<()> {
-    let dir = cli_mtls_dir(name)?;
+    let dir = client_mtls_dir(name)?;
     let temp_dir = cli_mtls_temp_dir(name)?;
     let backup_dir = cli_mtls_backup_dir(name)?;
 
@@ -77,16 +77,17 @@ pub fn store_pki_bundle(name: &str, bundle: &PkiBundle) -> Result<()> {
     Ok(())
 }
 
-fn cli_mtls_dir(name: &str) -> Result<PathBuf> {
+/// Return the per-user directory containing the CLI's gateway client TLS files.
+pub fn client_mtls_dir(name: &str) -> Result<PathBuf> {
     Ok(user_gateway_dir(name)?.join("mtls"))
 }
 
 fn cli_mtls_temp_dir(name: &str) -> Result<PathBuf> {
-    Ok(cli_mtls_dir(name)?.with_extension("tmp"))
+    Ok(client_mtls_dir(name)?.with_extension("tmp"))
 }
 
 fn cli_mtls_backup_dir(name: &str) -> Result<PathBuf> {
-    Ok(cli_mtls_dir(name)?.with_extension("bak"))
+    Ok(client_mtls_dir(name)?.with_extension("bak"))
 }
 
 fn validate_cli_mtls_bundle_dir(dir: &std::path::Path) -> Result<()> {

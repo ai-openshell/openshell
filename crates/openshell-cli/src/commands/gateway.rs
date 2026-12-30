@@ -4,7 +4,7 @@
 use crate::color::Colorize;
 use crate::tls::{
     TlsOptions, build_insecure_rustls_config, build_rustls_config, grpc_client,
-    require_tls_materials,
+    require_tls_materials, validate_rustls_materials, validate_rustls_private_key,
 };
 use bytes::Bytes;
 use dialoguer::{Select, theme::ColorfulTheme};
@@ -21,8 +21,12 @@ use openshell_bootstrap::{
 };
 use openshell_bootstrap::{GatewayMetadataSource, ListedGateway};
 use openshell_core::proto::{ExtensionKind, GetGatewayInfoRequest, HealthRequest, ServiceStatus};
-use std::io::IsTerminal;
-use std::path::PathBuf;
+use rustls::{
+    RootCertStore,
+    pki_types::{CertificateDer, pem::PemObject},
+};
+use std::io::{IsTerminal, Read};
+use std::path::{Path, PathBuf};
 use tonic::{Code, Status};
 
 #[derive(Debug, Clone)]
@@ -678,11 +682,192 @@ fn is_loopback_gateway_endpoint(endpoint: &str) -> bool {
 
 /// Check whether mTLS client certs exist on disk for a gateway name.
 fn mtls_certs_exist_for_gateway(name: &str) -> bool {
-    openshell_core::paths::xdg_config_dir().is_ok_and(|d| {
-        let mtls = d.join("openshell").join("gateways").join(name).join("mtls");
+    openshell_bootstrap::mtls::client_mtls_dir(name).is_ok_and(|mtls| {
         mtls.join("ca.crt").is_file()
             && mtls.join("tls.crt").is_file()
             && mtls.join("tls.key").is_file()
+    })
+}
+
+/// What the CLI can do with the mTLS files a gateway name has on disk.
+#[derive(Debug)]
+enum GatewayMtlsBundle {
+    /// No expected files are present. The package-managed fallback may
+    /// still import, matching the historical first-setup behavior.
+    Absent,
+    /// Some but not all expected files are present. Default local registration
+    /// may refresh them from the package; preserve mode rejects them without
+    /// replacing the caller-owned entries.
+    Partial { missing: Vec<PathBuf> },
+    /// All three files are present and valid for the CLI's TLS client.
+    Usable,
+    /// All three files are present but at least one cannot be used.
+    Unusable { path: PathBuf, reason: String },
+}
+
+fn gateway_mtls_bundle_state(name: &str) -> GatewayMtlsBundle {
+    let mtls = match openshell_bootstrap::mtls::client_mtls_dir(name) {
+        Ok(mtls) => mtls,
+        Err(error) => {
+            return GatewayMtlsBundle::Unusable {
+                path: PathBuf::from(name),
+                reason: format!("invalid gateway config path: {error}"),
+            };
+        }
+    };
+    let files = [
+        mtls.join("ca.crt"),
+        mtls.join("tls.crt"),
+        mtls.join("tls.key"),
+    ];
+    // Use symlink_metadata rather than is_file/metadata here. A dangling
+    // symlink is an existing entry, not an absent bundle; the preservation
+    // path must reject it instead of silently importing package files.
+    let mut present = Vec::with_capacity(files.len());
+    for path in &files {
+        match std::fs::symlink_metadata(path) {
+            Ok(_) => present.push(true),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => present.push(false),
+            Err(error) => {
+                return GatewayMtlsBundle::Unusable {
+                    path: path.clone(),
+                    reason: format!("cannot inspect entry: {error}"),
+                };
+            }
+        }
+    }
+    let present_count = present.iter().filter(|present| **present).count();
+    if present_count == 0 {
+        return GatewayMtlsBundle::Absent;
+    }
+    if present_count < files.len() {
+        let missing: Vec<PathBuf> = files
+            .iter()
+            .zip(&present)
+            .filter(|(_, present)| !**present)
+            .map(|(path, _)| path.clone())
+            .collect();
+        return GatewayMtlsBundle::Partial { missing };
+    }
+    if let Err((path, reason)) = validate_mtls_bundle(&files) {
+        return GatewayMtlsBundle::Unusable { path, reason };
+    }
+    GatewayMtlsBundle::Usable
+}
+
+/// Validate the same decoded CA, certificate and private-key material that
+/// the CLI's TLS client will use. PEM framing alone is insufficient: a PEM
+/// block can contain malformed DER or a key that does not match the client
+/// certificate while still being accepted by the PEM parser.
+fn validate_mtls_bundle(files: &[PathBuf; 3]) -> std::result::Result<(), (PathBuf, String)> {
+    let ca = read_regular_mtls_file(&files[0])?;
+    let cert = read_regular_mtls_file(&files[1])?;
+    let key = read_regular_mtls_file(&files[2])?;
+    validate_mtls_materials(&ca, &cert, &key, files)
+}
+
+const MAX_MTLS_FILE_SIZE: u64 = 4 * 1024 * 1024;
+
+fn read_regular_mtls_file(path: &Path) -> std::result::Result<Vec<u8>, (PathBuf, String)> {
+    let link_metadata = std::fs::symlink_metadata(path)
+        .map_err(|error| (path.to_path_buf(), format!("cannot be inspected: {error}")))?;
+    if !link_metadata.file_type().is_file() {
+        return Err((path.to_path_buf(), "is not a regular file".to_string()));
+    }
+
+    let file = std::fs::File::open(path)
+        .map_err(|error| (path.to_path_buf(), format!("cannot be read: {error}")))?;
+    let metadata = file
+        .metadata()
+        .map_err(|error| (path.to_path_buf(), format!("cannot be inspected: {error}")))?;
+    if !metadata.is_file() {
+        return Err((path.to_path_buf(), "is not a regular file".to_string()));
+    }
+    if metadata.len() > MAX_MTLS_FILE_SIZE {
+        return Err((
+            path.to_path_buf(),
+            format!("exceeds the {MAX_MTLS_FILE_SIZE}-byte size limit"),
+        ));
+    }
+
+    // Bound the read as well as checking metadata so a concurrently growing
+    // file cannot cause an unbounded allocation.
+    let capacity = usize::try_from(metadata.len()).map_err(|_| {
+        (
+            path.to_path_buf(),
+            "file size does not fit in memory on this platform".to_string(),
+        )
+    })?;
+    let mut contents = Vec::with_capacity(capacity);
+    file.take(MAX_MTLS_FILE_SIZE + 1)
+        .read_to_end(&mut contents)
+        .map_err(|error| (path.to_path_buf(), format!("cannot be read: {error}")))?;
+    if contents.len() as u64 > MAX_MTLS_FILE_SIZE {
+        return Err((
+            path.to_path_buf(),
+            format!("exceeds the {MAX_MTLS_FILE_SIZE}-byte size limit"),
+        ));
+    }
+
+    Ok(contents)
+}
+
+fn validate_mtls_materials(
+    ca: &[u8],
+    cert: &[u8],
+    key: &[u8],
+    files: &[PathBuf; 3],
+) -> std::result::Result<(), (PathBuf, String)> {
+    let mut ca_cursor = std::io::Cursor::new(ca);
+    let ca_certs = CertificateDer::pem_reader_iter(&mut ca_cursor)
+        .collect::<std::result::Result<Vec<CertificateDer<'static>>, _>>()
+        .map_err(|error| {
+            (
+                files[0].clone(),
+                format!("is not a valid CA certificate: {error}"),
+            )
+        })?;
+    if ca_certs.is_empty() {
+        return Err((files[0].clone(), "contains no PEM certificate".to_string()));
+    }
+    let mut roots = RootCertStore::empty();
+    let (valid_ca_count, _) = roots.add_parsable_certificates(ca_certs);
+    if valid_ca_count == 0 {
+        return Err((
+            files[0].clone(),
+            "contains no usable CA certificates".to_string(),
+        ));
+    }
+
+    let mut cert_cursor = std::io::Cursor::new(cert);
+    let cert_chain = CertificateDer::pem_reader_iter(&mut cert_cursor)
+        .collect::<std::result::Result<Vec<CertificateDer<'static>>, _>>()
+        .map_err(|error| {
+            (
+                files[1].clone(),
+                format!("is not a valid client certificate: {error}"),
+            )
+        })?;
+    if cert_chain.is_empty() {
+        return Err((files[1].clone(), "contains no PEM certificate".to_string()));
+    }
+
+    validate_rustls_private_key(key).map_err(|error| {
+        (
+            files[2].clone(),
+            format!("TLS private key is unusable: {error}"),
+        )
+    })?;
+
+    validate_rustls_materials(ca, cert, key).map_err(|error| {
+        (
+            files[1].clone(),
+            format!(
+                "TLS client certificate {} and private key {} are incompatible: {error}",
+                files[1].display(),
+                files[2].display(),
+            ),
+        )
     })
 }
 
@@ -717,19 +902,40 @@ fn import_local_package_mtls_bundle(name: &str) -> Result<Option<PathBuf>> {
             continue;
         }
 
+        let package_files = [ca.clone(), cert.clone(), key.clone()];
+        let read_package_file = |path: &Path| {
+            read_regular_mtls_file(path).map_err(|(path, reason)| {
+                miette::miette!(
+                    "package-managed mTLS material is unusable: {} {reason}",
+                    path.display(),
+                )
+            })
+        };
+        let package_ca = read_package_file(&ca)?;
+        let package_cert = read_package_file(&cert)?;
+        let package_key = read_package_file(&key)?;
+        validate_mtls_materials(&package_ca, &package_cert, &package_key, &package_files).map_err(
+            |(path, reason)| {
+                miette::miette!(
+                    "package-managed mTLS material is unusable: {} {reason}",
+                    path.display(),
+                )
+            },
+        )?;
+
         let bundle = openshell_bootstrap::pki::PkiBundle {
-            ca_cert_pem: std::fs::read_to_string(&ca)
+            ca_cert_pem: String::from_utf8(package_ca)
                 .into_diagnostic()
-                .wrap_err_with(|| format!("failed to read {}", ca.display()))?,
+                .wrap_err_with(|| format!("failed to decode {} as UTF-8", ca.display()))?,
             ca_key_pem: String::new(),
             server_cert_pem: String::new(),
             server_key_pem: String::new(),
-            client_cert_pem: std::fs::read_to_string(&cert)
+            client_cert_pem: String::from_utf8(package_cert)
                 .into_diagnostic()
-                .wrap_err_with(|| format!("failed to read {}", cert.display()))?,
-            client_key_pem: std::fs::read_to_string(&key)
+                .wrap_err_with(|| format!("failed to decode {} as UTF-8", cert.display()))?,
+            client_key_pem: String::from_utf8(package_key)
                 .into_diagnostic()
-                .wrap_err_with(|| format!("failed to read {}", key.display()))?,
+                .wrap_err_with(|| format!("failed to decode {} as UTF-8", key.display()))?,
             // CLI never holds the gateway's JWT signing material — only the
             // gateway needs it. Fill the JWT fields with placeholders.
             jwt_signing_key_pem: String::new(),
@@ -841,6 +1047,7 @@ pub async fn gateway_add(
     name: Option<&str>,
     remote: Option<&str>,
     local: bool,
+    preserve_mtls_bundle: bool,
     oidc_issuer: Option<&str>,
     oidc_client_id: &str,
     oidc_audience: Option<&str>,
@@ -1084,13 +1291,77 @@ pub async fn gateway_add(
 
     if remote.is_some() || local {
         // mTLS gateway (remote or local).
-        let imported_mtls_dir = if local {
+        // Default local registration refreshes from package-managed material
+        // when available. Preservation and remote registration validate the
+        // existing bundle before proceeding because neither can replace it.
+        let cached_bundle_state = gateway_mtls_bundle_state(name);
+        if !local || preserve_mtls_bundle {
+            let bundle_state = &cached_bundle_state;
+            match bundle_state {
+                GatewayMtlsBundle::Unusable { path, reason } => {
+                    return Err(miette::miette!(
+                        "mTLS bundle for gateway '{name}' is unusable: {} {reason}.\n\
+                         Fix or remove the file and register again.",
+                        path.display(),
+                    ));
+                }
+                GatewayMtlsBundle::Partial { missing } => {
+                    let missing_list = missing
+                        .iter()
+                        .map(|p| p.display().to_string())
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    return Err(miette::miette!(
+                        "mTLS bundle for gateway '{name}' is incomplete: {missing_list}.\n\
+                         External provisioning may have been interrupted — complete or remove \
+                         the bundle and register again.",
+                    ));
+                }
+                _ => {}
+            }
+        }
+        // Refresh by default, including partial or unusable cached files, to
+        // preserve package-managed recovery and credential rotation. A caller
+        // with an externally provisioned bundle opts out with
+        // --preserve-mtls-bundle; that path requires a complete usable bundle.
+        let import_mtls = local
+            && (!preserve_mtls_bundle || matches!(&cached_bundle_state, GatewayMtlsBundle::Absent));
+        let imported_mtls_dir = if import_mtls {
             import_local_package_mtls_bundle(name)?
         } else {
             None
         };
-        let certs_on_disk = imported_mtls_dir.is_some() || mtls_certs_exist_for_gateway(name);
+        // Inspect after import so an import is accepted only if it produced a
+        // usable client configuration. If no package source was available, a
+        // pre-existing usable cache remains a valid local registration source.
+        let bundle_state = gateway_mtls_bundle_state(name);
+        let certs_on_disk = matches!(&bundle_state, GatewayMtlsBundle::Usable);
         if !certs_on_disk {
+            if local {
+                match &bundle_state {
+                    GatewayMtlsBundle::Unusable { path, reason } => {
+                        return Err(miette::miette!(
+                            "mTLS bundle for gateway '{name}' is unusable: {} {reason}.\n\
+                             No package-managed bundle was available to refresh it; fix or \
+                             remove the file and register again.",
+                            path.display(),
+                        ));
+                    }
+                    GatewayMtlsBundle::Partial { missing } => {
+                        let missing_list = missing
+                            .iter()
+                            .map(|p| p.display().to_string())
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        return Err(miette::miette!(
+                            "mTLS bundle for gateway '{name}' is incomplete: {missing_list}.\n\
+                             No package-managed bundle was available to refresh it; complete \
+                             or remove the bundle and register again.",
+                        ));
+                    }
+                    _ => {}
+                }
+            }
             return Err(miette::miette!(
                 "mTLS certificates for gateway '{name}' were not found.\n\
                  Expected them under the default gateway config directory.\n\
@@ -1140,7 +1411,15 @@ pub async fn gateway_add(
             "Type:".dimmed(),
             if local { "local" } else { "remote" },
         );
-        eprintln!("{} TLS certificates present", "✓".green().bold());
+        if let Some(dir) = &imported_mtls_dir {
+            eprintln!(
+                "{} mTLS bundle imported from {}",
+                "✓".green().bold(),
+                dir.display(),
+            );
+        } else {
+            eprintln!("{} Using existing mTLS certificates", "✓".green().bold());
+        }
     } else {
         // Cloud (edge-authenticated) gateway.
         let previous_active = load_user_active_gateway();
@@ -1566,13 +1845,13 @@ mod tests {
         ComputeDriverCapabilitiesView, ComputeDriverInfoView, ExtensionInfoView,
         GatewayAuthenticationState, GatewayInfoView, TlsOptions, format_gateway_select_header,
         format_gateway_select_items, gateway_add, gateway_auth_label, gateway_authentication_state,
-        gateway_env_override_warning, gateway_info_to_json, gateway_remote_label,
-        gateway_select_with, gateway_to_json, gateway_type_label, http_health_check,
-        import_local_package_mtls_bundle, mtls_certs_exist_for_gateway, package_managed_tls_dirs,
-        plaintext_gateway_is_remote,
+        gateway_env_override_warning, gateway_info_to_json, gateway_mtls_bundle_state,
+        gateway_remote_label, gateway_select_with, gateway_to_json, gateway_type_label,
+        http_health_check, import_local_package_mtls_bundle, mtls_certs_exist_for_gateway,
+        package_managed_tls_dirs, plaintext_gateway_is_remote, validate_mtls_bundle,
     };
     use crate::TEST_ENV_LOCK;
-    use crate::test_utils::{Environment, with_tmp_xdg, with_tmp_xdg_env};
+    use crate::test_utils::{Environment, fixture_dir, with_tmp_xdg, with_tmp_xdg_env};
     use hyper::StatusCode;
     use openshell_bootstrap::{
         GatewayMetadata, GatewayMetadataSource, ListedGateway, load_active_gateway,
@@ -1584,6 +1863,9 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::thread;
     use tonic::Status;
+
+    #[cfg(unix)]
+    use std::os::unix::fs::symlink;
 
     fn with_tmp_xdg_and_system(
         tmp: &Path,
@@ -1965,12 +2247,9 @@ mod tests {
 
     #[test]
     fn import_local_package_mtls_bundle_copies_client_materials() {
-        let tmpdir = tempfile::tempdir().expect("create tmpdir");
+        let tmpdir = fixture_dir().expect("create shared fixture dir");
         let package_tls = tmpdir.path().join("package-tls");
-        fs::create_dir_all(package_tls.join("client")).expect("create package tls dir");
-        fs::write(package_tls.join("ca.crt"), "ca").expect("write ca");
-        fs::write(package_tls.join("client/tls.crt"), "client cert").expect("write cert");
-        fs::write(package_tls.join("client/tls.key"), "client key").expect("write key");
+        let package_bundle = write_package_mtls_bundle(&package_tls);
 
         with_tmp_xdg_env(
             tmpdir.path(),
@@ -1985,17 +2264,894 @@ mod tests {
                 assert_eq!(imported.as_deref(), Some(package_tls.as_path()));
 
                 let mtls = tmpdir.join("openshell/gateways/openshell/mtls");
-                assert_eq!(fs::read_to_string(mtls.join("ca.crt")).unwrap(), "ca");
+                assert_eq!(
+                    fs::read_to_string(mtls.join("ca.crt")).unwrap(),
+                    package_bundle.ca_cert_pem,
+                );
                 assert_eq!(
                     fs::read_to_string(mtls.join("tls.crt")).unwrap(),
-                    "client cert",
+                    package_bundle.client_cert_pem,
                 );
                 assert_eq!(
                     fs::read_to_string(mtls.join("tls.key")).unwrap(),
-                    "client key",
+                    package_bundle.client_key_pem,
                 );
             },
         );
+    }
+
+    /// Writes a parseable mTLS bundle so tests exercise the real
+    /// registration path: files that exist but are not valid PEM are
+    /// rejected, so fixtures must be behaviorally usable.
+    fn write_valid_mtls_bundle(mtls: &Path) {
+        let bundle = openshell_bootstrap::pki::generate_pki(&[]).expect("generate test PKI");
+        fs::write(mtls.join("ca.crt"), &bundle.ca_cert_pem).expect("write gateway CA");
+        fs::write(mtls.join("tls.crt"), &bundle.client_cert_pem).expect("write gateway cert");
+        fs::write(mtls.join("tls.key"), &bundle.client_key_pem).expect("write gateway key");
+    }
+
+    fn write_package_mtls_bundle(package_tls: &Path) -> openshell_bootstrap::pki::PkiBundle {
+        let bundle = openshell_bootstrap::pki::generate_pki(&[]).expect("generate package PKI");
+        fs::create_dir_all(package_tls.join("client")).expect("create package TLS dir");
+        fs::write(package_tls.join("ca.crt"), &bundle.ca_cert_pem).expect("write package CA");
+        fs::write(package_tls.join("client/tls.crt"), &bundle.client_cert_pem)
+            .expect("write package client cert");
+        fs::write(package_tls.join("client/tls.key"), &bundle.client_key_pem)
+            .expect("write package client key");
+        bundle
+    }
+
+    #[test]
+    fn mtls_validation_matches_tonic_for_ca_bundles_with_invalid_extra_certificates() {
+        let tmpdir = tempfile::tempdir().expect("create tmpdir");
+        let bundle = openshell_bootstrap::pki::generate_pki(&[]).expect("generate test PKI");
+        let ca = tmpdir.path().join("ca.crt");
+        let cert = tmpdir.path().join("tls.crt");
+        let key = tmpdir.path().join("tls.key");
+        let invalid_extra_certificate =
+            "-----BEGIN CERTIFICATE-----\nAA==\n-----END CERTIFICATE-----\n";
+        fs::write(
+            &ca,
+            format!("{}{}", bundle.ca_cert_pem, invalid_extra_certificate),
+        )
+        .expect("write CA bundle");
+        fs::write(&cert, &bundle.client_cert_pem).expect("write client cert");
+        fs::write(&key, &bundle.client_key_pem).expect("write client key");
+
+        validate_mtls_bundle(&[ca, cert, key])
+            .expect("Tonic and the validator both ignore an unparsable extra CA certificate");
+    }
+
+    fn unused_local_https_endpoint() -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind local test port");
+        let port = listener.local_addr().expect("read local test port").port();
+        drop(listener);
+        format!("https://127.0.0.1:{port}")
+    }
+
+    #[test]
+    fn gateway_add_local_preserve_flag_keeps_an_existing_gateway_specific_bundle() {
+        let tmpdir = tempfile::tempdir().expect("create tmpdir");
+        let package_tls = tmpdir.path().join("package-tls");
+        let _package_bundle = write_package_mtls_bundle(&package_tls);
+
+        with_tmp_xdg_env(
+            tmpdir.path(),
+            Environment::new().set("OPENSHELL_LOCAL_TLS_DIR", &package_tls),
+            |tmpdir| {
+                let mtls = tmpdir.join("openshell/gateways/ocp/mtls");
+                fs::create_dir_all(&mtls).expect("create gateway TLS dir");
+                write_valid_mtls_bundle(&mtls);
+                let snapshot = [
+                    fs::read_to_string(mtls.join("ca.crt")).expect("read gateway CA"),
+                    fs::read_to_string(mtls.join("tls.crt")).expect("read gateway cert"),
+                    fs::read_to_string(mtls.join("tls.key")).expect("read gateway key"),
+                ];
+
+                let runtime = tokio::runtime::Runtime::new().expect("create runtime");
+                runtime.block_on(async {
+                    gateway_add(
+                        "https://127.0.0.1:17670",
+                        Some("ocp"),
+                        None,
+                        true,
+                        true,
+                        None,
+                        "openshell-cli",
+                        None,
+                        None,
+                        false,
+                    )
+                    .await
+                    .expect("register local mTLS gateway");
+                });
+
+                // With --preserve-mtls-bundle the explicitly provisioned
+                // bundle survives registration even though a package-managed
+                // bundle is available.
+                assert_eq!(
+                    fs::read_to_string(mtls.join("ca.crt")).unwrap(),
+                    snapshot[0],
+                    "gateway CA must not be replaced by the package CA",
+                );
+                assert_eq!(
+                    fs::read_to_string(mtls.join("tls.crt")).unwrap(),
+                    snapshot[1],
+                    "gateway cert must not be replaced by the package cert",
+                );
+                assert_eq!(
+                    fs::read_to_string(mtls.join("tls.key")).unwrap(),
+                    snapshot[2],
+                    "gateway key must not be replaced by the package key",
+                );
+
+                let metadata = load_gateway_metadata("ocp").expect("load stored gateway");
+                assert_eq!(metadata.auth_mode.as_deref(), Some("mtls"));
+            },
+        );
+    }
+
+    #[test]
+    fn gateway_add_local_refreshes_package_credentials_by_default() {
+        // Stable v0.1.5 contract: `gateway add --local` imports the
+        // package-managed bundle over a complete existing one, so the
+        // documented remove/add flow refreshes rotated package credentials
+        // without deleting the mtls/ directory manually.
+        let tmpdir = fixture_dir().expect("create shared fixture dir");
+        let package_tls = tmpdir.path().join("package-tls");
+        let package_bundle = write_package_mtls_bundle(&package_tls);
+
+        with_tmp_xdg_env(
+            tmpdir.path(),
+            Environment::new().set("OPENSHELL_LOCAL_TLS_DIR", &package_tls),
+            |tmpdir| {
+                // A complete bundle from a previous registration is present;
+                // the default add must refresh it from the package directory.
+                let mtls = tmpdir.join("openshell/gateways/openshell/mtls");
+                fs::create_dir_all(&mtls).expect("create gateway TLS dir");
+                write_valid_mtls_bundle(&mtls);
+
+                let runtime = tokio::runtime::Runtime::new().expect("create runtime");
+                runtime.block_on(async {
+                    gateway_add(
+                        "https://127.0.0.1:17670",
+                        Some("openshell"),
+                        None,
+                        true,
+                        false,
+                        None,
+                        "openshell-cli",
+                        None,
+                        None,
+                        false,
+                    )
+                    .await
+                    .expect("register local mTLS gateway");
+                });
+
+                assert_eq!(
+                    fs::read_to_string(mtls.join("ca.crt")).unwrap(),
+                    package_bundle.ca_cert_pem,
+                    "the default add must refresh the CA from the package directory",
+                );
+                assert_eq!(
+                    fs::read_to_string(mtls.join("tls.crt")).unwrap(),
+                    package_bundle.client_cert_pem,
+                    "the default add must refresh the client cert from the package directory",
+                );
+                assert_eq!(
+                    fs::read_to_string(mtls.join("tls.key")).unwrap(),
+                    package_bundle.client_key_pem,
+                    "the default add must refresh the client key from the package directory",
+                );
+
+                let metadata = load_gateway_metadata("openshell").expect("load stored gateway");
+                assert_eq!(metadata.auth_mode.as_deref(), Some("mtls"));
+            },
+        );
+    }
+
+    #[test]
+    fn gateway_add_local_uses_valid_cached_bundle_when_package_material_is_absent() {
+        let tmpdir = tempfile::tempdir().expect("create tmpdir");
+        let empty_package_tls = tmpdir.path().join("empty-package-tls");
+        fs::create_dir_all(&empty_package_tls).expect("create empty package TLS dir");
+
+        with_tmp_xdg_env(
+            tmpdir.path(),
+            Environment::new().set("OPENSHELL_LOCAL_TLS_DIR", &empty_package_tls),
+            |tmpdir| {
+                let mtls = tmpdir.join("openshell/gateways/openshell/mtls");
+                fs::create_dir_all(&mtls).expect("create gateway TLS dir");
+                write_valid_mtls_bundle(&mtls);
+                let snapshot = [
+                    fs::read_to_string(mtls.join("ca.crt")).expect("read cached CA"),
+                    fs::read_to_string(mtls.join("tls.crt")).expect("read cached cert"),
+                    fs::read_to_string(mtls.join("tls.key")).expect("read cached key"),
+                ];
+                let endpoint = unused_local_https_endpoint();
+
+                let runtime = tokio::runtime::Runtime::new().expect("create runtime");
+                runtime.block_on(async {
+                    gateway_add(
+                        &endpoint,
+                        Some("openshell"),
+                        None,
+                        true,
+                        false,
+                        None,
+                        "openshell-cli",
+                        None,
+                        None,
+                        false,
+                    )
+                    .await
+                    .expect("register with usable cached credentials");
+                });
+
+                assert_eq!(
+                    fs::read_to_string(mtls.join("ca.crt")).unwrap(),
+                    snapshot[0]
+                );
+                assert_eq!(
+                    fs::read_to_string(mtls.join("tls.crt")).unwrap(),
+                    snapshot[1]
+                );
+                assert_eq!(
+                    fs::read_to_string(mtls.join("tls.key")).unwrap(),
+                    snapshot[2]
+                );
+                assert!(load_gateway_metadata("openshell").is_ok());
+            },
+        );
+    }
+
+    #[test]
+    fn gateway_add_local_rejects_invalid_package_material_without_replacing_cache() {
+        for has_cached_bundle in [false, true] {
+            let tmpdir = tempfile::tempdir().expect("create tmpdir");
+            let package_tls = tmpdir.path().join("package-tls");
+            fs::create_dir_all(package_tls.join("client")).expect("create package TLS dir");
+            fs::write(package_tls.join("ca.crt"), "invalid CA").expect("write invalid CA");
+            fs::write(package_tls.join("client/tls.crt"), "invalid cert")
+                .expect("write invalid client cert");
+            fs::write(package_tls.join("client/tls.key"), "invalid key")
+                .expect("write invalid client key");
+
+            with_tmp_xdg_env(
+                tmpdir.path(),
+                Environment::new().set("OPENSHELL_LOCAL_TLS_DIR", &package_tls),
+                |tmpdir| {
+                    let mtls = tmpdir.join("openshell/gateways/openshell/mtls");
+                    let snapshot = if has_cached_bundle {
+                        fs::create_dir_all(&mtls).expect("create gateway TLS dir");
+                        write_valid_mtls_bundle(&mtls);
+                        Some([
+                            fs::read_to_string(mtls.join("ca.crt")).expect("read cached CA"),
+                            fs::read_to_string(mtls.join("tls.crt")).expect("read cached cert"),
+                            fs::read_to_string(mtls.join("tls.key")).expect("read cached key"),
+                        ])
+                    } else {
+                        None
+                    };
+                    let endpoint = unused_local_https_endpoint();
+
+                    let runtime = tokio::runtime::Runtime::new().expect("create runtime");
+                    let error = runtime.block_on(async {
+                        gateway_add(
+                            &endpoint,
+                            Some("openshell"),
+                            None,
+                            true,
+                            false,
+                            None,
+                            "openshell-cli",
+                            None,
+                            None,
+                            false,
+                        )
+                        .await
+                        .expect_err("invalid package material must fail registration")
+                    });
+                    let message = error.to_string();
+                    assert!(
+                        message.contains("package-managed mTLS material is unusable")
+                            && message.contains("ca.crt"),
+                        "error must identify invalid package material: {message}"
+                    );
+                    assert!(
+                        load_gateway_metadata("openshell").is_err(),
+                        "invalid package material must not register the gateway"
+                    );
+
+                    if let Some([cached_ca, cached_cert, cached_key]) = snapshot {
+                        assert_eq!(
+                            fs::read_to_string(mtls.join("ca.crt")).unwrap(),
+                            cached_ca,
+                            "failed import must preserve the cached CA"
+                        );
+                        assert_eq!(
+                            fs::read_to_string(mtls.join("tls.crt")).unwrap(),
+                            cached_cert,
+                            "failed import must preserve the cached certificate"
+                        );
+                        assert_eq!(
+                            fs::read_to_string(mtls.join("tls.key")).unwrap(),
+                            cached_key,
+                            "failed import must preserve the cached key"
+                        );
+                    } else {
+                        assert!(
+                            !mtls.exists(),
+                            "failed import without a cache must not create cached files"
+                        );
+                    }
+                },
+            );
+        }
+    }
+
+    #[test]
+    fn gateway_mtls_bundle_rejects_non_regular_material_before_reading() {
+        let tmpdir = tempfile::tempdir().expect("create tmpdir");
+        let mtls = tmpdir.path().join("openshell/gateways/ocp/mtls");
+        fs::create_dir_all(mtls.join("ca.crt")).expect("create CA directory");
+        let bundle = openshell_bootstrap::pki::generate_pki(&[]).expect("generate test PKI");
+        fs::write(mtls.join("tls.crt"), &bundle.client_cert_pem).expect("write client cert");
+        fs::write(mtls.join("tls.key"), &bundle.client_key_pem).expect("write client key");
+
+        with_tmp_xdg(tmpdir.path(), |_| match gateway_mtls_bundle_state("ocp") {
+            super::GatewayMtlsBundle::Unusable { path, reason } => {
+                assert!(path.ends_with("ca.crt"));
+                assert!(reason.contains("regular file"));
+            }
+            other => panic!("expected non-regular CA to be rejected, got {other:?}"),
+        });
+    }
+
+    #[test]
+    fn gateway_mtls_bundle_rejects_oversized_material() {
+        let tmpdir = tempfile::tempdir().expect("create tmpdir");
+        let path = tmpdir.path().join("tls.crt");
+        let oversized_len = usize::try_from(super::MAX_MTLS_FILE_SIZE + 1)
+            .expect("test input size must fit in memory");
+        fs::write(&path, vec![b'x'; oversized_len]).expect("write oversized TLS material");
+
+        let error = super::read_regular_mtls_file(&path).expect_err("oversized file must fail");
+        assert!(
+            error.1.contains("size limit"),
+            "unexpected error: {}",
+            error.1
+        );
+    }
+
+    #[test]
+    fn gateway_add_local_rejects_an_unusable_mtls_bundle_when_preserving() {
+        let tmpdir = tempfile::tempdir().expect("create tmpdir");
+        let package_tls = tmpdir.path().join("package-tls");
+        let _package_bundle = write_package_mtls_bundle(&package_tls);
+
+        with_tmp_xdg_env(
+            tmpdir.path(),
+            Environment::new().set("OPENSHELL_LOCAL_TLS_DIR", &package_tls),
+            |tmpdir| {
+                let mtls = tmpdir.join("openshell/gateways/ocp/mtls");
+                fs::create_dir_all(&mtls).expect("create gateway TLS dir");
+                write_valid_mtls_bundle(&mtls);
+                // A partially copied key: present, but empty.
+                fs::write(mtls.join("tls.key"), "").expect("truncate gateway key");
+
+                let runtime = tokio::runtime::Runtime::new().expect("create runtime");
+                let error = runtime.block_on(async {
+                    gateway_add(
+                        "https://127.0.0.1:17670",
+                        Some("ocp"),
+                        None,
+                        true,
+                        true,
+                        None,
+                        "openshell-cli",
+                        None,
+                        None,
+                        false,
+                    )
+                    .await
+                    .expect_err("an empty key must fail registration")
+                });
+                let message = error.to_string();
+                assert!(
+                    message.contains("unusable"),
+                    "error must say the bundle is unusable: {message}"
+                );
+                assert!(
+                    message.contains("tls.key"),
+                    "error must name the broken file: {message}"
+                );
+
+                // Opting out of package refresh leaves the broken external
+                // bundle untouched and prevents registration.
+                assert_eq!(
+                    fs::read_to_string(mtls.join("tls.key")).unwrap(),
+                    "",
+                    "the empty key must not be overwritten by the package import"
+                );
+                assert!(
+                    load_gateway_metadata("ocp").is_err(),
+                    "no registration may remain for a rejected bundle"
+                );
+            },
+        );
+    }
+
+    #[test]
+    fn gateway_add_local_refreshes_an_unusable_cached_bundle_by_default() {
+        let tmpdir = fixture_dir().expect("create shared fixture dir");
+        let package_tls = tmpdir.path().join("package-tls");
+        let package_bundle = write_package_mtls_bundle(&package_tls);
+
+        with_tmp_xdg_env(
+            tmpdir.path(),
+            Environment::new().set("OPENSHELL_LOCAL_TLS_DIR", &package_tls),
+            |tmpdir| {
+                let mtls = tmpdir.join("openshell/gateways/openshell/mtls");
+                fs::create_dir_all(&mtls).expect("create gateway TLS dir");
+                write_valid_mtls_bundle(&mtls);
+                fs::write(mtls.join("tls.key"), "").expect("truncate cached key");
+
+                let runtime = tokio::runtime::Runtime::new().expect("create runtime");
+                runtime.block_on(async {
+                    gateway_add(
+                        "https://127.0.0.1:17670",
+                        Some("openshell"),
+                        None,
+                        true,
+                        false,
+                        None,
+                        "openshell-cli",
+                        None,
+                        None,
+                        false,
+                    )
+                    .await
+                    .expect("refresh unusable cached bundle from package TLS");
+                });
+
+                assert_eq!(
+                    fs::read_to_string(mtls.join("ca.crt")).unwrap(),
+                    package_bundle.ca_cert_pem
+                );
+                assert_eq!(
+                    fs::read_to_string(mtls.join("tls.crt")).unwrap(),
+                    package_bundle.client_cert_pem
+                );
+                assert_eq!(
+                    fs::read_to_string(mtls.join("tls.key")).unwrap(),
+                    package_bundle.client_key_pem
+                );
+                assert!(load_gateway_metadata("openshell").is_ok());
+            },
+        );
+    }
+
+    #[test]
+    fn gateway_add_local_refreshes_a_partial_cached_bundle_by_default() {
+        let tmpdir = fixture_dir().expect("create shared fixture dir");
+        let package_tls = tmpdir.path().join("package-tls");
+        let package_bundle = write_package_mtls_bundle(&package_tls);
+
+        with_tmp_xdg_env(
+            tmpdir.path(),
+            Environment::new().set("OPENSHELL_LOCAL_TLS_DIR", &package_tls),
+            |tmpdir| {
+                let mtls = tmpdir.join("openshell/gateways/openshell/mtls");
+                fs::create_dir_all(&mtls).expect("create gateway TLS dir");
+                fs::write(mtls.join("ca.crt"), "stale cached CA").expect("write cached CA");
+                fs::write(mtls.join("tls.crt"), "stale cached cert").expect("write cached cert");
+
+                let runtime = tokio::runtime::Runtime::new().expect("create runtime");
+                runtime.block_on(async {
+                    gateway_add(
+                        "https://127.0.0.1:17670",
+                        Some("openshell"),
+                        None,
+                        true,
+                        false,
+                        None,
+                        "openshell-cli",
+                        None,
+                        None,
+                        false,
+                    )
+                    .await
+                    .expect("refresh partial cached bundle from package TLS");
+                });
+
+                assert_eq!(
+                    fs::read_to_string(mtls.join("ca.crt")).unwrap(),
+                    package_bundle.ca_cert_pem
+                );
+                assert_eq!(
+                    fs::read_to_string(mtls.join("tls.crt")).unwrap(),
+                    package_bundle.client_cert_pem
+                );
+                assert_eq!(
+                    fs::read_to_string(mtls.join("tls.key")).unwrap(),
+                    package_bundle.client_key_pem
+                );
+                assert!(load_gateway_metadata("openshell").is_ok());
+            },
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn gateway_add_local_rejects_dangling_mtls_symlinks_without_replacing_them() {
+        let tmpdir = tempfile::tempdir().expect("create tmpdir");
+        let package_tls = tmpdir.path().join("package-tls");
+        let _package_bundle = write_package_mtls_bundle(&package_tls);
+
+        with_tmp_xdg_env(
+            tmpdir.path(),
+            Environment::new().set("OPENSHELL_LOCAL_TLS_DIR", &package_tls),
+            |tmpdir| {
+                let mtls = tmpdir.join("openshell/gateways/ocp/mtls");
+                fs::create_dir_all(&mtls).expect("create gateway TLS dir");
+                let missing_dir = tmpdir.join("provisioning-not-available");
+                for filename in ["ca.crt", "tls.crt", "tls.key"] {
+                    symlink(missing_dir.join(filename), mtls.join(filename))
+                        .expect("create dangling mTLS symlink");
+                }
+
+                let runtime = tokio::runtime::Runtime::new().expect("create runtime");
+                let error = runtime.block_on(async {
+                    gateway_add(
+                        "https://127.0.0.1:17670",
+                        Some("ocp"),
+                        None,
+                        true,
+                        true,
+                        None,
+                        "openshell-cli",
+                        None,
+                        None,
+                        false,
+                    )
+                    .await
+                    .expect_err("dangling symlinks must fail registration")
+                });
+                let message = error.to_string();
+                assert!(
+                    message.contains("unusable"),
+                    "error must identify the bundle as unusable: {message}"
+                );
+                assert!(
+                    load_gateway_metadata("ocp").is_err(),
+                    "no registration may remain for dangling links"
+                );
+                for filename in ["ca.crt", "tls.crt", "tls.key"] {
+                    let metadata = fs::symlink_metadata(mtls.join(filename))
+                        .expect("original symlink must remain");
+                    assert!(
+                        metadata.file_type().is_symlink(),
+                        "{filename} must not be replaced by a regular package file"
+                    );
+                }
+            },
+        );
+    }
+
+    #[test]
+    fn gateway_add_local_rejects_a_pem_wrapped_invalid_private_key() {
+        let tmpdir = tempfile::tempdir().expect("create tmpdir");
+        let package_tls = tmpdir.path().join("package-tls");
+        let _package_bundle = write_package_mtls_bundle(&package_tls);
+
+        with_tmp_xdg_env(
+            tmpdir.path(),
+            Environment::new().set("OPENSHELL_LOCAL_TLS_DIR", &package_tls),
+            |tmpdir| {
+                let mtls = tmpdir.join("openshell/gateways/ocp/mtls");
+                fs::create_dir_all(&mtls).expect("create gateway TLS dir");
+                write_valid_mtls_bundle(&mtls);
+                let invalid_key = "-----BEGIN PRIVATE KEY-----\nAA==\n-----END PRIVATE KEY-----\n";
+                fs::write(mtls.join("tls.key"), invalid_key).expect("write malformed key");
+
+                let runtime = tokio::runtime::Runtime::new().expect("create runtime");
+                let error = runtime.block_on(async {
+                    gateway_add(
+                        "https://127.0.0.1:17670",
+                        Some("ocp"),
+                        None,
+                        true,
+                        true,
+                        None,
+                        "openshell-cli",
+                        None,
+                        None,
+                        false,
+                    )
+                    .await
+                    .expect_err("a malformed decoded key must fail registration")
+                });
+                let message = error.to_string();
+                assert!(
+                    message.contains("unusable") && message.contains("tls.key"),
+                    "error must identify the invalid key: {message}"
+                );
+                assert!(
+                    load_gateway_metadata("ocp").is_err(),
+                    "no registration may remain for an invalid key"
+                );
+                assert_eq!(
+                    fs::read_to_string(mtls.join("tls.key")).unwrap(),
+                    invalid_key,
+                    "the invalid external key must not be replaced by package credentials"
+                );
+            },
+        );
+    }
+
+    #[test]
+    fn gateway_add_local_reports_both_files_for_a_mismatched_client_identity() {
+        let tmpdir = tempfile::tempdir().expect("create tmpdir");
+        let package_tls = tmpdir.path().join("empty-package-tls");
+        fs::create_dir_all(&package_tls).expect("create empty package TLS dir");
+
+        with_tmp_xdg_env(
+            tmpdir.path(),
+            Environment::new().set("OPENSHELL_LOCAL_TLS_DIR", &package_tls),
+            |tmpdir| {
+                let mtls = tmpdir.join("openshell/gateways/ocp/mtls");
+                fs::create_dir_all(&mtls).expect("create gateway TLS dir");
+                let certificate_bundle =
+                    openshell_bootstrap::pki::generate_pki(&[]).expect("generate test PKI");
+                let unrelated_bundle =
+                    openshell_bootstrap::pki::generate_pki(&[]).expect("generate another test PKI");
+                fs::write(mtls.join("ca.crt"), &certificate_bundle.ca_cert_pem)
+                    .expect("write gateway CA");
+                fs::write(mtls.join("tls.crt"), &certificate_bundle.client_cert_pem)
+                    .expect("write gateway cert");
+                fs::write(mtls.join("tls.key"), &unrelated_bundle.client_key_pem)
+                    .expect("write mismatched gateway key");
+
+                let runtime = tokio::runtime::Runtime::new().expect("create runtime");
+                let error = runtime.block_on(async {
+                    gateway_add(
+                        "https://127.0.0.1:17670",
+                        Some("ocp"),
+                        None,
+                        true,
+                        true,
+                        None,
+                        "openshell-cli",
+                        None,
+                        None,
+                        false,
+                    )
+                    .await
+                    .expect_err("mismatched client identity must fail registration")
+                });
+                let message = error.to_string();
+                assert!(
+                    message.contains("tls.crt") && message.contains("tls.key"),
+                    "error must identify both incompatible identity files: {message}"
+                );
+                assert!(load_gateway_metadata("ocp").is_err());
+            },
+        );
+    }
+
+    #[test]
+    fn gateway_add_local_rejects_a_non_pem_mtls_bundle_without_package_fallback() {
+        let tmpdir = tempfile::tempdir().expect("create tmpdir");
+        let empty_package_tls = tmpdir.path().join("empty-package-tls");
+        fs::create_dir_all(&empty_package_tls).expect("create empty package TLS dir");
+        with_tmp_xdg_env(
+            tmpdir.path(),
+            Environment::new().set("OPENSHELL_LOCAL_TLS_DIR", &empty_package_tls),
+            |tmpdir| {
+                let mtls = tmpdir.join("openshell/gateways/ocp/mtls");
+                fs::create_dir_all(&mtls).expect("create gateway TLS dir");
+                write_valid_mtls_bundle(&mtls);
+                // Present and non-empty, but not a certificate.
+                fs::write(mtls.join("ca.crt"), "not a certificate").expect("write garbage CA");
+
+                let runtime = tokio::runtime::Runtime::new().expect("create runtime");
+                let error = runtime.block_on(async {
+                    gateway_add(
+                        "https://127.0.0.1:17670",
+                        Some("ocp"),
+                        None,
+                        true,
+                        false,
+                        None,
+                        "openshell-cli",
+                        None,
+                        None,
+                        false,
+                    )
+                    .await
+                    .expect_err("a non-PEM CA without package fallback must fail registration")
+                });
+                assert!(
+                    error.to_string().contains("ca.crt"),
+                    "error must name the broken file: {error}"
+                );
+            },
+        );
+    }
+
+    #[test]
+    fn gateway_add_local_registers_the_documented_external_bundle_with_preserve_flag() {
+        // The documented container flow in docs/how-it-works/gateways/
+        // container-deployment.mdx copies the bundle under the
+        // "openshell" gateway name and registers an endpoint
+        // with an explicit --name and --preserve-mtls-bundle. Without the
+        // explicit name the CLI would derive the gateway name from the
+        // endpoint hostname and never see this bundle; without the flag the
+        // documented default refreshes the package-managed bundle over it.
+        let tmpdir = tempfile::tempdir().expect("create tmpdir");
+        let package_tls = tmpdir.path().join("package-tls");
+        let _package_bundle = write_package_mtls_bundle(&package_tls);
+
+        with_tmp_xdg_env(
+            tmpdir.path(),
+            Environment::new().set("OPENSHELL_LOCAL_TLS_DIR", &package_tls),
+            |tmpdir| {
+                let mtls = tmpdir.join("openshell/gateways/openshell/mtls");
+                fs::create_dir_all(&mtls).expect("create gateway TLS dir");
+                write_valid_mtls_bundle(&mtls);
+                let snapshot = fs::read_to_string(mtls.join("ca.crt")).expect("read gateway CA");
+                let endpoint = unused_local_https_endpoint();
+
+                let runtime = tokio::runtime::Runtime::new().expect("create runtime");
+                runtime.block_on(async {
+                    gateway_add(
+                        &endpoint,
+                        Some("openshell"),
+                        None,
+                        true,
+                        true,
+                        None,
+                        "openshell-cli",
+                        None,
+                        None,
+                        false,
+                    )
+                    .await
+                    .expect("register the documented external bundle");
+                });
+
+                assert_eq!(
+                    fs::read_to_string(mtls.join("ca.crt")).unwrap(),
+                    snapshot,
+                    "the documented bundle must be preserved, not replaced"
+                );
+                let metadata = load_gateway_metadata("openshell").expect("load stored gateway");
+                assert_eq!(metadata.auth_mode.as_deref(), Some("mtls"));
+            },
+        );
+    }
+
+    #[test]
+    fn gateway_add_local_rejects_partial_bundle_when_preserving() {
+        let tmpdir = tempfile::tempdir().expect("create tmpdir");
+        let package_tls = tmpdir.path().join("package-tls");
+        let _package_bundle = write_package_mtls_bundle(&package_tls);
+
+        with_tmp_xdg_env(
+            tmpdir.path(),
+            Environment::new().set("OPENSHELL_LOCAL_TLS_DIR", &package_tls),
+            |tmpdir| {
+                // External provisioning wrote ca.crt and tls.crt but was
+                // interrupted before tls.key. With preservation selected,
+                // registration must reject it without package refresh.
+                let mtls = tmpdir.join("openshell/gateways/ocp/mtls");
+                fs::create_dir_all(&mtls).expect("create gateway TLS dir");
+                fs::write(mtls.join("ca.crt"), "gateway ca").expect("write gateway CA");
+                fs::write(mtls.join("tls.crt"), "gateway cert").expect("write gateway cert");
+
+                let runtime = tokio::runtime::Runtime::new().expect("create runtime");
+                let error = runtime.block_on(async {
+                    gateway_add(
+                        "https://127.0.0.1:17670",
+                        Some("ocp"),
+                        None,
+                        true,
+                        true,
+                        None,
+                        "openshell-cli",
+                        None,
+                        None,
+                        false,
+                    )
+                    .await
+                    .expect_err("a partial bundle must fail registration")
+                });
+                let message = error.to_string();
+                assert!(
+                    message.contains("incomplete"),
+                    "error must say the bundle is incomplete: {message}"
+                );
+                assert!(
+                    message.contains("tls.key"),
+                    "error must name the missing file: {message}"
+                );
+
+                // The present files must remain untouched.
+                assert_eq!(
+                    fs::read_to_string(mtls.join("ca.crt")).unwrap(),
+                    "gateway ca",
+                    "partial bundle CA must not be replaced by the package CA",
+                );
+                assert_eq!(
+                    fs::read_to_string(mtls.join("tls.crt")).unwrap(),
+                    "gateway cert",
+                    "partial bundle cert must not be replaced by the package cert",
+                );
+                assert!(
+                    !mtls.join("tls.key").is_file(),
+                    "the package key must not be imported over a preserved partial bundle",
+                );
+
+                assert!(
+                    load_gateway_metadata("ocp").is_err(),
+                    "no registration may remain for a rejected partial bundle",
+                );
+            },
+        );
+    }
+
+    #[test]
+    fn gateway_add_local_imports_package_bundle_when_no_files_exist() {
+        let tmpdir = fixture_dir().expect("create shared fixture dir");
+        let package_tls = tmpdir.path().join("package-tls");
+        let package_bundle = write_package_mtls_bundle(&package_tls);
+
+        for (name, preserve_mtls_bundle) in [("ocp", false), ("ocp-preserved", true)] {
+            with_tmp_xdg_env(
+                tmpdir.path(),
+                Environment::new().set("OPENSHELL_LOCAL_TLS_DIR", &package_tls),
+                |tmpdir| {
+                    // No expected files at all: package fallback is appropriate
+                    // both for first setup and for preserve mode with no caller
+                    // bundle to keep.
+                    let mtls = tmpdir.join(format!("openshell/gateways/{name}/mtls"));
+                    fs::create_dir_all(&mtls).expect("create gateway TLS dir");
+
+                    let runtime = tokio::runtime::Runtime::new().expect("create runtime");
+                    runtime.block_on(async {
+                        gateway_add(
+                            "https://127.0.0.1:17670",
+                            Some(name),
+                            None,
+                            true,
+                            preserve_mtls_bundle,
+                            None,
+                            "openshell-cli",
+                            None,
+                            None,
+                            false,
+                        )
+                        .await
+                        .expect("register local mTLS gateway with package fallback");
+                    });
+
+                    assert_eq!(
+                        fs::read_to_string(mtls.join("ca.crt")).unwrap(),
+                        package_bundle.ca_cert_pem,
+                    );
+                    assert_eq!(
+                        fs::read_to_string(mtls.join("tls.crt")).unwrap(),
+                        package_bundle.client_cert_pem,
+                    );
+                    assert_eq!(
+                        fs::read_to_string(mtls.join("tls.key")).unwrap(),
+                        package_bundle.client_key_pem,
+                    );
+                },
+            );
+        }
     }
 
     #[test]
@@ -2057,6 +3213,7 @@ mod tests {
                     None,
                     None,
                     false,
+                    false,
                     None,
                     "openshell-cli",
                     None,
@@ -2088,6 +3245,7 @@ mod tests {
                     Some("dev-http"),
                     None,
                     true,
+                    false,
                     None,
                     "openshell-cli",
                     None,
@@ -2148,6 +3306,7 @@ mod tests {
                     Some("existing-gw"),
                     None,
                     false,
+                    false,
                     None,
                     "openshell-cli",
                     None,
@@ -2166,6 +3325,7 @@ mod tests {
                     "https://gateway.example.com",
                     Some("oidc-fail"),
                     None,
+                    false,
                     false,
                     Some("http://127.0.0.1:1/realms/nonexistent"),
                     "openshell-cli",
@@ -2211,6 +3371,7 @@ mod tests {
                         Some("oidc-fail"),
                         None,
                         false,
+                        false,
                         Some("http://127.0.0.1:1/realms/nonexistent"),
                         "openshell-cli",
                         None,
@@ -2253,6 +3414,7 @@ mod tests {
                         Some("existing-gw"),
                         None,
                         false,
+                        false,
                         None,
                         "openshell-cli",
                         None,
@@ -2272,6 +3434,7 @@ mod tests {
                         "https://127.0.0.1:1",
                         Some("cloud-fail"),
                         None,
+                        false,
                         false,
                         None,
                         "openshell-cli",
@@ -2318,6 +3481,7 @@ mod tests {
                         "https://127.0.0.1:1",
                         Some("cloud-fail"),
                         None,
+                        false,
                         false,
                         None,
                         "openshell-cli",
