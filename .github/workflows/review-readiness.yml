@@ -59,16 +59,13 @@ jobs:
           if [ "$PR_ACTION" = opened ]; then
             args+=(--label-accepted-work)
           fi
-          python3 tasks/scripts/check_review_readiness.py "${args[@]}" | tee "$RUNNER_TEMP/readiness.json"
-          if jq -e '(.add_labels // []) | index("state:accepted") != null' "$RUNNER_TEMP/readiness.json" >/dev/null; then
-            echo "accepted=true" >> "$GITHUB_OUTPUT"
-          fi
+          FACTORY_OUTPUT="$GITHUB_OUTPUT" python3 tasks/scripts/check_review_readiness.py "${args[@]}"
 
   # Labels added with GITHUB_TOKEN do not reliably generate another workflow run.
   notify-factory:
     needs: reviewers
     if: >-
-      needs.reviewers.outputs.accepted == 'true' &&
+      !cancelled() && needs.reviewers.outputs.accepted == 'true' &&
       vars.FACTORY_PROVIDER != '' && vars.FACTORY_TOPIC != ''
     permissions:
       id-token: write

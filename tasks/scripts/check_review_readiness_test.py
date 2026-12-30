@@ -686,6 +686,19 @@ class AcceptedWorkIntegrationTests(unittest.TestCase):
             add_label.assert_not_called()
         return plan, api, check, load
 
+    def test_wake_tracks_label_write_even_when_readiness_fails(self):
+        value = pr("area:build") | {
+            "head": fork("user"),
+            "maintainer_can_modify": False,
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / "output"
+            with mock.patch.dict(os.environ, {"FACTORY_OUTPUT": str(output)}):
+                with self.assertRaises(routing.MaintainerEditsError):
+                    self.run_check(value)
+                self.run_check(pr("state:accepted"))
+                self.assertEqual(output.read_text(), "accepted=true\n")
+
     def test_new_draft_is_labeled_without_requesting_reviewers(self):
         plan, api, check, load = self.run_check(pr(draft=True))
         self.assertEqual(plan, routing.ReviewPlan((), (), True, ("state:accepted",)))
@@ -838,6 +851,10 @@ class AcceptedWorkIntegrationTests(unittest.TestCase):
     def test_label_write_failure_does_not_request_reviewers(self):
         error = subprocess.CalledProcessError(1, "gh", stderr="(HTTP 403)")
         with (
+            mock.patch.dict(os.environ, {"FACTORY_OUTPUT": "unused"}),
+            mock.patch.object(
+                Path, "open", side_effect=AssertionError("unexpected wake")
+            ),
             mock.patch.object(routing, "_api", side_effect=[pr("area:build")]),
             mock.patch.object(routing, "_add_accepted_label", side_effect=error),
             mock.patch.object(
