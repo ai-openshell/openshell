@@ -951,9 +951,25 @@ impl SupervisorHostController {
     /// process, or the owner's recorded report when it streams elsewhere.
     #[must_use]
     pub fn observed(&self, route: &str) -> ObservedInstance {
+        self.observed_in_term(route).0
+    }
+
+    /// [`Self::observed`], and the ownership term that it describes.
+    #[must_use]
+    pub fn observed_in_term(&self, route: &str) -> (ObservedInstance, Option<u64>) {
         let desired = lock(&self.inner.desired);
         let pool = lock(&self.inner.pool);
         let observed = lock(&self.inner.observed);
+        let term = pool.view.owners.get(route).map(|owner| owner.auth_epoch);
+        (Self::observe(&desired, &pool, &observed, route), term)
+    }
+
+    fn observe(
+        desired: &Desired,
+        pool: &Pool,
+        observed: &Observed,
+        route: &str,
+    ) -> ObservedInstance {
         if pool.view.expired.contains(route) {
             return ObservedInstance::Absent;
         }

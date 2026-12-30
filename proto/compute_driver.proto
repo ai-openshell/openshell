@@ -424,6 +424,10 @@ message DriverSandboxStatus {
   // once the platform has recorded that this generation's runtime terminated.
   // Unset while the runtime runs, and when the driver cannot classify it.
   DriverRuntimeTermination runtime_termination = 9;
+  // Set when the `Ready` condition says that a shared supervisor refused to
+  // start the workload: the credential epoch of that supervisor. The gateway
+  // ignores the status if another supervisor took the sandbox over since.
+  optional uint64 refusal_auth_epoch = 10;
 }
 
 // Platform-observed termination of a sandbox runtime. The gateway uses it

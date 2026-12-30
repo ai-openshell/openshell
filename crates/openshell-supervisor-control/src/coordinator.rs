@@ -1044,16 +1044,23 @@ impl SharedSupervision {
         }
     }
 
-    /// Why the host did not start the instance's workload, if it refused.
+    /// Why the host did not start the instance's workload, if it refused, and
+    /// the ownership term in which it did.
     #[must_use]
-    pub fn launch_refusal(&self, route: &str, sandbox_id: &str) -> Option<NetworkPolicyRefusal> {
-        let ObservedInstance::Reported(status) = self.controller.observed(route) else {
+    pub fn launch_refusal(
+        &self,
+        route: &str,
+        sandbox_id: &str,
+    ) -> Option<(NetworkPolicyRefusal, u64)> {
+        let (ObservedInstance::Reported(status), Some(term)) =
+            self.controller.observed_in_term(route)
+        else {
             return None;
         };
         let status = SandboxInstanceStatusReport::from_proto(&status);
         match status.phase {
             SandboxInstancePhaseReport::Refused { refusal } if status.sandbox_id == sandbox_id => {
-                Some(refusal)
+                Some((refusal, term))
             }
             _ => None,
         }
@@ -1239,7 +1246,7 @@ mod tests {
             .update_pool(view, tokio::time::Instant::now());
         assert_eq!(
             supervision.launch_refusal(&route, "sandbox-a"),
-            Some(NetworkPolicyRefusal::NotEnforced)
+            Some((NetworkPolicyRefusal::NotEnforced, 1))
         );
         assert_eq!(supervision.launch_refusal(&route, "sandbox-b"), None);
         assert_eq!(

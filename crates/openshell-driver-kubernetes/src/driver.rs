@@ -8304,6 +8304,14 @@ fn workload_runtime_termination(pod: &Pod) -> Option<DriverRuntimeTermination> {
     })
 }
 
+/// Why a supervisor did not start the workload.
+struct SupervisorRefusal {
+    cause: NetworkPolicyRefusal,
+    /// Credential epoch of a shared supervisor, which another one can replace
+    /// within a generation.
+    auth_epoch: Option<u64>,
+}
+
 /// Whether the generation bound to `sandbox` still has its dedicated supervisor
 /// Pod, and why its supervisor refused to start the workload, if it did.
 async fn sandbox_runtime_supervisor_generation(
@@ -8312,16 +8320,17 @@ async fn sandbox_runtime_supervisor_generation(
     namespace: &str,
     sandbox_id: &str,
     sandbox: &DynamicObject,
-) -> (
-    SandboxRuntimeControlAvailability,
-    Option<NetworkPolicyRefusal>,
-) {
+) -> (SandboxRuntimeControlAvailability, Option<SupervisorRefusal>) {
     match supervisor_placement(sandbox) {
         Ok(SupervisorPlacement::Dedicated) => {}
         // The sandbox instance's sandbox is checked with its availability.
         Ok(SupervisorPlacement::Shared { route }) => {
-            let refusal =
-                shared.and_then(|shared| shared.supervision().launch_refusal(&route, sandbox_id));
+            let refusal = shared
+                .and_then(|shared| shared.supervision().launch_refusal(&route, sandbox_id))
+                .map(|(cause, term)| SupervisorRefusal {
+                    cause,
+                    auth_epoch: Some(term),
+                });
             return (SandboxRuntimeControlAvailability::Available, refusal);
         }
         Err(_) => return (SandboxRuntimeControlAvailability::Unavailable, None),
@@ -8339,7 +8348,10 @@ async fn sandbox_runtime_supervisor_generation(
     match tokio::time::timeout(KUBE_API_TIMEOUT, pods.get_opt(&names.supervisor_pod)).await {
         Ok(Ok(Some(pod))) if pod.metadata.uid.as_deref() == Some(expected_uid.as_str()) => (
             SandboxRuntimeControlAvailability::Available,
-            supervisor_refusal(&pod),
+            supervisor_refusal(&pod).map(|cause| SupervisorRefusal {
+                cause,
+                auth_epoch: None,
+            }),
         ),
         Ok(Ok(_)) => (SandboxRuntimeControlAvailability::Unavailable, None),
         Ok(Err(error)) => {
@@ -8467,7 +8479,11 @@ async fn sandbox_from_object_with_sandbox_runtime_readiness(
         if let Some(refusal) = refusal
             && sandbox_runtime_bootstrap_operation(&obj) != Some("stop")
         {
-            mark_sandbox_not_ready(&mut sandbox, refusal.reason(), refusal.message());
+            let cause = refusal.cause;
+            mark_sandbox_not_ready(&mut sandbox, cause.reason(), cause.message());
+            if let Some(status) = sandbox.status.as_mut() {
+                status.refusal_auth_epoch = refusal.auth_epoch;
+            }
         }
         // A terminal verdict on the workload Pod wins over the transient
         // downgrade above, so a real eviction is reported even when the

@@ -1499,7 +1499,9 @@ async fn snapshot_reports_why_a_shared_supervisor_refused_the_launch() {
     )
     .await
     .unwrap();
-    let conditions = snapshot.status.unwrap().conditions;
+    let status = snapshot.status.unwrap();
+    assert_eq!(status.refusal_auth_epoch, Some(1));
+    let conditions = status.conditions;
     let ready = conditions.iter().find(|c| c.r#type == "Ready").unwrap();
     assert_eq!(ready.status, "False");
     assert_eq!(ready.reason, NetworkPolicyRefusal::NotEnforced.reason());
