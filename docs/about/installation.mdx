@@ -46,8 +46,6 @@ helm upgrade --install openshell \
 
 Prerelease charts use exact `<version>-pre.N` versions. Development charts are also published as immutable `0.0.0-dev.<commit-sha>` versions when you need to pin a specific commit.
 
-Each floating `0.0.0-dev` chart selects gateway, supervisor, and sandbox runtime images from the same source commit unless you override their image tags or digests. Upgrading the chart rolls the gateway and shared supervisors and selects the runtime for future sandbox launches. Existing sandbox pods keep their running runtime.
-
 ## Supported Runtimes
 
 The local gateway auto-detects an available runtime. To pin one, set `compute_driver` in the gateway TOML file. See [Sandbox Runtimes](/how-it-works/sandboxes/runtimes).
