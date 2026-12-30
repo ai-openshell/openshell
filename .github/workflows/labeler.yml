@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       item:
-        description: Issue or PR number or URL
+        description: Issue or PR number without leading zeros
         type: string
         required: true
       image:
@@ -12,7 +12,7 @@ on:
         type: string
         required: true
       dry_run:
-        description: Print exact mutations without applying labels
+        description: Preview only. Disable to classify again and immediately write the new plan
         type: boolean
         default: true
   workflow_call:
@@ -35,25 +35,27 @@ on:
         required: false
 permissions:
   contents: read
-  issues: write
-  pull-requests: write
+  issues: read
+  pull-requests: read
 # Other entry points still require operator coordination for the same item.
 concurrency:
   group: labeler-${{ inputs.item }}
   cancel-in-progress: false
 jobs:
-  label:
-    if: github.repository == 'ai-openshell/openshell' && github.ref == 'refs/heads/main'
+  preview:
+    if: github.repository == 'ai-openshell/openshell' && github.ref == 'refs/heads/main' && toJSON(inputs.dry_run) != 'false'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     env:
       OPENSHELL_WORKSPACE: factory
-    steps:
+    steps: &launch
       - name: Verify approved labeler release
         env:
           IMAGE: ${{ inputs.image }}
+          ITEM: ${{ inputs.item }}
           DIGEST: ${{ vars.LABELER_IMAGE_DIGEST }}
         run: |
+          [[ "$ITEM" =~ ^[1-9][0-9]*$ ]] || { echo "Expected a canonical item number" >&2; exit 1; }
           [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] &&
             [[ "$IMAGE" == "quay.io/ai-openshell/factory/labeler@$DIGEST" ]] ||
             { echo "Unapproved labeler image" >&2; exit 1; }
@@ -63,16 +65,18 @@ jobs:
       - uses: ./.github/actions/setup-labeler-gateway
         env:
           GH_TOKEN: ${{ github.token }}
-          OPENSHELL_OIDC_CLIENT_SECRET: ${{ secrets.OPENSHELL_OIDC_CLIENT_SECRET }}
         with:
           version: ${{ vars.LABELER_CLI_VERSION }}
+          checksum: ${{ vars.LABELER_CLI_SHA256 }}
+          client-id: ${{ vars.LABELER_OIDC_CLIENT_ID }}
+          client-secret: ${{ secrets.OPENSHELL_OIDC_CLIENT_SECRET }}
           issuer: ${{ vars.TOOLS_OIDC_ISSUER }}
       - name: Launch labeler
         env:
           GH_TOKEN: ${{ github.token }}
           ITEM: ${{ inputs.item }}
           IMAGE: ${{ inputs.image }}
-          DRY_RUN: ${{ inputs.dry_run }}
+          MODE: ${{ github.job }}
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
         run: |
@@ -81,6 +85,17 @@ jobs:
           echo "::stop-commands::$marker"
           trap 'echo "::$marker::"' EXIT
           args=(--dry-run)
-          if [[ "$DRY_RUN" == false ]]; then args=(--apply); fi
+          if [[ "$MODE" == apply ]]; then args=(--apply); fi
           .agents/agents/labeler/run.sh "$ITEM" --image "$IMAGE" -- \
-            --trusted-actor 'github-actions[bot]' --executor 'github-actions[bot]' "${args[@]}"
+            --force --trusted-actor 'github-actions[bot]' --executor 'github-actions[bot]' "${args[@]}"
+  apply:
+    if: github.repository == 'ai-openshell/openshell' && github.ref == 'refs/heads/main' && toJSON(inputs.dry_run) == 'false'
+    permissions:
+      contents: read
+      issues: write
+      pull-requests: write
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      OPENSHELL_WORKSPACE: factory
+    steps: *launch

@@ -41,5 +41,5 @@ The adapter disables tools, MCP servers, slash commands, session persistence
 and inherited settings. It uses a fresh directory, forwards only classifier
 credentials, and checks structured successful completion. `--max-budget-usd`
 enforces the per-round budget; a shared deadline bounds all rounds. Process-group
-cleanup runs on completion, timeout or interruption. GitHub credentials are never
+cleanup runs on timeout or interruption while the child is still running. GitHub credentials are never
 forwarded to the CLI.

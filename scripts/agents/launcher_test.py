@@ -9,11 +9,21 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import launcher
 
 
 class LauncherTests(unittest.TestCase):
+    def test_timeout_preserves_partial_output(self):
+        timeout = subprocess.TimeoutExpired("sandbox", 600, output=b"partial")
+        with (
+            patch.object(launcher.subprocess, "run", side_effect=timeout),
+            patch("sys.stdout") as out,
+        ):
+            self.assertEqual(launcher.wait_foreground(["sandbox"]), 124)
+            out.buffer.write.assert_called_once_with(b"partial")
+
     def test_labeler_terminal_status(self):
         for reason, status, code in (
             ("held", "blocked", 2),
@@ -23,7 +33,7 @@ class LauncherTests(unittest.TestCase):
             command = [
                 sys.executable,
                 launcher.__file__,
-                "wait-labeler",
+                "wait-foreground",
                 "printf",
                 "%s\n",
                 json.dumps({"status": reason}),

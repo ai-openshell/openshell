@@ -118,7 +118,8 @@ def classify(request, *, timeout):
                 raise ClassifierError("Classifier returned invalid JSON") from None
             finally:
                 try:
-                    os.killpg(process.pid, signal.SIGKILL)
+                    if process.poll() is None:
+                        os.killpg(process.pid, signal.SIGKILL)
                 except ProcessLookupError:
                     pass
                 except PermissionError:

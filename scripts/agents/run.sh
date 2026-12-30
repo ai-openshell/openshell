@@ -224,6 +224,7 @@ launcher_data config "$MANIFEST_FILE" "$HARNESS_OVERRIDE" \
 
 # shellcheck source=/dev/null
 source "$CONFIG_FILE"
+if [[ "$HARNESS" == codex ]]; then require_cmd ruby; fi
 
 set_var() {
     printf -v "$1" '%s' "$2"
@@ -303,15 +304,17 @@ import_provider_profile() {
     local profile_file="$2"
     local import_output current_profile resource_version update_dir update_file
 
-    if [[ "$AGENT_ID" != labeler ]]; then
-        openshell_cmd profile delete "$profile_id" >/dev/null 2>&1 || true
+    if [[ "$RUNTIME_LIFECYCLE" == foreground ]]; then
+        # Never attach a credential to an existing or unverified profile.
+        openshell_cmd profile import --file "$profile_file" || fail "cannot create isolated profile $profile_id"
+        temporary_profiles+=("$profile_id")
+        return
     fi
+    openshell_cmd profile delete "$profile_id" >/dev/null 2>&1 || true
     if import_output="$(openshell_cmd profile import --file "$profile_file" 2>&1)"; then
         return 0
     fi
     if [[ "$import_output" == *"already exists"* ]]; then
-        # Installed labeler profiles are shared policy, never launch-specific state.
-        if [[ "$AGENT_ID" == labeler ]]; then return 0; fi
         if ! current_profile="$(openshell_cmd profile export \
             --output json "$profile_id")"; then
             echo "failed to export existing provider profile: $profile_id" >&2
@@ -364,7 +367,7 @@ resolve_source_value() {
 
     case "$kind" in
         host_command)
-            if [[ "$AGENT_ID" == labeler ]]; then
+            if [[ "$RUNTIME_LIFECYCLE" == foreground ]]; then
                 # Resolve credentials with the invoking job's PATH and environment.
                 bash -c "$command_value"
             else
@@ -482,10 +485,11 @@ configure_provider_refresh() {
 
 GATEWAY="${GATEWAY_OVERRIDE:-${GATOR_GATEWAY:-$GATEWAY_DEFAULT}}"
 SANDBOX_NAME="${SANDBOX_NAME_OVERRIDE:-${GATOR_SANDBOX_NAME:-$SANDBOX_NAME_PREFIX-$(date +%Y%m%d%H%M%S)}}"
-if [[ "$AGENT_ID" == labeler ]]; then
+if [[ "$RUNTIME_LIFECYCLE" == foreground ]]; then
     run_id="$(uv run --no-project python -c 'import secrets; print(secrets.token_hex(7))')"
-    SANDBOX_NAME="${SANDBOX_NAME_OVERRIDE:-lbl-$run_id}"
-    [[ "${RUN_MODE_OVERRIDE:-$RUNTIME_MODE}" == once ]] || fail "labeler requires one-shot mode"
+    [[ -z "$SANDBOX_NAME_OVERRIDE" ]] || fail "foreground cleanup requires a generated sandbox name"
+    SANDBOX_NAME="$SANDBOX_NAME_PREFIX-$run_id"
+    [[ "${RUN_MODE_OVERRIDE:-$RUNTIME_MODE}" == once ]] || fail "foreground lifecycle requires one-shot mode"
 fi
 # Match the gateway's MAX_ROUTABLE_NAME_LEN: workspace, sandbox, and service
 # segments must fit together in one DNS label. Check before any build or writes.
@@ -529,13 +533,26 @@ cleanup_payload() {
     rm -rf "$PAYLOAD_PARENT"
 }
 temporary_providers=()
+temporary_profiles=()
+foreground_active=0
 cleanup_launch() {
-    local provider
+    local status=$? provider profile failed=0
+    if [[ "$foreground_active" == 1 ]]; then
+        # A timeout or interruption only killed the client. Stop the worker first.
+        openshell_cmd sandbox delete "$SANDBOX_NAME" || log "verify sandbox $SANDBOX_NAME was removed"
+    fi
     for provider in ${temporary_providers[@]+"${temporary_providers[@]}"}; do
-        openshell_cmd provider delete "$provider" >/dev/null || log "warning: could not delete provider $provider"
+        if [[ "$KEEP_SANDBOX" == 1 && "$foreground_active" == 2 ]]; then
+            openshell_cmd sandbox provider detach "$SANDBOX_NAME" "$provider" || failed=1
+        fi
+        openshell_cmd provider delete "$provider" >/dev/null || { log "could not delete provider $provider"; failed=1; }
+    done
+    for profile in ${temporary_profiles[@]+"${temporary_profiles[@]}"}; do
+        openshell_cmd profile delete "$profile" >/dev/null || { log "could not delete profile $profile"; failed=1; }
     done
     cleanup_config
     cleanup_payload
+    if [[ "$status" == 0 && "$failed" == 1 ]]; then exit 1; fi
 }
 trap cleanup_launch EXIT
 
@@ -667,6 +684,10 @@ for ((provider_index = 0; provider_index < PROVIDER_COUNT; provider_index++)); d
     render_options "$(drop_unselected_lines < "$profile_file")" > "$PAYLOAD_PARENT/$profile_id.yaml"
     profile_file="$PAYLOAD_PARENT/$profile_id.yaml"
 
+    if [[ "$RUNTIME_LIFECYCLE" == foreground ]]; then
+        profile_id="$profile_id-$run_id"
+        PROFILE_ID="$profile_id" yq -i '.id = strenv(PROFILE_ID)' "$profile_file"
+    fi
     log "Importing provider profile '$profile_id' for provider '$provider_name'."
     import_provider_profile "$profile_id" "$profile_file"
 
@@ -713,7 +734,7 @@ for ((provider_index = 0; provider_index < PROVIDER_COUNT; provider_index++)); d
             ;;
     esac
 
-    if [[ "$AGENT_ID" == labeler ]]; then
+    if [[ "$RUNTIME_LIFECYCLE" == foreground ]]; then
         provider_name="$provider_name-$run_id"
         openshell_cmd provider create --name "$provider_name" --type "$profile_id" "${provider_credential_args[@]}" >/dev/null
         temporary_providers+=("$provider_name")
@@ -778,7 +799,7 @@ SANDBOX_CREATE_CMD=(
     --no-auto-providers
     --no-tty
 )
-if [[ "$AGENT_ID" != labeler ]]; then
+if [[ "$RUNTIME_LIFECYCLE" != foreground ]]; then
     SANDBOX_CREATE_CMD+=(--detach)
 fi
 
@@ -793,8 +814,12 @@ SANDBOX_CREATE_CMD+=(
 )
 
 run_agent_sandbox() {
-    if [[ "$AGENT_ID" == labeler ]]; then
-        launcher_data wait-labeler "${SANDBOX_CREATE_CMD[@]}"
+    if [[ "$RUNTIME_LIFECYCLE" == foreground ]]; then
+        local rc=0
+        foreground_active=1
+        launcher_data wait-foreground "${SANDBOX_CREATE_CMD[@]}" || rc=$?
+        if [[ "$rc" == 0 || "$rc" == 2 ]]; then foreground_active=2; fi
+        return "$rc"
     else
         "${SANDBOX_CREATE_CMD[@]}"
     fi

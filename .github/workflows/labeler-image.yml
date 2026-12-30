@@ -14,7 +14,6 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
       OPENSHELL_WORKSPACE: factory
-      OPENSHELL_OIDC_CLIENT_SECRET: ${{ secrets.OPENSHELL_OIDC_CLIENT_SECRET }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -22,6 +21,9 @@ jobs:
       - uses: ./.github/actions/setup-labeler-gateway
         with:
           version: ${{ vars.LABELER_CLI_VERSION }}
+          checksum: ${{ vars.LABELER_CLI_SHA256 }}
+          client-id: ${{ vars.LABELER_OIDC_CLIENT_ID }}
+          client-secret: ${{ secrets.OPENSHELL_OIDC_CLIENT_SECRET }}
           issuer: ${{ vars.TOOLS_OIDC_ISSUER }}
       - uses: ai-openshell/workflows/quay-login@96e33d5551ba4e706203648eb90710c48466e543 # main
         with:

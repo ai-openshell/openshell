@@ -92,6 +92,10 @@ def _references(snapshot, refs, *, observation=False):
         if r not in {"labels", "existing_labels"}
         and index[r].get("kind") not in {"labels", "reconciliation"}
         and not _membership_only(index[r])
+        and not (
+            index[r].get("kind") == "linked_issue"
+            and index[r]["content"].get("expanded") is False
+        )
     ]
     return bool(substantive) and (not observation or "labels" in refs)
 

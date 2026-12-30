@@ -5,6 +5,15 @@ inputs:
   version:
     description: OpenShell release tag containing the agent launcher APIs
     required: true
+  checksum:
+    description: Approved SHA-256 for the Linux CLI archive
+    required: true
+  client-id:
+    description: Dedicated tools service application
+    required: true
+  client-secret:
+    description: Service credential for gateway login only
+    required: true
   issuer:
     description: Entra OIDC issuer configured on tools
     required: true
@@ -26,6 +35,8 @@ runs:
     - shell: bash
       env:
         CLI_VERSION: ${{ inputs.version }}
+        CLI_SHA256: ${{ inputs.checksum }}
+        OIDC_CLIENT_ID: ${{ inputs.client-id }}
         OIDC_ISSUER: ${{ inputs.issuer }}
       run: |
         set -euo pipefail
@@ -34,9 +45,16 @@ runs:
         directory=$(mktemp -d)
         gh release download "$CLI_VERSION" --repo ai-openshell/openshell \
           --pattern openshell-x86_64-unknown-linux-musl.tar.gz --dir "$directory"
+        [[ "$CLI_SHA256" =~ ^[0-9a-f]{64}$ ]]
+        printf '%s  %s\n' "$CLI_SHA256" "$directory/openshell-x86_64-unknown-linux-musl.tar.gz" | sha256sum --check
         tar -xzf "$directory/openshell-x86_64-unknown-linux-musl.tar.gz" -C "$directory"
         sudo install "$directory/openshell" /usr/local/bin/openshell
         openshell gateway add https://tools.sh.nvidia.com --name tools \
           --oidc-issuer "$OIDC_ISSUER" \
-          --oidc-client-id 5f1555c1-3466-4606-9d98-1e69423342ae
+          --oidc-client-id "${OIDC_CLIENT_ID:?Set LABELER_OIDC_CLIENT_ID}"
+    - shell: bash
+      env:
+        OPENSHELL_OIDC_CLIENT_SECRET: ${{ inputs.client-secret }}
+      run: |
+        : "${OPENSHELL_OIDC_CLIENT_SECRET:?Missing gateway service credential}"
         openshell gateway login tools

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 id: labeler
-payload_version: 3
+payload_version: 4
 display_name: Labeler
 sandbox:
   name_prefix: lbl
@@ -15,6 +15,7 @@ classifier:
   model: claude-sonnet-4-5-20250929
 runtime:
   mode: once
+  lifecycle: foreground
 profile_paths: [providers]
 providers:
   - id: github

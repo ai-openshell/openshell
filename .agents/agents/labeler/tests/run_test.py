@@ -16,6 +16,25 @@ from reconciliation_test import LiveAPI
 
 
 class RunnerTests(unittest.TestCase):
+    def test_conflicting_write_modes(self):
+        with (
+            patch("sys.stderr", new_callable=io.StringIO),
+            self.assertRaises(SystemExit) as err,
+        ):
+            runner.main(
+                [
+                    "3",
+                    "--output",
+                    str(self.directory),
+                    "--trusted-actor",
+                    "maintainer",
+                    "--apply",
+                    "--dry-run",
+                ],
+                api=self.api,
+            )
+        self.assertEqual(err.exception.code, 2)
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)

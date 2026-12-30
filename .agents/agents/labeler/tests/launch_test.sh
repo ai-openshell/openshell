@@ -31,7 +31,12 @@ case "$*" in
             [[ "$GITHUB_TOKEN" == "fixture-${IDENTITY:-token}" ]]
         fi
         ;;
-    *'profile import'*|*'provider delete'*) ;;
+    *'profile import'*)
+        id=$(yq -r '.id' "${!#}")
+        [[ "$id" =~ ^(github|claude)-labeler-[0-9a-f]{14}$ ]] || exit 3
+        if [[ "$id" == "${CONFLICT:-none}"-* ]]; then echo 'already exists' >&2; exit 1; fi
+        ;;
+    *'profile delete'*|*'provider delete'*|*'sandbox provider detach'*|*'sandbox delete'*) ;;
     *) exit 90 ;;
 esac
 STUB
@@ -62,8 +67,9 @@ launch() {
     for profile in github-labeler claude-labeler; do
         name=$(awk -v profile="$profile" '$0 ~ ("^" profile "-") {print}' "$TEST_LAUNCH")
         [[ -n "$name" ]]
-        grep -Fq "provider create --name $name --type $profile " "$TEST_CALLS"
+        grep -Fq "provider create --name $name --type $name " "$TEST_CALLS"
         grep -Fq "provider delete $name" "$TEST_CALLS"
+        grep -Fq "profile delete $name" "$TEST_CALLS"
     done
     grep -Fq -- '--gateway override sandbox create' "$TEST_CALLS"
     grep -Fxq 'OPENSHELL_AGENT_RUN_MODE=once' "$TEST_LAUNCH"
@@ -100,11 +106,29 @@ uv run --no-project python -c 'import json, sys; from pathlib import Path; line=
 echo 'ok - manifest classifier settings reach a prebuilt sandbox at runtime'
 
 
+# Never reuse an existing profile. Unwind the first provider if the second fails.
+for profile in github-labeler claude-labeler; do
+    : > "$TEST_CALLS"
+    if CONFLICT="$profile" bash "$ROOT_DIR/.agents/agents/labeler/run.sh" 5406 --image "$image" -- --trusted-actor maintainer > "$tmp/output" 2>&1; then exit 1; fi
+    grep -Fq "cannot create isolated profile $profile-" "$tmp/output"
+    if grep -Fq "provider create --name $profile-" "$TEST_CALLS"; then exit 1; fi
+    if [[ "$profile" == claude-labeler ]]; then grep -Fq 'provider delete github-labeler-' "$TEST_CALLS"; fi
+done
+: > "$TEST_CALLS"
+bash "$ROOT_DIR/.agents/agents/labeler/run.sh" 5406 --keep --image "$image" -- --trusted-actor maintainer > "$tmp/output" 2>&1
+for profile in github-labeler claude-labeler; do
+    name=$(awk -v profile="$profile" '$0 ~ ("^" profile "-") {print}' "$TEST_LAUNCH")
+    awk -v name="$name" '/sandbox provider detach/ && $NF==name {detached=1} /provider delete/ && $NF==name {ok=detached} END{exit !ok}' "$TEST_CALLS"
+done
+
 # Exercise the workflow guard before gateway setup for both dispatch modes.
-guard=$(yq -r '.jobs.label.steps[0].run' "$ROOT_DIR/.github/workflows/labeler.yml")
-export DIGEST="${image##*@}"
+guard=$(yq -r '.jobs.preview.steps[0].run' "$ROOT_DIR/.github/workflows/labeler.yml")
+export ITEM=5406 DIGEST="${image##*@}"
 approved="quay.io/ai-openshell/factory/labeler@$DIGEST"
 IMAGE="$approved" bash -e -c "$guard"
+for invalid in 05406 https://github.com/ai-openshell/openshell/issues/5406; do
+    if ITEM="$invalid" IMAGE="$approved" bash -e -c "$guard"; then exit 1; fi
+done
 for mode in true false; do
     for rejected in "$image" "${approved%a}b"; do
         if DRY_RUN="$mode" IMAGE="$rejected" bash -e -c "$guard" 2>/dev/null; then exit 1; fi

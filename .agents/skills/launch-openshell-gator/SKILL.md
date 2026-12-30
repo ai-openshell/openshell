@@ -56,6 +56,7 @@ command -v gh
 command -v jq
 command -v yq
 command -v uv
+command -v ruby
 ```
 
 The local `openshell` wrapper may recompile the CLI. If that fails, fix the local build or ask the operator before changing unrelated source.

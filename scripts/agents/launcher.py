@@ -73,6 +73,10 @@ def manifest_config(path, override, *options):
     }.items():
         emit(name, value)
     runtime = manifest.get("runtime", {})
+    lifecycle = runtime.get("lifecycle", "detached")
+    if lifecycle not in {"foreground", "detached"}:
+        raise ValueError("Invalid runtime lifecycle")
+    emit("RUNTIME_LIFECYCLE", lifecycle)
     declared = runtime.get("options", {})
     if not isinstance(declared, dict):
         raise ValueError("runtime.options must be a mapping")
@@ -284,16 +288,20 @@ def repository_digest(repository):
     raise ValueError("push did not produce a matching repository digest")
 
 
-def wait_labeler(command):
+def wait_foreground(command):
     """Keep credentials alive through the foreground command and require a report."""
     try:
         completed = subprocess.run(
             command, stdout=subprocess.PIPE, timeout=600, check=False
         )
     except subprocess.TimeoutExpired as exc:
-        raise ValueError(
-            "Labeler timed out. Check the sandbox before retrying."
-        ) from exc
+        sys.stdout.buffer.write(exc.stdout or b"")
+        sys.stdout.buffer.flush()
+        print(
+            "Foreground run timed out. Check label state before retrying.",
+            file=sys.stderr,
+        )
+        return 124
     sys.stdout.buffer.write(completed.stdout)
     sys.stdout.buffer.flush()
     lines = completed.stdout.splitlines()
@@ -317,13 +325,13 @@ def wait_labeler(command):
         }:
             return completed.returncode
         return 1
-    raise ValueError("Missing or inconsistent terminal labeler report")
+    raise ValueError("Missing or inconsistent terminal foreground report")
 
 
 def main():
     command, *args = sys.argv[1:]
-    if command == "wait-labeler":
-        sys.exit(wait_labeler(args))
+    if command == "wait-foreground":
+        sys.exit(wait_foreground(args))
     if command == "config":
         manifest_config(*args)
     elif command == "profile-file":

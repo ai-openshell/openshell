@@ -39,6 +39,8 @@
 
 # Auditable SBOM check
 /tasks/scripts/verify-image-sbom.sh @ai-openshell/maintainers
+/scripts/agents/launcher.py @ai-openshell/maintainers
+/scripts/agents/run.sh @ai-openshell/maintainers
 /scripts/agents/runtime/harnesses/labeler/ @ai-openshell/maintainers
 
 # OCI artifact signing

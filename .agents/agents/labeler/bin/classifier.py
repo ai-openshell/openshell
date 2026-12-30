@@ -113,7 +113,10 @@ def load_config():
         )
         encoded = result.stdout
     values = json.loads(encoded)
-    return AgentConfig(**values)
+    try:
+        return AgentConfig(**values)
+    except TypeError as exc:
+        raise ValueError("Invalid classifier configuration fields") from exc
 
 
 def classification_request(config, instructions, evidence):

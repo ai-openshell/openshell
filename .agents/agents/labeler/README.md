@@ -1,7 +1,7 @@
 # Labeler
 
 The labeler prepares one accepted issue or PR, classifies through a tool-free
-classifier adapter, expands evidence as needed, and applies labels in the same run.
+classifier adapter, expands evidence as needed, and previews labels by default. Explicit `--apply` classifies and writes in one run.
 Deterministic code owns eligibility, validation, phased writes and checkpoints.
 It never provisions labels or posts comments.
 
@@ -69,27 +69,35 @@ The shared launcher stages immutable runtime tooling into the image and publishe
 it. After verifying the release workflow on main, an administrator records the
 approved `sha256:…` in the repository variable `LABELER_IMAGE_DIGEST`.
 **Label one item** accepts only that digest in `quay.io/ai-openshell/factory/labeler`
-on main. It defaults to preview and supports manual
-dispatch and reusable workflow calls. Both launch `.agents/agents/labeler/run.sh`.
-The job token needs `issues: write` and `pull-requests: write`; its executor is
-`github-actions[bot]`. Labels applied by `GITHUB_TOKEN` do not trigger other
-workflows' `labeled` events. Review Readiness explicitly signals factory discovery on acceptance,
-including drafts, even if later reviewer routing fails. The factory polls every
-ten minutes to recover missed signals and deduplicates by label event ID.
+on main. Use a positive decimal item number without leading zeros. The manual
+and reusable entry points both invoke `.agents/agents/labeler/run.sh`.
+Preview gets a read-only job token. Setting `dry_run=false` **classifies again
+and immediately writes the new plan** with issue and pull request write access.
+Use the saved preview procedure above if the exact reviewed plan must be applied.
+
+The job uses `github-actions[bot]` as executor. Other workflows share that
+identity, so `--force` bypasses prior checkpoint reuse. Fresh eligibility,
+event and write verification still apply. The token is scoped to the repository.
+GraphQL policy limits mutation fields, but cannot constrain the target ID in
+variables. Only trusted operators may supply assignments, which can include
+`--apply`. Direct launches inherit the caller's token even in preview.
+
+Review Readiness can add acceptance without dispatching a labeler run.
+Use **Label one item** explicitly. Automatic dispatch is tracked in #5276.
+Labels written with `GITHUB_TOKEN` can suppress downstream workflow events.
 
 Deployment prerequisites:
 
-- Configure `OPENSHELL_OIDC_CLIENT_SECRET` for the tools app/client ID
-  `5f1555c1-3466-4606-9d98-1e69423342ae`, or arrange a separate accepted service
-  app. Confirm app-only tokens, without user/email claims, can access `factory`.
-- Set repository variables `TOOLS_OIDC_ISSUER` and `LABELER_CLI_VERSION` (a release
-  tag with the required launcher APIs). Configure the selected adapter's credential secrets.
+- Set `TOOLS_OIDC_ISSUER` and `LABELER_OIDC_CLIENT_ID` for a service application
+  accepted by the tools gateway. Configure `OPENSHELL_OIDC_CLIENT_SECRET` and
+  confirm the application can access `factory`.
+- Set `LABELER_CLI_VERSION` to a release tag and `LABELER_CLI_SHA256` to the
+  independently verified SHA-256 of its Linux x86_64 musl archive. Configure the
+  classifier credential secrets.
 - Grant `ai-openshell+openshell_release` write access to
   `ai-openshell/factory/labeler` on Quay and allow the tools gateway to pull it.
-- Create the selected classifier provider in `factory` through the launcher. The workspace
-  must permit profile imports and provider creation.
-- Later, create a dedicated labeler GitHub App and installation, delivered by a
-  gateway-managed `github_app_installation` provider. Keep it separate from Gator.
+- Allow per-run profile and provider creation and deletion in `factory`.
+  The standalone workflow uses its job token. The deployed factory uses DeimoBot.
 
 ## Reports and recovery
 
@@ -99,10 +107,13 @@ summary. Direct runs require a fresh `--output` directory, which retains evidenc
 proposals, execution status, and applied/preview reports. Keep it private.
 The launcher waits up to ten minutes for the report and terminal status.
 A blocked run exits 2. A partial write, failure or missing report fails the job.
-Provider instances are unique to each launch and removed on exit. Shared
-profiles remain installed. Check the sandbox before retrying after a timeout.
+Profiles and credentials use fresh IDs on every launch. A collision fails closed.
+A timeout preserves partial output and requests sandbox deletion before cleanup.
+Check labels and confirm cleanup before retrying a failed or interrupted job.
+A hard kill can bypass cleanup. Detach any remaining providers, then remove
+the per-run providers and profiles identified in the launch log.
 Sandbox runs retain artifacts under `/sandbox/labeler-run-*`; use `--keep` to
-retain the sandbox, artifacts and supervisor state.
+retain the completed sandbox, artifacts and supervisor state without providers.
 
 Fresh eligibility, material, labels and label events are checked before writes.
 Additions are verified before removals, and final facts independently verify the

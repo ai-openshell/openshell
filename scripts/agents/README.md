@@ -92,8 +92,9 @@ Manifest paths support these prefixes:
    with its Docker or Podman image store. The image bakes the rendered payload
    into `/etc/openshell/agent-payload`.
 10. Resolve provider profile IDs by scanning `profile_paths` in order.
-11. Import each provider profile into the gateway. If an active profile already
-     exists, the launcher keeps going and uses it.
+11. Import each provider profile into the gateway. Foreground launches create
+    unique profiles from the manifest and reject collisions. Detached launches
+    reconcile existing profiles.
 12. Resolve provider credentials from host commands, JSON files, or literal
      manifest values.
 13. Create or update each provider instance and attach every selected provider
@@ -101,9 +102,10 @@ Manifest paths support these prefixes:
 14. Reuse or initialize refresh-backed provider credentials when declared by
      the manifest.
 15. Run `openshell sandbox create` from the resulting image reference, with the
-    runtime entrypoint as the canonical main process. Labeler runs wait in
-    the foreground for a terminal report and then release their per-run
-    credential providers. Other launches detach.
+    runtime entrypoint as the canonical main process. Set `runtime.lifecycle: foreground` for
+    one-shot runs with generated names, isolated credentials and a terminal
+    JSON report followed by a matching result marker. Retained sandboxes
+    detach providers before cleanup. The default lifecycle is `detached`.
 16. Mark the sandbox ephemeral unless `--keep` was supplied, allowing the
     gateway to delete it after the canonical process exits.
 17. Apply manifest-declared settings to the new sandbox. The launcher never
