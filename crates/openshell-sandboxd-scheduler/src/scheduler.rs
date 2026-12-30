@@ -234,7 +234,7 @@ mod tests {
             .collect::<Vec<_>>();
         let mut free_slots = view
             .iter()
-            .map(|node| (node.name.clone(), 1_u32))
+            .map(|node| (node.name.clone(), node.max_instances - node.instance_count))
             .collect::<HashMap<_, _>>();
         let mut failed = 0;
         for _ in 0..burst {
@@ -243,11 +243,11 @@ mod tests {
                 .take(scheduling.max_placement_attempts.max(1))
                 .any(|name| {
                     let free = free_slots.get_mut(name).expect("ranked node exists");
-                    let fits = *free > 0;
-                    if fits {
+                    let accepted = *free > 0;
+                    if accepted {
                         *free -= 1;
                     }
-                    fits
+                    accepted
                 });
             if !reserved {
                 failed += 1;

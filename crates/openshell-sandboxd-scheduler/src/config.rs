@@ -165,11 +165,12 @@ pub struct SchedulingConfig {
 
 impl Default for SchedulingConfig {
     fn default() -> Self {
+        let max_launches_in_flight = 256;
         Self {
             reservation_ttl_seconds: 120,
-            max_placement_attempts: 256,
+            max_placement_attempts: max_launches_in_flight,
             max_launches_per_workspace: 64,
-            max_launches_in_flight: 256,
+            max_launches_in_flight,
         }
     }
 }
