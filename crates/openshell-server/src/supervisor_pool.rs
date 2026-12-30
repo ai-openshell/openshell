@@ -877,6 +877,14 @@ fn reports_of_owners(
         .collect()
 }
 
+/// Whether `owner` refused to start the workload. That ends the launch: its
+/// sandbox already reports why, and only a new start is checked again. The
+/// report therefore stays in force when the owner leaves.
+fn launch_refused(owner: &OwnerPayload, rows: &ReportRows) -> bool {
+    rows.get(&report_object_id(&owner.route, owner.auth_epoch))
+        .is_some_and(|(report, _)| report.network_policy_refusal != 0)
+}
+
 fn decode_assignment(record: &ObjectRecord) -> Option<AssignmentRecord> {
     let payload = serde_json::from_slice::<AssignmentPayload>(&record.payload).ok()?;
     (record.id == assignment_object_id(&payload.route, &payload.writer)
@@ -2722,7 +2730,10 @@ impl SupervisorPool {
                 Some(record) if record.payload.phase == OwnerPhase::Granting => {
                     self.complete_takeover(record.clone()).await
                 }
-                Some(record) if !owner_alive(&record.payload, &members) => {
+                Some(record)
+                    if !owner_alive(&record.payload, &members)
+                        && !launch_refused(&record.payload, &report_rows) =>
+                {
                     let failure = self.owner_failure(&record.payload).await;
                     if !matches!(failure, Ok(None)) {
                         unconfirmed.insert(route.clone());
@@ -2748,8 +2759,9 @@ impl SupervisorPool {
                         Err(error) => Err(error),
                     }
                 }
-                // A live owner keeps its instance; nothing is placed or
-                // taken over during the startup grace.
+                // A live owner keeps its instance, as does one that refused
+                // the launch; nothing is placed or taken over during the
+                // startup grace.
                 _ => Ok(Reconciled::Unchanged),
             };
             match outcome {
@@ -6455,6 +6467,43 @@ mod tests {
             .reports
             .get(route)
             .map(|status| (status.phase, status.ready))
+    }
+
+    #[tokio::test]
+    async fn a_launch_that_its_supervisor_refused_is_not_taken_over() {
+        use openshell_supervisor_control::proto::{NetworkPolicyRefusal, SandboxInstancePhase};
+        let failed = (SandboxInstancePhase::Failed as i32, false);
+        for refusal in [
+            NetworkPolicyRefusal::Unspecified,
+            NetworkPolicyRefusal::NotEnforced,
+            NetworkPolicyRefusal::Unverified,
+        ] {
+            let fixture = Fixture::new().await;
+            fixture.member("m1", "p1", false).await;
+            let route = fixture.fill("m1", "p1", 1).await.remove(0);
+            let sandbox = fixture.owner(&route).await.unwrap().sandbox_id;
+            let mut report = member_report(("m1", "p1", 1), &route, &sandbox, failed, 1);
+            report.status.network_policy_refusal = refusal.into();
+            let served = fixture.replica("gw-a");
+            served.serve_reports(vec![report]);
+            served.reconcile_once().await.unwrap();
+
+            // The supervisor leaves, and another one has room.
+            fixture.member("m1", "p1", true).await;
+            fixture.member("m2", "p2", false).await;
+            let pool = fixture.replica("gw-b");
+            pool.reconcile_once().await.unwrap();
+            let owner = fixture.owner(&route).await.unwrap().member_id;
+            if refusal == NetworkPolicyRefusal::Unspecified {
+                assert_eq!(owner, "m2");
+                continue;
+            }
+            assert_eq!(owner, "m1", "{refusal:?}");
+            // Its report still says why the launch failed.
+            let view = pool.controller.pool_view().unwrap();
+            let shown = view.reports[&route].network_policy_refusal();
+            assert_eq!(shown, refusal);
+        }
     }
 
     #[tokio::test]
