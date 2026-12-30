@@ -4116,6 +4116,31 @@ impl KubernetesComputeDriver {
         Ok(Some(node_supervisor_pod_affinity(&target)))
     }
 
+    /// Create or validate the policy that lets a shared supervisor check this
+    /// sandbox's egress.
+    async fn ensure_shared_egress_probe_policy(
+        &self,
+        namespace: &str,
+        names: &SandboxRuntimeNames,
+        sandbox_id: &str,
+        target: &SharedSupervisorTarget,
+        owner: OwnerReference,
+    ) -> Result<(), KubernetesDriverError> {
+        if !self.config.verify_network_policy {
+            return Ok(());
+        }
+        let policies = Api::namespaced(self.client.clone(), namespace);
+        let probe = shared_egress_probe_policy(
+            namespace,
+            names,
+            sandbox_id,
+            &target.namespace,
+            target.selector.clone(),
+            owner,
+        );
+        create_or_validate_sandbox_runtime_fence(&policies, &probe).await
+    }
+
     /// Create or validate this sandbox's egress allowance to the shared
     /// supervisor and return the stored coordinates bound into its evidence.
     async fn ensure_sandbox_runtime_shared_control_policy(
@@ -4127,17 +4152,8 @@ impl KubernetesComputeDriver {
         owner: OwnerReference,
     ) -> Result<VerifiedControlPolicy, KubernetesDriverError> {
         let policies: Api<NetworkPolicy> = Api::namespaced(self.client.clone(), namespace);
-        if self.config.verify_network_policy {
-            let probe = shared_egress_probe_policy(
-                namespace,
-                names,
-                sandbox_id,
-                &target.namespace,
-                target.selector.clone(),
-                owner.clone(),
-            );
-            create_or_validate_sandbox_runtime_fence(&policies, &probe).await?;
-        }
+        self.ensure_shared_egress_probe_policy(namespace, names, sandbox_id, target, owner.clone())
+            .await?;
         let expected = shared_control_policy(
             namespace,
             names,

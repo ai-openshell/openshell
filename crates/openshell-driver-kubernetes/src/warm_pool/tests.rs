@@ -3401,21 +3401,28 @@ async fn dedicated_warm_claim_persists_credentials_without_projecting_or_replaci
 /// A claim restores a missing policy before it activates, both when it is new
 /// and when a gateway resumes it. It never activates with a changed one.
 #[tokio::test]
-async fn dedicated_warm_claim_needs_the_egress_probe_policies() {
-    let cases = [0, 1].into_iter().flat_map(|probe| {
-        [false, true]
-            .into_iter()
-            .flat_map(move |changed| [false, true].map(|resumed| (probe, changed, resumed)))
-    });
+async fn a_warm_claim_needs_the_egress_probe_policies() {
+    let cases = ["namespace", "dedicated", "shared"]
+        .into_iter()
+        .flat_map(|probe| {
+            [false, true]
+                .into_iter()
+                .flat_map(move |changed| [false, true].map(|resumed| (probe, changed, resumed)))
+        });
     for case in cases {
         let (probe, changed, resumed) = case;
         let state = Arc::new(Mutex::new(State::default()));
-        let mut driver = dedicated_fixture(state.clone());
-        driver.config.sandbox_runtime.boundary_port = 5502;
+        let driver = if probe == "shared" {
+            fixture(state.clone())
+        } else {
+            let mut driver = dedicated_fixture(state.clone());
+            driver.config.sandbox_runtime.boundary_port = 5502;
+            driver
+        };
         let request = request();
         let prepared = driver.prepare_warm_runtime(&request).await.unwrap();
         let (api, object, record) = claim_object(&driver, &prepared.resource).await;
-        let sandbox = claiming_sandbox(&request, "logical-dedicated");
+        let sandbox = claiming_sandbox(&request, "logical-one");
         if resumed {
             state.lock().unwrap().lose_activation_response = true;
             driver
@@ -3430,13 +3437,12 @@ async fn dedicated_warm_claim_needs_the_egress_probe_policies() {
                 .unwrap_err();
             state.lock().unwrap().activated.clear();
         }
-        let policies = egress_probe_policies(
-            "openshell",
-            &record.names(),
-            &record.physical_id(),
-            OwnerReference::default(),
-        );
-        let name = policies[probe].metadata.name.as_deref().unwrap();
+        let names = record.names();
+        let name = match probe {
+            "namespace" => "openshell-sandbox-egress-probe",
+            "dedicated" => &names.egress_probe_policy,
+            _ => &names.shared_egress_probe_policy,
+        };
         let path =
             format!("/apis/networking.k8s.io/v1/namespaces/openshell/networkpolicies/{name}");
         let original = state.lock().unwrap().objects[&path].clone();
@@ -3463,7 +3469,7 @@ async fn dedicated_warm_claim_needs_the_egress_probe_policies() {
             assert_eq!(restored["spec"], original["spec"], "{case:?}");
             let owners = &restored["metadata"]["ownerReferences"];
             assert_eq!(owners, &original["metadata"]["ownerReferences"]);
-            if probe == 1 {
+            if probe != "namespace" {
                 assert_eq!(owners[0]["uid"], prepared.resource.uid);
             }
         }

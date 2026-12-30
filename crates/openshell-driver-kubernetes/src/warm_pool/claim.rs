@@ -414,22 +414,39 @@ impl KubernetesComputeDriver {
         api: &AgentSandboxApi,
         record: &Record,
         resource: &WarmRuntimeResource,
+        descriptor: &SandboxRuntimeDescriptor,
     ) -> Result<(), KubernetesDriverError> {
+        let namespace = resource.namespace.as_str();
         let names = record.names();
-        let supervisor = Api::<Pod>::namespaced(self.client.clone(), &resource.namespace)
-            .get_opt(&names.supervisor_pod)
-            .await
-            .map_err(KubernetesDriverError::from_kube)?;
-        if !supervisor.as_ref().is_some_and(checks_workload_egress) {
-            return Ok(());
-        }
         let owner = sandbox_runtime_sandbox_owner_reference(
             &resource.name,
             &resource.uid,
             &api.resource.api_version,
             false,
         );
-        self.ensure_egress_probe_policies(&resource.namespace, &names, &record.physical_id(), owner)
+        if self.shared_supervisor.is_some() {
+            if !descriptor.resource_claims.contains_key(EGRESS_CHECK_CLAIM) {
+                return Ok(());
+            }
+            let (_, target) = self.shared_supervisor_target().await?;
+            return self
+                .ensure_shared_egress_probe_policy(
+                    namespace,
+                    &names,
+                    &record.physical_id(),
+                    &target,
+                    owner,
+                )
+                .await;
+        }
+        let supervisor = Api::<Pod>::namespaced(self.client.clone(), namespace)
+            .get_opt(&names.supervisor_pod)
+            .await
+            .map_err(KubernetesDriverError::from_kube)?;
+        if !supervisor.as_ref().is_some_and(checks_workload_egress) {
+            return Ok(());
+        }
+        self.ensure_egress_probe_policies(namespace, &names, &record.physical_id(), owner)
             .await
     }
 
@@ -446,8 +463,8 @@ impl KubernetesComputeDriver {
         let [expected_workload, expected_supervisor] =
             self.sandbox_runtime_fences(namespace, &names);
         let control_name = record.control_policy_name(self.shared_supervisor.is_none());
-        if self.shared_supervisor.is_none() && self.config.verify_network_policy {
-            Box::pin(self.claim_probe_policies(api, record, resource)).await?;
+        if self.config.verify_network_policy {
+            Box::pin(self.claim_probe_policies(api, record, resource, descriptor)).await?;
         }
         let (workload, supervisor, control) = Box::pin(async {
             tokio::try_join!(
