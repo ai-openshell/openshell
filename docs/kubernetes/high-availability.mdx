@@ -976,7 +976,7 @@ the new topology.
 
 With `supervisor_topology: workspace` and `workspace_mode: managed`, the
 Kubernetes driver reconciles a dedicated shared supervisor pool inside each
-managed workspace namespace (`openshell-<gateway-id>-<workspace>`) instead of
+managed workspace namespace instead of
 deploying a release-wide supervisor workload. Each workspace's sandboxes connect
 only to the supervisor pool in their own namespace.
 

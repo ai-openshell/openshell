@@ -144,7 +144,9 @@ async fn expect_no_spiffe_access(cluster: &Cluster) -> Result {
 async fn client_credentials_uses_the_sandbox_identity(cx: &mut Context) -> Result {
     cx.expect_compute_driver("kubernetes").await?;
     let setup = Setup::client_credentials(cx).await?;
-    let sandbox = setup.registered_sandbox(cx, "client").await?;
+    // Sandbox names are limited to 19 characters, and `test-<run-id>-` uses 14,
+    // so the suffix can have at most 5.
+    let sandbox = setup.registered_sandbox(cx, "spc").await?;
     let identity = setup.spiffe_id(&sandbox);
     let exchanges = setup.tokens.exchanges();
     testkit::ensure!(

@@ -500,9 +500,11 @@ compute stop alone does not confirm that session cleanup finished.
 For a sandbox with `--restart-policy on-failure` or `always`, inspect
 `openshell sandbox get <name>` for the policy, exit code, restart count, and
 next restart time. `Last termination` keeps the latest result, such as an
-`OOMKilled` workload container, after a restart. On Kubernetes, `Error` with
-`PodFailed` resolves 30 seconds after the supervisor disconnects when
-Kubernetes reported that the agent container stopped; gateway logs show
+`OOMKilled` workload container, after a restart. On Kubernetes, a failed or
+evicted workload Pod's reason and message (for example `Evicted: ...`) appear
+in the `PodFailed` Ready message, the main-process result, and the last
+termination. `Error` with `PodFailed` resolves 30 seconds after the supervisor disconnects
+when Kubernetes reported that the agent container stopped; gateway logs show
 `Sandbox runtime terminated without a main-process result`.
 `Starting` can mean the gateway is waiting for backoff or
 for a replacement supervisor. Check gateway logs for stop or start errors if
@@ -1429,11 +1431,19 @@ next reconciliation pass. If restart still loses its supervisor, compare the
 Sandbox and Pod UIDs and identify which gateway or external driver process
 performed cleanup; the local mutation gate does not coordinate separate processes.
 
+Find the Sandbox resource by its workspace and sandbox labels. New shared-mode
+Sandbox resources and managed namespaces use hashed names. Managed namespaces
+also carry the workspace label. The driver checks the hashed and legacy names
+with named namespace reads and verifies the ownership labels. Managed namespace
+lifecycle needs namespace get, create, and delete permissions. Operator label
+discovery also needs namespace list and watch permissions.
+
 ```bash
+kubectl get sandbox -A -l 'openshell.ai/sandbox-workspace=<workspace>,openshell.ai/sandbox-name=<sandbox-name>'
 helm -n openshell get values openshell | grep -A3 sandboxServiceAccount
 kubectl -n <sandbox-namespace> get serviceaccount openshell-sandbox
 kubectl -n openshell get configmap openshell-config -o jsonpath='{.data.gateway\.toml}'
-kubectl -n <sandbox-namespace> get sandbox <sandbox-name> -o jsonpath='{.spec.template.spec.serviceAccountName}{"\n"}'
+kubectl -n <sandbox-namespace> get sandbox <sandbox-resource-name> -o jsonpath='{.spec.template.spec.serviceAccountName}{"\n"}'
 ```
 
 The Kubernetes driver creates a sandbox workload Pod and a separate, directly
@@ -1442,6 +1452,8 @@ Kubernetes NetworkPolicy in every sandbox namespace; the Kubernetes API cannot
 attest enforcement. Run sandboxes only in a trusted namespace
 where tenants cannot create Pods, copy OpenShell role labels, or read the
 bootstrap Secret.
+
+Dedicated supervisor Pods carry `OPENSHELL_MAIN_PROCESS_SPEC` in its `base64url:` transport form so kubelet environment expansion preserves literal shell dollar expressions. Stored JSON specs are encoded when the Pod is rendered, including during runtime recovery.
 
 The workload Pod runs `/openshell-sandbox`. It has no gateway credentials and
 no direct egress. One namespace-wide workload NetworkPolicy is created before
@@ -1474,7 +1486,7 @@ their current connection until replaced. Check the mode first when a sandbox
 never becomes ready, especially after changing images:
 
 ```bash
-kubectl -n <sandbox-namespace> get sandbox <sandbox-name> \
+kubectl -n <sandbox-namespace> get sandbox <sandbox-resource-name> \
   -o jsonpath='{.metadata.annotations.openshell\.ai/sandbox-runtime-control-connection}{"\n"}'
 kubectl -n <sandbox-namespace> get service os-boundary-<sandbox-id> -o jsonpath='{.spec.selector}{"\n"}'
 kubectl -n <sandbox-namespace> get service os-supervisor-<sandbox-id> -o jsonpath='{.spec.selector}{"\n"}'
@@ -1782,7 +1794,8 @@ Instead, the Kubernetes driver reconciles a per-workspace `ServiceAccount`,
 token `Secret`, `Service`, `Deployment`, `PodDisruptionBudget` (when
 `supervisor.podDisruptionBudget.enabled` is `true`), and same-namespace
 `NetworkPolicy` inside each managed workspace namespace
-(`openshell-<gateway-id>-<workspace>`). If a disabled budget or policy remains
+(new namespaces use a hashed `os-ws-v1-<hash>` name; older ones keep
+their readable name). If a disabled budget or policy remains
 after the gateway reconciles the workspace, check the ownership labels and
 the gateway's permission to delete that specific resource name.
 If workload connections to the runtime port fail after disabling the
@@ -1794,9 +1807,9 @@ Each supervisor's member ID is
 [per-workspace supervisor guide](https://docs.nvidia.com/openshell/latest/kubernetes/high-availability#run-one-supervisor-per-workspace).
 
 ```bash
-kubectl -n openshell-<gateway-id>-<workspace> get deployment,service,secret,pdb,networkpolicy,pod \
+kubectl -n <managed-workspace-namespace> get deployment,service,secret,pdb,networkpolicy,pod \
   -l openshell.ai/component=workspace-supervisor -o wide
-kubectl -n openshell-<gateway-id>-<workspace> logs deployment/<release>-supervisor --prefix --tail=200 \
+kubectl -n <managed-workspace-namespace> logs deployment/<release>-supervisor --prefix --tail=200 \
   | grep -E 'gateway accepted the supervisor host|could not open the supervisor host stream|gateway assignment stream failed'
 ```
 
@@ -2058,7 +2071,7 @@ credential failures.
 | OpenShift `<release>-supervisor` Deployment never creates pods after setting `supervisor_topology = "gateway"` (SCC `runAsUser`/`fsGroup` not in the namespace range) | `supervisor.podSecurityContext` defaults `runAsUser`, `runAsGroup`, and `fsGroup` to 65534, outside the namespace's assigned UID/GID ranges | `kubectl -n openshell get events --field-selector reason=FailedCreate`; compare with the `openshift.io/sa.scc.*` annotations from `oc describe ns openshell`; set `supervisor.podSecurityContext.runAsUser`, `.runAsGroup`, and `.fsGroup` to `null`, as `deploy/helm/openshell/ci/values-openshift-scc.yaml` does, and keep `runAsNonRoot` and `seccompProfile` |
 | Shared sandboxes stay `Starting` or report `unavailable` readiness with `supervisor_topology = "gateway"`, gateway logs say no shared supervisor host is connected | The `<release>-supervisor` Pod cannot reach or authenticate to the gateway: wrong `OPENSHELL_TLS_CA`, the `<release>-supervisor-token` Secret is missing or still empty (gateway logs `wrote the supervisor token Secret` once it has delivered a token; `no usable supervisor token` in the supervisor means it has not; right after a fresh install the kubelet can take about 90 seconds to project the written token into the already-ready Pod, so launches can be refused for no live pool member until the supervisor logs `gateway accepted the supervisor host`), or the gateway was deployed without TLS or without the sandbox-JWT signing key | `kubectl -n openshell logs deployment/<release>-supervisor` for `gateway accepted the supervisor host` or a refusal (a refusal or startup failure naming `OPENSHELL_SUPERVISOR_POOL_MEMBER_ID` or `_ADVERTISE_IP` means the Pod lacks its member identity; the chart sets them from the Pod name and IP); gateway logs for `supervisor host attached`, `wrote the supervisor token Secret`, or `failed to write the supervisor token Secret`; `kubectl -n openshell get secret <release>-supervisor-token -o jsonpath='{.metadata.annotations}'` shows the token expiry; the gateway refuses to start the topology without TLS or `gateway_jwt` |
 | A node supervisor logs `could not open the supervisor host stream` with `is not the node its identity token proves` (`supervisor_topology = "node"`) | The Pod's `OPENSHELL_SUPERVISOR_POOL_MEMBER_ID` is not its `spec.nodeName` | `kubectl -n openshell get pod <pod> -o jsonpath='{.spec.nodeName}'` and the Pod's `OPENSHELL_SUPERVISOR_POOL_MEMBER_ID` env |
-| A workspace supervisor fails to start or attach (`supervisor_topology = "workspace"`) | The gateway lacks cluster RBAC to reconcile `Deployment`/`Service`/`Secret`/`PodDisruptionBudget`/`NetworkPolicy` in `openshell-<gateway-id>-<workspace>`, an unmanaged resource with the supervisor name already exists in that namespace, or the supervisor Pod's workspace-scoped token/identity verification failed | Check gateway logs for workspace supervisor reconciliation or `TokenReview` refusals; run `kubectl -n openshell-<gateway-id>-<workspace> get deploy,svc,secret,netpol,pod -l openshell.ai/component=workspace-supervisor` and inspect supervisor logs for `gateway accepted the supervisor host` or `workspace` rejections |
+| A workspace supervisor fails to start or attach (`supervisor_topology = "workspace"`) | The gateway lacks cluster RBAC to reconcile `Deployment`/`Service`/`Secret`/`PodDisruptionBudget`/`NetworkPolicy` in the managed workspace namespace, an unmanaged resource with the supervisor name already exists in that namespace, or the supervisor Pod's workspace-scoped token/identity verification failed | Check gateway logs for workspace supervisor reconciliation or `TokenReview` refusals; run `kubectl -n <managed-workspace-namespace> get deploy,svc,secret,netpol,pod -l openshell.ai/component=workspace-supervisor` and inspect supervisor logs for `gateway accepted the supervisor host` or `workspace` rejections |
 | Create fails with `SandboxRuntimeLaunchFailed: <cause>` and the sandbox is deleted within 30 seconds, or a restart ends stopped (`supervisor_topology = "node"`). Gateway logs show `sandbox-runtime launch on the scheduled node failed; rolling back` (for example with `the shared supervisor "<node>" is not attached or has no room` when the node's supervisor is full), or, once `runtime_bootstrap_grace_seconds` passes, `the stale bootstrap will be rolled back` with `the workload Pod was not scheduled within <N>s` or `no supervisor attached on node <node> within <N>s`, and then `rolled back stale fail-closed sandbox-runtime bootstrap` (create) or `suspending stale sandbox-runtime restart bootstrap` (restart); until then the sandbox stays provisioning | The workload Pod stayed Pending, or the scheduler bound it to a node whose supervisor is missing, never attached, or full: a node taint (such as `nvidia.com/gpu` on GPU nodes) that sandbox tolerations cover and `supervisor.tolerations` doesn't, a node outside `supervisor.nodeSelector`, or a supervisor still rolling out | `kubectl -n <sandbox-namespace> describe pod <workload>` for scheduling events; `kubectl describe node <node>` for its taints; `kubectl -n openshell get pod -l app.kubernetes.io/component=supervisor -o wide` for a Running supervisor on that node; its log for `gateway accepted the supervisor host` |
 | Shared sandbox workloads terminate after a supervisor Pod or node failure (`sandbox-supervisor-recovery-expired`) | One supervisor replica (no member to fail over to), no live pool member took over, or the recovery timeout is shorter than detection plus takeover | `supervisor.replicas` and the `<release>-supervisor` PodDisruptionBudget; gateway `taking over a shared sandbox instance` logs; workload Pod `sandbox-supervisor-*` findings; `supervisor.recoveryTimeoutSeconds`. See "Shared supervisor high availability" in Step 6 |
 | Shared-sandbox grants fail with `code=unavailable stage=workload_identity` | The gateway cannot reach the SPIFFE Broker endpoint or obtain credentials from its CSI Workload API socket | Gateway logs for `dynamic token grant failed`; check Broker endpoint connectivity, the gateway's Workload API CSI mount and agent health |
@@ -2279,6 +2292,13 @@ an app domain need distinct gateway names; replicas of one installation share
 its name. Changing the mode or installation name requires fresh route
 installation before discovery can advertise the replacement.
 
+On PostgreSQL-backed gateways in readable mode, a service URL with a hashed
+label uses an indexed endpoint lookup on a cache miss. HTTP 503 with
+`Service route lookup temporarily unavailable` indicates a throttled or failed
+lookup. Retry the request and check database health if the response persists.
+Re-expose affected services after changing the gateway installation name to
+register their new hashed hostnames.
+
 When `enable_gateway_service_auth` is true, gateway-mediated service HTTP requests and
 WebSocket upgrades require configured gateway authentication and workspace user
 access with the app listener disabled or enabled. OIDC scope enforcement requires `sandbox:write` (or `openshell:all`),
@@ -2411,3 +2431,27 @@ The application Gateway listener derives its port from `app_listener.base_url`
 unless `proxy.gateway.port` overrides external port mapping. Check TLSRoute
 `v1` support (Standard Gateway API v1.5+); the chart falls back to `v1alpha2`
 only if cluster API discovery advertises that version alone.
+
+## Supervisor-owned sandbox logs
+
+Pre-session driver progress uses a shared database outbox, not the gateway's
+legacy log buffer. It retains at most 50 events of 8 KiB each per sandbox for
+one hour. Any gateway can serve this progress while the supervisor attaches.
+The supervisor imports and syncs the events before acknowledging handoff;
+database copies then expire after a one-minute grace period. Sandbox deletion
+cascades to the outbox. For missing startup progress, inspect database metrics
+with `object_type="sandbox_provisioning_event"`,
+`openshell_provisioning_journal_events_total{outcome}` and
+`openshell_provisioning_journal_handoffs_total{outcome}`. A journal `synced`
+handoff confirms disk persistence; ordinary forwarding metrics confirm queue
+admission only. Normal OCSF/tracing forwarding does not use the journal.
+
+Mirror recovery starts a new cursor space: restart observation without the old cursor after `OUT_OF_RANGE`. An intact local journal preserves its cursors. If history cannot open, supervision continues without structured history; inspect stderr and `openshell_supervisor_log_startup_failures_total`, and preserve the journal for operator recovery. Combined status/log watches warn on log failure and continue reporting provisioning status.
+
+`openshell logs` prefers retained gateway history populated by deprecated `PushSandboxLogs` ingestion, then reads from the owning dedicated or shared supervisor when gateway history is absent. An accepted legacy supervisor initializes empty gateway history, so reads are empty and watches wait for the first push after gateway restart or rollback; gateway-origin records can join immediately. Filters do not change the selected source, and a follow stream stays in one cursor space. Legacy gateway history is memory-only, bounded to 2,000 log lines and 50 events / 1 MiB per sandbox and 64 MiB per replica. Inspect `openshell_gateway_legacy_log_sandboxes`, `openshell_gateway_legacy_log_buffer_bytes` and `openshell_gateway_legacy_log_reads_total{operation}` to identify fallback use. An accepted supervisor supporting log retrieval retires its legacy buffer and fences late pushes; legacy rollback reopens ingestion. Restart retired watches without their old cursor. Gateway restart or capacity eviction also loses that history. Without gateway history, a missing supervisor returns `UNAVAILABLE`. Upgrade all gateways before supervisors and roll back supervisors first; new supervisors do not push to old gateways. Provisioning watches continue reporting status while log ownership is unavailable.
+
+Validate locally with the testkit task `mise run e2e:kubernetes:logging-compatibility` against an existing disposable Helm release. Set `OPENSHELL_TEST_KUBECONFIG`, `OPENSHELL_TEST_KUBE_NAMESPACE`, `OPENSHELL_TEST_KUBE_RELEASE`, and `OPENSHELL_TEST_DISPOSABLE_GATEWAY=1`, and select the gateway with `OPENSHELL_GATEWAY`. Run against dedicated and shared-supervisor fixtures to test supervisor history/follow/resume, legacy ingestion, gateway priority and filters. `mise run e2e:kubernetes:logging` runs the destructive testkit suite for gateway and supervisor restarts and mirror recovery on a disposable shared-supervisor release. These tasks do not provision a fixture; see `TESTING.md` for setup and container-restart hook requirements.
+
+Scrape each supervisor's `openshell_supervisor_sandboxes_managed` gauge for admitted sandbox count, including starting/removing instances until release and excluding unclaimed warm runtimes. Use `openshell_supervisor_log_written_records_total` and `openshell_supervisor_log_written_bytes_total` for live logging volume. Inspect gateway `openshell_log_forward_records_total{kind,outcome,stage,code}` with queue depth and in-flight gauges to locate forwarding pressure. `sent` means handed to the owning supervisor control-stream queue, without a receipt/storage acknowledgment. Compare it with supervisor `log_forward_received_total` and `log_records_total{origin="forwarded"}`. An `unconfirmed` peer-transport outcome may already have reached the supervisor; do not add forwarding failures, supervisor drops, and reader skips as unique losses. See the published [Metrics](https://docs.nvidia.com/openshell/latest/observability/metrics) guide and the gateway/supervisor README logging catalogs for collection and aggregation guidance.
+
+Inspect supervisor console output, its shorthand/OCSF files, and the history directory (default `/var/log/history/<sandbox-id>/`). The supervisor's `--log-dir` / `OPENSHELL_LOG_DIR` selects the shared root for native rotated files and the `history/` subdirectory in either dedicated or shared mode. Kubernetes history uses the supervisor Pod's emptyDir, retaining files across in-place container restarts but not Pod deletion. Docker, Podman, and VM persistence requires a compatible driver version from `ai-openshell/desktop` and its configured log mount. Verify the actual backing mount. `OPENSHELL_SUPERVISOR_LOG_SETTINGS` configures quotas, inactive retention, and mirror bounds. The sandbox memory mirror provides best-effort authenticated recovery; `[RECOVERED/UNVERIFIED]` records do not prove freshness or completeness. `--metrics-bind-address` optionally exposes `/metrics` on an operator-controlled interface. Use native compute-platform events for events emitted before supervisor attachment, and collect workload stdout/stderr separately. Gateway forwarding drops are counted by `openshell_log_forward_dropped_total{reason}`; supervisor read warnings also report local capture loss and reader lag. See the published Accessing Logs documentation for retention and collection limits.

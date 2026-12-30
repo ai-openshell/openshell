@@ -32,10 +32,11 @@ custom resources. It runs in-process with the gateway server and supports three
 workspace namespace modes via `workspace_mode`:
 
 - **Shared** (default): All sandboxes render into a single static namespace.
-  Resource names use `{workspace}--{name}` for collision avoidance.
+  New sandbox resources use deterministic hashed names.
 - **Managed**: The driver auto-creates/deletes a K8s namespace per workspace
-  (`openshell-{gateway_id}-{workspace_name}`) and creates a ServiceAccount in
-  each. On OpenShift, it leaves SCC annotations to the namespace allocator and
+  and creates a ServiceAccount in each. It reuses owned namespaces and uses
+  deterministic hashed names when it creates namespaces. On OpenShift, it
+  leaves SCC annotations to the namespace allocator and
   waits for the namespace's own MCS, UID-range, and supplemental-group
   annotations before provisioning sandbox resources. An existing namespace with
   a UID range but no MCS must be recreated so OpenShift can allocate a complete
@@ -554,7 +555,11 @@ scheduled on the node it claims as its pool member ID.
   The Sandbox's `openshell.ai/sandbox-runtime-node` annotation records the
   pinned node. The bootstrap Secret exists before the gate is removed; until the
   launch places the route, the supervisor refuses the runtime's dials and the
-  workload does not start.
+  workload does not start. If the kubelet terminally fails or evicts the
+  workload Pod, the driver replaces the controller's generic `Pod failed`
+  message in the `Ready=False/PodFailed` condition with the Pod's reason and
+  message (for example `Evicted: ...`). The reason stays `PodFailed`, so
+  restart and main-process handling are unchanged.
 - **Recovery and takeover.** Recovery reads the node annotation and skips a
   node-topology generation that lacks one. Placement, takeover, and recovery
   of a pinned instance only consider its own member, so a lost node
@@ -566,7 +571,8 @@ scheduled on the node it claims as its pool member ID.
 Set `workspace_mode = "managed"`, an HTTPS `grpc_endpoint` and
 `client_tls_secret_name` for the gateway CA. With `supervisor_topology = "workspace"`,
 the driver reconciles an isolated shared supervisor pool inside each managed workspace
-namespace (`openshell-{gateway_id}-{workspace}`). The driver binds pool members
+namespace. New namespaces use a hashed `os-ws-v1-<hash>` name; namespaces
+created by earlier versions keep their readable name. The driver binds pool members
 to workspaces (`bind_members_to_workspaces`) with member IDs of the form
 `<workspace>/<pod_name>`.
 

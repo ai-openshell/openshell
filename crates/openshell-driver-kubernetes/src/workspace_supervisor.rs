@@ -3,7 +3,7 @@
 //! Per-workspace shared supervisor provisioning and reconciliation for
 //! `supervisor_topology = "workspace"` in managed workspace mode.
 //!
-//! Each managed workspace namespace (`openshell-<gateway-id>-<workspace>`) gets
+//! Each managed workspace namespace gets
 //! its own supervisor `ServiceAccount`, workspace-scoped token `Secret`,
 //! `Service`, `Deployment`, optional `PodDisruptionBudget`, and same-namespace
 //! `NetworkPolicy`. The gateway scopes each supervisor token to its workspace.
@@ -41,7 +41,6 @@ use tracing::{debug, info};
 use crate::config::{
     KubernetesComputeConfig, KubernetesImagePullPolicy, SharedSupervisorConfig,
     WorkspaceSupervisorFsGroup, WorkspaceSupervisorPoolConfig, is_dns_1123_label,
-    managed_namespace,
 };
 use crate::driver::{
     KUBE_API_TIMEOUT, KubernetesComputeDriver, KubernetesDriverError, is_namespace_owned_by_gateway,
@@ -131,7 +130,9 @@ pub fn live_supervisor_workspace<'a>(
     {
         return None;
     }
-    if !is_dns_1123_label(workspace) || name != managed_namespace(gateway_id, workspace) {
+    if !is_dns_1123_label(workspace)
+        || !openshell_core::naming::is_managed_workspace_namespace(name, gateway_id, workspace)
+    {
         tracing::warn!(
             gateway_id,
             workspace,
@@ -707,7 +708,11 @@ impl KubernetesComputeDriver {
     ) -> Result<(), KubernetesDriverError> {
         // A restarted Sandbox can still carry labels from a different namespace.
         if !is_dns_1123_label(workspace)
-            || namespace != managed_namespace(&self.config.gateway_id, workspace)
+            || !openshell_core::naming::is_managed_workspace_namespace(
+                namespace,
+                &self.config.gateway_id,
+                workspace,
+            )
         {
             return Err(KubernetesDriverError::Precondition(format!(
                 "namespace {namespace} does not match managed workspace {workspace}"

@@ -462,8 +462,10 @@ impl GatewayPeerIdentityResolver for CachingGatewayPeerResolver {
 
 /// Live resolver for workspace-scoped shared supervisors. Verifies via
 /// Kubernetes `TokenReview` and live Pod GET that the presenting Pod lives in
-/// `openshell-{gateway_id}-{workspace}`, runs as `expected_service_account`,
-/// and carries all required workspace supervisor labels.
+/// the workspace's managed namespace, runs as `expected_service_account`, and
+/// carries all required workspace supervisor labels. New namespaces use the
+/// hashed name; namespaces created by earlier versions keep the readable
+/// legacy name, so both are accepted.
 pub struct LiveWorkspaceSupervisorIdentityResolver {
     client: kube::Client,
     verifier: PodTokenReviewVerifier,
@@ -492,9 +494,8 @@ impl LiveWorkspaceSupervisorIdentityResolver {
     }
 
     #[allow(clippy::result_large_err)]
-    fn expected_namespace(&self, workspace: &str) -> Result<String, AuthRejection> {
-        let namespace = format!("openshell-{}-{workspace}", self.gateway_id);
-        if !openshell_core::config::is_dns_label(&namespace) {
+    fn expected_namespaces(&self, workspace: &str) -> Result<Vec<String>, AuthRejection> {
+        if !openshell_core::config::is_dns_label(workspace) {
             return Err(reject(
                 AuthFailureReason::InvalidCredential,
                 Status::permission_denied(format!(
@@ -502,7 +503,18 @@ impl LiveWorkspaceSupervisorIdentityResolver {
                 )),
             ));
         }
-        Ok(namespace)
+        let mut namespaces = vec![openshell_core::naming::managed_workspace_namespace(
+            &self.gateway_id,
+            workspace,
+        )];
+        let legacy = openshell_core::naming::legacy_managed_workspace_namespace(
+            &self.gateway_id,
+            workspace,
+        );
+        if openshell_core::config::is_dns_label(&legacy) {
+            namespaces.push(legacy);
+        }
+        Ok(namespaces)
     }
 }
 
@@ -513,37 +525,52 @@ impl WorkspaceSupervisorIdentityResolver for LiveWorkspaceSupervisorIdentityReso
         workspace: &str,
         token: &str,
     ) -> Result<Option<ResolvedGatewayPeerIdentity>, AuthRejection> {
-        let expected_namespace = self.expected_namespace(workspace)?;
-        let pods_api: Api<Pod> = Api::namespaced(self.client.clone(), &expected_namespace);
-        self.verifier
-            .resolve_in_namespace(
-                &pods_api,
-                &expected_namespace,
-                Some(workspace),
-                "workspace supervisor",
-                token,
-            )
-            .await
+        for namespace in self.expected_namespaces(workspace)? {
+            let pods_api: Api<Pod> = Api::namespaced(self.client.clone(), &namespace);
+            if let Some(identity) = self
+                .verifier
+                .resolve_in_namespace(
+                    &pods_api,
+                    &namespace,
+                    Some(workspace),
+                    "workspace supervisor",
+                    token,
+                )
+                .await?
+            {
+                return Ok(Some(identity));
+            }
+        }
+        Ok(None)
     }
 
     async fn check_pod(&self, workspace: &str, name: &str, uid: &str) -> Result<(), Status> {
-        let namespace = self.expected_namespace(workspace).map_err(|e| e.status)?;
-        let pods: Api<Pod> = Api::namespaced(self.client.clone(), &namespace);
-        let pod = pods
-            .get_metadata_opt(name)
-            .await
-            .map_err(|_| Status::unavailable("could not verify workspace supervisor Pod"))?
-            .ok_or_else(|| Status::permission_denied("workspace supervisor Pod was deleted"))?;
-        // A new namespace cannot contain the original Pod, even if both names
-        // and the Pod IP are reused. Never retain the projected bearer token.
-        if pod.metadata.uid.as_deref() != Some(uid) || pod.metadata.deletion_timestamp.is_some() {
-            return Err(Status::permission_denied(
-                "workspace supervisor Pod is no longer current",
-            ));
+        let namespaces = self.expected_namespaces(workspace).map_err(|e| e.status)?;
+        for namespace in &namespaces {
+            let pods: Api<Pod> = Api::namespaced(self.client.clone(), namespace);
+            let Some(pod) = pods
+                .get_metadata_opt(name)
+                .await
+                .map_err(|_| Status::unavailable("could not verify workspace supervisor Pod"))?
+            else {
+                continue;
+            };
+            // A new namespace cannot contain the original Pod, even if both
+            // names and the Pod IP are reused. Never retain the projected
+            // bearer token past the Pod it was bound to.
+            if pod.metadata.uid.as_deref() != Some(uid)
+                || pod.metadata.deletion_timestamp.is_some()
+            {
+                continue;
+            }
+            return self
+                .verifier
+                .validate_labels(&pod.metadata, Some(workspace))
+                .map_err(|e| e.status);
         }
-        self.verifier
-            .validate_labels(&pod.metadata, Some(workspace))
-            .map_err(|e| e.status)
+        Err(Status::permission_denied(
+            "workspace supervisor Pod is no longer current",
+        ))
     }
 }
 
@@ -1081,6 +1108,7 @@ mod tests {
             "/openshell.v1.OpenShell/PeerReportEndpointStatus",
             "/openshell.v1.OpenShell/PeerGetSandboxProviderStatus",
             "/openshell.v1.OpenShell/PeerNotifyConfigUpdate",
+            "/openshell.v1.OpenShell/PeerForwardSandboxRecord",
         ] {
             assert!(matches!(
                 auth.authenticate(&headers, path).await.unwrap(),
@@ -1094,7 +1122,7 @@ mod tests {
                 .principal()
                 .is_none()
         );
-        assert_eq!(resolver.seen_tokens.lock().unwrap().len(), 5);
+        assert_eq!(resolver.seen_tokens.lock().unwrap().len(), 6);
     }
 
     fn identity() -> ResolvedGatewayPeerIdentity {
@@ -1251,6 +1279,13 @@ mod tests {
                             (200, value)
                         }
                     }
+                    // The hashed namespace name is tried first; this Pod
+                    // still lives in the legacy readable namespace.
+                    path if path.ends_with("/pods/sup-0") => (
+                        404,
+                        json!({"kind":"Status", "apiVersion":"v1", "code":404,
+                        "status":"Failure","reason":"NotFound","message":"deleted"}),
+                    ),
                     path => panic!("unexpected Kubernetes request {path}"),
                 };
                 Ok::<_, std::convert::Infallible>(

@@ -15,7 +15,6 @@
 
 mod auth;
 mod autoscaling;
-mod bus_sweeper;
 pub mod certgen;
 pub mod cli;
 mod compute;
@@ -32,6 +31,8 @@ mod gateway_ocsf;
 mod gateway_ring;
 mod grpc;
 mod http;
+mod legacy_logs;
+mod log_proxy;
 mod mcp;
 mod middleware;
 mod multiplex;
@@ -45,7 +46,9 @@ mod policy_analysis;
 pub(crate) mod policy_store;
 mod provider_profile_sources;
 mod provider_refresh;
+mod provisioning_journal;
 mod readiness;
+pub mod record_forwarder;
 mod reflection;
 mod refresh_commit;
 mod refresh_store;
@@ -67,7 +70,6 @@ pub mod test_support;
 mod tls;
 #[cfg(test)]
 pub(crate) mod tls_test_utils;
-pub mod tracing_bus;
 mod tracing_setup;
 mod watch_cursor;
 mod ws_tunnel;
@@ -331,10 +333,10 @@ pub use multiplex::{MultiplexService, MultiplexedService};
 pub use otel_tracing::gateway_trace_headers;
 use otel_tracing::supervisor_otlp_headers;
 pub use persistence::Store;
+use record_forwarder::SandboxRecordForwarder;
 use sandbox_index::SandboxIndex;
 use sandbox_watch::SandboxWatchBus;
 pub use tls::TlsAcceptor;
-use tracing_bus::TracingLogBus;
 
 pub(crate) struct ServerStartupConfig {
     pub config: Config,
@@ -379,7 +381,7 @@ pub struct ServerState {
     pub sandbox_watch_bus: SandboxWatchBus,
 
     /// In-memory bus for server process logs.
-    pub tracing_log_bus: TracingLogBus,
+    pub record_forwarder: SandboxRecordForwarder,
 
     /// In-memory anonymous telemetry accounting for active sandbox sessions.
     pub(crate) telemetry: telemetry::TelemetryState,
@@ -665,7 +667,7 @@ impl ServerState {
         compute: ComputeRuntime,
         sandbox_index: SandboxIndex,
         sandbox_watch_bus: SandboxWatchBus,
-        tracing_log_bus: TracingLogBus,
+        record_forwarder: SandboxRecordForwarder,
         supervisor_sessions: Arc<supervisor_session::SupervisorSessionRegistry>,
         oidc_cache: Option<Arc<auth::oidc::JwksCache>>,
     ) -> Self {
@@ -678,7 +680,7 @@ impl ServerState {
             compute,
             sandbox_index,
             sandbox_watch_bus,
-            tracing_log_bus,
+            record_forwarder,
             supervisor_sessions,
             oidc_cache,
             credentials,
@@ -702,7 +704,7 @@ impl ServerState {
         compute: ComputeRuntime,
         sandbox_index: SandboxIndex,
         sandbox_watch_bus: SandboxWatchBus,
-        tracing_log_bus: TracingLogBus,
+        record_forwarder: SandboxRecordForwarder,
         supervisor_sessions: Arc<supervisor_session::SupervisorSessionRegistry>,
         oidc_cache: Option<Arc<auth::oidc::JwksCache>>,
         credentials: credentials::CredentialRuntime,
@@ -718,7 +720,8 @@ impl ServerState {
         let compute = compute.with_child_sandboxes(config.enable_child_sandboxes);
         compute.configure_ssh_identities(credentials.clone());
         let service_route_index = Arc::new(service_routing::ServiceRouteIndex::new(
-            config.service_routing_discriminator().map(str::to_string),
+            config.name.clone(),
+            config.service_routing.service_hostname_format,
         ));
         compute.configure_service_route_index(Arc::clone(&service_route_index));
         let peer_endpoint = derive_peer_endpoint(&config);
@@ -744,7 +747,7 @@ impl ServerState {
             refresh,
             sandbox_index,
             sandbox_watch_bus,
-            tracing_log_bus,
+            record_forwarder,
             telemetry: telemetry::TelemetryState::new(),
             ssh_connections_by_token: Mutex::new(HashMap::new()),
             ssh_connections_by_sandbox: Mutex::new(HashMap::new()),
@@ -861,7 +864,7 @@ fn validate_peer_endpoint_scheme(config: &Config, peer_endpoint: &str) -> Result
 /// Returns an error if the server fails to start or encounters a fatal error.
 pub(crate) async fn run_server(
     startup: ServerStartupConfig,
-    tracing_log_bus: TracingLogBus,
+    record_forwarder: SandboxRecordForwarder,
     compute_drivers: ComputeDriverRegistry,
     metrics_recorder: Option<gateway_metrics::OtlpRecorder>,
 ) -> Result<()> {
@@ -1017,7 +1020,7 @@ pub(crate) async fn run_server(
         store.clone(),
         sandbox_index.clone(),
         sandbox_watch_bus.clone(),
-        tracing_log_bus.clone(),
+        record_forwarder.clone(),
         supervisor_sessions.clone(),
         shutdown_rx.clone(),
     )
@@ -1091,7 +1094,7 @@ pub(crate) async fn run_server(
         compute,
         sandbox_index,
         sandbox_watch_bus,
-        tracing_log_bus,
+        record_forwarder,
         supervisor_sessions,
         oidc_cache,
         credentials,
@@ -1418,11 +1421,18 @@ pub(crate) async fn run_server(
     // first snapshots observe the post-start backend state. Explicitly stopped
     // sandboxes remain stopped.
     ensure_default_workspace(&store).await?;
-    state
-        .service_route_index
-        .rebuild(&state.store)
-        .await
-        .map_err(|error| Error::config(format!("service routing index rebuild failed: {error}")))?;
+    if !service_routing::uses_indexed_fallback(
+        &store,
+        config.service_routing.service_hostname_format,
+    ) {
+        state
+            .service_route_index
+            .rebuild(&state.store)
+            .await
+            .map_err(|error| {
+                Error::config(format!("service routing index rebuild failed: {error}"))
+            })?;
+    }
     grpc::policy::validate_provider_composition_startup_preflight(&state)
         .await
         .map_err(|error| {
@@ -1595,11 +1605,6 @@ pub(crate) async fn run_server(
             store.clone(),
             state.sandbox_watch_bus.clone(),
             sandbox_watch::DEFAULT_STORE_POLL_INTERVAL,
-            shutdown_rx.clone(),
-        );
-        bus_sweeper::spawn(
-            store.clone(),
-            state.tracing_log_bus.clone(),
             shutdown_rx.clone(),
         );
     }
@@ -2863,7 +2868,7 @@ async fn build_compute_runtime(
     store: Arc<Store>,
     sandbox_index: SandboxIndex,
     sandbox_watch_bus: SandboxWatchBus,
-    tracing_log_bus: TracingLogBus,
+    record_forwarder: SandboxRecordForwarder,
     supervisor_sessions: Arc<supervisor_session::SupervisorSessionRegistry>,
     shutdown_rx: watch::Receiver<bool>,
 ) -> Result<ComputeRuntime> {
@@ -2955,6 +2960,15 @@ async fn build_compute_runtime(
             if supervisor_pool.is_some() && supervisor_host.is_none() {
                 return Err(Error::config(SUPERVISOR_POOL_WITHOUT_HOST));
             }
+            #[cfg(unix)]
+            if supervisor_host.is_some() {
+                let sandboxes = supervisor_pool_limits.max_pool_instances(1);
+                openshell_core::rlimit::warn_if_nofile_limit_below(
+                    sandboxes,
+                    GATEWAY_DESCRIPTORS_PER_SANDBOX,
+                    &format!("max_members_per_gateway x max_instances_per_member={sandboxes}"),
+                );
+            }
             match instance {
                 ComputeDriverInstance::InProcess(driver) => ComputeRuntime::from_driver(
                     registration.name,
@@ -2963,7 +2977,7 @@ async fn build_compute_runtime(
                     store,
                     sandbox_index,
                     sandbox_watch_bus,
-                    tracing_log_bus,
+                    record_forwarder,
                     supervisor_sessions,
                 )
                 .await
@@ -2986,7 +3000,7 @@ async fn build_compute_runtime(
                         store,
                         sandbox_index,
                         sandbox_watch_bus,
-                        tracing_log_bus,
+                        record_forwarder,
                         supervisor_sessions,
                     )
                     .await
@@ -3012,7 +3026,7 @@ async fn build_compute_runtime(
                 store,
                 sandbox_index,
                 sandbox_watch_bus,
-                tracing_log_bus,
+                record_forwarder,
                 supervisor_sessions,
             )
             .await
@@ -3109,6 +3123,12 @@ fn validate_compute_driver_config(
 const SUPERVISOR_POOL_WITHOUT_HOST: &str = "openshell.gateway.supervisor_pool tunes the shared \
      supervisor pool, but no compute driver hosts sandboxes on it; set the Kubernetes driver's \
      supervisor_topology = \"gateway\" or remove the table";
+
+/// Descriptors the gateway holds per sandbox on a shared supervisor in
+/// steady state: the sandbox's session connection, with headroom for client
+/// connections. A replica can hold more sessions while another fails over.
+#[cfg(unix)]
+const GATEWAY_DESCRIPTORS_PER_SANDBOX: u64 = 2;
 
 /// Refuse `[openshell.gateway.supervisor_pool]` unless the selected driver
 /// hosts sandboxes on the shared supervisor pool.
@@ -3744,7 +3764,7 @@ mod tests {
             compute,
             crate::sandbox_index::SandboxIndex::new(),
             crate::sandbox_watch::SandboxWatchBus::new(),
-            crate::tracing_bus::TracingLogBus::new(),
+            crate::record_forwarder::SandboxRecordForwarder::new(),
             Arc::new(crate::supervisor_session::SupervisorSessionRegistry::new()),
             None,
         ))

@@ -251,19 +251,24 @@ mod tests {
     // and the public/durable overlap remain unchanged.
     // The service backend HTTP version is part of both schemas. Legacy
     // endpoint records omit it and continue to use HTTP/1.1.
-    // Installation acknowledgements and peer discovery invalidation extend
-    // control protocols without changing durable schemas or discovery fields.
+    // Installation acknowledgements, peer discovery invalidation, and log
+    // relays extend control protocols without changing durable schemas.
+    // Deprecated PushSandboxLogs restores two public-only message roots;
+    // peer forwarding can identify legacy ingestion without changing storage.
     // The unused legacy lease message and envelope field are deprecated.
-    // Peer discovery notifications now carry an explicit workspace selector.
+    // Peer discovery notifications carry an explicit workspace selector.
+    // Main adds SandboxParent to the public and durable closures; logging
+    // preserves that ownership and the durable/overlap fingerprints.
     // JWT Bearer adds strategy 8 and profile fields 8 and 9. Public profiles
     // and durable refresh rows share the JwtBearerScopePlacement enum.
+    // Provisioning-event imports add a public-only relay operation.
     const PUBLIC_RPC_SCHEMA_SHA256: &str =
-        "459e70b2e59db27bfa3f01289acfe499bc0e5a13e17e6d8110afcd0539f82696";
+        "37102329aa7047ff7591a9d7e4c00d726bafa54cd9a2a2fd7c2f92233b9232c4";
     // The storage.v2 refresh root adds retired handles and the first mint's
     // provider revision. All fields from the prior root retain their wire tags.
     // Fields 119 and 120 pin the JWT audience and scope placement at configuration.
     const DURABLE_SCHEMA_SHA256: &str =
-        "b81c378907873a035fa1d896308b4cb7cbe27184b46fa4440c99e498fd3bcb35";
+        "be48ee152fc0b48fcdf7696fe340a48b5078cd47ab90f546e3e1fd272cc47641";
     const PUBLIC_DURABLE_OVERLAP_SHA256: &str =
         "8b97e8e6deadae118eb02155fc2c254e640acc2d38f769eeee4e062a6eabc7f6";
     // Encoded with the schema that omitted stable_placeholder. Keep these
@@ -310,7 +315,8 @@ mod tests {
         "openshell.v1.OpenShell/PeerReportEndpointStatus|.openshell.v1.ReportEndpointStatusRequest|.openshell.v1.ReportEndpointStatusResponse|false|false",
         "openshell.v1.OpenShell/PeerReportProviderReadiness|.openshell.v1.ReportProviderReadinessRequest|.openshell.v1.ReportProviderReadinessResponse|false|false",
     ];
-    const PEER_CONFIG_RPC_SIGNATURES: [&str; 1] = [
+    const PEER_NOTIFICATION_RPC_SIGNATURES: [&str; 2] = [
+        "openshell.v1.OpenShell/PeerForwardSandboxRecord|.openshell.v1.PeerForwardSandboxRecordRequest|.openshell.v1.PeerForwardSandboxRecordResponse|false|false",
         "openshell.v1.OpenShell/PeerNotifyConfigUpdate|.openshell.v1.PeerNotifyConfigUpdateRequest|.openshell.v1.PeerNotifyConfigUpdateResponse|false|false",
     ];
     // Synthetic SandboxSpec bytes with log level, provider, and command fields,
@@ -748,7 +754,7 @@ mod tests {
                 "peer owner RPC is missing or changed: {signature}"
             );
         }
-        for signature in PEER_CONFIG_RPC_SIGNATURES {
+        for signature in PEER_NOTIFICATION_RPC_SIGNATURES {
             assert!(
                 methods.iter().any(|method| method == signature),
                 "peer config RPC is missing or changed: {signature}"
@@ -758,7 +764,7 @@ mod tests {
             compiled_method_count,
             124 + PROVIDER_READINESS_RPC_SIGNATURES.len()
                 + PEER_OWNER_RPC_SIGNATURES.len()
-                + PEER_CONFIG_RPC_SIGNATURES.len()
+                + PEER_NOTIFICATION_RPC_SIGNATURES.len()
                 + isolation_methods.len()
                 + sandbox_protocol_methods.len()
                 + supervisor_host_methods.len(),
@@ -768,7 +774,7 @@ mod tests {
             methods.len(),
             92 + PROVIDER_READINESS_RPC_SIGNATURES.len()
                 + PEER_OWNER_RPC_SIGNATURES.len()
-                + PEER_CONFIG_RPC_SIGNATURES.len(),
+                + PEER_NOTIFICATION_RPC_SIGNATURES.len(),
             "inventory every public gateway RPC"
         );
         assert_eq!(
@@ -778,7 +784,7 @@ mod tests {
                 .count(),
             89 + PROVIDER_READINESS_RPC_SIGNATURES.len()
                 + PEER_OWNER_RPC_SIGNATURES.len()
-                + PEER_CONFIG_RPC_SIGNATURES.len()
+                + PEER_NOTIFICATION_RPC_SIGNATURES.len()
         );
         assert!(methods.iter().all(|method| !method.contains(".storage.")));
         assert!(
@@ -827,7 +833,7 @@ mod tests {
                 overlap_hash.as_str(),
             ),
             (
-                (374, 33),
+                (378, 34),
                 (105, 24),
                 (89, 24),
                 PUBLIC_RPC_SCHEMA_SHA256,
@@ -850,6 +856,7 @@ mod tests {
         assert_eq!(endpoint.protocol, "rest");
         assert!(!endpoint.forward_request_id);
         assert!(!endpoint.forward_trace_context);
+        assert!(!endpoint.allow_plaintext_credentials);
     }
 
     #[test]

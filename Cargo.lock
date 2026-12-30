@@ -5332,6 +5332,7 @@ dependencies = [
  "openshell-supervisor-control",
  "openshell-supervisor-middleware",
  "openshell-supervisor-middleware-builtins",
+ "openshell-supervisor-process",
  "opentelemetry",
  "opentelemetry_sdk",
  "petname",
@@ -5616,13 +5617,17 @@ dependencies = [
  "metrics-exporter-prometheus",
  "miette",
  "openshell-core",
+ "openshell-crypto",
  "openshell-isolation-interface",
  "openshell-ocsf",
  "openshell-ocsf-validate",
  "openshell-sandbox-backend",
+ "prost",
+ "prost-types",
  "rand 0.10.2",
  "russh",
  "rustix 1.1.6",
+ "serde",
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
@@ -5632,6 +5637,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid",
+ "zeroize",
 ]
 
 [[package]]
@@ -10145,9 +10151,9 @@ dependencies = [
 
 [[package]]
 name = "z3"
-version = "0.22.0"
+version = "0.25.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "602314e47f55c051a0844ae386f20fdb22a36d8475bea38a2c222eb411749f58"
+checksum = "ede7383c1d90b654ec09b15eb797b84fba67e35cde051daebd5d803a65c07ad0"
 dependencies = [
  "log",
  "z3-sys",
