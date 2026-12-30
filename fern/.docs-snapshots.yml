@@ -4,9 +4,9 @@ snapshots:
     source-sha: b7e820deebc382c32e5f0fb35ef3142f024d0747
     version: 0.1.15.dev51
   latest:
-    source-ref: 7cccb5afd881b06427c0aa0f053f8e429befd348
-    source-sha: 7cccb5afd881b06427c0aa0f053f8e429befd348
-    version: 0.1.14
+    source-ref: 8805a42d91ce1eb1f11c4a5ec88f86d38c96e0bf
+    source-sha: 8805a42d91ce1eb1f11c4a5ec88f86d38c96e0bf
+    version: 0.1.15
   v0.1.0:
     source-ref: 496ebba293f5cc2bb2753444dddd534f0b4aeb6a
     source-sha: 496ebba293f5cc2bb2753444dddd534f0b4aeb6a
@@ -71,3 +71,7 @@ snapshots:
     source-ref: 7cccb5afd881b06427c0aa0f053f8e429befd348
     source-sha: 7cccb5afd881b06427c0aa0f053f8e429befd348
     version: 0.1.14
+  v0.1.15:
+    source-ref: 8805a42d91ce1eb1f11c4a5ec88f86d38c96e0bf
+    source-sha: 8805a42d91ce1eb1f11c4a5ec88f86d38c96e0bf
+    version: 0.1.15
