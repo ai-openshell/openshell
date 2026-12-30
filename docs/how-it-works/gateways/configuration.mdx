@@ -1814,7 +1814,10 @@ resources in `service_namespace` (defaulting to the driver `namespace`) for
 ready `openshell-sandboxd` Pods. You can also configure `dns` or `static_nodes`
 instead of `service_name`. Use the opt-in umbrella chart
 `deploy/helm/openshell-sandboxd` to deploy the DaemonSet, headless Service,
-`EndpointSlice` RBAC, and gateway configuration together.
+`EndpointSlice` RBAC, and gateway configuration together. Set the umbrella chart's
+`sandboxd.updateStrategy.maxUnavailable` to a positive integer or a percentage
+such as `"20%"` to replace more node daemons concurrently during upgrades. The
+default is `1`; increasing it temporarily leaves more nodes without a ready daemon.
 
 A guest that reaches a supervisor replica other than its owner is redirected
 to the owner's Pod IP, and the node's guest fence drops any address that is not

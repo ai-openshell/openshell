@@ -3,6 +3,11 @@
 # Opt-in umbrella values for deploying OpenShell with `openshell-sandboxd` host
 # daemons (DaemonSet) and the in-process `sandboxd` node scheduler.
 
+sandboxd:
+  updateStrategy:
+    # -- Maximum unavailable sandboxd Pods during a rollout: a positive integer or percentage (for example, "20%"). Higher values replace more daemons concurrently.
+    maxUnavailable: 1
+
 nodeControl:
   # -- TCP port served by `openshell-sandboxd` over mutually authenticated TLS.
   port: 7700

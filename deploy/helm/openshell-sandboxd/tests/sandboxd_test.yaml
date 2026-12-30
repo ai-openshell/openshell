@@ -87,3 +87,47 @@ tests:
         matchRegex:
           path: data["sandboxd.toml"]
           pattern: 'allowed_supervisor_endpoints = \["10\.96\.239\.10:5500","10\.0\.1\.5:5500","10\.0\.2\.7:5500"\]'
+
+  - it: preserves one-at-a-time rollouts by default
+    asserts:
+      - template: templates/sandboxd-daemonset.yaml
+        documentIndex: 0
+        equal:
+          path: spec.updateStrategy.rollingUpdate.maxUnavailable
+          value: 1
+
+  - it: permits a fixed number of concurrent replacements
+    set:
+      sandboxd.updateStrategy.maxUnavailable: 12
+    asserts:
+      - template: templates/sandboxd-daemonset.yaml
+        documentIndex: 0
+        equal:
+          path: spec.updateStrategy.rollingUpdate.maxUnavailable
+          value: 12
+
+  - it: permits percentage-based concurrent replacements
+    set:
+      sandboxd.updateStrategy.maxUnavailable: "20%"
+    asserts:
+      - template: templates/sandboxd-daemonset.yaml
+        documentIndex: 0
+        equal:
+          path: spec.updateStrategy.rollingUpdate.maxUnavailable
+          value: "20%"
+
+  - it: rejects a rollout that cannot replace any daemon
+    set:
+      sandboxd.updateStrategy.maxUnavailable: 0
+    asserts:
+      - template: templates/sandboxd-daemonset.yaml
+        failedTemplate:
+          errorMessage: "sandboxd.updateStrategy.maxUnavailable must be a positive integer or a percentage from 1% to 100%"
+
+  - it: rejects percentages above one hundred
+    set:
+      sandboxd.updateStrategy.maxUnavailable: "101%"
+    asserts:
+      - template: templates/sandboxd-daemonset.yaml
+        failedTemplate:
+          errorMessage: "sandboxd.updateStrategy.maxUnavailable must be a positive integer or a percentage from 1% to 100%"

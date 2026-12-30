@@ -14,6 +14,15 @@ See [`crates/openshell-sandboxd/README.md`](../../../crates/openshell-sandboxd/R
 for prerequisites, node-control mTLS setup, guest kernel build instructions,
 and local `kind` deployment commands (`mise run sandboxd:dev:*`).
 
+## Rollout concurrency
+
+Set `sandboxd.updateStrategy.maxUnavailable` in your Helm values to a positive
+integer or a percentage such as `"20%"`. The default is `1`. For 215 eligible
+nodes, `"20%"` allows up to 43 sandboxd Pods to be unavailable at once. Increasing
+it can shorten upgrades but temporarily removes more node daemons from service;
+it does not guarantee a rollout duration or restart Kubernetes nodes.
+Keep the setting in the values supplied to subsequent upgrades.
+
 ## Values
 
 | Key | Type | Default | Description |
@@ -77,6 +86,7 @@ and local `kind` deployment commands (`mise run sandboxd:dev:*`).
 | openshell.server.extraVolumes[0].secret.secretName | string | `"openshell-sandboxd-client-tls"` |  |
 | openshell.supervisor.replicas | int | `2` |  |
 | openshell.supervisor.service.clusterIP | string | `"10.96.239.10"` |  |
+| sandboxd.updateStrategy.maxUnavailable | int | `1` | Maximum unavailable sandboxd Pods during a rollout: a positive integer or percentage (for example, "20%"). Higher values replace more daemons concurrently. |
 | supervisor.clusterIP | string | `"10.96.239.10"` | Fixed IPv4 ClusterIP assigned to the shared supervisor Service and allowlisted in every node's nftables guest fence. Must be within the cluster's service CIDR. |
 | supervisor.memberEndpoints | list | `[]` | Pool members' advertised runtime addresses (`IP:port`), allowlisted after the ClusterIP. A runtime that reaches a non-owner member through the ClusterIP is redirected to the owner's advertised address; without it in the fence, the runtime retries until kube-proxy picks the owner. List the same addresses after the ClusterIP in `openshell.gatewayConfig."openshell.drivers.kubernetes".sandboxd.supervisor_endpoints`. |
 | supervisor.runtimePort | int | `5500` | Routed Sandbox Protocol listener port on the shared supervisor Service. |
