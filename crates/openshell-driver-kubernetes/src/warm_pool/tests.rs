@@ -3399,20 +3399,23 @@ async fn dedicated_warm_claim_persists_credentials_without_projecting_or_replaci
 }
 
 /// A claim restores a missing policy before it activates, both when it is new
-/// and when a gateway resumes it. It never activates with a changed one.
+/// and when a gateway resumes it, even with the check turned off since. It never
+/// activates with a changed one.
 #[tokio::test]
 async fn a_warm_claim_needs_the_egress_probe_policies() {
-    let cases = ["namespace", "dedicated", "shared"]
-        .into_iter()
-        .flat_map(|probe| {
-            [false, true]
-                .into_iter()
-                .flat_map(move |changed| [false, true].map(|resumed| (probe, changed, resumed)))
-        });
+    let mut cases = Vec::new();
+    for probe in ["namespace", "dedicated", "shared"] {
+        for changed in [false, true] {
+            cases.extend(
+                [(false, false), (true, false), (true, true)]
+                    .map(|(resumed, turned_off)| (probe, changed, resumed, turned_off)),
+            );
+        }
+    }
     for case in cases {
-        let (probe, changed, resumed) = case;
+        let (probe, changed, resumed, turned_off) = case;
         let state = Arc::new(Mutex::new(State::default()));
-        let driver = if probe == "shared" {
+        let mut driver = if probe == "shared" {
             fixture(state.clone())
         } else {
             let mut driver = dedicated_fixture(state.clone());
@@ -3452,6 +3455,7 @@ async fn a_warm_claim_needs_the_egress_probe_policies() {
         } else {
             state.lock().unwrap().objects.remove(&path).unwrap();
         }
+        driver.config.verify_network_policy = !turned_off;
         let claimed = if resumed {
             let (_, pending, _) = claim_object(&driver, &prepared.resource).await;
             driver.finish_warm_claim(&api, &pending).await

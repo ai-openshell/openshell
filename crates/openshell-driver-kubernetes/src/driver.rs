@@ -4126,9 +4126,6 @@ impl KubernetesComputeDriver {
         target: &SharedSupervisorTarget,
         owner: OwnerReference,
     ) -> Result<(), KubernetesDriverError> {
-        if !self.config.verify_network_policy {
-            return Ok(());
-        }
         let policies = Api::namespaced(self.client.clone(), namespace);
         let probe = shared_egress_probe_policy(
             namespace,
@@ -4152,8 +4149,16 @@ impl KubernetesComputeDriver {
         owner: OwnerReference,
     ) -> Result<VerifiedControlPolicy, KubernetesDriverError> {
         let policies: Api<NetworkPolicy> = Api::namespaced(self.client.clone(), namespace);
-        self.ensure_shared_egress_probe_policy(namespace, names, sandbox_id, target, owner.clone())
+        if self.config.verify_network_policy {
+            self.ensure_shared_egress_probe_policy(
+                namespace,
+                names,
+                sandbox_id,
+                target,
+                owner.clone(),
+            )
             .await?;
+        }
         let expected = shared_control_policy(
             namespace,
             names,

@@ -406,9 +406,10 @@ impl KubernetesComputeDriver {
         result
     }
 
-    /// Restore or validate the policies behind a spare's egress check. A spare
-    /// that was prepared without the check needs none, so its claim can still be
-    /// cancelled or completed.
+    /// Restore or validate the policies behind a spare's egress check. The spare
+    /// decides whether it checks, not the current setting, which can have changed
+    /// since it was prepared. Without the check it needs no policy, so its claim
+    /// can still be cancelled or completed.
     async fn claim_probe_policies(
         &self,
         api: &AgentSandboxApi,
@@ -446,8 +447,11 @@ impl KubernetesComputeDriver {
         if !supervisor.as_ref().is_some_and(checks_workload_egress) {
             return Ok(());
         }
-        self.ensure_egress_probe_policies(namespace, &names, &record.physical_id(), owner)
-            .await
+        let policies = Api::namespaced(self.client.clone(), namespace);
+        for policy in egress_probe_policies(namespace, &names, &record.physical_id(), owner) {
+            create_or_validate_sandbox_runtime_fence(&policies, &policy).await?;
+        }
+        Ok(())
     }
 
     async fn claim_policies(
@@ -463,9 +467,7 @@ impl KubernetesComputeDriver {
         let [expected_workload, expected_supervisor] =
             self.sandbox_runtime_fences(namespace, &names);
         let control_name = record.control_policy_name(self.shared_supervisor.is_none());
-        if self.config.verify_network_policy {
-            Box::pin(self.claim_probe_policies(api, record, resource, descriptor)).await?;
-        }
+        Box::pin(self.claim_probe_policies(api, record, resource, descriptor)).await?;
         let (workload, supervisor, control) = Box::pin(async {
             tokio::try_join!(
                 policies.get(&names.workload_policy),
