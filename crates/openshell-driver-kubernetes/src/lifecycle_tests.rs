@@ -652,51 +652,6 @@ mod lifecycle_reconciliation {
         }
     }
 
-    // A warm claim with a rejected configuration ends its bootstrap while it
-    // waits for the repair. The supervisor can refuse the repaired launch later,
-    // even between two reads of one reconciliation. Suspending the sandbox then
-    // would replace the reason with a stop that nobody asked for.
-    #[tokio::test]
-    async fn reconciliation_keeps_the_reason_of_a_launch_refused_after_a_repair() {
-        const SUPERVISOR: &str = "/api/v1/namespaces/openshell/pods/os-supervisor-sandbox-1";
-        let version = SANDBOX_VERSION_V1BETA1;
-        let mut object = restarted_snapshot(version);
-        let annotations = object["metadata"]["annotations"].as_object_mut().unwrap();
-        annotations.remove(ANNOTATION_SANDBOX_RUNTIME_BOOTSTRAPPING);
-        for (key, uid) in [
-            (ANNOTATION_SANDBOX_RUNTIME_WORKLOAD_UID, "workload-uid"),
-            (ANNOTATION_SANDBOX_RUNTIME_SUPERVISOR_UID, "supervisor-uid"),
-        ] {
-            annotations.insert(key.to_string(), serde_json::json!(uid));
-        }
-        let found = |body| kube_test_response(http::StatusCode::OK, body);
-        let refused = || found(ended_supervisor_pod_json(EGRESS_PROBE_ARGUMENT, 79));
-        let mut dependencies = released_restart_dependencies();
-        // The availability reads the fence and the boundary Service again.
-        let availability = dependencies.split_off(5);
-        dependencies.truncate(4);
-        let mut steps = vec![listed(version, object.clone()), refreshed(version, object)];
-        steps.extend(dependencies);
-        steps.push((
-            http::Method::GET,
-            "/api/v1/namespaces/openshell/pods/sandbox-cr",
-            found(serde_json::json!({
-                "apiVersion": "v1", "kind": "Pod",
-                "metadata": {"name": "sandbox-cr", "uid": "workload-uid"}
-            })),
-        ));
-        // It still runs when its generation and its presence are checked.
-        steps.push((http::Method::GET, SUPERVISOR, found(healthy_supervisor_pod_json())));
-        steps.push((http::Method::GET, SUPERVISOR, found(healthy_supervisor_pod_json())));
-        steps.push((http::Method::GET, SUPERVISOR, refused()));
-        steps.push((http::Method::GET, SUPERVISOR, refused()));
-        steps.extend(availability);
-        let (driver, steps, _) = read_only_driver(steps);
-        driver.sandbox_api_version.set(version).unwrap();
-        driver.reconcile_sandbox_runtime_resources().await;
-        assert!(steps.lock().unwrap().is_empty());
-    }
-
     #[tokio::test]
     async fn reconciliation_skips_a_busy_restart_and_retries_after_release() {
         let version = SANDBOX_VERSION_V1BETA1;

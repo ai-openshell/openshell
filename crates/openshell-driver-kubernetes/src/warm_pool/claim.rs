@@ -29,8 +29,13 @@ pub(in crate::driver) fn requires_gateway_recovery(object: &DynamicObject) -> bo
 }
 
 pub(in crate::driver) fn claim_pending(object: &DynamicObject) -> bool {
+    annotation(object, CLAIM_COMPLETE) != Some("true") && runs_claimed_generation(object)
+}
+
+/// Whether the Sandbox still runs the spare it claimed when it was created.
+/// A restart replaces it.
+pub(in crate::driver) fn runs_claimed_generation(object: &DynamicObject) -> bool {
     annotation(object, CLAIM).is_some()
-        && annotation(object, CLAIM_COMPLETE) != Some("true")
         && annotation(object, RECORD)
             .and_then(|value| serde_json::from_str::<Record>(value).ok())
             .is_some_and(|record| {
