@@ -5,6 +5,7 @@ from unittest.mock import patch
 import run
 
 REPO = "org/Widget"
+META = {"full_name": REPO, "id": 9, "default_branch": "main"}
 ITEM = {
     "html_url": "https://github.com/org/Widget/issues/8",
     "number": 8,
@@ -55,9 +56,9 @@ class TestRun(unittest.TestCase):
 
     def test_report(self):
         self.call.side_effect = [
+            META,
             ITEM,
             PROFILE,
-            {"full_name": REPO, "id": 9, "default_branch": "main"},
             {"sha": "a" * 40},
             [[]],
             [],
@@ -75,8 +76,43 @@ class TestRun(unittest.TestCase):
         tid = start["issue_triage_requested"]["triage_id"]
         self.assertEqual(context["issue_contributor_context"]["triage_id"], tid)
         self.assertEqual(report["issue_triage_report"]["triage_id"], tid)
-        self.assertEqual(self.call.call_args_list[1].args[0][-1], REPO)
+        self.assertEqual(self.call.call_args_list[2].args[0][-1], REPO)
         self.assertNotIn("Private affiliation", str(self.call.call_args.args[1]))
+
+    def test_replaced_repository(self):
+        self.call.return_value = META | {"id": 10}
+        with self.assertRaises(ValueError):
+            self.execute()
+        self.call.assert_called_once_with(["gh", "api", f"repos/{REPO}"])
+        self.assertFalse(self.events)
+
+    def test_latest_comments(self):
+        pages = {
+            "1": [{"body": str(i)} for i in range(20)],
+            "2": [{"body": "correction"}],
+        }
+        results = iter(
+            [
+                META,
+                ITEM | {"comments": 21},
+                PROFILE,
+                {"sha": "a" * 40},
+                [[]],
+                [],
+                "report",
+            ]
+        )
+
+        def respond(cmd, data=None):
+            if "/comments?" in cmd[2]:
+                return pages[cmd[2].split("page=")[-1]]
+            return next(results)
+
+        self.call.side_effect = respond
+        self.execute()
+        evidence = self.call.call_args.args[1]["evidence"]
+        self.assertEqual(evidence["comments"], pages["1"][1:] + pages["2"])
+        self.assertTrue(evidence["older_comments_omitted"])
 
     def test_invalid_item(self):
         for changes in (
@@ -85,13 +121,13 @@ class TestRun(unittest.TestCase):
             {"html_url": "https://github.com/other/Widget/issues/8"},
             {"pull_request": {}},
         ):
-            self.call.return_value = ITEM | changes
+            self.call.side_effect = [META, ITEM | changes]
             with self.assertRaises(ValueError):
                 self.execute()
         self.assertEqual(self.events, [])
 
     def test_terminal_failure(self):
-        self.call.side_effect = [ITEM, PROFILE, RuntimeError("private error")]
+        self.call.side_effect = [META, ITEM, PROFILE, RuntimeError("private error")]
         with self.assertRaises(RuntimeError):
             self.execute()
         self.assertEqual(len(self.events), 3)

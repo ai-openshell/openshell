@@ -9,6 +9,8 @@ metadata:
 
 Wraps the [`triage-issue`](../triage-issue/SKILL.md) skill with context about the submitter for the maintainer reading the result.
 
+For a read-only sandbox preview, see the [issue triager](../../agents/triager/README.md).
+
 ## No arguments
 
 If `/triage-helper` was invoked with no arguments, reply with exactly this and end your turn:

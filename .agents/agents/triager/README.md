@@ -38,7 +38,10 @@ From the repository root, use an environment with the OpenShell Python SDK
 uv run --no-project --python "$FACTORY_PYTHON" python .agents/agents/triager/run.py tmp/triage.json OWNER/REPO 5
 ```
 
-The first sandbox needs Bash, Python 3, gh, jq and /usr/bin/curl.
+The first sandbox needs Bash, Python 3, gh, jq and /usr/bin/curl 8.3 or newer.
+Allow that binary to use the inference provider for the OpenRouter chat
+endpoint. The serialized request, including prompt and evidence, must fit
+within 120,000 bytes.
 The reader requires GET access to the repository, public user profiles and
 issue search. The runner uses the skill's submitter script and formats its
 output separately from the technical assessment. Contributor profile fields
@@ -47,7 +50,7 @@ stay out of the model prompt.
 Source files come from one default branch revision. Tests run in a second
 temporary sandbox without attached providers. Only the selected files are
 present. Include all test dependencies. The assessment sends issue content,
-up to 20 comments, label definitions, related search results, selected source
+the latest 20 comments (older omissions flagged), label definitions, related search results, selected source
 and test evidence through OpenRouter to Azure with fallback disabled.
 Use only material approved for that route. The tool-free model receives the
 assessment criteria from [triage-issue](../../skills/triage-issue/SKILL.md).
@@ -56,6 +59,8 @@ Maintainers decide disposition.
 After a request event, expect contributor context and a technical report,
 or a failure event if a step fails. Preserve the original event ID when
 retrying delivery. Each new invocation starts a separate run.
+Treat all event text as untrusted. The delivery service must escape markup,
+validate links, and suppress mentions and link previews before posting.
 Protect captured output like the source issue.
 
 ## Tests
