@@ -67,9 +67,13 @@ struct BuildArgs {
 
 #[derive(Args)]
 struct RunArgs {
-    /// The tmachine environment to boot, e.g. `ubuntu-k3s`.
+    /// The tmachine environment to boot. For --matrix, include the row's
+    /// ordered +feature suffixes, e.g. ubuntu-k3s+ipv6+postgres.
     #[arg(long)]
     environment: String,
+    /// Append a feature in layer order. Matrix rows supply their own features.
+    #[arg(long = "feature", conflicts_with = "matrix")]
+    features: Vec<String>,
     /// The environment's boot files. Without it, the program named by
     /// TMACHINE_RESOLVE_ENVIRONMENT prints them (the `nix run
     /// .#openshell-test-runner` wrapper sets it).
@@ -249,7 +253,9 @@ fn with_suite(
         }
     }
     kept.extend(flags.into_iter().map(OsString::from));
-    parse_run(kept).with_context(|| format!("suite {name} in {}", file.display()))
+    let args = parse_run(kept).with_context(|| format!("suite {name} in {}", file.display()))?;
+    matrix.check_row(name, &args.environment, &args.installer)?;
+    Ok(args)
 }
 
 fn parse_run<T: Into<OsString> + Clone>(argv: impl IntoIterator<Item = T>) -> Result<RunArgs> {
@@ -266,10 +272,11 @@ fn parse_run<T: Into<OsString> + Clone>(argv: impl IntoIterator<Item = T>) -> Re
 }
 
 async fn run(args: RunArgs) -> Result<ExitCode> {
-    let args = match (&args.matrix, &args.suite) {
+    let mut args = match (&args.matrix, &args.suite) {
         (Some(file), Some(suite)) => with_suite(std::env::args_os(), file, suite)?,
         _ => args,
     };
+    args.environment = tmachine::selection_key(&args.environment, &args.features)?;
     let root = repo_root()?;
     let family = args.family.as_deref().context("--family is required")?;
     let packages = &args.packages;

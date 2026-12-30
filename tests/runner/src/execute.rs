@@ -19,7 +19,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
 use tmachine::config::Config;
-use tmachine::{EnvironmentDisk, Session};
+use tmachine::{ResolvedEnvironment, Session};
 
 use crate::bundle::{Bundle, Kind, PROFILE, PROGRAM_BINARY, READY_BINARY};
 use crate::disruption::Disruption;
@@ -194,10 +194,9 @@ async fn provision(
     environment_dir: Option<&Path>,
     installer: &str,
 ) -> Result<Session> {
-    let environment = config.environment(environment)?;
     let installer = config.installer(installer)?;
-    let env_disk = EnvironmentDisk::resolve(&environment.name, environment_dir).await?;
-    Session::up(&env_disk, environment, installer).await
+    let resolved = ResolvedEnvironment::resolve(config, environment, environment_dir).await?;
+    Session::up(&resolved.disk, &resolved.environment, installer).await
 }
 
 /// Create the results directory, and remove an earlier run's results so they

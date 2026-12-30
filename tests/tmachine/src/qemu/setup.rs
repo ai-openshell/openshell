@@ -15,8 +15,8 @@ use super::layer::{hash_file, hash_files};
 /// directory, given its name (see [`EnvironmentDisk::resolve`]).
 pub const RESOLVE_ENVIRONMENT: &str = "TMACHINE_RESOLVE_ENVIRONMENT";
 
-/// An environment's boot files, prepared by the caller (the Nix wrappers
-/// build `tmachine-envs.<environment>`): the distro disk, kernel and initrd,
+/// An environment's boot files, prepared by the caller or Nix resolver:
+/// the distro disk, kernel and initrd,
 /// the first-boot layers, and an optional read-only image inputs disk.
 #[derive(Clone, Debug)]
 pub struct EnvironmentDisk {
@@ -87,8 +87,7 @@ impl EnvironmentDisk {
 
     /// Use `dir` if given; otherwise run the program named by
     /// [`RESOLVE_ENVIRONMENT`] with the environment's name as its only
-    /// argument and use the directory it prints. The Nix wrappers set it to
-    /// a script that builds `tmachine-envs.<environment>`.
+    /// argument and use the directory it prints.
     pub async fn resolve(environment: &str, dir: Option<&Path>) -> Result<Self> {
         if let Some(dir) = dir {
             return Self::open(dir);

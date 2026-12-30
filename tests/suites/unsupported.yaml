@@ -10,7 +10,7 @@
 #   - test: conformance::<module>::<name>
 #     issue: https://github.com/ai-openshell/openshell/issues/<n>
 #     environments:
-#       - ubuntu-k3s-postgres/k3s-ha   # a tmachine row: <environment>/<installer>
+#       - ubuntu-k3s+postgres/k3s-ha   # a tmachine row: <environment>/<installer>
 #       - kubernetes          # a host lane: kubernetes
 #
 # Each linked issue must have the state:frozen label so the stale bot won't
@@ -25,7 +25,7 @@
 - test: kubernetes_spire_node_local::node_local_broker_follows_the_gateway_across_nodes
   issue: https://github.com/ai-openshell/openshell/issues/6249
   environments:
-    - ubuntu-k3s-spire-node-local/k3s-spire-node-local
+    - ubuntu-k3s+spire-node-local+postgres/k3s-spire-node-local
 
 # One supervisor per node needs two nodes or more to show that each sandbox
 # stays on its own node's supervisor.
@@ -51,4 +51,4 @@
 - test: make::make_builds_a_c_program
   issue: https://github.com/ai-openshell/openshell/issues/4102
   environments:
-    - ubuntu-k3s-workloads/k3s
+    - ubuntu-k3s+workloads/k3s

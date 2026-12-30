@@ -22,7 +22,25 @@ A test VM uses a read-only distro disk and up to two writable qcow2 overlays:
 
 ### 2. One environment, one Nix derivation
 
-An environment is a base plus a list of layers, such as `ubuntu-k3s-keycloak`. The plain `ubuntu` and `fedora` environments are the stock distro and the boot layers only, with no runtime or other packages, for testing that installing OpenShell's packages pulls in their dependencies (the stock Fedora image ships Podman). `config.nix` makes each one a derivation, `tmachine-envs.<name>`, which:
+An environment can supply default features. Append others at invocation time
+with `--feature` on `setup`, `install`, `test` or an ad hoc runner `run`.
+These requests compose the same layers, images and hooks:
+
+```shell
+nix run .#tmachine -- setup ubuntu-k3s-spire --feature additional-ca
+nix run .#tmachine -- setup ubuntu-k3s --feature spire --feature additional-ca
+```
+
+In `ci-matrix.yaml`, use `environment: ubuntu-k3s-spire` and
+`features: [additional-ca]`. The runner passes `ubuntu-k3s-spire+additional-ca`
+to CI and uses that spelling for exact row and unsupported-test lookup.
+Defaults come first. Order matters; applying a feature twice, including through
+a composite feature, fails. Resolve all features before first boot. K3s imports
+fixture images such as PostgreSQL from `inputs.ext4`; workload archives such as
+`e2e-make` remain installer inputs and `none` skips their image hooks.
+
+The plain `ubuntu` and `fedora` environments use the stock distro and boot layers
+only. Nix builds a media derivation for each requested combination which:
 
 1. links the cached distro disk, kernel, initrd, root arguments and optional inputs disk;
 2. combines the selected file layers in order into `layers.tar` using `bsdtar`, then adds missing directories and SELinux relabel rules;
@@ -36,7 +54,7 @@ The derivation doesn't depend on tmachine itself, so editing tmachine doesn't re
 
 `nix run .#tmachine -- test <environment> <installer> <testsuite>`:
 
-1. **Setup.** tmachine boots the directory given as `--environment-dir`, or else runs the program named by `TMACHINE_RESOLVE_ENVIRONMENT` with the environment's name and uses the directory it prints; the binary makes no git or Nix calls. The `nix run .#tmachine` and `.#openshell-test-runner` wrappers set it to a script that runs `nix build <repository root>#tmachine-envs.<environment>` (a no-op once built). `nix run .#tmachine -- setup <environment>` prints the directory.
+1. **Setup.** `TMACHINE_RESOLVE_ENVIRONMENT` prints the boot directory. The Nix wrappers build named outputs from `tmachine-envs` and compose additions with `tmachine-select`. For additions, the resolver also supplies the install hooks in `selection.json`; `--environment-dir` must point to that same resolver output. Without additions, a supplied directory uses the named environment's hooks from the trusted config.
 2. **Install.** Boot a writable overlay of the distro disk. Before systemd starts, `scripts/layer-init.sh` verifies the read-only archive against the digest on the kernel command line, extracts it with numeric owners and xattrs, and writes the digest to `/etc/tmachine-layers`. The host checks that marker over SSH before accepting `tmachine-ready.target`. Ansible installs OpenShell, then tmachine powers off and caches the overlay by environment identity, backing path, playbooks, inputs and variables.
 3. **Session.** Boot a disposable overlay of the install disk without attaching the archive. With installer `none`, the session boots directly over the distro disk and applies the archive itself. After the marker and readiness checks, run the testsuite or open a shell.
 
@@ -59,7 +77,7 @@ After SSH comes up, tmachine runs `sudo systemctl start tmachine-ready.target`. 
 
 ### 5. CI
 
-When CI has a Cachix write token, `Build tmachine` compiles `tmachine` and `openshell-test-runner-prebuilt` (the runner without the Rust toolchains) once and pushes them to Cachix. Otherwise jobs build missing tools themselves. Each matrix job then runs `nix build .#openshell-test-runner-prebuilt`, `nix build .#tmachine-envs.<environment>` (only that environment's pieces, plus a local archive) and `openshell-test-runner run --bundle ...`. `setup-nix` pushes everything a job builds to Cachix except the `tmachine-env-` directories, the package-manager layers' builder disks, and container images, the k3s airgap bundle and the inputs disks built from them. Boot smoke rows (`tmachine-boot-smoke` in `branch-e2e.yml`) boot each base the k3s rows don't use (`ubuntu`, `fedora`, `ubuntu-docker-rootful`, `fedora-podman-rootful`, `fedora-podman-rootless`) with installer `none` and the `boot` testsuite, which checks readiness and, on Fedora, SELinux again. Building them pushes their distro bases and package-manager layers to Cachix for `ai-openshell/desktop`, which reads the cache without a token. tmachine uses nixpkgs' headless `qemu_test`, about half the download of the default QEMU.
+When CI has a Cachix write token, `Build tmachine` compiles `tmachine` and `openshell-test-runner-prebuilt` (the runner without the Rust toolchains) once and pushes them to Cachix. Otherwise jobs build missing tools themselves. Each matrix job then runs `nix build .#openshell-test-runner-prebuilt`, `nix run .#tmachine -- setup <selection>` and `openshell-test-runner run --bundle ...`. `setup-nix` pushes everything a job builds to Cachix except the `tmachine-env-` directories, the package-manager layers' builder disks, and container images, the k3s airgap bundle and the inputs disks built from them. Boot smoke rows (`tmachine-boot-smoke` in `branch-e2e.yml`) boot each base the k3s rows don't use (`ubuntu`, `fedora`, `ubuntu-docker-rootful`, `fedora-podman-rootful`, `fedora-podman-rootless`) with installer `none` and the `boot` testsuite, which checks readiness and, on Fedora, SELinux again. Building them pushes their distro bases and package-manager layers to Cachix for `ai-openshell/desktop`, which reads the cache without a token. tmachine uses nixpkgs' headless `qemu_test`, about half the download of the default QEMU.
 
 ## Design notes
 
@@ -143,7 +161,12 @@ A repository on [flake-parts](https://flake.parts) imports core's module and lis
 }
 ```
 
-The module sets `legacyPackages.tmachine-envs` (which the wrappers build on demand) and `packages.tmachine`, `openshell-test-runner`, `openshell-test-runner-prebuilt` and `openshell-test-matrix`, built with core's nixpkgs. Desktop pulls base layers from core's Cachix and builds its feature layers locally. A feature that can't run on its base, or a misspelled name, fails at evaluation with a message naming it.
+The module exports named disks under `legacyPackages.tmachine-envs` and the
+selection function `legacyPackages.tmachine-select`. It builds `packages.tmachine`,
+`openshell-test-runner`, `openshell-test-runner-prebuilt` and `openshell-test-matrix`
+with core's nixpkgs. Desktop pulls base layers from core's Cachix and builds its
+feature layers locally. Use letters, digits, hyphens and underscores for names;
+`+` separates a request's components.
 
 For `openshell-test-runner build`, select `guest = inputs.openshell.lib.${system}.tmachine.toolchains."${pkgs.stdenv.hostPlatform.parsed.cpu.name}-musl"` in `perSystem`. Set `tmachine.runner.runtimeEnv = guest.env;` and `tmachine.runner.runtimeInputs = [ (rustToolchain.override { targets = [ guest.target ]; }) ];` using your repository's Rust toolchain.
 
@@ -240,7 +263,7 @@ Implementation fields go beside `name` for universal features or inside the sele
 1. Add `tests/tmachine/features/<feature>.nix`, or `features/<feature>/default.nix` with its config files and scripts beside it (read them with `builtins.readFile ./<file>`). It's a function of `{ pkgs, tmachineLib, muslTarget, ... }` returning the attrset (or a list of them, as `oidc` adds `keycloak`).
    - Spec helpers for `files` and `units`: `testEnvFile "<name>" { ... }` (publishes `OPENSHELL_TEST_*` variables to tests), `gatewayOverrideFile "<name>" ''<toml>''` (gateway settings that aren't driver settings), `unit { ... }` (systemd units; add `requiredBy = [ "tmachine-ready.target" ]` and make the unit active only once usable), `homeDirs`, `containerFile` (an SELinux label containers can read).
    - Use only `tmachineLib`, so the feature works from another repository as is. Run `git add` on new files so Nix flakes can see them.
-2. Core builds `ubuntu-k3s-<feature>` for each feature automatically. Reference the environment in `tests/suites/ci-matrix.yaml`.
+2. Add `features: [<feature>]` to a row in `tests/suites/ci-matrix.yaml`. Downstream flakes can register their own definitions under `perSystem.tmachine.features.<name>` and keep inline defaults in named environments.
 
 ### k3s installer prerequisites
 
@@ -248,17 +271,17 @@ Use the environment selected in `tests/suites/ci-matrix.yaml`. Each environment 
 
 | Environment | Fixtures | Installers |
 |---|---|---|
-| `ubuntu-k3s-postgres` | PostgreSQL | `k3s-ha`, `k3s-shared-supervisor-ha`, `k3s-session-migration` |
-| `ubuntu-k3s-ipv6-postgres` | IPv6 and PostgreSQL | `k3s-ha` |
-| `ubuntu-k3s-regcred` | Image pull Secret | Managed workspaces and naming upgrades |
-| `ubuntu-k3s-app-listener-tls` | Wildcard TLS Secret and test CA | App listeners |
-| `ubuntu-k3s-envoy` | Listener TLS, Envoy Gateway and GatewayClass | Both `k3s-service-router-envoy` variants |
-| `ubuntu-k3s-corporate-proxy` | Node proxy, cluster DNS, credentials and CA | `k3s-corporate-proxy` |
-| `ubuntu-k3s-openbao` | OpenBao with persistent storage, static unseal and Kubernetes auth | `k3s-credentials-vault` |
+| `ubuntu-k3s+postgres` | PostgreSQL | `k3s-ha`, `k3s-shared-supervisor-ha`, `k3s-session-migration` |
+| `ubuntu-k3s+ipv6+postgres` | IPv6 and PostgreSQL | `k3s-ha` |
+| `ubuntu-k3s+regcred` | Image pull Secret | Managed workspaces and naming upgrades |
+| `ubuntu-k3s+app-listener-tls` | Wildcard TLS Secret and test CA | App listeners |
+| `ubuntu-k3s+envoy+app-listener-tls` | Listener TLS, Envoy Gateway and GatewayClass | Both `k3s-service-router-envoy` variants |
+| `ubuntu-k3s+corporate-proxy` | Node proxy, cluster DNS, credentials and CA | `k3s-corporate-proxy` |
+| `ubuntu-k3s+openbao` | OpenBao with persistent storage, static unseal and Kubernetes auth | `k3s-credentials-vault` |
 | `ubuntu-k3s-spire` | SPIRE server, agents, CSI driver and Broker Service | `k3s-spire`, `k3s-spire-dedicated` |
-| `ubuntu-k3s-spire-additional-ca` | SPIRE and the test CA for HTTPS token refresh at `host.openshell.internal` | `k3s-spire` for `features/provider-token-exchange` |
-| `ubuntu-k3s-spire-node-local` | SPIRE without the Broker Service, plus PostgreSQL | `k3s-spire-node-local` |
-| `ubuntu-k3s-autoscaling` | PostgreSQL, KEDA, Prometheus and scrape policy | `k3s-autoscaling` |
+| `ubuntu-k3s-spire+additional-ca` | SPIRE and the test CA for HTTPS token refresh at `host.openshell.internal` | `k3s-spire` for `features/provider-token-exchange` |
+| `ubuntu-k3s+spire-node-local+postgres` | SPIRE without the Broker Service, plus PostgreSQL | `k3s-spire-node-local` |
+| `ubuntu-k3s+autoscaling+postgres` | PostgreSQL, KEDA, Prometheus and scrape policy | `k3s-autoscaling` |
 
 Anyone with access to cached layers can read the disposable listener, proxy and OpenBao keys. OpenBao generates the root token in the guest on first boot. The service router image and its discovery credentials stay with the installer.
 

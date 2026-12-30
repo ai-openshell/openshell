@@ -10,14 +10,14 @@ workload checks that a tool users run actually works.
 
 Each tool has its own image, built from `<tool>/` and listed in
 [`tests/workload/images.nix`](../../../workload/README.md) as `e2e-<tool>`.
-The tmachine `ubuntu-k3s-workloads` environment loads the images built from
+The tmachine `ubuntu-k3s+workloads` environment loads the images built from
 the checkout.
 
 ## Running it
 
 ```shell
 nix run .#openshell-test-runner -- run --matrix tests/suites/ci-matrix.yaml \
-  --suite features/workloads --environment ubuntu-k3s-workloads --installer k3s
+  --suite features/workloads --environment ubuntu-k3s+workloads --installer k3s
 ```
 
 Against your own gateway, the tests use the published images:

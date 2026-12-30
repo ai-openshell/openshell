@@ -33,10 +33,11 @@ In [ci-matrix.yaml](../suites/ci-matrix.yaml):
 1. Reuse a suite or define its `family` and optional `package` under `suites`.
    `test_threads` defaults to 1. `test_timeout` sets seconds per test (default
    120, below the 45-minute run limit). Programs use a fixed 15-minute limit.
-2. Register new installers under `installers`. Add the suite, environment and
-   installer under `rows`. CI runs one job per row.
-3. Check the row appears below. A successful `run --matrix` alone only checks
-   the suite settings, not whether CI schedules that combination.
+2. Register new installers under `installers`. Add the suite, environment,
+   optional ordered `features` and installer under `rows`. CI runs one job per row.
+3. Check the row appears below. For `run --matrix`, copy the exact `environment`
+   printed by `matrix`, including `+feature` suffixes. For an ad hoc run, use
+   `--family` and repeat `--feature` in the order you want.
 
 ```shell
 nix run .#openshell-test-runner -- matrix --file tests/suites/ci-matrix.yaml

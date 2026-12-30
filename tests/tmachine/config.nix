@@ -71,7 +71,7 @@ let
       ;
     inherit (layers) mkInputsDisk applyFeature;
   };
-  inherit (library) ansible mkEnvironment mkTmachine;
+  inherit (library) ansible mkTmachine;
 
   installers = import ./installers.nix {
     inherit
@@ -154,45 +154,22 @@ let
     )
   ) featureFiles;
 
-  # Core boot-tests the bases and runs each feature on k3s. Desktop
-  # composes its own environments from the container bases.
-  environments =
-    pkgs.lib.mapAttrsToList (name: base: mkEnvironment { inherit name base; }) bases
-    ++
-      pkgs.lib.mapAttrsToList
-        (
-          name: feature:
-          mkEnvironment {
-            name = "ubuntu-k3s-${name}";
-            base = bases.ubuntu-k3s;
-            features = [ feature ];
-          }
-        )
-        (
-          features
-          // {
-            ipv6-postgres = [
-              features.ipv6
-              features.postgres
-            ];
-            autoscaling = [
-              features.autoscaling
-              features.postgres
-            ];
-            envoy = [
-              features.envoy
-              features.app-listener-tls
-            ];
-            spire-additional-ca = [
-              features.spire
-              features.additional-ca
-            ];
-            spire-node-local = [
-              features.spire-node-local
-              features.postgres
-            ];
-          }
-        );
+  presets.ubuntu-k3s-spire = {
+    base = "ubuntu-k3s";
+    features = [ "spire" ];
+  };
+  requires = {
+    envoy = [ "app-listener-tls" ];
+    autoscaling = [ "postgres" ];
+    spire-node-local = [ "postgres" ];
+  };
+  resolve = library.mkResolver {
+    inherit bases features requires;
+    environments = presets;
+  };
+  environments = map (name: (resolve { environment = name; }) // { inherit name; }) (
+    builtins.attrNames (bases // presets)
+  );
 
   testsuites = [
     {
@@ -228,9 +205,11 @@ in
   package = core.tmachine;
   unwrapped = tmachine;
   inherit (core) config environments;
+  select = library.selectionPackage resolve;
   inherit testRunner testRunnerUnwrapped;
   testRunnerPrebuilt = core.testRunner;
   checks = import ./checks.nix {
+    inherit resolve;
     inherit (core) environments;
     inherit
       assemble
@@ -248,8 +227,19 @@ in
     # The nixpkgs core builds with. Give it to feature files (`pkgs`) so their
     # layers are core's derivations, which core's Cachix has.
     inherit pkgs;
-    inherit (library) ansible mkEnvironment mkTmachine;
-    inherit tmachineLib bases features;
+    inherit (library)
+      ansible
+      mkEnvironment
+      mkTmachine
+      mkResolver
+      selectionPackage
+      ;
+    inherit
+      tmachineLib
+      bases
+      features
+      requires
+      ;
     # The runner without VM tools, for `openshell-test-runner matrix`.
     testMatrix = testRunnerUnwrapped;
     installers = pkgs.lib.listToAttrs (map (x: pkgs.lib.nameValuePair x.name x) installers);

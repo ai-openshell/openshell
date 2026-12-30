@@ -7,6 +7,7 @@
   library,
   bases,
   environments,
+  resolve,
   features,
 }:
 {
@@ -117,18 +118,13 @@ in
       cluster = layers.applyFeature split targets.k3s;
       featureImages =
         feature: lib.concatMap (f: (layers.applyFeature f targets.k3s).images) (lib.flatten [ feature ]);
-      composed =
-        name: selected:
-        let
-          expected = library.mkEnvironment {
-            inherit name;
-            base = bases.ubuntu-k3s;
-            features = selected;
-          };
-        in
-        lib.assertMsg (
-          environments.${name}.drvPath == expected.disk.drvPath
-        ) "tmachine-layers: wrong fixtures in ${name}";
+      select =
+        additions:
+        resolve {
+          environment = "ubuntu-k3s";
+          inherit additions;
+        };
+      invalid = additions: !(builtins.tryEval (select additions).disk.drvPath).success;
       # The library alone, as another repository uses it.
       consumer = library.mkEnvironment {
         name = "consumer";
@@ -384,31 +380,32 @@ in
         features.openbao
         features.autoscaling
       ];
-    assert composed "ubuntu-k3s-envoy" [
-      features.envoy
-      features.app-listener-tls
+    assert
+      (resolve {
+        environment = "ubuntu-k3s-spire";
+        additions = [ "additional-ca" ];
+      }) == (select [
+        "spire"
+        "additional-ca"
+      ]);
+    assert invalid [ "envoy" ];
+    assert invalid [
+      "keycloak"
+      "oidc"
     ];
-    assert composed "ubuntu-k3s-spire-additional-ca" [
-      features.spire
-      features.additional-ca
-    ];
-    assert composed "ubuntu-k3s-spire-node-local" [
-      features.spire-node-local
-      features.postgres
-    ];
-    assert composed "ubuntu-k3s-autoscaling" [
-      features.autoscaling
-      features.postgres
+    assert invalid [
+      "spire"
+      "spire-node-local"
+      "postgres"
     ];
     assert
-      environments.ubuntu-k3s-spire-node-local.drvPath != (library.mkEnvironment {
-        name = "ubuntu-k3s-spire-node-local";
-        base = bases.ubuntu-k3s;
-        features = [
-          features.spire
-          features.postgres
-        ];
-      }).disk.drvPath;
+      (select [
+        "envoy"
+        "app-listener-tls"
+      ]).disk.drvPath != "";
+    assert (select [ "workloads" ]).disk.drvPath != "";
+    assert (select [ "workloads" ]).images.inputs ? openshell_workload_e2e_make;
+    assert (select [ "mcp-conformance" ]).install.inputs ? mcp_conformance_runner;
     assert expect features.corporate-proxy "docker" true;
     assert expect features.corporate-proxy "podman" true;
     # Two features setting the same chart value fail instead of one silently
@@ -463,11 +460,13 @@ in
           imports = [ tmachineModule ];
           perSystem.tmachine = {
             inherit environments;
+            features.consumer-file = consumerFile;
             installers = [ "binaries" ];
             runner.runtimeEnv = guest.env;
           };
         };
       consumer = consumerWith {
+        ubuntu-docker-rootful.base = "ubuntu-docker-rootful";
         docker = {
           base = "ubuntu-docker-rootful";
           features = [
@@ -494,6 +493,11 @@ in
         ).success;
     in
     assert pkgs.lib.assertMsg (!rejected) "tmachine-flake-module: otlp on Docker should fail";
+    assert
+      (consumer.legacyPackages.${system}.tmachine-select {
+        environment = "ubuntu-docker-rootful";
+        additions = [ "consumer-file" ];
+      }).drvPath != "";
     pkgs.writeText "tmachine-flake-module-check" ''
       docker: ${builtins.unsafeDiscardStringContext envs.docker.drvPath}
       podman: ${builtins.unsafeDiscardStringContext envs.podman.drvPath}

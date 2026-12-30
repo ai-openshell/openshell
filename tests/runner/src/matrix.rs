@@ -69,6 +69,8 @@ impl Suite {
 struct Row {
     suite: String,
     environment: String,
+    #[serde(default)]
+    features: Vec<String>,
     installer: String,
 }
 
@@ -114,9 +116,14 @@ impl Matrix {
     }
 
     fn parse(yaml: &str) -> Result<Self> {
-        let matrix: Self = serde_saphyr::from_str(yaml)?;
+        let mut matrix: Self = serde_saphyr::from_str(yaml)?;
         let mut seen = BTreeSet::new();
-        for row in &matrix.rows {
+        for row in &mut matrix.rows {
+            ensure!(
+                !row.environment.contains('+'),
+                "use features for matrix additions"
+            );
+            row.environment = tmachine::selection_key(&row.environment, &row.features)?;
             let at = format!(
                 "row {{ suite: {}, environment: {}, installer: {} }}",
                 row.suite, row.environment, row.installer
@@ -134,6 +141,16 @@ impl Matrix {
             ensure!(seen.insert(row), "{at} is listed twice");
         }
         Ok(matrix)
+    }
+
+    pub fn check_row(&self, suite: &str, environment: &str, installer: &str) -> Result<()> {
+        ensure!(
+            self.rows.iter().any(|row| row.suite == suite
+                && row.environment == environment
+                && row.installer == installer),
+            "no matrix row for {suite} / {environment} / {installer}; include the row's features as +feature suffixes"
+        );
+        Ok(())
     }
 
     pub fn suites(&self) -> impl Iterator<Item = (&String, &Suite)> {
@@ -175,4 +192,38 @@ impl Matrix {
         );
         Ok(jobs)
     }
+}
+
+#[test]
+fn additions_distinguish_rows_and_preserve_order() {
+    let matrix = Matrix::parse(
+        r"
+installers: {ha: {}}
+suites: {conformance: {family: conformance}}
+rows:
+  - {suite: conformance, environment: base, features: [postgres], installer: ha}
+  - {suite: conformance, environment: base, features: [ipv6, postgres], installer: ha}
+",
+    )
+    .unwrap();
+    let jobs = matrix
+        .jobs(&Select {
+            family: None,
+            kubernetes_driver: false,
+        })
+        .unwrap();
+    assert_eq!(jobs[0].environment, "base+postgres");
+    assert_eq!(jobs[1].environment, "base+ipv6+postgres");
+    assert_ne!(jobs[0].artifact, jobs[1].artifact);
+    for job in jobs {
+        matrix
+            .check_row(job.suite, job.environment, job.installer)
+            .unwrap();
+    }
+    assert!(matrix.check_row("conformance", "base", "ha").is_err());
+    assert!(
+        matrix
+            .check_row("conformance", "base+postgres+ipv6", "ha")
+            .is_err()
+    );
 }

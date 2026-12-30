@@ -62,7 +62,10 @@ rec {
         runtime = base.runtime or null;
         rootless = base.rootless or false;
       };
-      applied = map (feature: applyFeature feature target) (lib.flatten features);
+      expanded = lib.flatten features;
+      names = map (feature: feature.name) expanded;
+      repeated = lib.filter (n: lib.count (m: m == n) names > 1) (lib.unique names);
+      applied = map (feature: applyFeature feature target) expanded;
       dependencies = base.images or [ ] ++ lib.concatMap (a: a.images) applied ++ images;
       diskImages = lib.filter (entry: !(entry ? install)) dependencies;
       installImages = lib.filter (entry: entry ? install) dependencies;
@@ -161,6 +164,7 @@ rec {
         lib.optionalAttrs (hooks != [ ]) { install = mergeHooks hooks; }
         // lib.optionalAttrs (imageHooks != [ ]) { images = mergeHooks imageHooks; };
     in
+    assert lib.assertMsg (repeated == [ ]) "environment ${name} repeats features: ${toString repeated}";
     builtins.deepSeq [ helmOwners setup ] (
       {
         inherit name;
@@ -173,6 +177,75 @@ rec {
       }
       // setup
     );
+
+  # Resolve a complete request, preserving the order of both lists. Inline
+  # definitions have no registry key, so retain their environment's name.
+  mkResolver =
+    {
+      bases,
+      features,
+      environments,
+      requires ? { },
+    }:
+    {
+      environment,
+      additions ? [ ],
+    }:
+    let
+      lib = pkgs.lib;
+      spec = environments.${environment} or { base = environment; };
+      defaults = spec.features or [ ];
+      selected = defaults ++ additions;
+      lookup = registry: value: if builtins.isString value then registry.${value} else value;
+      bare =
+        spec.base == environment
+        && defaults == [ ]
+        && spec.images or [ ] == [ ]
+        && spec.install or null == null;
+      keyed =
+        builtins.isString spec.base
+        && builtins.all builtins.isString defaults
+        && spec.images or [ ] == [ ]
+        && spec.install or null == null;
+      parts = if keyed then [ spec.base ] ++ selected else [ environment ] ++ additions;
+      missing = lib.concatMap (
+        key: map (need: "${key} needs ${need}") (lib.subtractLists selected (requires.${key} or [ ]))
+      ) (lib.filter builtins.isString selected);
+    in
+    assert lib.assertMsg (
+      !(bases ? ${environment}) || bare
+    ) "tmachine: environment shadows base ${environment}";
+    assert lib.assertMsg (missing == [ ]) "tmachine: ${toString missing}";
+    mkEnvironment {
+      name = lib.concatStringsSep "+" parts;
+      base = lookup bases spec.base;
+      features = map (lookup features) selected;
+      images = spec.images or [ ];
+      install = spec.install or null;
+    };
+
+  # Keep hooks out of the media derivation: a hook edit need not rebuild it.
+  selectionPackage =
+    resolve: request:
+    let
+      env = resolve request;
+      metadata = pkgs.writeText "tmachine-selection.json" (
+        builtins.toJSON {
+          key = pkgs.lib.concatStringsSep "+" ([ request.environment ] ++ (request.additions or [ ]));
+          environment = removeAttrs env [ "disk" ];
+        }
+      );
+    in
+    pkgs.runCommand "tmachine-env-selection"
+      {
+        preferLocalBuild = true;
+        allowSubstitutes = false;
+      }
+      ''
+        mkdir "$out"
+        ln -s ${env.disk}/* "$out/"
+        ln -s ${metadata} "$out/selection.json"
+      '';
 
   # A repository's tmachine: its config and the `tmachine` and
   # `openshell-test-runner` wrappers.
@@ -216,6 +289,19 @@ rec {
         runtimeInputs = [ pkgs.git ];
         text = ''
           root=$(git rev-parse --show-toplevel)
+          if [[ "$1" == *+* ]]; then
+            # Only the checkout path and request come from the caller. Keep
+            # both out of the Nix expression, which selects the locked flake.
+            export TMACHINE_ROOT="$root" TMACHINE_REQUEST="$1"
+            exec nix build --out-link "$TMACHINE_ENVIRONMENT_OUT_LINK" --print-out-paths --impure --expr '
+              let
+                flake = builtins.getFlake (builtins.getEnv "TMACHINE_ROOT");
+                parts = builtins.filter builtins.isString (builtins.split "[+]" (builtins.getEnv "TMACHINE_REQUEST"));
+              in flake.legacyPackages.${pkgs.stdenv.hostPlatform.system}.tmachine-select {
+                environment = builtins.head parts;
+                additions = builtins.tail parts;
+              }'
+          fi
           # nix comes from PATH: the wrappers run under `nix run`.
           exec nix build --out-link "$TMACHINE_ENVIRONMENT_OUT_LINK" --print-out-paths "$root#${envsAttr}.$1"
         '';

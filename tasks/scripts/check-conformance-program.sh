@@ -56,7 +56,7 @@ while IFS= read -r test_name; do
 done < "${work}/entries"
 
 # Accept tmachine rows of every family and the host lanes.
-known="$(yq -o=json -I=0 '[.rows[] | .environment + "/" + .installer]
+known="$(yq -o=json -I=0 '[.rows[] | (([.environment] + (.features // [])) | join("+")) + "/" + .installer]
     + ["docker", "podman", "kubernetes", "vm"]' "${suites}/ci-matrix.yaml")"
 # shellcheck disable=SC2016 # $name is a yq variable.
 unknown="$(known="${known}" yq -r '[.[].environments[]] | unique | .[]
