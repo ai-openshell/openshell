@@ -1020,19 +1020,21 @@ impl KubernetesComputeDriver {
         }
         self.verify_sandbox_runtime_control_path(object, &logical_id, &resource.namespace, true)
             .await?;
-        // An older gateway can have reserved a spare that it prepared without
-        // the check. Once activated, such a claim can only be completed.
-        if self.shared_supervisor.is_some()
-            && !intent.registration.asks_for_egress_check()
-            && self
-                .warm_supervision()?
+        let supervision = self.warm_supervision()?;
+        if self.shared_supervisor.is_some() && !intent.registration.asks_for_egress_check() {
+            // An older gateway reserved this spare, which it prepared without
+            // the check. Once activated, only the completion is left. The
+            // activation cannot be repeated if its supervisor was replaced.
+            let cancelled = supervision
                 .cancel_warm_claim(&record.workspace, &record.route())
                 .await
-                .map_err(KubernetesDriverError::Message)?
-        {
-            return Err(KubernetesDriverError::StalePreparation);
+                .map_err(KubernetesDriverError::Message)?;
+            return if cancelled {
+                Err(KubernetesDriverError::StalePreparation)
+            } else {
+                complete_claim(&api.api, object).await
+            };
         }
-        let supervision = self.warm_supervision()?;
         if self.shared_supervisor.is_none() {
             self.publish_dedicated_claim_identity(object, &record, &intent.registration)
                 .await?;

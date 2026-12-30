@@ -477,6 +477,9 @@ impl InstancePlacement for Placement {
         request: ActivationRequest,
     ) -> PlacementFuture<SandboxInstanceAssignment> {
         let mut state = self.0.lock().unwrap();
+        if state.fail_placement == Some("activation") {
+            return Box::pin(async { Err("the launch epoch changed".into()) });
+        }
         let assignment = request.assignment;
         let registration = SandboxInstanceRegistration::from_assignment(&assignment).unwrap();
         let cr = state
@@ -1395,6 +1398,8 @@ async fn a_claim_that_predates_the_egress_check_completes_only_once_activated() 
             remove_the_egress_check(&state, &record);
         } else {
             let mut state = state.lock().unwrap();
+            // Another shared supervisor took over since.
+            state.fail_placement = Some("activation");
             let claim = state.claims.get_mut(&route).unwrap();
             let descriptor = &mut claim.registration.runtime_descriptor;
             descriptor

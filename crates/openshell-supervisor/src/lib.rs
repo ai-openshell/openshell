@@ -1496,7 +1496,6 @@ pub async fn run_sandbox_instance(
         .then(|| remote_boundary.0.network_mediation_source());
     let remote_host_gateway_ip = remote_boundary.0.host_gateway_ip();
     let takeover_attach = remote_boundary.0.is_takeover();
-    let adopts_running_agent = remote_boundary.0.adopts_running_agent();
     let (bound, backend_name, ca_file_paths) = remote_boundary;
     let confirm = Box::pin(async {
         let ready = bound
@@ -1505,7 +1504,7 @@ pub async fn run_sandbox_instance(
             .await
             .map_err(|error| miette::miette!(error.to_string()))?;
         // A replacement that adopts a running workload is not launching one.
-        if let Some(probe) = egress_probe.filter(|_| !adopts_running_agent) {
+        if let Some(probe) = egress_probe.filter(|_| !ready.adopts_running_agent()) {
             let observe = || ready.observe_egress(probe.supervisor_ip());
             egress_policy::require_enforced(probe, observe).await?;
         }
@@ -1586,6 +1585,7 @@ pub async fn run_sandbox_instance(
     };
     let mut networking = Some(networking);
     if takeover_attach {
+        let adopts_running_agent = remote_ready.adopts_running_agent();
         info!(
             adopts_running_agent,
             "Supervisor takeover confirmed; previous owner fenced"
