@@ -35,3 +35,11 @@ cargo nextest run --locked --manifest-path tests/suites/features/Cargo.toml \
    to `images` in `tests/tmachine/features/workloads.nix`, and a
    `checkWorkload` assertion to `tests/tmachine/checks.nix`.
 3. Add `tests/<tool>.rs` as a `[[test]]` in `Cargo.toml`, and a row above.
+
+## Next workloads
+
+- Run a small Bazel build ([#5546](https://github.com/ai-openshell/openshell/issues/5546), [#2819](https://github.com/ai-openshell/openshell/issues/2819)).
+- Run Claude Code with bubblewrap ([#5370](https://github.com/ai-openshell/openshell/issues/5370)).
+- Run Gradle with parallel test processes ([#5486](https://github.com/ai-openshell/openshell/issues/5486)).
+- Launch Chromium with its own sandbox enabled ([#4098](https://github.com/ai-openshell/openshell/issues/4098)). Its image is about 2 GB and runs as `pwuser`.
+- Pin threads in a parallel build ([#5185](https://github.com/ai-openshell/openshell/issues/5185)).
