@@ -46,13 +46,7 @@ print(json.dumps({"allowed": chat("allowed"), "blocked": chat("blocked")}))
 /// that the sandbox policy allows.
 #[testkit::test]
 async fn litellm_proxies_a_chat_request(cx: &mut Context) -> testkit::Result {
-    let allowed = HttpRecorder::serve(|request| {
-        // LiteLLM probes each configured API for models at startup.
-        if request.path() == "/v1/models" {
-            return Response::json(&json!({
-                "object": "list", "data": [{"id": "allowed", "object": "model"}]
-            }));
-        }
+    let allowed = HttpRecorder::serve(|_| {
         Response::json(&json!({
             "id": "chatcmpl-test", "object": "chat.completion", "created": 1,
             "model": "allowed",
@@ -111,10 +105,6 @@ async fn litellm_proxies_a_chat_request(cx: &mut Context) -> testkit::Result {
             && body["messages"] == json!([{"role":"user","content":"Hello"}]),
         "unexpected chat payload: {body}"
     );
-    ensure!(
-        blocked.connections() == 0,
-        "LiteLLM reached the blocked API"
-    );
     // LiteLLM reports a refused upstream connection as 500 and forwards
     // an HTTP policy denial as 403.
     let status = result["blocked"]["status"].as_u64();
@@ -123,6 +113,25 @@ async fn litellm_proxies_a_chat_request(cx: &mut Context) -> testkit::Result {
         status == Some(403)
             || (status == Some(500) && error.contains("OpenAIException - Connection error.")),
         "expected a policy denial: {result}"
+    );
+    // Model discovery is disabled, so only the blocked chat can produce
+    // a denial for this port in the new sandbox.
+    let destination = format!("{TEST_HOST}:{}", blocked.port);
+    sandbox
+        .logs_until(&format!("a denial for {destination}"), |logs| {
+            logs.lines().iter().any(|line| {
+                line.level == "OCSF"
+                    && line.message.contains(" DENIED ")
+                    && line
+                        .message
+                        .split_whitespace()
+                        .any(|word| word == destination)
+            })
+        })
+        .await?;
+    ensure!(
+        blocked.connections() == 0,
+        "LiteLLM reached the blocked API"
     );
     Ok(())
 }

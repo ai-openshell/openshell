@@ -21,7 +21,10 @@ nix run .#openshell-test-runner -- run --matrix tests/suites/ci-matrix.yaml \
   --suite features/workloads --environment ubuntu-k3s-workloads --installer k3s
 ```
 
-Against your own gateway, the tests use the published images:
+Against your own gateway, the tests use the published images. For LiteLLM,
+the sandbox must reach the machine running nextest at `host.openshell.internal`.
+If your gateway runs elsewhere and cannot reach that machine, append
+`--test make` to run only the make workload.
 
 ```shell
 cargo nextest run --locked --manifest-path tests/suites/features/Cargo.toml \
